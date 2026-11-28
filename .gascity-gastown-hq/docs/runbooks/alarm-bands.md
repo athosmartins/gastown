@@ -13,13 +13,13 @@ Bead-mãe ga-4mzkfj9 (Athos, 28/11). Fatia 1 (ga-qhs5frj): núcleo estatístico.
 ## O que existe hoje
 Limite fixo fala do **nível** («gate abaixo de 8,0/h»); a faixa fala de **mudança**: cada métrica é julgada contra o comportamento recente dela mesma. Hoje uma métrica anda sozinha, `disk_free_delta` (queda do espaço livre do volume do Dolt e do swap, MiB/h), em `mode: shadow`: o `tick` mede, julga, abre o episódio e **conta** o que uma rodada ao vivo teria entregue (`would_deliver` no ledger), sem mandar nada. Os pisos fixos do disco seguem agindo, intocados.
 - Cada faixa age **uma vez por episódio**. Episódio abre na 1ª faixa ≥ 1σ e fecha depois de `recover_after_h` em faixa 0; faixa maior no mesmo episódio sobe (`escalate`), repetição só é contada. 1σ só vai ao log; 2σ e 3σ ficam **devidas** (`actions` por faixa).
-- Silêncio `22-07` (BRT): métrica com `evaluate_in_silence: false` nem é julgada; com `true` (o disco) é julgada e só a entrega espera a manhã.
+- Silêncio `22-07` (BRT): métrica com `evaluate_in_silence: false` nem é julgada; com `true` (o disco) é julgada e só a entrega espera a manhã. Se o episódio se recupera antes de a entrega sair (o silêncio a segurou, ou o envio seguiu falhando), ele fecha com a linha `WARN: episódio … fechou sem entregar a faixa Nσ` e o evento `recover` do ledger leva `undelivered`.
 - Série curta, constante, velha, vazia ou corrompida **nunca** vira «faixa 0»: sai `aprendendo`, `sem ponto novo`, `sem série` ou `WARN` (rc 1 quando é problema).
 
 ## Como ver o que as faixas fazem
 Da raiz da cidade, `python3 -I packs/town-deltas/assets/scripts/bands.py <cmd>`:
 - `check`: valida o `bands.yaml`. **rc 2 = inválido**: as faixas ficam inertes e a linha diz qual. Nunca «sem alarme».
-- `tick --dry-run`: julga o que já foi medido; não mede, não grava, não entrega. `tick`: uma rodada de verdade (o launchd faz a cada 10 min); linhas `FAIXA`, `SILÊNCIO`, `DIAGNÓSTICO`, `BEAD`, `MAIL`, `WARN`. rc 0 feito · 1 problema que não se ignora · 2 config inválida · 64 uso · 70 bug.
+- `tick --dry-run`: julga o que já foi medido; não mede, não grava, não entrega. `tick`: uma rodada de verdade (o launchd faz a cada 10 min); linhas `FAIXA`, `SILÊNCIO`, `DIAGNÓSTICO`, `BEAD`, `MAIL`, `WARN`. rc 0 feito · 1 problema que não se ignora (inclui o alarme que não saiu: mail que falhou, bead com nova tentativa pendente, gasto que não se sabe medir, estado que não gravou depois da ação; a próxima rodada tenta de novo) · 2 config inválida · 64 uso · 70 bug.
 - Sombra: `grep would_deliver .gc/state/bands/ledger.jsonl`. Live: `grep -E '"ev": "(deliver|bead_open|diagnose_start)"' .gc/state/bands/ledger.jsonl`.
 
 ## O que cada faixa entrega (mode: live)

@@ -551,14 +551,15 @@ def step(state, dec, now, m, name):
         if ep["ok_since"] is None:
             ep["ok_since"] = now
         if now - ep["ok_since"] >= m["recover_after_h"] * 3600.0:
+            lost = _settle(st, m, now)   # still owed at the close: never delivered (the silence held it, or its mail kept failing)
             for r in st["excluded"]:
                 if r[2] == ep["id"] and r[1] is None:
                     r[1] = ep["ok_since"]
             st["history"].append({"id": ep["id"], "opened": ep["opened"], "closed": now, "band_max": ep["band_max"], "rules": ep["rules"],
-                                  "bead": ep["bead"], "dismissed": False})
+                                  "bead": ep["bead"], "dismissed": False, "undelivered": lost})
             st["history"] = st["history"][-HISTORY_KEEP:]
             st["episode"] = None
-            events.append({"ev": "recover", "episode": ep["id"], "band_max": ep["band_max"]})
+            events.append({"ev": "recover", "episode": ep["id"], "band_max": ep["band_max"], "undelivered": lost})
     horizon = now - m["baseline_days"] * 86400.0
     st["excluded"] = [r for r in st["excluded"] if r[1] is None or r[1] >= horizon]
     return st, events, _settle(st, m, now)
@@ -594,7 +595,7 @@ def _valid_state(d):
     if not all(isinstance(r, list) and len(r) == 3 for r in d["excluded"]):
         return False
     ep = d.get("episode")
-    return ep is None or (isinstance(ep, dict) and all(k in ep for k in ("id", "opened", "band_max", "rules", "ok_since", "done", "diagnosis", "bead", "attempts", "suppressed")))
+    return ep is None or (isinstance(ep, dict) and all(k in ep for k in ("id", "opened", "band_max", "rules", "ok_since", "done", "mailed", "diagnosis", "bead", "bead_why", "attempts", "suppressed")))
 
 
 def read_state(path):
@@ -637,10 +638,10 @@ def ledger_append(city, rec):
         line = (json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
         fd = os.open(ledger_path(city), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
         try:
-            os.write(fd, line)
+            written = os.write(fd, line)   # a short write (a full disk) leaves a torn line: it is NOT "in the ledger"
         finally:
             os.close(fd)
-        return True
+        return written == len(line)
     except OSError:
         return False
 
@@ -723,8 +724,8 @@ class Driver:
         d, b, m = ctx["decision"], ctx["baseline"], ctx["m"]
         unit = (" " + m["unit"]) if m["unit"] else ""
         return ["Métrica: %s — %s" % (ctx["name"], m["description"] or "(sem descrição)"),
-                "Faixa %dσ (regras %s), episódio %s aberto em %s." % (ctx["band"], "+".join(d["rules"]) or "-", ctx["episode"]["id"], _when(ctx["episode"]["opened"])),
-                "Último ponto (até %s): %s%s, z = %s; típico da base: %s%s (%d pontos)." % (_when(d["last"]["ts"]), fmt_value(d["last"]["value"]), unit,
+                "Faixa %dσ (regras da leitura de agora: %s), episódio %s aberto em %s." % (ctx["band"], "+".join(d["rules"]) or "-", ctx["episode"]["id"], _when(ctx["episode"]["opened"])),
+                "Último ponto de agora (até %s): %s%s, z = %s; típico da base: %s%s (%d pontos)." % (_when(d["last"]["ts"]), fmt_value(d["last"]["value"]), unit,
                                                                                          fmt_num(d["last"]["z"]), fmt_num(b["raw_mean"]), unit, b["n"])]
 
     def excerpts(self, ctx):
@@ -755,12 +756,12 @@ class Driver:
             lines.append("Diagnóstico: não rodou (%s)." % dg.get("why", "sem motivo"))
         if band == 3:
             lines.append("Bead de conserto: %s" % (ctx["bead_id"] or "não aberta (%s)" % (ctx["bead_why"] or "ainda não tentei")))
-        lines.append("Sem repetição: um aviso por faixa e por episódio; só volta se piorar ou depois de recuperar.")
+        lines.append("Sem repetição: um aviso por faixa e por episódio; só volta se piorar ou depois de recuperar (se o envio passar do prazo o motor o repete: pode chegar em duplicado).")
         return "Faixa %dσ: %s fora do normal (%s)" % (band, ctx["name"], ctx["m"]["unit"] or "sem unidade"), "\n".join(lines)
 
     def bead(self, ctx):
         bcfg, dg = ctx["cfg"]["bead"], ctx["diagnosis"]
-        dispatching = bool(set(bcfg["labels"]) & {"exec:auto", "story:approved"})
+        dispatching = "pilot:no-auto-dispatch" not in bcfg["labels"] or bool(set(bcfg["labels"]) & {"exec:auto", "story:approved"})   # "parked" only when the label that parks it is there
         parts = [] if dispatching else [
             "ESTACIONADA PARA O MAYOR (pilot:no-auto-dispatch%s): nenhum builder a pega sozinho. O Mayor lê o mail e o diagnóstico abaixo e decide: liberar ou fechar com motivo."
             % (", dono %s" % bcfg["assignee"] if bcfg["assignee"] else "")]
@@ -814,9 +815,10 @@ def _new_result():
 
 def process(city, name, cfg, points, now, driver, adapters, dry=False):
     """Judges `points` for metric `name`, steps its episode and counts (shadow) or delivers (live) what is owed. Returns a dict:
-    status (silent | busy | no-data | stale | learning | bad-series | unreadable | unstorable | ok), rc (1 = a problem the caller must not
-    paper over), decision, baseline, owed, lines (for the caller's log), why, state. One run at a time per metric (a lock), so a
-    read-modify-write of the state never interleaves with another."""
+    status (silent | busy | no-data | stale | learning | bad-series | unreadable | unstorable | undelivered | ok), rc (1 = a problem the
+    caller must not paper over: also a live band that went undelivered, or a state that did not save after an action), decision,
+    baseline, owed, lines (for the caller's log), why, state. One run at a time per metric (a lock), so a read-modify-write of the
+    state never interleaves with another."""
     m = cfg["metrics"][name]
     silent = in_silence(now, cfg["silence"])
     res = _new_result()
@@ -886,11 +888,15 @@ def _process_locked(city, name, cfg, m, silent, points, now, driver, adapters, d
     for ev in events:
         if not ledger_append(city, dict(ev, ts=now, metric=name, shadow=m["mode"] == "shadow")):
             res["lines"].append("WARN: ledger das faixas não gravável (%s) — a contagem do evento '%s' se perde" % (ledger_path(city), ev["ev"]))
+        if ev.get("undelivered"):
+            res["lines"].append("WARN: episódio %s fechou sem entregar a faixa %dσ (o silêncio a segurou ou o envio seguiu falhando): nenhum aviso saiu" % (ev["episode"], ev["undelivered"][0]))
     if owed and not silent:   # shadow: count what a live run would have sent, send nothing; live: deliver it
         if m["mode"] == "shadow":
             _shadow_stamp(city, name, m, st2, owed, now, res)
         else:
-            res["state"], res["owed"] = _execute(city, name, cfg, m, copy.deepcopy(st2), owed[0], decision, base, points, now, driver, adapters, res["lines"])
+            res["state"], res["owed"], bad = _execute(city, name, cfg, m, copy.deepcopy(st2), owed[0], decision, base, points, now, driver, adapters, res["lines"])
+            if bad:   # an alarm that did not go out (or a state that did not save after it went) is the problem the caller must not paper over: rc 1, never "ok"
+                return finish("undelivered" if res["owed"] else "unstorable", 1, why="; ".join(bad))
     return finish("ok")
 
 
@@ -939,13 +945,14 @@ def bead_spec(ctx, driver, cfg):
 
 
 def _execute(city, name, cfg, m, st, band, decision, base, points, now, driver, adapters, lines):
-    """Carries out the band owed. Returns (state, bands still owed)."""
-    path, ep = state_path(city, name), st["episode"]
+    """Carries out the band owed. Returns (state, bands still owed, problems): each problem is a failure the next run retries or could not record."""
+    path, ep, bad = state_path(city, name), st["episode"], []
     acts, dcfg, bcfg = m["actions"]["band%d" % band], cfg["diagnose"], cfg["bead"]
 
     def save():
         if not write_state(path, st):
             lines.append("WARN: estado não gravou depois de uma ação — a próxima rodada pode repetir essa ação")
+            bad.append("estado não gravou depois de uma ação")
 
     def ctx():
         return {"name": name, "city": city, "m": m, "cfg": cfg, "episode": ep, "decision": decision, "baseline": base, "points": points, "now": now,
@@ -1001,6 +1008,8 @@ def _execute(city, name, cfg, m, st, band, decision, base, points, now, driver, 
         if skip is not None:
             ep["bead_why"], bead_settled = skip, final
             lines.append("BEAD não aberta: %s" % skip)
+            if not final:
+                bad.append("bead da faixa %dσ: %s" % (band, skip))
         else:
             ep["attempts"]["bead"] = tries + 1
             bid, why = _safe("bead", lambda: adapters.bead(bead_spec(ctx(), driver, cfg), ctx()))
@@ -1014,6 +1023,8 @@ def _execute(city, name, cfg, m, st, band, decision, base, points, now, driver, 
                 ep["bead_why"] = why or "sem resposta"
                 bead_settled = tries + 1 >= bcfg["max_attempts"]
                 lines.append("WARN: bead não aberta (%s)%s" % (ep["bead_why"], "" if bead_settled else " — nova tentativa na próxima rodada"))
+                if not bead_settled:
+                    bad.append("bead da faixa %dσ não aberta (%s)" % (band, ep["bead_why"]))
         save()
 
     mail_settled = "mail" not in acts or str(band) in ep["mailed"]
@@ -1026,6 +1037,7 @@ def _execute(city, name, cfg, m, st, band, decision, base, points, now, driver, 
             err = "mail levantou %s: %s" % (e.__class__.__name__, str(e)[:120])
         if err:
             lines.append("WARN: mail da faixa %dσ FALHOU (%s) — sem carimbo, a próxima rodada tenta de novo" % (band, err))
+            bad.append("mail da faixa %dσ FALHOU (%s)" % (band, err))
         else:
             ep["mailed"][str(band)], mail_settled = now, True
             record("deliver", subject=subject)
@@ -1035,8 +1047,8 @@ def _execute(city, name, cfg, m, st, band, decision, base, points, now, driver, 
     if mail_settled and bead_settled and ("diagnose" not in acts or ep["diagnosis"] is not None):
         ep["done"][str(band)] = {"at": now, "how": "delivered"}
         save()
-        return st, []
-    return st, [band]
+        return st, [], bad
+    return st, [band], bad
 
 
 # --- The real adapters. The diagnostician has NO tool at all (--tools "", the way city-health-sentinel.sh runs its Haiku): the restriction is
