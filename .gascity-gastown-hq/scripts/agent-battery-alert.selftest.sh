@@ -61,6 +61,12 @@ check "a chance de ser sorte: 2 acertos de 5 com p=0,8 = 0,05792" "$(python3 -I 
 check "a chance de ser sorte: p=1,0 é preso a 0,95 (4 de 5 não é raro)" "$(python3 -I -c "print(round($(psorte 4 5 1.0), 4))")" "0.2262"
 check "run: prazo estourado devolve rc None (nunca 0), mata o processo e volta no prazo" "$(pyrun sleep 5)" "None True"
 check "run: programa que não existe devolve rc None e sucesso devolve 0" "$(pyrun /nao/existe/x | cut -d' ' -f1) $(pyrun true | cut -d' ' -f1)" "None 0"
+# o rótulo da marca tem de ficar na família audit: (a política de herança que o child-cycle-labels-sweep espelha não a copia para uma filha); renomeá-lo para fora desprotegeria a marca em silêncio
+# vazio → n/a (o rótulo é uma constante); falhou/ilegível (um dos módulos não carrega) → a saída não é «True False» e o check FALHA, nunca passa
+check "o rótulo da marca fica na família audit: e a política de herança do child-cycle-labels-sweep não o copia para uma filha" "$(python3 -I -c 'import importlib.util, sys
+def load(p):
+    s = importlib.util.spec_from_file_location("m", p); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); return m
+a, w = load(sys.argv[1]), load(sys.argv[2]); print(a.LABEL.startswith("audit:"), w.is_inheritable(a.LABEL))' "$TOOL" "$HERE/child-cycle-labels-sweep.py")" "True False"
 
 reset; sw
 check "sem jsonl: exit 0 e a base fica gravada com 0 linhas" "$RC $(st .linhas)" "0 0"
@@ -161,8 +167,10 @@ check "merge causador: marca as 2 beads cujos commits tocam a configuração do 
 check "merge causador: o script que não é configuração e o prompt do reviewer ficam de fora" "$(grep -c -E 'ga-bbb2|ga-ddd4' "$FAKE_LOG/bd") $(grep -c -E 'ga-bbb2|ga-ddd4' "$FAKE_LOG/mail-body")" "0 0"
 check "merge causador: o e-mail lista os commits e diz que o commit sem bead do HQ não foi marcado" "$(grep -c -E '^    - [0-9a-f]{12} (ga-aaa1|ga-ccc3|\(sem bead do HQ no assunto\)): ' "$FAKE_LOG/mail-body")" 3
 check "merge causador: o e-mail diz as marcas que VAI pôr (nunca que já pôs: o bd ainda não respondeu) e como ver e tirar" "$(grep -c 'Marcas a pôr logo depois deste e-mail (rótulo audit:bateria-queda .*): ga-aaa1, ga-ccc3\.' "$FAKE_LOG/mail-body") $(grep -c 'Marquei' "$FAKE_LOG/mail-body") $(grep -c 'bd list --label audit:bateria-queda --limit 0' "$FAKE_LOG/mail-body")" "1 0 1"
+check "merge causador: o e-mail diz como criar o follow-up de uma bead marcada sem herdar o rótulo (--no-inherit-labels) e re-arma a filha com --labels" "$(grep -c -F 'bd create --parent <bead> --no-inherit-labels --labels exec:auto,ctx:ready,story:approved' "$FAKE_LOG/mail-body")" 1
 check "merge causador: o comentário traz os números e a medição" "$(grep -c 'dog: 0% (0/10 tarefas) contra 80%' "$FAKE_LOG/bd-comments")" 2
 check "merge causador: o comentário diz de qual medição vem e como tirar a marca" "$(grep -c '(medição 2026-11-01T00:04:00Z)' "$FAKE_LOG/bd-comments") $(grep -c 'bd label remove ga-aaa1 audit:bateria-queda' "$FAKE_LOG/bd-comments")" "2 1"
+check "merge causador: o comentário de cada bead traz o follow-up com o id DELA (nunca o <bead> do e-mail), sem herdar o rótulo e re-armado" "$(grep -c -F 'bd create --parent ga-aaa1 --no-inherit-labels --labels exec:auto,ctx:ready,story:approved' "$FAKE_LOG/bd-comments") $(grep -c -F 'bd create --parent ga-ccc3 --no-inherit-labels --labels exec:auto,ctx:ready,story:approved' "$FAKE_LOG/bd-comments") $(grep -c -F 'bd create --parent <bead>' "$FAKE_LOG/bd-comments")" "1 1 0"
 check "merge causador: o e-mail traz os 12 primeiros caracteres do sha de configuração e do commit medido, e a noite da base de onde a configuração mudou" "$(grep -c "configuração ${H2:0:12} (commit medido ${R5:0:12}): mudou desde a noite de 2026-11-01T00:03:00Z da linha de base" "$FAKE_LOG/mail-body")" 1
 check "merge causador: o log de decisões diz quais beads foram marcadas" "$(tail -n 1 "$AUDIT" | jq -r '.marcadas | join(",")')" "ga-aaa1,ga-ccc3"
 reset; base "$H1" "$R1"; L dog night 0 10 "$H2" "$R2"; sw

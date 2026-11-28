@@ -13,7 +13,7 @@ A REGRA DA QUEDA: lê as linhas NOVAS de <cidade>/.gc/logs/agent-battery.jsonl (
   Linha gravada com --role-prompt (o controle negativo, ou um teste à mão) não é uma rodada: fica fora da base e do aviso, e nunca marca bead.
 O MERGE CAUSADOR: a queda é julgada contra a LINHA DE BASE (as noites da mediana), então é dela que a janela parte: acha a noite mais recente da base cuja configuração (`config_sha`) NÃO é a de agora e lista os
   commits entre o `config_ref_sha` dela e o desta medição que tocam os caminhos de configuração do executor (.claude/, CLAUDE.md, <cidade>/CLAUDE.md e o prompt do papel), tira a bead do assunto `tipo(ga-<bead>): ...`
-  (só id do HQ: o bd -C <cidade> não acha bead de outro rig) e põe o rótulo audit:bateria-queda e um comentário com os números em cada uma (no máximo --max-marcar: acima disso não marca ninguém). A base inteira já
+  (só id do HQ: o bd -C <cidade> não acha bead de outro rig) e põe o rótulo audit:bateria-queda e um comentário com os números em cada uma (no máximo --max-marcar: acima disso não marca ninguém); o e-mail e o comentário trazem o comando do follow-up de uma bead marcada (--no-inherit-labels: a filha não herda o rótulo). A base inteira já
   com a configuração de agora = nenhum merge explica a queda: o aviso diz isso e nada é marcado. A noite de que a janela partiria sem sha ou commit legível, ou git sem resposta = não sei: o aviso sai sem marca.
 ESTADO: <cidade>/.gc/agent-battery/alert-state.json (quantas linhas do jsonl já foram vistas e o papel em queda); decisões em <cidade>/.gc/logs/agent-battery-alert.jsonl. A 1a varredura só grava a base.
   E-mail que falha = a linha NÃO é dada como vista (a próxima varredura tenta de novo; se o estado não grava, o MESMO aviso sai de novo: entrega pelo menos uma vez) e nada é marcado antes dele. O e-mail só PEDE as
@@ -44,6 +44,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SHA40, SHA64 = re.compile(r"^[0-9a-f]{40}\Z"), re.compile(r"^[0-9a-f]{64}\Z")
 BEAD = re.compile(r"^[a-z]+\((ga-[a-z0-9]+(?:\.[0-9]+)*)\)")  # só id do HQ: o store do HQ não acha id de outro rig (wa-, ...: medido com `bd show`, não com `label add`), e cada marca que falha gasta o teto de --max-marcar
 LABEL = "audit:bateria-queda"
+FOLLOWUP = "bd create --parent %s --no-inherit-labels --labels exec:auto,ctx:ready,story:approved"  # follow-up de uma bead marcada: o `bd create --parent` copia os rótulos do pai (o patch ga-y5z6hzh, que filtra, não estava aplicado no bd vivo em 31/10), então a flag os corta e --labels devolve só os 3 que armam a filha
 OPTS = (("janela", 5, int), ("min-noites", 3, int), ("limiar", 0.20, float), ("alfa", 0.10, float), ("max-marcar", 5, int), ("mail", "", str), ("bd", "bd", str),
         ("role", "dog", str), ("prompt", "scripts/agent-battery-control-prompt.md", str), ("control-timeout-s", 9600, int))
 
@@ -232,6 +233,7 @@ def render(a, line, fired, cul, beads, why):
     # as marcas só são PEDIDAS depois deste e-mail: o texto não pode dizer que já entraram (o bd ainda não respondeu); que alguma falhou dizem o 2o e-mail, o log e o exit 1
     out += [""] + (["Marcas a pôr logo depois deste e-mail (rótulo %s e um comentário com os números): %s. Se alguma falhar, um 2º e-mail diz qual; confira com o comando abaixo." % (LABEL, ", ".join(sorted(beads)))] if beads else ["Não marquei nenhuma bead%s." % (": " + why if why else "")])
     out += ["Ver todas: bd list --label %s --limit 0. Tirar a marca: bd label remove <bead> %s." % (LABEL, LABEL),
+            "Follow-up de uma bead marcada: %s (a flag evita que a filha herde o rótulo %s e o resto do estado do pai; --labels põe de volta só o que arma a filha)." % (FOLLOWUP % "<bead>", LABEL),
             "A queda pode ser ruído (amostra pequena), do modelo ou do nó, ou de OUTRO commit do intervalo: confira antes de reverter. Relatório do dia: .gc/logs/agent-battery/%s.md." % day]
     return "[agent-battery] QUEDA %s (%s): %s" % (day, line.get("mode"), ", ".join("%s %s→%s" % (r, pct(v["base"]), pct(v["taxa"])) for r, v in sorted(fired.items()))), "\n".join(out)
 
@@ -239,7 +241,8 @@ def mark(a, bead, line, rows):
     """(rotulada, falha): rotulada = o rótulo entrou (a bead ESTÁ marcada); falha = "" se o rótulo E o comentário entraram, senão a frase do que não entrou. Rótulo que falha = o comentário nem é tentado."""
     text = "\n".join(["[bateria de agentes] a taxa de um papel caiu depois deste merge, que mexeu na configuração dele (rótulo %s):" % LABEL]
                      + ["- " + fmt(r, v) + " (medição %s)" % line["ts"] for r, v in sorted(rows.items())]
-                     + ["Pode ser ruído ou outro commit do intervalo; revise o prompt/skill/CLAUDE.md deste merge. Para tirar: bd label remove %s %s." % (bead, LABEL)])
+                     + ["Pode ser ruído ou outro commit do intervalo; revise o prompt/skill/CLAUDE.md deste merge. Para tirar: bd label remove %s %s." % (bead, LABEL),
+                        "Follow-up desta bead: %s (a flag evita que a filha herde o rótulo %s e o resto do estado desta bead; --labels põe de volta só o que arma a filha)." % (FOLLOWUP % bead, LABEL)])
     base = shlex.split(a.bd) + ["-C", a.city]
     rc, _, err = run(base + ["label", "add", bead, LABEL], 60)
     if rc != 0:
