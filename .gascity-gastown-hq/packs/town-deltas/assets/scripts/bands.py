@@ -639,6 +639,11 @@ def ledger_append(city, rec):
         fd = os.open(ledger_path(city), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
         try:
             written = os.write(fd, line)   # a short write (a full disk) leaves a torn line: it is NOT "in the ledger"
+            if written != len(line):   # end the fragment so the NEXT record starts on a line of its own (ledger_read counts the fragment as torn)
+                try:
+                    os.write(fd, b"\n")
+                except OSError:
+                    pass
         finally:
             os.close(fd)
         return written == len(line)
@@ -693,7 +698,8 @@ _CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f\x85" + chr(0x2028) + chr(0x2029) 
 
 def defang(value):
     """Text from a model or a log, safe inside a <conteudo_externo> fence and in a `bd create` argument: no '<' or '>' survives (so no
-    spelling of the closing tag can end the fence early) and no control character does either."""
+    spelling of the closing tag can end the fence early) and no control character does either, except TAB and LF, which stay on purpose
+    (the excerpts and the diagnosis are multi-line text)."""
     return _CONTROL.sub(" ", str(value)).replace("<", "‹").replace(">", "›")
 
 
@@ -896,7 +902,7 @@ def _process_locked(city, name, cfg, m, silent, points, now, driver, adapters, d
         else:
             res["state"], res["owed"], bad = _execute(city, name, cfg, m, copy.deepcopy(st2), owed[0], decision, base, points, now, driver, adapters, res["lines"])
             if bad:   # an alarm that did not go out (or a state that did not save after it went) is the problem the caller must not paper over: rc 1, never "ok"
-                return finish("undelivered" if res["owed"] else "unstorable", 1, why="; ".join(bad))
+                return finish("unstorable" if STATE_NOT_SAVED in bad and not res["owed"] else "undelivered", 1, why="; ".join(bad))
     return finish("ok")
 
 
@@ -917,13 +923,16 @@ def _shadow_stamp(city, name, m, st, owed, now, res):
 # --- The actions of a band: diagnose (the read-only agent), open the bead, mail (last: it cites both). Each side effect is stamped in the
 # --- state right after it happens; the band is stamped DONE only when each of its actions is settled, so a failed one is retried by the
 # --- next run and a delivered one is never repeated. The mail never waits for the bead or the diagnosis.
-def _recent_count(city, ev, now):
-    """(how many `ev` events in the last 24 h, None) or (None, why). Shadow events spent nothing and do not count."""
+def _recent_count(city, ev, now, lines=None):
+    """(how many `ev` events in the last 24 h, None) or (None, why). Shadow events spent nothing and do not count. A torn ledger line (its
+    event and date are unknown, and the spend is written before it happens) counts as one spent: under doubt the cap closes, and `lines` says so."""
     # vazio → (0, None) for a ledger never written; falhou/ilegível → (None, why): "I could not count" never reads as "none used today"
-    recs, why = ledger_read(city)
+    recs, torn = ledger_read(city)   # (records, torn line count) or (None, why)
     if recs is None:
-        return None, why
-    return sum(1 for r in recs if r.get("ev") == ev and not r.get("shadow") and isinstance(r.get("ts"), (int, float)) and 0 <= now - r["ts"] < 86400.0), None
+        return None, torn
+    if torn and lines is not None:
+        lines.append("WARN: %d linha(s) rasgada(s) no ledger das faixas, contada(s) como gasto (apague-as à mão quando conferir)" % torn)
+    return torn + sum(1 for r in recs if r.get("ev") == ev and not r.get("shadow") and isinstance(r.get("ts"), (int, float)) and 0 <= now - r["ts"] < 86400.0), None
 
 
 def _safe(label, thunk):
@@ -944,6 +953,9 @@ def bead_spec(ctx, driver, cfg):
             "dedup_label": "bands:ep:" + ep["id"], "assignee": cfg["bead"]["assignee"]}
 
 
+STATE_NOT_SAVED = "estado não gravou depois de uma ação"
+
+
 def _execute(city, name, cfg, m, st, band, decision, base, points, now, driver, adapters, lines):
     """Carries out the band owed. Returns (state, bands still owed, problems): each problem is a failure the next run retries or could not record."""
     path, ep, bad = state_path(city, name), st["episode"], []
@@ -952,7 +964,7 @@ def _execute(city, name, cfg, m, st, band, decision, base, points, now, driver, 
     def save():
         if not write_state(path, st):
             lines.append("WARN: estado não gravou depois de uma ação — a próxima rodada pode repetir essa ação")
-            bad.append("estado não gravou depois de uma ação")
+            bad.append(STATE_NOT_SAVED)
 
     def ctx():
         return {"name": name, "city": city, "m": m, "cfg": cfg, "episode": ep, "decision": decision, "baseline": base, "points": points, "now": now,
@@ -962,26 +974,30 @@ def _execute(city, name, cfg, m, st, band, decision, base, points, now, driver, 
         if not ledger_append(city, dict(kw, ts=now, metric=name, ev=ev, episode=ep["id"], band=band, shadow=False)):
             lines.append("WARN: ledger das faixas não gravável — o evento '%s' não foi contado" % ev)
 
+    diag_wait = False
     if "diagnose" in acts:
         dg, tries = ep["diagnosis"], ep["attempts"].get("diagnose", 0)
         if dg is None or (not dg["ok"] and not dg.get("final") and tries < dcfg["max_attempts"]):
-            skip = None
+            skip, retry = None, False   # retry: the reason is a failure to know or to record (not a decision), so the next run asks again and this one reports rc 1
             if not dcfg["enabled"]:
                 skip = "desligado em bands.yaml"
             elif os.environ.get("BANDS_DIAGNOSE") == "0":
                 skip = "desligado por BANDS_DIAGNOSE=0"
             else:
-                used, why = _recent_count(city, "diagnose_start", now)
+                used, why = _recent_count(city, "diagnose_start", now, lines)
                 if used is None:
-                    skip = "não sei quanto já gastei hoje (%s)" % why
+                    skip, retry = "não sei quanto já gastei hoje (%s)" % why, True
                 elif used >= dcfg["max_per_day"]:
                     skip = "teto diário de %d diagnósticos já usado" % dcfg["max_per_day"]
             # the spend goes on the record BEFORE it happens: a spend that cannot be recorded does not happen
             if skip is None and not ledger_append(city, {"ts": now, "metric": name, "ev": "diagnose_start", "episode": ep["id"], "band": band, "shadow": False}):
-                skip = "ledger não gravável: não gasto sem deixar registro"
+                skip, retry = "ledger não gravável: não gasto sem deixar registro", True
             if skip is not None:
-                ep["diagnosis"] = {"ok": False, "text": None, "why": skip, "at": now, "final": True}
+                ep["diagnosis"] = {"ok": False, "text": None, "why": skip, "at": now, "final": not retry}
                 lines.append("DIAGNÓSTICO não rodou: %s" % skip)
+                if retry:
+                    diag_wait = True
+                    bad.append("diagnóstico da faixa %dσ: %s" % (band, skip))
             else:
                 ep["attempts"]["diagnose"] = tries + 1
                 save()
@@ -1000,7 +1016,7 @@ def _execute(city, name, cfg, m, st, band, decision, base, points, now, driver, 
         elif tries >= bcfg["max_attempts"]:
             skip = ep["bead_why"] or "tentativas esgotadas"
         else:
-            used, why = _recent_count(city, "bead_open", now)
+            used, why = _recent_count(city, "bead_open", now, lines)
             if used is None:
                 skip, final = "não sei quantas beads abri hoje (%s)" % why, False
             elif used >= bcfg["max_per_day"]:
@@ -1023,8 +1039,7 @@ def _execute(city, name, cfg, m, st, band, decision, base, points, now, driver, 
                 ep["bead_why"] = why or "sem resposta"
                 bead_settled = tries + 1 >= bcfg["max_attempts"]
                 lines.append("WARN: bead não aberta (%s)%s" % (ep["bead_why"], "" if bead_settled else " — nova tentativa na próxima rodada"))
-                if not bead_settled:
-                    bad.append("bead da faixa %dσ não aberta (%s)" % (band, ep["bead_why"]))
+                bad.append("bead da faixa %dσ não aberta (%s)%s" % (band, ep["bead_why"], " — desisti depois de %d tentativas, o mail ao Mayor diz 'não aberta'" % (tries + 1) if bead_settled else ""))
         save()
 
     mail_settled = "mail" not in acts or str(band) in ep["mailed"]
@@ -1044,7 +1059,7 @@ def _execute(city, name, cfg, m, st, band, decision, base, points, now, driver, 
             lines.append("MAIL: faixa %dσ entregue ao Mayor — %s" % (band, subject))
             save()
 
-    if mail_settled and bead_settled and ("diagnose" not in acts or ep["diagnosis"] is not None):
+    if mail_settled and bead_settled and not diag_wait and ("diagnose" not in acts or ep["diagnosis"] is not None):
         ep["done"][str(band)] = {"at": now, "how": "delivered"}
         save()
         return st, [], bad
@@ -1058,8 +1073,7 @@ def _execute(city, name, cfg, m, st, band, decision, base, points, now, driver, 
 DIAGNOSIS_MAX_CHARS = 4000
 BD_TIMEOUT_S = 60
 BEAD_ID = re.compile(r"^[A-Za-z][A-Za-z0-9]*-[A-Za-z0-9.]+$")
-IDENTITY_VARS = ("GC_SESSION_NAME", "GC_ALIAS", "GC_AGENT", "GC_SESSION_ID", "GC_TEMPLATE", "GC_CITY_PATH",
-                 "BEADS_DOLT_SERVER_PORT", "BEADS_ACTOR", "BD_ACTOR", "BEADS_DIR")
+IDENTITY_PREFIXES = ("GC_", "BD_", "BEADS_")   # every variable that says who is asking or where the city's data plane is: the diagnostician has no use for any
 DENY_TOOLS = ["Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "Agent",
               "Read(~/.ssh/**)", "Read(~/.aws/**)", "Read(~/.gnupg/**)", "Read(~/.config/gh/**)", "Read(~/.claude/**)", "Read(**/.env)", "Read(**/.env.*)"]
 DIAGNOSE_SYSTEM = (
@@ -1077,7 +1091,7 @@ def claude_diagnose(city, dcfg, evidence, claude_bin):
     """(text, None) or (None, why): one claude -p over the evidence, with no tool. Every way it can fail is a reason, never an empty text."""
     if os.environ.get("BANDS_DIAGNOSE") == "0":
         return None, "desligado por BANDS_DIAGNOSE=0"
-    env = {k: v for k, v in os.environ.items() if k not in IDENTITY_VARS}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(IDENTITY_PREFIXES)}
     try:
         work = tempfile.mkdtemp(prefix="bands-diag.")
     except OSError as e:

@@ -165,8 +165,9 @@ class Live(unittest.TestCase):
             self.assertIn("não aberta (bd caiu)", ad.calls[-1][2])
             self.assertEqual(self.go(d, ad, now + 600, BAND3)["rc"], 1)
             res = self.go(d, ad, now + 1200, BAND3)
-            self.assertEqual((res["owed"], res["rc"], ad.kinds().count("bead")), ([], 0, 3), "max_attempts reached: settled, never opened forever")
-            self.go(d, ad, now + 1800, BAND3)
+            self.assertEqual((res["owed"], res["status"], res["rc"], ad.kinds().count("bead")), ([], "undelivered", 1, 3), "max_attempts reached: settled, and said ONCE (the mail still says 'não aberta')")
+            self.assertIn("desisti", res["why"])
+            self.assertEqual(self.go(d, ad, now + 1800, BAND3)["rc"], 0, "told once; the next run has nothing owed")
             self.assertEqual((ad.kinds().count("bead"), ad.kinds().count("mail")), (3, 1), "the retries of the bead never mail again")
 
     def test_a_state_that_does_not_save_after_an_action_is_a_problem_even_when_everything_went_out(self):
@@ -225,6 +226,41 @@ class Live(unittest.TestCase):
             res = self.go(d, ad, now, BAND3)
             self.assertEqual(ad.kinds(), ["mail"], "no diagnosis and no bead without knowing what was spent; the alarm goes")
             self.assertEqual((bands.ledger_read(d)[0], res["rc"]), (None, 1), "but not knowing the spend is a problem to report")
+
+    def test_an_unreadable_ledger_on_band_2_is_rc_1_with_the_band_owed_and_the_diagnosis_runs_once_the_ledger_reads(self):
+        ad, now = Fake(), at(8)
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(bands.ledger_path(d))   # a directory where the ledger should be
+            res = self.go(d, ad, now, BAND2)
+            self.assertEqual((ad.kinds(), res["owed"], res["status"], res["rc"]), (["mail"], [2], "undelivered", 1), "the alarm goes; not knowing the spend is not a clean run")
+            self.assertIn("não sei quanto já gastei", res["why"])
+            self.assertIn("não sei quanto já gastei", ad.calls[0][2], "the mail says why there is no diagnosis")
+            os.rmdir(bands.ledger_path(d))
+            res = self.go(d, ad, now + 600, BAND2)
+            self.assertEqual((ad.kinds(), res["owed"], res["rc"]), (["mail", "diagnose"], [], 0), "the diagnosis is asked again; the mail is never resent")
+
+    def test_torn_ledger_lines_count_as_spent_and_say_so(self):
+        ad, now = Fake(), at(8)
+        with tempfile.TemporaryDirectory() as d:
+            for k in range(2):
+                bands.ledger_append(d, {"ts": now - 3600.0 - k, "ev": "diagnose_start", "shadow": False})
+            with open(bands.ledger_path(d), "a", encoding="utf-8") as fh:
+                fh.write('{"ts": 1, "ev": "diagno\n{"\n')
+            res = self.go(d, ad, now, BAND2)
+            self.assertEqual(ad.kinds(), ["mail"], "2 spent + 2 torn lines = the cap of 4")
+            self.assertIn("2 linha(s) rasgada(s)", str(res["lines"]))
+
+    def test_a_short_write_is_ended_so_the_next_record_is_not_glued_to_it(self):
+        real, calls = os.write, []
+        def short_once(fd, b):
+            calls.append(b)
+            return real(fd, b[:7]) if len(calls) == 1 else real(fd, b)
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(bands.os, "write", short_once):
+                self.assertFalse(bands.ledger_append(d, {"ev": "first", "ts": 1}))
+                self.assertTrue(bands.ledger_append(d, {"ev": "second", "ts": 2}))
+            recs, torn = bands.ledger_read(d)
+            self.assertEqual(([r["ev"] for r in recs], torn), (["second"], 1), "the fragment is one torn line; the next record survives")
 
     def test_the_switches_cost_nothing(self):
         now = at(8)
@@ -305,7 +341,7 @@ class Adapters(unittest.TestCase):
         return bands.claude_diagnose(d, dict(self.dcfg, **kw), "EVIDENCIA", fake_bin(d, "claude", body))
 
     def test_the_diagnostician_has_no_tool_no_identity_and_gets_the_evidence_by_stdin(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"GC_SESSION_NAME": "dog-1", "BD_ACTOR": "x", "KEEP": "1"}):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"GC_SESSION_NAME": "dog-1", "BD_ACTOR": "x", "GC_NOT_YET_INVENTED": "y", "BEADS_NEW_ONE": "z", "KEEP": "1"}):
             body = ('printf "%s\\n" "$@" > "$0.args"; env > "$0.env"; cat > "$0.in"; p=""; for a in "$@"; do [ "$p" = --settings ] && cp "$a" "$0.set"; p=$a; done\n'
                     'echo \'{"type":"result","result":"causa <x>\\u0001 provavel"}\'\n')
             text, why = self.claude(d, body)
@@ -314,7 +350,7 @@ class Adapters(unittest.TestCase):
             self.assertEqual(args[args.index("--tools") + 1], "", "no tool at all, by construction and not by prose")
             self.assertIn("--no-session-persistence", args)
             env = open(os.path.join(d, "claude.env"), encoding="utf-8").read()
-            self.assertEqual((("GC_SESSION_NAME" in env), ("BD_ACTOR" in env), ("KEEP=1" in env)), (False, False, True))
+            self.assertEqual((("GC_SESSION_NAME" in env), ("BD_ACTOR" in env), ("GC_NOT_YET_INVENTED" in env), ("BEADS_NEW_ONE" in env), ("KEEP=1" in env)), (False, False, False, False, True))
             self.assertEqual(open(os.path.join(d, "claude.in"), encoding="utf-8").read(), "EVIDENCIA")
             settings = json.load(open(os.path.join(d, "claude.set"), encoding="utf-8"))
             self.assertEqual((settings["autoMemoryEnabled"], "Bash" in settings["permissions"]["deny"]), (False, True))
