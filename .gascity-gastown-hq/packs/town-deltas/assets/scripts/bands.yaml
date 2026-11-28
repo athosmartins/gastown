@@ -1,6 +1,6 @@
 # bands.yaml — faixas estatísticas dos vigias (ga-4mzkfj9, Athos 28/11). Versionado: mudar uma faixa é um commit.
 # Lido por bands.py com um leitor ESTRITO de subconjunto de YAML (o /usr/bin/python3 do mini não tem PyYAML). Chave desconhecida ou
-# valor fora da faixa = erro, e erro deixa as faixas INERTES com a linha dizendo por quê. Como usar: docs/runbooks/alarm-bands.md
+# valor fora da faixa = erro, e erro deixa as faixas INERTES com a linha dizendo por quê. Como usar, dispensar um alarme e ler a contagem antes/depois: docs/runbooks/alarm-bands.md
 version: 1
 
 # Horas locais (BRT) em que nada interrompe ninguém. "off" desliga. Métrica com evaluate_in_silence: true segue sendo julgada.
@@ -39,3 +39,7 @@ metrics:
     fresh_for_h: 2
     recover_after_h: 3
     evaluate_in_silence: true
+    # antes: SUBCONTAGEM declarada. Só entram os mails de CRITICAL ao Mayor (a linha «mailing Mayor» do guarda de disco); avisos do
+    # nível WARN e nudges aos pools não têm linha própria que eu tenha confirmado no log, então não entram na conta.
+    legacy_log: ".gc/logs/dolt-disk-floor-guard.log"
+    legacy_pattern: "mailing Mayor [(]avail="

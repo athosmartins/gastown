@@ -1,6 +1,8 @@
 ## Contents
 - O que existe hoje
 - Como ver o que as faixas fazem
+- Dispensar um alarme (isto era normal)
+- Ler a contagem antes/depois
 - O que cada faixa entrega (mode: live)
 - Instalar o tick do disco
 - Onde fica cada coisa
@@ -8,7 +10,7 @@
 
 # Alarmes por faixa estatística (alarm-bands) · runbook
 
-Bead-mãe ga-4mzkfj9 (Athos, 28/11). Fatia 1 (ga-qhs5frj): núcleo estatístico. Fatia 2a (ga-wagjc6w): leitor do `bands.yaml`, episódio, estado, silêncio 22-07 h e `tick` do disco em sombra. **Fatia 2b (ga-75uvbfa, este runbook)**: a entrega (diagnóstico de só leitura, mail, bead) e `mode: live`. Fatia 2c (ga-7a3sf7u): dispensar alarme e relatório antes/depois. Fatia 3 (ga-85l5sa9): piloto no `gate-throughput-meter`.
+Bead-mãe ga-4mzkfj9 (Athos, 28/11). Fatia 1 (ga-qhs5frj): núcleo estatístico. Fatia 2a (ga-wagjc6w): leitor do `bands.yaml`, episódio, estado, silêncio 22-07 h e `tick` do disco em sombra. Fatia 2b (ga-75uvbfa): a entrega (diagnóstico de só leitura, mail, bead) e `mode: live`. **Fatia 2c (ga-7a3sf7u, este runbook)**: dispensar alarme, `status` e o relatório antes/depois. Fatia 3 (ga-85l5sa9): piloto no `gate-throughput-meter`.
 
 ## O que existe hoje
 Limite fixo fala do **nível** («gate abaixo de 8,0/h»); a faixa fala de **mudança**: cada métrica é julgada contra o comportamento recente dela mesma. Hoje uma métrica anda sozinha, `disk_free_delta` (queda do espaço livre do volume do Dolt e do swap, MiB/h), em `mode: shadow`: o `tick` mede, julga, abre o episódio e **conta** o que uma rodada ao vivo teria entregue (`would_deliver` no ledger), sem mandar nada. Os pisos fixos do disco seguem agindo, intocados.
@@ -20,7 +22,18 @@ Limite fixo fala do **nível** («gate abaixo de 8,0/h»); a faixa fala de **mud
 Da raiz da cidade, `python3 -I packs/town-deltas/assets/scripts/bands.py <cmd>`:
 - `check`: valida o `bands.yaml`. **rc 2 = inválido**: as faixas ficam inertes e a linha diz qual. Nunca «sem alarme».
 - `tick --dry-run`: julga o que já foi medido; não mede, não grava, não entrega. `tick`: uma rodada de verdade (o launchd faz a cada 10 min); linhas `FAIXA`, `SILÊNCIO`, `DIAGNÓSTICO`, `BEAD`, `MAIL`, `WARN`. rc 0 feito · 1 problema que não se ignora (inclui o alarme que não saiu: mail que falhou, bead com nova tentativa pendente ou **desistida** (rc 1 uma vez, na rodada em que desiste), diagnóstico que não rodou por não saber o gasto ou não poder gravá-lo, linha rasgada no ledger, estado que não gravou depois da ação; a próxima rodada tenta de novo, menos a bead desistida) · 2 config inválida · 64 uso · 70 bug.
+- `status`: o episódio aberto de cada métrica (faixa, o que já foi entregue, diagnóstico, bead) e as dispensas que alargam a faixa. **rc 2** = um estado que não pôde ser lido: sai «não medido», nunca «em faixa». `report` e `dismiss`: seções abaixo.
 - Sombra: `grep would_deliver .gc/state/bands/ledger.jsonl`. Live: `grep -E '"ev": "(deliver|bead_open|diagnose_start)"' .gc/state/bands/ledger.jsonl`.
+
+## Dispensar um alarme (isto era normal)
+`bands.py dismiss --metric <métrica> --reason "<por que era normal>"` (o mail 2σ/3σ e a bead 3σ trazem o comando pronto, com o caminho e a cidade; troque o motivo). `--episode <id>` dispensa um dos 20 últimos episódios já fechados; sem ele, o que está aberto. O que acontece:
+- o episódio fecha como dispensado e **tudo o que já existe na série deixa de ser alarme**: só ponto NOVO é julgado (os mesmos dados não abrem um 2º episódio); os pontos do episódio voltam para a base;
+- a faixa daquela métrica fica mais larga: `widen_step` (0,25 = +25%) por dispensa dos últimos `widen_days` (30) dias, até `widen_max` (1,0 = o dobro). São chaves da métrica no `bands.yaml`;
+- o motivo (mínimo 3 letras ou números; o texto de exemplo do comando é recusado) e quem dispensou ficam no ledger (`ev: dismiss`). Dispensar um episódio **fechado** enquanto OUTRO está aberto não silencia o aberto (não aceita o que já existe);
+- **rc 1 = recusou, nada mudou** (sem motivo, episódio que não existe ou já dispensado, estado ilegível ou corrompido, estado que não gravou, outra rodada em andamento: tente de novo). Dispensar não muda `mode` nem manda nada.
+
+## Ler a contagem antes/depois
+`bands.py report [--days 7]`: por métrica, **depois** = o que as faixas fizeram nos últimos N dias (episódios, avisos entregues, beads abertas, diagnósticos, dispensas; na sombra, as entregas que teriam saído) e **antes** = quantos avisos a regra fixa antiga mandou nos N dias até o primeiro evento da métrica no ledger (ou os últimos N dias, se as faixas ainda não registraram nada). O «antes» lê o log do próprio vigia (`legacy_log` e `legacy_pattern` da métrica, caminho relativo à cidade) e diz quantas linhas com carimbo olhou e de que dia a que dia: um zero só vale ao lado disso. **Não medido** (log ou ledger ilegível, métrica sem `legacy_log`) nunca vira 0; ledger ilegível = rc 2. Para `disk_free_delta` o «antes» é uma **subcontagem declarada**: só os mails de CRITICAL do guarda de disco.
 
 ## O que cada faixa entrega (mode: live)
 Pôr uma métrica ao vivo é um commit no `bands.yaml` (`mode: live`) e `bands.py check`. Faixa 2σ: diagnóstico + mail ao Mayor. Faixa 3σ: diagnóstico + **bead** + mail (por último, porque cita os dois).
@@ -34,8 +47,8 @@ Decisão do Mayor (nada se carrega sozinho). Antes, `check` e `tick --dry-run`. 
 ## Onde fica cada coisa
 - `packs/town-deltas/assets/scripts/bands.yaml`: o que se julga e como (versionado). Leitor estrito de subconjunto de YAML; o resto é recusado com a linha. Os blocos `diagnose` e `bead` valem para todas as métricas.
 - `.gc/state/bands/<métrica>.json`: episódio aberto (diagnóstico, bead, avisos entregues) e histórico; corrompido vai para `.corrupt-<epoch>`; ilegível ou não gravável = **nenhuma ação** (rc 1). `ledger.jsonl` ao lado: trilha de auditoria. `series/<métrica>.jsonl`: leituras do coletor.
-- Selftests (`python3 -I <arquivo>`): `bands.selftest.py` (núcleo), `bands_engine.selftest.py` (leitor, episódio, estado, sombra, coletor), `bands_delivery.selftest.py` (entrega e adaptadores, com `claude`, `bd` e `gc` falsos).
+- Selftests (`python3 -I <arquivo>`): `bands.selftest.py` (núcleo), `bands_engine.selftest.py` (leitor, episódio, estado, sombra, coletor), `bands_delivery.selftest.py` (entrega e adaptadores, com `claude`, `bd` e `gc` falsos), `bands_dismiss.selftest.py` (dispensa, relatório, `status`, linha de comando e as lacunas herdadas da 2a/2b).
 
 ## O que NÃO faz ainda
-- **Sem dispensar alarme, `status` nem relatório antes/depois**: fatia 2c (ga-7a3sf7u). Até lá o σ não se alarga sozinho.
+- **A dispensa é por métrica, não por faixa**: alargar o σ vale para as três faixas da métrica; não existe «dispensar só o 2σ». Não existe «desdispensar»: o alargamento some sozinho depois de `widen_days`.
 - **Não migra vigia nenhum**: o `gate-throughput-meter` segue com a regra fixa até a fatia 3, e a única métrica do `bands.yaml` segue em sombra. Nada foi carregado: **a 1ª rodada ao vivo, com o claude de verdade, é o teste de campo**.
