@@ -329,7 +329,9 @@ def spy(fn):
 def fin_out():
     o = spy(lambda: m.finish(a, "night", time.time(), "PULADO", "motivo", quiet=True))
     return o.fl, "".join(o.buf).endswith("VEREDITO: PULADO\n")
-a = argparse.Namespace(node="no1", ssh="ssh", mail="mail", token_cmd="", run_timeout_s=30, min_medidas=5, night_cap=111, merge_cap=222, keep_days=14, config_ref="origin/x", city="", mode="night", prefix="p", node_repo="/r", node_state="/ns", limit=0)
+# os padroes do proprio modulo (uma opcao nova entra sozinha), e por cima so os valores que as checagens precisam
+a = argparse.Namespace(mode="night", city="", **dict((n.replace("-", "_"), d) for n, d, t in m.OPTS))
+vars(a).update(node="no1", ssh="ssh", mail="mail", token_cmd="", run_timeout_s=30, min_medidas=5, night_cap=111, merge_cap=222, keep_days=14, config_ref="origin/x", prefix="p", node_repo="/r", node_state="/ns", limit=0)
 chk("top: no maximo 3 motivos por padrao", lambda: m.top({"a": 4, "b": 3, "c": 2, "d": 1}), "a %s4, b %s3, c %s2" % (X, X, X))
 chk("top: contadores iguais saem em ordem alfabetica", lambda: m.top({"b": 2, "a": 2}), "a %s2, b %s2" % (X, X))
 chk("top: valor que nao e inteiro vale zero na ordem", lambda: m.top({"z": 0, "a": "x"}), "a %sx, z %s0" % (X, X))
@@ -386,7 +388,7 @@ except Exception as e:
 chk("finish: o e-mail ao Mayor tem prazo de 120 s", lambda: mails[0][1], 120)
 chk("finish: jsonl com mail_failed 0 quando o e-mail saiu", lambda: d["mail_failed"], 0)
 chk("finish: jsonl em UTF-8 cru, nao escapado", lambda: (chr(227).encode("utf-8") in raw, json.dumps(chr(227))[1:-1].encode() in raw), (True, False))
-chk("finish: jsonl com as chaves em ordem", lambda: list(d), sorted(d))
+chk("finish: jsonl com as chaves em ordem", lambda: list(d) == sorted(d), True)
 m.run = spy_run(lambda argv: (0, json.dumps({"config_sha": {"dog": "a" * 64}}), ""))
 chk("probe: cada papel e sondado com prazo de 180 s", lambda: (sorted(m.probe(a, ["dog", "reviewer"])), [c[1] for c in calls]), (["dog"], [180, 180]))
 def mk_city(name):
