@@ -383,6 +383,14 @@ newband t30; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"; mkdir -p "$C
 OUT="$(meter)"
 echo "$OUT" | grep -q 'WARN: estado das faixas ilegível' && echo "$OUT" | grep -q 'FAIXA indisponível (unreadable' && echo "$OUT" | grep -q 'ALARM: ' && [ "$(oldmails)" = 1 ] && ok || bad "T30 unreadable bands state: mails=$(mails) out=$OUT"
 
+# T33 the bands' state cannot be written once they judged (the lock file is takeable, the directory is read-only): rc 1, NO action and NO fixed-rule mail on top, the stance of the old
+# meter with an unwritable state of its own (skipped as root, where nothing is read-only)
+if [ "$(id -u)" != 0 ]; then
+  newband t33; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"; mkdir -p "$C/.gc/state/bands"; : > "$C/.gc/state/bands/gate_throughput.lock"; chmod 555 "$C/.gc/state/bands"
+  OUT="$(meter)"; RC=$?; chmod 755 "$C/.gc/state/bands"
+  [ "$RC" = 1 ] && echo "$OUT" | grep -q 'WARN: estado das faixas não gravável' && [ "$(mails)" = 0 ] && [ "$(calls "$FAKE_CLAUDE_LOG")" = 0 ] && [ "$(calls "$FAKE_BD_LOG")" = 0 ] && ok || bad "T33 unwritable bands state: rc=$RC mails=$(mails) out=$OUT"
+fi
+
 # T31 the count before/after: the shipped bands.yaml counts the fixed rule's alarm mails of the meter's own log (and not the bands' MAIL line), so `report` can compare
 newband t31; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"
 python3 - "$C/.gc/logs/gate-throughput-meter.log" "$NOW" <<'PY'
