@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""gate-throughput-meter.py — reviews per hour done by the gate, and the alarm when it falls under 8/h (ga-v8p1tx.1.1).
+"""gate-throughput-meter.py — reviews per hour done by the gate, and the alarm when the gate leaves its normal band (ga-v8p1tx.1.1; bands: ga-85l5sa9).
 
 ## Contents
 - What it measures
 - The alarm
+- Bands
 - Three states
 - Usage and knobs
 
@@ -14,7 +15,7 @@ review finished. SKIPPED_BEAD_CLOSED and every other verdict is not a review and
 twice counts once. Line stamps are local time of the machine (BRT, -03:00), read as such.
 
 ## The alarm
-Rate = reviews finished in the trailing window (3 h by default) / window hours. Under the target (8/h) → one mail to
+The FIXED RULE (the original alarm; since ga-85l5sa9 the fallback of the bands, see Bands). Rate = reviews finished in the trailing window (3 h by default) / window hours. Under the target (8/h) → one mail to
 the Mayor with the three hourly counts, the 24 h average and a PROBABLE CAUSE read from the gate queue
 (.gc/gate-focus.state, written every 5 min by gate-focus-mode.sh):
   fila 0 → oferta (nothing reaches the gate: builders/delivery); fila 1-2 → rasa (weak supply and the 2 reviewer
@@ -22,6 +23,17 @@ the Mayor with the three hourly counts, the 24 h average and a PROBABLE CAUSE re
 One mail per episode (re-sent every 6 h while it lasts), stamped in .gc/state/gate-throughput-meter.json ONLY after the
 mail was delivered, so a failed send is retried by the next run. Recovery (rate back to ≥ target) is logged, not mailed.
 The same numbers go to the morning report (gate-daily-report.py, line 7) via daily_summary().
+
+## Bands
+The 8/h target says where the product wants to be, not whether something CHANGED: a steady shortfall mailed the Mayor every 6 h for days. So the gate is
+judged by bands.py (metric gate_throughput of bands.yaml) against its OWN last 14 days, in blocks of 3 h of the active day (07-10-13-16-19-22 h local):
+1σ only logs, 2σ mails the Mayor once with the diagnosis of a read-only agent, 3σ also opens a bead parked for the Mayor; nothing repeats and no band
+interrupts 22-07 h (a meter gone blind still mails after an hour, see Three states). The 8/h target stays a REFERENCE (the mail text, --report, the morning report), never the trigger of a repeat.
+The fixed rule decides ONLY when the bands could not JUDGE this run: off (GTM_BANDS=0), shadow (they only count what they would have done), unavailable
+(bands.py or bands.yaml unreadable, or the bands crashed: a WARN says why), still learning (fewer than min_baseline_points blocks of history), or a series
+or state they cannot read. Once they judged, they own the run: silence, a busy lock and a series with nothing new end it with rc 0 and no fixed-rule mail;
+a band whose delivery failed ends it with rc 1 and is retried by the next run, still with no fixed-rule mail (that would be the repeat this removes).
+The 19-22 block closes at 22:00, when the silence begins: it joins the series (and counts for the next blocks) but is not judged alone.
 
 ## Three states
 A number, or "não medido (<why>)" — a log that cannot be read, or that starts later than the window it must cover, is
@@ -34,16 +46,18 @@ meter does NOT send mail (it could not remember having sent it → one mail ever
     --report   print the numbers only: no state, no lock, no mail
     --dry-run  decide and log, send nothing, write no state (also GTM_DRY_RUN=1)
   env: GTM_ENABLED=0 (kill-switch) · GTM_TARGET (8) · GTM_WINDOW_H (3) · GTM_REMAIL_S (21600) · GTM_BLIND_MAIL_S (3600)
-       GTM_QUEUE_MAX_AGE_S (1200) · GTM_GC_BIN (gc)
+       GTM_QUEUE_MAX_AGE_S (1200) · GTM_GC_BIN (gc) · GTM_BANDS (0 = fixed rule only; shadow = fixed rule decides, bands only count)
+       GTM_BANDS_CONFIG (another bands.yaml) · BANDS_DIAGNOSE=0 (no diagnosis agent)
   One instance at a time (flock on .gc/state/gate-throughput-meter.lock); a second one logs and exits 0.
 """
-import argparse, datetime, fcntl, json, os, re, shutil, subprocess, sys, time
+import argparse, bisect, datetime, fcntl, importlib.util, json, os, re, shutil, subprocess, sys, time
 
 sys.dont_write_bytecode = True  # imported by gate-daily-report.py from a tracked directory: no __pycache__ there
 
 BRT = datetime.timezone(datetime.timedelta(hours=-3))
 LINE_TS = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\]")
 RUN_DONE = re.compile(r"=== Gate run complete: gate_run=(\S+) .*?verdict=(PASS|FAIL)\b")
+BANDS_METRIC = "gate_throughput"   # the key of this meter in bands.yaml
 
 
 def nm(why):
@@ -259,6 +273,142 @@ def logline(city, msg, out=True):
         pass  # the stdout line above is still kept by launchd
 
 
+def bands_say(city, report, msg):
+    """One line of what the bands did: on the terminal for --report, in the meter's log (and on stdout) otherwise."""
+    if report:
+        print(msg)
+    else:
+        logline(city, msg)
+
+
+def load_bands():
+    """(module, None) or (None, why): the bands engine that lives beside this file."""
+    # vazio → n/a (the engine is there or it is not); falhou/ilegível (file missing, SyntaxError, a bug at import) → (None, why): the meter then runs on its fixed rule, loudly; it never runs without an alarm
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bands.py")
+    try:
+        spec = importlib.util.spec_from_file_location("bands", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except Exception as e:   # whatever stops the engine from loading leaves the fixed rule in charge
+        return None, "%s: %s" % (e.__class__.__name__, e)
+    return mod, None
+
+
+def block_points(runs, first, now, m):
+    """[(end_ts, reviews)] oldest first: every COMPLETE block of the active day (active_from-active_to h local, blocks of block_hours) of the last
+    baseline_days+2 days that the log covers from its first stamp on. The grid is fixed (07-10-13-16-19-22 by default), so a point never moves."""
+    # vazio → [] (no complete block in reach); a block the log does not cover whole is LEFT OUT, never counted as 0: an unknown block is not an empty one
+    times = [t for t, _ in runs]
+    today = datetime.datetime.fromtimestamp(now, BRT).replace(hour=0, minute=0, second=0, microsecond=0)
+    out = []
+    for back in range(m["baseline_days"] + 2, -1, -1):
+        day = today - datetime.timedelta(days=back)
+        for h in range(m["active_from"], m["active_to"], m["block_hours"]):
+            lo = (day + datetime.timedelta(hours=h)).timestamp()
+            hi = lo + m["block_hours"] * 3600
+            if hi > now or lo < first:
+                continue
+            out.append((hi, bisect.bisect_left(times, hi) - bisect.bisect_left(times, lo)))
+    return out
+
+
+def make_gate_driver(bands):
+    """The words of the gate meter for the bands engine: reviews per hour, the product target as a REFERENCE, the queue and its probable cause."""
+
+    class GateDriver(bands.Driver):
+        def cause(self, ctx):
+            depth, qtext = queue_read(ctx["city"], ctx["now"], env_num("GTM_QUEUE_MAX_AGE_S", 1200))
+            short, long_ = cause_of(depth)
+            return short, long_, qtext
+
+        def facts(self, ctx):
+            lines = super().facts(ctx)
+            bh, last, base = ctx["m"]["block_hours"], ctx["decision"]["last"], ctx["baseline"]
+            _short, long_, qtext = self.cause(ctx)
+            lines.append("Em revisadas por hora: %s/h no último bloco de %dh; típico %s/h." % (fmt(last["value"] / bh), bh, fmt(base["raw_mean"] / bh)))
+            lines.append("Meta do produto (Athos, 14/11): ≥ %s/h. É referência, não gatilho: este aviso é por MUDANÇA em relação ao normal do gate nos últimos %d dias, "
+                         "não por estar abaixo da meta (o relatório da manhã segue mostrando a meta)." % (fmt(env_num("GTM_TARGET", 8.0)), ctx["m"]["baseline_days"]))
+            lines.append("Fila do gate agora: %s. Causa provável: %s." % (qtext, long_))
+            return lines
+
+        def excerpts(self, ctx):
+            return [{"label": "log do dispatcher do gate: revisões concluídas e linhas de erro", "path": ".gc/logs/quality-gate-dispatcher.log", "n": 40,
+                     "pattern": r"Gate run complete|ERROR|WARN|FAIL|SKIPPED|refus|stall|timeout|Timeout"},
+                    {"label": "fila do gate", "path": ".gc/gate-focus.state", "n": 10, "pattern": None},
+                    {"label": "o que este vigia já disse", "path": ".gc/logs/gate-throughput-meter.log", "n": 12, "pattern": None}]
+
+        def mail(self, band, ctx):
+            _subject, body = super().mail(band, ctx)
+            short, _long, _q = self.cause(ctx)
+            last, base = ctx["decision"]["last"], ctx["baseline"]
+            subject = "Gate %s (%dσ): %d revisadas no último bloco de %dh (típico %s) — %s" % (
+                "fora da faixa" if band == 2 else "MUITO fora da faixa", band, round(last["value"]), ctx["m"]["block_hours"], fmt(base["raw_mean"]), short)
+            return subject, body
+
+    return GateDriver()
+
+
+def clear_legacy_alarm(city):
+    """The bands took over: an alarm the fixed rule left in its state, and a blindness it already got over, no longer exist."""
+    # vazio → nothing to clear, nothing written; falhou/ilegível → read_state answers {} (nothing to clear, so the file is never overwritten with an empty one); a write that fails is a WARN
+    sp = state_path(city)
+    st = read_state(sp)
+    keys = [k for k in ("alarm_since", "last_mail", "blind_since", "blind_mailed") if k in st]
+    if keys:
+        for k in keys:
+            st.pop(k)
+        if not write_state(sp, st):
+            logline(city, "WARN: não consegui limpar o estado do alarme antigo em %s (a regra fixa lê as mesmas chaves, nada se perde)" % sp)
+
+
+def judge_with_bands(city, now, runs, first, dry, report):
+    """None → the fixed rule decides this run; an int → the bands own it and that is the exit code."""
+    # vazio → bands on (the mode of bands.yaml decides); "0" → off; "shadow" → they only count; a text that is none of these is no mode: WARN, bands on (a typo neither turns them off nor stays quiet)
+    mode = os.environ.get("GTM_BANDS", "").strip().lower()
+    if mode == "0":
+        return None
+    if mode not in ("", "shadow"):
+        bands_say(city, report, "WARN: GTM_BANDS=%s não é 0 nem shadow — ignorado, vale o modo do bands.yaml" % mode)
+    bands, why = load_bands()
+    cfg = None
+    if bands is not None:
+        # vazio → n/a (a file with no metrics is refused by the loader); falhou/ilegível (absent, a typo in a key, a value out of range) → ConfigError: the fixed rule decides and says why, never a silent default
+        try:
+            cfg = bands.load_config(os.environ.get("GTM_BANDS_CONFIG") or None)
+        except bands.ConfigError as e:
+            why = "bands.yaml: %s" % e
+    if cfg is None or BANDS_METRIC not in cfg["metrics"]:
+        bands_say(city, report, "WARN: faixas indisponíveis (%s) — a regra fixa decide esta rodada" % (why or "a métrica %s não está no bands.yaml" % BANDS_METRIC))
+        return None
+    m = cfg["metrics"][BANDS_METRIC]
+    if mode == "shadow":   # the environment overrides the file: the bands only COUNT what they would have done
+        m = dict(m, mode="shadow")
+        cfg = dict(cfg, metrics=dict(cfg["metrics"], **{BANDS_METRIC: m}))
+    res = bands.process(city, BANDS_METRIC, cfg, block_points(runs, first, now, m), now, make_gate_driver(bands),
+                        bands.RealAdapters(city, cfg, lambda subject, body: send_mail(city, subject, body)), dry=dry or report)
+    for line in res["lines"]:
+        bands_say(city, report, line)
+    if m["mode"] == "shadow":
+        return None
+    if res["status"] in ("silent", "busy", "stale"):   # nothing to judge right now (night, another run on the lock, no new block yet): not a failure, and no reason for the fixed rule to speak
+        return 0
+    if res["decision"] is None:   # the bands could not judge (learning, no series, a corrupt series, a state or lock they cannot use): the fixed rule keeps the gate watched
+        bands_say(city, report, "FAIXA indisponível (%s): a regra fixa decide esta rodada" % (res["status"] + (", " + res["why"] if res["why"] else "")))
+        return None
+    if not (dry or report):
+        clear_legacy_alarm(city)
+    return res["rc"]
+
+
+def run_bands(city, now, runs, first, dry, report):
+    """judge_with_bands behind a net: a bug of the bands leaves the fixed rule in charge (and says so), never the gate without an alarm."""
+    try:
+        return judge_with_bands(city, now, runs, first, dry, report)
+    except Exception as e:   # the bands are new code in the path of the only alarm of the gate: whatever they raise, the old rule still runs
+        bands_say(city, report, "WARN: as faixas falharam (%s: %s) — a regra fixa decide esta rodada" % (e.__class__.__name__, str(e)[:160]))
+        return None
+
+
 def daily_summary(city, day, now=None):
     """The morning report's line 7 for local day `day` (a date): the day's average per hour, how many hours reached the
     target, and the trailing 3 h at report time. 'não medido (<why>)' for what cannot be known."""
@@ -326,8 +476,13 @@ def run(city, now, dry, report):
     summary = "%d revisadas em %dh = %s/h (por hora, mais recente primeiro: %s); média 24 h %s; fila: %s" % (
         ev["n"], hours, fmt(ev["rate"]), "/".join(str(c) for c in ev["per_hour"]), avg24, qtext)
     if report:
-        print("%s: %s | %s" % (ev["state"].upper(), summary, cause[1]))
+        owned = run_bands(city, now, runs, first, True, True) is not None   # the bands own the gate's alarm: the 8/h line below is a reference, it triggers nothing
+        print("%s%s: %s | %s" % ("meta (referência, não dispara alarme) " if owned else "", ev["state"].upper(), summary, cause[1]))
         return 0
+
+    banded = run_bands(city, now, runs, first, dry, False)
+    if banded is not None:
+        return banded
 
     if ev["state"] == "ok":
         if st.get("alarm_since"):

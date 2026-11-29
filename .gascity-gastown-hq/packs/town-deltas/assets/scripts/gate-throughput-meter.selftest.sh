@@ -10,7 +10,7 @@ ok()  { PASS=$((PASS+1)); }
 bad() { FAIL=$((FAIL+1)); echo "FAIL: $*"; }
 M="$HERE/gate-throughput-meter.py"
 export HOME="$W/home"; mkdir -p "$HOME"
-unset GTM_ENABLED GTM_DRY_RUN GTM_TARGET GTM_WINDOW_H GTM_REMAIL_S GTM_BLIND_MAIL_S GTM_QUEUE_MAX_AGE_S
+unset GTM_ENABLED GTM_DRY_RUN GTM_TARGET GTM_WINDOW_H GTM_REMAIL_S GTM_BLIND_MAIL_S GTM_QUEUE_MAX_AGE_S GTM_BANDS GTM_BANDS_CONFIG BANDS_DIAGNOSE
 
 # fake gc: appends one line per call to $FAKE_GC_LOG, exits with the number in $FAKE_GC_RC_FILE (default 0)
 mkdir -p "$W/bin"
@@ -23,6 +23,24 @@ exit "$rc"
 EOF
 chmod +x "$W/bin/gc"
 export GTM_GC_BIN="$W/bin/gc"
+# fake claude (the read-only diagnostician) and fake bd: every call is recorded, nothing leaves the scratch dir
+cat > "$W/bin/claude" <<'EOF'
+#!/usr/bin/env bash
+cat > "$FAKE_CLAUDE_LOG.stdin"
+printf 'CALL %s\n' "$*" >> "$FAKE_CLAUDE_LOG"
+printf '{"type":"result","subtype":"success","is_error":false,"result":"diagnóstico de teste: a fila do gate esvaziou"}\n'
+EOF
+cat > "$W/bin/bd" <<'EOF'
+#!/usr/bin/env bash
+printf 'CALL %s\n' "$*" >> "$FAKE_BD_LOG"
+case "$3" in
+  list) echo '[]' ;;
+  create) [ -n "${FAKE_BD_FAIL_CREATE:-}" ] && exit 1; echo 'ga-test01' ;;
+  show) echo '[{"id":"ga-test01","labels":["pilot:no-auto-dispatch","origem:bands","bands:ep:gate_throughput-20261114-1200"],"metadata":{"gc.routed_to":"gastown.dog"}}]' ;;
+esac
+EOF
+chmod +x "$W/bin/claude" "$W/bin/bd"
+export BANDS_CLAUDE_BIN="$W/bin/claude" BANDS_BD_BIN="$W/bin/bd"
 
 NOW="$(TZ=UTC python3 -c 'import datetime;print(int(datetime.datetime(2026,11,14,15,0,0,tzinfo=datetime.timezone.utc).timestamp()))')"  # 12:00 BRT
 # newcity <name> — fresh scratch city; sets C, FAKE_GC_LOG
@@ -185,6 +203,221 @@ print(m.daily_summary(sys.argv[2], datetime.date(2026, 11, 13), float(sys.argv[3
 PY
 )"
 echo "$S" | grep -q '^não medido (log do dispatcher ilegível' && ! echo "$S" | grep -q '0,0/h' && ok || bad "T16b unreadable log must read 'não medido': $S"
+
+
+# ---- statistical bands (ga-4mzkfj9, slice 3 ga-85l5sa9): the meter judges the gate against its OWN last 14 days; the 8/h target stays a reference ----
+# genband <city> <days-of-log> <rate/h in the active hours 07-22 BRT> [<hours_ago_lo>:<hours_ago_hi>:<exact rate/h>]... — a dispatcher log with
+# a deterministic jitter (seed 7) on the base rate; the overridden hours have an EXACT count, so a block's band does not depend on luck
+genband() {
+  python3 - "$1" "$NOW" "$2" "$3" "${@:4}" <<'PY'
+import sys, datetime, random
+city, now, days, rate = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4])
+over = [tuple(float(x) for x in s.split(":")) for s in sys.argv[5:]]
+brt = datetime.timezone(datetime.timedelta(hours=-3))
+rng = random.Random(7)
+def st(t): return datetime.datetime.fromtimestamp(t, brt).strftime("%Y-%m-%d %H:%M:%S")
+out = ["[%s] [quality-gate-dispatcher] dispatcher start" % st(now - days * 86400 - 600)]
+n, t = 0, (int(now - days * 86400) // 3600) * 3600
+while t < now:
+    h = datetime.datetime.fromtimestamp(t, brt).hour
+    ago_lo, ago_hi = (now - t - 3600) / 3600.0, (now - t) / 3600.0
+    exact = [rr for lo, hi, rr in over if ago_lo >= lo and ago_hi <= hi]
+    if exact: c = int(exact[0])
+    elif 7 <= h < 22: c = max(0, int(round(rate + rng.uniform(-1.2, 1.2))))
+    else: c = 0
+    for i in range(c):
+        n += 1
+        out.append("[%s] [quality-gate-dispatcher] === Gate run complete: gate_run=ga-b%d branch=x verdict=PASS elapsed=100s ===" % (st(t + 60 + i * (3000.0 / c)), n))
+    t += 3600
+open(city + "/.gc/logs/quality-gate-dispatcher.log", "w").write("\n".join(sorted(out)) + "\n")
+PY
+}
+newband() { newcity "$1"; export FAKE_BD_LOG="$W/$1.bd" FAKE_CLAUDE_LOG="$W/$1.claude"; : > "$FAKE_BD_LOG"; : > "$FAKE_CLAUDE_LOG"; unset FAKE_BD_FAIL_CREATE; }
+calls() { grep -c '^CALL ' "$1"; }
+oldmails() { grep -c '^CALL mail send mayor -s Gate abaixo de' "$FAKE_GC_LOG"; }
+NOW_NIGHT="$(TZ=UTC python3 -c 'import datetime;print(int(datetime.datetime(2026,11,15,2,0,0,tzinfo=datetime.timezone.utc).timestamp()))')"  # 23:00 BRT on 14/11
+NOW_MORNING="$(TZ=UTC python3 -c 'import datetime;print(int(datetime.datetime(2026,11,14,11,0,0,tzinfo=datetime.timezone.utc).timestamp()))')"  # 08:00 BRT on 14/11
+
+# T17 the headline: a STABLE shortfall (3/h for 14 days, far under the 8/h target) is no alarm any more; the fixed rule alarmed on it
+newband t17; genband "$C" 15 3; focus "$C" 4 "$((NOW-60))"
+OUT="$(meter)"; RC=$?
+[ "$RC" = 0 ] && echo "$OUT" | grep -q 'FAIXA ok:' && ! echo "$OUT" | grep -q 'ALARM' && [ "$(mails)" = 0 ] && [ "$(calls "$FAKE_BD_LOG")" = 0 ] && ok || bad "T17 steady shortfall must stay quiet under the bands: rc=$RC mails=$(mails) out=$OUT"
+[ -z "$(state alarm_since)" ] && ok || bad "T17 the fixed rule's state must stay untouched"
+OUT="$(GTM_BANDS=0 meter)"; echo "$OUT" | grep -q 'ALARM: ' && [ "$(mails)" = 1 ] && ok || bad "T17b control: with the bands off the SAME log alarms by the fixed rule (that is the noise the bands remove): mails=$(mails) out=$OUT"
+newband t17c; genband "$C" 15 3; focus "$C" 4 "$((NOW-60))"
+OUT="$(GTM_BANDS=off meter)"
+echo "$OUT" | grep -q 'WARN: GTM_BANDS=off não é 0 nem shadow' && echo "$OUT" | grep -q 'FAIXA ok:' && [ "$(mails)" = 0 ] && ok || bad "T17c a GTM_BANDS typo must say so and leave the bands on, never off in silence: mails=$(mails) out=$OUT"
+
+# T18 a collapse (the 07-10 block has NO review) → 3σ: ONE diagnosis, ONE bead, ONE mail citing both; nothing repeats
+newband t18; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"
+OUT="$(meter)"; RC=$?
+[ "$RC" = 0 ] && echo "$OUT" | grep -q 'FAIXA 3σ \[WE1' && [ "$(mails)" = 1 ] && [ "$(oldmails)" = 0 ] && [ "$(calls "$FAKE_CLAUDE_LOG")" = 1 ] && ok || bad "T18 3σ: rc=$RC mails=$(mails) claude=$(calls "$FAKE_CLAUDE_LOG") out=$OUT"
+grep -q '^CALL mail send mayor -s Gate MUITO fora da faixa (3σ)' "$FAKE_GC_LOG" && grep -q 'ga-test01' "$FAKE_GC_LOG" && grep -q 'diagnóstico de teste' "$FAKE_GC_LOG" && grep -q 'Meta do produto' "$FAKE_GC_LOG" && ok || bad "T18 mail must name the band, the bead, the diagnosis and the target as a reference: $(cat "$FAKE_GC_LOG")"
+grep -q -- '--permission-mode dontAsk --tools  --max-budget-usd' "$FAKE_CLAUDE_LOG" && ! grep -q -- '--allowedTools' "$FAKE_CLAUDE_LOG" && ok || bad "T18 the diagnostician has NO tool by construction: $(cat "$FAKE_CLAUDE_LOG")"
+grep -q 'Gate run complete' "$FAKE_CLAUDE_LOG.stdin" && grep -q '<conteudo_externo>' "$FAKE_CLAUDE_LOG.stdin" && grep -q 'depth=0' "$FAKE_CLAUDE_LOG.stdin" && grep -q 'quality-gate-dispatcher.log' "$FAKE_CLAUDE_LOG.stdin" && ok || bad "T18 the evidence must carry the log excerpts the engine read for the model (it has no tool): $(cat "$FAKE_CLAUDE_LOG.stdin")"
+grep -q 'nos últimos 14 dias' "$FAKE_GC_LOG" && grep -q 'Último ponto de agora (até 14/11 10:00): 0 revisadas/3h, z = ' "$FAKE_GC_LOG" && ok || bad "T18 mail wording: $(cat "$FAKE_GC_LOG")"
+LBL="$(grep -o -- ' -l [^ ]*' "$FAKE_BD_LOG" | head -1)"   # the labels argument only: the text of the bead quotes the command that releases it
+grep -q 'create --silent -t bug -p 1 --assignee gastown.mayor' "$FAKE_BD_LOG" && echo "$LBL" | grep -q 'pilot:no-auto-dispatch' && ! echo "$LBL" | grep -qE 'story:approved|exec:auto' && echo "$LBL" | grep -q 'bands:ep:gate_throughput-20261114-1200' && ok || bad "T18 bead (born parked for the Mayor): labels=$LBL $(cat "$FAKE_BD_LOG")"
+for k in 1 2 3; do python3 -I "$M" --city "$C" --now "$((NOW+300*k))" >/dev/null 2>&1; done
+[ "$(mails)" = 1 ] && [ "$(calls "$FAKE_CLAUDE_LOG")" = 1 ] && [ "$(grep -c ' create ' "$FAKE_BD_LOG")" = 1 ] && ok || bad "T18b nothing may repeat on the runs that follow: mails=$(mails) claude=$(calls "$FAKE_CLAUDE_LOG") bd=$(cat "$FAKE_BD_LOG")"
+[ -z "$(state alarm_since)" ] && [ -z "$(state last_mail)" ] && ok || bad "T18c the bands do not touch the fixed rule's alarm state"
+
+# T19 2σ (two low blocks in a row of the series): the diagnosis and ONE mail, no bead (proposing a fix is for 3σ)
+newband t19; genband "$C" 15 3 "2:5:1" "14:17:1"; focus "$C" 0 "$((NOW-60))"
+OUT="$(meter)"
+echo "$OUT" | grep -q 'FAIXA 2σ \[WE2\]' && [ "$(mails)" = 1 ] && [ "$(calls "$FAKE_CLAUDE_LOG")" = 1 ] && [ "$(grep -c ' create ' "$FAKE_BD_LOG")" = 0 ] && grep -q 'Gate fora da faixa (2σ)' "$FAKE_GC_LOG" && ok || bad "T19 2σ: mails=$(mails) claude=$(calls "$FAKE_CLAUDE_LOG") out=$OUT / $(cat "$FAKE_GC_LOG")"
+
+# T20 the mail fails (gc down) → rc 1, nothing stamped, NO fixed-rule mail on top; when gc is back the next run delivers and does not spend the diagnosis again
+newband t20; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"; echo 1 > "$FAKE_GC_RC_FILE"
+OUT="$(meter)"; RC=$?
+[ "$RC" = 1 ] && echo "$OUT" | grep -q 'WARN: mail da faixa 3σ FALHOU' && ok || bad "T20 failing mail: rc=$RC out=$OUT"
+[ "$(oldmails)" = 0 ] && ok || bad "T20 a band that failed to deliver must not fall back to the fixed rule (that is the repeat this removes): $(cat "$FAKE_GC_LOG")"
+echo 0 > "$FAKE_GC_RC_FILE"; python3 -I "$M" --city "$C" --now "$((NOW+300))" >/dev/null 2>&1
+[ "$(grep -c '^CALL mail send mayor -s Gate MUITO' "$FAKE_GC_LOG")" = 2 ] && [ "$(calls "$FAKE_CLAUDE_LOG")" = 1 ] && [ "$(grep -c ' create ' "$FAKE_BD_LOG")" = 1 ] && ok || bad "T20 retry: gc=$(cat "$FAKE_GC_LOG") claude=$(calls "$FAKE_CLAUDE_LOG") bd=$(cat "$FAKE_BD_LOG")"
+
+# T20b the bead cannot be opened (bd create fails) but the mail goes out: rc 1 (a problem), the mail says the bead was not opened, the next run retries the bead only
+newband t20b; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"; export FAKE_BD_FAIL_CREATE=1
+OUT="$(meter)"; RC=$?
+[ "$RC" = 1 ] && echo "$OUT" | grep -q 'WARN: bead não aberta' && [ "$(mails)" = 1 ] && [ "$(oldmails)" = 0 ] && grep -q 'Bead de conserto: não aberta' "$FAKE_GC_LOG" && ok || bad "T20b bd create failing: rc=$RC mails=$(mails) out=$OUT"
+unset FAKE_BD_FAIL_CREATE; python3 -I "$M" --city "$C" --now "$((NOW+300))" >/dev/null 2>&1
+[ "$(grep -c ' create ' "$FAKE_BD_LOG")" = 2 ] && [ "$(mails)" = 1 ] && [ "$(calls "$FAKE_CLAUDE_LOG")" = 1 ] && ok || bad "T20b retry: only the bead is redone: mails=$(mails) claude=$(calls "$FAKE_CLAUDE_LOG") bd=$(cat "$FAKE_BD_LOG")"
+
+# T21 shadow (GTM_BANDS=shadow): the fixed rule still decides; the bands only count what they WOULD have done
+newband t21; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"
+OUT="$(GTM_BANDS=shadow meter)"
+echo "$OUT" | grep -q 'ALARM: ' && [ "$(mails)" = 1 ] && [ "$(oldmails)" = 1 ] && [ "$(calls "$FAKE_CLAUDE_LOG")" = 0 ] && [ "$(calls "$FAKE_BD_LOG")" = 0 ] && ok || bad "T21 shadow must leave the fixed rule in charge and call nothing: mails=$(mails) out=$OUT"
+grep -q '"ev": "would_deliver"' "$C/.gc/state/bands/ledger.jsonl" && grep -q '"shadow": true' "$C/.gc/state/bands/ledger.jsonl" && ok || bad "T21 the ledger must carry what the bands would have sent: $(cat "$C/.gc/state/bands/ledger.jsonl" 2>&1)"
+# T21b shadow also keeps the fixed rule awake at NIGHT (23:00): the bands' silence only holds when the bands are the ones deciding
+newband t21b; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW_NIGHT-60))"
+OUT="$(GTM_BANDS=shadow python3 -I "$M" --city "$C" --now "$NOW_NIGHT" 2>&1)"
+echo "$OUT" | grep -q 'ALARM: ' && [ "$(oldmails)" = 1 ] && ok || bad "T21b shadow at night: the fixed rule must still decide: mails=$(mails) out=$OUT"
+
+# T22 kill-switch GTM_BANDS=0 → the old rule only, and the bands do not even create their directory
+newband t22; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"
+OUT="$(GTM_BANDS=0 meter)"
+echo "$OUT" | grep -q 'ALARM: ' && [ "$(mails)" = 1 ] && [ ! -e "$C/.gc/state/bands" ] && ok || bad "T22 GTM_BANDS=0: mails=$(mails) bands-dir=$(ls "$C/.gc/state" 2>&1) out=$OUT"
+
+# T23 silence 22-07: the bands judge nobody at 23:00, and the fixed rule does not step in for them (the old rule mailed at night too): no mail, no claude, no bead, no state
+newband t23; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW_NIGHT-60))"
+OUT="$(python3 -I "$M" --city "$C" --now "$NOW_NIGHT" 2>&1)"; RC=$?
+[ "$RC" = 0 ] && echo "$OUT" | grep -q 'SILÊNCIO 22-07 h' && ! echo "$OUT" | grep -q 'ALARM' && [ "$(mails)" = 0 ] && [ "$(calls "$FAKE_CLAUDE_LOG")" = 0 ] && ok || bad "T23 silence: rc=$RC mails=$(mails) out=$OUT"
+
+# T23b 08:00, after the silence: the last block that closed (19-22 h) is 10 h old and the first of the day closes at 10:00. Nothing to judge, so the bands say so and the
+# fixed rule does not step in with the night's empty hours (it would mail every morning: 3 reviews in the last 3 h)
+newband t23b; genband "$C" 15 3; focus "$C" 0 "$((NOW_MORNING-60))"
+OUT="$(python3 -I "$M" --city "$C" --now "$NOW_MORNING" 2>&1)"; RC=$?
+[ "$RC" = 0 ] && echo "$OUT" | grep -q 'FAIXA sem ponto novo' && ! echo "$OUT" | grep -q 'ALARM' && [ "$(mails)" = 0 ] && ok || bad "T23b no new block yet: rc=$RC mails=$(mails) out=$OUT"
+# T23c another process holds the metric's lock (a person dismissing an alarm): this run does nothing, and is no reason for the fixed rule to speak
+newband t23c; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"; mkdir -p "$C/.gc/state/bands"
+python3 - "$C/.gc/state/bands/gate_throughput.lock" "$W/lock2.ready" <<'PY' &
+import fcntl, sys, time
+f = open(sys.argv[1], "w"); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[2], "w").write("1"); time.sleep(6)
+PY
+LP=$!; for _ in $(seq 1 50); do [ -f "$W/lock2.ready" ] && break; sleep 0.1; done
+OUT="$(meter)"; RC=$?; kill "$LP" 2>/dev/null; wait "$LP" 2>/dev/null
+[ "$RC" = 0 ] && echo "$OUT" | grep -q 'FAIXA ocupada' && ! echo "$OUT" | grep -q 'ALARM' && [ "$(mails)" = 0 ] && ok || bad "T23c busy lock: rc=$RC mails=$(mails) out=$OUT"
+
+# T24 --report prints the band line and stays read-only (no bands dir, no lock, no mail), and says the 8/h line is a reference; --dry-run decides and sends nothing
+newband t24; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"
+OUT="$(meter --report)"
+echo "$OUT" | grep -q 'FAIXA 3σ' && echo "$OUT" | grep -q 'meta (referência, não dispara alarme) ALARM: ' && [ ! -e "$C/.gc/state/bands" ] && [ ! -e "$C/.gc/logs/gate-throughput-meter.log" ] && [ "$(mails)" = 0 ] && ok || bad "T24 --report: state=$(ls "$C/.gc" 2>&1) out=$OUT"
+OUT="$(meter --dry-run)"
+echo "$OUT" | grep -q 'FAIXA 3σ' && [ "$(mails)" = 0 ] && [ "$(calls "$FAKE_CLAUDE_LOG")" = 0 ] && [ ! -e "$C/.gc/state/bands/gate_throughput.json" ] && ok || bad "T24b --dry-run: mails=$(mails) out=$OUT"
+newband t24c; genband "$C" 5 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"
+OUT="$(meter --report)"
+echo "$OUT" | grep -q '^ALARM: ' && ! echo "$OUT" | grep -q 'referência' && ok || bad "T24c --report with the fixed rule in charge (bands still learning) is the old line, not a reference: $OUT"
+
+# T25 the bands cannot start (config unreadable, or a typo in a key) → loud WARN and the fixed rule stays in charge; never silence
+newband t25; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"
+OUT="$(GTM_BANDS_CONFIG="$W/nonexistent/bands.yaml" meter)"
+echo "$OUT" | grep -q 'WARN: faixas indisponíveis' && echo "$OUT" | grep -q 'ALARM: ' && [ "$(mails)" = 1 ] && ok || bad "T25 unreadable bands.yaml: mails=$(mails) out=$OUT"
+printf 'version: 1\nmetrcs:\n' > "$W/typo.yaml"
+newband t25b; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"
+OUT="$(GTM_BANDS_CONFIG="$W/typo.yaml" meter)"
+echo "$OUT" | grep -q 'WARN: faixas indisponíveis' && [ "$(mails)" = 1 ] && ok || bad "T25b a typo in bands.yaml must not silence the gate alarm: out=$OUT"
+printf 'version: 1\nmetrics:\n  other_metric:\n    mode: live\n' > "$W/nometric.yaml"
+newband t25c; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"
+OUT="$(GTM_BANDS_CONFIG="$W/nometric.yaml" meter)"
+echo "$OUT" | grep -q 'a métrica gate_throughput não está no bands.yaml' && [ "$(mails)" = 1 ] && ok || bad "T25c a bands.yaml without this metric must not silence the gate alarm: out=$OUT"
+
+# T26 learning: a log with only 5 days has too few blocks for a baseline → the fixed rule decides (no regression while the bands learn)
+newband t26; genband "$C" 5 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"
+OUT="$(meter)"
+echo "$OUT" | grep -q 'FAIXA aprendendo' && echo "$OUT" | grep -q 'ALARM: ' && [ "$(mails)" = 1 ] && ok || bad "T26 learning: mails=$(mails) out=$OUT"
+
+# T27 an alarm state left by the fixed rule is cleared when the bands take over (a later fallback must not think an alarm is still open); a dry run clears nothing
+newband t27; genband "$C" 15 3; focus "$C" 4 "$((NOW-60))"
+echo "{\"alarm_since\": $((NOW-90000)), \"last_mail\": $((NOW-90000)), \"blind_since\": 5}" > "$C/.gc/state/gate-throughput-meter.json"
+meter --dry-run >/dev/null
+[ -n "$(state alarm_since)" ] && [ -n "$(state blind_since)" ] && ok || bad "T27 a dry run must leave the old state alone"
+meter >/dev/null
+[ -z "$(state alarm_since)" ] && [ -z "$(state last_mail)" ] && [ -z "$(state blind_since)" ] && ok || bad "T27 legacy keys (an old blindness is over too: a stale blind_since would fire the next blindness mail at once): alarm_since=$(state alarm_since) last_mail=$(state last_mail) blind_since=$(state blind_since)"
+
+# T27b the old alarm state cannot be cleared (its directory is read-only): a WARN and rc 0, never a crash, and the bands still judged (skipped as root, where nothing is read-only)
+if [ "$(id -u)" != 0 ]; then
+  newband t27b; genband "$C" 15 3; focus "$C" 4 "$((NOW-60))"; mkdir -p "$C/.gc/state/bands"; : > "$C/.gc/state/gate-throughput-meter.lock"
+  echo "{\"alarm_since\": $((NOW-90000)), \"last_mail\": $((NOW-90000))}" > "$C/.gc/state/gate-throughput-meter.json"; chmod 555 "$C/.gc/state"
+  OUT="$(meter)"; RC=$?; chmod 755 "$C/.gc/state"
+  [ "$RC" = 0 ] && echo "$OUT" | grep -q 'WARN: não consegui limpar o estado do alarme antigo' && echo "$OUT" | grep -q 'FAIXA ok' && ok || bad "T27b unclearable old state: rc=$RC out=$OUT"
+fi
+
+# T28 a dismissal (bands.py dismiss): the same data is NOT re-alarmed, and the reason is in the ledger
+newband t28; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"
+meter >/dev/null
+python3 -I "$HERE/bands.py" dismiss --city "$C" --metric gate_throughput --reason "manutenção planejada do gate" --by teste --now "$((NOW+60))" >/dev/null
+OUT="$(python3 -I "$M" --city "$C" --now "$((NOW+120))" 2>&1)"
+echo "$OUT" | grep -q 'FAIXA ok' && [ "$(mails)" = 1 ] && grep -q 'manutenção planejada do gate' "$C/.gc/state/bands/ledger.jsonl" && ok || bad "T28 dismissal: mails=$(mails) out=$OUT"
+
+# T29 a BUG in the bands (an exception out of the engine, or no engine file beside the meter) → the fixed rule still alarms, and a WARN names the failure
+mkdir -p "$W/crash" "$W/noengine"; cp "$M" "$W/crash/gate-throughput-meter.py"; cp "$M" "$W/noengine/gate-throughput-meter.py"
+cp "$HERE/bands.py" "$HERE/bands.yaml" "$W/crash/"; printf '\ndef process(*a, **k):\n    raise RuntimeError("boom")\n' >> "$W/crash/bands.py"
+newband t29; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"
+OUT="$(python3 -I "$W/crash/gate-throughput-meter.py" --city "$C" --now "$NOW" 2>&1)"
+echo "$OUT" | grep -q 'WARN: as faixas falharam (RuntimeError: boom)' && echo "$OUT" | grep -q 'ALARM: ' && [ "$(oldmails)" = 1 ] && ok || bad "T29 a crash in the bands must leave the fixed rule alarming: mails=$(mails) out=$OUT"
+newband t29b; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"
+OUT="$(python3 -I "$W/noengine/gate-throughput-meter.py" --city "$C" --now "$NOW" 2>&1)"
+echo "$OUT" | grep -q 'WARN: faixas indisponíveis (FileNotFoundError' && echo "$OUT" | grep -q 'ALARM: ' && [ "$(oldmails)" = 1 ] && ok || bad "T29b no bands.py beside the meter: mails=$(mails) out=$OUT"
+
+# T30 the bands' own state cannot be read (a directory sits where it goes) → the fixed rule decides, loudly; a bands state that is corrupt JSON restarts from zero
+newband t30; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"; mkdir -p "$C/.gc/state/bands/gate_throughput.json"
+OUT="$(meter)"
+echo "$OUT" | grep -q 'WARN: estado das faixas ilegível' && echo "$OUT" | grep -q 'FAIXA indisponível (unreadable' && echo "$OUT" | grep -q 'ALARM: ' && [ "$(oldmails)" = 1 ] && ok || bad "T30 unreadable bands state: mails=$(mails) out=$OUT"
+
+# T31 the count before/after: the shipped bands.yaml counts the fixed rule's alarm mails of the meter's own log (and not the bands' MAIL line), so `report` can compare
+newband t31; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"
+python3 - "$C/.gc/logs/gate-throughput-meter.log" "$NOW" <<'PY'
+import sys, datetime
+brt = datetime.timezone(datetime.timedelta(hours=-3)); now = float(sys.argv[2])
+with open(sys.argv[1], "w") as fh:
+    for days in (6, 5, 5, 2):   # four alarm mails of the old rule in the week before the bands' first event
+        fh.write("[%s] MAIL: alarme enviado ao Mayor — Gate abaixo de 8,0/h: 2,0/h nas últimas 3h — oferta\n" % datetime.datetime.fromtimestamp(now - days * 86400, brt).strftime("%Y-%m-%d %H:%M:%S"))
+    fh.write("[%s] ALARM: 2 revisadas em 3h = 0,7/h ... | mail já enviado há 5 min\n" % datetime.datetime.fromtimestamp(now - 86400, brt).strftime("%Y-%m-%d %H:%M:%S"))
+PY
+meter >/dev/null
+# the meter stamps its log with the wall clock, not with --now: move the line the BANDS wrote (the real text, not a copy) into the week the report counts, so a pattern that is too wide would count it
+grep -q 'MAIL: faixa 3σ entregue ao Mayor' "$C/.gc/logs/gate-throughput-meter.log" && ok || bad "T31 the run must have logged the bands' own mail line"
+python3 - "$C/.gc/logs/gate-throughput-meter.log" "$NOW" <<'PY'
+import sys, datetime
+brt = datetime.timezone(datetime.timedelta(hours=-3)); now = float(sys.argv[2])
+stamp = datetime.datetime.fromtimestamp(now - 3 * 86400, brt).strftime("%Y-%m-%d %H:%M:%S")
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+lines = ["[%s]%s" % (stamp, l[l.index("]") + 1:]) if "MAIL: faixa 3σ entregue ao Mayor" in l else l for l in lines]
+open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PY
+OUT="$(python3 -I "$HERE/bands.py" report --city "$C" --days 7 --now "$((NOW+60))" 2>&1)"
+echo "$OUT" | grep -q '^gate_throughput (modo live)' && echo "$OUT" | grep -q 'por faixa: 1 episódio, 1 aviso entregue, 1 bead aberta, 1 diagnóstico, 0 dispensas' && echo "$OUT" | grep -q 'antes (regra fixa, .*): 4 avisos' && ok || bad "T31 report before/after: $OUT"
+
+# T32 the blocks of the day: edges are half-open (a review at exactly 10:00:00 belongs to the 10-13 block, to one block only); a block the log does not cover whole is left out, never a 0
+S="$(python3 -I - "$M" <<'PY'
+import importlib.util, sys, datetime
+s = importlib.util.spec_from_file_location("m", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+def at(day, hh, mm=0): return datetime.datetime(2026, 11, day, hh, mm, tzinfo=m.BRT).timestamp()
+runs = [(at(14, 7), "a"), (at(14, 9, 59), "b"), (at(14, 10), "c"), (at(14, 11), "d")]
+pts = m.block_points(runs, at(13, 8), at(14, 13, 30), {"baseline_days": 1, "active_from": 7, "active_to": 22, "block_hours": 3})
+print([(datetime.datetime.fromtimestamp(t, m.BRT).strftime("%d %H"), n) for t, n in pts])
+PY
+)"
+[ "$S" = "[('13 13', 0), ('13 16', 0), ('13 19', 0), ('13 22', 0), ('14 10', 2), ('14 13', 2)]" ] && ok || bad "T32 block edges and coverage: $S"
 
 echo "gate-throughput-meter.selftest: $PASS ok, $FAIL failed"
 [ "$FAIL" = 0 ]

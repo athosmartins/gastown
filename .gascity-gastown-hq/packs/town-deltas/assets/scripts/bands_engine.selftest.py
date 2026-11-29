@@ -80,10 +80,16 @@ class Reader(unittest.TestCase):
                "tick without a collector": CFG % "    driver: tick\n",
                "a collector without a path": CFG % "    driver: tick\n    collector: disk_free_delta\n", "unknown band action": CFG % "    actions:\n      band1: [mail]\n",
                "unknown top key": "version: 1\nsilnce: off\nmetrics:\n  a:\n    unit: x\n", "wrong version": "version: 2\nmetrics:\n  a:\n    unit: x\n",
-               "no metrics": "version: 1\n", "empty silence window": (CFG % "").replace('"22-07"', '"07-07"'), "metric name": (CFG % "").replace("gate:", "Gate:")}
+               "no metrics": "version: 1\n", "empty silence window": (CFG % "").replace('"22-07"', '"07-07"'), "metric name": (CFG % "").replace("gate:", "Gate:"),
+               "blocks that do not tile the day": CFG % "    block_hours: 4\n", "a day that ends before it starts": CFG % "    active_from: 22\n    active_to: 7\n",
+               "a block of no hours": CFG % "    block_hours: 0\n"}
         for why, text in bad.items():
             with self.subTest(why), self.assertRaises(bands.ConfigError):
                 bands.parse_config_text(text)
+
+    def test_the_active_day_of_a_metric_has_defaults_and_any_block_that_tiles_it_is_good(self):
+        self.assertEqual([config()["metrics"]["gate"][k] for k in ("block_hours", "active_from", "active_to")], [3, 7, 22])
+        self.assertEqual(config("    block_hours: 5\n")["metrics"]["gate"]["block_hours"], 5)
 
     def test_a_good_file_loads_one_that_is_absent_or_not_a_file_is_an_error_and_the_cli_says_inert(self):
         with tempfile.TemporaryDirectory() as d:

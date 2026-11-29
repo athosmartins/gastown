@@ -25,6 +25,26 @@ bead:
   max_per_day: 2
 
 metrics:
+  gate_throughput:
+    description: "revisadas pelo gate por bloco de 3 h, 07-22 h; a meta de 8/h do Athos segue como referência no relatório da manhã, não como gatilho"
+    mode: live
+    direction: low
+    transform: sqrt_count
+    unit: "revisadas/3h"
+    block_hours: 3
+    active_from: 7
+    active_to: 22
+    baseline_days: 14
+    min_baseline_points: 20
+    fresh_for_h: 4
+    recover_after_h: 6
+    bead_type: bug
+    bead_priority: 1
+    # antes: os mails do alarme fixo antigo (abaixo de 8/h, repetido a cada 6 h), que o próprio medidor registra no seu log. Os avisos das faixas
+    # saem no mesmo log com outro texto ("MAIL: faixa ..."), então o antes e o depois não se misturam. O mail de cegueira do medidor não entra.
+    legacy_log: ".gc/logs/gate-throughput-meter.log"
+    legacy_pattern: "MAIL: alarme enviado ao Mayor"
+
   disk_free_delta:
     description: "queda do espaço livre do volume do Dolt e do swap, em MiB por hora. SÓ SOMBRA: os pisos fixos (dolt-disk-floor-guard e cia.) seguem agindo; isto conta o que as faixas diriam"
     mode: shadow

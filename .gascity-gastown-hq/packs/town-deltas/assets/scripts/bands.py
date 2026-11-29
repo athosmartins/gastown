@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bands.py — statistical alarm bands for the city's watchers (ga-4mzkfj9): the pure core (slice 1, ga-qhs5frj), the engine around it (slice 2a, ga-wagjc6w), its delivery (slice 2b, ga-75uvbfa) and the human side (slice 2c, ga-7a3sf7u).
+"""bands.py — statistical alarm bands for the city's watchers (ga-4mzkfj9): the pure core (slice 1, ga-qhs5frj), the engine around it (slice 2a, ga-wagjc6w), its delivery (slice 2b, ga-75uvbfa), the human side (slice 2c, ga-7a3sf7u) and the first watcher on it (slice 3, ga-85l5sa9).
 
 ## Contents
 - Why
@@ -34,7 +34,8 @@ measures the metrics that measure themselves (free disk). Delivery (2b): a metri
 diagnosis by a session with NO tool at all (the engine reads the log excerpts for it), a bead (parked for the Mayor unless the config says
 otherwise) and the mail, which goes last because it cites both. `mode: shadow` (the default) still counts what a live run would have sent and sends nothing.
 Human side (2c): `dismiss` (this was normal: the episode's points go back into the baseline, only NEW points are judged, σ widens a step), `status`, and `report` (alarms per band against what the old fixed rule used to send, before and after).
-Not here: the wiring of the watchers (3).
+Wiring (3): a metric with `driver: meter` is measured by its own watcher, not by `tick`; the watcher builds the points and hands them to `process` with its
+own Driver. Today one does, the gate throughput meter (gate-throughput-meter.py, metric gate_throughput); the others are slices of their own.
 """
 import argparse
 import bisect
@@ -364,6 +365,7 @@ BUILTIN_METRIC = {   # a metric starts in SHADOW: it counts what it would send a
     "actions": {"band1": ["log"], "band2": ["diagnose", "mail"], "band3": ["diagnose", "mail", "bead"]},
     "bead_type": "bug", "bead_priority": 2, "collector": "", "path": "",
     "widen_step": 0.25, "widen_max": 1.0, "widen_days": 30, "legacy_log": "", "legacy_pattern": "",
+    "block_hours": 3, "active_from": 7, "active_to": 22,   # the grid of a watcher that counts per block of the day (the meter reads these, the engine only checks them)
 }
 BUILTIN_DIAGNOSE = {"enabled": True, "model": "sonnet", "effort": "medium", "max_usd": 0.5, "timeout_s": 600, "max_attempts": 2, "max_per_day": 4}
 DIAGNOSE_SCHEMA = {"enabled": ("bool", None), "model": ("str", None), "effort": ("enum", EFFORTS), "max_usd": ("num", (0.01, 50)),
@@ -375,7 +377,8 @@ BEAD_SCHEMA = {"enabled": ("bool", None), "route": ("str", None), "labels": ("st
 METRIC_SCHEMA = dict(KNOBS, description=("str", None), mode=("enum", MODES), driver=("enum", DRIVERS), unit=("str", None),
                      fresh_for_h=("num", (0.1, 168)), recover_after_h=("num", (0, 168)), evaluate_in_silence=("bool", None),
                      bead_type=("enum", ("bug", "task", "feature")), bead_priority=("int", (0, 4)), collector=("enum", COLLECTORS), path=("str", None),
-                     widen_step=("num", (0, 5)), widen_max=("num", (0, 10)), widen_days=("int", (1, 365)), legacy_log=("str", None), legacy_pattern=("str", None))
+                     widen_step=("num", (0, 5)), widen_max=("num", (0, 10)), widen_days=("int", (1, 365)), legacy_log=("str", None), legacy_pattern=("str", None),
+                     block_hours=("int", (1, 24)), active_from=("int", (0, 23)), active_to=("int", (1, 24)))
 
 
 def _typed(value, kind, rng, where):
@@ -446,6 +449,8 @@ def _merged_metric(raw, where):
     out.update(_checked_block(block, METRIC_SCHEMA, where))
     if acts is not None:
         out["actions"].update(_checked_actions(acts, where + ".actions"))
+    if out["active_to"] <= out["active_from"] or (out["active_to"] - out["active_from"]) % out["block_hours"]:   # a grid that does not tile would leave a partial block, and a partial block is not a count
+        raise ConfigError("%s: a janela ativa %d-%d h tem de começar antes de acabar e caber em blocos inteiros de block_hours=%d" % (where, out["active_from"], out["active_to"], out["block_hours"]))
     if (out["driver"] == "tick") != bool(out["collector"]):
         raise ConfigError("%s: driver tick e collector andam juntos (quem mede sozinho precisa dizer COMO; quem é medido por um vigia não tem collector)" % where)
     if out["collector"] == "disk_free_delta" and not out["path"]:

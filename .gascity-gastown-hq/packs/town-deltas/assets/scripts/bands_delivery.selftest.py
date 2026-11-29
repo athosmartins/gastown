@@ -314,9 +314,9 @@ class Texts(unittest.TestCase):
             self.assertIn("5,5", ev, "a measure keeps its decimal")
             self.assertIn("  5\n", ev, "a count prints whole")
 
-    def test_the_shipped_bands_yaml_is_valid_and_its_one_metric_is_shadow(self):
+    def test_the_shipped_bands_yaml_is_valid_and_only_the_gate_meter_is_live(self):
         cfg = bands.load_config()
-        self.assertEqual([(n, m["mode"], m["driver"]) for n, m in cfg["metrics"].items()], [("disk_free_delta", "shadow", "tick")])
+        self.assertEqual([(n, m["mode"], m["driver"]) for n, m in cfg["metrics"].items()], [("gate_throughput", "live", "meter"), ("disk_free_delta", "shadow", "tick")])
         self.assertEqual((cfg["diagnose"]["max_per_day"], cfg["bead"]["labels"]), (4, ["pilot:no-auto-dispatch"]))
 
     def test_a_delivery_config_that_could_misfire_is_refused(self):
