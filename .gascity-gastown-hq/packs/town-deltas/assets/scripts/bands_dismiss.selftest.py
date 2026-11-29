@@ -116,7 +116,7 @@ class Dismissal(unittest.TestCase):
     def dismiss(self, now=NOW + 60, **kw):
         args = dict(reason="manutenção planejada", by="athos", episode_id=None)
         args.update(kw)
-        return bands.dismiss(self.city, self.cfg, "gate", args["reason"], args["by"], args["episode_id"], now)
+        return bands.dismiss(self.city, self.cfg, "gate", args["reason"], args["by"], args["episode_id"], now)[:2]
 
     def test_dismissing_closes_the_episode_and_the_same_series_is_accepted_not_alarmed_again(self):
         pts = series(NOW, BAND2)
@@ -165,7 +165,7 @@ class Dismissal(unittest.TestCase):
         st["dismissals"] = [[NOW - 11 * DAY, "a"], [NOW - 1 * DAY, "b"], [NOW - 2 * DAY, "c"]]
         self.assertEqual(bands.widen_of(st, m2, NOW), 0.75, "two recent steps of 0.5 are capped at widen_max")
 
-    def test_a_closed_episode_is_dismissed_by_id_and_only_with_no_other_open_does_it_accept_what_exists(self):
+    def test_a_closed_episode_is_dismissed_by_id_and_never_accepts_what_exists_only_the_open_one_does(self):
         cfg = config(recover=0)   # the episode closes at the first run in band 0
         self.cfg = cfg
         pts = series(NOW, BAND2)
@@ -176,8 +176,9 @@ class Dismissal(unittest.TestCase):
         ok, msg = self.dismiss(now=NOW + 4 * H, episode_id=old)
         self.assertTrue(ok, msg)
         st = self.st()
-        self.assertEqual((st["history"][-1]["dismissed"], len(st["dismissals"]), [r for r in st["excluded"] if r[2] == old], st["accepted_until"]), (True, 1, [], NOW + 4 * H))
-        # ANOTHER episode open: dismissing the old one must not accept (mute) the points of the one still going on
+        self.assertEqual((st["history"][-1]["dismissed"], len(st["dismissals"]), [r for r in st["excluded"] if r[2] == old], st["accepted_until"]), (True, 1, [], None))
+        # its points are old: accepting the CURRENT series would mute a pattern that is only now forming (and zero the WE2-WE4 windows)
+        # ANOTHER episode open: dismissing the old one must not accept (mute) the points of the one still going on either
         self.go(series(NOW + 5 * H, BAND3), NOW + 5 * H, cfg)
         live = self.st()["episode"]["id"]
         st = self.st()
@@ -193,7 +194,7 @@ class Dismissal(unittest.TestCase):
     def test_refusals_say_why_and_change_nothing(self):
         self.go(series(NOW, BAND2), NOW)
         snap = json.dumps(self.st(), sort_keys=True)
-        for label, kw, needle in (("no reason", dict(reason="  "), "--reason"), ("short reason", dict(reason="ok"), "--reason"), ("dots", dict(reason="..."), "--reason"),
+        for label, kw, needle in (("no reason", dict(reason="  "), "--reason"), ("short reason", dict(reason="ok"), "--reason"), ("dots", dict(reason="..."), "--reason"), ("underscores", dict(reason="___"), "--reason"),
                                   ("the hint's own placeholder", dict(reason=bands.REASON_PLACEHOLDER), "--reason"), ("unknown episode", dict(episode_id="gate-nope"), "não achei")):
             with self.subTest(label):
                 ok, msg = self.dismiss(**kw)
@@ -205,7 +206,7 @@ class Dismissal(unittest.TestCase):
         self.assertEqual((ok, "nenhum episódio aberto" in msg), (False, True))
         ok, msg = self.dismiss(episode_id=self.st()["history"][-1]["id"])
         self.assertEqual((ok, "já foi dispensado" in msg), (False, True))
-        ok, msg = bands.dismiss(self.city, self.cfg, "nosuchmetric", "um motivo qualquer", "x", None, NOW)
+        ok, msg, _ = bands.dismiss(self.city, self.cfg, "nosuchmetric", "um motivo qualquer", "x", None, NOW)
         self.assertEqual((ok, "não existe" in msg), (False, True))
 
     def test_a_state_that_cannot_be_read_or_written_is_not_dismissed(self):
@@ -250,6 +251,29 @@ class Dismissal(unittest.TestCase):
         finally:
             os.close(fd)
         self.assertTrue(self.dismiss()[0])
+
+    def test_the_dismissal_names_the_bead_that_stays_open_and_the_ledger_line_carries_it(self):
+        self.go(series(NOW, BAND3), NOW)
+        self.assertEqual(self.st()["episode"]["bead"], "ga-1")
+        ok, msg = self.dismiss()
+        self.assertTrue(ok, msg)
+        self.assertIn("ga-1", msg)
+        self.assertIn("segue aberta", msg, "a human said 'this was normal': the bead of the fix is still there and nothing here closes it")
+        self.assertEqual([x.get("bead") for x in ledger(self.city) if x["ev"] == "dismiss"], ["ga-1"])
+
+    def test_a_ledger_that_did_not_take_the_dismissal_is_said_in_the_return_not_only_in_the_text(self):
+        self.go(series(NOW, BAND2), NOW)
+        with mock.patch.object(bands, "ledger_append", return_value=False):
+            ok, msg, noted = bands.dismiss(self.city, self.cfg, "gate", "manutenção planejada", "athos", None, NOW + 60)
+        self.assertEqual((ok, noted, "AVISO" in msg), (True, False, True))
+        self.assertIsNone(self.st()["episode"], "the state did change: the dismissal happened")
+        ok, msg, noted = bands.dismiss(self.city, self.cfg, "gate", "um motivo qualquer", "athos", None, NOW + 120)
+        self.assertEqual((ok, noted), (False, None), "a refusal has no ledger question")
+
+    def test_a_city_that_does_not_exist_is_refused_and_nothing_is_created(self):
+        nope = os.path.join(self.city, "nao-existe")
+        ok, msg, _ = bands.dismiss(nope, self.cfg, "gate", "manutenção planejada", "athos", None, NOW)
+        self.assertEqual((ok, "cidade" in msg, os.path.exists(nope)), (False, True, False))
 
     def test_the_mail_and_the_bead_say_how_to_dismiss_and_the_command_parses(self):
         self.go(series(NOW, BAND3), NOW)
@@ -354,6 +378,28 @@ class Report(unittest.TestCase):
         for needle in ("gate (modo live)", "2 episódios", "2 avisos entregues", "1 bead aberta", "1 diagnóstico", "1 dispensa", "1 entrega que teria(m) saído", "antes (regra fixa", "1 aviso "):
             self.assertIn(needle, text)
 
+    def test_by_faixa_says_how_much_the_ledger_covers_and_the_pivot_is_the_first_event_not_the_start_of_the_bands(self):
+        text = bands.report_text(self.city, self.cfg, 7, NOW)
+        self.assertIn("nenhum evento desta métrica", text, "a quiet run writes nothing: a zero here does not say that any run happened")
+        self.seed()
+        self.legacy([NOW - 21 * DAY])
+        text = bands.report_text(self.city, self.cfg, 7, NOW)
+        self.assertIn("1º evento em %s" % bands._when(NOW - 20 * DAY), text)
+        self.assertNotIn("nenhum evento desta métrica", text)
+        self.assertIn("até o 1º evento das faixas em", text)
+        self.assertNotIn("até o início das faixas", text, "the pivot is the first EVENT: a quiet start would make 'início' a lie")
+
+    def test_a_log_that_starts_after_the_window_does_is_said_not_left_to_the_reader(self):
+        self.seed()
+        first = NOW - 20 * DAY
+        os.makedirs(os.path.join(self.city, ".gc", "logs"), exist_ok=True)
+        with open(os.path.join(self.city, ".gc", "logs", "gate-legacy.log"), "w", encoding="utf-8") as fh:
+            fh.write(legacy_line(first - 2 * DAY) + "\n")   # the window is [first-7d, first): the log only starts 2 days into it
+        text = bands.report_text(self.city, self.cfg, 7, NOW)
+        self.assertIn("só começa em %s" % bands._when(first - 2 * DAY), text)
+        self.legacy([first - 8 * DAY, first - 2 * DAY])
+        self.assertNotIn("só começa", bands.report_text(self.city, self.cfg, 7, NOW), "a log that covers the whole window needs no warning")
+
     def test_the_legacy_keys_go_together_stay_in_the_city_and_the_pattern_compiles(self):
         for extra, needle in (("    legacy_log: \"a.log\"\n", "andam juntos"), ("    legacy_pattern: \"x\"\n", "andam juntos"),
                               ("    legacy_log: \"/etc/a.log\"\n    legacy_pattern: \"x\"\n", "relativo"), ("    legacy_log: \"../a.log\"\n    legacy_pattern: \"x\"\n", "relativo"),
@@ -393,15 +439,77 @@ class StatusAndCli(unittest.TestCase):
 
     def test_status_shows_the_open_episode_the_quiet_metric_and_the_dismissals(self):
         rc, out, _ = self.cli("status", "--city", self.city, "--config", self.cfg_path, "--now", str(NOW))
-        self.assertEqual((rc, "sem episódio aberto" in out), (0, True))
+        self.assertEqual((rc, "sem estado gravado" in out), (0, True))
         self.open_episode()
         rc, out, _ = self.cli("status", "--city", self.city, "--config", self.cfg_path, "--now", str(NOW))
         self.assertEqual(rc, 0)
-        for needle in ("gate: episódio gate-", "2σ", "(WE2)", "bead: —"):
+        for needle in ("gate: episódio gate-", "2σ", "(WE2)", "diagnóstico: ainda não", "bead: ainda não"):
             self.assertIn(needle, out)
         self.assertEqual(self.cli("dismiss", "--city", self.city, "--config", self.cfg_path, "--now", str(NOW + 60), "--metric", "gate", "--reason", "manutenção")[0], 0)
         rc, out, _ = self.cli("status", "--city", self.city, "--config", self.cfg_path, "--now", str(NOW + 120))
         self.assertIn("dispensas: 1 (faixa +25%)", out)
+
+    def write_state(self, **changes):
+        st = bands.new_state()
+        st.update(changes)
+        self.assertTrue(bands.write_state(bands.state_path(self.city, "gate"), st))
+
+    def status(self, now=NOW):
+        rc, out, _ = self.cli("status", "--city", self.city, "--config", self.cfg_path, "--now", str(now))
+        return rc, out
+
+    def test_status_does_not_judge_the_series_so_no_episode_never_reads_as_in_band(self):
+        # a metric that was never measured (no state at all) and, a state with no episode (a collector that stopped, a metric still learning): same honest line
+        rc, out = self.status(NOW + 72 * H)
+        self.assertEqual(rc, 0)
+        for needle in ("sem estado gravado", "não julga a série", "tick --dry-run"):
+            self.assertIn(needle, out)
+        self.assertNotIn("em faixa —", out)
+        self.write_state()
+        rc, out = self.status(NOW + 72 * H)
+        self.assertEqual(rc, 0)
+        for needle in ("sem episódio aberto", "não julga a série"):
+            self.assertIn(needle, out)
+        self.assertNotIn("em faixa —", out, "'no open episode' is what the state says; whether the series is in band is what this command does not know")
+        self.assertNotIn("sem estado gravado", out)
+
+    def test_status_shows_why_the_bead_and_the_diagnosis_are_not_there(self):
+        self.open_episode()
+        st = bands.read_state(bands.state_path(self.city, "gate"))[0]
+        st["episode"]["bead_why"] = "bd create saiu com rc=1: connection refused"
+        st["episode"]["diagnosis"] = {"ok": False, "text": None, "why": "teto diário de diagnósticos", "at": NOW, "final": True}
+        self.assertTrue(bands.write_state(bands.state_path(self.city, "gate"), st))
+        rc, out = self.status()
+        self.assertEqual(rc, 0)
+        for needle in ("connection refused", "teto diário de diagnósticos"):
+            self.assertIn(needle, out)
+        self.assertNotIn("diagnóstico: não;", out, "a bare 'não' reads the same as 'not needed' and 'not tried yet'")
+        self.assertNotIn("bead: —", out)
+
+    def test_status_counts_only_the_dismissals_that_still_widen_the_band(self):
+        self.write_state(dismissals=[[NOW - 40 * DAY, "old"]])
+        self.assertNotIn("dispensas", self.status()[1], "a dismissal older than widen_days widens nothing: the runbook's 'dispensas que alargam a faixa'")
+        self.write_state(dismissals=[[NOW - 40 * DAY, "old"], [NOW - 1 * DAY, "new"]])
+        self.assertIn("dispensas: 1 (faixa +25%)", self.status()[1])
+
+    def test_a_city_that_does_not_exist_is_rc_2_for_status_report_and_dismiss_and_nothing_is_created(self):
+        nope = os.path.join(self.city, "nao-existe")
+        for argv in (["status"], ["report"], ["dismiss", "--metric", "gate", "--reason", "um motivo"]):
+            with self.subTest(argv[0]):
+                rc, out, _ = self.cli(*(argv + ["--city", nope, "--config", self.cfg_path]))
+                self.assertEqual((rc, "cidade" in out, os.path.exists(nope)), (2, True, False))
+
+    def test_a_dismissal_the_ledger_did_not_take_is_rc_3_after_the_state_changed(self):
+        self.open_episode()
+        with mock.patch.object(bands, "ledger_append", return_value=False):
+            rc, out, _ = self.cli("dismiss", "--city", self.city, "--config", self.cfg_path, "--now", str(NOW + 60), "--metric", "gate", "--reason", "manutenção")
+        self.assertEqual((rc, "AVISO" in out), (3, True))
+        self.assertIsNone(bands.read_state(bands.state_path(self.city, "gate"))[0]["episode"])
+
+    def test_report_days_below_one_is_a_usage_error_not_silently_one(self):
+        for days in ("0", "-3"):
+            with self.subTest(days):
+                self.assertEqual(self.cli("report", "--city", self.city, "--config", self.cfg_path, "--days", days)[0], 64)
 
     def test_a_state_that_cannot_be_read_is_not_measured_rc_2_never_in_band(self):
         os.makedirs(bands.state_path(self.city, "gate"))

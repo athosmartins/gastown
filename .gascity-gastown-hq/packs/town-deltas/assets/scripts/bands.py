@@ -1372,39 +1372,43 @@ def tick(city, cfg, now, driver, adapters, free_fn=None, dry=False, only=None):
 # --- exists at that moment is accepted (only NEW points are judged: the same data must not open a second episode) and σ widens a step
 # --- (widen_step per dismissal in the last widen_days, up to widen_max). The reason stays in the ledger. Same lock as a run.
 def dismiss(city, cfg, name, reason, by, episode_id, now):
-    """(ok, message). Changes nothing unless it can say so."""
+    """(ok, message, noted). Changes nothing unless it can say so. `noted` is whether the ledger took the dismissal (None for a refusal): the state
+    changes first, so a ledger that could not write leaves a dismissal that happened and is not in the ledger — the caller must see that."""
     if name not in cfg["metrics"]:
-        return False, "a métrica '%s' não existe em bands.yaml (as que existem: %s)" % (name, ", ".join(sorted(cfg["metrics"])))
+        return False, "a métrica '%s' não existe em bands.yaml (as que existem: %s)" % (name, ", ".join(sorted(cfg["metrics"]))), None
     reason = (reason or "").strip()
-    if len(re.findall(r"\w", reason)) < 3 or reason == REASON_PLACEHOLDER:
-        return False, "diga por que isto é normal: --reason \"...\" (fica no ledger, é o rastro da dispensa)"
+    if len(re.findall(r"[^\W_]", reason)) < 3 or reason == REASON_PLACEHOLDER:   # letters and digits: "___" is not a reason
+        return False, "diga por que isto é normal: --reason \"...\" (fica no ledger, é o rastro da dispensa)", None
+    if not os.path.isdir(city):   # a wrong --city must not grow a state directory (and its lock) of its own and then say "nenhum episódio aberto"
+        return False, "a cidade '%s' não existe: nada foi dispensado" % city, None
     m = cfg["metrics"][name]
     lock, why = _take_lock(city, name)
     if lock is None:
-        return False, ("uma rodada de %s está em andamento: tente de novo em alguns minutos" % name) if why == "busy" else why
+        return False, ("uma rodada de %s está em andamento: tente de novo em alguns minutos" % name) if why == "busy" else why, None
     try:
         path = state_path(city, name)
         st, sstat = read_state(path)
         # vazio → "nenhum episódio aberto" (nothing to dismiss); falhou/ilegível → refused: a state that could not be read is never an empty one
         if sstat in ("unreadable", "corrupt"):
-            return False, "estado das faixas %s (%s): não dispenso no escuro" % ("ilegível" if sstat == "unreadable" else "corrompido", path)
+            return False, "estado das faixas %s (%s): não dispenso no escuro" % ("ilegível" if sstat == "unreadable" else "corrompido", path), None
         open_ep = st["episode"]
         if episode_id is None:
             if open_ep is None:
-                return False, "nenhum episódio aberto em %s (use --episode <id> para um dos últimos %d)" % (name, HISTORY_KEEP)
-            target, kind = open_ep["id"], "open"
+                return False, "nenhum episódio aberto em %s (use --episode <id> para um dos últimos %d)" % (name, HISTORY_KEEP), None
+            target, kind, bead = open_ep["id"], "open", None
         elif open_ep is not None and open_ep["id"] == episode_id:
-            target, kind = episode_id, "open"
+            target, kind, bead = episode_id, "open", None
         else:
             known = [h for h in st["history"] if h["id"] == episode_id]
             if not known:
-                return False, "não achei o episódio '%s' (só o aberto e os %d últimos fechados)" % (episode_id, HISTORY_KEEP)
+                return False, "não achei o episódio '%s' (só o aberto e os %d últimos fechados)" % (episode_id, HISTORY_KEEP), None
             if known[0].get("dismissed"):
-                return False, "o episódio %s já foi dispensado" % episode_id
-            target, kind = episode_id, "closed"
+                return False, "o episódio %s já foi dispensado" % episode_id, None
+            target, kind, bead = episode_id, "closed", known[0].get("bead")
         new = copy.deepcopy(st)
         if kind == "open":
             e = new["episode"]
+            bead = e["bead"]
             new["history"].append({"id": e["id"], "opened": e["opened"], "closed": now, "band_max": e["band_max"], "rules": e["rules"], "bead": e["bead"],
                                    "dismissed": True, "undelivered": []})
             new["history"] = new["history"][-HISTORY_KEEP:]
@@ -1415,13 +1419,15 @@ def dismiss(city, cfg, name, reason, by, episode_id, now):
                     h["dismissed"] = True
         new["excluded"] = [r for r in new["excluded"] if r[2] != target]
         new["dismissals"] = [d for d in new["dismissals"] if now - d[0] < m["widen_days"] * 86400.0] + [[now, target]]
-        if new["episode"] is None:   # with ANOTHER episode open, accepting "everything that exists" would mute the alarm that is still going on
+        if kind == "open":   # only the OPEN episode's points are what exists and sounds; a closed one's are old, and accepting the current series would mute a pattern still forming
             new["accepted_until"] = now
         if not write_state(path, new):
-            return False, "não gravou o estado (%s): nada foi dispensado" % path
-        noted = ledger_append(city, {"ts": now, "metric": name, "ev": "dismiss", "episode": target, "reason": defang(reason)[:300], "by": defang(by or "?")[:60], "shadow": False})
-        return True, "episódio %s dispensado: o que já existe deixa de ser alarme e a faixa de %s fica %d%% mais larga%s" % (
-            target, name, round(widen_of(new, m, now) * 100), "" if noted else " (AVISO: o ledger não gravou a dispensa)")
+            return False, "não gravou o estado (%s): nada foi dispensado" % path, None
+        noted = ledger_append(city, {"ts": now, "metric": name, "ev": "dismiss", "episode": target, "bead": bead, "reason": defang(reason)[:300], "by": defang(by or "?")[:60], "shadow": False})
+        return True, "episódio %s dispensado: %s e a faixa de %s fica %d%% mais larga%s%s" % (
+            target, "o que já existe deixa de ser alarme" if kind == "open" else "os pontos dele voltam à base", name, round(widen_of(new, m, now) * 100),
+            (" — a bead %s segue aberta: feche à mão se não for mais preciso" % bead) if bead else "",
+            "" if noted else " (AVISO: o ledger não gravou a dispensa; o estado mudou e o relatório não vai contá-la)"), noted
     finally:
         os.close(lock)
 
@@ -1458,7 +1464,8 @@ def _legacy_count(city, m, lo, hi):
 
 def report_data(city, cfg, days, now):
     """{days, now, ledger_error, torn_lines, metrics: {name: {mode, pivot, after, before}}}. `after` (the ledger, the last `days` days) is None when
-    the ledger could not be read; `before` (the fixed rule's log, the `days` days up to the first band event of the metric) is None for a metric
+    the ledger could not be read; `pivot` is the ts of the metric's FIRST ledger event (a run in band writes none: it is not "when the bands started");
+    `before` (the fixed rule's log, the `days` days up to that first event) is None for a metric
     with no legacy_log, or without the ledger (no first band event to count back from); its `count` is None when the log could not be read."""
     recs, torn = ledger_read(city)
     data = {"days": days, "now": now, "ledger_error": None if recs is not None else torn, "torn_lines": torn if recs is not None else 0, "metrics": {}}
@@ -1475,7 +1482,7 @@ def report_data(city, cfg, days, now):
                               "dismissals": n("dismiss"), "would_deliver": n("would_deliver", True)}
             if m["legacy_log"]:
                 hi = entry["pivot"] if entry["pivot"] is not None else now   # no band event yet: the window is simply the last days
-                entry["before"] = _legacy_count(city, m, hi - days * 86400.0, hi)
+                entry["before"] = dict(_legacy_count(city, m, hi - days * 86400.0, hi), lo=hi - days * 86400.0)
         data["metrics"][name] = entry
     return data
 
@@ -1499,7 +1506,10 @@ def report_text(city, cfg, days, now, data=None):
         else:
             line = "  por faixa: %s, %s, %s, %s, %s" % (_pl(a["episodes"], "episódio", "episódios"), _pl(a["deliveries"], "aviso entregue", "avisos entregues"),
                                                         _pl(a["beads"], "bead aberta", "beads abertas"), _pl(a["diagnoses"], "diagnóstico", "diagnósticos"), _pl(a["dismissals"], "dispensa", "dispensas"))
-            out.append(line + ("; na sombra: %s que teria(m) saído" % _pl(a["would_deliver"], "entrega", "entregas") if a["would_deliver"] else ""))
+            shadow = "; na sombra: %s que teria(m) saído" % _pl(a["would_deliver"], "entrega", "entregas") if a["would_deliver"] else ""
+            # vazio → says no event exists (a run in band writes none, so the zeros above do not prove a run happened); with events → from when the ledger knows the metric
+            cover = "ledger: 1º evento em %s" % _when(e["pivot"]) if e["pivot"] is not None else "ledger: nenhum evento desta métrica — uma rodada em faixa não grava nada, então os zeros não dizem se alguma rodou"
+            out.append("%s%s (%s)" % (line, shadow, cover))
         if not m["legacy_log"]:
             out.append("  antes: sem contagem de antes configurada (legacy_log) para esta métrica")
         elif a is None:
@@ -1507,14 +1517,28 @@ def report_text(city, cfg, days, now, data=None):
         elif b["count"] is None:
             out.append("  antes: não medido (%s)" % b["error"])
         else:
-            where = "os %s até o início das faixas em %s" % (_pl(days, "dia", "dias"), _when(e["pivot"])) if e["pivot"] is not None else "os últimos %s (as faixas ainda não registraram nada)" % _pl(days, "dia", "dias")
+            where = "os %s até o 1º evento das faixas em %s" % (_pl(days, "dia", "dias"), _when(e["pivot"])) if e["pivot"] is not None else "os últimos %s (as faixas ainda não registraram nada)" % _pl(days, "dia", "dias")
             cover = "log de %s a %s, %s com carimbo olhadas" % (_when(b["first"]), _when(b["last"]), _pl(b["scanned"], "linha", "linhas")) if b["scanned"] else "o log não tem nenhuma linha com carimbo"
             out.append("  antes (regra fixa, %s): %s (%s)" % (where, _pl(b["count"], "aviso", "avisos"), cover))
+            if b["first"] is not None and b["first"] > b["lo"]:   # a rotated log: the days before its first line are not zero, they were not looked at
+                out.append("  AVISO: o log só começa em %s, depois do início da janela (%s): o «antes» está subcontado" % (_when(b["first"]), _when(b["lo"])))
     return "\n".join(out)
 
 
+def _ep_diagnosis(ep):
+    d = ep["diagnosis"]
+    # vazio → "ainda não" (never tried); falhou → the reason the state kept, never a bare "não" that reads like "not needed"
+    return "ainda não" if not d else "recebido" if d.get("ok") else "não (%s)" % (d.get("why") or "sem motivo")
+
+
+def _ep_bead(ep):
+    return ep["bead"] or ("não aberta (%s)" % ep["bead_why"] if ep["bead_why"] else "ainda não")
+
+
 def status_lines(city, cfg, now):
-    """(lines, rc): rc 2 when a metric's state could not be read — that is "não medido", never "em faixa"."""
+    """(lines, rc): rc 2 when a metric's state could not be read — that is "não medido", never "em faixa". This command reads the STATE and does
+    not judge the series, so "no open episode" is all it can say: a metric never stored, still learning, with its collector stopped or quiet
+    gives the same state, and none of them is "in band" until `tick --dry-run` judges the series."""
     out, rc = [], 0
     for name, m in sorted(cfg["metrics"].items()):
         st, sstat = read_state(state_path(city, name))
@@ -1522,19 +1546,22 @@ def status_lines(city, cfg, now):
             out.append("%s: não medido (estado %s: %s)" % (name, "ilegível" if sstat == "unreadable" else "corrompido", state_path(city, name)))
             rc = 2
             continue
-        tail = "; dispensas: %d (faixa +%d%%)" % (len(st["dismissals"]), round(widen_of(st, m, now) * 100)) if st["dismissals"] else ""
+        recent = [d for d in st["dismissals"] if now - d[0] < m["widen_days"] * 86400.0]   # the ones that still widen the band (the list is pruned only on the next dismissal)
+        tail = "; dispensas: %d (faixa +%d%%)" % (len(recent), round(widen_of(st, m, now) * 100)) if recent else ""
         ep = st["episode"]
         if ep is None:
-            out.append("%s: em faixa — sem episódio aberto (modo %s)%s" % (name, m["mode"], tail))
+            out.append("%s: %s (modo %s) — este comando não julga a série, então isto não quer dizer «em faixa» (para julgar sem gravar: tick --dry-run --metric %s)%s" % (
+                name, "sem estado gravado: nenhuma rodada gravou algo" if sstat == "absent" else "sem episódio aberto", m["mode"], name, tail))
         else:
             out.append("%s: episódio %s aberto em %s, faixa máxima %dσ (%s); entregues: %s; diagnóstico: %s; bead: %s; repetições suprimidas: %d%s" % (
                 name, ep["id"], _when(ep["opened"]), ep["band_max"], "+".join(ep["rules"]) or "-", ", ".join("%sσ" % b for b in sorted(ep["mailed"])) or "nenhuma",
-                "recebido" if ep["diagnosis"] and ep["diagnosis"]["ok"] else "não" if ep["diagnosis"] else "ainda não", ep["bead"] or "—", ep["suppressed"], tail))
+                _ep_diagnosis(ep), _ep_bead(ep), ep["suppressed"], tail))
     return out, rc
 
 
-# --- The command line. Exit: 0 done / report printed · 1 refused (a dismissal that was not made) · 2 NÃO SEI (a config, ledger or state that
-# --- could not be read: never "all quiet") · 64 usage · 70 a bug of this script (the traceback goes to stderr).
+# --- The command line. Exit: 0 done / report printed · 1 refused (a dismissal that was not made) · 2 NÃO SEI (a config, city, ledger or state that
+# --- could not be read: never "all quiet") · 3 a dismissal that happened but the ledger did not take · 64 usage · 70 a bug of this script (the
+# --- traceback goes to stderr).
 class UsageError(Exception):
     pass
 
@@ -1586,6 +1613,9 @@ def main(argv=None):
             print("bands.yaml inválido — as faixas ficam inertes: %s" % e)
             return 2
         now = args.now or time.time()
+        if args.cmd in ("status", "report", "dismiss") and not os.path.isdir(args.city):   # a wrong --city answers "sem estado" like a right one with nothing in it
+            print("a cidade '%s' não existe: nada foi lido nem dispensado" % args.city)
+            return 2
         if args.cmd == "check":
             print("bands.yaml ok: %s" % ", ".join("%s (modo %s)" % (n, m["mode"]) for n, m in sorted(cfg["metrics"].items())))
             return 0
@@ -1594,13 +1624,16 @@ def main(argv=None):
             print("\n".join(lines))
             return rc
         if args.cmd == "report":
-            data = report_data(args.city, cfg, max(args.days, 1), now)
-            print(report_text(args.city, cfg, max(args.days, 1), now, data))
+            if args.days < 1:
+                print("uso: --days precisa ser 1 ou mais (veio %d)" % args.days, file=sys.stderr)
+                return 64
+            data = report_data(args.city, cfg, args.days, now)
+            print(report_text(args.city, cfg, args.days, now, data))
             return 2 if data["ledger_error"] else 0
         if args.cmd == "dismiss":
-            ok, msg = dismiss(args.city, cfg, args.metric, args.reason, args.by, args.episode, now)
+            ok, msg, noted = dismiss(args.city, cfg, args.metric, args.reason, args.by, args.episode, now)
             print(msg)
-            return 0 if ok else 1
+            return 3 if ok and not noted else 0 if ok else 1
         results = tick(args.city, cfg, now, Driver(), RealAdapters(args.city, cfg), dry=args.dry_run, only=args.metric)
         for name, res in sorted(results.items()):
             for line in res["lines"]:
