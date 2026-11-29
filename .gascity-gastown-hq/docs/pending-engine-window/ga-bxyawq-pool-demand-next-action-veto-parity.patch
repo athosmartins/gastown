@@ -1,0 +1,175 @@
+# ga-bxyawq (dog gastown.dog, 2026-11-29): the engine's pool-demand veto does not mirror the probe's next-action:* veto (ga-473mkh).
+# Base: consolidated/engine-window-20261023 @ 8f1be0e2b3 (the live gc-1.1.1-engwin1023); ga-wtzrho's veto parity is already in it.
+#   Touches only cmd/gc/build_desired_state.go and cmd/gc/build_desired_state_test.go. No hunk overlaps ga-esorlre.6 (line ~3140, ~9752)
+#   or ga-h9xpwb (line ~1839): both still apply on top, with an offset.
+# CAUSE: poolDemandBeadVetoed has no next-action:* rule, and TestPoolDemandVetoMirrorsWorkerProbe only reads startswith("...") out of the
+#   probe, while ga-473mkh wrote the veto as test("^next-action:") -- so the mirror test stayed green while the engine kept counting a bead
+#   parked on a decision (bare next-action:mayor) as fresh demand that every dog probe refuses.
+# FIX: poolDemandNextActionVetoed (prefix next-action:, EXCEPT labels ending in constroi / corrige-gate / corrige, which are refino's
+#   "ready, <crew> builds it" routing and must keep counting) + the mirror test now parses test("^...") and the exception, both directions.
+# VALIDATED on the Hetzner node (go1.26.5 linux/arm64, -tags gms_pure_go: no ICU headers there; MBP was unreachable, rc 98), NOT on the mini:
+#   pre-fix code + new tests: TestDefaultScaleCheckCountsExcludesNextActionParkVeto and TestPoolDemandVetoMirrorsWorkerProbe FAIL (4 + 3 assertions);
+#   patched: both pass, every TestDefaultScaleCheck*/TestPoolDemand* passes, go vet ./cmd/gc clean, gofmt -l clean. Full ./cmd/gc NOT run.
+# Before the swap run:  go vet ./cmd/gc && go test ./cmd/gc -run 'TestDefaultScaleCheck|TestPoolDemand'
+# A failure there is a defect of this patch, not of the base: hand the bead back.
+
+diff --git a/cmd/gc/build_desired_state.go b/cmd/gc/build_desired_state.go
+index 4bf4150d1f..430417a919 100644
+--- a/cmd/gc/build_desired_state.go
++++ b/cmd/gc/build_desired_state.go
+@@ -1290,6 +1290,38 @@ var poolDemandVetoLabelPrefixes = []string{
+ // Unicode space right after "EPIC" is not a case this city produces.
+ var poolDemandEpicTitleRE = regexp.MustCompile(`(?i)^(?:EPIC|ÉPICO)[:\s]`)
+ 
++// poolDemandNextActionPrefix and poolDemandNextActionRoutingSuffixes mirror the
++// 6th veto class of poolDemandLabelFilterJQ (ga-473mkh), the jq
++//
++//	(test("^next-action:") and (test("(constroi|corrige-gate|corrige)$") | not))
++//
++// next-action:* is OVERLOADED: the original convention (the bead waits on a
++// decision or a dependency — bare next-action:mayor, next-action:athos+oracle)
++// is a real park and the probe refuses it; refino's newer
++// next-action:<crew>-constroi / -reconstroi / -corrige-gate / -corrige means the
++// OPPOSITE ("ready, <crew> builds it", ga-f7bek) and must stay countable. So
++// this is NOT a plain prefix veto and does not belong in
++// poolDemandVetoLabelPrefixes: a plain prefix would swing the error the other
++// way and stop waking a worker for work that is ready (ga-bxyawq).
++const poolDemandNextActionPrefix = "next-action:"
++
++var poolDemandNextActionRoutingSuffixes = []string{"constroi", "corrige-gate", "corrige"}
++
++// poolDemandNextActionVetoed reports whether one label is a next-action park
++// the probe refuses. The suffix test is an end-of-string match, like the jq's
++// "$": "-reconstroi" ends in "constroi" and is therefore routing, not a park.
++func poolDemandNextActionVetoed(label string) bool {
++	if !strings.HasPrefix(label, poolDemandNextActionPrefix) {
++		return false
++	}
++	for _, suffix := range poolDemandNextActionRoutingSuffixes {
++		if strings.HasSuffix(label, suffix) {
++			return false
++		}
++	}
++	return true
++}
++
+ // poolDemandBeadVetoed reports whether a bead carries a deliberate park/veto
+ // signal that must exclude it from default scale_check demand counting, even
+ // though it is otherwise ready, unassigned, and routed. It is the Go-side
+@@ -1302,6 +1334,10 @@ var poolDemandEpicTitleRE = regexp.MustCompile(`(?i)^(?:EPIC|ÉPICO)[:\s]`)
+ // issue_type epic (the probe passes --exclude-type=epic, and readyExcludeTypes
+ // does not list epic) and EPIC:/ÉPICO: titles.
+ //
++// next-action:* parks are mirrored by poolDemandNextActionVetoed (ga-bxyawq):
++// a bead waiting on a decision (bare next-action:mayor) is refused by every
++// worker probe, so counting it woke a session that found nothing.
++//
+ // NOT mirrored: moleculeLiveStepFilterShell, which drops a bead whose molecule
+ // already has an in-progress step. That needs a store query per bead, which a
+ // pure predicate cannot make; a bead in that state is still counted here.
+@@ -1335,6 +1371,9 @@ func poolDemandBeadVetoed(b beads.Bead, now time.Time) bool {
+ 				return true
+ 			}
+ 		}
++		if poolDemandNextActionVetoed(label) {
++			return true
++		}
+ 		if label == "pilot:held" {
+ 			hasBareHeld = true
+ 			continue
+diff --git a/cmd/gc/build_desired_state_test.go b/cmd/gc/build_desired_state_test.go
+index 66d8923214..5aaadca494 100644
+--- a/cmd/gc/build_desired_state_test.go
++++ b/cmd/gc/build_desired_state_test.go
+@@ -880,13 +880,55 @@ func TestDefaultScaleCheckCountsExcludesEpicTitledAndEpicTypedBeads(t *testing.T
+ 	}
+ }
+ 
++// ga-bxyawq: next-action:* is the probe's 6th veto class (ga-473mkh) and the
++// engine did not mirror it, so a bead parked on a decision (bare
++// next-action:mayor, next-action:athos+oracle) was refused by every worker probe
++// and still counted as fresh demand — the supervisor woke a session for it on
++// every tick. The same label carries the opposite meaning when it ends in
++// constroi / corrige-gate / corrige (refino: "ready, <crew> builds it"), and
++// those must keep counting. Red on pre-fix HEAD for the three park cases
++// (count 1, want 0); the routing and lookalike cases are green on both sides and
++// pin that the fix is not a plain prefix veto.
++func TestDefaultScaleCheckCountsExcludesNextActionParkVeto(t *testing.T) {
++	for _, tc := range []struct {
++		name  string
++		label string
++		want  int
++	}{
++		{"bare mayor park", "next-action:mayor", 0},
++		{"athos plus specialist park", "next-action:athos+oracle", 0},
++		{"athos decide park", "next-action:athos-decide", 0},
++		{"crew constroi is routing", "next-action:wa-crew-constroi", 1},
++		{"crew reconstroi is routing", "next-action:wa-crew-reconstroi", 1},
++		{"crew corrige-gate is routing", "next-action:wa-crew-corrige-gate", 1},
++		{"crew corrige is routing", "next-action:wa-crew-corrige", 1},
++		// The suffix must END the label, like the probe's "$": a label that only
++		// contains it somewhere is still a park.
++		{"constroi mid-label is a park", "next-action:constroi-later", 0},
++		// Anchored at the start: a label that merely mentions next-action is not one.
++		{"lookalike label", "story:next-action-mentioned", 1},
++		{"no next-action label", "area:infra", 1},
++	} {
++		got := scaleCheckCountForRoutedBead(t, beads.Bead{
++			Title:  "next-action parity",
++			Labels: []string{"ctx:ready", "exec:auto", tc.label},
++		})
++		if got != tc.want {
++			t.Errorf("%s (%q): defaultScaleCheckCounts = %d, want %d", tc.name, tc.label, got, tc.want)
++		}
++	}
++}
++
+ // ga-wtzrho: the class guard. "Keep in sync with poolDemandLabelFilterJQ" was
+ // a comment, and the comment is what let pilot:text-veto drift out for six
+ // days. This reads the veto surface out of the dog's REAL rendered work query
+ // (the pool-demand tier only: the assigned tiers above it deliberately use a
+ // narrower set) and requires poolDemandBeadVetoed to veto everything the probe
+-// vetoes. It is one-directional on purpose: the engine additionally vetoes the
+-// in-flight labels, which the probe does not need.
++// vetoes. It is one-directional on purpose for the plain vetoes: the engine
++// additionally vetoes the in-flight labels, which the probe does not need. The
++// one exception is the next-action routing suffixes (ga-bxyawq), which are
++// checked the other way round: the probe lets them through, so the engine must
++// not veto them.
+ //
+ // Not mirrored, and not checked here: moleculeLiveStepFilterShell (a bead whose
+ // molecule has an in-progress step). It needs a store query per bead, which a
+@@ -926,6 +968,33 @@ func TestPoolDemandVetoMirrorsWorkerProbe(t *testing.T) {
+ 		}
+ 	}
+ 
++	// ga-bxyawq: the probe also vetoes with test("^<prefix>") (ga-473mkh's
++	// next-action:*), a form the startswith(...) scan above cannot see — which is
++	// how the engine kept counting next-action parks while this test stayed
++	// green. Two directions, because the veto has an exception: refino's
++	// routing-not-blocking suffixes ("<crew> builds it") stay countable, and an
++	// engine that vetoed them too would stop waking a worker for ready work.
++	anchored := regexp.MustCompile(`test\("\^([^"]+)"\)`).FindAllStringSubmatch(probe, -1)
++	if len(anchored) == 0 {
++		t.Fatalf("no test(\"^...\") veto found in the pool-demand probe (the next-action:* veto is gone or its shape changed; update this mirror): %q", probe)
++	}
++	for _, m := range anchored {
++		if !poolDemandBeadVetoed(beads.Bead{Labels: []string{m[1] + "parity-slug"}}, now) {
++			t.Errorf("the dog probe vetoes label prefix %q (test(\"^...\")) but the engine's scale_check would still count it", m[1])
++		}
++	}
++	exempt := regexp.MustCompile(`test\("\^([^"]+)"\) and \(test\("\(([^"]+)\)\$"\) \| not\)`).FindAllStringSubmatch(probe, -1)
++	if len(exempt) == 0 {
++		t.Fatalf("no `test(\"^<prefix>\") and (test(\"(<suffixes>)$\") | not)` found in the pool-demand probe (the next-action routing exception changed shape; update this mirror): %q", probe)
++	}
++	for _, m := range exempt {
++		for _, suffix := range strings.Split(m[2], "|") {
++			if poolDemandBeadVetoed(beads.Bead{Labels: []string{m[1] + "parity-crew-" + suffix}}, now) {
++				t.Errorf("the dog probe lets %q%s through (routing, not a park) but the engine's scale_check would veto it and stop waking a worker", m[1]+"parity-crew-", suffix)
++			}
++		}
++	}
++
+ 	if strings.Contains(probe, "--exclude-type=epic") && !poolDemandBeadVetoed(beads.Bead{Type: "epic"}, now) {
+ 		t.Error("the dog probe passes --exclude-type=epic but the engine's scale_check would still count an epic")
+ 	}
