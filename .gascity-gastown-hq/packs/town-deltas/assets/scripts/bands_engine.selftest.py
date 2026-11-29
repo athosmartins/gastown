@@ -141,6 +141,25 @@ class Episode(unittest.TestCase):
         self.assertEqual(([e["ev"] for e in ev], st["episode"], len(st["history"])), (["recover"], None, 1))
         self.assertEqual(st["excluded"][0][1], 4000.0, "the excluded range ends where the recovery began")
 
+    def test_a_drop_after_a_quiet_run_longer_than_recover_after_h_is_a_new_episode_not_a_repeat_of_the_old_one(self):
+        # ga-85l5sa9: a metric with a window nobody evaluates (22-07 h silence + a stale block) reaches the next evaluation with the old episode still open
+        st, _, _ = bands.step(bands.new_state(), self.dec(3), 1000.0, self.m, "g")
+        old = st["episode"]["id"]
+        st, _, _ = bands.step(st, self.dec(0), 2000.0, self.m, "g")   # ok_since 2000: the run in band 0 starts, and then nobody evaluates for 12 h
+        st, ev, owed = bands.step(st, self.dec(3), 2000.0 + 12 * H, self.m, "g")
+        self.assertEqual(([e["ev"] for e in ev], owed), (["recover", "open"], [3]), "the old one closes, the new drop opens and is owed: it is not swallowed")
+        self.assertNotEqual(st["episode"]["id"], old)
+        self.assertEqual(([h["id"] for h in st["history"]], st["history"][0]["closed"], st["episode"]["suppressed"]), ([old], 2000.0 + 12 * H, 0))
+        self.assertEqual([(r[1], r[2] == old) for r in st["excluded"]], [(2000.0, True), (None, False)], "the old range ends where the quiet run began, the new one is open")
+
+    def test_a_drop_inside_the_quiet_run_is_still_the_same_episode_and_the_boundary_is_recover_after_h(self):
+        st, _, _ = bands.step(bands.new_state(), self.dec(3), 1000.0, self.m, "g")
+        st, _, _ = bands.step(bands.mark_done(st, 3, 1500.0, "delivered"), self.dec(0), 2000.0, self.m, "g")   # the 3 was delivered: only the repeat is in question
+        st1, ev1, owed1 = bands.step(st, self.dec(3), 2000.0 + 3 * H - 1, self.m, "g")   # 1 s short of recover_after_h (3 h): a relapse of the same episode
+        self.assertEqual(([e["ev"] for e in ev1], owed1, st1["episode"]["suppressed"], st1["episode"]["ok_since"]), ([], [], 1, None))
+        st2, ev2, _ = bands.step(st, self.dec(3), 2000.0 + 3 * H, self.m, "g")   # exactly recover_after_h: the same boundary band 0 uses to close
+        self.assertEqual([e["ev"] for e in ev2], ["recover", "open"])
+
 
 class Disk(unittest.TestCase):
     def test_state_absent_corrupt_and_unreadable_are_three_different_answers(self):

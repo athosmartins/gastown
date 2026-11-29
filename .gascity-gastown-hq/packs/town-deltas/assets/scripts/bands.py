@@ -545,12 +545,40 @@ def _settle(st, m, now):
     return owed[-1:]
 
 
+def _recovered(ep, now, m):
+    """True when recover_after_h has passed since the episode's ok_since, the first band-0 evaluation of the quiet run that no band has interrupted since.
+    It does NOT prove the series stayed in band all that time: only evaluations see it, and a window nobody evaluates (the 22-07 h silence) leaves a gap.
+    That is accepted on purpose: the first quiet evaluation and the time that has passed since are what is known, and the alternative (an episode that
+    stays open for ever across the night, swallowing the next drop as a repeat) is the bug ga-85l5sa9 fixed."""
+    # vazio (ok_since None: no band-0 run in progress) → False, the episode stays open; falhou → a non-number ok_since cannot come out of a state that passed _valid_state
+    return ep["ok_since"] is not None and now - ep["ok_since"] >= m["recover_after_h"] * 3600.0
+
+
+def _close(st, ep, m, now, events):
+    """Closes the open episode `ep` of `st` (in place, `st` is the caller's copy): what was still owed is never delivered, its excluded range ends where the recovery began."""
+    lost = _settle(st, m, now)   # still owed at the close: never delivered (the silence held it, or its mail kept failing)
+    for r in st["excluded"]:
+        if r[2] == ep["id"] and r[1] is None:
+            r[1] = ep["ok_since"]
+    st["history"].append({"id": ep["id"], "opened": ep["opened"], "closed": now, "band_max": ep["band_max"], "rules": ep["rules"],
+                          "bead": ep["bead"], "dismissed": False, "undelivered": lost})
+    st["history"] = st["history"][-HISTORY_KEEP:]
+    st["episode"] = None
+    events.append({"ev": "recover", "episode": ep["id"], "band_max": ep["band_max"], "undelivered": lost})
+
+
 def step(state, dec, now, m, name):
-    """One evaluation of the episode machine. Never mutates `state`. Returns (state, events, owed_bands)."""
+    """One evaluation of the episode machine. Never mutates `state`. Returns (state, events, owed_bands).
+    An episode closes on an evaluation that finds band 0 `recover_after_h` after its ok_since, OR on one that finds a band again after that
+    long a quiet run: a metric with a window nobody evaluates (the 22-07 h silence, a stale block) can reach the next evaluation with the
+    episode still open and its clock long past, and a new drop then is a new episode, not a repeat of the old one (ga-85l5sa9)."""
     st = copy.deepcopy(state)
     events = []
     ep, band = st["episode"], dec["band"]
     if band > 0:
+        if ep is not None and _recovered(ep, now, m):
+            _close(st, ep, m, now, events)
+            ep = None
         if ep is None:
             taken = {h["id"] for h in st["history"]} | {r[2] for r in st["excluded"]}
             ep = st["episode"] = {"id": _episode_id(name, now, taken), "opened": now, "band_max": band, "rules": list(dec["rules"]),
@@ -568,16 +596,8 @@ def step(state, dec, now, m, name):
     elif ep is not None:
         if ep["ok_since"] is None:
             ep["ok_since"] = now
-        if now - ep["ok_since"] >= m["recover_after_h"] * 3600.0:
-            lost = _settle(st, m, now)   # still owed at the close: never delivered (the silence held it, or its mail kept failing)
-            for r in st["excluded"]:
-                if r[2] == ep["id"] and r[1] is None:
-                    r[1] = ep["ok_since"]
-            st["history"].append({"id": ep["id"], "opened": ep["opened"], "closed": now, "band_max": ep["band_max"], "rules": ep["rules"],
-                                  "bead": ep["bead"], "dismissed": False, "undelivered": lost})
-            st["history"] = st["history"][-HISTORY_KEEP:]
-            st["episode"] = None
-            events.append({"ev": "recover", "episode": ep["id"], "band_max": ep["band_max"], "undelivered": lost})
+        if _recovered(ep, now, m):
+            _close(st, ep, m, now, events)
     horizon = now - m["baseline_days"] * 86400.0
     st["excluded"] = [r for r in st["excluded"] if r[1] is None or r[1] >= horizon]
     return st, events, _settle(st, m, now)
@@ -1543,7 +1563,7 @@ def _ep_bead(ep):
 def status_lines(city, cfg, now):
     """(lines, rc): rc 2 when a metric's state could not be read — that is "não medido", never "em faixa". This command reads the STATE and does
     not judge the series, so "no open episode" is all it can say: a metric never stored, still learning, with its collector stopped or quiet
-    gives the same state, and none of them is "in band" until `tick --dry-run` judges the series."""
+    gives the same state, and none of them is "in band" until the metric's driver (`tick --dry-run`, or its watcher's --dry-run) judges the series."""
     out, rc = [], 0
     for name, m in sorted(cfg["metrics"].items()):
         st, sstat = read_state(state_path(city, name))
@@ -1555,8 +1575,9 @@ def status_lines(city, cfg, now):
         tail = "; dispensas: %d (faixa +%d%%)" % (len(recent), round(widen_of(st, m, now) * 100)) if recent else ""
         ep = st["episode"]
         if ep is None:
-            out.append("%s: %s (modo %s) — este comando não julga a série, então isto não quer dizer «em faixa» (para julgar sem gravar: tick --dry-run --metric %s)%s" % (
-                name, "sem estado gravado: nenhuma rodada gravou algo" if sstat == "absent" else "sem episódio aberto", m["mode"], name, tail))
+            how = ("tick --dry-run --metric %s" % name) if m["driver"] == "tick" else "o vigia da métrica: gate-throughput-meter.py --dry-run"   # `tick` skips a metric a watcher measures
+            out.append("%s: %s (modo %s) — este comando não julga a série, então isto não quer dizer «em faixa» (para julgar sem gravar: %s)%s" % (
+                name, "sem estado gravado: nenhuma rodada gravou algo" if sstat == "absent" else "sem episódio aberto", m["mode"], how, tail))
         else:
             out.append("%s: episódio %s aberto em %s, faixa máxima %dσ (%s); entregues: %s; diagnóstico: %s; bead: %s; repetições suprimidas: %d%s" % (
                 name, ep["id"], _when(ep["opened"]), ep["band_max"], "+".join(ep["rules"]) or "-", ", ".join("%sσ" % b for b in sorted(ep["mailed"])) or "nenhuma",

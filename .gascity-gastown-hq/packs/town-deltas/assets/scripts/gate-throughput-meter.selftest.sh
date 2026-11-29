@@ -320,7 +320,7 @@ OUT="$(meter)"; RC=$?; kill "$LP" 2>/dev/null; wait "$LP" 2>/dev/null
 # T24 --report prints the band line and stays read-only (no bands dir, no lock, no mail), and says the 8/h line is a reference; --dry-run decides and sends nothing
 newband t24; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"
 OUT="$(meter --report)"
-echo "$OUT" | grep -q 'FAIXA 3σ' && echo "$OUT" | grep -q 'meta (referência, não dispara alarme) ALARM: ' && [ ! -e "$C/.gc/state/bands" ] && [ ! -e "$C/.gc/logs/gate-throughput-meter.log" ] && [ "$(mails)" = 0 ] && ok || bad "T24 --report: state=$(ls "$C/.gc" 2>&1) out=$OUT"
+echo "$OUT" | grep -q 'FAIXA 3σ' && echo "$OUT" | grep -q 'meta (referência, não dispara alarme) abaixo da meta: ' && [ ! -e "$C/.gc/state/bands" ] && [ ! -e "$C/.gc/logs/gate-throughput-meter.log" ] && [ "$(mails)" = 0 ] && ok || bad "T24 --report: state=$(ls "$C/.gc" 2>&1) out=$OUT"
 OUT="$(meter --dry-run)"
 echo "$OUT" | grep -q 'FAIXA 3σ' && [ "$(mails)" = 0 ] && [ "$(calls "$FAKE_CLAUDE_LOG")" = 0 ] && [ ! -e "$C/.gc/state/bands/gate_throughput.json" ] && ok || bad "T24b --dry-run: mails=$(mails) out=$OUT"
 newband t24c; genband "$C" 5 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"
@@ -383,6 +383,12 @@ newband t30; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"; mkdir -p "$C
 OUT="$(meter)"
 echo "$OUT" | grep -q 'WARN: estado das faixas ilegível' && echo "$OUT" | grep -q 'FAIXA indisponível (unreadable' && echo "$OUT" | grep -q 'ALARM: ' && [ "$(oldmails)" = 1 ] && ok || bad "T30 unreadable bands state: mails=$(mails) out=$OUT"
 
+# T30b the other half of T30: a bands state that is corrupt JSON (not a directory) is NOT unreadable: the bands keep the evidence beside it, restart from zero, JUDGE (3σ: one mail, no fixed-rule mail) and say so
+newband t30b; genband "$C" 15 3 "2:5:0"; focus "$C" 0 "$((NOW-60))"; mkdir -p "$C/.gc/state/bands"; printf '{not json' > "$C/.gc/state/bands/gate_throughput.json"
+OUT="$(meter)"; RC=$?
+echo "$OUT" | grep -q 'WARN: estado das faixas corrompido' && echo "$OUT" | grep -q 'recomecei do zero' && echo "$OUT" | grep -q 'FAIXA 3σ \[WE1' && [ "$RC" = 0 ] && [ "$(mails)" = 1 ] && [ "$(oldmails)" = 0 ] && ok || bad "T30b corrupt bands state: rc=$RC mails=$(mails) out=$OUT"
+[ "$(cat "$C/.gc/state/bands/gate_throughput.json.corrupt-$NOW" 2>/dev/null)" = '{not json' ] && python3 -c "import json,sys;json.load(open(sys.argv[1]))" "$C/.gc/state/bands/gate_throughput.json" 2>/dev/null && ok || bad "T30b the corrupt file must be kept as evidence and a valid state written in its place: $(ls "$C/.gc/state/bands")"
+
 # T33 the bands' state cannot be written once they judged (the lock file is takeable, the directory is read-only): rc 1, NO action and NO fixed-rule mail on top, the stance of the old
 # meter with an unwritable state of its own (skipped as root, where nothing is read-only)
 if [ "$(id -u)" != 0 ]; then
@@ -426,6 +432,38 @@ print([(datetime.datetime.fromtimestamp(t, m.BRT).strftime("%d %H"), n) for t, n
 PY
 )"
 [ "$S" = "[('13 13', 0), ('13 16', 0), ('13 19', 0), ('13 22', 0), ('14 10', 2), ('14 13', 2)]" ] && ok || bad "T32 block edges and coverage: $S"
+
+# T34 a timeline ACROSS THE NIGHT (ga-85l5sa9 gate-fix): the meter does not evaluate 22-07 h, and the 07-10 block is stale until 10:00, so an episode that the 10-13 block opened and the evenings
+# found in band 0 reaches the next morning with its recovery clock (6 h) long past and never having been closed. A NEW 3σ at 10:05 is a new episode: it must be mailed again, not swallowed
+# as a repeat of the old one ("nada novo a entregar").
+t34_at() { TZ=UTC python3 -c 'import datetime,sys;print(int(datetime.datetime(2026,11,int(sys.argv[1]),int(sys.argv[2]),int(sys.argv[3]),0,tzinfo=datetime.timezone(datetime.timedelta(hours=-3))).timestamp()))' "$1" "$2" "$3"; }
+T34_A="$(t34_at 14 13 10)"; T34_B="$(t34_at 14 16 10)"; T34_C="$(t34_at 14 21 50)"; T34_D="$(t34_at 15 10 5)"
+NOW_SAVE="$NOW"; NOW="$T34_D"   # the log ends at the last run; the drops are EXACT counts, in hours before it: 14/11 10-13 h (21-24 h ago) and 15/11 07-10 h (0-3 h ago)
+newband t34; genband "$C" 16 3 "21:24.1:0" "0:3.1:0"; NOW="$NOW_SAVE"
+t34_run() { focus "$C" 0 "$(($1-60))"; python3 -I "$M" --city "$C" --now "$1" 2>&1; }
+OUT1="$(t34_run "$T34_A")"; RC1=$?; M1="$(mails)"
+OUT2="$(t34_run "$T34_B")"; M2="$(mails)"
+OUT3="$(t34_run "$T34_C")"; M3="$(mails)"
+OUT4="$(t34_run "$T34_D")"; RC4=$?; M4="$(mails)"
+echo "$OUT1" | grep -q 'FAIXA 3σ' && [ "$RC1" = 0 ] && [ "$M1" = 1 ] && ok || bad "T34 13:10: the first drop opens the episode and is mailed: rc=$RC1 mails=$M1 out=$OUT1"
+echo "$OUT2" | grep -q 'FAIXA ok' && echo "$OUT3" | grep -q 'FAIXA ok' && [ "$M2" = 1 ] && [ "$M3" = 1 ] && ok || bad "T34 16:10 and 21:50: back in band, nothing new (the 6 h of recovery would only close at 22:10, inside the silence): mails=$M2/$M3 out=$OUT2 / $OUT3"
+echo "$OUT4" | grep -q 'FAIXA 3σ' && ! echo "$OUT4" | grep -q 'nada novo a entregar' && [ "$RC4" = 0 ] && [ "$M4" = 2 ] && [ "$(oldmails)" = 0 ] && ok || bad "T34 next day 10:05: a NEW 3σ after the overnight gap is a new episode and is mailed (2nd mail), not swallowed: rc=$RC4 mails=$M4 out=$OUT4"
+python3 - "$C/.gc/state/bands/ledger.jsonl" <<'PY' && ok || bad "T34 the ledger must record the old episode's recovery before the second open: $(cat "$C/.gc/state/bands/ledger.jsonl" 2>/dev/null)"
+import json, sys
+evs = [json.loads(l)["ev"] for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+opens = [i for i, e in enumerate(evs) if e == "open"]
+sys.exit(0 if len(opens) == 2 and "recover" in evs[opens[0]:opens[1]] else 1)
+PY
+
+# T35 the shipped bands.yaml: the newest CLOSED block is up to block_hours old, so fresh_for_h shorter than a block would make the series read "stale" (nothing judged, nothing said) for part of every block
+S="$(python3 -I - "$HERE/bands.py" "$HERE/bands.yaml" <<'PY'
+import importlib.util, sys
+s = importlib.util.spec_from_file_location("b", sys.argv[1]); b = importlib.util.module_from_spec(s); s.loader.exec_module(b)
+m = b.parse_config_text(open(sys.argv[2], encoding="utf-8").read())["metrics"]["gate_throughput"]
+print(m["driver"], m["fresh_for_h"] >= m["block_hours"], m["min_baseline_points"] + m["test_points"])
+PY
+)"
+[ "$S" = "meter True 28" ] && ok || bad "T35 shipped gate_throughput: driver, fresh_for_h >= block_hours, blocks needed before it judges (20 + 8 held out = 28, the runbook says so): $S"
 
 echo "gate-throughput-meter.selftest: $PASS ok, $FAIL failed"
 [ "$FAIL" = 0 ]

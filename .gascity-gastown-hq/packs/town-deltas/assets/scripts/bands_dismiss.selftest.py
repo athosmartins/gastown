@@ -462,8 +462,9 @@ class StatusAndCli(unittest.TestCase):
         # a metric that was never measured (no state at all) and, a state with no episode (a collector that stopped, a metric still learning): same honest line
         rc, out = self.status(NOW + 72 * H)
         self.assertEqual(rc, 0)
-        for needle in ("sem estado gravado", "não julga a série", "tick --dry-run"):
-            self.assertIn(needle, out)
+        for needle in ("sem estado gravado", "não julga a série", "gate-throughput-meter.py --dry-run"):
+            self.assertIn(needle, out)   # `gate` is a meter-driven metric here: `tick` skips it, so the hint must name its watcher
+        self.assertNotIn("tick --dry-run", out)
         self.assertNotIn("em faixa —", out)
         self.write_state()
         rc, out = self.status(NOW + 72 * H)

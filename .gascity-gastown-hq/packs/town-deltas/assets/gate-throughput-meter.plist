@@ -8,7 +8,8 @@
        1σ only logs, 2σ mails the Mayor once with the diagnosis of a read-only agent, 3σ also opens a bead parked for the Mayor; nothing repeats
        and no band interrupts 22-07 h (a blind meter still mails after an hour). The 8/h target stays a REFERENCE (mail text, report mode, morning report), not the trigger. The old fixed
        rule (under 8/h over 3 h → ONE mail with the hourly counts, the 24 h average and the probable cause, repeated every 6 h) decides ONLY
-       when the bands could not judge the run: off, shadow, unreadable, crashed or still learning (alarm-bands.md, "O piloto do gate").
+       when the bands could not judge the run: off, shadow, unreadable, crashed or still learning (28 blocks, about 6 days of log; alarm-bands.md, "O piloto do gate").
+       The metric is mode: live, so the bands decide as soon as this tree reaches the mini and the base is there; the brake is GTM_BANDS=shadow below.
        Silence = healthy. One run reads the ~16 MB log in about 0.5 s of CPU, far under the 10 min interval, and a flock keeps a second
        instance out; a 2σ/3σ run also calls the diagnosis agent (up to 10 min). Its own log: .gc/logs/gate-throughput-meter.log -->
   <key>ProgramArguments</key><array>

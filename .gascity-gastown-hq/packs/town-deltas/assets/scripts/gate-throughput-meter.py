@@ -30,9 +30,12 @@ judged by bands.py (metric gate_throughput of bands.yaml) against its OWN last 1
 1σ only logs, 2σ mails the Mayor once with the diagnosis of a read-only agent, 3σ also opens a bead parked for the Mayor; nothing repeats and no band
 interrupts 22-07 h (a meter gone blind still mails after an hour, see Three states). The 8/h target stays a REFERENCE (the mail text, --report, the morning report), never the trigger of a repeat.
 The fixed rule decides ONLY when the bands could not JUDGE this run: off (GTM_BANDS=0), shadow (they only count what they would have done), unavailable
-(bands.py or bands.yaml unreadable, or the bands crashed: a WARN says why), still learning (fewer than min_baseline_points blocks of history), or a series
-or state they cannot read. Once they judged, they own the run: silence, a busy lock and a series with nothing new end it with rc 0 and no fixed-rule mail;
-a band whose delivery failed ends it with rc 1 and is retried by the next run, still with no fixed-rule mail (that would be the repeat this removes).
+(bands.py or bands.yaml unreadable, or the bands crashed: a WARN says why), still learning (fewer than min_baseline_points + test_points = 28 blocks, about 6 days of log), or a series
+or state they cannot read. Once the bands OWN the run, the fixed rule does not speak: that covers a run they judged and also silence (22-07 h), a busy lock
+and a series with nothing new yet (rc 0, no fixed-rule mail: those runs judge nothing, they only keep the fixed rule from repeating); a band whose delivery
+failed ends it with rc 1 and is retried by the next run, still with no fixed-rule mail (that would be the repeat this removes).
+An episode the bands opened outlives such runs (the night, the 07-10 wait): if the series is back in band for the whole recovery time it is closed by the
+NEXT drop, which then opens a NEW episode and is mailed again (ga-85l5sa9); it is never swallowed as a repeat of the old one.
 The 19-22 block closes at 22:00, when the silence begins: it joins the series (and counts for the next blocks) but is not judged alone.
 
 ## Three states
@@ -477,7 +480,8 @@ def run(city, now, dry, report):
         ev["n"], hours, fmt(ev["rate"]), "/".join(str(c) for c in ev["per_hour"]), avg24, qtext)
     if report:
         owned = run_bands(city, now, runs, first, True, True) is not None   # the bands own the gate's alarm: the 8/h line below is a reference, it triggers nothing
-        print("%s%s: %s | %s" % ("meta (referência, não dispara alarme) " if owned else "", ev["state"].upper(), summary, cause[1]))
+        label = ("abaixo da meta" if ev["state"] == "alarm" else "na meta") if owned else ev["state"].upper()   # the bands own the alarm: ALARM would read as a trigger that does not exist
+        print("%s%s: %s | %s" % ("meta (referência, não dispara alarme) " if owned else "", label, summary, cause[1]))
         return 0
 
     banded = run_bands(city, now, runs, first, dry, False)
