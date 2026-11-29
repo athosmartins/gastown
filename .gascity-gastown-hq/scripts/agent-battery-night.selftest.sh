@@ -415,7 +415,7 @@ PYOUT="$(python3 -I -B -c "$PYU" "$TOOL" "$W" 2>&1)"
 while IFS= read -r l; do case "$l" in "ok   "*) echo "$l" ;; FAIL*) bad "${l#FAIL }" ;; esac; done < <(printf '%s\n' "$PYOUT")
 check "em processo: o bloco chegou ao fim sem falha (última linha)" "$(printf '%s\n' "$PYOUT" | tail -n 1)" "DONE 0"
 
-# EQUIVALENT 995ae55f46: `else 0` -> `else 1` no aviso de amostra pequena do render: o valor so alimenta `< 10`, e 0 e 1 estao abaixo de 10 (medidas que nao e inteiro conta como pequena dos dois jeitos; 962 renders, 21 formas de medidas x 1-3 papeis x noite e merge, 0 divergencias em python 3.12 e 3.9; o controle com o valor 99 diverge em 476)
+# EQUIVALENT 8380881447: `else 0` -> `else 1` no aviso de amostra pequena do render: o valor so alimenta `< 10`, e 0 e 1 estao abaixo de 10 (medidas que nao e inteiro conta como pequena dos dois jeitos; 962 renders, 21 formas de medidas x 1-3 papeis x noite e merge, 0 divergencias em python 3.12 e 3.9; o controle com o valor 99 diverge em 476)
 
 [ "$FAILS" -eq 0 ] && echo "TUDO OK" || echo "$FAILS falha(s)"
 [ "$FAILS" -eq 0 ]
