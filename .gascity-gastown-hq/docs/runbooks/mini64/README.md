@@ -12,6 +12,11 @@ Runbooks da migração da cidade para o Mac mini M5 Pro 64 GB / 1 TB (programa g
 |---|---|---|
 | `README.md` | este índice | .1 |
 | `01-inventario.md` | o que o Assistente de Migração NÃO leva sozinho (TCC, CLT/python, driver WCH.CN, ssh, LaunchAgents/Daemons, Keychain, contas Claude, Drive...) e o checklist «o que refazer à mão no mini novo». **Gerado** pelo script abaixo, no mini atual; só existe aqui depois da primeira rodada lá | .1 |
+| `02-espera-e-camadas.md` | chave de espera (`espera.sh`) e ordem de carga em camadas (`carregar-camada.sh`) | .2 |
+| `03-go-nogo.md` | o SIM/NÃO da noite (`go-nogo.sh`) e o prazo 04:30 | .3 |
+| `04-aposentar.md` | aposentar o mini 16 sem volta acidental (`aposentar-servidor.sh`) | .4 |
+| `05-pre-carga.md` | pré-carga diurna no dia da chegada (01/12): Assistente com rede isolada, espera ligada, permissões e logins, o que é mão do Athos | .5 |
+| `06-corte.md` | a noite do corte: aposentar, celulares, delta, camadas, go/no-go, rollback, checklist dos celulares | .6 |
 | `.gitignore` | ignora `.inventario-work.*/`, a pasta de trabalho que sobra se o gerador for morto à força (o corpo ali ainda não passou pela varredura de segredo) | .1 |
 | `../../../scripts/mini64/inventario.sh` | o gerador: SÓ LEITURA, sai 0 em menos de 2 min, escreve apenas `01-inventario.md` | .1 |
 | `../../../scripts/mini64/inventario.selftest.sh` | o teste do gerador (HOME, cidade e PATH falsos; segredos plantados; matriz de falhas) | .1 |
@@ -22,7 +27,7 @@ No mini atual, na pasta da cidade (`~/gt/.gascity-gastown-hq`): `bash scripts/mi
 
 - Rode no Terminal do usuário (sessão Aqua). Dentro do tmux do gc o launchd costuma ser a sessão Background, onde Keychain e TCC respondem diferente; o doc registra a sessão na seção 1 para quem ler saber qual foi.
 - Não usa sudo, rede nem `-w`/`-g` no `security`; o doc é varrido por padrões de segredo antes de gravar (o cabeçalho conta quantas linhas foram suprimidas). Mesmo assim ele traz nomes, e-mails das contas Claude, IP e MAC da máquina e os comentários do `authorized_keys`: identificam, não são segredo; leia o doc antes de comitar.
-- Rode de novo em D-3 (pré-carga) e na noite D0, antes do corte: o `git diff` do doc mostra o que mudou.
+- Rode de novo na véspera e no dia da chegada (pré-carga; era D-3 até a decisão do Athos de 29/11, ver `05-pre-carga.md`) e na noite do corte: o `git diff` do doc mostra o que mudou.
 - Quem completa o que ficou «não apurado» por falta de Acesso Total ao Disco ou de sudo é o Athos, no Terminal dele.
 
 ## Como ler o inventário
@@ -37,8 +42,8 @@ No mini atual, na pasta da cidade (`~/gt/.gascity-gastown-hq`): `bash scripts/mi
 | .2 | chave de espera de migração + ordem de carga em camadas | ga-ke5w2ie.2 |
 | .3 | verificação de go/no-go + prazo 04:30 | ga-ke5w2ie.3 |
 | .4 | desligar o servidor antigo sem volta acidental | ga-ke5w2ie.4 |
-| .5 | pré-carga diurna D-3 | ga-ke5w2ie.5 |
-| .6 | noite de corte D0 | ga-ke5w2ie.6 |
+| .5 | pré-carga diurna (dia da chegada, 01/12; era D-3) | ga-ke5w2ie.5 |
+| .6 | noite de corte (01→02/12; era sáb→dom) | ga-ke5w2ie.6 |
 | .7 | limites para 64 GB/1 TB em D+1 | ga-ke5w2ie.7 |
 | .8 | papel do mini 16 no setup | ga-ke5w2ie.8 |
 | .9 | Hetzner: casa nova para cada job | ga-ke5w2ie.9 |

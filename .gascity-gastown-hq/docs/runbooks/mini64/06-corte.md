@@ -1,0 +1,148 @@
+# Mini 64: noite do corte · runbook
+
+## Contents
+
+• Calendário e premissas · Linha do tempo · 1. Antes das 00:00 · 2. Aposentar o antigo · 3. Celulares e nomes (Athos)
+• 4. Delta · 5. Camadas 0 a 4 · 6. Go/no-go e envios · 7. Rollback · 8. Até as 07:00 e D+1 · Celulares: checklist · FALTA
+
+Fatia .6 do programa ga-ke5w2ie (bead ga-ke5w2ie.6). Quem conduz é o Mayor; os comandos são os das fatias .2 (`02-espera-e-camadas.md`), .3 (`03-go-nogo.md`) e .4 (`04-aposentar.md`). A pré-carga é o `05-pre-carga.md`. «Antigo» = mini 16 (M4, `Athoss-Mac-mini`); «novo» = mini 64.
+
+## Calendário e premissas
+
+- Plano original (grill 25/11): corte na noite de sábado→domingo, três dias depois da pré-carga. **Decisão do Athos em 29/11:** primeira madrugada possível. Corte na **madrugada ter→qua 01→02/12**, se a conferência de fim de dia de `05-pre-carga.md` fechou; senão na seguinte (e na 02→03 se o Athos escolher a opção 1 da «Decisão pendente» de `05`).
+- Regras que não mudam: WhatsApp fora só entre 00:00 e 07:00; **sem GO às 04:30 vale NO-GO** (`03`); o rollback real só existe até o 1º envio ou escrita no novo.
+- Celulares: **decisão do grill de 25/11 (ga-ke5w2ie): os 8 celulares vão para o mini 64 por USB direto**; o hub o Athos já tem (comentário de 29/11 em ga-ke5w2ie.6). O que muda de máquina são os cabos dos hubs, não os celulares.
+- Antes de começar: a conferência de fim de dia da pré-carga comentada em ga-ke5w2ie.5 e o cabo Thunderbolt entre os dois minis ainda ligado (é por ele que passa o delta).
+
+## Linha do tempo
+
+Horários são metas; os pontos de decisão são os que mandam.
+
+| hora | quem | passo | sai quando |
+|---|---|---|---|
+| 23:00–00:00 | (sozinho) | reboot noturno do antigo (e do novo, se o LaunchDaemon migrou) | os dois de pé depois do reboot ou com SKIP no log |
+| 00:00 | Mayor | 2. aposentar o antigo | `conferir` rc 0 ou 6 |
+| 00:10 | **Athos** | 3. cabos dos hubs e nomes | `adb devices` = 8 `device` no novo |
+| 00:20 | Mayor | 4. parar o Dolt do antigo e delta | delta conferido |
+| 01:00 | Mayor | 5. camadas 0 a 4 | go de cada camada |
+| até 04:30 | Mayor | 6. go/no-go | GO; senão 7. rollback |
+| depois do GO | Mayor | 6. camada 5 (envios), espera desligada | `go-nogo.sh --espera desligada` = GO |
+| 07:00 | — | WhatsApp no ar | 8. |
+
+## 1. Antes das 00:00
+
+- **Reboot noturno.** `com.gascity.nightly-reboot` (root, 23:00) drena a cidade e reinicia por volta de 23:40, com teto até ~00:30 (`scripts/nightly-reboot.sh`, `DRAIN_REBOOT_AT` e `DRAIN_MAX_SECS`). Não comece o passo 2 com o antigo drenando: `sysctl kern.boottime` mostra o boot de hoje, ou o log `.gc/logs/nightly-reboot*.log` diz SKIP. No novo, se `ls /Library/LaunchDaemons` mostrou o mesmo plist na pré-carga, a mesma regra vale (com a espera ligada o reboot do novo é inofensivo; o problema é ele cair no meio do passo 5).
+- No novo: `bash scripts/mini64/espera.sh status` = `ligada`; `GONOGO_PRAZO=04:30 bash scripts/mini64/go-nogo.sh` com `disco`, `swap`, `espera` e `envio` em `[OK]`.
+- No antigo: `bash scripts/mini64/aposentar-servidor.sh plano | less`, lendo FICAM RODANDO (`04`).
+- Comentar em ga-ke5w2ie.6: hora de início, os dois `kern.boottime`, a saída curta do status.
+
+## 2. Aposentar o antigo
+
+No antigo, nesta ordem (`04`, «Passo a passo da noite do corte»):
+
+```bash
+cd ~/gt/.gascity-gastown-hq
+bash scripts/mini64/aposentar-servidor.sh aplicar    # envios → cloudflared → backups → reboot-noturno
+bash scripts/mini64/aposentar-servidor.sh conferir   # rc 0, ou 6 = só faltam os passos com sudo
+launchctl list | grep -E 'central-sender|campaign|voicebot'   # nada
+```
+
+- O rc 6 é esperado: o reboot noturno é LaunchDaemon de root e o Athos não roda sudo. Resíduo aceito: o antigo segue reiniciando às 23:00 com envios, túnel e backups desabilitados (o `disable` sobrevive ao reboot), e o `conferir` depois de um reboot diz se algo voltou.
+- **Motor do antigo.** Decisão do Mayor em 26/11 (comentários de ga-ke5w2ie.4 e .8): o motor (supervisor, pilot, despachante do gate, guardas) também se aposenta, porque dois motores sobre os mesmos pools dão despacho em dobro. O `aposentar-camadas.tsv` ainda não tem essas linhas: FALTA (ver o fim). Até lá, o motor do antigo tem de estar parado e desabilitado **antes** da camada 1 do novo, com o mesmo par do script (`launchctl disable gui/$(id -u)/<rótulo>` e `launchctl bootout gui/$(id -u)/<rótulo>`) para `com.gascity.supervisor`, `com.gascity.pilot` e `com.gascity.quality-gate-dispatcher` (os rótulos que o `go-nogo.sh` confere), conferido com `launchctl list <rótulo>`.
+- Não mexer na Wi-Fi nem na chave AWS do antigo esta noite (`04`, passos manuais 3 e 4: decisão aberta, não bloqueia o corte).
+
+## 3. Celulares e nomes (Athos)
+
+O único passo da noite com as mãos do Athos (~15 min); depois ele pode dormir.
+
+1. Mudar para o novo, **na mesma posição**, os cabos que saem do antigo (`lib/usb_porta_religa.py` do WA, `PORTAS_MINI`): traseira 1 = hub4; traseira 2 = switch KVM; traseira 3 = hub7 (placas de som); frente 4 = hub10 (celulares). Os celulares e os cabos deles não saem do hub.
+2. O Mayor, no novo: `adb devices -l` até os 8 seriais da checklist abaixo em `device`. Algum em `unauthorized`: o Athos toca «Permitir» na tela daquele celular (só acontece se o `~/.android/adbkey` não migrou). `ls /dev/cu.*` deve mostrar as portas `cu.usbmodem*` de `01-inventario.md` §4.
+3. Nomes (Ajustes ▸ Geral ▸ Compartilhamento ▸ Nome do host local): antigo → `Athoss-Mac-mini-16`; novo → `Athoss-Mac-mini` e Nome do computador «Athos’s Mac mini» (`01`, checklist 1). O admin-dashboard do WA reconhece a máquina por esse nome (`daemons/admin_dashboard.py`, `_KNOWN_HOSTNAMES`).
+4. Depois (Mayor, no MBP): `ssh-keygen -R Athoss-Mac-mini.local` e `ssh-keygen -R athoss-mac-mini`, conectar e aceitar a chave nova (`01`, checklist 7, sem sudo).
+
+## 4. Delta
+
+O Dolt do antigo tem de estar parado para a cópia ser consistente (com envios e motor já parados, ninguém mais escreve). No antigo, coletando o estado antes, como pede a regra do Dolt (`~/gt/CLAUDE.md`):
+
+```bash
+source scripts/dolt-pid-lib.sh; dolt_server_pid; gc dolt status        # anotar na bead
+launchctl bootout gui/$(id -u)/com.gastown.dolt-server                 # KeepAlive: sem bootout ele volta
+source scripts/dolt-pid-lib.sh; dolt_server_pid || echo "dolt parado"
+```
+
+Nunca `kill -QUIT`, nunca `gc dolt stop && gc dolt start` às cegas. Para religar no rollback: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gastown.dolt-server.plist`.
+
+**A cópia: FALTA o script** (ga-ke5w2ie.6). Nenhum script do repo faz este delta; os rsync que existem são do Hetzner e do MBP, com outros filtros. O que ele tem de fazer, para quem escrever:
+
+- Origem antigo, destino novo, pelo cabo Thunderbolt (ssh com a chave do passo «Véspera» de `05`); rodar primeiro em ensaio (`--dry-run`) e mostrar a contagem.
+- Pastas (medido em 30/11): `~/gt/.gascity-gastown-hq/.beads/dolt` (11 GB, os bancos de produção), `~/gt/.gascity-gastown-hq/.gc` (11 GB), `~/shared/data` (26 GB; é o alvo do link `whatsapp_automation/shared/data`), `~/shared/config`, os repos em `~/gt/*` e `~/.gastown`.
+- **Excluir sempre:** `~/Library/LaunchAgents` e `~/Library/LaunchAgents.mini64-espera` (desfariam a espera), `~/.mini64-espera`, `~/.servidor-aposentado` (no novo faria todo backup recusar com rc 69) e `~/.mini64-crontab.salvo`.
+- Nunca apagar no destino o que não existe na origem dentro de `.dolt/`, e nunca rodar com o Dolt do novo carregado.
+- Conferência: contagem de arquivos e bytes das pastas de Dolt nos dois lados.
+
+## 5. Camadas 0 a 4
+
+No novo, de dentro da sessão gráfica (`05`, passo 5: `gui-ok`). Cada camada: primeiro sem `--aplicar` (prévia), depois com, e só segue com o go dela (`02`, passo 3):
+
+| camada | comando | go |
+|---|---|---|
+| 0 dolt | `bash scripts/mini64/carregar-camada.sh 0 --aplicar` | `gc dolt status`; `bd -C ~/gt/.gascity-gastown-hq list -n 1` e o mesmo em `~/gt/whatsapp_automation` |
+| 1 motor | `... 1 --aplicar` | `launchctl list com.gascity.supervisor` com PID; `gc session list`; `secrets-bootstrap.sh --status` rc 0 (o bw-serve é desta camada) |
+| 2 backups | `... 2 --aplicar --confirmo antigo-aposentado` | só com o `conferir` do passo 2 em rc 0 ou 6 |
+| 3 painéis | `... 3 --aplicar` | `curl -i http://127.0.0.1:<porta><caminho>` de cada linha de `paineis.tsv` |
+| 4 cloudflared | `... 4 --aplicar --confirmo conector-unico` | `cloudflared tunnel info <id>` com 1 conector, o do novo |
+
+- Camada 1 = **escrita no novo** (o motor grava beads). Daqui em diante um rollback perde o que o motor do novo gravou; anote a hora na bead.
+- Depois da camada 1 o Mayor do novo assume: handoff por comentário em ga-ke5w2ie.6 (estado de cada camada e o próximo passo). O tmux do Mayor no antigo morre com o motor dele.
+- rc 3 em qualquer camada: reler as linhas `FALHA` e rodar a mesma camada de novo (`02`, «Saídas»).
+
+## 6. Go/no-go e envios
+
+```bash
+bash scripts/mini64/go-nogo.sh        # espera LIGADA; 0 GO · 1 NO-GO · 2 INCERTO
+```
+
+- **GO** (até 04:30): `carregar-camada.sh 5 --aplicar --confirmo antigo-aposentado`; `espera.sh status` = `carga-completa`; `espera.sh desligar --aplicar`; `crontab ~/.mini64-crontab.salvo` (o cron volta); `go-nogo.sh --espera desligada` = GO.
+- **NO-GO / INCERTO:** o que fazer em cada linha está em `03`. INCERTO conhecido (`gc session list` ou `imparavel-check.py` passando de 20 s, visto no 16 sob carga, comentário de 29/11 em ga-ke5w2ie.5): ler à mão, e só o Mayor decide seguir, registrando a leitura manual em ga-ke5w2ie.6. **Às 04:30 sem GO: rollback.**
+
+## 7. Rollback
+
+Só vale antes da camada 5 (1º envio). Ordem:
+
+1. Novo: `espera.sh ligar --aplicar --confirmo mini-novo` (devolve os plists à espera; os jobs seguem carregados), depois `launchctl bootout gui/$(id -u) <plist>` para cada plist em `~/Library/LaunchAgents.mini64-espera/`, terminando pelo Dolt. Não testado: FALTA um descarregador de camada (ga-ke5w2ie.6).
+2. Antigo: `launchctl bootstrap` do Dolt (passo 4), `launchctl enable` + `bootstrap` do motor (passo 2) e `aposentar-servidor.sh desfazer --sim-tenho-certeza` (`04`, «Desfazer»: religa backups → cloudflared → envios). O que o motor do novo gravou depois da camada 1 fica só no novo (anotar).
+3. Cabos dos hubs de volta ao antigo e nomes de volta: o Athos, de manhã, antes das 07:00 se possível. Até lá o antigo envia sem celulares; os envios por aparelho falham e ficam na fila.
+4. Comentar em ga-ke5w2ie.6 a causa e a nova data (próxima madrugada).
+
+## 8. Até as 07:00 e D+1
+
+- 07:00: `launchctl list com.whatsapp.central-sender` com PID; os primeiros envios do dia saem do novo (log do sender); `cloudflared-conectores` = 1.
+- No antigo, depois de qualquer reboot: `aposentar-servidor.sh conferir` antes de tudo.
+- `bash scripts/mini64/inventario.sh` no novo e `git diff` contra a foto do antigo.
+- D+1: limites para 64 GB/1 TB (ga-ke5w2ie.7) e restore de prova do backup S3 no novo (ga-ke5w2ie.11); as duas dependem desta bead.
+
+## Celulares: checklist
+
+Fonte: `adb devices -l` no 16 (30/11, 11:4x: 8 aparelhos em `device`) cruzado com o repo do WA: `shared/config/inbound_ondevice_phones.json` (canais, só o rótulo; números de fora), `shared/config/bancada_placa.json` (posição na parede) e `shared/config/frota_aparelhos.json` (nome; G22 e G32 antigos não estão nele). Os seriais vão para `scripts/mini64/celulares.tsv` (FALTA).
+
+| pos | aparelho | modelo (adb) | serial | canais (WhatsApp) | `device` no novo |
+|---|---|---|---|---|---|
+| P1 | A03 azul | SM_A037M | R9QT9004XPF | A03 normal, A03 business | [ ] |
+| P2 | A06 prata | SM_A065M | R9XY605P8MP | A06 normal, A06 business, A06 dual (usuário 95) | [ ] |
+| P3 | A10 preto | SM_A107M | R9QN70820GW | A10 normal, A10 business, A10 dual (usuário 95) | [ ] |
+| P4 | G32 | moto_g32 | 0079807463 | G32 normal, G32 business | [ ] |
+| P5 | G22 | moto_g22 | 0078810835 | G22 normal, G22 business | [ ] |
+| P6 | TCL | 5033E | DUE6WOSC59SKTOJV | TCL normal | [ ] |
+| P7 | G32 vermelho (G32R) | moto_g32 | ZF523WXZ4P | G32R business | [ ] |
+| P8 | Note20 bronze | SM_N981B | RXCT1013CTH | Note20 normal, Note20 business, Note20 dual (usuário 95) | [ ] |
+
+8 aparelhos, 17 canais. A placa de som do A03 segue desligada (`01`, checklist 10; religar só com ordem do Athos, ga-ke5w2ie.15).
+
+## FALTA
+
+- FALTA: script do delta (seção 4) — ga-ke5w2ie.6.
+- FALTA: linhas do motor da cidade (`com.gascity.*` da camada 1) em `scripts/mini64/aposentar-camadas.tsv`, pela decisão do Mayor de 26/11 — follow-up da ga-ke5w2ie.4, ainda sem bead; bloqueia esta.
+- FALTA: descarregar camadas no novo para o rollback (seção 7) — ga-ke5w2ie.6.
+- FALTA: `scripts/mini64/celulares.tsv` com os 8 seriais da checklist — ga-ke5w2ie.5.
+- FALTA: `PORTAS_MINI` de `lib/usb_porta_religa.py` é a numeração das portas do M4; no M5 Pro a ordem lógica pode ser outra (o religar da porta de um celular travado lê dela) — ga-ke5w2ie.7, com bead no rig WA.
+- FALTA: tirar o reboot noturno do antigo sem sudo (o `aposentar` termina em rc 6) — ga-ke5w2ie.4 (follow-up); resíduo aceito nesta noite.
