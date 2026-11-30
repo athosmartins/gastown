@@ -2,7 +2,7 @@
 
 ## Contents
 
-• O que mudou no calendário · Decisão pendente: o Assistente desloga o mini antigo · Quem faz o quê
+• O que mudou no calendário · Decisão: o Assistente desloga o mini antigo · Quem faz o quê
 • Véspera (seg 30/11, Mayor, no antigo) · Passo a passo da pré-carga · Energia, login automático e FileVault (Ajustes, Athos)
 • Conferência de fim de dia · FALTA
 
@@ -14,15 +14,12 @@ Fatia .5 do programa ga-ke5w2ie (bead ga-ke5w2ie.5). Objetivo da bead: a noite d
 - **Decisão do Athos em 29/11** (comentários de ga-ke5w2ie.5 e .6): «primeira madrugada possível, nem precisa ser fim de semana». O mini chega na **terça 01/12**, a pré-carga é **no mesmo dia** e o corte é na **madrugada 01→02/12** se o ensaio da pré-carga der verde (ver «Conferência de fim de dia»); senão, na madrugada seguinte. Prazo do go/no-go 04:30 e WhatsApp no ar até 07:00 seguem.
 - Onde `README.md`, `02` e `04` dizem «D-3», leia «dia da chegada (01/12)».
 
-## Decisão pendente: o Assistente desloga o mini antigo
+## Decisão: o Assistente desloga o mini antigo
 
 - **Fato:** no Mac de ORIGEM o Assistente de Migração fecha os apps e encerra a sessão do usuário antes de copiar (procedimento da Apple; relatos em [discussions.apple.com/thread/254897232](https://discussions.apple.com/thread/254897232)). Sem sessão, os ~540 LaunchAgents do mini 16 param: Dolt, motor, envios do WhatsApp e o próprio tmux do Mayor. Quando termina, ele volta à tela de login, e **só um login à mão traz a cidade de volta** (o login automático só vale no boot).
 - **Não medido:** quanto dura a cópia. O disco do 16 tem ~185 GB ocupados (`01-inventario.md` §1); pelo cabo Thunderbolt entre os dois minis, estimativa de 1 a 2 h.
-- **Pergunta de produto para o Athos** (o Mayor faz, com AskUserQuestion):
-  1. **Recomendado:** Assistente às 00:00 da madrugada 01→02, dentro da janela do WhatsApp; acertos de permissão de dia em 02/12; corte na madrugada 02→03. Custa uma noite a mais e o Athos acordado até a cópia acabar (~1–2 h) para logar o mini antigo de volta.
-  2. Assistente de dia, em 01/12, com o Athos presente: WhatsApp e cidade fora ~1–2 h em horário comercial (fura a regra «fora só 00h–07h»); corte mantido em 01→02.
-  3. Sem Assistente: instalar o mini novo do zero e copiar por rsync com o antigo rodando. Nada cai, mas apps, brew, Keychain e plists viram trabalho manual e o inventário vira a única lista (o que ele não viu, ninguém vê).
-- O resto deste runbook vale para 1 e 2; só muda a hora do passo 2. Na 3, os passos 2 e 3 dão lugar à cópia por rsync (FALTA, ver o fim).
+- **Decisão do Athos (30/11 ~11:5x, AskUserQuestion):** «Cópia de dia em 01/12, troca 01→02». O Assistente roda de dia em 01/12 com o Athos presente; WhatsApp, painéis e gate ficam fora ~1–2 h em horário comercial (exceção aceita por ele à regra «fora só 00h–07h»); o corte segue na madrugada 01→02. Alternativas recusadas: cópia às 00h de 01→02 com corte 02→03; sem Assistente (rsync).
+- Antes de começar a cópia: ligar a chave de espera de `02-espera-e-camadas.md` (nada de envio/backup pela metade) e avisar as crews.
 
 ## Quem faz o quê
 
@@ -119,9 +116,7 @@ O Mayor comenta em ga-ke5w2ie.5 a tabela abaixo; com tudo ✓, o corte é nesta 
 
 ## FALTA
 
-- FALTA: resposta do Athos à «Decisão pendente» (hora do Assistente) — ga-ke5w2ie.5.
 - FALTA: `scripts/mini64/celulares.tsv` vazio (o go/no-go nunca dá GO); o conteúdo está na tabela de celulares de `06-corte.md` — ga-ke5w2ie.5.
 - FALTA: `clientes-dashboard` `:8104` em `paineis.tsv` não carregado desde ≥24/11 (wa-ai9c1c): carregar ou tirar da lista — ga-ke5w2ie.5.
 - FALTA: a espera não cobre o cron nem `/Library/LaunchDaemons` (aqui vira passo à mão) — ga-ke5w2ie.2 (follow-up).
 - FALTA: se `launchctl print gui/<uid>` não responder por ssh, um jeito de o Mayor rodar as camadas dentro da sessão gráfica sem o Athos abrir o Terminal — ga-ke5w2ie.6.
-- FALTA (só na opção 3): cópia inicial por rsync com o antigo rodando, com as exclusões do delta de `06-corte.md` — ga-ke5w2ie.5.
