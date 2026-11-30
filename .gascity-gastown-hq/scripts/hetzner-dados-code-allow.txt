@@ -39,3 +39,13 @@ spe-alert-build lib/lot_key.py
 spe-alert-build lib/drive_materialize.py
 spe-alert-build lib/gdrive_reader.py
 spe-alert-build lib/shared_data_path.py
+
+# lotes-ficha (lot_ficha_extra_no, wa-u5xxcf.1 / wa-lioqlp): as seções da ficha do lote calculadas no nó (main_no); duckdb + spatial são de ROOT em /opt/gt-dados/{pylib,ext}
+lotes-ficha bin/lotes-ficha
+lotes-ficha scripts/map_viewer/lot_ficha_extra_no.py
+lotes-ficha scripts/map_viewer/build_lot_ficha_extra.py
+lotes-ficha scripts/map_viewer/lot_ficha_extra_helpers.py
+lotes-ficha lib/dados_no.py
+lotes-ficha lib/lot_key.py
+lotes-ficha lib/drive_materialize.py
+lotes-ficha lib/gdrive_reader.py
