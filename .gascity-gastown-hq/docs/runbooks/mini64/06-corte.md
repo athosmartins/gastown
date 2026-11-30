@@ -176,9 +176,8 @@ Fonte: `adb devices -l` no 16 (30/11, 11:4x: 8 aparelhos em `device`) cruzado co
 
 ## FALTA
 
-- Fechados em ga-ke5w2ie.16 (30/11): script do delta (seção 4), camada `motor` no `aposentar-camadas.tsv` (seção 2) e `celulares.tsv` (checklist).
+- Fechados em ga-ke5w2ie.16 (30/11): script do delta (seção 4), camada `motor` no `aposentar-camadas.tsv` (seção 2; inclui `com.gastown.painel-prod-deploy-sync` e `com.gastown.property-scrapers-crew`, decisão do Mayor de 30/11: nada da cidade roda no antigo depois do corte) e `celulares.tsv` (checklist).
 - FALTA: descarregar camadas no novo para o rollback (seção 7) — ga-ke5w2ie.6.
 - FALTA: `PORTAS_MINI` de `lib/usb_porta_religa.py` é a numeração das portas do M4; no M5 Pro a ordem lógica pode ser outra (o religar da porta de um celular travado lê dela) — ga-ke5w2ie.7, com bead no rig WA.
 - FALTA: o `aposentar-servidor.sh` não retira o cron do antigo (aqui é passo à mão, seção 2) — ga-ke5w2ie.4 (follow-up).
 - FALTA: tirar o reboot noturno do antigo sem sudo (o `aposentar` termina em rc 6) — ga-ke5w2ie.4 (follow-up); resíduo aceito nesta noite.
-- FALTA: `com.gastown.painel-prod-deploy-sync` e `com.gastown.property-scrapers-crew` ficam rodando no antigo (FICAM RODANDO do plano de 30/11, sem regra): decidir se seguem lá depois do corte — ga-ke5w2ie.4 (follow-up).

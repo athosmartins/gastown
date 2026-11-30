@@ -54,6 +54,8 @@ manter	backups	gui	prefixo	com.gascity.jsonl-	export local e alarmes de idade (l
 aposentar	motor	gui	exato	com.gascity.supervisor	supervisor do motor; o plist e do gc, nao do repo (o rotulo e o default de go-nogo.sh)
 aposentar	motor	gui	exato	com.gascity.pilot	pilot: despacho dos pools
 aposentar	motor	gui	exato	com.gascity.quality-gate-dispatcher	gate: dois gates fariam merge na main
+aposentar	motor	gui	exato	com.gastown.painel-prod-deploy-sync	deploy do painel de producao: decisao do Mayor 30/11, nada da cidade roda no antigo depois do corte (o Assistente leva o plist ao novo)
+aposentar	motor	gui	exato	com.gastown.property-scrapers-crew	crew dos scrapers: idem (decisao do Mayor 30/11)
 aposentar	motor	gui	prefixo	com.gascity.	familia da cidade sem regra propria (guardas, crews, refino, faxinas, espelho Hetzner); dolt-restore-/jsonl- mantidos e backups/tunel/reboot acima vencem por serem mais especificos
 # ===== reboot-noturno (so desta fatia): 'tirar o nightly-reboot do antigo'. O LaunchDaemon e de root: o script so imprime os 2 comandos com sudo =====
 aposentar	reboot-noturno	gui	exato	com.gascity.nightly-reboot-postcheck	conferencia pos-boot; sem reboot noturno ela so alarmaria
