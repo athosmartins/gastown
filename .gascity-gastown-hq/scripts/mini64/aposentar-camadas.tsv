@@ -1,9 +1,10 @@
 # aposentar-camadas.tsv — o que aposentar-servidor.sh (ga-ke5w2ie.4) aposenta no mini 16 e o que fica. Colunas (TAB): acao(aposentar|manter) camada dominio(gui|system) tipo(exato|prefixo) padrao nota.
 # Vale a regra MAIS especifica (formato completo no cabecalho de aposentar-classifica.py). Camadas = os nomes do camadas.tsv da fatia .2 (envios backups cloudflared paineis) + reboot-noturno (so daqui);
 # a ordem do aplicar e a da 1a aparicao entre as 'aposentar' (a inversa da carga da .2). Na .2 a ingestao nao e camada: cai no padrao da familia = envios; aqui familia do WhatsApp sem regra = APOSENTAR.
-# Evidencia (26/11): 313 labels dos plists do repo do WA + 105 da cidade. O que nenhuma regra cobre aparece em FICAM RODANDO no plano: leia antes do aplicar. Dolt e motor (com.gastown/com.gascity) ficam.
+# Evidencia (26/11): 313 labels dos plists do repo do WA + 105 da cidade. O que nenhuma regra cobre aparece em FICAM RODANDO no plano: leia antes do aplicar. O Dolt (com.gastown) fica; o motor (com.gascity) aposenta (camada motor).
 # ===== envios: envio de WhatsApp, ligacoes e ingestao — a familia inteira (222+69+8+4+2+1 labels no repo do WA), menos o que tem regra propria =====
 aposentar	envios	gui	exato	com.whatsapp.central-sender	remetente central; o rotulo que nightly-reboot-postcheck.sh confere toda noite (SENDER_LABEL)
+aposentar	envios	gui	exato	br.urblink.traco-bim.catalogo	ETL carregado no 16 cujo plist o plistlib nao le (ILEGIVEL no plano de 30/11): sem esta linha exata o prefixo br.urblink. nao o alcanca
 aposentar	envios	gui	prefixo	com.whatsapp.	familia do WhatsApp: envio, ligacoes, ingestao, ETL
 aposentar	envios	gui	prefixo	com.urblink.	campanhas, voicebot, inbound, coletores
 aposentar	envios	gui	prefixo	br.urblink.	ETL e monitores (o painel motherduck-dashboard fica; o tunel tem camada propria)
@@ -48,6 +49,12 @@ aposentar	backups	gui	prefixo	com.urblink.sync-critical-dbs	copia horaria dos ba
 aposentar	backups	gui	exato	com.gascity.mbp-nightly-reseed	rsync --delete da arvore-base de teste para o MBP (mbp-run.sh --seed): copia para fora; dois minis alternariam bases diferentes
 manter	backups	gui	prefixo	com.gascity.dolt-restore-	a .2 poe em backups, mas LE do S3: e o restore de prova que faz do 16 uma reserva
 manter	backups	gui	prefixo	com.gascity.jsonl-	export local e alarmes de idade (leitura do S3); o unico que SOBE e o offsite, acima
+# ===== motor (camada 1 da .2): decisao do Mayor 26/11 (comentarios de ga-ke5w2ie.4 e .8; ga-ke5w2ie.16): UM motor so, dois despachariam em dobro nos mesmos pools =====
+# os 3 rotulos que o go-nogo.sh confere vao exatos (o disable vale mesmo sem plist); a familia inteira vai junto: guardas que chamam bd/gc subiriam um Dolt local depois do passo 4 do 06
+aposentar	motor	gui	exato	com.gascity.supervisor	supervisor do motor; o plist e do gc, nao do repo (o rotulo e o default de go-nogo.sh)
+aposentar	motor	gui	exato	com.gascity.pilot	pilot: despacho dos pools
+aposentar	motor	gui	exato	com.gascity.quality-gate-dispatcher	gate: dois gates fariam merge na main
+aposentar	motor	gui	prefixo	com.gascity.	familia da cidade sem regra propria (guardas, crews, refino, faxinas, espelho Hetzner); dolt-restore-/jsonl- mantidos e backups/tunel/reboot acima vencem por serem mais especificos
 # ===== reboot-noturno (so desta fatia): 'tirar o nightly-reboot do antigo'. O LaunchDaemon e de root: o script so imprime os 2 comandos com sudo =====
 aposentar	reboot-noturno	gui	exato	com.gascity.nightly-reboot-postcheck	conferencia pos-boot; sem reboot noturno ela so alarmaria
 aposentar	reboot-noturno	system	exato	com.gascity.nightly-reboot	LaunchDaemon root, 23:00 (docs/runbooks/nightly-reboot-drain-cutover.md)

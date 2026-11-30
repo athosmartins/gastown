@@ -9,7 +9,7 @@ Bead ga-ke5w2ie.3, fatia 3 do épico ga-ke5w2ie (migração da cidade para o Mac
 
 ## Estado em uma linha
 
-`scripts/mini64/go-nogo.sh` está pronto e testado com comandos de mentira (bash 5 e um GNU bash 3.2.57 compilado a partir do fonte), **mas nunca rodou no mini de verdade** (o nó que o escreveu não tem Dolt, launchd, adb nem cloudflared) e **faltam dois dados antes da noite**: os 8 seriais em `scripts/mini64/celulares.tsv` (vazio de propósito: sem eles a linha `adb` fica INCERTO e o veredito nunca chega a GO) e a conferência dos painéis de `scripts/mini64/paineis.tsv` (ver "Arquivos de dados").
+`scripts/mini64/go-nogo.sh` está pronto e testado com comandos de mentira (bash 5 e um GNU bash 3.2.57 compilado a partir do fonte), **mas nunca rodou no mini de verdade** (o nó que o escreveu não tem Dolt, launchd, adb nem cloudflared) e **falta um dado antes da noite**: a conferência dos painéis de `scripts/mini64/paineis.tsv` (ver "Arquivos de dados"). Os 8 seriais de `scripts/mini64/celulares.tsv` foram preenchidos em 30/11 (ga-ke5w2ie.16).
 
 ## Como rodar
 
@@ -76,7 +76,7 @@ A terceira linha da saída (depois do cabeçalho) diz quanto falta (`PRAZO 04:30
 
 As duas listas são lidas inteiras, inclusive a última linha quando o arquivo não termina em LF (editor ou ferramenta sem quebra de linha final é comum na véspera): o gate pegou essa perda silenciosa na 1ª revisão e há um caso de selftest por entrada.
 
-`scripts/mini64/celulares.tsv` (serial, apelido, separados por TAB). Vazio. Com os celulares ligados por USB e autorizados, `adb devices -l` mostra os seriais; uma linha por aparelho em estado `device`, com apelido (`cel-1`...), **nunca número de telefone**. O selftest recusa um arquivo que pareça ter telefone.
+`scripts/mini64/celulares.tsv` (serial, apelido e uma nota opcional que o script ignora, separados por TAB). Preenchido em 30/11 com os 8 aparelhos do `adb devices -l` do 16 (apelido = posição e aparelho da checklist de `06`, `P1-A03-azul`...; nota = os 17 canais, só rótulo), **nunca número de telefone**. O selftest recusa um arquivo que pareça ter telefone.
 
 ## Ensaio no mini atual
 
@@ -86,7 +86,7 @@ A bead permite rodar no mini atual em modo leitura. Os padrões de disco e swap 
 GONOGO_DISCO_MIN_MB=4096 GONOGO_SWAP_MAX_MB=8192 bash scripts/mini64/go-nogo.sh --espera desligada
 ```
 
-Esperado no mini atual: `adb` INCERTO enquanto `celulares.tsv` estiver vazio; o resto OK. Um item `[NO-GO]` ou `[INCERTO]` aqui é o que a bead pede para descobrir ANTES da noite.
+Esperado no mini atual: `adb` OK com 8/8 enquanto os celulares estiverem nele; o resto OK. Um item `[NO-GO]` ou `[INCERTO]` aqui é o que a bead pede para descobrir ANTES da noite.
 
 Outras variáveis (todas opcionais): `GC_CITY_PATH`, `GONOGO_BD_STORES` (`"hq=<caminho> wa=<caminho>"`; para conferir mais bancos, acrescente pares), `GONOGO_IMPARAVEL`, `GONOGO_PAINEIS`, `GONOGO_CELULARES`, `GONOGO_BD_SLOW_S` (10), `GONOGO_HTTP_OK` (`"200 401 403"`), `GONOGO_VOLUME`, `GONOGO_ESPERA_MARCADOR`, `GONOGO_LABEL_SUPERVISOR`, `GONOGO_LABEL_PILOT`, `GONOGO_LABEL_GATE`, `GONOGO_LABEL_TUNEL`, `GONOGO_LABEL_SENDER`, `CLOUDFLARED_CONFIG`, `GONOGO_EXTRA_PATH` (diretórios acrescentados ao FIM do PATH, para ssh e launchd; o padrão inclui `/opt/homebrew/bin`).
 

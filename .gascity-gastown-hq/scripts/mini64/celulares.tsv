@@ -3,9 +3,17 @@
 # ## Contents
 #   Formato · Estado atual · Como preencher
 #
-# FORMATO. Uma linha por celular, 2 colunas separadas por TAB: serial, apelido. Linha em branco e linha que começa com # são ignoradas.
+# FORMATO. Uma linha por celular, colunas separadas por TAB: serial, apelido (e, opcional, uma nota que o go-nogo.sh ignora). Linha em branco e linha que começa com # são ignoradas.
 #   serial: letras, números, ponto, sublinhado, dois-pontos e hífen (a 1ª coluna de `adb devices`) · apelido: como a equipe chama o aparelho (cel-1, cel-2...). NUNCA número de telefone, nem no apelido.
-# ESTADO ATUAL. SEM LINHAS, de propósito: os seriais dos 8 celulares não estão em nenhum arquivo do repositório que o nó enxergue e inventar um serial daria um veredito falso. Enquanto a lista estiver vazia
-#   o go-nogo.sh devolve INCERTO na linha "adb" (nunca GO). A lista é prévia ao dia do corte: quem tem os aparelhos nas mãos preenche.
+# ESTADO ATUAL. Os 8 celulares do mini 16, lidos de `adb devices -l` em 30/11 (todos em "device"; ga-ke5w2ie.16), na ordem da checklist de docs/runbooks/mini64/06-corte.md
+#   (posição P1..P8 na parede, aparelho; 17 canais de WhatsApp). 3ª coluna = os canais, só rótulo: o go-nogo.sh lê serial e apelido e ignora o resto.
 # COMO PREENCHER. Com os celulares ligados por USB e autorizados: `adb devices -l`; copie a 1ª coluna de cada linha em estado "device" para cá, uma linha por aparelho, e dê um apelido. Rode o go-nogo.sh:
 #   a linha "adb" deve dizer N/N celulares em estado device. A cada troca de aparelho ou de cabo, atualize esta lista.
+R9QT9004XPF	P1-A03-azul	A03 normal, A03 business
+R9XY605P8MP	P2-A06-prata	A06 normal, A06 business, A06 dual (usuario 95)
+R9QN70820GW	P3-A10-preto	A10 normal, A10 business, A10 dual (usuario 95)
+0079807463	P4-G32	G32 normal, G32 business
+0078810835	P5-G22	G22 normal, G22 business
+DUE6WOSC59SKTOJV	P6-TCL	TCL normal
+ZF523WXZ4P	P7-G32R-vermelho	G32R business
+RXCT1013CTH	P8-Note20-bronze	Note20 normal, Note20 business, Note20 dual (usuario 95)

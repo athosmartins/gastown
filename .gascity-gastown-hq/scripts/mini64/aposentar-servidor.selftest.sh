@@ -26,7 +26,7 @@ case "$v" in
   disable) hit "${STUB_FAIL_DISABLE:-}" "$l" && exit 1; hit "${STUB_DISABLE_NOOP:-}" "$l" && exit 0; drop enabled.txt "$l"; has disabled.txt "$l" || echo "$l" >> "$S/disabled.txt" ;;
   enable) hit "${STUB_FAIL_ENABLE:-}" "$l" && exit 1; hit "${STUB_ENABLE_NOOP:-}" "$l" && exit 0; drop disabled.txt "$l"; has enabled.txt "$l" || echo "$l" >> "$S/enabled.txt" ;;
   bootout) hit "${STUB_FAIL_BOOTOUT:-}" "$l" && exit 5; hit "${STUB_BOOTOUT_NOOP:-}" "$l" && exit 0; has loaded.txt "$l" && { drop loaded.txt "$l"; exit 0; }; exit 3 ;;
-  bootstrap) l="$(sed -n 's#.*<string>\(\(com\|br\)\.[^<]*\)</string>.*#\1#p' "$2" | tail -1)"; hit "${STUB_FAIL_BOOTSTRAP:-}" "$l" && exit 5; has loaded.txt "$l" && exit 5
+  bootstrap) l="$(sed -nE 's#.*<string>((com|br)\.[^<]*)</string>.*#\1#p' "$2" | tail -1)"; hit "${STUB_FAIL_BOOTSTRAP:-}" "$l" && exit 5; has loaded.txt "$l" && exit 5
         hit "${STUB_BOOTSTRAP_NOOP:-}" "$l" && exit 0; echo "$l" >> "$S/loaded.txt" ;;
   print-disabled)
     if [ "${1:-}" = system ]; then [ -n "${STUB_PD_SYSTEM_FAIL:-}" ] && exit 1; echo "disabled services = {"; pd disabled-system.txt disabled; echo "}"; exit 0; fi
@@ -185,29 +185,32 @@ std d8; load_all; run_ap aplicar >/dev/null; X1="LAUNCHCTL_BIN=$W/nao-existe"; r
 echo "── T: o arquivo de dados REAL ──"
 EMPTY="$TMP/vazio"; mkdir -p "$EMPTY"; T2="$TMP/t2"; mkdir -p "$T2"
 T1="$(python3 -I "$CLASSIFICA" --tsv "$TSV_REAL" --agents-dir "$EMPTY" 2>&1)"; T1RC=$?
-eq "T1 o helper aceita o arquivo real; camadas na ordem do aplicar (a inversa da carga da .2)" "$T1RC:$(printf '%s\n' "$T1" | awk -F'\t' '$1=="CAMADA"{printf "%s ", $2}')" "0:envios cloudflared backups reboot-noturno "
-# rotulo esperado, camada esperada (rotulos REAIS do repo da cidade e do repo do WA): o negativo que mais importa e o Dolt, o motor e os backups por-host NUNCA serem aposentados
+eq "T1 o helper aceita o arquivo real; camadas na ordem do aplicar (a inversa da carga da .2)" "$T1RC:$(printf '%s\n' "$T1" | awk -F'\t' '$1=="CAMADA"{printf "%s ", $2}')" "0:envios cloudflared backups motor reboot-noturno "
+# rotulo esperado, camada esperada (rotulos REAIS do repo da cidade e do repo do WA): o negativo que mais importa e o Dolt e os backups por-host NUNCA serem aposentados;
+# o motor (com.gascity.*) aposenta desde a decisao do Mayor de 26/11 (ga-ke5w2ie.16): camada motor (supervisor, pilot e gate exatos, o resto pela familia)
 T2LIST="com.whatsapp.central-sender aposentar:envios|com.whatsapp.campaign-scheduler aposentar:envios|com.urblink.warming-engine aposentar:envios|com.urblink.inbound-sweep aposentar:envios|br.urblink.assertiva aposentar:envios
 com.phoneproxy.relay aposentar:envios|com.realestate.motherduck-sync aposentar:envios|com.whatsapp.backup-all-dbs aposentar:backups|com.whatsapp.dolthub-backup aposentar:backups|com.urblink.backup-health-db-6h aposentar:backups
 com.urblink.sync-critical-dbs-hourly aposentar:backups|com.gascity.dolt-s3-backup aposentar:backups|com.gascity.jsonl-hourly-offsite aposentar:backups|br.urblink.cloudflared.urblink-ops aposentar:cloudflared
 com.gascity.cloudflared-dns-reconcile aposentar:cloudflared|com.gascity.nightly-reboot-postcheck aposentar:reboot-noturno|com.whatsapp.map-viewer manter:paineis|com.whatsapp.demand-dashboard-amostra-fina manter:paineis
 com.whatsapp.ficha360-search-index-refresh manter:paineis|com.whatsapp.classification-dashboard-auth-watchdog manter:paineis|br.urblink.motherduck-dashboard manter:paineis|com.gascity.jsonl-hourly-offsite-age manter:backups
 com.gascity.jsonl-export manter:backups|com.gascity.dolt-restore-verify manter:backups|com.gascity.dolt-restore-lab-mbp manter:backups|com.gascity.mbp-nightly-reseed aposentar:backups
-com.gastown.dolt-server livre|com.gastown.bw-serve livre|com.gascity.pilot livre|com.gascity.quality-gate-dispatcher livre|com.gascity.dolt-gc-maintenance livre|com.gascity.dolt-compact-routine livre|com.athos.claude-history-backup livre"
+com.gastown.dolt-server livre|com.gastown.bw-serve livre|com.gascity.supervisor aposentar:motor|com.gascity.pilot aposentar:motor|com.gascity.quality-gate-dispatcher aposentar:motor
+com.gascity.dolt-gc-maintenance aposentar:motor|com.gascity.dolt-hang-watchdog aposentar:motor|com.gascity.hetzner-mirror-sync aposentar:motor|com.athos.claude-history-backup livre"
 for l in $(printf '%s\n' "$T2LIST" | tr '|' '\n' | awk '{print $1}'); do mkplist "$T2" "$l"; done
 T2OUT="$(python3 -I "$CLASSIFICA" --tsv "$TSV_REAL" --agents-dir "$T2" 2>&1)"; BADROWS=""
 while read -r l want; do got="$(printf '%s\n' "$T2OUT" | awk -F'\t' -v l="$l" '($1=="ALVO" && $4==l){print "aposentar:" $2} ($1=="MANTER" && $3==l){print "manter:" $2} ($1=="LIVRE" && $2==l){print "livre"}')"; [ "$got" = "$want" ] || BADROWS="$BADROWS $l=${got:-nada}(queria $want)"; done <<EOF
 $(printf '%s\n' "$T2LIST" | tr '|' '\n')
 EOF
-eq "T2 classificacao de $(printf '%s\n' "$T2LIST" | tr '|' '\n' | grep -c .) rotulos reais pelo arquivo real (Dolt, motor e backups por-host: livres; paineis e restore de prova: mantidos)" "${BADROWS:-todos certos}" "todos certos"
+eq "T2 classificacao de $(printf '%s\n' "$T2LIST" | tr '|' '\n' | grep -c .) rotulos reais pelo arquivo real (Dolt e backups por-host: livres; motor: aposentado; paineis e restore de prova: mantidos)" "${BADROWS:-todos certos}" "todos certos"
 # T3: cada com.gascity.* citado existe como Label de plist DESTE repo (um rename quebra aqui, nao na noite do corte); T4: o LaunchDaemon (sem plist no repo) esta no runbook; T5: o tunel e o do postcheck
 find "$CITY_ROOT" -name '*.plist' -not -path '*/docs/launchd-archive/*' -not -path '*/.git/*' 2>/dev/null | while IFS= read -r f; do awk '/<key>Label<\/key>/ {w=1} w && /<string>/ {s=$0; sub(/.*<string>/,"",s); sub(/<\/string>.*/,"",s); print s; exit}' "$f"; done | sort -u > "$TMP/labels"
+sed -n 's/.*GONOGO_LABEL_SUPERVISOR:-\([A-Za-z0-9._-]*\)}.*/\1/p' "$HERE/go-nogo.sh" >> "$TMP/labels"   # o plist do supervisor e do gc, nao do repo: a evidencia e o default do go-nogo.sh
 MISS=""; N=0; while IFS="$(printf '\t')" read -r a c d t p n; do case "$a:$p:$d" in *:system) continue ;; "#"*|"") continue ;; *:com.gascity.*:*) N=$((N+1)); if [ "$t" = exato ]; then grep -qxF "$p" "$TMP/labels" || MISS="$MISS $p"; else grep -q "^$p" "$TMP/labels" || MISS="$MISS $p*"; fi ;; esac; done < "$TSV_REAL"
 eq "T3 as $N regras com.gascity.* batem com Labels de plist do repo (nenhuma regra morta ou renomeada)" "${MISS:-batem}:$([ "$N" -ge 7 ] && echo ok)" "batem:ok"
 SYS="$(awk -F'\t' '$1=="aposentar" && $3=="system"{print $5}' "$TSV_REAL")"
 grep -qF "<string>$SYS</string>" "$CITY_ROOT/docs/runbooks/nightly-reboot-PENDING-INSTALL.md" && T4=ok || T4=falta; grep -qF 'br.urblink.cloudflared.urblink-ops' "$CITY_ROOT/scripts/nightly-reboot-postcheck.sh" && T5=ok || T5=falta
 eq "T4 o LaunchDaemon da lista e o do runbook do reboot noturno; T5 o tunel e o TUNNEL_LABEL do postcheck" "$SYS:$T4:$T5" "com.gascity.nightly-reboot:ok:ok"
-eq "T6 so nomes de camada conhecidos (os da .2 + reboot-noturno)" "$(awk -F'\t' '$1=="aposentar"||$1=="manter"{print $2}' "$TSV_REAL" | sort -u | grep -vxE 'envios|backups|cloudflared|paineis|reboot-noturno' | tr '\n' ' ')" ""
+eq "T6 so nomes de camada conhecidos (os da .2, motor incluso, + reboot-noturno)" "$(awk -F'\t' '$1=="aposentar"||$1=="manter"{print $2}' "$TSV_REAL" | sort -u | grep -vxE 'envios|motor|backups|cloudflared|paineis|reboot-noturno' | tr '\n' ' ')" ""
 DOC="$CITY_ROOT/docs/runbooks/mini64/04-aposentar.md"
 eq "R o runbook existe, o 1o titulo ## e Contents, e cita os 4 scripts de upload que recusam (todos existem)" "$(awk '/^## /{print $2; exit}' "$DOC"):$(for s in scripts/dolt-s3-backup.sh scripts/dolt-backup-s3-proof.sh scripts/dolt-backup-reseed.sh packs/town-deltas/assets/scripts/jsonl-hourly-offsite.sh; do [ -f "$CITY_ROOT/$s" ] && grep -qF "$s" "$DOC" && printf x; done)" "Contents:xxxx"
 
