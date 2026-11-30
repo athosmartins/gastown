@@ -52,16 +52,17 @@ No antigo, por ssh a partir da sessão `corte`, nesta ordem (`04`, «Passo a pas
 
 ```bash
 cd ~/gt/.gascity-gastown-hq
-bash scripts/mini64/aposentar-servidor.sh aplicar    # envios → cloudflared → backups → reboot-noturno
-bash scripts/mini64/aposentar-servidor.sh conferir   # rc 0, ou 6 = só faltam os passos com sudo
+bash scripts/mini64/aposentar-servidor.sh aplicar    # envios → cloudflared → backups → motor → reboot-noturno
+bash scripts/mini64/aposentar-servidor.sh conferir   # rc 6 = só faltam os passos com sudo; rc 4: ver abaixo
 launchctl list > /tmp/mini64-ll.txt; echo rc=$?                 # rc 0 = respondeu
-grep -E 'central-sender|campaign|voicebot' /tmp/mini64-ll.txt  # nada
+grep -E 'central-sender|campaign|voicebot|com\.gascity\.' /tmp/mini64-ll.txt  # nada
 ```
 
 Terceiro estado: «nada» só vale com o `launchctl list` em rc 0 **e** a lista com os jobs que ficam (ex.: `com.gastown.dolt-server`). rc ≠ 0 ou lista vazia = não respondeu, não «aposentado»: repetir; persistindo, NO-GO da noite.
 
 - O rc 6 é esperado: o reboot noturno é LaunchDaemon de root e o Athos não roda sudo. Resíduo aceito: o antigo segue reiniciando às 23:00 com envios, túnel e backups desabilitados (o `disable` sobrevive ao reboot), e o `conferir` depois de um reboot diz se algo voltou.
-- **Motor do antigo.** Decisão do Mayor em 26/11 (comentários de ga-ke5w2ie.4 e .8): o motor (supervisor, pilot, despachante do gate, guardas) também se aposenta, porque dois motores sobre os mesmos pools dão despacho em dobro. O `aposentar-camadas.tsv` ainda não tem essas linhas: FALTA (ver o fim). Até lá, o motor do antigo tem de estar parado e desabilitado **antes** da camada 1 do novo, com o mesmo par do script (`launchctl disable gui/$(id -u)/<rótulo>` e `launchctl bootout gui/$(id -u)/<rótulo>`) para `com.gascity.supervisor`, `com.gascity.pilot` e `com.gascity.quality-gate-dispatcher` (os rótulos que o `go-nogo.sh` confere), conferido com `launchctl list <rótulo>`: rc 113 com «Could not find service» = descarregado; outro rc ou outra mensagem = não sei, não seguir para a camada 1. Como o Mayor já conduz do novo (seção «De onde o Mayor conduz»), parar este motor não derruba quem conduz.
+- **Motor do antigo.** Decisão do Mayor em 26/11 (comentários de ga-ke5w2ie.4 e .8): o motor (supervisor, pilot, despachante do gate, guardas) também se aposenta, porque dois motores sobre os mesmos pools dão despacho em dobro. Desde ga-ke5w2ie.16 é a camada `motor` do `aposentar-camadas.tsv` (`04`, «A lista»): o `aplicar` acima já faz o `disable` + `bootout` de `com.gascity.supervisor`, `com.gascity.pilot`, `com.gascity.quality-gate-dispatcher` e do resto de `com.gascity.*`, e o `conferir` os confere (`[ok]` = descarregado **e** desabilitado). Sem passo à mão. Como o Mayor já conduz do novo (seção «De onde o Mayor conduz»), parar este motor não derruba quem conduz.
+- **rc 4 conhecido.** O plano de 30/11 tem 4 ILEGIVEIS que o `plistlib` não lê: `br.urblink.traco-bim.catalogo.plist` (o rótulo tem linha exata e é aposentado assim mesmo), `com.athos.ckan_pbh.plist` e os dois `com.google.keystone.*` (de terceiro). Com eles o `aplicar` e o `conferir` saem rc 4. Vale como o rc 6 só se as linhas `[NAO SEI]` da CONFERENCIA forem exatamente esses 4 arquivos e todas as outras forem `[ok]` ou o `[PENDENTE]` do reboot noturno; qualquer `[FALHA]` ou outro `[NAO SEI]` = repetir, e persistindo, NO-GO.
 - **Cron do antigo** (10 linhas ativas em 30/11; a espera e o `aposentar` não cobrem cron). Sem isto, depois do corte as mesmas linhas rodam nas duas máquinas:
 
   ```bash
@@ -88,27 +89,32 @@ O Dolt do antigo tem de estar parado para a cópia ser consistente (com envios e
 
 ```bash
 source scripts/dolt-pid-lib.sh; dolt_server_pid; gc dolt status        # ANOTAR o PID na bead (vazio = não sei: parar aqui)
-pgrep -fl 'dolt sql-server'                                            # anotar também
+pgrep -fl '[d]olt sql-server'                                          # anotar também; o [d] evita achar o próprio shell do ssh
 launchctl bootout gui/$(id -u)/com.gastown.dolt-server                 # KeepAlive: sem bootout ele volta
 ```
 
-**Prova de parado, sem o detector da lib** (ele só vê Dolt com porta em LISTEN e devolve vazio também quando não sabe; vazio nunca é «parado», `03` limite 1). As três leituras têm de responder, e responder «parado»:
+**Prova de parado, sem o detector da lib** (o detector só vê Dolt com porta em LISTEN e devolve vazio também quando não sabe; vazio nunca é «parado», `03` limite 1). As três leituras têm de responder, e responder «parado» (o `delta-corte.sh` abaixo as refaz sozinho e recusa sem elas):
 
 | leitura | parado | não sei (= NÃO copiar) |
 |---|---|---|
 | `launchctl list com.gastown.dolt-server; echo rc=$?` | rc 113 e «Could not find service» | rc 0 (ainda carregado) ou qualquer outro rc ou mensagem |
 | `kill -0 <PID anotado>; echo rc=$?` | rc 1 e «No such process» | rc 0 (vivo) ou outra mensagem |
-| `pgrep -fl 'dolt sql-server'; echo rc=$?` | rc 1, sem linhas | rc 0 (algum Dolt de pé) ou rc ≥ 2 |
+| `pgrep -fl '[d]olt sql-server'; echo rc=$?` | rc 1, sem linhas | rc 0 (algum Dolt de pé) ou rc ≥ 2 |
 
 Repetir as três depois de 30 s (um Dolt subindo de novo aparece entre uma leitura e outra). Depois do bootout, nada de `bd` nem `gc` no antigo: um `bd` sem `BEADS_DOLT_AUTO_START=0` pode subir um Dolt local (`docs/runbooks/bd-dolt-auto-start.md`). Nunca `kill -QUIT`, nunca `gc dolt stop && gc dolt start` às cegas. Para religar no rollback: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gastown.dolt-server.plist`.
 
-**A cópia: FALTA o script** (ga-ke5w2ie.6). Nenhum script do repo faz este delta; os rsync que existem são do Hetzner e do MBP, com outros filtros. O que ele tem de fazer, para quem escrever:
+**A cópia: `scripts/mini64/delta-corte.sh`** (ga-ke5w2ie.6), na sessão `corte`, **no novo** (ele puxa do antigo pelo ssh do cabo Thunderbolt, chave do passo «Véspera» de `05`):
 
-- Origem antigo, destino novo, pelo cabo Thunderbolt (ssh com a chave do passo «Véspera» de `05`); rodar primeiro em ensaio (`--dry-run`) e mostrar a contagem.
-- Pastas (medido em 30/11): `~/gt/.gascity-gastown-hq/.beads/dolt` (11 GB, os bancos de produção), `~/gt/.gascity-gastown-hq/.gc` (11 GB), `~/shared/data` (26 GB; é o alvo do link `whatsapp_automation/shared/data`), `~/shared/config`, os repos em `~/gt/*` e `~/.gastown`.
-- **Excluir sempre:** `~/Library/LaunchAgents` e `~/Library/LaunchAgents.mini64-espera` (desfariam a espera), `~/.mini64-espera`, `~/.servidor-aposentado` (no novo faria todo backup recusar com rc 69) e `~/.mini64-crontab.salvo`.
-- Nunca apagar no destino o que não existe na origem dentro de `.dolt/`, e nunca rodar com o Dolt do novo carregado.
-- Conferência: contagem de arquivos e bytes das pastas de Dolt nos dois lados.
+```bash
+cd ~/gt/.gascity-gastown-hq
+bash scripts/mini64/delta-corte.sh --origem athos@Athoss-Mac-mini-16.local --pid-dolt <PID anotado>             # ensaio (rsync -n): itens por pasta
+bash scripts/mini64/delta-corte.sh --origem athos@Athoss-Mac-mini-16.local --pid-dolt <PID anotado> --aplicar   # copia e confere
+```
+
+- **Recusa sem copiar nada (rc 1)** se alguma leitura não responder ou não disser o esperado: `gui-ok` do antigo pelo ssh; o antigo com hostname diferente do novo (nomes trocados no passo 3); as três leituras da tabela acima dizendo «parado», duas vezes com 30 s entre elas; o Dolt do **novo** descarregado (`launchctl list` rc 113) e sem processo. Uso errado = rc 2.
+- **Copia** `~/gt` (inclui `.beads/dolt` e `.gc`), `~/shared` inteiro (os 26 GB de `data`, `config` e os bancos soltos como `health.db`) e `~/.gastown`, com `rsync -a` **sem `--delete`**: nunca apaga no destino, dentro ou fora de `.dolt/` (arquivo velho a mais no novo é inofensivo; a falta não). **Exclui sempre** as pastas `Library/LaunchAgents` e `LaunchAgents.mini64-espera`, `.mini64-espera`, `.servidor-aposentado` e as duas cópias do crontab. Lista do copiado em `$TMPDIR/mini64-delta.<pid>.log`.
+- **Confere** (rc 3 se algo falhar, nunca «ok» por falta de resposta): o Dolt do antigo seguiu parado durante a cópia; um 2º `rsync -n` do banco não tem nada a copiar; o novo tem pelo menos tantos arquivos no banco quanto o antigo. rc 3 = não carregar a camada 0: ler a linha `FALHA` e rodar de novo (só copia o que falta).
+- Teste: `bash scripts/mini64/delta-corte.selftest.sh` (ssh, rsync e launchctl de mentira; sem rede).
 
 ## 5. Camadas 0 a 4
 
@@ -140,7 +146,7 @@ bash scripts/mini64/go-nogo.sh        # espera LIGADA; 0 GO · 1 NO-GO · 2 INCE
 Só vale antes da camada 5 (1º envio). Ordem:
 
 1. Novo: `espera.sh ligar --aplicar --confirmo mini-novo` (devolve os plists à espera; os jobs seguem carregados), depois `launchctl bootout gui/$(id -u) <plist>` para cada plist em `~/Library/LaunchAgents.mini64-espera/`, terminando pelo Dolt. Não testado: FALTA um descarregador de camada (ga-ke5w2ie.6).
-2. Antigo: `launchctl bootstrap` do Dolt (passo 4), `launchctl enable` + `bootstrap` do motor (passo 2), `crontab ~/.mini64-crontab.antigo` e `aposentar-servidor.sh desfazer --sim-tenho-certeza` (`04`, «Desfazer»: religa backups → cloudflared → envios). O que o motor do novo gravou depois da camada 1 fica só no novo (anotar).
+2. Antigo: `launchctl bootstrap` do Dolt (passo 4) **primeiro**, `crontab ~/.mini64-crontab.antigo` e `aposentar-servidor.sh desfazer --sim-tenho-certeza` (`04`, «Desfazer»: religa motor → backups → cloudflared → envios; o `br.urblink.traco-bim.catalogo`, sem plist legível, só é reabilitado e volta no próximo login). O que o motor do novo gravou depois da camada 1 fica só no novo (anotar).
 3. Cabos dos hubs de volta ao antigo e nomes de volta: o Athos, de manhã, antes das 07:00 se possível. Até lá o antigo envia sem celulares; os envios por aparelho falham e ficam na fila.
 4. Comentar em ga-ke5w2ie.6 a causa e a nova data (próxima madrugada).
 
@@ -153,7 +159,7 @@ Só vale antes da camada 5 (1º envio). Ordem:
 
 ## Celulares: checklist
 
-Fonte: `adb devices -l` no 16 (30/11, 11:4x: 8 aparelhos em `device`) cruzado com o repo do WA: `shared/config/inbound_ondevice_phones.json` (canais, só o rótulo; números de fora), `shared/config/bancada_placa.json` (posição na parede) e `shared/config/frota_aparelhos.json` (nome; G22 e G32 antigos não estão nele). Seriais mascarados nos 4 últimos, como no `01-inventario.md` §5; os completos saem do `adb devices -l` no dia e vão para `scripts/mini64/celulares.tsv` (FALTA).
+Fonte: `adb devices -l` no 16 (30/11, 11:4x: 8 aparelhos em `device`) cruzado com o repo do WA: `shared/config/inbound_ondevice_phones.json` (canais, só o rótulo; números de fora), `shared/config/bancada_placa.json` (posição na parede) e `shared/config/frota_aparelhos.json` (nome; G22 e G32 antigos não estão nele). Seriais mascarados nos 4 últimos, como no `01-inventario.md` §5; os completos estão em `scripts/mini64/celulares.tsv` (lidos do `adb devices -l` do 16 em 30/11, ga-ke5w2ie.16), que o `go-nogo.sh` confere.
 
 | pos | aparelho | modelo (adb) | serial | canais (WhatsApp) | `device` no novo |
 |---|---|---|---|---|---|
@@ -170,10 +176,9 @@ Fonte: `adb devices -l` no 16 (30/11, 11:4x: 8 aparelhos em `device`) cruzado co
 
 ## FALTA
 
-- FALTA: script do delta (seção 4) — ga-ke5w2ie.6.
-- FALTA: linhas do motor da cidade (`com.gascity.*` da camada 1) em `scripts/mini64/aposentar-camadas.tsv`, pela decisão do Mayor de 26/11 — follow-up da ga-ke5w2ie.4, ainda sem bead; bloqueia esta.
+- Fechados em ga-ke5w2ie.16 (30/11): script do delta (seção 4), camada `motor` no `aposentar-camadas.tsv` (seção 2) e `celulares.tsv` (checklist).
 - FALTA: descarregar camadas no novo para o rollback (seção 7) — ga-ke5w2ie.6.
-- FALTA: `scripts/mini64/celulares.tsv` com os 8 seriais da checklist — ga-ke5w2ie.5.
 - FALTA: `PORTAS_MINI` de `lib/usb_porta_religa.py` é a numeração das portas do M4; no M5 Pro a ordem lógica pode ser outra (o religar da porta de um celular travado lê dela) — ga-ke5w2ie.7, com bead no rig WA.
 - FALTA: o `aposentar-servidor.sh` não retira o cron do antigo (aqui é passo à mão, seção 2) — ga-ke5w2ie.4 (follow-up).
 - FALTA: tirar o reboot noturno do antigo sem sudo (o `aposentar` termina em rc 6) — ga-ke5w2ie.4 (follow-up); resíduo aceito nesta noite.
+- FALTA: `com.gastown.painel-prod-deploy-sync` e `com.gastown.property-scrapers-crew` ficam rodando no antigo (FICAM RODANDO do plano de 30/11, sem regra): decidir se seguem lá depois do corte — ga-ke5w2ie.4 (follow-up).

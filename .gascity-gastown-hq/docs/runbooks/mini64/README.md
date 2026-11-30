@@ -20,6 +20,8 @@ Runbooks da migração da cidade para o Mac mini M5 Pro 64 GB / 1 TB (programa g
 | `.gitignore` | ignora `.inventario-work.*/`, a pasta de trabalho que sobra se o gerador for morto à força (o corpo ali ainda não passou pela varredura de segredo) | .1 |
 | `../../../scripts/mini64/inventario.sh` | o gerador: SÓ LEITURA, sai 0 em menos de 2 min, escreve apenas `01-inventario.md` | .1 |
 | `../../../scripts/mini64/inventario.selftest.sh` | o teste do gerador (HOME, cidade e PATH falsos; segredos plantados; matriz de falhas) | .1 |
+| `../../../scripts/mini64/delta-corte.sh` | a cópia do delta da noite do corte (`06` passo 4): ensaio por padrão, `--aplicar` copia; recusa sem o Dolt do antigo provado parado | .6/.16 |
+| `../../../scripts/mini64/delta-corte.selftest.sh` | o teste dele (ssh, rsync e launchctl de mentira; sem rede) | .6/.16 |
 
 ## Como gerar o inventário
 
