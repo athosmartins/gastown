@@ -428,6 +428,10 @@ PILOT_KIMI_NODE_FLAG="${PILOT_KIMI_NODE_FLAG:-$GC_CITY/.gc/hetzner-node.on}"
 PILOT_KIMI_TEMPLATE="kimi-worker-remote"
 PILOT_KIMI_WA_TEMPLATE="kimi-worker-wa-remote"
 PILOT_KIMI_ROUTE="kimi-lane"
+# ga-9o328cr.1: teto de reprovações da faixa — o gate (quality-gate-dispatcher.sh, GATE_KIMI_FIX_CAP) tira a bead lane:kimi da faixa no 2º FAIL; o Pilot repete o MESMO número como rede de segurança: lane:kimi com tantas
+# reprovações contadas (gate:fix-attempt:N) nunca vai ao Kimi, é rebaixada ao pool Claude do rig (a escrita do gate que falhou, ou um lane:kimi posto de novo por fora). Literal nos dois daemons, sem lib comum:
+# o selftest da faixa Kimi confere que são iguais. Para devolver uma bead à faixa depois do teto: zerar o contador (gate:fix-attempt:0) e pôr lane:kimi de novo.
+PILOT_KIMI_FIX_CAP=2
 # ga-2hd02v.9: a passada de WA no nó (_pilot_wa_node_pass). off (padrão) | shadow | on. shadow classifica (`check`, só leitura) a fila de WA e REGISTRA o que iria ao nó; on FAZ: adota a rota carimbada pelo mini, entrega
 # a dispatch_one e, se o nó não ficar, devolve a rota e solta a claim. Só vale com PILOT_WA_NODE_ROUTE (on: label|auto · shadow: shadow|label|auto). Quem liga é uma pessoa; valor desconhecido = off. Os demais botões
 # (PILOT_WA_NODE_PASS_PROBES / _SECS / _CHECK_TIMEOUT / _MAX_FAILS / _MINI_TTL / _UNKNOWN_TTL / _RELEASED_TTL / _MEMO / _LOG / _HOLD) são lidos onde se usam, com padrão e valor ilegível = padrão.
@@ -13948,20 +13952,51 @@ _pilot_kimi_dispatch() {
   return 0
 }
 
+# _pilot_kimi_fix_attempts <rótulos separados por vírgula> — ga-9o328cr.1: o contador de reprovações da bead (gate:fix-attempt:N), lido como o gate o lê: vale o MAIOR N (um resíduo {1,3} não faz o teto estagnar) e um
+# :0 explícito é o zero do humano e vence. Imprime um inteiro e devolve 0 sempre. Só bash, sem tr/sed (a triagem roda num PATH que não os tem nos selftests). Rótulo que não é gate:fix-attempt:<dígitos> é ignorado;
+# dezenas de dígitos não cabem na aritmética do shell e viram 999999 (>= qualquer teto), nunca um número que o estouro faria parecer pequeno.
+# vazio (nenhum rótulo do contador) → 0; falhou/ilegível (rótulo do contador sem dígitos ou com lixo) → ignorado, como se não existisse
+_pilot_kimi_fix_attempts() {
+  local _rest="${1:-}," _l="" _n="" _max=0 _zero=0
+  while [ -n "$_rest" ]; do
+    _l="${_rest%%,*}"; _rest="${_rest#*,}"
+    case "$_l" in
+      gate:fix-attempt:*)
+        _n="${_l#gate:fix-attempt:}"
+        case "$_n" in ''|*[!0-9]*) continue ;; esac
+        [ "${#_n}" -le 6 ] || _n=999999
+        if [ "$((10#$_n))" -eq 0 ]; then _zero=1; elif [ "$((10#$_n))" -gt "$_max" ]; then _max=$((10#$_n)); fi ;;
+    esac
+  done
+  if [ "$_zero" = "1" ]; then printf '0'; else printf '%s' "$_max"; fi
+  return 0
+}
+
 # _pilot_kimi_screen <bead_json> — valida UMA bead lane:kimi só pelo JSON da candidata (nenhuma chamada ao bd). Desde a decisão do Athos de 09/11 (ga-fd2ec2h), o Kimi vê o mesmo conteúdo
 # dos workers Claude: não há mais casamento por termo nem leitura de comentários. Imprime UMA palavra e devolve 0:
-#   ok             rótulos sem veto, campos de texto legíveis e título+descrição preenchidos → pode ir ao Kimi
+#   ok             rótulos sem veto, contador de reprovações abaixo do teto, campos de texto legíveis e título+descrição preenchidos → pode ir ao Kimi
 #   veto:<rótulo>  a bead traz um rótulo de PILOT_NODE_FIRST_VETO_LABELS (node:never é o que o prompt do kimi-worker põe ao devolver a bead ao mini) → sai da faixa
+#   teto:<N>       (ga-9o328cr.1) a bead tem N >= PILOT_KIMI_FIX_CAP reprovações contadas no gate (gate:fix-attempt:N): o Kimi não a conserta mais → sai da faixa, como no veto
 #   sem-texto      título ou descrição vazios → espera
-#   ilegivel       rótulo ou campo (inclusive os três de metadata story.*) que não é do tipo esperado, metadata que não é objeto, ou JSON que o jq não lê → espera
+#   ilegivel       rótulo ou campo (inclusive os três de metadata story.*) que não é do tipo esperado, metadata que não é objeto, JSON que o jq não lê, ou um contador de reprovações que a leitura não devolveu como inteiro → espera
 # Fail-closed: só `ok` deixa a bead ir ao Kimi. Design, critérios, notas e metadata story.criterios/story.estrela_guia/story.equilibrios continuam validados por tipo, não pelo conteúdo.
 _pilot_kimi_screen() {
-  local _ks_bead="$1" _ks_labels="" _ks_veto="" _ks_out=""
+  local _ks_bead="$1" _ks_labels="" _ks_veto="" _ks_out="" _ks_att="" _ks_cap=""
   # vazio → "" (bead sem rótulos: nenhum veto a ler); falhou/ilegível (rótulos que não são lista de texto, ou JSON que o jq não lê) → ilegivel
   _ks_labels=$(printf '%s' "$_ks_bead" | jq -r '(.labels // []) | if type == "array" and all(.[]; type == "string") then join(",") else error("labels") end' 2>/dev/null) || { printf 'ilegivel'; return 0; }
   # vazio → nenhum rótulo de veto na bead (a função só lê a lista e não falha)
   _ks_veto=$(_pilot_node_first_veto "$_ks_labels")
   if [ -n "$_ks_veto" ]; then printf 'veto:%s' "$_ks_veto"; return 0; fi
+  # ga-9o328cr.1: o teto de reprovações vem DEPOIS do veto (a bead que o kimi-worker devolveu ao mini mostra o motivo do veto) e ANTES da leitura do texto: o que decide é só o contador nos rótulos já lidos acima,
+  # e uma bead que o Kimi não conserta mais não deve esperar na triagem por título ou descrição. vazio (sem gate:fix-attempt) → 0, segue para o texto; falhou/ilegível (rótulo do contador que não é número) → ignorado
+  # pela _pilot_kimi_fix_attempts; PILOT_KIMI_FIX_CAP inválido → 2, nunca sem teto
+  _ks_att=$(_pilot_kimi_fix_attempts "$_ks_labels")
+  # vazio/falhou/ilegível (a leitura do contador não devolveu um inteiro) → ilegivel: sem saber o contador a bead espera, e isso NÃO é "zero reprovações" despachado ao Kimi
+  case "$_ks_att" in ''|*[!0-9]*) printf 'ilegivel'; return 0 ;; esac
+  _ks_cap="${PILOT_KIMI_FIX_CAP:-2}"
+  case "$_ks_cap" in ''|*[!0-9]*) _ks_cap=2 ;; esac
+  [ "$((10#$_ks_cap))" -ge 1 ] || _ks_cap=2
+  if [ "$((10#$_ks_att))" -ge "$((10#$_ks_cap))" ]; then printf 'teto:%s' "$_ks_att"; return 0; fi
   # vazio/falhou (campo que não é texto, bead que não é objeto, jq que morreu) → ilegivel; o jq imprime sempre um estado, então saída vazia é jq que não rodou
   _ks_out=$(printf '%s' "$_ks_bead" | jq -r '
     def txt: if . == null then "" elif type == "string" then . else error("nao-texto") end;
@@ -13976,7 +14011,9 @@ _pilot_kimi_screen() {
 # DUAS escritas: a atualização (rótulo + rota numa chamada só: pega inteira ou não pega) e o comentário (só diz o porquê; se falhar, o log da passada tem o motivo). Devolve 0 se a atualização pegou, 1 se
 # não pegou (a bead segue na faixa, inerte: a passada a trata como em espera). Só se chama com ga-/wa- e fora do DRY_RUN.
 _pilot_kimi_demote() {
-  local _dm_bead="$1" _dm_why="$2" _dm_id="" _dm_route="" _dm_note="" _dm_city="" _dm_pool="" _dm_args=()
+  local _dm_bead="$1" _dm_why="$2" _dm_tail="${3:-}" _dm_id="" _dm_route="" _dm_note="" _dm_city="" _dm_pool="" _dm_args=()
+  # 3º argumento (ga-9o328cr.1): a frase final do comentário, que diz como voltar à faixa — cada motivo tem a sua. vazio → a do veto por rótulo, a de sempre
+  [ -n "$_dm_tail" ] || _dm_tail=" Depois que o rótulo de veto sair, pôr lane:kimi de novo a devolve à faixa."
   # vazio/falhou → sem id: nada a rebaixar (devolve 1)
   _dm_id=$(printf '%s' "$_dm_bead" | jq -r '.id // ""' 2>/dev/null) || _dm_id=""
   case "$_dm_id" in
@@ -13996,20 +14033,20 @@ _pilot_kimi_demote() {
     warn "ga-do1ixn.3: faixa Kimi: não consegui rebaixar $_dm_id ($_dm_why) — ela segue na faixa, sem despachar, e a próxima varredura tenta de novo"
     return 1
   fi
-  timeout 15 bd -C "$_dm_city" comment "$_dm_id" "ga-do1ixn.3: o Pilot tirou esta bead da faixa Kimi — rótulo lane:kimi removido${_dm_note}. Motivo: $_dm_why. Ela segue como bead normal para o pool original do rig. Depois que o rótulo de veto sair, pôr lane:kimi de novo a devolve à faixa." >/dev/null 2>&1 \
+  timeout 15 bd -C "$_dm_city" comment "$_dm_id" "ga-do1ixn.3: o Pilot tirou esta bead da faixa Kimi — rótulo lane:kimi removido${_dm_note}. Motivo: $_dm_why. Ela segue como bead normal para o pool original do rig.${_dm_tail}" >/dev/null 2>&1 \
     || warn "ga-do1ixn.3: faixa Kimi: $_dm_id rebaixada, mas o comentário com o motivo não gravou — o motivo está só neste log: $_dm_why"
   return 0
 }
 
 # _pilot_kimi_lane_pass — uma vez por varredura, ANTES da passada de WA e das pistas. Sempre devolve 0. (1) Tira das duas pistas TODA bead com o rótulo lane:kimi: o laço normal nunca a vê, então
 # o Pilot não a despacha a um pool Claude, com a faixa aberta ou fechada (fora do Pilot, a sondagem dos dogs lê gc.routed_to: a bead que ainda tem rota gastown.dog fica visível a ela do momento em que ganha lane:kimi até o carimbo desta passada, e uma falha do carimbo a deixa visível — por isso o resumo conta carimbos e falhas, e o certo é o Mayor pôr gc.routed_to=kimi-lane junto com o rótulo); pista que o jq não lê fica VAZIA nesta varredura (não dá para separar as do Kimi, e o estado inerte é não despachar). (1b) Valida cada bead
-# ga-/wa- da faixa (_pilot_kimi_screen no JSON da bead, sem ler comentários): veto por rótulo → REBAIXA na loja da bead e restaura gastown.dog ou wa-worker; sem texto ou ilegível → espera na faixa. O rebaixamento vale com a faixa aberta ou
+# ga-/wa- da faixa (_pilot_kimi_screen no JSON da bead, sem ler comentários): veto por rótulo ou teto de reprovações (ga-9o328cr.1: gate:fix-attempt:N >= PILOT_KIMI_FIX_CAP) → REBAIXA na loja da bead e restaura gastown.dog ou wa-worker; sem texto ou ilegível → espera na faixa. O rebaixamento vale com a faixa aberta ou
 # fechada (a bead devolvida pelo kimi-worker não pode ficar presa em kimi-lane só porque a bandeira foi desligada) e não escreve nada no DRY_RUN. (2) Carimba gc.routed_to=kimi-lane, na loja da própria bead, nas ga-/wa- que ainda
 # não o têm (uma rota de pool posta por outro caminho — a volta do gate, o pilot-missing-route-watchdog — chamaria o pool do mini). (3) Com a faixa aberta, leva UMA ga-/wa- validada ao template Kimi do próprio rig por dispatch_one com
 # _PILOT_KIMI_PASS=1. WA exige também o veredito afirmativo node do MESMO classificador do wa-worker (check, nunca apply); mini, desconhecido, erro, timeout e prefixo fora de ga/wa esperam sem despachar.
 _pilot_kimi_lane_pass() {
   local _kl_lane _kl_pool _kl_k _kl_rest _kl_ids _kl_id _kl_pick _kl_rc _kl_tier _kl_closed="" _kl_n=0 _kl_sent=0 _kl_stamped=0 _kl_stampfail=0 _kl_idsfail=0 _kl_tries=0 _kl_rel=0 _kl_rel_max=10 _kl_other=0 _kl_stop="" _kl_unread=0 _kl_dfault=0
-  local _kl_small="[]" _kl_big="[]" _kl_held="[]" _kl_keep _kl_bead _kl_verdict _kl_why _kl_next _kl_demoted=0 _kl_demfail=0 _kl_held_n=0 _kl_stamp_txt _kl_city
+  local _kl_small="[]" _kl_big="[]" _kl_held="[]" _kl_keep _kl_bead _kl_verdict _kl_why _kl_tail _kl_next _kl_demoted=0 _kl_demfail=0 _kl_held_n=0 _kl_stamp_txt _kl_city
   for _kl_lane in small big; do
     case "$_kl_lane" in small) _kl_pool="${SMALL_CANDIDATES:-[]}" ;; big) _kl_pool="${BIG_CANDIDATES:-[]}" ;; esac
     # vazio → []; falhou/ilegível → as duas metades vazias (a pista inteira sai desta varredura, com aviso)
@@ -14048,11 +14085,20 @@ _pilot_kimi_lane_pass() {
         ok|fora-do-hq)
           _kl_next=$(printf '%s' "$_kl_keep" | jq -c --argjson b "$_kl_bead" '. + [$b]' 2>/dev/null) && _kl_keep="$_kl_next" \
             || warn "ga-do1ixn.3: faixa Kimi: não consegui listar $_kl_id para o despacho — ela espera nesta varredura" ;;
-        veto:*)
-          _kl_why="rótulo de veto '${_kl_verdict#veto:}' (node:never é o que o kimi-worker põe ao devolver a bead ao mini; os outros dizem que um worker automático não faz esta bead)"
+        veto:*|teto:*)
+          # veto → o rótulo de veto; teto (ga-9o328cr.1) → a bead já tem reprovações no gate até o teto da faixa e o Kimi não a conserta mais (o gate a tira no 2º FAIL; aqui é a rede de segurança). Os dois saem pelo
+          # MESMO rebaixamento, e o comentário de cada um diz como voltar à faixa (_kl_tail vazio = a frase do veto)
+          case "$_kl_verdict" in
+            teto:*)
+              _kl_why="teto de reprovações da faixa Kimi (ga-9o328cr.1): ${_kl_verdict#teto:} reprovações contadas no gate (gate:fix-attempt), teto ${PILOT_KIMI_FIX_CAP:-2} — o Kimi não conserta mais esta bead"
+              _kl_tail=" Para devolvê-la à faixa: zere o contador (gate:fix-attempt:0) e ponha lane:kimi de novo." ;;
+            *)
+              _kl_why="rótulo de veto '${_kl_verdict#veto:}' (node:never é o que o kimi-worker põe ao devolver a bead ao mini; os outros dizem que um worker automático não faz esta bead)"
+              _kl_tail="" ;;
+          esac
           if [ "${DRY_RUN:-0}" = "1" ]; then
             log "  faixa Kimi: $_kl_id seria rebaixada (dry-run, nada escrito) — $_kl_why"
-          elif _pilot_kimi_demote "$_kl_bead" "$_kl_why"; then
+          elif _pilot_kimi_demote "$_kl_bead" "$_kl_why" "$_kl_tail"; then
             # saiu da faixa e voltou ao pool original do rig: não espera mais no Kimi, então não fica como kimi_lane_wait (refused_by_guard, nome próprio)
             _kl_demoted=$((_kl_demoted + 1)); log "  faixa Kimi: $_kl_id rebaixada — $_kl_why"; _pilot_sweep_note "$_kl_id" 1 kimi_lane_demoted
           else

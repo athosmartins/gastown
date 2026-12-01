@@ -3982,6 +3982,46 @@ gate_fail_lane_labels() {
   printf '%s' "$_gl"
 }
 
+# gate_kimi_lane_capped <labels (space-joined)> <tentativa> — pure; selftest-sourceable. ga-9o328cr.1: o TETO DE REPROVAÇÕES da faixa Kimi. Imprime 1 quando a bead tem o rótulo lane:kimi E o contador que este FAIL
+# acabou de gravar (NEW_ATTEMPT) chegou ao teto da faixa (GATE_KIMI_FIX_CAP, padrão 2): ao 2º FAIL a bead sai da faixa e o pool Claude do rig a conserta — a 3ª reprovação não acontece no Kimi. O teto geral
+# (GATE_FIX_CAP=3) segue valendo para todos. Imprime 0 em todo outro caso, inclusive o que não leio.
+# vazio/ilegível → tentativa que não é inteiro: 0 (a bead NÃO é cortada às cegas: fica onde estava, e a passada do Pilot é a rede de segurança); GATE_KIMI_FIX_CAP inválido: volta ao padrão 2, nunca desliga o teto
+gate_kimi_lane_capped() {
+  local _cap="${GATE_KIMI_FIX_CAP:-2}" _n="${2:-}"
+  case "$_cap" in ''|*[!0-9]*) _cap=2 ;; esac
+  [ "${#_cap}" -le 6 ] || _cap=2
+  [ "$((10#$_cap))" -ge 1 ] || _cap=2
+  case " ${1:-} " in *" lane:kimi "*) ;; *) printf '0'; return 0 ;; esac
+  case "$_n" in ''|*[!0-9]*) printf '0'; return 0 ;; esac
+  # dezenas de dígitos não cabem na aritmética do shell: já é >= qualquer teto, e não pode virar "abaixo do teto" por estouro
+  [ "${#_n}" -le 6 ] || { printf '1'; return 0; }
+  if [ "$((10#$_n))" -ge "$((10#$_cap))" ]; then printf '1'; else printf '0'; fi
+}
+
+# gate_fail_lane_label_state <saída de `bd show --json`> — pure; selftest-sourceable. ga-9o328cr.1: o rótulo lane:kimi na bead LIDA DEPOIS da escrita que o tirou: present | gone | unread. Uma bead no gate SEMPRE tem rótulo
+# (gate:needs-fix, que este mesmo FAIL acabou de pôr): nenhum rótulo, JSON que o jq não lê ou rótulo que não é texto é leitura que não rendeu (unread) — nunca "o rótulo saiu".
+gate_fail_lane_label_state() {
+  local _st=""
+  # vazio/falhou/ilegível → unread (a releitura não rendeu, e isso NÃO é "removido" nem "a remoção falhou")
+  _st=$(printf '%s' "${1:-}" | jq -r 'if type=="array" then .[0] else . end | select(type=="object") | (.labels // []) | if length > 0 and all(.[]; type=="string") then (if index("lane:kimi") != null then "present" else "gone" end) else "unread" end' 2>/dev/null) || _st=""
+  case "$_st" in present|gone) printf '%s' "$_st" ;; *) printf 'unread' ;; esac
+}
+
+# gate_fail_nudge_target <autor> <quem avisar> — pure; selftest-sourceable. ga-9o328cr.1: a quem o gate manda o aviso "QUALITY GATE FAILED" depois de um FAIL. Imprime <quem avisar> como veio, EXCETO quando ele e o autor são o
+# slot Kimi (kimi-worker-remote*/kimi-worker-wa-remote*): aí imprime vazio, e o FAIL não cutuca ninguém. O FAIL acabou de SOLTAR a bead (assignee limpo) e a devolve à faixa ou ao pool Claude: não há bead em ação para aquela sessão,
+# e um cutucão a acordaria (ou a tiraria da ociosidade) à toa — o worker acharia `bd list --assignee` vazio e acordaria o Mayor com "sem bead atribuída". Se a bead segue na faixa, quem a leva de volta é a passada do Pilot, que
+# atribui ANTES de acordar. Misto (branch de crew com assignee Kimi, ou o contrário): continua como veio.
+gate_fail_nudge_target() {
+  local _au="${1:-}" _no="${2:-}"
+  case "$_no" in
+    kimi-worker-remote|kimi-worker-remote-*|kimi-worker-wa-remote|kimi-worker-wa-remote-*)
+      case "$_au" in
+        ''|kimi-worker-remote|kimi-worker-remote-*|kimi-worker-wa-remote|kimi-worker-wa-remote-*) return 0 ;;
+      esac ;;
+  esac
+  printf '%s' "$_no"
+}
+
 # gate_fail_restore_route <bead_city> <rig_list_json> — pure; selftest-sourceable.
 # ga-u679x2: what gc.routed_to should be RESTORED to when a bead returns to the
 # generic pool after a gate FAIL, derived from the BEAD's OWN home store
@@ -11738,6 +11778,15 @@ $(gate_render_reasons "$FAIL_REASONS")" 2>/dev/null || true
   # so the existing extract-based selftests see the block unchanged.
   GATE_FAIL_DEFER_MAYOR=0
   if gate_fail_author_is_ephemeral "$AUTHOR"; then GATE_FAIL_DEFER_MAYOR=1; fi
+  # ga-9o328cr.1: o slot Kimi (kimi-worker-remote*/kimi-worker-wa-remote*) NÃO é cutucado por um FAIL: o FAIL acabou de soltar a bead dele (assignee limpo) e a devolve à faixa ou ao pool Claude, então não há bead em
+  # ação para aquela sessão — o cutucão a acordaria (ou a tiraria da ociosidade) à toa, e o worker, sem bead no `bd list --assignee`, avisaria o Mayor com "sem bead atribuída". Quem leva a bead de volta ao Kimi é a
+  # passada da faixa do Pilot, que atribui ANTES de acordar. O alvo é decidido por gate_fail_nudge_target; o bloco nudge-call-site-1 abaixo (que os selftests vizinhos extraem) segue byte a byte igual, e NOTIFY_AUTHOR
+  # volta ao valor de antes logo depois dele (o resto do FAIL — o mail do teto, o aviso da crew viva — o lê como sempre). Sem deferir a página do Mayor: não houve cutucão que falhasse.
+  # vazio (autor que não é do slot Kimi, ou branch de crew) → o alvo é o de sempre; falhou/ilegível (nada a ler: a função só compara nomes e não falha) → idem
+  # SELFTEST-EXTRACT gate-fail-kimi-nudge: BEGIN
+  _GATE_FAIL_NOTIFY_KEPT="$NOTIFY_AUTHOR"
+  NOTIFY_AUTHOR=$(gate_fail_nudge_target "$AUTHOR" "$NOTIFY_AUTHOR")
+  [ "$NOTIFY_AUTHOR" = "$_GATE_FAIL_NOTIFY_KEPT" ] || log "  ga-9o328cr.1: o slot Kimi '$_GATE_FAIL_NOTIFY_KEPT' não é cutucado pelo FAIL de $BEAD_ID — a bead foi solta; o Pilot a leva de volta ao Kimi (atribui antes de acordar) ou ela vai ao pool Claude"
   # SELFTEST-EXTRACT nudge-call-site-1: BEGIN
   if [ -n "$NOTIFY_AUTHOR" ]; then
     nudge_author_with_fallback "$BEAD_ID" "$NOTIFY_AUTHOR" "$AUTHOR" \
@@ -11745,6 +11794,8 @@ $(gate_render_reasons "$FAIL_REASONS")" 2>/dev/null || true
       "Gate FAIL nudge for $BEAD_ID (branch $BRANCH, gate_run $GATE_RUN_ID)" || true
   fi
   # SELFTEST-EXTRACT nudge-call-site-1: END
+  NOTIFY_AUTHOR="$_GATE_FAIL_NOTIFY_KEPT"
+  # SELFTEST-EXTRACT gate-fail-kimi-nudge: END
   # ga-aijm2v.5 wiring[defer-off]: the switch is for THIS nudge only — the live-crew nudge and
   # every other nudge_author_with_fallback call site keep today's behaviour.
   GATE_FAIL_DEFER_MAYOR=0
@@ -11762,6 +11813,9 @@ $(gate_render_reasons "$FAIL_REASONS")" 2>/dev/null || true
   # real reviewer .text reasons), so the feedback we attach is substantive.
   if [ -n "$BEAD_ID" ] && [ "$DRY_RUN" != "1" ]; then
     GATE_FIX_CAP=3
+    # ga-9o328cr.1: a faixa Kimi tem teto MENOR — com lane:kimi o 2º FAIL já tira a bead da faixa (gate_kimi_lane_capped, bloco gate-fail-kimi-lane); o pool Claude do rig continua com o GATE_FIX_CAP acima.
+    # O Pilot repete o número (PILOT_KIMI_FIX_CAP, padrão 2) como rede de segurança: são dois daemons sem lib comum, e o selftest da faixa Kimi é quem os mantém iguais.
+    GATE_KIMI_FIX_CAP=2
 
     # ga-l7mvtw: has the branch moved past the commit THIS run reviewed?
     # Fresh fetch+resolve — Phase C can finalize in a LATER process/sweep
@@ -12312,11 +12366,26 @@ $(gate_render_reasons "$FAIL_REASONS")" 2>/dev/null || true
           warn "  ga-do1ixn.3: não consegui ler os rótulos de $BEAD_ID (leitura em cache vazia e releitura sem cache também) — não sei se é lane:kimi; a rota fica $_GFAIL_ROUTE; se a bead é da faixa Kimi, a passada do Pilot a recarimba kimi-lane na varredura seguinte."
           _GFAIL_LANE_NOTE=" NOTE: os rótulos da bead não foram lidos (cache e releitura) — não sei se é lane:kimi (ga-do1ixn.3); a rota ficou $_GFAIL_ROUTE e a passada da faixa Kimi do Pilot a recarimba kimi-lane se for."
         fi
+        _GFAIL_POOL_ROUTE="$_GFAIL_ROUTE"
         _GFAIL_ROUTE=$(gate_kimi_lane_route "$_GFAIL_LANE_LABELS" "$_GFAIL_ROUTE")
+        # ga-9o328cr.1: TETO DE REPROVAÇÕES da faixa — a bead lane:kimi cujo contador (NEW_ATTEMPT, o que este FAIL acabou de gravar) chegou ao teto da faixa (2) SAI dela: a rota é a do pool Claude do rig (a restaurada
+        # acima, antes de a faixa a trocar por kimi-lane) e o rótulo lane:kimi sai. O gate_kimi_lane_capped só devolve 1 com o rótulo lido e a tentativa inteira; rótulos que não li (_GFAIL_LANE_LABELS vazio) ou tentativa que
+        # não é número valem 0: nada é removido às cegas, a bead segue como estava (a passada do Pilot é a rede de segurança). O rótulo sai ANTES de a rota ser gravada (abaixo): rótulo que ficasse com a rota do pool
+        # levaria a bead de volta ao Kimi. Escrita que falha não muda a decisão (a rota já é a do pool); a observação depois da escrita (gate-fail-kimi-exit-obs) diz o que a bead mostra de fato.
+        _GFAIL_KIMI_EXIT=0
+        # vazio (bead sem lane:kimi, ou tentativa ausente) → 0, a rota segue a de sempre; falhou/ilegível (tentativa que não é número) → 0 também: nada é tirado da faixa às cegas
+        if [ "$(gate_kimi_lane_capped "$_GFAIL_LANE_LABELS" "${NEW_ATTEMPT:-}")" = "1" ]; then
+          _GFAIL_KIMI_EXIT=1
+          _GFAIL_ROUTE="$_GFAIL_POOL_ROUTE"
+          bd -C "$BEAD_CITY" label remove "$BEAD_ID" "lane:kimi" -q 2>/dev/null || true
+        fi
         # a frase fixa do comentário do FAIL ("so pool workers can self-serve this bead") vale para uma rota de pool; kimi-lane NÃO é pool (de propósito: nem a sondagem dos pools a pega), e a nota diz quem a leva de volta.
-        # vazio → sem nota (a rota é a de sempre); a nota só nasce quando a rota que vai ser gravada é kimi-lane, e não depende de nenhuma leitura além da que decidiu a rota acima
+        # Quando a bead SAIU da faixa a rota É de pool e a frase vale: a nota diz só o porquê da saída (e como voltar).
+        # vazio → sem nota (a rota é a de sempre); a nota só nasce quando a rota que vai ser gravada é kimi-lane ou a bead saiu da faixa, e não depende de nenhuma leitura além da que decidiu a rota acima
         _GFAIL_KIMI_NOTE=""
-        if [ "$_GFAIL_ROUTE" = "kimi-lane" ]; then
+        if [ "$_GFAIL_KIMI_EXIT" = "1" ]; then
+          _GFAIL_KIMI_NOTE=" NOTE: esta bead SAIU da faixa Kimi (ga-9o328cr.1): é a ${NEW_ATTEMPT}ª reprovação no gate e o teto da faixa é ${GATE_KIMI_FIX_CAP:-2}. O gate mandou tirar o rótulo lane:kimi e gravar a rota $_GFAIL_ROUTE (o pool Claude do rig): o Kimi não a conserta mais e o Pilot não a leva mais a ele. Para devolvê-la à faixa: zere o contador (gate:fix-attempt:0) e ponha lane:kimi de novo."
+        elif [ "$_GFAIL_ROUTE" = "kimi-lane" ]; then
           _GFAIL_KIMI_NOTE=" NOTE: esta bead é da faixa Kimi (lane:kimi) — a rota kimi-lane não é um pool, então nenhum pool worker a pega sozinho; quem a leva de volta é a passada da faixa Kimi do Pilot (bandeira .gc/kimi-lane.on, nó ligado e a vaga do kimi-worker-remote), e até lá ela espera."
         fi
         # SELFTEST-EXTRACT gate-fail-kimi-lane: END
@@ -12415,6 +12484,19 @@ $(gate_render_reasons "$FAIL_REASONS")" 2>/dev/null || true
         GATE_FAIL_REDISPATCH_VERIFIED=$(gate_fail_redispatch_verified "$_GFAIL_FINAL_JSON" "$_GFAIL_ROUTE" "$_GFAIL_ROUTE_UNKNOWN" "${GATE_FAIL_NO_EVAL_RUN:-1}")
         # SELFTEST-EXTRACT gate-fail-final-reread: END
         bd -C "$BEAD_CITY" comment "$BEAD_ID" "Gate FAILED (attempt ${NEW_ATTEMPT}/${GATE_FIX_CAP}) — labeled gate:needs-fix; story:in-flight + gate:reviewing (wa-qq33j) cleared. gc.routed_to restored to $_GFAIL_ROUTE (from the bead's own home store, ga-u679x2) so pool workers can self-serve this bead (ga-f54ui) — verified post-write, not assumed: $_GFAIL_ROUTE_OBS; $_GFAIL_ASSIGNEE_OBS; $_GFAIL_STATUS_OBS; $_GFAIL_QUEUED_OBS (ga-39l9z2).$_GFAIL_ROUTE_UNKNOWN_NOTE$_GFAIL_LANE_NOTE$_GFAIL_KIMI_NOTE The Pilot will also re-dispatch a builder with the GATE-FEEDBACK above.$_GFAIL_VETO_NOTE" 2>/dev/null || true
+        # ga-9o328cr.1: a bead que SAIU da faixa Kimi — um 2º comentário, DEPOIS do comentário do FAIL (que fica byte a byte o que era: o selftest gate-fail-ephemeral-mayor-defer mede a distância entre o fim da releitura e ele),
+        # diz o que a releitura (a que veio depois de todas as escritas) MOSTRA do rótulo, não o que o FAIL mandou fazer. O comentário que falha em gravar não muda nada (a decisão e as escritas já foram): fica só o do FAIL.
+        # vazio/falhou/ilegível (releitura que não rendeu: _GFAIL_FINAL_JSON vazio, lixo, sem rótulos) → UNVERIFIED: não afirma que a remoção falhou nem que deu certo; com lane:kimi ainda lá → diz que a remoção não pegou e quem a refaz
+        # SELFTEST-EXTRACT gate-fail-kimi-exit-obs: BEGIN
+        if [ "${_GFAIL_KIMI_EXIT:-0}" = "1" ]; then
+          case "$(gate_fail_lane_label_state "${_GFAIL_FINAL_JSON:-}")" in
+            gone)    _GFAIL_KIMI_OBS="lane:kimi removido." ;;
+            present) _GFAIL_KIMI_OBS="lane:kimi AINDA presente — a remoção não pegou; a passada da faixa Kimi do Pilot tira o rótulo na varredura seguinte (teto de reprovações) e, se ele não sair, investigar." ;;
+            *)       _GFAIL_KIMI_OBS="lane:kimi UNVERIFIED (a releitura da bead falhou — NÃO é uma afirmação de que a remoção falhou)." ;;
+          esac
+          bd -C "$BEAD_CITY" comment "$BEAD_ID" "ga-9o328cr.1: observado depois da escrita (a releitura da bead, não o que o FAIL mandou fazer): $_GFAIL_KIMI_OBS" 2>/dev/null || true
+        fi
+        # SELFTEST-EXTRACT gate-fail-kimi-exit-obs: END
       fi
     fi
   fi

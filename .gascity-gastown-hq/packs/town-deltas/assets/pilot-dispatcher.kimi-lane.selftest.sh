@@ -25,13 +25,21 @@
 #   POOL-SATURATED nomeia a espera e sai byte a byte igual sem ela. A passada deixa KIMI_LANE_WAITING (esperas) e soma as FALHAS (rebaixamento, carimbo, lista do carimbo, triagem ilegível, nó que falhou, retorno sem nome)
 #   em NONQUEUE_FAILS. kimi_lane_failed (lista de sessões que não se leu, ou atribuição, sessão ou aviso que falhou: _PKL_FAULT) é um nome à parte de kimi_lane_wait (vaga ocupada, orçamento de spawn). (não bloqueante) a validação lê também metadata story.criterios/estrela_guia/equilibrios; o
 #   FAIL do gate de uma bead lane:kimi acrescenta a nota de que kimi-lane não é um pool.
+#   (ga-9o328cr.1, teto de 2 reprovações) GATE: gate_kimi_lane_capped (rótulo exato, tentativa que não é inteiro, números que dão a volta em 64 bits, teto por variável); o bloco do FAIL VERBATIM (a 1ª reprovação volta à
+#   faixa; a 2ª tira lane:kimi ANTES da rota e restaura o pool Claude do rig, WA incluso; sem lane:kimi, rótulos não lidos ou tentativa ilegível nada é removido; remoção que falha não muda a decisão); a observação depois
+#   da escrita, num 2º comentário depois do do FAIL (removido / AINDA presente / UNVERIFIED — nunca afirma sem ler; o comentário do FAIL fica colado no fim da releitura, como os selftests vizinhos exigem); o alvo do cutucão (o FAIL não cutuca o slot Kimi, cuja bead acabou de ser solta; dog, crew e o resto seguem iguais; NOTIFY_AUTHOR é restaurado).
+#   PILOT (rede de segurança): _pilot_kimi_fix_attempts (maior N, :0 explícito vence, lixo ignorado) e o veredito teto:<N> da triagem (depois do veto, antes do texto; contador que não rende inteiro = ilegivel); a passada
+#   rebaixa como no veto (faixa aberta ou fechada, DRY_RUN sem escrita, WA na loja WA, escrita que falha = falha e nunca despacho). Os dois tetos (gate e Pilot) têm de ser o mesmo número.
 # COMO RODA: as funções são extraídas VERBATIM dos dispatchers (awk) e rodam num shell filho sob `set -euo pipefail`, com `gc` e `bd` FALSOS num PATH sem os reais; dispatch_one é um falso que
 #   registra o que recebeu. Contra um dispatcher sem as funções o arquivo se recusa a começar.
 # CONTROLE NEGATIVO: cada mutante (pista que não separa as do Kimi, bandeira ignorada, prefixo fora de ga/wa aceito, WA que dispensa o classificador, vaga que conta todo template, bloco do Kimi que cai no mini, gate que restaura dog,
 #   veto ignorado, sem-texto/ilegível que passa, rebaixamento que não tira o rótulo/a rota/escreve no DRY_RUN, gate que não relê/não avisa/não anota, passada que não nota o resultado, passada que não nota a espera, a rebaixada ou cada uma das falhas (ga-k5gl8hd), evento que não classifica kimi_lane_demoted, solta que gasta
 #   tentativa ou sem teto, lista do carimbo que falha sem dizer; rodada 2: predicado que ignora a espera, que isenta com falha ou com despacho, contador ilegível que isenta, passada que não conta a espera ou não soma
-#   cada uma das falhas, kimi_lane_failed que vira espera ou não para a passada, metadata story.* fora da validação, nota do gate fora do lugar) é aplicado numa cópia e a bateria tem de reprovar.
-# Variáveis: PILOT_DISPATCHER_PATH · GATE_DISPATCHER_PATH · KL_NO_MUTANTS=1
+#   cada uma das falhas, kimi_lane_failed que vira espera ou não para a passada, metadata story.* fora da validação, nota do gate fora do lugar; ga-9o328cr.1: -ge vira -gt, rótulo ignorado, tentativa ilegível que corta,
+#   guarda de 64 bits (gate e Pilot), teto 0 que desliga, rota do pool/rótulo/marca de saída que faltam, nota sem o porquê, observação que afirma sem ler, cutucão ao slot Kimi (ou NOTIFY_AUTHOR não restaurado), contador que
+#   vale o menor/não aceita o zero/aceita lixo/ilegível que vira zero, passada que não trata o teto como o veto, frase de retorno e número fora do comentário) é aplicado numa cópia e a bateria tem de reprovar.
+#   Um mutante EQUIVALENTE (que nenhuma entrada distingue) não entra: o `*` à frente de `gate:fix-attempt:*` no contador do Pilot é inofensivo porque o `${_l#gate:fix-attempt:}` e a checagem de dígitos já o neutralizam.
+# Variáveis: PILOT_DISPATCHER_PATH · GATE_DISPATCHER_PATH · KL_NO_MUTANTS=1 · KL_ONLY=<trecho do nome do mutante> (roda só os que o contêm) · KL_SHARD=<k>/<n> (roda só a fatia k de n da bateria; vazio = todos)
 set -uo pipefail
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DISPATCHER="${PILOT_DISPATCHER_PATH:-$SELF_DIR/pilot-dispatcher.sh}"
@@ -64,6 +72,23 @@ GBLOCK="$(awk '/# SELFTEST-EXTRACT gate-fail-kimi-lane: BEGIN/{f=1;next} /# SELF
 PRED_BLOCK="$(awk '/# SELFTEST-EXTRACT pilot-saturation-predicate: BEGIN/{f=1;next} /# SELFTEST-EXTRACT pilot-saturation-predicate: END/{f=0} f' "$DISPATCHER")"
 STEP5_BLOCK="$(awk '/# SELFTEST-EXTRACT pilot-stall-step5: BEGIN/{f=1;next} /# SELFTEST-EXTRACT pilot-stall-step5: END/{f=0} f' "$DISPATCHER")"
 [ -n "$PRED_BLOCK" ] && [ -n "$STEP5_BLOCK" ] || { echo "FATAL: bloco SELFTEST-EXTRACT pilot-saturation-predicate/pilot-stall-step5 vazio ou ausente em $DISPATCHER" >&2; exit 2; }
+# ga-9o328cr.1 (teto de 2 reprovações da faixa Kimi; o gate não cutuca o slot Kimi sem bead; o Pilot não despacha a bead que já bateu no teto): as peças NOVAS entram com carga MOLE — função ou bloco
+# ausente vira ✗ legível ("não existe", e cada teste que dela depende reprova), em vez de FATAL: é assim que o teste mostra a falta contra um gate/Pilot sem o teto. As peças antigas seguem com FATAL acima.
+GMISSING=""
+for f in gate_kimi_lane_capped gate_fail_lane_label_state gate_fail_nudge_target; do
+  src="$(fn_src "$f" "$GATE")"
+  if [ -n "$src" ]; then GFUNC="$GFUNC
+$src"; else GMISSING="$GMISSING $f"; fi
+done
+PMISSING=""
+for f in _pilot_kimi_fix_attempts; do
+  src="$(fn_src "$f" "$DISPATCHER")"
+  if [ -n "$src" ]; then FUNCS="$FUNCS
+$src"; else PMISSING="$PMISSING $f"; fi
+done
+# a leitura do rótulo depois da escrita (observação do FAIL que tirou lane:kimi) e o cutucão do autor (o slot Kimi não é cutucado), entre marcadores SELFTEST-EXTRACT: rodam VERBATIM
+GOBS_BLOCK="$(awk '/# SELFTEST-EXTRACT gate-fail-kimi-exit-obs: BEGIN/{f=1;next} /# SELFTEST-EXTRACT gate-fail-kimi-exit-obs: END/{f=0} f' "$GATE")"
+GNUDGE_BLOCK="$(awk '/# SELFTEST-EXTRACT gate-fail-kimi-nudge: BEGIN/{f=1;next} /# SELFTEST-EXTRACT gate-fail-kimi-nudge: END/{f=0} f' "$GATE")"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/pilot-kimilane-selftest.XXXXXX")"
 trap 'chmod -R u+rwX "$WORK" 2>/dev/null; rm -rf "$WORK"' EXIT
@@ -432,6 +457,130 @@ n=$(grep -c '\$_GFAIL_LANE_NOTE\$_GFAIL_KIMI_NOTE The Pilot will also re-dispatc
 n=$(grep -c '\$_GFAIL_ROUTE_UNKNOWN_NOTE\$_GFAIL_LANE_NOTE' "$GATE" || true); [ "$n" = 1 ] && ok "o comentário do FAIL leva a nota dos rótulos não lidos (UMA vez, ao lado da nota da rota)" || bad "nota \$_GFAIL_LANE_NOTE no comentário do FAIL: $n ocorrência(s)"
 { ! printf '%s\n' "$GFUNC" | grep -Eq '(^|[^_a-z-])(warn|log) '; } && ok "as funções do gate rodam dentro de \$(...): nenhuma chama warn/log (a saída viraria rótulo)" || bad "warn/log dentro de função do gate que roda em \$(...)"
 
+echo "── gate: teto de 2 reprovações da faixa Kimi — ao 2º FAIL a bead sai da faixa e volta ao pool Claude do rig (ga-9o328cr.1)"
+[ -z "$GMISSING" ] && ok "o gate define as peças do teto (gate_kimi_lane_capped, gate_fail_lane_label_state, gate_fail_nudge_target)" || bad "o gate não define:$GMISSING (ga-9o328cr.1 não aplicada)"
+gcap() { ( eval "$GFUNC"; gate_kimi_lane_capped "$@" ) 2>&1 | tail -1; }
+# (unidade) gate_kimi_lane_capped <rótulos> <tentativa> imprime 1 só com lane:kimi E tentativa inteira >= teto (padrão 2); todo o resto é 0 (inclusive o que não leio: a bead segue onde estava)
+[ "$(gcap 'story:approved lane:kimi gate:needs-fix' 2)" = 1 ] && [ "$(gcap 'lane:kimi' 3)" = 1 ] && [ "$(gcap 'lane:kimi' 02)" = 1 ] && ok "lane:kimi com 2, 3 e '02' reprovações: teto atingido (decimal, nunca octal)" || bad "teto atingido: $(gcap 'lane:kimi' 2)/$(gcap 'lane:kimi' 3)/$(gcap 'lane:kimi' 02)"
+[ "$(gcap 'lane:kimi' 1)" = 0 ] && [ "$(gcap 'lane:kimi' 0)" = 0 ] && ok "lane:kimi com 0 ou 1 reprovação: abaixo do teto (a faixa tenta de novo)" || bad "abaixo do teto: $(gcap 'lane:kimi' 1)/$(gcap 'lane:kimi' 0)"
+[ "$(gcap 'story:approved gate:needs-fix' 5)" = 0 ] && [ "$(gcap 'lane:kimi-not' 5)" = 0 ] && [ "$(gcap '' 5)" = 0 ] && ok "CONTROLE: sem o rótulo lane:kimi exato (ou sem rótulos) o teto nunca vale, nem com 5 reprovações" || bad "teto sem lane:kimi: $(gcap 'story:approved' 5)/$(gcap 'lane:kimi-not' 5)/$(gcap '' 5)"
+for badn in '' x -1 1.5 '2 '; do
+  r=$(gcap 'lane:kimi' "$badn")
+  [ "$r" = 0 ] && ok "tentativa '$badn' (não é inteiro): não corta — estado inerte, a bead segue na faixa" || bad "tentativa '$badn': '$r' (esperado 0)"
+done
+[ "$(gcap 'lane:kimi' 99999999999999999999)" = 1 ] && ok "número enorme de dígitos: é >= teto (sem estouro aritmético que viraria 'abaixo do teto')" || bad "número enorme: '$(gcap 'lane:kimi' 99999999999999999999)'"
+for big in 18446744073709551616 18446744073709551617 9223372036854775808; do
+  [ "$(gcap 'lane:kimi' "$big")" = 1 ] && ok "tentativa $big (dá a volta em 64 bits: sem a guarda de tamanho viraria 0, 1 ou negativo): continua >= teto" || bad "tentativa $big: '$(gcap 'lane:kimi' "$big")' (esperado 1)"
+done
+[ "$(GATE_KIMI_FIX_CAP=3 gcap 'lane:kimi' 2)" = 0 ] && [ "$(GATE_KIMI_FIX_CAP=3 gcap 'lane:kimi' 3)" = 1 ] && ok "GATE_KIMI_FIX_CAP=3 sobe o teto (2 ainda não corta, 3 corta)" || bad "teto por env: $(GATE_KIMI_FIX_CAP=3 gcap 'lane:kimi' 2)/$(GATE_KIMI_FIX_CAP=3 gcap 'lane:kimi' 3)"
+for badc in x 0 '' -1; do
+  [ "$(GATE_KIMI_FIX_CAP=$badc gcap 'lane:kimi' 2)" = 1 ] && [ "$(GATE_KIMI_FIX_CAP=$badc gcap 'lane:kimi' 1)" = 0 ] || { bad "teto por env inválido '$badc' não voltou ao padrão 2"; continue; }
+  ok "GATE_KIMI_FIX_CAP='$badc' (inválido): volta ao padrão 2, nunca desliga o teto"
+done
+# (unidade) gate_fail_lane_label_state <bd show --json> imprime gone | present | unread. Bead no gate SEMPRE tem rótulo: nenhum rótulo é leitura que não rendeu, nunca "removido".
+gls() { ( eval "$GFUNC"; gate_fail_lane_label_state "$1" ) 2>&1 | tail -1; }
+[ "$(gls '[{"id":"ga-g1","labels":["gate:needs-fix","lane:kimi"]}]')" = present ] && [ "$(gls '{"id":"ga-g1","labels":["gate:needs-fix","lane:kimi"]}')" = present ] && ok "releitura com lane:kimi: present (lista ou objeto)" || bad "present: $(gls '[{"labels":["lane:kimi"]}]')"
+[ "$(gls '[{"id":"ga-g1","labels":["gate:needs-fix","lane:kimi-not"]}]')" = gone ] && ok "releitura sem lane:kimi (lane:kimi-not não conta): gone" || bad "gone: $(gls '[{"labels":["gate:needs-fix"]}]')"
+for rawcase in 'vazia|' 'lixo|isto-nao-e-json' 'lista vazia|[]' 'sem rótulos|[{"id":"ga-g1"}]' 'rótulos vazios|[{"id":"ga-g1","labels":[]}]' 'rótulos que não são texto|[{"id":"ga-g1","labels":[1]}]' 'rótulos nulos|[{"id":"ga-g1","labels":null}]'; do
+  [ "$(gls "${rawcase#*|}")" = unread ] && ok "releitura ${rawcase%%|*}: unread (não li — nunca 'removido')" || bad "releitura ${rawcase%%|*}: '$(gls "${rawcase#*|}")'"
+done
+# (bloco do FAIL, VERBATIM) run_gcap <SRC_LABELS> <rota restaurada> <NEW_ATTEMPT> — imprime "route=<..> exit=<0|1|?>"; a nota que vai ao comentário fica em $WORK/gate.kimi.note
+run_gcap() {
+  (
+    set -euo pipefail
+    PATH="$SANDBOX_PATH"; SELFTEST_WORK="$WORK"; export SELFTEST_WORK
+    warn() { echo "WARN $*" >> "$LINES"; }
+    BEAD_CITY="$WORK/city"; BEAD_ID=ga-g1; SRC_LABELS="$1"; _GFAIL_ROUTE="$2"
+    if [ -n "${3-}" ]; then NEW_ATTEMPT="$3"; fi
+    eval "$GFUNC"
+    eval "$GBLOCK"
+    printf '%s' "${_GFAIL_KIMI_NOTE-?}" > "$WORK/gate.kimi.note"
+    echo "route=$_GFAIL_ROUTE exit=${_GFAIL_KIMI_EXIT-?}"
+  ) 2>&1 | tail -1
+}
+rmcalls() { local n; n=$(grep -c '^bd .* label remove ga-g1 lane:kimi' "$CALLS" 2>/dev/null) || n=0; echo "${n:-0}"; }   # arquivo ausente (nenhuma chamada) = 0
+reset; r=$(run_gcap "story:approved lane:kimi gate:needs-fix gate:fix-attempt:1" gastown.dog 1); kn=$(cat "$WORK/gate.kimi.note" 2>/dev/null)
+[ "$r" = "route=kimi-lane exit=0" ] && [ "$(rmcalls)" = 0 ] && case "$kn" in *"é da faixa Kimi"*) true ;; *) false ;; esac && ok "1ª reprovação (tentativa 1): a bead lane:kimi VOLTA à faixa (kimi-lane), nada é removido, a nota é a de sempre" || bad "1ª reprovação: '$r' remove=$(rmcalls) nota='$kn'"
+reset; r=$(run_gcap "story:approved lane:kimi gate:needs-fix gate:fix-attempt:2" gastown.dog 2); kn=$(cat "$WORK/gate.kimi.note" 2>/dev/null)
+[ "$r" = "route=gastown.dog exit=1" ] && ok "2ª reprovação: a rota é a do pool Claude do rig (gastown.dog), não kimi-lane — a bead SAI da faixa" || bad "2ª reprovação, rota: '$r'"
+grep -q "^bd -C $WORK/city label remove ga-g1 lane:kimi -q$" "$CALLS" && [ "$(rmcalls)" = 1 ] && ok "2ª reprovação: o rótulo lane:kimi é removido UMA vez, na loja da bead" || bad "2ª reprovação, remoção: $(grep -h 'label' "$CALLS" 2>/dev/null)"
+case "$kn" in *"SAIU da faixa Kimi"*"2ª reprovação"*"teto"*"gate:fix-attempt:0"*"lane:kimi"*) ok "a nota do comentário diz POR QUÊ (2ª reprovação, teto da faixa) e como devolver à faixa (gate:fix-attempt:0 + lane:kimi)" ;; *) bad "nota da saída da faixa: '$kn'" ;; esac
+case "$kn" in *"não é um pool"*) bad "a nota da saída ainda diz que kimi-lane não é um pool (a bead foi para um pool)" ;; *) ok "a nota da saída NÃO repete a frase 'kimi-lane não é um pool' (a rota agora é de pool)" ;; esac
+reset; r=$(run_gcap "story:approved lane:kimi gate:needs-fix gate:fix-attempt:3" wa-worker 3)
+[ "$r" = "route=wa-worker exit=1" ] && grep -q "^bd -C $WORK/city label remove ga-g1 lane:kimi -q$" "$CALLS" && ok "3ª tentativa (bead que voltou ao Kimi por fora) e rota WA: sai da faixa e volta a wa-worker" || bad "3ª/WA: '$r' $(grep label "$CALLS" 2>/dev/null)"
+reset; r=$(run_gcap "story:approved gate:needs-fix gate:fix-attempt:5" gastown.dog 5)
+[ "$r" = "route=gastown.dog exit=0" ] && [ "$(rmcalls)" = 0 ] && ok "CONTROLE: bead SEM lane:kimi com 5 reprovações: rota do pool, nada removido, exit=0 (o teto é só da faixa)" || bad "sem lane:kimi: '$r' remove=$(rmcalls)"
+for na in '' x 0; do
+  reset; r=$(run_gcap "story:approved lane:kimi gate:needs-fix" gastown.dog "$na")
+  [ "$r" = "route=kimi-lane exit=0" ] && [ "$(rmcalls)" = 0 ] && ok "tentativa '${na:-<ausente>}' (não li / zero): a bead fica na faixa e nada é removido — nunca cortada às cegas" || bad "tentativa '${na:-<ausente>}': '$r' remove=$(rmcalls)"
+done
+reset; printf '%s' 'show ga-g1' > "$WORK/bd.fail.on"; r=$(run_gcap "" gastown.dog 2)
+[ "$r" = "route=gastown.dog exit=0" ] && [ "$(rmcalls)" = 0 ] && ok "rótulos que não li (cache vazio e releitura falha) com 2 reprovações: NÃO sei se é lane:kimi — nada é removido, a rota fica (a nota dos rótulos não lidos já existe)" || bad "rótulos não lidos + teto: '$r' remove=$(rmcalls)"
+reset; r=$(GATE_KIMI_FIX_CAP=3 run_gcap "story:approved lane:kimi gate:needs-fix" gastown.dog 2)
+[ "$r" = "route=kimi-lane exit=0" ] && ok "GATE_KIMI_FIX_CAP=3: a 2ª reprovação ainda volta à faixa (a decisão lê a variável do teto, não um 2 fixo)" || bad "teto 3, tentativa 2: '$r'"
+reset; printf '%s' 'label remove' > "$WORK/bd.fail.on"; r=$(run_gcap "story:approved lane:kimi gate:needs-fix" gastown.dog 2)
+[ "$r" = "route=gastown.dog exit=1" ] && ok "a remoção do rótulo que FALHA não muda a decisão: a rota já é a do pool (a passada do Pilot é a rede de segurança para o rótulo que ficou)" || bad "remoção que falha: '$r'"
+# (observação depois da escrita, VERBATIM) run_gobs <_GFAIL_KIMI_EXIT> <_GFAIL_FINAL_JSON> — imprime o texto do comentário que o bloco gravou na bead (vazio = nenhum comentário); o bd é o falso, que registra a chamada
+run_gobs() {
+  rm -f "$CALLS"
+  (
+    set -euo pipefail
+    PATH="$SANDBOX_PATH"; SELFTEST_WORK="$WORK"; export SELFTEST_WORK
+    BEAD_CITY="$WORK/city"; BEAD_ID=ga-g1; _GFAIL_KIMI_EXIT="$1"; _GFAIL_FINAL_JSON="$2"
+    eval "$GFUNC"
+    eval "$GOBS_BLOCK"
+  ) >/dev/null 2>&1
+  grep -h "^bd -C $WORK/city comment ga-g1 " "$CALLS" 2>/dev/null | tail -1 | sed "s#^bd -C $WORK/city comment ga-g1 ##" || true
+}
+r=$(run_gobs 1 '[{"id":"ga-g1","labels":["gate:needs-fix"]}]')
+case "$r" in "ga-9o328cr.1: observado depois da escrita"*"lane:kimi removido."*) ok "releitura sem lane:kimi: o 2º comentário diz 'removido' (observado, não afirmado)" ;; *) bad "observação gone: '$r'" ;; esac
+r=$(run_gobs 1 '[{"id":"ga-g1","labels":["gate:needs-fix","lane:kimi"]}]')
+case "$r" in *"lane:kimi AINDA presente"*"Pilot"*) ok "releitura COM lane:kimi: o 2º comentário diz AINDA presente e quem tira (a passada do Pilot) — nunca 'removido'" ;; *) bad "observação present: '$r'" ;; esac
+case "$r" in *"removido."*) bad "observação present afirma 'removido': '$r'" ;; *) ok "…e não afirma que removeu" ;; esac
+for raw in '' 'isto-nao-e-json' '[]'; do
+  r=$(run_gobs 1 "$raw"); case "$r" in *"lane:kimi UNVERIFIED"*"NÃO é uma afirmação"*) ok "releitura '${raw:-<vazia>}': UNVERIFIED (não li ≠ a remoção falhou ≠ removido)" ;; *) bad "observação unread '$raw': '$r'" ;; esac
+done
+r=$(run_gobs 0 '[{"id":"ga-g1","labels":["lane:kimi"]}]')
+[ -z "$r" ] && [ ! -s "$CALLS" ] && ok "CONTROLE: FAIL que não tirou a bead da faixa (exit=0): nenhum comentário e nenhuma chamada ao bd, mesmo com lane:kimi na releitura" || bad "observação sem saída da faixa: '$r' / $(cat "$CALLS" 2>/dev/null)"
+# (cutucão do autor, VERBATIM) run_gnudge <AUTHOR> <NOTIFY_AUTHOR> — imprime "notify_after=<..> nudges=<n>"; o falso registra cada chamada em $WORK/nudge.log
+run_gnudge() {
+  rm -f "$WORK/nudge.log"
+  (
+    set -euo pipefail
+    PATH="$SANDBOX_PATH"; SELFTEST_WORK="$WORK"; export SELFTEST_WORK
+    log()  { echo "LOG $*" >> "$LINES"; }
+    warn() { echo "WARN $*" >> "$LINES"; }
+    nudge_author_with_fallback() { echo "$1|$2|$3" >> "$WORK/nudge.log"; return 0; }
+    gate_render_reasons() { printf 'r1\nr2\n'; }
+    BEAD_ID=ga-g1; BRANCH=fix/ga-g1-x; FAIL_REASONS="r"; GATE_RUN_ID=run1; AUTHOR="$1"; NOTIFY_AUTHOR="$2"
+    eval "$GFUNC"
+    eval "$GNUDGE_BLOCK"
+    echo "notify_after=$NOTIFY_AUTHOR nudges=$([ -f "$WORK/nudge.log" ] && grep -c . "$WORK/nudge.log" || echo 0)"
+  ) 2>&1 | tail -1
+}
+gnt() { ( eval "$GFUNC"; gate_fail_nudge_target "$@" ) 2>&1 | tail -1; }
+for k in kimi-worker-remote-1 kimi-worker-wa-remote-1 kimi-worker-remote-gawisp9x kimi-worker-remote kimi-worker-wa-remote; do
+  [ -z "$(gnt "$k" "$k")" ] && ok "autor $k (slot Kimi): sem alvo de cutucão — a bead acabou de ser solta, não há bead em ação para ele" || bad "autor $k ainda é cutucado: '$(gnt "$k" "$k")'"
+done
+[ "$(gnt dog-remote-1 dog-remote-1)" = dog-remote-1 ] && [ "$(gnt batista batista)" = batista ] && [ "$(gnt kimi-worker-remoteX kimi-worker-remoteX)" = kimi-worker-remoteX ] && [ "$(gnt wa-worker-remote-1 wa-worker-remote-1)" = wa-worker-remote-1 ] && ok "CONTROLE: dog-remote, crew nomeada, wa-worker-remote e um nome que só PARECE Kimi (kimi-worker-remoteX): o alvo segue o mesmo" || bad "alvo de outros autores mudou: $(gnt dog-remote-1 dog-remote-1)/$(gnt batista batista)/$(gnt kimi-worker-remoteX kimi-worker-remoteX)/$(gnt wa-worker-remote-1 wa-worker-remote-1)"
+[ "$(gnt kimi-worker-remote-1 batista)" = batista ] && [ "$(gnt batista kimi-worker-remote-1)" = kimi-worker-remote-1 ] && ok "branch de crew com assignee Kimi (ou o contrário): quem é de crew segue cutucado — só o slot Kimi dos DOIS lados deixa de ser" || bad "mistura crew/Kimi: $(gnt kimi-worker-remote-1 batista)/$(gnt batista kimi-worker-remote-1)"
+[ -z "$(gnt '' kimi-worker-remote-1)" ] && [ -z "$(gnt '' '')" ] && ok "autor desconhecido com alvo Kimi: sem cutucão; os dois vazios: continua vazio" || bad "autor vazio: '$(gnt '' kimi-worker-remote-1)'/'$(gnt '' '')'"
+reset; r=$(run_gnudge kimi-worker-remote-1 kimi-worker-remote-1)
+[ "$r" = "notify_after=kimi-worker-remote-1 nudges=0" ] && grep -q 'ga-9o328cr.1' "$LINES" && ok "FAIL de autor Kimi: o cutucão NÃO sai, NOTIFY_AUTHOR é restaurado para os passos seguintes e o log diz o porquê" || bad "FAIL autor Kimi: '$r' / $(cat "$LINES" 2>/dev/null)"
+reset; r=$(run_gnudge dog-remote-1 dog-remote-1)
+[ "$r" = "notify_after=dog-remote-1 nudges=1" ] && [ "$(cat "$WORK/nudge.log")" = "ga-g1|dog-remote-1|dog-remote-1" ] && ok "CONTROLE: FAIL de autor dog-remote: o cutucão sai como sempre, com a mesma bead/alvo/autor" || bad "FAIL autor dog: '$r' $(cat "$WORK/nudge.log" 2>/dev/null)"
+reset; r=$(run_gnudge batista batista)
+[ "$r" = "notify_after=batista nudges=1" ] && ok "CONTROLE: FAIL de crew nomeada: o cutucão sai como sempre" || bad "FAIL autor crew: '$r'"
+GATE_DEC_LINES="$(grep -n 'gate_fail_nudge_target "\$AUTHOR" "\$NOTIFY_AUTHOR"' "$GATE" | cut -d: -f1 | tr '\n' ' ')"; GATE_NB=$(grep -n 'SELFTEST-EXTRACT nudge-call-site-1: BEGIN' "$GATE" | cut -d: -f1); GATE_NE=$(grep -n 'SELFTEST-EXTRACT nudge-call-site-1: END' "$GATE" | cut -d: -f1)
+{ [ "$(printf '%s' "$GATE_DEC_LINES" | wc -w)" = 1 ] && [ -n "$GATE_NB" ] && [ "${GATE_DEC_LINES% }" -lt "$GATE_NB" ] && [ "$GATE_NB" -lt "$GATE_NE" ]; } && ok "o alvo do cutucão é decidido UMA vez, antes do bloco nudge-call-site-1 (que os selftests vizinhos extraem: segue intocado)" || bad "decisão do alvo do cutucão (linhas '$GATE_DEC_LINES', bloco $GATE_NB-$GATE_NE)"
+n=$(grep -c 'gate_kimi_lane_capped "\$_GFAIL_LANE_LABELS"' "$GATE" || true); l_blk=$(grep -n 'SELFTEST-EXTRACT gate-fail-kimi-lane: END' "$GATE" | cut -d: -f1); l_wr=$(grep -n 'update "$BEAD_ID" --set-metadata "gc.routed_to=$_GFAIL_ROUTE"' "$GATE" | head -1 | cut -d: -f1); l_rm=$(grep -n 'label remove "$BEAD_ID" "lane:kimi"' "$GATE" | head -1 | cut -d: -f1); l_ob=$(grep -n 'SELFTEST-EXTRACT gate-fail-kimi-exit-obs: BEGIN' "$GATE" | cut -d: -f1); l_cm=$(grep -n 'Gate FAILED (attempt ${NEW_ATTEMPT}/${GATE_FIX_CAP}) — labeled gate:needs-fix; story:in-flight + gate:reviewing' "$GATE" | head -1 | cut -d: -f1)
+{ [ "$n" = 1 ] && [ -n "$l_rm" ] && [ -n "$l_wr" ] && [ "$l_rm" -lt "$l_wr" ]; } && ok "o teto é decidido numa chamada só e o rótulo sai ANTES da rota ser gravada (rótulo que fica com a rota do pool seria a pior ordem: o Pilot a levaria de volta ao Kimi)" || bad "ordem do teto (decisões=$n remoção=$l_rm rota=$l_wr)"
+{ [ -n "$l_ob" ] && [ -n "$l_cm" ] && [ "$l_wr" -lt "$l_cm" ] && [ "$l_cm" -lt "$l_ob" ]; } && ok "a observação do rótulo é um 2º comentário: vem DEPOIS da escrita, da releitura e do comentário do FAIL" || bad "ordem da observação (rota=$l_wr comentário=$l_cm obs=$l_ob)"
+l_fre=$(grep -n 'SELFTEST-EXTRACT gate-fail-final-reread: END' "$GATE" | cut -d: -f1)
+{ [ -n "$l_fre" ] && [ -n "$l_cm" ] && [ "$l_cm" -gt "$l_fre" ] && [ "$l_cm" -le "$((l_fre + 4))" ]; } && ok "o comentário do FAIL continua a até 4 linhas do fim da releitura (o gate-fail-ephemeral-mayor-defer mede essa distância: nada de bloco novo no meio)" || bad "o comentário do FAIL se afastou da releitura (fim da releitura=$l_fre comentário=$l_cm)"
+GF_CAP=$(grep -c '^    GATE_KIMI_FIX_CAP=2$' "$GATE" || true); PL_CAP=$(grep -c '^PILOT_KIMI_FIX_CAP=2$' "$DISPATCHER" || true)
+{ [ "$GF_CAP" = 1 ] && [ "$PL_CAP" = 1 ]; } && ok "os dois daemons trazem o MESMO teto (2), literal nos dois: GATE_KIMI_FIX_CAP no gate e PILOT_KIMI_FIX_CAP no Pilot (não há lib comum: o selftest é o que os mantém iguais)" || bad "teto duplicado: gate=$GF_CAP pilot=$PL_CAP"
+
 echo "── triagem (unidade): veto, sem texto, ilegível; nenhum termo barra (decisão 09/11)"
 run_screen() { ( set -euo pipefail; PATH="$SANDBOX_PATH"; PILOT_NODE_FIRST_VETO_LABELS="node:never needs:engine-window exec:manual"; eval "$FUNCS"; _pilot_kimi_screen "$1" ) 2>&1 | tail -1; }
 sj() { jq -cn --arg l "$1" --arg t "$2" --arg d "$3" '{id:"ga-s", title:$t, description:$d, labels:($l | split(",") | map(select(length > 0)))}'; }
@@ -527,6 +676,33 @@ r=$(run_screen '{"id":"ga-s","title":"t","description":"limpo","labels":[],"meta
 r=$(run_screen '{"id":"ga-s","title":"t","description":"limpo","labels":[],"metadata":{"story.equilibrios":{"a":1}}}'); [ "$r" = ilegivel ] && ok "story.equilibrios que não é texto: ilegivel (espera; nunca ok)" || bad "story.equilibrios objeto: '$r'"
 r=$(run_screen '{"id":"ga-s","title":"t","description":"limpo","labels":[],"metadata":"isto-nao-e-objeto"}'); [ "$r" = ilegivel ] && ok "metadata que não é objeto: ilegivel" || bad "metadata string: '$r'"
 r=$(S lane:kimi "T" "um leader, um chipset, leadership, conversão de cores, o log do gate"); [ "$r" = ok ] && ok "palavras com prefixos dos termos antigos também são ok" || bad "texto comum: '$r'"
+
+echo "── teto de reprovações no Pilot: o contador (gate:fix-attempt:N) e o veredito teto:<N> da triagem (ga-9o328cr.1)"
+[ -z "$PMISSING" ] && ok "o Pilot define _pilot_kimi_fix_attempts" || bad "o Pilot não define:$PMISSING (ga-9o328cr.1 não aplicada)"
+# _pilot_kimi_fix_attempts <rótulos separados por vírgula> imprime o contador de reprovações: o MAIOR gate:fix-attempt:N; um :0 explícito é o ZERO do humano e vence (a mesma regra do gate); o que não leio é ignorado
+fa() { ( set -euo pipefail; PATH="$SANDBOX_PATH"; eval "$FUNCS"; _pilot_kimi_fix_attempts "$1" ) 2>&1 | tail -1; }
+[ "$(fa '')" = 0 ] && [ "$(fa 'lane:kimi,story:approved')" = 0 ] && ok "sem gate:fix-attempt: contador 0" || bad "sem contador: '$(fa '')'/'$(fa 'lane:kimi')'"
+[ "$(fa 'lane:kimi,gate:fix-attempt:1')" = 1 ] && [ "$(fa 'gate:fix-attempt:2')" = 2 ] && [ "$(fa 'a,gate:fix-attempt:1,b,gate:fix-attempt:3,c')" = 3 ] && ok "lê o contador no meio da lista; com dois, vale o MAIOR (um residual {1,3} não faz o teto estagnar)" || bad "contador: '$(fa 'lane:kimi,gate:fix-attempt:1')'/'$(fa 'gate:fix-attempt:2')'/'$(fa 'a,gate:fix-attempt:1,b,gate:fix-attempt:3,c')'"
+[ "$(fa 'gate:fix-attempt:2,gate:fix-attempt:0')" = 0 ] && [ "$(fa 'gate:fix-attempt:0,gate:fix-attempt:3')" = 0 ] && ok "um :0 explícito é o zero do humano: vence os outros, em qualquer ordem" || bad "zero explícito: '$(fa 'gate:fix-attempt:2,gate:fix-attempt:0')'/'$(fa 'gate:fix-attempt:0,gate:fix-attempt:3')'"
+[ "$(fa 'gate:fix-attempt:02')" = 2 ] && [ "$(fa 'gate:fix-attempt:08')" = 8 ] && ok "zero à esquerda é decimal (02 e 08, nunca octal inválido)" || bad "zero à esquerda: '$(fa 'gate:fix-attempt:02')'/'$(fa 'gate:fix-attempt:08')'"
+for junk in 'gate:fix-attempt:' 'gate:fix-attempt:x' 'gate:fix-attempt:-1' 'gate:fix-attempt:1.5' 'gate:fix-attempts:3' 'xgate:fix-attempt:3' 'gate:fix-attempt'; do
+  [ "$(fa "lane:kimi,$junk")" = 0 ] && ok "rótulo que não é o contador ('$junk'): ignorado" || bad "rótulo '$junk' lido como contador: '$(fa "lane:kimi,$junk")'"
+done
+[ "$(fa 'gate:fix-attempt:99999999999999999999')" -ge 2 ] 2>/dev/null && ok "contador com dezenas de dígitos: enorme (>= teto), sem estouro que viraria 0" || bad "contador enorme: '$(fa 'gate:fix-attempt:99999999999999999999')'"
+for big in 18446744073709551616 9223372036854775808; do
+  [ "$(fa "gate:fix-attempt:$big")" -ge 2 ] 2>/dev/null && ok "contador $big (dá a volta em 64 bits: sem a guarda viraria 0 ou negativo): vale >= teto, nunca zero" || bad "contador $big: '$(fa "gate:fix-attempt:$big")'"
+done
+r=$(S "lane:kimi,gate:fix-attempt:2" "Título" "Texto limpo."); [ "$r" = "teto:2" ] && ok "triagem: lane:kimi com 2 reprovações → teto:2" || bad "triagem com 2 reprovações: '$r'"
+r=$(S "lane:kimi,gate:fix-attempt:3,gate:needs-fix" "Título" "Texto limpo."); [ "$r" = "teto:3" ] && ok "triagem: com 3 reprovações → teto:3 (o número que o comentário vai dizer)" || bad "triagem com 3 reprovações: '$r'"
+r=$(S "lane:kimi,gate:fix-attempt:1,gate:needs-fix" "Título" "Texto limpo."); [ "$r" = ok ] && ok "CONTROLE: com 1 reprovação a bead ainda é ok (a faixa tenta de novo)" || bad "triagem com 1 reprovação: '$r'"
+r=$(S "lane:kimi,gate:fix-attempt:2,gate:fix-attempt:0" "Título" "Texto limpo."); [ "$r" = ok ] && ok "CONTROLE: contador zerado pelo humano (:0 ao lado do :2) volta a ser ok" || bad "triagem com zero explícito: '$r'"
+r=$(S "lane:kimi,node:never,gate:fix-attempt:2" "Título" "Texto limpo."); [ "$r" = "veto:node:never" ] && ok "o veto por rótulo vem ANTES do teto (a bead devolvida pelo kimi-worker segue com o motivo do veto)" || bad "veto + teto: '$r'"
+r=$(S "lane:kimi,gate:fix-attempt:2" "Título" ""); [ "$r" = "teto:2" ] && ok "o teto vem ANTES da leitura do texto: bead sem descrição e com 2 reprovações sai da faixa (não espera na triagem)" || bad "teto + sem texto: '$r'"
+r=$(run_screen '{"id":"ga-s","title":"t","description":"limpo","labels":"lane:kimi"}'); [ "$r" = ilegivel ] && ok "CONTROLE: rótulos que não são lista continuam ilegivel (o teto não os lê às cegas)" || bad "rótulos ilegíveis com o teto: '$r'"
+r=$( ( set -euo pipefail; PATH="$SANDBOX_PATH"; PILOT_NODE_FIRST_VETO_LABELS="node:never needs:engine-window exec:manual"; eval "$FUNCS"; _pilot_kimi_fix_attempts() { printf 'x'; }; _pilot_kimi_screen "$(sj "lane:kimi" "Título" "Texto limpo.")" ) 2>&1 | tail -1 )
+[ "$r" = ilegivel ] && ok "leitura do contador que não devolve um inteiro: ilegivel — a bead espera, nunca é lida como 'zero reprovações' e despachada" || bad "contador ilegível: '$r'"
+r=$( ( set -euo pipefail; PATH="$SANDBOX_PATH"; PILOT_NODE_FIRST_VETO_LABELS="node:never needs:engine-window exec:manual"; eval "$FUNCS"; _pilot_kimi_fix_attempts() { :; }; _pilot_kimi_screen "$(sj "lane:kimi" "Título" "Texto limpo.")" ) 2>&1 | tail -1 )
+[ "$r" = ilegivel ] && ok "leitura do contador que não imprime nada: ilegivel (vazio não é zero)" || bad "contador vazio: '$r'"
 r=$(run_screen '{"id":"ga-s","title":"t","labels":[]}'); [ "$r" = "sem-texto" ] && ok "sem descrição: sem-texto" || bad "sem descrição: '$r'"
 r=$(S lane:kimi "T" "   "); [ "$r" = "sem-texto" ] && ok "descrição só de espaço: sem-texto" || bad "descrição em branco: '$r'"
 r=$(S lane:kimi "" "texto"); [ "$r" = "sem-texto" ] && ok "título vazio: sem-texto" || bad "título vazio: '$r'"
@@ -544,6 +720,7 @@ grep -q 'update ga-v1 --remove-label lane:kimi --set-metadata gc.routed_to=gasto
 ! grep -q 'update ga-p1 --remove-label' "$CALLS" && ! grep -q 'update ga-p2 --remove-label' "$CALLS" && ok "termos antigos em ga-p1/ga-p2 NÃO rebaixam" || bad "texto antigo rebaixado: $(grep -E 'ga-(p1|p2)' "$CALLS")"
 grep -q 'update ga-v2 --remove-label lane:kimi -q' "$CALLS" && ! grep -q 'update ga-v2 .*set-metadata' "$CALLS" && ok "veto sem rota de espera gravada: só o rótulo sai, a rota não é tocada" || bad "rebaixamento sem rota: $(grep -E 'ga-v2' "$CALLS")"
 grep -q 'comment ga-v1 .*node:never' "$CALLS" && ! grep -q 'comment ga-p1 ' "$CALLS" && ! grep -q 'comment ga-p2 ' "$CALLS" && ok "o comentário de rebaixamento diz o rótulo de veto; nenhum fala em termo" || bad "comentários: $(grep ' comment ' "$CALLS")"
+grep -q 'comment ga-v1 .*rig. Depois que o rótulo de veto sair, pôr lane:kimi de novo a devolve à faixa\.' "$CALLS" && ok "o rebaixado por VETO continua com a frase de sempre ('Depois que o rótulo de veto sair…'): o 3º argumento do rebaixamento só vale para o teto" || bad "frase de retorno do veto: $(grep 'comment ga-v1' "$CALLS")"
 grep -q 'update ga-k1 --set-metadata gc.routed_to=kimi-lane' "$CALLS" && grep -q 'update ga-p2 --set-metadata gc.routed_to=kimi-lane' "$CALLS" && ! grep -E 'update ga-(v1|v2) .*routed_to=kimi-lane' "$CALLS" >/dev/null && ok "as que ficam na faixa são carimbadas; as rebaixadas por veto não" || bad "carimbos: $(grep set-metadata "$CALLS")"
 grep -q 'rebaixadas=2 (falhas 0)' "$LINES" && ok "o log da passada conta só as 2 rebaixadas por veto" || bad "log da passada: $(grep -h 'faixa Kimi:' "$LINES" | tail -1)"
 reset; r=$(run_pass "[$V1,$K1]" "[]")
@@ -562,6 +739,24 @@ reset; on; r=$(run_pass "[$V3]" "[]")
 [ "$(cat "$DCALLS" 2>/dev/null)" = "ga-v3 lane=small kimi=1" ] && ! grep -q 'remove-label' "$CALLS" && ok "node:never-ever não é veto: a bead segue para o Kimi" || bad "node:never-ever: $(cat "$DCALLS" "$CALLS" 2>/dev/null)"
 reset; on; r=$(run_pass "[$WP]" "[]")
 [ ! -s "$DCALLS" ] && grep -q "^bd -C $WORK/rigs/whatsapp_automation update wa-p9 --remove-label lane:kimi --set-metadata gc.routed_to=wa-worker -q$" "$CALLS" && grep -q "^bd -C $WORK/rigs/whatsapp_automation comment wa-p9 " "$CALLS" && ok "veto numa bead WA: rebaixa e comenta na loja WA, restaurando wa-worker — nunca gastown.dog no HQ" || bad "rebaixamento WA: $(cat "$CALLS" "$LINES" 2>/dev/null)"
+echo "── triagem (passada): o teto de reprovações rebaixa como o veto — a bead que bateu no teto NUNCA vai ao Kimi (ga-9o328cr.1)"
+T1=$(b ga-t1 "lane:kimi,gate:needs-fix,gate:fix-attempt:1" kimi-lane); T2=$(b ga-t2 "lane:kimi,gate:needs-fix,gate:fix-attempt:2" kimi-lane); T3=$(b ga-t3 "lane:kimi,gate:needs-fix,gate:fix-attempt:3"); TR=$(b ga-tr "lane:kimi,gate:fix-attempt:2,gate:fix-attempt:0" kimi-lane); TW=$(b wa-t5 "lane:kimi,gate:fix-attempt:2" kimi-lane)
+reset; on; r=$(run_pass "[$T2,$T1]" "[$T3,$TR]")
+[ "$(cat "$DCALLS" 2>/dev/null)" = "ga-t1 lane=small kimi=1" ] && ok "aberta: só a bead com 1 reprovação (ga-t1) vai a dispatch_one; as de 2 e 3 reprovações (ga-t2, ga-t3) nunca chegam lá — nenhuma sessão Kimi é acordada por elas" || bad "aberta com o teto: '$r' / $(cat "$DCALLS" 2>/dev/null)"
+grep -q 'update ga-t2 --remove-label lane:kimi --set-metadata gc.routed_to=gastown.dog -q' "$CALLS" && grep -q 'update ga-t3 --remove-label lane:kimi -q' "$CALLS" && ! grep -q 'update ga-t3 .*set-metadata' "$CALLS" && ok "teto: tira lane:kimi E devolve a rota kimi-lane a gastown.dog numa chamada só (ga-t2); sem rota de espera gravada (ga-t3) só o rótulo sai" || bad "rebaixamento pelo teto: $(grep -E 'ga-t[23]' "$CALLS" 2>/dev/null)"
+! grep -q 'update ga-t1 --remove-label' "$CALLS" && ! grep -q 'update ga-tr --remove-label' "$CALLS" && ok "CONTROLE: a de 1 reprovação (ga-t1) e a de contador zerado pelo humano (ga-tr) NÃO são rebaixadas" || bad "rebaixada indevida: $(grep -E 'ga-t(1|r) ' "$CALLS" 2>/dev/null)"
+grep -q 'comment ga-t2 .*teto de reprovações da faixa Kimi (ga-9o328cr.1): 2 reprovações contadas.*gate:fix-attempt:0' "$CALLS" && grep -q 'comment ga-t3 .*teto de reprovações da faixa Kimi (ga-9o328cr.1): 3 reprovações contadas' "$CALLS" && ok "o comentário diz POR QUÊ (o teto e quantas reprovações a bead tem) e como devolver à faixa (gate:fix-attempt:0 + lane:kimi)" || bad "comentários do teto: $(grep ' comment ga-t' "$CALLS" 2>/dev/null)"
+! grep -q 'comment ga-t2 .*rótulo de veto sair' "$CALLS" && ok "…e NÃO diz 'depois que o rótulo de veto sair' (a bead não saiu por veto)" || bad "comentário do teto com a frase do veto: $(grep 'comment ga-t2' "$CALLS")"
+grep -q 'rebaixadas=2 (falhas 0)' "$LINES" && [ "$(tail -1 "$EV" | jq -r '.refused_by_guard.kimi_lane_demoted')" = 2 ] && ok "o log conta as 2 rebaixadas e o evento do Pilot as nomeia kimi_lane_demoted (não espera, não falha)" || bad "contagem do teto: $(grep -h 'faixa Kimi:' "$LINES" | tail -1) evento=$(evs)"
+reset; r=$(run_pass "[$T2]" "[]")
+grep -q 'update ga-t2 --remove-label lane:kimi --set-metadata gc.routed_to=gastown.dog' "$CALLS" && [ ! -s "$DCALLS" ] && grep -q 'fechada:off' "$LINES" && ok "faixa FECHADA: a que bateu no teto é rebaixada mesmo assim (não fica presa em kimi-lane) e nada é despachado" || bad "teto com a faixa fechada: $(cat "$CALLS" "$LINES" 2>/dev/null)"
+reset; on; r=$(KL_DRY=1 run_pass "[$T2,$T1]" "[]")
+[ ! -s "$DCALLS" ] && [ "$(writes)" = 0 ] && grep -q 'ga-t2 seria rebaixada (dry-run' "$LINES" && ok "DRY_RUN: diz que o teto rebaixaria, não escreve nada e não despacha" || bad "DRY_RUN do teto: writes=$(writes) $(cat "$CALLS" "$DCALLS" 2>/dev/null)"
+reset; on; printf '%s' '--remove-label' > "$WORK/bd.fail.on"; r=$(run_pass "[$T2]" "[]")
+[ ! -s "$DCALLS" ] && grep -q 'não consegui rebaixar ga-t2' "$LINES" && [ "$(evs)" = '{"c":1,"d":0,"g":{},"f":1,"u":0}' ] && ok "rebaixamento pelo teto que não grava: a bead NÃO é despachada ao Kimi (fica esperando, inerte) e conta como FALHA (failed_other), nunca espera calma" || bad "teto com a escrita falhando: $(cat "$DCALLS" "$LINES" 2>/dev/null) evento=$(evs)"
+reset; on; r=$(run_pass "[$TW]" "[]")
+[ ! -s "$DCALLS" ] && grep -q "^bd -C $WORK/rigs/whatsapp_automation update wa-t5 --remove-label lane:kimi --set-metadata gc.routed_to=wa-worker -q$" "$CALLS" && grep -q "^bd -C $WORK/rigs/whatsapp_automation comment wa-t5 .*teto de reprovações" "$CALLS" && ok "teto numa bead WA: rebaixa e comenta na loja WA, devolvendo wa-worker — nunca gastown.dog no HQ" || bad "teto numa bead WA: $(cat "$CALLS" 2>/dev/null)"
+
 echo "── comentários: a passada não lê nenhum; conteúdo ou falha de leitura não muda o despacho"
 C1=$(b ga-c1 "lane:kimi" kimi-lane); C2=$(b ga-c2 "lane:kimi"); C3=$(b ga-c3 "lane:kimi")
 reset; on; cset ga-c1 "$(cj 'texto com CPF e WhatsApp antes barrado')"; r=$(run_pass "[$C1,$C2]" "[]")
@@ -570,7 +765,7 @@ reset; on; cset ga-c3 "$(cj 'ok')"; printf '%s' 'comments ga-c3' > "$WORK/bd.fai
 [ "$(cat "$DCALLS" 2>/dev/null)" = "ga-c3 lane=small kimi=1" ] && ! grep -q ' comments ' "$CALLS" && ok "bd comments configurado para falhar: não é chamado e não segura a bead" || bad "falha de comentários: '$r' / $(cat "$DCALLS" "$CALLS" 2>/dev/null)"
 PASSFN="$(fn_src _pilot_kimi_lane_pass "$DISPATCHER")"
 pl() { printf '%s\n' "$PASSFN" | grep -nF -- "$1" | head -1 | cut -d: -f1; }
-l_sc=$(pl '_kl_verdict=$(_pilot_kimi_screen "$_kl_bead")'); l_st=$(pl '--set-metadata "gc.routed_to=$PILOT_KIMI_ROUTE"'); l_dr=$(pl 'if [ "${DRY_RUN:-0}" = "1" ]; then'); l_dm=$(pl 'elif _pilot_kimi_demote "$_kl_bead" "$_kl_why"; then'); l_dp=$(pl 'dispatch_one "$_kl_pick"')
+l_sc=$(pl '_kl_verdict=$(_pilot_kimi_screen "$_kl_bead")'); l_st=$(pl '--set-metadata "gc.routed_to=$PILOT_KIMI_ROUTE"'); l_dr=$(pl 'if [ "${DRY_RUN:-0}" = "1" ]; then'); l_dm=$(pl 'elif _pilot_kimi_demote "$_kl_bead" "$_kl_why" "$_kl_tail"; then'); l_dp=$(pl 'dispatch_one "$_kl_pick"')
 { [ -n "$l_sc" ] && [ -n "$l_st" ] && [ -n "$l_dp" ] && [ "$l_sc" -lt "$l_st" ] && [ "$l_st" -lt "$l_dp" ]; } && ok "a triagem do JSON roda antes do carimbo e do despacho" || bad "ordem da passada (triagem=$l_sc carimbo=$l_st despacho=$l_dp)"
 { [ -n "$l_dr" ] && [ -n "$l_dm" ] && [ "$l_dr" -lt "$l_dm" ]; } && ok "o teste do DRY_RUN vem antes do rebaixamento" || bad "DRY_RUN depois do rebaixamento (dry=$l_dr rebaixa=$l_dm)"
 
@@ -704,6 +899,11 @@ printf '%s\n' "$KB" | grep -qF 'ficou entre o template Kimi do rig e a espera' &
 if [ -z "${KL_MUTANT:-}" ] && [ "${KL_NO_MUTANTS:-0}" != "1" ]; then
   echo "── controle negativo: cada mutante tem que reprovar a bateria"
   mutant() {  # mutant DESCRIÇÃO ARQUIVO(pilot|gate) ANTES DEPOIS
+    # KL_ONLY=<trecho do nome>: roda só os mutantes cujo nome contém o trecho (para iterar num mutante novo sem repetir a bateria inteira); vazio = todos
+    # KL_SHARD=<k>/<n>: roda só os mutantes cujo número de ordem (contado de 1, em TODA chamada) deixa resto k na divisão por n — reparte a bateria inteira entre n processos; vazio = todos
+    KL_MUT_N=$((${KL_MUT_N:-0} + 1))
+    case "${KL_SHARD:-}" in [0-9]*/[0-9]*) [ $((KL_MUT_N % ${KL_SHARD#*/})) -eq "${KL_SHARD%/*}" ] || return 0 ;; esac
+    case "$1" in *"${KL_ONLY:-}"*) ;; *) return 0 ;; esac
     local d="$WORK/mut.$RANDOM" src dst r
     mkdir -p "$d"; cp "$DISPATCHER" "$d/pilot-dispatcher.sh"; cp "$GATE" "$d/quality-gate-dispatcher.sh"
     case "$2" in pilot) dst="$d/pilot-dispatcher.sh" ;; gate) dst="$d/quality-gate-dispatcher.sh" ;; esac
@@ -747,7 +947,7 @@ PY
   mutant "rebaixamento escreve no DRY_RUN" pilot '          if [ "${DRY_RUN:-0}" = "1" ]; then
             log "  faixa Kimi: $_kl_id seria rebaixada' '          if false; then
             log "  faixa Kimi: $_kl_id seria rebaixada'
-  mutant "rebaixamento que falha conta como feito" pilot 'elif _pilot_kimi_demote "$_kl_bead" "$_kl_why"; then' 'elif true; then'
+  mutant "rebaixamento que falha conta como feito" pilot 'elif _pilot_kimi_demote "$_kl_bead" "$_kl_why" "$_kl_tail"; then' 'elif true; then'
   mutant "as que esperam não são carimbadas" pilot "printf '%s\\n%s\\n%s' \"\$_kl_small\" \"\$_kl_big\" \"\$_kl_held\"" "printf '%s\\n%s\\n%s' \"\$_kl_small\" \"\$_kl_big\" '[]'"
   mutant "gate não aplica a faixa no FAIL" gate '        _GFAIL_ROUTE=$(gate_kimi_lane_route "$_GFAIL_LANE_LABELS" "$_GFAIL_ROUTE")' '        :'
   mutant "gate: cache vazio não relê" gate '  [ -n "$_gl" ] || _gl=$(gate_lane_labels_from_show "$(bd -C "${1:-}" show "${2:-}" --json 2>/dev/null || true)")' '  :'
@@ -765,7 +965,7 @@ PY
   mutant "lista do carimbo que falha sem aviso" pilot 'warn "ga-do1ixn.3: faixa Kimi: não consegui ler quais beads precisam do carimbo' ': "ga-do1ixn.3: faixa Kimi: não consegui ler quais beads precisam do carimbo'
   mutant "o log promete 'nenhuma vai a pool Claude'" pilot 'o Pilot não despacha nenhuma a pool Claude; uma rota de pool posta por fora vale até o carimbo desta passada' 'nenhuma vai a pool Claude'
   mutant "WA não é triada" pilot '        ga-*|wa-*) _kl_verdict=$(_pilot_kimi_screen "$_kl_bead") ;;' '        ga-*) _kl_verdict=$(_pilot_kimi_screen "$_kl_bead") ;;'
-  mutant "aviso WA volta a nomear o template GA" pilot 'só node vai ao kimi-worker-wa-remote' 'só node vai ao kimi-worker-remote'
+  mutant "aviso WA volta a nomear o template GA" pilot '$_PWP_V (só node vai ao kimi-worker-wa-remote)' '$_PWP_V (só node vai ao kimi-worker-remote)'
   mutant "cessão Kimi volta a nomear só a vaga GA" pilot 'a vaga Kimi compartilhada, no nó' 'a vaga é a do kimi-worker-remote, no nó'
   mutant "rollback Kimi volta a nomear só o template GA" pilot 'ficou entre o template Kimi do rig e a espera' 'ficou entre o kimi-worker-remote e a espera'
   echo "   …rodada 2 (espera de propósito não é parada)"
@@ -815,6 +1015,49 @@ PY
           _GFAIL_KIMI_NOTE=' 'if true; then
           _GFAIL_KIMI_NOTE='
   mutant "gate: comentário do FAIL sem a nota da faixa" gate '$_GFAIL_LANE_NOTE$_GFAIL_KIMI_NOTE The Pilot' '$_GFAIL_LANE_NOTE The Pilot'
+  echo "   …teto de 2 reprovações da faixa Kimi (ga-9o328cr.1)"
+  mutant "teto: o gate corta uma reprovação tarde demais (-ge vira -gt)" gate 'if [ "$((10#$_n))" -ge "$((10#$_cap))" ]; then printf '"'"'1'"'"'; else printf '"'"'0'"'"'; fi' 'if [ "$((10#$_n))" -gt "$((10#$_cap))" ]; then printf '"'"'1'"'"'; else printf '"'"'0'"'"'; fi'
+  mutant "teto: o gate ignora o rótulo lane:kimi" gate "  case \" \${1:-} \" in *\" lane:kimi \"*) ;; *) printf '0'; return 0 ;; esac" '  :'
+  mutant "teto: tentativa que não é número corta a bead" gate "  case \"\$_n\" in ''|*[!0-9]*) printf '0'; return 0 ;; esac" "  case \"\$_n\" in ''|*[!0-9]*) printf '1'; return 0 ;; esac"
+  mutant "teto: dezenas de dígitos estouram a aritmética" gate "  [ \"\${#_n}\" -le 6 ] || { printf '1'; return 0; }" '  :'
+  mutant "teto: GATE_KIMI_FIX_CAP=0 desliga o teto" gate '  [ "$((10#$_cap))" -ge 1 ] || _cap=2' '  :'
+  mutant "teto: o gate não devolve a rota do pool" gate '          _GFAIL_ROUTE="$_GFAIL_POOL_ROUTE"' '          :'
+  mutant "teto: o gate não tira o rótulo lane:kimi" gate '          bd -C "$BEAD_CITY" label remove "$BEAD_ID" "lane:kimi" -q 2>/dev/null || true' '          :'
+  mutant "teto: o gate não marca a saída da faixa" gate '          _GFAIL_KIMI_EXIT=1' '          :'
+  mutant "teto: o gate sai da faixa sem dizer por quê" gate 'esta bead SAIU da faixa Kimi (ga-9o328cr.1)' 'esta bead (ga-9o328cr.1)'
+  mutant "teto: o teto do gate sobe para 3" gate '    GATE_KIMI_FIX_CAP=2' '    GATE_KIMI_FIX_CAP=3'
+  mutant "teto: a observação diz removido com o rótulo ainda lá" gate '            gone)    _GFAIL_KIMI_OBS=' '            gone|present)    _GFAIL_KIMI_OBS='
+  mutant "teto: a observação diz removido sem ter lido" gate '            gone)    _GFAIL_KIMI_OBS=' '            gone|*)    _GFAIL_KIMI_OBS='
+  mutant "teto: o 2º comentário da observação não é gravado" gate '          bd -C "$BEAD_CITY" comment "$BEAD_ID" "ga-9o328cr.1: observado depois da escrita' '          : "ga-9o328cr.1: observado depois da escrita'
+  mutant "teto: a observação roda em todo FAIL" gate '        if [ "${_GFAIL_KIMI_EXIT:-0}" = "1" ]; then
+          case "$(gate_fail_lane_label_state' '        if true; then
+          case "$(gate_fail_lane_label_state'
+  mutant "teto: rótulos vazios na releitura contam como removido" gate 'if length > 0 and all(.[]; type=="string") then (if index("lane:kimi")' 'if all(.[]; type=="string") then (if index("lane:kimi")'
+  mutant "teto: rótulo que não é texto na releitura é lido" gate 'if length > 0 and all(.[]; type=="string") then (if index("lane:kimi")' 'if length > 0 then (if index("lane:kimi")'
+  mutant "nudge: o slot Kimi é cutucado no FAIL" gate "        ''|kimi-worker-remote|kimi-worker-remote-*|kimi-worker-wa-remote|kimi-worker-wa-remote-*) return 0 ;;" "        ''|kimi-worker-remote|kimi-worker-remote-*|kimi-worker-wa-remote|kimi-worker-wa-remote-*) : ;;"
+  mutant "nudge: crew com assignee Kimi deixa de ser cutucada" gate "        ''|kimi-worker-remote|kimi-worker-remote-*|kimi-worker-wa-remote|kimi-worker-wa-remote-*) return 0 ;;" '        *) return 0 ;;'
+  mutant "nudge: o slot Kimi WA é cutucado" gate '    kimi-worker-remote|kimi-worker-remote-*|kimi-worker-wa-remote|kimi-worker-wa-remote-*)
+      case "$_au" in' '    kimi-worker-remote|kimi-worker-remote-*)
+      case "$_au" in'
+  mutant "nudge: NOTIFY_AUTHOR não é restaurado depois do bloco" gate '  NOTIFY_AUTHOR="$_GATE_FAIL_NOTIFY_KEPT"' '  :'
+  mutant "nudge: o alvo do cutucão não é decidido" gate '  NOTIFY_AUTHOR=$(gate_fail_nudge_target "$AUTHOR" "$NOTIFY_AUTHOR")' '  :'
+  mutant "teto no Pilot: o teto sobe para 3" pilot '
+PILOT_KIMI_FIX_CAP=2
+' '
+PILOT_KIMI_FIX_CAP=3
+'
+  mutant "teto no Pilot: -ge vira -gt" pilot "  if [ \"\$((10#\$_ks_att))\" -ge \"\$((10#\$_ks_cap))\" ]; then printf 'teto:%s' \"\$_ks_att\"; return 0; fi" "  if [ \"\$((10#\$_ks_att))\" -gt \"\$((10#\$_ks_cap))\" ]; then printf 'teto:%s' \"\$_ks_att\"; return 0; fi"
+  mutant "teto no Pilot: a triagem não lê o contador" pilot '  _ks_att=$(_pilot_kimi_fix_attempts "$_ks_labels")' '  _ks_att=0'
+  mutant "teto no Pilot: contador que não rende inteiro vira zero" pilot "  case \"\$_ks_att\" in ''|*[!0-9]*) printf 'ilegivel'; return 0 ;; esac" '  _ks_att="${_ks_att:-0}"'
+  mutant "teto no Pilot: o contador vale o MENOR" pilot 'elif [ "$((10#$_n))" -gt "$_max" ]; then _max=$((10#$_n)); fi ;;' 'elif [ "$((10#$_n))" -lt "$_max" ]; then _max=$((10#$_n)); fi ;;'
+  mutant "teto no Pilot: o zero explícito não vence" pilot "  if [ \"\$_zero\" = \"1\" ]; then printf '0'; else printf '%s' \"\$_max\"; fi" "  printf '%s' \"\$_max\""
+  mutant "teto no Pilot: contador sem dígitos não é ignorado" pilot "        case \"\$_n\" in ''|*[!0-9]*) continue ;; esac" '        :'
+  mutant "teto no Pilot: dezenas de dígitos estouram" pilot '        [ "${#_n}" -le 6 ] || _n=999999' '        :'
+  mutant "teto no Pilot: a passada não trata o teto como o veto" pilot '        veto:*|teto:*)' '        veto:*)'
+  mutant "teto no Pilot: o rebaixado pelo teto leva a frase do veto" pilot '              _kl_tail=" Para devolvê-la à faixa: zere o contador (gate:fix-attempt:0) e ponha lane:kimi de novo." ;;' '              _kl_tail="" ;;'
+  mutant "teto no Pilot: o comentário não diz quantas reprovações" pilot 'teto de reprovações da faixa Kimi (ga-9o328cr.1): ${_kl_verdict#teto:} reprovações contadas' 'teto de reprovações da faixa Kimi (ga-9o328cr.1): ? reprovações contadas'
+  mutant "teto no Pilot: o veto perde a frase de retorno" pilot '  [ -n "$_dm_tail" ] || _dm_tail=" Depois que o rótulo de veto sair, pôr lane:kimi de novo a devolve à faixa."' '  :'
+  mutant "teto no Pilot: o rebaixamento ignora a frase final" pilot 'Ela segue como bead normal para o pool original do rig.${_dm_tail}"' 'Ela segue como bead normal para o pool original do rig. Depois que o rótulo de veto sair, pôr lane:kimi de novo a devolve à faixa."'
 fi
 echo "pilot-dispatcher.kimi-lane selftest: $PASS passed, $FAIL failed"
 echo "RESULT $FAIL/$((PASS+FAIL))"
