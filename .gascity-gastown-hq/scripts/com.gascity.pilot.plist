@@ -28,8 +28,9 @@
 		<!-- Mayor 2026-11-21 19:0x: freio 3 -> 2 (disco 6343 MB, load 82) nos dois tetos do Pilot -->
 		<!-- Mayor 2026-11-23 00:0x: 2 -> 3 (disco 11925 MB, swap 0) pela regra horaria ga-v8p1tx.1 -->
 		<!-- Mayor 2026-11-23 19:0x: 2 -> 3 (disco 9452 MB, swap 2,5 GB) pela regra horaria ga-v8p1tx.1 -->
+		<!-- Mayor 2026-12-02 (ga-ke5w2ie.7, D+1 no mini 64 / 1 TB; Athos «Pode seguir» ao plano de subir em degraus): 3 -> 6. O freio de 21/11 (disco < 6000 MB / swap > 6 GB) segue valendo e com 711 GB livres nao dispara -->
 		<key>PILOT_LOCAL_BUILDER_MAX</key>
-		<string>3</string>
+		<string>6</string>
 		<key>PILOT_NODE_FIRST</key>
 		<string>on</string>
 		<key>PILOT_PS_NODE_ROUTE</key>
@@ -55,8 +56,9 @@
 		<key>PILOT_WA_NODE_SPAWN</key>
 		<string>pilot</string>
 		<!-- Mayor 2026-11-21 14:1x (decisao do Athos «3 com freio automatico»): PILOT_WA_WORKER_MAX 1 -> 3; o teto por pool do Pilot tambem segurava o wa-worker em 1 depois de 6eac23dc9 -->
+		<!-- Mayor 2026-12-02 (ga-ke5w2ie.7): 3 -> 4, igual ao max_active_sessions do agents/wa-worker/agent.toml -->
 		<key>PILOT_WA_WORKER_MAX</key>
-		<string>3</string>
+		<string>4</string>
 		<key>BEADS_DOLT_AUTO_START</key>
 		<string>0</string>
 	</dict>
