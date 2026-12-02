@@ -4008,7 +4008,7 @@ gate_fail_lane_label_state() {
 }
 
 # gate_fail_nudge_target <autor> <quem avisar> — pure; selftest-sourceable. ga-9o328cr.1: a quem o gate manda o aviso "QUALITY GATE FAILED" depois de um FAIL. Imprime <quem avisar> como veio, EXCETO quando ele e o autor são o
-# slot Kimi (kimi-worker-remote*/kimi-worker-wa-remote*): aí imprime vazio, e o FAIL não cutuca ninguém. O FAIL acabou de SOLTAR a bead (assignee limpo) e a devolve à faixa ou ao pool Claude: não há bead em ação para aquela sessão,
+# slot Kimi (kimi-worker-remote*/kimi-worker-wa-remote*): aí imprime vazio, e o FAIL não cutuca ninguém. O FAIL vai SOLTAR a bead (assignee limpo — a liberação vem DEPOIS do cutucão e pode não pegar; o gate a lê de volta e registra) e a devolve à faixa ou ao pool Claude: não há bead em ação para aquela sessão,
 # e um cutucão a acordaria (ou a tiraria da ociosidade) à toa — o worker acharia `bd list --assignee` vazio e acordaria o Mayor com "sem bead atribuída". Se a bead segue na faixa, quem a leva de volta é a passada do Pilot, que
 # atribui ANTES de acordar. Misto (branch de crew com assignee Kimi, ou o contrário): continua como veio.
 gate_fail_nudge_target() {
@@ -11778,7 +11778,7 @@ $(gate_render_reasons "$FAIL_REASONS")" 2>/dev/null || true
   # so the existing extract-based selftests see the block unchanged.
   GATE_FAIL_DEFER_MAYOR=0
   if gate_fail_author_is_ephemeral "$AUTHOR"; then GATE_FAIL_DEFER_MAYOR=1; fi
-  # ga-9o328cr.1: o slot Kimi (kimi-worker-remote*/kimi-worker-wa-remote*) NÃO é cutucado por um FAIL: o FAIL acabou de soltar a bead dele (assignee limpo) e a devolve à faixa ou ao pool Claude, então não há bead em
+  # ga-9o328cr.1: o slot Kimi (kimi-worker-remote*/kimi-worker-wa-remote*) NÃO é cutucado por um FAIL: o FAIL vai soltar a bead dele (assignee limpo, mais abaixo; a liberação é lida de volta lá e pode não pegar) e a devolve à faixa ou ao pool Claude, então não há bead em
   # ação para aquela sessão — o cutucão a acordaria (ou a tiraria da ociosidade) à toa, e o worker, sem bead no `bd list --assignee`, avisaria o Mayor com "sem bead atribuída". Quem leva a bead de volta ao Kimi é a
   # passada da faixa do Pilot, que atribui ANTES de acordar. O alvo é decidido por gate_fail_nudge_target; o bloco nudge-call-site-1 abaixo (que os selftests vizinhos extraem) segue byte a byte igual, e NOTIFY_AUTHOR
   # volta ao valor de antes logo depois dele (o resto do FAIL — o mail do teto, o aviso da crew viva — o lê como sempre). Sem deferir a página do Mayor: não houve cutucão que falhasse.
@@ -11786,7 +11786,11 @@ $(gate_render_reasons "$FAIL_REASONS")" 2>/dev/null || true
   # SELFTEST-EXTRACT gate-fail-kimi-nudge: BEGIN
   _GATE_FAIL_NOTIFY_KEPT="$NOTIFY_AUTHOR"
   NOTIFY_AUTHOR=$(gate_fail_nudge_target "$AUTHOR" "$NOTIFY_AUTHOR")
-  [ "$NOTIFY_AUTHOR" = "$_GATE_FAIL_NOTIFY_KEPT" ] || log "  ga-9o328cr.1: o slot Kimi '$_GATE_FAIL_NOTIFY_KEPT' não é cutucado pelo FAIL de $BEAD_ID — a bead foi solta; o Pilot a leva de volta ao Kimi (atribui antes de acordar) ou ela vai ao pool Claude"
+  _GATE_FAIL_KIMI_NUDGE_SUPPRESSED=0
+  if [ "$NOTIFY_AUTHOR" != "$_GATE_FAIL_NOTIFY_KEPT" ]; then
+    _GATE_FAIL_KIMI_NUDGE_SUPPRESSED=1
+    log "  ga-9o328cr.1: o slot Kimi '$_GATE_FAIL_NOTIFY_KEPT' não é cutucado pelo FAIL de $BEAD_ID — o FAIL vai soltar a bead (a liberação vem mais abaixo e é lida de volta lá); o Pilot a leva de volta ao Kimi (atribui antes de acordar) ou ela vai ao pool Claude"
+  fi
   # SELFTEST-EXTRACT nudge-call-site-1: BEGIN
   if [ -n "$NOTIFY_AUTHOR" ]; then
     nudge_author_with_fallback "$BEAD_ID" "$NOTIFY_AUTHOR" "$AUTHOR" \
@@ -12329,6 +12333,14 @@ $(gate_render_reasons "$FAIL_REASONS")" 2>/dev/null || true
         # ga-p5q3 discipline the gc.routed_to restore already gets.
         _GFAIL_CLEAR_RC=0
         gate_clear_assignee_if_holder "$BEAD_ID" "$BEAD_CITY" || _GFAIL_CLEAR_RC=$?
+        # ga-9o328cr.1: o cutucão ao slot Kimi foi suprimido ANTES desta liberação (premissa: "o FAIL vai soltar a bead"). Se a liberação não pegou (rc != 0: falhou, não leu, ou outro ator pegou a bead), o slot segue como
+        # assignee SEM aviso e o Pilot ignora bead atribuída — o log diz isso, com o rc observado, em vez de deixar a premissa passar por resultado. rc=0 → nada a dizer; sem supressão → nada a dizer.
+        # vazio (flag ausente/≠1) → nada a registrar; falhou/ilegível (rc ≠ 0) → só LOG (não muda o fluxo do FAIL: o comentário abaixo já registra o assignee observado)
+        # SELFTEST-EXTRACT gate-fail-kimi-clear-obs: BEGIN
+        if [ "${_GATE_FAIL_KIMI_NUDGE_SUPPRESSED:-0}" = "1" ] && [ "$_GFAIL_CLEAR_RC" != "0" ]; then
+          log "  ga-9o328cr.1: o cutucão ao slot Kimi de $BEAD_ID foi suprimido e a liberação do assignee NÃO completou (rc=$_GFAIL_CLEAR_RC): o slot segue como assignee sem aviso do FAIL (ver o assignee observado no comentário do FAIL)"
+        fi
+        # SELFTEST-EXTRACT gate-fail-kimi-clear-obs: END
         # ga-f54ui: this branch used to say "the Pilot will re-dispatch a builder"
         # without making that true. quality-gate-guard.sh Step 5b (ga-e7zk7) strips
         # gc.routed_to from the source bead unconditionally at gate-CLAIM time —

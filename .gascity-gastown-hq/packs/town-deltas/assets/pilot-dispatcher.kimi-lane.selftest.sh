@@ -89,6 +89,7 @@ done
 # a leitura do rótulo depois da escrita (observação do FAIL que tirou lane:kimi) e o cutucão do autor (o slot Kimi não é cutucado), entre marcadores SELFTEST-EXTRACT: rodam VERBATIM
 GOBS_BLOCK="$(awk '/# SELFTEST-EXTRACT gate-fail-kimi-exit-obs: BEGIN/{f=1;next} /# SELFTEST-EXTRACT gate-fail-kimi-exit-obs: END/{f=0} f' "$GATE")"
 GNUDGE_BLOCK="$(awk '/# SELFTEST-EXTRACT gate-fail-kimi-nudge: BEGIN/{f=1;next} /# SELFTEST-EXTRACT gate-fail-kimi-nudge: END/{f=0} f' "$GATE")"
+GCLR_BLOCK="$(awk '/# SELFTEST-EXTRACT gate-fail-kimi-clear-obs: BEGIN/{f=1;next} /# SELFTEST-EXTRACT gate-fail-kimi-clear-obs: END/{f=0} f' "$GATE")"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/pilot-kimilane-selftest.XXXXXX")"
 trap 'chmod -R u+rwX "$WORK" 2>/dev/null; rm -rf "$WORK"' EXIT
@@ -572,7 +573,47 @@ reset; r=$(run_gnudge dog-remote-1 dog-remote-1)
 reset; r=$(run_gnudge batista batista)
 [ "$r" = "notify_after=batista nudges=1" ] && ok "CONTROLE: FAIL de crew nomeada: o cutucão sai como sempre" || bad "FAIL autor crew: '$r'"
 GATE_DEC_LINES="$(grep -n 'gate_fail_nudge_target "\$AUTHOR" "\$NOTIFY_AUTHOR"' "$GATE" | cut -d: -f1 | tr '\n' ' ')"; GATE_NB=$(grep -n 'SELFTEST-EXTRACT nudge-call-site-1: BEGIN' "$GATE" | cut -d: -f1); GATE_NE=$(grep -n 'SELFTEST-EXTRACT nudge-call-site-1: END' "$GATE" | cut -d: -f1)
-{ [ "$(printf '%s' "$GATE_DEC_LINES" | wc -w)" = 1 ] && [ -n "$GATE_NB" ] && [ "${GATE_DEC_LINES% }" -lt "$GATE_NB" ] && [ "$GATE_NB" -lt "$GATE_NE" ]; } && ok "o alvo do cutucão é decidido UMA vez, antes do bloco nudge-call-site-1 (que os selftests vizinhos extraem: segue intocado)" || bad "decisão do alvo do cutucão (linhas '$GATE_DEC_LINES', bloco $GATE_NB-$GATE_NE)"
+{ [ "$(printf '%s' "$GATE_DEC_LINES" | wc -w | tr -d ' ')" = 1 ] && [ -n "$GATE_NB" ] && [ "${GATE_DEC_LINES% }" -lt "$GATE_NB" ] && [ "$GATE_NB" -lt "$GATE_NE" ]; } && ok "o alvo do cutucão é decidido UMA vez, antes do bloco nudge-call-site-1 (que os selftests vizinhos extraem: segue intocado)" || bad "decisão do alvo do cutucão (linhas '$GATE_DEC_LINES', bloco $GATE_NB-$GATE_NE)"
+# (liberação depois do cutucão suprimido, VERBATIM) o cutucão sai ANTES da liberação do assignee: a premissa "o FAIL vai soltar a bead" precisa deixar rastro quando a liberação não pega (achado médio do gate, 01/12)
+run_gclr() { # run_gclr <flag do cutucão suprimido> <rc da liberação> — imprime as linhas de log que o bloco escreveu
+  rm -f "$LINES"
+  (
+    set -euo pipefail
+    log() { echo "LOG $*" >> "$LINES"; }
+    BEAD_ID=ga-g1; _GATE_FAIL_KIMI_NUDGE_SUPPRESSED="$1"; _GFAIL_CLEAR_RC="$2"
+    eval "$GCLR_BLOCK"
+  ) >/dev/null 2>&1 || echo "EXIT-NONZERO" >> "$LINES"
+  cat "$LINES" 2>/dev/null || true
+}
+reset; r=$(run_gclr 1 1)
+case "$r" in *"ga-9o328cr.1"*"suprimido"*"NÃO completou (rc=1)"*) ok "cutucão suprimido + liberação que falhou (rc=1): o log diz que o slot segue como assignee sem aviso, com o rc observado" ;; *) bad "liberação falhou: '$r'" ;; esac
+reset; r=$(run_gclr 1 13); case "$r" in *"NÃO completou (rc=13)"*) ok "…também quando outro ator pegou a bead (rc=13)" ;; *) bad "rc 13: '$r'" ;; esac
+reset; r=$(run_gclr 1 0); [ -z "$r" ] && ok "CONTROLE: cutucão suprimido e liberação que pegou (rc=0): nada a registrar" || bad "rc 0 com cutucão suprimido: '$r'"
+reset; r=$(run_gclr 0 1); [ -z "$r" ] && ok "CONTROLE: cutucão NÃO suprimido (autor de crew/dog) e liberação que falhou: o log da faixa Kimi fica calado" || bad "sem supressão: '$r'"
+reset; r=$(run_gclr "" 2); [ -z "$r" ] && ok "CONTROLE: flag vazia vale como 'não suprimido' (nunca afirma o que não aconteceu)" || bad "flag vazia: '$r'"
+# (encadeado, VERBATIM os dois blocos na ordem do gate) o bloco do cutucão é quem marca a supressão que o bloco da liberação lê
+run_gchain() { # run_gchain <AUTHOR> <NOTIFY_AUTHOR> <rc da liberação> — imprime as linhas de log escritas pelos dois blocos
+  rm -f "$LINES" "$WORK/nudge.log"
+  (
+    set -euo pipefail
+    log() { echo "LOG $*" >> "$LINES"; }
+    nudge_author_with_fallback() { echo "$1|$2|$3" >> "$WORK/nudge.log"; return 0; }
+    gate_render_reasons() { printf 'r1\n'; }
+    BEAD_ID=ga-g1; BRANCH=fix/ga-g1-x; FAIL_REASONS="r"; GATE_RUN_ID=run1; AUTHOR="$1"; NOTIFY_AUTHOR="$2"; _GFAIL_CLEAR_RC="$3"
+    eval "$GFUNC"
+    eval "$GNUDGE_BLOCK"
+    eval "$GCLR_BLOCK"
+  ) >/dev/null 2>&1 || echo "EXIT-NONZERO" >> "$LINES"
+  cat "$LINES" 2>/dev/null || true
+}
+reset; r=$(run_gchain kimi-worker-remote-1 kimi-worker-remote-1 1)
+case "$r" in *"não é cutucado"*"NÃO completou (rc=1)"*) ok "ENCADEADO: autor Kimi + liberação que falhou: os dois logs saem (o cutucão suprimido e o aviso de que a liberação não pegou)" ;; *) bad "encadeado Kimi/rc=1: '$r'" ;; esac
+reset; r=$(run_gchain kimi-worker-remote-1 kimi-worker-remote-1 0)
+case "$r" in *"não é cutucado"*) case "$r" in *"NÃO completou"*) bad "encadeado Kimi/rc=0 avisa de liberação que pegou: '$r'" ;; *) ok "ENCADEADO: autor Kimi + liberação que pegou: só o log do cutucão suprimido" ;; esac ;; *) bad "encadeado Kimi/rc=0: '$r'" ;; esac
+reset; r=$(run_gchain dog-remote-1 dog-remote-1 1)
+[ -z "$r" ] && ok "ENCADEADO CONTROLE: autor dog + liberação que falhou: nenhum log da faixa Kimi (o cutucão saiu; não há o que avisar)" || bad "encadeado dog/rc=1: '$r'"
+l_cn=$(grep -n 'gate_clear_assignee_if_holder "\$BEAD_ID" "\$BEAD_CITY" || _GFAIL_CLEAR_RC' "$GATE" | head -1 | cut -d: -f1); l_ob2=$(grep -n 'SELFTEST-EXTRACT gate-fail-kimi-clear-obs: BEGIN' "$GATE" | cut -d: -f1); n_cl=$(grep -c 'gate_clear_assignee_if_holder "\$BEAD_ID" "\$BEAD_CITY" || _GFAIL_CLEAR_RC' "$GATE" || true)
+{ [ "$n_cl" = 1 ] && [ -n "$l_cn" ] && [ -n "$l_ob2" ] && [ "$l_ob2" -gt "$l_cn" ] && [ "$l_ob2" -le "$((l_cn + 6))" ]; } && ok "a observação da liberação vem logo DEPOIS da chamada que a faz (ela lê o rc que a chamada gravou)" || bad "ordem da observação da liberação (chamadas=$n_cl liberação=$l_cn observação=$l_ob2)"
 n=$(grep -c 'gate_kimi_lane_capped "\$_GFAIL_LANE_LABELS"' "$GATE" || true); l_blk=$(grep -n 'SELFTEST-EXTRACT gate-fail-kimi-lane: END' "$GATE" | cut -d: -f1); l_wr=$(grep -n 'update "$BEAD_ID" --set-metadata "gc.routed_to=$_GFAIL_ROUTE"' "$GATE" | head -1 | cut -d: -f1); l_rm=$(grep -n 'label remove "$BEAD_ID" "lane:kimi"' "$GATE" | head -1 | cut -d: -f1); l_ob=$(grep -n 'SELFTEST-EXTRACT gate-fail-kimi-exit-obs: BEGIN' "$GATE" | cut -d: -f1); l_cm=$(grep -n 'Gate FAILED (attempt ${NEW_ATTEMPT}/${GATE_FIX_CAP}) — labeled gate:needs-fix; story:in-flight + gate:reviewing' "$GATE" | head -1 | cut -d: -f1)
 { [ "$n" = 1 ] && [ -n "$l_rm" ] && [ -n "$l_wr" ] && [ "$l_rm" -lt "$l_wr" ]; } && ok "o teto é decidido numa chamada só e o rótulo sai ANTES da rota ser gravada (rótulo que fica com a rota do pool seria a pior ordem: o Pilot a levaria de volta ao Kimi)" || bad "ordem do teto (decisões=$n remoção=$l_rm rota=$l_wr)"
 { [ -n "$l_ob" ] && [ -n "$l_cm" ] && [ "$l_wr" -lt "$l_cm" ] && [ "$l_cm" -lt "$l_ob" ]; } && ok "a observação do rótulo é um 2º comentário: vem DEPOIS da escrita, da releitura e do comentário do FAIL" || bad "ordem da observação (rota=$l_wr comentário=$l_cm obs=$l_ob)"
@@ -1041,6 +1082,9 @@ PY
       case "$_au" in'
   mutant "nudge: NOTIFY_AUTHOR não é restaurado depois do bloco" gate '  NOTIFY_AUTHOR="$_GATE_FAIL_NOTIFY_KEPT"' '  :'
   mutant "nudge: o alvo do cutucão não é decidido" gate '  NOTIFY_AUTHOR=$(gate_fail_nudge_target "$AUTHOR" "$NOTIFY_AUTHOR")' '  :'
+  mutant "liberação: o log sai mesmo com a liberação que pegou (rc=0)" gate ' = "1" ] && [ "$_GFAIL_CLEAR_RC" != "0" ]; then' ' = "1" ]; then'
+  mutant "liberação: o log sai sem cutucão suprimido" gate 'if [ "${_GATE_FAIL_KIMI_NUDGE_SUPPRESSED:-0}" = "1" ] &&' 'if [ "${_GATE_FAIL_KIMI_NUDGE_SUPPRESSED:-0}" != "x" ] &&'
+  mutant "liberação: o bloco do cutucão não marca a supressão" gate '    _GATE_FAIL_KIMI_NUDGE_SUPPRESSED=1' '    _GATE_FAIL_KIMI_NUDGE_SUPPRESSED=0'
   mutant "teto no Pilot: o teto sobe para 3" pilot '
 PILOT_KIMI_FIX_CAP=2
 ' '
