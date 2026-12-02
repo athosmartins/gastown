@@ -52,7 +52,7 @@ grep -q "\[t8\] TRAVA" "$T/w.log" && bad "tudo virou trava depois da falha" || o
 # 7) instância única: lock recente faz sair sem gravar
 mkdir -p "$T/state2/lock"
 run t9 "printf ''"
-grep -q "\[t9\]" "$T/w.log" && bad "rodou com lock" || ok "lock respeitado"
+grep -E "\[t9\] (monitores|relatorios|TRAVA)" "$T/w.log" >/dev/null && bad "rodou com lock" || ok "lock respeitado"
 
 # 8) estado anterior ilegível: nao-sei, sem MUDOU falso
 export DISPLAY_WATCH_STATE_DIR="$T/state3"
@@ -71,7 +71,7 @@ grep -q "\[t12\] monitores: inicio" "$T/w.log" && ok "lock velho retomado" || ba
 mkdir -p "$T/state4/lock"; touch -t 202601010000 "$T/state4/lock"
 PATH="$T/nofind:$PATH"; mkdir -p "$T/nofind"; printf '#!/bin/sh\nexit 1\n' > "$T/nofind/find"; chmod +x "$T/nofind/find"
 run t13 "printf ''"
-grep -q "\[t13\]" "$T/w.log" && bad "roubou lock com find falhando" || ok "find falhando = inerte"
+grep -E "\[t13\] (monitores|relatorios|TRAVA)" "$T/w.log" >/dev/null && bad "roubou lock com find falhando" || ok "find falhando = inerte"
 PATH="${PATH#$T/nofind:}"; rmdir "$T/state4/lock"
 
 # 10) pasta Retired ausente: a principal ainda é lida
@@ -80,5 +80,34 @@ DIAG_DIR="$T/diag2" run t14 "printf '%s' '$ONE'"
 touch "$T/diag2/WindowServer-2026-12-04-000000.ips"
 DIAG_DIR="$T/diag2" run t15 "printf '%s' '$ONE'"
 grep -q "\[t15\] TRAVA: relatorio novo WindowServer-2026-12-04" "$T/w.log" && ok "sem Retired ainda acha trava" || bad "sem Retired"
+
+# 11) lista de vistos ilegível: nao-sei, sem TRAVA falsa e sem regravar
+export DISPLAY_WATCH_STATE_DIR="$T/state6"; mkdir -p "$T/diag3/Retired"; touch "$T/diag3/WindowServer-a.ips"
+DIAG_DIR="$T/diag3" run t16 "printf '%s' '$ONE'"
+chmod 000 "$T/state6/seen-reports"
+DIAG_DIR="$T/diag3" run t17 "printf '%s' '$ONE'"
+grep -q "\[t17\] relatorios: nao-sei (lista de vistos ilegivel)" "$T/w.log" && ok "vistos ilegivel = nao-sei" || bad "vistos ilegivel"
+grep -q "\[t17\] TRAVA" "$T/w.log" && bad "vistos ilegivel virou trava" || ok "sem trava com vistos ilegivel"
+chmod 644 "$T/state6/seen-reports"
+
+# 12) Retired existe e não lista: nao-sei, não semeia; a leitura boa seguinte não acusa os antigos
+export DISPLAY_WATCH_STATE_DIR="$T/state7"; mkdir -p "$T/diag4/Retired"; touch "$T/diag4/Retired/panic-full-old.panic"
+chmod 000 "$T/diag4/Retired"
+DIAG_DIR="$T/diag4" run t18 "printf '%s' '$ONE'"
+grep -q "\[t18\] relatorios: nao-sei (nao consegui listar:" "$T/w.log" && ok "Retired ilegivel = nao-sei" || bad "Retired ilegivel"
+[ -e "$T/state7/seen-reports" ] && bad "semeou com listagem falha" || ok "nao semeou na falha"
+chmod 755 "$T/diag4/Retired"
+DIAG_DIR="$T/diag4" run t19 "printf '%s' '$ONE'"
+grep -q "\[t19\] TRAVA" "$T/w.log" && bad "antigo virou trava apos falha" || ok "semeia so na leitura boa"
+
+# 13) arquivo de monitores vazio (gravação interrompida): sem MUDOU falso
+export DISPLAY_WATCH_STATE_DIR="$T/state8"; mkdir -p "$T/state8"; : > "$T/state8/displays"
+run t20 "printf '%s' '$ONE'"
+grep -q "\[t20\] monitores: MUDOU" "$T/w.log" && bad "vazio virou MUDOU" || ok "vazio sem MUDOU falso"
+
+# 14) lock ativo deixa uma linha visível (no máx. 1x a cada 5 min)
+export DISPLAY_WATCH_STATE_DIR="$T/state9"; mkdir -p "$T/state9/lock"
+run t21 "printf ''"; run t22 "printf ''"
+[ "$(grep -cE "\[t2[12]\] lock ativo" "$T/w.log")" = 1 ] && ok "lock ativo registrado 1x" || bad "lock ativo"
 
 exit $FAIL
