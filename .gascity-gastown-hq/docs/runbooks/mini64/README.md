@@ -18,7 +18,10 @@ Runbooks da migração da cidade para o Mac mini M5 Pro 64 GB / 1 TB (programa g
 | `05-pre-carga.md` | pré-carga diurna no dia da chegada (01/12): Assistente com rede isolada, espera ligada, permissões e logins, o que é mão do Athos | .5 |
 | `06-corte.md` | a noite do corte: aposentar, celulares, delta, camadas, go/no-go, rollback, checklist dos celulares | .6 |
 | `11-restore-prova.md` | restore de prova do backup S3 no 64: hq OK em 470 s, WA SLOW em 2373 s (conteúdo confere), achados e como repetir | .11 |
+| `13-motherduck.md` | sair do MotherDuck, fatia 1 de 7: 1.012 arquivos citam, 110 têm conexão viva (medido por texto); travas do DuckDB local medidas (escritor aberto bloqueia até leitor; cópia crua sem CHECKPOINT perde linhas); 3 desenhos da fila de escritores; Hex; backup; degraus M0-M6 | .13 |
 | `17-mini16-browser.md` | o 16 como casa dos jobs de browser/GUI: estado medido, veredito por job, contrato de entrega por arquivo, canário provado, achados | .17 |
+| `../../../scripts/mini64/motherduck-inventario.py` | o scanner da fatia .13: SÓ LEITURA de texto, sai 0 completo / 1 catraca `--teto-conexao` / 3 NÃO APURADO | .13 |
+| `../../../scripts/mini64/motherduck-inventario.selftest.sh` | o teste dele (árvore de mentira, sem rede; roda também no bash 3.2) | .13 |
 | `.gitignore` | ignora `.inventario-work.*/`, a pasta de trabalho que sobra se o gerador for morto à força (o corpo ali ainda não passou pela varredura de segredo) | .1 |
 | `../../../scripts/mini64/inventario.sh` | o gerador: SÓ LEITURA, sai 0 em menos de 2 min, escreve apenas `01-inventario.md` | .1 |
 | `../../../scripts/mini64/inventario.selftest.sh` | o teste do gerador (HOME, cidade e PATH falsos; segredos plantados; matriz de falhas) | .1 |
