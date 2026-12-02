@@ -98,6 +98,7 @@ LOCK_STALE_MIN=180                        # reclaim a lock older than this (cras
 SYNC_TIMEOUT=600                          # per-db native DOLT_BACKUP sync
 S3_TIMEOUT=1200                           # per-db aws s3 sync
 PREFLIGHT_TIMEOUT=30                       # server reachability probe
+HEAD_READ_TIMEOUT="${HEAD_READ_TIMEOUT:-60}"  # ga-ke5w2ie.22: the one-row dolt_branches read of a db's head (_db_head_of)
 RETRY_WAITS_SEC="20 60 120"               # ga-gdsq5: escalating pauses, one connection-timeout retry per wait
 S3PROOF_LOG="$LOG"                        # ga-btnq6h: where the proof lib's upload output goes
 S3PROOF_UP_TIMEOUT="$S3_TIMEOUT"          # ga-btnq6h: same per-db upload budget as step 2 below
@@ -1470,6 +1471,68 @@ _publish_run_fingerprint() {
   return "$rc"
 }
 
+# _is_dolt_commit_hash <text> — 0 iff <text> is shaped like a Dolt commit hash: exactly 32 chars of the
+# base32 alphabet Dolt uses, [0-9a-v]. The same test dolt-restore-lab-mbp.sh applies (ishead) before it puts the
+# head into an `AS OF '<head>'` query, so a head this script records is one the lab can use.
+_is_dolt_commit_hash() {
+  case "${1:-}" in ''|*[!0123456789abcdefghijklmnopqrstuv]*) return 1 ;; esac
+  [ "${#1}" -eq 32 ]
+}
+
+# _db_head_of <db> — the commit the nightly is about to back up: the tip of the db's `main` branch.
+#
+# ga-ke5w2ie.22: this used to be `SELECT commit_hash FROM <db>.dolt_log ORDER BY date DESC LIMIT 1`, with the
+# error sent to /dev/null and the answer taken through `| tail -1`. That query makes Dolt read and sort the db's
+# WHOLE commit history (mol-dog-doctor.sh measured the same on hq in ga-29lbag: 31s under load, then the server
+# aborts with "row read wait bigger than connection timeout"). On whatsapp_automation the server aborted it every
+# night; the pipe hid dolt's exit status, and an EMPTY head was published (latest.json "head": "", log `head=?`,
+# 30/11 to 02/12), so the weekly AS OF restore proof (dolt-restore-lab-mbp.sh) had no commit to count against and
+# said UNKNOWN for the WA. dolt_branches has one row per branch, so it answers at once whatever the history size
+# (measured on Dolt 2.3.1: the main tip equals dolt_log's newest commit).
+#
+# Three answers, never collapsed into one. return 0: HEAD_VAL is the 32-char hash. return 1: HEAD_VAL is empty and
+# HEAD_WHY starts with the state it was in:
+#   "falhou: ..."    dolt exited non-zero (server down, db missing, query aborted, no answer in HEAD_READ_TIMEOUT s);
+#                    what it printed on stdout is NOT trusted, even if it looks like a hash
+#   "vazio: ..."     dolt exited 0 but gave no row (only the header, or nothing at all): no `main` branch to read
+#   "ilegivel: ..."  dolt answered with a row that is not a commit hash, or with more than one row
+# The caller keeps the backup going (the backup does not depend on the head) and raises the alert itself.
+_db_head_of() {
+  local db="$1" errf out="" rc=0 err="" nlines=0 val="" snip=""
+  HEAD_VAL=""; HEAD_WHY=""
+  errf="$(mktemp 2>/dev/null)" || { HEAD_WHY="falhou: não criei o arquivo temporário do erro do dolt — a leitura nem começou"; return 1; }
+  # vazio → rc 0 sem linhas ou só o cabeçalho vira "vazio:" (HEAD_VAL fica vazio); falhou/ilegível → rc ≠ 0 vira "falhou:" com o stderr do dolt e o stdout nem é lido, uma linha que não é hash vira "ilegivel:" — nunca "vazio", nunca um head inventado
+  out="$(DOLT_CLI_PASSWORD='' timeout "$HEAD_READ_TIMEOUT" "$DOLT" --host "$HOST" --port "$PORT" --user root --no-tls \
+          sql -q "SELECT hash FROM \`$db\`.dolt_branches WHERE name = 'main'" --result-format csv 2>"$errf")"
+  rc=$?
+  # vazio → a mensagem sai "sem mensagem"; falhou/ilegível → idem (só o texto do motivo muda, quem decidiu foi o rc acima)
+  err="$(head -c 300 "$errf" 2>/dev/null | tr '\n\r' '  ')"
+  rm -f "$errf"
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq 124 ]; then
+      HEAD_WHY="falhou: o dolt não respondeu em ${HEAD_READ_TIMEOUT}s (timeout)"
+    else
+      HEAD_WHY="falhou: o dolt saiu com rc=$rc: ${err:-sem mensagem}"
+    fi
+    return 1
+  fi
+  if [ -z "$out" ]; then nlines=0; else nlines="$(printf '%s\n' "$out" | grep -c '')"; fi
+  if [ "$nlines" -eq 0 ]; then
+    HEAD_WHY="vazio: o dolt respondeu rc=0 sem nenhuma linha (nem o cabeçalho)"; return 1
+  fi
+  if [ "$nlines" -eq 1 ]; then
+    snip="$(printf '%s' "$out" | head -c 40)"
+    HEAD_WHY="vazio: o banco não tem a branch main (o dolt devolveu só o cabeçalho '$snip')"; return 1
+  fi
+  val="$(printf '%s\n' "$out" | tail -n 1)"
+  if [ "$nlines" -ne 2 ] || ! _is_dolt_commit_hash "$val"; then
+    snip="$(printf '%s' "$val" | head -c 60)"
+    HEAD_WHY="ilegivel: esperava 1 hash de 32 caracteres [0-9a-v] e vieram $nlines linhas; a última: '$snip'"; return 1
+  fi
+  HEAD_VAL="$val"
+  return 0
+}
+
 # Library mode: `DOLT_S3_BACKUP_LIB=1 source dolt-s3-backup.sh` defines the pure
 # functions above without running the live backup flow (lock/PORT/DOLT_BACKUP/S3).
 if [ "${DOLT_S3_BACKUP_LIB:-0}" = "1" ]; then
@@ -1553,6 +1616,7 @@ DBS="$(dsql -q "SHOW DATABASES" --result-format csv 2>/dev/null | tail -n +2 \
 if [ -z "$DBS" ]; then log "FATAL: no databases discovered"; notify_fail "backup off-box: nenhum banco descoberto"; exit 0; fi
 
 total=0; ok=0; failed=0; FAILED_DBS=""; FAILED_DBS_STREAK=""; ESCALATE_DBS=""; UNKNOWN_STREAK_DBS=""
+HEAD_UNREAD_DBS=""   # ga-ke5w2ie.22: dbs backed up OK but whose head could not be read (alerted once, after the loop)
 # ga-gqllbc: say which dbs run in ephemeral-staging mode tonight — "off(conf-unreadable ...)" must be
 # visible, because an unreadable conf silently reverts hq to the permanent 9.5GB staging.
 log "ephemeral staging mode: $(_eph_mode_summary)"
@@ -1584,7 +1648,17 @@ for db in $DBS; do
   # fingerprint verifiable in a restore ("... issues AS OF '<head>'"). Reading it AFTER
   # the sync instead would race a hot store (e.g. hq) and record a commit newer than
   # the backup actually contains.
-  head="$(dsql -q "SELECT commit_hash FROM \`$db\`.dolt_log ORDER BY date DESC LIMIT 1" --result-format csv 2>/dev/null | tail -1)"
+  # ga-ke5w2ie.22: an unreadable head must never come out of this step looking like an empty one, nor like the
+  # previous db's: head is reset here, set only by a valid read, and the reason is logged (see _db_head_of).
+  # The backup itself does not depend on the head, so it goes on; the fingerprint just carries none for this db,
+  # and without one dolt-restore-lab-mbp.sh cannot build its AS OF manifest (UNKNOWN). The alert is raised once,
+  # after the loop, for the dbs backed up WITHOUT a head — a db that fails outright is already in the FAILED alert.
+  head=""
+  if _db_head_of "$db"; then
+    head="$HEAD_VAL"
+  else
+    log "$db: WARN head NÃO gravado — $HEAD_WHY"
+  fi
   # ga-ua269q: what the staging's manifest is BEFORE any sync attempt touches it — the
   # baseline _mirror_staging_after_aborted_sync compares against if a later disk refusal
   # follows an attempt that was cut. Taken per db, right before the first attempt.
@@ -1700,6 +1774,7 @@ for db in $DBS; do
   case "${cnt:-}" in ''|*[!0-9]*) cnt="-1" ;; esac
   printf '%s\t%s\t%s\t%s\n' "$db" "$cnt" "${head:-}" "${sz:-}" >> "$RAW"
   log "$db: OK (issues=$cnt head=${head:-?} size=${sz:-?})"
+  [ -n "$head" ] || HEAD_UNREAD_DBS="$HEAD_UNREAD_DBS $db"
   ok=$((ok+1))
   _backup_fail_streak_note_success "$db"
   # ga-8f1uh0: best-effort space reclaim, AFTER the counters above already
@@ -1768,6 +1843,11 @@ if [ "$failed" -gt 0 ]; then
   notify_fail "backup off-box: $failed/$total store(s) FALHARAM:${FAILED_DBS} — noites seguidas sem backup OK:${FAILED_DBS_STREAK}"
   _backup_escalate_if_needed
 fi
+# ga-ke5w2ie.22: the backup of these dbs is fine, but their entry in _meta/latest.json went out WITHOUT a head
+# (the reason is in the log, one WARN line per db), so the AS OF restore proof cannot run on them.
+if [ -n "$HEAD_UNREAD_DBS" ]; then
+  notify_fail "backup off-box: o backup de${HEAD_UNREAD_DBS} subiu, mas o head não foi lido — o _meta/latest.json sai sem head nesse(s) banco(s) e o ensaio de restore AS OF fica UNKNOWN neles; motivo no log ($LOG)"
+fi
 if [ "$JSONL_OFFSITE_STATUS" = "failed" ]; then
   notify_fail "backup off-box: cópia offsite do JSONL não subiu (ver $LOG)"
 fi
@@ -1783,7 +1863,7 @@ exit 0
 #   dolt backup restore "file://$SCRATCH/pull/$DB" "restored_$DB" # NO DOLT_CLI_PASSWORD (local CLI)
 #   cd "restored_$DB"
 #   dolt sql -q "SELECT COUNT(*) FROM issues"                     # verify vs _meta/latest.json
-#   dolt sql -q "SELECT commit_hash FROM dolt_log ORDER BY date DESC LIMIT 1"
+#   dolt sql -q "SELECT hash FROM dolt_branches WHERE name = 'main'"   # the head latest.json records (not dolt_log: it reads the whole history, ga-ke5w2ie.22)
 # To adopt into the live server you would `dolt sql-server`-import the restored dir on a
 # SCRATCH data-dir first and reconcile — NEVER overwrite the running .beads/dolt/<db>.
 # ============================================================================
