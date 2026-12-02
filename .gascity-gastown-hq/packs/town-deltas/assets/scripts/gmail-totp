@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# gmail-totp <account-email> — print the current 6-digit TOTP for a Google account.
+#
+# WHY THIS EXISTS (don't replace it with `secret <name> --field totp`):
+# the `secret` CLI resolves items BY NAME, and the vault's Google TOTP items have
+# inconsistent, colliding names — 'Google Email' matches 5 different items, and
+# 'google.com' hard-fails with "More than one result was found. Try getting a
+# specific object by `id` instead." The one key that is unique and stable per
+# account is the ACCOUNT EMAIL, so this resolves email -> item id -> TOTP. That
+# makes it immune to item renames and to new same-named items appearing later.
+#
+# TWO ITEMS FOR ONE EMAIL (ga-5em7pzr): the same address can be the username of an unrelated login that also has a TOTP (athosmartins@gmail.com is also the user of
+# 'AWS Console', whose TOTP is the AWS 2FA — a different secret). Exactly one match is used as before. With more than one, the choice is narrowed in tiers and the first
+# tier holding EXACTLY ONE item wins: (1) a login URI whose host is Google's (google.com and subdomains, gmail.com, googlemail.com); (2) the item name 'Google Email'. A tier
+# with 2+ items stops the search (still ambiguous: keep exactly one); a tier with none falls to the next. The item used is named on stderr (never the code), and the TOTP
+# endpoint is only asked for the chosen item, so the AWS seed is never read. No tier decides = the old error (exit 4, names listed).
+#
+# Mirrors `secret`'s conventions: same bw serve port, same launchd bootstrap on a
+# cold serve, never spawns a competing serve, never echoes the secret anywhere but
+# stdout.
+#
+# Examples:
+#   gmail-totp athoscrypto@gmail.com
+#   gmail-totp throw.away.amb@gmail.com
+#
+# Exit: 0 ok | 2 usage | 4 not found / ambiguous | 5 bw serve unavailable
+#
+set -uo pipefail
+
+PORT="${BW_SERVE_PORT:-18587}"
+BOOTSTRAP="${HOME}/.gastown/scripts/secrets-bootstrap.sh"
+
+EMAIL=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      echo "usage: gmail-totp <account-email>"
+      echo "  prints the current 6-digit TOTP for that Google account (resolved by"
+      echo "  account email, not by Bitwarden item name — names are ambiguous)."
+      exit 0 ;;
+    *) EMAIL="$1"; shift ;;
+  esac
+done
+[ -n "$EMAIL" ] || { echo "usage: gmail-totp <account-email>" >&2; exit 2; }
+
+_list() { curl -sS --max-time 20 "http://127.0.0.1:${PORT}/list/object/items" 2>/dev/null; }
+
+RESP=$(_list || true)
+if [ -z "$RESP" ]; then
+  if [ -x "$BOOTSTRAP" ]; then
+    "$BOOTSTRAP" --ensure || { echo "gmail-totp: bw serve unavailable" >&2; exit 5; }
+    RESP=$(_list || true)
+  fi
+fi
+[ -n "$RESP" ] || { echo "gmail-totp: no response from bw serve at :${PORT}" >&2; exit 5; }
+
+# Resolve the single vault item whose login.username == EMAIL and that carries a TOTP (several → the tiers above).
+ITEM_ID=$(printf '%s' "$RESP" | EMAIL="$EMAIL" python3 -c '
+import json, os, sys
+email = os.environ["EMAIL"].strip().lower()
+try:
+    d = json.load(sys.stdin)
+except Exception as e:
+    print("gmail-totp: invalid JSON from bw serve: %s" % e, file=sys.stderr); sys.exit(3)
+if not d.get("success"):
+    print("gmail-totp: %s" % d.get("message", "unknown error"), file=sys.stderr); sys.exit(4)
+items = (d.get("data") or {}).get("data") or []
+hits = []
+for it in items:
+    lg = it.get("login") or {}
+    if (lg.get("username") or "").strip().lower() == email and lg.get("totp"):
+        hits.append(it)
+if not hits:
+    print("gmail-totp: no vault item with a TOTP for %s" % email, file=sys.stderr)
+    print("gmail-totp: add the authenticator seed to that account’s Bitwarden login item.", file=sys.stderr)
+    sys.exit(4)
+if len(hits) > 1:
+    from urllib.parse import urlsplit
+    def google_host(uri):
+        # vazio/não-texto/ilegível → False (não conta como Google, nunca levanta); só o host exato ou subdomínio de um domínio do Google vale
+        if not isinstance(uri, str) or not uri.strip():
+            return False
+        u = uri.strip()
+        try:
+            host = (urlsplit(u if "://" in u else "//" + u).hostname or "").lower().rstrip(".")
+        except ValueError:
+            return False
+        return any(host == d or host.endswith("." + d) for d in ("google.com", "gmail.com", "googlemail.com"))
+    def has_google_uri(it):
+        uris = (it.get("login") or {}).get("uris")
+        return isinstance(uris, list) and any(google_host((x or {}).get("uri") if isinstance(x, dict) else None) for x in uris)
+    tiers = (("a Google login URI", [h for h in hits if has_google_uri(h)]),
+             ("the name \u0027Google Email\u0027", [h for h in hits if (h.get("name") or "").strip().lower() == "google email"]))
+    for why, tier in tiers:
+        if len(tier) == 1:
+            print("gmail-totp: %d items carry a TOTP for %s; using %r (id %s) by %s." % (len(hits), email, tier[0].get("name"), tier[0].get("id"), why), file=sys.stderr)
+            hits = tier
+            break
+        if len(tier) > 1:
+            break
+if len(hits) > 1:
+    names = ", ".join(repr(h.get("name")) for h in hits)
+    print("gmail-totp: %d items carry a TOTP for %s (%s) — keep exactly one." % (len(hits), email, names), file=sys.stderr)
+    sys.exit(4)
+sys.stdout.write(hits[0].get("id") or "")
+') || exit $?
+[ -n "$ITEM_ID" ] || exit 4
+
+# Fetch the live code by item id (unambiguous — this is what name lookup cannot do).
+CODE=$(curl -sS --max-time 10 "http://127.0.0.1:${PORT}/object/totp/${ITEM_ID}" 2>/dev/null | python3 -c '
+import json, sys
+raw = sys.stdin.read()
+if not raw:
+    print("gmail-totp: empty response from bw serve", file=sys.stderr); sys.exit(5)
+try:
+    d = json.loads(raw)
+except Exception as e:
+    print("gmail-totp: invalid JSON from bw serve: %s" % e, file=sys.stderr); sys.exit(3)
+if not d.get("success"):
+    print("gmail-totp: %s" % d.get("message", "unknown error"), file=sys.stderr); sys.exit(4)
+sys.stdout.write((d.get("data") or {}).get("data") or "")
+') || exit $?
+
+[ -n "$CODE" ] || { echo "gmail-totp: bw returned no code for $EMAIL" >&2; exit 4; }
+printf '%s\n' "$CODE"
