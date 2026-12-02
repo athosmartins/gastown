@@ -67,6 +67,8 @@
 #   term (ga-azo0gm3) — a rodada que morre por TERM do `timeout` do lastro não deixa o MUNDO dela (servidor tmux, agente setsid do launchd falso, vigia, pasta): o bloco TERMSAFE deste arquivo é EXTRAÍDO e dirigido numa instância sintética com mundo de
 #   verdade, na estrutura da campanha de mutantes (raiz → `$(bash instância | tail -1)` → aninhada): (a) o leitor do pipe morre ANTES do TERM e a aninhada ainda limpa, com o controle do harness (o cleanup ANTIGO deixa o mundo) · (b) a raiz só sai depois da
 #   aninhada que limpa devagar e ignora o TERM repetido · (c) TERM em dobro numa raiz sem filhas, 8 vezes. Só no Linux (a corrida foi medida no nó: bash 5.2, timeout 9.4).
+#   snap (ga-9m8pn3b.1) — is-running e get-last-activity respondem de UM snapshot por host (cache do list-running e um de atividade, mesma geração start/stop e mesmo list_cache_s): 4 sessões x as duas operações = no máximo 2 ssh (eram 8,
+#   ~9 s do `gc session list`); o carimbo é o mesmo do tmux; start/stop invalidam; vencido pergunta de novo; host fora = ERRO rápido (fato guardado), tmux sem acesso = ERRO, nunca false/vazio guardado; list_cache_s=0 como antes.
 # CONTROLE NEGATIVO: (bloco TERMSAFE, grupo term, `smutant` = cópia DESTE arquivo: sem `trap : PIPE`, a raiz que não espera as aninhadas, o cleanup que não ignora o sinal repetido, a aninhada que sai do registro antes de limpar; sem mutante para os traps de
 #   TERM/INT/HUP: a corrida do TERM em dobro é probabilística, 12 de 40 sem eles) · cada guarda é removida do script (sed numa cópia) e o grupo que a cobre TEM que passar a falhar: teto do host, nome
 #   exato (sessão, is-running, start), alvo de painel =nome:, guarda de /Users/, filtro de env, exit 2 das desconhecidas, marcador de fim,
@@ -1665,6 +1667,57 @@ g_lrd() {
   rm -rf "$LR" "$T/state/a/running"; cfg 3
 }
 
+g_snap() {  # ga-9m8pn3b.1: is-running e get-last-activity respondem de UM snapshot por host (cache do list-running e de atividade), não de 1 ssh por sessão
+  # medido 02/12 no mini 64: `gc session list --json` fazia ~8 chamadas seriais (is-running + get-last-activity de cada sessão remota), ~1,2 s cada, ~9 s dos ~21 s
+  local LR="$T/state/a/lr" i bad sd="$TMUX_TMPDIR/tmux-$(id -u)" exp
+  iso() { jq -en --arg t "$(cat "$T/out")" '($t|fromdateiso8601) as $e | $e > (now-900) and $e <= (now+5)' >/dev/null 2>&1; }
+  tmux -L "$SOCK" kill-server 2>/dev/null
+  cfg 8 25 '{"list_cache_s":30}'; rm -rf "$LR" "$T/state/a/running"; fresh; bad=0
+  for i in 1 2 3 4; do pv start snap-$i < <(req cat); [ $RC = 0 ] || bad=1; done
+  [ $bad = 0 ] && [ "$(count)" = 4 ]; ok $? "snap: ponto de partida: 4 sessões abertas no host a"
+  # --- 4 sessões x (is-running + get-last-activity) = 8 perguntas: o snapshot responde todas com no máximo 2 ssh (um da lista, um da atividade) ---
+  fresh; bad=0
+  for i in 1 2 3 4; do
+    lrv is-running snap-$i </dev/null; { [ $RC = 0 ] && [ "$(cat "$T/out")" = true ]; } || bad=1
+    lrv get-last-activity snap-$i </dev/null; { [ $RC = 0 ] && iso; } || bad=1
+  done
+  [ $bad = 0 ]; ok $? "snap: as 4 sessões dão is-running=true e get-last-activity com carimbo ISO recente"
+  [ "$(calls)" -le 2 ]; ok $? "snap: 8 perguntas (4 sessões x is-running + get-last-activity) = no máximo 2 ssh dentro do prazo (foram $(calls); sem o snapshot são 8)"
+  fresh; lrv get-last-activity snap-1 </dev/null; exp=$(tmux -L "$SOCK" display-message -p -t "=snap-1:" '#{session_activity} #{window_activity}' | tr ' ' '\n' | sort -n | tail -1)
+  [ "$(cat "$T/out")" = "$(jq -rn --argjson e "$exp" '$e|todate')" ] && nossh; ok $? "snap: o carimbo do snapshot é o MESMO que o tmux dá para a sessão (o maior de session_activity e window_activity) e vem do cache (sem ssh)"
+  fresh; lrv is-running snap-nao </dev/null; [ $RC = 0 ] && [ "$(cat "$T/out")" = false ] && nossh; ok $? "snap: sessão que o host não tem = false (o host respondeu na lista guardada), sem ssh novo"
+  fresh; lrv get-last-activity snap-nao </dev/null; [ $RC = 0 ] && [ ! -s "$T/out" ] && nossh; ok $? "snap: get-last-activity de sessão ausente = rc 0 e nada impresso, como antes (melhor esforço)"
+  # --- start e stop invalidam os dois snapshots ---
+  pv start snap-5 < <(req cat); fresh; lrv is-running snap-5 </dev/null; [ "$(cat "$T/out")" = true ] && [ "$(calls)" = 1 ]; ok $? "snap: depois do start a sessão nova aparece como true (pergunta ao host, não serve o false de antes)"
+  fresh; lrv get-last-activity snap-5 </dev/null; { [ $RC = 0 ] && iso; } && [ "$(calls)" = 1 ]; ok $? "snap: ...e o snapshot de atividade também foi invalidado pelo start (1 ssh, com a sessão nova)"
+  pv stop snap-5 </dev/null; fresh; lrv is-running snap-5 </dev/null; [ "$(cat "$T/out")" = false ] && [ "$(calls)" = 1 ]; ok $? "snap: depois do stop a sessão some (false, pergunta ao host)"
+  # --- prazo: snapshot vencido pergunta de novo ---
+  lrv is-running snap-1 </dev/null; lrv get-last-activity snap-1 </dev/null
+  [ -s "$LR/cache.json" ] && [ -s "$LR/act.json" ]; ok $? "snap: os dois snapshots (lr/cache.json e lr/act.json) ficam guardados depois da resposta do host"
+  age "$LR/cache.json" 100; fresh; lrv is-running snap-1 </dev/null; [ "$(cat "$T/out")" = true ] && [ "$(calls)" = 1 ]; ok $? "snap: lista vencida (is-running) pergunta ao host de novo"
+  age "$LR/act.json" 100; fresh; lrv get-last-activity snap-1 </dev/null; { [ $RC = 0 ] && iso; } && [ "$(calls)" = 1 ]; ok $? "snap: atividade vencida (get-last-activity) pergunta ao host de novo"
+  # --- erro nunca vira resposta: host fora e tmux sem acesso ---
+  rm -rf "$LR"; fresh; bad=0
+  for i in 1 2 3 4 5; do FAKE_SSH_FAIL=1 lrv is-running snap-1 </dev/null; { [ $RC = 1 ] && [ ! -s "$T/out" ]; } || bad=1; done
+  [ $bad = 0 ]; ok $? "snap: host fora: is-running é ERRO nas 5 vezes e nunca imprime false"
+  [ "$(calls)" = 1 ]; ok $? "snap: ...e o fato 'host fora' vale para as 5 (1 ssh tentado, não 5 prazos de ssh um atrás do outro; foram $(calls))"
+  rm -rf "$LR"; fresh; bad=0
+  for i in 1 2 3 4 5; do FAKE_SSH_FAIL=1 lrv get-last-activity snap-1 </dev/null; { [ $RC = 1 ] && [ ! -s "$T/out" ]; } || bad=1; done
+  [ $bad = 0 ] && [ "$(calls)" = 1 ]; ok $? "snap: host fora: get-last-activity é ERRO nas 5 vezes (nada impresso) e 1 só ssh tentado (foram $(calls))"
+  if [ "$(id -u)" != 0 ]; then
+    rm -rf "$LR"; chmod 000 "$sd"
+    lrv is-running snap-1 </dev/null; [ $RC = 1 ] && [ ! -s "$T/out" ] && has "$T/err" 'Permission denied'; ok $? "snap: tmux sem acesso (cache frio): is-running é ERRO com o motivo, não false"
+    lrv get-last-activity snap-1 </dev/null; [ $RC = 1 ] && [ ! -s "$T/out" ] && has "$T/err" 'Permission denied'; ok $? "snap: tmux sem acesso (cache frio): get-last-activity é ERRO com o motivo, não vazio"
+    chmod 700 "$sd"; fresh; lrv is-running snap-1 </dev/null; [ "$(cat "$T/out")" = true ] && [ "$(calls)" = 1 ]; ok $? "snap: com o acesso de volta is-running diz true: o erro de antes não ficou guardado como resposta"
+    fresh; lrv get-last-activity snap-1 </dev/null; { [ $RC = 0 ] && iso; } && [ "$(calls)" = 1 ]; ok $? "snap: ...e get-last-activity também (nenhum 'vazio' guardado)"
+  else echo "skip snap: root ignora chmod"; fi
+  # --- list_cache_s=0 desliga: como antes, 1 ssh por pergunta, nada guardado ---
+  cfg 8 25 '{"list_cache_s":0}'; rm -rf "$LR"; fresh
+  for i in 1 2 3 4; do lrv is-running snap-$i </dev/null; lrv get-last-activity snap-$i </dev/null; done
+  [ "$(calls)" = 8 ] && [ ! -e "$LR/cache.json" ] && [ ! -e "$LR/act.json" ]; ok $? "snap: list_cache_s=0 = 1 ssh por pergunta (8) e nenhum snapshot guardado (foram $(calls))"
+  for i in 1 2 3 4; do pv stop snap-$i </dev/null; done; rm -rf "$LR" "$T/state/a/running"; cfg 3
+}
+
 g_abort() {  # ga-0k82lw: o start que o mini ABANDONOU (prazo do provider estourado, ou o engine mata o processo no meio) não pode deixar sessão no host: o script do host ainda roda e abriria a tmux "depois do close"
   local bin="$T/home/.local/bin" real i pid mode srt brc; real=$(command -v sha256sum); mkdir -p "$bin"
   slowhost() {  # passo lento ANTES do new-session: o portão de uma sessão real roda `sha256sum` no host (real_gate); o falso marca que começou, espera $1 s e chama o de verdade
@@ -1806,7 +1859,7 @@ g_shard() {  # o filtro do PRÓPRIO selftest (GCSSH_SHARD, GCSSH_ONLY, GCSSH_MUT
   [ $rr = 0 ] && [ "$(printf '%s\n' "$oo" | grep -c '^ok   mutante .* pego')" = 1 ] && printf '%s\n' "$oo" | grep -q '^== final: 1/1 ok ==$' && ! printf '%s\n' "$oo" | grep -q 'NADA RODOU'; ok $? "shard: (controle) GCSSH_SHARD=1/9999 roda exatamente 1 mutante, pego, e sai 0 (rc=$rr: $(printf '%s' "$oo" | tail -c 110))"
 }
 
-all() { group proto && g_proto; group dry && g_dry; group live && g_live; group cap && g_cap; group down && g_down; group meta && g_meta; group ident && g_ident; group conf && g_conf; group guard && g_guard; group terr && g_terr; group gate && g_gate; group lay && g_lay; group prep && g_prep; group wt && g_wt; group mbp && g_mbp; group memgate && g_memgate; group gui && g_gui; group diag && g_diag; group acct && g_acct; group gacct && g_gacct; group prof && g_prof; group lr && g_lr; group lrd && g_lrd; group abort && g_abort; group term && g_term; group shard && g_shard; return 0; }
+all() { group proto && g_proto; group dry && g_dry; group live && g_live; group cap && g_cap; group down && g_down; group meta && g_meta; group ident && g_ident; group conf && g_conf; group guard && g_guard; group terr && g_terr; group gate && g_gate; group lay && g_lay; group prep && g_prep; group wt && g_wt; group mbp && g_mbp; group memgate && g_memgate; group gui && g_gui; group diag && g_diag; group acct && g_acct; group gacct && g_gacct; group prof && g_prof; group lr && g_lr; group lrd && g_lrd; group snap && g_snap; group abort && g_abort; group term && g_term; group shard && g_shard; return 0; }
 
 if [ -n "${GCSSH_MUTANT:-}" ]; then all; echo "RESULT $fails/$n"; exit $((fails > 0)); fi
 # GCSSH_SHARD=K/N: dois decimais canônicos (sem sinal, sem espaço, sem zero à esquerda: `[ 3 = 03 ]` é falso e $((mn % 010)) é octal, então a fatia ficaria vazia ou trocada sem aviso), N de 1 a 9999 e K de 0 a N-1
