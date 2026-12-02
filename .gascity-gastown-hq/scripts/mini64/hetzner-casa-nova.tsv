@@ -1,0 +1,77 @@
+# hetzner-casa-nova.tsv — casa nova de cada job do nó Hetzner e o que acontece com cada peça no cancelamento (ga-ke5w2ie.9, Mini64 fatia 9).
+#
+# Contents: formato · vocabulário · linhas (trabalho, launchd, order, lastro, chave, no)
+#
+# FORMATO (9 campos separados por TAB; linha em branco e linha começada por # são ignoradas; a tabela é lida INTEIRA: linha fora do formato recusa a tabela, nunca é pulada):
+#   tipo  id  casa_nova  grupo  quando  acao  bloqueia  bead  nota
+# VOCABULÁRIO
+#   tipo       trabalho = o que o nó faz hoje (id livre) · launchd = job do mini que só existe por causa do nó (id = Label do plist, que o selftest acha no repo)
+#              order = ordem do gc (id = packs/town-deltas/orders/<id>.toml) · lastro = item da fila do lastro (id = 1ª coluna de scripts/hetzner-ballast.items.txt)
+#              chave = interruptor que manda trabalho ao nó (id = variável do plist do Pilot, ou a bandeira hetzner-node.on) · no = vive só no nó (medido em 02/12, não está no repo)
+#   casa_nova  64 | 16 | mbp | nenhuma | a-decidir   (onde o trabalho passa a rodar; nenhuma = acaba com o nó; a-decidir = falta dono, e bloqueia)
+#   grupo      só em launchd: tunel | firewall | vigias | espelho. hetzner-aposentar.sh retira por padrão tunel, firewall e vigias (o que a bead nomeia); espelho só com --grupos. - nos demais
+#   quando     antes = precisa estar provado antes de cancelar · cancelar = age no dia do cancelamento · depois = limpeza de código depois do cancelamento
+#   acao       aposentar (o executor tira do launchd) · desligar (um interruptor) · construir (bead de obra F1..F6 do runbook) · apagar (arquivo some no commit de limpeza) · nada
+#   bloqueia   só em trabalho: sim = o cancelamento espera a prova da casa nova · nao = pode cancelar sem ela (a perda está em «O que se perde» do runbook). - nos demais
+# ORDEM: em launchd a ordem das linhas é a ordem em que o executor retira (vigias → firewall → espelho → túnel → o vigia de beads soltas por último, que devolve ao Pilot o que sobrar).
+# O selftest (hetzner-aposentar.selftest.sh, bloco T) confere que cada launchd, order e lastro do repo que fala do nó tem linha aqui, e que cada linha dessas existe no repo: peça nova do nó
+# sem casa nova reprova; peça apagada no commit de limpeza sem apagar a linha também reprova.
+#
+# TRABALHO (o que o nó faz hoje; as 5 primeiras são as que a bead pede, as outras foram achadas medindo o nó em 02/12)
+trabalho	testes-noturnos	64	-	antes	construir	nao	F1	WA, suíte cheia isolada às 02:00 (order hetzner-nightly-tests; o lastro wa-suite mede a mesma suíte): vira UMA rodada diária no 64 sob o perfil Seatbelt do gate
+trabalho	mutacao	nenhuma	-	cancelar	apagar	nao	F6	hq-mutants e wa-mutants (e as ordens newfail deles): exigem a jaula Landlock (só Linux) e existiam para ocupar a CPU ociosa do servidor pago; aposentadas
+trabalho	espelho-git	nenhuma	-	cancelar	apagar	nao	-	o espelho filtrado e o túnel -R 2293 só existem porque o nó é de fora; o 16 está em casa e lê o repo direto pela rede local (papeis-das-maquinas.md, Em aberto 2)
+trabalho	passo-espacial-spe	64	-	antes	construir	nao	F3	alerta de SPE e adjacência de lotes: o passo espacial roda no nó (SPE_ALERT_ONDE e LOTES_ADJ_ONDE em auto) e já cai no mini sozinho; vira local de propósito no 64
+trabalho	gc-full	64	-	antes	construir	nao	F4	dolt gc --full do hq (hqswap.sh) roda no nó porque o 16 não tinha RAM nem disco; no 64 (64 GB, 1 TB) roda no lugar, com o Dolt parado, na janela de manutenção
+trabalho	construtores-remotos	64	-	antes	desligar	sim	ga-ke5w2ie.7	dog-remote, wa-worker-remote e ps-worker remoto (sombra): pools locais do 64 (teto local 6, wa-worker 4 desde 02/12) e as 2-3 vagas do 16
+trabalho	revisores-do-gate-remotos	64	-	antes	desligar	sim	-	gate-reviewer-remote abre quando a bandeira do nó está ligada e o nó tem vaga; com a bandeira apagada o gate abre revisor local
+trabalho	baterias-pytest-do-gate	64	-	antes	desligar	sim	-	mbp-run.sh segue a cadeia nó → MBP → mini; com a bandeira apagada vai ao MBP (só com o Athos fora) e ao 64
+trabalho	lastro-hq-selftests	64	-	antes	construir	nao	F2	roda todos os *.selftest.sh do hq contra o main para achar vermelho antes do gate: um launchd de baixa prioridade no 64, sob o mesmo perfil Seatbelt
+trabalho	bateria-de-agentes	nenhuma	-	cancelar	apagar	nao	F6	taxa de acerto por papel em tarefas reais (v1: só mede e avisa, não bloqueia merge); exige a bandeira do nó e o executor remoto; aposentada
+trabalho	rodada-de-raspadores	64	-	antes	nada	nao	-	a rodada diária (com.scrapers.daily) já roda no mini; o nó só complementava (lista hetzner-scrape-eligible.txt) e 8 dos 51 endereços o Cloudflare barra por IP
+trabalho	ferramentas-rea	mbp	-	antes	nada	nao	-	REA/APK pesado: rea-run.sh segue a cadeia nó → MBP → mini; sem o nó volta ao MBP (rajada) e ao mini
+trabalho	traco-bim	a-decidir	-	antes	construir	sim	F5	estudos e noturno do Traço BIM rodam no nó (~/gt-remote/traco-bim: 1,9 GB, 6 vagas, remoto.sh): falta o dono dizer onde moram; recomendação 64 (dado municipal cabe nos 1 TB)
+# LAUNCHD (jobs do mini que só existem por causa do nó; o plist mora em scripts/ ou packs/town-deltas/assets/)
+launchd	com.gascity.hetzner-occupancy-watch	nenhuma	vigias	cancelar	aposentar	-	-	vigia de ocupação: avisa se o servidor pago fica ocioso (a cada 15 min)
+launchd	com.gascity.hetzner-idle-session-reaper	nenhuma	vigias	cancelar	aposentar	-	-	fecha sessão remota sem bead (a cada 10 min)
+launchd	com.gascity.hetzner-capacity-step	nenhuma	vigias	cancelar	aposentar	-	-	degrau do teto de sessões do nó (hetzner-capacity.py step, a cada 3 min)
+launchd	com.gascity.hetzner-guard-sync	nenhuma	vigias	cancelar	aposentar	-	-	leva o guarda de clone e os hooks ao nó (hetzner-claude.py sync-guard, a cada 3 min)
+launchd	com.gascity.hetzner-audit	nenhuma	vigias	cancelar	aposentar	-	-	auditoria diária do nó (05:41)
+launchd	com.gascity.wa-schema-dbs	nenhuma	vigias	cancelar	aposentar	-	-	entrega ao nó o DDL sem linha dos bancos que o código do WA cita (05:17)
+launchd	com.gascity.hetzner-fw-ip-watch	nenhuma	firewall	cancelar	aposentar	-	-	vigia do IP público do mini contra a regra do firewall da nuvem (a cada 10 min)
+launchd	com.gascity.hetzner-mirror-sync	nenhuma	espelho	cancelar	aposentar	-	-	atualiza o espelho git do nó a cada 5 min
+launchd	com.gascity.hetzner-mirror-maint	nenhuma	espelho	cancelar	aposentar	-	-	manutenção do espelho (a cada hora, cada espelho só é devido a cada 20 h)
+launchd	com.gascity.hetzner-mirror-sshd	nenhuma	espelho	cancelar	aposentar	-	-	sshd próprio do espelho, só chave, comando forçado
+launchd	com.gascity.hetzner-mirror-tunnel	nenhuma	tunel	cancelar	aposentar	-	-	o túnel reverso -R 2293: único caminho do nó até o mini
+launchd	com.gascity.node-ghost-release	nenhuma	vigias	cancelar	aposentar	-	-	bead de alias do nó sem sessão volta ao Pilot: por último, é ele que devolve o que sobrar
+# ORDER (ordens do gc em packs/town-deltas/orders/)
+order	hetzner-nightly-tests	64	-	antes	construir	-	F1	05:00 UTC; a F1 troca o host (mbp-run.sh --host linux) e mantém o relatório ao Mayor
+order	hetzner-wa-suite-newfail	64	-	antes	construir	-	F1	vira bead as regressões da suíte cheia; passa a ler o resultado da rodada nova do 64
+order	hetzner-node-reseed	nenhuma	-	depois	apagar	-	-	08:55 UTC, reseeda a base de testes do nó
+order	hetzner-daily-report	nenhuma	-	depois	apagar	-	-	11:00 UTC, relatório do nó (custo, baterias por host)
+order	hetzner-agent-battery	nenhuma	-	depois	apagar	-	F6	06:40 local, bateria de agentes no nó
+order	hetzner-agent-battery-alert	nenhuma	-	depois	apagar	-	F6	a cada 20 min, compara a taxa por papel com as noites anteriores
+order	hetzner-agent-battery-merge	nenhuma	-	depois	apagar	-	F6	a cada 20 min, mede de novo o papel cuja configuração mudou
+order	hetzner-hq-mutants-newfail	nenhuma	-	depois	apagar	-	F6	a cada 30 min, mutantes do hq que sobreviveram viram bead
+order	hetzner-wa-mutants-newfail	nenhuma	-	depois	apagar	-	F6	a cada 30 min, mutantes do WA que sobreviveram viram bead
+# LASTRO (fila do lastro do nó: hetzner-ballast.items.txt)
+lastro	hq-selftests	64	-	antes	construir	-	F2	os *.selftest.sh do hq contra o main
+lastro	wa-suite	64	-	antes	construir	-	F1	a suíte cheia do WA contra o main (mede o mesmo que a bateria noturna)
+lastro	hq-mutants	nenhuma	-	depois	apagar	-	F6	mutantes dos selftests do hq
+lastro	wa-mutants	nenhuma	-	depois	apagar	-	F6	mutantes do código do WA
+lastro	queima	nenhuma	-	depois	apagar	-	-	enchimento de CPU para o servidor pago não ficar ocioso
+# CHAVE (o que manda trabalho ao nó; desligar tudo é o ensaio de cancelamento e o portão do executor)
+chave	PILOT_NODE_FIRST	64	-	antes	desligar	-	-	on leva bead de dog ao nó; off ou shadow não leva
+chave	PILOT_WA_NODE_ROUTE	64	-	antes	desligar	-	-	label ou auto levam bead do WA ao nó; off ou shadow não levam
+chave	PILOT_PS_NODE_ROUTE	64	-	antes	desligar	-	-	label ou auto levam bead do PS ao nó; shadow só registra
+chave	PILOT_WA_NODE_SPAWN	64	-	depois	apagar	-	-	como o Pilot abre a sessão do WA no nó; some com o nó
+chave	PILOT_WA_NODE_SLOTS	64	-	depois	apagar	-	-	vagas do nó para o WA (8)
+chave	PILOT_WA_NODE_EXEMPT	64	-	depois	apagar	-	-	isenção do priority yield para a passada de WA no nó
+chave	hetzner-node.on	64	-	antes	desligar	-	-	bandeira do nó (mbp-offload.sh node off): tira baterias, revisores do gate, REA e a bateria de agentes do nó
+# NO (vive só no nó; medido em 02/12 com crontab -l, systemctl list-timers e getent; morre com o servidor, nada a retirar à mão)
+no	cron:hetzner-ballast-tick	nenhuma	-	cancelar	nada	-	-	cron a cada minuto, o governo do lastro
+no	cron:hetzner-tmp-reaper	nenhuma	-	cancelar	nada	-	-	cron a cada 10 min, limpa o /tmp do nó
+no	cron:wa-test-gc	nenhuma	-	cancelar	nada	-	-	cron de hora em hora, apaga wa_test_* com mais de 12 h
+no	cron:runs-vivos-touch	nenhuma	-	cancelar	nada	-	-	cron a cada 10 min, protege cópias vivas do Traço BIM da limpeza antiga
+no	timer:gt-dados-sweep	nenhuma	-	cancelar	nada	-	-	timer diário 04:17 UTC, varre o staging do usuário dados
+no	usuario:dados	nenhuma	-	cancelar	nada	-	-	usuário dos passos espaciais (entrypoints lotes-adjacencia, lotes-tiles, synth); some com o servidor

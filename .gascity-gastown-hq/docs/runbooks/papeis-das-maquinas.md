@@ -48,8 +48,8 @@ Cax41 (aarch64, 16 núcleos, 30 GB). **[novo 25/11]** Fica por 2 semanas depois 
 - **Construtores e revisores remotos** (ga-2hd02v): dog-remote, wa-worker-remote, gate-reviewer-remote; ps-worker remoto em `hetzner-ps-node.md`. Desde 19/11, «construtores todos no Hetzner»: dogs e construtores do WA rodam só lá; no mini ficam crews, painéis e banco, e a bead que precisa de algo só do mini espera vaga num teto local pequeno (Athos, ga-2hd02v.17). A bead só vai ao nó com `node:ok` (só código e teste). Tetos e degraus: `hetzner-capacity.md`.
 - **Dado:** nunca conversa de WhatsApp nem contato de lead, nunca backup de beads (Athos 13/10, ga-2hd02v; 11/11, ga-qg1dw5z). Cadastro de lote + proprietário só pelo usuário `dados`, enquanto o build roda e sem rede (trava 1, `hetzner-dados.md`, ga-qg1dw5z.1). O nó lê o Dolt do mini por atalho ssh; nada de beads, lead ou credencial fica gravado lá.
 - **Trabalho pesado sob demanda:** GC `--full` do Dolt (runbook da ga-2895yv.1.1.2), testes noturnos (`hetzner-nightly-tests.md`).
-- **Casa nova antes do cancelamento:** testes noturnos, mutação, espelho git, passo espacial SPE e `gc --full` ganham lugar no 64 ou no 16 pela ga-ke5w2ie.9, que também remove o túnel -R 2293, o hetzner-fw-ip-watch e os vigias do nó. Qual job vai para qual máquina ainda não está decidido: ver "Em aberto".
-- **Servidor pago trabalha sempre** (Athos 14/10): vaga ociosa com fila apta ao nó é bug (ex.: ga-2hd02v.3.12). Vale como estava até a ga-ke5w2ie.9 (aberta) dizer o que o nó ainda leva nas 2 semanas depois do corte.
+- **Casa nova antes do cancelamento (decidida em 02/12 pela ga-ke5w2ie.9; detalhe, provas e obras em `mini64/09-hetzner.md`):** testes noturnos → 64, uma rodada diária sob o perfil Seatbelt do gate; `gc --full` do hq → 64, no lugar, com o Dolt parado; passo espacial SPE e adjacência de lotes → 64, local (`SPE_ALERT_ONDE` e `LOTES_ADJ_ONDE` em `local`); mutação → aposentada (a jaula é Landlock, só Linux); espelho git → acaba com o nó (o 16 lê direto pela rede local). Achado além da lista da bead: o Traço BIM roda estudos no nó e ainda **não tem casa** (bloqueia o cancelamento). O túnel -R 2293, o hetzner-fw-ip-watch e os vigias do nó saem por `scripts/mini64/hetzner-aposentar.sh`, só depois do ensaio de 09/12 e da decisão de 16/12.
+- **Servidor pago trabalha sempre** (Athos 14/10): vaga ociosa com fila apta ao nó é bug (ex.: ga-2hd02v.3.12). Vale como estava até 09/12; nessa data começa o ensaio de cancelamento da ga-ke5w2ie.9 (`mini64/09-hetzner.md`), com o nó sem receber trabalho, e a regra fica suspensa até a decisão de 16/12.
 
 ## S3 e MotherDuck
 
@@ -69,7 +69,7 @@ Passo a passo, scripts e testes: `docs/runbooks/mini64/` (um arquivo `NN-nome.md
 | D+1 | Limites reajustados para 64 GB / 1 TB (piso de disco, exportador jsonl, guardas de swap do reboot noturno, teto do pool WA, `gc --full` do hq local); o flatten do hq vai para esta data | ga-ke5w2ie.7, ga-wnwdsmg |
 | Quando o disco de 1 TB existir | Parquets RFB do S3 para o disco local e histórico Claude para Glacier IR; independe do dia D | ga-ke5w2ie.10 |
 | Depois do corte | Restore de prova do backup S3 no 64; saída do MotherDuck; mídias das conversas baixadas e transcritas automaticamente (transcrição local); pontes de ligação por celular, em degraus (canário de 1 número, depois 3, teto de 6 dos 8 celulares; decisão do peter, delegada pelo Athos) | ga-ke5w2ie.11, ga-ke5w2ie.13, ga-ke5w2ie.14, ga-ke5w2ie.15 |
-| Corte + 2 semanas | Hetzner cancelado, se o ritmo segurar | ga-ke5w2ie.9 |
+| Corte + 2 semanas | Ensaio de 09 a 15/12 com o nó sem receber trabalho; em 16/12 o Athos decide cancelar o Hetzner (se o ritmo segurar) | ga-ke5w2ie.9 |
 
 A execução real é na noite D0, pelo Mayor; nada disso roda contra a produção no mini 16 além de leitura (ga-ke5w2ie).
 
@@ -93,7 +93,7 @@ A execução real é na noite D0, pelo Mayor; nada disso roda contra a produçã
 Pontos que as beads não fecham, para o Mayor abrir ou responder (este doc não os inventa):
 1. **Restore semanal e assunção do 16 em ~30 min** (decisão de 25/11, ga-ke5w2ie.8): nenhuma fatia do épico constrói o job semanal, define onde a cópia fica nem escreve os passos de assumir. A ga-ke5w2ie.11 só prova o restore no 64.
 2. **Como as 2–3 vagas do 16 leem dado e falam com o Dolt do 64:** cópia restaurada ou o Dolt do 64 pela rede? Nenhuma bead do épico diz.
-3. **Casa nova de cada job do Hetzner** (testes noturnos, mutação, espelho git, passo espacial SPE, `gc --full`): ga-ke5w2ie.9, ainda aberta.
+3. **Casa nova de cada job do Hetzner**: decidida em 02/12 pela ga-ke5w2ie.9 (`mini64/09-hetzner.md`). Falta construir (F1 testes noturnos, F2 selftests do hq, F3 SPE local, F4 `gc --full` local) e o dono do Traço BIM dizer onde moram os estudos (F5, que bloqueia o cancelamento).
 4. **Quantos celulares:** 8 (Athos, 25/11, ga-ke5w2ie) contra 5 na versão de 15/10 deste doc (ga-6akvlv); a conferência do dia é o `adb devices` do go/no-go (ga-ke5w2ie.3).
 5. **[novo 02/12] Scrapers e backups carregados nas duas máquinas:** o 16 não tem o marcador `~/.servidor-aposentado` e carrega os mesmos 24 rótulos `com.scrapers.*`/`com.athos.*` do 64 (inclui `motherduck-s3-backup`, domingo 05:30 nas duas, mesmo bucket); falta o Mayor decidir quem hospeda os scrapers (`mini64/17-mini16-browser.md`, "Achados").
 

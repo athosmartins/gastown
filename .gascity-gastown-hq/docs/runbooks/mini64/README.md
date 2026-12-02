@@ -30,11 +30,17 @@ Runbooks da migração da cidade para o Mac mini M5 Pro 64 GB / 1 TB (programa g
 | `../../../scripts/mini64/hex-job-local.selftest.sh` | o teste dele (DuckDB real em arquivos, sem token, Hex nem rede; precisa de um python com `duckdb`: `HEXJOB_ST_PY`; roda também no bash 3.2) | .13.5 |
 | `../../../scripts/mini64/motherduck-backup.py` | o M2 da .13: sobe a réplica local para o S3 (o ponteiro `latest.json` só depois do manifesto) e prova a restauração (baixa, confere sha256 e cada tabela, mede o RTO); sai 0 OK / 1 DIFERENTE / 3 NAO-APURADO / 4 SLOW; precisa do `aws` do 64 | .13.2 |
 | `../../../scripts/mini64/motherduck-backup.selftest.sh` | o teste dele (DuckDB real e um `aws` falso que mapeia o S3 para uma pasta; sem rede; precisa de um python com `duckdb`: `MDBKP_ST_PY`; roda também no bash 3.2) | .13.2 |
+| `09-hetzner.md` | o que o nó Hetzner faz hoje, a casa nova de cada job (testes noturnos, mutação, espelho git, passo espacial SPE, `gc --full`, e o que a medição achou além), a medição do ritmo, o ensaio de 09/12, a decisão de 16/12 e o passo a passo do cancelamento | .9 |
 | `.gitignore` | ignora `.inventario-work.*/`, a pasta de trabalho que sobra se o gerador for morto à força (o corpo ali ainda não passou pela varredura de segredo) | .1 |
 | `../../../scripts/mini64/inventario.sh` | o gerador: SÓ LEITURA, sai 0 em menos de 2 min, escreve apenas `01-inventario.md` | .1 |
 | `../../../scripts/mini64/inventario.selftest.sh` | o teste do gerador (HOME, cidade e PATH falsos; segredos plantados; matriz de falhas) | .1 |
 | `../../../scripts/mini64/delta-corte.sh` | a cópia do delta da noite do corte (`06` passo 4): ensaio por padrão, `--aplicar` copia; recusa sem o Dolt do antigo provado parado | .6/.16 |
 | `../../../scripts/mini64/delta-corte.selftest.sh` | o teste dele (ssh, rsync e launchctl de mentira; sem rede) | .6/.16 |
+| `../../../scripts/mini64/hetzner-casa-nova.tsv` | a tabela de cada peça do nó (trabalho, launchd, order, lastro, chave, só-no-nó) com a casa nova e a ação no cancelamento; o selftest a confere contra o repo e contra o `09` | .9 |
+| `../../../scripts/mini64/hetzner-aposentar.sh` | tira do launchd o túnel `-R 2293`, o vigia do firewall e os vigias do nó: plano por padrão, `aplicar` só com a chave, a citação do Athos e os 3 portões em ok; `conferir` e `desfazer` | .9 |
+| `../../../scripts/mini64/hetzner-aposentar.selftest.sh` | o teste dele e da tabela (launchctl, bd e gc de mentira; sem rede) | .9 |
+| `../../../scripts/mini64/hetzner-ritmo.sh` | o «ritmo segurou?»: mediana diária de beads entregues em duas janelas do `origin/main`, SEGUROU / NAO-SEGUROU / NAO-SEI; só leitura | .9 |
+| `../../../scripts/mini64/hetzner-ritmo.selftest.sh` | o teste dele (repos git de mentira) | .9 |
 
 ## Como gerar o inventário
 
