@@ -2523,13 +2523,23 @@ e2e_write_stubs() { # <bin dir>
 q=""; while [ $# -gt 0 ]; do [ "$1" = "-q" ] && q="$2"; shift; done
 echo "dolt: $q" >> "$E2E_CALLS"
 case "$q" in
-  "SHOW DATABASES") printf 'Database\nhq\ninformation_schema\n' ;;
+  "SHOW DATABASES") { echo Database; for d in ${E2E_DBS:-hq}; do echo "$d"; done; echo information_schema; } ;;
   "SELECT 1") echo 1 ;;
   # Real Dolt (2.3.1, measured for ga-94vxdw): `backup add <name> file://<dir>` CREATES <dir> when it is
   # absent, and a repeat add of a registered name ("already exists") creates it again. A stub that did
   # nothing here is what hid the empty .dolt-backup/hq the nightly re-made every night.
   *"CALL DOLT_BACKUP('add'"*) d="$(printf '%s' "$q" | sed -n "s#.*'file://\([^']*\)'.*#\1#p")"; [ -n "$d" ] && mkdir -p "$d" ;;
-  *"dolt_log ORDER BY date"*) printf 'commit_hash\nabc123\n' ;;
+  # ga-ke5w2ie.22: the nightly reads a db's head from dolt_branches. Shape MEASURED on a real Dolt 2.3.1 sql-server: header
+  # `hash`, then the 32-char commit hash; a failing query is rc 1 with the error on stderr and NOTHING on stdout (the other
+  # answers — the header alone, a row that is no hash — are the stub of the _db_head_of unit tests). E2E_HEAD_MODE (ok|abort)
+  # applies to E2E_HEAD_BAD_DB, or to every db when that is unset.
+  *"dolt_branches"*)
+    hmode=ok
+    if [ -z "${E2E_HEAD_BAD_DB:-}" ] || [[ "$q" == *"\`${E2E_HEAD_BAD_DB}\`"* ]]; then hmode="${E2E_HEAD_MODE:-ok}"; fi
+    case "$hmode" in
+      abort) echo "error on line 1 for query $q: Error 1105 (HY000): row read wait bigger than connection timeout" >&2; exit 1 ;;
+      *)     printf 'hash\n%s\n' 'i6l17urfd2rqe0gabia8c43hjooi0do0' ;;
+    esac ;;
   *"SELECT COUNT(*)"*) printf 'COUNT(*)\n5\n' ;;
   *"CALL DOLT_BACKUP('sync'"*)
     case "${E2E_SYNC_MODE:-ok}" in
@@ -2539,6 +2549,8 @@ case "$q" in
         : > "$E2E_STATE/disk_full"
         echo "error on line 1 for query CALL DOLT_BACKUP('sync', 'hq-backup'): Error 1105 (HY000): connection was closed"
         exit 1 ;;
+      boom)   # an outright failure that is neither a stale manifest nor a cut connection: no retry, the db just FAILS
+        echo "error on line 1 for query $q: Error 1105 (HY000): boom (stub)"; exit 1 ;;
     esac ;;
 esac
 exit 0
@@ -2708,6 +2720,158 @@ if [ "$E2E_RC" -eq 0 ] && grep -q 'hq: OK (issues=5' "$E2E_LOG" && [ ! -s "$E2E_
 else
   bad "e2e H: healthy night misbehaved (rc=$E2E_RC): $(tail -6 "$E2E_LOG" | tr '\n' '|')"
 fi
+
+# ── ga-ke5w2ie.22: a db's head is read from dolt_branches, and an unreadable head is never taken for an empty one ──
+# The nightly used to read it with `dolt_log ORDER BY date DESC LIMIT 1 2>/dev/null | tail -1`: on the WA's long history the
+# server aborted that (Error 1105), the pipe hid dolt's exit status, and "head": "" went into _meta/latest.json for three
+# nights. MEASURED 2026-12-02 on a real Dolt 2.3.1 sql-server, called the way dsql() calls it: `SELECT hash FROM \`db\`.dolt_branches
+# WHERE name = 'main'` → rc 0, stdout "hash\n<32 chars>\n"; for a branch that does not exist → rc 0, stdout "hash\n" (the
+# header alone: `| tail -1` returned "hash"); a missing database, a syntax error or a server that is down → rc 1, stdout EMPTY,
+# the error on stderr. The stubs here are built from exactly those shapes (the locked repro is dolt-s3-backup-head.selftest.sh).
+echo "── _is_dolt_commit_hash() / _db_head_of() (ga-ke5w2ie.22) ──"
+HD_REAL="i6l17urfd2rqe0gabia8c43hjooi0do0"
+hd_hash_ok()  { _is_dolt_commit_hash "$1" && ok "commit-hash shape accepted: $2" || bad "commit-hash shape REJECTED: $2 ('$1')"; }
+hd_hash_bad() { _is_dolt_commit_hash "$1" && bad "commit-hash shape ACCEPTED: $2 ('$1')" || ok "commit-hash shape rejected: $2"; }
+hd_hash_ok  "$HD_REAL" "a real Dolt hash"
+hd_hash_ok  "00000000000000000000000000000000" "32 zeros (the alphabet's first char)"
+hd_hash_ok  "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv" "32 v (the alphabet's last char)"
+hd_hash_bad "" "empty"
+hd_hash_bad "hash" "the csv header"
+hd_hash_bad "${HD_REAL%?}" "31 chars"
+hd_hash_bad "${HD_REAL}0" "33 chars"
+hd_hash_bad "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww" "32 w (one past the alphabet)"
+hd_hash_bad "I6L17URFD2RQE0GABIA8C43HJOOI0DO0" "uppercase"
+hd_hash_bad "i6l17urfd2rqe0gabia8c43hjooi0do-" "a dash"
+hd_hash_bad "i6l17urfd2rqe0gabia8c43hjooi0d o" "a space inside"
+
+HDS="$E2E_ROOT/head-read"; mkdir -p "$HDS"
+cat > "$HDS/dolt" <<'STUB'
+#!/bin/bash
+# fake dolt for the head read, HDS_MODE picks what the server does
+echo "$*" >> "$HDS_CALLS"
+case "${HDS_MODE:-ok}" in
+  ok)        printf 'hash\n%s\n' "$HDS_HASH" ;;
+  header)    printf 'hash\n' ;;
+  silent)    : ;;
+  down)      echo "failed to initialize commit identity session variables from environment: dial tcp 127.0.0.1:1: connect: connection refused" >&2; exit 1 ;;
+  abort)     echo "error on line 1 for query x: Error 1105 (HY000): row read wait bigger than connection timeout" >&2; exit 1 ;;
+  fail-hash) printf 'hash\n%s\n' "$HDS_HASH"; echo "died after answering" >&2; exit 1 ;;
+  hang)      exec /bin/sleep 20 ;;
+  two)       printf 'hash\n%s\n%s\n' "$HDS_HASH" "$HDS_HASH" ;;
+  row)       printf 'hash\n%s\n' "$HDS_ROW" ;;
+esac
+exit 0
+STUB
+chmod +x "$HDS/dolt"
+HD_SAVE_DOLT="$DOLT"; HD_SAVE_HOST="$HOST"; HD_SAVE_PORT="${PORT-__unset__}"; HD_SAVE_TMO="$HEAD_READ_TIMEOUT"
+hd_run() { # <mode> [row] — _db_head_of against the stub; leaves HD_RC, HEAD_VAL, HEAD_WHY
+  export HDS_MODE="$1" HDS_ROW="${2-}" HDS_HASH="$HD_REAL" HDS_CALLS="$HDS/calls"
+  : > "$HDS_CALLS"
+  DOLT="$HDS/dolt"; HOST=127.0.0.1; PORT=43210; HEAD_READ_TIMEOUT=2
+  _db_head_of "wadb"; HD_RC=$?
+}
+hd_expect() { # <label> <rc> <HEAD_VAL> <HEAD_WHY glob; empty = no reason at all>
+  local why_ok=0
+  case "$HEAD_WHY" in $4) why_ok=1 ;; esac
+  if [ "$HD_RC" = "$2" ] && [ "$HEAD_VAL" = "$3" ] && [ "$why_ok" = 1 ]; then ok "$1"
+  else bad "$1 — got rc=$HD_RC val='$HEAD_VAL' why='$HEAD_WHY'"; fi
+}
+HEAD_VAL=""; HEAD_WHY=""   # lib mode: both unset until the first call, and this file runs under set -u
+hd_run ok;        hd_expect "_db_head_of: a real answer → the hash and no reason" 0 "$HD_REAL" ""
+if grep -qF "dolt_branches" "$HDS/calls" && grep -qF "name = 'main'" "$HDS/calls" && grep -qF '`wadb`.dolt_branches' "$HDS/calls" \
+   && grep -qF -- '--host 127.0.0.1 --port 43210 --user root --no-tls' "$HDS/calls" && grep -qF -- '--result-format csv' "$HDS/calls" \
+   && ! grep -qF 'dolt_log' "$HDS/calls"; then
+  ok "_db_head_of asks dolt_branches for main of THAT db — never dolt_log, which reads the whole history"
+else bad "_db_head_of sent the wrong query: $(cat "$HDS/calls")"; fi
+case "$HD_SAVE_TMO" in
+  ''|*[!0-9]*|0) bad "HEAD_READ_TIMEOUT defaults to '$HD_SAVE_TMO' — not a positive number of seconds, so the head read would be unbounded" ;;
+  *) [ "$HD_SAVE_TMO" -le 600 ] && ok "HEAD_READ_TIMEOUT defaults to ${HD_SAVE_TMO}s: the read is bounded (it is one row — a minute is generous)" \
+       || bad "HEAD_READ_TIMEOUT defaults to ${HD_SAVE_TMO}s — longer than a whole sync's own budget" ;;
+esac
+hd_run header;    hd_expect "_db_head_of: the csv header alone (no main branch) → 'vazio', no head ('hash' is not one)" 1 "" "vazio:*"
+hd_run silent;    hd_expect "_db_head_of: rc 0 and nothing at all → 'vazio'" 1 "" "vazio:*"
+hd_run down;      hd_expect "_db_head_of: server down (rc 1, stdout empty) → 'falhou' with dolt's own words, NOT 'vazio'" 1 "" "falhou:*connection refused*"
+hd_run abort;     hd_expect "_db_head_of: the WA's Error 1105 → 'falhou' naming it" 1 "" "falhou:*Error 1105*"
+hd_run fail-hash; hd_expect "_db_head_of: a hash on stdout but rc 1 → 'falhou', the hash is NOT trusted" 1 "" "falhou:*died after answering*"
+HD_T0="$(date +%s)"; hd_run hang; HD_T1="$(date +%s)"
+hd_expect "_db_head_of: no answer within HEAD_READ_TIMEOUT → 'falhou' saying timeout" 1 "" "falhou:*timeout*"
+[ $((HD_T1 - HD_T0)) -lt 10 ] && ok "_db_head_of: a hung dolt is cut at HEAD_READ_TIMEOUT (took $((HD_T1 - HD_T0))s of a 20s hang), not waited for" \
+  || bad "_db_head_of: a hung dolt held the read for $((HD_T1 - HD_T0))s"
+hd_run two;       hd_expect "_db_head_of: two rows → 'ilegivel'" 1 "" "ilegivel:*"
+hd_run row "not-a-commit-hash"; hd_expect "_db_head_of: a row that is not a hash → 'ilegivel'" 1 "" "ilegivel:*"
+hd_run row "${HD_REAL%?}";      hd_expect "_db_head_of: a 31-char row → 'ilegivel'" 1 "" "ilegivel:*"
+hd_run abort;     hd_run ok; hd_expect "_db_head_of: after a failed read, the next ok read carries no stale reason" 0 "$HD_REAL" ""
+hd_run ok;        hd_run abort; hd_expect "_db_head_of: after an ok read, a failed one carries no stale head (the previous db's head must never leak)" 1 "" "falhou:*"
+mktemp() { return 1; }
+hd_run ok;        hd_expect "_db_head_of: mktemp fails → 'falhou', the read does not even start" 1 "" "falhou:*temporário*"
+[ ! -s "$HDS/calls" ] && ok "_db_head_of: ...and dolt was not called at all" || bad "_db_head_of called dolt although it had no file for the error: $(cat "$HDS/calls")"
+unset -f mktemp
+DOLT="$HD_SAVE_DOLT"; HOST="$HD_SAVE_HOST"; HEAD_READ_TIMEOUT="$HD_SAVE_TMO"; HEAD_VAL=""; HEAD_WHY=""
+if [ "$HD_SAVE_PORT" = "__unset__" ]; then unset PORT; else PORT="$HD_SAVE_PORT"; fi
+
+# the same, end to end: the whole script against a throwaway city (like the cases above), two dbs, a head per db
+echo "── e2e: the head in the published fingerprint, the WARN line and the alert (ga-ke5w2ie.22) ──"
+e2eh_field() { # <latest.json> <db> <key> → that key of the db's entry; "<ausente>" = no such key; "<ilegivel>" = no file / not json
+  python3 -I -c 'import json,sys
+try:
+    print(json.load(open(sys.argv[1]))["databases"][sys.argv[2]].get(sys.argv[3], "<ausente>"))
+except Exception:
+    print("<ilegivel>")' "$1" "$2" "$3" 2>/dev/null
+}
+e2eh_case() { # <name> <head mode: ok|abort> <dbs> <sync mode: ok|boom> [<the one db whose head read goes wrong>]
+  local name="$1" hmode="$2" dbs="$3" smode="$4" bad_db="${5-}" E d
+  E="$E2E_ROOT/$name"; E2E_DIR="$E"; E2E_LOG="$E/city/.gc/logs/dolt-s3-backup.log"
+  if ! grep -qF 'CITY="${DOLT_S3_BACKUP_CITY:-' "$SCRIPT" || ! grep -qF 'NOTIFY="${DOLT_S3_BACKUP_NOTIFY:-' "$SCRIPT"; then
+    mkdir -p "$E"; E2E_LOG="$E/never-ran.log"; E2E_RC=99
+    bad "e2eh $name: the script under test has no DOLT_S3_BACKUP_CITY/NOTIFY override — running it would touch the REAL city; NOT run"
+    return 0
+  fi
+  mkdir -p "$E/state" "$E/tmp" "$E/home" "$E/city/.gc/logs" "$E/city/.gc/runtime/packs/dolt" "$E/bucket"
+  for d in $dbs; do mkdir -p "$E/city/.beads/dolt/$d"; echo live > "$E/city/.beads/dolt/$d/blob"; done
+  e2e_write_stubs "$E/bin"
+  printf 'listener:\n  port: 43210\ndata_dir: "%s"\n' "$E/city/.beads/dolt" > "$E/city/.gc/runtime/packs/dolt/dolt-config.yaml"
+  env -i HOME="$E/home" TMPDIR="$E/tmp" PATH="$E/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+    DOLT_S3_BACKUP_CITY="$E/city" DOLT_S3_BACKUP_NOTIFY="$E/bin/notify" BACKUP_FAIL_FAKE_MAIL="$E/bin/fake_mail" \
+    RESEED_AFTER_UPLOAD=0 FB="$E/bucket" CALLS="$E/aws.calls" DOLT_BACKUP_EPHEMERAL_DBS="" \
+    E2E_STAGING="$E/city/.dolt-backup/${dbs%% *}" E2E_STATE="$E/state" E2E_CALLS="$E/dolt.calls" \
+    E2E_NOTIFY_CALLS="$E/notify.calls" E2E_SYNC_MODE="$smode" E2E_DBS="$dbs" E2E_HEAD_MODE="$hmode" E2E_HEAD_BAD_DB="$bad_db" \
+    timeout 120 /bin/bash "$SCRIPT" > "$E/run.out" 2>&1
+  E2E_RC=$?
+  : >> "$E/notify.calls"; : >> "$E/aws.calls"; : >> "$E/dolt.calls"
+}
+
+# H1: both heads read fine → both recorded in the fingerprint and in the log, nothing to warn about
+e2eh_case head-ok ok "hq other" ok
+EH_LATEST="$E2E_DIR/bucket/_meta/latest.json"
+if [ "$E2E_RC" -eq 0 ] && [ "$(e2eh_field "$EH_LATEST" hq head)" = "$HD_REAL" ] && [ "$(e2eh_field "$EH_LATEST" other head)" = "$HD_REAL" ] \
+   && grep -qF "hq: OK (issues=5 head=$HD_REAL " "$E2E_LOG" && grep -qF "other: OK (issues=5 head=$HD_REAL " "$E2E_LOG" \
+   && ! grep -qF 'WARN head' "$E2E_LOG" && [ ! -s "$E2E_DIR/notify.calls" ]; then
+  ok "e2e H1: both heads read → each db's own head is in _meta/latest.json and in the log, no WARN, no alert"
+else bad "e2e H1: (rc=$E2E_RC) hq=$(e2eh_field "$EH_LATEST" hq head) other=$(e2eh_field "$EH_LATEST" other head): $(tail -4 "$E2E_LOG" | tr '\n' '|') | $(cat "$E2E_DIR/notify.calls")"; fi
+
+# H2: the SECOND db's head read is aborted by the server (the WA's Error 1105) → its backup still goes through, its entry
+# goes out with NO head (not the first db's), the reason is in the log, and ONE alert names exactly that db
+e2eh_case head-abort abort "hq other" ok other
+EH_LATEST="$E2E_DIR/bucket/_meta/latest.json"
+if [ "$E2E_RC" -eq 0 ] && grep -qF 'other: WARN head NÃO gravado — falhou: ' "$E2E_LOG" && grep -qF 'Error 1105' "$E2E_LOG" \
+   && grep -qF 'other: OK (issues=5 head=? ' "$E2E_LOG" && grep -qF "hq: OK (issues=5 head=$HD_REAL " "$E2E_LOG"; then
+  ok "e2e H2: the aborted head read is logged with its reason, and the backup of that db still goes through"
+else bad "e2e H2: (rc=$E2E_RC): $(grep -E 'hq|other' "$E2E_LOG" | tail -6 | tr '\n' '|')"; fi
+if [ "$(e2eh_field "$EH_LATEST" hq head)" = "$HD_REAL" ] && [ "$(e2eh_field "$EH_LATEST" other head)" = "" ] \
+   && [ "$(e2eh_field "$EH_LATEST" other status)" = "<ausente>" ]; then
+  ok "e2e H2: the fingerprint keeps hq's head, gives 'other' an EMPTY head (not hq's) and does not mark it failed — its backup is fine"
+else bad "e2e H2: hq head='$(e2eh_field "$EH_LATEST" hq head)' other head='$(e2eh_field "$EH_LATEST" other head)' other status='$(e2eh_field "$EH_LATEST" other status)'"; fi
+if [ "$(grep -c '' "$E2E_DIR/notify.calls")" = 1 ] && [ "$(grep -c 'o head não foi lido' "$E2E_DIR/notify.calls")" = 1 ] \
+   && grep -qF 'backup de other subiu' "$E2E_DIR/notify.calls" && ! grep 'o head não foi lido' "$E2E_DIR/notify.calls" | grep -qF 'hq'; then
+  ok "e2e H2: ONE alert in the whole night — the head's, naming 'other' and not hq, saying the backup went up but the head was not read"
+else bad "e2e H2: wrong alerts: $(cat "$E2E_DIR/notify.calls")"; fi
+
+# H3: a db whose head cannot be read AND whose sync fails outright is already in the FAILED alert — no second alert about its head
+e2eh_case head-abort-sync-boom abort hq boom
+if grep -qF 'hq: DOLT_BACKUP sync FAILED' "$E2E_LOG" && grep -q 'hq(sync)' "$E2E_DIR/notify.calls" \
+   && ! grep -qF 'o head não foi lido' "$E2E_DIR/notify.calls" && grep -qF 'hq: WARN head NÃO gravado — falhou: ' "$E2E_LOG"; then
+  ok "e2e H3: a db that FAILED outright is alerted once, as failed; its unreadable head stays in the log and gets no alert of its own"
+else bad "e2e H3: (rc=$E2E_RC): $(grep 'hq' "$E2E_LOG" | tail -5 | tr '\n' '|') | $(cat "$E2E_DIR/notify.calls")"; fi
 
 # ── ga-qcrpxj: a manifest-less residue must not refuse, by its own weight, the sync that deletes it ──
 # MEASURED 2026-09-29 04:00:52 (hq): "sync preflight REFUSED — livre=9600MB precisa=13572MB
@@ -2916,7 +3080,17 @@ case "$q" in
   "SELECT 1") echo 1 ;;
   # same as e2e_write_stubs' stub: real `backup add file://<dir>` creates <dir> (ga-94vxdw)
   *"CALL DOLT_BACKUP('add'"*) d="$(printf '%s' "$q" | sed -n "s#.*'file://\([^']*\)'.*#\1#p")"; [ -n "$d" ] && mkdir -p "$d" ;;
-  *"dolt_log ORDER BY date"*) printf 'commit_hash\nabc123\n' ;;
+  # ga-ke5w2ie.22: the nightly reads a db's head from dolt_branches. Shape MEASURED on a real Dolt 2.3.1 sql-server: header
+  # `hash`, then the 32-char commit hash; a failing query is rc 1 with the error on stderr and NOTHING on stdout (the other
+  # answers — the header alone, a row that is no hash — are the stub of the _db_head_of unit tests). E2E_HEAD_MODE (ok|abort)
+  # applies to E2E_HEAD_BAD_DB, or to every db when that is unset.
+  *"dolt_branches"*)
+    hmode=ok
+    if [ -z "${E2E_HEAD_BAD_DB:-}" ] || [[ "$q" == *"\`${E2E_HEAD_BAD_DB}\`"* ]]; then hmode="${E2E_HEAD_MODE:-ok}"; fi
+    case "$hmode" in
+      abort) echo "error on line 1 for query $q: Error 1105 (HY000): row read wait bigger than connection timeout" >&2; exit 1 ;;
+      *)     printf 'hash\n%s\n' 'i6l17urfd2rqe0gabia8c43hjooi0do0' ;;
+    esac ;;
   *"SELECT COUNT(*)"*) printf 'COUNT(*)\n5\n' ;;
   *"CALL DOLT_BACKUP('sync'"*) echo "error opening table file: table file not found: /fake"; exit 1 ;;
 esac
