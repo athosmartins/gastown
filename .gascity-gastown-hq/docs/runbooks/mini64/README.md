@@ -17,6 +17,7 @@ Runbooks da migração da cidade para o Mac mini M5 Pro 64 GB / 1 TB (programa g
 | `04-aposentar.md` | aposentar o mini 16 sem volta acidental (`aposentar-servidor.sh`) | .4 |
 | `05-pre-carga.md` | pré-carga diurna no dia da chegada (01/12): Assistente com rede isolada, espera ligada, permissões e logins, o que é mão do Athos | .5 |
 | `06-corte.md` | a noite do corte: aposentar, celulares, delta, camadas, go/no-go, rollback, checklist dos celulares | .6 |
+| `17-mini16-browser.md` | o 16 como casa dos jobs de browser/GUI: estado medido, veredito por job, contrato de entrega por arquivo, canário provado, achados | .17 |
 | `.gitignore` | ignora `.inventario-work.*/`, a pasta de trabalho que sobra se o gerador for morto à força (o corpo ali ainda não passou pela varredura de segredo) | .1 |
 | `../../../scripts/mini64/inventario.sh` | o gerador: SÓ LEITURA, sai 0 em menos de 2 min, escreve apenas `01-inventario.md` | .1 |
 | `../../../scripts/mini64/inventario.selftest.sh` | o teste do gerador (HOME, cidade e PATH falsos; segredos plantados; matriz de falhas) | .1 |
@@ -54,3 +55,4 @@ No mini atual, na pasta da cidade (`~/gt/.gascity-gastown-hq`): `bash scripts/mi
 | .13 | sair do MotherDuck | ga-ke5w2ie.13 |
 | .14 | mídias das conversas | ga-ke5w2ie.14 |
 | .15 | quantos números ligam pelo sistema (peter) | ga-ke5w2ie.15 |
+| .17 | mini 16 como casa dos jobs de browser/GUI | ga-ke5w2ie.17 |

@@ -11,7 +11,7 @@ Programa ga-6akvlv (revisão de arquitetura de 15/10, Athos: "você decide o pap
 | Máquina | Hoje (até o corte) | Depois da troca | Fonte |
 |---|---|---|---|
 | Mini 64 (M5 Pro, 64 GB / 1 TB) | — (chega na semana de 30/11) | **[novo 25/11]** Frota inteira: 8 celulares por USB, Dolt, daemons do WhatsApp, painéis, motor (Pilot, gate, supervisor) e 6–8 workers de construção | ga-ke5w2ie |
-| Mini 16 (16 GB / 256 GB) | Frota (celulares por USB, daemons do WhatsApp, painéis), Dolt, motor e crews; construtores só em teto local pequeno | **[novo 25/11]** Construção de código (2–3 vagas, pode ler dado) + reserva com restore semanal testado: restaura o backup toda semana e assume em ~30 min se o 64 tiver defeito | ga-ke5w2ie.8, ga-2hd02v.17 |
+| Mini 16 (16 GB / 256 GB) | Frota (celulares por USB, daemons do WhatsApp, painéis), Dolt, motor e crews; construtores só em teto local pequeno | **[novo 25/11]** Construção de código (2–3 vagas, pode ler dado) + reserva com restore semanal testado: restaura o backup toda semana e assume em ~30 min se o 64 tiver defeito. **[novo 02/12]** Também hospeda os jobs de browser/GUI que entregam arquivo (canário: `pbh_protocolos_feed.js`) | ga-ke5w2ie.8, ga-ke5w2ie.17, ga-2hd02v.17 |
 | MacBook Pro | Rajada só quando o Athos não usa: testes, Go, REA/APK; laboratório de restore | Sem mudança | ga-77c1qg, ga-ke5w2ie.8 |
 | Hetzner cax41 (aarch64, 16 núcleos, 30 GB) | Construtores (dog-remote, wa-worker-remote), revisores do gate e testes; só código, nunca dado de lead | **[novo 25/11]** Segue por 2 semanas depois do corte, com a mesma regra de dado, e é cancelado se o ritmo segurar | ga-2hd02v.17, ga-qg1dw5z, ga-ke5w2ie.9 |
 | S3 | Backups; parquets RFB lidos de lá | **[novo 25/11]** Única cópia fora de casa; sem egresso (os parquets RFB vão para o disco local) | ga-ke5w2ie, ga-ke5w2ie.10 |
@@ -21,7 +21,7 @@ Programa ga-6akvlv (revisão de arquitetura de 15/10, Athos: "você decide o pap
 
 **[novo 25/11]** Fica com tudo que depende de hardware ou de dado vivo, e ainda com o motor e a construção (ga-ke5w2ie):
 - **8 celulares por USB direto**, com bancos e serviços: central-sender, slot-scheduler, conversation-monitor e watchdogs (ga-ke5w2ie, ga-6akvlv). Celular, hub e placas mudam de máquina juntos, com o envio parado: um dono só por aparelho, e os celulares não se dividem entre as duas máquinas (crews, ga-ke5w2ie.12). A troca física dos cabos não é problema (Athos, ga-ke5w2ie.8).
-- **Chrome CDP** em 127.0.0.1:9222 (iptu, pbh, pipedrive-ib), **Google Drive** montado (sync_sources, cpf-status, property_search), `secret` e `notify` locais, health.db e classifications.db (8+ escritores) ficam com a frota (ga-6akvlv, 15/10). O que não migra sozinho (permissões TCC/FDA, Command Line Tools, driver serial WCH.CN das placas, chaves ssh de host, chaves do Bitwarden e do Keychain) está no inventário da ga-ke5w2ie.1, não neste doc (ga-ke5w2ie, risco 3).
+- **Chrome CDP** em 127.0.0.1:9222 (iptu, pbh, pipedrive-ib). **[novo 02/12]** Os jobs de browser que só entregam arquivo vão para o 16 (`mini64/17-mini16-browser.md`); o 64 mantém o Chrome dos que escrevem em banco vivo ou pagam (plantas-pedir, plantas-protocolos, captcha-topup). **Google Drive** montado (sync_sources, cpf-status, property_search), `secret` e `notify` locais, health.db e classifications.db (8+ escritores) ficam com a frota (ga-6akvlv, 15/10). O que não migra sozinho (permissões TCC/FDA, Command Line Tools, driver serial WCH.CN das placas, chaves ssh de host, chaves do Bitwarden e do Keychain) está no inventário da ga-ke5w2ie.1, não neste doc (ga-ke5w2ie, risco 3).
 - **Dolt de beads** (`.beads/dolt/`) e **motor** (Pilot, gate, supervisor) ficam juntos e vão com o 64: a latência entre máquinas obriga Dolt e motor a ficarem juntos (ga-6akvlv; medido em 30/10, ga-puml3i).
 - **map-viewer** fica com a frota: lê e escreve bancos vivos, chama :8095 e usa `secret` (ga-6akvlv, revisão adversarial de 15/10).
 - **6–8 workers de construção** (ga-ke5w2ie). Por quê: medido no 16, ~8 h/dia de construção parada por piso de disco, ~18 reboots/quedas em 16 dias e ~55 beads aprovadas/dia; a estimativa para o 64 é 90–120/dia (estimativa, não medição) e o teto passa a ser o gate e as contas Claude (ga-ke5w2ie).
@@ -32,6 +32,7 @@ Programa ga-6akvlv (revisão de arquitetura de 15/10, Athos: "você decide o pap
 **[novo 25/11]** Fica no setup: vendê-lo e deixá-lo parado como reserva foram descartados pelo Athos ("extrair o máximo de valor de todas as máquinas"; ga-ke5w2ie.8). Dois papéis e um limite:
 - **Construção de código, 2–3 vagas, pode ler dado**, porque fica em casa (ga-ke5w2ie.8). As crews recomendaram que o 16 leia cópia e nunca o banco vivo, e que jobs pesados (estudos, renders, Hex/relatórios) rodem fora de hora; é orientação consolidada pelo Mayor em 25/11 18:09, não decisão do Athos (ga-ke5w2ie.12).
 - **Reserva com restore semanal testado:** restaura o backup toda semana e assume em ~30 min se o 64 tiver defeito (ga-ke5w2ie.8). A ordem de grandeza bate com o RTO de 30 min que o laboratório de restore já cronometra (`dolt-restore-lab.md`, ga-ap2dd6). Nenhuma fatia do épico constrói o job semanal nem o passo de assumir: ver "Em aberto".
+- **Browser/GUI, só passo de navegador** **[novo 02/12]**: o 16 tem sessão gráfica com autologin e Chrome com CDP; roda o passo de browser dos jobs que entregam ARQUIVO e o 64 puxa e ingere (inventário, contrato e prova em `mini64/17-mini16-browser.md`, ga-ke5w2ie.17). Convive com a construção: o disco do 16 (5,5 GB livres em 02/12) e o reboot noturno limitam o que cabe.
 - **Limite, depois do corte:** não envia WhatsApp, não escreve no Dolt de produção e não faz backup S3, e não volta sozinho depois de um reboot: a ga-ke5w2ie.4 prevê aposentar o servidor antigo com um marcador que faz os scripts de backup recusarem rodar, e um `desfazer` que exige confirmação explícita. Os passos de assumir como reserva não estão escritos (ver "Em aberto"); o que já vale é o risco nº 1 do épico: dois servidores vivos = WhatsApp em dobro, Dolt divergente, backup S3 sobrescrito pela máquina errada (ga-ke5w2ie).
 
 ## MBP
@@ -94,6 +95,7 @@ Pontos que as beads não fecham, para o Mayor abrir ou responder (este doc não 
 2. **Como as 2–3 vagas do 16 leem dado e falam com o Dolt do 64:** cópia restaurada ou o Dolt do 64 pela rede? Nenhuma bead do épico diz.
 3. **Casa nova de cada job do Hetzner** (testes noturnos, mutação, espelho git, passo espacial SPE, `gc --full`): ga-ke5w2ie.9, ainda aberta.
 4. **Quantos celulares:** 8 (Athos, 25/11, ga-ke5w2ie) contra 5 na versão de 15/10 deste doc (ga-6akvlv); a conferência do dia é o `adb devices` do go/no-go (ga-ke5w2ie.3).
+5. **[novo 02/12] Scrapers e backups carregados nas duas máquinas:** o 16 não tem o marcador `~/.servidor-aposentado` e carrega os mesmos 24 rótulos `com.scrapers.*`/`com.athos.*` do 64 (inclui `motherduck-s3-backup`, domingo 05:30 nas duas, mesmo bucket); falta o Mayor decidir quem hospeda os scrapers (`mini64/17-mini16-browser.md`, "Achados").
 
 ## Fases e beads
 
@@ -113,4 +115,5 @@ Estado como estava em 30/10, com as marcas de 19/11 e 25/11 por cima; não recon
 - Na D+1 (ga-ke5w2ie.7): se os limites do 64 mudarem a regra do Go no MBP ou o teto de vagas do 16, atualizar as seções MBP e Mini 16.
 - No cancelamento do Hetzner (ga-ke5w2ie.9): apagar a seção Hetzner, a regra 3 e as linhas do nó nas fases.
 - Quando o MotherDuck sair (ga-ke5w2ie.13): trocar o MotherDuck do resumo por "saiu em <data>".
+- Quando o canário do browser fechar os 3 dias (ga-ke5w2ie.17): trocar "canário" do resumo pela lista dos jobs que de fato moveram e atualizar o bullet do Chrome CDP do Mini 64.
 - Quando existir o restore semanal e o passo de assumir do 16: tirar o item 1 de "Em aberto" e apontar para o runbook.
