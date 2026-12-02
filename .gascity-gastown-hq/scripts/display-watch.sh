@@ -26,6 +26,7 @@ log() { printf '[%s] %s\n' "$NOW" "$*" >> "$LOG"; }
 LOCK="$STATE_DIR/lock"
 if ! mkdir "$LOCK" 2>/dev/null; then
   # lock velho (> 10 min) de uma execução que morreu: retoma
+  # vazio → lock recente: sai sem trabalhar; falhou → igual (inerte: nunca rouba lock que não deu para medir)
   if [ -n "$(find "$LOCK" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then
     rmdir "$LOCK" 2>/dev/null; mkdir "$LOCK" 2>/dev/null || exit 0
   else
@@ -44,7 +45,11 @@ else
   [ -n "$CUR" ] || CUR="nenhum"
   PREV_F="$STATE_DIR/displays"
   if [ -f "$PREV_F" ]; then
-    PREV=$(cat "$PREV_F")
+    # vazio → arquivo existe sem conteúdo: compara com ""; falhou (ilegível) → nao-sei, não compara nem sobrescreve
+    if ! PREV=$(cat "$PREV_F" 2>/dev/null); then
+      log "monitores: nao-sei (estado anterior ilegivel; agora: $CUR)"
+      exit 0
+    fi
     if [ "$PREV" != "$CUR" ]; then
       if [ "$CUR" = "nenhum" ]; then log "monitores: PERDEU (antes: $PREV)"
       elif [ "$PREV" = "nenhum" ]; then log "monitores: VOLTOU ($CUR)"
@@ -64,6 +69,7 @@ if [ ! -d "$DIAG" ] || [ ! -r "$DIAG" ]; then
   log "relatorios: nao-sei ($DIAG ilegivel)"
 else
   FIRST=0; [ -f "$SEEN_F" ] || { FIRST=1; : > "$SEEN_F"; }
+  # vazio → nenhum relatório; falhou só na Retired (ausente) → o ls ainda lista a pasta principal
   LIST=$(ls -1 "$DIAG" "$DIAG/Retired" 2>/dev/null | grep -E 'WindowServer.*\.(spin|ips)$|^panic-full-.*\.panic$')
   N=0
   for f in $LIST; do

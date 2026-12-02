@@ -54,4 +54,31 @@ mkdir -p "$T/state2/lock"
 run t9 "printf ''"
 grep -q "\[t9\]" "$T/w.log" && bad "rodou com lock" || ok "lock respeitado"
 
+# 8) estado anterior ilegível: nao-sei, sem MUDOU falso
+export DISPLAY_WATCH_STATE_DIR="$T/state3"
+run t10 "printf '%s' '$ONE'"
+chmod 000 "$T/state3/displays"
+run t11 "printf ''"
+grep -q "\[t11\] monitores: nao-sei (estado anterior ilegivel" "$T/w.log" && ok "estado ilegivel = nao-sei" || bad "estado ilegivel"
+grep -q "\[t11\] monitores: \(PERDEU\|MUDOU\)" "$T/w.log" && bad "estado ilegivel virou mudanca" || ok "sem mudanca falsa"
+chmod 644 "$T/state3/displays"
+
+# 9) lock velho de execução morta é retomado; lock cuja idade não dá para medir (find falha) não é roubado
+export DISPLAY_WATCH_STATE_DIR="$T/state4"
+mkdir -p "$T/state4/lock"; touch -t 202601010000 "$T/state4/lock"
+run t12 "printf '%s' '$ONE'"
+grep -q "\[t12\] monitores: inicio" "$T/w.log" && ok "lock velho retomado" || bad "lock velho"
+mkdir -p "$T/state4/lock"; touch -t 202601010000 "$T/state4/lock"
+PATH="$T/nofind:$PATH"; mkdir -p "$T/nofind"; printf '#!/bin/sh\nexit 1\n' > "$T/nofind/find"; chmod +x "$T/nofind/find"
+run t13 "printf ''"
+grep -q "\[t13\]" "$T/w.log" && bad "roubou lock com find falhando" || ok "find falhando = inerte"
+PATH="${PATH#$T/nofind:}"; rmdir "$T/state4/lock"
+
+# 10) pasta Retired ausente: a principal ainda é lida
+export DISPLAY_WATCH_STATE_DIR="$T/state5"; mkdir -p "$T/diag2"
+DIAG_DIR="$T/diag2" run t14 "printf '%s' '$ONE'"
+touch "$T/diag2/WindowServer-2026-12-04-000000.ips"
+DIAG_DIR="$T/diag2" run t15 "printf '%s' '$ONE'"
+grep -q "\[t15\] TRAVA: relatorio novo WindowServer-2026-12-04" "$T/w.log" && ok "sem Retired ainda acha trava" || bad "sem Retired"
+
 exit $FAIL
