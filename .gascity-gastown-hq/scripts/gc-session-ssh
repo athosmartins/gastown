@@ -4,7 +4,7 @@ interface das locais (start, stop, interrupt, is-running, peek, nudge, send-keys
 meta, attach). ga-2hd02v.1.1, desenho do ga-ukxa3k, fatia 2. Python 3.9+, só biblioteca padrão.
 
 Contents
-  Uso · O que faz · Vários hosts e o MBP · Cache do list-running · O que NÃO faz · Configuração · Códigos de saída
+  Uso · O que faz · Vários hosts e o MBP · Cache do list-running · Is-running e get-last-activity · O que NÃO faz · Configuração · Códigos de saída
 
 USO
   GC_SESSION=exec:<cidade>/scripts/gc-session-ssh                (ou, no híbrido, `remote_exec` — patch em docs/pending-engine-window/)
@@ -61,6 +61,12 @@ CACHE DO list-running (ga-it7qiq.5)  `gc rig list --json` chama este script ~16-
   —, e o guardado só vale com a geração que o chamador lê agora, então uma resposta lida antes de um start/stop que só chega depois dele não vale nem se for gravada. Geração que não dá para ler = esta
   chamada não lê nem grava cache. O acerto do registro de sessões nossas (<estado>/<host>/running/) só acontece com resposta do host, não com lista do cache. --dry-run não usa nem mexe no cache.
   Custo aceito: sessão que caiu por conta própria (ou aberta por fora do provider) aparece/some da lista até `list_cache_s` s depois; o teto do `start` e a existência continuam conferidos no host, na hora.
+  IS-RUNNING E GET-LAST-ACTIVITY (ga-9m8pn3b.1)  `gc session list --json` pergunta as duas de CADA sessão remota, em série (medido 02/12 no mini 64: ~8 chamadas de ~1,2 s, ~9 s dos ~21 s do comando; o painel
+  cai no aviso âmbar com o comando acima do prazo dele). Com `list_cache_s` > 0 as duas respondem do snapshot do host em vez de 1 ssh por sessão: is-running = "a sessão está na lista guardada do list-running" (o mesmo
+  cache.json, a mesma geração start/stop); get-last-activity vem de um snapshot de atividade por host (lr/act.json, UMA pergunta com session_activity e window_activity da janela ativa de TODAS as sessões; vale o maior dos dois,
+  como antes). Mesmas regras do cache de cima: erro, ssh fora, tmux sem acesso e resposta cortada continuam ERRO (nunca "false" nem "vazio") e não são guardados; o fato "host fora" (down.json) vale também para as duas, então
+  host fora = erro rápido, não um prazo de ssh por sessão; start/stop apagam lista e atividade; vencido/outra geração/ilegível = pergunta ao host. Custo aceito: sessão que caiu por conta própria aparece como viva (e a atividade
+  fica defasada) por até `list_cache_s` s. `list_cache_s` 0 volta ao 1 ssh por pergunta; --dry-run não usa.
   HOST FORA (ga-sml4tqk)  Com o host fora, o cache de cima não ajudava (erro nunca vira lista guardada): cada uma das 16-20 chamadas em série de um `gc rig list --json` pagava o ConnectTimeout (10 s) ou o timeout (25 s) inteiro,
   160-500 s (medido em 29/10 com o nó saturado), e o inflight-reclaim-guard (20 s por consulta) ficou cego por 14+ ciclos. Agora o FATO "o host não respondeu" (só `Unreachable`: ssh 255 ou tempo esgotado) é guardado por host em
   <estado>/<host>/lr/down.json por `list_down_cache_s` s (30 por padrão; 0 desliga; máximo 60), com o carimbo de quando a falha foi VISTA; dentro do prazo o list-running devolve o mesmo erro de antes sem tentar o ssh (a mensagem diz que
@@ -1253,6 +1259,13 @@ def op_interrupt(cfg: Cfg, name: str, args: list, dry: bool) -> int:
 
 def op_is_running(cfg: Cfg, name: str, args: list, dry: bool) -> int:
     # false = o tmux do host respondeu e a sessão não está na lista; tmux que não conseguiu olhar (has → 2) é erro, nunca "false"
+    if not dry and cfg.list_ttl:
+        # ga-9m8pn3b.1: com o cache ligado a resposta vem do snapshot do host (o MESMO do list-running, com a mesma geração start/stop e o mesmo prazo): o `gc session list` pergunta
+        # is-running de CADA sessão remota em série, 1 ssh (~1,2 s sob load) por sessão. Falha do host (ssh fora, tmux sem acesso, resposta cortada) sobe como erro, nunca "false";
+        # vazio → a lista que o host deu sem a sessão = false; falhou/ilegível → exceção (exit 1), nada é guardado.
+        live, _ = host_live(cfg, dry)
+        print("true" if name in live else "false")
+        return 0
     print(run(cfg, "is-running", f"has {q(name)}; case $? in 0) echo true;; 1) echo false;; *) exit 1;; esac", dry)[1])
     return 0
 
@@ -1321,7 +1334,7 @@ def lr_invalidate(cfg: Cfg) -> None:
         os.replace(tmp, lr_path(cfg, "gen"))
     except OSError as e:
         cfg.log(f"list-running: não consegui trocar a geração do cache ({e}); o que está guardado vale no máximo {cfg.list_ttl}s")
-    for leaf, ttl in (("cache.json", cfg.list_ttl), ("down.json", cfg.down_ttl)):  # a lista guardada E o fato "o host não respondeu": start/stop mudam o que os dois dizem
+    for leaf, ttl in (("cache.json", cfg.list_ttl), ("act.json", cfg.list_ttl), ("down.json", cfg.down_ttl)):  # a lista guardada, a atividade guardada (ga-9m8pn3b.1) E o fato "o host não respondeu": start/stop mudam o que os três dizem
         try:
             os.unlink(lr_path(cfg, leaf))
         except FileNotFoundError:
@@ -1423,6 +1436,89 @@ def host_live(cfg: Cfg, dry: bool) -> tuple:
     return live, t0
 
 
+def act_read(cfg: Cfg, gen: str):
+    """O mapa {sessão: epoch} de uma resposta BOA do host, dentro do prazo e da mesma geração; senão None (pergunte ao host: sem arquivo, vencido, outra geração, relógio que voltou,
+    ilegível ou de forma errada — nenhum desses vira mapa). {} é uma resposta guardada de verdade ("o host não tem sessão nossa")."""
+    try:
+        with open(lr_path(cfg, "act.json")) as f:
+            c = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(c, dict):
+        return None
+    ts, act = c.get("ts"), c.get("act")
+    if c.get("gen") != gen or not isinstance(ts, (int, float)) or not isinstance(act, dict) \
+            or not all(isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) for k, v in act.items()):
+        return None
+    return act if 0 <= time.time() - ts < cfg.list_ttl else None  # idade negativa = o relógio voltou: não prova que está fresco
+
+
+def act_write(cfg: Cfg, gen: str, ts: float, act: dict) -> None:
+    """Guarda uma resposta BOA (troca atômica). Auxiliar: se não gravar, o custo é só o ssh da próxima chamada."""
+    tmp = os.path.join(cfg.state, "lr", f"act.tmp{os.getpid()}")
+    try:
+        cfg.mkstate("lr")
+        with open(tmp, "w") as f:
+            json.dump({"gen": gen, "ts": ts, "act": act}, f)
+        os.replace(tmp, lr_path(cfg, "act.json"))
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+# a atividade de TODAS as sessões do host numa pergunta: a mesma regra do get-last-activity de uma sessão (session_activity e window_activity da janela ATIVA; vale o maior dos dois).
+# `sessions` falha (tmux sem acesso) → exit 1 (erro, como o `live`); sem servidor tmux → nada (host sem sessão nossa); a leitura das janelas é melhor esforço (2>/dev/null): sem ela vale a session_activity
+ACT_BODY = r"""sessions >/dev/null || exit 1
+T list-sessions -F 'S #{session_name} #{session_activity}' 2>/dev/null
+T list-windows -a -F 'W #{session_name} #{window_active} #{window_activity}' 2>/dev/null
+exit 0"""
+
+
+def parse_activity(out: str) -> dict:
+    """{sessão: maior epoch} do ACT_BODY. Linha que não tem a forma esperada é ignorada (melhor esforço, como o get-last-activity de uma sessão)."""
+    act: dict = {}
+    for ln in out.split("\n"):
+        f = ln.split()
+        try:
+            if len(f) == 3 and f[0] == "S" and f[2].isdigit() and NAME_RE.fullmatch(f[1]):
+                act[f[1]] = max(act.get(f[1], 0), int(f[2]))
+            elif len(f) == 4 and f[0] == "W" and f[1] and f[2] == "1" and f[3].isdigit() and NAME_RE.fullmatch(f[1]):
+                act[f[1]] = max(act.get(f[1], 0), int(f[3]))
+        except ValueError:
+            continue
+    return act
+
+
+def host_activity(cfg: Cfg, dry: bool) -> dict:
+    """{sessão: epoch} do host, de UMA pergunta (cache de list_cache_s s, a mesma geração start/stop do list-running). O erro do host sobe como sempre (Unreachable/Fail) e nunca é guardado;
+    o fato "o host não respondeu" (down.json) vale aqui também: dentro do prazo o ssh nem é tentado."""
+    gen = None if dry or not cfg.list_ttl else lr_gen(cfg)  # None = sem cache nesta chamada (dry-run, cache desligado ou geração ilegível)
+    if gen is not None:
+        hit = act_read(cfg, gen)
+        if hit is not None:
+            return hit
+        down = lr_down_read(cfg, gen) if cfg.down_ttl else None
+        if down is not None:
+            raise UnreachableCached(f"{down[0]} [fato guardado há {down[1]}s, vale {cfg.down_ttl}s: este ssh nem foi tentado]")
+    t0 = time.time()
+    try:
+        _, out, _ = run(cfg, "get-last-activity", ACT_BODY, dry)
+    except Unreachable as e:  # só "não respondeu" vira o fato "fora"; resposta cortada/sem marcadores (Fail) continua erro de cada chamada
+        if gen is not None and cfg.down_ttl and lr_gen(cfg) == gen:
+            lr_down_write(cfg, gen, str(e))
+        raise
+    act = parse_activity(out)
+    if gen is not None and lr_gen(cfg) == gen:  # start/stop durante a pergunta: a resposta pode ser de antes da mudança, não guarda
+        act_write(cfg, gen, t0, act)
+        try:
+            os.unlink(lr_path(cfg, "down.json"))  # o host respondeu: o fato "fora" de antes morre
+        except OSError:
+            pass
+    return act
+
+
 def op_list_running(prefix: str, dry: bool) -> int:
     """Sessões de TODOS os hosts da config (ou só do $GC_SSH_HOST). Host que não responde = erro (o engine trata como lista parcial),
     nunca "vazio" — salvo um host `sleeps` (notebook) sem nenhuma sessão nossa registrada: ali "não responde" é só o notebook fora do ar.
@@ -1470,6 +1566,13 @@ def op_list_running(prefix: str, dry: bool) -> int:
 def op_last_activity(cfg: Cfg, name: str, args: list, dry: bool) -> int:
     # ga-2hd02v.11: session_activity só anda com input (start/nudge); a saída do claude anda o window_activity. Só com session_activity o engine via
     # toda sessão remota "ociosa" 15 min depois de abrir e a dormia no meio do trabalho (11 reaberturas seguidas em 22/10). Vale o MAIOR dos dois.
+    if not dry and cfg.list_ttl:
+        # ga-9m8pn3b.1: com o cache ligado vem do snapshot de atividade do host (1 ssh para TODAS as sessões, não 1 por sessão); sessão ausente do snapshot = nada impresso, como antes.
+        # vazio → host sem a sessão: nada impresso (melhor esforço); falhou/ilegível → exceção (exit 1), nada é guardado.
+        ep = host_activity(cfg, dry).get(name)
+        if ep:
+            print(datetime.fromtimestamp(ep, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        return 0
     out = run(cfg, "get-last-activity", f"live {q(name)}; T display-message -p -t {ptgt(name)} '#{{session_activity}} #{{window_activity}}' 2>/dev/null; exit 0", dry)[1].strip()
     ts = [int(x) for x in out.split() if x.isdigit()]   # vazio/ilegível → nada impresso, como antes (melhor esforço do contrato)
     if ts:
