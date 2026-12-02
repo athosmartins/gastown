@@ -65,6 +65,9 @@ for f in gate_kimi_lane_route gate_lane_labels_from_show gate_fail_lane_labels; 
   GFUNC="$GFUNC
 $src"
 done
+# a página adiada do Mayor (settle) roda NO FIM do FAIL, fora de $(...): fica fora do GFUNC, cuja checagem exige que nenhuma função dele chame warn/log
+GSETTLE="$(fn_src gate_fail_settle_deferred_mayor_wake "$GATE")"
+[ -n "$GSETTLE" ] || { echo "FATAL: gate_fail_settle_deferred_mayor_wake() not found in $GATE" >&2; exit 2; }
 # o bloco do FAIL que decide a rota da bead lane:kimi, entre os marcadores SELFTEST-EXTRACT (roda VERBATIM nos testes do gate)
 GBLOCK="$(awk '/# SELFTEST-EXTRACT gate-fail-kimi-lane: BEGIN/{f=1;next} /# SELFTEST-EXTRACT gate-fail-kimi-lane: END/{f=0} f' "$GATE")"
 [ -n "$GBLOCK" ] || { echo "FATAL: bloco SELFTEST-EXTRACT gate-fail-kimi-lane vazio ou ausente em $GATE" >&2; exit 2; }
@@ -612,6 +615,52 @@ reset; r=$(run_gchain kimi-worker-remote-1 kimi-worker-remote-1 0)
 case "$r" in *"não é cutucado"*) case "$r" in *"NÃO completou"*) bad "encadeado Kimi/rc=0 avisa de liberação que pegou: '$r'" ;; *) ok "ENCADEADO: autor Kimi + liberação que pegou: só o log do cutucão suprimido" ;; esac ;; *) bad "encadeado Kimi/rc=0: '$r'" ;; esac
 reset; r=$(run_gchain dog-remote-1 dog-remote-1 1)
 [ -z "$r" ] && ok "ENCADEADO CONTROLE: autor dog + liberação que falhou: nenhum log da faixa Kimi (o cutucão saiu; não há o que avisar)" || bad "encadeado dog/rc=1: '$r'"
+# (página adiada do Mayor, VERBATIM o bloco do cutucão + a função REAL do settle) gate-fix 2 (01/12): o cutucão que falhava era o que armava a página do Mayor (ga-aijm2v.5, regra 3). Sem cutucão, uma devolução ao pool NÃO verificada ficava sem aviso
+run_gdefer() { # run_gdefer <AUTHOR> <NOTIFY_AUTHOR> <devolução verificada 0|1> <run sem avaliação 0|1> <rc do mail> [pré-armado 1] — o bloco do cutucão e depois o settle, como o FAIL; imprime os estados; mail em $WORK/mail.log, comentário em $WORK/settle.bd
+  rm -f "$LINES" "$WORK/nudge.log" "$WORK/mail.log" "$WORK/settle.bd"
+  (
+    set -euo pipefail
+    log()  { echo "LOG $*" >> "$LINES"; }
+    warn() { echo "WARN $*" >> "$LINES"; }
+    nudge_author_with_fallback() { echo "$1|$2|$3" >> "$WORK/nudge.log"; return 0; }
+    gate_render_reasons() { printf 'r1\n'; }
+    _MAILRC="$5"
+    gc() { printf '%s\n' "$*" >> "$WORK/mail.log"; return "$_MAILRC"; }
+    bd() { printf '%s\n' "$*" >> "$WORK/settle.bd"; return 0; }
+    GC_CITY="$WORK/city"; BEAD_ID=ga-g1; BRANCH=fix/ga-g1-x; FAIL_REASONS="r"; GATE_RUN_ID=run1; AUTHOR="$1"; NOTIFY_AUTHOR="$2"
+    GATE_FAIL_MAYOR_DEFERRED=0; GATE_FAIL_MAYOR_DEFER_CTX=""; GATE_FAIL_MAYOR_DEFER_CANDIDATES=""; GATE_FAIL_MAYOR_DEFER_NUDGE_SKIPPED=0
+    GATE_FAIL_REDISPATCH_VERIFIED="$3"; GATE_FAIL_NO_EVAL_RUN="$4"; GATE_FAIL_CAP_ESCALATED=0; GATE_FAIL_POOL_VETO_REASONS=""
+    eval "$GFUNC"
+    eval "$GSETTLE"
+    eval "$GNUDGE_BLOCK"
+    if [ "${6:-0}" = 1 ]; then # o ramo de adiamento do nudge_author_with_fallback (nenhum candidato cutucado), como ele o arma
+      GATE_FAIL_MAYOR_DEFERRED=1; GATE_FAIL_MAYOR_DEFER_CTX="Gate FAIL for ga-g1 (branch fix/ga-g1-x, gate_run run1)"; GATE_FAIL_MAYOR_DEFER_CANDIDATES="dog-remote-1 batista"
+    fi
+    _armed="$GATE_FAIL_MAYOR_DEFERRED"
+    gate_fail_settle_deferred_mayor_wake
+    echo "armed=$_armed nudges=$([ -f "$WORK/nudge.log" ] && grep -c . "$WORK/nudge.log" || echo 0) deferred_after=${GATE_FAIL_MAYOR_DEFERRED:-0} skipped_after=${GATE_FAIL_MAYOR_DEFER_NUDGE_SKIPPED:-0} mails=$([ -f "$WORK/mail.log" ] && grep -c . "$WORK/mail.log" || echo 0)"
+  ) 2>&1 | tail -1
+}
+reset; r=$(run_gdefer kimi-worker-remote-1 kimi-worker-remote-1 0 0 0); ml=$(cat "$WORK/mail.log" 2>/dev/null || true); cm=$(cat "$WORK/settle.bd" 2>/dev/null || true)
+[ "$r" = "armed=1 nudges=0 deferred_after=0 skipped_after=0 mails=1" ] && ok "FAIL de autor Kimi + devolução NÃO verificada: o bloco arma o adiamento (sem cutucão) e o settle PÁGINA o Mayor uma vez, zerando as duas bandeiras" || bad "Kimi/não verificada: '$r' / $ml"
+case "$ml" in *"mail send mayor"*"Gate FAIL for ga-g1 (branch fix/ga-g1-x, gate_run run1)"*"kimi-worker-remote-1"*"deliberately NOT nudged"*"Please look at ga-g1"*) ok "a página diz a verdade: o slot Kimi foi deixado sem cutucão DE PROPÓSITO (e traz o contexto do FAIL e o slot)" ;; *) bad "texto da página Kimi: '$ml'" ;; esac
+case "$ml" in *"could not nudge ANY"*|*"nudge failed"*) bad "a página do Kimi afirma um cutucão que falhou (nunca foi tentado): '$ml'" ;; *) ok "…e não afirma um cutucão que falhou (nenhum foi tentado)" ;; esac
+case "$cm" in *"comment ga-g1 Mayor PAGED (ga-aijm2v.5): the author nudge was skipped on purpose (Kimi slot) and "*) ok "o comentário da bead registra a página com o motivo verdadeiro (cutucão pulado de propósito)" ;; *) bad "comentário da página Kimi: '$cm'" ;; esac
+reset; r=$(run_gdefer kimi-worker-remote-1 kimi-worker-remote-1 1 0 0)
+[ "$r" = "armed=1 nudges=0 deferred_after=0 skipped_after=0 mails=0" ] && grep -q 'Mayor NOT paged for ga-g1' "$LINES" && ! grep -q 'paging the Mayor after all' "$LINES" && ok "FAIL de autor Kimi + devolução VERIFICADA pela releitura: o Mayor NÃO é paginado e o slot segue sem cutucão (o log diz por quê)" || bad "Kimi/verificada: '$r' / $(cat "$LINES" 2>/dev/null)"
+reset; r=$(run_gdefer kimi-worker-remote-1 kimi-worker-remote-1 0 1 0); ml=$(cat "$WORK/mail.log" 2>/dev/null || true)
+[ "$r" = "armed=1 nudges=0 deferred_after=0 skipped_after=0 mails=1" ] && case "$ml" in *"reviewer TIMEOUT"*) true ;; *) false ;; esac && ok "FAIL de autor Kimi num run SEM avaliação (timeout de revisor): a página sai mesmo com a releitura boa (o teto não limita esse laço)" || bad "Kimi/sem avaliação: '$r' / $ml"
+reset; r=$(run_gdefer kimi-worker-remote-1 kimi-worker-remote-1 0 0 1); cm=$(cat "$WORK/settle.bd" 2>/dev/null || true)
+case "$cm" in *"Mayor page FAILED (ga-aijm2v.5): the author nudge was skipped on purpose (Kimi slot) and "*"could NOT be sent"*) ok "mail ao Mayor que falhou: o comentário diz 'page FAILED', com o motivo verdadeiro" ;; *) bad "mail do Mayor falhou: '$cm'" ;; esac
+reset; r=$(run_gdefer dog-remote-1 dog-remote-1 0 0 0)
+[ "$r" = "armed=0 nudges=1 deferred_after=0 skipped_after=0 mails=0" ] && ok "CONTROLE: FAIL de autor dog-remote: o bloco não arma nada (o cutucão sai; quem arma, se ele falhar, é o nudge_author_with_fallback)" || bad "dog: '$r'"
+reset; r=$(run_gdefer batista batista 0 0 0)
+[ "$r" = "armed=0 nudges=1 deferred_after=0 skipped_after=0 mails=0" ] && ok "CONTROLE: FAIL de crew nomeada: o bloco não arma nada" || bad "crew: '$r'"
+reset; r=$(run_gdefer dog-remote-1 dog-remote-1 0 0 0 1); ml=$(cat "$WORK/mail.log" 2>/dev/null || true); cm=$(cat "$WORK/settle.bd" 2>/dev/null || true)
+[ "$r" = "armed=1 nudges=1 deferred_after=0 skipped_after=0 mails=1" ] && case "$ml" in *"could not nudge ANY author candidate (dog-remote-1 batista); the author was never notified, AND "*) true ;; *) false ;; esac && case "$cm" in *"Mayor PAGED (ga-aijm2v.5): the author nudge failed (ephemeral session) and "*) true ;; *) false ;; esac && ok "CONTROLE: adiamento armado pelo cutucão que FALHOU (autor dog): o texto da página e do comentário seguem os de sempre ('could not nudge ANY…', 'nudge failed')" || bad "controle do cutucão que falhou: '$r' / $ml / $cm"
+# a ordem no gate: a bandeira do cutucão pulado é zerada a cada FAIL (junto com as outras do adiamento), ANTES do bloco que a arma, e o settle roda DEPOIS dele
+l_rst=$(awk 'prev ~ /^  GATE_FAIL_MAYOR_DEFER_CANDIDATES=""$/ && $0 ~ /^  GATE_FAIL_MAYOR_DEFER_NUDGE_SKIPPED=0$/ {print NR; exit} {prev=$0}' "$GATE"); l_nb=$(grep -n 'SELFTEST-EXTRACT gate-fail-kimi-nudge: BEGIN' "$GATE" | cut -d: -f1); l_ne=$(grep -n 'SELFTEST-EXTRACT gate-fail-kimi-nudge: END' "$GATE" | cut -d: -f1); l_st=$(grep -n '^        gate_fail_settle_deferred_mayor_wake || true$\|^    gate_fail_settle_deferred_mayor_wake || true$\|^  gate_fail_settle_deferred_mayor_wake || true$' "$GATE" | head -1 | cut -d: -f1)
+{ [ -n "$l_rst" ] && [ -n "$l_nb" ] && [ -n "$l_ne" ] && [ -n "$l_st" ] && [ "$l_rst" -lt "$l_nb" ] && [ "$l_ne" -lt "$l_st" ]; } && ok "a bandeira do cutucão pulado é zerada por FAIL (linha $l_rst) antes do bloco (linha $l_nb) e o settle da página roda depois dele (linha $l_st)" || bad "ordem do adiamento (reset=$l_rst bloco=$l_nb..$l_ne settle=$l_st)"
 l_cn=$(grep -n 'gate_clear_assignee_if_holder "\$BEAD_ID" "\$BEAD_CITY" || _GFAIL_CLEAR_RC' "$GATE" | head -1 | cut -d: -f1); l_ob2=$(grep -n 'SELFTEST-EXTRACT gate-fail-kimi-clear-obs: BEGIN' "$GATE" | cut -d: -f1); n_cl=$(grep -c 'gate_clear_assignee_if_holder "\$BEAD_ID" "\$BEAD_CITY" || _GFAIL_CLEAR_RC' "$GATE" || true)
 { [ "$n_cl" = 1 ] && [ -n "$l_cn" ] && [ -n "$l_ob2" ] && [ "$l_ob2" -gt "$l_cn" ] && [ "$l_ob2" -le "$((l_cn + 6))" ]; } && ok "a observação da liberação vem logo DEPOIS da chamada que a faz (ela lê o rc que a chamada gravou)" || bad "ordem da observação da liberação (chamadas=$n_cl liberação=$l_cn observação=$l_ob2)"
 n=$(grep -c 'gate_kimi_lane_capped "\$_GFAIL_LANE_LABELS"' "$GATE" || true); l_blk=$(grep -n 'SELFTEST-EXTRACT gate-fail-kimi-lane: END' "$GATE" | cut -d: -f1); l_wr=$(grep -n 'update "$BEAD_ID" --set-metadata "gc.routed_to=$_GFAIL_ROUTE"' "$GATE" | head -1 | cut -d: -f1); l_rm=$(grep -n 'label remove "$BEAD_ID" "lane:kimi"' "$GATE" | head -1 | cut -d: -f1); l_ob=$(grep -n 'SELFTEST-EXTRACT gate-fail-kimi-exit-obs: BEGIN' "$GATE" | cut -d: -f1); l_cm=$(grep -n 'Gate FAILED (attempt ${NEW_ATTEMPT}/${GATE_FIX_CAP}) — labeled gate:needs-fix; story:in-flight + gate:reviewing' "$GATE" | head -1 | cut -d: -f1)
@@ -997,6 +1046,19 @@ PY
   mutant "gate: sem nota de rótulos não lidos" gate '_GFAIL_LANE_NOTE=" NOTE: os rótulos da bead não foram lidos' '_GFAIL_LANE_NOTE_X=" NOTE: os rótulos da bead não foram lidos'
   mutant "gate: comentário do FAIL sem a nota" gate '$_GFAIL_ROUTE_UNKNOWN_NOTE$_GFAIL_LANE_NOTE' '$_GFAIL_ROUTE_UNKNOWN_NOTE'
   mutant "gate: rótulos que não são texto passam" gate 'if all(.[]; type=="string") then join(" ") else empty end' 'join(" ")'
+  mutant "gate: Kimi sem cutucão não arma a página do Mayor" gate '    GATE_FAIL_MAYOR_DEFERRED=1
+    GATE_FAIL_MAYOR_DEFER_CTX="Gate FAIL for $BEAD_ID' '    :
+    GATE_FAIL_MAYOR_DEFER_CTX="Gate FAIL for $BEAD_ID'
+  mutant "gate: página do Kimi diz que o cutucão falhou" gate '    _what="the author nudge was skipped on purpose (Kimi slot)"' '    :'
+  mutant "gate: página do Kimi sem o texto do cutucão pulado" gate '    _lead="the Kimi slot (' '    _lead_x="the Kimi slot ('
+  mutant "gate: settle não zera a bandeira do cutucão pulado" gate '  GATE_FAIL_MAYOR_DEFERRED=0
+  GATE_FAIL_MAYOR_DEFER_NUDGE_SKIPPED=0
+  if [ "${GATE_FAIL_CAP_ESCALATED' '  GATE_FAIL_MAYOR_DEFERRED=0
+  if [ "${GATE_FAIL_CAP_ESCALATED'
+  mutant "gate: o FAIL não zera a bandeira do cutucão pulado" gate '  GATE_FAIL_MAYOR_DEFER_CANDIDATES=""
+  GATE_FAIL_MAYOR_DEFER_NUDGE_SKIPPED=0
+' '  GATE_FAIL_MAYOR_DEFER_CANDIDATES=""
+'
   mutant "a passada não nota o que dispatch_one devolveu" pilot '        _pilot_sweep_note "$_kl_id" "$_kl_rc" "${DISPATCH_RESULT:-}"' '        :'
   mutant "a despachada não é notada" pilot '_pilot_sweep_note "$_kl_id" 0 "${DISPATCH_RESULT:-}"; break' 'break'
   mutant "solta gasta uma das 3 tentativas" pilot 'kimi_lane_released) _kl_tries=$((_kl_tries - 1)); _kl_rel=$((_kl_rel + 1)) ;;' 'kimi_lane_released) _kl_rel=$((_kl_rel + 1)) ;;'

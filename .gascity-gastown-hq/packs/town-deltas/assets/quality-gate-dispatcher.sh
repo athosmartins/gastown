@@ -3894,8 +3894,9 @@ gate_fail_redispatch_verified() {
 gate_fail_settle_deferred_mayor_wake() {
   [ "${GATE_FAIL_MAYOR_DEFERRED:-0}" = "1" ] || return 0
   local _ctx="${GATE_FAIL_MAYOR_DEFER_CTX:-gate FAIL nudge}" _cands="${GATE_FAIL_MAYOR_DEFER_CANDIDATES:-}"
-  local _bid="${BEAD_ID:-unknown}" _why _outcome
+  local _bid="${BEAD_ID:-unknown}" _why _outcome _skipped="${GATE_FAIL_MAYOR_DEFER_NUDGE_SKIPPED:-0}"
   GATE_FAIL_MAYOR_DEFERRED=0
+  GATE_FAIL_MAYOR_DEFER_NUDGE_SKIPPED=0
   if [ "${GATE_FAIL_CAP_ESCALATED:-0}" = "1" ]; then
     log "  ga-aijm2v.5: Mayor NOT paged separately for $_bid — the fix-attempt cap escalation already paged it (its own mail went out this cycle)."
     return 0
@@ -3912,14 +3913,20 @@ gate_fail_settle_deferred_mayor_wake() {
     _why="the source bead's return to the pool could not be verified by a read taken after the FAIL's writes (route not restored, assignee not cleared, status not reopened, gate:queued / gate:reviewing not removed, a label the pool probe refuses, the veto list could not be loaded, the read failed, or no fix-attempt path ran)"
   fi
   warn "Ephemeral-author FAIL for $_bid: $_why — paging the Mayor after all (ga-aijm2v.5)"
+  # ga-9o328cr.1: o slot Kimi não é cutucado de propósito (nada falhou): o texto diz isso, em vez de afirmar um cutucão que nunca foi tentado
+  local _lead="could not nudge ANY author candidate (${_cands:-none}); the author was never notified" _what="the author nudge failed (ephemeral session)"
+  if [ "$_skipped" = "1" ]; then
+    _lead="the Kimi slot (${_cands:-none}) was deliberately NOT nudged (the FAIL releases its bead, so no session has a bead in action); nobody was told"
+    _what="the author nudge was skipped on purpose (Kimi slot)"
+  fi
   if gc --city "$GC_CITY" mail send mayor \
     -s "Gate: author unreachable for $_bid" \
-    -m "$_ctx — could not nudge ANY author candidate (${_cands:-none}); the author was never notified, AND $_why. Please look at $_bid." \
+    -m "$_ctx — $_lead, AND $_why. Please look at $_bid." \
     2>/dev/null; then
-    _outcome="Mayor PAGED (ga-aijm2v.5): the author nudge failed (ephemeral session) and $_why."
+    _outcome="Mayor PAGED (ga-aijm2v.5): $_what and $_why."
   else
     warn "Could not mail Mayor for $_bid (deferred ephemeral-author FAIL)"
-    _outcome="Mayor page FAILED (ga-aijm2v.5): the author nudge failed (ephemeral session) and $_why — but the mail to the Mayor could NOT be sent, so nobody was woken. Look at this bead."
+    _outcome="Mayor page FAILED (ga-aijm2v.5): $_what and $_why — but the mail to the Mayor could NOT be sent, so nobody was woken. Look at this bead."
   fi
   bd -C "${BEAD_CITY:-$GC_CITY}" comment "$_bid" "$_outcome" 2>/dev/null || true
   return 0
@@ -11726,6 +11733,7 @@ else
   GATE_FAIL_POOL_VETO_REASONS=""
   GATE_FAIL_MAYOR_DEFER_CTX=""
   GATE_FAIL_MAYOR_DEFER_CANDIDATES=""
+  GATE_FAIL_MAYOR_DEFER_NUDGE_SKIPPED=0
 
   set_gate_status "$MARKER_ID" "failed"
   # ga-jhyu: CLOSE the marker at terminal (failed) so it is reaped. A FAIL is
@@ -11781,7 +11789,9 @@ $(gate_render_reasons "$FAIL_REASONS")" 2>/dev/null || true
   # ga-9o328cr.1: o slot Kimi (kimi-worker-remote*/kimi-worker-wa-remote*) NÃO é cutucado por um FAIL: o FAIL vai soltar a bead dele (assignee limpo, mais abaixo; a liberação é lida de volta lá e pode não pegar) e a devolve à faixa ou ao pool Claude, então não há bead em
   # ação para aquela sessão — o cutucão a acordaria (ou a tiraria da ociosidade) à toa, e o worker, sem bead no `bd list --assignee`, avisaria o Mayor com "sem bead atribuída". Quem leva a bead de volta ao Kimi é a
   # passada da faixa do Pilot, que atribui ANTES de acordar. O alvo é decidido por gate_fail_nudge_target; o bloco nudge-call-site-1 abaixo (que os selftests vizinhos extraem) segue byte a byte igual, e NOTIFY_AUTHOR
-  # volta ao valor de antes logo depois dele (o resto do FAIL — o mail do teto, o aviso da crew viva — o lê como sempre). Sem deferir a página do Mayor: não houve cutucão que falhasse.
+  # volta ao valor de antes logo depois dele (o resto do FAIL — o mail do teto, o aviso da crew viva — o lê como sempre). A página do Mayor (ga-aijm2v.5, regra 3) NÃO some junto com o cutucão: ela existe para o caso "a devolução da bead ao pool não foi verificada", e quem a arma era o cutucão que falhava (nudge_author_with_fallback). Sem cutucão, o bloco
+  # abaixo arma o MESMO adiamento (GATE_FAIL_MAYOR_DEFERRED) e o gate_fail_settle_deferred_mayor_wake decide no fim do FAIL pela releitura: devolução verificada = calado (e o slot segue sem ser acordado); não verificada, run sem avaliação
+  # (timeout de revisor) ou ramo stale-SHA = a página sai, como saía antes desta bead.
   # vazio (autor que não é do slot Kimi, ou branch de crew) → o alvo é o de sempre; falhou/ilegível (nada a ler: a função só compara nomes e não falha) → idem
   # SELFTEST-EXTRACT gate-fail-kimi-nudge: BEGIN
   _GATE_FAIL_NOTIFY_KEPT="$NOTIFY_AUTHOR"
@@ -11789,7 +11799,12 @@ $(gate_render_reasons "$FAIL_REASONS")" 2>/dev/null || true
   _GATE_FAIL_KIMI_NUDGE_SUPPRESSED=0
   if [ "$NOTIFY_AUTHOR" != "$_GATE_FAIL_NOTIFY_KEPT" ]; then
     _GATE_FAIL_KIMI_NUDGE_SUPPRESSED=1
-    log "  ga-9o328cr.1: o slot Kimi '$_GATE_FAIL_NOTIFY_KEPT' não é cutucado pelo FAIL de $BEAD_ID — o FAIL vai soltar a bead (a liberação vem mais abaixo e é lida de volta lá); o Pilot a leva de volta ao Kimi (atribui antes de acordar) ou ela vai ao pool Claude"
+    # o cutucão que falhava era o que armava a página adiada do Mayor: o mesmo adiamento é armado aqui, para o settle decidir pela releitura (a mensagem do settle diz que o aviso foi pulado de propósito, não que falhou)
+    GATE_FAIL_MAYOR_DEFERRED=1
+    GATE_FAIL_MAYOR_DEFER_CTX="Gate FAIL for $BEAD_ID (branch $BRANCH, gate_run $GATE_RUN_ID)"
+    GATE_FAIL_MAYOR_DEFER_CANDIDATES="$_GATE_FAIL_NOTIFY_KEPT"
+    GATE_FAIL_MAYOR_DEFER_NUDGE_SKIPPED=1
+    log "  ga-9o328cr.1: o slot Kimi '$_GATE_FAIL_NOTIFY_KEPT' não é cutucado pelo FAIL de $BEAD_ID — só o ramo de devolução ao pool solta a bead (mais abaixo, lido de volta lá; o ramo stale-SHA e o dry-run não soltam nada); a página do Mayor fica ADIADA e é decidida no fim do FAIL pela releitura da devolução (ga-aijm2v.5)"
   fi
   # SELFTEST-EXTRACT nudge-call-site-1: BEGIN
   if [ -n "$NOTIFY_AUTHOR" ]; then
