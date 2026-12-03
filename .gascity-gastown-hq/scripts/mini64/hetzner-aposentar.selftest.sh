@@ -250,7 +250,7 @@ w="$(dados | awk -F'\t' '$3 == "a-decidir" && $7 != "sim" { print $2 }')"
 if [ -z "$w" ]; then ok "T7 trabalho a-decidir sempre bloqueia o cancelamento (decisão que ninguém tomou não pode virar «pode cancelar»)"; else bad "T7 a-decidir sem bloqueia=sim: $w" ""; fi
 ULT_PADRAO="$(dados | awk -F'\t' '$1 == "launchd" && $6 == "aposentar" && $4 != "espelho" { print $2 }' | tail -1)"; PEN="$(dados | awk -F'\t' '$1 == "launchd" && $6 == "aposentar" && $4 != "espelho" { print $2 }' | tail -2 | head -1)"
 eq "T8 a ordem de retirada: o vigia de beads soltas é o ÚLTIMO e o túnel vem logo antes (o túnel é o último caminho do nó, e o ghost devolve o que sobrar)" "$ULT_PADRAO:$PEN" "com.gascity.node-ghost-release:com.gascity.hetzner-mirror-tunnel"
-eq "T8b nenhum launchd do grupo espelho vem depois do túnel (sshd e sync caem antes dele)" "$(dados | awk -F'\t' '$1 == "launchd" { n++; if ($4 == "tunel") t = n; if ($4 == "espelho") e[n] = 1 } END { for (i in e) if (i > t) bad = 1; print bad ? "depois" : "antes" }')" "antes"
+eq "T8b nenhum launchd do grupo espelho vem depois do túnel (sshd e sync caem antes dele)" "$(dados | awk -F'\t' '$1 == "launchd" { n++; if ($4 == "tunel") t = n; if ($4 == "espelho") e[n] = 1 } END { for (i in e) if (i + 0 > t + 0) bad = 1; print bad ? "depois" : "antes" }')" "antes"
 w=""; for j in testes-noturnos mutacao espelho-git passo-espacial-spe gc-full; do ids trabalho | grep -qxF "$j" || w="$w $j"; done
 if [ -z "$w" ]; then ok "T9 os 5 jobs que a bead nomeia têm linha em trabalho"; else bad "T9 faltam em trabalho:$w" ""; fi
 if [ -f "$DOC" ]; then
