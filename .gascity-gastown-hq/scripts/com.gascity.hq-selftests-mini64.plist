@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <!-- ga-ke5w2ie.24 (F2 do 09-hetzner): os selftests do hq no mini 64, UMA rodada por noite, em baixa prioridade e sob o Seatbelt do gate.
+       Sem RunAtLoad de propósito: instalar não pode disparar 5 h de selftests. O 04:07 foge do pico do dia e das marcas :00 e :30; a rodada leva de 2 a 4 h e o motor a corta em 5 h.
+       Quem instala e confere: docs/runbooks/mini64/09-f2-hq-selftests.md. Parar de propósito: launchctl disable gui/UID/com.gascity.hq-selftests-mini64 (o aviso de plist não carregado respeita). -->
+  <key>Label</key><string>com.gascity.hq-selftests-mini64</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/bash</string>
+    <string>/Users/athos/gt/.gascity-gastown-hq/scripts/mini64/hq-selftests-64.sh</string>
+    <string>run</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/athos/gt/.gascity-gastown-hq</string>
+  <key>StartCalendarInterval</key><dict>
+    <key>Hour</key><integer>4</integer>
+    <key>Minute</key><integer>7</integer>
+  </dict>
+  <key>ProcessType</key><string>Background</string>
+  <key>Nice</key><integer>10</integer>
+  <key>LowPriorityIO</key><true/>
+  <key>ExitTimeOut</key><integer>60</integer>
+  <key>StandardOutPath</key><string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/hq-selftests-mini64.out</string>
+  <key>StandardErrorPath</key><string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/hq-selftests-mini64.err</string>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/athos/go/bin:/Users/athos/.local/bin</string>
+    <key>HOME</key><string>/Users/athos</string>
+    <key>GC_CITY_PATH</key><string>/Users/athos/gt/.gascity-gastown-hq</string>
+    <key>BEADS_DOLT_AUTO_START</key><string>0</string>
+  </dict>
+</dict></plist>
