@@ -84,6 +84,15 @@ t "diretório sem escrita (backup impossível): FATAL «could not back up», exi
 OUT="$(bash "$ACT" "$SC/nao-existe/settings.json" 2>&1)"; RC=$?
 t "alvo inexistente: FATAL e exit 1 (nunca «registrado»)" '[ "$RC" -eq 1 ] && grep -q "FATAL: settings.json not found" <<<"$OUT"'
 
+# --- 5c. override da cidade AUSENTE (o Mayor ficaria sem hook): dito em voz alta, exit 1, e os outros alvos seguem
+NR="$SC/nrigs"; mkdir -p "$NR/.gascity-gastown-hq/scripts" "$NR/.gascity-gastown-hq/.gc" "$NR/wa/crew/oracle/.claude"
+cp "$HOOK_SRC" "$NR/.gascity-gastown-hq/scripts/crew-stop-gate.py"; echo '{}' > "$NR/wa/crew/oracle/.claude/settings.json"
+OUT="$(CREW_STOP_GATE_RIGS_ROOT="$NR" bash "$ACT" --check 2>&1)"; RC=$?
+t "city-root ausente (--check): exit 1 e «NOT-GUARDED: ...file absent» dito" '[ "$RC" -eq 1 ] && grep -q "^NOT-GUARDED: .*/.claude/settings.json (file absent" <<<"$OUT"'
+OUT="$(CREW_STOP_GATE_RIGS_ROOT="$NR" bash "$ACT" 2>&1)"; RC=$?
+t "city-root ausente (ativar): exit 1, dito, e o alvo existente foi registrado mesmo assim" '[ "$RC" -eq 1 ] && grep -q "file absent" <<<"$OUT" && [ "$(ours "$NR/wa/crew/oracle/.claude/settings.json")" = 1 ]'
+t "city-root ausente: o arquivo não é criado do nada" '[ ! -e "$NR/.gascity-gastown-hq/.claude/settings.json" ]'
+
 # --- 6. o COMANDO gerado, sob sh / bash / zsh
 CMD="$(jq -r '[.hooks.Stop[].hooks[] | select(.command|contains("crew-stop-gate"))][0].command' "$RIGS/wa/crew/oracle/.claude/settings.json")"
 LOG="$CITY/.gc/logs/crew-stop-gate.log"

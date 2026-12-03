@@ -34,6 +34,7 @@
 #   --check  : write nothing (the SESSIONS file is not seeded either); print GUARDED / INERT / NOT-GUARDED per target; exit 1 if any
 #              is not GUARDED
 #   Idempotent. A target that cannot be processed (missing, unparseable) never stops the others; exit 1 if any failed.
+#   An ABSENT city-root file is not skipped quietly: it is said on stderr (the Mayor would be left without the hook) and the exit is 1.
 set -uo pipefail
 
 RIGS_ROOT="${CREW_STOP_GATE_RIGS_ROOT:-/Users/athos/gt}"
@@ -60,6 +61,7 @@ HOOK_TAIL='[ -f "$P" ] && [ -s "$F" ] || exit 0; [ "${GC_SESSION_ORIGIN:-}" = ep
 HOOK_CMD=": ${MARKER}; P='${HOOK_PATH}'; F='${SESSIONS_FILE}'; L='${LOG_FILE}'; ${HOOK_TAIL}"
 
 CHECK=0
+CITY_ABSENT=0
 TARGETS=()
 for a in "$@"; do
   case "$a" in
@@ -78,8 +80,14 @@ if [ "${#TARGETS[@]}" -eq 0 ]; then
     TARGETS+=("$f")
   done
   shopt -u nullglob
-  # added only if present: a city this script has never seen must not turn into a FATAL below
-  [ -f "$CITY_SETTINGS" ] && TARGETS+=("$CITY_SETTINGS")
+  # vazio → the city-root file is absent: the Mayor (and every session outside the four globs) is NOT covered, so that is said out loud
+  # and exits 1 (it never reads as GUARDED, and never as "nothing to do"); lido → it is one more target, processed like the others.
+  if [ -f "$CITY_SETTINGS" ]; then
+    TARGETS+=("$CITY_SETTINGS")
+  else
+    echo "NOT-GUARDED: $CITY_SETTINGS (file absent -- the Mayor and the sessions outside the crew/witness/refinery globs are not covered)" >&2
+    CITY_ABSENT=1
+  fi
 fi
 if [ "${#TARGETS[@]}" -eq 0 ]; then
   echo "FATAL: no settings.json targets found under $RIGS_ROOT" >&2
@@ -131,6 +139,7 @@ if [ "$CHECK" -eq 0 ] && [ ! -e "$SESSIONS_FILE" ]; then
 fi
 
 STATUS=0
+[ "$CITY_ABSENT" -eq 1 ] && STATUS=1   # the absent city-root file (said above) is a target that is not guarded
 for SETTINGS in "${TARGETS[@]}"; do
   if [ ! -f "$SETTINGS" ]; then
     echo "FATAL: settings.json not found at $SETTINGS" >&2
