@@ -154,3 +154,4 @@ com.gascity.cloudflared-	4	reconciliador de DNS do túnel
 #
 # CAMADA 5 — envios WhatsApp e ligações: é o padrão das famílias; linha própria só onde há o que explicar
 com.gascity.city-night-window	5	suspende/retoma a cidade; a política wait-for-dolt o dá como DESLIGADO hoje: confira se o antigo o tinha carregado antes de subir
+com.gascity.hq-selftests-mini64	5	selftests do hq toda noite (F2 do 09-hetzner, ga-ke5w2ie.24): lastro de baixa prioridade; carrega por último, nunca disputa CPU com a subida da cidade
