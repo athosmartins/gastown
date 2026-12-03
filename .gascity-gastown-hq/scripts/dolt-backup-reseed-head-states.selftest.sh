@@ -6,7 +6,7 @@
 # folded into one: "falhou" (dolt failed or did not answer in time), "vazio" (no row: no `main`) and "ilegivel" (a row that
 # is not a commit hash, or several). None of them may hold the swap back — the backup does not depend on the head — and none
 # may be published as a head: the entry goes out with head "" (what the nightly publishes for "tried, could not read"), the
-# log says why, and ONE alarm tells a human that the weekly restore drill will say UNKNOWN for that db until the next night.
+# log says why, and ONE alarm tells a human that the weekly restore drill reads that entry as UNKNOWN until the nightly writes its own.
 #
 # Like its sibling it runs the real script as a subprocess against a throwaway city with stub dolt/gc/aws/df/notify first on
 # PATH; the bucket is a directory and the notifier a recorder, so nothing real is touched.
@@ -146,7 +146,7 @@ lab_meta() {
 # check_unread <label> <HEAD_MODE> <state word> [extra text the log must carry] — a reseed whose restored copy answers the head
 # question in a way that is not a head: the swap and the publication go on, the entry carries head "" and ONE alarm goes out
 check_unread() {
-  local label="$1" mode="$2" state="$3" extra="${4:-}" W="$ROOT/unread-$2" latest n
+  local label="$1" mode="$2" state="$3" extra="${4:-}" W="$ROOT/unread-$2" latest n warn
   world "$W" reseed; run_script "$W" 200 "$mode" "$DB"; latest="$W/bucket/_meta/latest.json"
   if [ "$RC" -eq 0 ] && [ -d "$W/city/.dolt-backup/$DB.old" ] && [ -f "$W/city/.dolt-backup/$DB/new-backup.bin" ]; then
     ok "$label: the swap is not held back (rc=0, new backup in place)"
@@ -158,7 +158,9 @@ check_unread() {
   else
     bad "$label: the published entry has head '$(fp_get "$latest" "$DB" head)' issues '$(fp_get "$latest" "$DB" issues)' (expected head \"\", issues 50)"
   fi
-  if grep -qF "WARN head NÃO lido do backup restaurado de '$DB' — $state:" "$W/out.log" && { [ -z "$extra" ] || grep -qF "$extra" "$W/out.log"; }; then
+  # the extra text is looked for in the WARN line only: the reseed logs other lines of its own ("sem timeout de conexão", ...) that would match a loose word
+  warn="$(grep -F "WARN head NÃO lido do backup restaurado de '$DB' — $state:" "$W/out.log")"
+  if [ -n "$warn" ] && { [ -z "$extra" ] || printf '%s\n' "$warn" | grep -qF "$extra"; }; then
     ok "$label: the log names the state '$state'${extra:+ and carries '$extra'}"
   else
     bad "$label: no 'WARN head NÃO lido … — $state:'${extra:+ with '$extra'} in the log: $(grep -F 'head' "$W/out.log" | tr '\n' '|' | cut -c1-300)"
@@ -185,7 +187,7 @@ if [ ! -s "$W/notify.calls" ] && ! grep -qF "WARN head" "$W/out.log"; then ok "h
 echo "── the head cannot be read: three states, never folded into one ──"
 check_unread "dolt fails (rc 3, error on stderr)" fail falhou "Error 1105"
 check_unread "dolt fails AFTER printing a valid-looking hash (its stdout is not trusted)" fail-with-hash falhou "rc=3"
-RUN_ENV="RESEED_HEAD_READ_TIMEOUT_SECS=1" check_unread "dolt does not answer in time" hang falhou "timeout"
+RUN_ENV="RESEED_HEAD_READ_TIMEOUT_SECS=1" check_unread "dolt does not answer in time" hang falhou "não respondeu em 1s (timeout)"
 check_unread "only the header comes back (no main branch)" header-only vazio "só o cabeçalho"
 check_unread "nothing at all comes back" nothing vazio "sem nenhuma linha"
 check_unread "a row that is not a commit hash" garbage ilegivel "not-a-commit-hash"
