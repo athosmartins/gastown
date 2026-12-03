@@ -71,7 +71,14 @@ Canário: `pbh_protocolos_feed.js` (o passo node). Por quê: API pública atrás
 
 ## Medição de 3 dias
 
-Fica para a ga-ke5w2ie.21 (não cabe numa sessão). Critérios, contra a linha de base do 64 nos 3 dias anteriores:
+O runner entrou pela ga-ke5w2ie.21; o veredito dos 3 dias é a ga-ke5w2ie.28 (não cabe numa sessão).
+
+- **Ligar / reverter (no 64):** o arquivo `/Users/athos/shared/config/pbh_protocolos.runner` com a palavra `ssh16` liga; apagar o arquivo volta a rodar no 64 (vale na rodada seguinte, sem deploy). Na mão: `PBH_PROTOCOLOS_RUNNER=ssh16`.
+- **Falha remota** (ssh, node, saída vazia/truncada/sem a linha `run`): nada é ingerido, o motivo no store começa com `ssh16:`, sai um aviso por incidente; não há execução local no lugar.
+- **Medir:** `python3 scripts/pbh_protocolos_ssh16.py --relatorio --dias 3` no repo do WA (lê o store e `logs/pbh_protocolos_ssh16.jsonl`).
+- **Prova de 02/12 21:05** (1 página, store temporário): ok em 43 s pela LAN; tailnet passou com host key estrita; disco do 16 em 4,9 GB, abaixo do piso; linha de base do 64 degradada em 01/12 (14/19 ok) e 02/12 (11/22 ok).
+
+Critérios, contra a linha de base do 64 nos 3 dias anteriores:
 - **Frescor:** `python3 scripts/pbh_protocolos_coleta.py --check` sem alarme; `new_ids` por dia no mesmo patamar.
 - **Confiabilidade:** execuções OK ≥ 95% do agendado; falhas de ssh e do Chrome contadas à parte.
 - **Custo no 16:** duração por rodada, RAM/swap e disco livre antes e depois (piso 6 GB), reinícios do Chrome.
