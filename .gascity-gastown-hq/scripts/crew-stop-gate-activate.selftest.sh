@@ -71,6 +71,19 @@ t "alvo corrompido: os outros foram registrados mesmo assim" '[ "$(ours "$RIGS/w
 t "alvo corrompido: arquivo dele intacto" '[ "$(cat "$RIGS/wa/refinery/.claude/settings.json")" = "{\"hooks\": [" ]'
 echo '{"env":{"A":"1"}}' > "$RIGS/wa/refinery/.claude/settings.json"; bash "$ACT" >/dev/null 2>&1
 
+# --- 5b. escrita que falha: settings somente-leitura (chmod 444) e diretório que não aceita backup (chmod 555)
+mkdir -p "$SC/ro-file" "$SC/ro-dir"
+echo '{}' > "$SC/ro-file/settings.json"; chmod 444 "$SC/ro-file/settings.json"
+OUT="$(bash "$ACT" "$SC/ro-file/settings.json" 2>&1)"; RC=$?
+t "settings somente-leitura: FATAL «could not write», exit 1" '[ "$RC" -eq 1 ] && grep -q "FATAL: could not write" <<<"$OUT"'
+t "settings somente-leitura: original intacto e sem .new. sobrando" '[ "$(cat "$SC/ro-file/settings.json")" = "{}" ] && [ -z "$(ls "$SC"/ro-file/*.new.* 2>/dev/null)" ]'
+echo '{}' > "$SC/ro-dir/settings.json"; chmod 555 "$SC/ro-dir"
+OUT="$(bash "$ACT" "$SC/ro-dir/settings.json" 2>&1)"; RC=$?
+chmod 755 "$SC/ro-dir"
+t "diretório sem escrita (backup impossível): FATAL «could not back up», exit 1, original intacto" '[ "$RC" -eq 1 ] && grep -q "FATAL: could not back up" <<<"$OUT" && [ "$(cat "$SC/ro-dir/settings.json")" = "{}" ]'
+OUT="$(bash "$ACT" "$SC/nao-existe/settings.json" 2>&1)"; RC=$?
+t "alvo inexistente: FATAL e exit 1 (nunca «registrado»)" '[ "$RC" -eq 1 ] && grep -q "FATAL: settings.json not found" <<<"$OUT"'
+
 # --- 6. o COMANDO gerado, sob sh / bash / zsh
 CMD="$(jq -r '[.hooks.Stop[].hooks[] | select(.command|contains("crew-stop-gate"))][0].command' "$RIGS/wa/crew/oracle/.claude/settings.json")"
 LOG="$CITY/.gc/logs/crew-stop-gate.log"
