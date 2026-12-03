@@ -16,11 +16,16 @@ Caminho 2: lê o jsonl da sessão (id em `session.live_conversation_id` do bead 
 falas do Athos e as respostas a AskUserQuestion, e resume com claude headless (Haiku). Sem citação da bead NÃO chama o modelo.
 
 Estados (nunca colapsados): nota gravada · `contexto NAO extraido (<motivo>)` gravado (conversa ausente/ilegível/vazia/sem citação, ou resumo que
-falhou) — nunca um comentário vazio com cara de nota, e a soltura segue · nada gravado (exit 3: quem solta decide).
-Segredos: toda LINHA que casa token/senha/chave sai ANTES do modelo e de novo no texto final (heurística por linha: errar removendo).
-Idempotência: nota há menos de CTXNOTE_FRESH_SEC (6 h) → não grava outra («NAO extraido» não conta). Uma execução por bead (flock).
+falhou) — nunca um comentário vazio com cara de nota, e a soltura segue · nada gravado (exit 3: quem solta decide) · outra execução ainda monta a nota (exit 4).
+Segredos: toda LINHA que casa token/senha/chave sai ANTES do modelo e de novo no texto final; chave PEM (BEGIN…END) sai inteira, e a linha que vem depois de
+«senha:» sem valor também (heurística por linha/estado: errar removendo).
+Idempotência: NOTA VÁLIDA (marca + 3 blocos) há menos de CTXNOTE_FRESH_SEC (6 h) → não grava outra («NAO extraido» e comentário incompleto não contam).
+Uma execução por bead (flock).
 
-Saída: JSON {"bead","caminho":"crew|conversa|nao-extraido|ja-tem-nota|em-curso","gravado","motivo"}. Exit 0 = há nota na bead · 2 = uso · 3 = nada gravado.
+Saída: JSON {"bead","caminho":"crew|conversa|nao-extraido|ja-tem-nota|em-curso|erro|sem-trava","gravado","motivo","aviso"}.
+Exit 0 = HÁ nota na bead (crew / conversa / nao-extraido / ja-tem-nota; com --dry-run é 0 SEM gravar: imprime o texto) · 2 = uso · 3 = nada gravado por esta chamada (inclui erro inesperado) ·
+4 = em-curso: outra execução monta a nota agora, NÃO sei se vai haver nota — quem solta NÃO solta com 4, chama de novo depois.
+`aviso` (texto, vazio = nada a avisar): idempotência não verificada (comentários ilegíveis) ou nota sem data legível.
 Uso: crew-context-note.py <bead-id> <sessão> [--so-conversa] [--jsonl ARQ] [--store DIR] [--dry-run]
 """
 from __future__ import annotations
@@ -61,15 +66,21 @@ CITACOES_MAX = 40
 FALAS_MAX = 15
 PROMPT_MAX = 24000      # tamanho máximo do conteúdo que vai ao modelo
 LINHA_MAX = 4_000_000   # linha de jsonl maior que isto é pulada (contada)
-# mensagens que o pane recebe como «humanas» mas são injetadas por vigia/gate/skills — não são fala do Athos
+# prefixos CONHECIDOS de mensagens que o pane recebe como «humanas» mas são injetadas por vigia/gate/skills (heurística: prefixo novo passa por fala do Athos)
 MAQUINA_PREFIXOS = ("[vigia", "<", "[Request interrupted", "Gate FAIL", "Gate PASS", "[gc ", "[nudge", "[contexto-de-saida]")
 RESPONDIDA_RE = re.compile(r"questions? ha(?:ve|s) been answered|has answered your question", re.I)
 
 SEGREDO_RE = re.compile(
     r"sk-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9\-]{10,}"
     r"|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{30,}|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{5,}"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----|[Bb][Ee][Aa][Rr][Ee][Rr]\s+[A-Za-z0-9._~+/\-]{16,}"
-    r"|(?i:pass(?:word|wd)?|senha|secret|segredo|token|api[_\-]?key|apikey|authorization|credential|private[_\-]?key)\w*[\"']?\s*[:=]\s*[\"']?[^\s\"',;]{6,}")
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|[Bb][Ee][Aa][Rr][Ee][Rr]\s+[A-Za-z0-9._~+/\-]{16,}"
+    r"|(?i:pass(?:word|wd)?|senha|secret|segredo|token|api[_\-]?key|apikey|authorization|credential|private[_\-]?key|bw_session)\w*[\"']?\s*[:=]\s*[\"']?[^\s\"',;]{6,}"
+    r"|[A-Za-z][A-Za-z0-9+.\-]*://[^\s/:@]+:[^\s/@]+@"                                    # scheme://usuario:senha@host
+    r"|(?i:senha|password|passwd|segredo|secret|token)\s+(?:é|eh|is)\s+[\"']?(?=[^\s\"',;]*[0-9A-Z!-/:-@\[-`{-~])[^\s\"',;]{6,}")  # «a senha é X»: X com dígito/maiúscula/símbolo (palavra lisa = prosa)
+PEM_INI = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----")
+PEM_FIM = re.compile(r"-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----")
+# «"password":» / «token =» no fim da linha, valor na linha seguinte (JSON/YAML quebrado em várias linhas)
+SEM_VALOR_RE = re.compile(r"(?i:pass(?:word|wd)?|senha|secret|segredo|token|api[_\-]?key|apikey|authorization|credential|private[_\-]?key|bw_session)\w*[\"']?\s*[:=]\s*[\[{\"']?\s*$")
 LINHA_REMOVIDA = "[linha removida: padrão de segredo]"
 
 SCHEMA = json.dumps({
@@ -115,9 +126,23 @@ def rodar(cmd, timeout=30, entrada=None):
         return None, "", ""
 
 def redigir(texto: str):
-    """(texto sem as linhas de segredo, quantas linhas saíram). Heurística por linha; na dúvida, remove."""
+    """(texto sem as linhas de segredo, quantas linhas saíram). Heurística por linha + dois estados; na dúvida, remove:
+    chave PEM (da linha BEGIN até a END, ou até o fim do texto se a END não vem) e a linha que segue um «senha:» sem valor."""
     antes = texto.split("\n")
-    depois = [LINHA_REMOVIDA if SEGREDO_RE.search(l) else l for l in antes]
+    depois = []
+    em_pem = proxima = False
+    for l in antes:
+        if em_pem or PEM_INI.search(l):
+            depois.append(LINHA_REMOVIDA)
+            em_pem = not PEM_FIM.search(l)
+        elif proxima and not l.strip():
+            depois.append(l)
+        elif proxima or SEGREDO_RE.search(l) or PEM_FIM.search(l):
+            depois.append(LINHA_REMOVIDA)
+            proxima = False
+        else:
+            depois.append(l)
+            proxima = bool(SEM_VALOR_RE.search(l))
     return "\n".join(depois), sum(x != y for x, y in zip(antes, depois))
 
 def achar_store(bead: str, run=rodar, stores=None):
@@ -159,7 +184,8 @@ def blocos_do_texto(texto: str) -> dict:
     """{bloco: conteúdo} dos 3 blocos achados; só entra o que tem texto (3+ caracteres não-brancos)."""
     achados = []
     for chave, rot in BLOCOS:
-        m = re.search(r"^[#*\s-]*" + rot + r"[*\s]*:?[*\s]*$|^[#*\s-]*" + rot + r"[*\s]*:\s*(?=\S)", texto, re.I | re.M)
+        ini = r"^[#*\s-]*(?:\d+[.)]\s*)?" + rot + r"(?:\s*\([^)\n]{0,40}\))?"      # «1.» na frente e «(verbatim)» atrás são decoração
+        m = re.search(ini + r"[*\s]*:?[*\s]*$|" + ini + r"[*\s]*:\s*(?=\S)", texto, re.I | re.M)
         if m:
             achados.append((m.start(), m.end(), chave))
     achados.sort()
@@ -173,10 +199,17 @@ def blocos_do_texto(texto: str) -> dict:
 def nota_valida(texto: str) -> bool:
     return MARCA in texto and len(blocos_do_texto(texto)) == 3
 
+def nota_boa(c) -> bool:
+    """Comentário que É nota: marca + 3 blocos preenchidos, e não «NAO extraido». Marca citada ou nota com bloco faltando NÃO é nota."""
+    t = c.get("text") or ""
+    return nota_valida(t) and NAO_EXTRAIDO not in t
+
 def nota_recente(coms, agora_s: float) -> bool:
-    """Já há nota de verdade (marca, sem «NAO extraido») gravada há menos de FRESH_SEC."""
-    return any(MARCA in (c.get("text") or "") and NAO_EXTRAIDO not in (c.get("text") or "") and (epoch(c.get("created_at")) or 0) > agora_s - FRESH_SEC
-               for c in coms or [])
+    """Já há nota de verdade (nota_boa) gravada há menos de FRESH_SEC. Data ilegível = não vale como recente (o inerte é gravar outra, nunca dizer «há nota»)."""
+    return any(nota_boa(c) and (epoch(c.get("created_at")) or 0) > agora_s - FRESH_SEC for c in coms or [])
+
+def notas_sem_data(coms) -> int:
+    return sum(1 for c in coms or [] if nota_boa(c) and epoch(c.get("created_at")) is None)
 
 def pedido_a_crew(bead: str) -> str:
     # uma linha só: o nudge vira digitação no pane, e uma quebra de linha enviaria o pedido pela metade
@@ -302,7 +335,7 @@ def extrair(caminho: str, bead: str) -> dict:
                 continue
             try:
                 e = json.loads(bruta)
-            except ValueError:
+            except (ValueError, RecursionError):      # JSON aninhado demais estoura a pilha: é linha podre, não erro do script
                 podres += 1
                 continue
             if not isinstance(e, dict):
@@ -313,15 +346,21 @@ def extrair(caminho: str, bead: str) -> dict:
                 continue
             ts = str(e.get("timestamp") or "")
             for papel, texto in _textos(e, ask_ids):
+                # o prefixo de máquina se confere no texto ORIGINAL: a linha de segredo trocada por LINHA_REMOVIDA não pode transformar texto injetado em «fala do Athos»
+                if _hum(e) and papel == "user" and not texto.lstrip().startswith(MAQUINA_PREFIXOS):
+                    papel = "athos"
+                # Só o que pode chegar ao modelo e à nota é lido: fala do Athos, a própria sessão, o resumo de compactação e a resposta validada a
+                # AskUserQuestion. Saída de ferramenta nunca; texto injetado por máquina só é barrado quando o prefixo é conhecido (MAQUINA_PREFIXOS:
+                # heurística — mensagem de outro agente sem prefixo conhecido entra como «Athos»). Nem redijo o resto: o contador só conta o que pode chegar.
+                if papel not in ("athos", "assistant", "compactado", "resposta-ao-athos"):
+                    continue
                 limpo, n = redigir(texto)
                 removidas += n
-                if _hum(e) and papel == "user" and not limpo.lstrip().startswith(MAQUINA_PREFIXOS):
-                    papel = "athos"
+                if papel == "athos":
                     falas.append((ts, papel, limpo.strip()))
                 elif papel == "resposta-ao-athos":
                     falas.append((ts, "athos-resposta", limpo.strip()))
-                # saída de ferramenta e texto injetado por máquina NUNCA vão ao modelo: só Athos, a própria sessão falando e a resposta validada
-                i = limpo.find(bead) if papel in ("athos", "assistant", "compactado", "resposta-ao-athos") else -1
+                i = limpo.find(bead)
                 if i >= 0:
                     a, b = max(0, i - JANELA), min(len(limpo), i + len(bead) + JANELA)
                     citacoes.append((ts, papel, limpo[a:b].strip()))
@@ -393,7 +432,9 @@ def falas_verbatim(falas) -> list:
 
 def nota_resumida(bead, sess, conv, ex, resumo, nonce) -> str:
     verb = falas_verbatim(ex["falas"])
-    comb = (["Falas dele na conversa (verbatim; acima de %d caracteres, cortadas):" % FALA_MAX] + [f"- {v}" for v in verb]) if verb \
+    comb = (["Falas dele na CONVERSA INTEIRA, não só sobre esta bead (verbatim; acima de %d caracteres, cortadas). Podem ser de outro assunto: "
+             "o que ele combinou sobre OUTRA bead não vale para esta, e autorização não se herda — só conta como combinado desta o que também aparece "
+             "no resumo abaixo ou na bead:" % FALA_MAX] + [f"- {v}" for v in verb]) if verb \
         else ["Nenhuma fala dele achada na conversa."]
     comb += ["Resumo automático do combinado (NÃO verbatim: confira nas falas acima):"] + (
         [f"- {x}" for x in resumo["combinado"]] or ["- (o resumo não achou decisão dele sobre esta bead)"])
@@ -416,30 +457,41 @@ def nota_nao_extraida(bead, sess, motivo, nonce, falas=None) -> str:
     return "\n".join(linhas)
 
 def gravar(store, bead, texto, nonce, run=rodar):
-    """True só se o comentário está na bead na releitura (o rc do bd não basta: -q e saída truncada já esconderam falha aqui)."""
+    """(estado, motivo): «gravado» (o comentário está na releitura) · «nao-gravado» (li e não está) · «nao-sei» (a releitura falhou).
+    Reler SEMPRE, qualquer que seja o rc: timeout e rc≠0 do bd comment podem ter gravado (-q e saída truncada já esconderam falha aqui)."""
     rc, _, _ = run(["bd", "-C", store, "comment", bead, "--stdin"], timeout=60, entrada=texto)
-    if rc != 0:
-        log(f"bd comment FALHOU (rc={rc})")
-        return False
+    resp = "bd comment não respondeu em 60 s" if rc is None else (f"bd comment rc={rc}" if rc != 0 else "bd comment rc=0")
     coms = comentarios(store, bead, run)
-    if coms is None or not any(nonce in (c.get("text") or "") for c in coms):
-        log("bd comment respondeu rc=0, mas o comentário não aparece na releitura — não conto como gravado")
-        return False
-    return True
+    if coms is not None and any(nonce in (c.get("text") or "") for c in coms):
+        if rc != 0:
+            log(f"{resp}, mas o comentário está na bead na releitura — conto como gravado")
+        return "gravado", ""
+    if coms is None:
+        log(f"{resp} e a releitura dos comentários falhou — não sei se entrou")
+        return "nao-sei", f"não sei se o comentário entrou ({resp} e a releitura da bead falhou); chamar de novo pode duplicar a nota"
+    log(f"{resp} e o comentário não aparece na releitura — não conto como gravado")
+    return "nao-gravado", f"o comentário não foi gravado ({resp}; a releitura da bead não o mostra)"
 
 def principal(bead: str, sess: str, store=None, jsonl=None, so_conversa=False, dry=False, run=rodar) -> tuple[int, dict]:
-    res = {"bead": bead, "caminho": None, "gravado": False, "motivo": ""}
+    res = {"bead": bead, "caminho": None, "gravado": False, "motivo": "", "aviso": ""}
     if store is None:
         store, motivo = achar_store(bead, run)
         if store is None:
             res["motivo"] = f"bead sem store: {motivo}"
             log(f"{bead}: {res['motivo']} — nada gravado")
             return 3, res
+    # vazio → []: não há nota, segue; falhou/ilegível → None: NÃO sei se há nota — segue (o pior é uma nota a mais, nunca a falta dela) mas diz no log e no JSON
     coms = comentarios(store, bead, run)
-    if coms is not None and nota_recente(coms, agora()):
+    if coms is None:
+        res["aviso"] = "idempotência não verificada: não consegui ler os comentários da bead (pode haver nota anterior)"
+        log(f"{bead}: {res['aviso']}")
+    elif nota_recente(coms, agora()):
         res.update(caminho="ja-tem-nota", motivo="já há nota de contexto recente na bead")
         log(f"{bead}: {res['motivo']} — não gravo outra")
         return 0, res
+    elif notas_sem_data(coms):
+        res["aviso"] = f"{notas_sem_data(coms)} nota(s) na bead sem data legível não contaram como recentes"
+        log(f"{bead}: {res['aviso']}")
     nonce = hashlib.sha256(f"{bead}{sess}{agora()}".encode()).hexdigest()[:8]
     why1 = None
     if not so_conversa and not dry:
@@ -485,8 +537,9 @@ def principal(bead: str, sess: str, store=None, jsonl=None, so_conversa=False, d
         print(texto)
         res["motivo"] = res["motivo"] or "dry-run (nada gravado)"
         return 0, res
-    if not gravar(store, bead, texto, nonce, run):
-        res.update(gravado=False, motivo="o comentário não foi gravado (ver log)")
+    estado, why = gravar(store, bead, texto, nonce, run)
+    if estado != "gravado":
+        res.update(gravado=False, motivo=why)
         return 3, res
     res["gravado"] = True
     log(f"{bead}: nota gravada pelo caminho {res['caminho']}" + (f" ({res['motivo']})" if res["motivo"] else ""))
@@ -513,14 +566,21 @@ def main(argv=None) -> int:
         trava = open(STATE_DIR / f"{a.bead}.lock", "w")
         fcntl.flock(trava, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        log(f"{a.bead}: outra execução já está montando a nota — saio sem fazer nada")
-        print(json.dumps({"bead": a.bead, "caminho": "em-curso", "gravado": False, "motivo": "outra execução em curso"}))
-        return 0
+        # a outra execução ainda espera a crew (até 300 s) e o resumo (até 120 s): NÃO sei se vai haver nota — exit 4, nunca o 0 de «há nota»
+        log(f"{a.bead}: outra execução já está montando a nota — saio sem gravar (exit 4: ainda não sei se há nota)")
+        print(json.dumps({"bead": a.bead, "caminho": "em-curso", "gravado": False, "motivo": "outra execução monta a nota agora; chame de novo depois", "aviso": ""}))
+        return 4
     except OSError as err:
         # sem a trava não dá para garantir uma execução só por bead: o estado inerte é não gravar
         log(f"{a.bead}: não consegui criar a trava ({err}) — nada gravado")
+        print(json.dumps({"bead": a.bead, "caminho": "sem-trava", "gravado": False, "motivo": f"não consegui criar a trava ({err})", "aviso": ""}, ensure_ascii=False))
         return 3
-    rc, res = principal(a.bead, a.sessao, store=a.store, jsonl=a.jsonl, so_conversa=a.so_conversa, dry=a.dry_run)
+    try:
+        rc, res = principal(a.bead, a.sessao, store=a.store, jsonl=a.jsonl, so_conversa=a.so_conversa, dry=a.dry_run)
+    except Exception as err:      # contrato de exit 0/2/3/4: um traceback sairia com 1
+        log(f"{a.bead}: erro inesperado {type(err).__name__}: {err} — nada gravado por esta chamada")
+        print(json.dumps({"bead": a.bead, "caminho": "erro", "gravado": False, "motivo": f"erro inesperado: {type(err).__name__}: {err}", "aviso": ""}, ensure_ascii=False))
+        return 3
     print(json.dumps(res, ensure_ascii=False))
     return rc
 
