@@ -1,3 +1,7 @@
+# ga-ke5w2ie.23 (02/12): ESTA ORDER RODA NO MINI 64, não mais no nó Hetzner. O exec é scripts/mini64/testes-noturnos.sh, que roda o MESMO hetzner-nightly-tests.sh trocando o que era do nó por ambiente (lote local sob o perfil
+# Seatbelt do gate, teto de memória por vigia de RSS, 1 pista, estado próprio em .gc/mini64-noturnos); runbook: docs/runbooks/mini64/09-f1-testes-noturnos.md. O texto abaixo é o desenho do nó e segue valendo para os lotes, o
+# orçamento de tempo e os vereditos (onde diz «nó», leia «o 64»; as seções de helper de root e netns não se aplicam). Desligar sem deploy: criar $GC_CITY_PATH/.gc/mini64-testes-noturnos.off.
+#
 # ga-9p6pte: a bateria completa de testes do WhatsApp roda toda madrugada no nó Hetzner, sem rede de saída e sem segredos, e o Mayor recebe o relatório de manhã.
 #
 # ARMADILHA DO CRON (medida em 27/08, ver engine-window-reboot-noon.toml): o cron destes orders é avaliado em UTC, não na hora local. "Por volta
@@ -19,10 +23,10 @@
 # o script tem trava de instância única, então uma rodada que passe da hora não empilha com a seguinte.
 #
 # Conferir depois de um reload:  gc order show hetzner-nightly-tests          -> Source: .../packs/town-deltas/...
-#                                tail -3 $GC_CITY_PATH/.gc/logs/hetzner-nightly.jsonl   (um veredito por noite)
+#                                tail -3 $GC_CITY_PATH/.gc/mini64-noturnos/.gc/logs/hetzner-nightly.jsonl   (um veredito por noite; no 64 o estado fica em .gc/mini64-noturnos)
 [order]
-description = "Madrugada (02:00 local): pytest completo do WhatsApp no nó Hetzner, sem rede e sem segredos, com relatório ao Mayor (ga-9p6pte)"
+description = "Madrugada (02:00 local): pytest completo do WhatsApp no mini 64, sem rede e sem segredos, com relatório ao Mayor (ga-9p6pte, ga-ke5w2ie.23)"
 trigger = "cron"
 schedule = "0 5 * * *"
-exec = "bash $PACK_DIR/../../scripts/hetzner-nightly-tests.sh"
+exec = "bash $PACK_DIR/../../scripts/mini64/testes-noturnos.sh"
 timeout = "13800s"

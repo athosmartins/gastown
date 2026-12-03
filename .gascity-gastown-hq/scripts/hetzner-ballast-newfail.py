@@ -16,6 +16,8 @@ FONTES (`--fonte NOME`; sem o argumento é wa-suite; as fontes não dividem esta
 O QUE LÊ (wa-suite)
   `ssh <nó> cat ~/gt-remote/ballast/wa-suite.confirmed`: {"v": 1, "main": <ponta da rodada>, "items": {<id do teste>: {"from": <ponta antes>, "to": <ponta onde apareceu>, "seen": <ponta que confirmou>}}}.
   É o estado ATUAL (o id fica até o teste passar), então olhar menos vezes que a rodada não perde nada.
+MODO LOCAL (`--local`, só a fonte wa-suite; ga-ke5w2ie.23): lê $HB_LOCAL_DIR/wa-suite.confirmed (padrão <cidade>/.gc/mini64-noturnos/.gc, onde scripts/mini64/testes-noturnos-confirma.py grava na noite COMPLETA do 64) no lugar do ssh, e NÃO exige a bandeira do nó.
+  Os mesmos três estados: arquivo ausente = nada confirmado (rc 0); ilegível ou de forma errada = rc 3 e nada aberto. A bead, o label e o estado local são os do wa-suite do nó.
 O QUE FAZ
   Lista vazia e nenhuma bead nossa aberta → nada. Lista com impressão digital nova → abre a bead (bug, P2, labels origem:lastro-wa-suite e area:testes, SEM rota: quem triagem decide) ou, se a que abrimos
   segue aberta, a atualiza por comentário com a lista inteira. Bead que o dono fechou e uma lista DIFERENTE depois → abre outra (a MESMA lista com a bead fechada não reabre nada). Lista que zera → um comentário (não fecha: quem corrigiu fecha): wa-suite diz "corrigidas"; hq-mutants só diz o que o estado prova (alvos todos julgados por inteiro) ou, havendo alvo não reavaliado, que vazia NÃO prova que foram pegos. Mesma lista = nada.
@@ -36,7 +38,7 @@ ESTADO LOCAL
   <cidade>/.gc/hetzner-ballast/newfail.json (hq-mutants: newfail-hq-mutants.json; wa-mutants: newfail-wa-mutants.json): {"v": 1, "fp": <impressão digital da última lista avisada>, "bead": <id>, "n": <quantas>, "at": <quando, UTC>}. O do hq-mutants leva também "round": <rodada, inteiro >= 0; outra coisa = estado de forma errada, rc 3>.
   O "at" é o relógio do adiamento do wa-mutants (comentário no máximo a cada 6 h); sem "at" ou ilegível, o comentário sai na hora.
 AMBIENTE
-  GC_CITY_PATH · HETZNER_NODE_HOST (padrão hetzner-teste) · HB_SSH (padrão ssh) · HB_BD (padrão bd) · HB_WA_RIG (padrão /Users/athos/gt/whatsapp_automation) · HB_HQ_RIG (padrão a cidade) · HB_BD_TIMEOUT (segundos do `bd create` e do `bd list`; padrão 90, valor que não é número > 0 = 90). Saída: 0 ok · 3 recusado ou não consegui · 98 ssh fora.
+  GC_CITY_PATH · HETZNER_NODE_HOST (padrão hetzner-teste) · HB_SSH (padrão ssh) · HB_BD (padrão bd) · HB_WA_RIG (padrão /Users/athos/gt/whatsapp_automation) · HB_HQ_RIG (padrão a cidade) · HB_LOCAL_DIR (só com --local) · HB_BD_TIMEOUT (segundos do `bd create` e do `bd list`; padrão 90, valor que não é número > 0 = 90). Saída: 0 ok · 3 recusado ou não consegui · 98 ssh fora.
 """
 import calendar
 import hashlib
@@ -55,6 +57,8 @@ NODE = os.environ.get("HETZNER_NODE_HOST", "hetzner-teste")
 SSH = os.environ.get("HB_SSH", "ssh")
 BD = os.environ.get("HB_BD", "bd")
 OUTDIR = os.path.join(CITY, ".gc", "hetzner-ballast")
+LOCAL = "--local" in sys.argv[1:]   # ga-ke5w2ie.23: a lista vem do disco (noturna do 64), sem ssh e sem a bandeira do nó
+LOCAL_DIR = os.environ.get("HB_LOCAL_DIR") or os.path.join(CITY, ".gc", "mini64-noturnos", ".gc")
 
 
 def _bd_timeout():
@@ -90,6 +94,8 @@ def run(args, inp=None, timeout=90):
 
 def read_node():
     """('ok', itens, avaliação) | ('ausente', None, None) | ('ssh', None, None) | ('ilegivel', texto do motivo, None). avaliação = (quantos alvos o estado tem, [(alvo, por que não foi reavaliado)])."""
+    if LOCAL:
+        return read_local()
     r = run([SSH, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", NODE, REMOTE % F["arquivo"]], timeout=60)
     if r is None or r.returncode == 255:
         return "ssh", None, None
@@ -104,6 +110,23 @@ def read_node():
     items = F["items"](v)
     if items is None:
         return "ilegivel", "%s não tem a forma esperada (%s)" % (F["arquivo"], F["forma"]), None
+    return "ok", items, F["avalia"](v)
+
+
+def read_local():
+    """O mesmo contrato do read_node, lendo LOCAL_DIR/<arquivo> do disco (a noturna do 64 o grava): ('ok', itens, avaliação) | ('ausente', None, None) | ('ilegivel', motivo, None)."""
+    p = os.path.join(LOCAL_DIR, F["arquivo"])
+    # vazio (sem o arquivo: nenhuma noite COMPLETA gravou ainda) → 'ausente', nada confirmado, rc 0; falhou/ilegível (não abre, não é JSON, forma errada) → 'ilegivel', rc 3 e nada é aberto
+    if not os.path.exists(p):
+        return "ausente", None, None
+    try:
+        with open(p, encoding="utf-8") as f:
+            v = json.load(f)
+    except (OSError, ValueError, RecursionError) as e:
+        return "ilegivel", "%s ilegível (%s)" % (p, type(e).__name__), None
+    items = F["items"](v)
+    if items is None:
+        return "ilegivel", "%s não tem a forma esperada (%s)" % (p, F["forma"]), None
     return "ok", items, F["avalia"](v)
 
 
@@ -320,7 +343,7 @@ def render_wa(items):
     groups = {}
     for k, v in items.items():
         groups.setdefault((v.get("from"), v.get("to")), []).append(k)
-    out = ["Regressões CONFIRMADAS pelo lastro do nó (item wa-suite): %d teste(s) da suíte inteira do WA." % len(items), "",
+    out = ["Regressões CONFIRMADAS %s: %d teste(s) da suíte inteira do WA." % ("pela noturna do 64" if LOCAL else "pelo lastro do nó (item wa-suite)", len(items)), "",
            "Cada id reprovou numa rodada completa em que era NOVO (não reprovava na rodada completa anterior) e CONTINUOU reprovando na rodada completa seguinte: não é um tropeço de uma rodada só. "
            "O commit que quebrou está na faixa (de, até] de cada grupo; o `de` é a ponta da rodada que gerou a base ('?' = o nó não sabe). A lista é a ATUAL e a bead é atualizada quando ela muda; "
            "um id sai quando o teste passa.", ""]
@@ -328,7 +351,8 @@ def render_wa(items):
         out.append("FAIXA %s .. %s (%d)" % (short(frm), short(to), len(ids)))
         out.extend("  " + i for i in sorted(ids))
         out.append("")
-    out.append("Fonte: ~/gt-remote/ballast/wa-suite.confirmed no nó (hetzner-ballast-newfail.py, ga-r4lw72). Não é lead nem dado de cliente: só ids de teste.")
+    out.append("Fonte: %s. Não é lead nem dado de cliente: só ids de teste." % (".gc/mini64-noturnos/.gc/wa-suite.confirmed (testes-noturnos-confirma.py, hetzner-ballast-newfail.py --local, ga-ke5w2ie.23; rodada = noite COMPLETA do 64, '?' = 1ª noite, sem anterior)" if LOCAL
+                                                                                    else "~/gt-remote/ballast/wa-suite.confirmed no nó (hetzner-ballast-newfail.py, ga-r4lw72)"))
     return "\n".join(out)
 
 
@@ -516,12 +540,15 @@ def pick_source(argv):
     die(2, "uso: hetzner-ballast-newfail.py [--fonte %s]" % "|".join(sorted(FONTES)))
 
 
-F = dict(FONTES[pick_source(sys.argv[1:])])
+SRC = pick_source([a for a in sys.argv[1:] if a != "--local"])
+if LOCAL and SRC != "wa-suite":
+    die(2, "--local só vale para a fonte wa-suite (a única que a noturna do 64 alimenta)")
+F = dict(FONTES[SRC])
 F["estado"] = os.path.join(OUTDIR, F["estado"])
 
 
 def main():
-    if not os.path.exists(os.path.join(CITY, ".gc", "hetzner-node.on")):
+    if not LOCAL and not os.path.exists(os.path.join(CITY, ".gc", "hetzner-node.on")):
         say("PULADO: o nó está desligado (falta %s/.gc/hetzner-node.on)" % CITY)
         return 0
     st, items_or_why, aval = read_node()
@@ -530,7 +557,7 @@ def main():
     if st == "ilegivel":
         die(3, "%s: nada foi feito (isto NÃO quer dizer que não haja %s)" % (items_or_why, F["coisas"]))
     if st == "ausente":
-        say("o nó ainda não tem %s: nada confirmado" % F["arquivo"])
+        say("%s ainda não tem %s: nada confirmado" % ("a noturna do 64" if LOCAL else "o nó", F["arquivo"]))
         return 0
     items = todos = items_or_why   # `todos` = o estado do motor inteiro; `items` = o que a bead mostra (com o registro, só o pendente e a amostra)
     state, why = load_state()

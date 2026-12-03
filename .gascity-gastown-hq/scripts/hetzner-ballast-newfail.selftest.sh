@@ -606,10 +606,37 @@ print(json.dumps({"v": 1, "targets": {"lib/a.py": {"hash": "h", "total": 1, "ver
   check "newfail[eq]: o wa-suite também não ganha a chave round no estado" "nao" "$(has round newfail.json)"
 }
 
+g_local() {  # ga-ke5w2ie.23: --local lê a lista da noturna do 64 no disco, sem ssh e sem a bandeira do nó (que o ensaio de 09/12 apaga)
+  nl() { OUT=$(env GC_CITY_PATH="$CITY" HB_SSH="$W/ssh" HB_BD="$W/bd" HB_WA_RIG=/rig HB_HQ_RIG=/hq HETZNER_NODE_HOST=node "$PY" -I "$NF" "$@" 2>&1); RC=$?; }
+  LF() { echo "$CITY/.gc/mini64-noturnos/.gc/wa-suite.confirmed"; }
+  put() { mkdir -p "$(dirname "$(LF)")" && cp "$W/node.confirmed" "$(LF)"; }
+  nb() { wc -l < "$W/bd.calls" | tr -d ' '; }
+  newcity semflag; mkconf 3; put; nl --local
+  check "newfail[local]: sem a bandeira do nó e sem ssh abre UMA bead com a lista inteira, no texto da noturna do 64 e com a fonte local; o estado guarda o id" "0 0 1 1 1 1 wa-new1" \
+    "$RC $(wc -l < "$W/ssh.calls" | tr -d ' ') $(calls create bd.calls) $(grep -c 'pela noturna do 64: 3 teste' "$W/bd.stdin.1") $(grep -c 'tests/t002.py::t' "$W/bd.stdin.1") $(grep -c '^Fonte: .gc/mini64-noturnos' "$W/bd.stdin.1") $(state bead)"
+  nl --local
+  check "newfail[local]: a MESMA lista de novo → nada a fazer (só as 2 chamadas da abertura)" "0 1 2" "$RC $(printf '%s' "$OUT" | grep -c 'nada a fazer') $(nb)"
+  mkconf 4; put; nl --fonte wa-suite --local
+  check "newfail[local]: lista que muda (e a ordem --fonte wa-suite --local) → comentário na MESMA bead, sem outro create" "0 1 1" "$RC $(calls 'comment wa-new1 --stdin' bd.calls) $(calls create bd.calls)"
+  newcity semflag; nl --local
+  check "newfail[local]: nenhuma noite COMPLETA gravou o arquivo → rc 0, a mensagem nomeia a noturna do 64 e nada é aberto" "0 1 0" "$RC $(printf '%s' "$OUT" | grep -c 'a noturna do 64 ainda não tem') $(nb)"
+  newcity semflag; mkdir -p "$(dirname "$(LF)")"; echo 'garbage: isto nao e json' > "$(LF)"; nl --local
+  check "newfail[local]: arquivo que não é JSON → rc 3, nada aberto (erro não é «0 confirmadas»)" "3 0" "$RC $(nb)"
+  newcity semflag; mkdir -p "$(dirname "$(LF)")"; echo '{"v": 2, "items": {}}' > "$(LF)"; nl --local
+  check "newfail[local]: forma errada (v 2) → rc 3, nada aberto" "3 0" "$RC $(nb)"
+  newcity semflag; mkconf 1; put; chmod 000 "$(LF)"; nl --local; chmod 600 "$(LF)"
+  [ "$(id -u)" = 0 ] || check "newfail[local]: arquivo que não abre (modo 000) → rc 3, nada aberto" "3 0" "$RC $(nb)"
+  newcity semflag; mkdir -p "$(LF)"; nl --local
+  check "newfail[local]: pasta no lugar do arquivo → rc 3, nada aberto" "3 0" "$RC $(nb)"
+  newcity; mkconf 2; nl --local --fonte hq-mutants
+  check "newfail[local]: --local com outra fonte → rc 2 (só o wa-suite tem produtor local) e nada aberto" "2 0" "$RC $(nb)"
+}
+
 g_all
 g_hq
 g_eq
 g_wam
+g_local
 echo "── $((n - fails))/$n ok"
 if [ -n "${HNF_MUTANT:-}" ]; then echo "RESULT $fails/$n"; [ "$fails" = 0 ]; exit $?; fi
 
@@ -618,7 +645,7 @@ if [ -n "${HNF_MUTANT:-}" ]; then echo "RESULT $fails/$n"; [ "$fails" = 0 ]; exi
   echo "── controle negativo: cada mutante tem que reprovar a bateria ──"
   # DESCRIÇÃO@@ANTES@@DEPOIS — troca EXATAMENTE uma ocorrência numa cópia do script
   cat > "$T/mutants.txt" <<'MUT'
-a bandeira do nó é ignorada@@    if not os.path.exists(os.path.join(CITY, ".gc", "hetzner-node.on")):@@    if False:
+a bandeira do nó é ignorada@@    if not LOCAL and not os.path.exists(os.path.join(CITY, ".gc", "hetzner-node.on")):@@    if False:
 o corpo da bead corta a lista em 15@@        out.extend("  " + i for i in sorted(ids))@@        out.extend("  " + i for i in sorted(ids)[:15])
 leitura do nó que falha vira 'ausente' (zero confirmadas)@@        return "ilegivel", "o nó não leu %s (rc=%d)" % (F["arquivo"], r.returncode)@@        return "ausente", None
 JSON ruim do nó vira lista vazia@@        return "ilegivel", "%s não é JSON" % F["arquivo"]@@        return "ok", {}
