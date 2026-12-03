@@ -11,6 +11,7 @@ Programa ga-ke5w2ie, bead ga-ke5w2ie.23 (obra F1 do `09-hetzner.md`). A suíte c
 - **Provado em mundo falso, no nó Linux**: `scripts/mini64/testes-noturnos.selftest.sh` roda o driver, o `hetzner-nightly-tests.sh` REAL e o pytest + xdist de verdade, com `sandbox-exec`, `memory_pressure` e `sysctl` de mentira, em bash 5.2 e no 3.2.57 (o `/bin/bash` do macOS); `hetzner-ballast-newfail.selftest.sh` ganhou o grupo `[local]`. Mutantes: ver o comentário de entrega na bead.
 - **NÃO rodado num Mac**: o formato real de `memory_pressure` e `ps`, o `sandbox-exec` de verdade, a velocidade e o pico de memória. Por isso toda dúvida termina INERTE com o motivo no relatório (nunca num número padrão), e a 1ª noite real é a prova que falta.
 - **Não mudou**: `hetzner-nightly-tests.sh` (o selftest dele não está no espelho do nó: alterá-lo seria às cegas). O que era do nó vira ambiente no driver.
+- **Onde vale**: a troca do `exec` das duas orders vale no host que carregar o pack depois do merge (o gate o faz sozinho; quando o pack passa a rodar no 64 é calendário do Mayor). No mini de 16 GiB o lote nasce INERTE por construção (a reserva de 16 GiB não deixa sobrar um worker: `GTN-CAP: inerte memoria-insuficiente`, e-mail ao Mayor toda noite), o nightly do nó deixa de ser disparado por esta order e o `--local` não acha arquivo (nada confirmado, rc 0): sem bateria noturna nem regressão confirmada até o corte. Voltar atrás: «Voltar atrás» abaixo.
 
 ## Como funciona
 
@@ -23,6 +24,7 @@ order hetzner-wa-suite-newfail (30 min) → hetzner-ballast-newfail.py --local �
 - **Estado próprio** em `$CITY/.gc/mini64-noturnos/.gc/` (jsonl, relatórios, `last-complete.*`, trava, scratch do nightly): a linha de base da era do nó era do netns Linux e geraria centenas de falsas «novas». A 1ª noite do 64 é «primeira rodada». O scratch de cada lote nasce em `~/.cache/m64n` (caminho curto: soquete unix de teste tem teto de 104 caracteres no macOS e um caminho sob a cidade estoura).
 - **Confirmadas** (mesma regra do `wa-suite` do lastro): falha NOVA numa noite COMPLETA que continua na noite COMPLETA seguinte; flake de uma noite só nunca é avisado. A bead rolante, o label `origem:lastro-wa-suite` e o estado `newfail.json` são os de sempre.
 - **Só confirma com a comparação da noite «ok»** (campo `compare` da linha do jsonl) e a linha de base avançada nela: o nightly deixa a lista de novas VAZIA também quando a comparação é indisponível (a linha de base ilegível, por exemplo), e vazia aí é «não sei». Nesse caso o driver sai 3 com `WARN: as regressões confirmadas NÃO foram atualizadas: <motivo>` e não anda nada; a noite seguinte recalcula, mas as falhas novas daquela noite podem já estar na linha de base e não serão avisadas (o relatório do nightly traz «comparação INDISPONÍVEL»).
+- **Uma 2ª rodada no mesmo dia local não confirma nada** (`já foi processada: nada a fazer`, rc 0: o dia é a chave do arquivo). Se ela achar uma falha que a noite COMPLETA do dia não achou, o nightly já a põe na linha de base e ela nunca vira pendente nem confirmada (só o e-mail daquela rodada a lista). Vale também para a rodada à mão feita no mesmo dia local de uma noite automática.
 - Mac-only continua fora da rodada, como no nó (mesma suíte, comparável): o perfil do gate é `allow default` (barra rede, escrita fora do scratch e `launchctl`/`osascript`, nada mais) e esses testes tocam o macOS de verdade. Relaxar = `HETZNER_MAC_ONLY_LIST` apontando para uma lista vazia.
 
 ## O que cada lote prova
@@ -41,7 +43,7 @@ bash scripts/mini64/testes-noturnos.sh                          # a noite inteir
 tail -3 .gc/mini64-noturnos/.gc/logs/hetzner-nightly.jsonl      # um veredito por noite
 less .gc/mini64-noturnos/.gc/logs/hetzner-nightly/$(date +%F).md   # o relatório (também vai por e-mail ao Mayor)
 jq '{items,pending}' .gc/mini64-noturnos/.gc/wa-suite.confirmed # confirmadas e a espera da 2ª noite
-touch .gc/mini64-testes-noturnos.off                            # desliga sem deploy (a noite sai PULADO); apague para religar
+touch .gc/mini64-testes-noturnos.off                            # desliga sem deploy (a noite sai PULADO, sem linha no jsonl nem e-mail: o único rastro é a saída da order); apague para religar
 ```
 
 Voltar atrás: reverter as duas linhas `exec` das orders devolve a noite ao nó enquanto ele existir; o estado do 64 fica onde está.

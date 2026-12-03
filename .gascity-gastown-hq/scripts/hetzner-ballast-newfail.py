@@ -17,7 +17,7 @@ O QUE LÊ (wa-suite)
   `ssh <nó> cat ~/gt-remote/ballast/wa-suite.confirmed`: {"v": 1, "main": <ponta da rodada>, "items": {<id do teste>: {"from": <ponta antes>, "to": <ponta onde apareceu>, "seen": <ponta que confirmou>}}}.
   É o estado ATUAL (o id fica até o teste passar), então olhar menos vezes que a rodada não perde nada.
 MODO LOCAL (`--local`, só a fonte wa-suite; ga-ke5w2ie.23): lê $HB_LOCAL_DIR/wa-suite.confirmed (padrão <cidade>/.gc/mini64-noturnos/.gc, onde scripts/mini64/testes-noturnos-confirma.py grava na noite COMPLETA do 64) no lugar do ssh, e NÃO exige a bandeira do nó.
-  Os mesmos três estados: arquivo ausente = nada confirmado (rc 0); ilegível ou de forma errada = rc 3 e nada aberto. A bead, o label e o estado local são os do wa-suite do nó.
+  Os mesmos três estados: arquivo ausente (o open diz ENOENT) = nada confirmado (rc 0); qualquer outra falha de leitura (permissão, caminho que não alcanço, elo em loop), JSON ruim ou forma errada = rc 3 e nada aberto. A bead, o label e o estado local são os do wa-suite do nó.
 O QUE FAZ
   Lista vazia e nenhuma bead nossa aberta → nada. Lista com impressão digital nova → abre a bead (bug, P2, labels origem:lastro-wa-suite e area:testes, SEM rota: quem triagem decide) ou, se a que abrimos
   segue aberta, a atualiza por comentário com a lista inteira. Bead que o dono fechou e uma lista DIFERENTE depois → abre outra (a MESMA lista com a bead fechada não reabre nada). Lista que zera → um comentário (não fecha: quem corrigiu fecha): wa-suite diz "corrigidas"; hq-mutants só diz o que o estado prova (alvos todos julgados por inteiro) ou, havendo alvo não reavaliado, que vazia NÃO prova que foram pegos. Mesma lista = nada.
@@ -59,6 +59,7 @@ BD = os.environ.get("HB_BD", "bd")
 OUTDIR = os.path.join(CITY, ".gc", "hetzner-ballast")
 LOCAL = "--local" in sys.argv[1:]   # ga-ke5w2ie.23: a lista vem do disco (noturna do 64), sem ssh e sem a bandeira do nó
 LOCAL_DIR = os.environ.get("HB_LOCAL_DIR") or os.path.join(CITY, ".gc", "mini64-noturnos", ".gc")
+ORIGEM_WA = "pela noturna do 64" if LOCAL else "pelo lastro do nó (item wa-suite)"   # quem confirmou a lista, no texto da bead e no do comentário que zera
 
 
 def _bd_timeout():
@@ -116,12 +117,13 @@ def read_node():
 def read_local():
     """O mesmo contrato do read_node, lendo LOCAL_DIR/<arquivo> do disco (a noturna do 64 o grava): ('ok', itens, avaliação) | ('ausente', None, None) | ('ilegivel', motivo, None)."""
     p = os.path.join(LOCAL_DIR, F["arquivo"])
-    # vazio (sem o arquivo: nenhuma noite COMPLETA gravou ainda) → 'ausente', nada confirmado, rc 0; falhou/ilegível (não abre, não é JSON, forma errada) → 'ilegivel', rc 3 e nada é aberto
-    if not os.path.exists(p):
-        return "ausente", None, None
+    # vazio (o open diz ENOENT: nenhuma noite COMPLETA gravou ainda) → 'ausente', nada confirmado, rc 0; falhou/ilegível (qualquer outro erro do open: EACCES, ENOTDIR, ELOOP, EIO, pasta no lugar; não é JSON, forma errada) → 'ilegivel', rc 3 e nada é aberto
+    # (nada de os.path.exists: ele devolve False para QUALQUER falha do stat, e um arquivo que existe mas não alcanço virava «nenhuma noite gravou»)
     try:
         with open(p, encoding="utf-8") as f:
             v = json.load(f)
+    except FileNotFoundError:
+        return "ausente", None, None
     except (OSError, ValueError, RecursionError) as e:
         return "ilegivel", "%s ilegível (%s)" % (p, type(e).__name__), None
     items = F["items"](v)
@@ -132,12 +134,12 @@ def read_local():
 
 def load_state():
     """(estado, motivo). Sem o arquivo = {} (nunca avisamos); ilegível = None."""
-    # vazio (sem arquivo) → {}; falhou/ilegível (não abre, não é objeto JSON, campos de outro tipo) → None: recuso, avisar de novo sobre uma bead que já existe duplicaria
-    if not os.path.exists(F["estado"]):
-        return {}, ""
+    # vazio (o open diz ENOENT: sem arquivo) → {}; falhou/ilegível (outro erro do open, como ENOTDIR/EACCES/ELOOP; não é objeto JSON, campos de outro tipo) → None: recuso, avisar de novo sobre uma bead que já existe duplicaria
     try:
         with open(F["estado"], "r", encoding="utf-8") as f:
             v = json.load(f)
+    except FileNotFoundError:
+        return {}, ""
     except (OSError, ValueError, RecursionError) as e:
         return None, "%s ilegível (%s)" % (os.path.basename(F["estado"]), type(e).__name__)
     if not (isinstance(v, dict) and v.get("v") == 1 and (v.get("fp") is None or isinstance(v.get("fp"), str)) and (v.get("bead") is None or isinstance(v.get("bead"), str))
@@ -343,7 +345,7 @@ def render_wa(items):
     groups = {}
     for k, v in items.items():
         groups.setdefault((v.get("from"), v.get("to")), []).append(k)
-    out = ["Regressões CONFIRMADAS %s: %d teste(s) da suíte inteira do WA." % ("pela noturna do 64" if LOCAL else "pelo lastro do nó (item wa-suite)", len(items)), "",
+    out = ["Regressões CONFIRMADAS %s: %d teste(s) da suíte inteira do WA." % (ORIGEM_WA, len(items)), "",
            "Cada id reprovou numa rodada completa em que era NOVO (não reprovava na rodada completa anterior) e CONTINUOU reprovando na rodada completa seguinte: não é um tropeço de uma rodada só. "
            "O commit que quebrou está na faixa (de, até] de cada grupo; o `de` é a ponta da rodada que gerou a base ('?' = o nó não sabe). A lista é a ATUAL e a bead é atualizada quando ela muda; "
            "um id sai quando o teste passa.", ""]
@@ -519,7 +521,7 @@ ROTULO_MUTANTES = "teste:endurece-mutantes"
 FONTES = {
     "wa-suite": dict(arquivo="wa-suite.confirmed", estado="newfail.json", rig=os.environ.get("HB_WA_RIG", "/Users/athos/gt/whatsapp_automation"), rig_nome="WA", labels=("origem:lastro-wa-suite", "area:testes"),
                      tipo="bug", prio="2", titulo="wa-suite do lastro: %d regressão(ões) confirmada(s) no main", items=items_wa, forma="v 1, items {id: {from, to, seen}}", render=render_wa, coisas="regressões", gen="as",
-                     avalia=avalia_wa, zerou=lambda n, nao: "As regressões confirmadas pelo lastro do nó (item wa-suite) foram corrigidas: a lista atual está vazia. Quem corrigiu fecha esta bead."),
+                     avalia=avalia_wa, zerou=lambda n, nao: "As regressões confirmadas %s foram corrigidas: a lista atual está vazia. Quem corrigiu fecha esta bead." % ORIGEM_WA),
     "hq-mutants": dict(arquivo="hq-mutants.state.json", estado="newfail-hq-mutants.json", rig=os.environ.get("HB_HQ_RIG") or CITY, rig_nome="HQ", labels=("origem:lastro-hq-mutants", "area:testes", ROTULO_MUTANTES),
                        tipo="task", prio="3", titulo="hq-mutants do lastro: %d mutante(s) sobrevivente(s) confirmado(s) no main", items=items_hq, forma="v 1, targets {arquivo: {survivors: {id: {file, line, op, old, new}}}}", render=render_hq,
                        coisas="mutantes sobreviventes", gen="os",

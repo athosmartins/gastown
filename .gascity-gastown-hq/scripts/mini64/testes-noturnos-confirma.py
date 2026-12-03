@@ -8,9 +8,9 @@ REGRA (a do item wa-suite do lastro do nó, ga-r4lw72): falha NOVA numa noite CO
   Falha de uma noite só (flake) nunca é avisada. Noite que não foi COMPLETA (INERTE, FALHOU, PULADO) não chama este script: nada anda.
 ARQUIVO (um só, gravado de uma vez): wa-suite.confirmed = {"v":1,"main":<sha da última noite>,"day":<dia>,"items":{id:{from,to,seen}},"pending":{id:{from,to}}}. `v`, `main` e `items` são o formato que o
   hetzner-ballast-newfail.py (fonte wa-suite) já lê; `pending` (nova na noite anterior, ainda sem a 2ª) e `day` são daqui e ele ignora. from = sha da noite COMPLETA anterior ("?" na 1ª),
-  to = sha da noite em que o id apareceu, seen = sha da noite que confirmou. A mesma noite (--day igual ao do arquivo) não anda duas vezes: uma 2ª rodada no mesmo dia não confirma nada.
+  to = sha da noite em que o id apareceu, seen = sha da noite que confirmou. A mesma noite (--day igual ao do arquivo) não anda duas vezes: uma 2ª rodada no mesmo dia não confirma nada, e uma falha que só ela achou o nightly já pôs na linha de base: nunca vira pendente (só o e-mail daquela rodada a lista).
 TRÊS ESTADOS: lista de hoje ou de novas que não leio (não abre, linha que não é um id em JSON) NÃO é «nenhuma falha»: rc 3 e nada é gravado (senão uma leitura ruim apagaria o que está confirmado).
-  Arquivo anterior que existe e não leio (JSON ruim, forma errada, pasta no lugar) = rc 3, nunca sobrescrito. Sem o arquivo = 1ª noite.
+  Arquivo anterior que não leio (não abre por outro motivo que ENOENT: permissão, caminho que não alcanço, elo em loop, pasta no lugar; JSON ruim; forma errada) = rc 3, nunca sobrescrito. Só ENOENT = 1ª noite.
   O que este script NÃO sabe é se uma lista de novas VAZIA que li quer dizer «nenhuma nova» ou «não sei»: o nightly a deixa vazia nos dois casos (comparação ok sem novas, ou comparação indisponível, e aí a linha de base pode
   ter avançado). Quem garante é o chamador: o driver testes-noturnos.sh só o chama com a comparação da noite «ok» (campo compare do jsonl do nightly) e a linha de base avançada nela.
 USO: testes-noturnos-confirma.py ARQUIVO --day AAAA-MM-DD --sha SHA --cur FALHAS-DE-HOJE --new NOVAS-DE-HOJE   (as duas listas: um id em JSON por linha, as do hetzner-nightly-tests.sh; --new só vale de uma comparação «ok»)"""
@@ -36,12 +36,13 @@ def ids(path):
 
 
 def load(path):
-    """(estado, motivo). Sem o arquivo → ({}, ''): 1ª noite. Falhou/ilegível (não abre, não é JSON, forma errada) → (None, motivo): nunca sobrescrevo o que não li."""
-    if not os.path.exists(path):
-        return {}, ""
+    """(estado, motivo). Sem o arquivo (o open diz ENOENT) → ({}, ''): 1ª noite. Falhou/ilegível (não abre por outro motivo, não é JSON, forma errada) → (None, motivo): nunca sobrescrevo o que não li."""
+    # vazio (ENOENT) → 1ª noite; falhou (EACCES, ENOTDIR, ELOOP, EIO, pasta no lugar) → ilegível, nunca «1ª noite»: os.path.exists dá False em todos eles e o estado de ontem seria sobrescrito
     try:
         with open(path, encoding="utf-8") as f:
             v = json.load(f)
+    except FileNotFoundError:
+        return {}, ""
     except (OSError, ValueError, RecursionError) as e:
         return None, "%s ilegível (%s)" % (path, type(e).__name__)
     ok = isinstance(v, dict) and v.get("v") == 1 and isinstance(v.get("main"), str) and isinstance(v.get("day"), str)

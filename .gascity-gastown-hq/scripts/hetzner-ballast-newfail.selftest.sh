@@ -8,6 +8,8 @@
 #   lista nova = UMA bead (bug, P2, labels, corpo com a lista COMPLETA, também com 237 ids) e o estado guarda o id · mesma lista = nada · lista que muda = comentário na mesma bead · bead fechada pelo dono = abre outra ·
 #   bead que não consigo ler = não abre outra · lista que zera = um comentário (wa-suite "corrigidas"; hq-mutants nunca afirma "pegos" sem alvo julgado por inteiro) · estado local ilegível = rc 3 · `bd create` sem resposta certa (rc≠0, prazo estourado, sem id — com a bead NASCIDA ou não) = rc 3, estado
 #   intacto, e a volta seguinte LISTA o rig antes de abrir (acha a nossa → comenta, não duplica; não acha → abre; não consegue listar → rc 3 e nada feito) · só conta como nossa a bead com a label e não fechada.
+# [local] (ga-ke5w2ie.23, `--local`): lê o arquivo da noturna do 64 sem ssh e sem a bandeira do nó · arquivo ausente (ENOENT) = nada confirmado (rc 0) · que existe mas não abre (EACCES, ENOTDIR, ELOOP, pasta no lugar), JSON ruim, forma errada = rc 3 e nada aberto ·
+#   pasta do estado local que é um arquivo = rc 3 sem abrir bead (estado que não li não é «nunca avisei») · o texto da bead e o do comentário que zera falam da noturna do 64, não do lastro do nó.
 # REGISTRO DE EQUIVALENTES (ga-eszw2df, casos `newfail[eq]`): `# EQUIVALENT <id>…: <razão>` no selftest da família tira o id da bead e a conta diz quantos ficaram de fora · 1 em 10 declarados volta por rodada, com a razão, e SÓ numa bead que tem pendente (a rodada anda quando nasce bead NOVA) ·
 #   gramática estrita: prosa solta, id de 9/11 hex ou em maiúsculas, razão curta, `##` e comentário no fim de linha de código NÃO declaram · selftest que não leio (ausente, pasta, modo 000, absoluto, fora da árvore, symlink para fora, pasta irmã de mesmo prefixo, 4 MiB + 1) não declara nada e a bead diz que não leu ·
 #   tudo declarado = «Nada pede ação», sem afirmar «nenhum sobrevive» · `round` de outro tipo = rc 3 · wa-suite e wa-mutants não leem o registro nem ganham `round`.
@@ -628,6 +630,17 @@ g_local() {  # ga-ke5w2ie.23: --local lê a lista da noturna do 64 no disco, sem
   [ "$(id -u)" = 0 ] || check "newfail[local]: arquivo que não abre (modo 000) → rc 3, nada aberto" "3 0" "$RC $(nb)"
   newcity semflag; mkdir -p "$(LF)"; nl --local
   check "newfail[local]: pasta no lugar do arquivo → rc 3, nada aberto" "3 0" "$RC $(nb)"
+  # o arquivo pode EXISTIR e o stat falhar (gate r2): isso é «não consegui ler», nunca «ausente» (rc 0, nada confirmado)
+  newcity semflag; mkconf 1; put; chmod 000 "$(dirname "$(LF)")"; nl --local; chmod 755 "$(dirname "$(LF)")"
+  [ "$(id -u)" = 0 ] || check "newfail[local]: a pasta do arquivo sem permissão de busca (o stat dá EACCES) → rc 3, nada aberto" "3 0" "$RC $(nb)"
+  newcity semflag; mkdir -p "$CITY/.gc/mini64-noturnos"; : > "$CITY/.gc/mini64-noturnos/.gc"; nl --local
+  check "newfail[local]: a pasta de estado é um ARQUIVO (ENOTDIR, vale até como root) → rc 3, a mensagem diz ilegível, nada aberto" "3 0 1" "$RC $(nb) $(printf '%s' "$OUT" | grep -c 'ilegível')"
+  newcity semflag; mkdir -p "$(dirname "$(LF)")"; ln -s wa-suite.confirmed "$(LF)"; nl --local
+  check "newfail[local]: o arquivo é um elo para ele mesmo (ELOOP) → rc 3, nada aberto" "3 0" "$RC $(nb)"
+  newcity semflag; mkconf 2; put; nl --local; echo '{"v": 1, "main": "c", "items": {}}' > "$W/node.confirmed"; put; nl --local
+  check "newfail[local]: lista que ZERA → o comentário 'corrigidas' fala da noturna do 64, não do lastro do nó" "0 1 1 0" "$RC $(grep -c 'foram corrigidas' "$W/bd.stdin.2") $(grep -c 'pela noturna do 64' "$W/bd.stdin.2") $(grep -c 'lastro do nó' "$W/bd.stdin.2")"
+  newcity semflag; mkconf 2; put; : > "$CITY/.gc/hetzner-ballast"; nl --local
+  check "newfail[local]: a pasta do estado local é um ARQUIVO (o stat do newfail.json dá ENOTDIR) → rc 3 e NADA aberto: estado que não li não é «nunca avisei»" "3 0" "$RC $(nb)"
   newcity; mkconf 2; nl --local --fonte hq-mutants
   check "newfail[local]: --local com outra fonte → rc 2 (só o wa-suite tem produtor local) e nada aberto" "2 0" "$RC $(nb)"
 }
@@ -646,6 +659,13 @@ if [ -n "${HNF_MUTANT:-}" ]; then echo "RESULT $fails/$n"; [ "$fails" = 0 ]; exi
   # DESCRIÇÃO@@ANTES@@DEPOIS — troca EXATAMENTE uma ocorrência numa cópia do script
   cat > "$T/mutants.txt" <<'MUT'
 a bandeira do nó é ignorada@@    if not LOCAL and not os.path.exists(os.path.join(CITY, ".gc", "hetzner-node.on")):@@    if False:
+a leitura local que não abre (stat falho: EACCES, ENOTDIR, ELOOP) vira «ausente»: zero confirmadas, rc 0@@    except FileNotFoundError:
+        return "ausente", None, None@@    except OSError:
+        return "ausente", None, None
+o estado local que não abre (ENOTDIR, EACCES, ELOOP) vira «nunca avisei» (abriria bead duplicada)@@    except FileNotFoundError:
+        return {}, ""@@    except OSError:
+        return {}, ""
+o comentário que zera diz «lastro do nó» também na fonte local@@foram corrigidas: a lista atual está vazia. Quem corrigiu fecha esta bead." % ORIGEM_WA),@@foram corrigidas: a lista atual está vazia. Quem corrigiu fecha esta bead." % "pelo lastro do nó (item wa-suite)"),
 o corpo da bead corta a lista em 15@@        out.extend("  " + i for i in sorted(ids))@@        out.extend("  " + i for i in sorted(ids)[:15])
 leitura do nó que falha vira 'ausente' (zero confirmadas)@@        return "ilegivel", "o nó não leu %s (rc=%d)" % (F["arquivo"], r.returncode)@@        return "ausente", None
 JSON ruim do nó vira lista vazia@@        return "ilegivel", "%s não é JSON" % F["arquivo"]@@        return "ok", {}

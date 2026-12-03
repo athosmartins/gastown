@@ -19,7 +19,7 @@ CITY="${GC_CITY_PATH:-$(cd "$HERE/../.." && pwd)}"
 STATE="${T64_STATE_CITY:-$CITY/.gc/mini64-noturnos}"
 OFF="$CITY/.gc/mini64-testes-noturnos.off"
 say() { printf '%s mini64-noturnos: %s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "$*"; }
-if [ -e "$OFF" ]; then say "PULADO: $OFF existe (chave de desligar)"; exit 0; fi
+if [ -e "$OFF" ] || [ -L "$OFF" ]; then say "PULADO: $OFF existe (chave de desligar)"; exit 0; fi   # -e segue o elo: um elo solto também é a chave posta (-L)
 RUNDIR="$STATE/.gc/run"; LOGDIR="$STATE/.gc/logs/hetzner-nightly"; OUTF="$RUNDIR/ultima-noite.out"
 mkdir -p "$RUNDIR" && : > "$RUNDIR/rsync-filter.vazio" && printf 'import sys\nsys.exit(0)\n' > "$RUNDIR/pii-scan.nulo.py" || { say "FALHOU: não preparei $RUNDIR"; exit 1; }
 export MBP_CITY="$STATE" HZN_RUN="$HERE/testes-noturnos-run.py" HZN_SSH=true HZN_NODE_HOST=mini64 HZN_LANES=1 \

@@ -69,6 +69,17 @@ def sh(cmd, timeout=30, env=None, cwd=None):
     return r.stdout if r.returncode == 0 else None
 
 
+def seen(p):
+    """True (há algo no caminho) | False (o stat diz ENOENT: nada) | None (não consegui ver: ELOOP, ENOTDIR, EACCES, EIO). os.path.exists dá False nos quatro: «não vi» virava «não há»."""
+    try:
+        os.stat(p)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    return True
+
+
 def resources():
     """((total_mb, livre_pct, ncpu), None) | (None, motivo). Só lê: memory_pressure sem argumentos imprime e sai, nunca gera pressão."""
     mp = sh([E.get("T64_MEMORY_PRESSURE", "memory_pressure")])
@@ -97,10 +108,15 @@ def canary(prof, scratch, py, env):
         return "inerte", "sandbox-exec-ausente (%s)" % SBX
     sh(sb + ["/usr/bin/touch", inside])
     sh(sb + ["/usr/bin/touch", outside])
-    wrote_in, wrote_out = os.path.exists(inside), os.path.exists(outside)
+    # vazio (ENOENT: o touch não criou nada) → False; falhou (o stat não respondeu) → None → inerte: nunca «não vazou», que a prova de isolamento leria como barrado
+    wrote_in, wrote_out = seen(inside), seen(outside)
     for p in (inside, outside):
-        if os.path.exists(p):
+        try:
             os.unlink(p)
+        except OSError:   # nada nasceu (o esperado fora do scratch) ou não deu para apagar: o scratch inteiro some no fim, e o que vazou o veredito abaixo já nomeia
+            pass
+    if wrote_in is None or wrote_out is None:
+        return "inerte", "nao consegui ver o resultado do touch da sonda (o stat de %s falhou)" % (inside if wrote_in is None else outside)
     if wrote_out:
         return "nao-isolado", "escrita fora do scratch passou (%s)" % outside
     if not wrote_in:
@@ -171,8 +187,9 @@ def child_env(scratch, workers):
 def wipe(path):
     sh(["chmod", "-R", "u+rwx", path])   # um teste que trancou uma pasta (modo 000) travaria o rmtree
     shutil.rmtree(path, ignore_errors=True)
-    if os.path.exists(path):
-        say("GTN-RUN: AVISO: nao consegui apagar o scratch %s" % path)
+    # vazio (ENOENT: sumiu) → nada a dizer; ainda lá ou o stat não respondeu → AVISO
+    if seen(path) is not False:
+        say("GTN-RUN: AVISO: nao consegui apagar (ou ver se apaguei) o scratch %s" % path)
 
 
 def interpreter():
@@ -224,7 +241,7 @@ def run(tree, pargs, prazo, t0):
         rc, _ = supervise([sys.executable, "-c", "import time; b = b'x' * (96 << 20); time.sleep(30)"], env, None, 32 * 1024, 20)
         if rc != 137:
             stop("GTN-CAP: inerte vigia-sem-prova (um filho de 96M sob teto de 32M terminou com rc=%d em vez de 137: o teto de memoria nao esta sendo cobrado)" % rc)
-        say("GTN-CAP: MemoryMax=%dM MemorySwapMax=0 workers=%d (mac: vigia de RSS do grupo do pytest, provado agora; memory_pressure %d%% livre de %dM = %dM, reserva=%dM base=%dM por-worker=%dM cpus=%d)"
+        say("GTN-CAP: MemoryMax=%dM MemorySwapMax=0 workers=%d (mac: vigia de RSS do grupo do pytest, provado agora; swap do sistema NAO limitado; memory_pressure %d%% livre de %dM = %dM, reserva=%dM base=%dM por-worker=%dM cpus=%d)"
             % (ceil, workers, pct, total, avail, k["T64_RESERVE_MB"], k["T64_BASE_MB"], k["T64_PERWORKER_MB"], ncpu))
         a = list(pargs)
         for i in range(len(a) - 1):

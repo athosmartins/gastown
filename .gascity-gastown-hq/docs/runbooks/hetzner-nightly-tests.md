@@ -9,7 +9,7 @@
 ## O que roda e quando
 Todo dia às 02:00 local (`0 5 * * *`: o cron dos orders é em UTC) o order `hetzner-nightly-tests` (`packs/town-deltas/orders/`) chama `scripts/hetzner-nightly-tests.sh`:
 `git archive origin/main` do WA → scratch → `mbp-run.sh --host linux` com `HETZNER_ISOLATE=1` (mesmo filtro de dados, `node_guard`, slot e supervisão do gate) → **lotes** de arquivos de `tests/`, cada um num `pytest -n auto` NOVO **dentro do netns sem rede** e de um **teto de memória** (seções abaixo) → relatório agregado ao Mayor.
-Só roda no nó (`hetzner-teste`, aarch64, 16 núcleos): nunca cai no MBP nem no mini.
+Só rodava no nó (`hetzner-teste`, aarch64, 16 núcleos): nunca caía no MBP nem no mini. **Desde ga-ke5w2ie.23 o order roda no mini 64**: o `exec` é `scripts/mini64/testes-noturnos.sh`, o MESMO script com o que era do nó trocado por ambiente, e o estado (jsonl, relatórios, `last-complete.*`, trava) mora em `$CITY/.gc/mini64-noturnos/.gc/` em vez de `$CITY/.gc/`: troque esse prefixo em todos os caminhos deste doc e leia «o nó» como «o 64» (as seções de helper de root e netns não se aplicam lá). Runbook do 64: `mini64/09-f1-testes-noturnos.md`.
 
 Por que o isolamento é obrigatório: em 04/10 um teste de branch antiga mandou um e-mail de verdade. O `runner` não tem root, o AppArmor barra userns sem privilégio e `systemd-run --user -p PrivateNetwork=yes` volta rc 0 **sem isolar** (medido). Só root consegue cortar a saída; por isso existe o helper abaixo.
 
@@ -131,7 +131,7 @@ A correção de fato é de uma linha no `conftest.py` do WA (tratar `stdout` que
 ## Operação
 ```bash
 gc order show hetzner-nightly-tests                       # Source tem de ser .../packs/town-deltas/orders/...
-tail -3 $CITY/.gc/logs/hetzner-nightly.jsonl              # um veredito por noite
+tail -3 $CITY/.gc/logs/hetzner-nightly.jsonl              # um veredito por noite (no 64: $CITY/.gc/mini64-noturnos/.gc/logs/hetzner-nightly.jsonl)
 gc order run hetzner-nightly-tests                        # rodar agora (precisa do helper instalado, senão INERTE)
 # desligar: acrescente "hetzner-nightly-tests" à lista `skip` de `[orders]` no city.toml (ou apague a bandeira $CITY/.gc/hetzner-node.on: a noite vira PULADO, sem e-mail)
 # (ga-84gkpab.1 desligou-o em 15/11 até o redesenho em lotes; o aceite de ga-84gkpab é uma noite verde no jsonl e tirar o nome da lista `skip` no mesmo deploy)

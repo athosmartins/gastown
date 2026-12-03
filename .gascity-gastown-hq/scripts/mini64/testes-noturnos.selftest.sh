@@ -5,10 +5,10 @@
 #   Casos · Requisito · Variáveis
 #
 # CASOS: (R) o lote: roda sob o perfil do gate com a prova GTN-ISO/GTN-CAP/GTN-PEAK, env limpo, árvore copiada (o teste escreve no scratch, nunca na árvore), `-n auto` vira o nº de workers, scratch apagado; NÃO roda (rc 97, pytest nem
-#   começa) com memória ilegível/insuficiente, constante ruim, sandbox ausente/quebrado/que deixa escrever fora, sonda que vazou ou não provou, perfil sem o deny de rede ou com 2 permissões de escrita, guard ausente, ps cego,
-#   python sem pytest, uso errado; teto de RSS mata (137) e o pytest morre, prazo (124), SIGTERM (143) sem deixar pytest órfão nem scratch · (P) a sonda de rede classifica EPERM/conectou/recusou/sem rota · (C) as regressões confirmadas:
-#   3 noites, flake descartado, mesma noite não anda, lista ou arquivo ilegível = rc 3 sem gravar · (D) o driver com o hetzner-nightly-tests.sh REAL, 3 noites: linha de base própria (a do nó nunca é lida), mac-only fora, arquivo
-#   que o nó reteria (3 CPFs, montado aqui para este arquivo não ser retido pelo espelho) RODA, confirmadas gravadas, chave de desligar · (D2) o que NÃO é «ok» não confirma: comparação indisponível (linha de base ilegível), linha do jsonl
+#   começa) com memória ilegível/insuficiente, constante ruim, sandbox ausente/quebrado/que deixa escrever fora/que deixa um elo em loop no caminho da sonda (o stat não responde: «não sei» não é «não vazou»), sonda que vazou ou não provou, perfil sem o deny de rede ou com 2 permissões de escrita, guard ausente, ps cego,
+#   python sem pytest, uso errado; teto de RSS mata (137) e o pytest morre, prazo (124), SIGTERM (143) sem deixar pytest órfão nem scratch · (P) a sonda de rede classifica EPERM/conectou/recusou/sem rota · (S) o stat de três estados do runner (há algo / ENOENT / não consegui ver: ENOTDIR, ELOOP) e o aviso do wipe · (C) as regressões confirmadas:
+#   3 noites, flake descartado, mesma noite não anda, lista ou arquivo ilegível (inclusive um elo para ele mesmo: ELOOP) = rc 3 sem gravar · (D) o driver com o hetzner-nightly-tests.sh REAL, 3 noites: linha de base própria (a do nó nunca é lida), mac-only fora, arquivo
+#   que o nó reteria (3 CPFs, montado aqui para este arquivo não ser retido pelo espelho) RODA, confirmadas gravadas, chave de desligar (arquivo ou elo solto) · (D2) o que NÃO é «ok» não confirma: comparação indisponível (linha de base ilegível), linha do jsonl
 #   anterior à rodada ou ilegível, T0 vazio (o date do driver falhou), linha de base que não avançou, last-complete.meta ausente ou sem sha → rc 3, WARN com o motivo e as confirmadas (nem o dia) não andam; a noite seguinte, já com a comparação ok, volta a confirmar.
 # REQUISITO: um python com pytest, pytest-xdist e pytest-timeout (GTN_PYTHON; padrão o venv do WA). Sem ele sai 3 ("NÃO RODOU"), nunca 0. T64_UNDER_RUN/CNF/DRV apontam para a cópia a testar (bateria de mutantes).
 set -u
@@ -27,12 +27,13 @@ has() { grep -q -E -- "$2" "$1"; }
 B="$T/bin"; mkdir -p "$B" "$T/run" "$T/home" "$T/blind"
 cat > "$B/sandbox-exec" <<'EOF'
 #!/bin/sh
-# `sandbox-exec -p PERFIL cmd...`: só emula a regra de escrita do perfil para o touch da sonda; o resto executa direto. T64T_SBX=leaky deixa escrever fora, =broken barra tudo
+# `sandbox-exec -p PERFIL cmd...`: só emula a regra de escrita do perfil para o touch da sonda; o resto executa direto. T64T_SBX=leaky deixa escrever fora, =broken barra tudo,
+# =loop deixa no caminho de FORA um elo para ele mesmo (o stat dá ELOOP: «não sei se escreveu») e =loopin o mesmo no de DENTRO
 prof=$2; shift 2
 if [ "$1" = /usr/bin/touch ]; then
   sub=$(printf '%s\n' "$prof" | sed -n 's/^(allow file-write\* (subpath "\([^"]*\)").*/\1/p')
   case "${T64T_SBX:-ok}" in leaky) exec "$@" ;; broken) exit 1 ;; esac
-  case "$2" in "$sub"/*) exec "$@" ;; *) exit 1 ;; esac
+  case "$2" in "$sub"/*) [ "${T64T_SBX:-ok}" = loopin ] && exec ln -s "$2" "$2"; exec "$@" ;; *) [ "${T64T_SBX:-ok}" = loop ] && ln -s "$2" "$2"; exit 1 ;; esac
 fi
 exec "$@"
 EOF
@@ -88,7 +89,7 @@ nr() { local d=$1 re=$2; shift 2; rm -f "$FLAG"; run "$@"; ck "NÃO roda: $d (rc
 # ---- (R) o lote
 rm -f "$FLAG"; run T64T_X=1
 ck "lote: roda (rc 1 = o teste que falha), ISO e CAP nas 2 primeiras linhas, GTN-FAIL do plugin, pico, scratch apagado, pytest rodou" \
-  eval '[ "$RC" = 1 ] && head -n 1 "$T/out" | grep -q "^GTN-ISO: isolado" && sed -n 2p "$T/out" | grep -q -E "^GTN-CAP: MemoryMax=[0-9]+M MemorySwapMax=0 workers=2 " && has "$T/out" "^GTN-FAIL: \"tests/test_a.py::test_falha\"" && has "$T/out" "^GTN-PEAK: rss_max=[0-9]+M teto=[0-9]+M rc=1$" && clean && [ -e "$FLAG" ]'
+  eval '[ "$RC" = 1 ] && head -n 1 "$T/out" | grep -q "^GTN-ISO: isolado" && sed -n 2p "$T/out" | grep -q -E "^GTN-CAP: MemoryMax=[0-9]+M MemorySwapMax=0 workers=2 .*swap do sistema NAO limitado" && has "$T/out" "^GTN-FAIL: \"tests/test_a.py::test_falha\"" && has "$T/out" "^GTN-PEAK: rss_max=[0-9]+M teto=[0-9]+M rc=1$" && clean && [ -e "$FLAG" ]'
 FILES=tests/test_env.py run T64T_X=1
 ck "lote: env limpo (sem SECRET_FAKE, HOME e TMPDIR no scratch), \`-n auto\` virou 2 workers, e o teste que escreve escreve na CÓPIA da árvore (rc 0)" eval '[ "$RC" = 0 ] && [ ! -e "$TREE/side.txt" ] && clean'
 nr "memory_pressure responde lixo" 'GTN-CAP: inerte memoria-ilegivel' T64T_MP=garbage
@@ -99,6 +100,9 @@ nr "constante ilegível (T64_BASE_MB=abc)" 'GTN-CAP: inerte constante-invalida \
 nr "sandbox-exec ausente" 'GTN-ISO: inerte sandbox-exec-ausente' T64_SANDBOX_EXEC=/nao/existe
 nr "sandbox que nem deixa escrever dentro" 'GTN-ISO: inerte escrita no scratch barrada' T64T_SBX=broken
 nr "sandbox que DEIXA escrever fora do scratch = vazamento" 'GTN-ISO: nao-isolado escrita fora do scratch passou' T64T_SBX=leaky
+nr "sandbox que deixa um elo para ele mesmo no caminho de FORA (o stat dá ELOOP: não sei se vazou, e não é «não vazou»)" 'GTN-ISO: inerte nao consegui ver o resultado do touch da sonda \(o stat de .*/\.t64-probe-out\.[0-9]+ falhou' T64T_SBX=loop
+nr "o mesmo no caminho de DENTRO (a escrita que devia passar não pôde ser vista)" 'GTN-ISO: inerte nao consegui ver o resultado do touch da sonda \(o stat de .*/\.probe-in falhou' T64T_SBX=loopin
+rm -f "$T"/run/.t64-probe-out.*   # o elo que um runner com defeito deixaria não derruba (por «scratch sujo») os casos seguintes
 probe "leak tcp:1.1.1.1:53"; nr "sonda: conectou para fora" 'GTN-ISO: nao-isolado tcp:1.1.1.1:53' T64T_X=1
 probe "unproven tcp:1.1.1.1=ENETUNREACH"; nr "sonda: falhou por outro errno (sem rota), não provou nada" 'GTN-ISO: inerte sonda sem veredito' T64T_X=1
 probe "lixo"; nr "sonda: veredito que não conheço" 'GTN-ISO: inerte sonda sem veredito' T64T_X=1
@@ -153,6 +157,21 @@ for c in "eperm:isolated 4" "create-eperm:isolated 4" "open:leak tcp:1.1.1.1:53 
   ck "sonda de rede (${c%%:*}) → GTN-PROBE: ${c#*:}" probe_is "${c%%:*}" "${c#*:}"
 done
 
+# ---- (S) o stat de três estados do runner: há algo · ENOENT (vazio) · «não consegui ver» (ENOTDIR, ELOOP; vale até como root); e o wipe avisa quando não consegue ver se apagou
+cat > "$T/seen.py" <<'EOF'
+import contextlib, importlib.util, io, os, sys
+m = importlib.util.module_from_spec(importlib.util.spec_from_file_location("runner", sys.argv[1]))
+m.__spec__.loader.exec_module(m)
+d = sys.argv[2]
+open(d + "/arq", "w").close(); os.symlink(d + "/elo", d + "/elo")
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    m.wipe(d + "/arq/x")
+print([m.seen(d + p) for p in ("/arq", "/nada", "/arq/x", "/elo", "/elo/x")], "AVISO" in buf.getvalue())
+EOF
+mkdir "$T/s"
+ck "runner: seen() separa «há algo», ENOENT e «não consegui ver» (ENOTDIR, ELOOP), e o wipe avisa quando não vê se apagou" test "$("$P3" -I -B "$T/seen.py" "$RUN" "$T/s" 2>&1)" = "[True, False, None, None, None] True"
+
 # ---- (C) as regressões confirmadas, noite a noite (a lista de um id em JSON por linha, como as do nightly)
 CF="$T/cf/wa-suite.confirmed"; mkdir -p "$T/cf"
 night() { printf '%s' "$3" | tr ' ' '\n' | sed '/^$/d; s/.*/"&"/' > "$T/cf/cur"; printf '%s' "$4" | tr ' ' '\n' | sed '/^$/d; s/.*/"&"/' > "$T/cf/new"; "$P3" -I "$CNF" "$CF" --day "$1" --sha "$2" --cur "$T/cf/cur" --new "$T/cf/new" > "$T/out" 2>&1; RC=$?; }
@@ -179,6 +198,8 @@ for bad in 'garbage: isto nao e json' '{"v":2}' '{"v":1,"main":"x","day":"d","it
 done
 "$P3" -I "$CNF" "$CF" --day 2026-12-07 --sha eee --cur /nao/existe --new "$T/cf/new" > "$T/out" 2>&1; RC=$?
 ck "confirma: lista de hoje que nem existe (/nao/existe) → rc 3 e o arquivo NÃO muda" eval '[ "$RC" = 3 ] && cmp -s "$CF" "$T/cf/antes"'
+rm -f "$CF"; ln -s wa-suite.confirmed "$CF"; night 2026-12-09 ggg "a" ""
+ck "confirma: o arquivo é um elo para ele mesmo (ELOOP: não sei se há um) → rc 3, a mensagem diz ilegível e o elo continua lá (não é «1ª noite»)" eval '[ "$RC" = 3 ] && has "$T/out" "ilegível" && [ -L "$CF" ]'
 rm -f "$CF"; mkdir -p "$CF"; night 2026-12-09 ggg "a" ""
 ck "confirma: pasta no lugar do arquivo → rc 3" test "$RC" = 3
 rmdir "$CF"
@@ -242,6 +263,8 @@ for h in "ausente:rm -f $BL.meta" "só com o dia:date +%Y-%m-%d > $BL.meta"; do 
 done
 : > "$CITY/.gc/mini64-testes-noturnos.off"; N0=$(wc -l < "$J" | tr -d ' '); env GC_CITY_PATH="$CITY" bash "$DRV" > "$T/dout" 2>&1; DRC=$?
 ck "driver: com a chave .off a noite sai PULADO (rc 0) sem rodar nada (o jsonl não ganha linha)" eval '[ "$DRC" = 0 ] && has "$T/dout" "PULADO" && [ "$(wc -l < "$J" | tr -d " ")" = "$N0" ]'
+rm -f "$CITY/.gc/mini64-testes-noturnos.off"; ln -s /nao/existe "$CITY/.gc/mini64-testes-noturnos.off"; env GC_CITY_PATH="$CITY" HZN_WA_REPO="$T/nao-existe" HZN_NO_FETCH=1 bash "$DRV" > "$T/dout" 2>&1; DRC=$?
+ck "driver: a chave .off que é um elo solto (o -e diz «não existe», mas o elo ESTÁ lá) também desliga: PULADO, rc 0, o jsonl não ganha linha" eval '[ "$DRC" = 0 ] && has "$T/dout" "PULADO" && [ "$(wc -l < "$J" | tr -d " ")" = "$N0" ]'
 
 # ---- estática: a sintaxe que o mini roda (bash 3.2 do macOS, python 3.9 do Command Line Tools)
 ck "python: os 2 .py parseiam com a gramática 3.9" "$P3" -I -c 'import ast, sys
