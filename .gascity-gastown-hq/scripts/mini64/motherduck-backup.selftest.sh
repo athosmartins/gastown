@@ -25,7 +25,13 @@ acha_py() {
   return 1
 }
 PY="$(acha_py)" || { echo "FATAL: nenhum python com duckdb (MDBKP_ST_PY=${MDBKP_ST_PY:-<vazio>}). Aponte MDBKP_ST_PY=<python com duckdb>"; exit 1; }
-W="$(mktemp -d "${TMPDIR:-/tmp}/mdbkp-selftest.XXXXXX")" || { echo "FATAL: mktemp"; exit 1; }
+# o TMPDIR do macOS termina em «/» e /var é link para /private/var: sem a forma
+# física o $W ganha «//» e o script (os.path.abspath, cwd do getcwd) imprime outro
+# texto que o esperado aqui. Por isso o $W nasce já normalizado (pwd -P).
+_T="${TMPDIR:-/tmp}"
+while [ "${#_T}" -gt 1 ] && [ "${_T%/}" != "$_T" ]; do _T="${_T%/}"; done
+W="$(mktemp -d "$_T/mdbkp-selftest.XXXXXX")" || { echo "FATAL: mktemp"; exit 1; }
+W="$(cd "$W" && pwd -P)" || { echo "FATAL: pwd -P"; exit 1; }
 case "$W" in */mdbkp-selftest.??????) ;; *) echo "FATAL: diretório de trabalho estranho: $W"; exit 1 ;; esac
 trap 'chmod -R u+rwx "$W" 2>/dev/null; rm -rf "$W"' EXIT
 unset AWS_REQUEST_CHECKSUM_CALCULATION   # só o script sob teste pode pô-la no aws
