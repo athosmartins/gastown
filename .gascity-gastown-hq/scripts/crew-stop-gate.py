@@ -18,8 +18,8 @@ declare a espera». Beads que esperam OUTRA pessoa ou o gate (`next-action:*`, `
 Escapes (o turno encerra sem bloqueio):
   (a) o último tool_use do turno foi AskUserQuestion (há pergunta ao Athos — vez dele). Limite conhecido: se o Athos já respondeu e o
       agente encerra o turno logo depois, só com texto, o último tool_use do turno continua sendo a pergunta e o turno passa;
-  (b) há tarefa em segundo plano viva da sessão: o rodapé do pane do tmux mostra «N shells/tasks/monitors/agents» (a mesma leitura
-      de tela do crew-idle-wake, ga-esorlre.14);
+  (b) há tarefa em segundo plano viva da sessão: uma das 3 últimas linhas não vazias do pane do tmux (o rodapé) tem «·» e
+      «N shells/tasks/monitors/agents» com N ≥ 1 (a leitura do crew-idle-wake, ga-esorlre.14, mais `agents` e sem o «0»);
   (c) a bead tem espera declarada e não vencida: metadata `wait.until` (ISO-8601, UTC se sem fuso, ou epoch em segundos) NO FUTURO e
       `wait.reason` não vazio: `bd update <id> --set-metadata wait.until=2026-12-03T18:00:00Z --set-metadata wait.reason="…"`.
       Espera vencida, sem motivo ou com data ilegível NÃO vale (a mensagem do bloqueio diz qual);
@@ -29,7 +29,8 @@ Três estados (nunca bloqueia sob dúvida): leitura que não respondeu — `bd` 
 indisponível; transcript ausente/ilegível; stdin que não é JSON; exceção — vira «nao-sei» e o turno PASSA: sai uma linha
 `decisao=liberou motivo=nao-sei:<fonte>` no log, com contador acumulado (`n=`, .gc/state/crew-stop-gate/nao-sei.count). Um store de
 beads que falha não apaga a evidência de outro que respondeu: bead pendente achada num store ainda bloqueia; «nenhuma bead» só
-vale se TODOS os stores responderam.
+vale se TODOS os stores responderam, e bead achada SÓ em espera declarada com um store mudo também é nao-sei (o mudo pode guardar a
+pendente). Linha de bead que não dá para ler (não é objeto; prioridade que não é inteira numa bead da sessão) conta como leitura que falhou.
 
 Rollout e chaves: só age em sessão listada em `.gc/crew-stop-gate.sessions` (um alias por linha, `#` comenta; começa com `oracle-wa`;
 depois entram os demais crews e o Mayor). Arquivo ausente ou vazio = hook inerte. Pool workers (dog, wa-worker, ps-worker,
@@ -171,7 +172,7 @@ def ler_transcript(caminho: str):
             bruto = fh.read().decode("utf-8", errors="replace")
     except (OSError, ValueError, TypeError):
         return None
-    linhas = bruto.splitlines()
+    linhas = bruto.split("\n")      # NÃO splitlines(): U+2028/U+2029/U+0085 cru dentro de uma string JSON partiria a linha em duas
     if tam > TRANSCRIPT_TAIL and linhas:
         linhas = linhas[1:]      # a 1ª linha do recorte pode estar cortada ao meio
     entradas = []
@@ -220,7 +221,7 @@ def tela_do_pane():
 
 def tarefa_de_fundo(tela: str) -> bool:
     linhas = [x.rstrip() for x in tela.splitlines() if x.strip()]
-    return any("·" in x and FOOT_RE.search(x) for x in linhas[-6:])
+    return any("·" in x and FOOT_RE.search(x) for x in linhas[-3:])
 
 
 def listar(store: str, filtros):
@@ -250,12 +251,20 @@ def ler_beads(alias: str):
             falhas.append(f"{Path(store).name}/{tipo}")
             continue
         for b in lista:
-            if isinstance(b, dict) and _candidata(b, alias, tipo):
+            if not isinstance(b, dict):
+                r = None                               # linha que não é objeto: não sei, não «não é pendente»
+            else:
+                r = _candidata(b, alias, tipo)
+            if r is None:
+                if f"{Path(store).name}/{tipo}:linha" not in falhas:
+                    falhas.append(f"{Path(store).name}/{tipo}:linha")
+            elif r:
                 cand.append(b)
     return cand, falhas
 
 
-def _candidata(b: dict, alias: str, tipo: str) -> bool:
+def _candidata(b: dict, alias: str, tipo: str):
+    """True = pendente · False = não é · None = linha da sessão que NÃO deu para ler (prioridade que não é inteira)."""
     if canonico(str(b.get("assignee") or "")) != alias:
         return False
     if str(b.get("issue_type") or "") == "epic" or re.match(r"(?i)^(EPIC|ÉPICO)[:\s]", str(b.get("title") or "")):
@@ -265,7 +274,9 @@ def _candidata(b: dict, alias: str, tipo: str) -> bool:
         return False
     if tipo == "open":    # o filtro do bd é a 1ª barreira; a 2ª fica aqui para o caso de o bd ignorar um flag
         pr = b.get("priority")
-        return isinstance(pr, int) and pr <= 1 and "exec:auto" in labels and str(b.get("status") or "open") == "open"
+        if not isinstance(pr, int):
+            return None           # não sei se é P0/P1: nunca vira «não é pendente»
+        return pr <= 1 and "exec:auto" in labels and str(b.get("status") or "open") == "open"
     return str(b.get("status") or "in_progress") == "in_progress"
 
 
@@ -291,7 +302,9 @@ def espera(b: dict, agora: float):
         return False, ""
     if not str(motivo or "").strip():
         return False, "wait.until sem wait.reason"
-    t = _ate(ate) if ate not in (None, "") else None
+    if ate in (None, ""):
+        return False, "wait.reason sem wait.until"
+    t = _ate(ate)
     if t is None:
         return False, f"wait.until ilegível ({str(ate)[:40]!r})"
     if t <= agora:
@@ -362,7 +375,10 @@ def decidir() -> int:
     avaliadas = [(b, *espera(b, agora)) for b in cand]
     ativas = [(b, nota) for b, vale, nota in avaliadas if not vale]
     if not ativas:
-        return liberar(alias, "espera-declarada", sessao=sid, bead=",".join(str(b.get("id")) for b, _, _ in avaliadas))
+        ids = ",".join(str(b.get("id")) for b, _, _ in avaliadas)
+        if falhas:      # um store mudo pode guardar a pendente de verdade: quem NÃO pôde saber não faz o que faz quem sabe
+            return liberar(alias, "nao-sei:beads", sessao=sid, bead=ids, falhas=",".join(falhas))
+        return liberar(alias, "espera-declarada", sessao=sid, bead=ids)
     registrar(alias, "bloqueou", "bead-pendente", sessao=sid, bead=",".join(str(b.get("id")) for b, _ in ativas),
               falhas=",".join(falhas))
     sys.stdout.write(json.dumps({"decision": "block", "reason": mensagem(ativas)}, ensure_ascii=False))

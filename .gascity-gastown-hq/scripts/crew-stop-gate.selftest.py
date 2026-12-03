@@ -20,6 +20,7 @@ from pathlib import Path
 HOOK = Path(__file__).with_name("crew-stop-gate.py")
 FALHAS: list[str] = []
 OKS = 0
+MORTOS = 0
 
 FAKE_BD = r"""#!/bin/sh
 store=""; status=""
@@ -52,6 +53,10 @@ def bead(id_="ga-x1", assignee="oracle-wa", status="in_progress", prio=1, labels
 
 def linha_user(txt="faz isso"):
     return {"type": "user", "message": {"role": "user", "content": txt}}
+
+
+def linha_texto(txt="feito"):
+    return {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": txt}]}}
 
 
 def tool_use(nome):
@@ -155,6 +160,11 @@ def caso_bloqueio():
     rc, out, _ = c.rodar()
     check("bloqueio: GC_ALIAS com sufixo -gawisp casa o assignee da crew", bloqueou(out), out[:200])
     c.limpar()
+    c = Cena()
+    c.bd("hq", "in_progress", [bead("ga-sl", "oracle-wa/")])     # o crew-idle-wake documenta «oracle-wa/» como forma real de assignee
+    rc, out, _ = c.rodar()
+    check("bloqueio: assignee «oracle-wa/» (barra final) é a mesma crew", bloqueou(out), out[:200])
+    c.limpar()
 
 
 def caso_nao_pendentes():
@@ -165,8 +175,14 @@ def caso_nao_pendentes():
         "de outra sessão": [bead("a", assignee="mila-wa")],
         "next-action:mayor": [bead("a", labels=("exec:auto", "next-action:mayor"))],
         "aguarda:athos": [bead("a", labels=("exec:auto", "aguarda:athos"))],
+        "waiting-on:crew": [bead("a", labels=("exec:auto", "waiting-on:crew"))],
+        "blocked-reason:x": [bead("a", labels=("exec:auto", "blocked-reason:x"))],
+        "gate:queued": [bead("a", labels=("exec:auto", "gate:queued"))],
         "gate:reviewing": [bead("a", labels=("exec:auto", "gate:reviewing"))],
+        "gate:merging": [bead("a", labels=("exec:auto", "gate:merging"))],
+        "gate:passed": [bead("a", labels=("exec:auto", "gate:passed"))],
         "épico": [bead("a", tipo="epic")],
+        "épico só no título": [bead("a", titulo="EPIC: tudo")],
     }
     for nome, lista in casos.items():
         c = Cena()
@@ -192,6 +208,20 @@ def esc_a():
     rc, out, _ = c.rodar()
     check("escape (a): pergunta de turno anterior NÃO libera", bloqueou(out), out[:100])
     c.limpar()
+    # turno ATUAL sem nenhum tool_use (só texto) depois da resposta ao Athos: a pergunta do turno anterior não vale
+    c = Cena()
+    c.bd("hq", "in_progress", [bead()])
+    c.entradas = [linha_user(), *tool_use("AskUserQuestion"), linha_user("respondi: A"), linha_texto("feito, sigo com isso")]
+    rc, out, _ = c.rodar()
+    check("escape (a): turno atual só de texto, pergunta no turno anterior → bloqueia", bloqueou(out), out[:100] + ultimo_motivo(c))
+    c.limpar()
+    # AskUserQuestion de SUBAGENTE (isSidechain) não é pergunta do agente
+    c = Cena()
+    c.bd("hq", "in_progress", [bead()])
+    c.entradas = [linha_user(), *tool_use("Bash"), {**tool_use("AskUserQuestion")[0], "isSidechain": True}]
+    rc, out, _ = c.rodar()
+    check("escape (a): AskUserQuestion de subagente (isSidechain) NÃO libera", bloqueou(out), out[:100] + ultimo_motivo(c))
+    c.limpar()
 
 
 def esc_b():
@@ -207,6 +237,12 @@ def esc_b():
     c.tela = TELA_OCIOSA.replace("on · ↓", "on · 0 shells · ↓")
     rc, out, _ = c.rodar()
     check("escape (b): «0 shells» NÃO libera", bloqueou(out), out[:100])
+    c.limpar()
+    c = Cena()
+    c.bd("hq", "in_progress", [bead()])
+    c.tela = TELA_OCIOSA.replace("✻ Worked for 1m · done 11:44 AM", "resumo · 3 tasks")       # 6ª linha de baixo para cima: fora do rodapé
+    rc, out, _ = c.rodar()
+    check("escape (b): «· 3 tasks» acima do rodapé (fora das 3 últimas linhas) NÃO libera", bloqueou(out), out[:100] + ultimo_motivo(c))
     c.limpar()
 
 
@@ -238,6 +274,20 @@ def esc_c():
     c.bd("hq", "in_progress", [bead("ga-w1", meta={"wait.until": "amanhã cedo", "wait.reason": "x"})])
     rc, out, _ = c.rodar()
     check("escape (c): wait.until ilegível bloqueia (não vira espera)", bloqueou(out) and "ilegível" in out, out[:300])
+    c.limpar()
+    c = Cena()
+    c.bd("hq", "in_progress", [bead("ga-w1", meta={"wait.reason": "x"})])
+    rc, out, _ = c.rodar()
+    check("escape (c): wait.reason sem wait.until bloqueia e diz «sem wait.until»", bloqueou(out) and "sem wait.until" in out and "ilegível" not in out, out[:300])
+    c.limpar()
+    # a ÚNICA bead achada está em espera declarada, mas um store não respondeu: pode guardar uma P0 aberta → nao-sei (contado), não espera-declarada
+    c = Cena()
+    c.bd("hq", "in_progress", [bead("ga-w1", meta={"wait.until": futuro, "wait.reason": "gate do ga-zzz"})])
+    c.sem_bd("wa", "open")
+    rc, out, _ = c.rodar()
+    check("escape (c) + store mudo: libera como nao-sei:beads com falhas= e contador, não como espera-declarada",
+          out == "" and "motivo=nao-sei:beads" in ultimo_motivo(c) and "falhas=wa/open" in ultimo_motivo(c) and "bead=ga-w1" in ultimo_motivo(c) and " n=1" in ultimo_motivo(c),
+          out[:100] + ultimo_motivo(c))
     c.limpar()
     # duas beads: uma em espera, outra não → bloqueia pela segunda
     c = Cena()
@@ -305,6 +355,17 @@ def nsei_parcial():
     rc, out, _ = c.rodar()
     check("nao-sei: um store mudo + os outros vazios = nao-sei, não sem-bead-pendente", out == "" and "nao-sei:beads" in ultimo_motivo(c) and "falhas=hq/open" in ultimo_motivo(c), ultimo_motivo(c))
     c.limpar()
+    # linha que não dá para ler: não é «nenhuma bead»
+    c = Cena()
+    c.bd("hq", "in_progress", ["texto solto"])
+    rc, out, _ = c.rodar()
+    check("nao-sei: linha que não é objeto não é «nenhuma bead»", out == "" and "nao-sei:beads" in ultimo_motivo(c) and "falhas=hq/in_progress:linha" in ultimo_motivo(c), ultimo_motivo(c))
+    c.limpar()
+    c = Cena()
+    c.bd("hq", "open", [bead("wa-p", "oracle-wa", "open", prio="0")])
+    rc, out, _ = c.rodar()
+    check("nao-sei: prioridade que não é inteira numa bead da sessão não é «não pendente»", out == "" and "nao-sei:beads" in ultimo_motivo(c) and "falhas=hq/open:linha" in ultimo_motivo(c), ultimo_motivo(c))
+    c.limpar()
 
 
 def nsei_outros():
@@ -367,7 +428,8 @@ def caso_rollout():
     c.limpar()
 
     # pool fora do escopo, mesmo listado
-    for alias, origem in (("gastown.dog", "ephemeral"), ("wa-worker", "manual"), ("gate-reviewer-remote-adhoc-923011f710", "manual")):
+    for alias, origem in (("gastown.dog", "ephemeral"), ("wa-worker", "manual"), ("ps-worker", "manual"), ("kimi-worker", "manual"), ("auto-refiner", "manual"),
+                          ("refino-gate-reviewer", "manual"), ("context-check-reviewer", "manual"), ("gate-reviewer-remote-adhoc-923011f710", "manual")):
         c = Cena()
         (c.d / ".gc/crew-stop-gate.sessions").write_text(alias + "\noracle-wa\n")
         c.alias, c.origin = alias, origem
@@ -424,6 +486,18 @@ def caso_log_e_robustez():
     check("transcript com linha corrompida: pula a ruim e acha a pergunta", out == "" and "pergunta-ao-athos" in ultimo_motivo(c), out[:100] + ultimo_motivo(c))
     c.limpar()
 
+    # JSON.stringify do Claude Code escreve U+2028 cru: a linha tem de continuar UMA linha (splitlines() a partiria)
+    c = Cena()
+    c.bd("hq", "in_progress", [bead()])
+    ask = tool_use("AskUserQuestion")
+    ask[0]["message"]["content"][0]["text"] = "antes\u2028depois"
+    c.rodar()
+    (c.d / "transcript.jsonl").write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in [linha_user(), *ask]) + "\n", encoding="utf-8")
+    c.entradas = None
+    rc, out, _ = c.rodar()
+    check("transcript com U+2028 cru numa string: a linha não parte e a pergunta libera", out == "" and "pergunta-ao-athos" in ultimo_motivo(c), out[:100] + ultimo_motivo(c))
+    c.limpar()
+
 
 # ───────────────────────────── mutantes ─────────────────────────────
 
@@ -443,6 +517,8 @@ def mutante(nome: str, velho: str, novo: str, caso) -> None:
     del FALHAS[antes:]               # as falhas do mutante são o resultado ESPERADO: não contam como falha da suíte
     OKS = oks_antes
     check(f"mutante «{nome}» morre (o teste correspondente falha sem a regra)", novas > 0)
+    global MORTOS
+    MORTOS += novas > 0
     shutil.rmtree(tmp.parent, ignore_errors=True)
 
 
@@ -468,8 +544,24 @@ def mutantes():
     mutante("sem lista de sessões (age em todas)", "if alias not in lista:", "if False:", lambda h: com_hook(h, caso_rollout)())
     mutante("sem chave de desligar", "if KILL.exists():", "if False:", lambda h: com_hook(h, caso_rollout)())
     mutante("pool entra no escopo", "or POOL_RE.search(alias)", "", lambda h: com_hook(h, caso_rollout)())
-    mutante("open P2 conta", "return isinstance(pr, int) and pr <= 1 and", "return isinstance(pr, int) and", lambda h: com_hook(h, caso_nao_pendentes)())
-    mutante("aguarda:* conta como pendente", 'NAO_PENDENTE_PREFIXOS = ("next-action:", "waiting-on:", "aguarda:", "blocked")', 'NAO_PENDENTE_PREFIXOS = ("next-action:", "waiting-on:", "blocked")', lambda h: com_hook(h, caso_nao_pendentes)())
+    mutante("open P2 conta", 'return pr <= 1 and "exec:auto" in labels and', 'return "exec:auto" in labels and', lambda h: com_hook(h, caso_nao_pendentes)())
+    mutante("open sem exec:auto conta", 'return pr <= 1 and "exec:auto" in labels and', "return pr <= 1 and", lambda h: com_hook(h, caso_nao_pendentes)())
+    for pref in ("next-action:", "waiting-on:", "aguarda:", "blocked"):      # cada elemento da lista de «não é pendente» tem o seu mutante
+        mutante(f"«{pref}» conta como pendente", f'"{pref}"', '"zz:"', lambda h: com_hook(h, caso_nao_pendentes)())
+    for est in ("queued", "reviewing", "merging", "passed"):
+        mutante(f"gate:{est} conta como pendente", f'"gate:{est}"', '"gate:zz"', lambda h: com_hook(h, caso_nao_pendentes)())
+    mutante("épico por título conta", 'or re.match(r"(?i)^(EPIC|ÉPICO)[:\\s]", str(b.get("title") or ""))', "", lambda h: com_hook(h, caso_nao_pendentes)())
+    mutante("turno atual sem tool_use herda a pergunta do turno anterior", 'if not so_resultado:\n                return ""', "if not so_resultado:\n                pass", lambda h: com_hook(h, esc_a)())
+    mutante("subagente (isSidechain) conta", 'if e.get("isSidechain"):\n            continue', 'if False:\n            continue', lambda h: com_hook(h, esc_a)())
+    mutante("rodapé lido em 6 linhas", "linhas[-3:]", "linhas[-6:]", lambda h: com_hook(h, esc_b)())
+    mutante("splitlines() no JSONL", 'bruto.split("\\n")', "bruto.splitlines()", lambda h: com_hook(h, caso_log_e_robustez)())
+    mutante("assignee com «/» final", '.strip().rstrip("/")', ".strip()", lambda h: com_hook(h, caso_bloqueio)())
+    mutante("sufixo -gawisp fica no alias", 'n = re.sub(r"-gawisp[a-z0-9]+$", "", n)', "n = n", lambda h: com_hook(h, caso_bloqueio)())
+    mutante("sessão efêmera entra no escopo", ' or os.environ.get("GC_SESSION_ORIGIN") == "ephemeral"', "", lambda h: com_hook(h, caso_rollout)())
+    mutante("espera declarada + store mudo vira espera-declarada", 'if falhas:      # um store mudo', 'if False:      # um store mudo', lambda h: com_hook(h, esc_c)())
+    mutante("sem bead + store mudo vira sem-bead-pendente", "if not cand:\n        if falhas:", "if not cand:\n        if False:", lambda h: com_hook(h, nsei_parcial)())
+    mutante("linha ilegível some", "if r is None:\n                if f", "if False:\n                if f", lambda h: com_hook(h, nsei_parcial)())
+    mutante("prioridade ilegível vira «não é pendente»", "            return None           # não sei se é P0/P1", "            return False           # não sei se é P0/P1", lambda h: com_hook(h, nsei_parcial)())
 
 
 def main() -> int:
@@ -484,7 +576,7 @@ def main() -> int:
         for f in FALHAS:
             print("  ✗", f)
         return 1
-    print(f"crew-stop-gate.selftest: OK ({OKS} verificações, 12 mutantes mortos)")
+    print(f"crew-stop-gate.selftest: OK ({OKS} verificações, {MORTOS} mutantes mortos)")
     return 0
 
 
