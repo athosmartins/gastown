@@ -12,7 +12,11 @@
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 G="${GMAIL_TOTP_UNDER_TEST:-$HERE/gmail-totp}"
-T=$(cd "$(mktemp -d /tmp/gtp.XXXXXX)" && pwd -P); SRV=""
+# vazio ou falhou → FATAL, nada é apagado: um T vazio vira o cwd de quem rodou no `cd ""` (bash 3.2) e o cleanup apagaria esse diretório
+T=$(mktemp -d /tmp/gtp.XXXXXX) && [ -n "$T" ] || { echo "FATAL: sem scratch" >&2; exit 2; }
+T=$(cd "$T" && pwd -P) || exit 2
+case "$T" in /tmp/gtp.*|/private/tmp/gtp.*) ;; *) echo "FATAL: scratch inutilizavel: $T" >&2; exit 2 ;; esac
+SRV=""
 cleanup() { [ -z "$SRV" ] || kill "$SRV" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null; }
 trap cleanup EXIT; trap 'exit 143' TERM; trap 'exit 130' INT
 n=0; fails=0
@@ -44,10 +48,12 @@ PYEOF
 FIX="$T/items.json"; LOG="$T/req.log"; : > "$LOG"
 FIXTURE="$FIX" REQLOG="$LOG" PORTFILE="$T/port" python3 -I "$T/srv.py" >/dev/null 2>&1 & SRV=$!
 for i in $(seq 1 50); do [ -s "$T/port" ] && break; sleep 0.1; done; PORT=$(cat "$T/port" 2>/dev/null)
-[ -n "$PORT" ]; ok $? "harness: o bw serve falso subiu numa porta livre"
+# vazio (o falso não subiu) ou ilegível → FATAL antes de qualquer chamada: com BW_SERVE_PORT vazio o gmail-totp usa a porta 18587, a do cofre DE VERDADE
+case "$PORT" in ""|*[!0-9]*) echo "FATAL: o bw serve falso não subiu; nada foi testado" >&2; exit 2 ;; esac
+ok 0 "harness: o bw serve falso subiu numa porta livre"
 it() { jq -n --arg id "$1" --arg name "$2" --arg u "$3" --argjson uris "$4" '{id:$id,name:$name,login:{username:$u,totp:"seed",uris:$uris}}'; }
 fixture() { jq -s '.' > "$FIX"; rm -f "$FIX.mode"; : > "$LOG"; }
-g() { env HOME="$T/home" BW_SERVE_PORT="${PORT_OVERRIDE:-$PORT}" bash "$G" "$@" >"$T/out" 2>"$T/err"; RC=$?; }
+g() { env HOME="$T/home" BW_SERVE_PORT="$PORT" bash "$G" "$@" >"$T/out" 2>"$T/err"; RC=$?; }
 has() { grep -qF -- "$2" "$1" 2>/dev/null; }
 EM=athosmartins@gmail.com; GU='[{"uri":"http://www.gmail.com"}]'; AU='[{"uri":"https://signin.aws.amazon.com/"},{"uri":"https://signin.aws.amazon.com/signup?request_type=register"}]'
 G2='[{"uri":"https://accounts.google.com/signin/v2/challenge/pwd"}]'
@@ -56,7 +62,7 @@ G2='[{"uri":"https://accounts.google.com/signin/v2/challenge/pwd"}]'
 g "$EM"; [ $RC = 4 ] && [ ! -s "$T/out" ] && has "$T/err" "no vault item with a TOTP for $EM"; ok $? "nenhum item com TOTP para o e-mail → exit 4, nada no stdout"
 { it id-1 "Google Email" "$EM" "$GU"; it id-x "Outro" other@x.test '[]'; } | fixture
 g "$EM"; [ $RC = 0 ] && [ "$(cat "$T/out")" = CODE-id-1 ] && [ ! -s "$T/err" ]; ok $? "um item só: o código dele no stdout e nada no stderr (comportamento de sempre)"
-g "  ${EM^^}  "; [ $RC = 0 ] && [ "$(cat "$T/out")" = CODE-id-1 ]; ok $? "e-mail em caixa alta e com espaços casa o mesmo item"
+g "  $(printf %s "$EM" | tr a-z A-Z)  "; [ $RC = 0 ] && [ "$(cat "$T/out")" = CODE-id-1 ]; ok $? "e-mail em caixa alta e com espaços casa o mesmo item"
 # --- o caso real: AWS + Google com o mesmo usuário ---
 { it id-aws "AWS Console" "$EM" "$AU"; it id-goo "Google Email" "$EM" "$GU"; } | fixture
 g "$EM"; [ $RC = 0 ] && [ "$(cat "$T/out")" = CODE-id-goo ]; ok $? "AWS + Google com o mesmo e-mail: vale o item do Google (rc=$RC, saiu '$(head -c 40 "$T/out")')"

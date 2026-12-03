@@ -23,7 +23,7 @@
 #   gmail-totp athoscrypto@gmail.com
 #   gmail-totp throw.away.amb@gmail.com
 #
-# Exit: 0 ok | 2 usage | 4 not found / ambiguous | 5 bw serve unavailable
+# Exit: 0 ok | 2 usage | 3 unreadable answer from bw serve | 4 not found / ambiguous / refused | 5 bw serve unavailable
 #
 set -uo pipefail
 
@@ -64,7 +64,11 @@ except Exception as e:
     print("gmail-totp: invalid JSON from bw serve: %s" % e, file=sys.stderr); sys.exit(3)
 if not d.get("success"):
     print("gmail-totp: %s" % d.get("message", "unknown error"), file=sys.stderr); sys.exit(4)
-items = (d.get("data") or {}).get("data") or []
+# lista vazia → "no vault item" (exit 4); ausente ou ilegível (não é lista) → exit 3, nunca vira "nenhum item"
+data = d.get("data")
+items = data.get("data") if isinstance(data, dict) else None
+if not isinstance(items, list):
+    print("gmail-totp: unexpected response from bw serve (no item list)", file=sys.stderr); sys.exit(3)
 hits = []
 for it in items:
     lg = it.get("login") or {}
@@ -104,7 +108,7 @@ if len(hits) > 1:
     sys.exit(4)
 sys.stdout.write(hits[0].get("id") or "")
 ') || exit $?
-[ -n "$ITEM_ID" ] || exit 4
+[ -n "$ITEM_ID" ] || { echo "gmail-totp: the chosen vault item has no id" >&2; exit 4; }
 
 # Fetch the live code by item id (unambiguous — this is what name lookup cannot do).
 CODE=$(curl -sS --max-time 10 "http://127.0.0.1:${PORT}/object/totp/${ITEM_ID}" 2>/dev/null | python3 -c '
