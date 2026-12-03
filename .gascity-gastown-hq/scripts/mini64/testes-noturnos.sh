@@ -6,12 +6,13 @@
 #
 # O QUE FAZ: roda o hetzner-nightly-tests.sh SEM alterá-lo (o selftest dele não está no espelho do nó e dá para quebrá-lo sem ver; o script já orquestra no mini, só o lote ia ao nó por ssh). O que era do nó vira AMBIENTE:
 #   HZN_RUN = testes-noturnos-run.py (o lote local, sob o perfil Seatbelt do gate) · HZN_SSH=true (o deploy ao nó vira no-op: o runner usa o plugin do repo) · HETZNER_RSYNC_FILTER vazio e HZN_PII_SCAN nulo (o 64 é a casa do dado e a
-#   rede está barrada: nada a reter, os arquivos que o nó não recebia passam a rodar; mac-only continua FORA, como no nó) · HZN_LANES=1. Na noite COMPLETA chama testes-noturnos-confirma.py (falha NOVA que continua na noite seguinte).
+#   rede está barrada: nada a reter, os arquivos que o nó não recebia passam a rodar; mac-only continua FORA, como no nó) · HZN_LANES=1. Na noite COMPLETA chama testes-noturnos-confirma.py (falha NOVA que continua na noite seguinte),
+#   mas só com a comparação DESTA noite «ok» e a linha de base avançada nela: o nightly deixa a lista de novas VAZIA também quando a comparação foi indisponível, e vazia aí é «não sei», não «nenhuma nova».
 # ESTADO: MBP_CITY aponta para a «cidade» $CITY/.gc/mini64-noturnos, então jsonl, relatórios, linha de base (last-complete.*), trava e o scratch do nightly ficam em $CITY/.gc/mini64-noturnos/.gc/ e NÃO misturam com a linha
 #   de base da era do nó (outro ambiente: netns Linux). O scratch de cada LOTE nasce em ~/.cache/m64n (curto de propósito; ver testes-noturnos-run.py). As confirmadas: $CITY/.gc/mini64-noturnos/.gc/wa-suite.confirmed
 #   (fora de logs/: a limpeza de 14 dias do nightly não o toca).
 # DESLIGAR: crie $CITY/.gc/mini64-testes-noturnos.off (qualquer coisa que exista) e a noite sai PULADO sem rodar nada; apague para religar. Ou `skip` da order no city.toml (exige deploy).
-# SAÍDA: o exit do nightly (0 COMPLETO/INERTE/PULADO, 1 FALHOU); 3 se o nightly foi bem e as confirmadas NÃO foram gravadas (a próxima noite recalcula do arquivo antigo, nunca em silêncio).
+# SAÍDA: o exit do nightly (0 COMPLETO/INERTE/PULADO, 1 FALHOU); 3 se o nightly foi bem e as confirmadas NÃO foram atualizadas (WARN com o motivo: não gravou, a comparação da noite não foi «ok» ou a linha de base não avançou nela; a próxima noite recalcula do arquivo antigo, nunca em silêncio).
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CITY="${GC_CITY_PATH:-$(cd "$HERE/../.." && pwd)}"
@@ -23,13 +24,20 @@ RUNDIR="$STATE/.gc/run"; LOGDIR="$STATE/.gc/logs/hetzner-nightly"; OUTF="$RUNDIR
 mkdir -p "$RUNDIR" && : > "$RUNDIR/rsync-filter.vazio" && printf 'import sys\nsys.exit(0)\n' > "$RUNDIR/pii-scan.nulo.py" || { say "FALHOU: não preparei $RUNDIR"; exit 1; }
 export MBP_CITY="$STATE" HZN_RUN="$HERE/testes-noturnos-run.py" HZN_SSH=true HZN_NODE_HOST=mini64 HZN_LANES=1 \
   HETZNER_RSYNC_FILTER="$RUNDIR/rsync-filter.vazio" HZN_PII_SCAN="$RUNDIR/pii-scan.nulo.py"
+TONIGHT=$(date +%Y-%m-%d); T0=$(date -u +%Y-%m-%dT%H:%M:%SZ)   # o dia e o instante DESTA noite, lidos antes do nightly (ele usa o mesmo relógio)
 bash "$HERE/../hetzner-nightly-tests.sh" > "$OUTF" 2>&1; rc=$?
 cat "$OUTF"
+nao() { say "WARN: as regressões confirmadas NÃO foram atualizadas: $1"; [ "$rc" -ne 0 ] || rc=3; }
 # vazio (nenhuma linha VEREDITO: o nightly nem chegou ao fim) → não confirma nada; só a noite COMPLETA anda
 if [ "$(sed -n 's/^.*VEREDITO: //p' "$OUTF" | tail -n 1)" = COMPLETO ]; then
+  # a comparação desta noite = o campo compare da última linha do jsonl SE ela for desta rodada (ts >= T0; só a noite COMPLETA grava compare=ok). ok → .new vale (vazio = nenhuma falha nova); indisponivel → o nightly deixa .new VAZIO e mesmo assim pode avançar a linha de base: vazio = «não sei»;
+  # falhou/ilegível/sem linha desta rodada/T0 vazio (o date falhou: qualquer ts passaria) → CMPS vazio = também «não sei». Só «ok» passa
+  CMPS=$(tail -n 1 "$STATE/.gc/logs/hetzner-nightly.jsonl" 2>/dev/null | jq -r --arg t0 "$T0" 'select($t0 != "" and .ts >= $t0) | .compare // empty' 2>/dev/null)
   # falhou/ilegível (last-complete.meta ausente ou sem "DIA @SHA") → DAY/SHA vazios → recusa abaixo; nunca confirma com dia ou sha inventado
   DAY=""; SHA=""; read -r DAY SHA 2>/dev/null < "$LOGDIR/last-complete.meta"; SHA="${SHA#@}"
-  if [ -n "$DAY" ] && [ -n "$SHA" ] && python3 -I "$HERE/testes-noturnos-confirma.py" "$STATE/.gc/wa-suite.confirmed" --day "$DAY" --sha "$SHA" --cur "$LOGDIR/$DAY.failed" --new "$LOGDIR/$DAY.new"; then :
-  else say "WARN: as regressões confirmadas NÃO foram atualizadas (dia='${DAY}' sha='${SHA}')"; [ "$rc" -ne 0 ] || rc=3; fi
+  if [ "$CMPS" != ok ]; then nao "comparação desta noite = '${CMPS:-não li}' (só «ok» deixa a lista de novas valer: vazia pode ser «não sei» e as falhas novas de hoje podem já estar na linha de base)"
+  elif [ "$DAY" != "$TONIGHT" ] || [ -z "$SHA" ]; then nao "last-complete.meta não é desta noite (dia='${DAY}' sha='${SHA}', noite $TONIGHT): a linha de base não avançou ou a meta não pôde ser lida"
+  elif python3 -I "$HERE/testes-noturnos-confirma.py" "$STATE/.gc/wa-suite.confirmed" --day "$DAY" --sha "$SHA" --cur "$LOGDIR/$DAY.failed" --new "$LOGDIR/$DAY.new"; then :
+  else nao "o confirma recusou (dia='${DAY}' sha='${SHA}')"; fi
 fi
 exit "$rc"

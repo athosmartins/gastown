@@ -8,7 +8,8 @@
 #   começa) com memória ilegível/insuficiente, constante ruim, sandbox ausente/quebrado/que deixa escrever fora, sonda que vazou ou não provou, perfil sem o deny de rede ou com 2 permissões de escrita, guard ausente, ps cego,
 #   python sem pytest, uso errado; teto de RSS mata (137) e o pytest morre, prazo (124), SIGTERM (143) sem deixar pytest órfão nem scratch · (P) a sonda de rede classifica EPERM/conectou/recusou/sem rota · (C) as regressões confirmadas:
 #   3 noites, flake descartado, mesma noite não anda, lista ou arquivo ilegível = rc 3 sem gravar · (D) o driver com o hetzner-nightly-tests.sh REAL, 3 noites: linha de base própria (a do nó nunca é lida), mac-only fora, arquivo
-#   que o nó reteria (3 CPFs, montado aqui para este arquivo não ser retido pelo espelho) RODA, confirmadas gravadas, chave de desligar.
+#   que o nó reteria (3 CPFs, montado aqui para este arquivo não ser retido pelo espelho) RODA, confirmadas gravadas, chave de desligar · (D2) o que NÃO é «ok» não confirma: comparação indisponível (linha de base ilegível), linha do jsonl
+#   anterior à rodada ou ilegível, T0 vazio (o date do driver falhou), linha de base que não avançou, last-complete.meta ausente ou sem sha → rc 3, WARN com o motivo e as confirmadas (nem o dia) não andam; a noite seguinte, já com a comparação ok, volta a confirmar.
 # REQUISITO: um python com pytest, pytest-xdist e pytest-timeout (GTN_PYTHON; padrão o venv do WA). Sem ele sai 3 ("NÃO RODOU"), nunca 0. T64_UNDER_RUN/CNF/DRV apontam para a cópia a testar (bateria de mutantes).
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -53,7 +54,7 @@ EOF
 probe() { printf '%s\n' "$1" > "$T/knob.probe"; }   # o veredito que a sonda de mentira devolve; probe_off volta ao padrão (isolated 4)
 probe_off() { rm -f "$T/knob.probe"; }
 printf '#!/bin/sh\nexit 1\n' > "$B/nopy"; printf '#!/bin/sh\nexit 1\n' > "$T/blind/ps"
-printf '#!/bin/sh\nprintf "MAIL %%s\\n" "$*" >> "$T64T_MAILLOG"\n' > "$B/mail-stub"
+printf '#!/bin/sh\nprintf "MAIL %%s\\n" "$*" >> "$T64T_MAILLOG"\neval "${T64T_MAILHOOK:-:}"   # o e-mail sai DEPOIS de o nightly gravar a linha de base e ANTES do jsonl: o ponto onde um teste estraga o estado da noite\n' > "$B/mail-stub"
 printf 'gate_base_test_sandbox_profile() { printf "(version 1)\\n(allow default)\\n(allow file-write* (subpath \\"%%s\\"))\\n" "$1"; }\n' > "$T/guard-nodeny.sh"
 printf 'gate_base_test_sandbox_profile() { printf "(version 1)\\n(allow default)\\n(deny network*)\\n(allow file-write* (subpath \\"%%s\\"))\\n(allow file-write* (subpath \\"/tmp\\"))\\n" "$1"; }\n' > "$T/guard-two.sh"
 printf 'gate_base_test_sandbox_profile() { printf "(version 1)\\n(allow default)\\n(deny network*)\\n(allow file-write* (subpath \\"/tmp\\"))\\n"; }\n' > "$T/guard-other.sh"
@@ -189,10 +190,10 @@ printf 'def test_held():\n    assert False\n' > "$PJ/tests/test_held_pii.py"
 "$P3" -I -c 'print("\n".join("X%d = \"%03d.%03d.%03d-%02d\"" % (i, i*111, i*112, i*113, i*11) for i in range(1, 4)))' >> "$PJ/tests/test_held_pii.py"   # 3 CPFs só em tempo de execução
 printf 'def test_mac():\n    assert False\n' > "$PJ/tests/test_assertiva_keepalive.py"   # nome da lista mac-only do nightly
 git -C "$PJ" init -q 2>/dev/null
-dnight() { # ids-que-falham dia-da-noite-anterior(para envelhecer o arquivo) — uma noite pelo driver
-  set_fail "$1"; git -C "$PJ" add -A && git -C "$PJ" -c user.name=t -c user.email=t@t commit -q --allow-empty -m "noite $1" && git -C "$PJ" update-ref refs/remotes/origin/main HEAD
+dnight() { # ids-que-falham [VAR=valor ...] — uma noite pelo driver (as VAR=valor vão para o ambiente dele e do nightly)
+  local f=$1; shift; set_fail "$f"; git -C "$PJ" add -A && git -C "$PJ" -c user.name=t -c user.email=t@t commit -q --allow-empty -m "noite $f" && git -C "$PJ" update-ref refs/remotes/origin/main HEAD
   SHA9=$(git -C "$PJ" rev-parse HEAD | cut -c1-9)
-  env GC_CITY_PATH="$CITY" HZN_WA_REPO="$PJ" HZN_NO_FETCH=1 HZN_MIN_TOTAL=1 HZN_STOP_UTC= HZN_MAIL_CMD="$B/mail-stub" bash "$DRV" > "$T/dout" 2>&1; DRC=$?; }
+  env GC_CITY_PATH="$CITY" HZN_WA_REPO="$PJ" HZN_NO_FETCH=1 HZN_MIN_TOTAL=1 HZN_STOP_UTC= HZN_MAIL_CMD="$B/mail-stub" "$@" bash "$DRV" > "$T/dout" 2>&1; DRC=$?; }
 age() { jq -c '.day = "2026-11-01"' "$ST/wa-suite.confirmed" > "$ST/x.tmp" && mv "$ST/x.tmp" "$ST/wa-suite.confirmed"; }   # a noite anterior passa a ser de outro dia
 ST="$CITY/.gc/mini64-noturnos/.gc"; NODEBASE="$CITY/.gc/logs/hetzner-nightly"
 printf '"tests/velho.py::t%s"\n' 1 2 3 > "$NODEBASE/last-complete.failed"; echo "2026-10-01 @nodenode1" > "$NODEBASE/last-complete.meta"; cp "$NODEBASE/last-complete.failed" "$T/nodebase.ref"
@@ -213,6 +214,32 @@ ck "driver: a MESMA noite de novo, sem o arquivo envelhecido (uma 2ª rodada man
 mv "$ST/wa-suite.confirmed" "$ST/guardado"; mkdir "$ST/wa-suite.confirmed"; dnight '"a", "b"'
 ck "driver: noite COMPLETA mas as confirmadas NÃO gravadas (arquivo ilegível) → rc 3 e o WARN, nunca em silêncio" eval '[ "$DRC" = 3 ] && has "$T/dout" "WARN: as regressões confirmadas NÃO foram atualizadas"'
 rmdir "$ST/wa-suite.confirmed"; mv "$ST/guardado" "$ST/wa-suite.confirmed"
+# (D2) a comparação da noite que NÃO é «ok»: .new vazio quer dizer «não sei», nunca «nenhuma falha nova» (gate r1)
+BL="$ST/logs/hetzner-nightly/last-complete"; mkdir "$T/dateshim"
+printf '#!/bin/sh\n[ "$*" = "-u +%%Y-%%m-%%dT%%H:%%M:%%SZ" ] && { [ "${T64T_DATE:-}" = vazio ] && exit 1; echo 2999-01-01T00:00:00Z; exit 0; }   # o T0 do driver: anda à frente, ou (T64T_DATE=vazio) o date falha; o nightly antepõe /usr/bin ao PATH e usa o date de verdade\nexec "%s" "$@"\n' "$(command -v date)" > "$T/dateshim/date"; chmod +x "$T/dateshim/date"
+cmpst() { tail -n 1 "$J" | jq -r '[.verdict, .compare] | join(" ")'; }   # veredito e comparação que o nightly gravou na última linha do jsonl
+refused() { [ "$DRC" = 3 ] && has "$T/dout" "WARN: as regressões confirmadas NÃO foram atualizadas: $1" && cmp -s "$ST/wa-suite.confirmed" "$T/antes"; }   # rc 3, o motivo dito, e as confirmadas (nem o dia) não andaram
+age; cp "$ST/wa-suite.confirmed" "$T/antes"; printf 'garbage: isto nao e json\n' > "$BL.failed"; dnight '"a", "b", "e", "d"'
+ck "driver: linha de base ILEGÍVEL → o nightly fecha COMPLETO com comparação indisponivel (.new VAZIO, linha de base avançada): rc 3 e o WARN com o estado, as confirmadas não andam (d, falha nova, não vira «nenhuma nova»)" \
+  eval '[ "$(cmpst)" = "COMPLETO indisponivel" ] && refused "comparação desta noite = .indisponivel."'
+dnight '"a", "b", "e", "d"'
+ck "driver: na noite seguinte (linha de base refeita) a comparação volta a ser ok e as confirmadas andam: e (pendente) é confirmada, c sai" \
+  eval '[ "$(cmpst)" = "COMPLETO ok" ] && [ "$DRC" = 0 ] && [ "$(jq -c ".items|keys" "$ST/wa-suite.confirmed")" = "[\"$X[e]\"]" ]'
+age; cp "$ST/wa-suite.confirmed" "$T/antes"; dnight '"a", "b", "e", "d"' PATH="$T/dateshim:$PATH"
+ck "driver: a última linha do jsonl é de ANTES desta rodada (ts < T0; aqui o relógio do driver anda à frente do nightly), comparação ok: o estado desta noite é «não sei» → rc 3 e o WARN" \
+  eval '[ "$(cmpst)" = "COMPLETO ok" ] && refused "comparação desta noite = .não li."'
+age; cp "$ST/wa-suite.confirmed" "$T/antes"; dnight '"a", "b", "e", "d"' PATH="$T/dateshim:$PATH" T64T_DATE=vazio
+ck "driver: o date do driver falha (T0 vazio: sem relógio a guarda de ts ficaria aberta e qualquer linha passaria) → «não sei»: rc 3 e o WARN" eval '[ "$(cmpst)" = "COMPLETO ok" ] && refused "comparação desta noite = .não li."'
+mv "$J" "$J.keep"; mkdir "$J"; age; cp "$ST/wa-suite.confirmed" "$T/antes"; dnight '"a", "b", "e", "d"'; rmdir "$J"; mv "$J.keep" "$J"
+ck "driver: o jsonl não dá para ler (pasta no lugar: o nightly também não grava a linha) → «não sei»: rc 3 e o WARN" refused "comparação desta noite = .não li."
+for e in failed new; do cp "$ST/logs/hetzner-nightly/$(date +%Y-%m-%d).$e" "$ST/logs/hetzner-nightly/2026-11-01.$e"; done   # os arquivos da «noite anterior» que a meta velha cita
+printf '2026-11-01 @old000000\n' > "$BL.meta"; age; cp "$ST/wa-suite.confirmed" "$T/antes"; mkdir "$BL.failed.new"; dnight '"a", "b", "e"'   # pasta no lugar do .new: o mv da linha de base falha e a meta fica velha
+ck "driver: o nightly NÃO avançou a linha de base (comparação ok, mas last-complete.meta é de outra noite): rc 3 e o WARN em vez de agir sobre a noite velha" \
+  eval '[ "$(cmpst)" = "COMPLETO ok" ] && refused "last-complete.meta não é desta noite"'
+find "$BL.failed.new" -delete
+for h in "ausente:rm -f $BL.meta" "só com o dia:date +%Y-%m-%d > $BL.meta"; do age; cp "$ST/wa-suite.confirmed" "$T/antes"; dnight '"a", "b", "e"' T64T_MAILHOOK="${h#*:}"
+  ck "driver: last-complete.meta ${h%%:*} (o e-mail do nightly a estraga depois de ele a gravar) → rc 3 e o WARN, nunca confirma com dia ou sha inventado" refused "last-complete.meta não é desta noite"
+done
 : > "$CITY/.gc/mini64-testes-noturnos.off"; N0=$(wc -l < "$J" | tr -d ' '); env GC_CITY_PATH="$CITY" bash "$DRV" > "$T/dout" 2>&1; DRC=$?
 ck "driver: com a chave .off a noite sai PULADO (rc 0) sem rodar nada (o jsonl não ganha linha)" eval '[ "$DRC" = 0 ] && has "$T/dout" "PULADO" && [ "$(wc -l < "$J" | tr -d " ")" = "$N0" ]'
 
