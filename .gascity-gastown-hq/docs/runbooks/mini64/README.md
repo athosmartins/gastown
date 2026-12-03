@@ -22,6 +22,12 @@ Runbooks da migração da cidade para o Mac mini M5 Pro 64 GB / 1 TB (programa g
 | `17-mini16-browser.md` | o 16 como casa dos jobs de browser/GUI: estado medido, veredito por job, contrato de entrega por arquivo, canário provado, achados | .17 |
 | `../../../scripts/mini64/motherduck-inventario.py` | o scanner da fatia .13: SÓ LEITURA de texto, sai 0 completo / 1 catraca `--teto-conexao` / 3 NÃO APURADO | .13 |
 | `../../../scripts/mini64/motherduck-inventario.selftest.sh` | o teste dele (árvore de mentira, sem rede; roda também no bash 3.2) | .13 |
+| `09-f2-hq-selftests.md` | a F2 do `09-hetzner.md`: os selftests do hq no 64, uma rodada por noite em baixa prioridade sob o Seatbelt do gate, e a comparação com o resultado do nó; como instalar, aceitar (3 rodadas) e ler | .9/F2 |
+| `../../../scripts/mini64/hq-selftests-64.sh` | o que o launchd chama: heavy-guard, motor sob `taskpolicy -b`, mail ao Mayor quando a rodada não completa; `referencia`, `compara` e `perfil` vão direto ao motor | .9/F2 |
+| `../../../scripts/mini64/hq-selftests-64.py` | o motor: perfil Seatbelt idêntico ao do gate, sonda do sandbox, clone local, escalonador com prazo e vazamento por grupo, teto de disco e de memória, linha de base, `referencia` e `compara` | .9/F2 |
+| `../../../scripts/mini64/hq-selftests-64.selftest.sh` | o teste dele (sandbox-exec, taskpolicy, gc, ssh, heavy-guard e git de mentira; repositório de mentira; o perfil comparado com a função real do guard) | .9/F2 |
+| `../../../scripts/mini64/hq-selftests-64.divergencias.tsv` | as divergências JÁ EXPLICADAS entre o 64 e o nó, que o `compara` lê (começa vazia) | .9/F2 |
+| `../../../scripts/com.gascity.hq-selftests-mini64.plist` | o job: 04:07, `ProcessType` Background, `Nice` 10, sem `RunAtLoad` | .9/F2 |
 | `../../../scripts/mini64/motherduck-replica.py` | o M1 da .13: copia o `md:real_estate` para um arquivo local e confere tabela a tabela (a nuvem só recebe SELECT); sai 0 IGUAL / 1 DIFERENTE / 3 NAO-APURADO; precisa do token, só o 64 roda | .13.1 |
 | `../../../scripts/mini64/motherduck-replica.selftest.sh` | o teste dele (DuckDB real em arquivos, sem token nem rede; precisa de um python com `duckdb`: `MDREP_ST_PY`; roda também no bash 3.2) | .13.1 |
 | `09-f1-testes-noturnos.md` | a suíte noturna do WA no 64: lote local sob o Seatbelt do gate, teto de RSS, regressões confirmadas para a order `wa-suite-newfail`, operação e o que medir na 1ª noite | .9-F1 (.23) |

@@ -1,0 +1,14 @@
+# hq-selftests-64.divergencias.tsv — as divergências JÁ EXPLICADAS entre os selftests do hq no mini 64 e o resultado do nó (ga-ke5w2ie.24). O `compara` lê esta tabela: uma divergência que
+# está aqui conta como explicada; as que não estão fazem o veredito ser DIVERGE (rc 1).
+#
+# Contents
+#   Formato · Quando entra uma linha · Quando sai
+#
+# FORMATO (campos separados por TAB; linha em branco e linha que começa com # são ignoradas): selftest<TAB>lado<TAB>motivo
+#   selftest = o caminho relativo à pasta do hq, como o `compara` o imprime (scripts/x.selftest.sh).
+#   lado     = so_no_64 (reprova no 64 e passa no nó) · so_no_no (reprova no nó e passa no 64) · sumiu (o nó rodou e a rodada do 64 não tem o arquivo).
+#   motivo   = em português, o PORQUÊ (a causa, não o sintoma), com o bastante para o próximo leitor conferir. Motivo vazio não explica nada e a tabela inteira é recusada.
+# QUANDO ENTRA UMA LINHA: só depois de alguém ter olhado o log do selftest (rounds/<rodada>/logs/) e entendido a causa: «usa um socket local e o Seatbelt nega a rede inteira», «depende
+#   de /proc, só existe no Linux». «Não sei» NÃO entra aqui: fica sem explicação e o `compara` continua dizendo DIVERGE.
+# QUANDO SAI: quando o selftest é consertado, ou quando o nó é desligado (o `compara` perde o sentido) e esta tabela vai com o resto do cancelamento.
+# (a tabela começa vazia: nenhuma rodada real no 64 aconteceu quando esta entrega foi escrita)
