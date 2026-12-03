@@ -1025,19 +1025,22 @@ def cmd_compara(args):
             cat["sem_referencia"].append(rel)   # o nó não rodou (lista só-macOS): sem referência, não é divergência
             continue
         no_vermelho = rel in falhos
-        no_prazo = dur[rel] >= PRAZO_NO_S and not no_vermelho
+        no_prazo = dur[rel] >= PRAZO_NO_S and not no_vermelho   # o nó rodou até o prazo e não deu veredito
         v64_vermelho = veredito == "fail"
         v64_inconclusivo = veredito in ("timeout", "ambiente", "memoria")
-        if no_vermelho and v64_vermelho:
+        # o 64 que não soube (prazo, ambiente, memória) NUNCA é «igual», seja qual for o lado do nó (verde, vermelho ou sem veredito): só «igual» quem tem veredito dos dois lados e o mesmo
+        if v64_inconclusivo:
+            cat["inconclusivo_64"].append(rel)
+        elif no_vermelho and v64_vermelho:
             cat["ambos"].append(rel)
         elif v64_vermelho and no_prazo:
             cat["inconclusivo_no"].append(rel)
         elif v64_vermelho:
             cat["so_no_64"].append(rel)
-        elif no_vermelho and v64_inconclusivo:
-            cat["inconclusivo_64"].append(rel)
         elif no_vermelho:
             cat["so_no_no"].append(rel)
+        elif no_prazo:
+            cat["sem_referencia"].append(rel)   # o nó não deu veredito (estourou o prazo) e o 64 passou: não há veredito do nó para igualar
         else:
             cat["igual"].append(rel)
     cat["sumiu"] = sorted(r for r in dur if r not in res)
@@ -1045,7 +1048,14 @@ def cmd_compara(args):
     explicadas = [d for d in divergencias if d in tabela]
     inexplicadas = [d for d in divergencias if d not in tabela]
     comparaveis = len(res) - len(cat["sem_referencia"])
-    veredito = "IGUAL-AO-NO" if not inexplicadas else "DIVERGE"
+    # o veredito nunca diz «igual» enquanto sobrar um selftest que um dos lados não soube julgar: divergência sem explicação manda (rc 1), depois o inconclusivo (rc 3, como o NAO-SEI: não dá
+    # para afirmar «igual»), e só sem os dois é IGUAL-AO-NO (rc 0)
+    if inexplicadas:
+        veredito, rc = "DIVERGE", 1
+    elif cat["inconclusivo_64"] or cat["inconclusivo_no"]:
+        veredito, rc = "INCONCLUSIVO", 3
+    else:
+        veredito, rc = "IGUAL-AO-NO", 0
     saida = {"veredito": veredito, "rodada": rid, "sha": sha, "ref_sha": ref_sha, "comparaveis": comparaveis, "explicadas": len(explicadas), "inexplicadas": len(inexplicadas),
              "secs_no": sum(dur[r] for r in res if r in dur), "secs_64": sum(res[r][1] for r in res if r in dur)}
     for k, v in cat.items():
@@ -1053,12 +1063,16 @@ def cmd_compara(args):
         saida[k + "_names"] = v[:60]
     sys.stdout.write("compara: rodada %s (ponta %s) contra a referência do nó (ponta %s)\n" % (rid, sha[:9], ref_sha[:9]))
     sys.stdout.write("  comparáveis %d · iguais %d · vermelhos nos dois %d · SÓ NO 64 %d · SÓ NO NÓ %d · sumiram %d\n" % (comparaveis, len(cat["igual"]), len(cat["ambos"]), len(cat["so_no_64"]), len(cat["so_no_no"]), len(cat["sumiu"])))
-    sys.stdout.write("  sem referência (o nó pulou) %d · inconclusivos: no 64 %d, no nó %d · divergências: %d explicadas, %d SEM explicação\n" % (len(cat["sem_referencia"]), len(cat["inconclusivo_64"]), len(cat["inconclusivo_no"]), len(explicadas), len(inexplicadas)))
+    sys.stdout.write("  sem referência (o nó pulou ou não deu veredito) %d · inconclusivos: no 64 %d, no nó %d · divergências: %d explicadas, %d SEM explicação\n" % (len(cat["sem_referencia"]), len(cat["inconclusivo_64"]), len(cat["inconclusivo_no"]), len(explicadas), len(inexplicadas)))
     for rel, lado in inexplicadas:
         sys.stdout.write("    SEM EXPLICAÇÃO (%s): %s\n" % (lado, rel))
+    for rel in cat["inconclusivo_64"]:
+        sys.stdout.write("    INCONCLUSIVO no 64 (%s): %s\n" % (res[rel][2], rel))
+    for rel in cat["inconclusivo_no"]:
+        sys.stdout.write("    INCONCLUSIVO no nó (estourou o prazo): %s\n" % rel)
     sys.stdout.write("veredito: %s\n" % veredito)
     sys.stdout.write("COMPARA: " + json.dumps(saida) + "\n")
-    return 0 if not inexplicadas else 1
+    return rc
 
 
 REMOTO = ('cd "$HOME/gt-remote/ballast" && echo @@LAST1 && cat hq-selftests.last && echo @@FAILED && cat hq-selftests.failed && echo @@DURATIONS && cat hq-selftests.durations'

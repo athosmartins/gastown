@@ -26,6 +26,8 @@ CMP_SHA="1111111111111111111111111111111111111111"; CMP_OUT="2222222222222222222
 quer() { [ -z "${HQ64_SECOES:-}" ] || case " $HQ64_SECOES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 # o perfil que o GATE gera: a função REAL, extraída do guard (usada pelo S1, pelo S9 e pelo S10)
 gate_profile() { ( eval "$(sed -n '/^gate_base_test_sandbox_profile() {$/,/^}$/p' "$GUARD")"; gate_base_test_sandbox_profile "$@" ); }
+# o bash 3.2 de verdade (o /bin/bash do macOS, o que o plist chama), quando a máquina tem um: o S9 roda o wrapper nele e o S10 confere a sintaxe. Vazio = esta máquina não tem.
+B32=""; for c in /bin/bash "${HQ64_BASH32:-/nao/existe}" "$ORIG_HOME/gt-remote/tools/bash-3.2.57/bin/bash"; do if [ -x "$c" ] && "$c" --version 2>/dev/null | head -n 1 | grep -q 'version 3\.2'; then B32="$c"; break; fi; done
 
 if quer S1; then
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -748,6 +750,35 @@ scripts/h-prazono.selftest.sh	1	27	fail
 scripts/i-explicada.selftest.sh	1	28	fail
 EOF
 }
+# a limpa: a MESMA fixture sem g (prazo no 64) e sem h (prazo no nó), os dois inconclusivos; é a que alcança IGUAL-AO-NO (rc 0) quando as divergências estão todas explicadas
+cmplimpa() {
+  cmpfix
+  local f; for f in "$STATE/rounds/20261203T010000Z-1/results.tsv" "$STATE/referencia/$CMP_SHA/failed" "$STATE/referencia/$CMP_SHA/durations"; do sed -e '/g-prazo64/d' -e '/h-prazono/d' "$f" > "$f.n" && mv "$f.n" "$f"; done
+}
+# as linhas que faltavam (gate ga-yze28yr: o 64 «não soube» virava «igual»). Fixture própria, contada à mão:
+#   selftest          no 64              no nó                              categoria
+#   k-prazo64         timeout            rodou, não reprovou                inconclusivo no 64 (o 64 não soube: nunca «igual»)
+#   l-ambiente64      ambiente (rc 97)   rodou, não reprovou                inconclusivo no 64
+#   m-memoria64       memoria            rodou, não reprovou                inconclusivo no 64
+#   n-prazo-dois      timeout            rodou 1200 s (sem veredito)        inconclusivo no 64 (nenhum dos dois soube)
+#   o-ok              pass               rodou, não reprovou                igual
+#   p-prazono-ok      pass               rodou 1200 s (sem veredito)        sem referência (o nó não deu veredito; o 64 passou)
+#   q-prazono-flaky   flaky              rodou 1300 s (sem veredito)        sem referência
+# Então: comparáveis 5 (k l m n o), igual 1 (o), inconclusivo no 64: 4 (k l m n), sem referência 2 (p q), nenhuma divergência.
+cmpinc() {
+  reset_state
+  mkref "$CMP_SHA" <<'EOF'
+---
+scripts/k-prazo64.selftest.sh\t10
+scripts/l-ambiente64.selftest.sh\t11
+scripts/m-memoria64.selftest.sh\t12
+scripts/n-prazo-dois.selftest.sh\t1200
+scripts/o-ok.selftest.sh\t13
+scripts/p-prazono-ok.selftest.sh\t1200
+scripts/q-prazono-flaky.selftest.sh\t1300
+EOF
+  printf 'scripts/k-prazo64.selftest.sh\t124\t1200\ttimeout\nscripts/l-ambiente64.selftest.sh\t97\t3\tambiente\nscripts/m-memoria64.selftest.sh\t137\t9\tmemoria\nscripts/n-prazo-dois.selftest.sh\t124\t1200\ttimeout\nscripts/o-ok.selftest.sh\t0\t5\tpass\nscripts/p-prazono-ok.selftest.sh\t0\t4\tpass\nscripts/q-prazono-flaky.selftest.sh\t1\t6\tflaky\n' | mkround 20261203T010000Z-1 "$CMP_SHA" completo
+}
 cj() { "$PY" -I -c 'import json, sys
 for l in sys.argv[1].splitlines():
     if l.startswith("COMPARA: "):
@@ -773,13 +804,32 @@ eq "S7 prazo no 64 contra vermelho no nó: inconclusivo, NÃO é divergência (g
 eq "S7 vermelho no 64 contra prazo no nó (1200 s): inconclusivo, NÃO é divergência (h)" '["scripts/h-prazono.selftest.sh"]' "$(cj inconclusivo_no_names)"
 eq "S7 o que o nó rodou e a rodada não tem: sumiu (j)" '["scripts/j-sumiu.selftest.sh"]' "$(cj sumiu_names)"
 eq "S7 inexplicadas: c, d e j (a i está na tabela)" "3 1" "$(cj inexplicadas) $(cj explicadas)"
-cmpfix; runE compara --rodada 20261203T010000Z-1 --divergencias "$TMP/div2.tsv"
-eq "S7 todas as divergências explicadas na tabela: rc 0 e IGUAL-AO-NO" "0 IGUAL-AO-NO 0 4" "$RC $(cj veredito) $(cj inexplicadas) $(cj explicadas)"
+has "S7 DIVERGE manda no veredito, mas o texto lista também quem o 64 não soube julgar (g)" "INCONCLUSIVO no 64 (timeout): scripts/g-prazo64.selftest.sh" "$OUT"
+has "S7 ...e quem o nó não soube julgar (h)" "INCONCLUSIVO no nó (estourou o prazo): scripts/h-prazono.selftest.sh" "$OUT"
+cmplimpa; runE compara --rodada 20261203T010000Z-1 --divergencias "$TMP/div2.tsv"
+eq "S7 sem inconclusivo e com todas as divergências explicadas na tabela: rc 0 e IGUAL-AO-NO" "0 IGUAL-AO-NO 0 4" "$RC $(cj veredito) $(cj inexplicadas) $(cj explicadas)"
 eq "S7 o relatório em texto tem a linha do veredito" 1 "$(printf '%s\n' "$OUT" | grep -c '^veredito: IGUAL-AO-NO$')"
+# a MESMA rodada com g (prazo no 64) e h (prazo no nó) de volta: as divergências continuam todas explicadas, mas há dois selftests que um dos lados não soube julgar, e isso nunca vira «igual»
+cmpfix; runE compara --rodada 20261203T010000Z-1 --divergencias "$TMP/div2.tsv"
+eq "S7 divergências explicadas mas com inconclusivo (g, h): rc 3 e INCONCLUSIVO, nunca IGUAL-AO-NO" "3 INCONCLUSIVO 0 4" "$RC $(cj veredito) $(cj inexplicadas) $(cj explicadas)"
+eq "S7 o relatório em texto diz INCONCLUSIVO e não diz IGUAL-AO-NO" "1 0" "$(printf '%s\n' "$OUT" | grep -c '^veredito: INCONCLUSIVO$') $(printf '%s\n' "$OUT" | grep -c '^veredito: IGUAL-AO-NO$')"
 cmpfix; : > "$TMP/div0.tsv"; runE compara --rodada 20261203T010000Z-1 --divergencias "$TMP/div0.tsv"
 eq "S7 tabela de explicações vazia vale (nada explicado): 4 inexplicadas" "1 4" "$RC $(cj inexplicadas)"
 cmpfix; runE compara --rodada 20261203T010000Z-1 --divergencias "$TMP/nao-existe.tsv"
 eq "S7 tabela de explicações ausente = nenhuma explicação (não é erro)" "1 4" "$RC $(cj inexplicadas)"
+# o 64 NÃO soube (prazo, ambiente ou memória) num selftest que o nó rodou: sem o vermelho do nó isso NUNCA é «igual» (gate ga-yze28yr, bloqueante 1: a cadeia terminava num else que dizia igual), e o
+# veredito da rodada não pode ser IGUAL-AO-NO enquanto houver um desses: é o critério de aceitação do runbook («compara com rc 0»)
+cmpinc; runE compara --rodada 20261203T010000Z-1 --divergencias "$TMP/div0.tsv"
+eq "S7 o 64 não soube (prazo, ambiente, memória) e o nó passou, ou nenhum dos dois soube: inconclusivo no 64, NUNCA igual (k l m n)" '["scripts/k-prazo64.selftest.sh", "scripts/l-ambiente64.selftest.sh", "scripts/m-memoria64.selftest.sh", "scripts/n-prazo-dois.selftest.sh"]' "$(cj inconclusivo_64_names)"
+eq "S7 ...e só o o-ok é igual" '["scripts/o-ok.selftest.sh"]' "$(cj igual_names)"
+eq "S7 ...o veredito é INCONCLUSIVO (rc 3), com a contagem, e não há divergência" "3 INCONCLUSIVO 4 0" "$RC $(cj veredito) $(cj inconclusivo_64) $(cj inexplicadas)"
+eq "S7 o nó sem veredito (estourou o prazo) e o 64 passou ou foi flaky: sem referência, nem igual nem inconclusivo (p q)" '["scripts/p-prazono-ok.selftest.sh", "scripts/q-prazono-flaky.selftest.sh"]' "$(cj sem_referencia_names)"
+eq "S7 ...e comparáveis só conta o que tem veredito dos dois lados (k l m n o)" 5 "$(cj comparaveis)"
+has "S7 o texto lista quem o 64 não soube julgar, com o veredito dele (memória)" "INCONCLUSIVO no 64 (memoria): scripts/m-memoria64.selftest.sh" "$OUT"
+has "S7 ...e o prazo nos dois lados" "INCONCLUSIVO no 64 (timeout): scripts/n-prazo-dois.selftest.sh" "$OUT"
+# o inconclusivo se resolve dando veredito ao selftest (mais prazo, o ambiente consertado), não com uma linha na tabela: a tabela só explica divergência, e um lado «inconclusivo_64» nela é tabela torta
+printf 'scripts/k-prazo64.selftest.sh\tinconclusivo_64\tisto nao e uma divergencia\n' > "$TMP/div-k.tsv"; runE compara --rodada 20261203T010000Z-1 --divergencias "$TMP/div-k.tsv"
+eq "S7 a tabela NÃO silencia um inconclusivo: lado inconclusivo_64 é tabela torta (NAO-SEI), nunca IGUAL" "3 NAO-SEI tabela-torta" "$RC $(cj veredito) $(cj motivo)"
 # o que torna a comparação impossível é NAO-SEI (rc 3), nunca "igual" nem "diverge"
 cmpfix; printf '%s\n' "$CMP_OUT" > "$STATE/referencia/$CMP_SHA/last"; runE compara --rodada 20261203T010000Z-1 --divergencias "$TMP/div2.tsv"
 eq "S7 a referência é de OUTRA ponta: NAO-SEI (rc 3) e nenhuma lista" "3 NAO-SEI sha-diferente <ausente>" "$RC $(cj veredito) $(cj motivo) $(cj so_no_64)"
@@ -811,7 +861,7 @@ printf 'scripts/c-so64.selftest.sh\tso_no_64\t\n' > "$TMP/divruim.tsv"
 cmpfix; runE compara --rodada 20261203T010000Z-1 --divergencias "$TMP/divruim.tsv"
 eq "S7 explicação sem motivo não explica nada: NAO-SEI, tabela-torta" "3 NAO-SEI tabela-torta" "$RC $(cj veredito) $(cj motivo)"
 # a rodada: incompleta ou ausente é NAO-SEI; sem --rodada vale a ÚLTIMA COMPLETA (a mais nova que está incompleta é pulada)
-cmpfix; printf 'scripts/a-ok.selftest.sh\t0\t20\tpass\n' | mkround 20261203T020000Z-1 "$CMP_SHA" incompleto; printf 'scripts/a-ok.selftest.sh\t0\t20\tpass\n' | mkround 20261203T000000Z-1 "$CMP_OUT" completo
+cmplimpa; printf 'scripts/a-ok.selftest.sh\t0\t20\tpass\n' | mkround 20261203T020000Z-1 "$CMP_SHA" incompleto; printf 'scripts/a-ok.selftest.sh\t0\t20\tpass\n' | mkround 20261203T000000Z-1 "$CMP_OUT" completo
 runE compara --rodada 20261203T020000Z-1 --divergencias "$TMP/div2.tsv"
 eq "S7 rodada que não completou: NAO-SEI, rodada-incompleta" "3 NAO-SEI rodada-incompleta" "$RC $(cj veredito) $(cj motivo)"
 # summary.json que existe mas não é JSON (gravação cortada): ilegível NÃO é «completo» nem «igual»; fica NAO-SEI (o estado inerte) e a pasta some no fim para não mexer nos casos seguintes
@@ -900,13 +950,27 @@ mkfake "$BIN/gc" <<'EOF'
 echo "$*" >> __LOG__/gc.calls
 exit "$(cat __CTL__/gc.rc 2>/dev/null || echo 0)"
 EOF
-wrapE() { OUT="$(HQ64_PYTHON="${HQ64_PYTHON:-$PY}" HQ64_HEAVY_GUARD="${HQ64_HEAVY_GUARD:-$BIN/heavy-guard.sh}" HQ64_GC="${HQ64_GC:-$BIN/gc}" tmo "${HQ64_TEST_PRAZO:-150}" bash "$WRAP" "$@" 2>"$TMP/err")"; RC=$?; ERR="$(cat "$TMP/err")"; SUM="$(printf '%s\n' "$OUT" | sed -n 's/^BALLAST-SUMMARY: //p' | tail -n 1)"; }
+wrapE() { OUT="$(HQ64_PYTHON="${HQ64_PYTHON:-$PY}" HQ64_HEAVY_GUARD="${HQ64_HEAVY_GUARD:-$BIN/heavy-guard.sh}" HQ64_GC="${HQ64_GC:-$BIN/gc}" tmo "${HQ64_TEST_PRAZO:-150}" "${WRAPSH:-bash}" "$WRAP" "$@" 2>"$TMP/err")"; RC=$?; ERR="$(cat "$TMP/err")"; SUM="$(printf '%s\n' "$OUT" | sed -n 's/^BALLAST-SUMMARY: //p' | tail -n 1)"; }
 mk_mini
 reset_state; rm -f "$LOGD"/*.calls; wrapE run
 eq "S9 rodada que completa: rc 0 e o resumo do motor sai" "0 completo" "$RC $(jf result)"
 has "S9 antes de tudo o heavy-guard confere o disco (--check, com o rótulo do job)" "--check --what hq-selftests-mini64" "$(cat "$LOGD/hg.calls")"
 eq "S9 o motor roda sob taskpolicy -b (uma chamada é a do motor; as outras, uma por selftest)" 1 "$(grep -c 'hq-selftests-64.py run' "$LOGD/taskpolicy.calls")"
 eq "S9 rodada que completa NÃO manda mail" 0 "$(grep -c . "$LOGD/gc.calls" 2>/dev/null || echo 0)"
+# o arquivo temporário do wrapper (guarda a saída do motor até o fim) some no fim da rodada e o stderr não traz erro de variável: o trap EXIT roda no `exit` do topo, DEPOIS de cmd_run ter
+# devolvido, onde um `local tmp` já não existe (com set -u: «tmp: unbound variable»), e o arquivo ficava no TMPDIR a cada noite (gate ga-yze28yr, bloqueante 2). Cada caso roda também no bash 3.2
+# de verdade (o /bin/bash do plist), quando a máquina tem um.
+mkdir -p "$TMP/wtmp"
+for sh in bash $B32; do
+  v="$("$sh" -c 'echo "${BASH_VERSION%%[!0-9.]*}"')"
+  reset_state; rm -f "$LOGD"/*.calls "$TMP/wtmp"/*; WRAPSH="$sh" TMPDIR="$TMP/wtmp" wrapE run
+  eq "S9 (bash $v) rodada que completa: rc 0 e completo" "0 completo" "$RC $(jf result)"
+  eq "S9 (bash $v) ...o stderr do wrapper está vazio (nenhum «tmp: unbound variable» do trap)" "" "$ERR"
+  eq "S9 (bash $v) ...e o arquivo temporário do wrapper não fica no TMPDIR" "" "$(ls -A "$TMP/wtmp")"
+  reset_state; rm -f "$LOGD"/*.calls "$TMP/wtmp"/*; WRAPSH="$sh" TMPDIR="$TMP/wtmp" HQ64_SANDBOX_EXEC="$BIN/nao-existe" wrapE run
+  eq "S9 (bash $v) rodada que NÃO completa (rc 3, com mail): também não deixa o arquivo temporário" "3|1|" "$RC|$(grep -c 'mail send' "$LOGD/gc.calls")|$(ls -A "$TMP/wtmp")"
+  hasnt "S9 (bash $v) ...nem erro de variável no stderr" "unbound variable" "$ERR"
+done
 reset_state; rm -f "$LOGD"/*.calls; HQ64_SANDBOX_EXEC="$BIN/nao-existe" wrapE run
 eq "S9 rodada que NÃO completa (sem sandbox): rc 3 e um mail ao Mayor" "3 sem-sandbox 1" "$RC $(jf result) $(grep -c 'mail send' "$LOGD/gc.calls")"
 has "S9 o mail vai para mayor/ com o desfecho no assunto" "mail send mayor/ -s hq-selftests 64: sem-sandbox" "$(cat "$LOGD/gc.calls")"
@@ -944,12 +1008,17 @@ echo x >> __RAN__/a-demora
 sleep 30
 EOF
 end_repo
-reset_state; rm -f "$LOGD"/*.calls
-HQ64_PYTHON="$PY" HQ64_HEAVY_GUARD="$BIN/heavy-guard.sh" HQ64_GC="$BIN/gc" bash "$WRAP" run > "$TMP/o" 2> "$TMP/err" & WP=$!
-for i in $(seq 1 300); do [ -e "$RAN/a-demora" ] && break; sleep 0.1; done
-kill -TERM "$WP"; wait "$WP"; RC=$?; SUM="$(sed -n 's/^BALLAST-SUMMARY: //p' "$TMP/o" | tail -n 1)"
-eq "S9 TERM no wrapper chega ao motor: rc 143, interrompido, sem mail" "143 interrompido 0" "$RC $(jf result) $(grep -c 'mail send' "$LOGD/gc.calls" 2>/dev/null || echo 0)"
-eq "S9 ...e o scratch some" "" "$(ls -A "$STATE/scratch" 2>/dev/null)"
+for sh in bash $B32; do
+  v="$("$sh" -c 'echo "${BASH_VERSION%%[!0-9.]*}"')"
+  reset_state; rm -f "$LOGD"/*.calls "$TMP/wtmp"/*
+  HQ64_PYTHON="$PY" HQ64_HEAVY_GUARD="$BIN/heavy-guard.sh" HQ64_GC="$BIN/gc" TMPDIR="$TMP/wtmp" "$sh" "$WRAP" run > "$TMP/o" 2> "$TMP/err" & WP=$!
+  for i in $(seq 1 300); do [ -e "$RAN/a-demora" ] && break; sleep 0.1; done
+  kill -TERM "$WP"; wait "$WP"; RC=$?; SUM="$(sed -n 's/^BALLAST-SUMMARY: //p' "$TMP/o" | tail -n 1)"
+  eq "S9 (bash $v) TERM no wrapper chega ao motor: rc 143, interrompido, sem mail" "143 interrompido 0" "$RC $(jf result) $(grep -c 'mail send' "$LOGD/gc.calls" 2>/dev/null || echo 0)"
+  eq "S9 (bash $v) ...e o scratch some" "" "$(ls -A "$STATE/scratch" 2>/dev/null)"
+  eq "S9 (bash $v) ...e o arquivo temporário do wrapper também some (o trap EXIT roda no caminho do TERM)" "" "$(ls -A "$TMP/wtmp")"
+  hasnt "S9 (bash $v) ...sem erro de variável no stderr" "unbound variable" "$(cat "$TMP/err")"
+done
 
 fi
 if quer S10; then
@@ -992,8 +1061,7 @@ eq "S10 o runbook e o índice passam nas regras de doc do Athos (## Contents ant
 # o horário que o runbook diz é o do plist (duas fontes que não podem divergir)
 HHMM="$(printf '%02d:%02d' "$H" "$M")"
 case "$(cat "$HQROOT/$DOC" 2>/dev/null)" in *"$HHMM"*) ok "S10 o runbook diz o mesmo horário do plist ($HHMM)" ;; *) bad "S10 o runbook diz o horário do plist" "$HHMM" ;; esac
-# sintaxe: o bash do macOS é o 3.2 (a regra do guard do gate) e o python3 do macOS é o 3.9
-B32=""; for c in /bin/bash "${HQ64_BASH32:-/nao/existe}" "$ORIG_HOME/gt-remote/tools/bash-3.2.57/bin/bash"; do if [ -x "$c" ] && "$c" --version 2>/dev/null | head -n 1 | grep -q 'version 3\.2'; then B32="$c"; break; fi; done
+# sintaxe: o bash do macOS é o 3.2 (a regra do guard do gate) e o python3 do macOS é o 3.9 ($B32 é definido no topo deste arquivo)
 if [ -n "$B32" ]; then
   for f in "$WRAP" "${BASH_SOURCE[0]}"; do "$B32" -n "$f" 2>"$TMP/syn" && ok "S10 bash -n do 3.2 passa: $(basename "$f")" || bad "S10 bash -n 3.2: $(basename "$f")" "$(cat "$TMP/syn")"; done
 else

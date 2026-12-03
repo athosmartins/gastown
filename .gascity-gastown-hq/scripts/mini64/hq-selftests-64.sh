@@ -32,7 +32,7 @@ resumo() { printf 'BALLAST-SUMMARY: {"result": "%s", "host": "mini64", "sandbox"
 avisar() { "$GC" mail send mayor/ -s "hq-selftests 64: $1" -m "$2" > /dev/null 2>&1 || say "o mail ao Mayor FALHOU ($1): avise-o você, por gc session nudge mayor/"; }
 
 cmd_run() {
-  local ge grc out tmp child rc res
+  local ge grc out child rc res   # OUT_TMP (o arquivo que guarda a saída do motor) NÃO é local: o trap EXIT roda no `exit` do topo, depois que cmd_run devolveu, onde um local já não existe (com set -u: «unbound variable», e o arquivo ficava no TMPDIR)
   # vazio → n/a (o guarda responde com um rc); falhou/ilegível (rc ≠ 0: disco no piso, não consegui ler, uso errado, e também 126/127 de um guarda ausente ou que não executa) → recusa: o motor
   # NÃO roda e o Mayor é avisado. Nunca uma rodada sem o guarda.
   ge="$("$HEAVY" --check --what hq-selftests-mini64 2>&1)"; grc=$?
@@ -45,15 +45,15 @@ cmd_run() {
     resumo sem-taskpolicy; avisar sem-taskpolicy "taskpolicy ($TASKPOLICY) não existe ou não executa: a rodada NÃO rodou."; return 3
   fi
   # vazio → n/a; falhou (mktemp que não cria) → sai 3 com o desfecho dito: sem onde guardar o resumo do motor não há como decidir o mail
-  tmp="$(mktemp "${TMPDIR:-/tmp}/hq64-out.XXXXXX")" || { say "mktemp falhou: não sei o desfecho da rodada, então não a rodo"; resumo sem-tmp; return 3; }
-  trap 'rm -f "$tmp"' EXIT
-  "$TASKPOLICY" -b "$PYTHON" "$ENGINE" run "$@" > "$tmp" &
+  OUT_TMP="$(mktemp "${TMPDIR:-/tmp}/hq64-out.XXXXXX")" || { say "mktemp falhou: não sei o desfecho da rodada, então não a rodo"; resumo sem-tmp; return 3; }
+  trap 'rm -f "$OUT_TMP"' EXIT
+  "$TASKPOLICY" -b "$PYTHON" "$ENGINE" run "$@" > "$OUT_TMP" &
   child=$!
   trap 'kill -TERM "$child" 2> /dev/null' TERM INT
   wait "$child"; rc=$?
   while kill -0 "$child" 2> /dev/null; do wait "$child"; rc=$?; done   # o trap interrompe o `wait`: espera de novo, até o fim de verdade
   trap - TERM INT
-  out="$(cat "$tmp" 2> /dev/null)"; printf '%s\n' "$out"
+  out="$(cat "$OUT_TMP" 2> /dev/null)"; printf '%s\n' "$out"
   # vazio → o motor morreu sem imprimir o resumo (res = sem-resumo); falhou/ilegível → idem: o mail diz que não houve resumo, nunca inventa um resultado
   res="$(printf '%s\n' "$out" | sed -n 's/^BALLAST-SUMMARY: .*"result": "\([^"]*\)".*/\1/p' | tail -n 1)"
   [ -n "$res" ] || res=sem-resumo
