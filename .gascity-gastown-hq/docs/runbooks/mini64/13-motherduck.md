@@ -2,7 +2,7 @@
 
 ## Contents
 
-• Veredito · O que foi medido · Como o código fala com o MotherDuck hoje · O que o DuckDB local muda (medido) · Quem escreve, o Hex e o backup · Plano em degraus · M1: réplica local e paridade · M2: backup no S3 e restore de prova · M5: notebooks do Hex como jobs locais · O que não foi verificado · Como repetir
+• Veredito · O que foi medido · Como o código fala com o MotherDuck hoje · O que o DuckDB local muda (medido) · Quem escreve, o Hex e o backup · Plano em degraus · M1: réplica local e paridade · M2: backup no S3 e restore de prova · M3: leitores · M5: notebooks do Hex como jobs locais · O que não foi verificado · Como repetir
 
 Fatia .13 do programa ga-ke5w2ie (bead ga-ke5w2ie.13), **fatia 1 de 7**. Decisão do Athos (grill de 25/11): sair do MotherDuck de vez, só depois da migração feita e testada; o Mayor liberou a execução em 02/12 (comentário da bead, 17:3x -03: «Athos mandou para Aprovadas»). Esta fatia só LÊ texto de código (nada é executado, nenhum client é instanciado, não há rede): mede, desenha e entrega o scanner que repete a medição. Nada liga, troca ou desliga.
 
@@ -121,6 +121,71 @@ $PYV scripts/mini64/motherduck-backup.py provar --s3 s3://urblink-motherduck-bac
 - **Custo:** a prova puxa o arquivo inteiro para fora da AWS (US$ 0,09/GB de lista, não conferido na fatura; a saída imprime a conta): ≈ US$ 1,5 por prova de 17 GB. O grill disse «S3 sem egresso»; a prova é a exceção que o plano (M2 e M6) pede. Uma por vez, sem laço.
 - **Não verificado:** o `aws` e o S3 reais (a credencial é do 64; o selftest usa um `aws` falso que mapeia o S3 para uma pasta; `s3 cp` de/para `-`, `s3api head-object --query ContentLength --output text` e `AWS_REQUEST_CHECKSUM_CALCULATION=when_required` (do `dolt-s3-backup.sh`) seguem a documentação do aws-cli v2, não foram rodados); o tempo de fotografar e de refazer a conta em 7-17 GB (a busca a ~32 MB/s do `11-restore-prova.md` dá ≈ 9 min para 17 GB: é conta, não medida); o arquivo real (só existe depois da 1ª rodada do M1 no 64). O prefixo `duckdb-local/` é proposta minha, para não se misturar com o export em Parquet do `backup_to_s3.py`, cujo layout não conferi (o repo do property_scrapers não está neste nó). Falta uma regra de ciclo de vida no bucket (expirar carimbos antigos e `AbortIncompleteMultipartUpload`): sem ela o prefixo cresce um arquivo por rodada.
 - **Fora desta fatia (pedir ao Mayor):** agendamento (plist e cadência), alerta quando o backup ou a prova falham e a conta de «prova OK N vezes». O M2 só passa (critério do degrau) com um `RESTORE: OK` do arquivo real no 64.
+
+## M3: leitores
+
+**Estado (03/12):** a chave existe na main do WA e nenhum arquivo versionado a liga; 2 leitores migrados; teto da catraca **86**; não há réplica real conhecida (o M1 ainda não rodou contra o MotherDuck) nem sinal de idade nela. **Não ligue em produção** antes de fechar o 1º item de «Fora desta fatia».
+
+`lib/db.py::connect_md_read()` do WhatsApp (bead .13.3, na main do WA como `0c4fce812f` desde 03/12; a tabela de degraus acima chama esta fatia de .13.4 e o `bd` numerou uma a menos: .13.3, com seis filhas, uma por pasta, mais este runbook) é a chave local de LEITURA. Desligada (padrão) é o MotherDuck de sempre; ligada com `MD_READ_LOCAL_DIR=<pasta do M1>`, cada chamada abre uma instância DuckDB em memória, faz `ATTACH '<pasta>/<MD_DATABASE>.duckdb' AS "<banco>" (READ_ONLY)` e `USE`: `ops.x` e `real_estate.ops.x` resolvem como no `md:`, e quem abre fecha. Migrados: `lib/terreno_declividade.py` e `lib/estudo_isca/dados.py`. `get_md_conn()` (conexão em cache por thread, a que lê `MD_TEST_LOCAL` em teste), os escritores e tudo que ainda abre `md:` por conta própria **ignoram a chave** e seguem no MotherDuck.
+
+- **Contrato** (lido na main do WA, `6b8d9c4c3f`, e executado com o `lib/db.py` REAL contra um fixture local: duckdb 1.4.4, sem token nem rede, 25 verificações): a variável é lida a CADA chamada (um job do launchd só a muda ao recarregar o plist); vazia ou só com espaços = desligada; o caminho vale como veio e o relativo resolve contra o cwd do PROCESSO (o de um job do launchd é o `WorkingDirectory` do plist, ou `/` sem ele: use caminho absoluto); o arquivo é `<pasta>/<MD_DATABASE>.duckdb` (`MD_DATABASE`, padrão `real_estate`). Pasta ou arquivo ausente, arquivo de 0 bytes, arquivo que não é DuckDB ou travado por um escritor = `MdReplicaIndisponivel` (um `RuntimeError`), nunca «sem dado» e nunca cai calada no MotherDuck: `terreno_declividade` repassa o `RuntimeError`; o estudo isca o converte em `DadosIndisponiveis`. Só a réplica é imposta como `READ_ONLY`: com a chave desligada a conexão é um `duckdb.connect("md:…")` comum.
+- **Por que `ATTACH` e não `duckdb.connect(caminho)`:** o M1 publica por `os.replace` (inode novo a cada rodada) e o cache de instâncias do DuckDB é por caminho: com outra conexão do processo aberta, `duckdb.connect(caminho, read_only=True)` devolve a publicação VELHA (medido: a nova tinha 7 linhas e ele ainda devolvia as 5 da velha; o `ATTACH` via 7). Cada `connect_md_read()` pega o inode atual; quem já estava aberto segue no antigo, que só sai do disco quando a última conexão fecha: conexão esquecida (o `gerar_tudo` do estudo isca não fecha a sua, achado baixo da revisão) segura os GB do arquivo velho.
+- **Chave desligada e token:** `MOTHERDUCK_TOKEN` do ambiente ou o cofre pelo caminho absoluto `/Users/athos/.local/bin/secret motherduck-token` (10 s; falha vira vazio); sem token, `ValueError`. A 1ª fatia mudou isto para os dois leitores migrados: antes chamavam `secret` pelo PATH, agora não; onde o `secret` só existe no PATH e `MOTHERDUCK_TOKEN` não está no ambiente, a chave desligada levanta em vez de ler (alto, como o `get_md_conn()` já fazia).
+- **Antes de ligar um consumidor, os quatro:** (1) **réplica pronta e local:** M1 com `REPLICA: IGUAL` na última rodada de cada um de 3 dias seguidos, e a pasta no disco da máquina onde o processo roda (a réplica nasce no 64: noutra máquina a pasta não existe e a chave só dá `MdReplicaIndisponivel`); (2) **as tabelas dele existem na réplica:** o M1 lista só `BASE TABLE` e as copia por `CREATE TABLE AS`, então view, sequência e macro da nuvem NÃO vão e **o `IGUAL` do M1 não as vê: a view nem entra na lista**; a consulta que depende delas falha alto no 1º uso com a chave ligada (`CatalogException`). Rode a consulta abaixo nos dois lados, numa conexão de `connect_md_read()` (chave desligada = nuvem, precisa de token; ligada = réplica), trocando a lista pelas tabelas do consumidor: esperado `BASE TABLE` em toda linha; linha que falta do lado da réplica é tabela ausente; (3) **idade aceita fixada** e conferida pelo processo; (4) **saída igual por 3 dias**. Os dois últimos estão abaixo.
+
+```sql
+-- linha a menos → a tabela não existe nesse lado (vazio = nenhuma existe; NÃO é «tudo certo»); falhou → NÃO SEI: não ligue
+SELECT table_schema || '.' || table_name AS tabela, table_type
+FROM information_schema.tables
+WHERE table_catalog = current_database()
+  AND (table_schema, table_name) IN (('ops','mega_data_set'), ('ops','mega_data_set_grouped'), ('pbh','zoneamento'), ('pbh','ade_areas'), ('pesquisa_mercado','empreendimentos_unified_summary'))
+ORDER BY 1;
+```
+
+- **Ligar e voltar, por processo (launchd):** a chave é do PROCESSO: no plist do job que roda o leitor (só dele), em `EnvironmentVariables`, `MD_READ_LOCAL_DIR` = caminho ABSOLUTO da pasta do M1 (um wrapper que lança o python precisa exportá-la; o plist ao vivo só o 64 mostra). Prove que a pasta abre com o MESMO valor que vai no plist (o shell de quem opera não é o ambiente do launchd: que a chave chega ao job é a prova do próximo item) e só então recarregue o job, só ele:
+
+```bash
+cd ~/gt/whatsapp_automation   # a raiz do checkout do WhatsApp: o `lib` é importado dela
+# vazio → n/a (imprime o catálogo); falhou → traceback com MdReplicaIndisponivel e o caminho: a réplica NÃO serve, não ligue
+MD_READ_LOCAL_DIR=<pasta do M1> venv/bin/python -c "from lib.db import connect_md_read as c; con = c(); print(con.execute('select current_database()').fetchone()[0]); con.close()"   # esperado: real_estate
+launchctl bootout gui/$(id -u)/<label> 2>/dev/null
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist
+launchctl print gui/$(id -u)/<label> | grep -E 'state|runs|last exit'
+```
+
+- **A chave chegou ao job?** O pior modo de falha deste desenho é calado: nome da variável errado, plist errado ou wrapper que não a exporta deixam o job no MotherDuck SEM erro, e quem ligou acredita que lê a réplica. A prova que falha se a chave não chegou (só em job offline, que pode errar uma vez): na 1ª recarga aponte `MD_READ_LOCAL_DIR` para uma pasta VAZIA; o log do job tem de mostrar `MdReplicaIndisponivel` citando essa pasta; se o job rodou normal, a chave não chegou: não prossiga. Depois ponha a pasta do M1 e recarregue de novo.
+- **Voltar:** tire a chave do plist (ou deixe-a vazia: vazia é desligada) e repita `bootout`/`bootstrap`: nenhum dado se move e a chamada seguinte já vai ao MotherDuck. O 1º `MdReplicaIndisponivel` num job com a chave de verdade ligada é motivo de voltar; confira a pasta que a mensagem cita.
+- **Paridade de 3 dias, por consumidor** (critério do degrau: «painel igual por 3 dias»; não é a do M1, que prova a CÓPIA): logo depois da rodada diária do M1 (`REPLICA: IGUAL`), com uma amostra FIXA de entradas reais, a mesma nos 3 dias, rode a leitura do consumidor nos dois modos no mesmo processo e compare o retorno. Comparar logo depois do M1 separa os dois defeitos: a nuvem ainda não andou, então diferença ali é de CONSULTA (função, macro, view ou fuso que o DuckDB local resolve diferente do MotherDuck), não de defasagem. Para o estudo isca compare o que `poligono`, `lancamentos` (com o mesmo `hoje`), `zoneamento` e `restricoes` devolvem para a conexão de `_md()` nos dois modos, e NÃO rode `gerar_tudo` duas vezes só para isso: ele chama o Overpass e o Street View. Anexe na bead o log do M1 e a saída da comparação de cada dia.
+
+```python
+# no 64, na raiz do checkout do WhatsApp, python da venv; LOTKEYS = a MESMA amostra de lotes reais nos 3 dias
+import os
+from lib.terreno_declividade import declividade_do_motherduck as ler
+LOTKEYS = ["<zona><quarteirão><lote>", "..."]   # ex.: "001002003" = zona 001 + quarteirão 002 + lote 003 (3 dígitos cada, às vezes com uma letra)
+# vazio → {} (a amostra não tem linha: não prova nada); falhou → levanta uma exceção e o script para: NAO-APURADO, nunca «igual»
+os.environ.pop("MD_READ_LOCAL_DIR", None);          nuvem = ler(LOTKEYS)
+os.environ["MD_READ_LOCAL_DIR"] = "<pasta do M1>";  replica = ler(LOTKEYS)
+print("IGUAL" if nuvem and nuvem == replica else "DIFERENTE ou VAZIO (não prova nada)")
+```
+
+- **Defasagem por consumidor** (critério do degrau: «defasagem medida e aceita»): a idade do que o consumidor lê é a idade do arquivo da réplica MAIS a duração da rodada do M1 (ele copia tabela por tabela e só publica no fim: uma tabela copiada no começo de uma rodada longa é mais velha que o arquivo; a linha `réplica: N bytes · rodada de X s` da saída diz quanto), mais o atraso que a nuvem já tem sobre a fonte (escritores: o `motherduck_sync_daemon`, que reage a arquivos do Drive, e o `sync_to_motherduck.py` do property_scrapers, diário; o ciclo real de cada tabela não foi medido). O M1 não está agendado: hoje a idade é «quando alguém o rodou à mão».
+
+| consumidor (WA) | lê | quando roda | o que a réplica velha faz com ele | defasagem aceita |
+|---|---|---|---|---|
+| `lib/terreno_declividade.py` | `ops.mega_data_set_grouped` (DECLIVIDADE, DESNIVEL) | na materialização (offline), nunca no clique do usuário | lote que entrou depois da publicação não tem linha: sai «sem informação», o mesmo caminho do lote sem dado, sem erro; consulta que falha levanta | a fixar ao ligar (hoje nenhuma) |
+| `lib/estudo_isca/dados.py` | `ops.mega_data_set`, `ops.mega_data_set_grouped`, `pbh.zoneamento`, `pbh.ade_areas`, `pesquisa_mercado.empreendimentos_unified_summary` | por estudo (`gerar_tudo`, tudo ou nada) | lançamentos só entram com R$/m² medido nos últimos 183 dias (6 meses): réplica velha tira os mais novos do mapa SEM erro e só levanta `DadosIndisponiveis` se não sobrar nenhum; `layers.json` grava só `gerado_em` (a data de hoje), não a idade da réplica | a fixar ao ligar (hoje nenhuma) |
+
+- **Regra para fixar o valor** (proposta minha, a validar pelo Mayor ao ligar cada consumidor): não adianta exigir réplica mais fresca que a própria fonte da tabela; e a idade máxima tem de ser CONFERIDA pelo processo, não por quem lembrar: sem isso a defasagem é um terceiro estado («não sei quão velha») que o consumidor lê como dado novo, e o estudo isca mostra o custo (o erro só vem quando nenhum lançamento sobra; antes disso o mapa sai sem os novos e sem aviso).
+- **Ler a idade hoje** (único sinal: depois de uma rodada do M1 real contra um arquivo local, a pasta tem só `<banco>.duckdb` e um `.motherduck-replica.lock` vazio, nenhum marcador; o mtime é o do fim da rodada, a ~50 ms do fim do processo nesse ensaio; hoje ninguém lê esse número):
+
+```bash
+# vazio → n/a (imprime um número); falhou (rc ≠ 0: arquivo ausente ou ilegível) → NÃO SEI a idade: trate como réplica indisponível, nunca como «recente»
+python3 -I -c "import os,sys,time; print(int(time.time()-os.stat(sys.argv[1]).st_mtime))" <pasta do M1>/real_estate.duckdb   # segundos desde o fim da rodada que a publicou (86400 = 1 dia)
+```
+
+- **Teto da catraca:** `motherduck-inventario.py --raiz wa=<checkout> --teto-conexao N` sai 1 se a conexão `md:` viva passar de N. **Valor vigente: 86**, medido em 03/12 sobre a main do WA `6b8d9c4c3f` (a que traz a 1ª fatia; era 88 em `51ec8223e`): `--teto-conexao 86` sai rc 0 e `85` sai rc 1. É só do WA: com `--raiz ps=` junto o total soma o do property_scrapers. O número NÃO está gravado em arquivo nenhum (o WA inteiro não cita o scanner; no HQ só o scanner, o selftest, o README e este runbook o citam): a catraca é manual. Quem abre o PR de cada fatia roda o scanner na main com a fatia dentro, passa o valor medido (a catraca só desce) e troca o **86** acima na mesma mudança. Os 86 são `scripts/` 57 · `daemons/` 13 · `lib/` 10 · `analysis/` 3 · `services/` 1 · `processo_lookup/` 1 · `experiments/` 1; 29 não são escritor provável (entre eles o próprio `lib/db.py`, que fica): é onde o M3 pode descer, e os 57 escritores prováveis são do M4 (o rótulo é teto, então alguns podem ser leitores e sair antes). O teto conta ARQUIVOS com string de conexão própria, não processos: migrar um leitor o tira da conta, mas só a chave ligada o tira do MotherDuck.
+- **NÃO verificado:** nenhuma réplica real foi lida nem comparada com a nuvem (só fixtures locais, e a nuvem foi simulada por um arquivo); o `launchctl` no 64 (o idioma de `bootout`/`bootstrap` é o dos outros runbooks, não foi rodado aqui) e o cwd padrão `/` de um job sem `WorkingDirectory`; o probe e a consulta de tipo rodaram só em DuckDB local 1.4.4 no Linux, não no MotherDuck, e a versão do `duckdb` do 64 não foi conferida; se as cinco tabelas do 1º lote são tabela ou view na nuvem (a revisão da 1ª fatia também não pôde conferir): só o 64 com token responde, e é o item (2) acima.
+- **Fora desta fatia (pedir ao Mayor):** (1) **sinal de idade na réplica** (achado MÉDIO da revisão da 1ª fatia, veredito ga-lzqx5uj): hoje o M1 não deixa marcador de publicação e o `connect_md_read` não confere idade, então réplica que parou de ser republicada serve dado velho em silêncio; faltam o marcador (hora do fim da rodada), uma idade máxima que o `connect_md_read` confira levantando `MdReplicaIndisponivel`, e o agendamento do M1; (2) a conta automática dos «3 dias seguidos» (a mesma pedida no M1); (3) as outras filhas, .13.3.1 a .13.3.5: cada uma migra SÓ leitores puros (nunca escritor), com teste que falha na base, desce o teto e confere ANTES de ligar que a consulta roda na réplica.
 
 ## M5: notebooks do Hex como jobs locais
 
