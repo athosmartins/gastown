@@ -71,17 +71,16 @@ elif kind == "semfonte":
     cs = [cel(1, "CODE")]
 elif kind == "soui":
     cs = [cel(1, "COLLAPSIBLE"), cel(2, "DISPLAY_TABLE"), cel(3, "MARKDOWN")]
+elif kind == "tiponovo":   # um cellType que o runner não conhece e que CARREGA código (tipo novo do Hex): pular em silêncio mudaria o resultado
+    cs = [cel(1, "CODE", 'print("N1")'), cel(2, "CODE_V2", 'print("N2")')]
+elif kind == "semtipo":    # export sem cellType numa célula de tela (sem código dentro): segue como tela, mas o resumo conta
+    cs = [cel(1, "CODE", 'print("T1")'), cel(2, None)]
+elif kind == "semtipocod": # export sem cellType numa célula que TEM código: não dá para saber se roda
+    cs = [cel(1, "CODE", 'print("U1")'), cel(2, None, 'print("U2")')]
 elif kind == "surr":  # rótulo com um surrogate solto: o print do runner quebra (exceção que o runner não previu)
     cs = [cel(1, "CODE", 'print("S1")', label="\ud800")]
 json.dump({"name": "x", "id": "i", "note": "n", "total_cells": len(cs), "cells": cs}, open(out, "w"))
 PYEOF
-cat > "$W/q1.py" <<'PYEOF'
-import sys, duckdb
-c = duckdb.connect(sys.argv[1], read_only=True)
-print("|".join(str(v) for row in c.execute(sys.argv[2]).fetchall() for v in row))
-PYEOF
-q1() { "$PY" -I -B "$W/q1.py" "$@" 2>&1; }
-
 REP="$W/rep"; mkdir -p "$REP"
 "$PY" -I -B "$W/fix.py" "$REP/real_estate.duckdb" || { echo "FATAL: não montei a réplica"; exit 1; }
 CK0="$(cksum "$REP/real_estate.duckdb")"
@@ -211,7 +210,7 @@ printf '# CELL 1 — a\nprint(1)\n# CELL 1 — b\nprint(2)\n' > "$W/dup.py"
 : > "$W/vazio.py"
 printf 'garbage: isto não é json' > "$W/lixo.json"
 printf '[1, 2]' > "$W/forma.json"
-for k in ex sql semfonte soui surr; do "$PY" -I -B "$W/mkjson.py" "$k" "$W/$k.json" || { echo "FATAL: mkjson $k"; exit 1; }; done
+for k in ex sql semfonte soui surr tiponovo semtipo semtipocod; do "$PY" -I -B "$W/mkjson.py" "$k" "$W/$k.json" || { echo "FATAL: mkjson $k"; exit 1; }; done
 nb anot 'def f(x: int): return x
 print("ANOT-EAGER", f.__annotations__["x"] is int)'
 nb md_outro 'import duckdb
@@ -258,6 +257,38 @@ except BaseException:
     pass
 print("SEGUIU-DEPOIS-DO-PRAZO")'
 nb curto 'raise Exception("abacaxi")'
+nb segarq 'raise Exception("falhou com " + B)'
+nb lista 'K = KEYS.split(",")[1]
+raise Exception("HTTPError 403 para https://api.exemplo/x?key=" + K + "&q=1")'
+nb multi 'raise Exception("falhou com " + SEG.splitlines()[1])'
+nb blen 'print("B-len=%d" % len(B))'
+nb chdir 'import os, duckdb
+os.chdir(DEST)
+c = duckdb.connect("md:real_estate")
+print("CH=%d" % c.execute("select count(*) from ops.mega_data_set").fetchone()[0])'
+# fixtures de instalador (pip3, conda, apt-get): o runner as RECUSA antes da 1ª célula; o os.system / subprocess abaixo é só um echo (se um dia uma recusa falhar, o teste reprova com o «*-RODOU» na saída, sem instalar nada)
+nb pip3 'import os
+print("PIP3-RODOU")
+os.system("echo pip3 install pandas")'
+nb conda 'import os
+print("CONDA-RODOU")
+os.system("echo conda install -y pandas")'
+nb apt 'import subprocess
+print("APT-RODOU")
+subprocess.run(["echo", "apt-get", "install", "-y", "x"])'
+cat > "$W/setbool.py" <<'EOF'
+# CELL 1 — config
+DRY_RUN = True
+LIMIT = 100
+# CELL 2 — usa
+print("DRY=%r LIMIT=%r" % (DRY_RUN, LIMIT))
+EOF
+printf 'KEYAAA111111,KEYBBB222222,KEYCCC333333\n' > "$W/lista.txt"
+printf 'LINHAUM111111\nLINHADOIS222222\n' > "$W/multi.txt"
+printf 'SEGCRLF123456\r\n' > "$W/crlf.txt"
+mkdir -p "$W/outro" "$W/rep4"
+yes 'NAO E UM ARQUIVO DUCKDB' | head -n 200 > "$W/rep4/real_estate.duckdb"   # snapshot que existe mas não abre (corrompido)
+CWD0="$PWD"
 
 # --- F: formatos -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 section "F: formatos"
@@ -300,6 +331,16 @@ run "$W/nao-existe.py"; na "F17 notebook inexistente"
 run "$W/surr.json"
 na "F19 exceção que o próprio runner não previu (rótulo que o print não codifica): rc 3 e a linha HEXJOB, nunca o traceback com rc 1 (que seria «falhou»)"
 has "$OUT" "erro não previsto" "F19 diz que foi um erro não previsto"
+run "$W/tiponovo.json"
+na "F20 cellType desconhecido que CARREGA código (tipo novo do Hex): recusa, não some da rodada em silêncio"
+has "$OUT" "tipo novo do Hex" "F20 diz o motivo"
+hasnt "$OUT" "N1" "F20 nada rodou"
+run "$W/semtipo.json"
+eq "$RC $(veredito)" "0 OK" "F21 célula de tela sem cellType e sem código dentro: segue como tela"
+has "$OUT" "1 sem cellType" "F21 mas o resumo conta a célula sem cellType (não some calada)"
+run "$W/semtipocod.json"
+na "F22 célula SEM cellType e COM código: não dá para saber se roda"
+hasnt "$OUT" "U1" "F22 nada rodou"
 run "$W/anot.py"
 has "$OUT" "ANOT-EAGER True" "F18 a célula não herda o «from __future__ import annotations» do runner (anotação seria texto)"
 
@@ -353,6 +394,10 @@ run "$W/attach.py" --replica "$REP"
 na "M16 ATTACH de md: (o redirecionamento não o alcança) recusa antes de rodar"
 hasnt "$OUT" "ANTES-RODOU" "M16 a célula 1 NÃO rodou: a recusa vem antes de qualquer efeito"
 has "$OUT" "faz ATTACH de md:" "M16 diz qual célula e por quê"
+run "$W/ok.py" --replica "$W/rep4"
+na "M18 instantâneo que existe mas não abre (corrompido): NAO-APURADO como o «sem instantâneo», não FALHOU (rc 1 seria «o notebook falhou»)"
+has "$OUT" "não consegui abrir o instantâneo" "M18 diz o motivo"
+hasnt "$OUT" "1 conexão(ões)" "M18 a abertura que falhou não conta como conexão"
 "$PY" -I -S "$SUT" --timeout-celula 20 "$W/ok.py" --replica "$REP" > "$W/o2" 2> "$W/e2"; RC=$?; OUT="$(cat "$W/o2")"; ERR="$(cat "$W/e2")"
 na "M17 python sem o módulo duckdb e notebook que abre md:"
 has "$OUT" "não tem o módulo duckdb" "M17 diz que falta o duckdb"
@@ -361,7 +406,7 @@ has "$OUT" "não tem o módulo duckdb" "M17 diz que falta o duckdb"
 section "V: --var e --set"
 printf 'SEGREDOBBB456\n' > "$W/seg.txt"; : > "$W/vazio.txt"
 RUNENV="C=SEGREDOCCC123"; run "$W/vars.py" --var A=um --var "B=@$W/seg.txt" --var C; RUNENV=""
-has "$OUT" "A=um B-len=14" "V1 --var literal e --var @arquivo (o arquivo vem inteiro, com o \\n)"
+has "$OUT" "A=um B-len=13" "V1 --var literal e --var @arquivo (o \\n do fim do arquivo NÃO entra no valor: o segredo vai ao notebook sem ele)"
 eq "$RC $(veredito)" "1 FALHOU" "V2 a exceção do notebook: rc 1, FALHOU"
 has "$OUT" "falhou com ***" "V3 o valor de --var é mascarado na mensagem de erro"
 hasnt "$OUT" "SEGREDOCCC123" "V3 e não aparece em lugar nenhum da saída (--var C veio do ambiente)"
@@ -385,6 +430,24 @@ eq "$RC $(veredito)" "1 FALHOU" "V12 rodada que falhou antes de chegar ao --set:
 hasnt "$OUT" "nenhuma célula atribuiu" "V12 e sem o aviso «--set sem alvo»: a rodada parou antes das células que o atribuiriam (aviso enganoso)"
 run "$W/sets.py" --var Z=um --set Z=dois
 na "V13 --set de um nome que só existe por --var (nenhuma CÉLULA o atribui): o valor pedido não valeria em lugar nenhum"
+
+run "$W/blen.py" --var "B=@$W/crlf.txt"
+has "$OUT" "B-len=13" "V14 o \\r\\n do fim de um @arquivo (editor do Windows) também não entra no valor"
+run "$W/segarq.py" --var "B=@$W/seg.txt" --tsv "$W/v15.tsv"
+has "$OUT" "falhou com ***" "V15 --var @arquivo (com \\n no fim) citado na mensagem de erro: mascarado (o valor inteiro nunca casava por causa do \\n)"
+hasnt "$OUT$ERR$(cat "$W/v15.tsv")" "SEGREDOBBB456" "V15 e o segredo não está na saída NEM na coluna erro do --tsv"
+run "$W/lista.py" --var "KEYS=@$W/lista.txt" --tsv "$W/v16.tsv"
+has "$OUT" "key=***&q=1" "V16 variável com VÁRIAS chaves e erro que cita UMA delas numa URL: a chave citada é mascarada"
+hasnt "$OUT$ERR$(cat "$W/v16.tsv")" "KEYBBB222222" "V16 a chave não está na saída nem no --tsv"
+run "$W/multi.py" --var "SEG=@$W/multi.txt" --tsv "$W/v17.tsv"
+has "$OUT" "falhou com ***" "V17 valor de VÁRIAS LINHAS: a linha citada é mascarada"
+hasnt "$OUT$ERR$(cat "$W/v17.tsv")" "LINHADOIS222222" "V17 a linha não está na saída nem no --tsv"
+run "$W/setbool.py" --set DRY_RUN=False
+na "V18 --set de uma constante que NÃO é texto (bool): a string «False» é verdadeira e inverteria a intenção; nunca OK"
+has "$OUT" "só troca texto" "V18 diz o motivo"
+hasnt "$OUT" "DRY=" "V18 a rodada parou: a célula seguinte não viu o valor trocado"
+run "$W/setbool.py" --set LIMIT=5
+na "V19 --set de uma constante numérica: idem (viraria '5', não 5)"
 
 # --- E: erros e prazo ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 section "E: erros, prazo e recusas antes de rodar"
@@ -410,6 +473,10 @@ has "$OUT" "engoliu o erro" "E6 diz que o erro foi engolido"
 run "$W/pip.py"
 na "E7 célula com pip install sem --pular"
 hasnt "$OUT" "PIP-RODOU" "E7 nada rodou (a recusa vem antes do 1º efeito)"
+run "$W/pip3.py";  na "E7b pip3 install sem --pular (\bpip\b não casava «pip3»)"
+hasnt "$OUT" "PIP3-RODOU" "E7b nada rodou"
+run "$W/conda.py"; na "E7c conda install sem --pular";           hasnt "$OUT" "CONDA-RODOU" "E7c nada rodou"
+run "$W/apt.py";   na "E7d apt-get install sem --pular";         hasnt "$OUT" "APT-RODOU" "E7d nada rodou"
 run "$W/pip.py" --pular 1
 eq "$RC $(veredito)" "0 OK" "E8 --pular 1 libera a rodada"
 has "$OUT" "DEPOIS-PIP" "E8 a célula 2 rodou"
@@ -439,6 +506,10 @@ has "$OUT" "celula 4 [pip]: pip" "S7 pip aparece mesmo sem tocar o MotherDuck"
 hasnt "$OUT" "celula 7" "S8 a célula que não toca nada não é listada"
 has "$OUT" "tabelas com o banco por extenso: market.loft, ops.mega_data_set" "S9 a lista das tabelas que a réplica precisa ter"
 run "$W/soui.json" --so-varrer;  na "S10 varrer um notebook sem célula de código: «0 tocam» nunca vale como «nada a portar»"
+run "$W/sql.json" --so-varrer
+has "$OUT" "1 célula(s) SQL do Hex NÃO varrida(s)" "S12 a varredura não lê SQL: o resumo diz, para «0 tocam» não valer como «nada a portar»"
+run "$W/pip3.py" --so-varrer
+has "$OUT" "pip 1" "S13 a varredura também vê pip3"
 run "$W/ok.py" --so-varrer --replica "$REP"
 uso "S11 --so-varrer com --replica (não executa nada)" "não executa nada"
 
@@ -453,6 +524,24 @@ na "T4 --tsv que não dá para gravar (é uma pasta): falha ANTES de rodar"
 hasnt "$OUT" "A-RODOU" "T4 nenhuma célula rodou"
 run "$W/scan.py" --so-varrer --tsv "$W/s.tsv"
 eq "$(sed -n 3p "$W/s.tsv" | cut -f1,3,4)" "$(printf '2\t1\treal_estate')" "T5 tsv da varredura: célula 2, 1 conexão, banco real_estate"
+
+run "$W/erro.py" --tsv "$W/t6.tsv"
+run "$W/nao-existe.py" --tsv "$W/t6.tsv"
+has "$(head -n 1 "$W/t6.tsv")" "NAO-APURADO" "T6 notebook ilegível com o MESMO --tsv de uma rodada anterior: o arquivo diz NAO-APURADO, não guarda as linhas da rodada velha"
+eq "$(grep -c . "$W/t6.tsv")" 1 "T6 e não sobra linha da rodada anterior"
+run "$W/erro.py" --tsv "$W/t7.tsv"
+run "$W/sql.json" --tsv "$W/t7.tsv"
+has "$(head -n 1 "$W/t7.tsv")" "NAO-APURADO" "T7 rodada recusada (SQL) com o mesmo --tsv: marca NAO-APURADO"
+eq "$(grep -c . "$W/t7.tsv")" 1 "T7 e não deixa o «ok/erro» da rodada anterior"
+run "$W/sql.json" --tsv "$W/t8.tsv"
+if [ -s "$W/t8.tsv" ]; then ok "T8 rodada recusada com --tsv NOVO: o arquivo não fica vazio (0 bytes lê-se como «rodou e não tinha nada»)"; else nope "T8 o --tsv da rodada recusada ficou vazio"; fi
+cd "$W" || exit 1
+run "$W/chdir.py" --replica rep --var "DEST=$W/outro" --tsv rel.tsv
+cd "$CWD0" || exit 1
+eq "$RC $(veredito)" "0 OK" "T9 --replica relativo e célula que faz os.chdir: a réplica é resolvida na partida (depois do chdir apontaria para outro lugar)"
+has "$OUT" "CH=3" "T9 a leitura veio da réplica"
+eq "$(head -n 1 "$W/rel.tsv" 2>/dev/null)" "$(printf 'celula\trotulo\testado\tsegundos\terro\tonde')" "T9 o --tsv relativo cai onde o operador o nomeou (cwd da partida), com o ledger"
+if [ ! -e "$W/outro/rel.tsv" ]; then ok "T9 e não no diretório para onde a célula deu chdir"; else nope "T9 o ledger caiu no diretório do chdir"; fi
 
 # --- U: uso -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 section "U: uso"

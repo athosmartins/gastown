@@ -13,14 +13,16 @@ FORMATOS    .py de células (blocos «# CELL N — rótulo», como scripts/hex_n
             código ali é recusado) ou .json de células da API do Hex (GET /api/v1/cells?projectId=, como docs/hex_exports/raw/ do WhatsApp: cells[].cellType e contents.codeCell.source; o
             número da célula é a posição na lista). Só células de código rodam. Célula SQL do Hex é RECUSADA (não há conexão de dados local); as de tela (tabela, filtro, mapa, texto) só contam.
 ESTADOS     por célula: ok · erro (exceção, inclusive SystemExit, ou passou de --timeout-celula) · pulada (--pular) · sem-codigo · nao-rodou (veio depois de um erro; a rodada para no 1º erro).
-VEREDITO    OK rc 0 · FALHOU rc 1 (uma célula deu erro) · NAO-APURADO rc 3 (notebook ilegível, sem célula de código ou com código no cabeçalho, célula que não compila (nada roda), SQL do Hex, ATTACH de md: ou pip install
-            sem --pular, md: sem --replica ou sem instantâneo, instantâneo republicado no meio da rodada, recusa que o notebook engoliu num try/except, --set que nenhuma célula atribuiu,
+VEREDITO    OK rc 0 · FALHOU rc 1 (uma célula deu erro) · NAO-APURADO rc 3 (notebook ilegível, sem célula de código ou com código no cabeçalho, célula que não compila (nada roda), SQL do Hex, ATTACH de md: ou pip/conda/apt install
+            sem --pular, md: sem --replica ou sem instantâneo, instantâneo republicado no meio da rodada, recusa que o notebook engoliu num try/except, --set que nenhuma célula atribuiu, --set sobre constante que não é texto (a rodada para), instantâneo que existe mas não abre,
             nenhuma célula rodou, --var sem valor, --tsv não gravável, exceção não prevista; sob dúvida, nunca OK) · 2 uso (só o stderr). Nos rc 0, 1 e 3 a última linha é «HEXJOB: <veredito>»
             (--so-varrer: «HEXJOB: VARRIDO», rc 0). O agendador deve exigir essa linha: um os._exit(0) do notebook sairia 0 sem ela.
 USO         python3 hex-job-local.py NOTEBOOK [--replica DIR] [--var NOME=VALOR | NOME=@ARQUIVO | NOME (do ambiente)]... [--set NOME=VALOR]... [--pular N,N] [--timeout-celula 3600] [--tsv ARQ]
             python3 hex-job-local.py NOTEBOOK --so-varrer [--tsv ARQ]
-            --var define o global antes da 1ª célula (segredos do projeto do Hex; o valor é mascarado nas mensagens). --set troca o valor de uma constante de config DEPOIS da célula que a
-            define (ex.: a pasta de saída, para rodar em paridade sem tocar a saída de produção); só texto.
+            --var define o global antes da 1ª célula (segredos do projeto do Hex; o valor, cada linha dele e cada pedaço separado por espaço, vírgula, «=», «:» ou «&» (6+ caracteres) são mascarados
+            nas mensagens de erro, na linha RECUSADO e no --tsv; o fim de linha de um @ARQUIVO não entra no valor). --set troca o valor de uma constante de config DEPOIS da célula que a
+            define (ex.: a pasta de saída, para rodar em paridade sem tocar a saída de produção); só texto, e só troca constante que a célula atribuiu como texto.
+            --tsv é ZERADO e marcado «# NAO-APURADO» logo na partida (rodada recusada nunca deixa o arquivo vazio nem as linhas da rodada anterior); --tsv e --replica relativos resolvem na partida.
 LIMITES     o notebook roda como está: o que ele grava (Drive, arquivos) é efeito real, igual ao do Hex; rode só código em que o operador confia. Só o duckdb.connect é redirecionado (uma
             chamada HTTP do notebook ao MotherDuck ou ao Hex não é barrada; ATTACH de md: é recusado). O Hex executa as células pelo grafo de
             dependências, aqui é a ordem do documento (NameError numa célula = a ordem difere). O export da API é do RASCUNHO; o schedule do Hex roda a versão PUBLICADA. Variável de INPUT do
@@ -52,13 +54,14 @@ MD_ALVO = re.compile(r"^(?:md|motherduck):([^?]*)", re.I)
 MD_STR = re.compile(r"""["'](?:md|motherduck):([A-Za-z_][A-Za-z0-9_]*)?""", re.I)
 ATTACH = re.compile(r"""\battach\b[^\n]*["'](?:md|motherduck):""", re.I)
 TOKEN = re.compile(r"motherduck_token", re.I)
-PIP = re.compile(r"""\bpip\b["'\s,]*install\b|\bpip\.main\b""", re.I)
+# instalador de pacote no ambiente do job: pip (pip3, pip3.11, python -m pip), conda/mamba, apt/apt-get, brew; o «\bpip\b» antigo não casava «pip3»
+PIP = re.compile(r"""\b(?:pip[0-9.]*|pipx|conda|mamba|micromamba|apt|apt-get|brew)\b["'\s,]*install\b|\bpip[0-9.]*\.main\b""", re.I)
 ESCRITA = re.compile(r"\b(?:insert\s+into|update\s+\S+\s+set|delete\s+from|create\s+(?:or\s+replace\s+)?(?:table|view|schema)|drop\s+(?:table|view|schema)|alter\s+table|merge\s+into|copy\s+\S+\s+to)\b", re.I)
 TABELA = re.compile(r"\breal_estate\.([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)")
 MARCADOR_TOKEN = "(sem token: o md: deste job vai para a réplica local)"
 NAO = object()
 
-SEGREDOS = []   # valores de --var (6+ caracteres): as mensagens de erro e de recusa passam por limpar() (o que o notebook imprime por conta própria, não)
+SEGREDOS = []   # valores de --var E cada fragmento deles (6+ caracteres; ver fragmentos()): as mensagens de erro e de recusa passam por limpar() (o que o notebook imprime por conta própria, não)
 RECUSAS = []    # recusas do redirecionamento; o notebook pode tê-las engolido, então o veredito as lê aqui e não só da exceção
 SNAP = {}       # arquivo -> assinatura na 1ª abertura: todas as conexões da rodada veem o mesmo instantâneo
 CONEXOES = {}   # arquivo -> quantas conexões md: foram para ele
@@ -69,16 +72,27 @@ class Recusa(Exception):
     """Não dá para apurar: vira NAO-APURADO (rc 3) com a mensagem."""
 
 
+def fragmentos(v: str):
+    # uma mensagem de erro raramente cita o valor INTEIRO de um segredo: cita uma chave de uma lista, uma linha de um valor de várias linhas, o token dentro de «?key=<token>&…».
+    # Por isso mascara-se o valor, o valor sem as pontas e cada pedaço separado por espaço, vírgula, ponto-e-vírgula, «=», «:» ou «&». Mascarar a mais é o lado inerte (a mensagem fica menos clara);
+    # mascarar a menos publica o segredo no stdout e no --tsv. Pedaço curto (< 6) trocaria letras soltas de toda mensagem.
+    partes = {v, v.strip()}
+    partes.update(v.splitlines())
+    partes.update(re.split(r"[\s,;=:&]+", v))
+    return {p for p in partes if len(p) >= 6}
+
+
 def limpar(msg: str) -> str:
-    for s in SEGREDOS:
+    for s in SEGREDOS:  # do maior para o menor (job() ordena): um pedaço não parte o valor inteiro antes de ele ser trocado
         msg = msg.replace(s, "***")
     # o token de uma string de conexão que o notebook cite na própria mensagem de erro (não é um valor de --var, então a lista acima não o conhece)
     return re.sub(r"(motherduck_token=)[^&\s'\"]+", r"\1***", msg, flags=re.I)
 
 
 def resumo(e: BaseException) -> str:
-    linhas = str(e).splitlines()
-    return limpar("%s%s" % (type(e).__name__, (": " + linhas[0][:200]) if linhas else ""))
+    # mascara a mensagem INTEIRA antes de cortar na 1ª linha: um segredo de várias linhas que o corte partiria no meio não casaria mais
+    linhas = limpar(str(e)).splitlines()
+    return "%s%s" % (type(e).__name__, (": " + linhas[0][:200]) if linhas else "")
 
 
 def cel(x) -> str:
@@ -128,7 +142,8 @@ def celulas_de_json(texto: str):
             raise Recusa("a célula %d do .json não é um objeto" % i)
         cont = c.get("contents") if isinstance(c.get("contents"), dict) else {}
         cod = cont.get("codeCell")
-        tipo = str(c.get("cellType") or "?").upper()
+        ct = c.get("cellType")
+        tipo = ct.strip().upper() if isinstance(ct, str) and ct.strip() else "?"  # ausente / não-texto: «?» (conta no resumo)
         fonte = cod.get("source") if isinstance(cod, dict) else None
         if cont.get("sqlCell") or tipo == "SQL":
             t = "sql"
@@ -137,9 +152,12 @@ def celulas_de_json(texto: str):
             if not isinstance(fonte, str):
                 raise Recusa("a célula %d é CODE mas o .json não traz o código dela" % i)
             t = "codigo"
+        elif isinstance(fonte, str) and fonte.strip():
+            # tipo que o runner não conhece e que CARREGA código (tipo novo do Hex, ou export sem cellType): tratá-lo como tela o tiraria da rodada em silêncio e o veredito ainda poderia ser OK
+            raise Recusa("a célula %d (cellType %s) traz código em contents.codeCell e o runner não conhece esse tipo: tipo novo do Hex? Rodar sem ela mudaria o resultado" % (i, "ausente" if tipo == "?" else tipo))
         else:
             t = "tela"
-        out.append({"n": i, "rotulo": cel(c.get("label")), "tipo": t, "fonte": fonte if t == "codigo" else None})
+        out.append({"n": i, "rotulo": cel(c.get("label")), "tipo": t, "fonte": fonte if t == "codigo" else None, "semtipo": tipo == "?"})
     return out
 
 
@@ -156,10 +174,15 @@ def carregar(caminho: str):
     return cs
 
 
+MARCA_TSV = "# NAO-APURADO: a rodada não chegou ao fim (recusada ou interrompida); este arquivo não tem o ledger das células\n"
+
+
 def preparar_saida(caminho: str) -> None:
-    # falha cedo: um --tsv que não dá para gravar só apareceria depois da rodada (abre para acrescentar: não apaga nada)
+    # falha cedo: um --tsv que não dá para gravar só apareceria depois da rodada. ZERA o arquivo e deixa a marca NAO-APURADO: a rodada que não chega ao fim (recusada, interrompida) não pode deixar
+    # o arquivo vazio (lê-se como «rodou e não tinha nada») nem as linhas da rodada anterior sem id nem hora; quando a rodada termina, escrever_tsv troca a marca pelo ledger
     try:
-        open(caminho, "a").close()
+        with open(caminho, "w", encoding="utf-8") as f:
+            f.write(MARCA_TSV)
     except OSError as e:
         raise Recusa("tsv não gravável %s: %s" % (caminho, resumo(e)))
 
@@ -187,7 +210,7 @@ def ler_valor(item: str):
             raise Recusa("%s: não consegui ler %s: %s" % (nome, valor[1:], resumo(e)))
         if not v.strip():
             raise Recusa("%s: o arquivo %s está vazio" % (nome, valor[1:]))
-        return nome, v
+        return nome, v.rstrip("\r\n")  # o fim de linha do arquivo não é parte do segredo: sem tirá-lo o notebook o receberia dentro da variável
     return nome, valor
 
 
@@ -228,8 +251,15 @@ def instalar(duckdb, replica) -> None:
             raise
         if caminho is None:
             return original(database, *args, **kw)
+        # abriu → devolve; falhou (corrompido, travado, versão do duckdb diferente) → recusa (NAO-APURADO), como o «sem instantâneo»: nunca um erro de célula (FALHOU, «o notebook falhou») e nunca conta como conexão
+        try:
+            con = original(caminho, read_only=True)  # config e read_only do notebook (o token vai ali) são descartados
+        except Exception as e:  # noqa: BLE001
+            msg = "não consegui abrir o instantâneo %s READ_ONLY: %s" % (caminho, resumo(e))
+            RECUSAS.append(msg)
+            raise Recusa(msg) from e
         CONEXOES[caminho] = CONEXOES.get(caminho, 0) + 1
-        return original(caminho, read_only=True)  # config e read_only do notebook (o token vai ali) são descartados
+        return con
 
     duckdb.connect = connect
 
@@ -293,6 +323,9 @@ def rodar_celulas(cs, pular, sets, seg, ns):
             continue
         for nome, valor in sets:
             if nome in ns and ns[nome] is not antes[nome]:  # a célula (re)atribuiu o nome: o valor pedido vale daqui em diante
+                if not isinstance(ns[nome], str):
+                    # trocar um bool/número/lista por TEXTO muda o sentido sem ninguém ver («False» é verdadeiro, «5» não é 5) e as células seguintes rodariam com a constante errada: a rodada para aqui
+                    raise Recusa("--set %s: a célula %d atribui %s (não é texto) e --set só troca texto: «False» seria verdadeiro e «5» não seria 5; a rodada parou aqui" % (nome, c["n"], type(ns[nome]).__name__))
                 ns[nome] = valor
                 aplicados.add(nome)
         print("OK        celula %d [%s] %.2f s" % (c["n"], c["rotulo"], r["seg"]), flush=True)
@@ -324,7 +357,7 @@ def antes_de_rodar(cs, pular):
             if ATTACH.search(c["fonte"]):
                 motivos.append("%s faz ATTACH de md: e isso não é redirecionável (--pular %d)" % (rot, c["n"]))
             if PIP.search(c["fonte"]):
-                motivos.append("%s instala pacote com pip (rede e venv do job: instale antes e use --pular %d)" % (rot, c["n"]))
+                motivos.append("%s instala pacote (pip, conda, apt…: rede e ambiente do job; instale antes e use --pular %d)" % (rot, c["n"]))
             try:
                 c["codigo"] = compile(c["fonte"], "<celula %d>" % c["n"], "exec", dont_inherit=True)  # sem herdar o __future__ deste arquivo: a célula roda como no Hex
             except (SyntaxError, ValueError) as e:
@@ -337,7 +370,7 @@ def job(a, cs, pular):
     antes_de_rodar(cs, pular)
     variaveis = [ler_valor(x) for x in a.var]
     sets = [ler_valor(x) for x in a.sets]
-    SEGREDOS.extend(v for _, v in variaveis if len(v) >= 6)  # valor curto trocaria letras soltas de toda mensagem
+    SEGREDOS[:] = sorted(set(SEGREDOS).union(*(fragmentos(v) for _, v in variaveis)), key=len, reverse=True)
     try:
         import duckdb
     except ImportError:
@@ -359,6 +392,7 @@ def job(a, cs, pular):
 def varrer(cs):
     linhas, tabelas, n = [], set(), collections.Counter()
     for c in cs:
+        n["sql"] += c["tipo"] == "sql"
         if c["tipo"] != "codigo":
             continue
         f = c["fonte"]
@@ -383,12 +417,14 @@ def main(argv) -> int:
     sys.stdout.reconfigure(line_buffering=True)
     a = ler_args(argv)
     t0 = time.monotonic()
+    if a.tsv:  # antes de ler o notebook: um notebook ilegível também recusa a rodada, e o ledger de uma rodada anterior não pode ficar parecendo o desta
+        preparar_saida(a.tsv)
     cs = carregar(a.notebook)
     tipos = collections.Counter(c["tipo"] for c in cs)
-    print("hex-job-local: %s · %d células (%d código, %d SQL, %d tela) · %s" % (
-        a.notebook, len(cs), tipos["codigo"], tipos["sql"], tipos["tela"], datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))
-    if a.tsv:
-        preparar_saida(a.tsv)
+    sem_tipo = sum(1 for c in cs if c["tipo"] == "tela" and c.get("semtipo"))
+    print("hex-job-local: %s · %d células (%d código, %d SQL, %d tela%s) · %s" % (
+        a.notebook, len(cs), tipos["codigo"], tipos["sql"], tipos["tela"], (", %d sem cellType" % sem_tipo) if sem_tipo else "",
+        datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))
     if a.so_varrer:
         linhas, tabelas, n = varrer(cs)
         for r in linhas:
@@ -396,8 +432,9 @@ def main(argv) -> int:
                 print("celula %d [%s]: %s" % (r["n"], r["rotulo"], " ".join(x for x in (
                     ("md bancos=" + ",".join(r["bancos"])) if r["md"] else "", "token" if r["token"] else "", "ATTACH" if r["attach"] else "", "pip" if r["pip"] else "",
                     "escrita" if r["escrita"] else "", ("tabelas=" + ",".join(r["tabelas"])) if r["tabelas"] else "") if x)))
-        print("varredura: %d células de código · %d tocam o MotherDuck (conexão %d, só token %d) · escritor provável %d · ATTACH %d · pip %d" % (
-            n["codigo"], n["toca"], n["conexao"], n["token_so"], n["escritor"], n["attach"], n["pip"]))
+        print("varredura: %d células de código · %d tocam o MotherDuck (conexão %d, só token %d) · escritor provável %d · ATTACH %d · pip %d%s" % (
+            n["codigo"], n["toca"], n["conexao"], n["token_so"], n["escritor"], n["attach"], n["pip"],
+            (" · %d célula(s) SQL do Hex NÃO varrida(s): «0 tocam» não vale para elas" % n["sql"]) if n["sql"] else ""))
         print("tabelas com o banco por extenso: %s" % (", ".join(tabelas) or "-"))
         if a.tsv:
             escrever_tsv(a.tsv, ["celula", "rotulo", "md", "bancos", "token", "attach", "pip", "escrita", "tabelas"],
@@ -444,6 +481,9 @@ def ler_args(argv):
             ap.error(msg)
     exigir(a.timeout_celula > 0, "--timeout-celula deve ser > 0")
     exigir(a.tsv != "" and a.replica != "", "--tsv/--replica vazio")
+    # caminho relativo resolve AGORA: uma célula que faz os.chdir mudaria o destino do ledger e a pasta da réplica (a rodada leria outro real_estate.duckdb ou gravaria o ledger onde ninguém o procura)
+    a.tsv = a.tsv if (a.tsv is None or os.path.isabs(a.tsv)) else os.path.abspath(a.tsv)
+    a.replica = a.replica if (a.replica is None or os.path.isabs(a.replica)) else os.path.abspath(a.replica)
     exigir(not a.so_varrer or not (a.var or a.sets or a.pular or a.replica), "--so-varrer não executa nada: não aceita --var, --set, --pular nem --replica")
     a.pular_set = set()
     for x in filter(None, (a.pular or "").split(",")):
