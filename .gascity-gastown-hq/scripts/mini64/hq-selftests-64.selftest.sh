@@ -814,6 +814,11 @@ eq "S7 explicação sem motivo não explica nada: NAO-SEI, tabela-torta" "3 NAO-
 cmpfix; printf 'scripts/a-ok.selftest.sh\t0\t20\tpass\n' | mkround 20261203T020000Z-1 "$CMP_SHA" incompleto; printf 'scripts/a-ok.selftest.sh\t0\t20\tpass\n' | mkround 20261203T000000Z-1 "$CMP_OUT" completo
 runE compara --rodada 20261203T020000Z-1 --divergencias "$TMP/div2.tsv"
 eq "S7 rodada que não completou: NAO-SEI, rodada-incompleta" "3 NAO-SEI rodada-incompleta" "$RC $(cj veredito) $(cj motivo)"
+# summary.json que existe mas não é JSON (gravação cortada): ilegível NÃO é «completo» nem «igual»; fica NAO-SEI (o estado inerte) e a pasta some no fim para não mexer nos casos seguintes
+printf 'scripts/a-ok.selftest.sh\t0\t20\tpass\n' | mkround 20261203T030000Z-1 "$CMP_SHA" completo; printf '{"result": "completo", "sha"' > "$STATE/rounds/20261203T030000Z-1/summary.json"
+runE compara --rodada 20261203T030000Z-1 --divergencias "$TMP/div2.tsv"
+eq "S7 summary.json que não é JSON: NAO-SEI, rodada-incompleta (nunca IGUAL)" "3 NAO-SEI rodada-incompleta" "$RC $(cj veredito) $(cj motivo)"
+rm -rf "$STATE/rounds/20261203T030000Z-1"
 runE compara --divergencias "$TMP/div2.tsv"
 eq "S7 sem --rodada vale a última COMPLETA: a mais nova (incompleta) é pulada e a mais velha (completa, de outra ponta) NÃO é a escolhida" "0 IGUAL-AO-NO 20261203T010000Z-1" "$RC $(cj veredito) $(cj rodada)"
 runE compara --rodada 20261203T999999Z-9 --divergencias "$TMP/div2.tsv"
