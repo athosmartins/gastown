@@ -1,3 +1,7 @@
+# ga-ke5w2ie.23 (02/12): LÊ NO 64. O exec ganhou `--local`: em vez do ssh ao nó e da bandeira .gc/hetzner-node.on (que o ensaio de 09/12 apaga), lê .gc/mini64-noturnos/.gc/wa-suite.confirmed, que a noturna do 64
+# (scripts/mini64/testes-noturnos.sh) grava na noite COMPLETA: falha NOVA que continua na noite seguinte. A bead rolante, o label origem:lastro-wa-suite e o estado (.gc/hetzner-ballast/newfail.json) são os mesmos de antes;
+# o texto abaixo descreve a fonte do nó (item wa-suite do lastro), que o --local substitui. Runbook: docs/runbooks/mini64/09-f1-testes-noturnos.md.
+#
 # ga-r4lw72: dá DONO às regressões que o item wa-suite do lastro do nó Hetzner confirma. O wa-suite roda a suíte INTEIRA do WA a cada main novo e, desde esta fatia, grava no nó a lista COMPLETA das falhas que
 # apareceram numa rodada completa e AINDA reprovam na rodada completa seguinte (wa-suite.confirmed). Antes disso o `new_fail` do resumo (cortado em 15) ninguém lia: 24/10 tinha 237 numa rodada, ruído até separar o
 # tropeço da regressão.
@@ -13,8 +17,8 @@
 # Conferir depois de um reload:  gc order show hetzner-wa-suite-newfail      -> Source: .../packs/town-deltas/...
 #                                cat $GC_CITY_PATH/.gc/hetzner-ballast/newfail.json   (a lista que já foi avisada e a bead)
 [order]
-description = "Cada 30 min: a lista COMPLETA das regressões que o wa-suite do lastro (nó Hetzner) confirmou em 2 rodadas seguidas vira UMA bead no rig do WA (abre / comenta quando muda / comenta quando zera); no-op com o nó desligado (ga-r4lw72)"
+description = "Cada 30 min: a lista COMPLETA das regressões que a noturna do 64 confirmou em 2 noites seguidas vira UMA bead no rig do WA (abre / comenta quando muda / comenta quando zera); sem noite COMPLETA ainda = nada (ga-r4lw72, ga-ke5w2ie.23)"
 trigger = "cooldown"
 interval = "30m"
 timeout = "420s"
-exec = "python3 -I $PACK_DIR/../../scripts/hetzner-ballast-newfail.py"
+exec = "python3 -I $PACK_DIR/../../scripts/hetzner-ballast-newfail.py --local"

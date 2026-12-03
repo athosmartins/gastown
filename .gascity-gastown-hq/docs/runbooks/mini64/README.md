@@ -24,6 +24,8 @@ Runbooks da migração da cidade para o Mac mini M5 Pro 64 GB / 1 TB (programa g
 | `../../../scripts/mini64/motherduck-inventario.selftest.sh` | o teste dele (árvore de mentira, sem rede; roda também no bash 3.2) | .13 |
 | `../../../scripts/mini64/motherduck-replica.py` | o M1 da .13: copia o `md:real_estate` para um arquivo local e confere tabela a tabela (a nuvem só recebe SELECT); sai 0 IGUAL / 1 DIFERENTE / 3 NAO-APURADO; precisa do token, só o 64 roda | .13.1 |
 | `../../../scripts/mini64/motherduck-replica.selftest.sh` | o teste dele (DuckDB real em arquivos, sem token nem rede; precisa de um python com `duckdb`: `MDREP_ST_PY`; roda também no bash 3.2) | .13.1 |
+| `09-f1-testes-noturnos.md` | a suíte noturna do WA no 64: lote local sob o Seatbelt do gate, teto de RSS, regressões confirmadas para a order `wa-suite-newfail`, operação e o que medir na 1ª noite | .9-F1 (.23) |
+| `../../../scripts/mini64/testes-noturnos.sh` | o exec da order `hetzner-nightly-tests` no 64 (+ `-run.py` o lote, `-confirma.py` as confirmadas, `.selftest.sh`) | .9-F1 (.23) |
 | `.gitignore` | ignora `.inventario-work.*/`, a pasta de trabalho que sobra se o gerador for morto à força (o corpo ali ainda não passou pela varredura de segredo) | .1 |
 | `../../../scripts/mini64/inventario.sh` | o gerador: SÓ LEITURA, sai 0 em menos de 2 min, escreve apenas `01-inventario.md` | .1 |
 | `../../../scripts/mini64/inventario.selftest.sh` | o teste do gerador (HOME, cidade e PATH falsos; segredos plantados; matriz de falhas) | .1 |
