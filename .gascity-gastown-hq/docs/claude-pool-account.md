@@ -147,7 +147,7 @@ and then the account is **not a candidate this run** — nothing moves, nothing 
 |---|---|---|
 | where the **active** account ranks | it is not in the order this run (the usage store lacks its row: B40) | no move at all — its position is unknown, which is not "last" (B79g) |
 | the candidate is **not in the exhausted registry** | it is there, expired or not | skipped in silence: coming back from a limit is the failback's rule, with its own evidence (B79f) |
-| a **good usage reading of the candidate itself** (`usage_readings`) | stale / failed collection (`ok=false`), no row, no usable `last_ok_at`, stamped ahead of the clock | skipped, **not probed**; one INFO line every 10th minute says why (B79d) |
+| a **good usage reading of the candidate itself** (`usage_readings`) | stale / failed collection (`ok=false`), no row, no usable `last_ok_at`, stamped ahead of the clock, **its weekly window already over** (B79i), or a weekly end that cannot be read (B79j) | skipped, **not probed**; one INFO line every 10th minute says why (B79d) |
 | its **key** | the vault gave nothing back this run (not registered, or unreadable — the library cannot tell which) | skipped; one INFO line every 10th minute (B79e) |
 | a **probe answers now** | `rejected` / 401 / 403 → registered like the candidate of a failover (and not asked again before its reset); anything else (5xx, network, redirect) → skipped, **not registered**, one INFO line | the next account ahead still gets its turn (B79c) |
 
@@ -156,6 +156,16 @@ costs one probe per candidate tried and moves at most once; a run in which the f
 the one it landed on waits for the next run (B79h). Nothing else changes: the failover (the active account rejected or refused) and the failback are exactly
 what they were, no utilization or warning moves the pool (B73), and the switch is still a script — no `claude`, no usage endpoint (B74, B75).
 
+**A reading of a week that is over is no reading (ga-kyvxdip).** 02/12 23:00Z: athosmartins renewed its weekly window at that very tick, the store
+(collected every ~30 min) still held the week before — its `weekly_all.resets_at` already behind the clock — and the pool moved to it for 26 min, until the
+next collection ranked the account that really resets first back on top (4% of the new week spent against the rule). The order is the library's, and it can
+still rank such an account ahead of the active one (it bands a window that ended as "unknown", which beats an account whose row says "esgotada" from a stale
+5h reading), so the daemon does not take the rank at its word: `usage_readings` gives no reading for a row whose weekly end is **at or before the clock**, nor
+for one whose end cannot be read (not ISO-8601 with a zone), and the candidate waits for the next collection. A row that names no end at all (e.g. an account whose
+window has not started) still stands. The failback uses the same gate: an expired entry whose reading was taken after its reset, but whose weekly window ended
+since, waits one more collection. The active account's own ended window does not hold the pool: it has just renewed, so its next renewal is the farthest of
+all and leaving it is what the fresh order would do too.
+
 To see why the pool is not on the first account of the order, read the log: `grep 'prefer:' <city>/.gc/logs/claude-pool-account.log` shows the switches and,
 every 10th minute, each account ranked ahead that was left out and why (a registered account is left out in silence). If the pool stays behind an account
 that is not in the registry and no `prefer:` line shows up over more than ten minutes, the rule is not reaching it: the active account is not in the order this
@@ -163,7 +173,7 @@ run (see the `not in the order of use this run` line), the usage store gave no o
 not read the pool item (locked Keychain: "the decision is left as it is"), or the active account's own probe did not answer (then the failover /
 cannot-tell rules above apply, not this one).
 
-Limits, said plainly. The reading gate is `usage_readings` (`stale`, `ok`, a zoned `last_ok_at` not ahead of the clock); it has no
+Limits, said plainly. The reading gate is `usage_readings` (`stale`, `ok`, a zoned `last_ok_at` not ahead of the clock, a weekly window not over); it has no
 age bound, so a collector that stopped altogether leaves the last order frozen and this rule keeps acting on it — the probe is what keeps the move honest
 (an account that is exhausted answers 429 and is registered), and nothing here alerts on the collector. The rank follows `ordem_das_contas()`, so an
 account the store shows at 100% on a window is ranked **last** even while the API still answers it (a stale "esgotada" included, see "The way back
@@ -563,7 +573,7 @@ in the selftest ever touches a real pane.
   that the account renewed — is never judged by the order alone. The daemon reads each account's `last_ok_at` (the
   time its numbers were real) from the store, **before** asking the library for the order, and acts on an entry only if
   that account has a good reading (not `stale`, `ok` not false, a timestamp with a zone that is not ahead of the
-  clock) taken *after* its stored reset:
+  clock, a weekly window that has not ended since) taken *after* its stored reset:
   - no such reading → the entry is **kept**, one INFO line per run says so
     (`waiting for a usage collection of <account> taken after its reset … Entry kept`, with the reason: the last good
     reading predates the reset / the last collection failed / no row / no usable `last_ok_at` / stamped ahead of the

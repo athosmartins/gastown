@@ -216,7 +216,7 @@ import json, sys
 from datetime import datetime, timezone
 iso = datetime.fromtimestamp(float(sys.argv[2]) - 1, timezone.utc).isoformat()
 accts = [{"email": e, "ok": True, "stale": False, "collected_at": iso, "last_ok_at": iso,
-          "weekly_all": {"percent": 10, "resets_at": "203%d-01-01T00:00:00+00:00" % i}, "session": {"percent": 5}}
+          "weekly_all": {"percent": 10, "resets_at": "204%d-01-01T00:00:00+00:00" % i}, "session": {"percent": 5}}
          for i, e in enumerate(["a@t.test", "b@t.test", "c@t.test", "d@t.test", "e@t.test"])]
 json.dump({"_selftest_fresh": True, "updated_at": iso, "accounts": accts}, open(sys.argv[1], "w"))
 EOF

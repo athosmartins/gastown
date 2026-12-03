@@ -40,6 +40,9 @@ account AFTER it ("not known" is not "does not outrank"). So an expired entry is
   * a good reading taken after the reset                  -> the order decides: fail back if the account ranks ahead
     of the active one, otherwise drop the entry - with a log line saying why.
 Every removal of an entry from the registry has a log line with its reason; nothing leaves it silently.
+The same holds for the account's OWN weekly window (ga-kyvxdip): a reading whose `weekly_all.resets_at` is at or behind the clock describes
+the week before, so it is no good reading - for the failback above and for prefer's candidate - until the next collection (02/12 23:00Z: the
+pool moved to an account at the very tick it renewed, on the numbers of the week that had just ended).
 
 A session that was SITTING on claude's limit modal ("What do you want to do? / 1. Stop and wait for limit to reset") when the account was
 switched does not notice the new credential: the modal waits for a key (ga-8hcnvb.2.1). After a switch, once the item has been in place long
@@ -1170,6 +1173,29 @@ def order_of_use(lib) -> List[str]:
 NO_ROW = "the usage store has no row for it (or could not be read)"
 
 
+def _weekly_end(row: dict) -> Tuple[Optional[float], str]:
+    """When the weekly window a usage row describes ends (`weekly_all.resets_at`): (epoch, "") | (None, "") the row names no end, so no window
+    can have ended | (None, why) it names one that cannot be set against the clock: whether it ended is then not known."""
+    # vazio → no weekly_all on the row: no end is named, nothing can have ended; falhou/ilegível → weekly_all is no object: (None, why), whether it ended is not known
+    wk = row.get("weekly_all")
+    if wk is None:
+        return None, ""
+    if not isinstance(wk, dict):
+        return None, "its weekly window is not an object, so whether it ended is not known"
+    # vazio → no resets_at (the API named none, e.g. a window that has not started): no end named, the reading stands as the library ranks it (last in its band); falhou/ilegível → not a string, not ISO-8601 with a zone, out of range: (None, why)
+    raw = wk.get("resets_at")
+    if raw is None or raw == "":
+        return None, ""
+    try:   # the usage API's text, not ours: python 3.9 (the plist's) takes 3 or 6 fraction digits and no "Z"
+        dt = datetime.fromisoformat(re.sub(r"\.\d+", lambda m: (m.group() + "000000")[:7], raw.replace("Z", "+00:00"), count=1))
+        end = dt.timestamp() if dt.tzinfo is not None else None
+    except (AttributeError, ValueError, OverflowError, OSError):   # not a string, not ISO-8601, out of range
+        end = None
+    if end is None:
+        return None, f"its weekly reset time {repr(raw)[:60]} cannot be read, so whether its weekly window ended is not known"
+    return end, ""
+
+
 def usage_readings(lib, t: float) -> Dict[str, Tuple[Optional[float], str]]:
     """email -> (epoch at which the usage store's numbers for that account were REAL, "")  or  (None, why there is no such time).
 
@@ -1178,6 +1204,10 @@ def usage_readings(lib, t: float) -> Dict[str, Tuple[Optional[float], str]]:
     carries the old numbers forward flagged `stale` / ok=false with the OLD last_ok_at (lib/claude_usage_collector.py). The
     library bands those readings 'unknown' whatever they say, so they are no reading here either. A time with no zone, or one
     that is still ahead of the clock, is not a time we can compare: unknown. An account missing from the dict has no row.
+    So is a reading whose weekly window has ended since (ga-kyvxdip: its own `weekly_all.resets_at` is at or behind the clock, the
+    numbers are those of the week before, so a rank built on them is a guess - the library bands such a row 'unknown' too, which
+    still ranks above an account whose own row says 'esgotada'); a reset time that cannot be read says nothing either way
+    (unknown), and a row that names none leaves the reading standing.
 
     Read this BEFORE asking the library for the order: a collection that lands in between can only make the order newer than
     this evidence, never older, so the mistake that remains is the cautious one (an entry waits one more run)."""
@@ -1204,7 +1234,13 @@ def usage_readings(lib, t: float) -> Dict[str, Tuple[Optional[float], str]]:
         elif at > t + CLOCK_SKEW_S:
             out[email] = (None, f"its reading is stamped {_iso(at)}, ahead of the clock")
         else:
-            out[email] = (at, "")
+            end, why_end = _weekly_end(c)
+            if why_end:
+                out[email] = (None, why_end)
+            elif end is not None and end <= t:   # the week these numbers describe is over: they are not what the account has now
+                out[email] = (None, f"its weekly window ended {_iso(end)}: the numbers are those of the week before")
+            else:
+                out[email] = (at, "")
     return out
 
 
@@ -1425,7 +1461,7 @@ def prefer_ahead(st: dict, keys: Keys, order: List[str], readings: Dict[str, Tup
 
       1. where the active account ranks - it has to be in the order this run; absent, its position is unknown (B40: not 'last');
       2. the candidate is not in the exhausted registry - the way back from a limit is failback's, and it has its own evidence;
-      3. the candidate has a good usage reading of its OWN (usage_readings): a rank built on a failed collection is a guess;
+      3. the candidate has a good usage reading of its OWN (usage_readings): a rank built on a failed collection, or on a week that is over, is a guess;
       4. its key came back from the vault this run;
       5. a probe of it answers NOW: 'rejected'/'invalid' is registered like the candidate of a failover, 'unknown' is skipped, not registered.
 

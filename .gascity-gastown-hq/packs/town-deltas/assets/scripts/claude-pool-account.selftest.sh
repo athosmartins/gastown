@@ -399,7 +399,8 @@ srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
 open(PORTF, "w").write(str(srv.server_address[1])); srv.serve_forever()
 EOF
 
-# accounts a/b/c (order = a,b,c by weekly renewal; far-future dates so the order never depends on today's date)
+# accounts a/b/c (order = a,b,c by weekly renewal; far-future dates so the order never depends on today's date; 204x, not earlier, because the
+# daemon also sets them against ITS clock (CLAUDE_POOL_NOW, up to 2033 here): a window that "ended" in 2030-32 would be no reading - ga-kyvxdip)
 EMAILS=(a@t.test b@t.test c@t.test)
 TOKEN_a="sk-ant-oat01-TESTaaaaaaaaaaaaaaaaaaaaaaaa"; TOKEN_b="sk-ant-oat01-TESTbbbbbbbbbbbbbbbbbbbbbbbb"; TOKEN_c="sk-ant-oat01-TESTcccccccccccccccccccccccc"
 tok_of() { case "$1" in a@t.test) echo "$TOKEN_a" ;; b@t.test) echo "$TOKEN_b" ;; c@t.test) echo "$TOKEN_c" ;; esac; }
@@ -450,7 +451,7 @@ import json, sys
 from datetime import datetime, timezone
 iso = datetime.fromtimestamp(float(sys.argv[2]) - 1, timezone.utc).isoformat()
 accts = [{"email": e, "ok": True, "stale": False, "collected_at": iso, "last_ok_at": iso,
-          "weekly_all": {"percent": 10, "resets_at": "203%d-01-01T00:00:00+00:00" % i}, "session": {"percent": 5}}
+          "weekly_all": {"percent": 10, "resets_at": "204%d-01-01T00:00:00+00:00" % i}, "session": {"percent": 5}}
          for i, e in enumerate(["a@t.test", "b@t.test", "c@t.test"])]
 json.dump({"_selftest_fresh": True, "updated_at": iso, "accounts": accts}, open(sys.argv[1], "w"))
 EOF
@@ -1151,7 +1152,7 @@ iso = lambda e: datetime.fromtimestamp(float(e), timezone.utc).isoformat()
 accts = []; newest = 0.0
 for spec in sys.argv[2:]:
     who, sess, week, rd = spec.split(":")
-    a = {"email": who + "@t.test", "weekly_all": {"percent": float(week), "resets_at": "203%d-01-01T00:00:00+00:00" % (ord(who) - ord("a"))},
+    a = {"email": who + "@t.test", "weekly_all": {"percent": float(week), "resets_at": "204%d-01-01T00:00:00+00:00" % (ord(who) - ord("a"))},
          "session": {"percent": float(sess)}}
     if rd.startswith("stale@"):
         a.update(ok=False, stale=True, last_ok_at=iso(rd[6:]), collected_at=iso(float(rd[6:]) + 1800))
@@ -2194,6 +2195,63 @@ EOF
     SCN_END=1
   }
 
+  # B79i/j (ga-kyvxdip) the rank of a candidate is only worth a reading of a weekly window that is still OPEN. 02/12 23:00Z: athosmartins (here a) renewed at that
+  # very tick, the store (collected every ~30 min) still held the week before, its end already behind the clock, and the pool moved to it. The LIBRARY reads the real clock
+  # (it has no seam), for which the ends below are still to come, so it keeps a first: the order the daemon must not take at its word. b, the active
+  # account, is banded 'esgotada' by its row (100% weekly, as B79b) and answers the probe, so a ranks ahead by band whatever date its row carries; c has no row.
+  week_end() { # week_end <letter> <epoch | none | junk>: the weekly end the row of that account names (none = no resets_at, junk = a text that is no time)
+    "$PY3" - "$D/usage.json" "$1@t.test" "$2" <<'EOF'
+import json, sys
+from datetime import datetime, timezone
+p, who, v = sys.argv[1:4]
+d = json.load(open(p))
+for a in d["accounts"]:
+    if a["email"] == who:
+        if v == "none": a["weekly_all"].pop("resets_at", None)
+        else: a["weekly_all"]["resets_at"] = "next tuesday" if v == "junk" else datetime.fromtimestamp(float(v), timezone.utc).isoformat()
+json.dump(d, open(p, "w"))
+EOF
+  }
+  scn_prefer_ended() {
+    local pa0 w0 n0
+    SCN_END=0
+    prefer_world a; on_b || { WHY="world: the pool was not seeded on b"; return; }
+    usage_store a:5:10:$((R79 - 1800)) b:5:100:$((R79 - 600)); week_end a $((R79 - 300))      # a was read 30 min ago; its weekly window ended 5 min ago
+    pa0=$(probes_of a@t.test); w0=$(writes); n0=$(n_notes)
+    NOW_OVERRIDE=$((R79 + 60)) run_d -- run-once                                    # not a due minute
+    { on_b && [ "$(writes)" = "$w0" ] && [ "$(probes_of a@t.test)" = "$pa0" ]; } \
+      || WHY="$WHY [a ranks first on the week before (its weekly window ended 5 min ago) but the pool moved or a was asked: current='$(jget "$STATE" current)', a probed $pa0 -> $(probes_of a@t.test), writes $w0 -> $(writes)];"
+    [ "$(n_notes)" = "$n0" ] || WHY="$WHY [a candidate left out was logged on a run that is not due];"
+    NOW_OVERRIDE=$((R79 + 400)) run_d -- run-once                                   # a due minute: the silence is not silence
+    grep -q "prefer: a@t.test ranks ahead of b@t.test but is not a candidate this run - its weekly window ended " "$LOG" \
+      || WHY="$WHY [on a due minute the log does not say that a's weekly window ended: $(tail -n 2 "$LOG" | cut -c1-160 | tr '\n' '|')];"
+    # the control, in the same world: the collection after the renewal (a's window is open again, 7 days ahead) - now a takes the pool
+    usage_store a:5:10:$((R79 + 450)) b:5:100:$((R79 + 450)); week_end a $((R79 + 7 * 86400))
+    NOW_OVERRIDE=$((R79 + 460)) run_d -- run-once
+    [ "$(jget "$STATE" current)" = "a@t.test" ] || WHY="$WHY [control: a was read after its renewal and ranks first, but the pool is on '$(jget "$STATE" current)'];"
+    SCN_END=1
+  }
+  scn_prefer_week_end() { # the end a's row names, one world per shape; the clock is R79 + 60
+    local spec label v want
+    SCN_END=0
+    for spec in "ended-1s-ago|$((R79 + 59))|stay" "ends-right-now|$((R79 + 60))|stay" "ends-in-1s|$((R79 + 61))|move" "names-none|none|move" "no-time|junk|stay"; do
+      IFS='|' read -r label v want <<< "$spec"
+      prefer_world a; on_b || { WHY="world: the pool was not seeded on b ($label)"; return; }
+      usage_store a:5:10:$((R79 - 600)) b:5:100:$((R79 - 600)); week_end a "$v"
+      NOW_OVERRIDE=$((R79 + 60)) run_d -- run-once
+      case "$want:$(jget "$STATE" current)" in
+        stay:b@t.test|move:a@t.test) ;;
+        *) WHY="$WHY [$label: the pool should $want (b stays, a takes it) but it is on '$(jget "$STATE" current)'];" ;;
+      esac
+      if [ "$label" = no-time ]; then
+        NOW_OVERRIDE=$((R79 + 400)) run_d -- run-once                               # a due minute
+        grep -q "is not a candidate this run - its weekly reset time 'next tuesday' cannot be read" "$LOG" \
+          || WHY="$WHY [no-time: on a due minute the log does not say that a's end cannot be read: $(tail -n 2 "$LOG" | cut -c1-160 | tr '\n' '|')];"
+      fi
+    done
+    SCN_END=1
+  }
+
   WHY=""; scn_prefer; scn_ok B79 "the incident: the pool is on c, a and b rank ahead of it and were never rejected -> it moves to a, the first that answers (reason 'prefer:', 2 requests, b not even asked, nothing registered), then stays: one request a run, no more writes"
   WHY=""; scn_prefer_store; scn_ok B79b "the store ranks a LAST (100% weekly / 5h / both) while the API still answers it -> b, ranked ahead and answering, takes the pool (2 requests, nothing registered)"
   WHY=""; scn_prefer_probe; scn_ok B79c "the candidate's own probe has the last word: rejected -> registered, not asked again before its reset, and the next account ahead gets its turn; HTTP 500 -> skipped, NOT registered, the next run asks again"
@@ -2202,6 +2260,8 @@ EOF
   WHY=""; scn_prefer_registry; scn_ok B79f "an account in the exhausted registry is the failback's: not probed and not moved to, however well it answers"
   WHY=""; scn_prefer_absent; scn_ok B79g "the active account missing from the order of use: its rank is unknown, not last - the pool stays and asks nobody"
   WHY=""; scn_prefer_onemove; scn_ok B79h "one move per run: a failback that took the pool is the run's move (a, ahead of it, is not asked); the next run moves on to a"
+  WHY=""; scn_prefer_ended; scn_ok B79i "a candidate whose weekly window ENDED since its reading is not asked and not moved to (the store still holds the week before; said on a due minute, silent on the others); the collection after the renewal moves"
+  WHY=""; scn_prefer_week_end; scn_ok B79j "the end a row names: over a second ago or right now = left out, a second ahead = candidate, none named = candidate (the account with no window), a text that is no time = left out and said"
 
   # B78 the same scenarios on a daemon with ONE property broken each: every one must be caught
   mutant() { # mutant <name> <old text> <new text>: a copy of the daemon with exactly one occurrence of <old> replaced (prints its path; nothing if <old> is not there exactly once or the copy does not compile)
@@ -2244,6 +2304,10 @@ EOF
   caught B78o "a second move in the same run, after the failback already moved the pool" scn_prefer_onemove "$(mutant twice '        if st.get("current") == cur:' '        if True:')" "[the failback to b took the pool, but the run moved again"
   caught B78p "a candidate that cannot be told registered as exhausted" scn_prefer_probe "$(mutant unreg '        if cand.verdict in ("rejected", "invalid"):' '        if True:')" "[a answered 500 as a candidate and was registered"
   caught B78q "the note about a candidate left out said on EVERY run" scn_prefer_reading "$(mutant chatty "    if int(now() // 60) % SILENT_DROP_LOG_EVERY_MIN == 0:${NL}        log(\"INFO\", f\"prefer: {e} ranks" "    if True:${NL}        log(\"INFO\", f\"prefer: {e} ranks")" "[a candidate left out was logged on a run that is not due"
+  caught B78r "the weekly window end never looked at (a reading of the week before counts as good: the 02/12 23:00Z incident)" scn_prefer_ended "$(mutant noend 'elif end is not None and end <= t:' 'elif False:')" "[a ranks first on the week before"
+  caught B78s "a window that ends right NOW still counted as open" scn_prefer_week_end "$(mutant edge 'end is not None and end <= t' 'end is not None and end < t')" "[ends-right-now:"
+  caught B78t "an end that is no time taken as 'the reading stands'" scn_prefer_week_end "$(mutant junkok '            if why_end:' '            if False:')" "[no-time:"
+  caught B78u "a row that names no end taken as unreadable (the account with no window is never preferred)" scn_prefer_week_end "$(mutant noneread '    if raw is None or raw == "":' '    if False:')" "[names-none:"
   caught B78d "claude started inside switch_to"                   scn_no_claude "$(mutant spawn "$SW" "$SW${NL}    subprocess.run(['claude', '--version'], capture_output=True, timeout=5, check=False)")" "[claude was started"
   caught B78e "a call to a usage / balance endpoint inside switch_to" scn_requests "$(mutant balance "$SW" "$SW${NL}    try:${NL}        urllib.request.urlopen(urllib.request.Request(probe_url().replace('/v1/messages', '/api/oauth/usage'), headers={'authorization': 'Bearer ' + token}), timeout=5).read()${NL}    except Exception:${NL}        pass")" "request(s) that are not POST /v1/messages"
   caught B78f "a confirmation probe of the account a failback returns to" scn_requests "$(mutant fbprobe '        key = keys.token(e)' "        key = keys.token(e)${NL}        probe(key) if key else None")" "the failback probed the account it returns to"
