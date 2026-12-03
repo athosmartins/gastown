@@ -19,6 +19,12 @@ Runbooks da migração da cidade para o Mac mini M5 Pro 64 GB / 1 TB (programa g
 | `06-corte.md` | a noite do corte: aposentar, celulares, delta, camadas, go/no-go, rollback, checklist dos celulares | .6 |
 | `11-restore-prova.md` | restore de prova do backup S3 no 64: hq OK em 470 s, WA SLOW em 2373 s (conteúdo confere), achados e como repetir | .11 |
 | `17-mini16-browser.md` | o 16 como casa dos jobs de browser/GUI: estado medido, veredito por job, contrato de entrega por arquivo, canário provado, achados | .17 |
+| `09-f2-hq-selftests.md` | a F2 do `09-hetzner.md`: os selftests do hq no 64, uma rodada por noite em baixa prioridade sob o Seatbelt do gate, e a comparação com o resultado do nó; como instalar, aceitar (3 rodadas) e ler | .9/F2 |
+| `../../../scripts/mini64/hq-selftests-64.sh` | o que o launchd chama: heavy-guard, motor sob `taskpolicy -b`, mail ao Mayor quando a rodada não completa; `referencia`, `compara` e `perfil` vão direto ao motor | .9/F2 |
+| `../../../scripts/mini64/hq-selftests-64.py` | o motor: perfil Seatbelt idêntico ao do gate, sonda do sandbox, clone local, escalonador com prazo e vazamento por grupo, teto de disco e de memória, linha de base, `referencia` e `compara` | .9/F2 |
+| `../../../scripts/mini64/hq-selftests-64.selftest.sh` | o teste dele (sandbox-exec, taskpolicy, gc, ssh, heavy-guard e git de mentira; repositório de mentira; o perfil comparado com a função real do guard) | .9/F2 |
+| `../../../scripts/mini64/hq-selftests-64.divergencias.tsv` | as divergências JÁ EXPLICADAS entre o 64 e o nó, que o `compara` lê (começa vazia) | .9/F2 |
+| `../../../scripts/com.gascity.hq-selftests-mini64.plist` | o job: 04:07, `ProcessType` Background, `Nice` 10, sem `RunAtLoad` | .9/F2 |
 | `.gitignore` | ignora `.inventario-work.*/`, a pasta de trabalho que sobra se o gerador for morto à força (o corpo ali ainda não passou pela varredura de segredo) | .1 |
 | `../../../scripts/mini64/inventario.sh` | o gerador: SÓ LEITURA, sai 0 em menos de 2 min, escreve apenas `01-inventario.md` | .1 |
 | `../../../scripts/mini64/inventario.selftest.sh` | o teste do gerador (HOME, cidade e PATH falsos; segredos plantados; matriz de falhas) | .1 |

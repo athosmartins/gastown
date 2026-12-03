@@ -1,0 +1,118 @@
+# Mini 64 · fatia 9 / F2: selftests do hq no mini 64 (lastro de baixa prioridade, sob Seatbelt) · runbook
+
+## Contents
+
+• Estado desta entrega · O que roda, quando e como · Instalar e conferir · A aceitação: 3 rodadas com o nó como referência · Ler o resultado · O que o Seatbelt muda · Limites e o que não foi medido · Parar e voltar atrás · Quando revisar
+
+Programa ga-ke5w2ie, bead ga-ke5w2ie.24: a F2 da seção «Pedidos ao Mayor» do `09-hetzner.md` (`lastro-hq-selftests` na tabela de jobs). Hoje o item `hq-selftests` do lastro do nó roda todo `*.selftest.sh` do hq contra o `origin/main` para achar vermelho antes do gate; sem o servidor pago essa rodada precisa de casa. A casa nova é o 64: **uma rodada por noite, em baixa prioridade, sob o mesmo Seatbelt que o gate já põe em todo pytest**, e um comparador que põe o resultado do 64 ao lado do que o nó achou na mesma ponta.
+
+## Estado desta entrega
+
+- **Feito e testado com comandos de mentira**, no nó Linux, com o Python 3.9.25 e o GNU bash 3.2.57 de verdade: `scripts/mini64/hq-selftests-64.py` (o motor), `hq-selftests-64.sh` (o que o launchd chama), `hq-selftests-64.selftest.sh` (o teste, com sandbox-exec, taskpolicy, gc, ssh, heavy-guard e git falsos e um repositório git de mentira), `scripts/com.gascity.hq-selftests-mini64.plist`, a linha própria em `camadas.tsv` e a tabela `hq-selftests-64.divergencias.tsv` (começa vazia). O selftest compara o perfil do sandbox, byte a byte, com a função REAL do guard do gate (`gate_base_test_sandbox_profile`, `quality-gate-guard.sh`): se um dos dois mudar sozinho, o gate reprova.
+- **O que prova o teste**: 266 verificações em 11 seções (`HQ64_SECOES="S3 S7"` roda só algumas; o arquivo inteiro leva ~75 s num nó carregado). Os casos são derivados à mão e a bateria de **174 mutantes** (trocas de propósito no motor, no wrapper, no plist e na linha da camada) reprova todos: numa 1ª passada de 163, 17 sobreviveram, e cada um virou teste ou código morto removido. O motor passa a suíte inteira também com o Python 3.9.25 de verdade, e o wrapper no `bash -n` do 3.2.57.
+- **Não rodado no mini de verdade**: o `sandbox-exec`, o `taskpolicy`, o launchd, o `ps` do macOS e o python3 das Command Line Tools. Nenhuma rodada real aconteceu, então **não há número de duração nem de memória do 64**; os números abaixo são do nó.
+- **Não feito, de propósito**: instalar o plist (é do Mayor, e a seção «Instalar e conferir» tem os comandos); registrar o job no `daemon-presence-watchdog.sh` (arquivo crítico alheio; o aviso de plist em `scripts/` não carregado já chega ao Mayor, ver abaixo); mexer em `hetzner-casa-nova.tsv` e no `09-hetzner.md` (ainda estão no branch `fix/ga-ke5w2ie.9-hetzner-casa-nova`: quando entrarem, a coluna `bead` da linha `lastro-hq-selftests` troca `F2` por `ga-ke5w2ie.24`).
+- **O que o nó mostra hoje** (medido em 02/12 no `~/gt-remote/ballast`, rodada completa de 14:12Z, ponta `6f90157a2`): 449 selftests rodados, 380 passaram, 58 reprovaram, 11 estouraram o prazo de 1200 s, 210 pulados por serem só-macOS; 8624 s de relógio a 4 núcleos, 30160 s somados dos selftests (13200 s deles são os 11 prazos); 4 rodadas completas desde 30/11. O 64 roda **todos** os selftests, inclusive os 210 que o nó pula.
+
+## O que roda, quando e como
+
+| o quê | valor | onde se muda |
+|---|---|---|
+| quando | todo dia 04:07 (fora do pico do dia e das marcas :00/:30). **Sem RunAtLoad**: instalar não dispara a rodada | `StartCalendarInterval` do plist |
+| janela | 5 h (`HQ_SELFTESTS_BUDGET_S`, 18000): depois dela nenhum selftest novo começa; o que está rodando termina no prazo dele; a rodada vira `incompleto` e NADA vai para a linha de base | `EnvironmentVariables` do plist |
+| paralelismo | 4 (`HQ_SELFTESTS_JOBS`, o do nó); o reteste dos reprovados usa metade | idem |
+| prazo por selftest | 1200 s (`HQ_SELFTEST_TIMEOUT`, o nome que o nó usa); TERM, 10 s, KILL no grupo inteiro | idem |
+| prioridade | plist: `ProcessType` Background, `Nice` 10, `LowPriorityIO`; o wrapper roda o motor sob `taskpolicy -b` e o motor põe `taskpolicy -b` em cada selftest | plist e wrapper |
+| sandbox | o perfil do gate (rede inteira negada, escrita só no scratch, `launchctl` e `osascript` negados, pastas do TCC sem leitura), `sandbox-exec -p`. Antes de rodar, duas sondas: (1) escrever dentro do scratch passa e escrever logo fora é recusado, senão nada roda (`sandbox-nao-prende`); (2) o comando INTEIRO de um selftest (`taskpolicy -b`, `env -i`, `sandbox-exec` com o perfil da rodada e o bash) executa um `exit 0`, senão nada roda (`prefixo-nao-roda`): sem a 2ª, um `taskpolicy` que recusa o `-b` faria os ~660 selftests saírem iguais e a rodada ficaria «completa» com tudo vermelho | `perfil` do motor |
+| árvore | `git fetch origin main` em `~/gt` (falhar não para: `pull=falhou`, segue com o `origin/main` que o clone já tem) e um clone local COPIADO (`--no-hardlinks`: o sandbox deixa gravar em tudo o que está dentro do scratch, e um objeto ligado por hardlink a `~/gt` seria gravável por esse caminho) em `<estado>/scratch/<rodada>/tree`; os `*.selftest.sh` rodam a partir do hq dessa cópia | |
+| ambiente do selftest | `env -i`: PATH fixo (Homebrew primeiro, mais as sbin), `HOME` e `TMPDIR` dentro do scratch, identidade git `gt@no`, `CI=1`; nada de `GC_*`, `BEADS_*` nem token | `ambiente_do_selftest` |
+| ordem | os mais lentos da rodada anterior primeiro (os sem duração conhecida vão antes de todos) | |
+| tetos | disco: abaixo de 4000 MB livres a rodada nem começa e, no meio, é abortada (o `DISK_PUSH_STOP_MB` do heavy-guard); memória: a soma do RSS dos selftests passou de 6144 MB (`HQ_SELFTESTS_RSS_CEILING_MB`) → o grupo MAIOR é morto e vira `memoria` (inconclusivo); um arquivo por selftest com no máximo 512 MB | |
+| onde fica | `<cidade>/.gc/hq-selftests-mini64/`: `last`, `failed`, `durations` (a linha de base, no formato do nó), `results.jsonl` (uma linha por desfecho, o formato das linhas do nó), `rounds/<id>/` (`results.tsv`, `summary.json`, a cauda do log de quem não passou; ficam as 30 últimas), `referencia/<sha>/`, `lock`, `scratch/` | |
+| logs do launchd | `<cidade>/.gc/logs/hq-selftests-mini64.out` (uma linha `BALLAST-SUMMARY` por rodada: o batimento) e `.err` | plist |
+
+## Instalar e conferir
+
+Quem instala é o Mayor, no mini 64 (Terminal do usuário). Antes, o que o motor exige e que o selftest só provou com falsos:
+
+```bash
+cd ~/gt/.gascity-gastown-hq
+ls -l /usr/bin/sandbox-exec /usr/sbin/taskpolicy && python3 --version        # 3.9 ou mais novo
+python3 scripts/mini64/hq-selftests-64.py perfil /private/tmp/x "$HOME" | head -4   # o perfil do gate
+python3 scripts/mini64/hq-selftests-64.py run --sha "$(git rev-parse origin/main)" --jobs 2 --budget-s 600   # um teste curto na mão
+```
+
+O teste curto na mão termina `incompleto` de propósito (600 s não cobrem a lista) e prova o caminho todo: perfil, sonda, clone, sandbox, taskpolicy, resumo, limpeza do scratch. Chame o **motor**, não o wrapper: o wrapper manda mail ao Mayor com rc 3, e `incompleto` é rc 3. Depois, o plist:
+
+```bash
+cp scripts/com.gascity.hq-selftests-mini64.plist ~/Library/LaunchAgents/ && plutil -lint ~/Library/LaunchAgents/com.gascity.hq-selftests-mini64.plist
+launchctl bootout gui/$(id -u)/com.gascity.hq-selftests-mini64 2>/dev/null
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gascity.hq-selftests-mini64.plist
+launchctl print gui/$(id -u)/com.gascity.hq-selftests-mini64 | grep -E 'state|runs|last exit|program'
+launchctl kickstart gui/$(id -u)/com.gascity.hq-selftests-mini64      # a 1ª rodada pelo caminho do launchd, sem esperar as 04:07
+tail -n 3 .gc/logs/hq-selftests-mini64.out
+```
+
+Enquanto o plist não estiver carregado, o `daemon-presence-watchdog` avisa o Mayor a cada 3 h («PRESENCE-DRIFT»: plist de `scripts/` não carregado). Para segurar de propósito: `launchctl disable gui/$(id -u)/com.gascity.hq-selftests-mini64` (o aviso respeita). A linha de `camadas.tsv` põe o job na camada 5: ele carrega por último e não disputa CPU com a subida da cidade.
+
+## A aceitação: 3 rodadas com o nó como referência
+
+O nó guarda só a ÚLTIMA rodada completa dele (`hq-selftests.last`, `.failed`, `.durations`), então a comparação só vale **na mesma ponta**. Por isso a rodada de aceitação é fixada (`--sha`) e não mexe na linha de base da produção. Três vezes, uma por noite ou à mão:
+
+```bash
+bash scripts/mini64/hq-selftests-64.sh referencia                # imprime «ponta XXXXXXXXX do nó: N selftests, M reprovados»
+bash scripts/mini64/hq-selftests-64.sh run --sha XXXXXXXXX      # o 64 NA MESMA ponta, baixa prioridade, sob o Seatbelt
+bash scripts/mini64/hq-selftests-64.sh compara                  # rc 0 IGUAL-AO-NO · rc 1 DIVERGE · rc 3 NAO-SEI
+```
+
+**Aceite** = nas 3 rodadas: resultado `completo` dentro da janela; `peak_rss_mb` abaixo do teto e nenhum `memoria`; `leaked` lido (não null); e o `compara` com rc 0. O `compara` separa: iguais; vermelhos nos dois; **só no 64** e **só no nó**; **sem referência** (os 210 que o nó pulou: só o veredito do 64); **inconclusivos** (prazo, ambiente ou memória de um lado contra vermelho do outro, e prazo do nó, que é 1200 s na tabela dele); e **sumiu** (o nó rodou um arquivo que a rodada do 64 não tem, na mesma ponta: anomalia). Só no 64, só no nó e sumiu são divergências: cada uma ou vira defeito do selftest (bead) ou ganha uma linha em `hq-selftests-64.divergencias.tsv` com a CAUSA, depois de alguém ler o log em `rounds/<id>/logs/`. Rc 3 (`NAO-SEI`) quer dizer que não dá para comparar (referência de outra ponta, arquivo que falta ou não abre, rodada incompleta, tabela torta) e **nunca** quer dizer «igual». Se o nó completar outra rodada antes de você rodar o 64, rode `referencia` de novo e use a ponta nova.
+
+## Ler o resultado
+
+A linha `BALLAST-SUMMARY` do `.out` (e a mesma em `results.jsonl` e em `rounds/<id>/summary.json`) tem as chaves da do nó: `total pass fail flaky ambiente timeout skipped_mac compare new_fail_n new_fail fail_names flaky_names timeout_names secs secs_tests load1_start load1_end leaked leak_names`, mais `host`, `sandbox`, `jobs`, `fixado`, `memoria`, `peak_rss_mb` (o maior da soma amostrada a cada 5 s; null = nenhuma leitura valeu), `rss_cego` e `df_ilegivel` (amostras que não deu para ler). `new_fail` = reprovou agora e não estava na última rodada completa; `compare` diz `primeira` (sem linha de base), `ok`, `indisponivel` (o `failed` existe e não abre: a linha de base NÃO anda) ou `fixada`. Selftest que reprova é dado: o rc da rodada é 0.
+
+| `result` | o que é | rc | o que fazer |
+|---|---|---|---|
+| `completo` | todos os selftests tiveram veredito | 0 | ler `new_fail` |
+| `sem-novidade` | a ponta é a da última rodada completa; nada rodou | 0 | nada; `--forcar` repete |
+| `incompleto` | a janela acabou, ou um selftest não pôde ser disparado; nada foi gravado como linha de base | 3 | ver `feitos`/`total`; subir `HQ_SELFTESTS_BUDGET_S` ou entender a lentidão |
+| `interrompido` | TERM ou INT (o launchd parando o job): grupos mortos, scratch apagado | 143/130 | nada |
+| `ocupado` | outra rodada segura a trava | 4 | nada (não manda mail) |
+| `heavy-guard-recusou` `disco-baixo` `disco-ilegivel` | o disco está no piso, ou não deu para ler: a rodada NÃO rodou (não é falha de teste) | 3 | liberar disco |
+| `sem-sandbox` `sandbox-nao-prende` `prefixo-nao-roda` `sem-taskpolicy` `sem-bash` `home-ilegivel` | uma proteção não está provada: nada roda | 3 | consertar a máquina |
+| `config-invalida` | variável ou flag torta (nunca vira o padrão calado) | 2 | corrigir |
+| `sem-main` `sha-ausente` `git-falhou` `repo-ilegivel` `clone-falhou` `checkout-falhou` `arvore-sem-scripts` `sem-testes` `listagem-falhou` `scratch-ilegivel` `trava-ilegivel` `gravacao-falhou` | não consegui montar ou fechar a rodada; o resumo diz qual | 3 | ver o `.err` |
+
+Com rc 2 ou 3 o wrapper manda `gc mail send mayor/` («hq-selftests 64: <resultado>»); com 0, 4, 130 e 143 não. Selftest vermelho **não** gera mail: é dado técnico, e quem o lê depois da aceitação é uma decisão do Mayor (seção «Quando revisar»).
+
+## O que o Seatbelt muda
+
+O nó roda os selftests sem sandbox; no 64 cada um roda preso. O que isso derruba, e que aparece como «só no 64» na primeira rodada:
+
+- **Rede inteira negada, inclusive o loopback e socket unix.** Selftest que sobe um servidor local, ou fala com um `tmux` de verdade, reprova (o Seatbelt NÃO é um netns: o perfil do gate nega `network*` sem exceção, ver `09-hetzner.md`). Liberar o loopback seria **alargar** o perfil do gate; isso é decisão do Mayor com os números da 1ª rodada na mão, não do motor.
+- **Escrita só no scratch** (e `/dev/null`, `/dev/tty*`): `mktemp` com `$TMPDIR` funciona; caminho fixo em `/tmp` ou escrita em `~/` reprova.
+- **`launchctl` e `osascript` não executam.** Os selftests que usam um falso no PATH não são afetados; os que chamam o de verdade reprovam.
+- **`HOME` é do scratch**: sem `~/.gitconfig` nem `~/.local/bin` (`notify`, `secret`, `gmail`...).
+- **Ambiente limpo**: nada do que o launchd, o Pilot ou o Mayor exportam chega ao selftest.
+- **Pastas do TCC sem leitura** (Desktop, Documents, Downloads, Pictures, Movies, Music, CloudStorage, Mobile Documents): varrê-las abriria o pedido de permissão do macOS.
+- **A lista só-macOS não existe aqui**: os 210 selftests que o nó pula rodam, e são os mais sujeitos a depender do mundo de verdade do mini.
+
+## Limites e o que não foi medido
+
+- **Duração e memória do 64: não medidas.** O nó levou 8,6 a 9,5 ks a 4 núcleos; sob `taskpolicy -b` o macOS pode confinar o job aos núcleos de eficiência e a rodada ficar bem mais lenta. A janela de 5 h é uma estimativa: `incompleto` na 1ª rodada é um resultado possível e informativo, não um defeito.
+- O **pico de memória** é a soma do RSS amostrada a cada 5 s: piso do pico, não o pico. O `memory.peak` do nó (máx 1584 MB) inclui cache de arquivo; os dois números não se comparam 1 a 1.
+- **O que foge do grupo de processos não é achado.** O nó tem um subreaper do kernel Linux (`world-run.py`); o macOS não tem equivalente. O scratch some e o grupo do selftest morre, mas um processo que o selftest solte com `setsid` ou duplo fork sobrevive.
+- O `ps -axo pgid=` e o `ps -axo pid=,pgid=,rss=` do macOS foram **assumidos** iguais aos do Linux; se um falhar, o motor diz `leaked: null` e `peak_rss_mb: null`, e nunca mata o que não conseguiu ver.
+- O `failed` que o nó guarda é a lista COMPLETA (58 nomes); o resumo dele em `results.jsonl` corta em 25. O `referencia` traz a lista inteira por ssh.
+- Sem o nó (a partir do cancelamento, 16/12) `referencia` e `compara` perdem o sentido; o resto (a rodada noturna) é o que fica.
+
+## Parar e voltar atrás
+
+`launchctl bootout gui/$(id -u)/com.gascity.hq-selftests-mini64` (a rodada em andamento recebe TERM, mata os grupos e apaga o scratch) e, para não voltar no próximo login, `launchctl disable gui/$(id -u)/com.gascity.hq-selftests-mini64`. O nó continua com o lastro dele até o cancelamento: nada aqui o toca. A pasta `<cidade>/.gc/hq-selftests-mini64/` é só estado deste job.
+
+## Quando revisar
+
+- Quando o `gate_base_test_sandbox_profile` do `quality-gate-guard.sh` mudar: o S1 do selftest reprova até o motor acompanhar.
+- Quando o Mayor abrir a F1 (testes noturnos às 02:00 no 64): conferir que as duas rodadas não se atropelam (esta começa às 04:07 e a janela vai até as 09:07).
+- Quando a 1ª rodada real acontecer: preencher `hq-selftests-64.divergencias.tsv` com as causas, e decidir se o loopback entra no perfil.
+- Depois da aceitação: decidir quem lê o resultado da noite (uma order «newfail», como as dos outros itens do lastro, e o registro no `daemon-presence-watchdog.sh` com o batimento do `.out`), e então apagar `referencia`, `compara` e a tabela de divergências junto com o cancelamento do nó.
