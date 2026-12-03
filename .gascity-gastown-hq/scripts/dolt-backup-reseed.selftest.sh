@@ -41,6 +41,11 @@ export DOLT_BACKUP_RESIDUE_RECLAIM_NOTIFY=/usr/bin/true
 export DOLT_BACKUP_EPHEMERAL_DBS=""
 export DOLT_BACKUP_EPHEMERAL_CONF="${TMPDIR:-/tmp}/dolt-backup-reseed-selftest-no-such-eph.env"
 
+# ga-ke5w2ie.29: the tip of the RESTORED backup that every fake dolt below answers (a real-shaped Dolt commit hash). The reseed
+# reads it after the restore and publishes it in _meta/latest.json; the scenarios that publish assert that it landed there. What
+# happens when it cannot be read is in dolt-backup-reseed-head-states.selftest.sh.
+export FAKE_RESTORED_HEAD="pm4c9tn0qe5u1a7k3b8rdv2f6hj0s9go"
+
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "  PASS: $1"; }
 bad() { FAIL=$((FAIL+1)); echo "  FAIL: $1"; }
@@ -529,6 +534,9 @@ case "$args" in
     [ "${FAKE_RESTORED_COUNT_UNREADABLE:-0}" = "1" ] && exit 0
     echo "| ${FAKE_RESTORED_COUNT:-50} |"
     ;;
+  *dolt_branches*"'main'"*)
+    printf 'hash\n%s\n' "${FAKE_RESTORED_HEAD:-}"
+    ;;
   *) exit 0 ;;
 esac
 DOLTEOF
@@ -592,9 +600,12 @@ DEFAULT_RESERVE_MB=$(( 8192 + 4096 ))   # RESEED_DOLT_FLOOR_MB + RESEED_SWAP_RES
 # Scenario P1: ample margin, restore succeeds with restored>=live → promoted.
 mk_promote_scenario
 : > "$LOG"
+rm -f "$LIB_SCRATCH/s3-meta-uploaded.json"
 FAKE_DF_FREE_KB=$AMPLE_FREE_KB FAKE_LIVE_COUNT=50 FAKE_RESTORED_COUNT=50 _run_promote
 [ -d "$PRIMARY_ROOT/hq" ] && [ ! -e "$PRIMARY_ROOT/hq.new" ] && ok "scenario P1 (ample margin, verified restore): hq.new PROMOTED to hq" || bad "scenario P1: expected hq.new promoted to hq"
 grep -qF "PROMOVIDO" "$LOG" && ok "scenario P1: logged PROMOVIDO" || bad "scenario P1: missing PROMOVIDO log line"
+# ga-ke5w2ie.29: what the promotion publishes is the head of the hq.new it just restored (that .new can be days old; the live db has moved on)
+grep -qF "\"head\": \"$FAKE_RESTORED_HEAD\"" "$LIB_SCRATCH/s3-meta-uploaded.json" 2>/dev/null && ok "scenario P1: the fingerprint published after the promotion carries the restored head" || bad "scenario P1: the fingerprint published after the promotion has no head of the restored hq.new (got: $(tr -d '\n ' < "$LIB_SCRATCH/s3-meta-uploaded.json" 2>/dev/null | cut -c1-160))"
 
 # Scenario P2: margin insufficient — leaves .new in place, logs why, never
 # attempts a restore at all (this is the branch that actually fires today,
@@ -1340,6 +1351,10 @@ rm -f "$STALE_FAILED_META"
 
 rm -rf "$LIB_SCRATCH" 2>/dev/null
 unset FAKE_BUCKET_DIR FAKE_AWS_CALLS
+# SERVIDOR_APOSENTADO_FILE (set at the top of Part 1) points INSIDE $LIB_SCRATCH, which was just deleted: from here on
+# _publish_db_fingerprint finds "the marker's folder does not open" and refuses to publish, so no scenario of Parts 2 and 3 ever published
+# (found while testing ga-ke5w2ie.29). A marker path whose folder exists and whose file does not is "no marker".
+export SERVIDOR_APOSENTADO_FILE="${TMPDIR:-/tmp}/dolt-backup-reseed-selftest-sem-marcador.$$"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Part 2: full low-disk flow — real subprocess, stubbed dolt/gc/aws/df
@@ -1422,6 +1437,9 @@ case "$args" in
     fi
     echo "| ${FAKE_RESTORED_COUNT:-50} |"
     ;;
+  *dolt_branches*"'main'"*)
+    printf 'hash\n%s\n' "${FAKE_RESTORED_HEAD:-}"
+    ;;
   *) exit 0 ;;
 esac
 DOLTEOF
@@ -1473,6 +1491,8 @@ FREE_BEFORE_KB=$(( 50*1024 - $(city_used_kb "$ROOT1") ))
 run_scenario "$ROOT1" FAKE_LIVE_COUNT=50 FAKE_RESTORED_COUNT=50 FAKE_NEW_BACKUP_MB=10 FAKE_AWS_MANIFEST_OK=1 FAKE_AWS_FINGERPRINT_OK=1 FAKE_FP_DB=hq FAKE_FP_SIZE=20M
 if [ "$RC" -eq 0 ]; then ok "scenario 1 (low-disk, S3 verified): exits 0"; else bad "scenario 1: expected exit 0, got $RC — $(tail -5 "$ROOT1/out.log")"; fi
 if grep -q "modo de baixo disco" "$ROOT1/out.log" 2>/dev/null; then ok "scenario 1: low-disk mode activated"; else bad "scenario 1: low-disk mode should have activated"; fi
+# ga-ke5w2ie.29: the low-disk swap has its own call site of _publish_after_swap; it publishes the restored head too
+grep -qF "\"head\": \"$FAKE_RESTORED_HEAD\"" "$ROOT1/s3-meta-uploaded.json" 2>/dev/null && ok "scenario 1: the low-disk swap published the head of the backup it restored" || bad "scenario 1: the fingerprint the low-disk swap published has no head of the restored backup (got: $(tr -d '\n ' < "$ROOT1/s3-meta-uploaded.json" 2>/dev/null | cut -c1-160))"
 NEW_KB=$(du -sk "$ROOT1/city/.dolt-backup/hq" 2>/dev/null | awk '{print $1}')
 OLD_KB_APPROX=$((20*1024))
 if [ -n "$NEW_KB" ] && [ "$NEW_KB" -lt "$OLD_KB_APPROX" ]; then ok "scenario 1: staging shrunk (${NEW_KB}KB < old ${OLD_KB_APPROX}KB)"; else bad "scenario 1: staging should have shrunk, got ${NEW_KB:-?}KB"; fi
@@ -1986,9 +2006,9 @@ if [ "$(cat "$ROOT9/s3-sync-checksum-env.log" 2>/dev/null)" = "when_required" ];
 if grep -q "S3 fingerprint refresh OK" "$ROOT9/out.log" 2>/dev/null; then ok "scenario 9: publish logged as OK"; else bad "scenario 9: missing the fingerprint-refresh-OK log line"; fi
 if [ -f "$ROOT9/s3-meta-uploaded.json" ]; then ok "scenario 9: a merged _meta/latest.json was actually uploaded"; else bad "scenario 9: no fingerprint was uploaded at all"; fi
 
-python3 - "$ROOT9/seed-meta.json" "$ROOT9/s3-meta-uploaded.json" > "$ROOT9/merge-check.log" 2>&1 <<'PYCHECK'
+python3 - "$ROOT9/seed-meta.json" "$ROOT9/s3-meta-uploaded.json" "$FAKE_RESTORED_HEAD" > "$ROOT9/merge-check.log" 2>&1 <<'PYCHECK'
 import json, sys
-seed_path, uploaded_path = sys.argv[1], sys.argv[2]
+seed_path, uploaded_path, head_expect = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(seed_path) as f:
     seed = json.load(f)
 with open(uploaded_path) as f:
@@ -2010,6 +2030,13 @@ elif hq.get("run_utc") == seed["databases"]["hq"]["run_utc"]:
     ok = False
 else:
     print("PASS: hq's run_utc was refreshed to a fresh value (" + hq.get("run_utc") + "), distinct from the stale seeded one")
+
+# ga-ke5w2ie.29: the entry the reseed replaces carries the head of the backup it restored (the weekly restore drill needs it)
+if not isinstance(hq, dict) or hq.get("head") != head_expect:
+    print("FAIL: hq's entry has head", repr(hq.get("head") if isinstance(hq, dict) else None), "instead of the restored backup's", head_expect)
+    ok = False
+else:
+    print("PASS: hq's entry carries the head of the restored backup (the weekly restore drill can use it)")
 
 sys.exit(0 if ok else 1)
 PYCHECK
@@ -2146,11 +2173,18 @@ if [ -e "$ROOT12/s3-sync.log" ] || [ -e "$ROOT12/s3-meta-uploaded.json" ]; then 
 rm -rf "$ROOT12" 2>/dev/null
 
 echo ""
-echo "── drift-guard: dolt-backup-reseed.sh wires _publish_after_swap into BOTH swap branches (ga-6xo4r0) ──"
-if [ "$(grep -c '_publish_after_swap "\$DB" "\$BACKUP_DIR" "\$RESTORED_COUNT"' "$SCRIPT")" = "2" ]; then
-  ok "_publish_after_swap is called from exactly the two successful-swap branches (normal + low-disk) — wiring is live, not dead code"
+echo "── drift-guard: dolt-backup-reseed.sh wires _publish_after_swap into BOTH swap branches (ga-6xo4r0), each handing it the restored head (ga-ke5w2ie.29) ──"
+if [ "$(grep -c '_publish_after_swap "\$DB" "\$BACKUP_DIR" "\$RESTORED_COUNT" "\$RESTORED_HEAD"' "$SCRIPT")" = "2" ]; then
+  ok "_publish_after_swap is called from exactly the two successful-swap branches (normal + low-disk), each with the restored head — wiring is live, not dead code"
 else
-  bad "_publish_after_swap call count in the live script is not 2 — wiring changed or regressed"
+  bad "_publish_after_swap with the restored head is not called from exactly the two swap branches — wiring changed or regressed (a call without the head publishes an entry the weekly restore drill reads as UNKNOWN)"
+fi
+# the promotion of a <db>.new is the third publisher, and no call may publish without a head argument
+if [ "$(grep -c '_publish_after_swap "\$db" "\$primary_dir" "\$restored_count" "\$restored_head"' "$SCRIPT")" = "1" ] \
+   && [ "$(grep -c '^ *_publish_after_swap "' "$SCRIPT")" = "3" ]; then
+  ok "the promotion of a <db>.new publishes through _publish_after_swap with its own restored head, and there are exactly three call sites (ga-ke5w2ie.29)"
+else
+  bad "_publish_after_swap call sites changed: the promotion's call with its restored head, or a fourth call that may carry no head (ga-ke5w2ie.29)"
 fi
 
 echo ""
@@ -2226,21 +2260,26 @@ if [ "$HEAD_OBJECT_HITS" -eq 2 ]; then
 else
   bad "expected exactly 2 head-object calls (ga-qh8gkw + ga-bo08jp), found $HEAD_OBJECT_HITS — a head-object proof may have crept back into (or vanished from) the low-disk path"
 fi
-if awk '/^_release_stale_new\(\)/,/^\}/' "$SCRIPT" | grep -qF 's3api head-object' \
-   && awk '/^_release_stale_new\(\)/,/^\}/' "$SCRIPT" | grep -qF '_s3proof_s3_closure_ok "$db"' \
-   && awk '/^_release_stale_new\(\)/,/^\}/' "$SCRIPT" | grep -qF '_s3proof_local_closure_ok "$primary_dir"'; then
+# `awk … | grep -q` under pipefail is a race: grep -q leaves at its first match, the awk that is still scanning the rest of the file dies of
+# SIGPIPE (141) and the pipeline fails although the text is there — the more surely the longer the file is after the function (gawk 5.2 on
+# Linux: always, on the base too). The bodies are captured once and grepped from a variable (ga-ke5w2ie.29 lengthened the file and flipped this).
+STALE_BODY="$(awk '/^_release_stale_new\(\)/,/^\}/' "$SCRIPT")"
+MANIFESTLESS_BODY="$(awk '/^_release_manifestless_primary\(\)/,/^\}/' "$SCRIPT")"
+if printf '%s\n' "$STALE_BODY" | grep -qF 's3api head-object' \
+   && printf '%s\n' "$STALE_BODY" | grep -qF '_s3proof_s3_closure_ok "$db"' \
+   && printf '%s\n' "$STALE_BODY" | grep -qF '_s3proof_local_closure_ok "$primary_dir"'; then
   ok "_release_stale_new pairs its head-object probe with BOTH closure proofs (S3 alone + the primary's local closure)"
 else
   bad "_release_stale_new lacks the head-object + _s3proof_s3_closure_ok + _s3proof_local_closure_ok trio"
 fi
 N_STALE_RM=$(awk '/^_release_stale_new\(\)/,/^\}/' "$SCRIPT" | grep -c 'rm -rf ')
-if [ "$N_STALE_RM" -eq 1 ] && awk '/^_release_stale_new\(\)/,/^\}/' "$SCRIPT" | grep -qF '"$BACKUP_ROOT"/*.new)'; then
+if [ "$N_STALE_RM" -eq 1 ] && printf '%s\n' "$STALE_BODY" | grep -qF '"$BACKUP_ROOT"/*.new)'; then
   ok "_release_stale_new has exactly one rm -rf, behind a \"\$BACKUP_ROOT\"/*.new case guard"
 else
   bad "_release_stale_new: expected exactly one rm -rf behind a case guard on \"\$BACKUP_ROOT\"/*.new (found $N_STALE_RM rm -rf)"
 fi
-if awk '/^_release_manifestless_primary\(\)/,/^\}/' "$SCRIPT" | grep -qF 's3api head-object' \
-   && awk '/^_release_manifestless_primary\(\)/,/^\}/' "$SCRIPT" | grep -qF '_s3proof_s3_closure_ok "$db"'; then
+if printf '%s\n' "$MANIFESTLESS_BODY" | grep -qF 's3api head-object' \
+   && printf '%s\n' "$MANIFESTLESS_BODY" | grep -qF '_s3proof_s3_closure_ok "$db"'; then
   ok "the one head-object call lives in _release_manifestless_primary ALONGSIDE the strong _s3proof_s3_closure_ok proof — never alone"
 else
   bad "head-object is not paired with _s3proof_s3_closure_ok inside _release_manifestless_primary — would be the weak pre-ga-gsnee8 proof again"

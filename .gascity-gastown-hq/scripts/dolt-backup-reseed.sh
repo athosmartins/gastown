@@ -136,6 +136,30 @@
 # falha aqui não desfaz a troca local já verificada, só atrasa a prova
 # off-box (mesma janela de até 24h de antes, não uma regressão). Escape
 # hatch: RESEED_PUBLISH_FINGERPRINT=0.
+#
+# ═══ O HEAD NA ENTRADA PUBLICADA (ga-ke5w2ie.29) ═══
+#
+# A entrada que este script grava em _meta/latest.json traz o `head` do backup que ele acabou de
+# restaurar e conferir -- o mesmo campo que o noturno grava (dolt-s3-backup.sh, _db_head_of). Sem
+# ele o ensaio semanal de restore (dolt-restore-lab-mbp.sh) lê a entrada do banco como UNKNOWN: ele
+# conta cada tabela AS OF o head no banco vivo e exige a mesma contagem na cópia restaurada do S3,
+# e sem um hash de commit nem monta o manifest. Um reseed avulso (dolt-compact-routine.sh logo após
+# o flatten, dolt-disk-floor-guard.sh em CRITICAL, à mão) deixava o banco cego até o noturno seguinte
+# regravar a entrada, e o head antigo do noturno não serve de saída: um flatten o tira da história do
+# vivo. (Banco efêmero, como o hq, não passa por aqui: o reseed é um no-op para ele.)
+#
+# DE ONDE VEM: da cópia RESTAURADA de verificação (a ponta da branch `main` do repo em que já se
+# contam as issues), nunca do banco vivo. O ensaio exige que o commit esteja DENTRO do backup
+# publicado, e só a cópia restaurada garante isso: o vivo já andou (a cidade nunca para de escrever)
+# e um "$db.new" promovido depois pode ser de dias atrás. A leitura acontece junto da contagem,
+# porque a cópia de verificação é apagada logo depois.
+#
+# TRÊS RESPOSTAS, nunca uma só (o vocabulário do noturno): "falhou" (o dolt saiu com erro ou não
+# respondeu no prazo), "vazio" (sem linha: o repo restaurado não tem `main`) e "ilegivel" (a linha
+# não é um hash de commit, ou vieram várias). Nenhuma derruba a troca, porque o backup não depende
+# do head: a entrada sai com head "" (o que o noturno publica quando não leu; o ensaio lê "" e chave
+# ausente do mesmo jeito, UNKNOWN), a falha vai ao log (WARN) e a publicação alarma uma vez
+# (notify_fail). É o que mantém o banco fora do escuro sem fingir um head que o backup pode não ter.
 set -uo pipefail
 
 # shellcheck disable=SC1091
@@ -220,6 +244,11 @@ RESEED_S3_SYNC_TIMEOUT_SECS="${RESEED_S3_SYNC_TIMEOUT_SECS:-1200}"
 # the swap itself, which has already succeeded and been verified by the
 # time this step runs either way.
 RESEED_PUBLISH_FINGERPRINT="${RESEED_PUBLISH_FINGERPRINT:-1}"
+# ga-ke5w2ie.29: prazo da leitura do head no backup restaurado (`dolt_branches` tem uma linha por branch: responde na hora, seja qual
+# for o tamanho da história). Passou do prazo = "falhou", nunca um head inventado.
+HEAD_READ_TIMEOUT="${RESEED_HEAD_READ_TIMEOUT_SECS:-60}"
+# Resultado da última leitura (_reseed_head_of_restored), inicializado aqui: `set -u` aborta quem lê o motivo sem leitura prévia.
+RESEED_HEAD_VAL=""; RESEED_HEAD_WHY=""
 # ga-gsnee8: tamanho da cópia da RESTAURAÇÃO DE VERIFICAÇÃO (VERIFY_DIR), em %
 # do vivo. É a segunda cópia que coexiste com NEW_DIR antes da troca (ver o
 # cabeçalho, "BASTARIA É UMA CONTA DE DUAS CÓPIAS"). 100 = a restauração ocupa
@@ -355,7 +384,67 @@ _should_release_manifestless_primary() {
   return 0
 }
 
-# _publish_db_fingerprint <db> <local_dir> <issues> — ga-6xo4r0: syncs
+# _reseed_is_commit_hash <valor> — um hash de commit do Dolt: 32 caracteres de [0-9a-v]. A mesma regra do
+# `_is_dolt_commit_hash` do dolt-s3-backup.sh e do `ishead` do dolt-restore-lab-mbp.sh (quem consome o head):
+# lista explícita de caracteres, sem faixa, porque a faixa a-v depende do locale no bash 3.2.
+_reseed_is_commit_hash() {
+  case "${1:-}" in ''|*[!0123456789abcdefghijklmnopqrstuv]*) return 1 ;; esac
+  [ "${#1}" -eq 32 ]
+}
+
+# _reseed_head_of_restored <dir_do_repo_restaurado> — ga-ke5w2ie.29: a ponta da branch `main` do backup que acabou de ser
+# restaurado e conferido: o commit que o S3 vai guardar e que o ensaio semanal de restore usa como `AS OF`. Lida na cópia
+# restaurada (ver "O HEAD NA ENTRADA PUBLICADA" no cabeçalho), nunca no banco vivo. Aqui nenhum backup é apagado, trocado nem
+# publicado (só o arquivo temporário em que o stderr do dolt é guardado).
+#
+# Três respostas, nunca uma só. return 0: RESEED_HEAD_VAL é o hash de 32 caracteres. return 1: RESEED_HEAD_VAL fica vazio e
+# RESEED_HEAD_WHY começa pelo estado em que a leitura ficou:
+#   "falhou: ..."    o dolt saiu com erro, não respondeu em HEAD_READ_TIMEOUT s ou a leitura nem começou; o que ele
+#                    imprimiu no stdout NÃO é confiado, mesmo que pareça um hash
+#   "vazio: ..."     o dolt saiu 0 sem linha nenhuma, ou só com o cabeçalho: o repo restaurado não tem a branch `main`
+#   "ilegivel: ..."  o dolt respondeu com uma linha que não é um hash de commit, ou com mais de uma
+# Quem chama decide o que fazer com cada uma (a troca do backup nunca depende do head).
+_reseed_head_of_restored() {
+  local dir="${1:-}" errf out="" rc=0 err="" nlines=0 val="" snip=""
+  RESEED_HEAD_VAL=""; RESEED_HEAD_WHY=""
+  if [ -z "$dir" ] || [ ! -d "$dir" ]; then
+    RESEED_HEAD_WHY="falhou: a cópia restaurada (${dir:-sem caminho}) não existe — a leitura nem começou"; return 1
+  fi
+  errf="$(mktemp "${TMPDIR:-/tmp}/reseed-head-err.XXXXXX" 2>/dev/null)" \
+    || { RESEED_HEAD_WHY="falhou: não criei o arquivo temporário do erro do dolt — a leitura nem começou"; return 1; }
+  # vazio → rc 0 sem linha, ou só com o cabeçalho, vira "vazio:" (RESEED_HEAD_VAL fica vazio); falhou/ilegível → rc ≠ 0 vira "falhou:" com o stderr do dolt e o stdout nem é lido, uma linha que não é hash vira "ilegivel:" — nunca "vazio", nunca um head inventado
+  out="$(cd "$dir" 2>/dev/null || exit 97
+         timeout "$HEAD_READ_TIMEOUT" "$DOLT_BIN" sql -q "SELECT hash FROM dolt_branches WHERE name = 'main'" --result-format csv 2>"$errf")"
+  rc=$?
+  # vazio → a mensagem sai "sem mensagem"; falhou/ilegível → idem (só o texto do motivo muda, quem decidiu foi o rc acima)
+  err="$(head -c 300 "$errf" 2>/dev/null | tr '\n\r' '  ')"
+  rm -f "$errf"
+  if [ "$rc" -ne 0 ]; then
+    case "$rc" in
+      97)  RESEED_HEAD_WHY="falhou: não consegui entrar na cópia restaurada ($dir)" ;;
+      124) RESEED_HEAD_WHY="falhou: o dolt não respondeu em ${HEAD_READ_TIMEOUT}s (timeout)" ;;
+      *)   RESEED_HEAD_WHY="falhou: o dolt saiu com rc=$rc: ${err:-sem mensagem}" ;;
+    esac
+    return 1
+  fi
+  if [ -z "$out" ]; then nlines=0; else nlines="$(printf '%s\n' "$out" | grep -c '')"; fi
+  if [ "$nlines" -eq 0 ]; then
+    RESEED_HEAD_WHY="vazio: o dolt respondeu rc=0 sem nenhuma linha (nem o cabeçalho)"; return 1
+  fi
+  if [ "$nlines" -eq 1 ]; then
+    snip="$(printf '%s' "$out" | head -c 40)"
+    RESEED_HEAD_WHY="vazio: o repo restaurado não tem a branch main (o dolt devolveu só o cabeçalho '$snip')"; return 1
+  fi
+  val="$(printf '%s\n' "$out" | tail -n 1)"
+  if [ "$nlines" -ne 2 ] || ! _reseed_is_commit_hash "$val"; then
+    snip="$(printf '%s' "$val" | head -c 60)"
+    RESEED_HEAD_WHY="ilegivel: esperava 1 hash de 32 caracteres [0-9a-v] e vieram $nlines linhas; a última: '$snip'"; return 1
+  fi
+  RESEED_HEAD_VAL="$val"
+  return 0
+}
+
+# _publish_db_fingerprint <db> <local_dir> <issues> [<head>] — ga-6xo4r0: syncs
 # <local_dir> (the JUST-PROMOTED, already restore-verified backup for <db>)
 # to S3, then MERGES a fresh, per-db-timestamped entry for <db> into
 # s3://$BUCKET/_meta/latest.json — leaving every OTHER db's entry (including
@@ -379,8 +468,15 @@ _should_release_manifestless_primary() {
 # than clobbering everyone else's proof to close it sooner.
 #
 # <issues> is informational only (never read back by
-# _parse_fingerprint_to_file's run_epoch/size_bytes extraction, same as the
-# existing "head" field) — best-effort, never blocks the publish.
+# _parse_fingerprint_to_file's run_epoch/size_bytes extraction) — best-effort,
+# never blocks the publish.
+#
+# <head> (ga-ke5w2ie.29) is the tip of the backup _run_reseed just restored and
+# verified (_reseed_head_of_restored): the one field the weekly restore drill
+# (dolt-restore-lab-mbp.sh) needs from this entry. It is "" when the caller could
+# not read it — the nightly's own "tried, could not read", which the drill reads
+# as UNKNOWN — and never a made-up value. Not a reason to withhold the entry: its
+# run_utc is what residue-reclaim waits for (see the header).
 #
 # Returns 0 (synced + published) or 1 (sync, fetch, parse, or upload
 # failed) — ALWAYS non-fatal to the caller (_publish_after_swap below): the
@@ -388,7 +484,7 @@ _should_release_manifestless_primary() {
 # verified (restored + row-count-checked). A failure here only means the
 # OFF-BOX proof is delayed, never that the LOCAL backup itself is in doubt.
 _publish_db_fingerprint() {
-  local db="$1" local_dir="$2" issues="$3"
+  local db="$1" local_dir="$2" issues="$3" head="${4:-}"
 
   # servidor-aposentado (ga-ke5w2ie.4): com o marcador este servidor NAO sobe nada ao S3: o sync --delete abaixo APAGARIA no bucket o que este staging nao tem. Nao fatal, como o resto
   # desta funcao (o reseed LOCAL ja foi feito). vazio (sem marcador, pasta legivel) → segue; falhou/ilegivel (sem HOME, pasta sem acesso, link quebrado) → recusa
@@ -418,10 +514,10 @@ _publish_db_fingerprint() {
   [ -n "$backup_size_human" ] || backup_size_human="0B"
   local run_utc; run_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-  if ! "$PY" - "$fp_file" "$db" "$run_utc" "$backup_size_human" "$issues" > "$merged_file" 2>/dev/null <<'PY'
+  if ! "$PY" - "$fp_file" "$db" "$run_utc" "$backup_size_human" "$issues" "$head" > "$merged_file" 2>/dev/null <<'PY'
 import sys, json
 
-fp_path, db, run_utc, backup_size, issues = sys.argv[1:6]
+fp_path, db, run_utc, backup_size, issues, head = sys.argv[1:7]
 try:
     with open(fp_path) as f:
         data = json.load(f)
@@ -441,7 +537,7 @@ except Exception:
 # Merge: replace ONLY this db's entry. Every sibling key in "databases",
 # and every other top-level key (including the shared "run_utc"), passes
 # through untouched.
-data["databases"][db] = {"issues": issues_n, "backup_size": backup_size, "run_utc": run_utc}
+data["databases"][db] = {"issues": issues_n, "head": head, "backup_size": backup_size, "run_utc": run_utc}
 json.dump(data, sys.stdout, indent=2)
 PY
   then
@@ -457,11 +553,11 @@ PY
     return 1
   fi
   rm -f "$merged_file"
-  log "publish-fingerprint: ${db} — OK (run_utc=${run_utc} size=${backup_size_human}), merged into _meta/latest.json without touching other dbs' entries"
+  log "publish-fingerprint: ${db} — OK (run_utc=${run_utc} size=${backup_size_human} head=${head:-vazio}), merged into _meta/latest.json without touching other dbs' entries"
   return 0
 }
 
-# _publish_after_swap <db> <backup_dir> <issues> — ga-6xo4r0: thin wrapper
+# _publish_after_swap <db> <backup_dir> <issues> [<head>] — ga-6xo4r0: thin wrapper
 # _run_reseed calls from EVERY successful swap/promotion branch below
 # (normal mode AND low-disk mode alike — reseed itself has no way to know
 # whether dolt-s3-backup.sh's daily cron or dolt-disk-floor-guard.sh's ad
@@ -474,13 +570,20 @@ PY
 # Best-effort and NEVER fatal: logs the outcome either way, never touches
 # the caller's exit code — the swap this runs after already succeeded.
 _publish_after_swap() {
-  local db="$1" backup_dir="$2" issues="$3"
+  local db="$1" backup_dir="$2" issues="$3" head="${4:-}"
   if [ "$RESEED_PUBLISH_FINGERPRINT" != "1" ]; then
     log "S3 fingerprint refresh SKIPPED for '$db' (RESEED_PUBLISH_FINGERPRINT=0)"
     return 0
   fi
-  if _publish_db_fingerprint "$db" "$backup_dir" "$issues"; then
+  if _publish_db_fingerprint "$db" "$backup_dir" "$issues" "$head"; then
     log "S3 fingerprint refresh OK for '$db' — residue-reclaim can see this swap once its settle window clears"
+    # ga-ke5w2ie.29: a entrada saiu SEM head (a leitura na cópia restaurada não deu): o ensaio semanal de restore lê isso como
+    # UNKNOWN neste banco até o noturno gravar a entrada dele (o fingerprint do noturno substitui a do reseed). O backup está bem;
+    # o alarme é para o banco não ficar no escuro calado.
+    if [ -z "$head" ]; then
+      log "WARN '$db': entrada publicada com head VAZIO — o ensaio semanal de restore lê isso como UNKNOWN neste banco até o noturno gravar a entrada dele (motivo: ${RESEED_HEAD_WHY:-não registrado})"
+      notify_fail "reseed de '$db': backup trocado e publicado, mas o head dele NÃO foi lido — a entrada do _meta/latest.json fica com head vazio e o ensaio semanal de restore (AS OF) a lê como UNKNOWN, até o noturno gravar a entrada dele. Motivo: ${RESEED_HEAD_WHY:-não registrado}. Ver $LOG."
+    fi
   else
     log "S3 fingerprint refresh FAILED for '$db' (non-fatal — local backup already verified and promoted; this db's .old stays spared until a future reseed or daily run succeeds at publishing)"
   fi
@@ -787,10 +890,20 @@ _maybe_promote_new_after_primary_release() {
   fi
 
   local verify_dir; verify_dir=$(mktemp -d "/tmp/reseed-primary-release-verify-$db.XXXXXX" 2>/dev/null) || { log "$ptag '$db': não consegui criar diretório de verificação — deixando $new_dir no lugar"; PROMOTE_OUTCOME=deferred; return 0; }
-  local restored_count=""
+  local restored_count="" restored_head=""
   if ( cd "$verify_dir" && timeout 1800 "$DOLT_BIN" backup restore "file://$new_dir" "${db}_verify" >/dev/null 2>&1 ); then
     restored_count=$(cd "$verify_dir/${db}_verify" 2>/dev/null && timeout 120 "$DOLT_BIN" sql -q "SELECT COUNT(*) FROM issues" 2>/dev/null \
                      | grep -oE '^\| *[0-9]+' | grep -oE '[0-9]+' | head -1)
+    # ga-ke5w2ie.29: o head do "$db.new" restaurado, lido aqui porque a cópia é apagada logo abaixo. Este .new pode ter dias e o vivo
+    # já andou: só a cópia restaurada diz que commit o S3 vai guardar. Head que não deu para ler não impede a promoção (o backup não
+    # depende dele): a entrada sai com head vazio e a publicação alarma.
+    if [ -n "$restored_count" ]; then
+      if _reseed_head_of_restored "$verify_dir/${db}_verify"; then
+        restored_head="$RESEED_HEAD_VAL"
+      else
+        log "$ptag '$db': WARN head NÃO lido do backup restaurado — $RESEED_HEAD_WHY (a promoção segue: o backup não depende do head)"
+      fi
+    fi
   fi
   rm -rf "$verify_dir" 2>/dev/null
 
@@ -811,7 +924,7 @@ _maybe_promote_new_after_primary_release() {
     PROMOTE_OUTCOME=promoted
     local new_size; new_size=$(du -sh "$primary_dir" 2>/dev/null | awk '{print $1}')
     log "$ptag '$db': $new_dir VERIFICADO (restaurado=$restored_count vs vivo=$live_count) e PROMOVIDO para $primary_dir (~${new_size:-?}) — '$db' tem backup local válido de novo."
-    _publish_after_swap "$db" "$primary_dir" "$restored_count"
+    _publish_after_swap "$db" "$primary_dir" "$restored_count" "$restored_head"
   else
     PROMOTE_OUTCOME=failed
     log "$ptag '$db': $new_dir VERIFICADO mas o mv para $primary_dir FALHOU — '$db' está SEM BACKUP LOCAL agora. Investigue imediatamente; $new_dir (verificado) pode estar parcialmente movido."
@@ -1629,6 +1742,17 @@ _run_reseed() {
     die "restaurou mas NÃO consegui LER o dado restaurado. 'Não sei' não é 'está ok' — nada foi trocado."
   fi
 
+  # ga-ke5w2ie.29: o head do backup recém-restaurado e conferido: o commit que o S3 vai guardar. Lido AQUI, na cópia restaurada e junto
+  # da contagem: só ela garante que o commit está DENTRO do backup (o vivo já andou) e ela é apagada logo abaixo. Não é um portão: um
+  # head que não deu para ler NÃO derruba a troca (o backup não depende dele); a entrada sai com head vazio e a publicação alarma.
+  local RESTORED_HEAD=""
+  if _reseed_head_of_restored "$VERIFY_DIR/${DB}_verify"; then
+    RESTORED_HEAD="$RESEED_HEAD_VAL"
+    log "head do backup restaurado: $RESTORED_HEAD"
+  else
+    log "WARN head NÃO lido do backup restaurado de '$DB' — $RESEED_HEAD_WHY (a troca segue: o backup não depende do head)"
+  fi
+
   # Libera a cópia de verificação ASSIM QUE o dado foi lido. Não reduz o PICO
   # (que acontece durante a restauração), mas encurta a janela em que ele
   # persiste — antes ficava ocupado até o fim do script, atravessando a troca.
@@ -1660,7 +1784,7 @@ _run_reseed() {
     local NEW_SIZE; NEW_SIZE=$(du -sh "$BACKUP_DIR" 2>/dev/null | awk '{print $1}')
     log "trocado (modo de baixo disco — sem período de .old, antigo já liberado com prova do S3). novo=$NEW_SIZE ($NEW_FILES arquivos)"
     _reseed_swap_end
-    _publish_after_swap "$DB" "$BACKUP_DIR" "$RESTORED_COUNT"
+    _publish_after_swap "$DB" "$BACKUP_DIR" "$RESTORED_COUNT" "$RESTORED_HEAD"
     log "=== re-seed de '$DB' concluído com sucesso (modo de baixo disco) ==="
     exit 0
   fi
@@ -1693,7 +1817,7 @@ _run_reseed() {
   # automatismo errar em silêncio. O ganho já está garantido: o novo está no
   # lugar e verificado.
   log "antigo preservado em $OLD_DIR — remova à mão quando estiver confortável, ou deixe o residue-reclaim liberar quando o S3 confirmar."
-  _publish_after_swap "$DB" "$BACKUP_DIR" "$RESTORED_COUNT"
+  _publish_after_swap "$DB" "$BACKUP_DIR" "$RESTORED_COUNT" "$RESTORED_HEAD"
   log "=== re-seed de '$DB' concluído com sucesso ==="
   exit 0
 }
