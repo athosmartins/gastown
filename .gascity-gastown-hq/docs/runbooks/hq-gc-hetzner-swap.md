@@ -8,6 +8,7 @@
 - Na janela 00:00–06:00 — passo a passo
 - Voltar atrás
 - Depois
+- No mini 64: GC local, sem o nó (ga-ke5w2ie.26)
 - Revisão adversarial (21/10)
 
 ## Por quê
@@ -182,6 +183,39 @@ cada cópia, `mv` ou remoção, `lsof +D $D/hq` (e `$X`) vazio de processos dolt
 - Apagar `hqswap/hq.old` do MacBook 24 h depois (decisão do Athos).
 - Apagar `$X` (`$C/.hqswap`) e o HALT só depois de decidir o flatten semanal.
 - `dolt_gc` online volta a caber (ga-boftko).
+
+## No mini 64: GC local, sem o nó (ga-ke5w2ie.26)
+
+O Hetzner sai em 16/12 (`mini64/09-hetzner.md`, job `gc-full`). No 64 (64 GB, 1 TB) as duas razões do nó somem: a RAM (o GC de 20/10 pediu pico de 8,3 GB num hq de 14 GB; o backup de 02/12 tem 5,2 GB) e o disco. A mesma janela roda com `HQSWAP_WHERE=local`; sem a variável nada muda (`node`, o desenho acima).
+
+```bash
+tmux new-session -d -s hqswap 'HQSWAP_CONFIRM=sim-producao HQSWAP_WHERE=local bash scripts/hqswap.sh run 2>&1 | tee -a .hqswap/hqswap.log'
+```
+
+| Passo | `node` (padrão) | `local` |
+|---|---|---|
+| antes de parar | `hq.new` e `hq.old` não existem | idem, mais: `dolt` no PATH, 2x o hq + 2 GB livres em `$X` e `hq.work` que não seja link (senão exit 2, nada tocado) |
+| 7 cópia | rsync ao nó e ao MacBook | rsync local para `$X/hq.work` (mesmo volume de `$D`); sem MacBook |
+| 8-9 base, GC, contagens, fsck | no nó, `~/hqgc/bin/dolt` | em `$X/hq.work` com o `dolt` do PATH (`HQSWAP_LOCAL_DOLT` troca); tempo e pico de RAM de cada um em `$X/medidas.txt` |
+| 10 | MacBook bit a bit | o hq parado não mudou desde a cópia (nº de arquivos, bytes e cksum do manifest) |
+| 11 troca | `mv` para `hq.old` e rsync de volta do nó | `mv $D/hq $X/hq.old` e `mv -n $X/hq.work $D/hq`, os dois atômicos; o `hq.old` FICA |
+| 12-14 | igual | igual |
+
+- **Porta**: o padrão de `HQSWAP_PORT` é 52756 e o passo 12 confere o servidor novo por ela; confira com o processo vivo (o `go-nogo.sh` imprime «porta viva N») e passe `HQSWAP_PORT` se for outra.
+- **`hq.work` de uma janela que abortou é reusado**: o `rsync --delete --checksum` o realinha com o hq parado; não há o que apagar. Link ou arquivo no lugar dele = exit 2.
+- **Janela**: sem rede nem MacBook, é rsync local + GC + fsck (20/10, hq de 14 GB: GC 200 s, fsck ~40 min). `$X/medidas.txt` é o registro de tempo e RAM; leitura que falha vira `?`, nunca 0.
+- **Voltar atrás**: A (até o passo 10) = igual ao acima. B (depois do 11): holder, stop e `launchctl disable` de novo; `mv $D/hq $X/hq.bad`; `[ ! -e $D/hq ] && mv -n $X/hq.old $D/hq` (instantâneo, mesmo volume); subir como no passo 12. O que o Dolt novo gravou desde o start se perde.
+- **Depois**: o `hq.old` sai 24 h depois, com a autorização do Mayor (é apagar um `.dolt`); `medidas.txt` vai para a bead.
+- **Ensaio numa cópia (aceite do F4, antes da janela real)**: `rehearsal` num hq COPIADO (o do restore de prova, `mini64/11-restore-prova.md`, ou de um Dolt parado; nunca rsync com o Dolt vivo) e um Dolt descartável em OUTRA porta:
+
+```bash
+E=$HOME/hqswap-ensaio; mkdir -p $E/city/.beads/dolt $E/city/.gc/runtime/packs/dolt
+rsync -a <hq restaurado>/ $E/city/.beads/dolt/hq/
+HQSWAP_C=$E/city HQSWAP_PORT=<porta livre> HQSWAP_LIFECYCLE=$C/.gc/system/packs/bd/assets/scripts/gc-beads-bd.sh \
+  HQSWAP_WHERE=local bash scripts/hqswap.sh rehearsal
+```
+
+Aceite: contagens iguais antes e depois NA MESMA cópia congelada (`base.txt` x `after-gc.txt`; o script confere e aborta se diferirem), pico de RAM e tempo em `medidas.txt`. **Esta receita NÃO foi executada no mini.** O selftest (`scripts/hqswap-local.selftest.sh`) roda a janela inteira com um Dolt de verdade e lifecycle, flock, lsof, time, df e mv de mentira; o lifecycle real, a porta e o rsync e o `time -l` do macOS só o ensaio mostra.
 
 ## Revisão adversarial (21/10)
 

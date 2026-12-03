@@ -1,5 +1,5 @@
 #!/bin/bash
-# hqswap.sh — troca do hq do Dolt pela cópia limpa (dolt gc --full) feita no nó Hetzner.
+# hqswap.sh — troca do hq do Dolt pela cópia limpa (dolt gc --full) feita no nó Hetzner (padrão) ou na própria máquina (HQSWAP_WHERE=local).
 #
 # ## Contents
 # - Uso · Modos · O que faz (passos do runbook) · Saídas
@@ -18,6 +18,11 @@
 #              Perde a "viagem no tempo" do Dolt (decisão do Athos, ga-2895yv); o histórico
 #              completo fica na cópia do MacBook (passo 7b, estado de antes do flatten); o S3 só até o
 #              próximo backup noturno (sync com --delete).
+#   HQSWAP_WHERE=node|local (vale nos dois modos; padrão node = o desenho acima, sem mudança): ONDE roda o GC.
+#              local (ga-ke5w2ie.26, mini 64: 64 GB e 1 TB) = tudo nesta máquina, sem ssh, sem rsync de rede e sem MacBook: copia o
+#              hq parado para $X/hq.work (mesmo volume de $D), roda GC e fsck NELA (tempo e pico de RAM em $X/medidas.txt), confere
+#              que o hq parado não mudou e troca por dois mv; o hq antigo FICA em $X/hq.old. HQSWAP_LOCAL_DOLT (o dolt do GC; padrão
+#              o do PATH) e HQSWAP_TIME (o time; padrão /usr/bin/time) só valem no modo local.
 #
 # Saídas: 0 trocado, conferido e cidade retomada; 10 abortado ANTES do irreversível (mini
 # intacto, Dolt religado, cidade retomada); 20 falhou DEPOIS do irreversível (Dolt fica PARADO e travado: voltar atrás B do
@@ -45,6 +50,15 @@ PORT="${HQSWAP_PORT:-52756}"
 DB=hq
 FLATTEN="${HQSWAP_FLATTEN:-0}"
 case "$FLATTEN" in 0|1) ;; *) echo "HQSWAP_FLATTEN tem de ser 0 ou 1 (veio [$FLATTEN])" >&2; exit 2 ;; esac
+WHERE="${HQSWAP_WHERE:-node}"
+case "$WHERE" in node|local) ;; *) echo "HQSWAP_WHERE tem de ser node ou local (veio [$WHERE])" >&2; exit 2 ;; esac
+GCDOLT="${HQSWAP_LOCAL_DOLT:-dolt}"
+TIMEBIN="${HQSWAP_TIME:-/usr/bin/time}"
+WORK="$X/hq.work"   # modo local: a cópia onde roda o GC; $X é do mesmo volume de $D por padrão, e só aí o mv da troca é atômico
+# NODE_DIR e NDOLT são onde e com que dolt roda o GC; no modo local "o nó" é esta máquina. No modo nó, NDOLT sai igual ao ~/$NODE_DOLT de sempre.
+# OLDAT é onde fica o hq antigo depois da troca (as mensagens de falha mandam o operador para lá)
+if [ "$WHERE" = local ]; then NODE_DIR="$WORK"; NDOLT="$GCDOLT"; GCWHERE=local; OLDAT="em $X/hq.old"
+else NDOLT="~/$NODE_DOLT"; GCWHERE="no nó"; OLDAT="no MacBook"; fi
 RELEASE="$X/release"
 HOLDER_PID="$X/holder.pid"
 VERSIONED="${HQSWAP_VERSIONED:-issues comments labels dependencies}"
@@ -107,12 +121,58 @@ release_holder() {
 no_dolt_on() {  # nenhum processo dolt com arquivo aberto sob $1
   ! lsof +D "$1" 2>/dev/null | awk 'NR>1{print $1}' | grep -qi '^dolt'
 }
-node() { ssh -o BatchMode=yes "$NODE" "$@"; }
-node_counts() {  # HEAD + contagens da cópia no nó, uma tabela por chamada
-  printf 'HEAD %s\n' "$(node "cd $NODE_DIR && ~/$NODE_DOLT sql -r csv -q 'select commit_hash from dolt_log limit 1' 2>&1 | tail -1")"
+node() { if [ "$WHERE" = local ]; then sh -c "$*"; else ssh -o BatchMode=yes "$NODE" "$@"; fi; }
+node_counts() {  # HEAD + contagens da cópia no nó (ou em $WORK, no modo local), uma tabela por chamada
+  printf 'HEAD %s\n' "$(node "cd $NODE_DIR && $NDOLT sql -r csv -q 'select commit_hash from dolt_log limit 1' 2>&1 | tail -1")"
   for t in $VERSIONED $IGNORED; do
-    printf '%s %s\n' "$t" "$(node "cd $NODE_DIR && ~/$NODE_DOLT sql -r csv -q 'select count(*) from \`$t\`' 2>&1 | tail -1")"
+    printf '%s %s\n' "$t" "$(node "cd $NODE_DIR && $NDOLT sql -r csv -q 'select count(*) from \`$t\`' 2>&1 | tail -1")"
   done
+}
+local_space_ok() {  # $1 = KB do hq, $2 = KB livres: cópia de trabalho (1x) + pico do GC (até 1x, ga-sfj3i.4) + 2 GB de folga. Não é número = não sei = não cabe
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  case "$2" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$2" -ge $(( 2 * 10#$1 + 2 * 1024 * 1024 )) ]
+}
+src_fingerprint() {  # hq parado: nº de arquivos, bytes e cksum do manifest (dolt 2.3.1, medido: todo write, até o não commitado, muda o manifest e os bytes do journal; o nº de arquivos não). Leitura que falha → nada impresso e rc 1, nunca impressão parcial
+  local nf bytes ck
+  # vazio → 0 arquivos = hq ilegível, recusa; falhou → recusa
+  nf=$(find "$D/$DB" -type f | wc -l | tr -d ' ') && [ "${nf:-0}" -gt 0 ] || return 1
+  # vazio/falhou → sem soma de bytes: recusa (ls -ln: os ids numéricos não deslocam a coluna do tamanho)
+  bytes=$(find "$D/$DB" -type f -exec ls -ln {} + | awk '{s+=$5} END{print s+0}') && [ -n "$bytes" ] || return 1
+  # falhou/ilegível (manifest ausente) → recusa
+  ck=$(cksum < "$D/$DB/.dolt/noms/manifest") && [ -n "$ck" ] || return 1
+  printf '%s %s %s\n' "$nf" "$bytes" "$ck"
+}
+time_flag() {  # a opção de relatório do time desta máquina: -l (BSD/macOS) ou -v (GNU); nada impresso e rc 1 = sem time utilizável
+  local f
+  for f in -l -v; do
+    if "$TIMEBIN" "$f" -o /dev/null true >/dev/null 2>&1; then echo "$f"; return 0; fi
+  done
+  return 1
+}
+maxrss_mb() {  # $1 = relatório do time: BSD/macOS "<bytes>  maximum resident set size", GNU "Maximum resident set size (kbytes): <kb>". Imprime "N MB" ou "?" (arquivo ausente, sem a linha, valor que não é número ou 0 = não sei; nunca 0)
+  local v
+  # vazio → "?"; falhou/ilegível (arquivo ausente) → "?"
+  v=$(awk '
+    /maximum resident set size/ { if ($1 ~ /^[0-9]+$/) { print int($1 / 1048576); exit } }
+    /Maximum resident set size \(kbytes\):/ { n = split($0, a, ":"); gsub(/ /, "", a[n]); if (a[n] ~ /^[0-9]+$/) { print int(a[n] / 1024); exit } }
+  ' "$1" 2>/dev/null) || v=""
+  case "$v" in ''|0|*[!0-9]*) echo "?" ;; *) echo "$v MB" ;; esac
+}
+gcrun() {  # gcrun <rótulo> <log> <comando do dolt>: roda na cópia do GC ($NODE_DIR). No modo local mede tempo e pico de RAM (log + $X/medidas.txt); a medida nunca muda o rc do comando
+  local rot="$1" log="$2" cmd="$3" flag="" tf="$X/time-$1.txt" t0 rc ram secs
+  if [ "$WHERE" != local ]; then node "cd $NODE_DIR && $cmd" > "$log" 2>&1; return $?; fi
+  # vazio/falhou → sem opção de time: o comando roda sem medir e a RAM sai "?"
+  flag=$(time_flag) || flag=""
+  rm -f "$tf"
+  t0=$(date +%s)
+  if [ -n "$flag" ]; then node "cd $NODE_DIR && $TIMEBIN $flag -o $tf $cmd" > "$log" 2>&1; else node "cd $NODE_DIR && $cmd" > "$log" 2>&1; fi
+  rc=$?
+  secs=$(( $(date +%s) - t0 ))
+  ram=$(maxrss_mb "$tf")
+  printf '%s: %s s, pico de RAM %s, rc %s\n' "$rot" "$secs" "$ram" "$rc" >> "$X/medidas.txt"
+  log "$rot local: ${secs} s, pico de RAM $ram (rc $rc)"
+  return $rc
 }
 flatten_script() {  # imprime o script que roda NO NÓ, dentro de $NODE_DIR, com $1 = binário dolt (ga-1p1i5jr.12)
   # mesmo dado antes/depois (hash de cada tabela), histórico vira raiz + 1 commit, sem branch nem tag que segure o
@@ -137,7 +197,7 @@ stash=$("$B" stash list) || { echo "flatten: lista de stash ilegível — nada m
 [ -z "$stash" ] || { echo "flatten: há stash (segura o histórico) — nada mexido"; exit 3; }
 remotes=$("$B" branch -r) || { echo "flatten: refs remotas ilegíveis — nada mexido"; exit 3; }
 [ -z "$remotes" ] || { echo "flatten: há refs remotas (seguram o histórico) — nada mexido: $remotes"; exit 3; }
-echo "branches antes (apagadas exceto main; ficam na cópia do MacBook):"; "$B" branch -v || exit 3
+echo "branches antes (apagadas exceto main; ficam na cópia de segurança do hq antigo):"; "$B" branch -v || exit 3
 for b in $("$B" branch | sed 's/^[* ]*//'); do [ "$b" = main ] || "$B" branch -D -f "$b" >/dev/null || exit 4; done
 for t in $tags; do "$B" tag -d "$t" >/dev/null || exit 4; done
 "$B" reset --soft "$root" >/dev/null || exit 4
@@ -251,9 +311,18 @@ finish() {  # passos 13-14: gc resume + vigias de volta (o HALT fica, de propós
   done < "$X/watchdogs-booted-out.txt"
 }
 
-log "=== hqswap $MODE: D=$D X=$X nó=$NODE:$NODE_DIR mbp=$MBP:$MBP_DIR flatten=$FLATTEN"
+if [ "$WHERE" = local ]; then log "=== hqswap $MODE (local): D=$D X=$X cópia=$WORK dolt=$GCDOLT flatten=$FLATTEN"
+else log "=== hqswap $MODE: D=$D X=$X nó=$NODE:$NODE_DIR mbp=$MBP:$MBP_DIR flatten=$FLATTEN"; fi
 [ -d "$D/$DB/.dolt" ] || { log "não achei $D/$DB/.dolt"; exit 2; }
 [ ! -e "$X/hq.new" ] && [ ! -e "$X/hq.old" ] || { log "$X/hq.new ou hq.old já existe — limpe antes"; exit 2; }
+if [ "$WHERE" = local ]; then  # tudo isto antes de parar qualquer coisa: recusa = exit 2 e nada foi tocado
+  command -v "$GCDOLT" >/dev/null 2>&1 || { log "modo local: dolt não achado ($GCDOLT) — ponha o dolt no PATH desta sessão ou aponte HQSWAP_LOCAL_DOLT"; exit 2; }
+  # hq.work de uma janela que abortou é REUSADO (o rsync --delete o realinha, sem apagar nada); link ou arquivo no lugar dele = recusa, o --delete seguiria o link
+  if [ -L "$WORK" ] || { [ -e "$WORK" ] && [ ! -d "$WORK" ]; }; then log "modo local: $WORK é um link ou não é uma pasta — nada foi tocado"; exit 2; fi
+  # vazio/falhou → local_space_ok recusa (não sei = não cabe)
+  need_kb=$(du -sk "$D/$DB" | cut -f1); free_kb=$(df -k "$X" | awk 'NR==2{print $4}')
+  local_space_ok "$need_kb" "$free_kb" || { log "modo local: pouco disco, ou não consegui medir: hq ${need_kb:-?} KB, livres ${free_kb:-?} KB em $X (preciso de 2x o hq + 2 GB) — nada foi tocado"; exit 2; }
+fi
 
 prep || die "preparação (HALT/vigias/gc suspend) falhou"
 log "2-3 preparação ok (HALT, vigias fora: $(tr '\n' ' ' < "$X/watchdogs-booted-out.txt" 2>/dev/null), cidade suspensa)"
@@ -280,18 +349,25 @@ log "5b vigias ligados: $X/dotdolt-watch.log (horário em segundos de .dolt e no
 freeze_launchd || die "launchctl disable falhou"
 log "6 launchd travado"
 
-# 7. cópias em paralelo
+# 7. cópias em paralelo (modo local: UMA cópia de trabalho nesta máquina e sem MacBook — o hq parado vira hq.old no passo 11)
 holder_ok || die "holder sumiu antes do passo 7"
-( rsync -a --delete --checksum "$D/$DB/" "$NODE:$NODE_DIR/" ) > "$X/rsync-node.log" 2>&1 &
-PN=$!
-( ssh "$MBP" "mkdir -p $MBP_DIR" && rsync -a --delete "$D/$DB/" "$MBP:$MBP_DIR/" ) > "$X/rsync-mbp.log" 2>&1 &
-PM=$!
-wait $PN || die "rsync para o nó falhou ($X/rsync-node.log)"
-log "7a nó com a cópia congelada"
-wait $PM || die "rsync para o MacBook falhou ($X/rsync-mbp.log)"
-log "7b MacBook com a cópia congelada"
-same_content "$NODE:$NODE_DIR" || die "cópia do nó não confere com o mini antes do GC"
-log "7c nó idêntico ao mini (conteúdo) — o GC roda sobre este estado"
+if [ "$WHERE" = local ]; then
+  rsync -a --delete --checksum "$D/$DB/" "$WORK/" > "$X/rsync-work.log" 2>&1 || die "cópia local do hq falhou ($X/rsync-work.log)"
+  SRC_FP=$(src_fingerprint) || die "não consegui ler o hq parado (impressão digital)"
+  same_content "$WORK" || die "cópia de trabalho não confere com o hq parado antes do GC"
+  log "7 cópia de trabalho em $WORK, idêntica ao hq parado (conteúdo) — o GC roda sobre este estado"
+else
+  ( rsync -a --delete --checksum "$D/$DB/" "$NODE:$NODE_DIR/" ) > "$X/rsync-node.log" 2>&1 &
+  PN=$!
+  ( ssh "$MBP" "mkdir -p $MBP_DIR" && rsync -a --delete "$D/$DB/" "$MBP:$MBP_DIR/" ) > "$X/rsync-mbp.log" 2>&1 &
+  PM=$!
+  wait $PN || die "rsync para o nó falhou ($X/rsync-node.log)"
+  log "7a nó com a cópia congelada"
+  wait $PM || die "rsync para o MacBook falhou ($X/rsync-mbp.log)"
+  log "7b MacBook com a cópia congelada"
+  same_content "$NODE:$NODE_DIR" || die "cópia do nó não confere com o mini antes do GC"
+  log "7c nó idêntico ao mini (conteúdo) — o GC roda sobre este estado"
+fi
 
 # 8. linha de base no nó (antes do GC)
 node_counts > "$X/base.txt" || die "contagem de base no nó falhou"
@@ -302,12 +378,12 @@ log "8 base: $(tr '\n' ' ' < "$X/base.txt")"
 
 # 9. (flatten) + GC + contagens + fsck no nó
 if [ "$FLATTEN" = 1 ]; then
-  flatten_script | node "cd $NODE_DIR && bash -s -- ~/$NODE_DOLT" > "$X/flatten.log" 2>&1 \
+  flatten_script | node "cd $NODE_DIR && bash -s -- $NDOLT" > "$X/flatten.log" 2>&1 \
     || die "flatten no nó falhou ($X/flatten.log: $(tail -5 "$X/flatten.log" | tr '\n' ' '))"
   log "9a $(tail -1 "$X/flatten.log")"
 fi
-node "cd $NODE_DIR && ~/$NODE_DOLT gc --full --archive-level=0 --incremental-file-size=1073741824" > "$X/gc.log" 2>&1 \
-  || die "dolt gc no nó falhou ($X/gc.log)"
+gcrun gc "$X/gc.log" "$NDOLT gc --full --archive-level=0 --incremental-file-size=1073741824" \
+  || die "dolt gc $GCWHERE falhou ($X/gc.log)"
 node_counts > "$X/after-gc.txt"
 grep -qiE 'error|not found' "$X/after-gc.txt" && die "erro nas contagens depois do GC: $(cat "$X/after-gc.txt")"
 if [ "$FLATTEN" = 1 ]; then  # HEAD novo de propósito; o resto tem de ser idêntico à base
@@ -320,28 +396,39 @@ else
   diff -u "$X/base.txt" "$X/after-gc.txt" || die "contagens/HEAD mudaram com o GC"
   CHECK_HEAD=$BASE_HEAD; cp "$X/base.txt" "$X/base-check.txt" || die "cópia de base.txt falhou"
 fi
-node "cd $NODE_DIR && ~/$NODE_DOLT fsck" > "$X/fsck.log" 2>&1 || die "fsck sujo ($X/fsck.log)"
-log "9 GC ok, contagens iguais, fsck limpo; nó: $(node "du -sh $NODE_DIR" | cut -f1)"
+gcrun fsck "$X/fsck.log" "$NDOLT fsck" || die "fsck sujo ($X/fsck.log)"
+log "9 GC ok, contagens iguais, fsck limpo; cópia ($GCWHERE): $(node "du -sh $NODE_DIR" | cut -f1)"
 
-# 10. MacBook bit a bit (e o mini não mudou desde a cópia)
-mbp_identical || die "cópia do MacBook não confere"
-log "10 MacBook idêntico"
+# 10. MacBook bit a bit (e o mini não mudou desde a cópia); modo local: o hq parado não mudou desde a cópia de trabalho
+if [ "$WHERE" = local ]; then
+  # vazio/falhou → src_fingerprint não imprime nada e o teste abaixo falha: a janela aborta antes da troca
+  [ "$(src_fingerprint)" = "$SRC_FP" ] || die "o hq parado mudou desde a cópia de trabalho (ou não consegui relê-lo)"
+  log "10 hq parado igual ao da cópia de trabalho ($SRC_FP)"
+else
+  mbp_identical || die "cópia do MacBook não confere"
+  log "10 MacBook idêntico"
+fi
 
 # 11. troca — IRREVERSÍVEL
 holder_ok || die "holder sumiu antes do passo 11"
 no_dolt_on "$D/$DB" || die "processo dolt abriu o hq antes da troca"
 IRREVERSIBLE=1
 mv "$D/$DB" "$X/hq.old" || die "mv do hq antigo"
-need_kb=$(node "du -sk $NODE_DIR" | cut -f1)
-free_kb=$(df -k "$X" | awk 'NR==2{print $4}')
-if [ "$free_kb" -lt $((need_kb + 3*1024*1024)) ]; then
-  log "11 pouco disco ($((free_kb/1024)) MB livres, novo $((need_kb/1024)) MB): apagando o antigo antes (cópia no MacBook conferida)"
-  rm -rf "$X/hq.old" || die "não consegui apagar $X/hq.old"
+if [ "$WHERE" = local ]; then  # a cópia já está neste volume e passou no fsck: a troca é um mv atômico e o hq.old FICA (o disco do 64 dá)
+  [ ! -e "$D/$DB" ] && mv -n "$WORK" "$D/$DB" && test -f "$D/$DB/.dolt/noms/manifest" || die "mv da cópia de trabalho para $D/$DB"
+  log "11 hq novo no lugar (o antigo segue em $X/hq.old)"
+else
+  need_kb=$(node "du -sk $NODE_DIR" | cut -f1)
+  free_kb=$(df -k "$X" | awk 'NR==2{print $4}')
+  if [ "$free_kb" -lt $((need_kb + 3*1024*1024)) ]; then
+    log "11 pouco disco ($((free_kb/1024)) MB livres, novo $((need_kb/1024)) MB): apagando o antigo antes (cópia no MacBook conferida)"
+    rm -rf "$X/hq.old" || die "não consegui apagar $X/hq.old"
+  fi
+  rsync -a "$NODE:$NODE_DIR/" "$X/hq.new/" > "$X/rsync-back.log" 2>&1 || die "volta do nó falhou"
+  [ -z "$(rsync -a --checksum --dry-run --itemize-changes "$NODE:$NODE_DIR/" "$X/hq.new/" 2>&1)" ] || die "volta não confere"
+  [ ! -e "$D/$DB" ] && mv -n "$X/hq.new" "$D/$DB" && test -f "$D/$DB/.dolt/noms/manifest" || die "mv do novo para $D/$DB"
+  log "11 hq novo no lugar"
 fi
-rsync -a "$NODE:$NODE_DIR/" "$X/hq.new/" > "$X/rsync-back.log" 2>&1 || die "volta do nó falhou"
-[ -z "$(rsync -a --checksum --dry-run --itemize-changes "$NODE:$NODE_DIR/" "$X/hq.new/" 2>&1)" ] || die "volta não confere"
-[ ! -e "$D/$DB" ] && mv -n "$X/hq.new" "$D/$DB" && test -f "$D/$DB/.dolt/noms/manifest" || die "mv do novo para $D/$DB"
-log "11 hq novo no lugar"
 
 # 12. subir e conferir
 unfreeze_launchd
@@ -350,12 +437,15 @@ lifecycle start || die "start falhou"
 for _ in $(seq 1 30); do dolt --host 127.0.0.1 --port "$PORT" --no-tls -u root -p '' sql -q 'select 1' >/dev/null 2>&1 && break; sleep 2; done
 live_counts "$CHECK_HEAD" > "$X/live.txt"
 grep -E "^(HEAD|$(echo $VERSIONED | tr ' ' '|')) " "$X/base-check.txt" | diff -u - "$X/live.txt" \
-  || die "servidor novo difere da base nas tabelas versionadas (Dolt está NO AR com o hq novo; hq antigo no MacBook)"
+  || die "servidor novo difere da base nas tabelas versionadas (Dolt está NO AR com o hq novo; hq antigo $OLDAT)"
 live_ignored > "$X/live-ignored.txt"
 grep -vE "^(HEAD|$(echo $VERSIONED | tr ' ' '|')) " "$X/base-check.txt" | diff -u - "$X/live-ignored.txt" \
   && log "12 tabelas ignoradas iguais à base" || log "AVISO: tabelas ignoradas diferem da base (pode ser gravação nova depois do start) — conferir $X/live-ignored.txt"
 log "12 servidor novo conferido; hq agora $(du -sh "$D/$DB" | cut -f1)"
-[ "$FLATTEN" = 1 ] && log "histórico completo (antes do flatten) só na cópia do MacBook $MBP:$MBP_DIR (o S3 o perde no próximo backup noturno) — NÃO apagar sem decisão"
+if [ "$FLATTEN" = 1 ]; then
+  if [ "$WHERE" = local ]; then log "histórico completo (antes do flatten) só em $X/hq.old (o S3 o perde no próximo backup noturno) — NÃO apagar sem decisão"
+  else log "histórico completo (antes do flatten) só na cópia do MacBook $MBP:$MBP_DIR (o S3 o perde no próximo backup noturno) — NÃO apagar sem decisão"; fi
+fi
 [ -d "$X/hq.old" ] && log "hq.old ainda em $X/hq.old (apagar depois de 24 h ou quando o disco pedir)"
 touch "$X/stop-watch"
 finish
