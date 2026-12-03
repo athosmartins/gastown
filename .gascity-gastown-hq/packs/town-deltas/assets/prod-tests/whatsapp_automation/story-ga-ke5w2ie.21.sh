@@ -88,7 +88,8 @@ env -u PBH_PROTOCOLOS_RUNNER PBH_PROTOCOLOS_BASEDIR="$SCRATCH/base" PBH_PROTOCOL
 grep -q 'rc=0 ssh16$' "$SCRATCH/base/logs/pbh_protocolos_feed.log" || fail "deployed wrapper did not export the choice read from the file"
 
 # Production state, reported and only failed on a value that would stop the hourly collection.
-if [ ! -e "$CHOICE_FILE" ]; then
+# a broken symlink is not "no file": the wrapper reads it as unreadable, so it goes to the read below and fails
+if [ ! -e "$CHOICE_FILE" ] && [ ! -L "$CHOICE_FILE" ]; then
   log "canary OFF: no choice file at $CHOICE_FILE (collection runs on the 64)"
 else
   # empty → runs on the 64; unreadable → the collection would not run anywhere: fail
