@@ -2261,8 +2261,9 @@ else
   bad "expected exactly 2 head-object calls (ga-qh8gkw + ga-bo08jp), found $HEAD_OBJECT_HITS — a head-object proof may have crept back into (or vanished from) the low-disk path"
 fi
 # `awk … | grep -q` under pipefail is a race: grep -q leaves at its first match, the awk that is still scanning the rest of the file dies of
-# SIGPIPE (141) and the pipeline fails although the text is there — the more surely the longer the file is after the function (gawk 5.2 on
-# Linux: always, on the base too). The bodies are captured once and grepped from a variable (ga-ke5w2ie.29 lengthened the file and flipped this).
+# SIGPIPE (141) and the pipeline fails although the text is there — the more surely the longer the file is after the function (measured with
+# gawk 5.2 on Linux: it fails for the UNMODIFIED script too when run alone, and ga-ke5w2ie.29 lengthening the file flipped it inside this run).
+# The bodies are captured once and grepped from a variable.
 STALE_BODY="$(awk '/^_release_stale_new\(\)/,/^\}/' "$SCRIPT")"
 MANIFESTLESS_BODY="$(awk '/^_release_manifestless_primary\(\)/,/^\}/' "$SCRIPT")"
 if printf '%s\n' "$STALE_BODY" | grep -qF 's3api head-object' \
