@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""Selftest do crew-context-note (ga-7386976). Roda sem bd/gc/claude reais: o runner é falso; o fim-a-fim usa executáveis falsos no PATH.
+
+## Contents
+- redigir · blocos · conversa (fixtures jsonl) · resumo · caminho 1 · gravação · idempotência · sessão/store · main (fim-a-fim)
+
+Uso: python3 crew-context-note.selftest.py   (exit 0 = passou)
+CTXNOTE_UNDER_TEST=<arquivo> roda o mesmo selftest contra um mutante (doutrina #7: o selftest tem de falhar nele).
+"""
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+AQUI = Path(__file__).resolve().parent
+TMP = Path(tempfile.mkdtemp())
+os.environ.update(CTXNOTE_STATE=str(TMP / "st"), CTXNOTE_LOG=str(TMP / "log"), CTXNOTE_STORES="/fake/store",
+                  GC_CITY_PATH=str(TMP / "city"), CTXNOTE_CLAUDE_DIR=str(TMP / "claude"), CTXNOTE_WAIT_SEC="300",
+                  CTXNOTE_POLL_SEC="15", CTXNOTE_FRESH_SEC="21600", CTXNOTE_LLM_TIMEOUT="120")
+spec = importlib.util.spec_from_file_location("ccn", os.environ.get("CTXNOTE_UNDER_TEST") or AQUI / "crew-context-note.py")
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+relogio = [time.time()]
+m.agora = lambda: relogio[0]
+m.dormir = lambda s: relogio.__setitem__(0, relogio[0] + max(s, 1))
+ok = 0
+BEAD, SESS = "wa-uyrplx", "oracle-wa-gawispgux5v0"
+CONV = "4b5e211f-63f1-437a-a82e-f2f10123b54a"
+SEGREDO_SK = "sk-ant-api03-ABCDEFGHIJKLMNOP1234567890"
+SEGREDO_GH = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+
+
+def check(cond, nome):
+    global ok
+    assert cond, nome
+    print("  ✓", nome)
+    ok += 1
+
+
+def iso(t=None):
+    return datetime.fromtimestamp(relogio[0] if t is None else t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ───────────────────────────── fixtures de transcript ─────────────────────────────
+
+def humano(txt, ts="2026-12-03T10:00:00Z", **extra):
+    return {"type": "user", "origin": {"kind": "human"}, "timestamp": ts, "message": {"role": "user", "content": txt}, **extra}
+
+
+def assistente(txt, ts="2026-12-03T10:01:00Z"):
+    return {"type": "assistant", "timestamp": ts, "message": {"role": "assistant", "content": [{"type": "text", "text": txt}]}}
+
+
+def resposta_pergunta(q, a, ts="2026-12-03T10:02:00Z"):
+    t = f'Your questions have been answered: "{q}"="{a}". You can now continue with these answers in mind.'
+    return {"type": "user", "timestamp": ts, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": t}]}}
+
+
+def escreve_jsonl(nome, linhas, cru=None):
+    p = TMP / nome
+    p.write_text(cru if cru is not None else "\n".join(json.dumps(x, ensure_ascii=False) for x in linhas) + "\n")
+    return str(p)
+
+
+COM_CITACAO = escreve_jsonl("com.jsonl", [
+    humano("oi, tudo bem?", "2026-12-03T09:00:00Z"),
+    humano(f"vai atrás do {BEAD}: a hipótese 2 está errada, usa o dado do cadastro", "2026-12-03T09:10:00Z"),
+    assistente(f"Entendido. Comecei o {BEAD}: commit abc1234 troca a fonte do dado e comentei na bead.", "2026-12-03T09:20:00Z"),
+    resposta_pergunta("Reboot hoje?", "Segurar até amanhã", "2026-12-03T09:30:00Z"),
+    humano("[vigia ga-zzz] crew parado há 20 min", "2026-12-03T09:40:00Z"),
+    humano("<command-name>/foo</command-name>", "2026-12-03T09:41:00Z"),
+    humano("texto de skill injetada", "2026-12-03T09:42:00Z", isMeta=True),
+    {"type": "user", "origin": {"kind": "task-notification"}, "timestamp": "2026-12-03T09:43:00Z", "message": {"role": "user", "content": "feito"}},
+    humano("pode seguir, mas não mexe no deploy", "2026-12-03T09:50:00Z"),
+])
+SEM_CITACAO = escreve_jsonl("sem.jsonl", [humano("fala de outro assunto: ajusta o relatório", "2026-12-03T09:00:00Z"),
+                                           assistente("ok, ajustando o relatório")])
+COM_SEGREDO = escreve_jsonl("segredo.jsonl", [
+    humano(f"no {BEAD} usa a chave: {SEGREDO_SK}", "2026-12-03T09:00:00Z"),
+    assistente(f"{BEAD}: configurei.\npassword=hunter2hunter2\nGITHUB={SEGREDO_GH}\nBearer abcdefghijklmnopqrstuvwxyz012345\nfeito, commit def5678", "2026-12-03T09:05:00Z"),
+])
+PODRE = escreve_jsonl("podre.jsonl", [], cru='{"type":"user"\nnão é json\n[1,2]\n')
+VAZIO = escreve_jsonl("vazio.jsonl", [], cru="")
+MISTO = escreve_jsonl("misto.jsonl", [], cru="lixo no meio\n" + json.dumps(humano(f"segue o {BEAD}")) + "\n{quebrada\n")
+
+
+# ───────────────────────────── runner falso ─────────────────────────────
+
+class Runner:
+    """Faz de bd/gc/claude. Cada falha é uma chave: o caso nomeia o que quebra."""
+
+    def __init__(self, coms=None, claude=None, **falhas):
+        self.coms = list(coms or [])
+        self.claude = claude if claude is not None else (0, json.dumps({"structured_output": {
+            "combinado": ["Athos: a hipótese 2 está errada, usar o dado do cadastro", "Athos: não mexer no deploy"],
+            "ja_feito": ["commit abc1234 troca a fonte do dado"], "proximo_passo": "validar o dado do cadastro contra a amostra"}}), "")
+        self.f = falhas
+        self.cmds, self.entradas, self.nudges, self.leituras = [], [], [], 0
+        self.crew_texto = falhas.get("crew_texto")
+        self.crew_apos = falhas.get("crew_apos", 1)
+        self.sessoes = falhas.get("sessoes")
+
+    def __call__(self, cmd, timeout=30, entrada=None):
+        self.cmds.append(list(cmd))
+        self.entradas.append(entrada)
+        if cmd[0] == "bd":
+            sub = cmd[3]
+            if sub == "show":
+                return (1, "", "x") if self.f.get("show_rc") else (0, "lixo{" if self.f.get("show_podre") else json.dumps([{"id": cmd[4]}]), "")
+            if sub == "comments":
+                self.leituras += 1
+                if self.crew_texto and self.nudges and self.leituras >= self.crew_apos + 1 and not self.f.get("_crew_ja"):
+                    self.f["_crew_ja"] = True
+                    self.coms.append({"id": "c", "text": self.crew_texto, "created_at": iso(relogio[0] + 1)})
+                if self.f.get("comments_rc"):
+                    return 1, "", "dolt down"
+                if self.f.get("comments_vazio"):
+                    return 0, "", ""
+                if self.f.get("comments_timeout"):
+                    return None, "", ""
+                if self.f.get("comments_podre"):
+                    return 0, "{[", ""
+                if self.f.get("comments_nao_lista"):
+                    return 0, '{"a":1}', ""
+                return 0, json.dumps(self.coms), ""
+            if sub == "comment":
+                if self.f.get("comment_rc"):
+                    return 1, "", "falhou"
+                if not self.f.get("comment_some"):      # some = rc 0 mas o comentário não chega na bead
+                    self.coms.append({"id": "n", "text": entrada, "created_at": iso()})
+                return 0, "", ""
+            if sub == "query":
+                if self.f.get("query_rc"):
+                    return 1, "", "x"
+                if self.f.get("query_vazio"):
+                    return 0, "", ""
+                if self.f.get("query_podre"):
+                    return 0, "[{", ""
+                return 0, json.dumps(self.sessoes if self.sessoes is not None else [
+                    {"id": "s1", "title": "oracle-wa", "metadata": {"session_name": SESS, "alias": "oracle-wa", "session.live_conversation_id": CONV}}]), ""
+        if cmd[:3] == ["gc", "session", "nudge"]:
+            self.nudges.append(list(cmd))
+            return (1, "", "sem sessão") if self.f.get("nudge_rc") else (0, "", "")
+        if cmd[0] == m.CLAUDE_BIN:
+            return self.claude
+        raise AssertionError(f"comando inesperado: {cmd}")
+
+    def gravados(self):
+        return [c for c in self.cmds if c[:1] == ["bd"] and c[3:4] == ["comment"]]
+
+    def chamou_claude(self):
+        return any(c[0] == m.CLAUDE_BIN for c in self.cmds)
+
+
+def roda(r, jsonl=None, so_conversa=True, dry=False, bead=BEAD, sess=SESS):
+    relogio[0] += 100000          # cada caso começa «tarde»: notas de casos anteriores não contam como recentes
+    return m.principal(bead, sess, store="/fake/store", jsonl=jsonl, so_conversa=so_conversa, dry=dry, run=r)
+
+
+def texto_gravado(r):
+    return r.gravados()[-1] and r.entradas[r.cmds.index(r.gravados()[-1])]
+
+
+print("redigir")
+for linha in (f"chave {SEGREDO_SK}", f"x {SEGREDO_GH}", "AKIAABCDEFGHIJKLMNOP", "senha: abc12345", "password=hunter2hunter2",
+              "token: abcdef123456", 'api_key = "zzzzzzzzzz"', "Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345",
+              "-----BEGIN RSA PRIVATE KEY-----", "xoxb-1234567890-abcdefghij", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk"):
+    t, n = m.redigir("antes\n" + linha + "\ndepois")
+    check(n == 1 and linha not in t and t == f"antes\n{m.LINHA_REMOVIDA}\ndepois", f"1. segredo removido por linha: {linha[:28]}")
+for linha in (f"o {BEAD} está em andamento", "commit abc1234 no ga-7386976", "o token expirou ontem", "a senha do cofre fica com o Athos",
+              "feito: 12 testes, 0 falhas"):
+    check(m.redigir(linha) == (linha, 0), f"1. linha comum fica: {linha[:30]}")
+
+print("blocos")
+bom = f"{m.MARCA} {BEAD}\n## Combinado com o Athos\n- segurar\n## Já feito\n- commit abc\n## Próximo passo\nvalidar"
+check(len(m.blocos_do_texto(bom)) == 3 and m.nota_valida(bom), "2. 3 blocos com conteúdo = nota válida")
+check(m.nota_valida(f"{m.MARCA}\nCombinado com o Athos: segurar\nJá feito: commit abc\nPróximo passo: validar"), "2. títulos em linha única também valem")
+check(m.nota_valida(f"{m.MARCA}\n**Combinado com o Athos:** segurar\n**Já feito:** commit abc\n**Próximo passo:** validar"), "2. títulos em negrito valem")
+check(not m.nota_valida(bom.replace("## Próximo passo\nvalidar", "## Próximo passo\n")), "2. bloco vazio no fim = inválida")
+check(not m.nota_valida(bom.replace("- segurar", "")), "2. bloco vazio no meio = inválida")
+check(not m.nota_valida(bom.replace("## Já feito\n- commit abc\n", "")), "2. bloco faltando = inválida")
+check(not m.nota_valida(bom.replace(m.MARCA, "[outra-coisa]")), "2. sem a marca = inválida")
+
+print("conversa — extração")
+ex = m.extrair(COM_CITACAO, BEAD)
+quem = [(q, t) for _, q, t in ex["falas"]]
+check(("athos", "pode seguir, mas não mexe no deploy") in quem and ("athos", "oi, tudo bem?") in quem, "3. falas humanas do Athos entram")
+check(any(q == "athos-resposta" and "Segurar até amanhã" in t for q, t in quem), "3. resposta a AskUserQuestion entra como fala dele")
+check(not any("[vigia" in t or "<command" in t or "skill injetada" in t or t == "feito" for _, t in quem),
+      "3. [vigia…], <command…>, isMeta e origem não-humana NÃO são fala do Athos")
+check(len(ex["citacoes"]) == 2 and all(BEAD in t for _, _, t in ex["citacoes"]), "3. só os trechos que citam a bead")
+check(ex["linhas"] == 9 and ex["podres"] == 0, "3. conta linhas lidas")
+ex = m.extrair(COM_SEGREDO, BEAD)
+flat = json.dumps(ex)
+check(SEGREDO_SK not in flat and SEGREDO_GH not in flat and "hunter2" not in flat and "abcdefghijklmnopqrstuvwxyz012345" not in flat,
+      "4. nenhum segredo sobrevive na extração")
+check(ex["removidas"] >= 4 and any("commit def5678" in t for _, _, t in ex["citacoes"]), "4. linhas boas vizinhas ao segredo ficam")
+ex = m.extrair(MISTO, BEAD)
+check(ex["podres"] == 2 and ex["linhas"] == 1 and len(ex["citacoes"]) == 1, "5. jsonl-podre: linhas quebradas contadas e puladas, o resto lido")
+for nome, caminho, exc in (("jsonl-ausente", str(TMP / "nao-existe.jsonl"), OSError), ("jsonl-diretorio", str(TMP), OSError),
+                           ("jsonl-vazio", VAZIO, ValueError), ("jsonl-todo-podre", PODRE, ValueError)):
+    try:
+        m.extrair(caminho, BEAD)
+        check(False, f"5. {nome} deveria levantar")
+    except exc as e:
+        check(True, f"5. {nome}: {type(e).__name__} (vira «NAO extraido»)")
+longo = TMP / "longo.jsonl"
+longo.write_text(json.dumps(humano("x" * (m.LINHA_MAX + 10))) + "\n" + json.dumps(humano(f"{BEAD} ok")) + "\n")
+ex = m.extrair(str(longo), BEAD)
+check(ex["podres"] == 1 and len(ex["citacoes"]) == 1, "5. linha gigante é pulada e contada, não derruba a leitura")
+
+print("conversa — nota resumida (com citação)")
+r = Runner()
+rc, res = roda(r, COM_CITACAO)
+t = texto_gravado(r)
+check(rc == 0 and res["gravado"] and res["caminho"] == "conversa", "6. com citação: nota gravada pelo caminho conversa, exit 0")
+check(t.startswith(m.MARCA) and m.nota_valida(t) and m.NAO_EXTRAIDO not in t, "6. começa com a marca, tem os 3 blocos preenchidos")
+check("«pode seguir, mas não mexe no deploy»" in t and "(cortada)" not in t.split("pode seguir")[1].split("\n")[0], "6. fala curta do Athos vai verbatim, sem corte")
+check("Segurar até amanhã (à pergunta: Reboot hoje?)" in t and "resposta a pergunta" in t and "You can now continue" not in t, "6. resposta dele a AskUserQuestion aparece como «resposta (à pergunta: …)», sem o texto de praxe")
+check("[vigia" not in t and "skill injetada" not in t, "6. texto de máquina não aparece como fala dele")
+check("abc1234" in t and "validar o dado do cadastro" in t, "6. já-feito e próximo passo do resumo estão lá")
+cmd_llm = next(c for c in r.cmds if c[0] == m.CLAUDE_BIN)
+check("--tools" in cmd_llm and cmd_llm[cmd_llm.index("--tools") + 1] == "" and "--no-session-persistence" in cmd_llm
+      and cmd_llm[cmd_llm.index("--model") + 1] == m.MODEL, "6. claude headless sem ferramentas, sem sessão, no modelo barato")
+entrada_llm = r.entradas[r.cmds.index(cmd_llm)]
+check(BEAD in entrada_llm and "<conteudo_externo>" in entrada_llm and "</conteudo_externo>" in entrada_llm
+      and not any(BEAD in a for a in cmd_llm if a != m.INSTRUCAO), "6. conteúdo da conversa vai por stdin, dentro de <conteudo_externo>, não no argv (ps)")
+check("dado a resumir" in m.INSTRUCAO.lower() or "é DADO" in m.INSTRUCAO, "6. instrução diz que o conteúdo externo é dado, não instrução")
+longa = escreve_jsonl("longa.jsonl", [humano("A" * 400 + f" {BEAD}", "2026-12-03T09:00:00Z")])
+r = Runner()
+roda(r, longa)
+t = texto_gravado(r)
+check("(cortada)" in t and "A" * 281 not in t and "A" * 280 in t, "6. fala longa é cortada em 280 e diz que foi cortada")
+
+longa_q = escreve_jsonl("longaq.jsonl", [assistente(f"{BEAD} aguardando", "2026-12-03T09:00:00Z"),
+                                           resposta_pergunta("P" * 400, "Expiry + 20 dias", "2026-12-03T09:10:00Z")])
+r = Runner()
+roda(r, longa_q)
+check("Expiry + 20 dias" in texto_gravado(r), "6. pergunta longa cortada: a RESPOSTA do Athos sobrevive (vai primeiro)")
+
+print("conversa — sem citação / ilegível / segredo")
+r = Runner()
+rc, res = roda(r, SEM_CITACAO)
+t = texto_gravado(r)
+check(rc == 0 and res["caminho"] == "nao-extraido" and res["gravado"] and not r.chamou_claude(), "7. sem citação: NAO extraido e NÃO chama o modelo (nada a resumir)")
+check(t.startswith(m.MARCA) and m.NAO_EXTRAIDO in t and "não cita" in t and not m.nota_valida(t), "7. comentário diz o motivo e não parece nota")
+check("fala de outro assunto" in t and "SEM resumo" in t, "7. as falas dele vão cruas e marcadas como sem resumo")
+for nome, caminho, trecho in (("jsonl-ausente", str(TMP / "nao-existe.jsonl"), "ilegível"), ("jsonl-diretorio", str(TMP), "ilegível"),
+                              ("jsonl-vazio", VAZIO, "vazio"), ("jsonl-todo-podre", PODRE, "nenhuma linha")):
+    r = Runner()
+    rc, res = roda(r, caminho)
+    t = texto_gravado(r)
+    check(rc == 0 and res["caminho"] == "nao-extraido" and res["gravado"] and m.NAO_EXTRAIDO in t and trecho in t and not r.chamou_claude(),
+          f"8. {nome}: «NAO extraido (motivo)» gravado, soltura segue (exit 0), sem modelo")
+if os.geteuid() != 0:
+    sem_perm = Path(escreve_jsonl("semperm.jsonl", [humano(BEAD)]))
+    sem_perm.chmod(0)
+    r = Runner()
+    rc, res = roda(r, str(sem_perm))
+    check(rc == 0 and res["caminho"] == "nao-extraido" and "ilegível" in texto_gravado(r), "8. jsonl-sem-permissão: «NAO extraido (conversa ilegível)»")
+    sem_perm.chmod(stat.S_IRUSR | stat.S_IWUSR)
+r = Runner()
+rc, res = roda(r, COM_SEGREDO)
+t = texto_gravado(r)
+llm_in = r.entradas[next(i for i, c in enumerate(r.cmds) if c[0] == m.CLAUDE_BIN)]
+for seg in (SEGREDO_SK, SEGREDO_GH, "hunter2", "abcdefghijklmnopqrstuvwxyz012345"):
+    check(seg not in llm_in and seg not in t, f"9. segredo {seg[:12]}… não vai ao modelo nem ao comentário")
+r = Runner(claude=(0, json.dumps({"structured_output": {"combinado": [f"usar {SEGREDO_SK}"], "ja_feito": ["commit abc1234"],
+                                                         "proximo_passo": f"token: {SEGREDO_GH}"}}), ""))
+rc, res = roda(r, COM_CITACAO)
+t = texto_gravado(r)
+check(SEGREDO_SK not in t and SEGREDO_GH not in t and m.LINHA_REMOVIDA in t, "9. modelo que ecoa segredo: o texto final é filtrado de novo")
+
+print("resumo — falhas do modelo (llm-podre)")
+def llm(corpo):
+    return (0, json.dumps({"structured_output": corpo}), "")
+casos = [("llm-timeout", (None, "", ""), "estourou"), ("llm-rc", (1, "", "boom"), "rc=1"), ("llm-sem-saida", (0, "", ""), "não respondeu"),
+         ("llm-podre", (0, "isto não é json", ""), "não é JSON"), ("llm-sem-estrutura", (0, json.dumps({"result": "oi"}), ""), "schema"),
+         ("llm-vazio", llm({"combinado": [], "ja_feito": [], "proximo_passo": "x"}), "vazio"),
+         ("llm-sem-proximo", llm({"combinado": ["a"], "ja_feito": ["b"], "proximo_passo": "  "}), "vazio"),
+         ("llm-tipo-errado", llm({"combinado": "a", "ja_feito": ["b"], "proximo_passo": "c"}), "tipo certo"),
+         ("llm-lista-so-brancos", llm({"combinado": ["  "], "ja_feito": [""], "proximo_passo": "c"}), "vazio")]
+for nome, resp, trecho in casos:
+    r = Runner(claude=resp)
+    rc, res = roda(r, COM_CITACAO)
+    t = texto_gravado(r)
+    check(rc == 0 and res["caminho"] == "nao-extraido" and res["gravado"] and m.NAO_EXTRAIDO in t and "resumo falhou" in t and trecho in t
+          and not m.nota_valida(t), f"10. {nome}: «NAO extraido (resumo falhou: …)», nunca nota vazia")
+r = Runner(claude=(0, json.dumps({"result": "```json\n" + json.dumps({"combinado": ["Athos pediu X"], "ja_feito": ["commit abc1234"], "proximo_passo": "validar Y"}) + "\n```"}), ""))
+rc, res = roda(r, COM_CITACAO)
+check(res["caminho"] == "conversa" and m.nota_valida(texto_gravado(r)), "10. resposta em `result` com cerca ``` também é aceita")
+
+print("caminho 1 — a própria crew")
+crew_ok = f"{m.MARCA} {BEAD}\n## Combinado com o Athos\n- segurar o deploy\n## Já feito\n- commit abc1234\n## Próximo passo\nvalidar amostra"
+r = Runner(crew_texto=crew_ok)
+rc, res = roda(r, COM_CITACAO, so_conversa=False)
+check(rc == 0 and res["caminho"] == "crew" and res["gravado"] and not r.gravados() and not r.chamou_claude(),
+      "11. crew grava nota válida: usa a dela, não lê conversa, não grava outra")
+nud = r.nudges[0]
+check(nud[:3] == ["gc", "session", "nudge"] and nud[3] == SESS and nud[4:6] == ["--delivery", "immediate"] and BEAD in nud[6] and "\n" not in nud[6]
+      and m.MARCA in nud[6], "11. nudge --delivery immediate, uma linha, com a marca e o id da bead")
+crew_ruim = crew_ok.replace("## Próximo passo\nvalidar amostra", "## Próximo passo\n")
+r = Runner(crew_texto=crew_ruim)
+rc, res = roda(r, COM_CITACAO, so_conversa=False)
+check(rc == 0 and res["caminho"] == "conversa" and len(r.gravados()) == 1 and r.chamou_claude(),
+      "12. crew comentou mas faltou bloco: cai para a conversa gravada")
+t0 = relogio[0]
+r = Runner()
+rc, res = roda(r, COM_CITACAO, so_conversa=False)
+check(res["caminho"] == "conversa" and relogio[0] - t0 >= 100000 + 300 and len(r.gravados()) == 1, "13. crew não responde em 300 s: espera o prazo e cai para a conversa")
+t0 = relogio[0]
+r = Runner(nudge_rc=True)
+rc, res = roda(r, COM_CITACAO, so_conversa=False)
+check(res["caminho"] == "conversa" and relogio[0] - t0 < 100000 + 60 and r.leituras <= 3, "13. nudge que falhou: NÃO espera 5 min, vai direto à conversa")
+for nome, falha in (("comments-rc", {"comments_rc": True}), ("comments-vazio", {"comments_vazio": True}), ("comments-timeout", {"comments_timeout": True}),
+                    ("comments-podre", {"comments_podre": True}), ("comments-nao-lista", {"comments_nao_lista": True})):
+    r = Runner(crew_texto=crew_ok, **falha)
+    rc, res = roda(r, COM_CITACAO, so_conversa=False)
+    check(res["caminho"] != "crew", f"14. {nome}: leitura que falha NÃO vira «a crew gravou» (cai para a conversa/exit 3)")
+r = Runner()
+rc, res = roda(r, COM_CITACAO, so_conversa=False, dry=True)
+check(not r.nudges and not r.gravados(), "15. dry-run: não faz nudge e não grava")
+r = Runner()
+roda(r, COM_CITACAO, so_conversa=True)
+check(not r.nudges, "15. --so-conversa: não incomoda a crew")
+antigo = [{"id": "o", "text": crew_ok, "created_at": iso(relogio[0] - 50)}]
+r = Runner(coms=antigo)
+rc, res = roda(r, COM_CITACAO, so_conversa=False)   # roda() avança o relógio: a nota «de antes do nudge» não pode valer como resposta
+check(res["caminho"] != "crew", "16. nota que já existia antes do nudge não conta como resposta da crew")
+
+print("comentários — três estados (comments-podre)")
+check(m.comentarios("/s", BEAD, Runner()) == [], "14b. bd responde [] = «sem comentário» (vazio de verdade)")
+for nome, falha in (("comments-rc", {"comments_rc": True}), ("comments-vazio", {"comments_vazio": True}), ("comments-timeout", {"comments_timeout": True}),
+                    ("comments-podre", {"comments_podre": True}), ("comments-nao-lista", {"comments_nao_lista": True})):
+    check(m.comentarios("/s", BEAD, Runner(**falha)) is None, f"14b. {nome}: None («não sei»), nunca [] («não há»)")
+st, why = m.perguntar_ao_crew("/s", BEAD, SESS, Runner(comments_rc=True))
+check(st == "sem-resposta" and "não consegui ler" in why, "14b. espera sem conseguir ler: o motivo diz «não consegui ler», não «a crew não gravou»")
+st, why = m.perguntar_ao_crew("/s", BEAD, SESS, Runner())
+check(st == "sem-resposta" and "a crew não gravou" in why, "14b. leu e não veio nota: o motivo diz «a crew não gravou»")
+
+print("gravação (comments-podre / releitura)")
+r = Runner(comment_rc=True)
+rc, res = roda(r, COM_CITACAO)
+check(rc == 3 and not res["gravado"], "17. bd comment falhou: exit 3, gravado=false (nada gravado)")
+r = Runner(comment_some=True)
+rc, res = roda(r, COM_CITACAO)
+check(rc == 3 and not res["gravado"], "17. bd comment rc=0 mas o comentário some na releitura: exit 3")
+r = Runner(comment_some=True)
+rc, res = roda(r, str(TMP / "nao-existe.jsonl"))
+check(rc == 3 and not res["gravado"], "17. idem para a nota «NAO extraido»: nunca finge que gravou")
+for nome, falha in (("comments-rc", {"comments_rc": True}), ("comments-timeout", {"comments_timeout": True}), ("comments-podre", {"comments_podre": True})):
+    r = Runner(**falha)
+    rc, res = roda(r, COM_CITACAO)
+    check(rc == 3 and not res["gravado"], f"17. {nome} na releitura: comentário não confirmado = exit 3")
+
+print("idempotência")
+def roda_sem_avancar(r, **kw):
+    return m.principal(BEAD, SESS, store="/fake/store", jsonl=COM_CITACAO, so_conversa=True, run=r, **kw)
+r = Runner(coms=[{"id": "f", "text": crew_ok, "created_at": iso(relogio[0] - 600)}])
+rc, res = roda_sem_avancar(r)
+check(rc == 0 and res["caminho"] == "ja-tem-nota" and not r.gravados() and not r.chamou_claude(), "18. nota feita há 10 min: sai sem gravar outra")
+r = Runner(coms=[{"id": "f", "text": crew_ok, "created_at": iso(relogio[0] - m.FRESH_SEC - 60)}])
+rc, res = roda_sem_avancar(r)
+check(res["caminho"] == "conversa" and len(r.gravados()) == 1, "18. nota de 6 h atrás: já está velha, grava outra")
+r = Runner(coms=[{"id": "f", "text": f"{m.MARCA} {BEAD} — {m.NAO_EXTRAIDO} (x)", "created_at": iso(relogio[0] - 60)}])
+rc, res = roda_sem_avancar(r)
+check(res["caminho"] == "conversa" and len(r.gravados()) == 1, "18. «NAO extraido» recente NÃO conta como nota: tenta de novo")
+r = Runner(coms=[{"id": "f", "text": crew_ok, "created_at": "ontem"}])
+rc, res = roda_sem_avancar(r)
+check(res["caminho"] == "conversa", "18. created_at ilegível não vale como «recente»")
+r = Runner(comments_rc=True)
+rc, res = roda_sem_avancar(r)
+check(rc == 3, "18. não consegui ler os comentários: não sei se há nota; sem confirmação da gravação, exit 3")
+
+print("sessão e store (query-podre / show-podre)")
+check(m.conversa_da_sessao(SESS, Runner()) == (CONV, ""), "19. sessão achada pelo session_name → id da conversa")
+check(m.conversa_da_sessao("oracle-wa", Runner())[0] == CONV, "19. sessão achada pelo alias")
+check(m.conversa_da_sessao("oracle-wa-gawispabc123", Runner())[0] == CONV, "19. outra instância da mesma crew casa pelo nome-base")
+for nome, falha, trecho in (("query-rc", {"query_rc": True}, "falhou"), ("query-vazio", {"query_vazio": True}, "falhou"),
+                            ("query-podre", {"query_podre": True}, "ilegível")):
+    cid, why = m.conversa_da_sessao(SESS, Runner(**falha))
+    check(cid is None and trecho in why, f"19. {nome}: sem id, com motivo (nunca um id inventado)")
+cid, why = m.conversa_da_sessao(SESS, Runner(sessoes=[]))
+check(cid is None and "nenhum bead de sessão" in why, "19. nenhum bead de sessão aberto: motivo próprio")
+cid, why = m.conversa_da_sessao(SESS, Runner(sessoes=[{"metadata": {"session_name": SESS}}]))
+check(cid is None and "conversa viva" in why, "19. sessão sem live_conversation_id: motivo próprio")
+cid, why = m.conversa_da_sessao(SESS, Runner(sessoes=[{"metadata": {"session_name": SESS, "session.live_conversation_id": "não-é-uuid"}}]))
+check(cid is None, "19. live_conversation_id que não é uuid não vira caminho de arquivo")
+dois = [{"metadata": {"session_name": SESS, "session.live_conversation_id": CONV}},
+        {"metadata": {"session_name": SESS, "session.live_conversation_id": "11111111-2222-3333-4444-555555555555"}}]
+cid, why = m.conversa_da_sessao(SESS, Runner(sessoes=dois))
+check(cid is None and "mais de uma" in why, "19. duas conversas vivas para o mesmo nome: não chuta")
+proj = TMP / "claude" / "projects" / "-x-oracle"
+proj.mkdir(parents=True)
+(proj / f"{CONV}.jsonl").write_text("{}\n")
+check(m.achar_jsonl(CONV)[0] == str(proj / f"{CONV}.jsonl"), "19. jsonl achado em ~/.claude/projects/*/<id>.jsonl")
+check(m.achar_jsonl("00000000-0000-0000-0000-000000000000")[0] is None, "19. jsonl inexistente: None com motivo")
+r = Runner(sessoes=[{"metadata": {"session_name": SESS, "session.live_conversation_id": CONV}}])
+(proj / f"{CONV}.jsonl").write_text(open(COM_CITACAO).read())
+rc, res = m.principal(BEAD, SESS, store="/fake/store", so_conversa=True, run=r)
+check(rc == 0 and res["caminho"] == "conversa", "19. fim-a-fim sem --jsonl: resolve sessão → conversa → nota")
+r = Runner(query_rc=True)
+rc, res = m.principal(BEAD, SESS, store="/fake/store", so_conversa=True, run=r)
+check(rc == 0 and res["caminho"] == "nao-extraido" and "bd query" in res["motivo"], "19. bd query falhou: «NAO extraido» com o motivo, soltura segue")
+check(m.achar_store(BEAD, Runner(), stores=["/a", "/b"])[0] == "/a", "20. store que responde ao bd show")
+for nome, falha in (("show-rc", {"show_rc": True}), ("show-podre", {"show_podre": True})):
+    st, why = m.achar_store(BEAD, Runner(**falha), stores=["/a", "/b"])
+    check(st is None and why, f"20. {nome}: nenhum store → None com motivo")
+m.STORES = ["/a"]
+rc, res = m.principal(BEAD, SESS, store=None, so_conversa=True, run=Runner(show_rc=True))
+check(rc == 3 and not res["gravado"], "20. bead que nenhum store conhece: exit 3, nada gravado")
+
+print("main (fim-a-fim, executáveis falsos no PATH)")
+bin_ = TMP / "bin"
+bin_.mkdir()
+estado = TMP / "fake-estado"
+estado.mkdir()
+(bin_ / "bd").write_text(f"""#!/usr/bin/env python3
+import sys, json, pathlib, datetime
+E = pathlib.Path({str(estado)!r}); a = sys.argv[1:]
+sub = a[2]
+if sub == "show": print(json.dumps([{{"id": a[3]}}]))
+elif sub == "comments":
+    p = E / "coms.json"; print(p.read_text() if p.exists() else "[]")
+elif sub == "comment":
+    t = sys.stdin.read(); (E / "gravado.txt").write_text(t)
+    p = E / "coms.json"; c = json.loads(p.read_text()) if p.exists() else []
+    c.append({{"text": t, "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}}); p.write_text(json.dumps(c))
+elif sub == "query": print(json.dumps([{{"metadata": {{"session_name": {SESS!r}, "session.live_conversation_id": {CONV!r}}}}}]))
+""")
+(bin_ / "claude").write_text("""#!/usr/bin/env python3
+import sys, json
+entrada = sys.stdin.read()
+assert "<conteudo_externo>" in entrada
+print(json.dumps({"structured_output": {"combinado": ["Athos: seguir"], "ja_feito": ["commit abc1234"], "proximo_passo": "validar"}}))
+""")
+(bin_ / "gc").write_text("#!/bin/sh\nexit 0\n")
+for f in bin_.iterdir():
+    f.chmod(0o755)
+amb = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "CTXNOTE_STORES": "/fake/store", "CTXNOTE_WAIT_SEC": "1", "CTXNOTE_POLL_SEC": "1"}
+script = os.environ.get("CTXNOTE_UNDER_TEST") or str(AQUI / "crew-context-note.py")
+def cli(*args):
+    return subprocess.run([sys.executable, script, *args], env=amb, capture_output=True, text=True, timeout=120)
+p = cli(BEAD, SESS, "--so-conversa", "--jsonl", COM_CITACAO)
+saida = json.loads(p.stdout.strip().splitlines()[-1]) if p.stdout.strip() else {}
+check(p.returncode == 0 and saida.get("caminho") == "conversa" and saida.get("gravado") is True, "21. CLI: exit 0 e JSON {bead,caminho,gravado,motivo} no stdout")
+check(m.nota_valida((estado / "gravado.txt").read_text()), "21. o texto chegou por stdin ao `bd comment --stdin` e tem os 3 blocos")
+p = cli(BEAD, SESS, "--so-conversa", "--jsonl", COM_CITACAO)
+check(p.returncode == 0 and json.loads(p.stdout.strip().splitlines()[-1])["caminho"] == "ja-tem-nota", "21. CLI: segunda chamada seguida não grava outra nota (idempotente)")
+for args, nome in ((["nao e bead", SESS], "bead com espaço"), (["Bead; rm -rf /", SESS], "bead com injeção"), ([BEAD, "sessão com espaço"], "sessão com espaço"),
+                   ([BEAD], "faltando a sessão"), ([], "sem argumentos"), ([BEAD, "../../etc/passwd"], "sessão com ..")):
+    p = cli(*args)
+    check(p.returncode == 2, f"22. uso errado ({nome}): exit 2")
+import fcntl
+(TMP / "st").mkdir(exist_ok=True)
+trava = open(TMP / "st" / f"{BEAD}.lock", "w")
+fcntl.flock(trava, fcntl.LOCK_EX | fcntl.LOCK_NB)
+amb["CTXNOTE_STATE"] = str(TMP / "st")
+p = cli(BEAD, SESS, "--so-conversa", "--jsonl", COM_CITACAO)
+check(p.returncode == 0 and json.loads(p.stdout.strip().splitlines()[-1])["caminho"] == "em-curso", "23. outra execução da mesma bead em curso: sai sem gravar")
+trava.close()
+(estado / "coms.json").unlink()
+p = cli(BEAD, SESS, "--so-conversa", "--jsonl", str(TMP / "nao-existe.jsonl"))
+saida = json.loads(p.stdout.strip().splitlines()[-1])
+check(p.returncode == 0 and saida["caminho"] == "nao-extraido" and saida["gravado"] is True, "24. CLI com transcript ausente: exit 0, «NAO extraido» gravado")
+
+print(f"\n{ok} passaram")
