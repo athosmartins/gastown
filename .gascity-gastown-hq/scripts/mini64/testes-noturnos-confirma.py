@@ -11,7 +11,9 @@ ARQUIVO (um só, gravado de uma vez): wa-suite.confirmed = {"v":1,"main":<sha da
   to = sha da noite em que o id apareceu, seen = sha da noite que confirmou. A mesma noite (--day igual ao do arquivo) não anda duas vezes: uma 2ª rodada no mesmo dia não confirma nada.
 TRÊS ESTADOS: lista de hoje ou de novas que não leio (não abre, linha que não é um id em JSON) NÃO é «nenhuma falha»: rc 3 e nada é gravado (senão uma leitura ruim apagaria o que está confirmado).
   Arquivo anterior que existe e não leio (JSON ruim, forma errada, pasta no lugar) = rc 3, nunca sobrescrito. Sem o arquivo = 1ª noite.
-USO: testes-noturnos-confirma.py ARQUIVO --day AAAA-MM-DD --sha SHA --cur FALHAS-DE-HOJE --new NOVAS-DE-HOJE   (as duas listas: um id em JSON por linha, as do hetzner-nightly-tests.sh)"""
+  O que este script NÃO sabe é se uma lista de novas VAZIA que li quer dizer «nenhuma nova» ou «não sei»: o nightly a deixa vazia nos dois casos (comparação ok sem novas, ou comparação indisponível, e aí a linha de base pode
+  ter avançado). Quem garante é o chamador: o driver testes-noturnos.sh só o chama com a comparação da noite «ok» (campo compare do jsonl do nightly) e a linha de base avançada nela.
+USO: testes-noturnos-confirma.py ARQUIVO --day AAAA-MM-DD --sha SHA --cur FALHAS-DE-HOJE --new NOVAS-DE-HOJE   (as duas listas: um id em JSON por linha, as do hetzner-nightly-tests.sh; --new só vale de uma comparação «ok»)"""
 import argparse
 import json
 import os
