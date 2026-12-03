@@ -1,7 +1,10 @@
-## Contents
-- O que é · Quando bloqueia · Escapes · Declarar espera · Três estados · Rollout (24 h na oracle-wa → demais crews + Mayor) · Chaves · Log e como ler o número · Ativar e prova ao vivo · Limites conhecidos
-
 # crew-stop-gate — hook Stop para crew e Mayor (ga-gjako09)
+
+## Contents
+
+• O que é · Quando bloqueia · Escapes (o turno encerra sem bloqueio) · Declarar espera (escape c)
+• Três estados · Rollout · Chaves · Log e como ler o número · Ativar e prova ao vivo
+• Limites conhecidos
 
 ## O que é
 Hook `Stop` do Claude Code (`scripts/crew-stop-gate.py`). Quando uma sessão de crew (ou o Mayor) tenta encerrar o turno **tendo bead
