@@ -2,7 +2,7 @@
 
 ## Contents
 
-• Veredito · O que foi medido · Como o código fala com o MotherDuck hoje · O que o DuckDB local muda (medido) · Quem escreve, o Hex e o backup · Plano em degraus · O que não foi verificado · Como repetir
+• Veredito · O que foi medido · Como o código fala com o MotherDuck hoje · O que o DuckDB local muda (medido) · Quem escreve, o Hex e o backup · Plano em degraus · M1: réplica local e paridade · O que não foi verificado · Como repetir
 
 Fatia .13 do programa ga-ke5w2ie (bead ga-ke5w2ie.13), **fatia 1 de 7**. Decisão do Athos (grill de 25/11): sair do MotherDuck de vez, só depois da migração feita e testada; o Mayor liberou a execução em 02/12 (comentário da bead, 17:3x -03: «Athos mandou para Aprovadas»). Esta fatia só LÊ texto de código (nada é executado, nenhum client é instanciado, não há rede): mede, desenha e entrega o scanner que repete a medição. Nada liga, troca ou desliga.
 
@@ -87,6 +87,22 @@ Proposta: um degrau só avança com o critério do anterior provado, e cada um t
 | M6 | congelar o MotherDuck (somente leitura) por 14 dias, depois cancelar (~R$ 200/mês) | Athos | só até cancelar | 14 dias sem consulta ao MotherDuck e 2 backups semanais restaurados | .13.7 |
 
 Quando o MotherDuck sair, trocar a linha dele em `docs/runbooks/papeis-das-maquinas.md` por «saiu em <data>» (já pedido lá).
+
+## M1: réplica local e paridade
+
+`scripts/mini64/motherduck-replica.py` (bead .13.1; a tabela acima chama esta fatia de .13.2, o `bd` numerou uma a menos) copia cada tabela do `md:real_estate` para `<pasta>/real_estate.duckdb` e confere uma a uma: contagem e soma do hash das linhas, medidas na nuvem antes e depois da cópia e na réplica. O MotherDuck só recebe SELECT. A primeira rodada é à mão, no 64 (precisa do token e de ~40 GB livres), com o python da venv do WhatsApp, que é a que importa o duckdb:
+
+```bash
+cd ~/gt/.gascity-gastown-hq && PYV=~/gt/whatsapp_automation/venv/bin/python
+$PYV scripts/mini64/motherduck-replica.py --destino <pasta no 64> --esquemas <um esquema pequeno> --tsv /tmp/replica.tsv   # ensaio: rodada parcial, não publica
+$PYV scripts/mini64/motherduck-replica.py --destino <pasta no 64> --tsv /tmp/replica.tsv                                    # inteira: só publica se todas as tabelas forem IGUAL
+```
+
+- **Saída:** uma linha por tabela, o resumo, tamanho e tempo, e a última linha `REPLICA: IGUAL | DIFERENTE | NAO-APURADO` (rc 0 / 1 / 3). O `--tsv` guarda por tabela o estado, as contagens, os segundos e as tentativas. `--so-conferir` compara a réplica publicada com a nuvem sem copiar nem escrever.
+- **M1 passa** quando a última rodada de cada dia sai `IGUAL`, por 3 dias seguidos. A conta automática dos dias é a próxima fatia (a pedir ao Mayor); até lá vale o log diário.
+- Tabela que a nuvem mexe durante a cópia fica `movendo` e é refeita (`--tentativas`); sem estabilizar, a rodada sai `NAO-APURADO`, nunca `IGUAL`. Se uma tabela quente nunca estabiliza, rode no horário de menor escrita.
+- **NÃO foi executado contra o MotherDuck** (token e rede só no 64): o `ATTACH 'md:<banco>'` com o token pela variável `motherduck_token`, o consumo de cota, o tempo e o tamanho reais ficam para a 1ª rodada. Se TODAS as tabelas saírem `DIFERENTE: contagem igual, conteúdo diferente`, o que diverge é o hash entre o duckdb da nuvem e o local (confira as versões; aqui é a 1.4.4).
+- Views, sequências, macros e restrições não são copiadas (`CREATE TABLE AS`): se a nuvem as tem, o M3 precisa delas antes de trocar um leitor.
 
 ## O que não foi verificado
 
