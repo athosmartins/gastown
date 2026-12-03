@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- ga-25k6vro: vigia da rede dos dois minis (64 local, 16 por ssh). Só detecção e aviso. a cada 2 min; 1 run ~2-3 s (medido). O teste diário (networkQuality nos dois minis, ~75 s medidos) roda 1x/dia dentro do mesmo run; o launchd não sobrepõe execuções. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.gascity.net-watch</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/bash</string>
+		<string>/Users/athos/gt/.gascity-gastown-hq/scripts/net-watch.sh</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>GC_CITY_PATH</key>
+		<string>/Users/athos/gt/.gascity-gastown-hq</string>
+		<key>PATH</key>
+		<string>/usr/sbin:/usr/bin:/bin:/sbin</string>
+	</dict>
+	<key>StartInterval</key>
+	<integer>120</integer>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/net-watch.err.log</string>
+</dict>
+</plist>
