@@ -82,7 +82,7 @@ prof="$2"; shift 2
 echo "$*" >> __LOG__/sbx.calls; printf '%s' "$prof" > __LOG__/profile.last
 allowed="$(printf '%s\n' "$prof" | sed -n 's/.*(allow file-write\* (subpath "\([^"]*\)").*/\1/p' | head -n 1)"
 case "${1:-}" in
-  */touch) case "${2:-}" in "$allowed"/*) ;; *) [ -e __CTL__/sbx.leaky ] || exit 1 ;; esac ;;
+  */touch) case "${2:-}" in "$allowed"/*) ;; *) [ -e __CTL__/sbx.leaky ] || { [ -e __CTL__/sbx.loop ] && ln -s "$(basename "$2")" "$2"; [ -e __CTL__/sbx.noaccess ] && chmod 000 "$(dirname "$allowed")"; exit 1; } ;; esac ;;
 esac
 exec "$@"
 EOF
@@ -172,6 +172,12 @@ EOF
 }
 reset_state() { rm -rf "$STATE"; rm -f "$RAN"/* "$CTL"/* "$LOGD"/*.calls; }   # o estado do motor, os marcadores, os controles e os registros de chamada dos falsos (uma seção não herda os da outra)
 runE() { OUT="$(tmo "${HQ64_TEST_PRAZO:-150}" "$PY" -I "$ENGINE" "$@" 2>"$TMP/err")"; RC=$?; ERR="$(cat "$TMP/err")"; SUM="$(printf '%s\n' "$OUT" | sed -n 's/^BALLAST-SUMMARY: //p' | tail -n 1)"; }
+# runP <código python>: como runE, mas roda o código com o motor importado como `m` (argparse e sys já importados): para trocar UMA função do motor por um falso (o disparo do reteste que
+# falha, a troca de estado que falha) sem pôr gatilho de teste no código de produção. O código termina com sys.exit(m.cmd_run(argparse.Namespace(...))) e o rc é o dele.
+runP() { OUT="$(tmo "${HQ64_TEST_PRAZO:-150}" "$PY" -I -c 'import argparse, importlib.util, sys
+spec = importlib.util.spec_from_file_location("hq64", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+exec(sys.argv[2])' "$ENGINE" "$1" 2>"$TMP/err")"; RC=$?; ERR="$(cat "$TMP/err")"; SUM="$(printf '%s\n' "$OUT" | sed -n 's/^BALLAST-SUMMARY: //p' | tail -n 1)"; }
+modo() { "$PY" -I -c 'import os, sys; print("%o" % (os.stat(sys.argv[1]).st_mode & 0o777))' "$1"; }   # as permissões (octal) de um caminho
 # jf <campo[.sub]>: um campo do resumo JSON da última rodada ($SUM); "<ausente>" quando a linha ou o campo não existem
 jf() { "$PY" -I -c 'import json, sys
 try:
@@ -202,6 +208,16 @@ eq "S2 sem sandbox-exec: rc 3" 3 "$RC"; eq "S2 sem sandbox-exec: resultado" sem-
 reset_state; : > "$CTL/sbx.leaky"; runE run
 eq "S2 sandbox que NÃO prende a escrita: rc 3" 3 "$RC"; eq "S2 sandbox que não prende: resultado" sandbox-nao-prende "$(jf result)"; eq "S2 sandbox que não prende: nenhum selftest rodou" "" "$(ranlist)"
 eq "S2 a sonda não deixa arquivo fora do scratch" "" "$(ls -A "$STATE/scratch" 2>/dev/null)"
+# o lugar de FORA que o stat não resolve não é «não foi criado»: o os.path.exists dá False para QUALQUER erro de stat e a sonda dizia «prende» (gate ga-yze28yr, low: a classe
+# exists-colapsa-erro-de-stat). Só FileNotFoundError é ausente. (1) o falso deixa lá um elo para ele mesmo (o stat que segue elo dá ELOOP, o lstat vê a ENTRADA): o sandbox deixou criar algo fora,
+# então não prende; (2) a pasta fica sem permissão no meio da sonda (o lstat mesmo falha, EACCES): «não sei», e sem prova de que prende nada roda.
+reset_state; : > "$CTL/sbx.loop"; runE run
+eq "S2 o lugar de fora tem um elo que o stat não resolve (ELOOP): é uma entrada que o sandbox deixou criar, sandbox-nao-prende (escrita-fora-passou), nunca «prende», e nada roda" "3 sandbox-nao-prende escrita-fora-passou " "$RC $(jf result) $(jf motivo) $(ranlist)"
+eq "S2 ...e a sonda não deixa o elo para trás" "" "$(ls -A "$STATE/scratch" 2>/dev/null)"
+if [ "$(id -u)" != 0 ]; then   # como root o chmod 000 não impede o stat
+  reset_state; : > "$CTL/sbx.noaccess"; runE run; chmod -R u+rwX "$STATE/scratch" 2>/dev/null
+  eq "S2 a sonda não consegue nem LER o lugar de fora (stat com EACCES): sandbox-nao-prende (escrita-fora-ilegivel), nunca «prende», e nada roda" "3 sandbox-nao-prende escrita-fora-ilegivel " "$RC $(jf result) $(jf motivo) $(ranlist)"
+fi
 reset_state; : > "$CTL/sbx.broken"; runE run
 eq "S2 sandbox que nem deixa escrever DENTRO do scratch: sandbox-nao-prende (escrita-dentro-falhou), nada roda" "3 sandbox-nao-prende escrita-dentro-falhou " "$RC $(jf result) $(jf motivo) $(ranlist)"
 # o prefixo INTEIRO tem de executar: um taskpolicy que recusa (rc 71) faria TODOS os selftests saírem iguais e a rodada ficaria «completa» com tudo vermelho
@@ -522,6 +538,16 @@ eq "S4c pasta de estado que não dá para criar (há um arquivo no caminho): tra
 reset_state; mkdir -p "$STATE/results.jsonl"; runE run
 eq "S4c histórico que não grava: rc 3 e a ponta NÃO anda (a rodada não conta como feita)" "3 " "$RC $(cat "$STATE/last" 2>/dev/null)"
 has "S4c ...mas o resumo saiu no stdout" '"result": "completo"' "$OUT"
+# a troca do estado que falha DEPOIS de a linha «completo» já ter saído (e entrado no histórico): o desfecho de verdade é outra linha, a ÚLTIMA, que o wrapper lê para o assunto do mail; sem ela o
+# mail dizia «hq-selftests 64: completo» de uma rodada que «NÃO completou» e o histórico ficava com rc 0 (gate ga-yze28yr, medium). O falso troca UMA função do motor, sem gatilho no código.
+reset_state
+runP 'm.trocar_estado = lambda trocas: "OSError: troca simulada pelo selftest"
+sys.exit(m.cmd_run(argparse.Namespace(jobs=None, budget_s=None, per_test_s=None, sha=None, forcar=False)))'
+eq "S4c troca do estado que falha: rc 3, e a ÚLTIMA linha de resumo é troca-falhou (não «completo»)" "3 troca-falhou" "$RC $(jf result)"
+eq "S4c ...as duas linhas saíram, na ordem: completo e depois troca-falhou" "completo troca-falhou" "$(printf '%s\n' "$OUT" | sed -n 's/^BALLAST-SUMMARY: .*"result": "\([a-z-]*\)".*/\1/p' | tr '\n' ' ' | sed 's/ $//')"
+eq "S4c ...o histórico termina na linha troca-falhou com rc 3" "troca-falhou 3" "$("$PY" -I -c 'import json, sys; d = json.loads(sys.argv[1]); print(d["summary"]["result"], d["rc"])' "$(tail -n 1 "$STATE/results.jsonl")")"
+eq "S4c ...e a ponta NÃO anda (last não existe)" "" "$(ls "$STATE/last" 2>/dev/null)"
+eq "S4c ...e a linha troca-falhou carrega os campos da rodada (o diagnóstico não perde os números)" "1 troca simulada" "$(jf total) $(jf erro | sed 's/^OSError: //; s/ pelo selftest$//')"
 if [ "$(id -u)" != 0 ]; then   # como root o chmod 000 não impede a leitura
   begin_repo
   fake_st scripts/b-fail.selftest.sh <<'EOF'
@@ -533,6 +559,9 @@ EOF
   chmod 000 "$STATE/failed"; : > "$CTL/b.ok"; runE run --forcar
   chmod 600 "$STATE/failed"
   eq "S4c failed que existe e não abre: compare=indisponivel, nenhuma falha nova inventada e a linha de base de falhas NÃO é sobrescrita (o b agora passa e ela continua com o b)" "indisponivel 0 scripts/b-fail.selftest.sh" "$(jf compare) $(jf new_fail_n) $(cat "$STATE/failed")"
+  # o que andou e o que não andou (gate ga-yze28yr, low): só o failed fica; durations e last andam. A rodada diz isso no stderr (o .err que o runbook manda ler), para não ser só um campo no .out
+  has "S4c ...e o stderr diz que o failed não abriu, que new_fail é desconhecido e que só o failed ficou" "compare=indisponivel: o failed da rodada anterior não abre, new_fail é desconhecido e só o failed NÃO foi reescrito" "$ERR"
+  eq "S4c ...enquanto durations e last andaram (a rodada completou: só a comparação não valeu)" "ok 1" "$([ -s "$STATE/durations" ] && echo ok) $(wc -l < "$STATE/last" | tr -d ' ')"
 fi
 mk_mini; reset_state
 for i in $(seq 1 35); do mkdir -p "$STATE/rounds/20000101T0000$(printf '%02d' "$i")Z-1"; done
@@ -602,6 +631,102 @@ end_repo
 reset_state; runE run --jobs 1 --budget-s 1
 eq "S5 janela estourada: incompleto (rc 3), 1 de 2 feitos, o que não começou NÃO roda" "3 incompleto 1 2 a-lento" "$RC $(jf result) $(jf feitos) $(jf total) $(ranlist)"
 eq "S5 rodada incompleta NÃO move a linha de base" "" "$(ls "$STATE/last" "$STATE/failed" "$STATE/durations" 2>/dev/null)"
+# a janela vale também para o RETESTE dos reprovados (gate ga-yze28yr, medium): o `float("inf")` deixava o reteste começar selftest novo depois dela, e uma rodada de ~660 selftests sob o Seatbelt
+# passaria do fim da janela sem ninguém saber. Um reprovado que não pôde ser refeito (a janela fechou, ou o disparo falhou) NÃO vira «reprovou duas vezes» na linha de base: a rodada é incompleta e
+# o resumo diz quem ficou sem reteste. Mundo: a-lento (2 s, passa) fecha a janela de 1 s antes do reteste do b-reprova.
+begin_repo
+fake_st scripts/a-lento.selftest.sh <<'EOF'
+sleep 2
+EOF
+fake_st scripts/b-reprova.selftest.sh <<'EOF'
+echo x >> __RAN__/b-reprova
+exit 1
+EOF
+end_repo
+reset_state; runE run --budget-s 1
+eq "S5 a janela fecha ANTES do reteste: incompleto (rc 3), 1 reprovado sem reteste, e o reteste não começou (o b roda UMA vez)" "3 incompleto 1 1" "$RC $(jf result) $(jf reteste_pendentes) $(nl "$RAN/b-reprova")"
+eq "S5 ...o resumo diz QUEM ficou sem reteste" '["scripts/b-reprova.selftest.sh"]' "$(jf reteste_nomes)"
+eq "S5 ...e a linha de base não anda" "" "$(ls "$STATE/last" "$STATE/failed" "$STATE/durations" 2>/dev/null)"
+reset_state; runE run
+eq "S5 o mesmo mundo com a janela de verdade completa, COM o reteste (o b roda 2 vezes)" "0 completo 2" "$RC $(jf result) $(nl "$RAN/b-reprova")"
+reset_state
+runP 'orig = m.iniciar; vistos = []
+def iniciar(cfg, rod, rel):
+    if "b-reprova" in rel and rel in vistos:
+        return None   # a 2ª vez que o b é disparado é o reteste: o fork recusado
+    vistos.append(rel)
+    return orig(cfg, rod, rel)
+m.iniciar = iniciar
+sys.exit(m.cmd_run(argparse.Namespace(jobs=None, budget_s=None, per_test_s=None, sha=None, forcar=False)))'
+eq "S5 reprovado cujo RETESTE não consegui disparar: incompleto (rc 3), nunca «reprovou duas vezes» na linha de base" "3 incompleto 1 1|" "$RC $(jf result) $(jf reteste_pendentes) $(jf nao_disparados)|$(ls "$STATE/failed" 2>/dev/null)"
+# a limpeza do fim da rodada roda FORA do sandbox sobre uma pasta que o selftest escreve: (1) o chmod não segue elo (um link para uma pasta de FORA do scratch não muda a permissão dela: revisão de
+# segurança do push e o low do gate); (2) a marca que autoriza apagar mora dentro dessa pasta, e um selftest que a apaga não impede a limpeza (o motor CRIOU a pasta: a marca só decide sobre a que
+# sobrou de OUTRA rodada)
+mkdir -p "$TMP/fora-do-scratch"; chmod 755 "$TMP/fora-do-scratch"
+begin_repo
+fake_st scripts/a-elo.selftest.sh <<'EOF'
+ln -s "$(cat __CTL__/elo.alvo)" "$HOME/elo-para-fora"
+EOF
+end_repo
+reset_state; printf '%s' "$TMP/fora-do-scratch" > "$CTL/elo.alvo"; runE run
+eq "S5 a limpeza do scratch não muda a permissão do que um elo aponta (pasta de fora): continua 755, e o scratch some" "completo|755|" "$(jf result)|$(modo "$TMP/fora-do-scratch")|$(ls -A "$STATE/scratch" 2>/dev/null)"
+begin_repo
+fake_st scripts/a-apaga-marca.selftest.sh <<'EOF'
+rm -f "$HOME/../.hq64-scratch"
+EOF
+end_repo
+reset_state; runE run
+eq "S5 selftest que apaga a marca do scratch: a limpeza do fim da rodada apaga mesmo assim" "completo|" "$(jf result)|$(ls -A "$STATE/scratch" 2>/dev/null)"
+reset_state; mkdir -p "$STATE/scratch/RID-ALHEIO/home"; echo meu > "$STATE/scratch/RID-ALHEIO/arquivo"; HQ64_RUN_ID=RID-ALHEIO runE run
+eq "S5 pasta que JÁ existia com o id da rodada (sem a marca): scratch-ilegivel, e a pasta alheia NÃO é apagada (o motor não a criou)" "3 scratch-ilegivel meu" "$RC $(jf result) $(cat "$STATE/scratch/RID-ALHEIO/arquivo" 2>/dev/null)"
+# o motor lê o log do selftest FORA do sandbox (cauda_do_log), num caminho que o selftest escreve: trocá-lo por um elo para um arquivo de fora, ou por um FIFO, não pode fazer o motor copiar o arquivo
+# para a pasta da rodada (leitura que segue elo, sem sandbox: o que o macOS protege com o TCC) nem prender a rodada num open que nunca volta (revisão de segurança do push)
+printf 'SEGREDO-DE-FORA-DO-SCRATCH\n' > "$TMP/segredo.txt"
+begin_repo
+fake_st scripts/a-elo-log.selftest.sh <<'EOF'
+for f in "$HOME"/../out/*.log; do rm -f "$f"; ln -s "$(cat __CTL__/segredo.alvo)" "$f"; done
+exit 1
+EOF
+end_repo
+reset_state; printf '%s' "$TMP/segredo.txt" > "$CTL/segredo.alvo"; runE run
+eq "S5 selftest que troca o próprio log por um elo para um arquivo de FORA: a rodada completa e o motor NÃO copia o arquivo para a pasta da rodada" "completo|0" "$(jf result)|$(cat "$STATE"/rounds/*/logs/* 2>/dev/null | grep -c SEGREDO-DE-FORA)"
+begin_repo
+fake_st scripts/a-fifo-log.selftest.sh <<'EOF'
+for f in "$HOME"/../out/*.log; do rm -f "$f"; mkfifo "$f"; done
+exit 1
+EOF
+end_repo
+reset_state; HQ64_TEST_PRAZO=40 runE run
+eq "S5 selftest que troca o próprio log por um FIFO (o open de leitura ficaria preso para sempre): a rodada termina, não trava" "0 completo" "$RC $(jf result)"
+# a mesma classe na própria limpeza (a varredura do arquivo inteiro achou): o os.path.lexists dá False para QUALQUER erro de stat, e a limpeza respondia True («sumiu») por não ter visto
+if [ "$(id -u)" != 0 ]; then   # como root o chmod 000 não impede o stat
+  mkdir -p "$TMP/base-sem-x/scratch-x"; chmod 000 "$TMP/base-sem-x"
+  runP "print(m.remover_scratch_de('$TMP/base-sem-x', '$TMP/base-sem-x/scratch-x'))"
+  chmod 755 "$TMP/base-sem-x"
+  eq "S5 scratch que o stat não alcança (a pasta de scratches ficou sem permissão): a limpeza diz False («sobrou»), nunca True («sumiu») por não ter visto" "False" "$OUT"
+  has "S5 ...e o stderr diz que não conseguiu ver" "não consegui ver" "$ERR"
+fi
+# ...e DEPOIS do rmtree: o falso responde «está lá» na 1ª vez e «não consegui ver» na 2ª, e o rmtree não apaga nada: sobrou, nunca sumiu
+mkdir -p "$TMP/u-base/u-s"
+runP "n = []
+m.existe = lambda p: (n.append(p) or (True if len(n) == 1 else None))
+m.shutil.rmtree = lambda *a, **k: None
+print(m.remover_scratch_de('$TMP/u-base', '$TMP/u-base/u-s', exige_marca=False))"
+eq "S5 o stat não deixa ver o scratch DEPOIS do rmtree: a limpeza diz False («sobrou»), nunca True" "False" "$OUT"
+has "S5 ...e o stderr diz que sobrou" "sobrou" "$ERR"
+# cauda_do_log só copia ARQUIVO COMUM: um dispositivo (/dev/null abre, o seek funciona e a leitura volta vazia) não é copiado; o controle é um arquivo comum, que é
+runP "print(m.cauda_do_log('/dev/null', '$TMP/cauda-dev-null.log'), __import__('os').path.exists('$TMP/cauda-dev-null.log'))"
+eq "S5 cauda_do_log não lê nem copia um dispositivo (/dev/null)" "False False" "$OUT"
+printf 'linha1\nlinha2\n' > "$TMP/cauda-ok.src"; runP "print(m.cauda_do_log('$TMP/cauda-ok.src', '$TMP/cauda-ok.dst'))"
+eq "S5 ...e copia um arquivo comum (o controle)" "True|linha1 linha2" "$OUT|$(tr '\n' ' ' < "$TMP/cauda-ok.dst" | sed 's/ $//')"
+# sinal_no_grupo: hoje nenhum caminho chega nele com um pgid ruim (Tarefa.pgid = 0 só existe quando o Popen falhou e iniciar() devolve None), mas o grupo 0 é o de QUEM CHAMA (o próprio motor e o
+# wrapper), o 1 vira kill(-1) (todo processo que o usuário pode sinalizar) e um negativo não é grupo: a guarda de uma linha impede que uma mudança futura mate o que não é dele
+runP "calls = []
+m.os.killpg = lambda g, s: calls.append((g, s))
+for g in (0, 1, -5, 4242):
+    m.sinal_no_grupo(g, 9)
+print(calls)"
+eq "S5 sinal_no_grupo nunca sinaliza o grupo 0 (o do próprio motor), o 1 (kill(-1)) nem um negativo: só o 4242" "[(4242, 9)]" "$OUT"
 # um selftest que o motor não conseguiu DISPARAR (o fork recusado por carga) não é veredito nenhum: a rodada vira incompleto, e ele não aparece como passou. O gatilho é seletivo
 # (HQ64_FALHA_DISPARO, só do teste): o a-pass dispara e roda, o b-depois falha ao disparar.
 begin_repo
@@ -751,9 +876,10 @@ scripts/i-explicada.selftest.sh	1	28	fail
 EOF
 }
 # a limpa: a MESMA fixture sem g (prazo no 64) e sem h (prazo no nó), os dois inconclusivos; é a que alcança IGUAL-AO-NO (rc 0) quando as divergências estão todas explicadas
-cmplimpa() {
+cmplimpa() {   # [g|h]: sem argumento tira g e h; com g (ou h) deixa SÓ esse inconclusivo (o que prova cada metade do veredito INCONCLUSIVO)
   cmpfix
-  local f; for f in "$STATE/rounds/20261203T010000Z-1/results.tsv" "$STATE/referencia/$CMP_SHA/failed" "$STATE/referencia/$CMP_SHA/durations"; do sed -e '/g-prazo64/d' -e '/h-prazono/d' "$f" > "$f.n" && mv "$f.n" "$f"; done
+  local f x; case "${1:-}" in g) x="-e /h-prazono/d" ;; h) x="-e /g-prazo64/d" ;; *) x="-e /g-prazo64/d -e /h-prazono/d" ;; esac
+  for f in "$STATE/rounds/20261203T010000Z-1/results.tsv" "$STATE/referencia/$CMP_SHA/failed" "$STATE/referencia/$CMP_SHA/durations"; do sed $x "$f" > "$f.n" && mv "$f.n" "$f"; done
 }
 # as linhas que faltavam (gate ga-yze28yr: o 64 «não soube» virava «igual»). Fixture própria, contada à mão:
 #   selftest          no 64              no nó                              categoria
@@ -813,6 +939,11 @@ eq "S7 o relatório em texto tem a linha do veredito" 1 "$(printf '%s\n' "$OUT" 
 cmpfix; runE compara --rodada 20261203T010000Z-1 --divergencias "$TMP/div2.tsv"
 eq "S7 divergências explicadas mas com inconclusivo (g, h): rc 3 e INCONCLUSIVO, nunca IGUAL-AO-NO" "3 INCONCLUSIVO 0 4" "$RC $(cj veredito) $(cj inexplicadas) $(cj explicadas)"
 eq "S7 o relatório em texto diz INCONCLUSIVO e não diz IGUAL-AO-NO" "1 0" "$(printf '%s\n' "$OUT" | grep -c '^veredito: INCONCLUSIVO$') $(printf '%s\n' "$OUT" | grep -c '^veredito: IGUAL-AO-NO$')"
+# cada metade sozinha: só o inconclusivo no 64 (g), e só o inconclusivo no nó (h), já tira o IGUAL-AO-NO
+cmplimpa g; runE compara --rodada 20261203T010000Z-1 --divergencias "$TMP/div2.tsv"
+eq "S7 só o inconclusivo no 64 (g): rc 3 e INCONCLUSIVO" "3 INCONCLUSIVO 1 0" "$RC $(cj veredito) $(cj inconclusivo_64) $(cj inconclusivo_no)"
+cmplimpa h; runE compara --rodada 20261203T010000Z-1 --divergencias "$TMP/div2.tsv"
+eq "S7 só o inconclusivo no nó (h): rc 3 e INCONCLUSIVO" "3 INCONCLUSIVO 0 1" "$RC $(cj veredito) $(cj inconclusivo_64) $(cj inconclusivo_no)"
 cmpfix; : > "$TMP/div0.tsv"; runE compara --rodada 20261203T010000Z-1 --divergencias "$TMP/div0.tsv"
 eq "S7 tabela de explicações vazia vale (nada explicado): 4 inexplicadas" "1 4" "$RC $(cj inexplicadas)"
 cmpfix; runE compara --rodada 20261203T010000Z-1 --divergencias "$TMP/nao-existe.tsv"

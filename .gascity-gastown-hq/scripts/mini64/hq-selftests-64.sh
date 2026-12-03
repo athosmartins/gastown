@@ -12,8 +12,8 @@
 #   grupos dos selftests, apaga o scratch e solta a trava (o plist dá 60 s de ExitTimeOut) (4) conforme o desfecho, avisa o Mayor.
 # CÓDIGOS DE SAÍDA (os do motor, e os do próprio wrapper): 0 rodada completa (selftest vermelho é dado, não falha) · 2 uso ou configuração torta · 3 não rodou ou não completou (o resumo diz
 #   por quê) · 4 outra rodada segura a trava · 130/143 parado por sinal.
-# MAIL AO MAYOR: `gc mail send mayor/` quando o rc é 2 ou 3 (a rodada não completou); NÃO com rc 0 (completou, mesmo com vermelho), 4 (trava ocupada: outra rodada está viva) nem 130/143 (o
-#   launchd parando o job de propósito). Silêncio não é sucesso: o mail é o alarme da noite que não rodou, e a linha BALLAST-SUMMARY no .out do plist é o batimento das que rodaram. O mail que
+# MAIL AO MAYOR: `gc mail send mayor/` quando o rc NÃO é 0, 4, 130 nem 143 (a rodada não completou: o 2 e o 3, e qualquer outro, como o 1, 127 ou 137 de um motor que nem imprimiu o resumo);
+#   NÃO com rc 0 (completou, mesmo com vermelho), 4 (trava ocupada: outra rodada está viva) nem 130/143 (o launchd parando o job de propósito). Silêncio não é sucesso: o mail é o alarme da noite que não rodou, e a linha BALLAST-SUMMARY no .out do plist é o batimento das que rodaram. O mail que
 #   falha só diz no stderr: o rc continua sendo o da rodada.
 # VARIÁVEIS: só o selftest troca estas (o plist não as define): HQ64_PYTHON (python3), HQ64_HEAVY_GUARD ($GC_CITY_PATH/scripts/heavy-guard.sh), HQ64_GC (gc), HQ64_TASKPOLICY (/usr/sbin/taskpolicy).
 set -u

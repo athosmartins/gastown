@@ -8,7 +8,8 @@ O QUE É: o motor da rodada noturna. O wrapper (hq-selftests-64.sh) cuida do que
   a sonda, a árvore clonada, o escalonador de selftests, a linha de base, `referencia` e `compara`. Runbook: docs/runbooks/mini64/09-f2-hq-selftests.md.
 SUBCOMANDOS: run [--sha SHA] [--forcar] [--jobs N] [--budget-s S] [--per-test-s S] · compara [--rodada ID] [--ref DIR] [--divergencias TSV] · referencia · perfil SCRATCH [HOME].
 CÓDIGOS DE SAÍDA: run 0 completa (selftest vermelho é dado) ou sem-novidade · 2 configuração torta · 3 não rodou ou não completou · 4 trava ocupada · 128+sinal parada por TERM/INT.
-  compara 0 IGUAL-AO-NO · 1 DIVERGE · 3 NAO-SEI. referencia 0 · 3 não consegui · 98 ssh fora · 99 nó desligado. perfil 0 · 1 recusa (nada impresso).
+  compara 0 IGUAL-AO-NO · 1 DIVERGE · 3 INCONCLUSIVO (algum selftest que um lado não soube julgar) ou NAO-SEI (não dá para comparar). referencia 0 · 3 não consegui · 98 ssh fora · 99 nó desligado.
+  perfil 0 · 1 recusa (nada impresso).
 ESTADO EM DISCO (<cidade>/.gc/hq-selftests-mini64/): last (a ponta da última rodada completa na linha de base), failed (quem reprovou nela), durations (segundos de cada um), results.jsonl
   (uma linha por desfecho), rounds/<id>/ (results.tsv, summary.json, logs), referencia/<sha>/, lock (flock), scratch/<id>/ (o único lugar onde o sandbox deixa gravar).
 AS LEITURAS: toda leitura do mundo (arquivo de estado, git, ps, df) tem TRÊS respostas — tem · não tem · não consegui saber — e a terceira nunca vira "vazio" nem "zero": a rodada recusa,
@@ -29,6 +30,7 @@ import re
 import resource
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -151,6 +153,18 @@ def executavel(caminho):
     return os.path.isfile(caminho) and os.access(caminho, os.X_OK)
 
 
+def existe(caminho):
+    """Há uma entrada neste caminho (sem seguir elo)? Três respostas: True · False (SÓ quando o lstat diz que não existe) · None (não consegui ver: o stat deu outro erro, EACCES, ENOTDIR, EIO).
+    O os.path.lexists dá False para QUALQUER erro de stat e lê «não vi» como «não existe»."""
+    try:
+        os.lstat(caminho)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    return True
+
+
 def tentar(fn, *args):
     """Melhor esforço: roda fn(*args) e devolve True, ou False se levantou OSError. Só para LIMPEZA (apagar um .tmp, sinalizar um grupo que pode já ter acabado, dar chmod numa pasta que pode
     já ter sumido), onde a falha não muda nenhuma decisão do motor: o que sobra é varrido na rodada seguinte. Leitura que decide algo NUNCA passa por aqui."""
@@ -217,9 +231,14 @@ def ordem_por_duracao(lista, texto):
 
 
 def cauda_do_log(origem, destino):
-    """Copia só o fim (LOG_CAUDA bytes) do log de um selftest que não passou. Devolve True/False; falhar aqui não derruba a rodada (o log é diagnóstico)."""
+    """Copia só o fim (LOG_CAUDA bytes) do log de um selftest que não passou. Devolve True/False; falhar aqui não derruba a rodada (o log é diagnóstico).
+
+    O motor lê FORA do sandbox um caminho que o selftest (preso ao scratch) pode ter trocado: por um elo para um arquivo de fora (o que o TCC protege) ou por um FIFO (um open de leitura que nunca
+    volta). Por isso O_NOFOLLOW + O_NONBLOCK e só arquivo comum: qualquer outra coisa é False (o log não é copiado), nunca uma leitura."""
     try:
-        with open(origem, "rb") as f:
+        with open(origem, "rb", opener=lambda caminho, flags: os.open(caminho, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return False
             f.seek(0, os.SEEK_END)
             tam = f.tell()
             f.seek(max(0, tam - LOG_CAUDA))
@@ -335,9 +354,12 @@ def sandbox_prende(cfg, base):
             return False, "escrita-dentro-falhou"
         subprocess.run([cfg.sandbox_exec, "-p", prof, "/usr/bin/touch", fora], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=60)
-        if os.path.exists(fora):
-            return False, "escrita-fora-passou"
-        return True, ""
+        # vazio (o lstat diz que não existe: o touch de fora foi recusado e nada foi criado) → o sandbox prende; falhou/ilegível (o stat deu outro erro: EACCES, ENOTDIR, EIO) → NÃO SEI, e sem prova
+        # de que prende nada roda. O os.path.exists dava False para TODO erro de stat e lia «não vi» como «não foi criado».
+        criado_fora = existe(fora)
+        if criado_fora is False:
+            return True, ""
+        return False, "escrita-fora-ilegivel" if criado_fora is None else "escrita-fora-passou"
     except (OSError, subprocess.SubprocessError) as e:
         return False, "sonda-falhou:%s" % type(e).__name__
     finally:
@@ -393,6 +415,7 @@ class Rodada:
         self.profile = ""
         self.bash = ""
         self.slot = 0
+        self.criado = False      # True depois que ESTE processo criou a pasta do scratch (a marca então não é pedida para apagá-la: ver remover_scratch)
         self.abortar = ""        # o motivo (disco-baixo) de uma rodada que a própria rodada decidiu abortar
         self.pico_mb = None      # maior soma de RSS amostrada; None = nenhuma leitura valeu
         self.rss_cego = 0        # amostras de memória que não deu para ler
@@ -414,6 +437,7 @@ def criar_scratch(rod):
     """Cria o scratch com a marca que autoriza apagá-lo (a PRIMEIRA coisa que entra: o que ficar pela metade tem a marca e some na limpeza) e, dentro, home/, tmp/ e out/. Devolve True/False."""
     try:
         os.makedirs(rod.scratch)
+        rod.criado = True   # a pasta é nossa a partir daqui: se o resto falhar, ela some na limpeza mesmo sem a marca
         with open(os.path.join(rod.scratch, ".hq64-scratch"), "w") as f:
             f.write("hq-selftests-64 %s\n" % os.path.basename(rod.scratch))
         rod.ajustar(os.path.realpath(rod.scratch))
@@ -425,7 +449,9 @@ def criar_scratch(rod):
 
 
 def remover_scratch(rod):
-    return remover_scratch_de(rod.base, rod.scratch)
+    """A limpeza do scratch desta rodada. A marca que autoriza apagar mora DENTRO da pasta que o selftest escreve: um selftest que a apaga não pode impedir a limpeza da pasta que ESTE processo criou
+    (rod.criado); a marca só é exigida para uma pasta que já existia (criar_scratch não a criou), e para varrer a que sobrou de outra rodada (varrer_sobras)."""
+    return remover_scratch_de(rod.base, rod.scratch, exige_marca=not rod.criado)
 
 
 def varrer_sobras(base):
@@ -441,19 +467,27 @@ def varrer_sobras(base):
             remover_scratch_de(base, caminho)
 
 
-def remover_scratch_de(base, s):
-    """Apaga um scratch, só se for mesmo uma pasta com a marca dentro da pasta de scratches. Devolve True (sumiu) ou False (sobrou: o motivo vai no stderr)."""
-    # vazio → já não existe: True; falhou/ilegível (sem a marca, link simbólico, fora da pasta-base, rmtree que não termina) → False e fica no disco, nunca apaga às cegas
-    if not os.path.lexists(s):
+def remover_scratch_de(base, s, exige_marca=True):
+    """Apaga um scratch, só se não for um elo e estiver direto dentro da pasta de scratches, e com a marca dentro (salvo exige_marca=False: a pasta que este processo criou). Devolve True (sumiu) ou
+    False (sobrou: o motivo vai no stderr)."""
+    # vazio (o lstat diz que não existe) → já não existe: True; falhou/ilegível (o stat deu outro erro; sem a marca, link simbólico, fora da pasta-base, rmtree que não termina) → False e fica no disco,
+    # nunca apaga às cegas e nunca diz «sumiu» por não ter visto
+    existe_s = existe(s)
+    if existe_s is False:
         return True
-    if os.path.islink(s) or not os.path.isfile(os.path.join(s, ".hq64-scratch")) or os.path.dirname(os.path.realpath(s)) != os.path.realpath(base):
+    if existe_s is None:
+        sys.stderr.write("hq-selftests-64: não consegui ver %s: não sei se o scratch sumiu\n" % s)
+        return False
+    if os.path.islink(s) or (exige_marca and not os.path.isfile(os.path.join(s, ".hq64-scratch"))) or os.path.dirname(os.path.realpath(s)) != os.path.realpath(base):
         sys.stderr.write("hq-selftests-64: não apaguei %s: não é um scratch desta rodada\n" % s)
         return False
     for raiz, dirs, _ in os.walk(s):
         for d in dirs + [""]:
-            tentar(os.chmod, os.path.join(raiz, d), 0o700)   # um selftest que deixou pasta sem permissão não pode impedir a limpeza
+            caminho = os.path.join(raiz, d)
+            if not os.path.islink(caminho):   # o chmod SEGUE o elo: um link para uma pasta de FORA do scratch (o selftest pode criá-lo) mudaria a permissão dela
+                tentar(os.chmod, caminho, 0o700)   # um selftest que deixou pasta sem permissão não pode impedir a limpeza
     shutil.rmtree(s, ignore_errors=True)
-    if os.path.lexists(s):
+    if existe(s) is not False:   # ainda está lá, ou o stat não deixa ver: nos dois casos sobrou
         sys.stderr.write("hq-selftests-64: sobrou %s (rmtree não terminou)\n" % s)
         return False
     return True
@@ -569,6 +603,8 @@ def prefixo_roda(cfg, rod):
 
 
 def sinal_no_grupo(pgid, sig):
+    if pgid <= 1:   # o 0 é o grupo de QUEM CHAMA (o próprio motor e o wrapper) e o 1 vira kill(-1), todo processo que o usuário pode sinalizar (medido no Linux do nó com o sinal 0); um negativo não é grupo (EINVAL)
+        return
     tentar(os.killpg, pgid, sig)   # o grupo já acabou (ESRCH) ou não é mais nosso: não há o que sinalizar
 
 
@@ -848,12 +884,19 @@ def cmd_run(args):
         if nao_iniciados or falhas or len(res1) != len(lista):
             sys.stderr.write("hq-selftests-64: incompleto: %d de %d resultados\n" % (len(res1), len(lista)))
             return emitir(cfg, "incompleto", 3, pull=pull, main=sha[:9], total=len(lista), feitos=len(res1), nao_disparados=len(falhas))
-        # quem reprovou roda UMA vez de novo, com metade do paralelismo: CPU disputada reprova por prazo de teste, e passar na 2ª é flaky, não reprovada
+        # quem reprovou roda UMA vez de novo, com metade do paralelismo: CPU disputada reprova por prazo de teste, e passar na 2ª é flaky, não reprovada. O reteste respeita a MESMA janela da rodada:
+        # depois dela nenhum selftest novo começa (o que está rodando termina no prazo dele)
         refazer = [r for r in lista if res1[r]["kind"] == "fail"]
-        res2, _, _ = executar(cfg, rod, refazer, max(1, (cfg.jobs + 1) // 2), float("inf"))
+        res2, nao_refeitos, falhas2 = executar(cfg, rod, refazer, max(1, (cfg.jobs + 1) // 2), t_exec + cfg.budget_s)
         rc = parada(cfg, rod, pull, sha)   # um TERM (ou o disco) no meio do reteste também para tudo: reteste pela metade nunca vira linha de base
         if rc is not None:
             return rc
+        # vazio → todo reprovado foi refeito; falhou (a janela fechou antes do reteste dele, ou o disparo falhou) → incompleto: sem reteste não se sabe se é flaky, e ele NUNCA entra na linha de base
+        # como «reprovou duas vezes»
+        sem_reteste = nao_refeitos + falhas2
+        if sem_reteste:
+            sys.stderr.write("hq-selftests-64: incompleto: %d reprovado(s) sem reteste (a janela fechou ou o disparo falhou)\n" % len(sem_reteste))
+            return emitir(cfg, "incompleto", 3, pull=pull, main=sha[:9], total=len(lista), feitos=len(res1), nao_disparados=len(falhas2), reteste_pendentes=len(sem_reteste), reteste_nomes=sem_reteste[:10])
         kinds = {}
         for rel in lista:
             k = res1[rel]["kind"]
@@ -894,7 +937,10 @@ def cmd_run(args):
         erro = trocar_estado(trocas)
         if erro:
             sys.stderr.write("hq-selftests-64: a troca do estado falhou (%s): a ponta é a última, a rodada não conta como feita\n" % erro)
-            return 3
+            # a linha «completo» já saiu (e está no histórico) antes da troca: esta é o desfecho de verdade e a ÚLTIMA do .out, a que o wrapper lê para o assunto do mail
+            return emitir(cfg, "troca-falhou", 3, erro=erro[:160], **campos)
+        if compare == "indisponivel":
+            sys.stderr.write("hq-selftests-64: compare=indisponivel: o failed da rodada anterior não abre, new_fail é desconhecido e só o failed NÃO foi reescrito (durations e last andaram)\n")
         podar_rodadas(cfg.state)
         return 0
     finally:
@@ -1164,7 +1210,7 @@ def main(argv):
     sp.add_argument("--sha", help="testa ESTA ponta (7 a 40 hexadecimais) em vez do origin/main; não move a linha de base")
     sp.add_argument("--forcar", action="store_true", help="roda mesmo que a ponta seja a da última rodada completa")
     sp.set_defaults(fn=cmd_run)
-    sp = sub.add_parser("compara", help="compara uma rodada do 64 com a referência do nó (rc 0 igual · 1 diverge · 3 NAO-SEI)")
+    sp = sub.add_parser("compara", help="compara uma rodada do 64 com a referência do nó (rc 0 igual · 1 diverge · 3 inconclusivo ou NAO-SEI)")
     sp.add_argument("--rodada", help="o id da rodada (rounds/<id>/); padrão: a última que completou")
     sp.add_argument("--ref", help="a pasta da referência (last, failed, durations); padrão: <estado>/referencia/<sha da rodada>")
     sp.add_argument("--divergencias", help="a tabela de divergências explicadas (selftest TAB lado TAB motivo); padrão: hq-selftests-64.divergencias.tsv ao lado do motor")
