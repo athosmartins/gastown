@@ -80,6 +80,10 @@ DIAG_DIR="$T/diag2" run t14 "printf '%s' '$ONE'"
 touch "$T/diag2/WindowServer-2026-12-04-000000.ips"
 DIAG_DIR="$T/diag2" run t15 "printf '%s' '$ONE'"
 grep -q "\[t15\] TRAVA: relatorio novo WindowServer-2026-12-04" "$T/w.log" && ok "sem Retired ainda acha trava" || bad "sem Retired"
+# um único relatório novo também entra na lista de vistos: a execução seguinte não o acusa de novo
+DIAG_DIR="$T/diag2" run t15b "printf '%s' '$ONE'"
+# leitura do log: nenhuma linha → 0 (≠ 1, bad); log ilegível → "" (≠ 1, bad): nunca passa em silêncio
+[ "$(grep -c 'TRAVA: relatorio novo WindowServer-2026-12-04' "$T/w.log")" = 1 ] && ok "relatorio unico acusado 1x" || bad "relatorio unico acusado de novo"
 
 # 11) lista de vistos ilegível: nao-sei, sem TRAVA falsa e sem regravar
 export DISPLAY_WATCH_STATE_DIR="$T/state6"; mkdir -p "$T/diag3/Retired"; touch "$T/diag3/WindowServer-a.ips"
@@ -109,5 +113,48 @@ grep -q "\[t20\] monitores: MUDOU" "$T/w.log" && bad "vazio virou MUDOU" || ok "
 export DISPLAY_WATCH_STATE_DIR="$T/state9"; mkdir -p "$T/state9/lock"
 run t21 "printf ''"; run t22 "printf ''"
 [ "$(grep -cE "\[t2[12]\] lock ativo" "$T/w.log")" = 1 ] && ok "lock ativo registrado 1x" || bad "lock ativo"
+
+# 15) nenhuma das execuções acima (estado gravável) avisou falha de gravação
+# leitura do log: sem a frase → 0 (ok); log ilegível → "" (≠ 0, bad): nunca passa em silêncio
+[ "$(grep -c 'nao consegui gravar' "$T/w.log")" = 0 ] && ok "gravacao normal nao reclama" || bad "avisou falha de gravacao sem falha"
+
+# 16) código de saída: run normal e lock recente saem 0; lock velho que não dá para retomar sai 0 sem trabalhar (nenhuma linha de monitores/relatórios); pasta de estado impossível sai 1 sem registrar
+export DISPLAY_WATCH_STATE_DIR="$T/state10"
+run t23 "printf '%s' '$ONE'"; [ $? = 0 ] && ok "run normal sai 0" || bad "run normal: rc"
+mkdir -p "$T/state11/lock"
+DISPLAY_WATCH_STATE_DIR="$T/state11" run t24 "printf ''"; [ $? = 0 ] && ok "lock recente sai 0" || bad "lock recente: rc"
+mkdir -p "$T/state12/lock"; : > "$T/state12/lock/ocupado"; touch -t 202601010000 "$T/state12/lock"
+DISPLAY_WATCH_STATE_DIR="$T/state12" run t25 "printf '%s' '$ONE'"; R=$?
+[ "$R" = 0 ] && ! grep -qE "\[t25\] (monitores|relatorios)" "$T/w.log" && ok "lock velho que nao da para retomar: sai 0 sem trabalhar" || bad "lock velho que nao da para retomar (rc $R)"
+: > "$T/arquivo"
+DISPLAY_WATCH_STATE_DIR="$T/arquivo/estado" run t26 "printf '%s' '$ONE'" 2>/dev/null; R=$?
+[ "$R" = 1 ] && ! grep -q "\[t26\]" "$T/w.log" && ok "pasta de estado impossivel: sai 1 sem registrar" || bad "pasta de estado impossivel (rc $R)"
+
+# 17) o cat da lista de vistos falha com o arquivo legível e gravável (só o cat dela: o dos monitores passa): nao-sei, sai 0, sem TRAVA
+export DISPLAY_WATCH_STATE_DIR="$T/state13"; mkdir -p "$T/diag6" "$T/nocat"; touch "$T/diag6/WindowServer-a.ips"
+DIAG_DIR="$T/diag6" run t27 "printf '%s' '$ONE'"
+printf '#!/bin/sh\ncase "$*" in *seen-reports*) exit 1;; esac\nexec %s "$@"\n' "$(command -v cat)" > "$T/nocat/cat"; chmod +x "$T/nocat/cat"
+touch "$T/diag6/WindowServer-b.ips"
+PATH="$T/nocat:$PATH" DIAG_DIR="$T/diag6" run t28 "printf '%s' '$ONE'"; R=$?
+[ "$R" = 0 ] && grep -q "\[t28\] relatorios: nao-sei (lista de vistos ilegivel)" "$T/w.log" && ok "cat da lista falha = nao-sei, sai 0" || bad "cat da lista falha (rc $R)"
+grep -q "\[t28\] TRAVA" "$T/w.log" && bad "cat da lista falha virou trava" || ok "sem trava com o cat da lista falho"
+
+# 18) gravar o estado dos monitores falha (o .tmp do arquivo é uma pasta): os três ramos (sem arquivo, vazio, igual) avisam
+for k in novo vazio igual; do
+  S="$T/g-$k"; mkdir -p "$S/displays.tmp"
+  case "$k" in vazio) : > "$S/displays" ;; igual) printf '%s' 'DELL U3818DW' > "$S/displays" ;; esac
+  DISPLAY_WATCH_STATE_DIR="$S" run "g-$k" "printf '%s' '$ONE'" 2>/dev/null
+  grep -q "\[g-$k\] monitores: nao consegui gravar o estado" "$T/w.log" && ok "gravacao do estado falha avisada ($k)" || bad "gravacao do estado falha ($k)"
+done
+
+# 19) lista de vistos: sem relatório novo não regrava; com 1 novo tenta gravar e, se a gravação falha, avisa
+export DISPLAY_WATCH_STATE_DIR="$T/state14"; mkdir -p "$T/diag7"; touch "$T/diag7/WindowServer-a.ips"
+DIAG_DIR="$T/diag7" run t29 "printf '%s' '$ONE'"
+mkdir "$T/state14/seen-reports.tmp"
+DIAG_DIR="$T/diag7" run t30 "printf '%s' '$ONE'"
+grep -q "\[t30\] relatorios: nao consegui gravar" "$T/w.log" && bad "regravou a lista sem relatorio novo" || ok "sem relatorio novo nao regrava a lista"
+touch "$T/diag7/WindowServer-b.ips"
+DIAG_DIR="$T/diag7" run t31 "printf '%s' '$ONE'" 2>/dev/null
+grep -q "\[t31\] relatorios: nao consegui gravar a lista de vistos" "$T/w.log" && ok "falha ao gravar a lista avisada" || bad "falha ao gravar a lista"
 
 exit $FAIL
