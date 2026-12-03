@@ -1,0 +1,79 @@
+## Contents
+- O que é · Quando bloqueia · Escapes · Declarar espera · Três estados · Rollout (24 h na oracle-wa → demais crews + Mayor) · Chaves · Log e como ler o número · Ativar e prova ao vivo · Limites conhecidos
+
+# crew-stop-gate — hook Stop para crew e Mayor (ga-gjako09)
+
+## O que é
+Hook `Stop` do Claude Code (`scripts/crew-stop-gate.py`). Quando uma sessão de crew (ou o Mayor) tenta encerrar o turno **tendo bead
+própria pendente**, o hook devolve `decision=block` com o id da bead e «continue ou declare a espera». Nasceu de 03/12: a oracle-wa
+encerrou o turno duas vezes prometendo trabalho («I'm working on it now under wa-uyrplx») e ficou parada 34 min e ~2 h. O vigia
+`crew-idle-wake` não pegou porque a bead era `open` P0 e ele só olha `in_progress`; este hook age no instante da parada.
+
+## Quando bloqueia
+Sessão **listada** em `.gc/crew-stop-gate.sessions` e com bead atribuída a ela (mesmo alias; `-gawispXXXX` e os 3 grafismos do Mayor contam
+como o mesmo) em:
+- `in_progress`; ou
+- `open` com prioridade P0/P1 **e** label `exec:auto`.
+
+Não contam: épicos; beads com `next-action:*`, `waiting-on:*`, `aguarda:*`, `blocked*`, `gate:queued|reviewing|merging|passed` (a bola está com
+outra pessoa ou com o gate). Stores lidos: cidade, whatsapp_automation, property_scrapers (os mesmos do `crew-idle-wake`).
+Pool workers, revisores do gate e dogs ficam **fora** (protocolo próprio de drain), mesmo se listados.
+
+## Escapes (o turno encerra sem bloqueio)
+| | Escape | Como o hook vê |
+|---|---|---|
+| a | pergunta ao Athos | último `tool_use` do turno atual no transcript é `AskUserQuestion` |
+| b | tarefa de fundo viva | rodapé do pane do tmux mostra `N shells/tasks/monitors/agents` (N ≥ 1) |
+| c | espera declarada | metadata da bead `wait.until` no futuro **e** `wait.reason` não vazio |
+| d | anti-laço | `stop_hook_active` já é true: nunca bloqueia duas vezes seguidas |
+
+## Declarar espera (escape c)
+```
+bd update <id> --set-metadata wait.until=2026-12-03T18:00:00Z --set-metadata wait.reason="gate do ga-xxxx"
+```
+`wait.until`: ISO-8601 (sem fuso = UTC) ou epoch em segundos. Vencida, sem motivo ou ilegível **não vale** (a mensagem do bloqueio diz qual).
+Quando a espera termina, a bead volta a ser pendente sozinha: não há o que limpar.
+
+## Três estados
+Leitura que não respondeu (bd ausente/timeout/rc≠0/saída vazia/JSON ruim, tmux indisponível, transcript ausente, stdin que não é JSON, exceção)
+**nunca bloqueia**: o turno passa e a linha do log diz `decisao=liberou motivo=nao-sei:<fonte>` com contador acumulado `n=` (arquivo
+`.gc/state/crew-stop-gate/nao-sei.count`). Um store que falha não apaga a bead achada em outro; «nenhuma bead» só vale se TODOS os stores responderam.
+O wrapper do comando também é fail-open: python que cai (rc≠0, sintaxe, ausente) vira `nao-sei:wrapper rc=N` no log e exit 0 — nunca bloqueio.
+
+## Rollout
+1. **24 h só na `oracle-wa`**: a lista é semeada pelo ativador com `oracle-wa`.
+2. Depois de 24 h sem falso bloqueio (ver «Log»), o Mayor acrescenta as demais crews e o Mayor (`mayor` cobre `gastown__mayor`/`gastown.mayor`) em
+   `.gc/crew-stop-gate.sessions` — **sem reativar nada**: o hook já está registrado em todas as crews; a lista é quem decide, e vale na próxima parada.
+3. Lista ausente ou vazia = hook inerte.
+
+## Chaves
+- Desligar tudo: `touch .gc/crew-stop-gate.off` (apague para religar). Registra `decisao=liberou motivo=desligado`.
+- Tirar uma crew: apague a linha dela de `.gc/crew-stop-gate.sessions`.
+
+## Log e como ler o número
+`.gc/logs/crew-stop-gate.log`, uma linha por decisão de sessão listada:
+```
+[2026-12-03 14:56:38Z] [crew-stop-gate] alias=oracle-wa decisao=bloqueou motivo=bead-pendente bead=wa-gnsvjy
+[…] alias=oracle-wa decisao=liberou motivo=pergunta-ao-athos|tarefa-em-segundo-plano|espera-declarada|stop-hook-ativo|sem-bead-pendente|desligado|nao-sei:<fonte>
+```
+Número do dia: `grep -c decisao=bloqueou` (quantas vezes impediu uma parada calada) e `grep -c 'motivo=nao-sei'` (quantas vezes não soube — se for alto, o
+hook está cego, não protegendo). Falso bloqueio = `bloqueou` seguido, na mesma sessão, de `stop-hook-ativo` sem a crew ter feito nada.
+
+## Ativar e prova ao vivo
+```
+scripts/crew-stop-gate-activate.sh --check     # GUARDED / INERT / NOT-GUARDED por alvo
+scripts/crew-stop-gate-activate.sh             # registra o Stop em crew/witness/refinery de cada rig + raiz da cidade (Mayor); semeia a lista
+```
+- O ativador só escreve nos `settings.json` por rig (gitignored) e no override da raiz da cidade, com backup `.bak.<epoch>`; nunca em `~/.claude/settings.json`.
+- **MERGED ≠ LIVE**: a sessão só lê o hook novo ao (re)iniciar. A oracle-wa precisa reiniciar (decisão do Mayor/Athos: reiniciar derruba o turno em curso).
+- `INERT` = registrado, mas o script ainda não existe no checkout principal (o ativador é inofensivo antes do merge).
+- Prova de 1 bloqueio real: reiniciar a oracle-wa, esperar ela encerrar um turno com bead própria pendente e achar `decisao=bloqueou` no log + a mensagem na sessão.
+  Antes do restart, a mesma decisão foi reproduzida em dry-run com dados reais (bd real, tmux simulado ocioso): `alias=oracle-wa decisao=bloqueou bead=wa-gnsvjy`.
+
+## Limites conhecidos
+- (a) se o Athos já respondeu a pergunta e o agente encerra o turno só com texto, o último `tool_use` do turno ainda é a pergunta: o turno passa.
+- (b) a leitura do rodapé do tmux é a mesma do `crew-idle-wake`; se o Claude Code mudar o texto do rodapé, o escape b deixa de ver tarefa de fundo (o hook bloqueia uma vez; o anti-laço evita o resto).
+- O bloqueio vale **uma vez por parada**: se a crew encerrar de novo sem agir, o hook deixa passar (a rede de baixo é o `crew-idle-wake`).
+- Só bead com **assignee igual ao alias**: trabalho sem dono não é visto aqui.
+
+Selftests: `scripts/crew-stop-gate.selftest.py` (hook, 12 mutantes) e `scripts/crew-stop-gate-activate.selftest.sh` (ativador + comando gerado sob sh/bash/zsh).
