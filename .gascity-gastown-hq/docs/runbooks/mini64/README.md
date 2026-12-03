@@ -28,6 +28,8 @@ Runbooks da migração da cidade para o Mac mini M5 Pro 64 GB / 1 TB (programa g
 | `../../../scripts/mini64/testes-noturnos.sh` | o exec da order `hetzner-nightly-tests` no 64 (+ `-run.py` o lote, `-confirma.py` as confirmadas, `.selftest.sh`) | .9-F1 (.23) |
 | `../../../scripts/mini64/hex-job-local.py` | o M5 da .13: roda as células de código de um notebook do Hex (`.py` de células ou `.json` da API) como job local, com o `md:` apontado para o instantâneo da réplica (READ_ONLY, sem token); `--so-varrer` lista o que toca o MotherDuck; sai 0 OK / 1 FALHOU / 3 NAO-APURADO | .13.5 |
 | `../../../scripts/mini64/hex-job-local.selftest.sh` | o teste dele (DuckDB real em arquivos, sem token, Hex nem rede; precisa de um python com `duckdb`: `HEXJOB_ST_PY`; roda também no bash 3.2) | .13.5 |
+| `../../../scripts/mini64/motherduck-backup.py` | o M2 da .13: sobe a réplica local para o S3 (o ponteiro `latest.json` só depois do manifesto) e prova a restauração (baixa, confere sha256 e cada tabela, mede o RTO); sai 0 OK / 1 DIFERENTE / 3 NAO-APURADO / 4 SLOW; precisa do `aws` do 64 | .13.2 |
+| `../../../scripts/mini64/motherduck-backup.selftest.sh` | o teste dele (DuckDB real e um `aws` falso que mapeia o S3 para uma pasta; sem rede; precisa de um python com `duckdb`: `MDBKP_ST_PY`; roda também no bash 3.2) | .13.2 |
 | `.gitignore` | ignora `.inventario-work.*/`, a pasta de trabalho que sobra se o gerador for morto à força (o corpo ali ainda não passou pela varredura de segredo) | .1 |
 | `../../../scripts/mini64/inventario.sh` | o gerador: SÓ LEITURA, sai 0 em menos de 2 min, escreve apenas `01-inventario.md` | .1 |
 | `../../../scripts/mini64/inventario.selftest.sh` | o teste do gerador (HOME, cidade e PATH falsos; segredos plantados; matriz de falhas) | .1 |

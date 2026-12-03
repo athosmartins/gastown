@@ -2,7 +2,7 @@
 
 ## Contents
 
-• Veredito · O que foi medido · Como o código fala com o MotherDuck hoje · O que o DuckDB local muda (medido) · Quem escreve, o Hex e o backup · Plano em degraus · M1: réplica local e paridade · M5: notebooks do Hex como jobs locais · O que não foi verificado · Como repetir
+• Veredito · O que foi medido · Como o código fala com o MotherDuck hoje · O que o DuckDB local muda (medido) · Quem escreve, o Hex e o backup · Plano em degraus · M1: réplica local e paridade · M2: backup no S3 e restore de prova · M5: notebooks do Hex como jobs locais · O que não foi verificado · Como repetir
 
 Fatia .13 do programa ga-ke5w2ie (bead ga-ke5w2ie.13), **fatia 1 de 7**. Decisão do Athos (grill de 25/11): sair do MotherDuck de vez, só depois da migração feita e testada; o Mayor liberou a execução em 02/12 (comentário da bead, 17:3x -03: «Athos mandou para Aprovadas»). Esta fatia só LÊ texto de código (nada é executado, nenhum client é instanciado, não há rede): mede, desenha e entrega o scanner que repete a medição. Nada liga, troca ou desliga.
 
@@ -52,8 +52,9 @@ Experimento em arquivo local de scratch (duckdb 1.4.4, sem rede, sem MotherDuck)
 | 5a | copiar o `.duckdb` cru com o escritor aberto, SEM `CHECKPOINT` | **cópia incompleta em silêncio**: 1000 de 6000 linhas (o resto está no `.wal`) |
 | 5b | o mesmo, depois de `CHECKPOINT` | 6000 de 6000 |
 | 6 | 4 threads/cursores escrevendo no MESMO processo | 0 erros, 6080 linhas |
+| 7 | linhas fora do checkpoint (existe o `.wal`): copiar o par `.duckdb`+`.wal` e abrir `read_only` | **o `read_only` repete o `.wal` em memória**: 6080 de 6080, sem mexer nos arquivos; o `.duckdb` cru, sem o `.wal`, só tem 6000 (caso 5b) |
 
-Consequências: (a) leitor e escritor nunca dividem o mesmo arquivo aberto; (b) muitos leitores só convivem entre si; (c) vários escritores só convivem DENTRO de um processo (testado com inserts de linhas distintas; conflito na mesma linha não foi testado); (d) todo instantâneo e todo backup do arquivo vivo exigem `CHECKPOINT` antes (5a é o jeito de perder dado sem erro).
+Consequências: (a) leitor e escritor nunca dividem o mesmo arquivo aberto; (b) muitos leitores só convivem entre si; (c) vários escritores só convivem DENTRO de um processo (testado com inserts de linhas distintas; conflito na mesma linha não foi testado); (d) todo instantâneo e todo backup do arquivo vivo exigem `CHECKPOINT` antes (5a é o jeito de perder dado sem erro); (e) um `.wal` ao lado do arquivo faz o `read_only` ver linhas que o arquivo cru não tem (caso 7): por isso o backup do M2 recusa arquivo com `.wal`.
 
 **Três desenhos para a fila de escritores** (decisão técnica, minha, a validar pelo Mayor antes da fatia .13.4):
 
@@ -104,6 +105,23 @@ $PYV scripts/mini64/motherduck-replica.py --destino <pasta no 64> --tsv /tmp/rep
 - **NÃO foi executado contra o MotherDuck** (token e rede só no 64): o `ATTACH 'md:<banco>'` com o token pela variável `motherduck_token`, o consumo de cota, o tempo e o tamanho reais ficam para a 1ª rodada. Se TODAS as tabelas saírem `DIFERENTE: contagem igual, conteúdo diferente`, o que diverge é o hash entre o duckdb da nuvem e o local (confira as versões; aqui é a 1.4.4).
 - Views, sequências, macros e restrições não são copiadas (`CREATE TABLE AS`): se a nuvem as tem, o M3 precisa delas antes de trocar um leitor.
 
+## M2: backup no S3 e restore de prova
+
+`scripts/mini64/motherduck-backup.py` (bead .13.2; a tabela de degraus acima a chama de .13.3, o `bd` numerou uma a menos) sobe para o S3 o `<banco>.duckdb` que o M1 publicou e prova que o backup volta a ser um banco, nos moldes de `11-restore-prova.md`. Duas ações, com o python da venv do WhatsApp (o que importa o `duckdb`) e o `aws` do 64:
+
+```bash
+cd ~/gt/.gascity-gastown-hq && PYV=~/gt/whatsapp_automation/venv/bin/python
+$PYV scripts/mini64/motherduck-backup.py subir  --arquivo <pasta da réplica>/real_estate.duckdb --s3 s3://urblink-motherduck-backups/duckdb-local
+$PYV scripts/mini64/motherduck-backup.py provar --s3 s3://urblink-motherduck-backups/duckdb-local --scratch <pasta com espaço> [--rto-segundos 1800] [--manter]
+```
+
+- **`subir`:** fotografa cada tabela (contagem + soma do hash das linhas, a MESMA conta do M1, importada dele: o manifesto é comparável com a paridade) e o sha256 do arquivo; sobe o arquivo para `<s3>/<banco>/<AAAAMMDDTHHMMSSZ>/`, confere o tamanho lá (`head-object`), grava o `manifest.json` e SÓ ENTÃO move o ponteiro `<s3>/<banco>/latest.json`: quem lê o ponteiro sempre vê um backup completo. Nada é apagado no S3. O manifesto guarda também a versão do `duckdb` e o nome da máquina: o ponteiro é o do último `subir` de QUALQUER máquina, então só o 64 deve rodá-lo (risco nº 1 do épico: dois servidores vivos). `BACKUP: OK` rc 0 · `DIFERENTE` rc 1 (o S3 guarda outro tamanho) · `NAO-APURADO` rc 3.
+- **Recusas (rc 3, nada é publicado):** `.wal` ao lado do arquivo (caso 7); arquivo que não abre (aberto para escrita por outro processo, corrompido), vazio ou sem tabela; arquivo que mudou durante a rodada (o M1 publicou outra réplica: inode, tamanho ou mtime); outra rodada de `subir` na mesma pasta (flock); `aws` que falha ou passa do `--timeout-s3` (o grupo inteiro do `aws` é encerrado, SIGINT primeiro para ele abortar o multipart, SIGKILL se não sair). SIGTERM/SIGINT também saem 3 e apagam o restaurado.
+- **`provar`:** recusa se o `--scratch` não tem livre 1,2 x o tamanho do manifesto (ou o `--min-livre-gb` dado); baixa o backup do ponteiro (ou `--instantaneo <carimbo>`) para uma pasta de trabalho dentro de `--scratch`, confere o sha256 contra o manifesto, abre o arquivo `read_only`, refaz a conta de cada tabela e compara com o manifesto (igual, diferente, ausente, sobra); o restaurado é apagado no fim (`--manter` o deixa; a linha `limpeza:` antes do veredito diz se deu certo). `RESTORE: OK` rc 0 · `SLOW` rc 4 (conteúdo certo, passou do RTO de 1800 s) · `DIFERENTE` rc 1 · `NAO-APURADO` rc 3. Só lê o S3. O cabeçalho diz a máquina e a versão do `duckdb` do backup e a versão desta prova: o hash pode mudar entre versões.
+- **Custo:** a prova puxa o arquivo inteiro para fora da AWS (US$ 0,09/GB de lista, não conferido na fatura; a saída imprime a conta): ≈ US$ 1,5 por prova de 17 GB. O grill disse «S3 sem egresso»; a prova é a exceção que o plano (M2 e M6) pede. Uma por vez, sem laço.
+- **Não verificado:** o `aws` e o S3 reais (a credencial é do 64; o selftest usa um `aws` falso que mapeia o S3 para uma pasta; `s3 cp` de/para `-`, `s3api head-object --query ContentLength --output text` e `AWS_REQUEST_CHECKSUM_CALCULATION=when_required` (do `dolt-s3-backup.sh`) seguem a documentação do aws-cli v2, não foram rodados); o tempo de fotografar e de refazer a conta em 7-17 GB (a busca a ~32 MB/s do `11-restore-prova.md` dá ≈ 9 min para 17 GB: é conta, não medida); o arquivo real (só existe depois da 1ª rodada do M1 no 64). O prefixo `duckdb-local/` é proposta minha, para não se misturar com o export em Parquet do `backup_to_s3.py`, cujo layout não conferi (o repo do property_scrapers não está neste nó). Falta uma regra de ciclo de vida no bucket (expirar carimbos antigos e `AbortIncompleteMultipartUpload`): sem ela o prefixo cresce um arquivo por rodada.
+- **Fora desta fatia (pedir ao Mayor):** agendamento (plist e cadência), alerta quando o backup ou a prova falham e a conta de «prova OK N vezes». O M2 só passa (critério do degrau) com um `RESTORE: OK` do arquivo real no 64.
+
 ## M5: notebooks do Hex como jobs locais
 
 `scripts/mini64/hex-job-local.py` (bead .13.5; a tabela acima chama esta fatia de .13.6) roda as células de CÓDIGO de um notebook do Hex como job local: todo `duckdb.connect("md:<banco>…")` abre `<pasta da réplica>/<banco>.duckdb` READ_ONLY (o instantâneo do M1), por esse caminho o MotherDuck não é contatado, o token não é usado e escrever no `md:` falha (só o `duckdb.connect` é redirecionado; `ATTACH 'md:…'` é recusado). O projeto no Hex fica intacto (a volta é não agendar o job). Entrada: `.py` de células (`# CELL N — rótulo`) ou `.json` de células da API do Hex.
@@ -150,5 +168,7 @@ def escreve(k):
     except Exception as e: erros.append(str(e)[:80])
 ts = [threading.Thread(target=escreve, args=(k,)) for k in range(4)]; [t.start() for t in ts]; [t.join() for t in ts]
 print(6, "erros:", len(erros), "linhas:", w.execute("select count(*) from t").fetchone()[0])
+os.makedirs(d + "/par"); shutil.copy(db, d + "/par/a.duckdb"); shutil.copy(db + ".wal", d + "/par/a.duckdb.wal")   # o escritor segue aberto: as 80 linhas do caso 6 estão só no .wal
+print(7, filho(f"import duckdb; print(duckdb.connect({d + '/par/a.duckdb'!r}, read_only=True).execute('select count(*) from t').fetchone())"))
 w.close(); shutil.rmtree(d)
 ```
