@@ -7,7 +7,7 @@
     <string>/Users/athos/gt/.gascity-gastown-hq/scripts/lifecycle-coherence-janitor.sh</string>
   </array>
   <key>WorkingDirectory</key><string>/Users/athos/gt/.gascity-gastown-hq</string>
-  <key>StartInterval</key><integer>600</integer>
+  <key>StartInterval</key><integer>1800</integer>
   <key>RunAtLoad</key><true/>
   <key>StandardOutPath</key><string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/lifecycle-coherence-janitor-launchd.out</string>
   <key>StandardErrorPath</key><string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/lifecycle-coherence-janitor-launchd.err</string>

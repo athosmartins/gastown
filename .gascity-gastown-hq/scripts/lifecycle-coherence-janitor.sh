@@ -573,8 +573,8 @@ _r5_merge_verdict() {
   echo "$verdict"
 }
 # Cooldown for the R5 "stranded" push-notification specifically (NOT the log
-# line, which stays append-only every sweep) — R5's own sweep runs every 10min
-# (lifecycle-coherence-janitor.plist StartInterval=600); without a cooldown a
+# line, which stays append-only every sweep) — R5's own sweep runs every 30min
+# (lifecycle-coherence-janitor.plist StartInterval=600 até 04/12; 1800 desde ga-ugicin6.1); without a cooldown a
 # still-stranded bead would re-notify every single sweep until a human
 # intervenes. Separate namespace from $LIFECYCLE_LOCK_DIR's flat <bead-id>
 # advisory-lock files (_bead_locked) — writing flat files here would collide

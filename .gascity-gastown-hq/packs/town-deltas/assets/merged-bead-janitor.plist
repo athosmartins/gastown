@@ -24,7 +24,7 @@
 
   <!-- Sweep cadence: every 15 min. A just-merged bead closes within one cycle
        (AC2). RunAtLoad fires an immediate sweep on (re)load. -->
-  <key>StartInterval</key><integer>900</integer>
+  <key>StartInterval</key><integer>1800</integer>
   <key>RunAtLoad</key><true/>
 
   <key>StandardOutPath</key><string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/merged-bead-janitor-launchd.out</string>
