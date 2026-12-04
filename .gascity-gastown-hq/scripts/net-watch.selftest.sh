@@ -626,6 +626,22 @@ s15h() { # awk da mediana falha: nao-sei, a medicao nao e gravada como "ok/sem b
   c14 "15h: com o awk de volta a passada seguinte mede e julga" has "$NETWATCH_LOG" 'mini16: qualidade dl=400 ul=410 .*mediana 7d: dl 430'
   export NETWATCH_QUALITY_AFTER=2359
 }
+s15j() { # awk do juizo "abaixo de 50% da mediana" falha: nao-sei, nada de linha ok "normal" (que zeraria o "avisado"); a seguinte julga
+  W15="$1"; new_scn; export NETWATCH_MACHINES=mini16; fx_good; mkdir -p "$NETWATCH_STATE_DIR"; export NETWATCH_QUALITY_AFTER=0630
+  q_seed mini16 1 430 450; q_seed mini16 2 440 460; q_seed mini16 3 420 440
+  fx_quality mini16 100000000 410000000
+  local h="$NETWATCH_STATE_DIR/quality-mini16.tsv" okn
+  PATH="$T/fakebin-md:$PATH" NETWATCH_NOW_EPOCH=$BASE bash "$W15" 2>"$T/err15"
+  okn=$(awk -F'\t' '$5=="ok"{n++} END{print n+0}' "$h")
+  c14 "15j: juizo falhou: nao-sei no log" has "$NETWATCH_LOG" 'mini16: qualidade nao-sei \(nao consegui julgar a medicao'
+  c14 "15j: NAO loga 'normal'" nothas "$NETWATCH_LOG" 'normal'
+  c14 "15j: nenhuma linha 'ok' nova" [ "$okn" = 3 ]
+  c14 "15j: conta como tentativa sem resultado" [ "$(awk -F'\t' '$5=="falhou"{n++} END{print n+0}' "$h")" = 1 ]
+  c14 "15j: sem aviso" [ "$(pushed)" = 0 ]
+  NETWATCH_NOW_EPOCH=$((BASE + 120)) bash "$W15" 2>"$T/err15"
+  c14 "15j: com o awk de volta a passada seguinte julga BAIXA" has "$NETWATCH_LOG" 'mini16: qualidade dl=100 ul=410 .*BAIXA'
+  export NETWATCH_QUALITY_AFTER=2359
+}
 s15i() { # cabo sem link e sem rota padrao: o texto nao diz "rota padrao por nenhuma"
   W15="$1"; new_scn; export NETWATCH_MACHINES=mini16; fx_good; run15 0
   fx_probe mini16 none inactive nenhuma; run15 120; run15 800
@@ -640,6 +656,14 @@ for a in "\$@"; do case "\$a" in minn=*) echo "awk: falha simulada" >&2; exit 2;
 exec "$(command -v awk)" "\$@"
 EOF
 chmod +x "$T/fakebin/awk"
+mkdir -p "$T/fakebin-md"
+cat > "$T/fakebin-md/awk" <<EOF
+#!/bin/bash
+# awk que falha so no juizo "abaixo da mediana" (a unica chamada com -v md=...); o resto e o awk de verdade
+for a in "\$@"; do case "\$a" in md=*) echo "awk: falha simulada" >&2; exit 2;; esac; done
+exec "$(command -v awk)" "\$@"
+EOF
+chmod +x "$T/fakebin-md/awk"
 mut15() { # <nome> <expressao-sed> <cenarios...>
   local n="$1" ex="$2" sc; shift 2
   sed -e "$ex" "$W" > "$T/mut15-$n.sh"
@@ -650,13 +674,14 @@ mut15() { # <nome> <expressao-sed> <cenarios...>
   [ "$killed" -gt 0 ] && ok "mutante $n morto ($killed asserts reprovaram)" || bad "mutante $n SOBREVIVEU"
 }
 V14=1; F14=0
-for sc in a b c d e f g h i; do "s15$sc" "$W"; done
+for sc in a b c d e f g h i j; do "s15$sc" "$W"; done
 [ "$F14" = 0 ] || FAIL=1
 mut15 mkdir-falhou-vira-ativo 's/^  if \[ -d "\$LOCK" \]; then$/  if true; then/'                      a
 mut15 lock-preso-sai-0        's/|| lock_blind "nao consegui assumir o lock \$LOCK (\$LOCK_WHY)"/|| exit 0/'   a b
 mut15 nao-retoma-lock-velho   's/if LOCK_ERR=\$(rmdir "\$LOCK" 2>&1); then LOCK_TOOK=1;/if false; then LOCK_TOOK=1;/' c
 mut15 sem-aviso-de-cegueira   's/^    blind_tick "\$m" "\$label"$/    :/'                                           e f
 mut15 alerted-na-falha        '/"estado ilegivel")"/s/if send /if ! send /'                                          e f
+mut15 juizo-falho-vira-normal 's/^    case "\$low" in 0|1) ;; \*)$/    case "$low" in *) ;; 0|1)/'                 j
 mut15 vazio-e-1a-vez          's/^  \[ -s "\$f" \] || return 2$/  [ -s "$f" ] || return 1/'                          g
 mut15 base-falhou-vira-sem-base 's/ || base="nao-sei"/ || :/'                                                         h
 mut15 texto-por-nenhuma       's/if \[ "\$rif" = nenhuma \]; then echo "Rede do \$label: cabo sem link/if false; then echo "Rede do $label: cabo sem link/' i

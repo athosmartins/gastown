@@ -467,8 +467,9 @@ quality_machine() {
   # vazio (nenhuma medição boa hoje) → 0 e o teste roda; falhou (awk/histórico ilegível) → não-sei: não roda e não grava
   n_ok=$(awk -F'\t' -v d="$day" '$2==d && $5=="ok"{n++} END{print n+0}' "$hist") || { log "$m: qualidade nao-sei (historico ilegivel)"; return 0; }
   if [ "$n_ok" -ge 1 ]; then quality_notify_pending "$m" "$label" "$hist"; return 0; fi   # já mediu hoje; entrega o aviso que ficou devido
-  # vazio (nenhuma tentativa falha hoje) → 0 e tenta; o n_ok acima já leu o mesmo arquivo, então aqui não há "falhou" separado
-  n_fail=$(awk -F'\t' -v d="$day" '$2==d && $5=="falhou"{n++} END{print n+0}' "$hist")
+  # vazio (nenhuma tentativa falha hoje) → 0 e tenta; falhou (awk) ou saída não numérica → não-sei: não roda e não grava
+  n_fail=$(awk -F'\t' -v d="$day" '$2==d && $5=="falhou"{n++} END{print n+0}' "$hist") && isnum "$n_fail" \
+    || { log "$m: qualidade nao-sei (nao consegui contar as tentativas de hoje)"; return 0; }
   [ "$n_fail" -ge "$QUALITY_TRIES" ] && return 0
 
   run_op "$m" quality "$QUALITY_SECS"
@@ -506,7 +507,14 @@ quality_machine() {
     mdl=""; mul=""
   else
     mdl=${base% *}; mul=${base#* }
-    low=$(awk -v dl="$dlm" -v ul="$ulm" -v md="$mdl" -v mu="$mul" -v r="$QUALITY_RATIO_PCT" 'BEGIN{print ((dl * 100 < md * r) || (ul * 100 < mu * r)) ? 1 : 0}')
+    low=$(awk -v dl="$dlm" -v ul="$ulm" -v md="$mdl" -v mu="$mul" -v r="$QUALITY_RATIO_PCT" 'BEGIN{print ((dl * 100 < md * r) || (ul * 100 < mu * r)) ? 1 : 0}') || low=""
+    # falhou ou saída que não é 0/1 → NÃO-SEI: não vira "normal" (que gravaria uma linha ok não-baixa e zeraria o marcador "avisado").
+    # Conta como tentativa sem resultado, sem linha ok, e diz no log.
+    case "$low" in 0|1) ;; *)
+      printf '%s\t%s\t-\t-\tfalhou\t0\n' "$NOW" "$day" >> "$hist" || log "$m: qualidade nao-sei (nao consegui gravar o historico)"
+      log "$m: qualidade nao-sei (nao consegui julgar a medicao dl=$dlm ul=$ulm contra a mediana; descartada, tentativa $((n_fail + 1))/$QUALITY_TRIES)"
+      return 0;;
+    esac
   fi
   # grava a medição ANTES de avisar: se não deu para gravar, não avisa (a próxima passada refaria o teste e repetiria o aviso).
   # O aviso é decidido a partir do histórico (quality_notify_pending), com as medianas na linha para uma reentrega citar os mesmos números.
