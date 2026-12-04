@@ -28,9 +28,27 @@ exit 0
 EOF
 cat > "$T/fake-notify.sh" <<'EOF'
 #!/bin/bash
-# grava "<FORCE_PUSH>|<args>"; falha enquanto existir $FAKE_FX/notify.fail
+# Notify falso que fala o contrato REAL do scripts/notify (policy_exit; gate-fix 2 de ga-25k6vro). Grava "<FORCE_PUSH>|<args>" a cada tentativa.
+# SEM NOTIFY_STRICT_EXIT=1 todo caminho que NAO empurrou sai 0 (e o chamador leria 0 como "entregue"); COM ele: 0 = push entregue,
+# 10 = segurado ate as 7h, 11 = dedup, 12 = digest/teto, 13 = autodispatch, 14 = dropado. Transporte (notify.fail) sai 1 nos dois modos.
+# Dedup como o real: mesmo TITULO com push entregue ha < 30 min (mesmo com corpo diferente) nao empurra; titulo+corpo identicos idem.
+# O que de fato empurrou fica em $FAKE_FX/pushed.tsv (epoch<TAB>titulo<TAB>corpo); tentativas sem o strict, em $FAKE_FX/nostrict.calls.
 echo "${NOTIFY_FORCE_PUSH:-}|$*" >> "$FAKE_NOTIFY_OUT"
+[ "${NOTIFY_STRICT_EXIT:-}" = 1 ] || echo "$*" >> "$FAKE_FX/nostrict.calls"
+pol() { [ "${NOTIFY_STRICT_EXIT:-}" = 1 ] && exit "$1"; exit 0; }
+title=""; while getopts t:p: o; do case $o in t) title=$OPTARG;; esac; done; shift $((OPTIND - 1)); body="$*"
 [ -e "$FAKE_FX/notify.fail" ] && exit 1
+[ -e "$FAKE_FX/notify.held" ] && { echo "Segurado ate as 7h (silencio 22h-7h, wa-hlyupm): $title"; pol 10; }
+[ -e "$FAKE_FX/notify.digest" ] && { echo "Global rate-capped (>=8 pushes/60min): logged to digest, not pushed"; pol 12; }
+now=${NETWATCH_NOW_EPOCH:-$(date +%s)}
+if [ -f "$FAKE_FX/pushed.tsv" ]; then
+  while IFS=$'\t' read -r ep t b; do
+    [ $((now - ep)) -lt 1800 ] || continue
+    if [ "$t" = "$title" ] && [ "$b" = "$body" ]; then echo "Deduped (identical push within 30min): $title"; pol 11; fi
+    if [ "$t" = "$title" ]; then echo "Deduped (same subject within 30min, body differs): $title"; pol 11; fi
+  done < "$FAKE_FX/pushed.tsv"
+fi
+printf '%s\t%s\t%s\n' "$now" "$title" "$body" >> "$FAKE_FX/pushed.tsv"
 exit 0
 EOF
 chmod +x "$T/fake-notify.sh"
@@ -51,6 +69,7 @@ new_scn() { # estado/log/notify novos por cenário
 tick() { NETWATCH_NOW_EPOCH=$((BASE + $1)) bash "$W"; }
 LOGF() { echo "$NETWATCH_LOG"; }
 notes() { wc -l < "$FAKE_NOTIFY_OUT" | tr -d ' '; }
+pushed() { if [ -f "$FX/pushed.tsv" ]; then wc -l < "$FX/pushed.tsv" | tr -d ' '; else echo 0; fi; }   # pushes que o notify falso de fato entregou
 has()  { grep -qE -- "$2" "$1"; }
 
 # fx_probe <maquina> <media|none> <active|inactive> <interface-da-rota|nenhuma>
@@ -94,7 +113,7 @@ tick 660                       # 540 s no estado ruim
 [ "$(notes)" = 0 ] && ok "540 s de 100 Mbps: ainda sem aviso" || bad "avisou antes de 10 min"
 tick 720                       # 600 s
 [ "$(notes)" = 1 ] && ok "600 s de 100 Mbps: 1 aviso" || bad "nao avisou aos 10 min ($(notes))"
-has "$FAKE_NOTIFY_OUT" '^1\|-t Rede mini 16 -p 4 Rede do mini 16: o cabo \(en0\) negociou só 100 Mbps \(100baseTX\) desde 10:02 \(há 10 min\)' && ok "aviso: push forcado, maquina, 100 Mbps e desde quando" || bad "texto/flags do aviso: $(cat "$FAKE_NOTIFY_OUT")"
+has "$FAKE_NOTIFY_OUT" '^1\|-t Rede mini 16: cabo lento -p 4 Rede do mini 16: o cabo \(en0\) negociou só 100 Mbps \(100baseTX\) desde 10:02 \(há 10 min\)' && ok "aviso: push forcado, maquina, 100 Mbps e desde quando" || bad "texto/flags do aviso: $(cat "$FAKE_NOTIFY_OUT")"
 tick 840; tick 960; tick 1080
 [ "$(notes)" = 1 ] && ok "estado igual nao repete o aviso" || bad "repetiu aviso ($(notes))"
 fx_probe mini16 1000baseT active en0
@@ -401,6 +420,113 @@ new_scn; fx_good; tick 0
 printf 'reading=x\nkey=active|1000baseT|en0\ncat=ok\ncat_since=%s\nowed_cat=semrota\nowed_start=abc\n' "$BASE" > "$NETWATCH_STATE_DIR/mini16.state"
 tick 120
 [ "$(grep -cF 'mini16: nao-sei (estado guardado ilegivel' "$(LOGF)")" = 1 ] && grep -q 'owed_start=abc' "$NETWATCH_STATE_DIR/mini16.state" && ok "13e: owed_start torto = estado ilegivel, arquivo intacto" || bad "13e: $(cat "$(LOGF)")"
+
+# ============================================================================================
+# 14) CONTRATO DO NOTIFY (gate-fix 2, ga-25k6vro). O notify falso acima fala o contrato real: sem NOTIFY_STRICT_EXIT=1 todo caminho que
+# NAO empurrou sai 0; com ele 0 = empurrou, 10 = segurado ate as 7h, 11 = dedup, 12 = digest/teto. Aqui se prova que o vigia (a) pede o
+# strict e le o rc, (b) usa um TITULO por condicao (o notify descarta pelo titulo por 30 min, mesmo com corpo diferente) e (c) so da por
+# entregue o que o contrato diz que entregou. Cada cenario roda de novo contra mutantes do script (mut14): todos tem que morrer.
+V14=1; F14=0
+o14() { [ "$V14" = 1 ] && echo "ok   - $1"; return 0; }
+b14() { F14=$((F14 + 1)); [ "$V14" = 1 ] && { echo "FAIL - $1"; tail -n3 "$NETWATCH_LOG" 2>/dev/null | sed 's/^/       log: /'; tail -n3 "$FAKE_NOTIFY_OUT" 2>/dev/null | sed 's/^/       notify: /'; }; return 0; }
+c14() { local d="$1"; shift; if "$@"; then o14 "$d"; else b14 "$d"; fi; }      # <descricao> <comando...>: ok se sair 0
+nothas() { ! grep -qE -- "$2" "$1"; }
+state_has() { grep -qx "$2" "$NETWATCH_STATE_DIR/$1.state"; }                  # <maquina> <linha-exata>
+fx_lento() { fx_probe mini16 100baseTX active en0; }
+
+s14a() { # queda avisada e "normalizada" 7-11 min depois: titulos diferentes, as DUAS empurram; toda chamada leva o strict
+  local W="$1"; new_scn; export NETWATCH_MACHINES=mini16; fx_good; tick 0
+  fx_lento; tick 120; tick 720                                          # queda avisada 10:12
+  fx_good; tick 840; tick 1080                                          # volta 10:14, estavel 240 s
+  c14 "14a: queda + normalizada (< 30 min): as DUAS empurram de verdade" [ "$(pushed)" = 2 ]
+  c14 "14a: a normalizada chegou" has "$FX/pushed.tsv" 'normalizada'
+  c14 "14a: um titulo por condicao (2 pushes, 2 titulos)" [ "$(cut -f2 "$FX/pushed.tsv" | sort -u | wc -l | tr -d ' ')" = 2 ]
+  c14 "14a: toda chamada ao notify leva NOTIFY_STRICT_EXIT=1" [ ! -s "$FX/nostrict.calls" ]
+  c14 "14a: o log so diz 'enviado' para o que empurrou" [ "$(grep -c 'aviso enviado' "$NETWATCH_LOG")" = 2 ]
+}
+s14b() { # teste diario < 30 min depois de um aviso de rede da mesma maquina: nao pode colidir
+  local W="$1"; q_prep; export NETWATCH_MACHINES=mini16 NETWATCH_QUALITY_AFTER=1020
+  fx_quality mini16 100000000 410000000
+  tick 0; fx_lento; tick 120; tick 720; tick 1260                       # queda 10:12; teste das 10:21 (baixo)
+  c14 "14b: aviso de rede e teste diario (9 min depois) empurram os dois" [ "$(pushed)" = 2 ]
+  c14 "14b: o teste diario chegou" has "$FX/pushed.tsv" 'Teste diário do mini 16'
+  c14 "14b: marcador 'avisado' gravado (o aviso do teste saiu de verdade)" grep -q 'avisado' "$NETWATCH_STATE_DIR/quality-mini16.tsv"
+}
+s14c() { # rc 12 (digest/teto global de 8 pushes/h) = NAO entregue: continua devido, retenta, e entrega uma vez
+  local W="$1"; new_scn; export NETWATCH_MACHINES=mini16; fx_good; tick 0
+  fx_lento; tick 120; : > "$FX/notify.digest"; tick 720
+  c14 "14c: rc 12 = NAO entregue, dito no log" has "$NETWATCH_LOG" 'aviso FALHOU \(rc 12'
+  c14 "14c: o aviso continua DEVIDO no estado guardado" state_has mini16 'owed_cat=lento'
+  c14 "14c: nao foi marcado como avisado" state_has mini16 'alert_cat='
+  tick 840
+  c14 "14c: a passada seguinte retenta" [ "$(notes)" = 2 ]
+  rm -f "$FX/notify.digest"; tick 960
+  c14 "14c: com o teto livre, entrega (1 push)" [ "$(pushed)" = 1 ]
+  tick 1080; tick 1200
+  c14 "14c: entregue, nao repete" [ "$(notes)" = 3 ] && c14 "14c: devido baixado" state_has mini16 'owed_cat='
+  c14 "14c: toda chamada leva o strict" [ ! -s "$FX/nostrict.calls" ]
+}
+s14d() { # rc 10 (segurado ate as 7h; o flush empurra) = entregue: nao retenta, nao diz FALHOU
+  local W="$1"; new_scn; export NETWATCH_MACHINES=mini16; fx_good; tick 0
+  fx_lento; tick 120; : > "$FX/notify.held"; tick 720
+  c14 "14d: rc 10 dito no log como segurado" has "$NETWATCH_LOG" 'aviso segurado ate as 7h'
+  c14 "14d: conta como entregue (alert_cat gravado)" state_has mini16 'alert_cat=lento'
+  tick 840; tick 960
+  c14 "14d: nao retenta o que o notify segurou" [ "$(notes)" = 1 ]
+  c14 "14d: nao e FALHOU" nothas "$NETWATCH_LOG" 'aviso FALHOU'
+}
+s14e() { # rc 11 com CORPO diferente (o titulo saiu ha < 30 min) = NAO entregue: continua devido e entrega quando a janela do notify passa
+  local W="$1"; new_scn; export NETWATCH_MACHINES=mini16; fx_good; tick 0
+  printf '%s\t%s\t%s\n' $((BASE + 300)) 'Rede mini 16: cabo lento' 'texto de outra queda' > "$FX/pushed.tsv"
+  fx_lento; tick 120; tick 720
+  c14 "14e: rc 11 com corpo diferente = NAO entregue" has "$NETWATCH_LOG" 'aviso FALHOU \(rc 11'
+  c14 "14e: continua devido" state_has mini16 'owed_cat=lento'
+  tick 840
+  c14 "14e: retenta na passada seguinte" [ "$(notes)" = 2 ]
+  tick 2160                                                             # 1860 s depois do push antigo: a janela de 30 min passou
+  c14 "14e: passada a janela do notify, entrega" [ "$(pushed)" = 2 ]
+  c14 "14e: dito como enviado" has "$NETWATCH_LOG" 'aviso enviado'
+}
+s14f() { # rc 11 IDENTICO (o mesmo titulo+texto ja saiu ha < 30 min, ex.: o notify saiu mas o prazo estourou) = entregue
+  local W="$1" body ttl; new_scn; export NETWATCH_MACHINES=mini16; fx_good; tick 0
+  fx_lento; tick 120; tick 720
+  body=$(cut -f3 "$FX/pushed.tsv" | head -n1); ttl=$(cut -f2 "$FX/pushed.tsv" | head -n1)
+  c14 "14f: preparo: a queda empurrou uma vez" [ "$(pushed)" = 1 ]
+  new_scn; export NETWATCH_MACHINES=mini16; fx_good; tick 0
+  printf '%s\t%s\t%s\n' $((BASE + 660)) "$ttl" "$body" > "$FX/pushed.tsv"
+  fx_lento; tick 120; tick 720
+  c14 "14f: rc 11 identico = ja tinha saido, conta como entregue" has "$NETWATCH_LOG" 'aviso ja tinha saido'
+  c14 "14f: alert_cat gravado" state_has mini16 'alert_cat=lento'
+  tick 840; tick 960
+  c14 "14f: nao retenta" [ "$(notes)" = 1 ]
+  c14 "14f: nao e FALHOU" nothas "$NETWATCH_LOG" 'aviso FALHOU'
+}
+s14g() { # "sem leitura" (30 min) e "leitura voltou" 3 min depois: titulos distintos, os dois empurram
+  local W="$1"; new_scn; export NETWATCH_MACHINES=mini16; fx_good; tick 0
+  echo 255 > "$FX/mini16.probe.rc"; : > "$FX/mini16.probe"; tick 120; tick 1920
+  rm -f "$FX/mini16.probe.rc"; fx_good; tick 2100
+  c14 "14g: sem leitura + leitura voltou (3 min depois): os DOIS empurram" [ "$(pushed)" = 2 ]
+  c14 "14g: leitura voltou chegou" has "$FX/pushed.tsv" 'a leitura voltou'
+}
+mut14() { # <nome> <expressao-sed> <cenarios...>: o mutante tem que reprovar pelo menos um assert
+  local n="$1" ex="$2" sc; shift 2
+  sed -e "$ex" "$W" > "$T/mut-$n.sh"
+  if cmp -s "$W" "$T/mut-$n.sh"; then bad "mutante $n: o sed nao mudou o script (padrao velho)"; return; fi
+  V14=0; F14=0
+  for sc in "$@"; do "s14$sc" "$T/mut-$n.sh"; done
+  local killed=$F14; V14=1; F14=0
+  [ "$killed" -gt 0 ] && ok "mutante $n morto ($killed asserts reprovaram)" || bad "mutante $n SOBREVIVEU"
+}
+
+for sc in a b c d e f g; do "s14$sc" "$W"; done
+[ "$F14" = 0 ] || FAIL=1
+mut14 sem-strict       's/NOTIFY_STRICT_EXIT=1 //' a c
+mut14 titulo-fixo      's/^ttl() {.*/ttl() { echo "Rede $1"; }/' a b g
+mut14 rc12-entregue    's/^    12) .*/    12) return 0 ;;/' c
+mut14 rc11-qualquer    's/\*"Deduped (identical push"\*)/*)/' e
+mut14 rc10-nao-entregue 's/^\(    10) .*\)return 0 ;;$/\1return 1 ;;/' d
+mut14 rc11-ident-nao   '/Deduped (identical push/s/return 0/return 1/' f
+unset NETWATCH_MACHINES
 
 echo
 [ "$FAIL" = 0 ] && echo "net-watch.selftest: TUDO OK" || echo "net-watch.selftest: FALHOU"

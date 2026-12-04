@@ -12,7 +12,11 @@
 #   5. 1x por dia (a partir de 06:30, fora da janela 00-06 de manutenção pesada) roda
 #      `networkQuality -s -c` na máquina e guarda uma linha; abaixo de 50% da mediana dos
 #      últimos 7 dias (em download OU upload) vira 1 aviso.
-#   6. AVISO QUE NÃO SAIU CONTINUA DEVIDO: só o notify que sai 0 dá o aviso por entregue. Qualidade:
+#   6. AVISO QUE NÃO SAIU CONTINUA DEVIDO. O notify só diz a verdade com NOTIFY_STRICT_EXIT=1 (sem ele sai 0 em todo caminho que
+#      NÃO empurrou: dedup, digest, teto de pushes/h, autodispatch); com ele, entregue = 0 (empurrou), 10 (segurado até as 7h,
+#      o flush empurra) ou 11 com "Deduped (identical" (o mesmo texto já saiu). 11 de outro texto, 12, 13, 14, 124 e o resto =
+#      NÃO entregue: o log diz o rc e o aviso continua devido (ver send()). Um TÍTULO por condição e máquina (ttl()): o notify
+#      descarta pelo título por 30 min, mesmo com texto diferente. Qualidade:
 #      o histórico guarda uma linha "avisado" só depois da entrega, e a passada seguinte reentrega.
 #      Queda de rede: o devido fica no estado guardado (owed_*); se a internet fora derrubou o canal
 #      junto, sai UMA mensagem depois da volta dizendo a janela ("o aviso não saiu na hora").
@@ -130,12 +134,34 @@ run_op() { # <maquina> <probe|quality> <segundos>
 }
 
 # ---------------------------------------------------------------- aviso
-# send <titulo> <mensagem> <prioridade> → 0 se o notify saiu 0. NOTIFY_FORCE_PUSH: sem ele, texto
-# livre cai no digest (entrega silenciosa, não vibra) e o Athos não vê.
+# ttl <rotulo> <condicao> → título do aviso. UM título por condição e máquina: o notify descarta o push cujo TÍTULO já saiu
+# há < 30 min, mesmo com texto diferente (queda e "normalizada" 7 min depois, com o mesmo título, a "normalizada" sumia).
+ttl() { echo "Rede $1: $2"; }
+cat_title() { # <cat> → condição, para o título do aviso de queda
+  case "$1" in lento) echo "cabo lento" ;; inativo) echo "cabo sem link" ;; wifi) echo "saindo pelo Wi-Fi" ;; semrota) echo "sem internet" ;; *) echo "estado $1" ;; esac
+}
+# send <titulo> <mensagem> <prioridade> → 0 = ENTREGUE | 1 = NÃO entregue (o chamador só baixa o "devido" com 0).
+# NOTIFY_FORCE_PUSH: sem ele, texto livre cai no digest (silencioso, não vibra). NOTIFY_STRICT_EXIT=1: sem ele o notify sai 0 em todo
+# caminho que não empurrou, e 0 viraria "entregue" sem prova (mesma classe dos irmãos: disk-recovery-ladder, hetzner-audit-daily...).
+# Com o strict (scripts/notify, policy_exit): 0 = push entregue · 10 = segurado até as 7h (silêncio 22h-7h; fica no history.db e o
+# flush das 7h empurra: não se perde) · 11 = dedup: só vale como entregue se for o MESMO texto ("Deduped (identical"), pois "mesmo
+# assunto, texto outro" NÃO empurrou · 12 digest/teto de pushes/h · 13 autodispatch · 14 dropado · 1 transporte · 124 prazo = NÃO.
 send() {
-  run_bounded 30 env NOTIFY_FORCE_PUSH=1 "$NOTIFY" -t "$1" -p "$3" "$2"
-  if [ "$RB_RC" -eq 0 ]; then log "aviso enviado (p$3): $1 — $2"; return 0; fi
-  log "aviso FALHOU (rc $RB_RC; $(oneline "$RB_ERR")): $1 — $2"
+  run_bounded 30 env NOTIFY_STRICT_EXIT=1 NOTIFY_FORCE_PUSH=1 "$NOTIFY" -t "$1" -p "$3" "$2"
+  local rc="$RB_RC" why=""
+  case "$rc" in
+    0)  log "aviso enviado (p$3): $1 — $2"; return 0 ;;
+    10) log "aviso segurado ate as 7h (silencio 22h-7h; o flush das 7h empurra; conta como entregue) (p$3): $1 — $2"; return 0 ;;
+    11) case "$RB_OUT" in
+          *"Deduped (identical push"*) log "aviso ja tinha saido (mesmo titulo e texto ha < 30 min; conta como entregue) (p$3): $1 — $2"; return 0 ;;
+        esac
+        why="mesmo titulo saiu ha < 30 min e o texto e outro: nao empurrou" ;;
+    12) why="digest ou teto de pushes por hora: nao empurrou" ;;
+    13) why="virou bead (autodispatch): nao empurrou" ;;
+    14) why="dropado: nao empurrou" ;;
+    124) why="prazo estourado: nao da para saber se saiu" ;;
+  esac
+  log "aviso FALHOU (rc $rc${why:+; $why}; $(oneline "$RB_ERR")): $1 — $2"
   return 1
 }
 
@@ -279,7 +305,7 @@ check_machine() {
     [ -z "$S_unk_since" ] && S_unk_since="$NOW"
     if [ -z "$S_unk_alerted" ] || [ "$S_unk_alerted" != 1 ]; then
       if [ $((NOW - S_unk_since)) -ge "$UNK_AFTER" ]; then
-        if send "Rede $label" "Rede do $label: sem leitura há $(( (NOW - S_unk_since) / 60 )) min ($(oneline "$R_WHY")). Não dá para saber se a ligação está boa." 4; then
+        if send "$(ttl "$label" "sem leitura")" "Rede do $label: sem leitura há $(( (NOW - S_unk_since) / 60 )) min ($(oneline "$R_WHY")). Não dá para saber se a ligação está boa." 4; then
           S_unk_alerted=1
         fi
       fi
@@ -300,7 +326,7 @@ check_machine() {
   S_key="$R_KEY"; S_reading="$R_KEY"
   S_unk_since=""
   if [ "$S_unk_alerted" = 1 ]; then
-    send "Rede $label" "Rede do $label: a leitura voltou (agora: $cat, $(desc_of "$R_KEY"))." 3 && S_unk_alerted=""
+    send "$(ttl "$label" "leitura voltou")" "Rede do $label: a leitura voltou (agora: $cat, $(desc_of "$R_KEY"))." 3 && S_unk_alerted=""
   fi
 
   # relógio da categoria: reinicia só quando a categoria muda (não por não-sei, não por mudança de detalhe)
@@ -310,24 +336,24 @@ check_machine() {
 
   if [ "$cat" != ok ]; then
     if [ "$age" -ge "$BAD_AFTER" ] && [ "$S_alert_cat" != "$cat" ]; then
-      # a partir daqui o aviso é DEVIDO; só a entrega (notify saiu 0) o baixa. Com a internet fora o notify costuma falhar
+      # a partir daqui o aviso é DEVIDO; só a entrega (send() devolve 0: push, segurado até as 7h ou texto idêntico já enviado) o baixa. Com a internet fora o notify costuma falhar
       # junto: o devido sobrevive até depois da volta (ramo abaixo), em vez de virar "nada aconteceu".
       # A janela guardada é a da fase ruim em curso: se a categoria mudou (lento → sem rota), recomeça nela, para a frase e a hora do aviso casarem.
       if [ "$S_owed_cat" != "$cat" ] || ! isnum "$S_owed_start"; then S_owed_start="$S_cat_since"; fi
       S_owed_cat="$cat"
-      if send "Rede $label" "$(bad_msg "$label" "$cat" "$R_KEY" "$S_cat_since")" 4; then
+      if send "$(ttl "$label" "$(cat_title "$cat")")" "$(bad_msg "$label" "$cat" "$R_KEY" "$S_cat_since")" 4; then
         [ -z "$S_alert_start" ] && S_alert_start="$S_cat_since"
         S_alert_cat="$cat"; S_owed_cat=""; S_owed_start=""
       fi
     fi
   elif [ -n "$S_alert_cat" ] && [ "$age" -ge "$NORMAL_AFTER" ]; then
     local from=""; [ -n "$S_alert_start" ] && from=" (ruim das $(dfmt "$S_alert_start" '+%H:%M') às $(dfmt "$S_cat_since" '+%H:%M'))"
-    if send "Rede $label" "Rede do $label normalizada: $(desc_of "$R_KEY")$from." 3; then
+    if send "$(ttl "$label" "normalizada")" "Rede do $label normalizada: $(desc_of "$R_KEY")$from." 3; then
       S_alert_cat=""; S_alert_start=""; S_owed_cat=""; S_owed_start=""     # a janela ruim já foi dita nesta mensagem
     fi
   elif [ -n "$S_owed_cat" ] && [ "$age" -ge "$NORMAL_AFTER" ]; then
     # o aviso de queda nunca chegou ao Athos (canal fora junto com a rede): UMA mensagem depois da volta, com a janela
-    if send "Rede $label" "Rede do $label: ficou $(cat_phrase "$S_owed_cat") das $(dfmt "${S_owed_start:-$S_cat_since}" '+%H:%M') às $(dfmt "$S_cat_since" '+%H:%M') e o aviso não saiu na hora (o canal de aviso também estava fora); já voltou ao normal ($(desc_of "$R_KEY"))." 4; then
+    if send "$(ttl "$label" "queda sem aviso")" "Rede do $label: ficou $(cat_phrase "$S_owed_cat") das $(dfmt "${S_owed_start:-$S_cat_since}" '+%H:%M') às $(dfmt "$S_cat_since" '+%H:%M') e o aviso não saiu na hora (o notify não entregou: canal fora, teto ou título repetido); já voltou ao normal ($(desc_of "$R_KEY"))." 4; then
       S_owed_cat=""; S_owed_start=""
     fi
   fi
@@ -338,7 +364,7 @@ check_machine() {
 # Histórico por máquina (só se acrescenta), uma linha por fato:
 #   epoch<TAB>dia<TAB>dl_mbps<TAB>ul_mbps<TAB>ok<TAB>low(0|1)<TAB>mediana_dl<TAB>mediana_ul   uma medição boa (medianas "-" = sem base)
 #   epoch<TAB>dia<TAB>-<TAB>-<TAB>falhou<TAB>0                                                uma tentativa sem resultado
-#   epoch<TAB>dia<TAB>-<TAB>-<TAB>avisado<TAB>1                                               o notify SAIU 0 para o período baixo em curso
+#   epoch<TAB>dia<TAB>-<TAB>-<TAB>avisado<TAB>1                                               o aviso foi ENTREGUE (send() = 0) para o período baixo em curso
 # Aviso DEVIDO = a última medição boa é baixa e não há "avisado" depois do início desse período baixo (dias baixos seguidos = 1 período).
 # Só a entrega baixa o devido: "tentei avisar e o notify falhou" nunca vira "já avisei".
 quality_notify_pending() { # <maquina> <rotulo> <historico>
@@ -354,7 +380,7 @@ quality_notify_pending() { # <maquina> <rotulo> <historico>
   # medição "baixa" sem números legíveis não vira texto com número inventado
   if ! isnum "$dl" || ! isnum "$ul"; then log "$m: qualidade nao-sei (linha baixa sem numeros legiveis; sem aviso)"; return 0; fi
   tail=""; if isnum "$md" && isnum "$mu"; then tail=" ($md/$mu)"; fi
-  if send "Rede $label" "Teste diário do $label: $dl Mbps de download e $ul de upload, abaixo de ${QUALITY_RATIO_PCT}% da mediana dos últimos 7 dias${tail}." 4; then
+  if send "$(ttl "$label" "teste diário")" "Teste diário do $label: $dl Mbps de download e $ul de upload, abaixo de ${QUALITY_RATIO_PCT}% da mediana dos últimos 7 dias${tail}." 4; then
     # marcador DEPOIS da entrega; se não gravar (disco cheio), o aviso se repete a cada passada até gravar: barulho, nunca silêncio
     printf '%s\t%s\t-\t-\tavisado\t1\n' "$NOW" "$(dfmt "$NOW" '+%Y-%m-%d')" >> "$hist" \
       || log "$m: qualidade: aviso entregue mas nao consegui gravar o marcador (pode se repetir)"

@@ -15,7 +15,7 @@
 		<key>GC_CITY_PATH</key>
 		<string>/Users/athos/gt/.gascity-gastown-hq</string>
 		<key>PATH</key>
-		<string>/usr/sbin:/usr/bin:/bin:/sbin</string>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/athos/.local/bin</string>
 	</dict>
 	<key>StartInterval</key>
 	<integer>120</integer>
