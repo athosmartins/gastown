@@ -12,8 +12,11 @@ PROVA ANTES DE RODAR, tudo sob o perfil do GATE (gate_base_test_sandbox_profile,
 TETO DE MEMÓRIA: macOS não tem cgroup. livre = memory_pressure (% livre) × hw.memsize; teto = min(livre − reserva, teto máximo); workers = min((teto − base) / por-worker, máximo, núcleos − reserva de CPU). Leitura que
   falha ou memória que não cabe um worker = `GTN-CAP: inerte` (o lote não roda; nunca um número padrão). O vigia soma o RSS do GRUPO do pytest a cada 1 s e mata o grupo acima do teto (rc 137). `MemoryMax` e `MemorySwapMax=0`
   são os NOMES de campo que o nightly exige na linha: aqui o teto é só de RSS e o swap do sistema NÃO é limitado (o macOS não limita swap por processo). O pico fica em `GTN-PEAK:` para recalibrar com uma noite real.
+COLETA RÁPIDA (ga-svly3kb.2.4): o pytest recebe `-p gtn_fastcollect` (scripts/mini64/gtn_fastcollect.py, copiado para o scratch como o gtn_stable_ids): sem ele cada worker varre tests/ (~6000 entradas) UMA VEZ POR ARQUIVO do
+  lote antes de o 1º teste rodar, e os 12 lotes de 03/12 e 04/12 não chegaram a rodar teste nenhum em 3600 s. O plugin é só otimização (coleta correta mesmo inerte): se o arquivo faltar o lote SEGUE sem ele e diz
+  `GTN-RUN: AVISO` (não recusa: um lote lento ainda é um lote); a linha `GTN-COLLECT: ativo|inerte: <motivo>` do resumo do pytest diz se a troca valeu.
 CÓDIGOS: o do pytest (0/1 = rodou) · 124 prazo do lote · 137 teto de RSS · 97 NÃO rodou (a linha GTN-ISO/GTN-CAP diz por quê; ps cego 3 s seguidos no meio do lote também) · 143 SIGTERM (a order foi morta).
-AMBIENTE: HZN_WA_REPO (rig do WA: o venv vem dele) · T64_PYTHON · T64_RUN_ROOT (onde nasce o scratch de cada lote; padrão ~/.cache/m64n) · T64_GUARD · T64_PLUGIN · T64_SANDBOX_EXEC · T64_MEMORY_PRESSURE · T64_SYSCTL ·
+AMBIENTE: HZN_WA_REPO (rig do WA: o venv vem dele) · T64_PYTHON · T64_RUN_ROOT (onde nasce o scratch de cada lote; padrão ~/.cache/m64n) · T64_GUARD · T64_PLUGIN · T64_FASTCOLLECT · T64_SANDBOX_EXEC · T64_MEMORY_PRESSURE · T64_SYSCTL ·
   T64_RESERVE_MB (16384) · T64_CEIL_MAX_MB (16384) · T64_BASE_MB (2048) · T64_PERWORKER_MB (1200) · T64_MAX_WORKERS (8) · T64_CPU_RESERVE (4). Base e por-worker vêm do nó (ga-84gkpab); reserva, teto máximo e máximo de
   workers são escolha minha para 64 GB. O macOS conta RSS diferente: recalibrar com GTN-PEAK."""
 import os
@@ -29,6 +32,7 @@ E = os.environ
 HERE = os.path.dirname(os.path.realpath(__file__))
 GUARD = E.get("T64_GUARD") or os.path.join(HERE, "..", "..", "packs", "town-deltas", "assets", "quality-gate-guard.sh")
 PLUGIN = E.get("T64_PLUGIN") or os.path.join(HERE, "..", "gtn_stable_ids.py")
+FASTCOLLECT = E.get("T64_FASTCOLLECT") or os.path.join(HERE, "gtn_fastcollect.py")
 SBX = E.get("T64_SANDBOX_EXEC", "/usr/bin/sandbox-exec")
 KDEF = {"T64_RESERVE_MB": 16384, "T64_CEIL_MAX_MB": 16384, "T64_BASE_MB": 2048, "T64_PERWORKER_MB": 1200, "T64_MAX_WORKERS": 8, "T64_CPU_RESERVE": 4}
 PROBE = """
@@ -227,6 +231,16 @@ def run(tree, pargs, prazo, t0):
         for d in ("home", "tmp", "plugin"):
             os.mkdir(scratch + "/" + d)
         shutil.copy(PLUGIN, scratch + "/plugin/")
+        # vazio (o plugin não existe: stat ENOENT) → o lote segue sem a coleta rápida, com AVISO; falhou/ilegível (o stat não respondeu, ou a cópia falhou) → o mesmo, com o motivo no AVISO. É só otimização: nunca recusa o lote
+        fast = False
+        if seen(FASTCOLLECT) is True:
+            try:
+                shutil.copy(FASTCOLLECT, scratch + "/plugin/gtn_fastcollect.py")   # nome fixo: o `-p gtn_fastcollect` abaixo não depende do nome do arquivo de origem
+                fast = True
+            except OSError as e:
+                say("GTN-RUN: AVISO: nao consegui copiar %s (%s): o lote roda SEM a coleta rapida (varre tests/ a cada arquivo; pode estourar o prazo)" % (FASTCOLLECT, e))
+        else:
+            say("GTN-RUN: AVISO: sem o plugin %s (nao existe ou nao consegui ver): o lote roda SEM a coleta rapida (varre tests/ a cada arquivo; pode estourar o prazo)" % FASTCOLLECT)
         flags = "-cR" if sys.platform == "darwin" else "-R"   # APFS clone: a árvore inteira em instantes
         if sh(["cp", flags, tree + "/.", scratch + "/tree"], timeout=600) is None and sh(["cp", "-R", tree + "/.", scratch + "/tree"], timeout=600) is None:
             stop("GTN-RUN: nao consegui copiar %s para o scratch" % tree)
@@ -247,6 +261,8 @@ def run(tree, pargs, prazo, t0):
         for i in range(len(a) - 1):
             if a[i] == "-n" and a[i + 1] == "auto":
                 a[i + 1] = str(workers)   # o conftest do WA corta `-n auto` em WA_PYTEST_MAX_WORKERS; explícito não depende dele
+        if fast:
+            a += ["-p", "gtn_fastcollect"]   # o xdist repassa o -p aos workers, que são quem coleta (ga-svly3kb.2.4)
         try:
             rc, peak = supervise(["nice", "-n", "10", SBX, "-p", prof, py, "-m", "pytest", "-p", "no:cacheprovider"] + a, env, scratch + "/tree", ceil * 1024, max(10, prazo - (time.time() - t0)))
         except OSError as e:

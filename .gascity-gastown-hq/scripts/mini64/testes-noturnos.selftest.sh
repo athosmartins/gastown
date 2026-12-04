@@ -267,8 +267,8 @@ rm -f "$CITY/.gc/mini64-testes-noturnos.off"; ln -s /nao/existe "$CITY/.gc/mini6
 ck "driver: a chave .off que é um elo solto (o -e diz «não existe», mas o elo ESTÁ lá) também desliga: PULADO, rc 0, o jsonl não ganha linha" eval '[ "$DRC" = 0 ] && has "$T/dout" "PULADO" && [ "$(wc -l < "$J" | tr -d " ")" = "$N0" ]'
 
 # ---- estática: a sintaxe que o mini roda (bash 3.2 do macOS, python 3.9 do Command Line Tools)
-ck "python: os 2 .py parseiam com a gramática 3.9" "$P3" -I -c 'import ast, sys
+ck "python: os 3 .py parseiam com a gramática 3.9" "$P3" -I -c 'import ast, sys
 for f in sys.argv[1:]:
-    ast.parse(open(f, encoding="utf-8").read(), feature_version=(3, 9))' "$RUN" "$CNF"
+    ast.parse(open(f, encoding="utf-8").read(), feature_version=(3, 9))' "$RUN" "$CNF" "$HERE/gtn_fastcollect.py"
 if [ -n "${T64_B32:-}" ]; then for f in "$DRV" "$0"; do ck "bash 3.2.57 -n: $(basename "$f")" test -z "$("$T64_B32" -n "$f" 2>&1)"; done; fi
 echo "── $((n - fails))/$n ok"; [ "$fails" = 0 ]

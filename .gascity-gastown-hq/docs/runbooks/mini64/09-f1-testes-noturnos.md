@@ -2,7 +2,7 @@
 
 ## Contents
 
-• Estado desta entrega · Como funciona · O que cada lote prova · Operação · Aceite e o que medir na 1ª noite · Decisões e limites
+• Estado desta entrega · Coleta rápida: por que os 12 lotes de 03/12 e 04/12 não rodaram (ga-svly3kb.2.4) · Como funciona · O que cada lote prova · Operação · Aceite e o que medir na 1ª noite · Decisões e limites
 
 Programa ga-ke5w2ie, bead ga-ke5w2ie.23 (obra F1 do `09-hetzner.md`). A suíte cheia do WA em lotes, sem rede e com teto de memória, que só rodava no nó Hetzner, passa a rodar no 64 às 02:00 (cron `0 5 * * *`, em UTC) e a order `hetzner-wa-suite-newfail` passa a ler o resultado dela. Bloqueia o cancelamento do Hetzner (16/12); ensaio em 09/12; aceite: 3 noites COMPLETO.
 
@@ -12,6 +12,14 @@ Programa ga-ke5w2ie, bead ga-ke5w2ie.23 (obra F1 do `09-hetzner.md`). A suíte c
 - **NÃO rodado num Mac**: o formato real de `memory_pressure` e `ps`, o `sandbox-exec` de verdade, a velocidade e o pico de memória. Por isso toda dúvida termina INERTE com o motivo no relatório (nunca num número padrão), e a 1ª noite real é a prova que falta.
 - **Não mudou**: `hetzner-nightly-tests.sh` (o selftest dele não está no espelho do nó: alterá-lo seria às cegas). O que era do nó vira ambiente no driver.
 - **Onde vale**: a troca do `exec` das duas orders vale no host que carregar o pack depois do merge (o gate o faz sozinho; quando o pack passa a rodar no 64 é calendário do Mayor). No mini de 16 GiB o lote nasce INERTE por construção (a reserva de 16 GiB não deixa sobrar um worker: `GTN-CAP: inerte memoria-insuficiente`, e-mail ao Mayor toda noite), o nightly do nó deixa de ser disparado por esta order e o `--local` não acha arquivo (nada confirmado, rc 0): sem bateria noturna nem regressão confirmada até o corte. Voltar atrás: «Voltar atrás» abaixo.
+
+## Coleta rápida: por que os 12 lotes de 03/12 e 04/12 não rodaram (ga-svly3kb.2.4)
+
+Nas duas primeiras noites no 64 os 12 lotes estouraram o prazo (rc 124) sem NENHUM teste sair no `.out` e com RAM baixa (`GTN-PEAK: rss_max=1278M`). Não era pytest parado, rede barrada ou o Seatbelt: era a COLETA. O pytest 9 recoleta a pasta-pai de cada arquivo dado na linha de comando (`Session.collect` chama `_collect_one_node(pasta, handle_dupes=False)` no último nível) e, a cada varredura, chama `pytest_ignore_collect` em cada entrada. Um lote tem ~525 arquivos, todos sob `tests/` (~6000 entradas), e cada worker do xdist coleta o lote INTEIRO antes de o 1º teste rodar: ~3 milhões de chamadas por worker. Medido à mão em 04/12 (coleta de 100 arquivos do lote 01: 21 CPU-s antes, 6 depois, os mesmos 1241 testes; o lote 01 inteiro, 525 arquivos: 39 CPU-s com a correção, e sem ela a coleta nem acabou em 16 min de relógio). Com o mini a load 60-90, meus processos de teste (nice 15) recebiam 5-17% de um núcleo; o do driver é `nice -n 10`, que não medi, mas a conta é a mesma: a coleta sem a correção, extrapolada (não medida até o fim) para ≥130 CPU-s por worker × 8 workers a 5-15% de núcleo, passa de 3600 s.
+
+- **Correção**: `scripts/mini64/gtn_fastcollect.py`, carregado pelo driver com `-p gtn_fastcollect`, faz o pytest reaproveitar o cache de coleta para coletor de PASTA (arquivo dado duas vezes continua duplicando). Medido: 12880 → 322 chamadas de `pytest_ignore_collect` na árvore sintética de `gtn-fastcollect.selftest.sh` (a repro travada deste bug); mesmos 1241 testes no lote de 100 arquivos.
+- **Como saber se valeu, de olho no `.out` de cada lote**: a linha `GTN-COLLECT: ativo` no resumo do pytest. `GTN-COLLECT: inerte: <motivo>` (pytest de outra versão) ou `GTN-RUN: AVISO: sem o plugin` quer dizer coleta lenta de novo: o lote roda, mas pode estourar o prazo. Com o pytest atualizado, rode `gtn-fastcollect-unit.selftest.sh` e `gtn-fastcollect.selftest.sh`.
+- **Se o lote ainda estourar mesmo com a coleta rápida**: o gargalo passa a ser CPU disputada (o driver põe `nice -n 10`; `GTN-PEAK` e o ritmo `s por def test_` do relatório dizem o quanto). Aí a conversa é lotes menores ou `nice` menor, medida em cima de uma noite real, não um chute.
 
 ## Como funciona
 
