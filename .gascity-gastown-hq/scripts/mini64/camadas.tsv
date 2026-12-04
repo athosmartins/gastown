@@ -78,6 +78,7 @@ com.gascity.production-	1	guardas de produção
 com.gascity.quality-gate-dispatcher	1	gate
 com.gascity.quorum-convergence-watchdog	1	guarda do motor
 com.gascity.ram-owner-sampler	1	amostrador local
+com.gascity.rc-reconnect	1	crews (religa o Remote Control depois da troca de conta, sem matar a sessão)
 com.gascity.reclaim-cap-escalation-sweep	1	guarda do motor
 com.gascity.reconciler-stall-detector	1	guarda do motor
 com.gascity.refino-gate-dispatcher	1	gate
