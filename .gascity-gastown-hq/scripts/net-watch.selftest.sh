@@ -237,12 +237,17 @@ tick 940
 
 # 8) estado guardado ilegível: nao-sei, nada é alterado
 new_scn; fx_good; tick 0
-chmod 000 "$NETWATCH_STATE_DIR/mini16.state"
-fx_probe mini16 100baseTX active en0
-tick 120
-has "$(LOGF)" 'mini16: nao-sei \(estado guardado ilegivel' && ok "estado ilegivel = nao-sei" || bad "estado ilegivel"
-chmod 644 "$NETWATCH_STATE_DIR/mini16.state"
-grep -q 'key=active|1000baseT|en0' "$NETWATCH_STATE_DIR/mini16.state" && ok "estado ilegivel nao foi sobrescrito" || bad "estado sobrescrito"
+if [ "$(id -u)" = 0 ]; then
+  # root le qualquer arquivo: o chmod 000 nao produz "ilegivel". Pulado e dito (nao passa nem reprova calado); o campo torto abaixo cobre o ramo.
+  echo "skip - 8: chmod 000 nao barra root (id 0): caso pulado; o caso do campo numerico torto abaixo cobre o estado ilegivel"
+else
+  chmod 000 "$NETWATCH_STATE_DIR/mini16.state"
+  fx_probe mini16 100baseTX active en0
+  tick 120
+  has "$(LOGF)" 'mini16: nao-sei \(estado guardado ilegivel' && ok "estado ilegivel = nao-sei" || bad "estado ilegivel"
+  chmod 644 "$NETWATCH_STATE_DIR/mini16.state"
+  grep -q 'key=active|1000baseT|en0' "$NETWATCH_STATE_DIR/mini16.state" && ok "estado ilegivel nao foi sobrescrito" || bad "estado sobrescrito"
+fi
 printf 'reading=x\ncat=ok\ncat_since=abc\n' > "$NETWATCH_STATE_DIR/mini16.state"
 tick 240
 has "$(LOGF)" 'mini16: nao-sei \(estado guardado ilegivel' && ok "campo numerico torto = estado ilegivel" || bad "campo torto"
@@ -487,7 +492,9 @@ s14e() { # rc 11 com CORPO diferente (o titulo saiu ha < 30 min) = NAO entregue:
   c14 "14e: passada a janela do notify, entrega" [ "$(pushed)" = 2 ]
   c14 "14e: dito como enviado" has "$NETWATCH_LOG" 'aviso enviado'
 }
-s14f() { # rc 11 IDENTICO (o mesmo titulo+texto ja saiu ha < 30 min, ex.: o notify saiu mas o prazo estourou) = entregue
+s14f() { # rc 11 IDENTICO (o mesmo titulo+texto ja saiu ha < 30 min) = entregue. So resgata texto byte a byte igual (a "normalizada", por exemplo);
+  # o aviso de queda e o de "sem leitura" levam "ha N min" no corpo, que muda a cada passada: depois de um prazo estourado (rc 124, pode ter
+  # entregue) o texto novo sai como rc 11 NAO idêntico = FALHOU, e o aviso sai de novo ~30 min depois (at-least-once: duplicado, nunca perdido).
   local W="$1" body ttl; new_scn; export NETWATCH_MACHINES=mini16; fx_good; tick 0
   fx_lento; tick 120; tick 720
   body=$(cut -f3 "$FX/pushed.tsv" | head -n1); ttl=$(cut -f2 "$FX/pushed.tsv" | head -n1)
@@ -526,7 +533,135 @@ mut14 rc12-entregue    's/^    12) .*/    12) return 0 ;;/' c
 mut14 rc11-qualquer    's/\*"Deduped (identical push"\*)/*)/' e
 mut14 rc10-nao-entregue 's/^\(    10) .*\)return 0 ;;$/\1return 1 ;;/' d
 mut14 rc11-ident-nao   '/Deduped (identical push/s/return 0/return 1/' f
+
+# ============================================================================================
+# 15) GATE-FIX 3 (ga-25k6vro): o terceiro estado nunca vira "alguem segura" nem "1a vez" nem "sem base".
+#   a-d) o LOCK: mkdir que falha SEM lock existente (aqui: um ARQUIVO no lugar do diretorio do lock; vale como root, ao contrario do chmod)
+#        e lock velho que nao sai = NAO-SEI (exit 3, dito no log e no stderr), nunca o 0 de "lock ativo" que deixava o vigia cego e mudo.
+#   e-f) estado guardado ilegivel: relogio a parte, UM aviso em UNK_AFTER, UM "voltou"; o aviso que nao saiu continua devido.
+#   g)   estado existente e vazio = ilegivel (o st_save nunca grava vazio), nao "1a vez".
+#   h)   awk da mediana que falha = nao-sei (tentativa sem resultado), nao "sem base" com low=0.
+#   i)   texto: cabo sem link sem rota padrao nao diz "rota padrao por nenhuma".
+# Cada cenario roda de novo contra mutantes do script (mut15): todos tem que morrer.
+old_ts() { date -u -v-"$1"M '+%Y%m%d%H%M' 2>/dev/null || date -u -d "$1 minutes ago" '+%Y%m%d%H%M'; }   # <minutos> → AAAAMMDDhhmm (BSD e GNU)
+run15() { NETWATCH_NOW_EPOCH=$((BASE + $1)) bash "$W15" 2>"$T/err15"; RC15=$?; }                           # <segundos-desde-BASE>; rc em RC15, stderr em $T/err15
+s15a() { # lock = ARQUIVO (mkdir falha com EEXIST e nao ha diretorio de lock): nao-sei, exit 3
+  W15="$1"; new_scn; export NETWATCH_MACHINES=mini16; fx_good; mkdir -p "$NETWATCH_STATE_DIR"; : > "$NETWATCH_STATE_DIR/lock"
+  run15 0
+  c14 "15a: lock que nao da para assumir sai 3 (nao o 0 de 'alguem segura')" [ "$RC15" = 3 ]
+  c14 "15a: nao leu nada" [ ! -s "$FX/calls" ]
+  c14 "15a: o log diz nao-sei e o motivo do mkdir" has "$NETWATCH_LOG" 'nao-sei: nao consegui assumir o lock .*mkdir: .*(File exists|exists)'
+  c14 "15a: o log NAO afirma 'lock ativo'" nothas "$NETWATCH_LOG" 'lock ativo'
+  c14 "15a: o stderr do launchd diz a verdade" has "$T/err15" 'net-watch: nao-sei: nao consegui assumir o lock'
+  run15 120
+  c14 "15a: a passada seguinte tambem diz (nao fica calado), sempre 3" [ "$RC15" = 3 ] && [ "$(grep -c 'nao-sei: nao consegui assumir o lock' "$NETWATCH_LOG")" = 2 ]
+}
+s15b() { # lock velho (40 min) que NAO sai (diretorio nao vazio: rmdir falha): nao-sei, com o erro do rmdir, nunca silencio
+  W15="$1"; new_scn; export NETWATCH_MACHINES=mini16; fx_good; mkdir -p "$NETWATCH_STATE_DIR/lock"; : > "$NETWATCH_STATE_DIR/lock/preso"
+  touch -t "$(old_ts 40)" "$NETWATCH_STATE_DIR/lock"
+  run15 0
+  c14 "15b: lock velho que nao sai = exit 3" [ "$RC15" = 3 ]
+  c14 "15b: nao leu nada" [ ! -s "$FX/calls" ]
+  c14 "15b: o log diz o rmdir que falhou (nao fica mudo)" has "$NETWATCH_LOG" 'nao-sei: nao consegui assumir o lock .*rmdir do lock velho'
+  c14 "15b: o stderr tambem" has "$T/err15" 'rmdir do lock velho'
+  c14 "15b: o lock preso continua la (nada foi apagado a forca)" [ -e "$NETWATCH_STATE_DIR/lock/preso" ]
+}
+s15c() { # lock velho (40 min, vazio) = execucao que morreu: retomado, le, e solta ao sair
+  W15="$1"; new_scn; export NETWATCH_MACHINES=mini16; fx_good; mkdir -p "$NETWATCH_STATE_DIR/lock"
+  touch -t "$(old_ts 40)" "$NETWATCH_STATE_DIR/lock"
+  run15 0
+  c14 "15c: lock velho vazio e retomado: exit 0" [ "$RC15" = 0 ]
+  c14 "15c: a passada leu" [ -s "$FX/calls" ]
+  c14 "15c: dito no log" has "$NETWATCH_LOG" 'lock velho .* retomado'
+  c14 "15c: o lock foi solto ao sair" [ ! -d "$NETWATCH_STATE_DIR/lock" ]
+}
+s15d() { # lock RECENTE (diretorio, 1 min): alguem segura de verdade = exit 0 sem ler, 1 linha de log por 5 min
+  W15="$1"; new_scn; export NETWATCH_MACHINES=mini16; fx_good; mkdir -p "$NETWATCH_STATE_DIR/lock"
+  run15 0; local rc1="$RC15"; run15 60
+  c14 "15d: lock recente sai 0 sem ler" [ "$rc1" = 0 ] && [ "$RC15" = 0 ] && [ ! -s "$FX/calls" ]
+  c14 "15d: 'lock ativo' dito uma vez so (nota de 5 min)" [ "$(grep -c 'lock ativo' "$NETWATCH_LOG")" = 1 ]
+  c14 "15d: o lock alheio NAO foi apagado" [ -d "$NETWATCH_STATE_DIR/lock" ]
+}
+bad_state() { printf 'reading=x\ncat=ok\ncat_since=abc\n' > "$NETWATCH_STATE_DIR/mini16.state"; }     # campo numerico torto = ilegivel (vale como root)
+s15e() { # estado ilegivel: 1 aviso aos 30 min (UNK_AFTER), nenhum repetido, 1 "voltou" quando conserta
+  W15="$1"; new_scn; export NETWATCH_MACHINES=mini16; fx_good; mkdir -p "$NETWATCH_STATE_DIR"; bad_state
+  run15 0; run15 1799
+  c14 "15e: antes de 30 min nao avisa" [ "$(pushed)" = 0 ]
+  c14 "15e: ilegivel nao le a maquina" [ ! -s "$FX/calls" ]
+  run15 1800; run15 1920; run15 2040
+  c14 "15e: aos 30 min UM aviso (e nao repete)" [ "$(pushed)" = 1 ] && has "$FX/pushed.tsv" 'estado do vigia está ilegível há 30 min'
+  rm -f "$NETWATCH_STATE_DIR/mini16.state"; run15 2160
+  c14 "15e: estado refeito: UM 'voltou' (2 pushes no total)" [ "$(pushed)" = 2 ] && has "$FX/pushed.tsv" 'voltou a ser legível'
+  c14 "15e: o relogio da cegueira foi apagado" [ ! -e "$NETWATCH_STATE_DIR/mini16.blind" ]
+  run15 2280
+  c14 "15e: depois do 'voltou' nada mais sai" [ "$(pushed)" = 2 ]
+}
+s15f() { # o aviso de estado ilegivel que o notify nao entregou continua devido (nao vira "ja avisei"), e o "voltou" tambem
+  W15="$1"; new_scn; export NETWATCH_MACHINES=mini16; fx_good; mkdir -p "$NETWATCH_STATE_DIR"; bad_state
+  : > "$FX/notify.fail"; run15 0; run15 1800; run15 1920
+  c14 "15f: notify fora: nada empurrado, dito como FALHOU" [ "$(pushed)" = 0 ] && has "$NETWATCH_LOG" 'aviso FALHOU .*estado ilegivel'
+  rm -f "$FX/notify.fail"; run15 2040
+  c14 "15f: notify de volta: o aviso devido sai" [ "$(pushed)" = 1 ] && has "$FX/pushed.tsv" 'ilegível há'
+}
+s15g() { # estado EXISTENTE e vazio (truncado): ilegivel, nunca "1a vez" (que apagaria relogios, alert_cat e owed em silencio)
+  W15="$1"; new_scn; export NETWATCH_MACHINES=mini16; fx_good; mkdir -p "$NETWATCH_STATE_DIR"; : > "$NETWATCH_STATE_DIR/mini16.state"
+  run15 0
+  c14 "15g: estado vazio = nao-sei no log" has "$NETWATCH_LOG" 'mini16: nao-sei \(estado guardado ilegivel'
+  c14 "15g: nao leu e nao sobrescreveu" [ ! -s "$FX/calls" ] && [ ! -s "$NETWATCH_STATE_DIR/mini16.state" ]
+  c14 "15g: nao logou 'inicio' (a 1a vez)" nothas "$NETWATCH_LOG" 'inicio \['
+}
+s15h() { # awk da mediana falha: nao-sei, a medicao nao e gravada como "ok/sem base"; a tentativa conta e a seguinte refaz
+  W15="$1"; new_scn; export NETWATCH_MACHINES=mini16; fx_good; mkdir -p "$NETWATCH_STATE_DIR"; export NETWATCH_QUALITY_AFTER=0630
+  q_seed mini16 1 430 450; q_seed mini16 2 440 460; q_seed mini16 3 420 440
+  fx_quality mini16 400000000 410000000
+  local h="$NETWATCH_STATE_DIR/quality-mini16.tsv" okn
+  PATH="$T/fakebin:$PATH" NETWATCH_NOW_EPOCH=$BASE bash "$W15" 2>"$T/err15"; RC15=$?
+  okn=$(awk -F'\t' '$5=="ok"{n++} END{print n+0}' "$h")
+  c14 "15h: awk da mediana falhou: nao-sei no log" has "$NETWATCH_LOG" 'mini16: qualidade nao-sei \(nao consegui calcular a mediana'
+  c14 "15h: NAO vira 'sem base'" nothas "$NETWATCH_LOG" 'sem base'
+  c14 "15h: nenhuma medicao 'ok' nova foi gravada (nada de low=0 que zera o 'avisado')" [ "$okn" = 3 ]
+  c14 "15h: conta como tentativa sem resultado" [ "$(awk -F'\t' '$5=="falhou"{n++} END{print n+0}' "$h")" = 1 ]
+  c14 "15h: sem aviso" [ "$(pushed)" = 0 ]
+  NETWATCH_NOW_EPOCH=$((BASE + 120)) bash "$W15" 2>"$T/err15"
+  c14 "15h: com o awk de volta a passada seguinte mede e julga" has "$NETWATCH_LOG" 'mini16: qualidade dl=400 ul=410 .*mediana 7d: dl 430'
+  export NETWATCH_QUALITY_AFTER=2359
+}
+s15i() { # cabo sem link e sem rota padrao: o texto nao diz "rota padrao por nenhuma"
+  W15="$1"; new_scn; export NETWATCH_MACHINES=mini16; fx_good; run15 0
+  fx_probe mini16 none inactive nenhuma; run15 120; run15 800
+  c14 "15i: texto: cabo sem link e sem rota padrao" has "$FX/pushed.tsv" 'cabo sem link \(en0 inativo\) e sem rota padrão desde'
+  c14 "15i: nao diz 'rota padrão por nenhuma'" nothas "$FX/pushed.tsv" 'por nenhuma'
+}
+mkdir -p "$T/fakebin"
+cat > "$T/fakebin/awk" <<EOF
+#!/bin/bash
+# awk que falha so na conta da mediana (a unica chamada com -v minn=...); o resto e o awk de verdade
+for a in "\$@"; do case "\$a" in minn=*) echo "awk: falha simulada" >&2; exit 2;; esac; done
+exec "$(command -v awk)" "\$@"
+EOF
+chmod +x "$T/fakebin/awk"
+mut15() { # <nome> <expressao-sed> <cenarios...>
+  local n="$1" ex="$2" sc; shift 2
+  sed -e "$ex" "$W" > "$T/mut15-$n.sh"
+  if cmp -s "$W" "$T/mut15-$n.sh"; then bad "mutante $n: o sed nao mudou o script (padrao velho)"; return; fi
+  V14=0; F14=0
+  for sc in "$@"; do "s15$sc" "$T/mut15-$n.sh"; done
+  local killed=$F14; V14=1; F14=0
+  [ "$killed" -gt 0 ] && ok "mutante $n morto ($killed asserts reprovaram)" || bad "mutante $n SOBREVIVEU"
+}
+V14=1; F14=0
+for sc in a b c d e f g h i; do "s15$sc" "$W"; done
+[ "$F14" = 0 ] || FAIL=1
+mut15 mkdir-falhou-vira-ativo 's/^  if \[ -d "\$LOCK" \]; then$/  if true; then/'                      a
+mut15 lock-preso-sai-0        's/|| lock_blind "nao consegui assumir o lock \$LOCK (\$LOCK_WHY)"/|| exit 0/'   a b
+mut15 nao-retoma-lock-velho   's/if LOCK_ERR=\$(rmdir "\$LOCK" 2>&1); then LOCK_TOOK=1;/if false; then LOCK_TOOK=1;/' c
+mut15 sem-aviso-de-cegueira   's/^    blind_tick "\$m" "\$label"$/    :/'                                           e f
+mut15 alerted-na-falha        '/"estado ilegivel")"/s/if send /if ! send /'                                          e f
+mut15 vazio-e-1a-vez          's/^  \[ -s "\$f" \] || return 2$/  [ -s "$f" ] || return 1/'                          g
+mut15 base-falhou-vira-sem-base 's/ || base="nao-sei"/ || :/'                                                         h
+mut15 texto-por-nenhuma       's/if \[ "\$rif" = nenhuma \]; then echo "Rede do \$label: cabo sem link/if false; then echo "Rede do $label: cabo sem link/' i
 unset NETWATCH_MACHINES
+export NETWATCH_QUALITY_AFTER=2359
 
 echo
 [ "$FAIL" = 0 ] && echo "net-watch.selftest: TUDO OK" || echo "net-watch.selftest: FALHOU"

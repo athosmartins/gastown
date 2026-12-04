@@ -21,6 +21,10 @@
 #      Queda de rede: o devido fica no estado guardado (owed_*); se a internet fora derrubou o canal
 #      junto, sai UMA mensagem depois da volta dizendo a janela ("o aviso não saiu na hora").
 #
+# Saída: 0 = passada feita (ou outra execução segura o lock: nada a fazer) · 1 = configuração torta (nada rodou) · 3 = NÃO-SEI: não deu para
+# assumir o lock (EACCES/ENOSPC/EROFS/ENOTDIR no diretório de estado, lock velho que não sai); a passada não leu nada, o log e o stderr do
+# launchd dizem isso (nunca o 0 de "alguém segura", que deixava o vigia cego e mudo para sempre).
+#
 # TRÊS ESTADOS: tem / não-tem / não-sei. Uma leitura que falha (ssh caiu, ifconfig ilegível) grava
 # "nao-sei" e NUNCA vira "ok" nem "caiu": o estado bom guardado fica intacto e o relógio dos 10 min
 # não é reiniciado por causa dela. Estado guardado ilegível: só registra "nao-sei" no log e não mexe em nada.
@@ -66,22 +70,50 @@ mlabel() { case "$1" in mini64) echo "mini 64";; mini16) echo "mini 16";; *) ech
 isnum() { case "$1" in ""|*[!0-9]*) return 1;; esac; return 0; }
 oneline() { printf '%s' "$1" | tr '\n\r\t' '   ' | tr -cd '[:print:]' | cut -c1-120; }
 
-# instância única (mkdir é atômico). Lock velho (> 15 min = uma execução que morreu) é retomado.
+# instância única (mkdir é atômico). TRÊS estados, e cada um diz a verdade (gate-fix 3, ga-25k6vro):
+#   mkdir ok → somos o dono · mkdir falhou e o lock EXISTE (diretório) → outro segura: recente = sai 0 sem ler; > 15 min = morreu e é retomado ·
+#   mkdir falhou e NÃO há diretório de lock (EACCES/ENOSPC/EROFS/ENOTDIR: nem deu para tentar), ou lock velho que não sai → NÃO-SEI: sai 3,
+#   dito no log e no stderr. O 0 de "tem alguém segurando" só vale quando o diretório do lock existe e é recente.
+# A volta é a mesma até 3 vezes: cada volta relê a verdade (o lock pode ter sido solto ou retomado por outro entre uma chamada e outra).
+# A retomada do lock velho (rmdir + mkdir) não é atômica entre DOIS tomadores simultâneos (os dois podem ganhar): sob launchd não há sobreposição.
 LOCK="$STATE_DIR/lock"
-if ! mkdir "$LOCK" 2>/dev/null; then
-  # vazio → lock recente: sai sem trabalhar; falhou → igual (inerte: nunca rouba lock que não deu para medir)
-  if [ -n "$(find "$LOCK" -maxdepth 0 -mmin +15 2>/dev/null)" ]; then
-    rmdir "$LOCK" 2>/dev/null; mkdir "$LOCK" 2>/dev/null || exit 0
-  else
-    NOTE="$STATE_DIR/lock-noted"
-    # vazio/falhou → sem nota recente: registra (é só uma linha de log, no máx. 1x a cada 5 min)
-    if [ -z "$(find "$NOTE" -maxdepth 0 -mmin -5 2>/dev/null)" ]; then
-      log "lock ativo: outra execucao em andamento (ou morta ha < 15 min); esta saiu sem ler"
-      : > "$NOTE" 2>/dev/null
+lock_blind() { # <motivo>
+  log "nao-sei: $1; esta passada nao leu nada e o vigia fica cego ate isto ser consertado"
+  echo "net-watch: nao-sei: $1" >&2
+  exit 3
+}
+# lock_age → 0 velho (> 15 min) | 1 recente | 2 não deu para medir (motivo em LOCK_AGE_ERR)
+lock_age() {
+  local o rc
+  o=$(find "$LOCK" -maxdepth 0 -mmin +15 2>&1); rc=$?
+  if [ "$rc" -ne 0 ]; then LOCK_AGE_ERR="$o"; return 2; fi
+  [ -n "$o" ]
+}
+LOCK_TRY=0; LOCK_WHY=""; LOCK_TOOK=0; LOCK_AGE_ERR=""
+while :; do
+  LOCK_TRY=$((LOCK_TRY + 1))
+  if LOCK_ERR=$(mkdir "$LOCK" 2>&1); then break; fi
+  LOCK_WHY="mkdir: $(oneline "$LOCK_ERR")"
+  if [ -d "$LOCK" ]; then
+    lock_age; LOCK_AGE_RC=$?
+    if [ "$LOCK_AGE_RC" -eq 1 ]; then
+      # recente → alguém segura: sai sem trabalhar. A nota limita o log a 1 linha a cada 5 min (find vazio ou falho → registra: é só uma linha)
+      NOTE="$STATE_DIR/lock-noted"
+      if [ -z "$(find "$NOTE" -maxdepth 0 -mmin -5 2>/dev/null)" ]; then
+        log "lock ativo: outra execucao em andamento (ou morta ha < 15 min); esta saiu sem ler"
+        { : > "$NOTE"; } 2>/dev/null
+      fi
+      exit 0
+    elif [ "$LOCK_AGE_RC" -eq 0 ]; then
+      # morto há > 15 min: remove; quem decide se somos o dono é o mkdir da volta seguinte
+      if LOCK_ERR=$(rmdir "$LOCK" 2>&1); then LOCK_TOOK=1; else LOCK_WHY="rmdir do lock velho: $(oneline "$LOCK_ERR")"; fi
+    else
+      LOCK_WHY="idade do lock: $(oneline "$LOCK_AGE_ERR")"
     fi
-    exit 0
   fi
-fi
+  [ "$LOCK_TRY" -lt 3 ] || lock_blind "nao consegui assumir o lock $LOCK ($LOCK_WHY)"
+done
+[ "$LOCK_TOOK" = 1 ] && log "lock velho (> 15 min: execucao que morreu) retomado"
 trap 'rmdir "$LOCK" 2>/dev/null' EXIT
 
 # ---------------------------------------------------------------- execução com prazo
@@ -227,14 +259,15 @@ S_reading=""; S_key=""; S_cat=""; S_cat_since=""; S_alert_cat=""; S_alert_start=
 # owed_*: o aviso de queda JÁ era devido (o estado ruim passou de BAD_AFTER) e o notify não conseguiu entregar. Fica até
 # alguém avisar o Athos (o aviso de queda, ou o de "normalizada", ou o de recuperação): falha em avisar não é "não era para avisar".
 S_owed_cat=""; S_owed_start=""
-# st_load <maquina> → 0 lido | 1 vazio/ausente (1ª vez) | 2 existe e não deu para ler (não mexe em nada)
+# st_load <maquina> → 0 lido | 1 ausente (1ª vez) | 2 existe e não deu para ler, ou está vazio/truncado (não mexe em nada)
 st_load() {
   local f="$STATE_DIR/$1.state" k v
   S_reading=""; S_key=""; S_cat=""; S_cat_since=""; S_alert_cat=""; S_alert_start=""; S_unk_since=""; S_unk_alerted=""
   S_owed_cat=""; S_owed_start=""
   [ -e "$f" ] || return 1
   { [ -r "$f" ] && [ -w "$f" ]; } || return 2
-  [ -s "$f" ] || return 1
+  # existe e está vazio: o st_save nunca grava arquivo vazio (tmp + mv), então isto é estado corrompido/truncado, não "1ª vez": não-sei
+  [ -s "$f" ] || return 2
   while IFS='=' read -r k v; do
     case "$k" in
       reading|key|cat|cat_since|alert_cat|alert_start|unk_since|unk_alerted|owed_cat|owed_start) printf -v "S_$k" '%s' "$v" ;;
@@ -262,7 +295,8 @@ bad_msg() { # <label> <cat> <chave> <desde-epoch>
   hm=$(dfmt "$since" '+%H:%M'); mins=$(( (NOW - since) / 60 ))
   case "$cat" in
     lento)   echo "Rede do $label: o cabo ($WIRED_IF) negociou só $(speed_of "$media") Mbps ($media) desde $hm (há $mins min); o normal é 1000. Conferir cabo/porta do roteador." ;;
-    inativo) echo "Rede do $label: cabo sem link ($WIRED_IF inativo) desde $hm (há $mins min); rota padrão por $rif. Conferir cabo/porta do roteador." ;;
+    inativo) if [ "$rif" = nenhuma ]; then echo "Rede do $label: cabo sem link ($WIRED_IF inativo) e sem rota padrão desde $hm (há $mins min). Conferir cabo/porta do roteador."
+             else echo "Rede do $label: cabo sem link ($WIRED_IF inativo) desde $hm (há $mins min); rota padrão por $rif. Conferir cabo/porta do roteador."; fi ;;
     wifi)    echo "Rede do $label: saindo pelo Wi-Fi ($rif) em vez do cabo ($WIRED_IF) desde $hm (há $mins min)." ;;
     semrota) echo "Rede do $label: sem rota padrão (sem internet) desde $hm (há $mins min)." ;;
     *)       echo "Rede do $label: estado $cat desde $hm (há $mins min)." ;;
@@ -279,6 +313,36 @@ cat_phrase() { # <cat> → o que ficou, em uma frase (aviso depois da volta)
   esac
 }
 
+# Estado guardado ilegível (st_load rc 2) deixa a máquina SEM leitura e SEM aviso, e nada o conserta sozinho. O relógio dessa cegueira mora num
+# arquivo À PARTE ($m.blind: since + alerted), porque o estado está ilegível. Há UNK_AFTER (30 min) → UM aviso; leitura de volta → UM aviso de
+# "voltou". Se o relógio não puder ser lido ou gravado, o log diz a cada passada e o aviso pode atrasar (o relógio recomeça); só a ENTREGA marca alerted=1.
+blind_tick() { # <maquina> <rotulo>
+  local m="$1" label="$2" f="$STATE_DIR/$1.blind" since="" alerted="" k v
+  if [ -e "$f" ]; then
+    # vazio → relógio começa agora; falhou (sem leitura) → dito no log e o relógio recomeça (o aviso atrasa; a falha fica visível a cada passada)
+    while IFS='=' read -r k v; do case "$k" in since) since="$v";; alerted) alerted="$v";; esac; done < "$f" || log "$m: nao consegui ler o relogio do estado ilegivel ($f)"
+  fi
+  isnum "$since" || since="$NOW"
+  if [ "$alerted" != 1 ] && [ $((NOW - since)) -ge "$UNK_AFTER" ]; then
+    if send "$(ttl "$label" "estado ilegivel")" "Rede do $label: o arquivo de estado do vigia está ilegível há $(( (NOW - since) / 60 )) min; sem ele o vigia não lê nem avisa essa máquina. Apagar $STATE_DIR/$m.state (é refeito sozinho) ou chamar o Mayor." 4; then
+      alerted=1
+    fi
+  fi
+  { printf 'since=%s\nalerted=%s\n' "$since" "${alerted:-0}"; } > "$f.tmp" && mv -f "$f.tmp" "$f" || log "$m: nao consegui gravar o relogio do estado ilegivel ($f)"
+}
+blind_clear() { # <maquina> <rotulo>: o estado voltou a ser legível (ou nunca esteve ilegível)
+  local m="$1" label="$2" f="$STATE_DIR/$1.blind" alerted=""
+  [ -e "$f" ] || return 0
+  # vazio (sem a linha alerted=) → nada foi avisado: só apaga o relógio; falhou (sed sem leitura) → dito no log e o relógio fica para a próxima passada
+  alerted=$(sed -n 's/^alerted=//p' "$f") || { log "$m: nao consegui ler o relogio do estado ilegivel ($f)"; return 0; }
+  alerted=${alerted%%$'\n'*}
+  if [ "$alerted" = 1 ]; then
+    # o "voltou" é devido: só some o relógio quando ele sai (senão a próxima passada tenta de novo)
+    send "$(ttl "$label" "estado voltou")" "Rede do $label: o estado do vigia voltou a ser legível; a leitura desta máquina foi retomada." 3 || return 0
+  fi
+  rm -f "$f" && log "$m: estado guardado legivel de novo" || log "$m: nao consegui apagar o relogio do estado ilegivel ($f)"
+}
+
 # ---------------------------------------------------------------- uma máquina
 check_machine() {
   local m="$1" label lrc cat age
@@ -287,8 +351,10 @@ check_machine() {
   st_load "$m"; lrc=$?
   if [ "$lrc" -eq 2 ]; then
     log "$m: nao-sei (estado guardado ilegivel; esta leitura nao altera nada)"
+    blind_tick "$m" "$label"
     return 0
   fi
+  blind_clear "$m" "$label"
 
   run_op "$m" probe "$PROBE_SECS"
   if [ "$RB_RC" -ne 0 ]; then
@@ -420,16 +486,23 @@ quality_machine() {
   fi
 
   # mediana dos últimos 7 dias (só medições boas, não marcadas como baixas, e não a de hoje)
-  # vazio/"sem-base" (menos de QUALITY_MIN_SAMPLES medições boas em 7 dias) → não julga e nunca avisa; falhou (awk) → saída vazia → também não julga
+  # vazio/"sem-base" (menos de QUALITY_MIN_SAMPLES medições boas em 7 dias) → grava low=0 sem base e nunca avisa; falhou (awk) → não-sei: descarta a medição (abaixo)
   base=$(awk -F'\t' -v now="$NOW" -v day="$day" -v minn="$QUALITY_MIN_SAMPLES" '
     function med(a, n,   i, j, t) {
       for (i = 1; i < n; i++) for (j = i + 1; j <= n; j++) if (a[j] < a[i]) { t = a[i]; a[i] = a[j]; a[j] = t }
       return (n % 2) ? a[(n + 1) / 2] : (a[n / 2] + a[n / 2 + 1]) / 2
     }
     $5 == "ok" && $6 == 0 && $2 != day && $1 >= now - 604800 { n++; d[n] = $3; u[n] = $4 }
-    END { if (n < minn) { print "sem-base"; exit } printf "%.0f %.0f\n", med(d, n), med(u, n) }' "$hist")
+    END { if (n < minn) { print "sem-base"; exit } printf "%.0f %.0f\n", med(d, n), med(u, n) }' "$hist") && [ -n "$base" ] || base="nao-sei"
+  # falhou/saída vazia (o awk SEMPRE imprime "sem-base" ou "<dl> <ul>") → NÃO-SEI: não vira "sem base" (que grava low=0 e zera o marcador "avisado" do
+  # período baixo). Conta como tentativa sem resultado (no máx. QUALITY_TRIES por dia) e diz no log; nada é julgado nem avisado.
+  if [ "$base" = "nao-sei" ]; then
+    printf '%s\t%s\t-\t-\tfalhou\t0\n' "$NOW" "$day" >> "$hist" || log "$m: qualidade nao-sei (nao consegui gravar o historico)"
+    log "$m: qualidade nao-sei (nao consegui calcular a mediana de 7 dias; medicao dl=$dlm ul=$ulm descartada, tentativa $((n_fail + 1))/$QUALITY_TRIES)"
+    return 0
+  fi
   low=0
-  if [ "$base" = "sem-base" ] || [ -z "$base" ]; then
+  if [ "$base" = "sem-base" ]; then
     mdl=""; mul=""
   else
     mdl=${base% *}; mul=${base#* }
