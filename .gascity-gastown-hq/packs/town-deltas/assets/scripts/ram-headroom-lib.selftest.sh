@@ -23,10 +23,10 @@ avail() { run 'ram_avail_mb; echo " rc=$?"' "$@"; }
 eq "sourcing prints nothing and reads nothing" "" "$(run ':')"
 # the floors: 2048 to START memory-hungry work, 1024 = the biggest job the mini may run; junk, 0, 08 and 10+ digits fall back to the default
 fl() { run 'echo "$RAM_NEW_WORK_MIN_MB/$RAM_JOB_MAX_MB"' "$@"; }
-eq "default floors"                      "2048/1024" "$(fl X=1)"
-eq "junk floors fall back"               "2048/1024" "$(fl RAM_NEW_WORK_MIN_MB=junk RAM_JOB_MAX_MB=)"
-eq "a floor of 0 or 08 is the default"   "2048/1024" "$(fl RAM_NEW_WORK_MIN_MB=0 RAM_JOB_MAX_MB=08)"
-eq "10 digits fall back"                 "2048/1024" "$(fl RAM_NEW_WORK_MIN_MB=1234567890 RAM_JOB_MAX_MB=1234567890)"
+eq "default floors"                      "8192/16384" "$(fl X=1)"
+eq "junk floors fall back"               "8192/16384" "$(fl RAM_NEW_WORK_MIN_MB=junk RAM_JOB_MAX_MB=)"
+eq "a floor of 0 or 08 is the default"   "8192/16384" "$(fl RAM_NEW_WORK_MIN_MB=0 RAM_JOB_MAX_MB=08)"
+eq "10 digits fall back"                 "8192/16384" "$(fl RAM_NEW_WORK_MIN_MB=1234567890 RAM_JOB_MAX_MB=1234567890)"
 # the one comparison: ok | low | unknown, and `[` that could not compare is never "plenty"
 sto() { run "ram_state_of $1 $2"; }
 eq "plenty is ok"                        ok      "$(sto 8000 2048)"

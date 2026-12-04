@@ -14,6 +14,8 @@ bad() { FAIL=$((FAIL+1)); echo "FAIL: $*"; }
 mkdir -p "$W/bin" "$W/fake" "$W/city/.gc/logs"
 export GC_CITY_PATH="$W/city" HEAVY_GUARD_LOG="$W/city/.gc/logs/heavy-guard.log" FAKE="$W/fake" RAN="$W/ran"
 unset RAM_AVAIL_OVERRIDE_MB RAM_HEADROOM_ENABLED RAM_NEW_WORK_MIN_MB RAM_JOB_MAX_MB HEAVY_GUARD_RAM_LIB
+# Casos derivados com os pisos do mini de 16 GB; desde ga-ke5w2ie.18 o padrão é o do 64 (8192/16384), então o teste fixa os números que usa.
+export RAM_NEW_WORK_MIN_MB=2048 RAM_JOB_MAX_MB=1024
 # fakes: uname + the macOS memory readers (strict: an unmodelled sysctl key fails), and interpreters that only record that they ran
 printf '%s\n' '#!/bin/sh' 'cat "$FAKE/uname"' > "$W/bin/uname"
 printf '%s\n' '#!/bin/sh' 'if [ "$*" = "-n hw.memsize" ]; then echo 17179869184; else exit 2; fi' > "$W/bin/sysctl"

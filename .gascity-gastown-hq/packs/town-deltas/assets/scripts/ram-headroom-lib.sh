@@ -12,10 +12,11 @@
 # heavy-guard.sh (a RAM-hungry step on the mini) and the Pilot (a new local session) both ask this lib; what is refused goes to the Hetzner node.
 #
 # THE FLOORS (MB):
-#   RAM_NEW_WORK_MIN_MB  2048  the free RAM below which the mini STARTS nothing memory-hungry: heavy-guard.sh refuses a python/node/duckdb
+#   RAM_NEW_WORK_MIN_MB  8192  the free RAM below which the mini STARTS nothing memory-hungry: heavy-guard.sh refuses a python/node/duckdb
 #                              step (rc 75), the Pilot opens no new local session. A step that DECLARES its size (--ram-mb N) needs floor + N.
-#   RAM_JOB_MAX_MB       1024  the biggest job the mini runs: a step that declares this much or more goes to the node whatever the free RAM
-#                              (a build/backfill > 1 GB is what turned into permanent swapfiles).
+#   RAM_JOB_MAX_MB      16384  the biggest job the mini runs: a step that declares this much or more is refused whatever the free RAM
+#                              (on the 16 GB mini, until 02/12, it was 1024 with 2048 free: a build/backfill > 1 GB turned into permanent
+#                              swapfiles; the 64 GB mini measured 83% free and swap 0 on 04/12, ga-ke5w2ie.18).
 #   First estimates, tunable from the free_pct history of ram-owner-samples.jsonl; junk, empty, 0, 08 or 10+ digits = the default.
 #
 # THREE STATES, never two: ram_state_of prints ok | low | unknown. unknown = no reading, a floor that is not a number, or one `[` could
@@ -25,12 +26,12 @@
 #
 # SEAMS. RAM_AVAIL_OVERRIDE_MB pins the reading in selftests (a number = that many MB, any other non-empty value = unreadable); RAM_HEADROOM_ENABLED=0 makes every state ok (kill switch; never in prod).
 
-RAM_NEW_WORK_MIN_MB="${RAM_NEW_WORK_MIN_MB:-2048}"
-RAM_JOB_MAX_MB="${RAM_JOB_MAX_MB:-1024}"
-case "$RAM_NEW_WORK_MIN_MB" in ''|0*|*[!0-9]*) RAM_NEW_WORK_MIN_MB=2048 ;; esac
-case "$RAM_JOB_MAX_MB" in ''|0*|*[!0-9]*) RAM_JOB_MAX_MB=1024 ;; esac
-[ "${#RAM_NEW_WORK_MIN_MB}" -le 9 ] || RAM_NEW_WORK_MIN_MB=2048
-[ "${#RAM_JOB_MAX_MB}" -le 9 ] || RAM_JOB_MAX_MB=1024
+RAM_NEW_WORK_MIN_MB="${RAM_NEW_WORK_MIN_MB:-8192}"
+RAM_JOB_MAX_MB="${RAM_JOB_MAX_MB:-16384}"
+case "$RAM_NEW_WORK_MIN_MB" in ''|0*|*[!0-9]*) RAM_NEW_WORK_MIN_MB=8192 ;; esac
+case "$RAM_JOB_MAX_MB" in ''|0*|*[!0-9]*) RAM_JOB_MAX_MB=16384 ;; esac
+[ "${#RAM_NEW_WORK_MIN_MB}" -le 9 ] || RAM_NEW_WORK_MIN_MB=8192
+[ "${#RAM_JOB_MAX_MB}" -le 9 ] || RAM_JOB_MAX_MB=16384
 
 # ram_host_kind — prints darwin | other | unknown.
 ram_host_kind() {

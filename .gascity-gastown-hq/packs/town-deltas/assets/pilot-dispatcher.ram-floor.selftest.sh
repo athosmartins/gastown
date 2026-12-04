@@ -9,6 +9,8 @@
 #   gravada uma vez, sem sobrescrever a de uma só-nó do disco); senão pausa a varredura e sai com "memory floor" (a tabela do reconciler arquiva qualquer texto com a palavra ram como pressão de RAM); shadow só loga; ok é calado.
 #   (3) a ordem no dispatcher. COMO RODA: awk extrai verbatim, a lib é a REAL, uname/sysctl/memory_pressure são fakes no PATH de sandbox. Variáveis: PILOT_DISPATCHER_PATH
 set -uo pipefail
+# Casos derivados com o piso do mini de 16 GB; o padrão agora é o do 64 (ga-ke5w2ie.18), então o teste fixa o número que usa.
+export RAM_NEW_WORK_MIN_MB=2048 RAM_JOB_MAX_MB=1024
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DISPATCHER="${PILOT_DISPATCHER_PATH:-$SELF_DIR/pilot-dispatcher.sh}"
 PASS=0; FAIL=0
@@ -73,7 +75,8 @@ rd $ON $LOW PILOT_RAM_LIB="$WORK/bad-lib.sh"; rexpect "biblioteca com erro de si
 printf '%s\n' 'RAM_NEW_WORK_MIN_MB=2048' 'ram_host_kind() { printf darwin; }' 'ram_avail_mb() { printf 1; }' 'ram_state_of() { printf banana; }' > "$WORK/junk-lib.sh"
 rd $ON PILOT_RAM_LIB="$WORK/junk-lib.sh"; rexpect "uma lib que responde lixo vira unknown, não um estado inventado" 1 unknown
 printf '%s\n' 'ram_host_kind() { printf darwin; }' 'ram_avail_mb() { printf 1; }' 'ram_state_of() { printf low; }' > "$WORK/nofloor-lib.sh"
-rd $ON PILOT_RAM_LIB="$WORK/nofloor-lib.sh"; rexpect "uma lib sem o piso (mais velha que o leitor): unknown, e o set -u não mata a varredura" 1 unknown
+unset RAM_NEW_WORK_MIN_MB RAM_JOB_MAX_MB; rd $ON PILOT_RAM_LIB="$WORK/nofloor-lib.sh"; rexpect "uma lib sem o piso (mais velha que o leitor): unknown, e o set -u não mata a varredura" 1 unknown
+export RAM_NEW_WORK_MIN_MB=2048 RAM_JOB_MAX_MB=1024
 for miss in ram_host_kind ram_avail_mb ram_state_of; do
   printf '%s\n' 'ram_host_kind() { printf darwin; }' 'ram_avail_mb() { printf 1; }' 'ram_state_of() { printf low; }' | grep -v "^$miss" > "$WORK/part-lib.sh"
   rd $ON PILOT_RAM_LIB="$WORK/part-lib.sh"; rexpect "biblioteca sem $miss: unknown" 1 unknown; case "$R_DETAIL" in "library unreadable"*) ok ;; *) bad "sem $miss o detalhe deve dizer que a biblioteca não carrega: '$R_DETAIL'" ;; esac

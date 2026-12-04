@@ -343,7 +343,7 @@ hg_log() {
   printf '%s heavy-guard: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$HG_LOG" 2>/dev/null || true
 }
 
-HG_RAM_WHERE="Run it on the Hetzner node, not here: hand it to the node pool as a bead (dog-remote / wa-worker-remote, docs/runbooks/hetzner-wa-node.md), or scripts/mbp-run.sh --repo <wa|ps|hq> --dir <worktree> -- <test args> for a test run. Do NOT run it on this machine by another route; if it cannot go to the node, tell the Mayor."
+HG_RAM_WHERE="Do NOT run it on this machine by another route: wait for free RAM and retry, or make the step smaller; if it cannot fit, tell the Mayor (the Hetzner node is being retired, ga-svly3kb.2)."
 HG_RAM_WHY="19/11 batch jobs and the sum of sessions made the mini grow permanent 1 GB swapfiles in /System/Volumes/VM, which macOS gives back only at reboot (~1 GB/h of disk)"
 
 # hg_ram_gate — the decision of the RAM class (see "RAM CLASS"): returns 0 to go on, or exits 75 (RAM short / job too big) or 76 (cannot tell). Reads $what and $ram_mb (0 = nothing declared).
