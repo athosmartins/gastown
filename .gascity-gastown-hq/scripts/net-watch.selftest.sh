@@ -313,6 +313,95 @@ echo 255 > "$FX/mini16.probe.rc"; fx_quality mini64 100000000 100000000
 tick 0
 ! grep -q mini16 "$FX/quality.calls" 2>/dev/null && ok "mini sem leitura nao tenta o teste" || bad "tentou medir sem leitura"
 
+# ============================================================================================
+# 12) AVISO DIÁRIO COM O NOTIFY FORA (gate-fix 1, ga-25k6vro): "tentei avisar e falhou" não é "já avisei".
+q_prep() { new_scn; fx_good; mkdir -p "$NETWATCH_STATE_DIR"; export NETWATCH_QUALITY_AFTER=0630
+  q_seed mini16 1 430 450; q_seed mini16 2 440 460; q_seed mini16 3 420 440; }
+last_note() { tail -n1 "$FAKE_NOTIFY_OUT"; }
+last_has() { last_note | grep -qE -- "$1"; }      # a ultima nota casa com o padrao (has() recebe ARQUIVO, nao texto)
+# a) o notify falha no dia da queda; no dia seguinte, ainda baixo e com o notify de volta, o aviso TEM que sair
+q_prep; fx_quality mini16 100000000 410000000; : > "$FX/notify.fail"
+tick 0
+has "$(LOGF)" 'mini16: qualidade dl=100 ul=410 .*BAIXA' && has "$(LOGF)" 'aviso FALHOU' && [ "$(notes)" = 1 ] && ok "12a: aviso de qualidade falhou (1 tentativa, dita no log)" || bad "12a preparo: $(grep -E 'qualidade|aviso' "$(LOGF)")"
+rm -f "$FX/notify.fail"; BASE=$((BASE + DAY)); fx_quality mini16 90000000 405000000; tick 0
+[ "$(notes)" = 2 ] && last_has 'Teste diário do mini 16: 90 Mbps de download' && has "$(LOGF)" 'aviso enviado .*Teste diário' && ok "12a: queda que nao foi avisada avisa no dia seguinte (falha nao vira 'ja avisei')" || bad "12a: aviso perdido ($(notes) tentativas): $(grep -E 'qualidade|aviso' "$(LOGF)")"
+BASE=$((BASE + DAY)); fx_quality mini16 85000000 400000000; tick 0
+[ "$(notes)" = 2 ] && ok "12a: depois de entregue, a baixa seguinte nao repete" || bad "12a: repetiu apos entregue ($(notes))"
+# b) mesmo dia: o notify volta na passada seguinte (2 min depois) e o aviso sai SEM novo teste e sem repetir
+q_prep; fx_quality mini16 100000000 410000000; : > "$FX/notify.fail"
+tick 0; rm -f "$FX/notify.fail"; tick 120
+[ "$(notes)" = 2 ] && last_has 'Teste diário do mini 16: 100 Mbps de download e 410 de upload' && ok "12b: passada seguinte do mesmo dia entrega o aviso devido" || bad "12b: $(cat "$FAKE_NOTIFY_OUT")"
+[ "$(grep -c mini16 "$FX/quality.calls")" = 1 ] && ok "12b: reentrega nao refaz o teste" || bad "12b: refez o teste ($(grep -c mini16 "$FX/quality.calls"))"
+tick 240; tick 360
+[ "$(notes)" = 2 ] && ok "12b: entregue uma vez, nao repete nas passadas seguintes" || bad "12b: repetiu ($(notes))"
+# c) o processo morreu entre gravar a linha baixa e avisar: a passada seguinte avisa (linha de hoje, baixa, sem marcador)
+q_prep; q_seed mini16 0 100 410 1
+tick 0
+[ "$(notes)" = 1 ] && last_has 'Teste diário do mini 16: 100 Mbps de download e 410 de upload, abaixo de 50% da mediana dos últimos 7 dias\.' && ok "12c: linha baixa sem marcador (sem mediana gravada) e avisada, sem inventar numero" || bad "12c: $(cat "$FAKE_NOTIFY_OUT")"
+# d) entregue, dia normal, baixo de novo: avisa de novo (o marcador vale por período baixo, não para sempre)
+q_prep; fx_quality mini16 100000000 410000000; tick 0
+BASE=$((BASE + DAY)); fx_quality mini16 430000000 450000000; tick 0
+BASE=$((BASE + DAY)); fx_quality mini16 90000000 410000000; tick 0
+[ "$(notes)" = 2 ] && ok "12d: nova baixa depois de um dia normal avisa de novo" || bad "12d: $(notes) avisos"
+# e) a linha gravada leva a mediana, para o aviso reentregue citar os mesmos números
+q_prep; fx_quality mini16 100000000 410000000; : > "$FX/notify.fail"; tick 0; rm -f "$FX/notify.fail"; tick 120
+[ "$(notes)" = 2 ] && last_has 'dos últimos 7 dias \(430/450\)\.' && ok "12e: aviso reentregue cita a mediana da medicao" || bad "12e: $(notes) avisos; $(last_note)"
+# f) linha baixa de hoje sem número legível (histórico mexido à mão): não avisa e diz no log — nunca texto com número inventado
+q_prep; q_seed mini16 0 abc 410 1; fx_quality mini16 400000000 410000000; tick 0
+[ "$(notes)" = 0 ] && has "$(LOGF)" 'mini16: qualidade nao-sei \(linha baixa sem numeros legiveis' && ok "12f: linha baixa sem numero legivel: sem aviso, dito no log" || bad "12f: $(notes) avisos; $(grep qualidade "$(LOGF)")"
+
+# ============================================================================================
+# 13) O PRÓPRIO CANAL CAIU JUNTO (internet fora): o aviso de queda não sai na hora, e depois da volta sai UM aviso dizendo a janela
+new_scn; fx_good; tick 0
+fx_probe mini64 1000baseT active nenhuma; tick 120
+: > "$FX/notify.fail"
+tick 780; tick 900; tick 1020
+has "$(LOGF)" 'aviso FALHOU' && ok "13: sem internet, o aviso falha e fica dito no log" || bad "13 preparo"
+grep -qx 'owed_cat=semrota' "$NETWATCH_STATE_DIR/mini64.state" && ok "13: o aviso nao entregue fica DEVIDO no estado guardado" || bad "13: estado: $(cat "$NETWATCH_STATE_DIR/mini64.state")"
+fx_good
+tick 1140                          # voltou (10:19); canal ainda fora
+tick 1380                          # 240 s estável: devido, mas o notify ainda falha
+N_FAIL=$(notes)
+rm -f "$FX/notify.fail"; tick 1500
+last_has 'Rede do mini 64: ficou sem internet das 10:02 às 10:19 e o aviso não saiu na hora' && ok "13: depois da volta, 1 aviso com a janela da queda" || bad "13: $(tail -n2 "$FAKE_NOTIFY_OUT")"
+[ "$(notes)" = $((N_FAIL + 1)) ] && ok "13: reentrega so apos o canal voltar (uma entrega)" || bad "13: contagem $(notes) vs $N_FAIL"
+tick 1620; tick 1740
+[ "$(notes)" = $((N_FAIL + 1)) ] && ok "13: aviso de recuperacao nao repete" || bad "13: repetiu ($(notes))"
+# 13b) quando o aviso da queda JÁ saiu, a volta continua sendo só "normalizada" (sem o aviso extra)
+new_scn; fx_good; tick 0
+fx_probe mini64 1000baseT active nenhuma; tick 120; tick 780
+grep -qx 'owed_cat=' "$NETWATCH_STATE_DIR/mini64.state" && ok "13b: aviso entregue baixa o devido do estado guardado" || bad "13b: estado: $(cat "$NETWATCH_STATE_DIR/mini64.state")"
+fx_good; tick 900; tick 1140; tick 1260; tick 1380
+[ "$(notes)" = 2 ] && ! grep -q 'não saiu na hora' "$FAKE_NOTIFY_OUT" && ok "13b: aviso entregue na hora: so queda + normalizada" || bad "13b: $(cat "$FAKE_NOTIFY_OUT")"
+# 13c) a categoria muda enquanto o canal está fora: a janela citada é a da fase ruim em curso (hora e frase da MESMA fase)
+new_scn; fx_good; tick 0
+fx_probe mini64 100baseTX active en0; tick 120      # lento desde 10:02
+: > "$FX/notify.fail"
+tick 780                                            # 660 s lento: devido, notify falha
+fx_probe mini64 1000baseT active nenhuma; tick 900  # sem rota desde 10:15
+tick 1560                                           # 660 s sem rota: devido de novo, notify falha
+fx_good; tick 1680; tick 1920                       # voltou 10:28; 240 s estável, notify ainda falha
+N_FAIL=$(notes)
+rm -f "$FX/notify.fail"; tick 2040
+last_has 'ficou sem internet das 10:15 às 10:28 e o aviso não saiu na hora' && ! last_has '10:02' && ok "13c: janela e frase sao da fase ruim em curso" || bad "13c: $(last_note)"
+[ "$(notes)" = $((N_FAIL + 1)) ] && ok "13c: uma entrega so" || bad "13c: contagem $(notes) vs $N_FAIL"
+# 13d) uma fase foi avisada, a seguinte não (canal fora): a volta é UMA só mensagem ("normalizada") e não sobra devido para um 2º aviso
+new_scn; fx_good; tick 0
+fx_probe mini64 100baseTX active en0; tick 120; tick 780    # lento 10:02: aviso entregue aos 10 min
+fx_probe mini64 1000baseT active nenhuma; tick 900          # sem rota desde 10:15
+: > "$FX/notify.fail"
+tick 1560                                                   # 660 s sem rota: devido, notify falha
+fx_good; tick 1680; tick 1920                               # voltou 10:28; "normalizada" tenta e falha
+rm -f "$FX/notify.fail"; tick 2040                          # entrega
+N_DEL=$(notes)
+tick 2160; tick 2280
+[ "$(notes)" = "$N_DEL" ] && ! grep -q 'não saiu na hora' "$FAKE_NOTIFY_OUT" && grep -q 'normalizada' "$FAKE_NOTIFY_OUT" && ok "13d: a mensagem de volta zera o devido (sem 2o aviso)" || bad "13d: $(cat "$FAKE_NOTIFY_OUT")"
+# 13e) owed_start torto = estado ilegível (como os demais campos numéricos): nada é alterado e fica dito UMA vez
+new_scn; fx_good; tick 0
+printf 'reading=x\nkey=active|1000baseT|en0\ncat=ok\ncat_since=%s\nowed_cat=semrota\nowed_start=abc\n' "$BASE" > "$NETWATCH_STATE_DIR/mini16.state"
+tick 120
+[ "$(grep -cF 'mini16: nao-sei (estado guardado ilegivel' "$(LOGF)")" = 1 ] && grep -q 'owed_start=abc' "$NETWATCH_STATE_DIR/mini16.state" && ok "13e: owed_start torto = estado ilegivel, arquivo intacto" || bad "13e: $(cat "$(LOGF)")"
+
 echo
 [ "$FAIL" = 0 ] && echo "net-watch.selftest: TUDO OK" || echo "net-watch.selftest: FALHOU"
 exit "$FAIL"

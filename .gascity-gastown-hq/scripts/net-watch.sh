@@ -12,6 +12,10 @@
 #   5. 1x por dia (a partir de 06:30, fora da janela 00-06 de manutenção pesada) roda
 #      `networkQuality -s -c` na máquina e guarda uma linha; abaixo de 50% da mediana dos
 #      últimos 7 dias (em download OU upload) vira 1 aviso.
+#   6. AVISO QUE NÃO SAIU CONTINUA DEVIDO: só o notify que sai 0 dá o aviso por entregue. Qualidade:
+#      o histórico guarda uma linha "avisado" só depois da entrega, e a passada seguinte reentrega.
+#      Queda de rede: o devido fica no estado guardado (owed_*); se a internet fora derrubou o canal
+#      junto, sai UMA mensagem depois da volta dizendo a janela ("o aviso não saiu na hora").
 #
 # TRÊS ESTADOS: tem / não-tem / não-sei. Uma leitura que falha (ssh caiu, ifconfig ilegível) grava
 # "nao-sei" e NUNCA vira "ok" nem "caiu": o estado bom guardado fica intacto e o relógio dos 10 min
@@ -194,21 +198,25 @@ desc_of() { # <chave> → "en0 active 1000baseT, rota por en0"
 
 # ---------------------------------------------------------------- estado guardado (por máquina)
 S_reading=""; S_key=""; S_cat=""; S_cat_since=""; S_alert_cat=""; S_alert_start=""; S_unk_since=""; S_unk_alerted=""
+# owed_*: o aviso de queda JÁ era devido (o estado ruim passou de BAD_AFTER) e o notify não conseguiu entregar. Fica até
+# alguém avisar o Athos (o aviso de queda, ou o de "normalizada", ou o de recuperação): falha em avisar não é "não era para avisar".
+S_owed_cat=""; S_owed_start=""
 # st_load <maquina> → 0 lido | 1 vazio/ausente (1ª vez) | 2 existe e não deu para ler (não mexe em nada)
 st_load() {
   local f="$STATE_DIR/$1.state" k v
   S_reading=""; S_key=""; S_cat=""; S_cat_since=""; S_alert_cat=""; S_alert_start=""; S_unk_since=""; S_unk_alerted=""
+  S_owed_cat=""; S_owed_start=""
   [ -e "$f" ] || return 1
   { [ -r "$f" ] && [ -w "$f" ]; } || return 2
   [ -s "$f" ] || return 1
   while IFS='=' read -r k v; do
     case "$k" in
-      reading|key|cat|cat_since|alert_cat|alert_start|unk_since|unk_alerted) printf -v "S_$k" '%s' "$v" ;;
+      reading|key|cat|cat_since|alert_cat|alert_start|unk_since|unk_alerted|owed_cat|owed_start) printf -v "S_$k" '%s' "$v" ;;
     esac
   done < "$f" || return 2
   # campos numéricos tortos = estado ilegível (nunca "reinicia o relógio" por um valor estranho)
   local n
-  for n in "$S_cat_since" "$S_alert_start" "$S_unk_since"; do
+  for n in "$S_cat_since" "$S_alert_start" "$S_unk_since" "$S_owed_start"; do
     if [ -n "$n" ] && ! isnum "$n"; then return 2; fi
   done
   return 0
@@ -218,7 +226,7 @@ st_save() { # <maquina>; falha em gravar é dita no log e não derruba nada
   { printf 'reading=%s\n' "$S_reading"; printf 'key=%s\n' "$S_key"; printf 'cat=%s\n' "$S_cat"
     printf 'cat_since=%s\n' "$S_cat_since"; printf 'alert_cat=%s\n' "$S_alert_cat"
     printf 'alert_start=%s\n' "$S_alert_start"; printf 'unk_since=%s\n' "$S_unk_since"
-    printf 'unk_alerted=%s\n' "$S_unk_alerted"; } > "$f.tmp" && mv -f "$f.tmp" "$f" \
+    printf 'unk_alerted=%s\n' "$S_unk_alerted"; printf 'owed_cat=%s\n' "$S_owed_cat"; printf 'owed_start=%s\n' "$S_owed_start"; } > "$f.tmp" && mv -f "$f.tmp" "$f" \
     || log "$1: nao consegui gravar o estado"
 }
 
@@ -232,6 +240,16 @@ bad_msg() { # <label> <cat> <chave> <desde-epoch>
     wifi)    echo "Rede do $label: saindo pelo Wi-Fi ($rif) em vez do cabo ($WIRED_IF) desde $hm (há $mins min)." ;;
     semrota) echo "Rede do $label: sem rota padrão (sem internet) desde $hm (há $mins min)." ;;
     *)       echo "Rede do $label: estado $cat desde $hm (há $mins min)." ;;
+  esac
+}
+
+cat_phrase() { # <cat> → o que ficou, em uma frase (aviso depois da volta)
+  case "$1" in
+    lento)   echo "com o cabo em velocidade baixa" ;;
+    inativo) echo "com o cabo sem link" ;;
+    wifi)    echo "saindo pelo Wi-Fi em vez do cabo" ;;
+    semrota) echo "sem internet" ;;
+    *)       echo "em estado $1" ;;
   esac
 }
 
@@ -292,24 +310,60 @@ check_machine() {
 
   if [ "$cat" != ok ]; then
     if [ "$age" -ge "$BAD_AFTER" ] && [ "$S_alert_cat" != "$cat" ]; then
+      # a partir daqui o aviso é DEVIDO; só a entrega (notify saiu 0) o baixa. Com a internet fora o notify costuma falhar
+      # junto: o devido sobrevive até depois da volta (ramo abaixo), em vez de virar "nada aconteceu".
+      # A janela guardada é a da fase ruim em curso: se a categoria mudou (lento → sem rota), recomeça nela, para a frase e a hora do aviso casarem.
+      if [ "$S_owed_cat" != "$cat" ] || ! isnum "$S_owed_start"; then S_owed_start="$S_cat_since"; fi
+      S_owed_cat="$cat"
       if send "Rede $label" "$(bad_msg "$label" "$cat" "$R_KEY" "$S_cat_since")" 4; then
         [ -z "$S_alert_start" ] && S_alert_start="$S_cat_since"
-        S_alert_cat="$cat"
+        S_alert_cat="$cat"; S_owed_cat=""; S_owed_start=""
       fi
     fi
   elif [ -n "$S_alert_cat" ] && [ "$age" -ge "$NORMAL_AFTER" ]; then
     local from=""; [ -n "$S_alert_start" ] && from=" (ruim das $(dfmt "$S_alert_start" '+%H:%M') às $(dfmt "$S_cat_since" '+%H:%M'))"
     if send "Rede $label" "Rede do $label normalizada: $(desc_of "$R_KEY")$from." 3; then
-      S_alert_cat=""; S_alert_start=""
+      S_alert_cat=""; S_alert_start=""; S_owed_cat=""; S_owed_start=""     # a janela ruim já foi dita nesta mensagem
+    fi
+  elif [ -n "$S_owed_cat" ] && [ "$age" -ge "$NORMAL_AFTER" ]; then
+    # o aviso de queda nunca chegou ao Athos (canal fora junto com a rede): UMA mensagem depois da volta, com a janela
+    if send "Rede $label" "Rede do $label: ficou $(cat_phrase "$S_owed_cat") das $(dfmt "${S_owed_start:-$S_cat_since}" '+%H:%M') às $(dfmt "$S_cat_since" '+%H:%M') e o aviso não saiu na hora (o canal de aviso também estava fora); já voltou ao normal ($(desc_of "$R_KEY"))." 4; then
+      S_owed_cat=""; S_owed_start=""
     fi
   fi
   st_save "$m"
 }
 
 # ---------------------------------------------------------------- medição diária
-# Histórico por máquina: epoch<TAB>dia<TAB>dl_mbps<TAB>ul_mbps<TAB>ok|falhou<TAB>low(0|1)
+# Histórico por máquina (só se acrescenta), uma linha por fato:
+#   epoch<TAB>dia<TAB>dl_mbps<TAB>ul_mbps<TAB>ok<TAB>low(0|1)<TAB>mediana_dl<TAB>mediana_ul   uma medição boa (medianas "-" = sem base)
+#   epoch<TAB>dia<TAB>-<TAB>-<TAB>falhou<TAB>0                                                uma tentativa sem resultado
+#   epoch<TAB>dia<TAB>-<TAB>-<TAB>avisado<TAB>1                                               o notify SAIU 0 para o período baixo em curso
+# Aviso DEVIDO = a última medição boa é baixa e não há "avisado" depois do início desse período baixo (dias baixos seguidos = 1 período).
+# Só a entrega baixa o devido: "tentei avisar e o notify falhou" nunca vira "já avisei".
+quality_notify_pending() { # <maquina> <rotulo> <historico>
+  local m="$1" label="$2" hist="$3" st l t dl ul md mu tail
+  # vazio (nenhuma medição boa) → l=0, nada devido; falhou (awk/histórico ilegível) → não avisa e diz no log (inerte, nunca "avisado")
+  st=$(awk -F'\t' '
+    $5 == "ok"      { if ($6 != 1) t = 0; l = $6; dl = $3; ul = $4; md = $7; mu = $8 }
+    $5 == "avisado" { t = 1 }
+    END { printf "%d %d %s %s %s %s\n", l + 0, t + 0, (dl == "" ? "-" : dl), (ul == "" ? "-" : ul), (md == "" ? "-" : md), (mu == "" ? "-" : mu) }' "$hist") \
+    && [ -n "$st" ] || { log "$m: qualidade nao-sei (nao consegui ler o historico para avisar)"; return 0; }
+  read -r l t dl ul md mu <<< "$st"
+  [ "$l" = 1 ] && [ "$t" = 0 ] || return 0
+  # medição "baixa" sem números legíveis não vira texto com número inventado
+  if ! isnum "$dl" || ! isnum "$ul"; then log "$m: qualidade nao-sei (linha baixa sem numeros legiveis; sem aviso)"; return 0; fi
+  tail=""; if isnum "$md" && isnum "$mu"; then tail=" ($md/$mu)"; fi
+  if send "Rede $label" "Teste diário do $label: $dl Mbps de download e $ul de upload, abaixo de ${QUALITY_RATIO_PCT}% da mediana dos últimos 7 dias${tail}." 4; then
+    # marcador DEPOIS da entrega; se não gravar (disco cheio), o aviso se repete a cada passada até gravar: barulho, nunca silêncio
+    printf '%s\t%s\t-\t-\tavisado\t1\n' "$NOW" "$(dfmt "$NOW" '+%Y-%m-%d')" >> "$hist" \
+      || log "$m: qualidade: aviso entregue mas nao consegui gravar o marcador (pode se repetir)"
+  fi
+  return 0
+}
+
 quality_machine() {
-  local m="$1" label hist day hhmm n_ok n_fail rc dl ul dlm ulm base mdl mul low prev_low
+  local m="$1" label hist day hhmm n_ok n_fail rc dl ul dlm ulm base mdl mul low
   [ "$R_KIND" = good ] || return 0        # sem leitura boa agora o teste só gastaria tentativa
   label=$(mlabel "$m")
   day=$(dfmt "$NOW" '+%Y-%m-%d'); hhmm=$(dfmt "$NOW" '+%H%M')
@@ -320,7 +374,7 @@ quality_machine() {
   if [ ! -r "$hist" ] || [ ! -w "$hist" ]; then log "$m: qualidade nao-sei (historico ilegivel)"; return 0; fi
   # vazio (nenhuma medição boa hoje) → 0 e o teste roda; falhou (awk/histórico ilegível) → não-sei: não roda e não grava
   n_ok=$(awk -F'\t' -v d="$day" '$2==d && $5=="ok"{n++} END{print n+0}' "$hist") || { log "$m: qualidade nao-sei (historico ilegivel)"; return 0; }
-  [ "$n_ok" -ge 1 ] && return 0
+  if [ "$n_ok" -ge 1 ]; then quality_notify_pending "$m" "$label" "$hist"; return 0; fi   # já mediu hoje; entrega o aviso que ficou devido
   # vazio (nenhuma tentativa falha hoje) → 0 e tenta; o n_ok acima já leu o mesmo arquivo, então aqui não há "falhou" separado
   n_fail=$(awk -F'\t' -v d="$day" '$2==d && $5=="falhou"{n++} END{print n+0}' "$hist")
   [ "$n_fail" -ge "$QUALITY_TRIES" ] && return 0
@@ -348,16 +402,16 @@ quality_machine() {
     }
     $5 == "ok" && $6 == 0 && $2 != day && $1 >= now - 604800 { n++; d[n] = $3; u[n] = $4 }
     END { if (n < minn) { print "sem-base"; exit } printf "%.0f %.0f\n", med(d, n), med(u, n) }' "$hist")
-  # vazio (sem medição boa anterior) → 0: a primeira medição baixa avisa; falhou → 0 também (pior caso: 1 aviso a mais, nunca silêncio)
-  low=0; prev_low=$(awk -F'\t' '$5=="ok"{l=$6} END{print l+0}' "$hist")
+  low=0
   if [ "$base" = "sem-base" ] || [ -z "$base" ]; then
     mdl=""; mul=""
   else
     mdl=${base% *}; mul=${base#* }
     low=$(awk -v dl="$dlm" -v ul="$ulm" -v md="$mdl" -v mu="$mul" -v r="$QUALITY_RATIO_PCT" 'BEGIN{print ((dl * 100 < md * r) || (ul * 100 < mu * r)) ? 1 : 0}')
   fi
-  # grava ANTES de avisar: se não deu para gravar, não avisa (a próxima passada refaria o teste e repetiria o aviso)
-  if ! printf '%s\t%s\t%s\t%s\tok\t%s\n' "$NOW" "$day" "$dlm" "$ulm" "$low" >> "$hist"; then
+  # grava a medição ANTES de avisar: se não deu para gravar, não avisa (a próxima passada refaria o teste e repetiria o aviso).
+  # O aviso é decidido a partir do histórico (quality_notify_pending), com as medianas na linha para uma reentrega citar os mesmos números.
+  if ! printf '%s\t%s\t%s\t%s\tok\t%s\t%s\t%s\n' "$NOW" "$day" "$dlm" "$ulm" "$low" "${mdl:--}" "${mul:--}" >> "$hist"; then
     log "$m: qualidade nao-sei (nao consegui gravar o historico; sem aviso)"
     return 0
   fi
@@ -366,9 +420,7 @@ quality_machine() {
   else
     log "$m: qualidade dl=$dlm ul=$ulm Mbps (mediana 7d: dl $mdl ul $mul; limite ${QUALITY_RATIO_PCT}%; $( [ "$low" = 1 ] && echo BAIXA || echo normal ))"
   fi
-  if [ "$low" = 1 ] && [ "$prev_low" != 1 ]; then
-    send "Rede $label" "Teste diário do $label: $dlm Mbps de download e $ulm de upload, abaixo de ${QUALITY_RATIO_PCT}% da mediana dos últimos 7 dias ($mdl/$mul)." 4
-  fi
+  quality_notify_pending "$m" "$label" "$hist"
 }
 
 for m in $MACHINES; do
