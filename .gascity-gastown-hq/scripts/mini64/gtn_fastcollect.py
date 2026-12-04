@@ -5,8 +5,8 @@
 
 O PROBLEMA: o lote chega ao pytest como uma lista de ARQUIVOS (525 por lote, todos sob tests/, que tem ~6000 entradas). No pytest 9 `Session.collect` recoleta a pasta-pai de CADA arquivo dado na linha de comando:
   o último nível de um argumento que é arquivo roda `_collect_one_node(pasta, handle_dupes=False)` (o `False` serve a quem passa o MESMO arquivo duas vezes e quer os testes duplicados), e a recoleta chama
-  `pytest_ignore_collect` em cada entrada da pasta (e `_in_venv` faz um stat por entrada). Custo por worker do xdist ≈ arquivos × entradas (525 × 6000 ≈ 3 milhões de chamadas, ~130 s de CPU), e
-  cada worker coleta o lote INTEIRO antes de o primeiro teste rodar. No 64, com `nice -n 10` e load ~90, isso passou de 3600 s por lote em 03/12 e 04/12: nenhum teste saiu e o prazo matou os 12 lotes.
+  `pytest_ignore_collect` em cada entrada da pasta (e `_in_venv` faz um stat por entrada). Custo por worker do xdist ≈ arquivos × entradas (525 × 6000 ≈ 3 milhões de chamadas; ~130 s de CPU por worker, extrapolado de 21 s medidos para 100 arquivos), e
+  cada worker coleta o lote INTEIRO antes de o primeiro teste rodar. No 64, com `nice -n 10` e load 60-90, é o que explica os lotes de 03/12 e 04/12 que passaram de 3600 s sem nenhum teste sair (o prazo matou os 12).
 O QUE O PLUGIN FAZ: troca `Session._collect_one_node` por uma versão que trata COLETOR DE PASTA (`nodes.Directory`: Dir e Package) como `handle_dupes=True`, isto é, usa o cache de coleta que o pytest já tem
   (`Session._collection_cache`, zerado a cada `perform_collect`). A pasta é varrida uma vez e cada arquivo do lote a reaproveita. O que NÃO muda: arquivo (módulo) dado duas vezes continua sendo coletado duas
   vezes (a exceção é só para pasta), e a falha de coleta de uma pasta é relatada na 1ª vez, como já era para pasta dada por nome. Medido (100 arquivos do lote 01): 21 s → 6 s de CPU, os mesmos 1241 testes.

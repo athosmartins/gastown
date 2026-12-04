@@ -6,8 +6,8 @@
 #
 # CASOS: (U) `instalar` com módulos de mentira: troca só pasta (Directory) com handle_dupes=False, deixa arquivo como estava, é idempotente, e fica INERTE (não toca em nada, motivo no texto) quando falta
 #   Session._collect_one_node, falta nodes.Directory ou a assinatura não é (self, node, handle_dupes) · (H) o gancho `pytest_configure`/`pytest_terminal_summary` contra o _pytest de verdade: a linha
-#   `GTN-COLLECT: ativo`, e `inerte: pytest_configure nao rodou` quando o gancho de configuração não rodou · (D) o driver SEM o plugin (T64_FASTCOLLECT inexistente): o lote roda, diz `GTN-RUN: AVISO` e a coleta
-#   volta a ser a lenta (a conta de chamadas de pytest_ignore_collect de gtn-fastcollect.selftest.sh estoura o teto): plugin que falta nunca recusa o lote nem some em silêncio.
+#   `GTN-COLLECT: ativo`, e `inerte: pytest_configure nao rodou` quando o gancho de configuração não rodou · (D) o driver SEM o plugin (T64_FASTCOLLECT inexistente, ou um caminho que não dá para copiar): o lote roda,
+#   diz `GTN-RUN: AVISO` e não há linha `GTN-COLLECT` (a coleta rápida NÃO está ativa; este arquivo não mede a velocidade, quem mede é gtn-fastcollect.selftest.sh com o plugin): plugin que falta nunca recusa o lote nem some em silêncio.
 # REQUISITO: um python com pytest, pytest-xdist e pytest-timeout (GTN_PYTHON; padrão o venv do WA). Sem ele sai 3 («NÃO RODOU»), nunca 0.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
