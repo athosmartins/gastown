@@ -1,0 +1,12 @@
+# ga-jktmdda (épico ga-mw5gdyu, fatia .3): todo dia 10:45 local, cada checagem 'em-teste' do registro entra no braço A/B (metade das beads)
+# e, com dados suficientes, é promovida (sobe a 1ª tentativa sem aumentar recusa falsa) ou desligada sozinha. Regras e limites:
+# docs/runbooks/gate-checks-ratchet.md. Nunca edita o medidor nem o avaliador.
+#
+# CRON IS UTC: 13:45 UTC = 10:45 local (-03), depois da gate-refusal-checks-daily.
+# Conferir:  gc order show gate-checks-ratchet-daily   |   python3 $GC_CITY_PATH/scripts/gate-checks-ratchet.py   (ensaio)
+[order]
+description = "Diário (10:45 local): catraca das checagens em teste no portão — entra a 50%, promove ou desliga sozinha pelos números (auto-melhoria .3, ga-mw5gdyu)"
+trigger = "cron"
+schedule = "45 13 * * *"
+timeout = "1800s"
+exec = "python3 -I $PACK_DIR/../../scripts/gate-checks-ratchet.py --apply"

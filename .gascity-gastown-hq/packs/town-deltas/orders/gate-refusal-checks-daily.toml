@@ -1,0 +1,13 @@
+# ga-jktmdda (épico ga-mw5gdyu, fatia .2): todo dia 10:30 local, recusas do portão por classe-raiz -> classe com >= 5 recusas em 14 dias
+# e sem checagem mecânica no registro (scripts/gate-refusal-checks.registry.tsv) abre UMA bead de checagem para gastown.dog.
+# Tetos do próprio script: --max-new 2 por rodada, --max-open 3 abertas ao mesmo tempo. Só cria beads; nunca edita o medidor nem o registro.
+# 1ª rodada --apply foi à mão pelo Mayor em 05/12 (ga-iw73t88, ga-11sga1n), conferida com bd show, como o runbook pede antes de agendar.
+#
+# CRON IS UTC: 13:30 UTC = 10:30 local (-03). rc 2 = NÃO SEI (lock/medidor ilegível): nada aberto, a próxima rodada tenta de novo.
+# Conferir:  gc order show gate-refusal-checks-daily   |   python3 $GC_CITY_PATH/scripts/gate-refusal-checks.py   (ensaio, sem abrir nada)
+[order]
+description = "Diário (10:30 local): classe-raiz de recusa do portão repetida (>=5 em 14 dias) sem checagem mecânica abre bead de checagem para o dog (auto-melhoria .2, ga-mw5gdyu)"
+trigger = "cron"
+schedule = "30 13 * * *"
+timeout = "1800s"
+exec = "python3 -I $PACK_DIR/../../scripts/gate-refusal-checks.py --apply"
