@@ -7,7 +7,7 @@
 # the risk list, the switch file present. A missing or unreadable input is the third state, and the third state is the normal gate.
 #
 # Executed, not described: 1-6 gate_taskrapida_decide against REAL git history in a temp repo (the story's five controls, type,
-# size boundaries, risk list, switch, every lookup that can fail); 7 the short prompt; 8 the code list vs the cases; 9 the
+# size boundaries, risk list, the versioned risk list (4b, ga-ufjvt2r), switch, every lookup that can fail); 7 the short prompt; 8 the code list vs the cases; 9 the
 # dispatcher's own blocks (lib load, decision, recorder, placement). Exit 0 iff every assertion holds.
 set -uo pipefail
 
@@ -62,7 +62,8 @@ GUARD="$1"; LIB="$2"
 _had="${GC_CITY+set}"; _old="${GC_CITY-}"
 if [ "${DRV_NO_E11:-0}" != "1" ]; then GATE_GUARD_LIB_ONLY=1 source "$GUARD"; fi
 if [ -n "$_had" ]; then GC_CITY="$_old"; else unset GC_CITY; fi
-source "$LIB"
+if [ "${DRV_EVAL_LIB:-0}" = "1" ]; then eval "$(cat "$LIB")"; else source "$LIB"; fi   # only under `bash -c` does eval leave the lib with no file name, so no directory (in a script file it would get that file's)
+if [ "${DRV_HIT_FAIL:-0}" = "1" ]; then _gate_tr_risk_hit() { return 3; }; fi   # the match itself cannot run
 gfn()          { git -C "$DRV_REPO" "$@"; }
 failing_git()  { return 1; }
 garbage_git()  { printf 'not-a-number\tx\tsrc/a.py\n'; }
@@ -240,6 +241,59 @@ decide "$Bb" "$(bj task)" GATE_TASKRAPIDA_RISK_FILE="$T/rig-risk.txt" DRV_RIG=ri
 decide "$Bc" "$(bj task)" GATE_TASKRAPIDA_RISK_FILE="$T/rig-risk.txt" DRV_RIG=rig_b; expect "pattern before any [section] applies to every rig" normal risk-file
 decide "$Bd" "$(bj task)" GATE_TASKRAPIDA_RISK_FILE="$T/rig-risk.txt" DRV_RIG=rig_a; expect "[*] section applies to every rig" normal risk-file
 decide "$Ba" "$(bj task)" GATE_TASKRAPIDA_RISK_FILE="$T/rig-risk.txt" DRV_RIG=;      expect "rig unknown: only the global patterns apply, and that is said by a grant only when nothing else matches" task-rapida granted
+
+# ── 4b. the versioned list (ga-ufjvt2r): the repo's own list is read on EVERY decision, beside the lib, whatever the live copy holds ──
+echo "── 4b. the versioned list ──"
+printf 'envio\n' > "$T/live-thin.txt"   # a live copy that knows one word (envio): any other hit below can only come from the versioned list
+mkbranch src/report/format.py:20; B=$BR
+decide "$B" "$(bj task)" GATE_TASKRAPIDA_RISK_FILE="$T/live-thin.txt"; expect "thin live copy + the shipped versioned list: an ordinary file keeps the lane" task-rapida granted
+case "$(field REASON)" in *"(1 live and "*versioned*) ok "  …the grant reason counts both lists (1 live pattern, then the versioned ones)" ;; *) bad "  …the grant reason should count the live and the versioned list, got '$(field REASON)'" ;; esac
+# one path per pattern of the versioned list, each caught by that pattern ALONE (what each pattern is for is written above it in the list)
+VPATHS="
+.gascity-gastown-hq/packs/town-deltas/assets/rc-reconnect.plist scripts/launchd/plugin-sync-patrol.sh internal/templates/systemd/gastown-daemon.service
+.githooks/pre-push .gascity-gastown-hq/agents/dog-remote/prompt.template.md .gascity-gastown-hq/packs/town-deltas/template-fragments/town-deltas.template.md
+.gascity-gastown-hq/packs/town-deltas/assets/pool-preamble-build.py .claude/commands/gate-done.md AGENTS.md rigs/x/CLAUDE.md
+.gascity-gastown-hq/city.toml .gascity-gastown-hq/packs/town-deltas/pack.toml .gascity-gastown-hq/agents/dog-remote/agent.toml
+.gascity-gastown-hq/packs/town-deltas/orders/beads-health.toml .gascity-gastown-hq/formulas/mol-do-work.toml
+.gascity-gastown-hq/packs/town-deltas/assets/scripts/safe-clean.py .gascity-gastown-hq/scripts/hetzner-tmp-reaper.py .gascity-gastown-hq/scripts/debris-janitor.sh
+.gascity-gastown-hq/packs/town-deltas/assets/scripts/orphan-sweep.sh .gascity-gastown-hq/packs/town-deltas/assets/scripts/nudge-pollers-prune.sh
+.gascity-gastown-hq/scripts/ga-d81-hotpath-restart.sh scripts/mini64/delta-corte.sh scripts/aposentar-servidor.sh scripts/purge_logs.sh scripts/migra_banco.py scripts/deploy_daemons.sh
+services/enrichment/cpf_status_monitor.py lib/validar_cnpj.py tools/wa_leitor_athos/agenda.js lib/ficha_donos.py scripts/ponte_cifrar.py lib/recarga_por_numero.py daemons/routes/lot_processos.py
+"
+nowhy=""
+for p in $VPATHS; do
+  mkbranch "$p:20"; B=$BR
+  decide "$B" "$(bj task)" GATE_TASKRAPIDA_RISK_FILE="$T/live-thin.txt"; expect "the versioned list alone keeps $p out" normal risk-file
+  case "$(field CODE)|$(field WHY)" in risk-file\|*versioned*) ;; *) nowhy="$nowhy $p" ;; esac   # the code too: a grant's reason also says "versioned"
+done
+[ -z "$nowhy" ] && ok "  …and each of those refusals says the VERSIONED list caught it" || bad "  …refusals that do not name the versioned list:$nowhy"
+for p in lib/text_processor.py src/report/ponteiro.py docs/guide.md; do
+  mkbranch "$p:20"; B=$BR
+  decide "$B" "$(bj task)" GATE_TASKRAPIDA_RISK_FILE="$T/live-thin.txt"; expect "near miss $p keeps the lane (a pattern is no broader than its evidence)" task-rapida granted
+done
+mkbranch src/envio_x.py:20; B=$BR
+decide "$B" "$(bj task)" GATE_TASKRAPIDA_RISK_FILE="$T/live-thin.txt"; expect "a hit on the live list is still a refusal" normal risk-file
+case "$(field WHY)" in *live*) ok "  …and it names the LIVE list" ;; *) bad "  …a live hit should name the live list, got '$(field WHY)'" ;; esac
+# where the lib looks: beside ITSELF. Each case is a copy of the lib in its own dir with (or without) the list beside it, so the lookup that runs is the real one
+LIB_REAL="$LIB"
+vdir() { local d="$T/vlib-$1"; mkdir -p "$d"; cp "$LIB_REAL" "$d/gate-taskrapida.lib.sh"; VL="$d/gate-task-rapida-risco.default.txt"; LIB="$d/gate-taskrapida.lib.sh"; }
+mkbranch src/report/format.py:20; B=$BR
+vdir beside; cp "$RISK_DEFAULT" "$VL";                  decide "$B" "$(bj task)"; expect "the shipped list found beside the lib (not beside the selftest, not in the cwd)" task-rapida granted
+vdir absent;                                            decide "$B" "$(bj task)"; expect "versioned list absent: nothing beside the lib (the live one is fine)" normal risk-unreadable
+case "$(field WHY)" in *versioned*) ok "  …and the refusal says WHICH list could not be read" ;; *) bad "  …an unreadable versioned list should be named, got '$(field WHY)'" ;; esac
+vdir empty;    : > "$VL";                               decide "$B" "$(bj task)"; expect "versioned list empty" normal risk-unreadable
+vdir comments; printf '# only a comment\n' > "$VL";     decide "$B" "$(bj task)"; expect "versioned list with no pattern at all" normal risk-unreadable
+vdir broken;   printf 'envio\n[broken\n' > "$VL";      decide "$B" "$(bj task)"; expect "versioned list with an unterminated [section" normal risk-unreadable
+vdir isdir;    mkdir "$VL";                             decide "$B" "$(bj task)"; expect "versioned list is a directory" normal risk-unreadable
+vdir onlyrig;  printf '[rig_x]\nfoo\n' > "$VL";         decide "$B" "$(bj task)" DRV_RIG=gascity; expect "versioned list with patterns for another rig only" normal risk-unreadable
+if [ "$(id -u)" != "0" ]; then vdir locked; cp "$RISK_DEFAULT" "$VL"; chmod 000 "$VL"; decide "$B" "$(bj task)"; expect "versioned list exists but cannot be read" normal risk-unreadable; chmod 600 "$VL"
+else ok "(running as root: the unreadable versioned list cannot be built, skipped)"; fi
+LIB="$LIB_REAL"
+# the two ways the third state can reach the lists without a file being wrong
+OUT=$(tr_env DRV_REPO="$REPO" DRV_HEAD="$B" DRV_BEAD_JSON="$(bj task)" DRV_EVAL_LIB=1 "$B32" -c "$(cat "$T/driver.sh")" driver "$GUARD" "$LIB" 2>&1) || true
+expect "the lib loaded with no file name (eval under -c): the versioned list has no location, and is NOT swapped for the live one" normal risk-unreadable
+case "$(field WHY)" in *"no location"*) ok "  …and the refusal says there was no location to read" ;; *) bad "  …the refusal should say the list had no location, got '$(field WHY)'" ;; esac
+decide "$B" "$(bj task)" DRV_HIT_FAIL=1; expect "the match against the lists cannot run: nothing was checked, so no grant" normal risk-unreadable
 
 # ── 5. the switch (.gc/gate-task-rapida.on, born ON) ─────────────────────────────────────────────────────────
 echo "── 5. the switch ──"

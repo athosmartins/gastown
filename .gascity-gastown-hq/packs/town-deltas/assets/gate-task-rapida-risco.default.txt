@@ -1,8 +1,13 @@
 # gate-task-rapida-risco.txt (ga-dzzqvw) — what keeps a small task OUT of the gate's "task-rapida" lane.
 #
-# Live copy: $GC_CITY/.gc/gate-task-rapida-risco.txt (this file is the shipped default; `cp` it there at go-live and edit the live one).
-# If ANY file of the diff matches ANY pattern below, the task goes to the normal gate. A list that cannot be read, or has no pattern
-# for the rig, is not "no risk": the normal gate decides.
+# TWO lists decide, and a hit on EITHER keeps the task out (ga-ufjvt2r):
+#   this file  is VERSIONED: the lane reads it from the repo, beside gate-taskrapida.lib.sh, on every decision, so a pattern added here is
+#              live when the change merges and the live copy cannot take one away. (The name says "default" because it began as the seed
+#              of the live copy.)
+#   live copy  $GC_CITY/.gc/gate-task-rapida-risco.txt, not in git, edited by hand: what the operator adds on top. It must still exist and be
+#              readable (`cp` this file there at go-live and edit the live one), or the lane grants nothing.
+# If ANY file of the diff matches ANY pattern of EITHER list, the task goes to the normal gate. A list that cannot be read, or has no
+# pattern for the rig, is not "no risk": the normal gate decides.
 #
 # Format — one pattern per line, whole-line comments only (a # after a pattern is part of the pattern):
 #   word        a piece of the path, upper/lower case does not matter      (envio  matches  src/Envio_x.py, app/envio/y.py)
@@ -49,3 +54,53 @@ migrations/
 # got this lane for a diff of cls_property.py that wrote the classifications table and re-pushed deals to the CRM: no word above is in that path.
 # Global on purpose, no [rig] section: a section that does not match the rig's name drops the pattern without a word.
 daemons/routes/cls_
+
+# --- customer data, money and messages under paths with none of the words above (ga-ufjvt2r)
+# Of the 9 diffs the lane's reviewer sent back as out of its scope (ga-11sga1n, 28/11 to 05/12), 7 carried one of these words in a path; the 8th is
+# cls_ above and the 9th, scripts/mini64/, is below. The files, with the gate-run that sent each back: cpf_status_monitor.py (ga-97mi0bm), agenda.js
+# (ga-ati9lfg), ficha_donos.py (ga-dqtved5), ponte_agenda_cifrar.py (ga-epy3bh0), recarga_por_numero.py (ga-gg6fmls, ga-h5y8s0y), lot_processos.py
+# (ga-mt3jdac). "processos" and "ponte_" are no shorter on purpose: "processo" would catch every text_processor, and "ponte" every ponteiro.
+# "cnpj" is no refusal's word: it is cpf's sibling (the diff of ga-mt3jdac handled both).
+cpf
+cnpj
+agenda
+dono
+ponte_
+recarga
+processos
+
+# --- files that decide how the city runs, and that no test in the diff would catch (ga-ufjvt2r)
+# launchd and systemd jobs: scripts/com.gascity.*.plist, packs/town-deltas/assets/*.plist, internal/templates/{launchd,systemd}/; a rig keeps its own under launchd/
+plist
+launchd
+systemd
+# git hooks and agent hooks: .githooks/, internal/hooks/
+hook
+# what an agent is told: agents/*/prompt.template.md, the fragments and the preamble glued into the agents' prompts, .claude/commands, CLAUDE.md, AGENTS.md
+prompt
+template-fragments
+preamble
+.claude/
+claude.md
+agents.md
+# the city's configuration and automation: city.toml, pack.toml, agents/*/agent.toml, orders/*.toml, formulas/*.toml
+city.toml
+pack.toml
+agent.toml
+orders/
+formulas/
+
+# --- scripts that delete, stop, move or cut over things (ga-ufjvt2r)
+# Matched by NAME, so this is a floor and not a proof: a script that deletes under a name that is not here still meets the lane's reviewer.
+# scripts/mini64/delta-corte.sh (ga-fncwi6s) is a cutover tool that copies the production databases to the new machine, and it got the lane: nothing in its path was on a list.
+reaper
+janitor
+sweep
+prune
+purge
+clean
+restart
+deploy
+migra
+scripts/mini64/
+aposentar

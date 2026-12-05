@@ -8,7 +8,9 @@
 #   * the source bead says issue_type == task (feature / bug / chore / epic, and "could not read it", are not);
 #   * the production lines of the diff, counted by E11's own counter (gate_e11_count_production_lines — tests, docs,
 #     lockfiles and generated files do not count), are <= 200;
-#   * no file of the diff matches the risk list (.gc/gate-task-rapida-risco.txt: sending messages, money, customer data);
+#   * no file of the diff matches either risk list: the LIVE copy (.gc/gate-task-rapida-risco.txt, not in git) or the VERSIONED one
+#     (gate-task-rapida-risco.default.txt, read from beside this lib on every decision, ga-ufjvt2r). Sending messages, money, customer
+#     data, and the files that decide how the city runs (launchd jobs, hooks, prompts, configuration, destructive scripts);
 #   * the switch file (.gc/gate-task-rapida.on) exists.
 # Everything else — a "no" AND a "could not tell" — leaves the run on the normal gate. Three states, and the last two are
 # one: the lane never turns an unreadable input into a grant.
@@ -29,7 +31,8 @@
 #                  GATE_LANE_COUNTS — the same globals gate_fastlane_record writes to the marker and the jsonl.
 #   Reads:         GATE_TASKRAPIDA_ENABLED (default 1; anything but 1 = off), GATE_TASKRAPIDA_ON_FILE,
 #                  GATE_TASKRAPIDA_RISK_FILE (both default to $GC_CITY/.gc/...), GATE_TASKRAPIDA_MAX_LINES (default 200,
-#                  1..2000), GATE_TASKRAPIDA_MAX_TOTAL_LINES (default 1000, 1..20000), GATE_E5_ACTIVE.
+#                  1..2000), GATE_TASKRAPIDA_MAX_TOTAL_LINES (default 1000, 1..20000), GATE_E5_ACTIVE. The versioned list has no
+#                  knob: it is the file beside this lib, so loosening it takes a change to that file.
 # Needs gate_e11_count_production_lines (quality-gate-guard.sh, sourced lib-only by the dispatcher); without it: counter-missing.
 
 # gate_taskrapida_codes — "code<TAB>label" per line: every GATE_TR_CODE this lib can leave, in one place. gate-taskrapida.selftest.sh
@@ -106,15 +109,26 @@ _gate_tr_off() {
   return 1
 }
 
-# _gate_tr_load_risk <rig> — reads the risk list into GATE_TR_PATTERNS (newline-separated, lower-cased: the patterns that apply
-# to <rig>) and GATE_TR_NPAT. Returns 0 only for a list that was read AND leaves at least one pattern for the rig. 1 otherwise
-# (absent, unreadable, a directory, an unterminated [section, or nothing that applies) with GATE_TR_WHY saying which.
+# The directory of this lib, where the versioned risk list lives. Resolved once, when the lib is sourced (a relative `source` path must not
+# be read against a later cwd). vazio → n/a (a directory name is never empty); falhou, or no file name to start from (the lib was eval'd) → ""
+# and the versioned list has no location, which _gate_tr_load_risk answers with "cannot read it": the normal gate.
+_GATE_TR_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ]; then _GATE_TR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd) || _GATE_TR_DIR=""; fi
+
+# _gate_tr_load_risk <rig> [file] — reads a risk list into GATE_TR_PATTERNS (newline-separated, lower-cased: the patterns that apply
+# to <rig>) and GATE_TR_NPAT. Without [file] it reads the LIVE list; with it, that file — and an EMPTY [file] is a list nobody can find,
+# never a fall-back to the live one. Returns 0 only for a list that was read AND leaves at least one pattern for the rig. 1 otherwise
+# (absent, unreadable, a directory, an unterminated [section, or nothing that applies) with GATE_TR_RISK_WHY saying which.
 _gate_tr_load_risk() {
-  local rig="$1" f line section="*" pat content
+  local rig="$1" f line section="*" pat content nowhere
   GATE_TR_PATTERNS=""; GATE_TR_NPAT=0; GATE_TR_RISK_WHY=""
-  f="${GATE_TASKRAPIDA_RISK_FILE:-}"
-  if [ -z "$f" ] && [ -n "${GC_CITY:-}" ]; then f="$GC_CITY/.gc/gate-task-rapida-risco.txt"; fi
-  if [ -z "$f" ]; then GATE_TR_RISK_WHY="the risk list has no location (GC_CITY and GATE_TASKRAPIDA_RISK_FILE are both unset)"; return 1; fi
+  if [ "$#" -ge 2 ]; then
+    f="$2"; nowhere="the risk list has no location (the directory of the lib could not be resolved)"
+  else
+    f="${GATE_TASKRAPIDA_RISK_FILE:-}"; nowhere="the risk list has no location (GC_CITY and GATE_TASKRAPIDA_RISK_FILE are both unset)"
+    if [ -z "$f" ] && [ -n "${GC_CITY:-}" ]; then f="$GC_CITY/.gc/gate-task-rapida-risco.txt"; fi
+  fi
+  if [ -z "$f" ]; then GATE_TR_RISK_WHY="$nowhere"; return 1; fi
   if [ ! -f "$f" ]; then GATE_TR_RISK_WHY="the risk list is absent (or not a file): $f"; return 1; fi
   if [ ! -r "$f" ]; then GATE_TR_RISK_WHY="the risk list cannot be read: $f"; return 1; fi
   content=$(cat "$f" 2>/dev/null) || { GATE_TR_RISK_WHY="the risk list could not be read: $f"; return 1; }
@@ -159,9 +173,22 @@ _gate_tr_risk_hit() {
   return 0
 }
 
+# _gate_tr_check_list <rig> <paths> [file] — ONE risk list (the live one, or [file]) against the paths of the diff. rc 0: the list was read
+# and no path matches. rc 1: a path matches (GATE_TR_HIT = "path<TAB>pattern"). rc 2: the list could not be read, or the match could not
+# run — nothing was checked, and that is the third state, never "no match" (GATE_TR_RISK_WHY says why).
+_gate_tr_check_list() {
+  local rig="$1" paths="$2" hit
+  shift 2
+  _gate_tr_load_risk "$rig" "$@" || return 2
+  # vazio → no path matches (rc 0); falhou → rc 2, the match did not run
+  hit=$(_gate_tr_risk_hit "$paths") || { GATE_TR_RISK_WHY="the match against the risk list could not run"; return 2; }
+  if [ -n "$hit" ]; then GATE_TR_HIT="$hit"; return 1; fi
+  return 0
+}
+
 gate_taskrapida_decide() {
   local git_fn="${1:-}" base="${2:-}" head="${3:-}" bead_json="${4-}" rig="${5:-}" policy="${6:-}"
-  local ty lb cap total_cap numstat rc=0 add del path total=0 nfiles=0 bad=0 binary=0 paths="" list="" prod hit hit_path hit_pat
+  local ty lb cap total_cap numstat rc=0 add del path total=0 nfiles=0 bad=0 binary=0 paths="" list="" prod hit_path hit_pat lrc n_live vfile
   GATE_TR_CODE=""; GATE_TR_WHY=""; GATE_TR_LINES=""
 
   if [ -z "$git_fn" ] || [ -z "$base" ] || [ -z "$head" ]; then
@@ -247,18 +274,28 @@ gate_taskrapida_decide() {
     _gate_tr_refuse "over-total" "$total lines in all (tests and docs included), over the task-rapida bound of $total_cap — normal gate"; return 1
   fi
 
-  if ! _gate_tr_load_risk "$rig"; then
-    _gate_tr_refuse "risk-unreadable" "${GATE_TR_RISK_WHY:-the risk list could not be loaded} — normal gate"; return 1
-  fi
-  hit=$(_gate_tr_risk_hit "$paths") || hit=""
-  if [ -n "$hit" ]; then
-    hit_path="${hit%%$'\t'*}"; hit_pat="${hit#*$'\t'}"
-    _gate_tr_refuse "risk-file" "${hit_path} matches the risk list (pattern '${hit_pat}': sending messages, money or customer data) — normal gate"; return 1
-  fi
+  # two lists, the LIVE copy and then the VERSIONED one beside this lib (ga-ufjvt2r): a hit on either keeps the task out, and a list that
+  # cannot be read (rc 2) is no answer, so it is the normal gate, never "no risk"
+  lrc=0; _gate_tr_check_list "$rig" "$paths" || lrc=$?
+  case "$lrc" in
+    0) ;;
+    1) hit_path="${GATE_TR_HIT%%$'\t'*}"; hit_pat="${GATE_TR_HIT#*$'\t'}"
+       _gate_tr_refuse "risk-file" "${hit_path} matches the live risk list (pattern '${hit_pat}') — normal gate"; return 1 ;;
+    *) _gate_tr_refuse "risk-unreadable" "${GATE_TR_RISK_WHY:-the risk list could not be loaded} — normal gate"; return 1 ;;
+  esac
+  n_live="$GATE_TR_NPAT"
+  vfile=""; if [ -n "$_GATE_TR_DIR" ]; then vfile="$_GATE_TR_DIR/gate-task-rapida-risco.default.txt"; fi
+  lrc=0; _gate_tr_check_list "$rig" "$paths" "$vfile" || lrc=$?
+  case "$lrc" in
+    0) ;;
+    1) hit_path="${GATE_TR_HIT%%$'\t'*}"; hit_pat="${GATE_TR_HIT#*$'\t'}"
+       _gate_tr_refuse "risk-file" "${hit_path} matches the versioned risk list (pattern '${hit_pat}') — normal gate"; return 1 ;;
+    *) _gate_tr_refuse "risk-unreadable" "the versioned risk list: ${GATE_TR_RISK_WHY:-could not be loaded} — normal gate"; return 1 ;;
+  esac
 
   GATE_LANE="task-rapida"
   GATE_LANE_REASON_CODE="task-rapida-granted"
-  GATE_LANE_REASON="task of ${prod} production lines (limit ${cap}), ${nfiles} file(s), none on the risk list (${GATE_TR_NPAT} patterns) — one short review, same merge as the normal gate"
+  GATE_LANE_REASON="task of ${prod} production lines (limit ${cap}), ${nfiles} file(s), none on the risk lists (${n_live} live and ${GATE_TR_NPAT} versioned patterns) — one short review, same merge as the normal gate"
   GATE_LANE_FILES="$list"
   GATE_LANE_COUNTS="prod=${prod} total=${total} files=${nfiles}"
   GATE_TR_CODE="granted"; GATE_TR_WHY="$GATE_LANE_REASON"
