@@ -160,7 +160,10 @@ min_active_sessions = 0
 # Mayor 2026-12-02 08:2x (ga-ke5w2ie.7, D+1 do corte para o mini 64): 2 -> 4. Mini novo M5 Pro 64 GB / 1 TB:
 #   711 GB livres, RAM 89% livre, swap 0, ~2 de 18 nucleos ocupados. Os freios 6000/9000 MB eram do disco de 256 GB.
 #   Sobe de 2 em 2 medindo (RAM livre, swap, load); proximo degrau so depois de 24 h sem swap.
-max_active_sessions = 4
+# Mayor 2026-12-05 09:2x (Athos, multipla escolha: «4 -> 8, com freio»): 4 -> 8. 85 aprovadas paradas e gate ocioso
+#   (2 revisoes/h); RAM 79% livre, swap 0, CPU 47% ociosa, Dolt 51% de 1 nucleo. Freios: pool-ceiling-engine (swap > 6 GB
+#   ou disco < 6 GB) e PILOT_DOLT_CPU_MAX do Pilot (banco sobrecarregado segura o despacho).
+max_active_sessions = 8
 idle_timeout = "2h"
 wake_mode = "fresh"
 model = "sonnet"
