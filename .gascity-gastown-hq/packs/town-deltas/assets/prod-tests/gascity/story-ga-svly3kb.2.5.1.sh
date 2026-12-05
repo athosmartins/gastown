@@ -5,10 +5,12 @@
 # Contents
 #   O que verifica · O que não verifica · Por que é seguro rodar · O que é aviso e não falha
 #
-# O QUE VERIFICA (nos arquivos IMPLANTADOS, não numa cópia): o motor, o wrapper e os três selftests existem e parseiam; os três selftests passam contra a árvore viva, em paralelo:
+# O QUE VERIFICA (nos arquivos IMPLANTADOS, não numa cópia): o motor, o wrapper e os três selftests existem e parseiam; eles passam contra a árvore viva, em paralelo:
 #   o que reproduz o defeito (a árvore da rodada sem objeto próprio; a segunda rodada não clona o repositório de novo), o das garantias da cópia persistente (isolação, cópia quebrada,
-#   repositório de produção fora do ar, `semear`) e o do motor inteiro (as seções do S4c com a semeadura e o clone da árvore); e a disposição da cópia viva, se já existe.
-# O QUE NÃO VERIFICA — e não diz que verifica: que a PRÓXIMA rodada noturna passa. A aceitação da bead é a da ga-svly3kb.2.5 (3 rodadas noturnas seguidas sem clone-falhou, lidas no
+#   repositório de produção fora do ar, `semear`) e a seção S4c do selftest do motor (a árvore emprestando objetos de fora do scratch, a semeadura e o clone da árvore que falham); e a
+#   disposição da cópia viva, se já existe.
+# O QUE NÃO VERIFICA — e não diz que verifica: o selftest do motor INTEIRO (326 verificações, ~9 min no mini sob carga: estouraria o prazo de um prod test; só a seção S4c roda aqui, e uma
+#   passada filtrada não prova o arquivo todo) e que a PRÓXIMA rodada noturna passa. A aceitação da bead é a da ga-svly3kb.2.5 (3 rodadas noturnas seguidas sem clone-falhou, lidas no
 #   `clone_s` e no desfecho do resumo); este teste só prova o mecanismo, com um repositório de mentira. O tempo da semeadura real depende da carga do mini e não é medido aqui.
 # POR QUE É SEGURO RODAR: os selftests usam repositórios e estados temporários. A única escrita viva é a semeadura da cópia persistente em <cidade>/.gc/hq-selftests-mini64/repo-cache.git
 #   (o estado do próprio motor, fora do scratch), em segundo plano, sob taskpolicy -b, atrás da trava do motor e do piso de disco do motor; ela nunca roda selftest nem toca o `~/gt`.
@@ -47,7 +49,7 @@ start() { # <rótulo> <mínimo de verificações ok> <comando...>
 }
 start "reprodução do defeito (hq-selftests-64-clone)"       9   "$BASH32" "$T_CLONE"
 start "garantias da cópia persistente (hq-selftests-64-cache)" 30 "$BASH32" "$T_CACHE"
-start "motor inteiro (hq-selftests-64)"                     300 "$BASH32" "$T_ENGINE"
+start "motor, seção S4c (a árvore, a cópia, os desfechos de clone)" 25 env HQ64_SECOES=S4c "$BASH32" "$T_ENGINE"
 for p in "${PIDS[@]}"; do wait "$p" 2>/dev/null; done
 for i in "${!NAMES[@]}"; do
   n=$((i + 1)); rc="$(cat "$OUTD/$n.rc" 2>/dev/null || echo '?')"
