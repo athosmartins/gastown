@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # gate-hard-checks.selftest.sh — ga-vywjzsp: proof of gate-hard-checks.sh, the checker behind quality-gate-guard.sh
-# Step 5b-pre5 (the gate's hard checks 2b template parse, 2c doc-rules lint, 2d E12 coverage, 2e third-state reads, 2f test lock).
+# Step 5b-pre5 (the gate's hard checks 2b template parse, 2c doc-rules lint, 2d E12 coverage, 2e third-state reads, 2f test lock, 2g tests that cannot fail).
 #
 # WHY. Those four checks lived only in an orphan formula; nothing ran them (see the checker's header). This proves each one runs
 # the REAL tool (copied from the tree under test) over a fixture repo and that its verdict is the right one, in both directions:
@@ -41,7 +41,7 @@ bad_doc() { printf '# Title\n\n## Alpha\n\n'; filler; }
 mkcity() {
   local c="$1" a="$1/packs/town-deltas/assets" f=""
   mkdir -p "$c/scripts" "$a" "$c/.gc" && cp "$RHQ/scripts/doc-rules-lint.py" "$RHQ/scripts/repro-lock.py" "$c/scripts/" || return 1
-  for f in third-state-reads-check.py e12-crew-doctrine.sh e12-arms.sh template-fragment-lint-guard.sh; do
+  for f in third-state-reads-check.py test-misses-bug-check.py gate_check_trial.py e12-crew-doctrine.sh e12-arms.sh template-fragment-lint-guard.sh; do
     [ "$f" = "${2:-}" ] || cp "$RHQ/packs/town-deltas/assets/$f" "$a/" || return 1
   done
 }
@@ -459,6 +459,43 @@ stand 'import sys; print("repro-lock-check: verdict=nao-sei reason=leitura-falho
 rm -f "$T6"
 run_sut 2f "$R" "$MAIN" "$OKTIP" "$LB";                    expect "the tool missing from the city" nao-consegui-medir ferramenta-ilegivel
 CITY_UNDER=""
+
+echo "E3. 2g tests that cannot fail (real test-misses-bug-check.py + gate_check_trial.py; the conf is the ratchet's, written by hand here)"
+branch_from "$R" main t_none;  printf 'x = 3\n' > "$R/lib/app.py"; NTIP="$(commit_all "$R" no-test)"
+branch_from "$R" main t_weak;  printf 'def test_a():\n    run()\n' | put "$R" tests/test_w.py; WTIP="$(commit_all "$R" weak)"
+branch_from "$R" main t_good;  printf 'def test_a():\n    assert run() == 1\n' | put "$R" tests/test_g.py; GTIP="$(commit_all "$R" good)"
+branch_from "$R" main t_waiv;  printf 'def test_a():  # test-misses-waiver: a smoke run is the whole point\n    run()\n' | put "$R" tests/test_v.py; VTIP="$(commit_all "$R" waived)"
+run_sut 2g "$R" "$MAIN" "$NTIP" ga-tm0;                    expect "a diff with no python test: a measured zero" nao-se-aplica
+run_sut 2g "$R" "$MAIN" "$WTIP" ga-tm1;                    expect "no .gc/test-misses-bug.conf: not switched on, said so" nao-ligado conf-ausente
+printf 'mode=enforce\n' > "$CITY/.gc/test-misses-bug.conf"
+run_sut 2g "$R" "$MAIN" "$WTIP" ga-tm1;                    expect "a new test with no assertion is refused" fail teste-sem-defesa
+has "the tool's own line reaches the refusal" "sem-assercao"
+grep -q '"bead": "ga-tm1".*"verdict": "achados"' "$CITY/.gc/test-misses-bug-runs.jsonl" 2>/dev/null && ok "the run is a row in .gc/test-misses-bug-runs.jsonl" || bad "no runs row for ga-tm1"
+run_sut 2g "$R" "$MAIN" "$GTIP" ga-tm2;                    expect "a test that asserts" ok testes-sem-achado
+run_sut 2g "$R" "$MAIN" "$VTIP" ga-tm3;                    expect "a waived test is ok, and the reason says one was waived" ok testes-sem-achado-e-1-dispensados
+printf 'mode=warn\n' > "$CITY/.gc/test-misses-bug.conf"
+run_sut 2g "$R" "$MAIN" "$WTIP" ga-tm4;                    expect "mode=warn lists the finding but does not refuse" aviso teste-sem-defesa-sem-recusa
+printf 'mode=off\n' > "$CITY/.gc/test-misses-bug.conf"
+run_sut 2g "$R" "$MAIN" "$WTIP" ga-tm5;                    expect "mode=off" nao-ligado mode-off
+printf 'mode=bogus\n' > "$CITY/.gc/test-misses-bug.conf"
+run_sut 2g "$R" "$MAIN" "$WTIP" ga-tm6;                    expect "an invalid conf is 'could not tell', not a finding" nao-consegui-medir ferramenta-rc2
+printf 'mode=enforce\n' > "$CITY/.gc/test-misses-bug.conf"; run_sut 2g "$R" "$MAIN" "$WTIP" ga-tm7 TEST_MISSES_BUG_CHECK=off; expect "the tool's kill switch" desligado interruptor
+run_sut 2g "$R" "$MAIN" "$WTIP" "ga tm";                   expect "a bead id with a space is refused" nao-consegui-medir bead-invalido
+branch_from "$R" main t_tool;  printf '# changed\n' | put "$R" "$HQ/packs/town-deltas/assets/test-misses-bug-check.py"; printf 'def test_a():\n    run()\n' | put "$R" tests/test_w.py; TTIP="$(commit_all "$R" tmb-edit)"
+run_sut 2g "$R" "$MAIN" "$TTIP" ga-tm8;                    expect "a diff that edits test-misses-bug-check.py is not judged by it" nao-consegui-medir ferramenta-alterada-no-diff
+C8="$WORK/city8"; mkcity "$C8" || { echo "FATAL: cannot build city8"; exit 1; }; printf 'mode=enforce\n' > "$C8/.gc/test-misses-bug.conf"; CITY_UNDER="$C8"; T8="$C8/packs/town-deltas/assets/test-misses-bug-check.py"
+tmb() { printf '%s\n' "$1" > "$T8"; run_sut 2g "$R" "$MAIN" "$GTIP" ga-tm9; expect "$2" "$3" "$4"; }
+tmb 'print("test-misses-bug-check: verdict=ok mode=enforce arm=enforce tests=0 findings=0 waived=0 skipped=2")' "no test seen and 2 test files of other kinds not read" ok sem-testes-vistos-e-2-nao-lidos
+tmb 'print("test-misses-bug-check: verdict=ok mode=enforce arm=enforce tests=3 findings=1 waived=0 skipped=0")' "an ok line that counts a finding contradicts itself" nao-consegui-medir saida-ilegivel
+tmb 'print("test-misses-bug-check: verdict=ok mode=enforce arm=enforce tests=x findings=0 waived=0 skipped=0")' "a tests= that is not a number is not zero" nao-consegui-medir saida-ilegivel
+tmb 'print("test-misses-bug-check: verdict=ok mode=enforce arm=enforce tests=3 findings=0 skipped=0")' "an ok line with no waived= cannot say what was excused" nao-consegui-medir saida-ilegivel
+tmb 'import sys; print("test-misses-bug-check: verdict=test-misses-bug mode=enforce arm=enforce tests=3 findings=1 waived=0 skipped=0"); sys.exit(0)' "a finding with exit 0 and mode enforce is only an aviso" aviso teste-sem-defesa-sem-recusa
+tmb 'import sys; print("test-misses-bug-check: verdict=ok mode=enforce arm=enforce tests=3 findings=0 waived=0 skipped=0"); sys.exit(1)' "an ok line with exit 1: the exit status disagrees" nao-consegui-medir saida-ilegivel
+tmb 'import sys; print("test-misses-bug-check: verdict=nao-sei mode=enforce arm=enforce tests=0 findings=0 waived=0 skipped=0"); sys.exit(2)' "the tool says it could not tell (exit 2)" nao-consegui-medir ferramenta-nao-sei
+rm -f "$T8"
+run_sut 2g "$R" "$MAIN" "$GTIP" ga-tm10;                   expect "the tool missing from the city" nao-consegui-medir ferramenta-ilegivel
+CITY_UNDER=""
+rm -f "$CITY/.gc/test-misses-bug.conf" "$CITY/.gc/test-misses-bug-runs.jsonl"
 
 echo "F. 2d E12 coverage (real e12-crew-doctrine.sh over the fixture's prompts; the city's generator, never the branch's)"
 branch_from "$R" main f_doc;   printf 'x\n' >> "$R/docs/ok.md";                          TIP="$(commit_all "$R" doc)"

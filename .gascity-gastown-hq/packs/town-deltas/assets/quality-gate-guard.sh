@@ -9897,27 +9897,28 @@ Then re-run the gate-done step. Marker set to gate-status:error (fixable + re-su
 fi
 # SELFTEST-EXTRACT skillmention-check: END
 
-# ── Step 5b-pre5 (ga-vywjzsp): submission-time hard checks 2b-2f of the gate ──
+# ── Step 5b-pre5 (ga-vywjzsp): submission-time hard checks 2b-2g of the gate ──
 # formulas/mol-quality-gate-runner.toml (run-tests) holds four deterministic hard checks: 2b template parse, 2c doc-rules
 # lint, 2d E12 coverage, 2e third-state reads. Nothing pours that formula (the live gate is this guard, the dispatcher and
 # the reviewer sessions, and none of them named a step in 633 versions), so for weeks they ran only when a reviewer found
 # the formula and typed a command by hand. They run here instead, ~2 min after the submission: one gate-hard-checks.sh call
 # per step, each over the branch's files as DATA with the tool already merged (its header says why nothing of the branch runs).
 # 2f (ga-89ix4m4: the test lock of a bug bead; label gate-testlock, switch REPRO_LOCK_CHECK=off) is a fifth step, not in that formula; its aviso also leaves a comment on the marker (below).
+# 2g (ga-iw73t88: a python test that cannot fail on a defect; label gate-tmb, switch TEST_MISSES_BUG_CHECK=off) is a sixth step, a check IN TRIAL: nao-ligado until the ratchet writes .gc/test-misses-bug.conf (docs/runbooks/gate-checks-ratchet.md).
 # Per step the checker answers one VERDICT= line:
 #   fail                the tool printed a finding AND exited 1 (2b/2d: red on the tip and green on the base). Refused below
 #   ok / aviso          clean / 2e findings under mode warn or the holdout arm: recorded, not refused
 #   debito-previo       2b/2d red on the base too: main already carried it
 #   nao-se-aplica       the diff touches nothing the step reads (a measured zero)
-#   nao-ligado          2e: .gc/third-state-reads.conf is absent or mode=off, the tool checked nothing
+#   nao-ligado          2e/2g: the tool's conf (.gc/third-state-reads.conf, .gc/test-misses-bug.conf) is absent or mode=off, the tool checked nothing
 #   desligado           a kill switch is on
 #   nao-consegui-medir  anything that stopped a measurement: fail-OPEN, recorded with its reason
 # Every step runs before the verdict, so the builder gets every finding in one comment. One label per step
-# (gate-tmplparse, gate-docrules, gate-e12cov, gate-tsr: <verdict>) and one HARDCHECK log line per step that carries the
+# (gate-tmplparse, gate-docrules, gate-e12cov, gate-tsr, gate-testlock, gate-tmb: <verdict>) and one HARDCHECK log line per step that carries the
 # checker's own line (rc= is the tool's exit code): each execution of each step, with its rc, reads in the log and on the marker.
 # Switches: GATE_HARDCHECKS=off or $GC_CITY/.gc/gate-hardchecks.off skips every step (each recorded desligado);
 # GATE_HARDCHECKS=observe or .gc/gate-hardchecks.observe runs and records them but never refuses (the log says what it WOULD
-# refuse); each tool keeps its own switch (DOC_RULES_LINT=off, E12_COVERAGE_GATE=off, THIRD_STATE_READS_CHECK=off).
+# refuse); each tool keeps its own switch (DOC_RULES_LINT=off, E12_COVERAGE_GATE=off, THIRD_STATE_READS_CHECK=off, TEST_MISSES_BUG_CHECK=off).
 # Same record discipline as Step 5b-pre4: a pessimistic default verdict, replaced only by a verdict the checker really printed,
 # and ONE record per step written AFTER the measurement. The block between the SELFTEST-EXTRACT sentinels is run VERBATIM by
 # gate-guard-hardchecks.selftest.sh, which stubs only log/err/set_gate_status/bd: keep the sentinels, keep the block self-contained.
@@ -9946,12 +9947,13 @@ if [ "$_HC_MODE" != "off" ] && [ -n "$RIG_PATH" ] && [ -n "$BEAD_ID" ] && [ -n "
 fi
 _HC_FAILS=""; _HC_DETAIL=""; _HC_HINTS=""
 _HC_NOTE=""
-for _HC_STEP in 2b 2c 2d 2e 2f; do
+for _HC_STEP in 2b 2c 2d 2e 2f 2g; do
   case "$_HC_STEP" in
     (2b) _HC_LAB="gate-tmplparse"; _HC_HINT='2b template parse: bash .gascity-gastown-hq/packs/town-deltas/assets/template-fragment-lint-guard.sh <repo root> <changed template files>   (needs gc and jq)' ;;
     (2c) _HC_LAB="gate-docrules"; _HC_HINT='2c doc rules: python3 .gascity-gastown-hq/scripts/doc-rules-lint.py --check --diff "$(git merge-base HEAD origin/main)...HEAD"   (--fix-contents <file> writes the Contents section)' ;;
     (2d) _HC_LAB="gate-e12cov"; _HC_HINT='2d E12 coverage: bash .gascity-gastown-hq/packs/town-deltas/assets/e12-crew-doctrine.sh check ; ... coverage   (stale text: ... write)' ;;
     (2f) _HC_LAB="gate-testlock"; _HC_HINT='2f test lock: python3 .gascity-gastown-hq/scripts/repro-lock.py check --repo . --base <git merge-base HEAD origin/main> --head <git rev-parse HEAD> --bead <bead>   (the locked test may not change after the lock commit; a real defect in the test: commit a release with a reason BEFORE editing it, see docs/runbooks/repro-lock.md)' ;;
+    (2g) _HC_LAB="gate-tmb"; _HC_HINT='2g tests that cannot fail: python3 .gascity-gastown-hq/packs/town-deltas/assets/test-misses-bug-check.py --repo . --base origin/main --head HEAD --bead <bead> --no-record   (assert on behaviour the defect would change; a text pin or a smoke run that IS the point: test-misses-waiver: <why>)' ;;
     (*)  _HC_LAB="gate-tsr"; _HC_HINT='2e third-state reads: python3 .gascity-gastown-hq/packs/town-deltas/assets/third-state-reads-check.py --repo . --base origin/main --head HEAD --bead <bead> --no-record' ;;
   esac
   _HC_V="nao-consegui-medir"; _HC_R="$_HC_WHY"; _HC_LINE=""

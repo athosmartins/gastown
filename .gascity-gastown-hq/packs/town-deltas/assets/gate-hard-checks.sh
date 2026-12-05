@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # gate-hard-checks.sh — ga-vywjzsp: the measurement behind quality-gate-guard.sh Step 5b-pre5 (the gate's hard checks).
 #
-#   gate-hard-checks.sh <step> <rig-path> <base-sha> <tip-sha> <bead-id>      <step> = 2b | 2c | 2d | 2e | 2f
+#   gate-hard-checks.sh <step> <rig-path> <base-sha> <tip-sha> <bead-id>      <step> = 2b | 2c | 2d | 2e | 2f | 2g
 #
 # WHY. formulas/mol-quality-gate-runner.toml (run-tests) holds four deterministic hard checks: 2b template parse,
 # 2c doc-rules lint, 2d E12 coverage, 2e third-state reads. Nothing pours that formula: the live gate is guard ->
@@ -12,6 +12,8 @@
 # 2f (ga-89ix4m4) is not in that formula: the test lock of a BUG bead (repro-lock.py lock makes the reproducing test the branch's first commit, with Repro-Lock trailers;
 # no later commit may touch it). It reads only the git history of base..tip through the merged scripts/repro-lock.py (no branch file is opened or run), so, unlike 2c/2e, a diff
 # that edits the tool is STILL judged; what the BUILDER controls (a merge, a long history, a message text) is judged too, never "unmeasured". No lock declared = nao-se-aplica.
+# 2g (ga-iw73t88, auto-melhoria .2, class test-misses-bug) is a check IN TRIAL (registry row em-teste): test-misses-bug-check.py refuses a new python test that cannot fail on a defect (no assertion, a constant or swallowed assert, a test pytest never runs, one that only greps the
+# text of code). It checks nothing (nao-ligado) until the ratchet writes .gc/test-misses-bug.conf; the arm (enforce|holdout) and every run are recorded through gate_check_trial.py. Like 2c/2e, a diff that edits the tool (or the trial lib) is not judged by it.
 #
 # TRUST. The guard runs this with its own privileges and the branch may come from a sandboxed node, so nothing the
 # branch supplies is EXECUTED: each tool is the copy already merged beside this script (HQ_DIR), run over the branch's
@@ -37,7 +39,7 @@
 #                       "FAIL -- <pack>" line, so another pack, or a "NEW (not on the known list)" line, so another error in a
 #                       pack that was already red; 2d: a red line), and the detail lists just those new lines; for 2b with a base
 #                       that only warned (unlinted), each pack the tip broke must have linted green there. The only verdict the guard refuses on
-#   aviso               2e found reads with no failure test but its mode (warn, or the holdout arm) does not refuse
+#   aviso               2e/2g found something (2e: reads with no failure test; 2g: a test that cannot fail) but its mode (warn, or the holdout arm) does not refuse
 #   debito-previo       2b/2d: red on the tip and on the base, and every finding line of the tip is on the base's run too: the
 #                       same break on both sides, main already carried it (the detail is then the tip's own output)
 #   nao-se-aplica       the diff touches nothing this step reads (a MEASURED zero: the diff itself was read; "reads" for 2c is
@@ -45,7 +47,7 @@
 #                       symlink -> regular doc is outside it, here and in the lint), or (2c) the lint ran and checked no file
 #                       (every .md in the diff was excluded or skipped by the lint)
 #   desligado           a kill switch is on (the tool's own, or E12_COVERAGE_GATE=off / .gc/e12-coverage-gate.off for 2d)
-#   nao-ligado          2e only: .gc/third-state-reads.conf is absent or mode=off, so the tool checked nothing
+#   nao-ligado          2e/2g: .gc/third-state-reads.conf (2g: .gc/test-misses-bug.conf) is absent or mode=off, so the tool checked nothing
 #   (2f)                fail = a locked test changed after the lock commit, or the lock is not the branch's first commit / not a clean test-only commit / a merge in a branch that declares a lock; aviso = released with a reason,
 #                       or only a lock of ANOTHER bead id; nao-se-aplica = no lock declared; desligado = REPRO_LOCK_CHECK=off or .gc/repro-lock-check.off; nao-consegui-medir = only what the builder does not control (git failing, an object missing)
 #   nao-consegui-medir  anything that stopped a measurement (see the reason); the guard fails OPEN on it, loudly
@@ -272,6 +274,43 @@ step_2e() {
   esac
 }
 
+step_2g() {
+  local tool="$HQ_DIR/packs/town-deltas/assets/test-misses-bug-check.py" out="" line="" v="" nt="" nf="" nw="" ns="" note="" n=""
+  [ -r "$tool" ] || emit nao-consegui-medir ferramenta-ilegivel
+  tool_altered "$ASSETS_REL/test-misses-bug-check.py" "$ASSETS_REL/gate_check_trial.py" && emit nao-consegui-medir ferramenta-alterada-no-diff
+  case "$bead" in (''|*[!A-Za-z0-9._-]*) emit nao-consegui-medir bead-invalido ;; esac
+  # The tool draws the bead's arm and records the run in <city>/.gc/test-misses-bug-runs.jsonl, only when .gc/test-misses-bug.conf (the ratchet writes it) is on.
+  out="$(env "GC_CITY_PATH=$HQ_DIR" "$TBIN" "$TMO" "$PY" -I "$tool" --repo "$TOP" --base "$base" --head "$tip" --city "$HQ_DIR" "--bead=$bead" 2>&1)"; RC=$?
+  line="$(printf '%s\n' "$out" | grep -E '^test-misses-bug-check: verdict=' | tail -n 1)"
+  # vazio → sem linha de veredito: só as notas «não ligada» do próprio tool valem, e ligado-mas-mudo é nao-consegui-medir, nunca ok; campo ausente → arm fica "-" e a contagem fica vazia (nunca o resto da linha tomado por valor)
+  if [ -n "$line" ]; then
+    v="${line#*verdict=}"; v="${v%% *}"
+    case "$line" in (*' arm='*) ARM="${line#* arm=}"; ARM="${ARM%% *}" ;; esac
+    case "$line" in (*' tests='*) nt="${line#* tests=}"; nt="${nt%% *}" ;; esac
+    case "$line" in (*' findings='*) nf="${line#* findings=}"; nf="${nf%% *}" ;; esac
+    case "$line" in (*' waived='*) nw="${line#* waived=}"; nw="${nw%% *}" ;; esac
+    case "$line" in (*' skipped='*) ns="${line#* skipped=}"; ns="${ns%% *}" ;; esac
+  elif [ "$RC" -eq 0 ]; then
+    if printf '%s\n' "$out" | grep -E -q '^NOTE: test-misses-bug-check: not switched on \('; then emit nao-ligado conf-ausente; fi
+    if printf '%s\n' "$out" | grep -E -q '^NOTE: test-misses-bug-check: mode=off in '; then emit nao-ligado mode-off; fi
+    if printf '%s\n' "$out" | grep -E -q '^NOTE: test-misses-bug-check: is switched OFF \('; then emit desligado interruptor; fi
+  fi
+  case "$RC:$v" in
+    # ok → the four counts are numbers and a clean pass counts no finding (a line that contradicts itself is nao-consegui-medir); the reason keeps how many tests were waived and how many test files were not read
+    (0:ok) for n in "$nt" "$nf" "$nw" "$ns"; do case "$n" in (''|*[!0-9]*) emit nao-consegui-medir saida-ilegivel ;; esac; done
+           if [ "$nf" -gt 0 ]; then emit nao-consegui-medir saida-ilegivel; fi
+           if [ "$nw" -gt 0 ]; then note="-e-$nw-dispensados"; fi
+           if [ "$ns" -gt 0 ]; then note="$note-e-$ns-nao-lidos"; fi
+           if [ "$nt" -eq 0 ]; then emit ok "sem-testes-vistos$note"; fi
+           emit ok "testes-sem-achado$note" ;;
+    (0:test-misses-bug) DETAIL="$(cap "$out")"; emit aviso teste-sem-defesa-sem-recusa ;;
+    (1:test-misses-bug) DETAIL="$(cap "$out")"; emit fail teste-sem-defesa ;;
+    (0:nao-sei|1:nao-sei|2:nao-sei) DETAIL="$(cap "$out")"; emit nao-consegui-medir ferramenta-nao-sei ;;
+    (0:*|1:*) emit nao-consegui-medir saida-ilegivel ;;
+    (*) emit nao-consegui-medir "ferramenta-rc$RC" ;;
+  esac
+}
+
 step_2f() {
   local tool="$HQ_DIR/scripts/repro-lock.py" out="" line="" v="" r="" nlocks="" nrel=""
   [ -r "$tool" ] || emit nao-consegui-medir ferramenta-ilegivel
@@ -458,7 +497,7 @@ step_2b() {
 
 main() {
   rig="${2-}"; base="${3-}"; tip="${4-}"; bead="${5-}"
-  case "$STEP" in (2b|2c|2d|2e|2f) ;; (*) emit nao-consegui-medir passo-invalido ;; esac
+  case "$STEP" in (2b|2c|2d|2e|2f|2g) ;; (*) emit nao-consegui-medir passo-invalido ;; esac
   if [ -z "$rig" ] || [ -z "$base" ] || [ -z "$tip" ]; then emit nao-consegui-medir entrada-vazia; fi
   # The shas go into `git diff <base>..<tip>`: anything that is not hex (--output=FILE would be read as an option) is refused.
   case "$base$tip" in (*[!0-9a-fA-F]*) emit nao-consegui-medir entrada-invalida ;; esac
@@ -484,6 +523,7 @@ main() {
     (2c) grep -i '\.md$' "$SCRATCH/live.nl" > "$SCRATCH/hits.nl" ;;
     (2d) grep -E "^[.]gascity-gastown-hq/(agents/[^/]+/prompt[.]template[.]md|city[.]toml|packs/town-deltas/(template-fragments/town-deltas[.]template[.]md|assets/(e12-arms[.]sh|e12-crew-doctrine[.]sh|claude-overlays/pool-roles[.]json)))\$" "$SCRATCH/all.nl" > "$SCRATCH/hits.nl" ;;
     (2e|2f) cp "$SCRATCH/all.nl" "$SCRATCH/hits.nl" ;;
+    (2g) grep -E '(^|/)(test_[^/]*|[^/]*_test)[.]py$' "$SCRATCH/all.nl" > "$SCRATCH/hits.nl" ;;
   esac
   if [ ! -s "$SCRATCH/hits.nl" ]; then emit nao-se-aplica diff-sem-entradas-do-passo; fi
   pick_tools
