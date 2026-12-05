@@ -6,12 +6,14 @@ Contents
 
 O QUE É: o motor da rodada noturna. O wrapper (hq-selftests-64.sh) cuida do que é do launchd (heavy-guard, taskpolicy, mail ao Mayor); aqui mora tudo o que decide: o perfil do sandbox,
   a sonda, a árvore clonada, o escalonador de selftests, a linha de base, `referencia` e `compara`. Runbook: docs/runbooks/mini64/09-f2-hq-selftests.md.
-SUBCOMANDOS: run [--sha SHA] [--forcar] [--jobs N] [--budget-s S] [--per-test-s S] · compara [--rodada ID] [--ref DIR] [--divergencias TSV] · referencia · perfil SCRATCH [HOME].
+SUBCOMANDOS: run [--sha SHA] [--forcar] [--jobs N] [--budget-s S] [--per-test-s S] · semear [--refazer] · compara [--rodada ID] [--ref DIR] [--divergencias TSV] · referencia · perfil SCRATCH [HOME].
 CÓDIGOS DE SAÍDA: run 0 completa (selftest vermelho é dado) ou sem-novidade · 2 configuração torta · 3 não rodou ou não completou · 4 trava ocupada · 128+sinal parada por TERM/INT.
+  semear 0 cópia persistente pronta · 3 não consegui · 4 trava ocupada.
   compara 0 IGUAL-AO-NO · 1 DIVERGE · 3 INCONCLUSIVO (algum selftest que um lado não soube julgar) ou NAO-SEI (não dá para comparar). referencia 0 · 3 não consegui · 98 ssh fora · 99 nó desligado.
   perfil 0 · 1 recusa (nada impresso).
 ESTADO EM DISCO (<cidade>/.gc/hq-selftests-mini64/): last (a ponta da última rodada completa na linha de base), failed (quem reprovou nela), durations (segundos de cada um), results.jsonl
-  (uma linha por desfecho), rounds/<id>/ (results.tsv, summary.json, logs), referencia/<sha>/, lock (flock), scratch/<id>/ (o único lugar onde o sandbox deixa gravar).
+  (uma linha por desfecho), rounds/<id>/ (results.tsv, summary.json, logs), referencia/<sha>/, lock (flock), scratch/<id>/ (o único lugar onde o sandbox deixa gravar),
+  repo-cache.git (a cópia persistente do repositório, bare, FORA do scratch: a árvore de cada rodada lê os objetos dela por alternates; o fetch de cada noite leva só o delta; ga-svly3kb.2.5.1).
 AS LEITURAS: toda leitura do mundo (arquivo de estado, git, ps, df) tem TRÊS respostas — tem · não tem · não consegui saber — e a terceira nunca vira "vazio" nem "zero": a rodada recusa,
   fica cega e DIZ que ficou (df_ilegivel, rss_cego, leaked null), ou não mexe no que não consegue ver. Cada leitura traz, na linha de cima, o que o código faz nos dois casos.
 LEITURA POR SEÇÃO DO CÓDIGO: perfil/sandbox_prende (o Seatbelt) · Config/inteiro_positivo (a configuração) · ler_arquivo/registrar/emitir (o estado) · adquirir_lock · git/achar_repo/resolver_sha/clonar
@@ -60,6 +62,10 @@ SHA40 = re.compile(r"[0-9a-f]{40}")
 VEREDITOS = ("pass", "fail", "flaky", "ambiente", "timeout", "memoria")
 MANTER_RODADAS = 30       # quantas pastas rounds/<id>/ ficam (as mais novas)
 LOG_CAUDA = 64 * 1024     # do log de um selftest que NÃO passou só o fim fica na pasta da rodada
+CACHE_NOME = "repo-cache.git"   # a cópia persistente do repositório (bare), em <estado>/, FORA do scratch: o sandbox só grava dentro do scratch
+CACHE_SEMEAR_S = 3600     # a cópia inteira, UMA vez (a primeira, ou depois de apagada): 900 s era o prazo da cópia de TODA noite e estourou de madrugada (ga-svly3kb.2.5.1)
+CACHE_ATUALIZAR_S = 900   # o delta de cada noite: só o que mudou desde a anterior
+REF_PONTA = "refs/hq64/ponta"   # a ponta que a última rodada pediu; o fetch de cada noite a move e leva só o que falta
 
 
 def perfil(scratch, home=""):
@@ -493,13 +499,115 @@ def remover_scratch_de(base, s, exige_marca=True):
     return True
 
 
-def clonar(cfg, repo, rod, sha):
-    """Clone local com o git sem ganchos nem configuração do usuário, e a ponta em HEAD solto. Devolve "" ou o motivo.
+def caminho_cache(cfg):
+    return os.path.join(cfg.state, CACHE_NOME)
 
-    --no-hardlinks de propósito: o clone local de graça liga os objetos por hardlink ao repositório de produção, e o sandbox deixa gravar em tudo o que fica DENTRO do scratch, inclusive num inode
-    que também é de ~/gt. Copiados, os objetos do scratch são só do scratch."""
-    env = {"HOME": rod.home, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
-    rc, _, err = git(cfg, ["-c", "core.hooksPath=/dev/null", "clone", "--local", "--no-hardlinks", "--no-checkout", "--quiet", repo, rod.tree_root], timeout=900, env_extra=env)
+
+def env_git(home):
+    """O ambiente do git do motor: sem configuração do sistema, sem prompt, HOME dentro de uma pasta que o motor controla (nenhum ~/.gitconfig do usuário)."""
+    return {"HOME": home, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
+
+
+def remover_cache(cfg, caminho):
+    """Apaga a cópia persistente (ou a sobra de uma semeadura que morreu no meio), só se for um dos dois nomes do motor, direto dentro da pasta de estado e não for um elo.
+    Devolve True (sumiu) ou False (sobrou, ou não deu para ver: o motivo vai no stderr)."""
+    # vazio (o lstat diz que não existe) → já não existe: True; falhou/ilegível (stat que não deixa ver, nome que não é nosso, elo, rmtree que não termina) → False e fica: nunca apaga às cegas
+    ex = existe(caminho)
+    if ex is False:
+        return True
+    if ex is None:
+        sys.stderr.write("hq-selftests-64: não consegui ver %s: não sei se a cópia persistente sumiu\n" % caminho)
+        return False
+    nome = os.path.basename(caminho)
+    if os.path.islink(caminho) or nome not in (CACHE_NOME, CACHE_NOME + ".semeando") or os.path.dirname(os.path.realpath(caminho)) != os.path.realpath(cfg.state):
+        sys.stderr.write("hq-selftests-64: não apaguei %s: não é a cópia persistente do motor\n" % caminho)
+        return False
+    for raiz, dirs, _ in os.walk(caminho):
+        for d in dirs + [""]:
+            c = os.path.join(raiz, d)
+            if not os.path.islink(c):
+                tentar(os.chmod, c, 0o700)
+    shutil.rmtree(caminho, ignore_errors=True)
+    if existe(caminho) is not False:
+        sys.stderr.write("hq-selftests-64: sobrou %s (rmtree não terminou)\n" % caminho)
+        return False
+    return True
+
+
+def semear_cache(cfg, repo, env):
+    """Cria a cópia persistente: UMA cópia inteira do repositório (bare, --no-hardlinks: nenhum objeto é compartilhado com ~/gt), feita ao lado e publicada com um rename — uma
+    semeadura que morre no meio nunca deixa uma cópia pela metade no lugar da boa. Devolve "" ou o motivo."""
+    cache = caminho_cache(cfg)
+    tmp = cache + ".semeando"
+    if not remover_cache(cfg, tmp):
+        return "cache-falhou: não consegui limpar a sobra de uma semeadura anterior"
+    rc, _, err = git(cfg, ["-c", "core.hooksPath=/dev/null", "clone", "--bare", "--local", "--no-hardlinks", "--quiet", repo, tmp], timeout=CACHE_SEMEAR_S, env_extra=env)
+    if rc != 0:
+        remover_cache(cfg, tmp)
+        return "cache-falhou: semear: " + err.strip()[:160]
+    try:
+        os.rename(tmp, cache)
+    except OSError as e:
+        remover_cache(cfg, tmp)
+        return "cache-falhou: não publiquei a cópia: %s" % e
+    return ""
+
+
+def preparar_cache(cfg, repo, sha, env, refazer=False):
+    """Deixa a cópia persistente com o `sha` dentro, levando só o que mudou desde a última vez (fetch por sha). Devolve "" ou o motivo (cache-falhou: ...).
+
+    Semeia (uma cópia inteira) só quando não há cópia. Um fetch que falha NÃO apaga a cópia por reflexo: estourar o prazo ou o repositório de produção que não responde não dizem nada sobre
+    o estado dela; só se ela nem abre como repositório é que é refeita, uma vez (um repositório de produção que não responde também falha o fetch, mas a cópia abre: fica como está)."""
+    cache = caminho_cache(cfg)
+    if refazer and not remover_cache(cfg, cache):
+        return "cache-falhou: não consegui apagar a cópia para refazê-la"
+    for tentativa in (1, 2):
+        # vazio (ainda não há cópia) → semeia; falhou/ilegível (não consegui ver o caminho) → cache-falhou: não semeio por cima do que não consigo ver
+        tem = existe(os.path.join(cache, "HEAD"))
+        if tem is None:
+            return "cache-falhou: não consegui ver " + cache
+        if tem is False:
+            # a pasta existe sem o HEAD: sobra torta (uma cópia que perdeu o essencial), não uma cópia — some antes de semear, senão o rename da semeadura não publica
+            ex = existe(cache)
+            if ex is None:
+                return "cache-falhou: não consegui ver " + cache
+            if ex is True and not remover_cache(cfg, cache):
+                return "cache-falhou: não consegui apagar a pasta torta " + cache
+            motivo = semear_cache(cfg, repo, env)
+            if motivo:
+                return motivo
+        rc, _, err = git(cfg, ["-C", cache, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--quiet", "--no-tags", repo, "+%s:%s" % (sha, REF_PONTA)],
+                         timeout=CACHE_ATUALIZAR_S, env_extra=env)
+        if rc == 0:
+            # vazio (rc 1: o commit não está na cópia) ou falhou/ilegível (outro rc) → o motivo diz que o sha não chegou; nunca "tem" por não ter conseguido olhar
+            rc2, _, err2 = git(cfg, ["-C", cache, "cat-file", "-e", sha + "^{commit}"], timeout=60, env_extra=env)
+            if rc2 == 0:
+                return ""
+            return "cache-falhou: o commit %s não está na cópia depois do fetch (rc %d) %s" % (sha[:9], rc2, err2.strip()[:100])
+        if rc == 124:
+            return "cache-falhou: fetch: " + err.strip()[:160]
+        # o fetch falhou por outro motivo: a cópia abre como repositório? Se abre, o problema é do fetch (ou do repositório de produção) e a cópia fica como está
+        cabre, _, _ = git(cfg, ["-C", cache, "rev-parse", "--git-dir"], timeout=60, env_extra=env)
+        if cabre == 0 or tentativa == 2:
+            return "cache-falhou: fetch: " + err.strip()[:160]
+        sys.stderr.write("hq-selftests-64: a cópia persistente não abre como repositório (%s): refaço uma vez\n" % err.strip()[:120])
+        if not remover_cache(cfg, cache):
+            return "cache-falhou: não consegui apagar a cópia que não abre"
+    return "cache-falhou: sem desfecho"
+
+
+def clonar(cfg, repo, rod, sha):
+    """A árvore da rodada: lê os objetos de uma cópia persistente do repositório (fora do scratch) e tem os próprios só para o que o selftest criar. Devolve "" ou o motivo.
+
+    Antes era uma cópia inteira de ~/gt a cada noite (clone --local --no-hardlinks: 880 MB, 23,5 mil objetos soltos): 143 s de dia e mais de 900 s de madrugada, com os testes noturnos do WA
+    no mesmo mini (ga-svly3kb.2.5.1). Agora o custo da noite é o fetch do que mudou mais o checkout. A isolação de antes continua: os objetos que a árvore lê estão numa cópia FEITA com
+    --no-hardlinks (nenhum compartilhado com ~/gt) e FORA do scratch, onde o sandbox não grava; o que o selftest grava vai para o objects/ da árvore, que é do scratch."""
+    env = env_git(rod.home)
+    motivo = preparar_cache(cfg, repo, sha, env)
+    if motivo:
+        return motivo
+    cache = os.path.realpath(caminho_cache(cfg))
+    rc, _, err = git(cfg, ["-c", "core.hooksPath=/dev/null", "clone", "--shared", "--no-checkout", "--quiet", cache, rod.tree_root], timeout=900, env_extra=env)
     if rc != 0:
         return "clone-falhou: " + err.strip()[:160]
     rc, _, err = git(cfg, ["-c", "core.hooksPath=/dev/null", "-C", rod.tree_root, "checkout", "--quiet", "--detach", sha], timeout=900, env_extra=env)
@@ -854,10 +962,12 @@ def cmd_run(args):
             sys.stderr.write("hq-selftests-64: o caminho do scratch não serve para o perfil: %s\n" % rod.scratch)
             return emitir(cfg, "scratch-ilegivel", 3, pull=pull, main=sha[:9])
         rod.bash = bash
+        t_clone = time.monotonic()
         motivo = clonar(cfg, repo, rod, sha)
+        clone_s = int(time.monotonic() - t_clone)
         if motivo:
             sys.stderr.write("hq-selftests-64: %s\n" % motivo)
-            return emitir(cfg, motivo.split(":")[0], 3, pull=pull, main=sha[:9])
+            return emitir(cfg, motivo.split(":")[0], 3, pull=pull, main=sha[:9], clone_s=clone_s)
         if not os.path.isdir(os.path.join(rod.tree, "scripts")):
             sys.stderr.write("hq-selftests-64: a árvore não tem scripts/ em %s\n" % rod.tree)
             return emitir(cfg, "arvore-sem-scripts", 3, pull=pull, main=sha[:9])
@@ -918,7 +1028,7 @@ def cmd_run(args):
             compare, novas = "primeira", []
         else:
             compare, novas = "indisponivel", []
-        campos = dict(main=sha[:9], sha=sha, pull=pull, jobs=cfg.jobs, total=len(lista), skipped_mac=0, fixado=fixado, compare=compare, new_fail_n=len(novas),
+        campos = dict(main=sha[:9], sha=sha, pull=pull, clone_s=clone_s, jobs=cfg.jobs, total=len(lista), skipped_mac=0, fixado=fixado, compare=compare, new_fail_n=len(novas),
                       new_fail=novas[:15], fail_names=nomes["fail"][:25], flaky_names=nomes["flaky"][:10], timeout_names=nomes["timeout"][:10],
                       secs=int(time.time() - cfg.t0), secs_tests=sum(res1[r]["secs"] for r in lista), load1_start=carga0, load1_end=carga(),
                       leaked=leaked, leak_names=leak_names, **{"pass": len(nomes["pass"])}, fail=len(nomes["fail"]), flaky=len(nomes["flaky"]),
@@ -1196,6 +1306,48 @@ def cmd_perfil(args):
     return 0
 
 
+def cmd_semear(args):
+    """Semeia (ou atualiza) a cópia persistente SEM rodar selftest: serve para fazer a cópia inteira de dia, para que a primeira noite já seja só o delta. Imprime UMA linha HQ64-CACHE.
+    rc 0 pronta · 3 não consegui (a linha diz por quê) · 4 outra rodada segura a trava."""
+    cfg = Config(args)
+    estado, _trava = adquirir_lock(cfg.state)
+    if estado == "ocupado":
+        sys.stderr.write("hq-selftests-64: outra rodada (ou semeadura) segura a trava; esta saiu sem fazer nada\n")
+        return 4
+    if estado != "tem":
+        sys.stderr.write("hq-selftests-64: não consegui a trava em %s; nada foi feito\n" % cfg.state)
+        return 3
+    # vazio → n/a; falhou/ilegível (não li o disco) ou abaixo do piso → recusa: a cópia inteira não começa sem saber que cabe
+    est_df, livre = livre_mb(cfg)
+    if est_df != "tem" or livre < DISCO_PISO_MB:
+        sys.stderr.write("hq-selftests-64: disco ilegível ou abaixo do piso de %d MB: nada foi feito\n" % DISCO_PISO_MB)
+        return 3
+    repo, why = achar_repo(cfg)
+    if repo is None:
+        sys.stderr.write("hq-selftests-64: não achei o repositório (%s)\n" % why)
+        return 3
+    rc, _, err = git(cfg, ["-C", repo, "fetch", "--quiet", "origin", "main"], timeout=300)
+    if rc != 0:
+        sys.stderr.write("hq-selftests-64: git fetch falhou (rc %d): sigo com o origin/main que o clone já tem: %s\n" % (rc, err.strip()[:160]))
+    est, sha = resolver_sha(cfg, repo, "")
+    if est != "ok":
+        sys.stderr.write("hq-selftests-64: não achei a ponta (%s)\n" % est)
+        return 3
+    home = os.path.join(cfg.state, "git-home")
+    try:
+        os.makedirs(home, exist_ok=True)
+    except OSError as e:
+        sys.stderr.write("hq-selftests-64: não criei %s: %s\n" % (home, e))
+        return 3
+    t0 = time.monotonic()
+    motivo = preparar_cache(cfg, repo, sha, env_git(home), refazer=bool(getattr(args, "refazer", False)))
+    d = {"result": "cache-pronto" if not motivo else motivo.split(":")[0], "sha": sha, "secs": int(time.monotonic() - t0)}
+    if motivo:
+        d["motivo"] = motivo[:200]
+    sys.stdout.write("HQ64-CACHE: " + json.dumps(d) + "\n")
+    return 0 if not motivo else 3
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="hq-selftests-64.py")
     sub = ap.add_subparsers(dest="cmd")
@@ -1210,6 +1362,9 @@ def main(argv):
     sp.add_argument("--sha", help="testa ESTA ponta (7 a 40 hexadecimais) em vez do origin/main; não move a linha de base")
     sp.add_argument("--forcar", action="store_true", help="roda mesmo que a ponta seja a da última rodada completa")
     sp.set_defaults(fn=cmd_run)
+    sp = sub.add_parser("semear", help="semeia ou atualiza a cópia persistente do repositório, sem rodar selftest (rc 0 pronta · 3 não consegui · 4 trava ocupada)")
+    sp.add_argument("--refazer", action="store_true", help="apaga a cópia persistente e semeia de novo")
+    sp.set_defaults(fn=cmd_semear)
     sp = sub.add_parser("compara", help="compara uma rodada do 64 com a referência do nó (rc 0 igual · 1 diverge · 3 inconclusivo ou NAO-SEI)")
     sp.add_argument("--rodada", help="o id da rodada (rounds/<id>/); padrão: a última que completou")
     sp.add_argument("--ref", help="a pasta da referência (last, failed, durations); padrão: <estado>/referencia/<sha da rodada>")

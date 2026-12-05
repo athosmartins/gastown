@@ -2,7 +2,7 @@
 
 ## Contents
 
-• Estado desta entrega · O que roda, quando e como · Instalar e conferir · A aceitação: 3 rodadas com o nó como referência · Ler o resultado · O que o Seatbelt muda · Limites e o que não foi medido · Parar e voltar atrás · Quando revisar
+• Estado desta entrega · O que roda, quando e como · Instalar e conferir · A aceitação: 3 rodadas com o nó como referência · Ler o resultado · A cópia persistente do repositório (ga-svly3kb.2.5.1) · O que o Seatbelt muda · Limites e o que não foi medido · Parar e voltar atrás · Quando revisar
 
 Programa ga-ke5w2ie, bead ga-ke5w2ie.24: a F2 da seção «Pedidos ao Mayor» do `09-hetzner.md` (`lastro-hq-selftests` na tabela de jobs). Hoje o item `hq-selftests` do lastro do nó roda todo `*.selftest.sh` do hq contra o `origin/main` para achar vermelho antes do gate; sem o servidor pago essa rodada precisa de casa. A casa nova é o 64: **uma rodada por noite, em baixa prioridade, sob o mesmo Seatbelt que o gate já põe em todo pytest**, e um comparador que põe o resultado do 64 ao lado do que o nó achou na mesma ponta.
 
@@ -24,7 +24,7 @@ Programa ga-ke5w2ie, bead ga-ke5w2ie.24: a F2 da seção «Pedidos ao Mayor» do
 | prazo por selftest | 1200 s (`HQ_SELFTEST_TIMEOUT`, o nome que o nó usa); TERM, 10 s, KILL no grupo inteiro | idem |
 | prioridade | plist: `ProcessType` Background, `Nice` 10, `LowPriorityIO`; o wrapper roda o motor sob `taskpolicy -b` e o motor põe `taskpolicy -b` em cada selftest | plist e wrapper |
 | sandbox | o perfil do gate (rede inteira negada, escrita só no scratch, `launchctl` e `osascript` negados, pastas do TCC sem leitura), `sandbox-exec -p`. Antes de rodar, duas sondas: (1) escrever dentro do scratch passa e escrever logo fora é recusado, senão nada roda (`sandbox-nao-prende`); (2) o comando INTEIRO de um selftest (`taskpolicy -b`, `env -i`, `sandbox-exec` com o perfil da rodada e o bash) executa um `exit 0`, senão nada roda (`prefixo-nao-roda`): sem a 2ª, um `taskpolicy` que recusa o `-b` faria os ~660 selftests saírem iguais e a rodada ficaria «completa» com tudo vermelho | `perfil` do motor |
-| árvore | `git fetch origin main` em `~/gt` (falhar não para: `pull=falhou`, segue com o `origin/main` que o clone já tem) e um clone local COPIADO (`--no-hardlinks`: o sandbox deixa gravar em tudo o que está dentro do scratch, e um objeto ligado por hardlink a `~/gt` seria gravável por esse caminho) em `<estado>/scratch/<rodada>/tree`; os `*.selftest.sh` rodam a partir do hq dessa cópia | |
+| árvore | `git fetch origin main` em `~/gt` (falhar não para: `pull=falhou`, segue com o `origin/main` que o clone já tem); depois a ponta entra numa **cópia persistente** do repositório (`<estado>/repo-cache.git`, bare, FORA do scratch) só por fetch do que mudou, e a árvore da rodada é um `clone --shared` dela em `<estado>/scratch/<rodada>/tree` (os objetos vêm por alternates; os `*.selftest.sh` rodam a partir do hq dessa árvore). A isolação de antes fica: a cópia foi feita com `--no-hardlinks` (nenhum objeto compartilhado com `~/gt`) e mora fora do scratch, onde o sandbox não grava. Antes a rodada copiava o `~/gt` inteiro a cada noite (880 MB; 143 s de dia, mais de 900 s de madrugada com os testes do WA no mesmo mini: `clone-falhou` em 05/12 04:07, ga-svly3kb.2.5.1). O tempo da cópia vai no resumo (`clone_s`) | |
 | ambiente do selftest | `env -i`: PATH fixo (Homebrew primeiro, mais as sbin), `HOME` e `TMPDIR` dentro do scratch, identidade git `gt@no`, `CI=1`; nada de `GC_*`, `BEADS_*` nem token | `ambiente_do_selftest` |
 | ordem | os mais lentos da rodada anterior primeiro (os sem duração conhecida vão antes de todos) | |
 | tetos | disco: abaixo de 4000 MB livres a rodada nem começa e, no meio, é abortada (o `DISK_PUSH_STOP_MB` do heavy-guard); memória: a soma do RSS dos selftests passou de 6144 MB (`HQ_SELFTESTS_RSS_CEILING_MB`) → o grupo MAIOR é morto e vira `memoria` (inconclusivo); um arquivo por selftest com no máximo 512 MB | |
@@ -82,9 +82,17 @@ A linha `BALLAST-SUMMARY` do `.out` (e a mesma em `results.jsonl` e em `rounds/<
 | `heavy-guard-recusou` `disco-baixo` `disco-ilegivel` | o disco está no piso, ou não deu para ler: a rodada NÃO rodou (não é falha de teste) | 3 | liberar disco |
 | `sem-sandbox` `sandbox-nao-prende` `prefixo-nao-roda` `sem-taskpolicy` `sem-bash` `home-ilegivel` | uma proteção não está provada: nada roda | 3 | consertar a máquina |
 | `config-invalida` | variável ou flag torta (nunca vira o padrão calado) | 2 | corrigir |
-| `sem-main` `sha-ausente` `git-falhou` `repo-ilegivel` `clone-falhou` `checkout-falhou` `arvore-sem-scripts` `sem-testes` `listagem-falhou` `scratch-ilegivel` `trava-ilegivel` `gravacao-falhou` | não consegui montar ou fechar a rodada; o resumo diz qual | 3 | ver o `.err` |
+| `sem-main` `sha-ausente` `git-falhou` `repo-ilegivel` `cache-falhou` `clone-falhou` `checkout-falhou` `arvore-sem-scripts` `sem-testes` `listagem-falhou` `scratch-ilegivel` `trava-ilegivel` `gravacao-falhou` | não consegui montar ou fechar a rodada; o resumo diz qual | 3 | ver o `.err` |
 
 Com qualquer rc que não seja 0, 4, 130 nem 143 (os 2 e 3 da tabela, mas também um 1, 127 ou 137 de um motor que nem chegou a imprimir o resumo) o wrapper manda `gc mail send mayor/` («hq-selftests 64: <resultado>», com `sem-resumo` quando não houve resumo); com 0, 4, 130 e 143 não. Selftest vermelho **não** gera mail: é dado técnico, e quem o lê depois da aceitação é uma decisão do Mayor (seção «Quando revisar»).
+
+## A cópia persistente do repositório (ga-svly3kb.2.5.1)
+
+- **O que é**: `<estado>/repo-cache.git`, um repositório bare feito UMA vez com `clone --bare --local --no-hardlinks` do `~/gt` e atualizado a cada rodada por `git fetch <~/gt> +<sha>:refs/hq64/ponta` (só o delta). A árvore da rodada empresta os objetos dela (`clone --shared`).
+- **Semear de dia**: a primeira cópia custa o mesmo que o clone antigo (medido em 05/12 com load ~94: 292 s). Faça-a antes da primeira noite: `taskpolicy -b python3 scripts/mini64/hq-selftests-64.py semear` (imprime uma linha `HQ64-CACHE: {...}`; rc 0 pronta, 3 não consegui, 4 outra rodada segura a trava). Sem isso a primeira rodada semeia com prazo próprio de 3600 s.
+- **Refazer**: `... semear --refazer` apaga a cópia e semeia de novo. A rodada só refaz sozinha, UMA vez, uma cópia que nem abre como repositório; um fetch que estoura o prazo ou que falha porque o `~/gt` não responde NÃO apaga a cópia e a rodada sai `cache-falhou` (rc 3, mail ao Mayor).
+- **O que o resumo mostra**: `clone_s` (segundos de cópia + checkout da rodada). A aceitação da ga-svly3kb.2.5 (3 rodadas noturnas seguidas sem `clone-falhou`) lê isso e o desfecho.
+- **Não faz**: não mudei o horário (04:07, dentro da janela dos noturnos do WA, 00:00-05:38): o custo que estourava era a cópia inteira, que saiu da rodada. Se `clone_s` voltar a passar de alguns minutos, o horário é o próximo número a medir.
 
 ## O que o Seatbelt muda
 

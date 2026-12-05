@@ -472,6 +472,7 @@ mkfake "$BIN/git-ruim" <<'EOF'
 REAL=__REALGIT__
 case "${FAKE_GIT_MODE:-}" in
   clone)    for a; do [ "$a" = clone ] && { echo "fatal: clone de mentira" >&2; exit 128; }; done ;;
+  clone-tree) for a; do [ "$a" = --shared ] && { echo "fatal: clone --shared de mentira" >&2; exit 128; }; done ;;
   checkout) for a; do [ "$a" = checkout ] && { echo "fatal: checkout de mentira" >&2; exit 128; }; done ;;
   chmod)    "$REAL" "$@"; rc=$?; prev=""; root=""; co=0
             for a; do [ "$prev" = -C ] && root="$a"; [ "$a" = checkout ] && co=1; prev="$a"; done
@@ -499,12 +500,15 @@ eq "S4c árvore sem nenhum selftest: sem-testes" "3 sem-testes" "$RC $(jf result
 begin_repo; mkdir -p "$PUSHER/.gascity-gastown-hq/docs"; printf '#!/bin/bash\nexit 0\n' > "$PUSHER/.gascity-gastown-hq/docs/a.selftest.sh"; end_repo
 reset_state; runE run
 eq "S4c árvore sem scripts/: arvore-sem-scripts" "3 arvore-sem-scripts" "$RC $(jf result)"
-# o clone da rodada não compartilha inode com o repositório de produção: o sandbox deixa gravar em tudo o que está DENTRO do scratch, e um objeto ligado por hardlink a ~/gt seria
-# gravável por esse caminho. O selftest de mentira mede a contagem de links de cada objeto do .git DA RODADA (1 = só do scratch) e reprova se algum é compartilhado.
+# a árvore da rodada lê os objetos de uma cópia persistente FORA do scratch (alternates; ga-svly3kb.2.5.1) e essa cópia não compartilha inode com o repositório de produção: o sandbox deixa
+# gravar em tudo o que está DENTRO do scratch, e um objeto ligado por hardlink a ~/gt seria gravável por esse caminho; um objeto emprestado de dentro do scratch também seria. O selftest de
+# mentira confere as três coisas na árvore DA RODADA: o alternates existe, aponta para fora do scratch, e cada objeto de lá tem contagem de links 1 (só da cópia).
 begin_repo
 fake_st scripts/a-links.selftest.sh <<'EOF'
+alt=$(cat ../.git/objects/info/alternates 2>/dev/null) || { echo "a árvore não tem alternates" > __RAN__/links-ruim; exit 1; }
+case "$alt" in __SCRATCH__/*) echo "os objetos emprestados estão dentro do scratch: $alt" > __RAN__/links-ruim; exit 1 ;; esac
 n=0
-for f in ../.git/objects/*/*; do
+for f in "$alt"/*/*; do
   [ -f "$f" ] || continue
   n=$((n + 1))
   [ "$(ls -ld "$f" | awk '{print $2}')" = 1 ] || { echo "objeto compartilhado: $f" > __RAN__/links-ruim; exit 1; }
@@ -513,10 +517,13 @@ done
 EOF
 end_repo
 reset_state; runE run
-eq "S4c o clone da rodada não compartilha objeto com o repositório de produção (link count 1)" "completo 1 0" "$(jf result) $(jf pass) $(jf fail)"
+eq "S4c a árvore da rodada empresta objetos de fora do scratch e nenhum é compartilhado com o repositório de produção (link count 1)" "completo 1 0" "$(jf result) $(jf pass) $(jf fail)"
 mk_repo
 reset_state; HQ64_GIT="$BIN/git-ruim" FAKE_GIT_MODE=clone runE run
-eq "S4c clone que falha: clone-falhou, nada roda" "3 clone-falhou " "$RC $(jf result) $(ranlist)"
+eq "S4c clone que falha (a semeadura da cópia persistente é um clone): cache-falhou, nada roda" "3 cache-falhou " "$RC $(jf result) $(ranlist)"
+[ ! -e "$STATE/repo-cache.git" ] && [ ! -e "$STATE/repo-cache.git.semeando" ] && ok "S4c ...e nenhuma cópia pela metade fica no lugar da boa" || bad "S4c ...e nenhuma cópia pela metade fica no lugar da boa" "$(ls -A "$STATE")"
+reset_state; HQ64_GIT="$BIN/git-ruim" FAKE_GIT_MODE=clone-tree runE run
+eq "S4c clone da árvore (--shared) que falha com a cópia boa: clone-falhou, nada roda" "3 clone-falhou " "$RC $(jf result) $(ranlist)"
 reset_state; HQ64_GIT="$BIN/git-ruim" FAKE_GIT_MODE=checkout runE run
 eq "S4c checkout que falha: checkout-falhou, nada roda" "3 checkout-falhou " "$RC $(jf result) $(ranlist)"
 if [ "$(id -u)" != 0 ]; then   # como root o chmod 000 não impede a leitura: o caso não existe
