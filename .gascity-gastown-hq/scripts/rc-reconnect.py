@@ -318,8 +318,10 @@ def run_pass(job):
                 c["confirmou"] += 1
                 job.log("CONFIRMED %s: «/remote-control is active» à vista %ds depois da digitação" % (name, int(job.now() - now)))
             elif lines is not None and pane_state(lines) == "dialog":
-                job.press(name, "Escape")
-                job.log("DIALOG %s: a digitação abriu um diálogo: mandei UM Esc para fechá-lo (não digito de novo)" % name)
+                ok = job.press(name, "Escape")  # só diz «mandei» quando o tmux aceitou a tecla; recusada = a sessão segue presa no diálogo que a NOSSA digitação abriu
+                c["nao-sei"] += 0 if ok else 1
+                job.log("DIALOG %s: a digitação abriu um diálogo: mandei UM Esc para fechá-lo (não digito de novo)" % name if ok else
+                        "ERROR %s: a digitação abriu um diálogo e o tmux recusou o Esc: a sessão segue presa nele" % name)
             else:
                 job.log("PENDING %s: ainda sem «/remote-control is active»: o RC leva alguns segundos; os próximos passes conferem" % name)
     due = [eps[k] for k in sorted(down) if not eps[k]["alarm"] and now - eps[k]["first"] >= job.alarm_s and now - eps[k]["alarm_try"] >= RETRY_S]

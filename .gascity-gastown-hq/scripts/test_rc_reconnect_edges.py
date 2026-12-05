@@ -30,7 +30,7 @@ SAID = "Remote Control disconnected — signed-in claude.ai account or organizat
 
 
 class World(rcr.Job):
-    """Job com tmux e notify falsos. `panes` = texto por sessão; `fail` = o que não responde (list=(rc, out, err), nopane=(nomes), text/enter=True)."""
+    """Job com tmux e notify falsos. `panes` = texto por sessão; `fail` = o que não responde (list=(rc, out, err), nopane=(nomes), text/enter/escape=True)."""
 
     def __init__(self, tmp, panes, dry=False, env=None, **fail):
         super().__init__(dict({"GC_CITY_PATH": tmp, "RCR_NOTIFY": "notify", "RCR_KEY_GAP_S": "0", "RCR_VERIFY_S": "0"}, **(env or {})), dry)
@@ -48,7 +48,7 @@ class World(rcr.Job):
         name = argv[argv.index("-t") + 1].strip("=:")
         if verb == "capture-pane":
             return (None, "", "") if name in self.fail.get("nopane", ()) else (0, self.panes[name], "")
-        if self.fail.get("enter" if argv[-1] == "Enter" else "text") and argv[-1] != "Escape":
+        if self.fail.get({"Enter": "enter", "Escape": "escape"}.get(argv[-1], "text")):
             return 1, "", "boom"
         if argv[-1] == "Enter" and self.react:
             self.react(self, name)
@@ -263,6 +263,9 @@ class T(unittest.TestCase):
         self.assertIn("DIALOG", self.log())
         rcr.run_pass(w)  # o diálogo segue lá: não digita e não manda um 2º Esc (só o que a NOSSA digitação abriu)
         self.assertEqual(len(w.keys()), 3)
+        w = self.world({CREW: DOWN + box()}, 1700000001, escape=True)  # o tmux recusa o Esc: ERROR e nao-sei, nunca «mandei»
+        w.react = lambda world, name: world.panes.update({name: DOWN + fx.DIALOG})
+        self.assertEqual((rcr.run_pass(w)[1]["nao-sei"], self.log().count("recusou o Esc"), self.log().count("mandei UM Esc")), (1, 1, 1))
 
     def test_a_session_that_comes_back_on_its_own_is_logged_but_not_counted_as_confirmed(self):
         w = self.world({CREW: DOWN + box(busy=True)})
@@ -292,14 +295,8 @@ class T(unittest.TestCase):
     def test_a_notify_that_was_not_delivered_is_retried_after_10_minutes_not_every_pass(self):
         w = self.world({CREW: DOWN + box()})
         rcr.run_pass(w)
-        w.notify_rc = 1
-        for minutes, rings in ((31, 1), (32, 1), (42, 2)):
-            w.clock = T0 + minutes * 60
-            rcr.run_pass(w)
-            self.assertEqual(len(w.rings), rings, minutes)
-        w.notify_rc = 11  # dedup do notify: o aviso existe, vale como entregue (a mesma regra do login-rc-restore)
-        for minutes, rings in ((53, 3), (80, 3)):
-            w.clock = T0 + minutes * 60
+        for minutes, rc, rings in ((31, 1, 1), (32, 1, 1), (42, 1, 2), (53, 11, 3), (80, 11, 3)):  # rc 11 = dedup do notify: o aviso existe, vale como entregue (a mesma regra do login-rc-restore)
+            w.notify_rc, w.clock = rc, T0 + minutes * 60
             rcr.run_pass(w)
             self.assertEqual(len(w.rings), rings, minutes)
 
