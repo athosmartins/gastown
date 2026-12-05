@@ -9,8 +9,8 @@ O QUE FAZ  A cada 60 s (launchd) lê o pane (tmux -L gascity) do Mayor e de cada
   pela NOSSA digitação = UM Esc). Desconectada há RCR_ALARM_S (30 min) sem voltar: UM `notify -p 3` por passe. Nunca mata: só list-sessions, capture-pane e send-keys.
 TRÊS ESTADOS  Leitura que não respondeu (lista do tmux, pane, agents/, estado) nunca vira «conectada», «ociosa», «sem sessão» nem «sem episódio»: não digita e o episódio fica como estava (lista: exit 3;
   o resto conta em `nao-sei`). Estado ilegível cega UM passe (avisa, regrava o estado) e o seguinte digita.
-USO  rc-reconnect.py [--dry-run] (lê tudo; não digita, não grava, não avisa). Log: .gc/logs/rc-reconnect.log. Desliga: RCR_ENABLED=0 ou .gc/rc-reconnect.off. Saída 0 avaliou · 2 uso · 3 tmux ilegível ·
-  4 outra instância. Botões, instalação e o que NÃO está provado: docs/runbooks/rc-reconnect.md.
+USO  rc-reconnect.py [--dry-run] (lê tudo; não digita, não grava, não avisa). Log: .gc/logs/rc-reconnect.log. Desliga: RCR_ENABLED=0 ou .gc/rc-reconnect.off. Saída 0 avaliou · 2 uso · 3 tmux ilegível ou trava
+  (.gc/rc-reconnect.lock) que não abriu · 4 outra instância. Botões, instalação e o que NÃO está provado: docs/runbooks/rc-reconnect.md.
 """
 import fcntl
 import json

@@ -17,7 +17,7 @@ Código no repo não é job vivo. No mini, nesta ordem:
 4. **Prova viva (aceite da bead), na próxima troca de conta**: `.gc/logs/rc-reconnect.log` com `DOWN` → `TYPED` → `CONFIRMED` por sessão em ~2 min (as ocupadas, `WAIT` e depois `TYPED`), `gc session peek <crew>` mostrando `/remote-control is active`, as sessões de volta no app. `PENDING` que dure, `DIALOG` ou `ALARM` = a leitura do pane real difere do suposto.
 
 ## Botões
-`touch .gc/rc-reconnect.off` (próximo passe; arquivo ilegível = desligado) ou `RCR_ENABLED=0` · `launchctl bootout gui/$(id -u)/com.gascity.rc-reconnect`. Env no plist: `RCR_ALARM_S` 1800 · `RCR_VERIFY_S` 6 · `RCR_KEY_GAP_S` 1 · `RCR_SCROLLBACK` 1500 · `RCR_TIMEOUT_S` 20 · `RCR_TMUX_SOCKET` gascity.
+`touch .gc/rc-reconnect.off` (próximo passe; arquivo ilegível = desligado) ou `RCR_ENABLED=0` · `launchctl bootout gui/$(id -u)/com.gascity.rc-reconnect`. O plist só define `PATH`, `HOME`, `GC_CITY_PATH` e `BEADS_DOLT_AUTO_START=0` (o job nunca chama `bd`; a chave é o invariante de todo plist da cidade, `docs/runbooks/bd-dolt-auto-start.md`). Estas variáveis o plist NÃO define (valem os padrões do código; só mudam se você as puser no plist): `RCR_ALARM_S` 1800 · `RCR_VERIFY_S` 6 · `RCR_KEY_GAP_S` 1 · `RCR_SCROLLBACK` 1500 · `RCR_TIMEOUT_S` 20 · `RCR_TMUX_SOCKET` gascity.
 
 ## O que NÃO está provado, e por que não o login-rc-restore
 Provado em 04/12: os testes de aceite e de borda (tmux e notify falsos; Python 3.12 e 3.9, o do mini) e uma bateria de 63 mutantes do script, nenhum sobrevive. Os panes dos testes usam o chrome real do claude 2.1.302 (régua, `❯`+NBSP, régua, rodapé) e as frases da doc oficial (code.claude.com/docs/en/errors.md, remote-control.md), não um pane capturado de uma queda de verdade.
