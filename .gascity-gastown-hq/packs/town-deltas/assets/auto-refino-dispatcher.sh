@@ -804,7 +804,7 @@ _ar_cand_failed() {
 # advanced stages first.
 #
 # DEFER iff:
-#   ( gate CONGESTED  [queued markers>0 OR running runs>0]
+#   ( gate CONGESTED  [queued markers >= AUTO_REFINO_GATE_CONGESTED_MIN_QUEUED (padrão 3); revisão em andamento NÃO conta — ga-4knwn5z]
 #     OR the Pilot has approved work waiting [open story:approved, unassigned] )
 #   AND
 #   ( resources CONTENDED [Claude 5h quota limited OR Dolt hot/saturated] )
@@ -825,6 +825,8 @@ AUTO_REFINO_DOLT_LATENCY_OVERRIDE_MS="${AUTO_REFINO_DOLT_LATENCY_OVERRIDE_MS:-}"
 AUTO_REFINO_DOLT_CPU_OVERRIDE="${AUTO_REFINO_DOLT_CPU_OVERRIDE:-}"
 AUTO_REFINO_QUOTA_OVERRIDE="${AUTO_REFINO_QUOTA_OVERRIDE:-}"
 AUTO_REFINO_GATE_CONGESTED_OVERRIDE="${AUTO_REFINO_GATE_CONGESTED_OVERRIDE:-}"
+# ga-4knwn5z: limiar de marcadores na fila para o gate contar como congestionado (o mesmo do Pilot: PILOT_GATE_CONGESTED_MIN_QUEUED). Valor que não é inteiro >= 1 vale 3, nunca 0.
+AUTO_REFINO_GATE_CONGESTED_MIN_QUEUED="${AUTO_REFINO_GATE_CONGESTED_MIN_QUEUED:-3}"
 AUTO_REFINO_PILOT_WORK_OVERRIDE="${AUTO_REFINO_PILOT_WORK_OVERRIDE:-}"
 
 # _ar_quota_limited → "1" iff the Claude 5h window is exhausted right now, else "0".
@@ -931,34 +933,28 @@ _ar_dolt_hot() {
   printf '0'; return 0
 }
 
-# _ar_gate_congested → "1" iff the quality gate has work backed up, else "0".
-# Mirrors the Pilot's _pilot_gate_congested (ga-d0hz3): the gate's OWN
-# bookkeeping queries (type:quality-gate-marker + gate-status:queued, then
-# type:quality-gate-run + gate-status:running) against the HQ store where the gate
-# lives. The store is held in a local var (_hq) rather than an inline HQ-store
-# literal so the read here is not confused with the refiner heredoc's store-scoped
-# writes by the selftest's static drift-guard. FAIL-OPEN "0" on any error. Honors
-# AUTO_REFINO_GATE_CONGESTED_OVERRIDE.
+# _ar_gate_congested → "1" iff the quality gate has a QUEUE backed up, else "0".
+# Mirrors the Pilot's _pilot_gate_congested (ga-d0hz3, corrigido no ga-sxvljqw e aqui no ga-4knwn5z): congestionado = marcadores gate-status:queued (type:quality-gate-marker,
+# no HQ store onde o gate mora) >= AUTO_REFINO_GATE_CONGESTED_MIN_QUEUED (padrão 3, o mesmo do Pilot). Revisão em andamento (gate-run gate-status:running) é capacidade EM USO,
+# não fila: com 6 revisores, 1 revisão rodando e 0 na fila não é motivo para o auto-refino ceder a vez (a regra antiga cedia: qualquer running = congestionado). A consulta de runs
+# saiu: uma leitura a menos num Dolt quente. A store fica numa var local (_hq) em vez de um literal inline para a leitura daqui não se confundir com as escritas store-scoped do
+# heredoc do refiner no drift-guard estático do selftest. FAIL-OPEN "0" em qualquer erro. Honra AUTO_REFINO_GATE_CONGESTED_OVERRIDE.
 _ar_gate_congested() {
   if [ -n "$AUTO_REFINO_GATE_CONGESTED_OVERRIDE" ]; then
     [ "$AUTO_REFINO_GATE_CONGESTED_OVERRIDE" = "1" ] && { printf '1'; return 0; }
     printf '0'; return 0
   fi
-  local _hq="$GC_CITY" _q _r _n
-  # --include-infra (ga-vm20x, Mayor 07/08): mirrors the SAME fix in Pilot's
-  # _pilot_gate_congested — gate markers/runs are born --ephemeral (INFRA),
-  # hidden from `bd list` by default under bd 1.1.0. Without this flag both
-  # queries undercount to zero, so a congested gate looks clear and
-  # auto-refino dispatches into the backlog instead of holding (FAIL-OPEN
-  # "0" contract this function documents above).
-  _q=$(GC_CITY="$_hq" timeout 15 bd -C "$_hq" list --json --all --include-infra \
+  local _hq="$GC_CITY" _q _n _min="${AUTO_REFINO_GATE_CONGESTED_MIN_QUEUED:-3}"
+  # vazio/ilegível (não numérico, 0 ou negativo) → 3: com 0 até o gate vazio contaria como fila e o auto-refino cederia a toda varredura
+  [ "$_min" -ge 1 ] 2>/dev/null || _min=3
+  # --include-infra (ga-vm20x, Mayor 07/08): bd 1.1.0 esconde bead --ephemeral (INFRA) do `bd list`, e o marcador do gate nasce efêmero; sem a flag a consulta
+  # subconta para zero e um gate congestionado pareceria livre. --limit 0 (ga-21kmp): um `bd list --json` pelado é cortado em 50 sem aviso e o limiar é configurável.
+  # vazio ([] = nada na fila) → "0"; falhou/ilegível (bd erra, estoura o prazo, saída que não é uma lista) → "0" também, DE PROPÓSITO: fail-open, um gate ilegível nunca trava o auto-refino
+  _q=$(GC_CITY="$_hq" timeout 15 bd -C "$_hq" list --json --include-infra --limit 0 \
         -l type:quality-gate-marker -l gate-status:queued 2>/dev/null || echo "")
-  _n=$(printf '%s' "$_q" | jq 'length' 2>/dev/null || echo "")
-  if [ -n "$_n" ] && [ "$_n" -gt 0 ] 2>/dev/null; then printf '1'; return 0; fi
-  _r=$(GC_CITY="$_hq" timeout 15 bd -C "$_hq" list --json --all --include-infra \
-        -l type:quality-gate-run -l gate-status:running 2>/dev/null || echo "")
-  _n=$(printf '%s' "$_r" | jq 'length' 2>/dev/null || echo "")
-  if [ -n "$_n" ] && [ "$_n" -gt 0 ] 2>/dev/null; then printf '1'; return 0; fi
+  _n=$(printf '%s' "$_q" | jq 'if type == "array" then length else empty end' 2>/dev/null || echo "")
+  if [ -n "$_n" ] && [ "$_n" -ge "$_min" ] 2>/dev/null; then printf '1'; return 0; fi
+  # Menos marcadores na fila que o limiar, ou indeterminado → não congestionado / fail-open.
   printf '0'; return 0
 }
 
