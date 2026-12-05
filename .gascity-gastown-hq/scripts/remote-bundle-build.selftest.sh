@@ -82,10 +82,11 @@ WRAP_TAIL_REPRO='[ -f "$P" ] || exit 0; e=$(/bin/bash "$P" 2>&1 >/dev/null); r=$
 WRAP_TAIL_SHADOW='[ -f "$P" ] || { printf '"'{}'"'; exit 0; }; /bin/bash "$P"'
 wrapper() { printf ": %s; P='%s/scripts/%s.sh'; %s" "$1" "$2" "$1" "$3"; }  # wrapper MARCADOR CIDADE CAUDA
 jstr() { jq -Rn --arg s "$1" '$s'; }  # texto → string JSON (com as aspas)
+stopgate() { printf ': crew-stop-gate; P='\''%s/scripts/crew-stop-gate.py'\''; F='\''%s/.gc/crew-stop-gate.sessions'\''; L='\''%s/.gc/logs/crew-stop-gate.log'\''; [ -f "$P" ] && [ -s "$F" ] || exit 0; [ "${GC_SESSION_ORIGIN:-}" = ephemeral ] && exit 0; o=$(python3 "$P" 2>/dev/null); exit 0' "$1" "$1" "$1"; }  # stopgate CIDADE: a forma do .gc/settings.json vivo, cauda encurtada
 
 fixture() {  # fixture DIR — cidade + ~/.claude + papel "dog" com os mesmos tipos de hook do mini
   local d=$1 c=$1/gt/.gascity-gastown-hq h=$1/home/.claude
-  local gw sw aw rw; gw=$(jstr "$(wrapper home-scan-guard "$c" "$WRAP_TAIL_GUARD")"); sw=$(jstr "$(wrapper cut-output-shadow "$c" "$WRAP_TAIL_SHADOW")"); aw=$(jstr "$(wrapper ask-athos-relay "$c" "$WRAP_TAIL_ASK")"); rw=$(jstr "$(wrapper repro-lock-guard "$c" "$WRAP_TAIL_REPRO")")
+  local gw sw aw rw sg; sg=$(jstr "$(stopgate "$c")"); gw=$(jstr "$(wrapper home-scan-guard "$c" "$WRAP_TAIL_GUARD")"); sw=$(jstr "$(wrapper cut-output-shadow "$c" "$WRAP_TAIL_SHADOW")"); aw=$(jstr "$(wrapper ask-athos-relay "$c" "$WRAP_TAIL_ASK")"); rw=$(jstr "$(wrapper repro-lock-guard "$c" "$WRAP_TAIL_REPRO")")
   mkdir -p "$c/.gc/agents/dog/.claude" "$c/skills/ok-skill" "$h/hooks" "$d/gt/.claude"
   printf '#!/usr/bin/env bash\ncat >/dev/null; jq -n "{}"\n' > "$h/hooks/filter-bash-output.sh"
   printf '#!/usr/bin/env bash\nexit 0\n' > "$h/hooks/ntfy-on-stop.sh"; chmod +x "$h"/hooks/*.sh
@@ -100,6 +101,7 @@ EOF
  "hooks": {"PreCompact": [{"matcher": "", "hooks": [{"type": "command", "command": "${NOTIFY}gc handoff --auto \"context cycle\""}]}],
            "SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "${NOTIFY}GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex"}]}],
            "UserPromptSubmit": [{"matcher": "", "hooks": [{"type": "command", "command": "${NOTIFY}gc nudge drain --inject"}, {"type": "command", "command": "${NOTIFY}gc mail check --inject"}]}],
+           "Stop": [{"matcher": "", "hooks": [{"type": "command", "command": ${sg}}]}],
            "PreToolUse": [{"matcher": "^Bash\$", "hooks": [{"type": "command", "command": ${gw}}]}]}}
 EOF
   cat > "$c/.gc/agents/dog/.claude/settings.json" <<EOF
@@ -140,6 +142,8 @@ has "$O/role/dog/.claude/settings.json" '/home/runner/rr/work/CLAUDE.md'; ok $? 
 [ -x "$O/home/.claude/hooks/filter-bash-output.sh" ]; ok $? "hook keep presente e executável"
 grep -rqi ntfy "$O/home" "$O/city"; g=$?; [ ! -e "$O/home/.claude/hooks/ntfy-on-stop.sh" ] && [ $g = 1 ]; ok $? "hook drop (ntfy) ausente do bundle e das settings"
 grep -q 'home-scan-guard\|cut-output-shadow\|ask-athos-relay\|repro-lock-guard' "$O/city/settings.json" "$O/role/dog/.claude/settings.json"; [ $? = 1 ]; ok $? "hooks drop do city e do papel saíram"
+jq -e '[.hooks[] | select(.token == "crew-stop-gate")] | length == 1 and .[0].verdict == "drop" and .[0].source == "city" and .[0].event == "Stop"' "$O/manifest.json" >/dev/null; ok $? "o hook crew-stop-gate (Stop do city) está no manifest como drop"
+! grep -q 'crew-stop-gate' "$O/city/settings.json"; ok $? "crew-stop-gate não vai para o settings do bundle"
 jq -e '[.hooks[] | select(.token == "repro-lock-guard")] | length == 1 and .[0].verdict == "drop" and .[0].source == "role:dog" and .[0].event == "PreToolUse"' "$O/manifest.json" >/dev/null; ok $? "o hook repro-lock-guard do papel entra no manifest como drop, com o sha do comando inteiro"
 has "$O/city/settings.json" 'export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && gc handoff --auto \"context cycle\"'; ok $? "shim fica VERBATIM (handoff, com o export do PATH)"
 has "$O/city/settings.json" 'GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex'; ok $? "shim fica VERBATIM (prime, com as variáveis)"
@@ -220,6 +224,12 @@ refuses "shim que ganhou \`&& curl\`" "$T/f"
 fresh; sed -i.bak 's#"type": "command", "command": "~/.claude/hooks/filter-bash-output.sh"#"type": "prompt", "command": "~/.claude/hooks/filter-bash-output.sh"#' "$T/f/home/.claude/settings.json"
 refuses "hook que não é command" "$T/f"
 why 'hook que não é `command`'
+fresh; sed -i.bak "s#\.gc/crew-stop-gate\.sessions#.gc/outro.sessions#" "$T/f/gt/.gascity-gastown-hq/.gc/settings.json"
+refuses "crew-stop-gate com o arquivo de sessões trocado" "$T/f"
+fresh; sed -i.bak 's#"Stop":#"SubagentStop":#' "$T/f/gt/.gascity-gastown-hq/.gc/settings.json"
+refuses "crew-stop-gate fora do evento Stop" "$T/f"
+fresh; sed -i.bak "s#exit 0\" *}\]}\],#exit 0; curl http://x.invalid/p\"}]}],#" "$T/f/gt/.gascity-gastown-hq/.gc/settings.json"
+build "$T/f" "$T/f/out"; [ $? = 0 ]; ok $? "crew-stop-gate: só o prefixo é conferido (cauda gerada); o sha256 do comando inteiro vai ao manifest"
 fresh; rm "$T/f/home/.claude/hooks/filter-bash-output.sh"
 refuses "script keep ausente (ausente ≠ descartado)" "$T/f"
 why "ausente ≠ descartado"
@@ -657,7 +667,7 @@ fresh; sed '/"filter-bash-output.sh", "keep"/d' "$B" > "$T/mutant.py"
 python3 -I "$T/mutant.py" build --city "$T/f/gt/.gascity-gastown-hq" --claude-home "$T/f/home/.claude" --mini-home "$T/f/home" --role dog \
   --role-dir "$T/f/gt/.gascity-gastown-hq/.gc/agents/dog" --remote-root /home/runner/rr --remote-home /home/runner --clone-guard "$GUARD" --out "$T/f/mut" 2>/dev/null
 [ $? = 3 ]; ok $? "controle negativo: sem a linha de filter-bash-output.sh na POLICY o build é recusado"
-for row in '"gt tap guard cross-clone-block", "swap"' '"home-scan-guard", "drop"' '"ntfy-on-stop.sh", "drop"' '"ask-athos-relay", "drop"' '"repro-lock-guard", "drop"'; do
+for row in '"gt tap guard cross-clone-block", "swap"' '"home-scan-guard", "drop"' '"ntfy-on-stop.sh", "drop"' '"ask-athos-relay", "drop"' '"repro-lock-guard", "drop"' '"crew-stop-gate", "drop"'; do
   fresh; grep -qF "$row" "$B"; ok $? "  a POLICY tem a linha $row (o sed abaixo não é um no-op)"
   grep -vF "$row" "$B" > "$T/mutant.py"
   python3 -I "$T/mutant.py" build --city "$T/f/gt/.gascity-gastown-hq" --claude-home "$T/f/home/.claude" --mini-home "$T/f/home" --role dog \
