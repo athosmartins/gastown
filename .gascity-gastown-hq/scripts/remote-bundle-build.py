@@ -103,6 +103,7 @@ POLICY = [
     ("cut-output-shadow", "drop", "experimento em sombra; o log é local do mini e ninguém o agregaria"),
     ("ask-athos-relay", "drop", "barra o menu AskUserQuestion no pane de pool do MINI (ga-ij162cl); o servidor fica só com a camada 3 (varredura do mini pelo peek do provider, NÃO provado ao vivo) até o bundle levar o hook"),
     ("repro-lock-guard", "drop", "trava do teste que reproduz o bug (ga-89ix4m4): no mini o PreToolUse recusa editar o teste travado; o bundle do servidor AINDA não leva o hook (levá-lo é trabalho do builder), então no nó quem confere é o gate, que roda no mini e lê o git da submissão"),
+    ("crew-stop-gate", "drop", "hook Stop das crews e do Mayor com bead própria pendente (ga-gjako09): lê o arquivo de sessões da cidade, o bd e o pane do tmux do MINI; a sessão remota é de pool (efêmera) e o próprio hook sai sem fazer nada nela"),
     ("fuse-avoidance.sh", "drop", "CloudStorage/Mobile Documents não existem no servidor"),
     ("ntfy-prompt-submit.sh", "drop", "tópico ntfy privado + CLI notify; o servidor não guarda segredo"),
     ("ntfy-on-stop.sh", "drop", "idem ntfy-prompt-submit.sh"),
@@ -118,6 +119,8 @@ POLICY = [
 # drop em forma de wrapper: `: <marcador>; P='<cidade>/scripts/<marcador>.sh'; [ -f "$P" ] || <cauda gerada>` (home-scan-guard-activate.sh, overlays).
 # O prefixo é conferido; a cauda é gerada e não é lida: o manifest guarda o sha256 do comando inteiro para ela ser auditável.
 WRAPPERS = {"home-scan-guard", "cut-output-shadow", "ask-athos-relay", "repro-lock-guard"}
+# drop do hook Stop das crews (ga-gjako09): wrapper em .py com arquivo de sessões e log sob a cidade; só o prefixo é conferido (a cauda gerada tem o sha256 no manifest), só no evento Stop.
+STOP_GATES = {"crew-stop-gate"}
 # drop de guarda do mini que roda de dentro da cidade (ga-2w0hiow): `python3 -I <cidade>/scripts/<token>`, a forma que o --selfcheck do próprio guarda exige. Só PreToolUse; o comando INTEIRO é conferido.
 CITY_PY = {"live-clone-git-guard.py"}
 GUARD, FILE_TOOLS = "remote-clone-guard.py", "Edit|Write|MultiEdit|NotebookEdit"
@@ -282,6 +285,14 @@ class Bundle:
             if not m:
                 raise Refused(f"hook {verdict} em {src}/{event} não é só o wrapper `: {token}; P='<cidade>/scripts/{token}.sh'; [ -f \"$P\" ] || ...`: "
                               f"{cmd[:100]!r}")
+        elif token in STOP_GATES:
+            c = re.escape(str(self.city))
+            m = re.match(r": %s; P='%s/scripts/%s\.py'; F='%s/\.gc/%s\.sessions'; L='%s/\.gc/logs/%s\.log'; \[ -f \"\$P\" \] && \[ -s \"\$F\" \] \|\| exit 0; "
+                         % (token, c, token, c, token, c, token), cmd)
+            if not m:
+                raise Refused(f"hook {verdict} em {src}/{event} não é só o wrapper `: {token}; P='<cidade>/scripts/{token}.py'; F=...; L=...; [ -f \"$P\" ] && [ -s \"$F\" ] || exit 0; ...`: {cmd[:100]!r}")
+            if event != "Stop":  # hook de fim de turno: em outro evento não sei o que ele faria, e "não sei" não vira "descarta"
+                raise Refused(f"hook {verdict} em {src}/{event}: {token!r} só é descartado em Stop")
         elif token == "gt tap guard cross-clone-block":
             m = re.fullmatch(r"(?:(?:~|\$HOME|%s)/\.local/bin/)?%s" % (re.escape(self.home), re.escape(token)), cmd)
             if not m:

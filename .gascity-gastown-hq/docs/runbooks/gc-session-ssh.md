@@ -3,7 +3,7 @@
 ## Contents
 
 • O que esta fatia é — e o que não é · Como ligar (config, city.toml, janela do engine) · Operações (preparo do worktree · **worktree da sessão: o provider cria e recolhe, e a identidade do atalho (ga-2hd02v.1.7)** · **sessão remota que sobe no mini: o lançador recusa (ga-pshalqe)** · o comando do `start` · **a sessão `claude` segue a conta do pool do mini (ga-2hd02v.7.1)** · **perfil de modelo por papel: o Kimi pela OpenRouter (ga-do1ixn.2)** · **cache do `list-running` (ga-it7qiq.5)**)
-• Teto do host · **O MBP como host (ga-w7qwl1)** (**o tmux nasce num LaunchAgent do domínio gráfico (ga-w7qwl1.1.8)**) · Quando o ssh não responde · Medido, inferido, não testado · Pontos em aberto · Limites
+• Teto do host · **O MBP como host (ga-w7qwl1)** (**o tmux nasce num LaunchAgent do domínio gráfico (ga-w7qwl1.1.8)**) · **O mini 16 como host (ga-svly3kb.2.2.1)** (instalar e provar · riscos · o que falta) · Quando o ssh não responde · Medido, inferido, não testado · Pontos em aberto · Limites
 
 Bead ga-2hd02v.1.1 (fatia 2 do ga-2hd02v, desenho do estudo ga-ukxa3k, aprovada por Athos em 14/10 18:42). **Entrega duas peças:** (1) `scripts/gc-session-ssh`, o provider no protocolo `exec:` do engine, que abre as sessões de pool num host remoto por ssh com a mesma interface das locais; (2) um patch do engine, `docs/pending-engine-window/ga-2hd02v-hybrid-remote-exec.patch`, que deixa o provider híbrido usar esse script como lado remoto. **O patch NÃO está aplicado**: nada foi compilado, trocado nem reiniciado em produção. Sem o patch o script já funciona sozinho (`GC_SESSION=exec:<cidade>/scripts/gc-session-ssh` serve um teste isolado), mas só o patch deixa a cidade rodar sessões locais e remotas juntas.
 
@@ -387,6 +387,56 @@ A recusa sai com exit 1 e o motivo (`host mbp: não abro sessão nova — Athos 
 * O que o porte para o start em duas chamadas achou e foi corrigido (a main de 19/10 não tinha as duas chamadas): (1) o `exit 14` da 2ª chamada já era do start ABANDONADO e o `EX_GUI` da primeira versão também era 14, então um start abandonado viraria evento `refused` de `gui_agent`: `EX_GUI` passou a 15; (2) o log das órfãs varridas lia o stderr da 2ª chamada, que sobrescreve o da 1ª, onde a varredura roda (o selftest pegou); (3) a 2ª chamada tinha piso de 5 s para um `new-session` de 1 s, e com o agente ela espera o veredito do login até `gui_wait_s`: o piso passou a `OPEN_MIN` + `gui_wait_s`.
 * Furos do TESTE achados na 1ª medição (mantidos): os grupos compartilham `<estado>/m` (`events.jsonl`, `running/`, `session-ssh.log`) e os nomes `w-remote-m-N`, então o grupo `gui` zera esse estado ao começar (rodado sozinho tudo passava e o `mbp` anterior fazia o `stuck` falhar numa rodada inteira); os eventos são zerados antes dos `stop` de `stuck`, `printfail` e `nogui`.
 * **FICA SEM TESTE** (o que só a prova ao vivo mede): o `launchd` do macOS 27 do MBP de verdade aceitar o plist de `run/` por `bootstrap gui/<uid>` num ssh, o `claude auth status` dentro do domínio gráfico dar `loggedIn true`, o PATH do agente achar o `claude` e o `tmux`, o servidor tmux sobreviver ao fim do script do agente, o `bootout` levar a árvore de processos junto, e a varredura depois de logout/reboot reais. O `launchctl` e o `claude` do selftest são falsos, escritos a partir do que o Mayor mediu (rc 113/112 e o `loggedIn`).
+
+## O mini 16 como host (ga-svly3kb.2.2.1)
+
+**Estado (05/12): o host `mini16` está instalado e PROVADO ao vivo — `mini16-install.py prove` 13/13 (`gate`, `wt-add`, `start`, `is-running`, `list-running`, `peek`, `stop`, socket vazio, `wt-rm`) com a sessão de teste `remote-test-remote-mini16-1`. NENHUMA sessão real (revisor do gate, wa-worker, dog) rodou lá ainda, e nenhum despachante manda trabalho para ele: o roteamento "mini16 primeiro" é a fatia seguinte, ga-svly3kb.2.2.2 (ver "O que falta").** O 16 é o servidor aposentado (marca `~/.servidor-aposentado`; 10 núcleos, 16 GB): faz o papel que o Hetzner faz para `gate-reviewer-remote`, `wa-worker-remote` e `dog-remote`, e o MBP segue como está.
+
+**Diferenças do MBP.** O 16 não dorme e o Athos não senta nele: `presence_gate false`, `sleeps false`, sem `gui_agent` (o `tmux` nasce no próprio ssh — o login do `claude` do 16 é o de arquivo, `claude auth status` → `loggedIn: true` por ssh, medido 05/12) e sem `gate_cmd`. Iguais ao MBP: `guard_layer "session"` (o bundle carrega o guarda de clone, `real_sessions_released_by` e o `--settings` final são conferidos no `start`), `session_env` (PATH só do bundle, `claude` por caminho absoluto) e o atalho de spool (`shim`).
+
+```json
+"mini16": {"ssh": "athos@mini-16.tail707232.ts.net", "cap": 3,
+           "remote_root": "/Users/athos/gt-remote/bundle", "remote_home": "/Users/athos", "mini_home": "/Users/athos",
+           "path_extra": ["/opt/homebrew/bin", "/Users/athos/.local/bin"],
+           "session_env": {"path": ["/Users/athos/gt-remote/shim-bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"],
+                           "claude": "/Users/athos/.local/bin/claude"},
+           "presence_gate": false, "sleeps": false, "guard_layer": "session",
+           "claude_account": {"current_file": "/Users/athos/shared/data/claude_pool_current_account.json"},
+           "worktree_rigs": {"gate-reviewer": "gascity", "wa-worker": "whatsapp_automation", "dog": "gascity"},
+           "worktree_bin": "/Users/athos/gt-remote/bin/node-remote-git.sh", "worktree_git": "/Users/athos/gt-remote/git",
+           "real_sessions_released_by": "gastown.mayor 05/12 (ga-svly3kb.2.2.1, …)",
+           "shim": {"spool_dir": "/Users/athos/gt-remote/shim", "wrapper_config": "/Users/athos/.gastown/remote-shim-mini16.json", "idle_exit_s": 90, "poll_s": 2}}
+```
+
+- **Nome da sessão** `<papel>-remote-mini16-<n>` (ex.: `gate-reviewer-remote-mini16-1`); o host sai do nome (`-remote-mini16(-|$)`), como no MBP. O `identity_pattern` do wrapper (`~/.gastown/remote-shim-mini16.json`, no mini 64) só aceita esses nomes e `remote-test-remote-mini16-<n>`, e o `nudge_pattern` só `gastown.(mayor|deacon)`. **`gate_done_bin` é `null`** (igual ao MBP): a sessão do 16 não escreve o marcador do gate; para um wa-worker quem entrega o ref ao gate é o Mayor, à mão.
+- **Worktree.** Sem o espelho do Hetzner: `scripts/node-remote-git.sh` (mesmo contrato do `hetzner-remote-git.sh`: `wt-add <rig> <nome>` → `<worktree_git>/<rig>/wt/<nome>` no branch `worker/<nome>`, clone com `refs/remotes/origin/*`) busca DIRETO do GitHub, em clone parcial (`blob:none`), com o `gh`/`git` do `athos` no 16. Rigs: `gascity` → `athosmartins/gastown`, `whatsapp_automation` → `athosmartins/whatsapp-automation`. A URL só pode ser `https://github.com/<dono>/<repo>.git`.
+- **O que a sessão enxerga.** Só o mini 64, pelo atalho: `bd`, `gc` e `gate-done` do `shim-bin` viram pedidos no spool que o puxador do mini 64 busca e executa sob o wrapper; o `dolt` é recusado pelo atalho (ele não existe para a sessão). **A sessão do 16 não manda WhatsApp e não escreve em produção** — não há credencial nem rota de produção no PATH dela, só o atalho.
+
+### Instalar e provar (`scripts/mini16-install.py`)
+
+```bash
+cd <worktree ou cidade>; export GC_CITY_PATH=/Users/athos/gt/.gascity-gastown-hq
+python3 -I scripts/mini16-install.py plan                    # só leitura: confere o 16 e valida o bloco com `gc-session-ssh --dry-run start` (teste + 3 papéis reais)
+python3 -I scripts/mini16-install.py install                 # sem --apply só mostra o plano
+python3 -I scripts/mini16-install.py install --apply         # bundle (build + verify local e NO 16), atalho, clones, wrapper e o bloco na config viva
+python3 -I scripts/mini16-install.py prove                   # start/stop da sessão de teste pelo provider (13 conferências); --keep deixa o worktree de teste
+```
+
+`install --apply` é re-executável: o bundle novo entra por `bundle.new.<id>` e troca de uma vez (o `run/` do 16 fica); o wrapper ausente é gravado, igual não muda e DIFERENTE recusa; a config viva só ganha o bloco `mini16` (cópia `.bak-<carimbo>-ga-svly3kb.2.2.1` antes; `hetzner`, `mbp` e `default_host` não mudam). O `prove` lê a config da cidade VIVA (`GC_SSH_CONFIG` ou `GC_CITY_PATH`), mesmo rodado de um worktree.
+
+**Builder.** O `remote-bundle-build.py` ganhou o veredito `drop` para o hook `Stop` `crew-stop-gate` do `.gc/settings.json` da cidade (forma `STOP_GATES`: confere o prefixo fixo `: crew-stop-gate; P=…; F=…; L=…; [ -f "$P" ] && [ -s "$F" ] || exit 0; `, recusa outro evento que não `Stop`, e o sha256 do comando inteiro vai ao manifest). Sem ele o build recusava com `hook sem veredito em city/Stop: crew-stop-gate` (exit 3, fail-closed) — para o 16 e também para o bundle do MBP, que não dava mais para refazer. O hook é do crew local; a sessão remota não o carrega.
+
+### Riscos (ler antes de liberar trabalho real)
+
+1. **O 16 ainda guarda os segredos e os dados do servidor aposentado.** A sessão roda como `athos`, o mesmo usuário dono desses arquivos. O que a segura são as permissões do `settings.json` do bundle (`defaultMode` manual, allow da bead e deny dos buracos), o guarda de clone e o PATH reduzido — regras do `claude` e do shell da ferramenta Bash, **não** isolamento de processo: não trate o 16 como sandbox. Limpar o que sobrou do servidor aposentado é o que fecha esse risco (follow-up).
+2. **`git push` sai com o token do `gh` do `athos` no 16** (precedente do MBP): uma sessão de código pode empurrar para o GitHub (o worktree está no branch `worker/<nome>`). Revisor de gate e dog não deveriam empurrar, e isso é regra de prompt, não de rede.
+3. **Disco: 44 GiB livres (78% usado) em 05/12.** O clone parcial pesa ~80 MB por worktree; o `install` recusa abaixo de 15 GiB livres, mas nada recolhe worktrees esquecidos além do `stop` (`wtclean` do provider) — olhe `node-remote-git.sh status`.
+4. **Cai o tailnet, cai o host:** o `ssh` é o nome do Tailscale (`mini-16.tail707232.ts.net`); sem rota o `start` recusa e o despachante tem que cair no próximo destino.
+
+### O que falta (fatia seguinte: bead ga-svly3kb.2.2.2)
+
+- **Roteamento "mini16 primeiro"** no `quality-gate-dispatcher` e no Pilot. Hoje os dois usam o `default_host` (`hetzner`), e trocá-lo mandaria também ps-worker/kimi para o 16. O desenho seguro é o do `wa-worker-remote-mbp`: **um template por host** (`gate-reviewer-remote-mini16`, `wa-worker-remote-mini16`, `dog-remote-mini16`), porque o host sai do NOME da sessão — é o único jeito de ter a cadeia mini16 → Hetzner → local. Precisa, no despachante: uma bandeira própria (`.gc/gate-remote-mini16.on`), o teto lido de `gc-session-ssh gate mini16` + `max_active_sessions`, a checagem de conta do pool no lugar do `hetzner-claude.py` (que é específico do Hetzner), e o `GATE_REMOTE_PICK_TEMPLATE` no lugar do `GATE_REMOTE_TEMPLATE` global; e os consumidores do nome do template (vigia `ACTIVE_REVIEWER_TEMPLATES` etc.) aceitando os dois.
+- **Provas reais** (critérios 2 e 3 do bead): um revisão de gate com veredito e um bead de wa-worker construído no 16 — só dá para rodar depois do roteamento (ou abrindo a sessão por nome, à mão, com o Mayor).
 
 ## Quando o ssh não responde
 
