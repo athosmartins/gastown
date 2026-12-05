@@ -71,5 +71,24 @@ printf 'LIXO{{' > "$C"; touch -t "$(date -v-20S +%Y%m%d%H%M.%S 2>/dev/null || da
 out="$(FAKE_GC_SLEEP=1 GC_SESSION_STALE_OK_SEC=60 bash "$SHIM")"
 printf '%s' "$out" | grep -q NOVO && ok "corrompido: inline" || bad "serviu lixo ($out)"
 
+echo "── 7: (ga-9m8pn3b.3) o gc é chamado com GC_NO_API=1 — leitura direta, a rota da API não traz session_key/command/resume_* ──"
+# Um gc de mentira que age como o engine novo: SEM GC_NO_API truthy devolve a linha FINA da API (sem session_key); com ele, a linha cheia.
+cat > "$T/bin/gc" <<'EOF'
+#!/bin/bash
+echo "${GC_NO_API-<unset>}" >> "${FAKE_GC_ENVLOG:-/dev/null}"
+case "${GC_NO_API:-}" in 1|true|yes) echo '{"sessions":[{"id":"x","session_key":"KEY-FULL"}]}' ;; *) echo '{"sessions":[{"id":"x"}]}' ;; esac
+EOF
+chmod +x "$T/bin/gc"
+export FAKE_GC_ENVLOG="$T/envlog"
+rm -f "$C" "$FAKE_GC_ENVLOG"
+out="$(env -u GC_NO_API bash "$SHIM")"
+printf '%s' "$out" | grep -q KEY-FULL && ok "refresh inline: a linha traz session_key (a chamada forçou a leitura direta)" || bad "refresh inline sem session_key: $out"
+grep -qx 1 "$FAKE_GC_ENVLOG" && ok "o gc viu GC_NO_API=1 no ambiente" || bad "o gc não viu GC_NO_API=1: $(cat "$FAKE_GC_ENVLOG" 2>/dev/null)"
+grep -q KEY-FULL "$C" && ok "o cache publicado guarda a linha cheia (os consumidores do cache não recebem a fina)" || bad "cache sem session_key: $(cat "$C" 2>/dev/null)"
+old_cache 20; rm -f "$LOG" "$FAKE_GC_ENVLOG"
+out="$(env -u GC_NO_API GC_SESSION_STALE_OK_SEC=60 bash "$SHIM")"
+wait_for 'grep -q KEY-FULL "$C"' && ok "refresh destacado (serve-stale): publica a linha cheia" || bad "refresh destacado publicou linha fina: $(cat "$C" 2>/dev/null)"
+wait_for '[ ! -d "$LK" ]' || true
+
 echo "gc-session-list-cached-swr selftest: PASS=$pass FAIL=$fail"
 [ "$fail" -eq 0 ]

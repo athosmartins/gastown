@@ -35,6 +35,7 @@ keeps the last good set rather than guessing a fixed one in silence -- see
 load_singleton_templates().
 """
 import json
+import os
 import re
 import subprocess
 import time
@@ -246,9 +247,11 @@ def list_active_sessions():
     try:
         # Option C: cached session-list shim (8s TTL, fail-open) — this 90s poller
         # shares one Dolt read with other pollers instead of issuing its own.
+        # ga-9m8pn3b.3: GC_NO_API=1 forces the direct read (the API route drops resume_*/session_origin, which only the alert text uses);
+        # the shim sets it itself too, this keeps the intent visible where the rows are consumed.
         result = subprocess.run(
             ["bash", "/Users/athos/gt/.gascity-gastown-hq/scripts/gc-session-list-cached.sh"],
-            capture_output=True, text=True, timeout=20)
+            capture_output=True, text=True, timeout=20, env=dict(os.environ, GC_NO_API="1"))
         if result.returncode != 0 or not result.stdout.strip():
             return []
         data = json.loads(result.stdout)

@@ -64,7 +64,15 @@ json.dump(d, open(p, "w"))
   "session list")    [ -e "$W_MODE/list.fail" ] && exit 1
                      [ -e "$W_MODE/list.slow" ] && sleep 30
                      [ -e "$W_MODE/gc.warn" ] && echo "warning: builtin pack differs from the embedded copy" >&2
-                     cat "$W_ROSTER" ;;
+                     [ -n "${W_GCENV:-}" ] && echo "${GC_NO_API-<unset>}" >> "$W_GCENV"
+                     # list.api (ga-9m8pn3b.3): como o engine com #8712/#8713 — a linha FINA da API (sem session_key) a menos que GC_NO_API seja verdadeiro
+                     if [ -e "$W_MODE/list.api" ] && [ "${GC_NO_API:-}" != 1 ]; then
+                       python3 -I -c 'import json, sys
+d = json.load(sys.stdin)
+for s in d["sessions"]:
+    s.pop("session_key", None)
+json.dump(d, sys.stdout)' < "$W_ROSTER"
+                     else cat "$W_ROSTER"; fi ;;
   *) exit 0 ;;
 esac
 STUB
@@ -100,7 +108,7 @@ echo "x" >> "$W_SCALLS"
 cat "$W_NEXT" >> "$RAM_OWNER_OUT"
 STUB
 chmod +x "$W/bin/gc" "$W/bin/bd" "$W/bin/sampler"
-export W_CALLS="$CALLS" W_ROSTER="$ROSTER" W_SWAP="$SWAPF" W_MODE="$W/mode" W_BD="$W/bd" W_NEXT="$NEXT" W_SCALLS="$SCALLS" W_BDCALLS="$W/bd.calls"
+export W_GCENV="$W/gc.env" W_CALLS="$CALLS" W_ROSTER="$ROSTER" W_SWAP="$SWAPF" W_MODE="$W/mode" W_BD="$W/bd" W_NEXT="$NEXT" W_SCALLS="$SCALLS" W_BDCALLS="$W/bd.calls"
 
 reset() {
   rm -rf "$C" "$W/mode" "$W/bd" "$PROJ" "$W/wd" "$ROSTER" "$NEXT" "$W/roster.tsv" "$W/err"
@@ -793,6 +801,28 @@ foot; addtop "$NEXT" wa-worker-2:1500000:1400000 wa-worker-1:300000:10000 wa-wor
 export DR_SWC_MAX_CUT=3; run --run
 eq "$(calls | sed -n '/session suspend/p' | tr '\n' ' ')" "session suspend id-2 session suspend id-1 " "teto 3: corta as duas candidatas pela ordem da pegada (a entrada em qualquer ordem no registro)"
 unset DR_SWC_MAX_CUT
+
+# ──────────────────────────────────────────────────────────────────
+section "ga-9m8pn3b.3: a leitura direta (GC_NO_API=1) e linha SEM session_key = 'nao sei', nunca 'ociosa'"
+# O engine com #8712/#8713 responde `gc session list --json` de cidade com supervisor pela API, e essas linhas NAO trazem session_key. O degrau acha a
+# transcricao pelo session_key: sem ele "transcricao desconhecida" = a sessao NAO e ociosa = nao corta (transcript_idle_min rc 2).
+scenario; unset DR_SWC_SESSIONS_FILE; : > "$W/mode/list.api"; rm -f "$W/gc.env"; run --run
+eq "$RC" 0 "gc que age como a rota da API: com a chamada forcando GC_NO_API=1 o degrau le o session_key e age (rc 0)"
+has "$OUT" "cortou 2 sessao" "mesmas 2 cortadas do cenario base (a chamada forcou a leitura direta; sem isso a transcricao seria 'desconhecida' e cortaria 0)"
+has "$(cat "$W/gc.env" 2>/dev/null)" "1" "o gc viu GC_NO_API=1 (lista de candidatas e leitura do estado)"
+hasnt "$(cat "$W/gc.env" 2>/dev/null)" "<unset>" "nenhuma chamada de 'session list' foi feita sem GC_NO_API"
+# O roster SEM session_key em todas as linhas (a resposta fina que a variavel ignorada ainda deixaria passar): nada e cortado.
+scenario
+python3 -I - "$ROSTER" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for s in d["sessions"]:
+    s.pop("session_key", None)
+json.dump(d, open(sys.argv[1], "w"))
+PY
+run --run
+eq "$(calls | grep -c '^session suspend ')" 0 "roster sem session_key em TODAS as linhas: nenhum suspend (campo ausente = nao sei, nao 'ociosa')"
+has "$(logtxt)" "transcricao desconhecida" "log: cada candidata ficou por 'transcricao desconhecida', nao por outro motivo"
 
 printf '\n%s ok, %s FAIL\n' "$PASS" "$FAIL"
 [ "$FAIL" = 0 ]

@@ -91,7 +91,10 @@ except Exception:
     sys.exit(1)' 2>/dev/null
 }
 
-_live() { gc session list --json 2>/dev/null; }
+# ga-9m8pn3b.3: GC_NO_API=1 forces the direct read. With the API route (engine >= #8712/#8713, a city under a supervisor) the rows carry no
+# command/session_key/resume_* (upstream docs/guides/using-json-from-gc.md), and this cache would hand those thin rows to every consumer.
+# On today's gc the answer is the same with or without it (measured 05/12 on the live city: 34 rows, the same fields, 32 with session_key).
+_live() { GC_NO_API=1 gc session list --json 2>/dev/null; }
 
 # Cheap structural sanity for the serving boundary — no python tax on the hot cache-hit
 # path. `gc session list --json` emits `{"sessions":[...]}`, so a valid cache starts with

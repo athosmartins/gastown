@@ -732,6 +732,11 @@ case "${FAKE_GC_MODE:-ok}" in
   ok)    echo '{"sessions":[{"session_key":"alive-a"},{"session_key":"alive-b"}]}' ;;
   quiet) echo '{"sessions":[]}' ;;
   nokey) echo '{"other":[]}' ;;
+  # ga-9m8pn3b.3: `api` acts like the engine with #8712/#8713 — thin rows (no session_key) unless GC_NO_API is truthy; `thin` ALWAYS answers thin; `nullsess` is {"sessions": null}
+  api)   echo "${GC_NO_API-<unset>}" > "$FAKE_GC_ENVLOG"
+         case "${GC_NO_API:-}" in 1|true|yes) echo '{"sessions":[{"session_key":"alive-a"},{"session_key":"alive-b"}]}' ;; *) echo '{"sessions":[{"id":"ga-1","state":"active"},{"id":"ga-2","state":"asleep"}]}' ;; esac ;;
+  thin)  echo '{"sessions":[{"id":"ga-1","state":"active"},{"id":"ga-2","state":"asleep"}]}' ;;
+  nullsess) echo '{"sessions":null}' ;;
   empty) : ;;
   fail)  exit 3 ;;
   rc124) exit 124 ;;
@@ -762,6 +767,14 @@ live quiet
 { [ "$rc" -eq 0 ] && [ ! -s "$KEYS" ] && [ ! -s "$LOG" ]; } && ok "live_keys: a well-formed empty list is a QUIET TOWN, not an error (rc 0, no keys)" || bad "live_keys quiet: rc=$rc log=$(cat "$LOG")"
 live nokey
 { [ "$rc" -ne 0 ] && grep -q "no .sessions key" "$LOG"; } && ok "live_keys: JSON without .sessions → ABORT (rc 1, logged)" || bad "live_keys nokey: rc=$rc log=$(cat "$LOG")"
+unset GC_NO_API; export FAKE_GC_ENVLOG="$GCDIR/envlog"; rm -f "$FAKE_GC_ENVLOG"
+live api
+{ [ "$rc" -eq 0 ] && [ "$(sort "$KEYS" | tr '\n' ' ')" = "alive-a alive-b " ] && [ ! -s "$LOG" ]; } && ok "live_keys (ga-9m8pn3b.3): the call forces the direct read, so rows carry session_key (rc 0, both keys written)" || bad "live_keys api: rc=$rc keys=$(cat "$KEYS") log=$(cat "$LOG")"
+{ [ "$(cat "$FAKE_GC_ENVLOG" 2>/dev/null)" = "1" ]; } && ok "live_keys (ga-9m8pn3b.3): gc saw GC_NO_API=1 in its environment, also through timeout" || bad "live_keys api: gc saw GC_NO_API='$(cat "$FAKE_GC_ENVLOG" 2>/dev/null)'"
+live thin
+{ [ "$rc" -ne 0 ] && [ ! -s "$KEYS" ] && grep -q "lists no usable session_key" "$LOG"; } && ok "live_keys (ga-9m8pn3b.3): a non-empty list with NO session_key → ABORT (absent field is 'não sei', not 'nobody is alive')" || bad "live_keys thin: rc=$rc keys=$(cat "$KEYS") log=$(cat "$LOG")"
+live nullsess
+{ [ "$rc" -ne 0 ] && [ ! -s "$KEYS" ] && grep -q "lists no usable session_key" "$LOG"; } && ok "live_keys (ga-9m8pn3b.3): '.sessions: null' → ABORT, not an empty key file" || bad "live_keys nullsess: rc=$rc keys=$(cat "$KEYS") log=$(cat "$LOG")"
 live empty
 { [ "$rc" -ne 0 ] && grep -q "failed (rc=0) or returned empty" "$LOG"; } && ok "live_keys: gc printing nothing → ABORT (an empty answer is not a quiet town)" || bad "live_keys empty: rc=$rc log=$(cat "$LOG")"
 live fail
@@ -795,6 +808,9 @@ make_idle_fixture gate dead-idle-45m 45
 FAKE_TMO_RC=124; FAKE_GC_MODE=ok; : > "$IDLE_LOG"; rm -rf "$LOCK_DIR"
 main; rc=$?; FAKE_TMO_RC=""
 { [ -d "$(fx gate dead-idle-45m)" ] && [ "$rc" -ne 0 ] && grep -q "did not answer within 150s" "$IDLE_LOG" && grep -q "skipping reap cycle entirely" "$IDLE_LOG" && [ ! -d "$LOCK_DIR" ]; } && ok "cycle: gc deadline expired → nothing reaped, ABORT logged, exit nonzero, lock released" || bad "cycle timeout: rc=$rc log=$(cat "$IDLE_LOG")"
+FAKE_GC_MODE=thin; : > "$IDLE_LOG"; rm -rf "$LOCK_DIR"
+main; rc=$?
+{ [ -d "$(fx gate dead-idle-45m)" ] && [ "$rc" -ne 0 ] && grep -q "lists no usable session_key" "$IDLE_LOG" && [ ! -d "$LOCK_DIR" ]; } && ok "cycle (ga-9m8pn3b.3): gc answers rows with no session_key → nothing reaped, ABORT logged, lock released" || bad "cycle thin: rc=$rc dir=$([ -d "$(fx gate dead-idle-45m)" ] && echo kept || echo REAPED) log=$(cat "$IDLE_LOG")"
 FAKE_GC_MODE=quiet; : > "$IDLE_LOG"
 main
 { [ ! -d "$(fx gate dead-idle-45m)" ] && grep -q "gc_list=[0-9]*s(bound=150s)" "$IDLE_LOG"; } && ok "cycle: gc answered in time → reaped, and the summary shows gc_list=Ns(bound=150s) (next pane: the log says how slow gc was)" || bad "cycle ok: log=$(cat "$IDLE_LOG")"

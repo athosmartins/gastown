@@ -55,6 +55,10 @@
 #     entire project directory is shielded from reaping instead, since its
 #     transcript filename (if any) can't be named directly. See
 #     _fetch_live_keys/_shield_unresolved_session (gate:fix-attempt:1 finding).
+#   - A non-empty list in which NO entry has a session_key (the API route of the
+#     engine with #8712/#8713, or a renamed field) aborts the whole cycle too
+#     (ga-9m8pn3b.3): the call forces GC_NO_API=1, and an absent field is
+#     "não sei", not "dead".
 #
 # LIVE CONVERSATIONS ARE NOT session_keys (ga-esorlre.1; the epic's 12/11 adversarial review, read on the mini): the Athos
 # switches conversations inside a crew (/resume), so the transcript he is using is the `sessionId`
@@ -235,7 +239,10 @@ _shield_unresolved_session() {
 # direction for an irreversible delete; under-protecting one is not.
 _fetch_live_keys() {
   local out="$1" raw rc
-  raw="$("$GC" session list --json 2>/dev/null)"
+  # ga-9m8pn3b.3: GC_NO_API=1 forces the direct read. With the API route (engine >= #8712/#8713, a city under a supervisor) the rows
+  # carry NO session_key/command/resume_*, and every live session would read as "no key" (upstream docs/guides/using-json-from-gc.md).
+  # vazio → ABORT (uma resposta vazia não é cidade quieta); falhou/ilegível → ABORT: nada é apagado neste ciclo
+  raw="$(GC_NO_API=1 "$GC" session list --json 2>/dev/null)"
   rc=$?
   if [ $rc -ne 0 ] || [ -z "$raw" ]; then
     log "ABORT: 'gc session list --json' failed (rc=$rc) or returned empty — cannot verify liveness"
@@ -243,6 +250,13 @@ _fetch_live_keys() {
   fi
   if ! printf '%s' "$raw" | jq -e '(.sessions | type) == "array"' >/dev/null 2>&1; then
     log "ABORT: 'gc session list --json' .sessions is missing, null, or non-array — cannot verify liveness"
+    return 1
+  fi
+  # ga-9m8pn3b.3: a field that is ABSENT is "não sei", never "dead". A non-empty list in which NO row has a session_key is what the API
+  # route (or a renamed field) looks like; shielding each row by work_dir below is only a patch for the odd row, not for ALL of them —
+  # the reaper would treat every conversation outside those dirs as dead. A genuinely empty list (`[]`) is still a real answer.
+  if ! printf '%s' "$raw" | jq -e '(.sessions | length) == 0 or ([.sessions[] | select(((.session_key // "") | type) == "string" and (.session_key // "") != "")] | length) > 0' >/dev/null 2>&1; then
+    log "ABORT: 'gc session list --json' lists session(s) but NONE has a session_key (API route without GC_NO_API, or the field changed) — liveness not established, nothing is reaped this cycle"
     return 1
   fi
 

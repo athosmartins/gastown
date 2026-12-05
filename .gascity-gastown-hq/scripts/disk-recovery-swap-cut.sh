@@ -428,7 +428,7 @@ session_probe() {  # $1=id → "estado|anexada" (anexada true/false/?; estado "g
   local st
   if [ -n "${DR_SWC_SESSIONS_FILE:-}" ]; then st=$(ID="$1" python3 -I -c "$PYS" 2>/dev/null < "$DR_SWC_SESSIONS_FILE")
   else
-    bounded "$CMD_S" "$GCBIN" session list --json --state all || { rb_clean; printf '?|?'; return 0; }
+    bounded "$CMD_S" env GC_NO_API=1 "$GCBIN" session list --json --state all || { rb_clean; printf '?|?'; return 0; }
     st=$(ID="$1" python3 -I -c "$PYS" 2>/dev/null < "$RB_OUT"); rb_clean
   fi
   printf '%s' "${st:-?|?}"
@@ -507,7 +507,8 @@ do_run() {
   roster_tmp=$(mktemp "${TMPDIR:-/tmp}/swap-cut-roster.XXXXXX" 2>/dev/null) || { log "SEM LEITURA: mktemp falhou"; say "SEM LEITURA: nao consegui criar arquivo temporario; nao cortei nada"; return 30; }
   if [ -n "${DR_SWC_SESSIONS_FILE:-}" ]; then cp "$DR_SWC_SESSIONS_FILE" "$roster_tmp" 2>/dev/null || : > "$roster_tmp"
   else
-    bounded "$CMD_S" "$GCBIN" session list --json; rcs=$?
+    # ga-9m8pn3b.3: GC_NO_API=1 forces the direct read (the API route sends no session_key/command/resume_*); a candidate without session_key still reads "transcricao desconhecida" and is kept
+    bounded "$CMD_S" env GC_NO_API=1 "$GCBIN" session list --json; rcs=$?
     if [ "$rcs" = 0 ]; then cp "$RB_OUT" "$roster_tmp" 2>/dev/null; else : > "$roster_tmp"; fi
     rb_clean
   fi

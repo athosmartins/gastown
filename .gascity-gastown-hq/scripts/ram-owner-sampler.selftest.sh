@@ -349,6 +349,44 @@ mkdir -p "$TMP/failbin"; printf '%s\n' '#!/bin/sh' 'cat "$TOPOUT"' 'exit 1' > "$
 TOP_FIX= TOPOUT="$TMP/top.txt" PATH_FIRST="$TMP/failbin" run_sampler "$TMP/topbad.jsonl" >/dev/null 2>&1
 python3 -I "$TMP/check-null.py" "$TMP/topbad.jsonl" && ok "a top that prints a good table and exits 1 is unreadable: null, not the table" || bad "failing top still produced top_mem"
 
+echo "── ga-9m8pn3b.3: rows WITHOUT session_key are 'não sei', not 'confirmed: no session owns any claude' ──"
+# The engine with #8712/#8713 answers `gc session list --json` of a supervised city from the API, and those rows carry no session_key.
+# by_key would be {} and ok=True: a CONFIRMED lookup in which every claude process is unowned, and disk-recovery-swap-cut.sh acts on a confirmed lookup.
+printf '%s\n' '{"sessions": [{"id": "ga-1", "name": "wa-worker-x", "template": "wa-worker", "state": "active", "work_dir": "/w/x"}, {"id": "ga-2", "name": "dog-1", "state": "asleep"}]}' > "$TMP/sessions-thin.json"
+printf '%s\n' '{"sessions": []}' > "$TMP/sessions-none.json"
+cat > "$TMP/check-thin.py" <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import ram_owner_lib as lib
+by, ok = lib.sessions_by_key(sys.argv[2] + "/sessions-thin.json")
+assert by == {} and ok is False, (by, ok)                      # thin rows: could not determine
+by, ok = lib.sessions_by_key(sys.argv[2] + "/sessions-none.json")
+assert by == {} and ok is True, (by, ok)                       # a genuinely empty list is still a confirmed zero
+by, ok = lib.sessions_by_key(sys.argv[2] + "/sessions.json")
+assert len(by) == 2 and ok is True, (by, ok)                   # the keyed fixture is unchanged
+r = lib.sample(now=1, ps_fixture=sys.argv[2] + "/ps.txt", sessions_fixture=sys.argv[2] + "/sessions-thin.json", compute_rig=False)
+assert r["sessions_lookup_failed"] is True, r["sessions_lookup_failed"]
+EOF
+python3 -I "$TMP/check-thin.py" "$SELF_DIR" "$TMP" && ok "a non-empty list with no session_key → lookup flagged failed (sessions_lookup_failed True); an empty list stays a confirmed zero" || bad "thin rows were read as a confirmed lookup"
+echo "── ga-9m8pn3b.3: the live call forces the direct read (GC_NO_API=1) ──"
+mkdir -p "$TMP/gcbin"
+cat > "$TMP/gcbin/gc" <<'EOF'
+#!/bin/sh
+[ "$1 $2 $3" = "session list --json" ] || exit 64
+echo "${GC_NO_API-<unset>}" > "$FAKE_GC_ENVLOG"
+case "${GC_NO_API:-}" in 1|true|yes) echo '{"sessions":[{"id":"ga-1","name":"wa-worker-x","session_key":"KEY-1","work_dir":"/w/x"}]}' ;; *) echo '{"sessions":[{"id":"ga-1","name":"wa-worker-x","work_dir":"/w/x"}]}' ;; esac
+EOF
+chmod +x "$TMP/gcbin/gc"
+cat > "$TMP/check-env.py" <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import ram_owner_lib as lib
+by, ok = lib.sessions_by_key()
+assert ok is True and list(by) == ["KEY-1"], (by, ok)
+EOF
+env -u GC_NO_API FAKE_GC_ENVLOG="$TMP/gc-env" PATH="$TMP/gcbin:$PATH" python3 -I "$TMP/check-env.py" "$SELF_DIR" \
+  && [ "$(cat "$TMP/gc-env" 2>/dev/null)" = "1" ] && ok "gc session list is called with GC_NO_API=1: the rows carry session_key, the lookup is confirmed" || bad "live call: gc saw GC_NO_API='$(cat "$TMP/gc-env" 2>/dev/null)'"
+
 echo ""
 echo "ram-owner-sampler selftest: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ] && exit 0 || exit 1

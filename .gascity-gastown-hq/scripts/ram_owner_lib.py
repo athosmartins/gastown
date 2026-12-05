@@ -65,7 +65,7 @@ def sh(args, timeout=20):
         return ""
 
 
-def _sh_checked(args, timeout=20):
+def _sh_checked(args, timeout=20, env=None):
     """Like sh(), but reports success/failure explicitly instead of collapsing
     a subprocess failure (nonzero exit, timeout, or exception) into the same
     "" a genuinely-empty-but-successful call would produce. Only
@@ -73,7 +73,7 @@ def _sh_checked(args, timeout=20):
     other sh() callers already treat a failure as an honest per-field
     "unknown" (None) without ever asserting it as a false confirmed value."""
     try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
         return r.returncode == 0, r.stdout
     except Exception:
         return False, ""
@@ -180,7 +180,8 @@ def sessions_by_key(fixture_path=None):
         except Exception:
             d, ok = [], False
     else:
-        got, out = _sh_checked(["gc", "session", "list", "--json"], timeout=25)
+        # ga-9m8pn3b.3: GC_NO_API=1 forces the direct read; the API route sends no session_key (upstream docs/guides/using-json-from-gc.md)
+        got, out = _sh_checked(["gc", "session", "list", "--json"], timeout=25, env=dict(os.environ, GC_NO_API="1"))
         if got:
             try:
                 d = json.loads(out or "[]")
@@ -201,6 +202,11 @@ def sessions_by_key(fixture_path=None):
             "work_dir": s.get("work_dir") or "",
             "last_active": s.get("last_active") or s.get("created_at") or "",
         }
+    # ga-9m8pn3b.3: a field that is ABSENT is "não sei", not "zero live sessions". A non-empty list in which NO row has a session_key is what
+    # the API route (or a renamed field) looks like; returning ({}, ok=True) would read as a CONFIRMED lookup in which no claude process
+    # belongs to a session — and disk-recovery-swap-cut.sh acts on that confirmation. ok=False keeps it inert (sessions_lookup_failed).
+    if ok and isinstance(sessions, list) and sessions and not by_key:
+        ok = False
     return by_key, ok
 
 

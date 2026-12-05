@@ -256,3 +256,69 @@ def test_main_rereads_singletons_every_cycle_so_a_boot_time_miss_heals(csd, fake
     fake.config = (0, config_show(mayor=1), "")                # every later read sees this
     _run_main_for(csd, monkeypatch, cycles=3)
     assert sum(1 for c in fake.calls if c[:3] == ["gc", "config", "show"]) == 3
+
+
+# ---------------------------------------------------------------------------
+# ga-9m8pn3b.3: the session list may come from the API route (no session_key / resume_*)
+# ---------------------------------------------------------------------------
+
+def test_the_session_list_is_read_with_gc_no_api_set(csd, fake, monkeypatch):
+    """Break caught: the engine with #8712/#8713 answers `gc session list --json` of a supervised city from the
+    API, and those rows carry no session_key/command/resume_*. GC_NO_API=1 forces the direct read (upstream
+    cmd/gc/route_log.go classifyGCNoAPI). The read goes through the cache shim, which is a subprocess: the
+    variable has to be in the environment handed to it."""
+    seen = []
+
+    def spy(argv, **kwargs):
+        if argv[0] == "bash" and argv[1].endswith("gc-session-list-cached.sh"):
+            seen.append(kwargs.get("env"))
+        return fake(argv, **kwargs)
+    monkeypatch.setattr(csd.subprocess, "run", spy)
+    monkeypatch.delenv("GC_NO_API", raising=False)
+    csd.list_active_sessions()
+    assert seen and seen[0] is not None and seen[0].get("GC_NO_API") == "1", seen
+
+
+def _dup_rows(with_fields):
+    rows = [
+        {"id": "ga-keep", "name": "mayor-1", "template": "mayor", "state": "active",
+         "work_dir": "/Users/athos/gt/.gascity-gastown-hq", "session_key": "K1",
+         "resume_flag": "--resume", "session_origin": "named"},
+        {"id": "ga-lose", "name": "mayor-2", "template": "mayor", "state": "asleep",
+         "work_dir": "/Users/athos/gt/.gascity-gastown-hq", "session_key": "K2",
+         "resume_flag": "--resume", "session_origin": "ephemeral"},
+    ]
+    if not with_fields:
+        for r in rows:
+            for k in ("session_key", "resume_flag", "session_origin", "resume_style", "resume_command"):
+                r.pop(k, None)
+    return rows
+
+
+def _closed_ids(fake):
+    return sorted(c[3] for c in fake.calls if c[:3] == ["gc", "session", "close"])
+
+
+def test_rows_without_session_key_or_resume_fields_decide_the_same_and_say_unknown(csd, fake, capsys):
+    """The drain decision reads state/name/title only; session_key and resume_* feed the alert text. A row the
+    API route sends without them must drain the same loser and print '?' for what it does not know -- never a
+    guessed value, and never a different victim."""
+    fake.sessions = _dup_rows(with_fields=True)
+    csd.run_cycle({"mayor"}, set(), {})
+    full_closed, full_out = _closed_ids(fake), capsys.readouterr().out
+    assert full_closed == ["ga-lose"]
+    assert "origin=ephemeral resume=--resume" in full_out
+
+    fake.calls.clear()
+    fake.sessions = _dup_rows(with_fields=False)
+    csd.run_cycle({"mayor"}, set(), {})
+    thin_closed, thin_out = _closed_ids(fake), capsys.readouterr().out
+    assert thin_closed == full_closed
+    assert "origin=? resume=?" in thin_out
+
+
+def test_a_thin_row_in_a_healthy_singleton_group_closes_nothing(csd, fake, capsys):
+    """One session per singleton template, however thin its row: nothing is drained."""
+    fake.sessions = _dup_rows(with_fields=False)[:1]
+    csd.run_cycle({"mayor"}, set(), {})
+    assert _closed_ids(fake) == []

@@ -223,6 +223,49 @@ rm -rf "$NOSESS_GC_DIR"
 rm -f "$NOSESS_OUT"
 
 echo ""
+echo "=== ga-9m8pn3b.3: GC_NO_API=1 forces the direct read; a list with NO session_key is 'não sei', not 'nobody is alive' ==="
+# The engine with #8712/#8713 answers `gc session list --json` of a supervised city from the API, and those rows carry NO session_key/command/resume_*.
+# GC_NO_API=1 is the upstream escape hatch (cmd/gc/route_log.go classifyGCNoAPI; docs/guides/using-json-from-gc.md). The fake gc below behaves like
+# the new engine: thin rows unless GC_NO_API is truthy. A second fake ALWAYS answers thin (today's gc ignoring the variable on a supervised city, or a renamed field).
+API_GC_DIR="$(mktemp -d /tmp/transcript-reaper-selftest-apigc.XXXXXX)"
+cat > "$API_GC_DIR/fake-gc-api" <<'FAKEGC'
+#!/bin/bash
+echo "${GC_NO_API-<unset>}" > "${FAKE_GC_ENVLOG:-/dev/null}"
+case "${GC_NO_API:-}" in
+  1|true|yes) echo '{"sessions":[{"id":"ga-live1","session_name":"live-one","state":"active","session_key":"real-uuid-live-one","work_dir":"/w/live-one"}]}' ;;
+  *)          echo '{"sessions":[{"id":"ga-live1","session_name":"live-one","state":"active","work_dir":"/w/live-one"}]}' ;;
+esac
+FAKEGC
+cat > "$API_GC_DIR/fake-gc-thin" <<'FAKEGC'
+#!/bin/bash
+echo '{"sessions":[{"id":"ga-live1","session_name":"live-one","state":"active","work_dir":"/w/live-one"},{"id":"ga-live2","session_name":"live-two","state":"asleep"}]}'
+FAKEGC
+cat > "$API_GC_DIR/fake-gc-none" <<'FAKEGC'
+#!/bin/bash
+echo '{"sessions":[]}'
+FAKEGC
+chmod +x "$API_GC_DIR"/fake-gc-*
+API_OUT="$(mktemp /tmp/transcript-reaper-selftest-apiout.XXXXXX)"
+export FAKE_GC_ENVLOG="$API_GC_DIR/envlog"
+
+GC="$API_GC_DIR/fake-gc-api"; : > "$TRANSCRIPT_REAPER_LOG"; : > "$API_OUT"
+( unset GC_NO_API; _fetch_live_keys "$API_OUT" ); API_RC=$?
+[ "$API_RC" -eq 0 ] && ok "no-api: the call forces the direct read, rows carry session_key → rc=0" || bad "no-api: rc=$API_RC (the call did not force GC_NO_API=1; log: $(tr '\n' ' ' < "$TRANSCRIPT_REAPER_LOG"))"
+grep -qxF "real-uuid-live-one" "$API_OUT" && ok "no-api: the session_key of the live row reached the live set" || bad "no-api: live row's session_key missing from the live set"
+grep -qx 1 "$FAKE_GC_ENVLOG" && ok "no-api: gc saw GC_NO_API=1 in its environment" || bad "no-api: gc saw GC_NO_API='$(cat "$FAKE_GC_ENVLOG" 2>/dev/null)'"
+
+GC="$API_GC_DIR/fake-gc-thin"; : > "$TRANSCRIPT_REAPER_LOG"; : > "$API_OUT"
+_fetch_live_keys "$API_OUT"; THIN_RC=$?
+[ "$THIN_RC" -ne 0 ] && ok "thin rows: a non-empty list with NO session_key → nonzero rc (abort, not 'nobody is alive')" || bad "thin rows: rc=0 — every conversation would read as dead"
+grep -q "ABORT" "$TRANSCRIPT_REAPER_LOG" && grep -q "NONE has a session_key" "$TRANSCRIPT_REAPER_LOG" && ok "thin rows: the ABORT is logged and says why" || bad "thin rows: no ABORT naming the missing session_key: $(tr '\n' ' ' < "$TRANSCRIPT_REAPER_LOG")"
+
+GC="$API_GC_DIR/fake-gc-none"; : > "$TRANSCRIPT_REAPER_LOG"; : > "$API_OUT"
+_fetch_live_keys "$API_OUT"; NONE_RC=$?
+[ "$NONE_RC" -eq 0 ] && ok "empty list: a genuinely empty '.sessions: []' is still a real answer (rc=0), not an abort" || bad "empty list: rc=$NONE_RC (an empty city must not abort forever)"
+
+rm -rf "$API_GC_DIR"; rm -f "$API_OUT"; unset FAKE_GC_ENVLOG
+
+echo ""
 echo "=== ga-esorlre.1: the conversation the Athos is USING is not the bead's session_key (real fetchers + real main) ==="
 # BUG (ga-esorlre.1; the epic's 12/11 adversarial review, read on the mini): the Athos switches conversations inside a crew
 # (/resume), so the transcript he is using is the `sessionId` of ~/.claude/sessions/<pid>.json, NOT the
@@ -655,6 +698,22 @@ BD="$CV_BIN/fake-bd"
 rm -f "$CV_OUT"
 
 chmod 755 "$CV_BIN/locked" 2>/dev/null
+# ga-9m8pn3b.3: a gc whose rows carry NO session_key (the API route, GC_NO_API ignored) → the whole cycle aborts, nothing is deleted.
+cat > "$CV_BIN/fake-gc-thin" <<'FAKEGC'
+#!/bin/bash
+echo '{"sessions":[{"id":"ga-crew1","session_name":"thies-crew","state":"active","work_dir":"/w/thies"}]}'
+FAKEGC
+chmod +x "$CV_BIN/fake-gc-thin"
+cv_reset
+CV_GC_USE="$CV_BIN/fake-gc-thin"
+cv_t "bead-key-thies"; cv_t "nobody-owns-this"
+cv_run
+[ "$CV_RC" -ne 0 ] && ok "no-api/main: rows without session_key abort the cycle (rc≠0)" || bad "no-api/main: cycle ran (rc=0) on a list with no session_key"
+cv_alive "bead-key-thies" && cv_alive "nobody-owns-this" \
+  && ok "no-api/main: NOTHING is reaped when no row has a session_key (even a stale transcript nobody owns)" \
+  || bad "no-api/main: a transcript was deleted on a list with no session_key — absent field was read as 'dead'"
+cv_reset
+
 rm -rf "$CV_ROOT" "$CV_SESS" "$CV_BIN"
 
 echo ""

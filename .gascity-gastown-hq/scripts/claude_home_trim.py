@@ -267,11 +267,13 @@ def fetch_live_keys(gc_bin):
     be trusted (a failure must never read as "nobody is alive")."""
     # vazio → a well-formed answer with zero sessions is a real empty set; falhou/ilegível → None
     try:
+        # ga-9m8pn3b.3: GC_NO_API=1 forces the direct read; the API route sends no session_key/command/resume_* (upstream docs/guides/using-json-from-gc.md)
         proc = subprocess.run(
             [gc_bin, "session", "list", "--json"],
             capture_output=True,
             text=True,
             timeout=GC_LIST_TIMEOUT_SECS,
+            env=dict(os.environ, GC_NO_API="1"),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         log("file-history: ABORT — `gc session list --json` could not run (%s)" % exc)

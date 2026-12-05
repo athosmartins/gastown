@@ -368,6 +368,21 @@ FAKE_GC_OUT="$T/gc-keyless.json" run_trim "$H" CLAUDE_CODE_SESSION_ID="$F"
 { [ "$RC" -eq 1 ] && exists "$H/file-history/$A" && echo "$OUT" | grep -q 'none has a session_key'; } \
   && ok "non-empty gc list with zero session_keys: nothing deleted, exit 1" || bad "keyless gc answer: rc=$RC out='$OUT'"
 
+# ga-9m8pn3b.3: the call forces the direct read (GC_NO_API=1). A gc that acts like the engine with #8712/#8713 answers THIN rows (no session_key)
+# unless the variable is truthy: if the call did not force it, the live folder D would read as "nobody is alive" or the run would abort.
+cat > "$T/fake-gc-api" <<'EOF'
+#!/bin/bash
+[ "$1 $2 $3" = "session list --json" ] || { echo "fake-gc-api: unexpected args: $*" >&2; exit 64; }
+echo "${GC_NO_API-<unset>}" > "$FAKE_GC_ENVLOG"
+case "${GC_NO_API:-}" in 1|true|yes) cat "$FAKE_GC_OUT" ;; *) echo '{"sessions":[{"id":"ga-1","state":"active"},{"id":"ga-2","state":"asleep"}]}' ;; esac
+EOF
+chmod +x "$T/fake-gc-api"
+H="$T/f10b"; mkfh "$H"
+printf '{"sessions":[{"session_key":"%s"},{"session_key":"unrelated"}]}\n' "$D" > "$T/gc-d2.json"
+OUT="$(env -u GC_NO_API CLAUDE_HOME_TRIM_HOME="$H" CLAUDE_HOME_TRIM_GC_BIN="$T/fake-gc-api" FAKE_GC_OUT="$T/gc-d2.json" FAKE_GC_ENVLOG="$T/api-env" CLAUDE_CODE_SESSION_ID="$F" python3 -I "$SCRIPT" 2>&1)"; RC=$?
+[ "$(cat "$T/api-env" 2>/dev/null)" = "1" ] && ok "gc is called with GC_NO_API=1 (direct read: the API route sends no session_key)" || bad "gc saw GC_NO_API='$(cat "$T/api-env" 2>/dev/null)' — the call did not force the direct read"
+{ exists "$H/file-history/$D" && ! exists "$H/file-history/$A"; } && ok "with the direct read the live folder D stays and the idle dead A goes" || bad "api-like gc: D=$(exists "$H/file-history/$D" && echo kept || echo DELETED) A=$(exists "$H/file-history/$A" && echo kept || echo deleted) rc=$RC out='$OUT'"
+
 # the only old folder is one that cannot be read → nothing to delete, but that is not "none old": exit 1
 H="$T/f11"; mkdir -p "$H/file-history/$K/sub" "$H/projects"; echo y > "$H/file-history/$K/sub/f"
 old 10 "$H/file-history/$K/sub/f"; old 10 "$H/file-history/$K/sub" "$H/file-history/$K"

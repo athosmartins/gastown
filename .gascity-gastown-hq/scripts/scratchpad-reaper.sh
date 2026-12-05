@@ -29,7 +29,8 @@
 # SAFETY (ga-02pnu's explicit ask: "NUNCA reapar sessao ATIVA ... nem o dir da
 # sessao corrente"):
 #   - A `gc session list` query FAILURE (nonzero exit / unparseable JSON /
-#     missing `.sessions` key) aborts the ENTIRE cycle with zero deletions —
+#     missing `.sessions` key, or a non-empty list in which no entry has a
+#     session_key: ga-9m8pn3b.3) aborts the ENTIRE cycle with zero deletions —
 #     empty and error must never collapse to the same "safe to reap" value
 #     (ga-p5q3 class: error and empty must not produce the same value when the
 #     emptiness is load-bearing). A genuinely-empty but well-formed
@@ -387,9 +388,9 @@ _fetch_live_keys() {
   # vazio → ABORT "failed (rc=0) or returned empty" (uma resposta vazia não é cidade quieta); falhou/ilegível → ABORT (rc≠0, sem .sessions) ou, estourado o prazo, ABORT "did not answer": nada é apagado
   if [ -n "$tmo" ]; then
     GC_LIST_BOUND="$((10#$secs))s"
-    raw="$("$tmo" -k 10 "$((10#$secs))" "$GC" session list --json 2>/dev/null)"
+    raw="$(GC_NO_API=1 "$tmo" -k 10 "$((10#$secs))" "$GC" session list --json 2>/dev/null)"
   else
-    raw="$("$GC" session list --json 2>/dev/null)"
+    raw="$(GC_NO_API=1 "$GC" session list --json 2>/dev/null)"
   fi
   rc=$?
   GC_LIST_ELAPSED=$(( $(date +%s) - t0 ))
@@ -403,6 +404,13 @@ _fetch_live_keys() {
   fi
   if ! printf '%s' "$raw" | jq -e 'has("sessions")' >/dev/null 2>&1; then
     log "ABORT: 'gc session list --json' output has no .sessions key — cannot verify liveness"
+    return 1
+  fi
+  # ga-9m8pn3b.3: GC_NO_API=1 above forces the direct read (the API route sends no session_key/command/resume_*). An ABSENT field is
+  # "não sei", not "dead": `.sessions` null/non-array, or a non-empty list in which no row has a session_key, is not believed — an empty
+  # key file would read every scratchpad as dead. A genuinely empty list (`[]`) is still a real answer.
+  if ! printf '%s' "$raw" | jq -e '(.sessions | type) == "array" and ((.sessions | length) == 0 or ([.sessions[] | select(((.session_key // "") | type) == "string" and (.session_key // "") != "")] | length) > 0)' >/dev/null 2>&1; then
+    log "ABORT: 'gc session list --json' lists no usable session_key (.sessions not an array, or rows without session_key: API route or renamed field) — liveness not established, nothing is reaped this cycle"
     return 1
   fi
   printf '%s' "$raw" | jq -r '.sessions[]?.session_key // empty' > "$out" 2>/dev/null
