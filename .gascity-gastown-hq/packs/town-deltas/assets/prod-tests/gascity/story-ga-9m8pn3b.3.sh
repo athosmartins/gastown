@@ -6,8 +6,8 @@
 #   O que verifica · O que não verifica · Por que é seguro rodar · O que é aviso e não falha
 #
 # O QUE VERIFICA (nos arquivos IMPLANTADOS, não numa cópia): os 7 scripts da bead (transcript-reaper.sh, scratchpad-reaper.sh, claude_home_trim.py,
-#   ram_owner_lib.py, crew-session-dedup.py, disk-recovery-swap-cut.sh, gc-session-list-cached.sh) existem, parseiam e carregam GC_NO_API=1 na chamada do
-#   `session list`; os selftests deles passam contra a árvore viva, com os casos novos (leitura direta forçada; linha sem session_key = não sei → nada é
+#   ram_owner_lib.py, crew-session-dedup.py, disk-recovery-swap-cut.sh, gc-session-list-cached.sh) existem, parseiam e têm linha de código com GC_NO_API=1 (nos .sh, na linha do
+#   `session list`; comentário não conta); os selftests de SEIS deles passam contra a árvore viva (o do swap-cut não: ver abaixo), com os casos novos (leitura direta forçada; linha sem session_key = não sei → nada é
 #   apagado, suspenso nem fechado); e UMA leitura viva: `GC_NO_API=1 gc session list --json` ainda devolve linhas com session_key no gc que roda de verdade.
 # O QUE NÃO VERIFICA — e não diz que verifica: a bateria inteira do disk-recovery-swap-cut.selftest.sh (10 a 15 min sob carga, medido em 05/12: fora do prazo de um prod test;
 #   aqui só se confere o arquivo implantado, a sintaxe e o GC_NO_API nas duas chamadas) e o comportamento do engine NOVO (#8712/#8713) — ele ainda não está
@@ -37,15 +37,21 @@ PY_FILES=(claude_home_trim.py ram_owner_lib.py crew-session-dedup.py)
 for f in "${SH_FILES[@]}" "${PY_FILES[@]}"; do [[ -f "$SCRIPTS/$f" ]] || fail "arquivo implantado ausente: $SCRIPTS/$f"; done
 for f in "${SH_FILES[@]}"; do "$BASH32" -n "$SCRIPTS/$f" || fail "$f não parseia sob $BASH32"; done
 for f in "${PY_FILES[@]}"; do python3 -I -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$SCRIPTS/$f" || fail "$f não parseia no python3"; done
-# a chamada do `session list` carrega a variável: contagem por arquivo (o swap-cut tem duas chamadas; os demais uma)
-want_calls() { # <arquivo> <mínimo de ocorrências de GC_NO_API=1 / GC_NO_API="1">
+# a chamada do `session list` carrega a variável: contagem por arquivo (o swap-cut e o scratchpad-reaper têm duas chamadas; os demais uma). Só conta linha de CÓDIGO: comentário que cita
+# GC_NO_API=1 não é chamada (o revisor do gate tirou a chamada e o teste passava pelo comentário). Nos .sh a variável tem de estar na MESMA linha do `session list`; nos .py a linha
+# de código que a passa ao subprocess (a chamada em si, e o que a lista sem session_key faz, quem prova é o selftest do próprio script, rodado abaixo, menos o do swap-cut).
+want_calls() { # <arquivo> <mínimo de linhas de código que passam GC_NO_API=1>
   local f="$1" min="$2" n
-  n="$(grep -cE 'GC_NO_API(=1|="1")' "$SCRIPTS/$f")"
-  [[ "$n" -ge "$min" ]] || fail "$f: esperava >= $min ocorrência(s) de GC_NO_API=1, achei $n — a chamada do 'session list' voltaria à rota da API (sem session_key)"
+  case "$f" in
+    *.sh) n="$(grep -vE '^[[:space:]]*#' "$SCRIPTS/$f" | grep -E 'GC_NO_API=1' | grep -cE 'session list')" ;;
+    *)    n="$(grep -vE '^[[:space:]]*#' "$SCRIPTS/$f" | grep -cE 'GC_NO_API="1"')" ;;
+  esac
+  [[ "$n" =~ ^[0-9]+$ ]] || fail "$f: não consegui contar as chamadas com GC_NO_API=1"
+  [[ "$n" -ge "$min" ]] || fail "$f: esperava >= $min linha(s) de CÓDIGO com GC_NO_API=1, achei $n — a chamada do 'session list' voltaria à rota da API (sem session_key)"
 }
 want_calls transcript-reaper.sh 1; want_calls scratchpad-reaper.sh 2; want_calls disk-recovery-swap-cut.sh 2; want_calls gc-session-list-cached.sh 1
 want_calls claude_home_trim.py 1; want_calls ram_owner_lib.py 1; want_calls crew-session-dedup.py 1
-log "7 scripts implantados: parseiam e carregam GC_NO_API=1 na chamada do session list ✓"
+log "7 scripts implantados: parseiam e têm linha de código com GC_NO_API=1 (nos .sh, na linha do session list) ✓"
 
 # ── 2. selftests contra a árvore viva, em paralelo (sob carga o conjunto leva minutos em fila) ─────────────────────────────────────────────────────────
 OUTD="$(mktemp -d "${TMPDIR:-/tmp}/9m8pn3b-prod.XXXXXX")"; TMPS+=("$OUTD")
