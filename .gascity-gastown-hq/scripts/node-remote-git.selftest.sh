@@ -65,5 +65,18 @@ mv "$O.fora" "$O"; "$H" pull rigx >/dev/null 2>&1; chkno "pull de volta ao ar li
 out=$("$H" status 2>&1); echo "$out" | grep -q "^rigx: origin=" && ok "status lista o rig" || no "status" "$out"
 [ "$(rc_of "$H" frobnicate)" = 2 ] && ok "subcomando desconhecido: rc 2" || no "subcomando desconhecido"
 
+# 6) dois pull do MESMO rig ao mesmo tempo (o despachante abre revisores juntos): cada tentativa tem o seu temporário. Com um só, o 2º mv falhava ("mv: …") e o motivo do erro se perdia
+mkdir -p "$T/slowbin"; REALGIT=$(command -v git)
+printf '%s\n' '#!/bin/sh' 'case " $* " in *" fetch "*) sleep 1; echo "fatal: lento e falho" >&2; exit 1;; esac' "exec $REALGIT \"\$@\"" > "$T/slowbin/git"; chmod +x "$T/slowbin/git"
+( PATH="$T/slowbin:$PATH" "$H" pull rigx > "$T/c1" 2>&1 & PATH="$T/slowbin:$PATH" "$H" pull rigx > "$T/c2" 2>&1 & wait )
+grep -q 'pull rigx: ERRO' "$T/c1" && grep -q 'pull rigx: ERRO' "$T/c2" && ! grep -q 'mv:' "$T/c1" "$T/c2" && ok "dois pull ao mesmo tempo: os dois dizem ERRO e nenhum perde o mv do outro" || no "pull concorrente" "$(cat "$T/c1" "$T/c2")"
+chk "pull concorrente: last-pull-error guardado" test -s "$GT_REMOTE_GIT/rigx/last-pull-error"
+[ -z "$(ls "$GT_REMOTE_GIT/rigx" | grep 'last-pull-error\.')" ] && ok "pull concorrente: nenhum temporário sobra" || no "temporário de pull sobrou" "$(ls "$GT_REMOTE_GIT/rigx")"
+# sem como criar o temporário o pull diz ERRO (rc 1) e NÃO derruba o wt-add, que usa o clone e registra pull=erro (o pull falho nunca é fatal sozinho)
+mkdir -p "$T/nomktemp"; printf '#!/bin/sh\nexit 1\n' > "$T/nomktemp/mktemp"; chmod +x "$T/nomktemp/mktemp"
+out=$(PATH="$T/nomktemp:$PATH" "$H" pull rigx 2>&1); rc=$?; [ "$rc" = 1 ] && echo "$out" | grep -q "sem temporário" && ok "pull sem como criar o temporário: rc 1 e diz o motivo" || no "pull sem mktemp" "rc $rc $out"
+PATH="$T/nomktemp:$PATH" "$H" wt-add rigx sem-mktemp >/dev/null 2>&1; rc=$?
+[ "$rc" = 0 ] && [ -f "$GT_REMOTE_GIT/rigx/wt/sem-mktemp/a.txt" ] && grep -q '"bead":"sem-mktemp".*"pull":"erro"' "$GT_REMOTE_GIT/worktrees.jsonl" && ok "wt-add com o pull sem temporário: worktree criado e pull=erro registrado" || no "wt-add sem mktemp" "rc $rc"
+
 echo "node-remote-git.selftest: $PASS ok, $FAIL falha(s)"
 [ "$FAIL" -eq 0 ]

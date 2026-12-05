@@ -18,11 +18,12 @@ g() { git -C "$GR/$RIG/repo.git" "$@"; }
 rig_of() { RIG=${1:-}; [[ "$RIG" =~ $RE_RIG ]] && [ -d "$GR/$RIG/repo.git" ] || die 2 "clone desconhecido: $RIG (rode bootstrap)"; }
 
 cmd_pull() {   # busca o origin e grava o resultado; falha NÃO é fatal sozinha (o wt-add decide pelo que o clone tem), mas é dita
-  rig_of "${1:-}"
-  if GIT_TERMINAL_PROMPT=0 LC_ALL=C ${TMO:+"$TMO" 600} git -C "$GR/$RIG/repo.git" fetch -q --prune origin 2> "$GR/$RIG/last-pull-error.tmp"; then
-    rm -f "$GR/$RIG/last-pull-error" "$GR/$RIG/last-pull-error.tmp"; date +%s > "$GR/$RIG/last-pull-ok"; echo "pull $RIG: ok"; return 0
+  rig_of "${1:-}"; local ef   # um temporário por tentativa (como o hetzner-remote-git.sh): dois pull do mesmo rig ao mesmo tempo não disputam o arquivo
+  ef=$(mktemp "$GR/$RIG/last-pull-error.XXXXXX") || { echo "pull $RIG: ERRO sem temporário em $GR/$RIG" >&2; return 1; }
+  if GIT_TERMINAL_PROMPT=0 LC_ALL=C ${TMO:+"$TMO" 600} git -C "$GR/$RIG/repo.git" fetch -q --prune origin 2> "$ef"; then
+    rm -f "$GR/$RIG/last-pull-error" "$ef"; date +%s > "$GR/$RIG/last-pull-ok"; echo "pull $RIG: ok"; return 0
   fi
-  mv -f "$GR/$RIG/last-pull-error.tmp" "$GR/$RIG/last-pull-error"; echo "pull $RIG: ERRO $(head -n 1 "$GR/$RIG/last-pull-error" | cut -c1-200)" >&2; return 1
+  mv -f "$ef" "$GR/$RIG/last-pull-error"; echo "pull $RIG: ERRO $(head -n 1 "$GR/$RIG/last-pull-error" | cut -c1-200)" >&2; return 1
 }
 cmd_bootstrap() {
   local rig=${1:-} url=${2:-}
