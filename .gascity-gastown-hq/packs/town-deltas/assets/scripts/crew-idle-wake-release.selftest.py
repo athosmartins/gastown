@@ -15,6 +15,7 @@ Uso: python3 crew-idle-wake-release.selftest.py   (exit 0 = passou)
 import importlib.util
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -34,6 +35,8 @@ ciw.time.sleep = lambda *_: None
 (TMP / "agents" / "peter-wa").mkdir(parents=True)
 (TMP / "agents" / "peter-wa" / "agent.toml").write_text('work_dir = "/x/whatsapp_automation/crew/peter"\nmax_active_sessions = 1\n')
 
+OCUPADA = "✳ Twisting… (5m)\n───────\n❯ \n───────\n  ⏵⏵ bypass permissions on · esc to interrupt\n"
+PERGUNTA = "☐ Reboot hoje\n❯ 1. Reboot + eu acordo\n  2. Segurar\nEnter to select · ↑/↓ to navigate · Esc to cancel\n"
 OCIOSA = "⏺ Combinado, deixei essa pergunta de lado.\n\n───────\n❯ \n───────\n  [Opus 5.5] ctx: 9%\n  ⏵⏵ bypass permissions on\n"
 SESS = "oracle-wa-gawispgux5v0"
 SESS2 = "peter-wa-gawisp0abc123"
@@ -56,6 +59,7 @@ def check(cond, nome, extra=""):
 class Runner:
     def __init__(self, beads, nota_rc=0, reclaim="solta", falha_abertas=False, falha_andamento=False, falha_show=False, tela_ok=True, falha_comment=False, sessoes=None):
         self.sessoes = sessoes or [SESS]
+        self.tela = OCIOSA
         self.beads = {b["id"]: dict(b) for b in beads}
         self.nota_rc, self.reclaim_modo = nota_rc, reclaim
         self.falha_abertas, self.falha_andamento, self.falha_show, self.tela_ok, self.falha_comment = falha_abertas, falha_andamento, falha_show, tela_ok, falha_comment
@@ -71,7 +75,7 @@ class Runner:
             if sub == "ls":
                 return 0, "\n".join(self.sessoes), ""
             if sub == "capture-pane":
-                return (0, OCIOSA, "") if self.tela_ok else (1, "", "no pane")
+                return (0, self.tela, "") if self.tela_ok else (1, "", "no pane")
             if sub == "send-keys":
                 self.enviados.append(cmd[-1])
                 return 0, "", ""
@@ -242,6 +246,69 @@ check(not ciw.pendente(dict(ABERTA, labels=[]), T0), "U1 open P0 sem exec:auto n
 check(not ciw.pendente(dict(ABERTA, priority=None), T0), "U1 open com prioridade ilegível não é pendente")
 check(ciw.pendente(dict(ABERTA), T0), "U1 open P0 exec:auto é pendente")
 check(ciw.pendente(dict(ANDAMENTO, priority=2), T0), "U1 in_progress P2 continua pendente (como sempre)")
+
+print("=== I: o relógio da soltura é de OCIOSIDADE (gate da ga-tnd1fg2: 3 h de trabalho não são «ociosa»; o teste anterior só tinha UMA tela ociosa constante) ===")
+
+
+def sequencia(r, telas):
+    """uma passada por tela, a cada PASSO s; devolve quantas chamadas (nota/reclaim/update) existiam depois de cada passada"""
+    limpa()
+    out = []
+    for k, tela in enumerate(telas):
+        r.tela = tela
+        ciw.passada(run=r, agora=T0 + k * PASSO)
+        out.append(len(r.chamadas))
+    return out
+
+
+# I1: o caso do revisor — ociosa 20 min (2 ordens), TRABALHA 3 h, volta a ficar ociosa: não solta aos 20 min de ociosidade nova; solta só com 1 h ociosa ACUMULADA desde que voltou
+r = Runner([ABERTA], reclaim="noop")
+n = sequencia(r, [OCIOSA] * 3 + [OCUPADA] * 18 + [OCIOSA] * 9)
+volta = 3 + 18                                  # índice da 1ª passada ociosa depois do trabalho
+check(n[volta - 1] == 0 and n[volta + 3] == 0, "I1 3 h de trabalho no meio: nenhuma soltura nos 20 min seguintes de ociosidade nova", str(n))
+check(n[volta + 5] == 0 and n[volta + 7] >= 3, "I1 ...e a soltura vem só com 1 h de ociosidade ACUMULADA depois do trabalho", str(n))
+check(len(r.comentarios) == 1 and "saiu do crew" in r.comentarios[0][1], "I1 saiu uma vez, com comentário")
+m = re.search(r"ociosa há ~(\d+) min", r.comentarios[0][1])
+check(m is not None and 59 <= int(m.group(1)) <= 70, "I1 o comentário diz a ociosidade ACUMULADA (~1 h), não as horas de parede", r.comentarios[0][1])
+
+# I2: o trabalho CURTO logo depois de uma ordem (a resposta à ordem) não recomeça o episódio
+r = Runner([ABERTA], reclaim="noop")
+n = sequencia(r, [OCIOSA, OCIOSA, OCUPADA] + [OCIOSA] * 14)
+check(n[-1] >= 3 and len(r.comentarios) == 1, "I2 uma rajada de trabalho logo depois da ordem não zera o episódio: a soltura acontece", str(n))
+check(len(r.ordens()) <= 3, "I2 ...e sem reiniciar o ciclo de ordens", str(len(r.ordens())))
+
+# I3: pergunta aberta (a vez é do Athos) por horas depois das ordens: nada solta
+r = Runner([ABERTA], reclaim="noop")
+n = sequencia(r, [OCIOSA] * 3 + [PERGUNTA] * 24)
+check(n[-1] == 0, "I3 pergunta aberta por horas: a crew não está ociosa, nada solta", str(n))
+
+# I4: tela que não se lê no meio não soma ociosidade (não sei ≠ ociosa)
+r = Runner([ABERTA], reclaim="noop")
+limpa()
+for k in range(3):
+    ciw.passada(run=r, agora=T0 + k * PASSO)
+r.tela_ok = False
+for k in range(3, 15):
+    ciw.passada(run=r, agora=T0 + k * PASSO)
+r.tela_ok = True
+ciw.passada(run=r, agora=T0 + 15 * PASSO)
+check(r.chamadas == [], "I4 passadas sem ler a tela não contam como ociosas (e o intervalo grande não vira 1 h)", str(r.chamadas))
+
+# I5: intervalo gigante entre duas passadas (vigia parado) conta no máximo OCIOSO_PASSO_MAX_S
+r = Runner([ABERTA], reclaim="noop")
+limpa()
+ciw.passada(run=r, agora=T0)
+ciw.passada(run=r, agora=T0 + PASSO)
+ciw.passada(run=r, agora=T0 + PASSO + 6 * 3600)         # 6 h sem passada: soma no máximo o teto
+check(r.chamadas == [], "I5 6 h sem passada não viram 1 h de ociosidade", str(r.chamadas))
+
+print("=== E: épico e prioridade ilegível ===")
+r = correr(Runner([dict(ABERTA, issue_type="epic")]), ate_seg=1500)
+check(r.ordens() == [], "E1 épico (issue_type) não recebe ordem")
+r = correr(Runner([dict(ABERTA, title="EPIC: tudo")]), ate_seg=1500)
+check(r.ordens() == [], "E1 título «EPIC:» não recebe ordem")
+r = correr(Runner([dict(ABERTA, priority="alta")]), ate_seg=1500)
+check(r.ordens() == [] and "prioridade ilegível" in (TMP / "log").read_text(), "E2 prioridade que não é inteiro: fora da conta, e DITO no log (não some em silêncio)")
 
 print("=== S6: --dry-run não toca em nada; comentário que falha não desfaz ===")
 r = correr(Runner([ABERTA]), dry=True)
