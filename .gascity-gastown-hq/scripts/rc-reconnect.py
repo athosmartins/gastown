@@ -8,7 +8,8 @@ O QUE FAZ  A cada 60 s (launchd) lê o pane (tmux -L gascity) do Mayor e de cada
   diálogo ou rascunho): digita UMA vez «/remote-control» + Enter por desconexão (episódio nome@criada, gravado ANTES da tecla), espera RCR_VERIFY_S e confere («/remote-control is active» = CONFIRMED; diálogo aberto
   pela NOSSA digitação = UM Esc). Desconectada há RCR_ALARM_S (30 min) sem voltar: UM `notify -p 3` por passe. Nunca mata: só list-sessions, capture-pane e send-keys.
 TRÊS ESTADOS  Leitura que não respondeu (lista do tmux, pane, agents/, estado) nunca vira «conectada», «ociosa», «sem sessão» nem «sem episódio»: não digita e o episódio fica como estava (lista: exit 3;
-  o resto conta em `nao-sei`). Estado ilegível cega UM passe (avisa, regrava o estado) e o seguinte digita.
+  o resto conta em `nao-sei`). Estado ilegível cega UM passe (avisa, regrava o estado) e o seguinte digita. Episódio só acaba com PROVA de que o RC voltou (ou com a sessão): a linha da queda que rola para fora da janela
+  não o encerra, e um «is active» a mais com a sessão caída de novo é OUTRA desconexão. Digitação que estourou o prazo é desconhecida: a marca é desfeita e o passe seguinte lê a caixa (texto nosso = só o Enter; vazia = digita).
 USO  rc-reconnect.py [--dry-run] (lê tudo; não digita, não grava, não avisa). Log: .gc/logs/rc-reconnect.log. Desliga: RCR_ENABLED=0 ou .gc/rc-reconnect.off. Saída 0 avaliou · 2 uso · 3 tmux ilegível ou trava
   (.gc/rc-reconnect.lock) que não abriu · 4 outra instância. Botões, instalação e o que NÃO está provado: docs/runbooks/rc-reconnect.md.
 """
@@ -39,6 +40,12 @@ TAIL, FOOT, RETRY_S = 40, 12, 600  # linhas do fim do pane que valem para «ocio
 NOTIFY_OK = (0, 10, 11)  # `notify` com NOTIFY_STRICT_EXIT=1: entregue, segurado, dedup (a mesma regra do login-rc-restore.py)
 WAITING = {"working": "ocupada (turno em andamento)", "dialog": "com um diálogo aberto", "draft": "com texto na caixa de entrada", "unknown": "sem o prompt do claude à vista"}
 
+def draft(lines):
+    """o texto na caixa de entrada (depois do último `❯` das últimas TAIL linhas; a sugestão apagada não conta): '' = caixa vazia, None = sem o prompt do claude à vista."""
+    prompt = next((x for x in reversed(lines[-TAIL:]) if x.lstrip().startswith("❯")), None)
+    text = None if prompt is None else prompt.lstrip()[1:].strip()
+    return "" if text is not None and PLACEHOLDER_RE.match(text) else text
+
 def pane_state(lines):
     """'idle' (prompt com caixa vazia) | 'working' | 'dialog' | 'draft' | 'unknown' (sem prompt do Claude à vista), pelas últimas linhas (já sem as vazias)."""
     tail = lines[-TAIL:]
@@ -46,11 +53,8 @@ def pane_state(lines):
         return "dialog"
     if BUSY_RE.search("\n".join(tail)):
         return "working"
-    prompt = next((x for x in reversed(tail) if x.lstrip().startswith("❯")), None)
-    if prompt is None:
-        return "unknown"
-    draft = prompt.lstrip()[1:].strip()
-    return "draft" if draft and not PLACEHOLDER_RE.match(draft) else "idle"
+    text = draft(lines)
+    return "unknown" if text is None else "draft" if text else "idle"
 
 def footer(lines):
     """o rodapé do claude: as linhas depois da última régua das últimas FOOT (a borda de baixo da caixa de entrada). Sem régua à vista, essas FOOT inteiras (só pode errar para o lado de «conectada»)."""
@@ -59,7 +63,7 @@ def footer(lines):
     return tail[last + 1:]
 
 def rc_state(lines):
-    """('connected' | 'disconnected' | 'none', motivo) pelo pane lido: 'none' = nenhuma linha de desconexão à vista. O motivo é a linha da queda mais as 2 seguintes (o texto quebra na largura do pane),
+    """('connected' | 'disconnected' | 'none', motivo) pelo pane lido: 'none' = nem a queda nem a volta à vista. O motivo é a linha da queda mais as 2 seguintes (o texto quebra na largura do pane),
     até a régua ou o prompt da caixa."""
     if any(FOOTER_RE.search(x) for x in footer(lines)):  # o indicador vivo do rodapé; a mesma frase numa conversa (acima da caixa) não é o indicador
         return "connected", ""
@@ -69,8 +73,8 @@ def rc_state(lines):
             down = i
         elif ACTIVE_RE.match(x):
             up = i
-    if down < 0:
-        return "none", ""
+    if down < 0:  # a janela é o FIM da conversa: sem linha de queda à vista, um «is active» visível é mais novo que qualquer queda que rolou para fora
+        return ("connected" if up >= 0 else "none"), ""
     if up > down:
         return "connected", ""
     reason = [lines[down].strip()]
@@ -173,7 +177,7 @@ class Job:
         return rc == 0
 
     def type_line(self, name, text):
-        """True se o texto foi digitado (o Enter vai em OUTRA chamada: quebra de linha dentro do texto já enviaria a linha)."""
+        """True se o texto foi digitado (o Enter vai em OUTRA chamada: quebra de linha dentro do texto já enviaria a linha); False se o tmux recusou ou não respondeu a tempo (o texto PODE ter entrado: o passe seguinte lê a caixa)."""
         rc, _, _ = self.run(self.tmux + ["send-keys", "-t", "=%s:" % name, "-l", text])
         if rc != 0:
             return False
@@ -206,7 +210,9 @@ def load_eps(path):
     eps = {}
     for k, v in raw.items():
         if isinstance(v, dict) and all(isinstance(v.get(f), (int, float)) for f in ("first", "typed", "alarm", "alarm_try")):
-            eps[k] = dict(v, name=str(v.get("name") or k.rpartition("@")[0]), why=str(v.get("why") or ""))
+            # estado de antes de reason/ups/gone: reason vazio não digita (inerte) e ups «infinito» só dura até o 1º passe baixá-lo
+            eps[k] = dict(v, name=str(v.get("name") or k.rpartition("@")[0]), why=str(v.get("why") or ""), reason=str(v.get("reason") or ""),
+                          ups=v["ups"] if isinstance(v.get("ups"), int) else 10**9, gone=int(bool(v.get("gone"))))
     return eps, None
 
 def save_state(path, state):
@@ -231,7 +237,7 @@ def ring(job, title, msg):
     return rc in NOTIFY_OK
 
 def run_pass(job):
-    """→ (exit, contagens). Episódio = uma desconexão de uma sessão (nome@criada): digitada UMA vez, esquecida quando o Remote Control volta, a linha da queda sai da tela ou a sessão some."""
+    """→ (exit, contagens). Episódio = uma desconexão de uma sessão (nome@criada): digitada UMA vez, esquecida só com prova de que o Remote Control voltou (ou quando a sessão some); a linha da queda que sai da janela não é prova."""
     c = dict.fromkeys(("alvos", "desconectadas", "digitou", "confirmou", "espera", "nao-sei", "alarmes"), 0)
     now = job.now()
     rows = job.sessions()
@@ -262,18 +268,24 @@ def run_pass(job):
             job.log("UNKNOWN %s: capture-pane não respondeu: nada digitado e o episódio fica como estava" % name)
             continue
         st, reason = rc_state(lines)
-        ep = eps.get(key)
+        ep, ups = eps.get(key), sum(1 for x in lines if ACTIVE_RE.match(x))
+        if ep is not None and (st == "connected" or st == "disconnected" and ups > ep["ups"]):  # voltou; ou voltou e caiu de novo sem passe nenhum ver (um «is active» novo na tela): o episódio acabou
+            del eps[key]
+            job.log("CONFIRMED %s: o Remote Control voltou (digitei às %s)" % (name, hhmm(ep["typed"])) if ep["typed"] else "RECOVERED %s: o Remote Control voltou sozinho" % name)
+            c["confirmou"] += 1 if ep["typed"] else 0
+            ep = None
+        if ep is not None and st == "none":  # a linha da queda saiu da janela (saída longa, tela limpa) e nada diz que o RC voltou: segue desconectada até haver prova
+            st, reason = "disconnected", ep["reason"]  # vazio (estado antigo, sem o motivo) não casa a troca de conta: não digita
+            if not ep["gone"]:
+                ep["gone"] = 1
+                job.log("KEPT %s: a linha da queda saiu da janela do pane e nada diz que o Remote Control voltou: o episódio continua" % name)
         if st != "disconnected":
-            if ep is not None:  # voltou, ou a linha da queda saiu da tela: o episódio acabou
-                del eps[key]
-                job.log(("CONFIRMED %s: o Remote Control voltou (digitei às %s)" % (name, hhmm(ep["typed"])) if ep["typed"] else "RECOVERED %s: o Remote Control voltou sozinho" % name)
-                        if st == "connected" else "CLEARED %s: nenhuma linha de desconexão à vista (tela limpa?): episódio encerrado sem confirmação" % name)
-                c["confirmou"] += 1 if st == "connected" and ep["typed"] else 0
             continue
         c["desconectadas"] += 1
         if ep is None:
-            ep = eps[key] = {"name": name, "first": now, "typed": 0, "alarm": 0, "alarm_try": 0, "why": ""}
+            ep = eps[key] = {"name": name, "first": now, "typed": 0, "alarm": 0, "alarm_try": 0, "why": "", "gone": 0}
             job.log("DOWN %s: Remote Control desconectado — %s" % (name, reason[:140]))
+        ep["ups"], ep["reason"] = ups, reason[:200]  # a base de «voltou» é o que a tela mostra agora (o que rolar para fora depois não vira «volta»); o motivo fica para quando a queda rolar para fora
         down.append(key)
         tag, msg = ep["why"], None
         if not REASON_RE.search(reason):
@@ -282,8 +294,10 @@ def run_pass(job):
             tag = "typed"  # já digitado nesta desconexão: espera o RC voltar; se não voltar, o alarme avisa
         else:
             tag = pane_state(lines)
-            if tag == "idle":
-                plan.append((name, key))
+            if tag == "draft" and draft(lines) == "/remote-control":  # o nosso texto ficou na caixa (o tmux estourou o prazo ao digitar): só falta o Enter
+                tag = "ours"
+            if tag in ("idle", "ours"):
+                plan.append((name, key, tag == "ours"))
             else:
                 c["nao-sei" if tag == "unknown" else "espera"] += 1
                 msg = "WAIT %s: Remote Control desconectado, a sessão está %s: digito quando estiver ociosa" % (name, WAITING[tag])
@@ -291,22 +305,22 @@ def run_pass(job):
             ep["why"] = tag
             if msg:
                 job.log(msg)
-    for name, key in ([] if problem else plan):
+    for name, key, ours in ([] if problem else plan):
         ep = eps[key]
         if job.dry:
             c["digitou"] += 1
-            job.log("WOULD type %s: Remote Control desconectado e a sessão ociosa: digitaria /remote-control (dry-run)" % name)
+            job.log(("WOULD submit %s: o /remote-control que está na caixa receberia o Enter (dry-run)" if ours else "WOULD type %s: Remote Control desconectado e a sessão ociosa: digitaria /remote-control (dry-run)") % name)
             continue
         ep["typed"], ep["why"] = now, "typed"
         saved = job.save(eps)  # a marca vai ao disco ANTES da tecla: sem ela repetiria a tecla a cada passe
-        if not (saved and job.type_line(name, "/remote-control")):
-            ep["typed"], ep["why"] = 0, "idle"  # a tecla não saiu: a marca desfeita vai ao disco no fim do passe e o próximo passe tenta de novo
+        if not (saved and (job.press(name, "Enter") if ours else job.type_line(name, "/remote-control"))):
+            ep["typed"], ep["why"] = 0, "idle"  # a tecla não saiu ou o tmux não confirmou: a marca desfeita vai ao disco no fim do passe; o próximo passe lê a caixa (texto nosso = só o Enter, vazia = digita)
             c["nao-sei"] += 1
-            job.log("ERROR %s: %s" % (name, "tmux send-keys falhou: tenta de novo no próximo passe" if saved else "não consegui gravar o estado: não digito"))
+            job.log("ERROR %s: %s" % (name, "o tmux não confirmou a tecla (recusou ou estourou o prazo): o próximo passe lê a caixa e decide" if saved else "não consegui gravar o estado: não digito"))
             continue
         c["digitou"] += 1
         typed.append((name, key))
-        job.log("TYPED %s: Remote Control desconectado (troca de conta) e a sessão ociosa: digitei /remote-control" % name)
+        job.log(("SUBMITTED %s: o /remote-control que ficou na caixa foi enviado com o Enter" if ours else "TYPED %s: Remote Control desconectado (troca de conta) e a sessão ociosa: digitei /remote-control") % name)
     if typed:
         time.sleep(job.verify)
         for name, key in typed:

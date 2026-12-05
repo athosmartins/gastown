@@ -231,11 +231,11 @@ class T(unittest.TestCase):
             self.assertEqual(list(self.state()["eps"]), ["%s@%d" % (CREW, 1700000100 + i)], body)  # lixo descartado, só o episódio de verdade
             self.assertEqual(self.log().count("WARN") - warned, blind, body)  # estado ilegível avisa; registro ruim dentro de um estado legível só é descartado
 
-    def test_an_episode_ends_with_its_session_and_when_the_disconnect_line_is_gone(self):
+    def test_an_episode_ends_with_its_session_and_when_the_rc_is_seen_back_even_on_a_cleared_screen(self):
         w = self.world({CREW: DOWN + box()})
         rcr.run_pass(w)
         self.assertEqual(len(self.state()["eps"]), 1)
-        w.panes[CREW] = "⏺ tela limpa\n\n" + box()  # nenhuma linha de desconexão à vista (limpou a tela)
+        w.panes[CREW] = "⏺ tela limpa\n\n" + box(rc=True)  # a tela foi limpa e o rodapé mostra o indicador: voltou
         rcr.run_pass(w)
         self.assertEqual(self.state()["eps"], {})
         w.panes[CREW] = DOWN + box()
@@ -243,6 +243,88 @@ class T(unittest.TestCase):
         self.assertEqual(len(w.keys()), 4)  # outra desconexão, outro episódio
         rcr.run_pass(self.world({}))  # a sessão sumiu da lista do tmux
         self.assertEqual(self.state()["eps"], {})
+
+    def test_a_disconnect_line_that_scrolled_out_is_kept_logged_once_and_typed_when_the_session_goes_idle(self):
+        out = "⏺ saída longa\n" * 30
+        w = self.world({CREW: DOWN + box(busy=True)})  # ocupada: o episódio nasce sem digitar
+        rcr.run_pass(w)
+        w.panes[CREW] = out + box(busy=True)  # a queda rolou para fora da janela e o turno segue
+        rcr.run_pass(w)
+        rcr.run_pass(w)
+        self.assertEqual((w.keys(), self.log().count("KEPT"), len(self.state()["eps"])), ([], 1, 1))  # uma linha de log, nenhuma tecla
+        w.panes[CREW] = out + box()  # o turno acabou
+        rcr.run_pass(w)
+        self.assertEqual([k[1:] for k in w.keys()], TYPED)  # o motivo (troca de conta) foi lembrado
+        rcr.run_pass(w)
+        self.assertEqual(len(w.keys()), 2)
+
+    def test_a_remembered_episode_never_types_for_a_reason_that_needs_login_and_an_old_one_without_a_reason_is_inert(self):
+        login = fx.CHAT + "  ⎿  Remote Control disconnected — Claude.ai login expired — run /login, then /remote-control\n\n"
+        w = self.world({CREW: login + box(busy=True)})
+        rcr.run_pass(w)
+        w.panes[CREW] = "⏺ saída longa\n" * 30 + box()  # a queda rolou para fora e a sessão está ociosa
+        rcr.run_pass(w)
+        self.assertEqual((w.keys(), len(self.state()["eps"])), ([], 1))
+        os.makedirs(os.path.join(self.tmp, ".gc"), exist_ok=True)  # estado de antes de reason/ups/gone, a queda já rolada: sem o motivo gravado não digita
+        with open(os.path.join(self.tmp, ".gc", "rc-reconnect.state.json"), "w") as fh:
+            json.dump({"v": 1, "eps": {"%s@1700000007" % CREW: {"first": T0, "typed": 0, "alarm": 0, "alarm_try": 0, "why": "working"}}}, fh)
+        w = self.world({CREW: "⏺ saída longa\n" * 30 + box()}, 1700000007)
+        rcr.run_pass(w)
+        self.assertEqual((w.keys(), len(self.state()["eps"])), ([], 1))
+
+    def test_a_state_written_before_reason_ups_and_gone_loads_and_heals_on_the_first_pass_with_the_line_in_sight(self):
+        os.makedirs(os.path.join(self.tmp, ".gc"), exist_ok=True)
+        with open(os.path.join(self.tmp, ".gc", "rc-reconnect.state.json"), "w") as fh:
+            json.dump({"v": 1, "eps": {"%s@1700000000" % CREW: {"name": CREW, "first": T0, "typed": T0, "alarm": 0, "alarm_try": 0, "why": "typed"}}}, fh)
+        w = self.world({CREW: ACTIVE_LINE + DOWN + box()})  # o «is active» do início da sessão fica acima da queda
+        self.assertEqual((rcr.run_pass(w)[1]["nao-sei"], w.keys()), (0, []))  # lê o estado antigo e não digita de novo (a base «infinita» não vira uma volta falsa)
+        ep = self.state()["eps"]["%s@1700000000" % CREW]
+        self.assertEqual((ep["ups"], "signed-in" in ep["reason"], ep["gone"]), (1, True, 0))
+
+    def test_an_active_line_with_no_disconnect_line_in_the_window_means_the_rc_is_back(self):
+        w = self.world({CREW: DOWN + box()})
+        rcr.run_pass(w)
+        w.panes[CREW] = ACTIVE_LINE + "⏺ saída longa\n" * 30 + box()  # a janela é o fim da conversa: o «is active» à vista é mais novo que a queda que rolou
+        rcr.run_pass(w)
+        self.assertEqual(self.state()["eps"], {})
+        self.assertIn("CONFIRMED", self.log())
+
+    def test_a_new_disconnection_after_the_old_line_had_scrolled_out_is_a_new_episode(self):
+        w = self.world({CREW: DOWN + box()})
+        rcr.run_pass(w)
+        w.panes[CREW] = "⏺ saída longa\n" * 30 + box()  # o episódio fica lembrado
+        rcr.run_pass(w)
+        w.panes[CREW] = ACTIVE_LINE + DOWN + box()  # voltou e caiu de novo
+        rcr.run_pass(w)
+        self.assertEqual([k[1:] for k in w.keys()], TYPED * 2)
+
+    def test_our_own_command_left_in_the_box_gets_only_the_enter_and_a_look_alike_does_not(self):
+        w = self.world({CREW: DOWN + box("/remote-control")}, enter=True)  # o texto já está na caixa e o Enter também falha: a marca é desfeita
+        code, c = rcr.run_pass(w)
+        self.assertEqual((c["digitou"], c["nao-sei"], [ep["typed"] for ep in self.state()["eps"].values()]), (0, 1, [0]))
+        del w.fail["enter"]
+        rcr.run_pass(w)
+        self.assertEqual([k[1:] for k in w.keys()], [(False, "Enter")] * 2)  # só o Enter, nas duas tentativas (o texto já está lá)
+        self.assertIn("SUBMITTED", self.log())
+        rcr.run_pass(w)
+        self.assertEqual(len(w.keys()), 2)  # e uma vez só
+        for i, other in enumerate(("/remote-control foo", "/remote-control-x", "vamos /remote-control")):
+            w = self.world({CREW: DOWN + box(other)}, 1700000100 + i)
+            rcr.run_pass(w)
+            self.assertEqual(w.keys(), [], other)  # parecido não é nosso: WAIT, nenhuma tecla
+        login = fx.CHAT + "  ⎿  Remote Control disconnected — Claude.ai login expired — run /login, then /remote-control\n\n"
+        w = self.world({CREW: login + box("/remote-control")}, 1700000200)
+        rcr.run_pass(w)
+        self.assertEqual(w.keys(), [])  # o motivo pede /login: nem o Enter
+        w = self.world({CREW: DOWN + box("/remote-control")}, 1700000300, dry=True)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            rcr.run_pass(w)
+        self.assertEqual(w.keys(), [])
+        self.assertIn("WOULD submit " + CREW, out.getvalue())  # o ensaio diz o que faria de verdade: só o Enter
+
+    def test_draft_reads_the_box_in_three_states(self):
+        for pane, want in (("sem prompt\n", None), (box(), ""), (box('Try "fix lint errors"'), ""), (box("/remote-control"), "/remote-control")):
+            self.assertEqual(rcr.draft([x.rstrip() for x in pane.splitlines() if x.strip()]), want, pane)
 
     def test_after_typing_the_watcher_confirms_or_stays_pending(self):
         w = self.world({CREW: DOWN + box()})
