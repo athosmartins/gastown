@@ -25,17 +25,21 @@ O que conta como «trabalho pendente»: bead `in_progress` atribuída à sessão
 `<alias>-ga…`) e, desde a ga-tnd1fg2, bead `open` P0/P1 `exec:auto` atribuída a ela (o caso wa-uyrplx do oracle-wa, 03/12: P0 aberta, o vigia só olhava in_progress).
 Bead open P2+ não conta. NÃO conta: bead que espera outra pessoa ou o gate (`next-action:*`, `waiting-on:*`, `aguarda:*`, `blocked*`, `needs-human*`,
 `gate:queued|reviewing|merging|passed`) nem bead com ESPERA DECLARADA vigente (metadata `wait.until` no futuro + `wait.reason`, a mesma regra do crew-stop-gate).
-`pilot:no-auto-dispatch` CONTA como pendente (é o caso do Peter).
+`pilot:no-auto-dispatch` CONTA como pendente (é o caso do Peter: a crew recebe a ordem), mas NUNCA é solta: o Pilot está proibido de despachá-la, e soltar só a deixaria sem dono.
+Épico (issue_type ou título «EPIC:») e os rótulos de espera acima também tiram da conta a bead in_progress (a mesma exclusão do crew-stop-gate).
 
 O que faz: escreve a ordem no pane (`tmux send-keys -l` + Enter em outra chamada) — vira um turno de verdade. Conta as
 tentativas; 3 seguidas sem a bead andar (updated_at) → mail ao Mayor (uma vez por episódio) e para de insistir até ela
-andar. A tela não zera as tentativas: a própria ordem injetada muda a tela.
+andar. A tela não zera as tentativas: a própria ordem injetada muda a tela. A crew que TRABALHA (ocupada, pergunta, digitando) depois do prazo de graça de uma ordem
+zera o episódio inteiro (tentativas, mail, soltura): rearma as 3 ordens e o mail «não reage» se ela voltar a ficar ociosa.
 
 Soltura (ga-tnd1fg2, decisão do Athos 03/12: crew ociosa fica aberta e NÃO puxa da fila; P0/P1 presa com crew parado vai ao pool após 1 h): com >= 2 ordens sem efeito, a crew ainda parada e o
 ociosidade ACUMULADA do episódio >= 1 h (só soma o tempo observado ocioso; a crew que trabalhou depois de uma ordem recomeça do zero), UMA bead P0/P1 `exec:auto` da crew por passada: (1) a nota de contexto é gravada ANTES (crew-context-note.py; exit 0 = há nota, qualquer outro = NÃO solta);
-(2) pilot-manual-reclaim.sh (nunca `bd reclaim` cru); (3) relê a bead: só conta como solta se está `open` e sem dono — bead `open` que ainda é da crew perde o dono por
-`bd update --assignee "" --if-assignee <dono>`; (4) comentário «saiu do crew X por ociosidade». P2 fica com a crew. Soltura que não confirma: tenta de novo na passada seguinte e,
-na 2ª falha, mail ao Mayor (uma vez).
+(2) pilot-manual-reclaim.sh (nunca `bd reclaim` cru) — o rc dele É lido: ≠ 0 ou sem resposta nunca vira «solta»; (3) relê a bead: só conta como solta se está `open`, sem dono e SEM as marcas do Pilot
+(pilot:dispatched, pilot:dispatching, story:in-flight, metadata pilot.dispatched_at: com elas a varredura do Pilot não a vê, o caso wa-2txhl) — bead `open` que ainda é da crew perde o dono por
+`bd update --assignee "" --if-assignee <dono>`; bead já solta mas ainda marcada ganha UMA segunda rodada do script, e se continua marcada é «encalhada» (mail ao Mayor na hora); (4) comentário «saiu do crew X
+por ociosidade» (falha dele vai ao log). P1 depois de P0; P2 fica com a crew. Soltura que não confirma: tenta de novo na passada seguinte e, na 2ª falha, mail ao Mayor (uma vez; o mail que falhou é
+repetido a cada passada até sair). Nota de contexto com rc 5 («gravei, mas não sei se entrou») não é repetida às cegas: falha definitiva, mail.
 
 Falhas (nunca injeta nem solta sob dúvida): `tmux` ou `bd` que não respondem → nenhuma injeção na passada, log «não sei»; com store ilegível ou tela que não se leu NADA é solto;
 5 passadas seguidas sem conseguir ler → mail ao Mayor (o vigia está cego). Store de beads ilegível (com outro legível) →
@@ -75,6 +79,10 @@ RELEASE_AFTER_SEC = int(os.environ.get("CREW_IDLE_WAKE_RELEASE_SEC", "3600"))
 RELEASE_FAILS_MAX = 2     # soltura que não confirma 2 passadas seguidas: mail ao Mayor (uma vez) e a bead segue com a crew
 # o relógio da soltura é de OCIOSIDADE, não de parede (gate da ga-tnd1fg2): soma só o tempo entre observações em que a crew estava ociosa; um intervalo maior que isto entre duas
 # passadas (vigia parado, máquina travada) não conta mais que isto; atividade que não é a resposta imediata a uma ordem (passada o prazo de graça) recomeça o episódio
+# as marcas que escondem uma bead open sem dono da varredura do Pilot (as mesmas que o pilot-manual-reclaim.sh tira e confere)
+MARCAS_PILOT = ("pilot:dispatched", "pilot:dispatching", "story:in-flight")
+MARCA_PILOT_META = "pilot.dispatched_at"
+FALHAS_DEFINITIVAS = ("encalhada", "nota-incerta")   # estados em que repetir às cegas é errado: contam como RELEASE_FAILS_MAX de uma vez
 OCIOSO_PASSO_MAX_S = int(os.environ.get("CREW_IDLE_WAKE_PASSO_MAX", "900"))
 ATIVIDADE_GRACA_S = int(os.environ.get("CREW_IDLE_WAKE_ATIVIDADE_GRACA", "900"))
 NOTE_TIMEOUT = int(os.environ.get("CREW_IDLE_WAKE_NOTE_TIMEOUT", "900"))   # crew-context-note espera a crew até 300 s e o resumo até 120 s
@@ -155,7 +163,7 @@ def beads_abertas(store, run=rodar):
     sem_prio = [b.get("id") for b in abertas if not isinstance(b.get("priority"), int) or isinstance(b.get("priority"), bool)]
     if sem_prio:   # prioridade ausente ou torta NÃO vira P0/P1 (estado inerte), mas a bead não some em silêncio
         log(f"{store}: {len(sem_prio)} bead(s) aberta(s) com dono e prioridade ilegível, fora da conta: {', '.join(map(str, sem_prio[:5]))}")
-    return [b for b in abertas if liberavel(b)]
+    return [b for b in abertas if p01_exec_auto(b)]      # NÃO `liberavel`: no-auto-dispatch conta como pendente (recebe ordem), só não é solta
 
 
 def ler_bead(store, bead_id, run=rodar):
@@ -264,13 +272,28 @@ def pendente(bead: dict, agora=None) -> bool:
         return False
     if bead.get("status") == "open":
         # bead aberta só conta se for P0/P1 exec:auto (o resto da fila aberta com dono não é «trabalho em andamento» da crew)
-        return prioridade_p01(bead) and "exec:auto" in labels
+        return p01_exec_auto(bead)
     return True
 
 
-def liberavel(bead: dict) -> bool:
-    """Só P0/P1 exec:auto vai ao pool (o pool só pega o que é exec:auto; P2 fica com a crew)."""
+def p01_exec_auto(bead: dict) -> bool:
+    """P0/P1 exec:auto: o que a bead OPEN precisa ser para contar como trabalho pendente da crew."""
     return prioridade_p01(bead) and "exec:auto" in set(bead.get("labels") or [])
+
+
+def liberavel(bead: dict) -> bool:
+    """Só P0/P1 exec:auto vai ao pool (o pool só pega o que é exec:auto; P2 fica com a crew). `pilot:no-auto-dispatch` = um humano mandou o Pilot NÃO despachar: a bead fica com a crew
+    (soltá-la a deixaria sem dono, e o comentário «Volta ao pool» seria falso)."""
+    return p01_exec_auto(bead) and "pilot:no-auto-dispatch" not in set(bead.get("labels") or [])
+
+
+def marcas_do_pilot(bead: dict) -> list:
+    """As marcas do Pilot que a bead ainda leva (as de MARCAS_PILOT e a metadata pilot.dispatched_at). Lista vazia = nenhuma marca; quem chama garante antes que as etiquetas foram lidas."""
+    achadas = [l for l in (bead.get("labels") or []) if l in MARCAS_PILOT]
+    meta = bead.get("metadata")
+    if isinstance(meta, dict) and str(meta.get(MARCA_PILOT_META) or "").strip():
+        achadas.append(MARCA_PILOT_META)
+    return achadas
 
 
 def estado_da_tela(texto: str) -> str:
@@ -349,34 +372,92 @@ def injetar(sess: str, texto: str, dry: bool, run=rodar) -> bool:
     return rc2 == 0
 
 
+def _rodada_reclaim(bid: str, store: str, run):
+    """UMA rodada do pilot-manual-reclaim.sh + releitura. Devolve (problema | None, bead relida | None). `problema` = o rc≠0 (com o fim do stderr) ou «não respondeu» — o script sai 1 DEPOIS de o
+    `bd reclaim` já ter solto a bead quando não consegue confirmar que as marcas do Pilot saíram (wa-2txhl), então o rc nunca é descartado e a releitura nunca é dispensada."""
+    rc, _, err = run(["bash", RECLAIM_SCRIPT, bid, store], timeout=120)
+    problema = None
+    if rc is None:
+        problema = "o pilot-manual-reclaim.sh não respondeu (estourou 120 s ou não executa)"
+    elif rc != 0:
+        problema = f"pilot-manual-reclaim.sh saiu {rc}: {(err or '').strip()[-200:] or 'sem mensagem'}"
+    return problema, ler_bead(store, bid, run)
+
+
 def soltar(sess: str, bead: dict, store: str, ordens: int, parado_min: int, dry: bool, run=rodar):
-    """Solta UMA bead P0/P1 de uma crew parada (ga-tnd1fg2). Devolve ("solta"|"nao-solta"|"nao-sei"|"dry", motivo). Nada se solta sem a nota de contexto gravada ANTES, e só vale
-    como solta o que a RELEITURA da bead mostra (open e sem dono): o rc do reclaim não decide nada."""
+    """Solta UMA bead P0/P1 de uma crew parada (ga-tnd1fg2). Devolve ("solta"|"nao-solta"|"nao-sei"|"encalhada"|"nota-incerta"|"dry", motivo). Nada se solta sem a nota de contexto gravada ANTES, e só vale
+    como solta o que a RELEITURA da bead mostra: `open`, sem dono e SEM as marcas do Pilot. O rc do reclaim é lido (≠ 0 ou sem resposta nunca vira «solta»), mas quem decide é a releitura:
+    «encalhada» = a bead já saiu da crew e ainda leva marcas que a escondem do Pilot (precisa de mão); «nota-incerta» = a nota saiu com rc 5 (não repetir às cegas)."""
     bid = bead["id"]
     if dry:
         log(f"DRY-RUN soltaria {bid} de {sess} (nota de contexto + reclaim)")
         return "dry", ""
     rc, _, _ = run([sys.executable or "python3", NOTE_SCRIPT, bid, sess, "--store", store], timeout=NOTE_TIMEOUT)
+    if rc == 5:
+        # a nota «gravou, mas não sei se entrou — NÃO repita a chamada às cegas» (contrato do crew-context-note.py): nada é solto e a soltura não é repetida sozinha
+        return "nota-incerta", "a nota de contexto saiu com rc=5 (gravei, mas não sei se entrou): não repito às cegas"
     if rc != 0:
-        # exit 0 = HÁ nota; 3 = nada gravado; 4 = outra execução ainda monta; 5 = não sei se gravou; None = não respondeu: em todos o estado inerte é NÃO soltar
+        # exit 0 = HÁ nota; 3 = nada gravado; 4 = outra execução ainda monta; None = não respondeu: em todos o estado inerte é NÃO soltar
         return "nao-solta", f"a nota de contexto não está gravada (crew-context-note rc={rc})"
-    run(["bash", RECLAIM_SCRIPT, bid, store], timeout=120)
-    depois = ler_bead(store, bid, run)
-    if depois is None:
-        return "nao-sei", "não consegui reler a bead depois do reclaim"
-    dono = str(depois.get("assignee") or "").strip()
-    if depois.get("status") == "open" and dono and dono_da_sessao(sess, dono):
-        # a bead open atribuída à crew não tem lease para reclamar: o reclaim canônico não tira o dono dela. Só tira se o dono ainda é o que lemos (--if-assignee)
-        run(["bd", "-C", store, "update", bid, "--assignee", "", "--if-assignee", dono], timeout=60)
-        depois = ler_bead(store, bid, run)
+    problema, depois = _rodada_reclaim(bid, store, run)
+    for segunda in (False, True):
+        # vazio (a bead não está mais com a crew) → segue; falhou/ilegível (releitura sem resposta ou sem etiquetas) → «não sei», nada é afirmado
         if depois is None:
-            return "nao-sei", "não consegui reler a bead depois de tirar o dono"
+            return "nao-sei", (problema + "; " if problema else "") + "não consegui reler a bead depois do reclaim"
+        if not isinstance(depois.get("labels"), list):
+            return "nao-sei", "a releitura não trouxe as etiquetas: não dá para confirmar que as marcas do Pilot saíram"
         dono = str(depois.get("assignee") or "").strip()
-    if depois.get("status") != "open" or dono:
-        return "nao-solta", f"depois do reclaim a bead está status={depois.get('status')!r} dono={dono!r}"
-    run(["bd", "-C", store, "comment", bid,
-         f"saiu do crew {sess} por ociosidade: {ordens} ordem(ns) sem efeito, ociosa há ~{parado_min} min (acumulados); nota de contexto gravada ([contexto-de-saida]). Volta ao pool."], timeout=60)
-    return "solta", ""
+        if depois.get("status") == "open" and dono and dono_da_sessao(sess, dono) and not problema:
+            # a bead open atribuída à crew não tem lease para reclamar: o reclaim canônico não tira o dono dela. Só tira se o dono ainda é o que lemos (--if-assignee)
+            run(["bd", "-C", store, "update", bid, "--assignee", "", "--if-assignee", dono], timeout=60)
+            depois = ler_bead(store, bid, run)
+            if depois is None:
+                return "nao-sei", "não consegui reler a bead depois de tirar o dono"
+            if not isinstance(depois.get("labels"), list):
+                return "nao-sei", "a releitura não trouxe as etiquetas: não dá para confirmar que as marcas do Pilot saíram"
+            dono = str(depois.get("assignee") or "").strip()
+        solta = depois.get("status") == "open" and not dono
+        if not solta:
+            return ("nao-sei" if problema and "não respondeu" in problema else "nao-solta"), (
+                (problema + "; " if problema else "") + f"depois do reclaim a bead está status={depois.get('status')!r} dono={dono!r}")
+        marcas = marcas_do_pilot(depois)
+        if not marcas:
+            break
+        # open e sem dono, MAS com marcas do Pilot: a varredura do Pilot a exclui (wa-2txhl) — NÃO é «solta ao pool». Uma segunda rodada do script (idempotente) antes de desistir
+        if segunda:
+            return "encalhada", (f"a bead saiu da crew e está open sem dono, mas ainda leva {','.join(marcas)}: o Pilot não a vê"
+                                 + (f" ({problema})" if problema else "") + f" — rode à mão: bash {RECLAIM_SCRIPT} {bid} {store}")
+        problema, depois = _rodada_reclaim(bid, store, run)
+    rc_c, _, err_c = run(["bd", "-C", store, "comment", bid,
+                          f"saiu do crew {sess} por ociosidade: {ordens} ordem(ns) sem efeito, ociosa há ~{parado_min} min (acumulados); nota de contexto gravada ([contexto-de-saida]). Volta ao pool."], timeout=60)
+    avisos = []
+    if problema:
+        avisos.append(f"o reclaim reclamou mas a releitura mostra a bead solta e sem marcas ({problema})")
+    if rc_c != 0:
+        avisos.append(f"o comentário «saiu do crew» NÃO foi gravado (rc={rc_c}: {(err_c or '').strip()[-100:] or 'sem mensagem'}); a soltura vale")
+    return "solta", "; ".join(avisos)
+
+
+def ocioso_min_atual(st: dict) -> int:
+    return int(st.get("ocioso_acum", 0) // 60)
+
+
+def avisar_falha_de_soltura(sess: str, st: dict, ocioso_min: int, dry: bool, run=rodar) -> None:
+    """Mail ao Mayor (uma vez por episódio) quando uma bead estourou RELEASE_FAILS_MAX tentativas de soltura. Mail que falha NÃO marca `solt_avisado`: a próxima passada tenta de novo
+    (a bead já saiu das candidatas, então sem esta chamada o aviso nunca mais seria reentrado)."""
+    pendentes = [i for i, n in st.get("solt_falhas", {}).items() if n >= RELEASE_FAILS_MAX]
+    if not pendentes or st.get("solt_avisado"):
+        return
+    bid = pendentes[0]
+    est, why = (st.get("solt_motivo", {}).get(bid) or ["nao-sei", "motivo não registrado"])[:2]
+    situacao = {"encalhada": "A bead JÁ saiu da crew e ficou open sem dono com marcas do Pilot (ele não a vê): limpe à mão com pilot-manual-reclaim.sh.",
+                "nao-sei": "Não sei em que estado a bead ficou: confira com bd show antes de qualquer coisa.",
+                "nota-incerta": "A nota de contexto pode ter entrado ou não: confira a bead antes de soltar à mão."}.get(
+        est, "A bead segue com a crew; decida: soltar à mão (pilot-manual-reclaim.sh) ou acordar a crew.")
+    if mail_mayor(f"crew-idle-wake: não consegui soltar {bid} de {sess}",
+                  f"{bid} está presa com {sess}, ociosa há {ocioso_min} min (acumulados) depois de {st.get('tentativas', 0)} ordens, e a soltura ao pool não confirmou ({est}: {why}). {situacao}", dry, run):
+        st["solt_avisado"] = True
+        gravar_estado(sess, st)      # o caminho que chamou pode não gravar depois (sem candidata, cai nas ordens): sem isto o mail que SAIU se repetiria a cada passada
 
 
 # ───────────────────────────── passada ─────────────────────────────
@@ -475,7 +556,10 @@ def passada(dry: bool = False, run=rodar, agora=None) -> int:
         if parado < IDLE_MIN_SEC:
             continue
         if st.get("tentativas", 0) >= RELEASE_MIN_KICKS and st.get("ocioso_acum", 0) >= RELEASE_AFTER_SEC:
-            candidatas = [b for b in minhas if b["id"] in trabalho and liberavel(b) and st.get("solt_falhas", {}).get(b["id"], 0) < RELEASE_FAILS_MAX]
+            avisar_falha_de_soltura(sess, st, ocioso_min_atual(st), dry, run)    # o mail da falha que não saiu da vez anterior volta a ser tentado
+            # P0 antes de P1 (a ordem das listas é in_progress antes de open, não prioridade)
+            candidatas = sorted((b for b in minhas if b["id"] in trabalho and liberavel(b) and st.get("solt_falhas", {}).get(b["id"], 0) < RELEASE_FAILS_MAX),
+                                key=lambda b: b.get("priority"))
             if candidatas and not ilegiveis and not soltas:
                 alvo = candidatas[0]
                 ocioso_min = int(st.get("ocioso_acum", 0) // 60)
@@ -484,20 +568,21 @@ def passada(dry: bool = False, run=rodar, agora=None) -> int:
                     agora = time.time()
                 if est == "solta":
                     soltas += 1
-                    log(f"{sess}: {alvo['id']} (P{alvo.get('priority')}) SOLTA ao pool: {st.get('tentativas', 0)} ordem(ns) sem efeito, {ocioso_min} min ociosa acumulados; nota de contexto gravada antes")
+                    log(f"{sess}: {alvo['id']} (P{alvo.get('priority')}) SOLTA ao pool: {st.get('tentativas', 0)} ordem(ns) sem efeito, {ocioso_min} min ociosa acumulados; nota de contexto gravada antes"
+                        + (f" — AVISO: {why}" if why else ""))
                     gravar_estado(sess, st)
                     continue
                 if est == "dry":
                     continue
                 falhas = dict(st.get("solt_falhas", {}))
-                falhas[alvo["id"]] = falhas.get(alvo["id"], 0) + 1
+                # encalhada / nota-incerta: repetir às cegas é errado (a bead já saiu da crew com marcas; a nota pode já ter entrado) — contam como o teto de uma vez, e o mail sai já
+                falhas[alvo["id"]] = RELEASE_FAILS_MAX if est in FALHAS_DEFINITIVAS else falhas.get(alvo["id"], 0) + 1
                 st["solt_falhas"] = falhas
-                log(f"{sess}: {alvo['id']} NÃO solta ({est}: {why}) — falha {falhas[alvo['id']]}/{RELEASE_FAILS_MAX}, a bead segue com a crew")
-                if falhas[alvo["id"]] >= RELEASE_FAILS_MAX and not st.get("solt_avisado") and mail_mayor(
-                        f"crew-idle-wake: não consegui soltar {alvo['id']} de {sess}",
-                        f"{alvo['id']} (P{alvo.get('priority')}, exec:auto) está presa com {sess}, ociosa há {ocioso_min} min (acumulados) depois de {st.get('tentativas', 0)} ordens, "
-                        f"e a soltura ao pool não confirmou ({est}: {why}). A bead segue com a crew; decida: soltar à mão (pilot-manual-reclaim.sh) ou acordar a crew.", dry, run):
-                    st["solt_avisado"] = True
+                st["solt_motivo"] = dict(st.get("solt_motivo", {}), **{alvo["id"]: [est, why]})
+                destino = {"encalhada": "a bead JÁ saiu da crew e o Pilot pode não vê-la: mail ao Mayor",
+                           "nao-sei": "estado da bead não confirmado", "nota-incerta": "sem repetir a nota às cegas"}.get(est, "a bead segue com a crew")
+                log(f"{sess}: {alvo['id']} NÃO solta ({est}: {why}) — falha {falhas[alvo['id']]}/{RELEASE_FAILS_MAX}, {destino}")
+                avisar_falha_de_soltura(sess, st, ocioso_min, dry, run)
                 gravar_estado(sess, st)
                 continue
         if st.get("tentativas", 0) >= MAX_KICKS:
