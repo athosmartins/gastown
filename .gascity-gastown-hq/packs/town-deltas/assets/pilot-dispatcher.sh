@@ -344,18 +344,19 @@ unset _PILOT_QHC_SIB
 # Concretely, BEFORE the Pilot dispatches a NEW build it DEFERS this sweep (exit
 # cleanly, dispatch nothing, mutate no marker — mirrors the quota PAUSE pattern)
 # IFF:
-#     (gate is CONGESTED: gate-status:queued markers > 0 OR gate-runs in review > 0)
+#     (gate is CONGESTED: gate-status:queued markers >= PILOT_GATE_CONGESTED_MIN_QUEUED,
+#      default 3 — a review in progress is capacity in use, not a queue; ga-sxvljqw)
 #   AND
 #     (resources are CONTENDED: Claude quota limited OR Dolt hot OR machine memory tight)
 # Resources ABUNDANT (quota OK AND Dolt calm AND memory not tight) → never defer
-# (dispatch even with a busy gate). Gate empty → never defer. This conditionality is
+# (dispatch even with a busy gate). Gate with no backlog → never defer. This conditionality is
 # the anti-starvation guarantee: the moment Dolt calms or the quota frees, the Pilot
 # dispatches again. The memory arm is weaker on its own: swap USED is sticky on macOS
 # (it does not fall when the pressure eases), so that arm can keep reading tight for a
-# long while — what keeps the Pilot from being starved indefinitely is the Gate-has-work
+# long while — what keeps the Pilot from being starved indefinitely is the Gate-has-a-backlog
 # conjunct (the Gate's reviewers do not wait for the Pilot, so the queue drains unless the
-# Gate's OWN brakes — pressure 4, swap that cannot grow — hold it; an empty Gate releases
-# the Pilot at once) plus the PILOT_MEMORY_TIGHT_ENABLED=0 kill switch, NOT the memory
+# Gate's OWN brakes — pressure 4, swap that cannot grow — hold it; a Gate whose queue falls
+# under the threshold releases the Pilot at once) plus the PILOT_MEMORY_TIGHT_ENABLED=0 kill switch, NOT the memory
 # easing.
 #
 # ga-9e446u — the third arm, MACHINE memory. Quota and Dolt both bound the stages' own
@@ -374,7 +375,7 @@ unset _PILOT_QHC_SIB
 # is the one signal the Gate does not block on; it sits between the measured healthy
 # level (4.9 GB) and the measured starving one (8.2 GB), is cheap to re-tune
 # (PILOT_SWAP_USED_MAX_MB) and cannot starve the Pilot indefinitely: it only bites while
-# the Gate has work, and a Gate that drains releases it (see the note above on why the
+# the Gate has a backlog, and a Gate that drains releases it (see the note above on why the
 # memory easing itself is NOT what releases it). Every probe is FAIL-OPEN (an unreadable
 # reading is no signal, never a block) but never SILENT: a sweep whose probe was blind
 # logs one "Memory signal UNREADABLE" line naming the readings it could not take, so
@@ -385,8 +386,12 @@ unset _PILOT_QHC_SIB
 # behavior, the gate never even probes). FAIL-OPEN: any error / indeterminate
 # congestion read → PROCEED (dispatch) — this check must never wedge the Pilot.
 #
+# PILOT_GATE_CONGESTED_MIN_QUEUED (default 3; not a number >= 1 → 3; read inside
+# _pilot_gate_congested, so it is not declared here): how many gate-status:queued markers
+# make the Gate "congested". Gate runs in review never count (ga-sxvljqw).
+#
 # PILOT_GATE_CONGESTED_OVERRIDE is a TEST-ONLY seam (mirrors PILOT_QUOTA_OVERRIDE /
-# PILOT_DOLT_CPU_OVERRIDE): "1" = gate congested, "0" = gate empty, "" = probe the
+# PILOT_DOLT_CPU_OVERRIDE): "1" = gate congested, "0" = gate not congested, "" = probe the
 # real bead store. Never set in prod.
 CROSS_STAGE_PRIORITY_ENABLED="${CROSS_STAGE_PRIORITY_ENABLED:-1}"
 PILOT_GATE_CONGESTED_OVERRIDE="${PILOT_GATE_CONGESTED_OVERRIDE:-}"
@@ -2877,40 +2882,45 @@ _dolt_saturated() {
 }
 
 # ── ga-d0hz3: cross-stage gate-congestion probe ───────────────────────────────
-# _pilot_gate_congested → "1" iff the quality gate currently has work backed up,
-# else "0". "Congested" = at least one gate-status:queued marker (work waiting to
-# be reviewed) OR at least one gate-run in review (gate-status:running). Mirrors
-# exactly the two queries the quality-gate-dispatcher itself uses, so the signal is
-# the gate's own bookkeeping — not a heuristic.
+# _pilot_gate_congested → "1" iff the quality gate currently has a BACKLOG, else
+# "0". "Congested" = at least PILOT_GATE_CONGESTED_MIN_QUEUED (default 3; anything
+# that is not a number >= 1 is 3) gate-status:queued markers waiting to be reviewed.
+# A review IN PROGRESS (gate-status:running) is gate capacity being used, not a queue:
+# it never counts and is not even read (ga-sxvljqw — on 05/12 one run in review plus a
+# single hot Dolt sample deferred every build 11 times, with 0 markers queued). The
+# marker query is the one the quality-gate-dispatcher itself uses for its queue (it
+# logs "No queued markers" when that list is empty), so the signal is the gate's own
+# bookkeeping — not a heuristic.
 #
-# CRITICAL — FAIL-OPEN ("0"): this probe gates the LOWEST stage's dispatch. If
-# either query errors, returns non-JSON, or is otherwise indeterminate, we report
-# "0" (NOT congested) → the caller PROCEEDS to dispatch. An unreadable gate must
-# never be allowed to wedge the Pilot. Honors the PILOT_GATE_CONGESTED_OVERRIDE
-# test seam ("1"/"0"). No mutation; both queries are bounded by `timeout`.
+# CRITICAL — FAIL-OPEN ("0"): this probe gates the LOWEST stage's dispatch. If the
+# query errors, returns non-JSON or something that is not a list, or is otherwise
+# indeterminate, we report "0" (NOT congested) → the caller PROCEEDS to dispatch. An
+# unreadable gate must never be allowed to wedge the Pilot. Honors the
+# PILOT_GATE_CONGESTED_OVERRIDE test seam ("1"/"0"). No mutation; the query is
+# bounded by `timeout`.
 _pilot_gate_congested() {
   if [ -n "$PILOT_GATE_CONGESTED_OVERRIDE" ]; then
     [ "$PILOT_GATE_CONGESTED_OVERRIDE" = "1" ] && { printf '1'; return 0; }
     printf '0'; return 0
   fi
-  local _q _r _n
+  local _q _n _min="${PILOT_GATE_CONGESTED_MIN_QUEUED:-3}"
+  # vazio/ilegível (não numérico, 0 ou negativo) → 3: com 0 até o gate vazio contaria como fila e o Pilot cederia a toda varredura com recurso contido
+  [ "$_min" -ge 1 ] 2>/dev/null || _min=3
   # --include-infra (ga-vm20x, Mayor 07/08): bd 1.1.0 hides --ephemeral beads
-  # (INFRA) from `bd list` by default, and gate markers/runs are born
-  # ephemeral. Without this flag both queries below undercount to zero,
-  # which — per the FAIL-OPEN contract this function documents — makes a
-  # genuinely congested gate look clear and lets Pilot dispatch INTO the
-  # backlog instead of holding.
+  # (INFRA) from `bd list` by default, and gate markers are born ephemeral.
+  # Without this flag the query below undercounts to zero, which — per the
+  # FAIL-OPEN contract this function documents — makes a genuinely congested
+  # gate look clear and lets Pilot dispatch INTO the backlog instead of
+  # holding. --limit 0 (ga-21kmp): a bare `bd list --json` is cut at 50 with no
+  # signal and the threshold is configurable, so a cut list could hide a backlog.
   # Queued markers — work waiting at the gate (set by quality-gate-guard.sh).
-  _q=$(GC_CITY="$GC_CITY" timeout 15 bd -C "$GC_CITY" list --json --include-infra \
+  # vazio ([] = nada na fila) → "0"; falhou/ilegível (bd erra, estoura o prazo, saída que não é uma lista) → "0" também, DE PROPÓSITO: fail-open, um gate ilegível nunca trava o Pilot
+  _q=$(GC_CITY="$GC_CITY" timeout 15 bd -C "$GC_CITY" list --json --include-infra --limit 0 \
         -l type:quality-gate-marker -l gate-status:queued 2>/dev/null || echo "")
-  _n=$(printf '%s' "$_q" | jq 'length' 2>/dev/null || echo "")
-  if [ -n "$_n" ] && [ "$_n" -gt 0 ] 2>/dev/null; then printf '1'; return 0; fi
-  # Runs in review — reviews currently in progress (gate-status:running).
-  _r=$(GC_CITY="$GC_CITY" timeout 15 bd -C "$GC_CITY" list --json --include-infra \
-        -l type:quality-gate-run -l gate-status:running 2>/dev/null || echo "")
-  _n=$(printf '%s' "$_r" | jq 'length' 2>/dev/null || echo "")
-  if [ -n "$_n" ] && [ "$_n" -gt 0 ] 2>/dev/null; then printf '1'; return 0; fi
-  # No queued markers, no running runs, or indeterminate → not congested / fail-open.
+  _n=$(printf '%s' "$_q" | jq 'if type == "array" then length else empty end' 2>/dev/null || echo "")
+  if [ -n "$_n" ] && [ "$_n" -ge "$_min" ] 2>/dev/null; then printf '1'; return 0; fi
+  # Fewer queued markers than the threshold, or indeterminate → not congested / fail-open.
+  # Runs in review (gate-status:running) are deliberately NOT read: a review in progress is gate capacity in use.
   printf '0'; return 0
 }
 
@@ -6558,7 +6568,7 @@ fi
 # higher stage (the Gate) ONLY under genuine resource contention; otherwise it runs
 # freely (parallel — the pools differ). DEFER this sweep (dispatch nothing, mutate
 # no marker — identical shape to the quota PAUSE above) IFF:
-#       gate is CONGESTED  (queued markers > 0 OR runs in review > 0)
+#       gate is CONGESTED  (queued markers >= PILOT_GATE_CONGESTED_MIN_QUEUED, default 3; a review in progress does not count — ga-sxvljqw)
 #   AND resources CONTENDED (Claude quota limited OR Dolt hot OR machine memory tight — ga-9e446u)
 #
 # Note on the quota arm: the quota PAUSE above already exited the sweep when the
@@ -6568,11 +6578,12 @@ fi
 # never silently drop it). PILOT_DOLT_SATURATED_AT_START was computed at sweep
 # start (latency OR cpu over ceiling, fail-safe-saturated when the probe is blind).
 #
-# Anti-starvation: the defer is CONDITIONAL on (gate-has-work AND resource-tight).
+# Anti-starvation: the defer is CONDITIONAL on (gate-has-a-backlog AND resource-tight).
 # It NEVER fires when resources are abundant, so the moment Dolt calms (or the
 # quota frees) the Pilot dispatches. The memory arm does not release that fast (swap
-# USED is sticky on macOS): there the release is the Gate emptying, which it does on its
-# own, or the PILOT_MEMORY_TIGHT_ENABLED=0 kill switch. Gate empty → never defer.
+# USED is sticky on macOS): there the release is the Gate's queue draining under the
+# threshold, which it does on its own, or the PILOT_MEMORY_TIGHT_ENABLED=0 kill switch.
+# Gate with no backlog → never defer.
 # FAIL-OPEN: _pilot_gate_congested returns "0" on any error.
 # Gated behind CROSS_STAGE_PRIORITY_ENABLED (=0 → this whole block is skipped =
 # exact pre-ga-d0hz3 behavior).
