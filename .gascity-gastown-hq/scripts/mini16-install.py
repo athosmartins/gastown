@@ -3,14 +3,15 @@
 Uso: mini16-install.py plan | install [--apply] | prove [--keep]    Doc: docs/runbooks/gc-session-ssh.md, seção "O mini 16 como host".
 
 Irmão do `mbp-proof.py install`, SEM mexer nele: o do MBP carrega a regra de presença e o estado do notebook (free/snap/clear_markers); o 16 não dorme e não tem dono no teclado, então não herda nada disso.
+O `plan` NÃO conecta ao 16: imprime o bloco e as configs e valida o bloco com `gc-session-ssh --dry-run start` (só grava .gc/runtime/mini16-install/ na cidade); quem confere o 16 é o `install --apply`.
 O que o `install --apply` faz (nada antes do `--apply`; sem ele só imprime):
-  0. confere NO 16: marca ~/.servidor-aposentado, ssh, tmux/python3/git/flock/claude, >= 15 GiB livres, nenhuma sessão aberta no socket gc-remote (a troca do bundle não passa por baixo de sessão viva);
+  0. confere ANTES de tocar no 16: a config viva (abre, é JSON e tem `hosts` objeto; bloco `mini16` vivo diferente do código = AVISO) e o wrapper do mini 64; depois NO 16: marca ~/.servidor-aposentado, ssh, tmux/python3/git/flock/claude, >= 15 GiB livres e o socket gc-remote vazio (só vale a resposta do tmux: ssh que não respondeu = «não sei» = recusa; a troca do bundle não passa por baixo de sessão viva);
   1. constrói o bundle (remote-bundle-build.py, --guard-layer session: nada vai ao ~/.claude do 16), confere aqui, envia por tar/ssh, confere LÁ (verify + bundle_hash) e troca (run/ é preservada);
   2. instala o cliente do atalho (bd, gc, gate-done → remote-shim; dolt → recusado) em ~/gt-remote/shim-bin, o spool (0700), o builder e o helper de worktree node-remote-git.sh em ~/gt-remote/bin;
-  3. clona os rigs (gascity, whatsapp_automation) em ~/gt-remote/git direto do GitHub (clone parcial);
-  4. grava a config do wrapper no mini 64 (~/.gastown/remote-shim-mini16.json) e o bloco `mini16` em .gc/session-ssh.json (cópia de segurança antes; os outros hosts não são tocados).
-O `prove` abre e fecha uma sessão de TESTE no 16 pelo provider de verdade (gate, start, is-running, list-running, peek do PATH da sessão, stop, host vazio) e deixa o 16 como achou.
-O 16 NÃO envia WhatsApp nem escreve produção: as sessões só falam com o mini 64 pelo atalho (spool puxado pelo remote-shim-pump), e o `dolt` do 16 é recusado pelo atalho."""
+  3. clona os rigs (gascity, whatsapp_automation) em ~/gt-remote/git direto do GitHub (clone parcial); vale o rc do helper E a linha `pull <rig>: ok`: ssh caído ou clone existente com OUTRA url param o install;
+  4. grava a config do wrapper no mini 64 (~/.gastown/remote-shim-mini16.json) e o bloco `mini16` em .gc/session-ssh.json (relida na hora; cópia de segurança antes; os outros hosts não são tocados).
+O `prove` abre e fecha uma sessão de TESTE no 16 pelo provider de verdade (gate, start, is-running, list-running, peek do PATH da sessão, stop, host vazio) e deixa o 16 como achou: o stop e o wt-rm (este, salvo com --keep) são tentados mesmo se um passo antes falhar, e um ssh ou provider que estoura o prazo vira FALHA, não traceback.
+A sessão do 16 NÃO recebe credencial nem rota de produção: só fala com o mini 64 pelo atalho (spool puxado pelo remote-shim-pump) e o `dolt` do 16 é recusado por ele. É PATH reduzido e regra do claude, não sandbox: o 16 ainda guarda os arquivos do servidor aposentado (runbook, Riscos 1)."""
 import argparse
 import json
 import os
@@ -39,7 +40,8 @@ CLAUDE_BIN = MHOME + "/.local/bin/claude"
 WORKTREE_RIGS = {"gate-reviewer": "gascity", "wa-worker": "whatsapp_automation", "dog": "gascity"}
 RIGS = {"gascity": "https://github.com/athosmartins/gastown.git", "whatsapp_automation": "https://github.com/athosmartins/whatsapp-automation.git"}
 CAP = 3  # 16 GB de RAM, 10 núcleos: ~370 MB por sessão claude + testes (medido pelo Mayor em 04/12); sobe só com medida (docs/runbooks/gc-session-ssh.md)
-RELEASED_BY = "gastown.mayor 05/12 (ga-svly3kb.2.2.1, bead liberada ao pool; Athos 03-04/12 P0: mini 16 no lugar do Hetzner para gate-reviewer-remote, wa-worker-remote e dog-remote)"
+# Regra Nº 4: o carimbo que deixa o provider abrir sessão REAL no host cita a fonte que um terceiro confere (`bd show ga-svly3kb.2.2.1`): o comentário do Mayor, com carimbo de hora. O pedido do Athos (03-04/12, P0) é o que a descrição da bead registra, não uma citação direta dele.
+RELEASED_BY = "gastown.mayor, comentário de 2026-12-05 11:54Z em ga-svly3kb.2.2.1 (bd show ga-svly3kb.2.2.1): bead liberada ao pool; objetivo da descrição da bead (Athos 03-04/12, P0): mini 16 no lugar do Hetzner para gate-reviewer-remote, wa-worker-remote e dog-remote"
 # A identidade que o wrapper do mini 64 aceita para o 16: a sessão de TESTE e as sessões REAIS dos três papéis. As caudas são as que o engine gera (<n>, <cauda da bead> 3-12 alnum, adhoc-<10>);
 # o wrapper confere com fullmatch, então nada de sufixo a mais. Nada de ps-worker/kimi-worker aqui (o 16 não os recebe; outro papel é decisão e bead próprias).
 IDENTITY_PATTERN = r"^(remote-test-remote-mini16-[0-9]{1,3}|(gate-reviewer|wa-worker|dog)-remote-mini16(-([0-9]{1,3}|adhoc-[A-Za-z0-9]{10}|[A-Za-z0-9]{3,12}))?)$"
@@ -128,10 +130,24 @@ def cmd_plan(_a) -> int:
     return 1 if bad else 0
 
 
+def socket_state() -> tuple:
+    """(estado, texto) do socket do provider no 16. 'vazio' SÓ com a resposta do tmux (rc 1 + «no server running» ou «No such file or directory», medido no tmux 3.4: as duas saem com rc 1);
+    'sessao' se ele lista algo (rc 0). O resto (ssh que não respondeu, tmux ausente ou mudo) é 'nao-sei': pergunta que falhou nunca vira «vazio»."""
+    # vazio → nao-sei (saída vazia com rc 0 não prova socket vazio: um servidor sem sessão, com exit-empty off, também sai assim); falhou/ilegível (ssh caiu: rc 255; tmux ausente: rc 127) → nao-sei
+    r = rsh(f"tmux -L {SOCKET} list-sessions 2>&1")   # SEM pipe: o rc que o ssh devolve é o do tmux
+    out = r.stdout.decode(errors="replace").strip()
+    if r.returncode == 1 and ("no server running" in out or "No such file or directory" in out):
+        return "vazio", out
+    if r.returncode == 0 and out:
+        return "sessao", out
+    return "nao-sei", f"rc {r.returncode}: {out or r.stderr.decode(errors='replace').strip()}"
+
+
 def preflight() -> tuple:
     """(ok, texto). Só leitura no 16."""
-    r = rsh(f'[ -f ~/.servidor-aposentado ] && echo marca-ok || echo SEM-MARCA; for c in tmux python3 git flock claude; do command -v $c >/dev/null 2>&1 || echo "FALTA $c"; done; '
-            f'df -k ~ | tail -1 | awk \'{{print "livre_kb=" $4}}\'; tmux -L {SOCKET} list-sessions 2>&1 | head -5 | sed "s/^/tmux: /"', timeout=40)
+    # vazio → sem as linhas marca-ok e livre_kb a saída não prova nada (recusa); falhou/ilegível (ssh caiu, rc ≠ 0) → recusa
+    r = rsh('[ -f ~/.servidor-aposentado ] && echo marca-ok || echo SEM-MARCA; for c in tmux python3 git flock claude; do command -v $c >/dev/null 2>&1 || echo "FALTA $c"; done; '
+            'df -k ~ | tail -1 | awk \'{print "livre_kb=" $4}\'', timeout=40)
     if r.returncode != 0:
         return False, f"ssh para {SSH_TARGET} falhou (rc {r.returncode}): {r.stderr.decode()[:200]}"
     out = r.stdout.decode()
@@ -142,10 +158,45 @@ def preflight() -> tuple:
     m = re.search(r"livre_kb=(\d+)", out)
     if not m or int(m.group(1)) < MIN_FREE_KB:
         bad.append(f"espaço livre no 16 abaixo de {MIN_FREE_KB // 1048576} GiB ({m.group(1) if m else '?'} KB)")
-    t = re.findall(r"^tmux: (.*)$", out, re.M)
-    if t and not any("no server running" in x or "No such file or directory" in x for x in t):
-        bad.append("há sessão aberta no socket " + SOCKET + ": " + t[0][:120])
+    s, txt = socket_state()
+    if s != "vazio":
+        bad.append(("há sessão aberta no socket " if s == "sessao" else "não sei se o socket está vazio: ") + SOCKET + ": " + txt[:120])
     return (not bad), "; ".join(bad) or "marca ok, ferramentas ok, espaço ok, socket vazio"
+
+
+def read_live(path: str) -> tuple:
+    """(config, '') ou (None, motivo). A config viva tem de abrir, ser JSON e ter `hosts` objeto: roda ANTES de qualquer mudança no 16 e de novo na hora de gravar."""
+    # vazio → arquivo vazio não é JSON: devolve None; falhou/ilegível (ausente, sem permissão, JSON ruim, `hosts` fora do formato) → devolve None e o motivo, quem chama não grava o bloco
+    try:
+        with open(path) as f:
+            live = json.load(f)
+    except (OSError, ValueError) as e:
+        return None, f"{path} não abre como JSON ({type(e).__name__}: {e}); GC_CITY_PATH está exportado? (cidade lida: {CITY})"
+    if not isinstance(live, dict) or not isinstance(live.get("hosts"), dict):
+        return None, f"{path} sem objeto `hosts`"
+    return live, ""
+
+
+def drift_keys(live: dict) -> list:
+    """Chaves em que o bloco `mini16` VIVO difere do que o código grava ([] = sem bloco vivo, ou igual)."""
+    old, new = live["hosts"].get(HOST), host_block()
+    if old is None:
+        return []
+    if not isinstance(old, dict):
+        return ["(o bloco vivo não é um objeto)"]
+    return sorted(k for k in set(old) | set(new) if old.get(k) != new.get(k))
+
+
+def clone_rigs() -> bool:
+    """Passo 3 do install: bootstrap de cada rig NO 16. Sem pipe no comando remoto: com `| tail` o rc do ssh era o do tail e um clone existente com OUTRA url («não troco», rc 2) passava por sucesso."""
+    for rig, url in RIGS.items():
+        # vazio → sem a linha «pull <rig>: ok» do helper não é sucesso; falhou/ilegível (ssh caiu, helper recusou, fetch falhou: rc ≠ 0) → o install para
+        r = rsh(f"GT_REMOTE_GIT={shlex.quote(GITROOT)} {shlex.quote(MBIN + '/node-remote-git.sh')} bootstrap {shlex.quote(rig)} {shlex.quote(url)} 2>&1", timeout=1500)
+        out = r.stdout.decode(errors="replace").strip()
+        say(f"(3) clone {rig}: rc {r.returncode} {(out or r.stderr.decode(errors='replace').strip())[-200:]}")
+        if r.returncode != 0 or f"pull {rig}: ok" not in out:
+            return False
+    return True
 
 
 def write_config_atomic(path: str, data: dict, stamp: str) -> None:
@@ -160,6 +211,26 @@ def write_config_atomic(path: str, data: dict, stamp: str) -> None:
     os.replace(tmp, path)
 
 
+def finish_install(have, wc: str, cfg_live: str, stage_id: str) -> int:
+    """Passo 4: o wrapper (`have` None = ausente → grava) e o bloco na config viva, RELIDA agora porque ela pode ter mudado nos minutos do install. rc 1 = o 16 já está instalado e o que falta se conserta rodando o install de novo."""
+    try:
+        if have is None:
+            os.makedirs(os.path.dirname(WRAPPER_CFG), exist_ok=True)
+            with open(WRAPPER_CFG, "w") as f:
+                f.write(wc)
+        say(f"(4) wrapper: {WRAPPER_CFG} {'gravado' if have is None else 'já estava igual'}")
+        live, why = read_live(cfg_live)
+        if live is None:
+            say(f"(4) NAO GRAVEI o bloco `{HOST}`: {why}; o 16 está instalado, conserte a config e rode o install de novo (é re-executável)")
+            return 1
+        write_config_atomic(cfg_live, merged_config(live), stage_id)
+    except OSError as e:
+        say(f"(4) falhou ({type(e).__name__}: {e}); o 16 está instalado, conserte e rode o install de novo (é re-executável)")
+        return 1
+    say(f"(4) bloco `{HOST}` gravado em {cfg_live} (cópia {cfg_live}.bak-{stage_id}-ga-svly3kb.2.2.1)")
+    return 0
+
+
 def cmd_install(a) -> int:
     stage_id = time.strftime("%Y%m%d%H%M%S", time.gmtime())
     out = os.path.join(CITY, ".gc", "runtime", "mini16-install", "bundle-out")
@@ -167,29 +238,41 @@ def cmd_install(a) -> int:
     builder, shim_client = os.path.join(HERE, "remote-bundle-build.py"), os.path.join(HERE, "remote-shim.py")
     helper = os.path.join(HERE, "node-remote-git.sh")
     cfg_live = os.environ.get("GC_SSH_CONFIG") or os.path.join(CITY, ".gc", "session-ssh.json")
-    plan = [f"conferir o 16 (marca ~/.servidor-aposentado, ferramentas, espaço, socket {SOCKET} vazio)",
+    plan = [f"conferir ANTES de tocar no 16 a config viva {cfg_live} (abre, é JSON, tem `hosts`) e o wrapper {WRAPPER_CFG}; depois NO 16: marca ~/.servidor-aposentado, ferramentas, espaço, socket {SOCKET} vazio (resposta do tmux)",
             f"construir o bundle (--remote-root {BUNDLE} --remote-home {BUNDLE}/home, --guard-layer session, --session-path {':'.join(SESSION_PATH)}) e conferi-lo aqui",
             f"enviar por tar/ssh para {MGT}/bundle.new.{stage_id}, conferir LÁ (verify + bundle_hash) e trocar por {BUNDLE} (run/ preservada)",
             f"instalar o cliente do atalho em {SHIMBIN} (bd, gc, gate-done → remote-shim; dolt → recusado) + remote-shim.json {json.dumps(client_config())} + spool {SPOOL} (0700)",
             f"levar o builder e o node-remote-git.sh para {MBIN}; clonar {', '.join(RIGS)} em {GITROOT} (clone parcial do GitHub)",
-            f"gravar {WRAPPER_CFG} (ausente → grava; igual → nada; diferente → recusa) e o bloco `{HOST}` em {cfg_live} (cópia .bak antes; os outros hosts ficam)"]
+            f"gravar {WRAPPER_CFG} (ausente → grava; igual → nada; diferente → recusa) e o bloco `{HOST}` em {cfg_live} (relida na hora; cópia .bak antes; bloco vivo diferente → AVISO; os outros hosts ficam)"]
     say("\n".join(("" if a.apply else "[dry-run] ") + f"{i}. {x}" for i, x in enumerate(plan, 1)))
     if not a.apply:
         say("[dry-run] nada foi gravado nem conectado; repita com --apply")
         return 0
-    ok, why = preflight()
-    say(f"conferência do 16: {'OK' if ok else 'RECUSADA'} — {why}")
-    if not ok:
-        return 3
+    # o que se confere AQUI vem antes do primeiro ssh: o que falhasse depois deixaria o 16 meio instalado
+    live, why = read_live(cfg_live)
+    if live is None:
+        say(f"NAO INSTALEI: {why}")
+        return 1
+    drift = drift_keys(live)
+    if drift:
+        say(f"AVISO: o bloco `{HOST}` vivo em {cfg_live} difere do que o instalador grava (chaves: {', '.join(drift)}); se o install chegar ao fim, troca o bloco pelo do código e a cópia .bak guarda o de agora")
     wc = json.dumps(wrapper_config(), indent=1) + "\n"
+    # vazio → arquivo vazio é DIFERENTE do que o instalador grava (recusa abaixo); falhou/ilegível (sem permissão, ENOTDIR…) → recusa; só FileNotFoundError é «ausente»
     try:
-        have = open(WRAPPER_CFG).read() if os.path.exists(WRAPPER_CFG) else None
+        with open(WRAPPER_CFG) as f:
+            have = f.read()
+    except FileNotFoundError:
+        have = None
     except OSError as e:
-        say(f"NAO INSTALEI: {WRAPPER_CFG} existe e não consigo ler ({type(e).__name__}); confira à mão")
+        say(f"NAO INSTALEI: {WRAPPER_CFG} não consigo ler ({type(e).__name__}); confira à mão")
         return 1
     if have is not None and have != wc:
         say(f"NAO INSTALEI: {WRAPPER_CFG} já existe e é diferente do que o instalador grava; confira à mão (não sobrescrevo)")
         return 1
+    ok, why = preflight()
+    say(f"conferência do 16: {'OK' if ok else 'RECUSADA'} — {why}")
+    if not ok:
+        return 3
     steps = [[sys.executable, "-I", builder, "build", "--city", CITY, "--claude-home", os.path.expanduser("~/.claude"), "--role", "dog", "--role-dir", role_dir,
               "--remote-root", BUNDLE, "--remote-home", BUNDLE + "/home", "--session-path", ":".join(SESSION_PATH), "--guard-layer", "session", "--out", out],
              [sys.executable, "-I", builder, "verify", out]]
@@ -242,20 +325,10 @@ def cmd_install(a) -> int:
     say(f"(2) remote-shim.json + spool: rc {r2.returncode}")
     if r.returncode != 0 or r2.returncode != 0:
         return 1
-    for rig, url in RIGS.items():
-        r = rsh(f"GT_REMOTE_GIT={q(GITROOT)} {q(MBIN + '/node-remote-git.sh')} bootstrap {q(rig)} {q(url)} 2>&1 | tail -3", timeout=1500)
-        say(f"(3) clone {rig}: rc {r.returncode} {r.stdout.decode().strip()[-200:]}")
-        if r.returncode != 0 or "ERRO" in r.stdout.decode():
-            return 1
-    if have is None:
-        os.makedirs(os.path.dirname(WRAPPER_CFG), exist_ok=True)
-        with open(WRAPPER_CFG, "w") as f:
-            f.write(wc)
-    say(f"(4) wrapper: {WRAPPER_CFG} {'gravado' if have is None else 'já estava igual'}")
-    with open(cfg_live) as f:
-        live = json.load(f)
-    write_config_atomic(cfg_live, merged_config(live), stage_id)
-    say(f"(4) bloco `{HOST}` gravado em {cfg_live} (cópia {cfg_live}.bak-{stage_id}-ga-svly3kb.2.2.1)")
+    if not clone_rigs():
+        return 1
+    if finish_install(have, wc, cfg_live, stage_id) != 0:
+        return 1
     say(f"INSTALAÇÃO OK; bundle_hash {want[:12]}. Prove com: mini16-install.py prove")
     return 0
 
@@ -265,7 +338,10 @@ def prov(args: list, stdin: str = "", timeout: int = 200, env_extra: dict = None
     env["GC_SSH_HOST"] = HOST
     env.setdefault("GC_SSH_CONFIG", os.path.join(CITY, ".gc", "session-ssh.json"))   # o provider do worktree lê a config da cidade VIVA, não a de dentro do worktree
     env.update(env_extra or {})
-    return subprocess.run([os.path.join(HERE, "gc-session-ssh"), *args], input=stdin.encode(), capture_output=True, env=env, timeout=timeout)
+    try:
+        return subprocess.run([os.path.join(HERE, "gc-session-ssh"), *args], input=stdin.encode(), capture_output=True, env=env, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:  # sem provider ou prazo estourado: rc 255 com a causa, como o rsh; o prove segue e ainda tenta o stop e o wt-rm do 16
+        return subprocess.CompletedProcess(args, 255, b"", f"{type(e).__name__}: {e}".encode())
 
 
 def cmd_prove(a) -> int:
@@ -303,8 +379,8 @@ def cmd_prove(a) -> int:
     st = prov(["stop", SESSION], timeout=120)
     check("stop: rc 0", st.returncode == 0, st.stdout.decode() + st.stderr.decode())
     check("is-running: false depois do stop", prov(["is-running", SESSION]).stdout.decode().strip() == "false")
-    t = rsh(f"tmux -L {SOCKET} list-sessions 2>&1 | head -3")
-    check("o socket do provider no 16 ficou vazio", ("no server running" in t.stdout.decode() or "No such file" in t.stdout.decode() or not t.stdout.decode().strip()), t.stdout.decode())
+    s, txt = socket_state()
+    check("o socket do provider no 16 ficou vazio (resposta do tmux; «não sei» reprova)", s == "vazio", f"{s}: {txt}")
     if not a.keep:
         r = rsh(f"GT_REMOTE_GIT={q(GITROOT)} {q(MBIN + '/node-remote-git.sh')} wt-rm gascity {q(run)}", timeout=120)
         check("wt-rm recolhe o worktree de teste", r.returncode == 0, r.stdout.decode() + r.stderr.decode())
