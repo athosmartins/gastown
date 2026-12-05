@@ -37,6 +37,17 @@
 #   GC_SESSION_LOCK_WAIT_SEC brief wait for a peer's in-flight refresh before we
 #                            fall back to our own live call — independent of TTL,
 #                            see ga-abrm8                          (default 2)
+#   GC_SESSION_STALE_OK_SEC  OPT-IN, per caller (ga-9m8pn3b.2; default 0 = off, behaviour
+#                            unchanged). With N > 0, a caller that finds the cache older than
+#                            TTL but at most N seconds old, and wins the refresher lock, gets
+#                            the cached bytes AT ONCE and the refresh runs DETACHED (its own
+#                            process, stdout/stderr to a log, so it outlives a caller that is
+#                            killed by its own timeout). Cache absent, unreadable or older than
+#                            N = the inline refresh of today. Only for callers with a short
+#                            deadline that already judge the cache age themselves (the painel:
+#                            timeout 10 s, gc session list ~25 s on the mini 64, and it reads
+#                            the cache mtime against its own 90 s limit). A reaper or anything
+#                            that acts on "not in the list" must NOT set it.
 #
 # Usage:
 #   gc-session-list-cached.sh            # cached `gc session list --json`
@@ -56,6 +67,11 @@ LOCK_STALE_SEC="${GC_SESSION_LOCK_STALE_SEC:-30}"   # steal a lock older than th
 # "how long may a caller sit idle" budget — see ga-abrm8 in the function's own
 # comment for why conflating the two was a bug.
 LOCK_WAIT_SEC="${GC_SESSION_LOCK_WAIT_SEC:-2}"
+# ga-9m8pn3b.2: serve-stale + detached refresh, opt-in. Not a whole number = off (the safe,
+# old behaviour), never "serve anything".
+STALE_OK_SEC="${GC_SESSION_STALE_OK_SEC:-0}"
+case "$STALE_OK_SEC" in ''|*[!0-9]*) STALE_OK_SEC=0 ;; esac
+BG_LOG="$CACHE_DIR/session-list.bg-refresh.log"
 
 _mtime() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0; }
 _now()   { date +%s; }
@@ -242,6 +258,20 @@ FRESH=0
 [ "${1:-}" = "--fresh" ] && FRESH=1
 mkdir -p "$CACHE_DIR" 2>/dev/null || true
 
+# ga-9m8pn3b.2: the detached refresher (internal; started above by a caller that holds the
+# lock). It publishes only a valid list (_publish) and says in its log whether it did: a failed
+# refresh keeps the last-good cache, whose growing age is what the painel already judges.
+if [ "${1:-}" = "--bg-refresh" ]; then
+  trap '_unlock' EXIT
+  _t0=$(_now); _bout="$(_live)"; _brc=$?
+  if [ "$_brc" -eq 0 ] && _publish "$_bout"; then
+    echo "$(date '+%F %T') bg-refresh ok ($(( $(_now) - _t0 )) s)"
+  else
+    echo "$(date '+%F %T') bg-refresh FALHOU rc=$_brc ($(( $(_now) - _t0 )) s): cache anterior mantido"
+  fi
+  exit 0
+fi
+
 # kill switch or explicit fresh → live read (still refreshes the cache for others)
 if [ "${GC_SESSION_CACHE_OFF:-0}" = "1" ] || [ "$FRESH" = "1" ]; then
   _refresh_and_emit
@@ -256,7 +286,17 @@ fi
 if _try_lock; then
   trap '_unlock' EXIT
   # re-check under lock: a refresher just ahead of us may have published
-  if [ "$(_cache_age)" -lt "$TTL" ]; then _serve_cache; fi
+  _age="$(_cache_age)"
+  if [ "$_age" -lt "$TTL" ]; then _serve_cache; fi
+  # ga-9m8pn3b.2 (opt-in): stale but within the caller's limit → serve now, refresh detached.
+  # The detached child INHERITS the lock (we drop our EXIT trap) and releases it itself.
+  if [ "$STALE_OK_SEC" -gt 0 ] && [ "$_age" -le "$STALE_OK_SEC" ] && _cache_looks_valid; then
+    if _out="$(cat "$CACHE" 2>/dev/null)" && [ -n "$_out" ]; then
+      trap - EXIT
+      nohup bash "$0" --bg-refresh </dev/null >>"$BG_LOG" 2>&1 &
+      printf '%s\n' "$_out"; exit 0
+    fi
+  fi
   _refresh_and_emit
 else
   # another process is refreshing. Serve current cache if we have one (a hair stale is
