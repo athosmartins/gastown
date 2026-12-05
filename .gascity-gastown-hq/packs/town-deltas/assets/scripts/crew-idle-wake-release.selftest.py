@@ -9,6 +9,9 @@ O que prova (runner falso: sem tmux, sem bd, sem relógio; o bd falso guarda o e
      «saiu do crew X por ociosidade» é gravado; P2 nunca solta; espera declarada vigente nunca recebe ordem (vencida, sem motivo ou ilegível: volta a receber); aguarda/next-action: não recebe.
   S  três estados: nota que não gravou (rc 3/4/5/sem resposta) → nada solta; reclaim que não tirou a bead da crew → «não solta» e mail uma vez na 2ª falha; bd/tmux/tela/store ilegível → nada solta;
      uma soltura por passada; --dry-run não toca em nada; comentário que falha não desfaz a soltura.
+  G  gate da ga-tnd1fg2 (tentativa 2): o rc do pilot-manual-reclaim.sh nunca é descartado e a releitura exige a ausência das marcas do Pilot — reclaim que solta a bead e sai 1 com marcas = «encalhada»
+     (sem «Volta ao pool», mail na hora, segunda rodada que cura); reclaim que estoura o prazo; marcas com rc 0; rc 1 sem mudar nada; comentário que falha vai ao log; nota rc 5 não é repetida;
+     `pilot:no-auto-dispatch` nunca é solta; P0 antes de P1; mail que falhou é repetido; releitura sem etiquetas = não sei.
 
 Uso: python3 crew-idle-wake-release.selftest.py   (exit 0 = passou)
 """
@@ -57,7 +60,7 @@ def check(cond, nome, extra=""):
 
 
 class Runner:
-    def __init__(self, beads, nota_rc=0, reclaim="solta", falha_abertas=False, falha_andamento=False, falha_show=False, tela_ok=True, falha_comment=False, sessoes=None):
+    def __init__(self, beads, nota_rc=0, reclaim="solta", falha_abertas=False, falha_andamento=False, falha_show=False, tela_ok=True, falha_comment=False, sessoes=None, mail_falhas=0):
         self.sessoes = sessoes or [SESS]
         self.tela = OCIOSA
         self.beads = {b["id"]: dict(b) for b in beads}
@@ -65,6 +68,7 @@ class Runner:
         self.falha_abertas, self.falha_andamento, self.falha_show, self.tela_ok, self.falha_comment = falha_abertas, falha_andamento, falha_show, tela_ok, falha_comment
         self.enviados, self.mails, self.chamadas, self.comentarios = [], [], [], []
         self.saida_abertas = self.saida_show = None   # texto cru que o bd devolve (rc 0) em vez do JSON: vazio, corrompido, que não é lista
+        self.mail_falhas, self.mail_tentativas, self.mail_tent = mail_falhas, 0, []
 
     def ordens(self):
         return [t for t in self.enviados if t != "Enter"]
@@ -112,13 +116,49 @@ class Runner:
             return self.nota_rc, "{}", ""
         if cmd[0] == "bash" and str(cmd[1]).endswith("pilot-manual-reclaim.sh"):
             self.chamadas.append(("reclaim", cmd[2]))
-            if self.reclaim_modo == "solta":
-                self.beads[cmd[2]].update(status="open", assignee=None)
-            return 0, "", ""
+            return self._reclaim(cmd[2])
         if cmd[:3] == ["gc", "mail", "send"]:
+            self.mail_tentativas += 1
+            self.mail_tent.append(cmd[cmd.index("-s") + 1])
+            if self.mail_falhas > 0 and "não consegui soltar" in cmd[cmd.index("-s") + 1]:   # só o aviso da soltura falha (o «não reage» é outro mail)
+                self.mail_falhas -= 1
+                return 1, "", "mail: boom"
             self.mails.append(cmd[cmd.index("-s") + 1])
             return 0, "", ""
         raise AssertionError(cmd)
+
+    def _reclaim(self, bid):
+        """o pilot-manual-reclaim.sh falso. Modos: solta (rc 0, sem marcas) | noop (nada muda, rc 0) | solta-marcada-rc1 (solta a bead e sai 1 com as marcas, o wa-2txhl) |
+        solta-marcada-rc1-cura (idem na 1ª rodada; a 2ª tira as marcas, rc 0) | solta-marcada-rc0 (solta, deixa as marcas, mente rc 0) | timeout-solta-marcada (solta, deixa marcas, não responde) |
+        timeout-noop (não muda nada, não responde) | rc1-noop (não muda nada, sai 1) | solta-limpa-rc1 (solta, sem marcas, sai 1: o contador não confirmou)"""
+        b, modo = self.beads[bid], self.reclaim_modo
+        n = self.nomes().count("reclaim")
+        marcas = {"labels": list(b.get("labels") or []) + ["pilot:dispatched", "story:in-flight"], "metadata": dict(b.get("metadata") or {}, **{"pilot.dispatched_at": "2026-12-05T10:00:00Z"})}
+        limpa_ = {"labels": [l for l in (b.get("labels") or []) if l not in ("pilot:dispatched", "pilot:dispatching", "story:in-flight")],
+                  "metadata": {k: v for k, v in (b.get("metadata") or {}).items() if k != "pilot.dispatched_at"}}
+        if modo == "solta":
+            b.update(status="open", assignee=None)
+        elif modo == "solta-marcada-rc1":
+            b.update(status="open", assignee=None, **marcas)
+            return 1, "", "pilot-manual-reclaim: %s reclaimed (status=open) but could NOT confirm all Pilot claim markers cleared — still present: pilot:dispatched,story:in-flight." % bid
+        elif modo == "solta-marcada-rc1-cura":
+            if n == 1:
+                b.update(status="open", assignee=None, **marcas)
+                return 1, "", "still present: pilot:dispatched,story:in-flight"
+            b.update(**limpa_)
+        elif modo == "solta-marcada-rc0":
+            b.update(status="open", assignee=None, **marcas)
+        elif modo == "timeout-solta-marcada":
+            b.update(status="open", assignee=None, **marcas)
+            return None, "", ""
+        elif modo == "timeout-noop":
+            return None, "", ""
+        elif modo == "rc1-noop":
+            return 1, "", "pilot-manual-reclaim: boom"
+        elif modo == "solta-limpa-rc1":
+            b.update(status="open", assignee=None)
+            return 1, "", "pilot-manual-reclaim: %s reclaimed but could NOT confirm pilot:reclaim-count:1 was set" % bid
+        return 0, "", ""
 
     def nomes(self):
         return [c[0] for c in self.chamadas]
@@ -325,6 +365,120 @@ for lixo in ("", "{lixo", "[]", "[1]"):
     r = Runner([ANDAMENTO], reclaim="solta"); r.saida_show = lixo
     r = correr(r, ate_seg=3 * 3600)
     check(r.comentarios == [] and r.nomes().count("reclaim") <= ciw.RELEASE_FAILS_MAX, f"S7 bd show {lixo!r} depois do reclaim: sem comentário de saída, sem martelar o reclaim", str(r.chamadas))
+
+print("=== G: gate da ga-tnd1fg2 (tentativa 2) — o rc do reclaim nunca é descartado e a releitura exige a ausência das marcas do Pilot ===")
+
+
+def log_limpo():
+    (TMP / "log").write_text("")
+
+
+def log_texto():
+    return (TMP / "log").read_text()
+
+
+def avisos_de_soltura(r):
+    return [m for m in r.mails if "não consegui soltar" in m]
+
+
+# G1: o caso do revisor — o reclaim solta a bead e sai 1 «still present: pilot:dispatched,story:in-flight»
+log_limpo()
+r = correr(Runner([ANDAMENTO], reclaim="solta-marcada-rc1"), ate_seg=3 * 3600)
+check(r.comentarios == [], "G1 reclaim que solta e sai 1 com marcas: NENHUM «saiu do crew / Volta ao pool» na bead", str(r.comentarios))
+check("SOLTA ao pool" not in log_texto(), "G1 ...e o log não diz «SOLTA ao pool»")
+check("encalhada" in log_texto() and "still present: pilot:dispatched,story:in-flight" in log_texto(), "G1 o log diz o que houve e traz o stderr do reclaim", log_texto()[-400:])
+check(r.nomes().count("reclaim") == 2, "G1 uma segunda rodada do script (idempotente) e mais nada: não martela", str(r.nomes()))
+check(len(avisos_de_soltura(r)) == 1, "G1 mail ao Mayor UMA vez, já na 1ª falha", str(r.mails))
+b = r.beads["wa-uyrplx"]
+check(b["status"] == "open" and not b["assignee"], "G1 (a bead de fato saiu da crew: é por isso que o mail pede a mão)")
+
+# G2: a segunda rodada cura (falha transitória do bd): solta de verdade, com aviso no log e o comentário
+log_limpo()
+r = correr(Runner([ANDAMENTO], reclaim="solta-marcada-rc1-cura"), ate_seg=3 * 3600)
+check(len(r.comentarios) == 1 and r.nomes().count("reclaim") == 2 and avisos_de_soltura(r) == [], "G2 a 2ª rodada tira as marcas: solta, comentário, nenhum mail", str(r.chamadas))
+check("SOLTA ao pool" in log_texto() and "encalhada" not in log_texto(), "G2 o log diz SOLTA (o rc da rodada que confirmou é 0: nenhum aviso a carregar)")
+
+# G3: marcas com rc 0 (script que mente ou versão antiga): a releitura decide
+log_limpo()
+r = correr(Runner([ANDAMENTO], reclaim="solta-marcada-rc0"), ate_seg=3 * 3600)
+check(r.comentarios == [] and len(avisos_de_soltura(r)) == 1 and "encalhada" in log_texto(), "G3 rc 0 mas a bead leva as marcas do Pilot: encalhada, sem comentário, mail", str(r.mails))
+# ...e cada marca sozinha basta (as 4 do script)
+for marca_labels, marca_meta in ((["pilot:dispatched"], {}), (["pilot:dispatching"], {}), (["story:in-flight"], {}), ([], {"pilot.dispatched_at": "x"})):
+    log_limpo()
+    r = Runner([ANDAMENTO], reclaim="solta")
+    def _reclaim(bid, r=r, ml=marca_labels, mm=marca_meta):
+        r.beads[bid].update(status="open", assignee=None, labels=r.beads[bid]["labels"] + ml, metadata=dict(r.beads[bid]["metadata"], **mm))
+        return 0, "", ""
+    r._reclaim = _reclaim
+    r = correr(r, ate_seg=3 * 3600)
+    check(r.comentarios == [] and "encalhada" in log_texto(), f"G3 só {marca_labels or list(marca_meta)}: já basta para não ser «solta»", log_texto()[-200:])
+
+# G4: o reclaim estoura o prazo (rc None) depois de soltar com marcas
+log_limpo()
+r = correr(Runner([ANDAMENTO], reclaim="timeout-solta-marcada"), ate_seg=3 * 3600)
+check(r.comentarios == [] and "encalhada" in log_texto() and "não respondeu" in log_texto(), "G4 reclaim que estoura o prazo e deixa marcas: encalhada, o log diz «não respondeu»", log_texto()[-300:])
+check(len(avisos_de_soltura(r)) == 1, "G4 mail ao Mayor uma vez")
+
+# G5: reclaim que estoura o prazo sem mudar nada: «não sei», tenta de novo até o teto e avisa
+log_limpo()
+r = correr(Runner([ANDAMENTO], reclaim="timeout-noop"), ate_seg=3 * 3600)
+check(r.comentarios == [] and "SOLTA ao pool" not in log_texto() and r.nomes().count("reclaim") == ciw.RELEASE_FAILS_MAX, "G5 timeout sem mudança: sem comentário, tenta até o teto e para", str(r.nomes()))
+check(len(avisos_de_soltura(r)) == 1 and "nao-sei" in log_texto(), "G5 mail uma vez e o log chama de «nao-sei»")
+
+# G6: reclaim sai 1 sem mudar nada: o rc e o stderr vão ao log
+log_limpo()
+r = correr(Runner([ANDAMENTO], reclaim="rc1-noop"), ate_seg=3 * 3600)
+check(r.comentarios == [] and "pilot-manual-reclaim.sh saiu 1: pilot-manual-reclaim: boom" in log_texto(), "G6 rc 1 sem mudança: nada solto e o stderr está no log", log_texto()[-300:])
+
+# G7: o reclaim sai 1 mas a releitura mostra a bead solta E sem marcas (só o contador não confirmou): vale, com aviso
+log_limpo()
+r = correr(Runner([ANDAMENTO], reclaim="solta-limpa-rc1"), ate_seg=3 * 3600)
+check(len(r.comentarios) == 1 and "SOLTA ao pool" in log_texto() and "AVISO" in log_texto() and "saiu 1" in log_texto(), "G7 solta e sem marcas: vale, e o rc 1 do script fica dito no log", log_texto()[-300:])
+check(avisos_de_soltura(r) == [], "G7 sem mail (a bead está visível ao Pilot)")
+
+# G8: o comentário «saiu do crew» que falha vai ao log (a soltura vale)
+log_limpo()
+r = correr(Runner([ABERTA], falha_comment=True), ate_seg=3 * 3600)
+check(r.beads["wa-uyrplx"]["assignee"] is None and "NÃO foi gravado" in log_texto(), "G8 comentário que falha: a soltura vale e a falha está no log", log_texto()[-300:])
+
+# G9: nota com rc 5 («gravei, mas não sei se entrou») não é repetida às cegas
+log_limpo()
+r = correr(Runner([ABERTA], nota_rc=5), ate_seg=3 * 3600)
+check(r.nomes().count("nota") == 1 and "reclaim" not in r.nomes(), "G9 nota rc=5: UMA chamada só, nenhum reclaim", str(r.nomes()))
+check(len(avisos_de_soltura(r)) == 1 and "nota-incerta" in log_texto(), "G9 mail ao Mayor na hora")
+
+# G10: pilot:no-auto-dispatch CONTA para a ordem e NUNCA é solta
+r = correr(Runner([dict(ABERTA, labels=["exec:auto", "pilot:no-auto-dispatch"])]), ate_seg=3 * 3600)
+check(len(r.ordens()) >= 2 and r.chamadas == [] and r.comentarios == [], "G10 no-auto-dispatch: a crew recebe as ordens, nada é solto", f"ordens={len(r.ordens())} chamadas={r.chamadas} comentarios={r.comentarios}")
+check(not ciw.liberavel(dict(ABERTA, labels=["exec:auto", "pilot:no-auto-dispatch"])) and ciw.liberavel(ABERTA), "G10 liberavel() sozinha")
+
+# G11: P0 antes de P1 mesmo com a P1 primeiro na ordem das listas (in_progress antes de open)
+P1_ANDAMENTO = dict(ANDAMENTO, id="wa-p1", priority=1)
+P0_ABERTA = dict(ABERTA, id="wa-p0", priority=0)
+r = correr(Runner([P1_ANDAMENTO, P0_ABERTA], reclaim="noop"), ate_seg=3 * 3600)
+primeira = next((c for c in r.chamadas if c[0] == "nota"), None)
+check(primeira is not None and primeira[1] == "wa-p0", "G11 a primeira soltura é a P0, não a P1 que veio primeiro na lista", str(r.chamadas[:2]))
+
+# G12: o mail que falhou é repetido nas passadas seguintes até sair (uma vez só quando sai)
+log_limpo()
+r = correr(Runner([ANDAMENTO], reclaim="noop", mail_falhas=2), ate_seg=3 * 3600)
+check(len(avisos_de_soltura(r)) == 1 and sum("não consegui soltar" in a for a in r.mail_tent) == 3, "G12 mail que falha 2 vezes: tentado de novo e sai UMA vez (3 tentativas, 1 enviado)", f"mails={r.mails} tentativas={r.mail_tent}")
+check("tento de novo na próxima passada" in log_texto(), "G12 e o log disse que tentaria de novo")
+
+# G13: a releitura sem etiquetas não deixa afirmar que as marcas saíram
+log_limpo()
+r = Runner([ANDAMENTO], reclaim="solta")
+r.saida_show = json.dumps([{"id": "wa-uyrplx", "status": "open", "assignee": None}])
+r = correr(r, ate_seg=3 * 3600)
+check(r.comentarios == [] and "SOLTA ao pool" not in log_texto() and "etiquetas" in log_texto(), "G13 releitura sem etiquetas: não sei, sem comentário, sem SOLTA", log_texto()[-300:])
+
+# G14: o texto «a bead segue com a crew» só sai quando é verdade (não no «não sei» nem no «encalhada»)
+log_limpo()
+r = correr(Runner([ANDAMENTO], reclaim="timeout-noop"), ate_seg=3 * 3600)
+check("a bead segue com a crew" not in log_texto(), "G14 «nao-sei»: o log não afirma que a bead segue com a crew", log_texto()[-300:])
+log_limpo()
+r = correr(Runner([ANDAMENTO], reclaim="noop"), ate_seg=3 * 3600)
+check("a bead segue com a crew" in log_texto(), "G14 «nao-solta» (lease vivo): continua dizendo que segue com a crew")
 
 print(f"\n{ok} ok, {bad} FAIL")
 sys.exit(0 if bad == 0 else 1)

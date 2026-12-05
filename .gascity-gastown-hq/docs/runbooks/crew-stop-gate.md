@@ -10,7 +10,7 @@
 Hook `Stop` do Claude Code (`scripts/crew-stop-gate.py`). Quando uma sessão de crew (ou o Mayor) tenta encerrar o turno **tendo bead
 própria pendente**, o hook devolve `decision=block` com o id da bead e «continue ou declare a espera». Nasceu de 03/12: a oracle-wa
 encerrou o turno duas vezes prometendo trabalho («I'm working on it now under wa-uyrplx») e ficou parada 34 min e ~2 h. O vigia
-`crew-idle-wake` não pegou porque a bead era `open` P0 e ele só olhava `in_progress` (corrigido na ga-tnd1fg2: o vigia agora lê também `open` P0/P1 `exec:auto` com dono, respeita a espera declarada e, com 2 ordens sem efeito e 1 h ociosa, solta a P0/P1 ao pool com a nota de contexto; P2 fica com a crew); este hook age no instante da parada.
+`crew-idle-wake` não pegou porque a bead era `open` P0 e ele só olhava `in_progress` (corrigido na ga-tnd1fg2: o vigia agora lê também `open` P0/P1 `exec:auto` com dono, respeita a espera declarada e, com 2 ordens sem efeito e 1 h ociosa, solta a P0/P1 ao pool com a nota de contexto; P2 e a bead com `pilot:no-auto-dispatch` ficam com a crew. A soltura só vale pela RELEITURA: `open`, sem dono e sem as marcas do Pilot (`pilot:dispatched`, `pilot:dispatching`, `story:in-flight`, metadata `pilot.dispatched_at`) — o rc do `pilot-manual-reclaim.sh` é lido, e uma bead que saiu da crew mas ficou marcada (o Pilot não a vê) é «encalhada»: segunda rodada do script e, se continua, mail ao Mayor com o comando à mão); este hook age no instante da parada.
 
 ## Quando bloqueia
 Sessão **listada** em `.gc/crew-stop-gate.sessions` e com bead atribuída a ela (mesmo alias; `-gawispXXXX` e os 3 grafismos do Mayor contam
