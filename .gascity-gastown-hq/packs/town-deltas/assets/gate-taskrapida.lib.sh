@@ -10,7 +10,7 @@
 #     lockfiles and generated files do not count), are <= 200;
 #   * no file of the diff matches either risk list: the LIVE copy (.gc/gate-task-rapida-risco.txt, not in git) or the VERSIONED one
 #     (gate-task-rapida-risco.default.txt, read from beside this lib on every decision, ga-ufjvt2r). Sending messages, money, customer
-#     data, and the files that decide how the city runs (launchd jobs, hooks, prompts, configuration, destructive scripts);
+#     data, the files that decide how the city runs (launchd jobs, hooks, prompts, configuration, destructive scripts) and the lane's own files;
 #   * the switch file (.gc/gate-task-rapida.on) exists.
 # Everything else — a "no" AND a "could not tell" — leaves the run on the normal gate. Three states, and the last two are
 # one: the lane never turns an unreadable input into a grant.

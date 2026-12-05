@@ -104,3 +104,9 @@ deploy
 migra
 scripts/mini64/
 aposentar
+
+# --- the lane's own files (ga-ufjvt2r): what decides the lane, and what its reviewer is told, is judged by the normal gate, never by the lane it could loosen.
+# The lane reads the list beside the running lib (the merged tree, not the diff), so a diff that deletes these three lines is a diff of this file and is refused by them.
+gate-taskrapida
+gate-task-rapida-risco
+gate-review-task

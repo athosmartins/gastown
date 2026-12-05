@@ -248,7 +248,8 @@ printf 'envio\n' > "$T/live-thin.txt"   # a live copy that knows one word (envio
 mkbranch src/report/format.py:20; B=$BR
 decide "$B" "$(bj task)" GATE_TASKRAPIDA_RISK_FILE="$T/live-thin.txt"; expect "thin live copy + the shipped versioned list: an ordinary file keeps the lane" task-rapida granted
 case "$(field REASON)" in *"(1 live and "*versioned*) ok "  …the grant reason counts both lists (1 live pattern, then the versioned ones)" ;; *) bad "  …the grant reason should count the live and the versioned list, got '$(field REASON)'" ;; esac
-# one path per pattern of the versioned list, each caught by that pattern ALONE (what each pattern is for is written above it in the list)
+# one path per pattern of the versioned list, each caught by that pattern ALONE (what each pattern is for is written above it in the list). The last
+# three are the lane's own files: a diff that edits the list (or the lib, or the prompt its reviewer gets) must not be decided by the lane it would loosen
 VPATHS="
 .gascity-gastown-hq/packs/town-deltas/assets/rc-reconnect.plist scripts/launchd/plugin-sync-patrol.sh internal/templates/systemd/gastown-daemon.service
 .githooks/pre-push .gascity-gastown-hq/agents/dog-remote/prompt.template.md .gascity-gastown-hq/packs/town-deltas/template-fragments/town-deltas.template.md
@@ -259,6 +260,7 @@ VPATHS="
 .gascity-gastown-hq/packs/town-deltas/assets/scripts/orphan-sweep.sh .gascity-gastown-hq/packs/town-deltas/assets/scripts/nudge-pollers-prune.sh
 .gascity-gastown-hq/scripts/ga-d81-hotpath-restart.sh scripts/mini64/delta-corte.sh scripts/aposentar-servidor.sh scripts/purge_logs.sh scripts/migra_banco.py scripts/deploy_daemons.sh
 services/enrichment/cpf_status_monitor.py lib/validar_cnpj.py tools/wa_leitor_athos/agenda.js lib/ficha_donos.py scripts/ponte_cifrar.py lib/recarga_por_numero.py daemons/routes/lot_processos.py
+.gascity-gastown-hq/packs/town-deltas/assets/gate-taskrapida.lib.sh .gascity-gastown-hq/packs/town-deltas/assets/gate-task-rapida-risco.default.txt .gascity-gastown-hq/packs/town-deltas/assets/gate-review-task.lib.sh
 "
 nowhy=""
 for p in $VPATHS; do
