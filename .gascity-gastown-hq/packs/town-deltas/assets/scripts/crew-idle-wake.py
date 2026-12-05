@@ -22,14 +22,22 @@ O que conta como «parada» (todas, na mesma passada e na anterior):
   - a tela é IGUAL à da passada anterior há IDLE_MIN_SEC (padrão 600 s).
 
 O que conta como «trabalho pendente»: bead `in_progress` atribuída à sessão (assignee = alias, ou o nome tmux
-`<alias>-ga…`). NÃO conta: bead que espera outra pessoa ou o gate (`next-action:*`, `waiting-on:*`, `blocked*`,
-`gate:queued|reviewing|merging|passed`). `pilot:no-auto-dispatch` CONTA como pendente (é o caso do Peter).
+`<alias>-ga…`) e, desde a ga-tnd1fg2, bead `open` P0/P1 `exec:auto` atribuída a ela (o caso wa-uyrplx do oracle-wa, 03/12: P0 aberta, o vigia só olhava in_progress).
+Bead open P2+ não conta. NÃO conta: bead que espera outra pessoa ou o gate (`next-action:*`, `waiting-on:*`, `aguarda:*`, `blocked*`, `needs-human*`,
+`gate:queued|reviewing|merging|passed`) nem bead com ESPERA DECLARADA vigente (metadata `wait.until` no futuro + `wait.reason`, a mesma regra do crew-stop-gate).
+`pilot:no-auto-dispatch` CONTA como pendente (é o caso do Peter).
 
 O que faz: escreve a ordem no pane (`tmux send-keys -l` + Enter em outra chamada) — vira um turno de verdade. Conta as
 tentativas; 3 seguidas sem a bead andar (updated_at) → mail ao Mayor (uma vez por episódio) e para de insistir até ela
 andar. A tela não zera as tentativas: a própria ordem injetada muda a tela.
 
-Falhas (nunca injeta sob dúvida): `tmux` ou `bd` que não respondem → nenhuma injeção na passada, log «não sei»;
+Soltura (ga-tnd1fg2, decisão do Athos 03/12: crew ociosa fica aberta e NÃO puxa da fila; P0/P1 presa com crew parado vai ao pool após 1 h): com >= 2 ordens sem efeito, a crew ainda parada e o
+episódio ocioso há >= 1 h, UMA bead P0/P1 `exec:auto` da crew por passada: (1) a nota de contexto é gravada ANTES (crew-context-note.py; exit 0 = há nota, qualquer outro = NÃO solta);
+(2) pilot-manual-reclaim.sh (nunca `bd reclaim` cru); (3) relê a bead: só conta como solta se está `open` e sem dono — bead `open` que ainda é da crew perde o dono por
+`bd update --assignee "" --if-assignee <dono>`; (4) comentário «saiu do crew X por ociosidade». P2 fica com a crew. Soltura que não confirma: tenta de novo na passada seguinte e,
+na 2ª falha, mail ao Mayor (uma vez).
+
+Falhas (nunca injeta nem solta sob dúvida): `tmux` ou `bd` que não respondem → nenhuma injeção na passada, log «não sei»; com store ilegível ou tela que não se leu NADA é solto;
 5 passadas seguidas sem conseguir ler → mail ao Mayor (o vigia está cego). Store de beads ilegível (com outro legível) →
 as sessões com bead nele não recebem ordem nesta passada e o estado do episódio delas (tentativas, avisado) fica como estava.
 
@@ -44,7 +52,7 @@ import re
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 CITY = Path(os.environ.get("GC_CITY_PATH", "/Users/athos/gt/.gascity-gastown-hq"))
@@ -59,8 +67,16 @@ BLIND_ALARM_PASSES = 5
 # gate ga-d0n3664: lista POSITIVA — o vigia só digita no pane do Mayor e das crews nomeadas de load_crews() (a regra da
 # camada 1). Pool, dog, reviewer ou sessão de nome que ninguém cadastrou: fora, e contada na linha final da passada.
 AGENTS_DIR = Path(os.environ.get("CREW_IDLE_WAKE_AGENTS", CITY / "agents"))
-NAO_PENDENTE_PREFIXOS = ("next-action:", "waiting-on:", "blocked")
-NAO_PENDENTE_EXATOS = {"gate:queued", "gate:reviewing", "gate:merging", "gate:passed"}
+NAO_PENDENTE_PREFIXOS = ("next-action:", "waiting-on:", "aguarda:", "blocked")
+NAO_PENDENTE_EXATOS = {"gate:queued", "gate:reviewing", "gate:merging", "gate:passed", "needs-human", "story:needs-human", "needs-human-decision", "story:needs-approval"}
+# ga-tnd1fg2: soltura de P0/P1 presa com crew parado. 2 ordens sem efeito E o episódio ocioso há 1 h (decisão do Athos 03/12)
+RELEASE_MIN_KICKS = int(os.environ.get("CREW_IDLE_WAKE_RELEASE_KICKS", "2"))
+RELEASE_AFTER_SEC = int(os.environ.get("CREW_IDLE_WAKE_RELEASE_SEC", "3600"))
+RELEASE_FAILS_MAX = 2     # soltura que não confirma 2 passadas seguidas: mail ao Mayor (uma vez) e a bead segue com a crew
+NOTE_TIMEOUT = int(os.environ.get("CREW_IDLE_WAKE_NOTE_TIMEOUT", "900"))   # crew-context-note espera a crew até 300 s e o resumo até 120 s
+_ASSETS = Path(__file__).resolve().parent.parent
+NOTE_SCRIPT = os.environ.get("CREW_IDLE_WAKE_NOTE_SCRIPT") or str(_ASSETS / "scripts" / "crew-context-note.py")
+RECLAIM_SCRIPT = os.environ.get("CREW_IDLE_WAKE_RECLAIM_SCRIPT") or str(_ASSETS / "pilot-manual-reclaim.sh")
 # toda sessão do gc (Mayor e crews) vive no servidor tmux da cidade, não no padrão (gate ga-lw03yn6): sob o launchd não há $TMUX
 TMUX = [os.environ.get("CREW_IDLE_WAKE_TMUX") or "tmux", "-L", os.environ.get("CREW_IDLE_WAKE_TMUX_SOCKET") or "gascity"]
 # leitura da tela = a MESMA da camada 1 (boot-first-turn.py, ga-esorlre.13), que veio do nightly-session-compact.py
@@ -119,6 +135,34 @@ def beads_em_andamento(store, run=rodar):
     return dados if isinstance(dados, list) else None
 
 
+def beads_abertas(store, run=rodar):
+    """Beads OPEN P0/P1 exec:auto COM DONO do store (ga-tnd1fg2). vazio → []; falhou/ilegível → None (mesma regra de beads_em_andamento: o store fica «ilegível» nesta passada).
+    O filtro do bd é só para não trazer a fila inteira; o filtro que vale é o daqui (status, prioridade e dono relidos de cada bead)."""
+    rc, out, _ = run(["bd", "-C", store, "list", "--status", "open", "--label", "exec:auto", "--priority-max", "1", "--limit", "0", "--json"], timeout=60)
+    if rc != 0 or not (out or "").strip():
+        return None          # stdout VAZIO com rc 0 é «não sei» (o bd imprime «[]» quando não há bead)
+    try:
+        dados = json.loads(out)   # third-state-waiver: JSON corrompido, stdout vazio e rc≠0 cobertos nos casos S4 e S7 de crew-idle-wake-release.selftest.py (o check não lê selftest .py)
+    except ValueError:
+        return None
+    if not isinstance(dados, list):
+        return None
+    return [b for b in dados if isinstance(b, dict) and b.get("status") == "open" and str(b.get("assignee") or "").strip() and liberavel(b)]
+
+
+def ler_bead(store, bead_id, run=rodar):
+    """A bead relida do store. falhou/ilegível/vazia → None («não sei»: quem chama NÃO conta a soltura como feita)."""
+    rc, out, _ = run(["bd", "-C", store, "show", bead_id, "--json"], timeout=60)
+    if rc != 0 or not (out or "").strip():
+        return None
+    try:
+        d = json.loads(out)   # third-state-waiver: show falho/vazio/corrompido coberto nos casos S3 e S7 de crew-idle-wake-release.selftest.py (o check não lê selftest .py)
+    except ValueError:
+        return None
+    d = d[0] if isinstance(d, list) and d else d
+    return d if isinstance(d, dict) else None
+
+
 def tela(sess, run=rodar):
     """As últimas 40 linhas do pane. vazio → "" (pane sem texto); falhou → None."""
     rc, out, _ = run([*TMUX, "capture-pane", "-p", "-t", sess, "-S", "-40"], timeout=15)
@@ -170,11 +214,52 @@ def e_vigiada(nome: str, crews) -> bool:
     return nome in MAYORS or re.sub(r"-gawisp[a-z0-9]+$", "", nome) in (crews or ())
 
 
-def pendente(bead: dict) -> bool:
+def _ate(valor):
+    """wait.until → epoch (float) ou None se ilegível. ISO-8601 (sem fuso = UTC) ou epoch em segundos: a mesma leitura do crew-stop-gate."""
+    t = str(valor).strip()
+    if re.fullmatch(r"\d{9,11}(\.\d+)?", t):
+        return float(t)
+    try:
+        d = datetime.fromisoformat(t.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def espera_declarada(bead: dict, agora: float) -> bool:
+    """Espera declarada VIGENTE = wait.until no futuro + wait.reason não vazio (a regra do crew-stop-gate). Sem as duas, ilegível ou vencida → False: a crew não ganha escudo por um
+    campo torto, e a ordem volta a valer quando a espera vence."""
+    meta = bead.get("metadata") if isinstance(bead.get("metadata"), dict) else {}
+    ate, motivo = meta.get("wait.until"), meta.get("wait.reason")
+    if ate in (None, "") or not str(motivo or "").strip():
+        return False
+    t = _ate(ate)
+    return t is not None and t > agora
+
+
+def prioridade_p01(bead: dict) -> bool:
+    """P0/P1. prioridade ausente ou que não é inteiro → False («não sei» nunca vira P0/P1)."""
+    p = bead.get("priority")
+    return isinstance(p, int) and not isinstance(p, bool) and p <= 1
+
+
+def pendente(bead: dict, agora=None) -> bool:
     labels = set(bead.get("labels") or [])
     if labels & NAO_PENDENTE_EXATOS:
         return False
-    return not any(l.startswith(NAO_PENDENTE_PREFIXOS) for l in labels)
+    if any(l.startswith(NAO_PENDENTE_PREFIXOS) for l in labels):
+        return False
+    if espera_declarada(bead, agora if agora is not None else time.time()):
+        return False
+    if bead.get("status") == "open":
+        # bead aberta só conta se for P0/P1 exec:auto (o resto da fila aberta com dono não é «trabalho em andamento» da crew)
+        return prioridade_p01(bead) and "exec:auto" in labels
+    return True
+
+
+def liberavel(bead: dict) -> bool:
+    """Só P0/P1 exec:auto vai ao pool (o pool só pega o que é exec:auto; P2 fica com a crew)."""
+    return prioridade_p01(bead) and "exec:auto" in set(bead.get("labels") or [])
 
 
 def estado_da_tela(texto: str) -> str:
@@ -253,6 +338,36 @@ def injetar(sess: str, texto: str, dry: bool, run=rodar) -> bool:
     return rc2 == 0
 
 
+def soltar(sess: str, bead: dict, store: str, ordens: int, parado_min: int, dry: bool, run=rodar):
+    """Solta UMA bead P0/P1 de uma crew parada (ga-tnd1fg2). Devolve ("solta"|"nao-solta"|"nao-sei"|"dry", motivo). Nada se solta sem a nota de contexto gravada ANTES, e só vale
+    como solta o que a RELEITURA da bead mostra (open e sem dono): o rc do reclaim não decide nada."""
+    bid = bead["id"]
+    if dry:
+        log(f"DRY-RUN soltaria {bid} de {sess} (nota de contexto + reclaim)")
+        return "dry", ""
+    rc, _, _ = run([sys.executable or "python3", NOTE_SCRIPT, bid, sess, "--store", store], timeout=NOTE_TIMEOUT)
+    if rc != 0:
+        # exit 0 = HÁ nota; 3 = nada gravado; 4 = outra execução ainda monta; 5 = não sei se gravou; None = não respondeu: em todos o estado inerte é NÃO soltar
+        return "nao-solta", f"a nota de contexto não está gravada (crew-context-note rc={rc})"
+    run(["bash", RECLAIM_SCRIPT, bid, store], timeout=120)
+    depois = ler_bead(store, bid, run)
+    if depois is None:
+        return "nao-sei", "não consegui reler a bead depois do reclaim"
+    dono = str(depois.get("assignee") or "").strip()
+    if depois.get("status") == "open" and dono and dono_da_sessao(sess, dono):
+        # a bead open atribuída à crew não tem lease para reclamar: o reclaim canônico não tira o dono dela. Só tira se o dono ainda é o que lemos (--if-assignee)
+        run(["bd", "-C", store, "update", bid, "--assignee", "", "--if-assignee", dono], timeout=60)
+        depois = ler_bead(store, bid, run)
+        if depois is None:
+            return "nao-sei", "não consegui reler a bead depois de tirar o dono"
+        dono = str(depois.get("assignee") or "").strip()
+    if depois.get("status") != "open" or dono:
+        return "nao-solta", f"depois do reclaim a bead está status={depois.get('status')!r} dono={dono!r}"
+    run(["bd", "-C", store, "comment", bid,
+         f"saiu do crew {sess} por ociosidade: {ordens} ordem(ns) sem efeito, parada há ~{parado_min} min; nota de contexto gravada ([contexto-de-saida]). Volta ao pool."], timeout=60)
+    return "solta", ""
+
+
 # ───────────────────────────── passada ─────────────────────────────
 
 def passada(dry: bool = False, run=rodar, agora=None) -> int:
@@ -261,6 +376,7 @@ def passada(dry: bool = False, run=rodar, agora=None) -> int:
     sess_list = sessoes_tmux(run)
     # gate ga-vww9tud: store configurado que sumiu não é descartado em silêncio — `bd -C` num caminho ausente sai rc≠0 → None → «ilegível»
     lidos = {s: beads_em_andamento(s, run) for s in STORES}
+    abertas = {s: beads_abertas(s, run) for s in STORES}   # ga-tnd1fg2: open P0/P1 exec:auto com dono
     crews = load_crews()
     if crews is None:
         log(f"NÃO SEI quais sessões são crews: {AGENTS_DIR} ilegível — nesta passada só o Mayor está no escopo")
@@ -273,23 +389,31 @@ def passada(dry: bool = False, run=rodar, agora=None) -> int:
                 gravar_estado("_cego", {"passadas": n, "avisado": True})
         return 0
     gravar_estado("_cego", {"passadas": 0, "avisado": False})
-    beads = [b for v in lidos.values() if v for b in v]
-    ilegiveis = [st for st, v in lidos.items() if v is None]
-    for store, v in lidos.items():
-        if v is None:
-            log(f"store ilegível nesta passada: {store} — sessões com bead nele ficam sem ordem nesta passada")
+    andamento = [b for v in lidos.values() if v for b in v]
+    beads, vistos, loja_da_bead = [], set(), {}
+    for store in STORES:
+        for b in (lidos[store] or []) + (abertas[store] or []):
+            if isinstance(b, dict) and b.get("id") not in vistos:
+                vistos.add(b.get("id"))
+                beads.append(b)
+                loja_da_bead[b.get("id")] = store
+    # store com QUALQUER das duas leituras falha é ilegível: «sem trabalho» pode ser só a bead que não veio, e nada é solto com leitura parcial
+    ilegiveis = [st for st in STORES if lidos[st] is None or abertas[st] is None]
+    for store in ilegiveis:
+        log(f"store ilegível nesta passada: {store} — sessões com bead nele ficam sem ordem nesta passada")
     # gate ga-r62eowk: bead em andamento cujo dono não casa sessão viva nenhuma é «não sei de quem é» — contada e nomeada no log,
     # nunca misturada em silêncio às casadas
-    orfas = [b.get("id") for b in beads if (b.get("assignee") or "").strip() and not any(dono_da_sessao(x, b.get("assignee")) for x in sess_list)]
+    orfas = [b.get("id") for b in andamento if (b.get("assignee") or "").strip() and not any(dono_da_sessao(x, b.get("assignee")) for x in sess_list)]
     if orfas:
         log(f"{len(orfas)} bead(s) em andamento sem sessão viva do dono: {', '.join(map(str, orfas[:8]))}{' …' if len(orfas) > 8 else ''}")
     injetadas = 0
+    soltas = 0
     fora = [x for x in sess_list if not e_vigiada(x, crews)]
     for sess in sess_list:
         if not e_vigiada(sess, crews):
             continue
         minhas = [b for b in beads if dono_da_sessao(sess, b.get("assignee", ""))]
-        trabalho = [b["id"] for b in minhas if pendente(b)]
+        trabalho = [b["id"] for b in minhas if pendente(b, agora)]
         st = ler_estado(sess)
         if not trabalho:
             # gate ga-c2ci9f8: com algum store ilegível, «sem trabalho» pode ser só a bead que não veio — o estado do episódio
@@ -329,6 +453,31 @@ def passada(dry: bool = False, run=rodar, agora=None) -> int:
         parado = agora - st.get("desde", agora)
         if parado < IDLE_MIN_SEC:
             continue
+        # ga-tnd1fg2: o relógio do EPISÓDIO ocioso nasce quando a crew passa do limite de ociosidade pela 1ª vez (a tela muda com cada ordem e zera o `desde`, o episódio não)
+        st.setdefault("ini_ocioso", agora - parado)
+        if st.get("tentativas", 0) >= RELEASE_MIN_KICKS and agora - st["ini_ocioso"] >= RELEASE_AFTER_SEC:
+            candidatas = [b for b in minhas if b["id"] in trabalho and liberavel(b) and st.get("solt_falhas", {}).get(b["id"], 0) < RELEASE_FAILS_MAX]
+            if candidatas and not ilegiveis and not soltas:
+                alvo = candidatas[0]
+                est, why = soltar(sess, alvo, loja_da_bead.get(alvo["id"], STORES[0]), st.get("tentativas", 0), int((agora - st["ini_ocioso"]) // 60), dry, run)
+                if est == "solta":
+                    soltas += 1
+                    log(f"{sess}: {alvo['id']} (P{alvo.get('priority')}) SOLTA ao pool: {st.get('tentativas', 0)} ordem(ns) sem efeito, ociosa há {int((agora - st['ini_ocioso']) // 60)} min; nota de contexto gravada antes")
+                    gravar_estado(sess, st)
+                    continue
+                if est == "dry":
+                    continue
+                falhas = dict(st.get("solt_falhas", {}))
+                falhas[alvo["id"]] = falhas.get(alvo["id"], 0) + 1
+                st["solt_falhas"] = falhas
+                log(f"{sess}: {alvo['id']} NÃO solta ({est}: {why}) — falha {falhas[alvo['id']]}/{RELEASE_FAILS_MAX}, a bead segue com a crew")
+                if falhas[alvo["id"]] >= RELEASE_FAILS_MAX and not st.get("solt_avisado") and mail_mayor(
+                        f"crew-idle-wake: não consegui soltar {alvo['id']} de {sess}",
+                        f"{alvo['id']} (P{alvo.get('priority')}, exec:auto) está presa com {sess}, parada há {int((agora - st['ini_ocioso']) // 60)} min depois de {st.get('tentativas', 0)} ordens, "
+                        f"e a soltura ao pool não confirmou ({est}: {why}). A bead segue com a crew; decida: soltar à mão (pilot-manual-reclaim.sh) ou acordar a crew.", dry, run):
+                    st["solt_avisado"] = True
+                gravar_estado(sess, st)
+                continue
         if st.get("tentativas", 0) >= MAX_KICKS:
             if not st.get("avisado") and mail_mayor(
                     f"crew {sess} não reage ao vigia (ga-esorlre.14)",
@@ -349,8 +498,8 @@ def passada(dry: bool = False, run=rodar, agora=None) -> int:
         log(f"{sess}: parada {int(parado // 60)} min com {', '.join(trabalho)} → ordem no pane "
             f"(tentativa {st['tentativas']}/{MAX_KICKS}{', dry-run' if dry else ''})")
         injetadas += 1
-    log(f"passada ok: {len(sess_list)} sessão(ões), {len(fora)} fora do escopo, {len(beads)} bead(s) em andamento, "
-        f"{injetadas} ordem(ns)")
+    log(f"passada ok: {len(sess_list)} sessão(ões), {len(fora)} fora do escopo, {len(andamento)} bead(s) em andamento, "
+        f"{len(beads) - len(andamento)} aberta(s) P0/P1 com dono, {injetadas} ordem(ns), {soltas} solta(s)")
     return injetadas
 
 
