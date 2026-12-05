@@ -12,6 +12,9 @@ O que prova (runner falso: sem tmux, sem bd, sem relógio; o bd falso guarda o e
   G  gate da ga-tnd1fg2 (tentativa 2): o rc do pilot-manual-reclaim.sh nunca é descartado e a releitura exige a ausência das marcas do Pilot — reclaim que solta a bead e sai 1 com marcas = «encalhada»
      (sem «Volta ao pool», mail na hora, segunda rodada que cura); reclaim que estoura o prazo; marcas com rc 0; rc 1 sem mudar nada; comentário que falha vai ao log; nota rc 5 não é repetida;
      `pilot:no-auto-dispatch` nunca é solta; P0 antes de P1; mail que falhou é repetido; releitura sem etiquetas = não sei.
+  H  gate da ga-tnd1fg2 (tentativa 3): a lista de retenção é a do PILOT (um teste por rótulo, bead open E in_progress; e a guarda que compara com o texto do pilot-dispatcher.sh); o Mayor nunca é esvaziado; a bead é
+     RELIDA depois da nota e antes do reclaim (mudou = «adiada», nada tocado, sem mail); retenção que aparece depois do reclaim = «retida»; «contexto NÃO extraído» dito no log e no comentário; depois de uma soltura
+     a passada para (as beads lidas no começo estão defasadas).
 
 Uso: python3 crew-idle-wake-release.selftest.py   (exit 0 = passou)
 """
@@ -60,7 +63,8 @@ def check(cond, nome, extra=""):
 
 
 class Runner:
-    def __init__(self, beads, nota_rc=0, reclaim="solta", falha_abertas=False, falha_andamento=False, falha_show=False, tela_ok=True, falha_comment=False, sessoes=None, mail_falhas=0):
+    def __init__(self, beads, nota_rc=0, reclaim="solta", falha_abertas=False, falha_andamento=False, falha_show=False, tela_ok=True, falha_comment=False, sessoes=None, mail_falhas=0,
+                 nota_stdout="{}", nota_efeito=None):
         self.sessoes = sessoes or [SESS]
         self.tela = OCIOSA
         self.beads = {b["id"]: dict(b) for b in beads}
@@ -69,6 +73,7 @@ class Runner:
         self.enviados, self.mails, self.chamadas, self.comentarios = [], [], [], []
         self.saida_abertas = self.saida_show = None   # texto cru que o bd devolve (rc 0) em vez do JSON: vazio, corrompido, que não é lista
         self.mail_falhas, self.mail_tentativas, self.mail_tent = mail_falhas, 0, []
+        self.nota_stdout, self.nota_efeito, self.envios_para = nota_stdout, nota_efeito, []
 
     def ordens(self):
         return [t for t in self.enviados if t != "Enter"]
@@ -81,6 +86,7 @@ class Runner:
             if sub == "capture-pane":
                 return (0, self.tela, "") if self.tela_ok else (1, "", "no pane")
             if sub == "send-keys":
+                self.envios_para.append(cmd[5])
                 self.enviados.append(cmd[-1])
                 return 0, "", ""
         if cmd[0] == "bd":
@@ -113,7 +119,9 @@ class Runner:
                 return 0, "", ""
         if len(cmd) > 1 and str(cmd[1]).endswith("crew-context-note.py"):
             self.chamadas.append(("nota", cmd[2], cmd[3]))
-            return self.nota_rc, "{}", ""
+            if self.nota_efeito:
+                self.nota_efeito(self)         # a nota acorda a crew: ela pode mexer na bead ENQUANTO a nota é montada
+            return self.nota_rc, self.nota_stdout, ""
         if cmd[0] == "bash" and str(cmd[1]).endswith("pilot-manual-reclaim.sh"):
             self.chamadas.append(("reclaim", cmd[2]))
             return self._reclaim(cmd[2])
@@ -155,6 +163,8 @@ class Runner:
             return None, "", ""
         elif modo == "rc1-noop":
             return 1, "", "pilot-manual-reclaim: boom"
+        elif modo == "solta-com-retencao":
+            b.update(status="open", assignee=None, labels=list(b.get("labels") or []) + ["gate:needs-human"])
         elif modo == "solta-limpa-rc1":
             b.update(status="open", assignee=None)
             return 1, "", "pilot-manual-reclaim: %s reclaimed but could NOT confirm pilot:reclaim-count:1 was set" % bid
@@ -470,7 +480,9 @@ log_limpo()
 r = Runner([ANDAMENTO], reclaim="solta")
 r.saida_show = json.dumps([{"id": "wa-uyrplx", "status": "open", "assignee": None}])
 r = correr(r, ate_seg=3 * 3600)
-check(r.comentarios == [] and "SOLTA ao pool" not in log_texto() and "etiquetas" in log_texto(), "G13 releitura sem etiquetas: não sei, sem comentário, sem SOLTA", log_texto()[-300:])
+check(r.comentarios == [] and "SOLTA ao pool" not in log_texto() and ("etiquetas" in log_texto() or "depois da nota" in log_texto()), "G13 releitura sem etiquetas: não sei, sem comentário, sem SOLTA", log_texto()[-300:])
+check("reclaim" not in r.nomes(), "G13 ...e o reclaim NÃO é chamado com as etiquetas ilegíveis (a releitura depois da nota é antes do reclaim)", str(r.nomes()))
+check("nao-sei" in log_texto() and "ADIADA" not in log_texto(), "G13 ...e o log diz «nao-sei» (releitura ilegível), NÃO «ADIADA» (a bead mudou): são estados diferentes", log_texto()[-250:])
 
 # G14: o texto «a bead segue com a crew» só sai quando é verdade (não no «não sei» nem no «encalhada»)
 log_limpo()
@@ -479,6 +491,87 @@ check("a bead segue com a crew" not in log_texto(), "G14 «nao-sei»: o log não
 log_limpo()
 r = correr(Runner([ANDAMENTO], reclaim="noop"), ate_seg=3 * 3600)
 check("a bead segue com a crew" in log_texto(), "G14 «nao-solta» (lease vivo): continua dizendo que segue com a crew")
+
+print("=== H: gate da ga-tnd1fg2 (tentativa 3) — a lista de retenção é a do Pilot, o Mayor fica, a bead é relida depois da nota ===")
+RETENCAO = ["gate:needs-human", "gate:needs-human:technical", "needs-human", "needs-human-decision", "needs-human-xyz", "story:needs-human", "story:needs-approval", "needs:engine-window"]
+NAO_DESPACHAR = ["pilot:no-auto-dispatch", "no-auto-dispatch"]
+for rot in RETENCAO:
+    for base in (ABERTA, ANDAMENTO):
+        r = correr(Runner([dict(base, labels=["exec:auto", rot])]), ate_seg=4 * 3600)
+        check(r.chamadas == [] and r.comentarios == [] and r.ordens() == [], f"H1 {rot} ({base['status']}): retenção humana não é trabalho pendente e NUNCA é solta (nem nota, nem reclaim, nem ordem)", str(r.chamadas))
+for rot in NAO_DESPACHAR:
+    for base in (ABERTA, ANDAMENTO):
+        r = correr(Runner([dict(base, labels=["exec:auto", rot])]), ate_seg=4 * 3600)
+        check(len(r.ordens()) >= 2 and r.chamadas == [] and r.comentarios == [], f"H1 {rot} ({base['status']}): a crew recebe as ordens e a bead NUNCA é solta", f"ordens={len(r.ordens())} {r.chamadas}")
+for rot in RETENCAO + NAO_DESPACHAR:
+    check(not ciw.liberavel(dict(ABERTA, labels=["exec:auto", rot])), f"H1 liberavel() recusa {rot}")
+
+# H2: a guarda das «duas listas»: todo rótulo que o Pilot trata como «não despache» (pilot-dispatcher.sh) está classificado aqui
+pilot_txt = (AQUI.parent / "pilot-dispatcher.sh").read_text(encoding="utf-8") if (AQUI.parent / "pilot-dispatcher.sh").exists() else ""
+check(bool(pilot_txt), "H2 o pilot-dispatcher.sh está ao lado do vigia (a guarda das duas listas precisa dele)")
+i0 = pilot_txt.find('. == "pilot:no-auto-dispatch"')
+bloco = pilot_txt[i0 - 200:i0 + 1200] if i0 >= 0 else ""
+exatos = re.findall(r'\. == "([^"]+)"', bloco)
+prefixos = re.findall(r'startswith\("([^"]+)"\)', bloco)
+excl = set(re.findall(r'--exclude-label "(needs:engine-window)"', pilot_txt))
+check(len(exatos) >= 4 and len(prefixos) >= 2 and "needs:engine-window" in excl, "H2 a guarda leu a lista do Pilot (exatos, prefixos e needs:engine-window)", f"{exatos} {prefixos} {excl}")
+for rot in exatos + sorted(excl):
+    check(bool(ciw.veta_soltura([rot])), f"H2 o rótulo do Pilot «{rot}» está na lista de veto deste vigia")
+for pre in prefixos:
+    check(bool(ciw.veta_soltura([pre + ":variante"])), f"H2 o prefixo do Pilot «{pre}» vale aqui também")
+
+# H3: o Mayor segue recebendo as ordens e NUNCA é esvaziado
+MAYOR_SESS = "gastown__mayor"
+r = correr(Runner([dict(ABERTA, assignee="mayor", id="wa-do-mayor")], sessoes=[MAYOR_SESS]), ate_seg=4 * 3600)
+check(len(r.ordens()) >= 2 and r.chamadas == [] and r.comentarios == [], "H3 bead P0 do Mayor: recebe as ordens de sempre e NÃO é solta", f"ordens={len(r.ordens())} {r.chamadas}")
+
+
+# H4: a nota acordou a crew e a bead mudou antes do reclaim: «adiada», nada tocado, sem mail, sem contar falha
+def _espera(r):
+    r.beads["wa-uyrplx"]["metadata"] = {"wait.until": "2099-01-01T00:00:00Z", "wait.reason": "gate do ga-zzz"}
+def _next_action(r):
+    r.beads["wa-uyrplx"]["labels"] = ["exec:auto", "next-action:athos"]
+def _humano(r):
+    r.beads["wa-uyrplx"]["labels"] = ["exec:auto", "gate:needs-human"]
+def _outro_dono(r):
+    r.beads["wa-uyrplx"]["assignee"] = "outra-crew"
+def _fechou(r):
+    r.beads["wa-uyrplx"]["status"] = "closed"
+for nome, efeito in (("espera declarada", _espera), ("next-action", _next_action), ("retenção humana", _humano), ("outro dono", _outro_dono), ("status mudou", _fechou)):
+    for base in (ABERTA, ANDAMENTO):
+        log_limpo()
+        r = correr(Runner([base], nota_efeito=efeito), ate_seg=4 * 3600)
+        check(r.nomes().count("nota") == 1 and "reclaim" not in r.nomes() and "update" not in r.nomes() and r.comentarios == [], f"H4 {nome} ({base['status']}) durante a nota: UMA nota, nenhum reclaim, nenhum update, nenhum comentário", str(r.chamadas))
+        check("ADIADA" in log_texto() and "SOLTA ao pool" not in log_texto() and avisos_de_soltura(r) == [], f"H4 {nome} ({base['status']}): o log diz ADIADA e não há mail nem «SOLTA»", log_texto()[-250:])
+
+# H5: a retenção aparece DEPOIS do reclaim (a releitura de soltar() olha os rótulos de retenção, não só as marcas do Pilot)
+log_limpo()
+r = correr(Runner([ANDAMENTO], reclaim="solta-com-retencao"), ate_seg=4 * 3600)
+check(r.comentarios == [] and "SOLTA ao pool" not in log_texto() and "retida" in log_texto() and len(avisos_de_soltura(r)) == 1, "H5 bead que sai da crew já com gate:needs-human: «retida», sem «Volta ao pool», mail ao Mayor uma vez", log_texto()[-300:])
+check(r.nomes().count("reclaim") == 1, "H5 sem martelar o reclaim")
+
+# H6: o rc 0 da nota inclui o caminho «nao-extraido»: o log e o comentário dizem a verdade
+for stdout, quer, nao_quer in (('{"caminho":"nao-extraido","gravado":true}', "NÃO extraído", "gravada pela crew"), ('{"caminho":"crew","gravado":true}', "gravada pela crew", "NÃO extraído"),
+                               ("lixo que não é JSON", "nota de contexto pedida (rc 0)", "NÃO extraído"), ("{}", "nota de contexto pedida (rc 0)", "NÃO extraído")):
+    log_limpo()
+    r = correr(Runner([ABERTA], nota_stdout=stdout), ate_seg=4 * 3600)
+    coment = r.comentarios[0][1] if r.comentarios else ""
+    check(quer in coment and nao_quer not in coment, f"H6 nota {stdout[:32]!r}: o comentário diz «{quer}»", coment[:200])
+    check(quer in log_texto() or quer == "gravada pela crew" or quer == "nota de contexto pedida (rc 0)", f"H6 nota {stdout[:32]!r}: o log não afirma «gravada» quando o contexto não foi extraído")
+check("gravada antes" not in log_texto(), "H6 o log não repete «nota de contexto gravada antes» (a frase prometia mais do que o rc 0 diz)")
+
+# H7: depois de uma soltura a passada PARA: a crew seguinte não recebe ordem com a bead lida antes da nota (que levou minutos)
+log_limpo()
+limpa()
+r = Runner([dict(ABERTA, id="wa-do-oracle", assignee="oracle-wa"), dict(ANDAMENTO, id="wa-do-peter", assignee="peter-wa", priority=2)], reclaim="noop", sessoes=[SESS, SESS2])
+sig = ciw.assinatura(OCIOSA)
+PROG = "2026-12-03T10:00:00Z"        # o updated_at das duas beads (o `prog` do episódio: igual = a bead não andou)
+ciw.gravar_estado(SESS, {"prog": PROG, "parcial": False, "avisado": False, "sig": sig, "desde": T0 - 4000, "tentativas": 2, "ocioso_acum": 3700, "ult_obs": T0 - 120, "ult_estado": "ociosa", "ult_ordem": T0 - 3000})
+ciw.gravar_estado(SESS2, {"prog": PROG, "parcial": False, "avisado": False, "sig": sig, "desde": T0 - 700, "tentativas": 0, "ocioso_acum": 0, "ult_obs": T0 - 120, "ult_estado": "ociosa"})
+ciw.passada(run=r, agora=T0)
+check("nota" in r.nomes() and SESS2 not in r.envios_para, "H7 a passada em que a nota foi pedida para a 1ª crew não manda ordem à 2ª (as leituras do começo estão defasadas)", f"{r.nomes()} {r.envios_para}")
+ciw.passada(run=r, agora=T0 + PASSO)
+check(SESS2 in r.envios_para, "H7 ...e a 2ª crew recebe a ordem na passada seguinte", str(r.envios_para))
 
 print(f"\n{ok} ok, {bad} FAIL")
 sys.exit(0 if bad == 0 else 1)
