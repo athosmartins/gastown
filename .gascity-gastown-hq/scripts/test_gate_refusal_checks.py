@@ -208,7 +208,7 @@ class Registry(T):
         self.assertTrue(os.path.isfile(os.path.join(HERE, "..", "packs", "town-deltas", "assets", "third-state-reads-check.py")), "the seed row points at a check that must exist")
 
     def test_the_versioned_registry_covers_wrong_scope_so_the_refusals_that_opened_ga_11sga1n_open_nothing(self):
-        # ga-11sga1n: wrong-scope was measured (28 refusals, four mechanisms, no static rule without false refusals) and the registry decides it; without its row these 6 refusals open a bead again
+        # ga-11sga1n / ga-l0gc8p9: wrong-scope was measured (28 refusals, four mechanisms) and the registry decides it. Here the bead store is EMPTY, so without the row the cycle opens a bead; in production the bead of ga-11sga1n already carries the class label and the cycle answers ja-aberta, so the row's real job is the daily «FECHADA sem linha no registro» warning and keeping the decision if the label goes
         # vazio → o registro real sem a linha da classe: o ciclo abre a bead e o teste cai; falhou/ilegível → copyfile levanta e o teste cai
         shutil.copyfile(os.path.join(HERE, "gate-refusal-checks.registry.tsv"), self.reg)
         self.refuse("wrong-scope", 6)

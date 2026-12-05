@@ -1,0 +1,32 @@
+# Testes existentes afetados pelo diff (guard, passo 5b-pre2b) · runbook
+
+## Contents
+
+• O que faz · Como escolhe os testes · Como decide · Braço A/B e chaves · Como ler o registro · O que NÃO faz
+
+Ga-l0gc8p9 (auto-melhoria .2, classe `wrong-scope`). Das 28 recusas `wrong-scope` entre os 200 gate-runs reprovados mais recentes (28/11 a 05/12), **11 (39%)** eram um teste que já existia e que o diff deixava vermelho; o revisor o achava rodando o teste na mão, base contra ponta (contas e ids: comentário de ga-11sga1n). O passo 5b-pre2 do guard só olha os testes que o branch ADICIONA ou ALTERA; este olha os que ele deixa quietos.
+
+## O que faz
+`quality-gate-guard.sh`, passo **5b-pre2b**, logo depois do 5b-pre2: `gate_affected_tests_measure <rig> <base> <ponta>` escolhe os testes afetados (`affected-tests-select.py`, só lê o git) e roda cada um na PONTA e, se estiver vermelho, na BASE, no mesmo sandbox do 5b-pre2 (sem rede, escreve só no scratch, ambiente limpo; sem sandbox, nada roda). O veredito sai de `gate_affected_tests_verdict`.
+
+## Como escolhe os testes
+`python3 -I packs/town-deltas/assets/affected-tests-select.py --rig <dir> --base <sha> --tip <sha> [--max 8] [--generic-max 12]`. Candidato = teste da BASE (`*.selftest.sh`, `test_*.py`/`*_test.py`, `*.test.*`/`*.spec.*`) que o diff não altera, não apaga e não cria (esses são do 5b-pre2). Cada arquivo mudado dá agulhas, e a agulha casa o TEXTO do teste como palavra inteira: o nome com extensão (peso 3), o radical de um arquivo de código com 5+ letras (1), o diretório com 2+ componentes (1) e a extensão de um arquivo de dados, `*.plist`, `*.tsv` (1, é como um teste que varre uma pasta reage a um arquivo novo). Agulha que casa **mais de 12 testes é genérica** (`README.md`, `quality-gate-guard.sh`, `packs/town-deltas/assets/`) e é descartada: o arquivo mais citado da cidade não escolhe teste nenhum, de propósito. Par por nome (`test_<x>.py`, `<x>_test.py`, `<x>.selftest.sh`) soma 10 e um `conftest.py` mudado traz os testes da sua pasta (5). Os 8 de maior peso rodam; o resto vira `capped=N`. A saída `NOTE` diz as agulhas descartadas (vai ao log como `AB-AFFECTED-SELECT`).
+
+## Como decide
+Por arquivo, na ponta primeiro (orçamento total 150 s, `GATE_AFFECTED_BUDGET`, perguntado antes de cada arquivo; 60 s por rodada de script, `GATE_AFFECTED_RUN_TIMEOUT`, e 90 s por rodada de pytest/vitest, `GATE_ABT_RUN_TIMEOUT`):
+- **script** (`*.selftest.sh` com `bash`; python **sem** pytest no rig, com `python3 -I`, como o hq documenta os seus): verde na ponta = `verde`, fim. Vermelho na ponta → roda a base: vermelha também = `vermelho-nos-dois` (ambiente); verde → roda a PONTA de novo, e só vermelha outra vez é `regressao` (não reproduziu = `unmeasured not-reproduced`).
+- **pytest e vitest** (o interpretador é o `venv` do rig, como no 5b-pre2): arquivo inteiro na ponta; sem vermelho = `verde`. Com vermelho → arquivo inteiro na base; o teste que PASSA na base e FALHA na ponta (`gate_base_test_decisive` com os papéis trocados) tem de passar SOZINHO na base e falhar SOZINHO na ponta (`gate_base_test_file_state`, mesma regra do 5b-pre2: nada é concluído de um teste rodado em companhia de outros). Erro de coleta na ponta é confirmado carregando o arquivo inteiro de novo.
+- código de saída de script: `0` passa; `1..125` falha, **menos** `75 76 78 79` (heavy-guard recusou ou cortou) e `97` (sandbox não rodou, ou o selftest diz «não verifiquei tudo») e `124` (estourou o tempo); `126+` é «não rodou». «Não rodou» nunca é «falhou».
+Palavras do veredito: `regressao` (única que recusa; um achado vale mesmo com outros arquivos sem medir) · `vermelho-nos-dois` · `verde` · `sem-teste-afetado` (zero MEDIDO) · `nao-consegui-medir` (seletor ilegível, sem sandbox, orçamento, nenhum arquivo medido) · `desligado`.
+
+## Braço A/B e chaves
+Braço pelo hash do id da bead **com sal** (`affected-tests:<bead>`), independente do 5b-pre2: com o mesmo hash, todo braço B de um estaria sob os dois. **Braço A não faz nada** (nem checkout, nem rótulo). Braço B grava o rótulo `gate-ab:affected-arm-b` e `gate-ab-affected:<veredito>` no marker e as linhas `AB-ARM-AFFECTED`, `AB-AFFECTED`, `AB-AFFECTED-FILE` e `AB-AFFECTED-SELECT` no log do guard; entrada não resolvida (rig, bead ou branch vazios) grava só `AB-SKIP-AFFECTED` (sem rótulo: bead não medida não entra em braço nenhum). Desligar: `AFFECTED_TESTS_GATE=off` no ambiente do guard ou o arquivo `$GC_CITY/.gc/affected-tests-gate.off`. A recusa deixa o marker em `gate-status:error`, com os arquivos, os ids dos testes que falharam (pytest/vitest, dentro de `<conteudo_externo>`: nomes do próprio tree do branch) e o jeito de consertar: reparar o código, ou mudar o teste NO MESMO branch. **Nunca leva a saída do teste**: o sandbox só nega rede e escrita, lê o disco do host, e quem submete lê o comentário (ga-ymc1052); o autor roda o arquivo localmente para ver a saída.
+
+## Como ler o registro
+A linha `wrong-scope` de `scripts/gate-refusal-checks.registry.tsv` é `ativa` e nomeia este passo. Cobre **um** dos quatro mecanismos medidos em ga-11sga1n; os outros três (recusa de escopo da lane task-rapida, semânticas, plist sem `BEADS_DOLT_AUTO_START`) seguem sem checagem. A catraca (`gate-checks-ratchet.py`) só age sobre linhas `em-teste` com `<dir>/<nome>-check.py`, então esta nunca entra nela: a conta do experimento sai das linhas `AB-AFFECTED` e dos rótulos, e a primeira leitura útil é a de **19/12/2026** (14 dias de braço B), comparando recusas `wrong-scope` por braço e quantas recusas do braço B foram revertidas sem mudar o teste.
+
+## O que NÃO faz
+- Não vê teste que o texto não cita (o seletor é por palavra, não por importação resolvida): um arquivo muito usado e genérico escolhe pouco, de propósito.
+- Não roda teste de outra convenção (go test, jest...), nem o que precisa de rede, de dado vivo ou de variável do ambiente da cidade (o sandbox limpa o ambiente: fica `vermelho-nos-dois` e é registrado, não recusado).
+- Não mexe nos testes do próprio diff (são do 5b-pre2) nem no medidor.
+- Não isola a ponta da base: as duas árvores ficam sob o mesmo scratch gravável, o desenho do 5b-pre2 (ga-rstae). Um teste da ponta que adulterasse a base só consegue virar `vermelho-nos-dois` (sem recusa), nunca uma recusa falsa; o revisor segue lendo o diff. Os ids do comentário de recusa são nomes da árvore de quem submeteu: o guard troca todo byte fora de `[A-Za-z0-9_./:[]()=,+@#-]` por `?` e corta em 200 caracteres, para um id não fechar o `<conteudo_externo>`.

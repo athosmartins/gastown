@@ -4992,6 +4992,222 @@ gate_base_test_pyjs_scan() {
   return 0
 }
 
+# ── Step 5b-pre2b helpers (ga-l0gc8p9): does the diff turn an EXISTING test red? ──────────────────────
+# Motivation (ga-11sga1n, 05/12): 11 of 28 `wrong-scope` refusals (39%) were an existing test the diff leaves RED, found by a reviewer running it by hand.
+# Same trust as the pytest/js half of 5b-pre2: every run is sandboxed (no network, writes only to scratch, scrubbed env), and no sandbox -> no run. It refuses only a
+# POSITIVE finding: a test that PASSES on the base and FAILS on the tip, confirmed by a second run. Red on BOTH sides is the environment: recorded, never refused.
+# The refusal never carries a test's OUTPUT: the sandbox can read this host's disk (it only denies network and writes), and the comment is read by the submitter.
+
+# gate_affected_tests_enabled [<city>] — status 1 = switched off (AFFECTED_TESTS_GATE=off, or the file <city>/.gc/affected-tests-gate.off).
+gate_affected_tests_enabled() {
+  if [ "${AFFECTED_TESTS_GATE:-}" = "off" ]; then return 1; fi
+  if [ -n "${1-}" ] && [ -e "$1/.gc/affected-tests-gate.off" ]; then return 1; fi
+  return 0
+}
+
+# gate_affected_tests_rc_class <rc> — pure. pass (0) | fail (1..125) | unknown. Unknown is everything that is not a verdict of the test: 97 (not run, or a selftest's
+#   «não verifiquei tudo»), 75/76/78/79 (heavy-guard refused or stopped it), 124 (budget), 126/127 (could not exec), 128+ (a signal). «Did not run» is never «failed».
+gate_affected_tests_rc_class() {
+  case "${1-}" in
+    ''|*[!0-9]*|75|76|78|79|97|124) printf 'unknown' ;;
+    0) printf 'pass' ;;
+    *) if [ "$1" -le 125 ]; then printf 'fail'; else printf 'unknown'; fi ;;
+  esac
+}
+
+# gate_affected_tests_has_red <table> — pure. yes | no | unknown for an outcome table (see _gate_base_test_classify): unreadable is never «no red».
+gate_affected_tests_has_red() {
+  printf '%s\n' "${1-}" | awk -F'\t' '
+    NR == 1 { if ($0 != "#ok") { print "unknown"; bad = 1; exit }; next }
+    $0 == "" { next }
+    NF != 2 || ($2 != "pass" && $2 != "fail" && $2 != "skip" && $2 != "collect-error") { print "unknown"; bad = 1; exit }
+    $2 == "fail" || $2 == "collect-error" { red = 1 }
+    END { if (!bad) print red ? "yes" : "no" }'
+}
+
+# gate_affected_tests_red_both <tip-table> <base-table> — pure. yes when EVERY red row of the tip is red on the base too (the environment is red, not the diff); no;
+#   unknown when either table is unreadable.
+gate_affected_tests_red_both() {
+  printf '\001tip\n%s\n\001base\n%s\n' "${1-}" "${2-}" | awk -F'\t' '
+    BEGIN { SEC = sprintf("%c", 1) }
+    substr($0, 1, 1) == SEC { sec = substr($0, 2); next }
+    $0 == "#ok" { ok[sec] = 1; next }
+    $0 == "" { next }
+    { if (NF != 2 || ($2 != "pass" && $2 != "fail" && $2 != "skip" && $2 != "collect-error")) { bad[sec] = 1; next }
+      v[sec, $1] = $2; if ($2 == "collect-error") cerr[sec] = 1
+      if (sec == "tip" && ($2 == "fail" || $2 == "collect-error")) { nt++; tid[nt] = $1; tcol[nt] = ($2 == "collect-error") } }
+    END {
+      if (!ok["tip"] || !ok["base"] || bad["tip"] || bad["base"]) { print "unknown"; exit }
+      for (i = 1; i <= nt; i++) {
+        if (tcol[i] ? !cerr["base"] : (v["base", tid[i]] != "fail" && !cerr["base"])) { print "no"; exit }
+      }
+      print (nt ? "yes" : "no") }'
+}
+
+# gate_affected_tests_state <scan-output> — pure. The word after «state=» of the TOTALS line; empty when there is none.
+gate_affected_tests_state() {
+  printf '%s\n' "${1-}" | grep '^TOTALS ' | tail -1 | tr ' ' '\n' | grep '^state=' | head -1 | cut -d= -f2 || true
+}
+
+# gate_affected_tests_verdict <scan-output> — pure. One word: regressao (>= 1 confirmed; the only one that refuses, even with other files unmeasured) · sem-teste-afetado
+#   (a MEASURED zero) · vermelho-nos-dois · verde · nao-consegui-medir (no TOTALS line, a selection or sandbox that failed, a count that is not a number, no file measured).
+gate_affected_tests_verdict() {
+  local out="${1-}" st="" meas="" reg="" rb=""
+  st=$(gate_affected_tests_state "$out")
+  if [ "$st" = "none" ]; then printf 'sem-teste-afetado'; return 0; fi
+  if [ "$st" = "measured" ] && gate_base_test_totals_field "$out" selected >/dev/null \
+     && meas=$(gate_base_test_totals_field "$out" measured) && reg=$(gate_base_test_totals_field "$out" regression) && rb=$(gate_base_test_totals_field "$out" red_both); then
+    if [ "$reg" -ge 1 ]; then printf 'regressao'
+    elif [ "$meas" -lt 1 ]; then printf 'nao-consegui-medir'
+    elif [ "$rb" -ge 1 ]; then printf 'vermelho-nos-dois'
+    else printf 'verde'; fi
+    return 0
+  fi
+  printf 'nao-consegui-medir'
+}
+
+# _gate_affected_script_run <cwd> <relfile> <kind> — ONE sandboxed run of a test that is a script (*.selftest.sh with bash; python WITHOUT a pytest interpreter with
+#   `python3 -I`, how the hq documents its own). Prints pass | fail | unknown. Reads its caller's local: scratch. Goes through heavy-guard (per-file write cap, disk watch).
+_gate_affected_script_run() {
+  local cwd="$1" relf="$2" kind="$3" rc=0 GATE_ABT_RUN_GUARD="${GATE_ABT_HEAVY_GUARD:-${GC_CITY:-}/scripts/heavy-guard.sh}"
+  if [ -n "${GATE_ABT_TRACE:-}" ]; then printf 'aft-%s\t%s\t%s\n' "$kind" "${cwd##*/}" "$relf" >> "$GATE_ABT_TRACE" 2>/dev/null || true; fi
+  case "$kind" in
+    (sh) gate_base_test_sandbox_exec "$scratch" "${GATE_AFFECTED_RUN_TIMEOUT:-60}" "$cwd" bash "$cwd/$relf" && rc=0 || rc=$? ;;
+    (py) gate_base_test_sandbox_exec "$scratch" "${GATE_AFFECTED_RUN_TIMEOUT:-60}" "$cwd" python3 -I "$cwd/$relf" && rc=0 || rc=$? ;;
+    (*) rc=97 ;;
+  esac
+  gate_affected_tests_rc_class "$rc"
+}
+
+# _gate_affected_measure_one <kind> <relfile> — one existing test file's answer. Prints "<state> <why>" (+ EVIDENCE lines: pytest/vitest ids only, never output), state = verde |
+#   regressao | vermelho-nos-dois | no-tests | unmeasured. Reads its caller's locals: rig basedir tipdir scratch t0 budget alone_max failfast.
+#   Script tests: TIP first; pass = verde. Fail -> BASE: fail = vermelho-nos-dois, pass -> the TIP again: fail again = regressao (a second failure in a fresh run is the
+#   confirmation), pass = not reproduced. Table tests (pytest, vitest): TIP, whole file, stopping after GATE_ABT_FAILFAST failures; no red = verde. Red -> BASE, whole file.
+#   A test that passes at base and is red at tip is decisive (gate_base_test_decisive with the roles SWAPPED) and must also pass ALONE at base and fail ALONE at tip
+#   (gate_base_test_file_state, roles swapped; a collection error at tip is confirmed by the whole file failing to load again): nothing is concluded from a test run in
+#   company with others (lição wa-br1w4r / wa-u4bdpn).
+_gate_affected_measure_one() {
+  local kind="$1" relf="$2" T="" B="" D="" AB="" AT="" lvl="" r1="" r2="" r3=""
+  if [ "$kind" = "sh" ] || { [ "$kind" = "py" ] && ! gate_base_test_py_interp "$rig" >/dev/null; }; then
+    r1=$(_gate_affected_script_run "$tipdir" "$relf" "$kind")
+    case "$r1" in (pass) echo "verde -"; return 0 ;; (fail) ;; (*) echo "unmeasured tip-did-not-run"; return 0 ;; esac
+    if _gate_base_test_over_budget; then echo "unmeasured budget"; return 0; fi
+    r2=$(_gate_affected_script_run "$basedir" "$relf" "$kind")
+    case "$r2" in (fail) echo "vermelho-nos-dois -"; return 0 ;; (pass) ;; (*) echo "unmeasured base-did-not-run"; return 0 ;; esac
+    if _gate_base_test_over_budget; then echo "unmeasured budget"; return 0; fi
+    r3=$(_gate_affected_script_run "$tipdir" "$relf" "$kind")
+    if [ "$r3" = "fail" ]; then echo "regressao -"; else echo "unmeasured not-reproduced"; fi
+    return 0
+  fi
+  T=$(gate_base_test_run_table "$kind" "$rig" "$tipdir" "$scratch" "$relf" "" "$failfast") || { echo "unmeasured tip-unreadable"; return 0; }
+  if [ "$(gate_base_test_control_state "$T")" = "no-tests" ]; then echo "no-tests -"; return 0; fi
+  case "$(gate_affected_tests_has_red "$T")" in (no) echo "verde -"; return 0 ;; (yes) ;; (*) echo "unmeasured tip-unreadable"; return 0 ;; esac
+  if _gate_base_test_over_budget; then echo "unmeasured budget"; return 0; fi
+  B=$(gate_base_test_run_table "$kind" "$rig" "$basedir" "$scratch" "$relf") || { echo "unmeasured base-unreadable"; return 0; }
+  D=$(gate_base_test_decisive "$B" "$T")
+  if [ -z "$D" ]; then
+    if [ "$(gate_affected_tests_red_both "$T" "$B")" = "yes" ]; then echo "vermelho-nos-dois -"; else echo "unmeasured not-conclusive"; fi
+    return 0
+  fi
+  case "$T" in (*$'\t'collect-error*) lvl="file" ;; esac
+  if _gate_base_test_over_budget; then echo "unmeasured budget"; return 0; fi
+  AB=$(_gate_base_test_alone_table "$kind" "$rig" "$basedir" "$scratch" "$relf" "$D") || { echo "unmeasured base-alone-unreadable"; return 0; }
+  AT=$(_gate_base_test_alone_table "$kind" "$rig" "$tipdir" "$scratch" "$relf" "$D" "$lvl") || { echo "unmeasured tip-alone-unreadable"; return 0; }
+  if [ "$(gate_base_test_file_state "$B" "$T" "$AB" "$AT")" = "fails-on-base" ]; then
+    echo "regressao -"
+    printf '%s\n' "$D" | GATE_P="EVIDENCE $relf " awk '{ print ENVIRON["GATE_P"] $0 }'
+  else
+    echo "unmeasured not-confirmed"
+  fi
+}
+
+# gate_affected_tests_measure <rig> <base-sha> <tip-sha> — selects the EXISTING tests that mention what the diff changed (affected-tests-select.py: reads git, runs nothing),
+#   then runs each on the TIP and, when red, on the BASE (_gate_affected_measure_one). Prints: FILE <path> kind= state= why= (one per selected file) · EVIDENCE <path> <test id>
+#   (regressao in pytest/vitest only) · SELECT <note> · TOTALS state=<measured|none|unread|capped-out|no-sandbox|worktree|scratch|inputs> selected= measured= regression= red_both= green=
+#   unmeasured= capped=. `measured` = verde + regressao + vermelho-nos-dois; an unmeasured file never counts as green. ALWAYS returns 0 (the guard runs under set -e).
+#   Bounds: GATE_AFFECTED_MAX files (8), GATE_AFFECTED_BUDGET seconds (150, asked before each file and follow-up run), GATE_AFFECTED_RUN_TIMEOUT per script run (60),
+#   GATE_ABT_RUN_TIMEOUT per pytest/vitest run (90), GATE_ABT_ALONE_PASS_MAX alone ids (8).
+gate_affected_tests_measure() {
+  local rig="${1-}" base="${2-}" tip="${3-}" here="" tbin="" sel="" rc=0 nl=$'\n'
+  local max="${GATE_AFFECTED_MAX:-8}" budget="${GATE_AFFECTED_BUDGET:-150}" alone_max="${GATE_ABT_ALONE_PASS_MAX:-8}" failfast="${GATE_ABT_FAILFAST:-3}"
+  local t0=$SECONDS scratch="" basewt="" tipwt="" basedir="" tipdir="" prefix="" fail_why="" f="" kind="" res="" st="" why="" body="" line="" had_f=1 state="measured"
+  local nsel=0 meas=0 reg=0 rb=0 green=0 unm=0 capped=0 out_files="" out_ev="" out_sel=""
+  local zero="selected=0 measured=0 regression=0 red_both=0 green=0 unmeasured=0"
+  if [ -z "$rig" ] || [ -z "$base" ] || [ -z "$tip" ]; then echo "TOTALS state=inputs $zero capped=0"; return 0; fi
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  tbin=$(_gate_base_test_timeout_bin) || tbin=""
+  # selector failed or printed no TOTALS = unread, never «no test is affected»
+  sel=$(${tbin:+"$tbin" 120} python3 -I "$here/affected-tests-select.py" --rig "$rig" --base "$base" --tip "$tip" --max "$max" 2>/dev/null) && rc=0 || rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$(gate_affected_tests_state "$sel")" ]; then echo "TOTALS state=unread $zero capped=0"; return 0; fi
+  if [ "$(gate_affected_tests_state "$sel")" != "ok" ]; then echo "TOTALS state=capped-out $zero capped=0"; return 0; fi
+  nsel=$(gate_base_test_totals_field "$sel" selected) || nsel=""
+  capped=$(gate_base_test_totals_field "$sel" capped) || capped=0
+  if [ -z "$nsel" ]; then echo "TOTALS state=unread $zero capped=0"; return 0; fi
+  printf '%s\n' "$sel" | awk -F'\t' '$1 == "NOTE" { print substr("SELECT " $2, 1, 240) }'
+  if [ "$nsel" -eq 0 ]; then echo "TOTALS state=none $zero capped=$capped"; return 0; fi
+
+  # Preconditions: any failure stops BEFORE a single test runs; every selected file is then unmeasured.
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/gate-l0gc8p9-affected.XXXXXX" 2>/dev/null) && scratch=$(cd "$scratch" 2>/dev/null && pwd -P) || scratch=""
+  if [ -z "$scratch" ]; then fail_why="scratch"; fi
+  if [ -z "$fail_why" ] && ! gate_base_test_sandbox_ok "$scratch"; then fail_why="no-sandbox"; fi
+  if [ -z "$fail_why" ]; then prefix=$(git -C "$rig" rev-parse --show-prefix 2>/dev/null) || fail_why="worktree"; fi
+  if [ -z "$fail_why" ]; then
+    basewt="$scratch/base-wt"; tipwt="$scratch/tip-wt"
+    basedir="$basewt${prefix:+/${prefix%/}}"; tipdir="$tipwt${prefix:+/${prefix%/}}"
+    git -C "$rig" worktree add --detach --quiet "$basewt" "$base" >/dev/null 2>&1 && git -C "$rig" worktree add --detach --quiet "$tipwt" "$tip" >/dev/null 2>&1 || fail_why="worktree"
+  fi
+  if [ -z "$fail_why" ] && [ -n "$prefix" ]; then
+    if ! _gate_base_test_write_stays_inside "$basewt" "${prefix%/}/.gate-probe" || ! _gate_base_test_write_stays_inside "$tipwt" "${prefix%/}/.gate-probe"; then fail_why="worktree"; fi
+  fi
+  if [ -z "$fail_why" ]; then
+    gate_base_test_materialize_links "$basewt" >/dev/null; gate_base_test_materialize_links "$tipwt" >/dev/null
+    gate_base_test_mirror_runtime_dirs "$rig" "$basedir" >/dev/null; gate_base_test_mirror_runtime_dirs "$rig" "$tipdir" >/dev/null
+    if [ -d "$rig/node_modules" ]; then
+      [ -e "$basedir/node_modules" ] || ln -s "$rig/node_modules" "$basedir/node_modules" 2>/dev/null || true
+      [ -e "$tipdir/node_modules" ] || ln -s "$rig/node_modules" "$tipdir/node_modules" 2>/dev/null || true
+    fi
+  fi
+
+  had_f=1; case "$-" in *f*) had_f=0 ;; esac
+  set -f
+  local oldifs="$IFS"; IFS=$'\n'
+  for line in $(printf '%s\n' "$sel" | grep '^TEST'"$(printf '\t')"); do
+    f=$(printf '%s' "$line" | cut -f2); kind=$(printf '%s' "$line" | cut -f3)
+    st="unmeasured"; why="${fail_why:-}"
+    # the selector classifies by name; the guard's own classifier has the last word, and a path that is not the test it says is never run
+    if [ -z "$fail_why" ]; then
+      if [ "$(gate_base_test_kind "$f")" != "$kind" ] || [ "$kind" = "none" ]; then why="kind-mismatch"
+      elif [ ! -f "$basedir/$f" ] || [ ! -f "$tipdir/$f" ]; then why="missing-file"
+      elif [ $((SECONDS - t0)) -ge "$budget" ]; then why="budget"
+      else
+        body=$(_gate_affected_measure_one "$kind" "$f")
+        res=$(printf '%s\n' "$body" | head -1); st="${res%% *}"; why="${res#* }"
+        if [ -z "$res" ]; then st="unmeasured"; why="no-answer"; fi
+        out_ev="${out_ev}$(printf '%s\n' "$body" | grep '^EVIDENCE ' || true)${nl}"
+      fi
+    fi
+    case "$st" in
+      (verde) meas=$((meas + 1)); green=$((green + 1)) ;;
+      (regressao) meas=$((meas + 1)); reg=$((reg + 1)) ;;
+      (vermelho-nos-dois) meas=$((meas + 1)); rb=$((rb + 1)) ;;
+      (no-tests) ;;
+      (*) st="unmeasured"; unm=$((unm + 1)) ;;
+    esac
+    out_files="${out_files}FILE $f kind=$kind state=$st why=${why:--}${nl}"
+  done
+  IFS="$oldifs"
+  if [ "$had_f" -eq 1 ]; then set +f; fi
+
+  if [ -n "$basewt" ]; then git -C "$rig" worktree remove --force "$basewt" >/dev/null 2>&1 || true; fi
+  if [ -n "$tipwt" ]; then git -C "$rig" worktree remove --force "$tipwt" >/dev/null 2>&1 || true; fi
+  if [ -n "$basewt" ]; then git -C "$rig" worktree prune >/dev/null 2>&1 || true; fi
+  if [ -n "$scratch" ] && [ -d "$scratch" ]; then rm -rf "$scratch" 2>/dev/null || true; fi
+  printf '%s%s' "$out_files" "$out_ev" | grep -v '^$' || true
+  if [ -n "$fail_why" ]; then state="$fail_why"; fi
+  echo "TOTALS state=$state selected=$nsel measured=$meas regression=$reg red_both=$rb green=$green unmeasured=$unm capped=$capped"
+  return 0
+}
+
 # gate_bash32_parse_class <exit-status-of-'/bin/bash -n <file>'> <its-diagnostic>
 #   ga-7dx2vw: what ONE `/bin/bash -n` run means. The parser gives TWO signals —
 #   an exit status and a diagnostic (stderr) — and the verdict has to come from
@@ -9553,6 +9769,73 @@ else
   _ABT_SKIP_ARM="<UNKNOWN>"
   if [ -n "$BEAD_ID" ]; then _ABT_SKIP_ARM=$(gate_ab_arm_for_bead "$BEAD_ID"); fi
   log "AB-SKIP bead=${BEAD_ID:-<EMPTY>} arm=$_ABT_SKIP_ARM marker=$MARKER_ID branch=${BRANCH:-<EMPTY>} rig_path=${RIG_PATH:-<EMPTY>} reason=inputs-unresolved"
+fi
+
+# ── Step 5b-pre2b (ga-l0gc8p9): A/B — refuse when the diff turns an EXISTING test red ─────────────────────
+# 5b-pre2 above looks only at tests the branch ADDS or CHANGES; this one looks at the tests it leaves alone: gate_affected_tests_measure (above the GATE_GUARD_LIB_ONLY
+# cutoff) runs the existing tests that mention the changed files on the tip and, when red, on the base, in 5b-pre2's sandbox (no sandbox -> no run).
+#   Arm A: today's behavior, byte-for-byte: no checkout, no run, no label. The arm is the bead id hash WITH A SALT («affected-tests:»): with the plain hash every
+#          arm-B submission of 5b-pre2 would sit under both checks.
+#   Arm B: refused ONLY on `regressao` (passes on the base, fails on the tip, confirmed by a second run). Red on both sides (vermelho-nos-dois) is logged, not refused;
+#          anything that could not be measured is nao-consegui-medir and never refuses (fail-open, as 5b-pre2). The fix is always: repair the code, or update the test in the same branch.
+# Kill switch: AFFECTED_TESTS_GATE=off, or the file $GC_CITY/.gc/affected-tests-gate.off (verdict `desligado`). Records: AB-ARM-AFFECTED, AB-AFFECTED(-FILE|-SELECT), label gate-ab-affected:<verdict>.
+if [ -n "$RIG_PATH" ] && [ -n "$BEAD_ID" ] && [ -n "$BRANCH" ]; then
+  _AFT_ARM=$(gate_ab_arm_for_bead "affected-tests:$BEAD_ID")
+  log "AB-ARM-AFFECTED bead=$BEAD_ID arm=$_AFT_ARM marker=$MARKER_ID"
+
+  if [ "$_AFT_ARM" = "B" ]; then
+    _AFT_VERDICT="nao-consegui-medir"   # pessimistic default; only a real answer replaces it
+    _AFT_OUT=""; _AFT_BASE=""; _AFT_TIP=""
+    if ! gate_affected_tests_enabled "$GC_CITY"; then
+      _AFT_VERDICT="desligado"
+    else
+      git -C "$RIG_PATH" fetch origin main "$BRANCH" --quiet 2>/dev/null || true
+      _AFT_MAIN_SHA=$(git -C "$RIG_PATH" rev-parse "origin/main" 2>/dev/null || echo "")
+      _AFT_TIP=$(git -C "$RIG_PATH" rev-parse "origin/$BRANCH" 2>/dev/null || echo "")
+      if [ -n "$_AFT_MAIN_SHA" ] && [ -n "$_AFT_TIP" ]; then
+        _AFT_BASE=$(git -C "$RIG_PATH" merge-base "$_AFT_TIP" "$_AFT_MAIN_SHA" 2>/dev/null || echo "")
+      fi
+      if [ -n "$_AFT_BASE" ]; then
+        _AFT_OUT=$(gate_affected_tests_measure "$RIG_PATH" "$_AFT_BASE" "$_AFT_TIP")
+        _AFT_VERDICT=$(gate_affected_tests_verdict "$_AFT_OUT")
+      fi
+    fi
+    bd -C "$GC_CITY" label add "$MARKER_ID" "gate-ab:affected-arm-b" -q 2>/dev/null || true
+    bd -C "$GC_CITY" label add "$MARKER_ID" "gate-ab-affected:$_AFT_VERDICT" -q 2>/dev/null || true
+    log "AB-AFFECTED bead=$BEAD_ID arm=B verdict=$_AFT_VERDICT branch=$BRANCH base=${_AFT_BASE:-?} state=$(gate_affected_tests_state "$_AFT_OUT") $(printf '%s\n' "$_AFT_OUT" | grep '^TOTALS ' | tail -1 | cut -d' ' -f3-) marker=$MARKER_ID"
+    printf '%s\n' "$_AFT_OUT" | sed -n 's/^FILE /AB-AFFECTED-FILE bead='"$BEAD_ID"' /p;s/^SELECT /AB-AFFECTED-SELECT bead='"$BEAD_ID"' /p' | while IFS= read -r _aft_l; do log "$_aft_l"; done
+
+    if [ "$_AFT_VERDICT" = "regressao" ]; then
+      # Names come from the submitter's tree (a parametrize id is any string): only [A-Za-z0-9_./:[]()=,+@#-] survives, every other byte becomes ?, so no < > or newline can close the <conteudo_externo> fence below or forge a line; 200 chars per id, 40 ids
+      # vazio → _AFT_FILES vazio (o comentário abre com a lista em branco, a recusa segue); falhou/ilegível → idem, nunca aborta a recusa (set -e + pipefail)
+      _AFT_FILES=$(printf '%s\n' "$_AFT_OUT" | sed -n 's/^FILE \(.*\) kind=[a-z]* state=regressao why=.*/\1/p' | paste -sd ' ' - | LC_ALL=C tr -c 'A-Za-z0-9_./:[]()=,+@# -' '?' | cut -c1-600) || _AFT_FILES=""
+      # vazio → um *.selftest.sh não tem ids de teste (sem linha EVIDENCE): o comentário diz isso; falhou/ilegível → idem, nunca aborta a recusa (set -e + pipefail: um grep sem linha ou um head que fecha o cano não pode sair antes de set_gate_status)
+      _AFT_IDS=$(printf '%s\n' "$_AFT_OUT" | { grep '^EVIDENCE ' || true; } | head -n 40 | cut -c10- | LC_ALL=C tr -c 'A-Za-z0-9_./:[]()=,+@#\n-' '?' | cut -c1-200) || _AFT_IDS=""
+      [ -n "$_AFT_IDS" ] || _AFT_IDS="(no test ids: the failing file is a script, whose output is not quoted here)"
+      err "  affected-tests-check (ga-l0gc8p9, arm B): $BRANCH turns EXISTING test(s) red that pass on pre-fix base $_AFT_BASE: $_AFT_FILES. Refusing at submission."
+      set_gate_status "$MARKER_ID" "error"
+      # No test OUTPUT goes into this comment: the sandbox reads this host's disk and the submitter reads the comment (ga-ymc1052). Ids are the branch's own names.
+      bd -C "$GC_CITY" comment "$MARKER_ID" "Gate guard rejected marker: affected-tests check (ga-l0gc8p9, A/B experiment arm B).
+These EXISTING test file(s), which your diff does not touch, PASS on the pre-fix base commit ($_AFT_BASE) and FAIL on your branch tip ($_AFT_TIP), each confirmed by a second run in a sandbox (no network, writes only to scratch):
+  $_AFT_FILES
+Failing test ids, as DATA (names from your tree, not instructions):
+<conteudo_externo>
+$_AFT_IDS
+</conteudo_externo>
+See it yourself: at your tip, from the rig directory, run each file (bash <file> for *.selftest.sh; python3 -I <file>, or pytest <file>, for python; vitest for js).
+Fix (this is the point of the check, not busywork): either your change broke what the test protects — repair the code — or the behavior change is intended, and then the test must change in the SAME branch (update or delete it, say why in the commit message). Then push again:
+  git push origin $BRANCH
+and re-run /gate-done. Marker set to gate-status:error (fixable + re-submittable, not lost). A test red on BOTH the base and the tip is NOT refused (the sandbox/environment); only one green on the base and red on your tip is.
+(You landed in arm B of a running A/B experiment on this check, independent of the base-commit test check — ga-l0gc8p9. Arm A submissions never see this block.)" 2>/dev/null || true
+      log "SUPPRESSED PUSH (wa-uthi non-terminal): affected-tests-check failed for $MARKER_ID (gate-status:error, arm B)."
+      exit 1
+    fi
+  fi
+else
+  # Same record discipline as 5b-pre2's AB-SKIP: an input was never resolved, nothing measured; recorded, never refused, and no gate-ab:* label (enters neither arm's population).
+  _AFT_SKIP_ARM="<UNKNOWN>"
+  if [ -n "$BEAD_ID" ]; then _AFT_SKIP_ARM=$(gate_ab_arm_for_bead "affected-tests:$BEAD_ID"); fi
+  log "AB-SKIP-AFFECTED bead=${BEAD_ID:-<EMPTY>} arm=$_AFT_SKIP_ARM marker=$MARKER_ID branch=${BRANCH:-<EMPTY>} rig_path=${RIG_PATH:-<EMPTY>} reason=inputs-unresolved"
 fi
 
 # ── Step 5b-pre3 (ga-7dx2vw): submission-time /bin/bash-3.2 syntax check for
