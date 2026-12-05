@@ -26,19 +26,25 @@ eq() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "esperado [$2] obtido [$3
 has() { case "$3" in *"$2"*) ok "$1" ;; *) bad "$1" "faltou [$2] em: $3" ;; esac; }
 T="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/hq64-cache.XXXXXX")" && pwd -P)"
 trap 'rm -rf "$T"' EXIT
-mkdir -p "$T/bin" "$T/state"
-CACHE="$T/state/repo-cache.git"
+# O estado do motor MORA DENTRO do repositório de produção (<cidade>/.gc/hq-selftests-mini64 sob o ~/gt): o teste faz o mesmo, com um repositório «de fora» à volta do estado. Gate da
+# ga-svly3kb.2.5.1: em /tmp (fora de qualquer repositório) um git que sobe sem querer não acha nada e o defeito passava 34/34.
+mkdir -p "$T/bin" "$T/outer"
+OUTER="$T/outer"; STATE="$OUTER/state"; mkdir -p "$STATE"
+CACHE="$STATE/repo-cache.git"
 
 cat > "$T/bin/git" <<EOF
 #!/bin/bash
 echo "\$*" >> "$T/git.log"
 # FAKE_FETCH_NOOP=1: o fetch "dá certo" sem trazer nada (o caso que a conferência do commit depois do fetch existe para pegar)
 [ -n "\${FAKE_FETCH_NOOP:-}" ] && for a; do [ "\$a" = fetch ] && exit 0; done
+# FAKE_PROBE="<rc>|<mensagem>": a sonda da cópia (rev-parse --git-dir) responde assim, sem tocar no git de verdade (prazo estourado, git que recusa a cópia...)
+if [ -n "\${FAKE_PROBE:-}" ]; then case "\$*" in *rev-parse*--git-dir*) printf '%s\n' "\${FAKE_PROBE#*|}" >&2; exit "\${FAKE_PROBE%%|*}" ;; esac; fi
 exec "$REALGIT" "\$@"
 EOF
 chmod +x "$T/bin/git"
 
 export GIT_CONFIG_NOSYSTEM=1 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+"$REALGIT" init -q -b main "$OUTER"        # o repositório que envolve o estado (o ~/gt de produção)
 PROD="$T/prod"
 "$REALGIT" init -q -b main "$PROD"
 mkdir -p "$PROD/.gascity-gastown-hq/scripts"
@@ -71,10 +77,10 @@ print(json.dumps(out))
 PYEOF
 REPO_USE="$PROD"
 drive() {  # <sha> → JSON em $OUT
-  OUT="$(ENGINE="$ENGINE" HQ64_STATE="$T/state" HQ64_REPO="$REPO_USE" HQ64_GIT="$T/bin/git" HQ64_RUN_ID="r$RANDOM" HOME="$T" "$PY" -I "$T/drive.py" "$1" 2>"$T/drive.err")" || OUT="$("$PY" -I -c 'import json,sys; print(json.dumps({"motivo": "drive-falhou: " + open(sys.argv[1]).read()[-200:].replace(chr(10), " ")}))' "$T/drive.err")"
+  OUT="$(ENGINE="$ENGINE" HQ64_STATE="$STATE" HQ64_REPO="$REPO_USE" HQ64_GIT="$T/bin/git" HQ64_RUN_ID="r$RANDOM" HOME="$T" "$PY" -I "$T/drive.py" "$1" 2>"$T/drive.err")" || OUT="$("$PY" -I -c 'import json,sys; print(json.dumps({"motivo": "drive-falhou: " + open(sys.argv[1]).read()[-200:].replace(chr(10), " ")}))' "$T/drive.err")"
 }
 jf() { "$PY" -I -c 'import json,sys; d=json.loads(sys.argv[1]); v=d.get(sys.argv[2], ""); print(v)' "$OUT" "$1"; }
-semear() { SEMEAR_OUT="$(ENGINE_RUN=1 HQ64_STATE="$T/state" HQ64_REPO="$PROD" HQ64_GIT="$T/bin/git" HQ64_DF_MB_FILE="${DF_FILE:-$T/df-ok}" HOME="$T" "$PY" -I "$ENGINE" semear "$@" 2>"$T/semear.err")"; SEMEAR_RC=$?; }
+semear() { SEMEAR_OUT="$(ENGINE_RUN=1 HQ64_STATE="$STATE" HQ64_REPO="$PROD" HQ64_GIT="$T/bin/git" HQ64_DF_MB_FILE="${DF_FILE:-$T/df-ok}" HOME="$T" "$PY" -I "$ENGINE" semear "$@" 2>"$T/semear.err")"; SEMEAR_RC=$?; }
 printf '100000\n' > "$T/df-ok"; printf '100\n' > "$T/df-baixo"
 
 echo "=== C1: a árvore empresta objetos de FORA do scratch e a cópia não é hardlink do repositório de produção ==="
@@ -127,7 +133,22 @@ printf 'lixo\n' > "$CACHE/HEAD"
 drive "$SHA1"
 eq "C4 a rodada segue depois de refazer a cópia" "" "$(jf motivo)"
 eq "C4 exatamente UMA semeadura (clone --bare) foi feita" "1" "$(grep -c 'clone --bare' "$T/git.log")"
-eq "C4 a cópia refeita abre e tem a ponta" "$SHA1" "$("$REALGIT" -C "$CACHE" rev-parse refs/hq64/ponta)"
+eq "C4 a cópia refeita abre e tem a ponta" "$SHA1" "$("$REALGIT" --git-dir="$CACHE" rev-parse refs/hq64/ponta)"
+eq "C4 NENHUM ref do motor vazou para o repositório que envolve o estado (o ~/gt de produção)" "" "$("$REALGIT" -C "$OUTER" for-each-ref refs/hq64)"
+
+echo "=== C4b: a sonda que NÃO respondeu 'não é um repositório' NÃO apaga a cópia (prazo estourado, git que não executa, dono suspeito) ==="
+printf 'cinco\n' > "$PROD/.gascity-gastown-hq/scripts/cinco.txt"
+"$REALGIT" -C "$PROD" add -A && "$REALGIT" -C "$PROD" commit -q -m cinco
+SHA5="$("$REALGIT" -C "$PROD" rev-parse HEAD)"          # um sha que a cópia (refeita no C4) NÃO tem: o fetch tem de falhar para a sonda ser consultada
+REPO_USE="$T/nao-existe.git"
+for sonda in "124|timeout" "127|git: not found" "128|fatal: detected dubious ownership in repository at '$CACHE'" "1|erro qualquer"; do
+  : > "$T/git.log"
+  FAKE_PROBE="$sonda" drive "$SHA5"
+  has "C4b sonda [$sonda]: a rodada diz cache-falhou" "cache-falhou" "$(jf motivo)"
+  [ -f "$CACHE/HEAD" ] && ok "C4b sonda [$sonda]: a cópia continua lá" || bad "C4b sonda [$sonda]: a cópia continua lá" "sumiu"
+  [ "$(grep -c 'clone --bare' "$T/git.log")" = 0 ] && ok "C4b sonda [$sonda]: nenhuma semeadura (nada foi apagado e refeito)" || bad "C4b sonda [$sonda]: nenhuma semeadura" "$(tr '\n' '|' < "$T/git.log" | cut -c1-200)"
+done
+REPO_USE="$PROD"
 
 echo "=== C5: um sha que o repositório de produção não tem: cache-falhou e nenhuma árvore ==="
 drive "0123456789012345678901234567890123456789"
@@ -154,7 +175,7 @@ import fcntl, os, sys, time
 fd = os.open(sys.argv[1] + "/lock", os.O_RDWR | os.O_CREAT, 0o644)
 fcntl.flock(fd, fcntl.LOCK_EX)
 print("pronto", flush=True)
-time.sleep(30)' "$T/state" > "$T/holder.out" &
+time.sleep(30)' "$STATE" > "$T/holder.out" &
 HOLDER=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do grep -q pronto "$T/holder.out" 2>/dev/null && break; sleep 0.3; done
 semear
@@ -171,17 +192,17 @@ cfg = eng.Config(argparse.Namespace())
 alvo = sys.argv[1]
 print("1" if eng.remover_cache(cfg, alvo) else "0")
 PYEOF
-rmc() { ENGINE="$ENGINE" HQ64_STATE="$T/state" "$PY" -I "$T/rm.py" "$1" 2>/dev/null; }
-mkdir -p "$T/state/outra-pasta"; echo x > "$T/state/outra-pasta/f"
-eq "C7 uma pasta que não tem o nome do motor NÃO é apagada" "0" "$(rmc "$T/state/outra-pasta")"
-[ -f "$T/state/outra-pasta/f" ] && ok "C7 ...e continua lá" || bad "C7 ...e continua lá" "sumiu"
-mkdir -p "$T/fora/dentro"; echo y > "$T/fora/dentro/f"; ln -s "$T/fora" "$T/state/repo-cache.git.semeando"
-eq "C7 um elo com o nome do motor NÃO é seguido nem apagado" "0" "$(rmc "$T/state/repo-cache.git.semeando")"
+rmc() { ENGINE="$ENGINE" HQ64_STATE="$STATE" "$PY" -I "$T/rm.py" "$1" 2>/dev/null; }
+mkdir -p "$STATE/outra-pasta"; echo x > "$STATE/outra-pasta/f"
+eq "C7 uma pasta que não tem o nome do motor NÃO é apagada" "0" "$(rmc "$STATE/outra-pasta")"
+[ -f "$STATE/outra-pasta/f" ] && ok "C7 ...e continua lá" || bad "C7 ...e continua lá" "sumiu"
+mkdir -p "$T/fora/dentro"; echo y > "$T/fora/dentro/f"; ln -s "$T/fora" "$STATE/repo-cache.git.semeando"
+eq "C7 um elo com o nome do motor NÃO é seguido nem apagado" "0" "$(rmc "$STATE/repo-cache.git.semeando")"
 [ -f "$T/fora/dentro/f" ] && ok "C7 ...o alvo do elo continua intacto" || bad "C7 ...o alvo do elo continua intacto" "sumiu"
-rm -f "$T/state/repo-cache.git.semeando"
+rm -f "$STATE/repo-cache.git.semeando"
 mkdir -p "$T/outro-estado"; mkdir -p "$T/outro-estado/repo-cache.git"; echo z > "$T/outro-estado/repo-cache.git/f"
 eq "C7 o nome certo mas FORA da pasta de estado NÃO é apagado" "0" "$(rmc "$T/outro-estado/repo-cache.git")"
-eq "C7 o que não existe já 'sumiu' (True)" "1" "$(rmc "$T/state/repo-cache.git.semeando")"
+eq "C7 o que não existe já 'sumiu' (True)" "1" "$(rmc "$STATE/repo-cache.git.semeando")"
 
 printf '\n%s ok, %s FAIL\n' "$PASS" "$FAIL"
 [ "$FAIL" = 0 ]

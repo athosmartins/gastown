@@ -503,9 +503,14 @@ def caminho_cache(cfg):
     return os.path.join(cfg.state, CACHE_NOME)
 
 
-def env_git(home):
-    """O ambiente do git do motor: sem configuração do sistema, sem prompt, HOME dentro de uma pasta que o motor controla (nenhum ~/.gitconfig do usuário)."""
-    return {"HOME": home, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
+def env_git(home, estado=None):
+    """O ambiente do git do motor: sem configuração do sistema, sem prompt, HOME dentro de uma pasta que o motor controla (nenhum ~/.gitconfig do usuário).
+    `estado` (a pasta de estado do motor, que MORA dentro do repositório de produção): vira o teto da descoberta de repositório — uma pasta que não é repositório
+    nunca faz o git subir e usar o ~/gt que a envolve (gate da ga-svly3kb.2.5.1: o fetch gravaria refs/hq64/ponta no repositório de produção)."""
+    env = {"HOME": home, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
+    if estado:
+        env["GIT_CEILING_DIRECTORIES"] = os.path.realpath(estado)
+    return env
 
 
 def remover_cache(cfg, caminho):
@@ -557,7 +562,7 @@ def preparar_cache(cfg, repo, sha, env, refazer=False):
     """Deixa a cópia persistente com o `sha` dentro, levando só o que mudou desde a última vez (fetch por sha). Devolve "" ou o motivo (cache-falhou: ...).
 
     Semeia (uma cópia inteira) só quando não há cópia. Um fetch que falha NÃO apaga a cópia por reflexo: estourar o prazo ou o repositório de produção que não responde não dizem nada sobre
-    o estado dela; só se ela nem abre como repositório é que é refeita, uma vez (um repositório de produção que não responde também falha o fetch, mas a cópia abre: fica como está)."""
+    o estado dela; só se a sonda responde «não é um repositório» é que ela é refeita, uma vez (repositório de produção que não responde, prazo estourado, git que não executa ou que recusa a cópia: ela fica como está e a rodada diz cache-falhou)."""
     cache = caminho_cache(cfg)
     if refazer and not remover_cache(cfg, cache):
         return "cache-falhou: não consegui apagar a cópia para refazê-la"
@@ -576,21 +581,26 @@ def preparar_cache(cfg, repo, sha, env, refazer=False):
             motivo = semear_cache(cfg, repo, env)
             if motivo:
                 return motivo
-        rc, _, err = git(cfg, ["-C", cache, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--quiet", "--no-tags", repo, "+%s:%s" % (sha, REF_PONTA)],
+        # `--git-dir=`, nunca `-C`: com `-C` uma pasta que não é repositório (HEAD ilegível, objects/ ou refs/ faltando) faz o git SUBIR e usar o repositório que a envolve
+        rc, _, err = git(cfg, ["--git-dir=" + cache, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--quiet", "--no-tags", repo, "+%s:%s" % (sha, REF_PONTA)],
                          timeout=CACHE_ATUALIZAR_S, env_extra=env)
         if rc == 0:
             # vazio (rc 1: o commit não está na cópia) ou falhou/ilegível (outro rc) → o motivo diz que o sha não chegou; nunca "tem" por não ter conseguido olhar
-            rc2, _, err2 = git(cfg, ["-C", cache, "cat-file", "-e", sha + "^{commit}"], timeout=60, env_extra=env)
+            rc2, _, err2 = git(cfg, ["--git-dir=" + cache, "cat-file", "-e", sha + "^{commit}"], timeout=60, env_extra=env)
             if rc2 == 0:
                 return ""
             return "cache-falhou: o commit %s não está na cópia depois do fetch (rc %d) %s" % (sha[:9], rc2, err2.strip()[:100])
         if rc == 124:
             return "cache-falhou: fetch: " + err.strip()[:160]
-        # o fetch falhou por outro motivo: a cópia abre como repositório? Se abre, o problema é do fetch (ou do repositório de produção) e a cópia fica como está
-        cabre, _, _ = git(cfg, ["-C", cache, "rev-parse", "--git-dir"], timeout=60, env_extra=env)
-        if cabre == 0 or tentativa == 2:
-            return "cache-falhou: fetch: " + err.strip()[:160]
-        sys.stderr.write("hq-selftests-64: a cópia persistente não abre como repositório (%s): refaço uma vez\n" % err.strip()[:120])
+        # o fetch falhou por outro motivo: a cópia abre como repositório? Três respostas da sonda: abre (rc 0) → o problema é do fetch ou do repositório de produção e a cópia fica;
+        # «não é um repositório» (rc 128 com essa frase) → ESTRUTURAL: só aqui ela é refeita, uma vez; qualquer outra coisa (estourou o prazo 124, git que não executa 127, recusa
+        # por dono suspeito...) é «não consegui perguntar»: a cópia fica como está e a rodada diz cache-falhou — apagar 880 MB por uma sonda que não respondeu é a ação destrutiva
+        # sob dúvida que este motor nunca faz
+        cabre, _, err_sonda = git(cfg, ["--git-dir=" + cache, "rev-parse", "--git-dir"], timeout=60, env_extra=env)
+        nao_e_repositorio = cabre == 128 and "not a git repository" in err_sonda.lower()
+        if not nao_e_repositorio or tentativa == 2:
+            return "cache-falhou: fetch: %s (sonda da cópia: rc=%d %s)" % (err.strip()[:120], cabre, err_sonda.strip()[:80])
+        sys.stderr.write("hq-selftests-64: a cópia persistente não é um repositório (%s): refaço uma vez\n" % err_sonda.strip()[:120])
         if not remover_cache(cfg, cache):
             return "cache-falhou: não consegui apagar a cópia que não abre"
     return "cache-falhou: sem desfecho"
@@ -602,7 +612,7 @@ def clonar(cfg, repo, rod, sha):
     Antes era uma cópia inteira de ~/gt a cada noite (clone --local --no-hardlinks: 880 MB, 23,5 mil objetos soltos): 143 s de dia e mais de 900 s de madrugada, com os testes noturnos do WA
     no mesmo mini (ga-svly3kb.2.5.1). Agora o custo da noite é o fetch do que mudou mais o checkout. A isolação de antes continua: os objetos que a árvore lê estão numa cópia FEITA com
     --no-hardlinks (nenhum compartilhado com ~/gt) e FORA do scratch, onde o sandbox não grava; o que o selftest grava vai para o objects/ da árvore, que é do scratch."""
-    env = env_git(rod.home)
+    env = env_git(rod.home, cfg.state)
     motivo = preparar_cache(cfg, repo, sha, env)
     if motivo:
         return motivo
@@ -1340,7 +1350,7 @@ def cmd_semear(args):
         sys.stderr.write("hq-selftests-64: não criei %s: %s\n" % (home, e))
         return 3
     t0 = time.monotonic()
-    motivo = preparar_cache(cfg, repo, sha, env_git(home), refazer=bool(getattr(args, "refazer", False)))
+    motivo = preparar_cache(cfg, repo, sha, env_git(home, cfg.state), refazer=bool(getattr(args, "refazer", False)))
     d = {"result": "cache-pronto" if not motivo else motivo.split(":")[0], "sha": sha, "secs": int(time.monotonic() - t0)}
     if motivo:
         d["motivo"] = motivo[:200]
