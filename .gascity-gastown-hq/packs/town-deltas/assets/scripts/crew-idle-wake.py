@@ -32,7 +32,7 @@ tentativas; 3 seguidas sem a bead andar (updated_at) → mail ao Mayor (uma vez 
 andar. A tela não zera as tentativas: a própria ordem injetada muda a tela.
 
 Soltura (ga-tnd1fg2, decisão do Athos 03/12: crew ociosa fica aberta e NÃO puxa da fila; P0/P1 presa com crew parado vai ao pool após 1 h): com >= 2 ordens sem efeito, a crew ainda parada e o
-episódio ocioso há >= 1 h, UMA bead P0/P1 `exec:auto` da crew por passada: (1) a nota de contexto é gravada ANTES (crew-context-note.py; exit 0 = há nota, qualquer outro = NÃO solta);
+ociosidade ACUMULADA do episódio >= 1 h (só soma o tempo observado ocioso; a crew que trabalhou depois de uma ordem recomeça do zero), UMA bead P0/P1 `exec:auto` da crew por passada: (1) a nota de contexto é gravada ANTES (crew-context-note.py; exit 0 = há nota, qualquer outro = NÃO solta);
 (2) pilot-manual-reclaim.sh (nunca `bd reclaim` cru); (3) relê a bead: só conta como solta se está `open` e sem dono — bead `open` que ainda é da crew perde o dono por
 `bd update --assignee "" --if-assignee <dono>`; (4) comentário «saiu do crew X por ociosidade». P2 fica com a crew. Soltura que não confirma: tenta de novo na passada seguinte e,
 na 2ª falha, mail ao Mayor (uma vez).
@@ -73,6 +73,10 @@ NAO_PENDENTE_EXATOS = {"gate:queued", "gate:reviewing", "gate:merging", "gate:pa
 RELEASE_MIN_KICKS = int(os.environ.get("CREW_IDLE_WAKE_RELEASE_KICKS", "2"))
 RELEASE_AFTER_SEC = int(os.environ.get("CREW_IDLE_WAKE_RELEASE_SEC", "3600"))
 RELEASE_FAILS_MAX = 2     # soltura que não confirma 2 passadas seguidas: mail ao Mayor (uma vez) e a bead segue com a crew
+# o relógio da soltura é de OCIOSIDADE, não de parede (gate da ga-tnd1fg2): soma só o tempo entre observações em que a crew estava ociosa; um intervalo maior que isto entre duas
+# passadas (vigia parado, máquina travada) não conta mais que isto; atividade que não é a resposta imediata a uma ordem (passada o prazo de graça) recomeça o episódio
+OCIOSO_PASSO_MAX_S = int(os.environ.get("CREW_IDLE_WAKE_PASSO_MAX", "900"))
+ATIVIDADE_GRACA_S = int(os.environ.get("CREW_IDLE_WAKE_ATIVIDADE_GRACA", "900"))
 NOTE_TIMEOUT = int(os.environ.get("CREW_IDLE_WAKE_NOTE_TIMEOUT", "900"))   # crew-context-note espera a crew até 300 s e o resumo até 120 s
 _ASSETS = Path(__file__).resolve().parent.parent
 NOTE_SCRIPT = os.environ.get("CREW_IDLE_WAKE_NOTE_SCRIPT") or str(_ASSETS / "scripts" / "crew-context-note.py")
@@ -147,7 +151,11 @@ def beads_abertas(store, run=rodar):
         return None
     if not isinstance(dados, list):
         return None
-    return [b for b in dados if isinstance(b, dict) and b.get("status") == "open" and str(b.get("assignee") or "").strip() and liberavel(b)]
+    abertas = [b for b in dados if isinstance(b, dict) and b.get("status") == "open" and str(b.get("assignee") or "").strip()]
+    sem_prio = [b.get("id") for b in abertas if not isinstance(b.get("priority"), int) or isinstance(b.get("priority"), bool)]
+    if sem_prio:   # prioridade ausente ou torta NÃO vira P0/P1 (estado inerte), mas a bead não some em silêncio
+        log(f"{store}: {len(sem_prio)} bead(s) aberta(s) com dono e prioridade ilegível, fora da conta: {', '.join(map(str, sem_prio[:5]))}")
+    return [b for b in abertas if liberavel(b)]
 
 
 def ler_bead(store, bead_id, run=rodar):
@@ -250,6 +258,9 @@ def pendente(bead: dict, agora=None) -> bool:
     if any(l.startswith(NAO_PENDENTE_PREFIXOS) for l in labels):
         return False
     if espera_declarada(bead, agora if agora is not None else time.time()):
+        return False
+    # a mesma exclusão do crew-stop-gate: épico não é trabalho que a crew «faz» (e o pool não pega épico)
+    if str(bead.get("issue_type") or "") == "epic" or re.match(r"(?i)^(EPIC|ÉPICO)[:\s]", str(bead.get("title") or "")):
         return False
     if bead.get("status") == "open":
         # bead aberta só conta se for P0/P1 exec:auto (o resto da fila aberta com dono não é «trabalho em andamento» da crew)
@@ -364,13 +375,14 @@ def soltar(sess: str, bead: dict, store: str, ordens: int, parado_min: int, dry:
     if depois.get("status") != "open" or dono:
         return "nao-solta", f"depois do reclaim a bead está status={depois.get('status')!r} dono={dono!r}"
     run(["bd", "-C", store, "comment", bid,
-         f"saiu do crew {sess} por ociosidade: {ordens} ordem(ns) sem efeito, parada há ~{parado_min} min; nota de contexto gravada ([contexto-de-saida]). Volta ao pool."], timeout=60)
+         f"saiu do crew {sess} por ociosidade: {ordens} ordem(ns) sem efeito, ociosa há ~{parado_min} min (acumulados); nota de contexto gravada ([contexto-de-saida]). Volta ao pool."], timeout=60)
     return "solta", ""
 
 
 # ───────────────────────────── passada ─────────────────────────────
 
 def passada(dry: bool = False, run=rodar, agora=None) -> int:
+    relogio_real = agora is None      # passada de verdade: depois de uma soltura (a nota leva minutos) o relógio é relido; no selftest o `agora` é o do teste
     agora = agora or time.time()
     cego = ler_estado("_cego")
     sess_list = sessoes_tmux(run)
@@ -445,6 +457,15 @@ def passada(dry: bool = False, run=rodar, agora=None) -> int:
                 gravar_estado(sess, st)
         elif st.get("prog") != prog and not ilegiveis:
             st = {"prog": prog, "tentativas": 0, "avisado": False, "parcial": False}
+        # ga-tnd1fg2 (gate): o relógio da soltura é de OCIOSIDADE. Soma o intervalo desde a observação anterior SÓ quando a crew está ociosa agora; tela que não se leu ou não se reconheceu
+        # não soma (não sei ≠ ociosa). Atividade (ocupada, pergunta aberta, digitando) fora do prazo de graça depois de uma ordem recomeça o episódio: a crew respondeu trabalhando.
+        ult = st.get("ult_obs", agora)
+        if estado == "ociosa" and st.get("ult_estado") == "ociosa":   # só o intervalo entre DUAS observações ociosas: a 1ª depois de uma atividade não herda o tempo em que ela trabalhava
+            st["ocioso_acum"] = st.get("ocioso_acum", 0) + max(0, min(agora - ult, OCIOSO_PASSO_MAX_S))
+        elif estado in ("ocupada", "pergunta", "digitando") and agora - st.get("ult_ordem", -1e18) > ATIVIDADE_GRACA_S:
+            st.update({"ocioso_acum": 0, "tentativas": 0, "avisado": False, "solt_falhas": {}, "solt_avisado": False})
+        st["ult_obs"], st["ult_estado"] = agora, estado
+        gravar_estado(sess, st)
         if estado != "ociosa" or st.get("sig") != sig:
             # tela mudou (ou não está ociosa): só o relógio da ociosidade recomeça; as tentativas seguem até a bead andar
             st.update({"sig": sig, "desde": agora} if estado == "ociosa" else {"sig": None, "desde": agora})
@@ -453,16 +474,17 @@ def passada(dry: bool = False, run=rodar, agora=None) -> int:
         parado = agora - st.get("desde", agora)
         if parado < IDLE_MIN_SEC:
             continue
-        # ga-tnd1fg2: o relógio do EPISÓDIO ocioso nasce quando a crew passa do limite de ociosidade pela 1ª vez (a tela muda com cada ordem e zera o `desde`, o episódio não)
-        st.setdefault("ini_ocioso", agora - parado)
-        if st.get("tentativas", 0) >= RELEASE_MIN_KICKS and agora - st["ini_ocioso"] >= RELEASE_AFTER_SEC:
+        if st.get("tentativas", 0) >= RELEASE_MIN_KICKS and st.get("ocioso_acum", 0) >= RELEASE_AFTER_SEC:
             candidatas = [b for b in minhas if b["id"] in trabalho and liberavel(b) and st.get("solt_falhas", {}).get(b["id"], 0) < RELEASE_FAILS_MAX]
             if candidatas and not ilegiveis and not soltas:
                 alvo = candidatas[0]
-                est, why = soltar(sess, alvo, loja_da_bead.get(alvo["id"], STORES[0]), st.get("tentativas", 0), int((agora - st["ini_ocioso"]) // 60), dry, run)
+                ocioso_min = int(st.get("ocioso_acum", 0) // 60)
+                est, why = soltar(sess, alvo, loja_da_bead.get(alvo["id"], STORES[0]), st.get("tentativas", 0), ocioso_min, dry, run)
+                if relogio_real:
+                    agora = time.time()
                 if est == "solta":
                     soltas += 1
-                    log(f"{sess}: {alvo['id']} (P{alvo.get('priority')}) SOLTA ao pool: {st.get('tentativas', 0)} ordem(ns) sem efeito, ociosa há {int((agora - st['ini_ocioso']) // 60)} min; nota de contexto gravada antes")
+                    log(f"{sess}: {alvo['id']} (P{alvo.get('priority')}) SOLTA ao pool: {st.get('tentativas', 0)} ordem(ns) sem efeito, {ocioso_min} min ociosa acumulados; nota de contexto gravada antes")
                     gravar_estado(sess, st)
                     continue
                 if est == "dry":
@@ -473,7 +495,7 @@ def passada(dry: bool = False, run=rodar, agora=None) -> int:
                 log(f"{sess}: {alvo['id']} NÃO solta ({est}: {why}) — falha {falhas[alvo['id']]}/{RELEASE_FAILS_MAX}, a bead segue com a crew")
                 if falhas[alvo["id"]] >= RELEASE_FAILS_MAX and not st.get("solt_avisado") and mail_mayor(
                         f"crew-idle-wake: não consegui soltar {alvo['id']} de {sess}",
-                        f"{alvo['id']} (P{alvo.get('priority')}, exec:auto) está presa com {sess}, parada há {int((agora - st['ini_ocioso']) // 60)} min depois de {st.get('tentativas', 0)} ordens, "
+                        f"{alvo['id']} (P{alvo.get('priority')}, exec:auto) está presa com {sess}, ociosa há {ocioso_min} min (acumulados) depois de {st.get('tentativas', 0)} ordens, "
                         f"e a soltura ao pool não confirmou ({est}: {why}). A bead segue com a crew; decida: soltar à mão (pilot-manual-reclaim.sh) ou acordar a crew.", dry, run):
                     st["solt_avisado"] = True
                 gravar_estado(sess, st)
@@ -493,6 +515,7 @@ def passada(dry: bool = False, run=rodar, agora=None) -> int:
             log(f"{sess}: parada {int(parado // 60)} min com {', '.join(trabalho)} → send-keys FALHOU, não contado")
             continue
         st["tentativas"] = st.get("tentativas", 0) + 1
+        st["ult_ordem"] = agora      # a resposta imediata à ordem (busy curto) não conta como «a crew voltou a trabalhar»
         st["desde"] = agora          # a próxima tentativa só depois de mais IDLE_MIN_SEC parada
         gravar_estado(sess, st)
         log(f"{sess}: parada {int(parado // 60)} min com {', '.join(trabalho)} → ordem no pane "
