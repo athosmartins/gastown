@@ -2809,7 +2809,14 @@ _dolt_probe() {
   # fail-safe "both signals blind -> saturated" path below is unchanged; the
   # fix is that a failure can no longer be mistaken for a *successful* health
   # read that merely omitted these fields.
-  _h=$(GC_CITY="$GC_CITY" gc_json_or_unknown timeout 15 gc dolt health --json) || true
+  # ga-seethsh: the cap is PILOT_DOLT_HEALTH_TIMEOUT_SECS (default 45; not a whole number >= 1 = the
+  # default). It was a fixed 15 s: on the mini 64 `gc dolt health --json` itself takes ~25 s (gc start-up
+  # cost, Dolt answering in ~0.2 s), so every probe came back EMPTY → "unreadable" → fail-safe saturated,
+  # and the Pilot yielded with a healthy Dolt (12 times on 05/12). A probe that really overruns the cap
+  # still reads empty and keeps that fail-safe.
+  local _ht="${PILOT_DOLT_HEALTH_TIMEOUT_SECS:-45}"
+  case "$_ht" in ''|*[!0-9]*|0) _ht=45 ;; esac
+  _h=$(GC_CITY="$GC_CITY" gc_json_or_unknown timeout "$_ht" gc dolt health --json) || true
   # ga-epf9hn: latency and pid are only believed from a payload with server.reachable == true.
   # `gc dolt health --json` ALWAYS exits 0 and starts latency_ms at 0 / reachable at false,
   # overwriting them only after its bounded SELECT 1 answers — so a down Dolt, or one whose TCP is
