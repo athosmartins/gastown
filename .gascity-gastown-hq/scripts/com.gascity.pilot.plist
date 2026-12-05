@@ -8,8 +8,9 @@
 		<key>GC_CITY_PATH</key>
 		<string>/Users/athos/gt/.gascity-gastown-hq</string>
 		<!-- Mayor 2026-12-05 (Athos «4 -> 8, com freio»): GC_VARIABLE_SESSION_MAX 9 -> 12 -->
+		<!-- Mayor 2026-12-05 10:5x: 12 -> 15 (gate-reviewer 3 -> 6) -->
 		<key>GC_VARIABLE_SESSION_MAX</key>
-		<string>12</string>
+		<string>15</string>
 		<key>HOME</key>
 		<string>/Users/athos</string>
 		<key>MAX_BIG</key>
