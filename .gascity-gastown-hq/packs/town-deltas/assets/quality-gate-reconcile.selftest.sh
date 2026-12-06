@@ -666,7 +666,12 @@ eq "dispatcher supersedes GATE_RUN_ID in each requeue branch (quota-stop + dead-
    "$(grep -c 'set_gate_status "$GATE_RUN_ID" "superseded"' "$DISPATCHER")" "4"
 eq "dispatcher closes GATE_RUN_ID in BOTH requeue branches (ga-fi1dh)" \
    "$(grep -c 'Closed by dispatcher (ga-fi1dh)' "$DISPATCHER")" "2"
-grep -q 'gate-run superseded (terminal) — infra re-queue (ga-eqjo)' "$DISPATCHER" \
+# The dead-reviewer arm no longer carries its own close text: it shares the quota/no-eval block
+# and only sets _RQ_CLOSE_KIND (ga-5w2gpw), which the shared close line interpolates. So pin BOTH
+# halves — the arm's wording AND the shared close that uses it (ga-t8gkgz0). Dropping either one
+# means the dead-reviewer requeue stops retiring its gate-run bead.
+grep -qF '_RQ_CLOSE_KIND="infra re-queue (ga-eqjo)"' "$DISPATCHER" \
+  && grep -qF 'gate-run superseded (terminal) — ${_RQ_CLOSE_KIND}, marker $MARKER_ID' "$DISPATCHER" \
   && ok "dead-reviewer requeue branch retires its gate-run bead" \
   || bad "dead-reviewer requeue branch missing gate-run retirement (ga-fi1dh)"
 grep -q 'gate-run superseded (terminal) — quota-stop re-queue (ga-x3nmz)' "$DISPATCHER" \
