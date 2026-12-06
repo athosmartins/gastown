@@ -14725,8 +14725,9 @@ if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ]; then
                 bd -C "$GC_CITY" comment "$PC_VB" "VERDICT: TIMEOUT — reviewer session did not complete within ${PC_WAIT_DESC:-${PC_TIMEOUT_MIN} minutes}" 2>/dev/null || true
                 # ga-9ophv2: same refused-close-hidden-by-2>/dev/null as the requeue branches (see close_gate_verdict in the guard lib).
                 close_gate_verdict "$PC_VB" "parked as TIMEOUT — reviewer session did not complete within ${PC_WAIT_DESC:-${PC_TIMEOUT_MIN} minutes}. Closed by dispatcher (ga-9ophv2)." || true
-                # ga-cglcrnw: o revisor do mini 16 que estourou o prazo conta para o disjuntor do degrau (nenhum outro revisor deixa rastro); nome vazio/ilegível = não é do 16, nada é gravado
-                if declare -F gate_remote_mini16_note >/dev/null 2>&1; then gate_remote_mini16_note timeout "$PC_VB" "$(printf '%s' "$PC_VB_JSON" | jq -r 'if type=="array" then .[0] else . end | ([.assignee, .metadata["gc.session_name"]?] | map(select(. != null and . != "")) | first) // ""' 2>/dev/null || true)" || true; fi
+                # ga-cglcrnw: o revisor do mini 16 que estourou o prazo conta para o disjuntor do degrau (nenhum outro revisor deixa rastro). O nome sai na ordem de gate_check_verdict_identity_link (metadata.gc.session_name, depois o assignee)
+                # nome: vazio → "" e a lib avisa que a identidade não se lê (NÃO conta, e não é «não é do 16»); falhou/ilegível (jq) → o mesmo "" e o mesmo aviso
+                if declare -F gate_remote_mini16_note >/dev/null 2>&1; then gate_remote_mini16_note timeout "$PC_VB" "$(printf '%s' "$PC_VB_JSON" | jq -r 'if type=="array" then .[0] else . end | ([.metadata["gc.session_name"]?, .assignee] | map(select(. != null and . != "")) | first) // ""' 2>/dev/null || true)" || true; fi
                 ;;
             esac
           done

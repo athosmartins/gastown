@@ -13,6 +13,7 @@
 # O DISJUNTOR DO 16 (ga-cglcrnw): a escolha acima só olha VAGA, e um 16 com vaga que nunca entrega veredito era escolhido de novo a cada revisão (medido 06/12: TIMEOUT 24+24, o 2º despacho 2 min depois do 1º).
 # O dispatcher conta o desfecho de cada revisor do 16 (`gate_remote_mini16_note`: TIMEOUT, verdict:identity-unlinked ou entregue); N=2 ruins SEGUIDOS gravam .gc/gate-remote-mini16.cooldown e o 16 fica fora por 2 h
 # (a escolha nem pergunta a ele), com o motivo na linha de log. Depois do prazo o 16 é perguntado de novo e UM desfecho ruim o tira outra vez; um bom fecha o disjuntor. Runbook, "Disjuntor".
+# Identidade que não se lê (vazia, ou com caractere fora de [A-Za-z0-9_.-]) não vira «não é do 16»: um ruim assim NÃO é contado e o log diz. Os desfechos não envelhecem: um ruim antigo é o 1º dos «2 seguidos» até um revisor do 16 terminar depois dele.
 # O dispatcher a carrega à prova de falha (lib ausente ou quebrada = tudo local) e chama `gate_remote_pick_template` SEM `$(...)` (o
 # log escreve em stdout e seria engolido), lendo GATE_REMOTE_PICK_TEMPLATE, GATE_REMOTE_PICK_KIND (inert = flag desligada | node |
 # fallback = flag ligada e o nó não serve) e GATE_REMOTE_PICK_WHY (uma linha de log).
@@ -30,7 +31,7 @@ GATE_REMOTE_TEMPLATE="${GATE_REMOTE_TEMPLATE:-gate-reviewer-remote}"
 GATE_REMOTE_LOCAL_TEMPLATE="${GATE_REMOTE_LOCAL_TEMPLATE:-gate-reviewer}"
 GATE_REMOTE_MINI16_TEMPLATE="${GATE_REMOTE_MINI16_TEMPLATE:-gate-reviewer-remote-mini16}"
 GATE_REMOTE_MINI16_HOST="${GATE_REMOTE_MINI16_HOST:-mini16}"
-# Disjuntor do 16: quantos desfechos ruins SEGUIDOS o abrem e por quantos segundos o 16 fica fora. Só inteiro >= 1; vazio, texto ou 0 voltam ao padrão (2 e 2 h).
+# Disjuntor do 16: quantos desfechos ruins SEGUIDOS o abrem e por quantos segundos o 16 fica fora. Só inteiro >= 1; vazio, texto ou 0 (também 00) voltam ao padrão (2 e 2 h). Zero à esquerda vale decimal (08 = 8): o bash leria 08 como octal e abortaria quem chama.
 GATE_REMOTE_MINI16_BREAKER_N="${GATE_REMOTE_MINI16_BREAKER_N:-2}"
 GATE_REMOTE_MINI16_COOLDOWN_SECS="${GATE_REMOTE_MINI16_COOLDOWN_SECS:-7200}"
 # Segundos que o `list-running` pode levar. Só inteiro >= 1; vazio, texto ou 0 voltam ao padrão (`timeout 0` = sem limite).
@@ -224,10 +225,11 @@ _gate_remote_mini16_say() {
   return 0
 }
 
-# _gate_remote_is_mini16 <nome> — 0 se é identidade ou sessão do 16 (o template, ou template-<sufixo>), 1 se não. O nome vem de bead e de comentário, isto é, de fora: só [A-Za-z0-9_.-] passa e vazio não é do 16.
+# _gate_remote_is_mini16 <nome> — TRÊS respostas: 0 = é identidade ou sessão do 16 (o template, ou template-<sufixo>); 1 = não é (um nome legível que não é do 16); 2 = NÃO SEI (vazio, ou com caractere fora de [A-Za-z0-9_.-]:
+#   o nome vem de bead e de comentário, isto é, de fora). O 2 não é um 1: quem chama não pode tratar nome que não se lê como «não é do 16» em silêncio.
 _gate_remote_is_mini16() {
   case "${1:-}" in
-    ''|*[!A-Za-z0-9_.-]*) return 1 ;;
+    ''|*[!A-Za-z0-9_.-]*) return 2 ;;
     "$GATE_REMOTE_MINI16_TEMPLATE"|"$GATE_REMOTE_MINI16_TEMPLATE"-*) return 0 ;;
   esac
   return 1
@@ -249,7 +251,7 @@ _gate_remote_mini16_file() {
 #   vazio (sem arquivo, ou prazo já vencido) → "": o 16 volta a ser perguntado e o próximo desfecho dele decide (um ruim o tira na hora, um bom fecha o disjuntor)
 #   falhou/ilegível (sem caminho, não é arquivo comum que se lê, linha vazia, 1ª palavra que não é um instante, relógio mudo) → unknown: o 16 FICA FORA e o log diz; sem saber se o prazo vale, o degrau que sempre serviu é o seguro
 _gate_remote_mini16_cooldown() {
-  local f="" line="" dl="" now="" why=""
+  local f="" line="" dl="" dn="" now="" why=""
   f="$(_gate_remote_mini16_file cooldown)"
   [ -n "$f" ] || { printf 'unknown:no path for the cooldown file (GC_CITY empty)'; return 0; }
   if [ ! -e "$f" ]; then
@@ -261,27 +263,38 @@ _gate_remote_mini16_cooldown() {
   dl="${line%% *}"
   case "$dl" in ''|*[!0-9]*) printf 'unknown:cooldown file has no deadline'; return 0 ;; esac
   [ "${#dl}" -le 12 ] || { printf 'unknown:cooldown deadline is not a plausible time'; return 0; }
+  dn=$((10#$dl))   # o instante em decimal (zero à esquerda, num arquivo escrito à mão: dentro de $(( )) o bash leria octal e, com 8 ou 9 no número, abortaria); $dl fica como veio, para tirar o prazo do começo da linha
   now="$(date +%s 2>/dev/null)" || now=""
   case "$now" in ''|*[!0-9]*) printf 'unknown:the clock did not answer'; return 0 ;; esac
-  [ "$now" -lt "$dl" ] || return 0
+  [ "$now" -lt "$dn" ] || return 0
   why="$(printf '%s' "${line#"$dl"}" | tr -cd '[:print:]' | cut -c1-160)" || why=""
-  printf 'cooldown:%s min left:%s' "$(( (dl - now + 59) / 60 ))" "${why:- no reason recorded}"
+  printf 'cooldown:%s min left:%s' "$(( (dn - now + 59) / 60 ))" "${why:- no reason recorded}"
   return 0
 }
 
 # gate_remote_mini16_note <ok|timeout|unlinked> <bead-de-veredito> <nome>... — o desfecho de um revisor, para o disjuntor do degrau do 16 (ga-cglcrnw). O dispatcher a chama onde decide cada desfecho: `timeout` no ramo de
-#   TIMEOUT da Fase C, `unlinked` no veredito que chegou com identidade que não bate (verdict:identity-unlinked) e `ok` no que chegou com o vínculo conferido. Vale só se ALGUM dos nomes é do 16: os outros passam sem rastro.
+#   TIMEOUT da Fase C, `unlinked` no veredito que chegou com identidade que não bate (verdict:identity-unlinked) e `ok` no que chegou com o vínculo conferido. Vale só se ALGUM dos nomes é do 16: um nome legível que não é do 16 passa sem rastro.
+#   Identidade que NÃO se lê (nenhum nome legível: vazio, ou com caractere fora de [A-Za-z0-9_.-], como no verdict:assignee-degraded) não é «não é do 16»: um `timeout` ou `unlinked` assim NÃO é contado (sob dúvida o 16 não sai do degrau por palpite)
+#   e o log diz, para o disjuntor não ficar cego E mudo diante de um 16 que perdeu a identidade; um `ok` assim fica calado (roda a cada varredura de todo veredito, e só deixa de fechar o disjuntor, que o prazo fecha).
 #   Grava "<instante> <bead> <desfecho>" em .gc/gate-remote-mini16.outcomes (uma vez por bead: a coleta relê a mesma bead a cada varredura). `ok` fecha o disjuntor (apaga o .cooldown); GATE_REMOTE_MINI16_BREAKER_N
 #   desfechos ruins SEGUIDOS (nenhum `ok` no meio) gravam o .cooldown por GATE_REMOTE_MINI16_COOLDOWN_SECS. Os desfechos ficam: vencido o prazo o 16 é perguntado de novo e UM ruim o tira outra vez.
 #   Devolve sempre 0. O que não deu para registrar ou aplicar (sem caminho, arquivo ilegível, escrita ou remoção que falhou) sai como aviso e o 16 segue como estava: nenhum cooldown novo, nenhum fechado.
 gate_remote_mini16_note() {
-  local what="${1:-}" vb="${2:-}" n="" hit=0 of="" cf="" now="" rc=0 lines="" streak="" lim="$GATE_REMOTE_MINI16_BREAKER_N" secs="$GATE_REMOTE_MINI16_COOLDOWN_SECS"
+  local what="${1:-}" vb="${2:-}" n="" hit=0 known=0 ir=0 of="" cf="" now="" rc=0 lines="" streak="" lim="$GATE_REMOTE_MINI16_BREAKER_N" secs="$GATE_REMOTE_MINI16_COOLDOWN_SECS"
   case "$what" in ok|timeout|unlinked) : ;; *) return 0 ;; esac
   case "$vb" in ''|*[!A-Za-z0-9_.-]*) return 0 ;; esac
   [ "$#" -ge 3 ] || return 0
   shift 2
-  for n in "$@"; do if _gate_remote_is_mini16 "$n"; then hit=1; fi; done
-  [ "$hit" = 1 ] || return 0
+  # a resposta 2 (nome que não se lê) NÃO é a 1 (nome legível que não é do 16): só o 1 inocenta o desfecho
+  for n in "$@"; do
+    ir=0; _gate_remote_is_mini16 "$n" || ir=$?
+    case "$ir" in 0) hit=1 ;; 1) known=1 ;; esac
+  done
+  if [ "$hit" != 1 ]; then
+    # vazio (há um nome legível e nenhum é do 16) → não é do 16, passa sem rastro; falhou/ilegível (nenhum nome legível) → NÃO SEI se era o 16: nada é contado e o log diz (o `ok` fica calado, ver acima)
+    if [ "$known" = 0 ] && [ "$what" != ok ]; then _gate_remote_mini16_say "mini16 breaker: $what of $vb - the reviewer identity is unreadable (empty, or characters outside [A-Za-z0-9_.-]), so it cannot be told whether it was the 16 - NOT counted"; fi
+    return 0
+  fi
   of="$(_gate_remote_mini16_file outcomes)"; cf="$(_gate_remote_mini16_file cooldown)"
   if [ -z "$of" ] || [ -z "$cf" ]; then _gate_remote_mini16_say "mini16 breaker: no path for its state files (GC_CITY empty) - $what of $vb NOT recorded"; return 0; fi
   # vazio/falhou/ilegível (o relógio não respondeu um número) → nada é gravado e o aviso diz: o 16 segue como estava
@@ -311,8 +324,9 @@ gate_remote_mini16_note() {
   # vazio (nenhum ruim no fim do arquivo) → 0, nada a fazer; falhou/ilegível (awk não rodou, saída que não é número) → nada decidido e o aviso diz
   streak="$(awk '$3 == "ok" { n = 0; next } $3 == "timeout" || $3 == "unlinked" { n++ } END { print n + 0 }' "$of" 2>/dev/null)" || streak=""
   case "$streak" in ''|*[!0-9]*) _gate_remote_mini16_say "mini16 breaker: could not count the outcomes in $of - no cooldown decided"; return 0 ;; esac
-  case "$lim" in ''|*[!0-9]*|0) lim=2 ;; esac
-  case "$secs" in ''|*[!0-9]*|0) secs=7200 ;; esac
+  # zero à esquerda vale decimal e 0 em qualquer grafia (0, 00) volta ao padrão: dentro de $(( )) o bash leria 08 como octal e abortaria o chamador, e 0600 viraria 384 (o `[ ]` lê decimal, por isso o N não precisa do 10#)
+  case "$lim" in ''|*[!0-9]*) lim=2 ;; *) [ "$lim" -ge 1 ] || lim=2 ;; esac
+  case "$secs" in ''|*[!0-9]*) secs=7200 ;; *) secs=$((10#$secs)); [ "$secs" -ge 1 ] || secs=7200 ;; esac
   [ "$streak" -ge "$lim" ] || return 0
   { printf '%s %s in a row, last %s on %s at %s\n' "$((now + secs))" "$streak" "$what" "$vb" "$(date -u '+%Y-%m-%dT%H:%MZ')" > "$cf.tmp.$$"; } 2>/dev/null && mv -f "$cf.tmp.$$" "$cf" 2>/dev/null \
     || { rm -f "$cf.tmp.$$" 2>/dev/null || true; _gate_remote_mini16_say "mini16 breaker: $streak bad outcomes in a row but $cf could not be written - the 16 stays in the step"; return 0; }

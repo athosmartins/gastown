@@ -329,7 +329,7 @@ C="$(bc e3)"; b16 "$LIB" "$C" timeout vb-1 "$N1" >/dev/null; b16 "$LIB" "$C" tim
 { [ ! -e "$(cdf "$C")" ] && [ "$(wc -l < "$(ldg "$C")" | tr -d ' ')" = 1 ]; } && ok "the same verdict bead seen twice counts once (the collect re-reads it every sweep)" || bad "the same bead counted twice"
 C="$(bc e4)"; i=0; for nm in gate-reviewer-remote-adhoc-0123456789 gate-reviewer-adhoc-0123456789 "${M16T}x" "$M16T-a;b" "" dog-remote-mini16-1; do
   i=$((i + 1)); b16 "$LIB" "$C" timeout "vb-n$i" "$nm" >/dev/null; b16 "$LIB" "$C" timeout "vb-m$i" "$nm" >/dev/null; done
-{ [ ! -e "$(ldg "$C")" ] && [ ! -e "$(cdf "$C")" ]; } && ok "reviewers that are not the 16's (Hetzner, local, lookalike, unsafe, empty, another role on the 16) leave NO trace" || bad "a non-16 name left a trace: $(ls "$C/.gc")"
+{ [ ! -e "$(ldg "$C")" ] && [ ! -e "$(cdf "$C")" ]; } && ok "reviewers that are not the 16's (Hetzner, local, lookalike, another role on the 16) and names that cannot be read (unsafe, empty) leave NO ledger line and no cooldown" || bad "a non-16 name left a trace: $(ls "$C/.gc")"
 C="$(bc e5)"; b16 "$LIB" "$C" explode vb-1 "$N1" >/dev/null; b16 "$LIB" "$C" timeout "vb 1" "$N1" >/dev/null; b16 "$LIB" "$C" timeout vb-1 >/dev/null; b16 "$LIB" "$C" >/dev/null
 [ ! -e "$(ldg "$C")" ] && ok "an unknown outcome word, a bead id with a space, too few arguments, none: nothing is written" || bad "bad arguments wrote the ledger"
 C="$(bc e6)"; B16ENV="GATE_REMOTE_MINI16_BREAKER_N=3 GATE_REMOTE_MINI16_COOLDOWN_SECS=60"; b16 "$LIB" "$C" timeout vb-1 "$N1" >/dev/null; b16 "$LIB" "$C" timeout vb-2 "$N2" >/dev/null
@@ -354,6 +354,26 @@ R="$(env -u GC_CITY bash -c 'set -euo pipefail; source "$0"; gate_remote_mini16_
 C="$(bc e13)"; R="$(env GC_CITY="$C" bash -c 'set -euo pipefail; warn() { echo "W:$*"; }; source "$0"; gate_remote_mini16_note timeout vb-a "$1"; gate_remote_mini16_note timeout vb-b "$1"' "$LIB" "$N1" 2>&1)"; has "inside the dispatcher the breaker's lines go through its own warn" "$R" "W:mini16 breaker TRIPPED"
 C="$(bc e14)"; R="$(env GC_CITY="$C" FAKE_SSH_MODE=byhost /bin/bash -c 'set -euo pipefail; source "$0"; gate_remote_mini16_note timeout vb-a "$1" 2>/dev/null; gate_remote_mini16_note timeout vb-b "$1" 2>/dev/null; gate_remote_pick_template; printf "%s" "$GATE_REMOTE_PICK_TEMPLATE"' "$LIB" "$N1" 2>&1)"
 eq "/bin/bash (3.2) under set -euo pipefail: two bad outcomes take the 16 out" "$R" "gate-reviewer"
+# An identity that cannot be read is not "not the 16" (gate-fix 1): nothing is counted and the log SAYS so; a readable name that is not the 16's stays silent (the common case), and so does an `ok`.
+C="$(bc e15)"; for nm in gate-reviewer-remote-adhoc-0123456789 gate-reviewer-adhoc-0123456789 "${M16T}x" dog-remote-mini16-1; do
+  eq "a readable name that is not the 16's [$nm]: nothing said, the call just ends" "$(b16 "$LIB" "$C" timeout vb-q "$nm")" "END"; done
+for nm in "" "$M16T-a;b" "$M16T x"; do for w in timeout unlinked; do R="$(b16 "$LIB" "$C" "$w" vb-u "$nm")"
+  has "$w, a name that cannot be read [${nm:-empty}]: said out loud" "$R" "reviewer identity is unreadable"; has "…and says it was NOT counted" "$R" "NOT counted"; done; done
+eq "an ok whose name cannot be read stays silent (it only fails to close the breaker)" "$(b16 "$LIB" "$C" ok vb-u "")" "END"
+eq "an unreadable name next to a readable one that is not the 16's: silent (the readable one answers)" "$(b16 "$LIB" "$C" timeout vb-v "" gate-reviewer-adhoc-0123456789)" "END"
+{ [ ! -e "$(ldg "$C")" ] && [ ! -e "$(cdf "$C")" ]; } && ok "…and none of those wrote a ledger line or a cooldown" || bad "a name that cannot be read left a trace: $(ls "$C/.gc")"
+eq "an unreadable name next to the 16's own: counted, nothing to say" "$(b16 "$LIB" "$C" timeout vb-w "$M16T-a;b" "$N1")" "END"; eq "…and it is in the ledger" "$(grep -c ' vb-w timeout' "$(ldg "$C")")" "1"
+# A leading zero is decimal (gate-fix 2): the shell would read 08 as octal and abort the caller, and 0600 as 384; 00 is a zero like 0.
+C="$(bc e16)"; B16ENV="GATE_REMOTE_MINI16_COOLDOWN_SECS=08"; b16 "$LIB" "$C" timeout vb-1 "$N1" >/dev/null; R="$(b16 "$LIB" "$C" timeout vb-2 "$N2")"; B16ENV=""
+has "SECS=08 (decimal, not octal): the 2nd bad outcome trips" "$R" "TRIPPED"; has "…the call ends well under set -e (no octal abort)" "$R" "END"; has "…and says 8s, not 08s" "$R" "for 8s"
+C="$(bc e17)"; B16ENV="GATE_REMOTE_MINI16_COOLDOWN_SECS=0600"; b16 "$LIB" "$C" timeout vb-1 "$N1" >/dev/null; b16 "$LIB" "$C" timeout vb-2 "$N2" >/dev/null; B16ENV=""
+DL="$(dln "$C")"; NOW="$(date +%s)"; [ -n "$DL" ] && [ "$DL" -gt $((NOW + 500)) ] && [ "$DL" -le $((NOW + 600)) ] && ok "SECS=0600 is 600 s (octal would be 384)" || bad "SECS=0600: deadline [${DL:-none}] now [$NOW]"
+C="$(bc e18)"; B16ENV="GATE_REMOTE_MINI16_COOLDOWN_SECS=00"; b16 "$LIB" "$C" timeout vb-1 "$N1" >/dev/null; b16 "$LIB" "$C" timeout vb-2 "$N2" >/dev/null; B16ENV=""
+DL="$(dln "$C")"; NOW="$(date +%s)"; [ -n "$DL" ] && [ "$DL" -gt $((NOW + 7100)) ] && ok "SECS=00 is a zero like 0: it falls back to 2 h" || bad "SECS=00: deadline [${DL:-none}] now [$NOW]"
+C="$(bc e19)"; B16ENV="GATE_REMOTE_MINI16_BREAKER_N=00"; b16 "$LIB" "$C" timeout vb-1 "$N1" >/dev/null; B16ENV=""
+[ ! -e "$(cdf "$C")" ] && ok "N=00 is a zero like 0: one bad outcome does not trip (it falls back to 2)" || bad "N=00 tripped at one bad outcome"
+C="$(bc e20)"; printf '0%s hand-written\n' $(( $(date +%s) + 300 )) > "$(cdf "$C")"; R="$(pick "$LIB" "$C" FAKE_SSH_MODE=byhost)"
+has "a cooldown deadline with a leading zero (a file written by hand) is read as decimal: the minutes left are right" "$R" "mini16 cooldown (5 min left: hand-written"; eq "…and the 16 stays out" "$(tpl "$R")" "gate-reviewer"
 # The dispatcher's three hooks, run from the REAL blocks (SELFTEST-EXTRACT) with `bd` and the breaker faked: who is told what.
 xb() { sed -n "/# SELFTEST-EXTRACT $2: BEGIN/,/# SELFTEST-EXTRACT $2: END/p" "$1" | sed '1d;$d'; }
 xb "$DISPATCHER" gate-verdict-identity-link-fn > "$TMP/idl.fn"; { xb "$DISPATCHER" vb-status-action-fn; xb "$GUARD" close-gate-verdict-fns; xb "$DISPATCHER" phase-c-timeout-close-fn; } > "$TMP/tmo.fn"
@@ -377,8 +397,10 @@ eq "identity link, the link matches the author: the breaker is told ok, with the
 eq "…the author is not the linked name: told unlinked, with both names" "$(told idl "$L1" A2)" "NOTE unlinked vb-9 S1 A2"
 eq "…no durable link at all: told unlinked, with an empty linked name and the author" "$(told idl '{"labels":[]}' A2)" "NOTE unlinked vb-9  A2"
 eq "…already flagged: not told again (the label stops the second look)" "$(told idl '{"assignee":"S1","labels":["verdict:identity-unlinked"]}' A2)" ""
-eq "TIMEOUT park: the breaker is told the reviewer's assignee" "$(told tmo '{"status":"open","assignee":"S1","metadata":{"gc.session_name":"S2"}}' x)" "NOTE timeout vb-t S1"
-eq "…and falls back to metadata.gc.session_name when the assignee is empty" "$(told tmo '{"status":"open","assignee":"","metadata":{"gc.session_name":"S2"}}' x)" "NOTE timeout vb-t S2"
+eq "TIMEOUT park: the breaker is told the reviewer's linked session (metadata.gc.session_name first: the order gate_check_verdict_identity_link reads)" "$(told tmo '{"status":"open","assignee":"S1","metadata":{"gc.session_name":"S2"}}' x)" "NOTE timeout vb-t S2"
+eq "…and falls back to the assignee when metadata.gc.session_name is empty" "$(told tmo '{"status":"open","assignee":"S1","metadata":{"gc.session_name":""}}' x)" "NOTE timeout vb-t S1"
+eq "…and when the metadata has no session name at all" "$(told tmo '{"status":"open","assignee":"S1"}' x)" "NOTE timeout vb-t S1"
+eq "…both empty: the breaker is STILL told, with an empty name (the lib is what says the identity is unreadable: no silent skip at the hook)" "$(told tmo '{"status":"open","assignee":"","metadata":{}}' x)" "NOTE timeout vb-t "
 eq "…a verdict bead that is already closed is no TIMEOUT: nobody is told" "$(told tmo '{"status":"closed","assignee":"S1"}' x)" ""
 
 echo "── 3. Bash 3.2 under the dispatcher's own strict mode ──"
@@ -832,6 +854,12 @@ bscen() { # <lib> <cenário> → kept | out, a escolha da lib dada numa cidade N
     closed)  b16 "$lib" "$c" timeout vb-1 "$N1" >/dev/null; b16 "$lib" "$c" timeout vb-2 "$N2" >/dev/null; b16 "$lib" "$c" ok vb-3 "$N1" >/dev/null ;;
     badn)    B16ENV="GATE_REMOTE_MINI16_BREAKER_N=abc"; b16 "$lib" "$c" timeout vb-1 "$N1" >/dev/null; b16 "$lib" "$c" timeout vb-2 "$N2" >/dev/null; B16ENV="" ;;
     zero)    B16ENV="GATE_REMOTE_MINI16_COOLDOWN_SECS=0"; b16 "$lib" "$c" timeout vb-1 "$N1" >/dev/null; b16 "$lib" "$c" timeout vb-2 "$N2" >/dev/null; B16ENV="" ;;
+    zero00)  B16ENV="GATE_REMOTE_MINI16_COOLDOWN_SECS=00"; b16 "$lib" "$c" timeout vb-1 "$N1" >/dev/null; b16 "$lib" "$c" timeout vb-2 "$N2" >/dev/null; B16ENV="" ;;
+    n00)     B16ENV="GATE_REMOTE_MINI16_BREAKER_N=00"; b16 "$lib" "$c" timeout vb-1 "$N1" >/dev/null; B16ENV="" ;;
+    oct600)  B16ENV="GATE_REMOTE_MINI16_COOLDOWN_SECS=0600"; b16 "$lib" "$c" timeout vb-1 "$N1" >/dev/null; b16 "$lib" "$c" timeout vb-2 "$N2" >/dev/null; B16ENV=""
+             if [ "$(( $(dln "$c") - $(date +%s) ))" -gt 500 ]; then echo long; else echo short; fi; return 0 ;;   # o prazo gravado: 600 s (decimal) ou 384 (octal)
+    hand)    printf '0%s hand-written\n' $(( $(date +%s) + 300 )) > "$(cdf "$c")"
+             case "$(pick "$lib" "$c" FAKE_SSH_MODE=byhost)" in *"min left"*) echo held ;; *) echo lost ;; esac; return 0 ;;   # o prazo escrito à mão com zero à esquerda segura o 16 e diz os minutos
   esac
   if [ "$(tpl "$(pick "$lib" "$c" FAKE_SSH_MODE=byhost)")" = "$M16T" ]; then echo kept; else echo out; fi
 }
@@ -843,12 +871,31 @@ MLIB="$(mutate_lib b-thr '[ "$streak" -ge "$lim" ] || return 0' '[ "$streak" -gt
 MLIB="$(mutate_lib b-reset '$3 == "ok" { n = 0; next }' '$3 == "ok" { next }')"; killedb "an ok in the middle does not reset the count" "$MLIB" reset kept
 MLIB="$(mutate_lib b-name '"$GATE_REMOTE_MINI16_TEMPLATE"|"$GATE_REMOTE_MINI16_TEMPLATE"-*) return 0 ;;' '*) return 0 ;;')"; killedb "any reviewer counts against the 16" "$MLIB" other kept
 MLIB="$(mutate_lib b-dup '      0) return 0 ;;' '      0) : ;;')"; killedb "the same verdict bead counts every sweep" "$MLIB" dup kept
-MLIB="$(mutate_lib b-expiry '[ "$now" -lt "$dl" ] || return 0' '[ "$now" -lt "$dl" ] || true')"; killedb "an expired cooldown still holds the 16 out" "$MLIB" expired kept
+MLIB="$(mutate_lib b-expiry '[ "$now" -lt "$dn" ] || return 0' '[ "$now" -lt "$dn" ] || true')"; killedb "an expired cooldown still holds the 16 out" "$MLIB" expired kept
 MLIB="$(mutate_lib b-unknown "printf 'unknown:cooldown file has no deadline'; return 0 ;; esac" 'return 0 ;; esac')"; killedb "a cooldown file with no readable deadline reads as no cooldown" "$MLIB" garbage out
 MLIB="$(mutate_lib b-close 'if rm -f "$cf" 2>/dev/null; then' 'if true; then')"; killedb "an ok leaves the cooldown file standing" "$MLIB" closed kept
 MLIB="$(mutate_lib b-skip 'if [ -n "$m16c" ]; then' 'if false; then')"; killedb "the pick never looks at the cooldown" "$MLIB" two out
-MLIB="$(mutate_lib b-n 'case "$lim" in '"''"'|*[!0-9]*|0) lim=2 ;; esac' ': ')"; killedb "a bad N never trips the breaker" "$MLIB" badn out
-MLIB="$(mutate_lib b-secs 'case "$secs" in '"''"'|*[!0-9]*|0) secs=7200 ;; esac' ': ')"; killedb "0 seconds of cooldown expire at once" "$MLIB" zero out
+MLIB="$(mutate_lib b-n 'case "$lim" in '"''"'|*[!0-9]*) lim=2 ;; *) [ "$lim" -ge 1 ] || lim=2 ;; esac' ': ')"; killedb "a bad N never trips the breaker" "$MLIB" badn out
+MLIB="$(mutate_lib b-secs 'case "$secs" in '"''"'|*[!0-9]*) secs=7200 ;; *) secs=$((10#$secs)); [ "$secs" -ge 1 ] || secs=7200 ;; esac' ': ')"; killedb "0 seconds of cooldown expire at once" "$MLIB" zero out
+# zero à esquerda é decimal e 00 é zero (gate-fix 2): cada regra reprova quando some
+MLIB="$(mutate_lib b-n00 '*) [ "$lim" -ge 1 ] || lim=2 ;; esac' '*) : ;; esac')"; killedb "N=00 passes the digit check and trips on the first bad outcome" "$MLIB" n00 kept
+MLIB="$(mutate_lib b-secs00 'secs=$((10#$secs)); [ "$secs" -ge 1 ] || secs=7200 ;; esac' 'secs=$((10#$secs)) ;; esac')"; killedb "SECS=00 is a cooldown that expires at once" "$MLIB" zero00 out
+MLIB="$(mutate_lib b-oct 'secs=$((10#$secs));' 'secs=$secs;')"; killedb "SECS=0600 is read as octal (384 s; 08 would abort the caller)" "$MLIB" oct600 long
+MLIB="$(mutate_lib b-dl 'dn=$((10#$dl))' 'dn=$dl')"; killedb "a hand-written deadline with a leading zero is read as octal" "$MLIB" hand held
+# identidade que não se lê não é «não é do 16» (gate-fix 1): `loud`/`quiet` = o log do disjuntor disse, ou não, que não a lê; o 5º argumento é a resposta da lib boa
+bsay() { # <lib> <desfecho> <nome>... → loud | quiet
+  local lib="$1" c; c="$(mktemp -d "$TMP/bs.XXXXXX")"; mkdir -p "$c/.gc"; shift
+  case "$(b16 "$lib" "$c" "$1" vb-m "${@:2}")" in *"reviewer identity is unreadable"*) echo loud ;; *) echo quiet ;; esac
+}
+killedu() { # <label> <lib> <desfecho> <nome> <resposta da lib boa>: a lib mutada que já não serve a cidade sem desfechos não prova nada
+  if [ -n "$2" ] && [ "$(bscen "$2" none)" != kept ]; then bad "mutant '$1' is dead on arrival (the good city no longer picks the 16 under it): its kill proves nothing"; return; fi
+  killed "$1" "$2" "$([ -z "$2" ] || bsay "$2" "$3" "$4")" "$5"
+}
+MLIB="$(mutate_lib b-unk-rc "''|*[!A-Za-z0-9_.-]*) return 2 ;;" "''|*[!A-Za-z0-9_.-]*) return 1 ;;")"; killedu "a name that cannot be read is 'not the 16' again, in silence" "$MLIB" timeout "" loud
+MLIB="$(mutate_lib b-unk-star '0) hit=1 ;; 1) known=1 ;; esac' '0) hit=1 ;; *) known=1 ;; esac')"; killedu "a name that cannot be read counts as a readable one" "$MLIB" timeout "" loud
+MLIB="$(mutate_lib b-unk-say 'if [ "$known" = 0 ] && [ "$what" != ok ]; then' 'if false; then')"; killedu "an identity that cannot be read is not said out loud" "$MLIB" unlinked "" loud
+MLIB="$(mutate_lib b-unk-ok 'if [ "$known" = 0 ] && [ "$what" != ok ]; then' 'if [ "$known" = 0 ]; then')"; killedu "an ok whose name cannot be read is said out loud on every sweep" "$MLIB" ok "" quiet
+MLIB="$(mutate_lib b-unk-known '1) known=1 ;; esac' '1) : ;; esac')"; killedu "a readable name that is not the 16's is said out loud (every Hetzner/local TIMEOUT)" "$MLIB" timeout gate-reviewer-adhoc-0123456789 quiet
 
 echo
 echo "gate-remote-reviewers selftest: $PASS passed, $FAIL failed"
