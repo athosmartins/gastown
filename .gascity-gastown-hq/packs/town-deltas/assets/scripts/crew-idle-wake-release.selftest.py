@@ -12,6 +12,8 @@ O que prova (runner falso: sem tmux, sem bd, sem relógio; o bd falso guarda o e
   G  gate da ga-tnd1fg2 (tentativa 2): o rc do pilot-manual-reclaim.sh nunca é descartado e a releitura exige a ausência das marcas do Pilot — reclaim que solta a bead e sai 1 com marcas = «encalhada»
      (sem «Volta ao pool», mail na hora, segunda rodada que cura); reclaim que estoura o prazo; marcas com rc 0; rc 1 sem mudar nada; comentário que falha vai ao log; nota rc 5 não é repetida;
      `pilot:no-auto-dispatch` nunca é solta; P0 antes de P1; mail que falhou é repetido; releitura sem etiquetas = não sei.
+  I  gate da ga-tnd1fg2 (tentativa 3, 2º gate): a lista de veto é a cadeia INTEIRA de exclusão do Pilot (`_filter_candidates`, lida do pilot-dispatcher.sh pela guarda) MAIS o park canônico (scripts/park_labels.py, carregado
+     em tempo de execução): um teste por rótulo, open e in_progress; canônico que não carrega = nada é solto; as marcas do trabalho da própria crew nunca vetam.
   H  gate da ga-tnd1fg2 (tentativa 3): a lista de retenção é a do PILOT (um teste por rótulo, bead open E in_progress; e a guarda que compara com o texto do pilot-dispatcher.sh); o Mayor nunca é esvaziado; a bead é
      RELIDA depois da nota e antes do reclaim (mudou = «adiada», nada tocado, sem mail); retenção que aparece depois do reclaim = «retida»; «contexto NÃO extraído» dito no log e no comentário; depois de uma soltura
      a passada para (as beads lidas no começo estão defasadas).
@@ -163,6 +165,8 @@ class Runner:
             return None, "", ""
         elif modo == "rc1-noop":
             return 1, "", "pilot-manual-reclaim: boom"
+        elif modo == "solta-limpando-marcas":
+            b.update(labels=[l for l in (b.get("labels") or []) if l not in ("pilot:dispatched", "pilot:dispatching", "story:in-flight")])
         elif modo == "solta-com-retencao":
             b.update(status="open", assignee=None, labels=list(b.get("labels") or []) + ["gate:needs-human"])
         elif modo == "solta-limpa-rc1":
@@ -196,7 +200,7 @@ ANDAMENTO = dict(BASE, status="in_progress")
 print("=== A1: open P0 de crew ociosa: ordens, depois nota → reclaim (1x) → dono tirado → comentário ===")
 r = correr(Runner([ABERTA], reclaim="noop"))   # a bead open atribuída não tem lease: o reclaim canônico não tira o dono dela
 check(len(r.ordens()) >= 2, "A1 a crew recebeu as ordens antes de soltar", str(len(r.ordens())))
-check(r.nomes() == ["nota", "reclaim", "update"], "A1 a nota foi chamada ANTES, o reclaim UMA vez, e o dono da bead open foi tirado (update --if-assignee)", str(r.chamadas))
+check(r.nomes() == ["nota", "update"], "A1 a nota foi chamada ANTES e o dono da bead open foi tirado (update --if-assignee); SEM o script de reclaim (bead já open e sem marcas: ele só gastaria uma «greve» de pilot:reclaim-count)", str(r.chamadas))
 check(r.chamadas and r.chamadas[0][1:] == ("wa-uyrplx", SESS), "A1 a nota é pedida para a bead e a sessão certas")
 check(r.beads["wa-uyrplx"]["assignee"] is None and r.beads["wa-uyrplx"]["status"] == "open", "A1 a bead terminou open e sem dono")
 check(len(r.comentarios) == 1 and "saiu do crew oracle-wa-gawispgux5v0 por ociosidade" in r.comentarios[0][1], "A1 comentário «saiu do crew X por ociosidade»", str(r.comentarios))
@@ -274,17 +278,17 @@ check(r.chamadas == [] and r.ordens() == [], "S4 tela que não se lê: nem ordem
 print("=== S5: uma soltura por passada ===")
 B2 = dict(ABERTA, id="wa-segunda")
 r = correr(Runner([ABERTA, B2]), ate_seg=6 * PASSO)   # a passada em que a 1ª bead completa 1 h ociosa
-check(r.nomes().count("reclaim") == 1, "S5 duas P0 da mesma crew na mesma passada: só UMA é solta", str(r.chamadas))
+check(r.nomes().count("nota") == 1, "S5 duas P0 da mesma crew na mesma passada: só UMA é solta", str(r.chamadas))
 r = correr(Runner([ABERTA, B2]), ate_seg=8 * PASSO)
-check(r.nomes().count("reclaim") == 2 and not any(b["assignee"] for b in r.beads.values()), "S5 ...e a segunda sai na passada seguinte")
+check(r.nomes().count("nota") == 2 and not any(b["assignee"] for b in r.beads.values()), "S5 ...e a segunda sai na passada seguinte")
 
 print("=== S5b: duas crews ociosas, cada uma com uma P0: a soltura é UMA por passada no total (a nota leva minutos) ===")
 P1 = dict(ABERTA, id="wa-do-oracle", assignee="oracle-wa")
 P2 = dict(ABERTA, id="wa-do-peter", assignee="peter-wa")
 r = correr(Runner([P1, P2], reclaim="noop", sessoes=[SESS, SESS2]), ate_seg=6 * PASSO)
-check(r.nomes().count("reclaim") == 1, "S5b duas crews na mesma passada: só UMA soltura", str(r.chamadas))
+check(r.nomes().count("nota") == 1, "S5b duas crews na mesma passada: só UMA soltura", str(r.chamadas))
 r = correr(Runner([P1, P2], reclaim="noop", sessoes=[SESS, SESS2]), ate_seg=7 * PASSO)
-check(r.nomes().count("reclaim") == 2, "S5b ...e a da outra crew sai na passada seguinte", str(r.chamadas))
+check(r.nomes().count("nota") == 2, "S5b ...e a da outra crew sai na passada seguinte", str(r.chamadas))
 
 print("=== S4b: com UM store ilegível nada é solto, mesmo a bead que está legível ===")
 r = correr(Runner([ANDAMENTO], falha_abertas=True), ate_seg=3 * 3600)
@@ -316,7 +320,7 @@ r = Runner([ABERTA], reclaim="noop")
 n = sequencia(r, [OCIOSA] * 3 + [OCUPADA] * 18 + [OCIOSA] * 9)
 volta = 3 + 18                                  # índice da 1ª passada ociosa depois do trabalho
 check(n[volta - 1] == 0 and n[volta + 3] == 0, "I1 3 h de trabalho no meio: nenhuma soltura nos 20 min seguintes de ociosidade nova", str(n))
-check(n[volta + 5] == 0 and n[volta + 7] >= 3, "I1 ...e a soltura vem só com 1 h de ociosidade ACUMULADA depois do trabalho", str(n))
+check(n[volta + 5] == 0 and n[volta + 7] >= 2, "I1 ...e a soltura vem só com 1 h de ociosidade ACUMULADA depois do trabalho", str(n))
 check(len(r.comentarios) == 1 and "saiu do crew" in r.comentarios[0][1], "I1 saiu uma vez, com comentário")
 m = re.search(r"ociosa há ~(\d+) min", r.comentarios[0][1])
 check(m is not None and 59 <= int(m.group(1)) <= 70, "I1 o comentário diz a ociosidade ACUMULADA (~1 h), não as horas de parede", r.comentarios[0][1])
@@ -324,7 +328,7 @@ check(m is not None and 59 <= int(m.group(1)) <= 70, "I1 o comentário diz a oci
 # I2: o trabalho CURTO logo depois de uma ordem (a resposta à ordem) não recomeça o episódio
 r = Runner([ABERTA], reclaim="noop")
 n = sequencia(r, [OCIOSA, OCIOSA, OCUPADA] + [OCIOSA] * 14)
-check(n[-1] >= 3 and len(r.comentarios) == 1, "I2 uma rajada de trabalho logo depois da ordem não zera o episódio: a soltura acontece", str(n))
+check(n[-1] >= 2 and len(r.comentarios) == 1, "I2 uma rajada de trabalho logo depois da ordem não zera o episódio: a soltura acontece", str(n))
 check(len(r.ordens()) <= 3, "I2 ...e sem reiniciar o ciclo de ordens", str(len(r.ordens())))
 
 # I3: pergunta aberta (a vez é do Athos) por horas depois das ordens: nada solta
@@ -364,7 +368,7 @@ print("=== S6: --dry-run não toca em nada; comentário que falha não desfaz ==
 r = correr(Runner([ABERTA]), dry=True)
 check(r.chamadas == [] and r.comentarios == [] and r.beads["wa-uyrplx"]["assignee"] == "oracle-wa" and r.enviados == [], "S6 dry-run: nenhuma tecla, nenhuma nota, nenhum reclaim")
 r = correr(Runner([ABERTA], falha_comment=True))
-check(r.beads["wa-uyrplx"]["assignee"] is None and r.nomes().count("reclaim") == 1, "S6 comentário que falha: a bead continua solta e não é solta de novo")
+check(r.beads["wa-uyrplx"]["assignee"] is None and r.nomes().count("nota") == 1, "S6 comentário que falha: a bead continua solta e não é solta de novo")
 
 print("=== S7: o bd responde rc 0 com lixo → «não sei», nunca «nenhuma bead» nem «soltou» ===")
 for lixo in ("", "{lixo", '{"a": 1}'):
@@ -492,6 +496,65 @@ log_limpo()
 r = correr(Runner([ANDAMENTO], reclaim="noop"), ate_seg=3 * 3600)
 check("a bead segue com a crew" in log_texto(), "G14 «nao-solta» (lease vivo): continua dizendo que segue com a crew")
 
+print("=== I: a cadeia INTEIRA do Pilot + o park canônico (gate ga-v6va80l) ===")
+PK = ciw.park_labels()
+check(PK is not None, "I0 o park_labels.py canônico carregou neste ambiente de teste")
+
+# I1: a guarda das duas listas, ANCORADA na cadeia de _filter_candidates (não só no bloco de _pilot_hold): lê o pilot-dispatcher.sh e confere cada rótulo
+pt = (AQUI.parent / "pilot-dispatcher.sh").read_text(encoding="utf-8")
+f0 = pt.find("_filter_candidates()")
+c0 = pt.find('startswith("gate:needs-human")', f0)
+c1 = pt.find(") | length) == 0", c0)
+cadeia = pt[c0:c1] if f0 >= 0 and c0 > f0 and c1 > c0 else ""
+lit_exatos = set(re.findall(r'\. == "([^"]+)"', cadeia))
+lit_prefixos = set(re.findall(r'startswith\("([^"]+)"\)', cadeia))
+quero = {"on-device", "pinned", "gt:message", "framework:engine", "story:awaiting-external-merge", "story:needs-device", "engine-window:pending", "pilot:no-auto-dispatch", "no-auto-dispatch", "story:needs-human", "story:needs-approval"}
+check(quero <= lit_exatos and {"gate:needs-human", "needs-human", "pool:refused", "pilot:refused-reason:"} <= lit_prefixos,
+      "I1 a guarda leu a cadeia de _filter_candidates (inclui on-device, pinned, gt:message, pool:refused, pilot:refused-reason:…)", f"{sorted(lit_exatos)} {sorted(lit_prefixos)}")
+for rot in sorted(lit_exatos):
+    check(bool(ciw.veta_soltura([rot])), f"I1 o rótulo «{rot}» que o Pilot recusa está vetado aqui")
+for pre in sorted(lit_prefixos):
+    check(bool(ciw.veta_soltura([pre + "x"])), f"I1 o prefixo «{pre}» do Pilot veta variantes")
+
+# I2: o canônico inteiro (park_labels.py) veta; as marcas do voo próprio nunca
+bases = sorted(set(PK.PARK_LABELS) | set(PK.GATE_PARK_LABELS) | {"story:done"}) if PK else []
+check(len(bases) >= 20, "I2 o canônico tem uma lista grande (lido do park_labels.py, não copiado)", str(len(bases)))
+for b in bases:
+    if not ciw.veta_soltura([b]):
+        check(False, f"I2 o rótulo canônico «{b}» veta a soltura")
+check(all(ciw.veta_soltura([b]) for b in bases), "I2 todo rótulo do park canônico (PARK_LABELS + GATE_PARK_LABELS + story:done) veta a soltura")
+check(ciw.veta_soltura(["story:in-flight", "pilot:dispatched", "pilot:dispatching", "exec:auto", "story:approved"]) == [], "I2 as marcas do trabalho da PRÓPRIA crew nunca vetam (o reclaim as tira)")
+check(bool(ciw.veta_soltura(["pilot:reclaim-count:3"])) and not ciw.veta_soltura(["pilot:reclaim-count:1"]), "I2 o teto de reclaim (3) veta; abaixo do teto não")
+
+# I3: um teste por rótulo, bead open E in_progress, nunca solta (as que a ordem de «retome» não adianta também não recebem ordem)
+NAO_PENDENTES = ["pool:refused", "pool:refused:engine-rebuild-required", "pilot:refused-reason:oracle-named-executor", "story:needs-device", "on-device", "engine-window:pending", "framework:engine",
+                 "story:awaiting-external-merge", "pinned", "gt:message", "story:blocked", "exec:manual", "ctx:thin", "story:refinement-in-progress", "pilot:held", "pilot:held-until:1999999999",
+                 "blocked-on", "blocked-reason:capacity", "needs:rehome", "story:cancelled", "phone-proxy", "needs-label-review", "story:done", "next-action:athos", "waiting-on:alguem"]
+PENDENTES_NAO_SOLTAS = ["pilot:no-auto-dispatch", "no-auto-dispatch", "gate:failed", "gate:needs-fix", "gate:needs-rebase", "pilot:reclaim-count:3"]
+for rot in NAO_PENDENTES:
+    for base in (ABERTA, ANDAMENTO):
+        r = correr(Runner([dict(base, labels=["exec:auto", rot])]), ate_seg=4 * 3600)
+        check(r.chamadas == [] and r.comentarios == [] and r.ordens() == [], f"I3 {rot} ({base['status']}): nenhuma soltura e nenhuma ordem (a bead está parada por outro motivo)", f"{len(r.ordens())} {r.chamadas}")
+for rot in PENDENTES_NAO_SOLTAS:
+    for base in (ABERTA, ANDAMENTO):
+        r = correr(Runner([dict(base, labels=["exec:auto", rot])]), ate_seg=4 * 3600)
+        check(r.chamadas == [] and r.comentarios == [], f"I3 {rot} ({base['status']}): conta como pendente, mas NUNCA é solta", str(r.chamadas))
+        check(len(r.ordens()) >= 2, f"I3 {rot} ({base['status']}): a crew continua recebendo as ordens", str(len(r.ordens())))
+
+# I4: o canônico que não carrega = «não sei» = nada é solto; as ordens seguem; uma linha no log
+vel = (ciw.PARK_LABELS_PATH, dict(ciw._PARK_CACHE))
+ciw.PARK_LABELS_PATH = Path("/nao/existe/park_labels.py")
+ciw._PARK_CACHE.clear()
+log_limpo()
+r = correr(Runner([ABERTA]), ate_seg=4 * 3600)
+check(r.chamadas == [] and r.comentarios == [] and len(r.ordens()) >= 2, "I4 park_labels.py ausente: nada é solto (nem nota, nem reclaim) e as ordens de sempre seguem", f"{r.chamadas} {len(r.ordens())}")
+check("park_labels.py indisponível" in log_texto(), "I4 ...e o log diz que o canônico está indisponível", log_texto()[-250:])
+ciw.PARK_LABELS_PATH = vel[0]
+ciw._PARK_CACHE.clear()
+ciw._PARK_CACHE.update(vel[1])
+r = correr(Runner([ABERTA]), ate_seg=4 * 3600)
+check(r.nomes().count("nota") == 1 and len(r.comentarios) == 1, "I4 com o canônico de volta a soltura funciona de novo (o controle)", str(r.chamadas))
+
 print("=== H: gate da ga-tnd1fg2 (tentativa 3) — a lista de retenção é a do Pilot, o Mayor fica, a bead é relida depois da nota ===")
 RETENCAO = ["gate:needs-human", "gate:needs-human:technical", "needs-human", "needs-human-decision", "needs-human-xyz", "story:needs-human", "story:needs-approval", "needs:engine-window"]
 NAO_DESPACHAR = ["pilot:no-auto-dispatch", "no-auto-dispatch"]
@@ -573,5 +636,13 @@ check("nota" in r.nomes() and SESS2 not in r.envios_para, "H7 a passada em que a
 ciw.passada(run=r, agora=T0 + PASSO)
 check(SESS2 in r.envios_para, "H7 ...e a 2ª crew recebe a ordem na passada seguinte", str(r.envios_para))
 
+
+print("=== J: o script de reclaim só quando faz falta (greve de pilot:reclaim-count) ===")
+r = correr(Runner([dict(ABERTA, labels=["exec:auto", "pilot:dispatched"])], reclaim="solta-limpando-marcas"), ate_seg=4 * 3600)
+check(r.nomes() == ["nota", "reclaim", "update"], "J1 bead open COM marcas do Pilot: o script de reclaim roda ANTES de tirar o dono (é ele que tira as marcas), uma vez", str(r.chamadas))
+r = correr(Runner([ABERTA], reclaim="noop"), ate_seg=4 * 3600)
+check("reclaim" not in r.nomes() and r.nomes() == ["nota", "update"], "J2 bead open SEM marcas: nenhum reclaim (nenhuma greve gasta), só o dono sai", str(r.chamadas))
+r = correr(Runner([ANDAMENTO], reclaim="solta"), ate_seg=4 * 3600)
+check(r.nomes() == ["nota", "reclaim"], "J3 bead in_progress: o reclaim é o que a solta (continua rodando)", str(r.chamadas))
 print(f"\n{ok} ok, {bad} FAIL")
 sys.exit(0 if bad == 0 else 1)
