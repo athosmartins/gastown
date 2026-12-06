@@ -501,8 +501,8 @@ gate_deliver_review_task() {
   fi
   _ptr="${REVIEWER_POINTER_OK[$_slot]:-0}"
   # ga-2hd02v.1.9: o atalho do nó não devolve corpo de comentário, então um ponteiro deixaria o revisor do nó sem tarefa: slot
-  # remoto leva sempre a tarefa inteira. Template vazio (slot que ninguém preencheu) = local, como antes.
-  if [ "$_ptr" = "1" ] && [ "${REVIEWER_TEMPLATE[$_slot]:-}" = "${GATE_REMOTE_TEMPLATE:-gate-reviewer-remote}" ]; then
+  # remoto (do nó Hetzner ou do mini 16, ga-o3jae1a) leva sempre a tarefa inteira. Template vazio (slot que ninguém preencheu) = local, como antes.
+  if [ "$_ptr" = "1" ] && { [ "${REVIEWER_TEMPLATE[$_slot]:-}" = "${GATE_REMOTE_TEMPLATE:-gate-reviewer-remote}" ] || [ "${REVIEWER_TEMPLATE[$_slot]:-}" = "${GATE_REMOTE_MINI16_TEMPLATE:-gate-reviewer-remote-mini16}" ]; }; then
     _ptr=0
   fi
   # vazio → n/a (a função devolve sempre texto); falhou → a tarefa inteira, nunca uma mensagem vazia
@@ -1376,13 +1376,13 @@ respawn_reviewer_slot() {
   # ga-2hd02v.1.9: a slot whose reviewer died on the node is replaced LOCALLY (what killed it is the likeliest reason the verdict
   # is late); a local slot is offered to the node like a fresh spawn. One node attempt; any failure falls to the unchanged local spawn.
   if [ "${GATE_REMOTE_LIB_OK:-0}" = "1" ]; then
-    if [ "${REVIEWER_TEMPLATE[$_idx]:-}" = "${GATE_REMOTE_TEMPLATE:-gate-reviewer-remote}" ]; then
+    if [ "${REVIEWER_TEMPLATE[$_idx]:-}" = "${GATE_REMOTE_TEMPLATE:-gate-reviewer-remote}" ] || [ "${REVIEWER_TEMPLATE[$_idx]:-}" = "${GATE_REMOTE_MINI16_TEMPLATE:-gate-reviewer-remote-mini16}" ]; then
       log "  Re-convene: slot ${_idx} ran on the node and died - replacement goes to the local reviewer (ga-2hd02v.1.9)."
     else
       gate_remote_pick_template || true
       if [ "${GATE_REMOTE_PICK_KIND:-}" = "node" ]; then
         log "  Re-convene: slot ${_idx}: ${GATE_REMOTE_PICK_WHY}"
-        _json=$(gate_bounded_spawn gc --city "$GC_CITY" session new "$GATE_REMOTE_TEMPLATE" \
+        _json=$(gate_bounded_spawn gc --city "$GC_CITY" session new "$GATE_REMOTE_PICK_TEMPLATE" \
           --no-attach \
           --title "gate-reviewer-${_rev} (re-convened): $BRANCH" \
           --json \
@@ -1390,7 +1390,7 @@ respawn_reviewer_slot() {
         rm -f "$_err_file" 2>/dev/null || true
         _new_sid=$(echo "$_json" | jq -r '.session_id // empty' 2>/dev/null || echo "")
         if [ -n "$_new_sid" ]; then
-          _rs_tpl="$GATE_REMOTE_TEMPLATE"
+          _rs_tpl="$GATE_REMOTE_PICK_TEMPLATE"
         else
           warn "  Re-convene: node spawn for slot ${_idx} gave no session - falling back to the local reviewer (ga-2hd02v.1.9)."
           _json="{}"
@@ -19998,7 +19998,7 @@ This bead ID will be delivered to the reviewer session via nudge with exact comm
     if [ "${GATE_REMOTE_PICK_KIND:-}" = "node" ]; then
       log "  Reviewer $i: ${GATE_REMOTE_PICK_WHY}"
       _spawn_err_file="/tmp/gate-reviewer-spawn-err-$$.${i}.node"
-      SESSION_JSON=$(gate_bounded_spawn gc --city "$GC_CITY" session new "$GATE_REMOTE_TEMPLATE" \
+      SESSION_JSON=$(gate_bounded_spawn gc --city "$GC_CITY" session new "$GATE_REMOTE_PICK_TEMPLATE" \
         --no-attach \
         --title "gate-reviewer-$i: $BRANCH" \
         --json \
@@ -20007,7 +20007,7 @@ This bead ID will be delivered to the reviewer session via nudge with exact comm
       rm -f "$_spawn_err_file"
       SESSION_ID=$(echo "$SESSION_JSON" | jq -r '.session_id // empty' 2>/dev/null || echo "")
       if [ -n "$SESSION_ID" ]; then
-        REVIEWER_TEMPLATE[$((i - 1))]="$GATE_REMOTE_TEMPLATE"
+        REVIEWER_TEMPLATE[$((i - 1))]="$GATE_REMOTE_PICK_TEMPLATE"
       else
         warn "  Reviewer $i: node spawn gave no session (spawn_err=${_spawn_err:-none}) - falling back to the local reviewer (ga-2hd02v.1.9)."
         SESSION_JSON="{}"

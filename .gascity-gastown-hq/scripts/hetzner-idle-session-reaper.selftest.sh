@@ -631,12 +631,12 @@ reap $T0; reap $((T0+600)); reap $((T0+1200))
 check "casca com template \"\" ou null: fecha pelo nome" "ga-ttt ga-ddd" "$(closed)"
 
 new_world cascaOutroHost
-sessions "$(stub ga-mmm dog-remote-mbp-1 active)" "$(stub ga-nnn gate-reviewer-remote-mbp-adhoc-1 active)"
+sessions "$(stub ga-mmm dog-remote-mbp-1 active)" "$(stub ga-nnn gate-reviewer-remote-mbp-adhoc-1 active)" "$(stub ga-ooo dog-remote-mini16-1 active)" "$(stub ga-ppp gate-reviewer-remote-mini16-adhoc-1 active)"
 reap $T0; reap $((T0+600)); reap $((T0+1200))
-check "casca de outro host (-remote-mbp-): não é nossa, nunca fecha" "" "$(closed)"
+check "casca de outro host (-remote-mbp- e -remote-mini16-): não é nossa, nunca fecha" "" "$(closed)"
 check "casca de outro host: sessoes=0" "sessoes=0 com_bead=0 fechadas=0 falhas=0 ilegiveis=0" "$(resumo)"
 REAP_X="HETZNER_REAP_OTHER_HOSTS="; reap $((T0+1800)); reap $((T0+2400)); reap $((T0+3000)); REAP_X=""
-check "HETZNER_REAP_OTHER_HOSTS vazio: nenhum host é excluído, a casca -mbp- passa a ser vista" "sessoes=2" "$(resumo | cut -d' ' -f1)"
+check "HETZNER_REAP_OTHER_HOSTS vazio: nenhum host é excluído, as cascas -mbp- e -mini16- passam a ser vistas" "sessoes=4" "$(resumo | cut -d' ' -f1)"
 
 new_world cascaNaoNossa
 sessions "$(stub ga-w1 wa-worker-remote-9 active)" "$(stub ga-w2 gate-reviewer-remoteX-1 active)" "$(stub ga-w3 mayor active)" "$(stub ga-w4 dog-1 active)" "$(stub ga-w5 xdog-remote-1 active)"

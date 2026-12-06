@@ -46,6 +46,9 @@ RELEASED_BY = "gastown.mayor, comentário de 2026-12-05 11:54Z em ga-svly3kb.2.2
 # o wrapper confere com fullmatch, então nada de sufixo a mais. Nada de ps-worker/kimi-worker aqui (o 16 não os recebe; outro papel é decisão e bead próprias).
 IDENTITY_PATTERN = r"^(remote-test-remote-mini16-[0-9]{1,3}|(gate-reviewer|wa-worker|dog)-remote-mini16(-([0-9]{1,3}|adhoc-[A-Za-z0-9]{10}|[A-Za-z0-9]{3,12}))?)$"
 MIN_FREE_KB = 15 * 1024 * 1024
+# O freio do host (ga-o3jae1a): o provider só abre sessão NOVA no 16 se medir disco e memória, e com a memória livre abaixo de brake_mem_free_pct só se NÃO houver job de navegador rodando. Os jobs são o inventário da coluna MOVE
+# (docs/runbooks/mini64/17-mini16-browser.md), como pedaço FIXO da linha de comando; acrescente o nome quando um job novo passar a rodar no 16, senão o freio não o vê.
+BROWSER_PROCS = ["pbh_protocolos_feed.js", "pbh_edificacao_scrape.js", "iptu_bh_client.py", "claude_usage_collector.py", "motherduck_daily_cost_check.py", "discover_listings.py"]
 
 
 def host_block() -> dict:
@@ -55,7 +58,7 @@ def host_block() -> dict:
             "presence_gate": False, "sleeps": False, "guard_layer": "session",
             "session_env": {"path": SESSION_PATH, "claude": CLAUDE_BIN}, "claude_account": {"current_file": POOL_FILE},
             "worktree_rigs": dict(WORKTREE_RIGS), "worktree_bin": MBIN + "/node-remote-git.sh", "worktree_git": GITROOT,
-            "real_sessions_released_by": RELEASED_BY,
+            "real_sessions_released_by": RELEASED_BY, "admission": {"brake_mem_free_pct": 20, "disk_min_gb": MIN_FREE_KB // (1024 * 1024), "browser_procs": list(BROWSER_PROCS)},
             "shim": {"spool_dir": SPOOL, "wrapper_config": WRAPPER_CFG, "idle_exit_s": 90, "poll_s": 2}}
 
 
@@ -359,7 +362,7 @@ def cmd_prove(a) -> int:
         gj = json.loads(g.stdout.decode())
     except ValueError:
         gj = {}
-    check("gate mini16: o provider diz que um start cabe AGORA", g.returncode == 0 and gj.get("ok") is True, g.stdout.decode() + g.stderr.decode())
+    check("gate mini16: o provider respondeu e AVALIOU o freio (ok ou recusa com motivo; sem a chave `admission` a config viva está sem o bloco)", g.returncode in (0, 1) and isinstance(gj.get("ok"), bool) and gj.get("admission") is True, g.stdout.decode() + g.stderr.decode())
     wt = f"{GITROOT}/gascity/wt/{run}"
     r = rsh(f"GT_REMOTE_GIT={q(GITROOT)} {q(MBIN + '/node-remote-git.sh')} wt-add gascity {q(run)}", timeout=300)
     check("wt-add (helper do host) cria o worktree de teste no clone do gascity", r.returncode == 0 and "worktree" not in r.stderr.decode().lower().replace("worktrees", ""), r.stdout.decode() + r.stderr.decode())

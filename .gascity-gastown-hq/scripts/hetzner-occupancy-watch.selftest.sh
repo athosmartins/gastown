@@ -434,8 +434,8 @@ g_sess() {
   eq "ok presente mas não é true (null): NÃO lida" false "$(reading sessoes.lido)"
 
   fresh; tick 900 5 >/dev/null
-  sessions_are '{"sessions":[{"session_name":"wa-worker-remote-mbp-1","template":"wa-worker-remote","state":"active"},{"session_name":"remote-test-remote-mbp-2","state":"active"},{"session_name":"x-remote-mbp","state":"active"}]}'; tick 900 5
-  eq "sessões do MBP (-remote-mbp-...) NÃO contam como ocupação do Hetzner" 0 "$(reading sessoes.ativas)"; eq "... logo ocioso" ocioso "$(reading estado)"
+  sessions_are '{"sessions":[{"session_name":"wa-worker-remote-mbp-1","template":"wa-worker-remote","state":"active"},{"session_name":"remote-test-remote-mbp-2","state":"active"},{"session_name":"x-remote-mbp","state":"active"},{"session_name":"gate-reviewer-remote-mini16-adhoc-0123456789","template":"gate-reviewer-remote-mini16","state":"active"},{"session_name":"dog-remote-mini16-1","state":"awake"}]}'; tick 900 5
+  eq "sessões do MBP (-remote-mbp-...) e do mini 16 (-remote-mini16-...) NÃO contam como ocupação do Hetzner" 0 "$(reading sessoes.ativas)"; eq "... logo ocioso" ocioso "$(reading estado)"
   sessions_are '{"sessions":[{"session_name":"dog-remote-aaa","state":"awake"},{"session_name":"dog-remote-bbb","state":"active","closed":true},{"session_name":"dog-remote-ccc","state":"drained"},{"session_name":"dog-remote-adhoc-0fc28155dd","state":"active"},{"name":"wa-worker-remote-9","state":"active"}]}'; tick 900 5
   eq "awake conta, closed não, drained não, adhoc conta, só 'name' também serve" 3 "$(reading sessoes.ativas)"
   sessions_are '{"sessions":[{"session_name":"dog-remote-aaa","state":"active"},"lixo"]}'; beads_are '[{"id":"ga-b9","status":"in_progress","assignee":"dog-remote-aaa"}]'; tick 900 5
@@ -1075,8 +1075,8 @@ for key, attr, dflt, lo in (("HETZNER_OCC_INTERVAL_S", "interval_s", 900, 60), (
                             ("HETZNER_OCC_BD_TIMEOUT_S", "bd_timeout_s", 60, 1), ("GATE_FOCUS_STALE_S", "focus_stale_s", 7200, 1)):
     chk("cfg %s: o padrão é %d, o piso %d vale e %d é recusado" % (key, dflt, lo, lo - 1),
         lambda key=key, attr=attr, lo=lo: (getattr(cfg(), attr), getattr(cfg(**{key: str(lo)}), attr), rejects(**{key: str(lo - 1)})), (dflt, lo, True))
-chk("cfg: STORES vazio é recusado, OTHER_HOSTS vazio vale 'nenhum' e os padrões são hq e mbp",
-    lambda: (rejects(HETZNER_OCC_STORES=""), rejects(HETZNER_OCC_STORES=" , "), cfg(HETZNER_OCC_OTHER_HOSTS="").other_hosts, cfg().other_hosts, cfg().stores), (True, True, [], ["mbp"], ["hq"]))
+chk("cfg: STORES vazio é recusado, OTHER_HOSTS vazio vale 'nenhum' e os padrões são hq e mbp,mini16",
+    lambda: (rejects(HETZNER_OCC_STORES=""), rejects(HETZNER_OCC_STORES=" , "), cfg(HETZNER_OCC_OTHER_HOSTS="").other_hosts, cfg().other_hosts, cfg().stores), (True, True, [], ["mbp", "mini16"], ["hq"]))
 chk("cfg: a folga do launchd é 120 s e a tolerância de relógio da fila é 60 s", lambda: (cfg().slack_s, cfg().future_tol_s), (120, 60))
 chk("cfg: o arquivo do Pilot vem do HOME do ambiente; sem HOME no ambiente, do ~ do processo",
     lambda: (cfg().pilot_file, m.load_config({"GC_CITY_PATH": WORK + "/city"}).pilot_file),

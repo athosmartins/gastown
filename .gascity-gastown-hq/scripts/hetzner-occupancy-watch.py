@@ -6,7 +6,7 @@ Contents
 
 REGRA (Athos, 14/10): "Hetzner pago trabalha sempre". O launchd do mini roda isto a cada 900 s (com.gascity.hetzner-occupancy-watch). Cada rodada faz TRÊS
 leituras, e cada uma tem três estados (leu / não consegui ler / vale X): "não consegui" nunca vira "ocioso" nem "ocupado".
-  sessões  `gc session list --json`: sessões com `-remote-` no nome em state active/awake (as de `-remote-mbp-` são de outro host e não contam), e `bd list --status
+  sessões  `gc session list --json`: sessões com `-remote-` no nome em state active/awake (as de `-remote-mbp-` e `-remote-mini16-` são de outro host e não contam), e `bd list --status
            in_progress --json --limit 0` (só leitura): dessas, só conta a que SEGURA uma bead (assignee = o alias, o session_name ou o name dela)
   CPU     `ssh hetzner-teste` lê o /proc/stat: núcleos ocupados NA JANELA desde a leitura anterior (uma rajada entre duas leituras aparece; um instante não vale)
   fila     ~/.gc/pilot-dispatchable.json (o Pilot a grava a cada rodada): só as lojas elegíveis (hq), com idade e ttl conferidos
@@ -131,7 +131,7 @@ def load_config(env):
         city=city, gc_dir=os.path.join(city, ".gc"), interval_s=interval,
         busy_cores=_num(env, "HETZNER_OCC_BUSY_CORES", 0.5, float, 0.01),
         stores=_names(env, "HETZNER_OCC_STORES", "hq"),
-        other_hosts=_names(env, "HETZNER_OCC_OTHER_HOSTS", "mbp", True),
+        other_hosts=_names(env, "HETZNER_OCC_OTHER_HOSTS", "mbp,mini16", True),
         ssh_host=env.get("HETZNER_SSH_HOST", "hetzner-teste"),
         idle_after_s=_num(env, "HETZNER_OCC_IDLE_AFTER_S", 1800, int, 60),
         blind_after_s=_num(env, "HETZNER_OCC_BLIND_AFTER_S", 3600, int, 60),

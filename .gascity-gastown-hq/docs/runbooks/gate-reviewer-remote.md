@@ -2,7 +2,7 @@
 
 ## Contents
 
-O que é · Desenho · Escritas do revisor × allowlist do atalho (ga-6auslu, pré-condição iii do degrau b da 1.6) · Ligar · Provar · Diferenças conhecidas (revisor do nó × local) · A admissão não espera o Phase C (ga-yjrg7n6) · A admissão não espera o ACK (ga-86aie91) · Medido, inferido, não testado
+O que é · Desenho · Escritas do revisor × allowlist do atalho (ga-6auslu, pré-condição iii do degrau b da 1.6) · Ligar · Provar · O mini 16 (ga-o3jae1a) · Diferenças conhecidas (revisor do nó × local) · A admissão não espera o Phase C (ga-yjrg7n6) · A admissão não espera o ACK (ga-86aie91) · Medido, inferido, não testado
 
 Bead ga-2hd02v.1.9 (filha da ga-2hd02v.1). Mayor, 19/10: construir e provar no nó com sessão de teste ou dry-run **já**; a ATIVAÇÃO viva (flag, config do host) só depois do flip da 1.6 provado. **A 1.6 estava aberta quando esta fatia terminou: tudo aqui está pronto e INERTE.**
 
@@ -118,6 +118,18 @@ Log: `Phase C: pre-admission budget of Ns spent after Ms — K of N in-flight ru
 **No log:** `Step 7b (ga-86aie91): the task nudge was accepted for all N reviewer slot(s) … the ACK loop … is NOT run` (uma por admissão) no lugar de ~3 linhas `No ACK from reviewer` e de um `never ACKed` por revisor. Essas duas deixam de ser o retrato normal: se voltarem, o laço rodou (slot recusado ou chave desligada).
 
 **Prova:** `gate-ack-skip.selftest.sh` roda o texto REAL do Step 7b extraído, com `gc`/`bd` falsos: pula sem ler nada em < 5 s com `ACK_WAIT_SECS=20`; roda o laço antigo para slot recusado, não preenchido, ilegível, misto e com a chave desligada (env e arquivo); e 14 mutantes, um por guarda.
+
+## O mini 16 (ga-o3jae1a)
+
+**O que é.** Um degrau ANTES do nó Hetzner: o revisor roda no mini 16 (em casa, 10 núcleos, 16 GB, quase ocioso) quando ele tem folga. Template `gate-reviewer-remote-mini16` (`agents/`, teto **1** revisor por vez), host `mini16` do `.gc/session-ssh.json` (`mini16-install.py`, `gc-session-ssh.md`), bandeira PRÓPRIA `$GC_CITY/.gc/gate-remote-mini16.on` (independe da do Hetzner). Por revisor a cadeia é **16 → Hetzner → local**: o degrau que não serve passa ao seguinte e a razão dele abre a linha de log (`mini16 unready (freio: …); …`). Sem a bandeira nada é perguntado ao 16.
+**O que decide «cabe».** A mesma pergunta do nó (config do host, teto do `agent.toml` do 16, `list-running` só do `mini16`) e, no lugar do login do Hetzner, o **freio do provider**: `gc-session-ssh gate mini16`, pelo bloco `admission` do host. Só um `ok` que diz ter AVALIADO o freio (`"admission": true`) vale `room`; `ok` sem a chave (host sem o bloco) é `unknown`.
+* Disco livre da casa ≥ `disk_min_gb` (15).
+* Memória livre lida (`memory_pressure`, o mesmo `System-wide memory free percentage` do `mbp-run.sh`). Abaixo de `brake_mem_free_pct` (20 %) **e** com algum job de navegador rodando (nome fixo na linha de comando, lista `browser_procs`), recusa: «freio: job de navegador rodando com memória livre N% < 20%».
+* Leitura que falha ou vem incompleta = «não sei» = não abre (cai no Hetzner, depois no local). O `ps` que falha só segura quando a memória já está abaixo do piso: com folga a leitura não muda o veredito.
+O freio vale para o `gate` E para o `start` (um `gc session new` à mão também recusa; a sessão de teste do `prove` não). Segura sessão NOVA e **não congela sessão viva**: parar processo às cegas, sem poder testar no macOS, pode deixar um revisor preso para sempre se o ssh cair entre parar e continuar; se a medida do 1º revisor pedir, vira fatia própria.
+**Ligar (decisão do Mayor; nasce DESLIGADO).** (1) o bloco `admission` na config viva: `python3 -I scripts/mini16-install.py install --apply` (re-executável; guarda cópia `.bak-…`); (2) `python3 -I scripts/mini16-install.py prove` no mini 64 com `GC_CITY_PATH`: 13/13, e a 1ª linha só passa se o gate disser que avaliou o freio; (3) a cidade carregar o template novo; (4) `touch $GC_CITY/.gc/gate-remote-mini16.on`. **Desligar:** apagar a bandeira; vale na próxima abertura de revisor e a sessão viva termina sozinha (`idle_timeout` 10 min, mais o `cleanup_reviewer_sessions` do fim da rodada).
+**Provar (aceite da bead).** Só o mini 64 faz: com a bandeira ligada e um run de código no gate, o log do dispatcher diz `Reviewer 1: mini16 has room - remote reviewer first`; `gc session peek gate-reviewer-remote-mini16-adhoc-<10> --lines 40` mostra a revisão em curso; o veredito chega como `bd comment` + `bd close` na bead de veredito e o marcador fecha PASS/FAIL. Olhe no 16 durante a 1ª revisão: `memory_pressure`, `uptime`, `df -h ~` e `ps` dos jobs de navegador. Revisão sem veredito, ou memória livre abaixo de 20 % durante a revisão: apague a bandeira e anote na bead.
+**Limites conhecidos.** (a) Sem pré-checagem do login/cota da conta do pool no 16 (a do Hetzner mede por chamada de modelo; ela assume Linux): a sessão usa a conta do pool do mini 64 (`claude_account`), e cota esgotada nela vale para a cidade inteira (INFERIDO: o Hetzner já segue essa conta por decisão do Athos de 20/10); o `start` recusa se a chave do pool não se resolve (aí o spawn volta vazio e o revisor abre local). (b) A lista `browser_procs` é fixa: job novo que passe a rodar no 16 precisa do nome dela, senão o freio não o vê. (c) Só o revisor: `wa-worker-remote-mini16` e `dog-remote-mini16` dependem do Pilot (ga-svly3kb.2.2.2, item 4). (d) O 16 ainda guarda os arquivos do servidor aposentado e a sessão roda como o dono (Risco 1 do `gc-session-ssh.md`).
 
 ## Medido, inferido, não testado
 

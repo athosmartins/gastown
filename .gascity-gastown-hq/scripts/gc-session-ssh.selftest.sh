@@ -28,6 +28,8 @@
 #   que dorme e mantém o registro de sessões; recusa clara do host limpa o registro; /Users/ de outro home recusa.
 #   memgate (ga-ixr6fh4) — o `gate <host>` repassa ao oráculo do MBP a memória livre que o --check já lê (mem_free_pct): só inteiro ASCII de 0 a 100 (até 3 dígitos) vira número; vazio, texto, sinal, decimal, não-ASCII,
 #   zeros demais e acima de 100 viram null (nunca um número inventado); o gate segue liberando com o Athos fora e recusando com ele usando, e o dry-run continua sem consultar.
+#   adm (ga-o3jae1a) — o freio do host (bloco `admission`, o mini 16): o `gate <host>` e o `start` de sessão REAL só liberam com disco no piso, memória livre lida e, abaixo do piso de memória, sem job de navegador rodando (nome fixo da lista na linha de comando);
+#   leitura que falha ou vem incompleta, ssh fora e bloco mal formado = «não sei» = recusa (a chave `admission` diz que o freio foi avaliado), o dry-run não consulta, a sessão de teste não passa pelo freio, host sem o bloco segue como era.
 #   lay (ga-w7qwl1.2.7) — a camada de guarda da SESSÃO: num host que dorme (o MBP) `guard_layer` é "session" por padrão (outro valor, e "home" ali, recusa a config sem ssh;
 #   o servidor segue "home"); o `start` real confere o guarda e o --selfcheck do BUNDLE (<raiz>/guard, <raiz>/city/settings.json, com o python3 do PATH da sessão) e NÃO lê nem escreve nada em
 #   $HOME/.claude (nem com ele ilegível, envenenado ou chmod 000); o último --settings do comando tem que ser o do bundle (nenhum, outro, ou o do bundle antes de outro recusa); python3
@@ -716,6 +718,44 @@ g_memgate() {
   [ $RC = 1 ] && has "$T/out" "Athos está no MBP" && nossh; ok $? "memgate: com o Athos usando, a recusa de presença vem primeiro e nem toca o host (rc=$RC)"
   cfgm "$(jq -nc --arg b "$T/mbp-nohelper.sh" '{worktree_rigs:{w:"gascity"},worktree_bin:$b}')"; fresh; mode livre; pv --dry-run gate m </dev/null
   [ $RC = 2 ] && nossh; ok $? "memgate: o dry-run segue sem consultar nem o helper (exit 2, sem ssh)"
+}
+
+# ---------- adm: o freio do host (ga-o3jae1a) — o mini 16 só recebe sessão NOVA quando mede folga; leitura que falha vale «não sei», e «não sei» não abre ----------
+# memory_pressure, df e ps são falsos em $T/admbin (path_extra do host), guiados por FAKE_MEM, FAKE_DF_KB e FAKE_PS; o df só mente com FAKE_DF_KB definido e o ps só quando chamado do jeito do freio (-axww), o resto do provider usa os de verdade.
+g_adm() {
+  local D='{"brake_mem_free_pct":20,"disk_min_gb":15,"browser_procs":["pbh_protocolos_feed.js","iptu_bh_client.py"]}' JOB='node scripts/pbh_protocolos_feed.js --known k.json' GB=1048576 b
+  cfga() { cfg 3 25 "$(jq -nc --argjson a "${1:-$D}" --arg p "$T/admbin" '{admission:$a,path_extra:[$p]}')"; fresh; }
+  mkdir -p "$T/admbin"
+  printf '#!/bin/sh\n[ -n "${FAKE_MEM:-}" ] || exit 0\nprintf "The system has 17179869184 (1048576 pages).\\nSystem-wide memory free percentage: %%s%%%%\\n" "$FAKE_MEM"\n' > "$T/admbin/memory_pressure"
+  printf '#!/bin/sh\nH="Filesystem 1024-blocks Used Available Capacity Mounted on"\ncase "${FAKE_DF_KB:-}" in\n  "") for d in /usr/bin /bin; do [ -x "$d/df" ] && exec "$d/df" "$@"; done ;;\n  none) echo "$H" ;;\n  *) echo "$H"; echo "/dev/disk3s5 488245288 100 $FAKE_DF_KB 21%% /System/Volumes/Data" ;;\nesac\n' > "$T/admbin/df"
+  printf '#!/bin/sh\ncase "$*" in\n  *-axww*) [ -z "${FAKE_PS_FAIL:-}" ] || exit 1; printf "%%s\\n" /sbin/launchd "${FAKE_PS:-}" ;;\n  *) for d in /usr/bin /bin; do [ -x "$d/ps" ] && exec "$d/ps" "$@"; done ;;\nesac\n' > "$T/admbin/ps"
+  chmod +x "$T/admbin"/*
+  gj() { jq -c "$1" "$T/out"; }
+  cfga; FAKE_MEM=45 FAKE_DF_KB=$((43*GB)) pv gate a </dev/null; [ $RC = 0 ] && [ "$(gj '[.ok,.admission,.mem_free_pct,.disk_gb,.browser,.cap]')" = '[true,true,45,43,false,3]' ]; ok $? "adm: folga (45 % livre, 43 GB, nenhum job) → o gate libera e diz o que mediu e que o freio FOI avaliado (rc=$RC $(head -c 220 "$T/out"))"
+  FAKE_PS="$JOB" FAKE_MEM=17 FAKE_DF_KB=$((43*GB)) pv gate a </dev/null; [ $RC = 1 ] && [ "$(gj '[.ok,.admission,.mem_free_pct,.browser]')" = '[false,true,17,true]' ] && jq -e '.reason | contains("freio") and contains("17%") and contains("20%")' "$T/out" >/dev/null; ok $? "adm: job de navegador rodando com 17 % livres → o freio recusa, com a medida e o piso na razão (rc=$RC $(head -c 220 "$T/out"))"
+  FAKE_MEM=17 FAKE_DF_KB=$((43*GB)) pv gate a </dev/null; [ $RC = 0 ] && [ "$(gj .ok)" = true ]; ok $? "adm: memória baixa SEM job de navegador não freia (o freio exige os dois; quem limita o resto é o cap)"
+  FAKE_PS="$JOB" FAKE_MEM=45 FAKE_DF_KB=$((43*GB)) pv gate a </dev/null; [ $RC = 0 ] && [ "$(gj '[.ok,.browser]')" = '[true,true]' ]; ok $? "adm: job rodando com memória folgada libera, e o JSON diz que há job"
+  FAKE_PS="$JOB" FAKE_MEM=20 FAKE_DF_KB=$((43*GB)) pv gate a </dev/null; [ $RC = 0 ]; ok $? "adm: borda — 20 % livres com job NÃO freia (o piso é «abaixo de 20 %»)"
+  FAKE_PS="$JOB" FAKE_MEM=19 FAKE_DF_KB=$((43*GB)) pv gate a </dev/null; [ $RC = 1 ]; ok $? "adm: borda — 19 % livres com job freia"
+  FAKE_PS="x ./iptu_bh_client.py --ficha" FAKE_MEM=10 FAKE_DF_KB=$((43*GB)) pv gate a </dev/null; [ $RC = 1 ] && [ "$(gj .browser)" = true ]; ok $? "adm: o 2º nome da lista também vale (nome fixo dentro da linha de comando, não só no começo)"
+  FAKE_PS="vim notas-sobre-pbh_protocolos_feed" FAKE_MEM=10 FAKE_DF_KB=$((43*GB)) pv gate a </dev/null; [ $RC = 0 ] && [ "$(gj .browser)" = false ]; ok $? "adm: linha que só PARECE o job (nome fora da lista) não conta"
+  FAKE_MEM=45 FAKE_DF_KB=$((15*GB)) pv gate a </dev/null; [ $RC = 0 ]; ok $? "adm: disco no piso (15 GB) libera"
+  FAKE_MEM=45 FAKE_DF_KB=$((14*GB)) pv gate a </dev/null; [ $RC = 1 ] && [ "$(gj '[.ok,.disk_gb]')" = '[false,14]' ] && jq -e '.reason | contains("disco")' "$T/out" >/dev/null; ok $? "adm: disco abaixo do piso recusa, mesmo com memória folgada e sem job (rc=$RC $(head -c 200 "$T/out"))"
+  for m in "" abc 101 -5 4.5; do FAKE_MEM=$m FAKE_DF_KB=$((43*GB)) pv gate a </dev/null; [ $RC = 1 ] && [ "$(gj '[.ok,.mem_free_pct]')" = '[false,null]' ] && jq -e '.reason | contains("não sei")' "$T/out" >/dev/null; ok $? "adm: memória ilegível ('$m') → «não sei» e recusa, nunca 0 e nunca «livre» (rc=$RC $(head -c 160 "$T/out"))"; done
+  FAKE_MEM=45 FAKE_DF_KB=none pv gate a </dev/null; [ $RC = 1 ] && [ "$(gj '[.ok,.disk_gb]')" = '[false,null]' ]; ok $? "adm: disco ilegível → «não sei» e recusa"
+  FAKE_PS_FAIL=1 FAKE_PS="$JOB" FAKE_MEM=17 FAKE_DF_KB=$((43*GB)) pv gate a </dev/null; [ $RC = 1 ] && [ "$(gj '[.ok,.browser]')" = '[false,null]' ]; ok $? "adm: o ps falha com a memória abaixo do piso → não sei se há job: recusa (rc=$RC $(head -c 200 "$T/out"))"
+  FAKE_PS_FAIL=1 FAKE_MEM=45 FAKE_DF_KB=$((43*GB)) pv gate a </dev/null; [ $RC = 0 ] && [ "$(gj '[.ok,has("browser"),.browser]')" = '[true,true,null]' ]; ok $? "adm: o ps falha mas a memória está folgada → a leitura não muda o veredito, libera e diz browser null"
+  for b in '{}' '[]' '"x"' '7' '{"brake_mem_free_pct":20,"disk_min_gb":15,"browser_procs":[]}' '{"brake_mem_free_pct":20,"disk_min_gb":15}' '{"brake_mem_free_pct":"20","disk_min_gb":15,"browser_procs":["a.js"]}' '{"brake_mem_free_pct":0,"disk_min_gb":15,"browser_procs":["a.js"]}' '{"brake_mem_free_pct":100,"disk_min_gb":15,"browser_procs":["a.js"]}' '{"brake_mem_free_pct":20,"disk_min_gb":0,"browser_procs":["a.js"]}' '{"brake_mem_free_pct":20,"disk_min_gb":15,"browser_procs":["a b"]}' '{"brake_mem_free_pct":20,"disk_min_gb":15,"browser_procs":["a.js\"; x"]}' '{"brake_mem_free_pct":true,"disk_min_gb":15,"browser_procs":["a.js"]}'; do
+    cfga "$b"; FAKE_MEM=45 FAKE_DF_KB=$((43*GB)) pv gate a </dev/null; [ $RC = 1 ] && [ "$(gj '[.ok,.admission]')" = '[false,true]' ] && jq -e '.reason | contains("admission")' "$T/out" >/dev/null && nossh; ok $? "adm: bloco $b → recusa dizendo que o freio está mal configurado, sem ssh (sem freio configurado não abre sessão)"
+  done
+  cfga; FAKE_SSH_FAIL=1 FAKE_MEM=45 pv gate a </dev/null; [ $RC = 1 ] && [ "$(gj .ok)" = false ] && jq -e '.reason | contains("não consegui medir")' "$T/out" >/dev/null; ok $? "adm: ssh fora → recusa dizendo que não mediu (rc=$RC $(head -c 200 "$T/out"))"
+  cfga; FAKE_MEM=45 pv --dry-run gate a </dev/null; [ $RC = 2 ] && [ "$(gj .ok)" = null ] && nossh; ok $? "adm: o dry-run não consulta o host (exit 2, ok null, sem ssh): um GC_SSH_DRYRUN vazado não vira «sempre libera»"
+  cfg 3; fresh; pv gate a </dev/null; [ $RC = 0 ] && [ "$(gj 'has("admission")')" = false ] && nossh; ok $? "adm: host SEM o bloco admission segue como era (libera, sem ssh, sem a chave admission no JSON): o Hetzner e o MBP não mudam"
+  cfg 3 25 "$(jq -nc --argjson a "$D" '{presence_gate:true,admission:$a}')"; fresh; pv gate a </dev/null; [ $RC = 1 ] && has "$T/err" "admission"; ok $? "adm: admission num host com presence_gate recusa a config (a presença já decide; um dos dois seria ignorado em silêncio)"
+  cfga; FAKE_PS="$JOB" FAKE_MEM=17 FAKE_DF_KB=$((43*GB)) pv start adm-1 < <(req "$HOLD"); [ $RC = 1 ] && has "$T/err" "freio" && [ "$(count)" = 0 ]; ok $? "adm: o START real também freia (o veredito do gate é o do start) e nada abre (rc=$RC $(head -c 200 "$T/err"))"
+  FAKE_PS="$JOB" FAKE_MEM=17 FAKE_DF_KB=$((43*GB)) pv start remote-test-adm-1 < <(req "$HOLD"); ok $RC "adm: a sessão de TESTE (a prova do instalador) abre mesmo com o freio ligado (rc=$RC $(head -c 160 "$T/err"))"; pv stop remote-test-adm-1 </dev/null
+  FAKE_MEM=45 FAKE_DF_KB=$((43*GB)) pv start adm-2 < <(req "$HOLD"); ok $RC "adm: com folga a sessão real abre (rc=$RC $(head -c 200 "$T/err"))"; pv stop adm-2 </dev/null
+  cfg 3
 }
 
 # ---------- gui: o tmux do MBP nasce num LaunchAgent do domínio gráfico (ga-w7qwl1.1.8) — as 7 condições do Mayor (19/10) viram casos ----------
@@ -1859,7 +1899,7 @@ g_shard() {  # o filtro do PRÓPRIO selftest (GCSSH_SHARD, GCSSH_ONLY, GCSSH_MUT
   [ $rr = 0 ] && [ "$(printf '%s\n' "$oo" | grep -c '^ok   mutante .* pego')" = 1 ] && printf '%s\n' "$oo" | grep -q '^== final: 1/1 ok ==$' && ! printf '%s\n' "$oo" | grep -q 'NADA RODOU'; ok $? "shard: (controle) GCSSH_SHARD=1/9999 roda exatamente 1 mutante, pego, e sai 0 (rc=$rr: $(printf '%s' "$oo" | tail -c 110))"
 }
 
-all() { group proto && g_proto; group dry && g_dry; group live && g_live; group cap && g_cap; group down && g_down; group meta && g_meta; group ident && g_ident; group conf && g_conf; group guard && g_guard; group terr && g_terr; group gate && g_gate; group lay && g_lay; group prep && g_prep; group wt && g_wt; group mbp && g_mbp; group memgate && g_memgate; group gui && g_gui; group diag && g_diag; group acct && g_acct; group gacct && g_gacct; group prof && g_prof; group lr && g_lr; group lrd && g_lrd; group snap && g_snap; group abort && g_abort; group term && g_term; group shard && g_shard; return 0; }
+all() { group proto && g_proto; group dry && g_dry; group live && g_live; group cap && g_cap; group down && g_down; group meta && g_meta; group ident && g_ident; group conf && g_conf; group guard && g_guard; group terr && g_terr; group gate && g_gate; group lay && g_lay; group prep && g_prep; group wt && g_wt; group mbp && g_mbp; group memgate && g_memgate; group adm && g_adm; group gui && g_gui; group diag && g_diag; group acct && g_acct; group gacct && g_gacct; group prof && g_prof; group lr && g_lr; group lrd && g_lrd; group snap && g_snap; group abort && g_abort; group term && g_term; group shard && g_shard; return 0; }
 
 if [ -n "${GCSSH_MUTANT:-}" ]; then all; echo "RESULT $fails/$n"; exit $((fails > 0)); fi
 # GCSSH_SHARD=K/N: dois decimais canônicos (sem sinal, sem espaço, sem zero à esquerda: `[ 3 = 03 ]` é falso e $((mn % 010)) é octal, então a fatia ficaria vazia ou trocada sem aviso), N de 1 a 9999 e K de 0 a N-1
@@ -2157,6 +2197,24 @@ case "$shn" in [1-9]*) ;; *) shard_bad;; esac
   mutant gui,gacct "a recusa sem chave diz que o claude não aceitou a chave" 's/GM_DESLOGADO\["lancador" if lmode == "lancador" else "agente"\]/GM_DESLOGADO["lancador"]/'
   # bloco TERMSAFE (ga-azo0gm3): o mutante é uma cópia DESTE arquivo rodada só com o grupo `term` (o provider em teste segue o de verdade); só no Linux, onde o grupo roda. Sem mutante para os traps de TERM/INT/HUP: a corrida do TERM em dobro
   # é probabilística (12 de 40 sem o trap de TERM) e um mutante que às vezes sobrevive é pior que nenhum.
+  mutant adm "memória ilegível passa (só o disco é conferido)" 's/if mem is None or disk is None:/if disk is None:/'
+  mutant adm "disco ilegível passa (só a memória é conferida)" 's/if mem is None or disk is None:/if mem is None:/'
+  mutant adm "memória acima de 100 vira número" 's/^    if mem is not None and mem > 100:$/    if False:/'
+  mutant adm "o freio dispara sem job de navegador" 's/if mem < pct and b:/if mem < pct:/'
+  mutant adm "o freio dispara sem olhar a memória" 's/if mem < pct and b:/if b:/'
+  mutant adm "o piso do freio é «até 20 %» e não «abaixo de 20 %»" 's/if mem < pct and b:/if mem <= pct and b:/'
+  mutant adm "ps que falhou com a memória baixa vira «sem job»" 's/if mem < pct and b is None:/if False:/'
+  mutant adm "ps que falhou recusa até com a memória folgada" 's/if mem < pct and b is None:/if b is None:/'
+  mutant adm "disco no piso recusa" 's/if disk < gb:/if disk <= gb:/'
+  mutant adm "disco sem piso" 's/if disk < gb:/if False:/'
+  mutant adm "bloco admission mal formado aceito" 's/    if not (isint(pct, 1, 99) and/    if False and (isint(pct, 1, 99) and/'
+  mutant adm "o veredito de recusa não diz que o freio foi avaliado" 's/{"host": cfg.host, "ok": False, "reason": why, "slot_cap": None, "admission": True}/{"host": cfg.host, "ok": False, "reason": why, "slot_cap": None}/'
+  mutant adm "o veredito de folga não diz que o freio foi avaliado" 's/"reason": "host com folga", "slot_cap": None, "admission": True}/"reason": "host com folga", "slot_cap": None}/'
+  mutant adm "ssh fora vira exceção solta em vez de recusa" 's/    except Fail as e:  # ssh fora ou sem resposta/    except ZeroDivisionError as e:  # ssh fora ou sem resposta/'
+  mutant adm "o start real não freia" 's/if cfg.admission is not None and not dry and not TEST_RE.fullmatch(name):/if False:/'
+  mutant adm "a sessão de teste também freia" 's/ and not TEST_RE.fullmatch(name):  # freio do host/:  # freio do host/'
+  mutant adm "o dry-run do gate mede o host" 's/^    if cfg.admission is not None and dry:  #/    if False:  #/'
+  mutant adm "admission junto de presence_gate aceito" 's/if self.admission is not None and self.gate:/if False:/'
   smutant() {  # smutant GRUPO DESCRIÇÃO SED-EXPR…  (mesma contagem de ordem/fatia do `mutant`)
     mn=$((mn+1)); [ $((mn % ${GCSSH_SHARD#*/})) = "${GCSSH_SHARD%/*}" ] || return
     [ -z "${GCSSH_MUTANTS_ONLY:-}" ] || case ",$1," in *",$GCSSH_MUTANTS_ONLY,"*) ;; *) return;; esac
@@ -2174,7 +2232,7 @@ case "$shn" in [1-9]*) ;; *) shard_bad;; esac
   [ -n "${GCSSH_MUTANTS_ONLY:-}" ] || [ "${GCSSH_SHARD%/*}" != 0 ] || {
   echo "-- contra um stub que só sai 0 (a versão 'anterior' não tinha provider nenhum)"
   printf '#!/bin/sh\nexit 0\n' > "$T/stub"; chmod +x "$T/stub"
-  r=$(GCSSH_MUTANT=1 GCSSH_ONLY="proto,dry,cap,down,ident,conf,guard,gate,lay,prep,wt,gui,diag,acct,gacct,prof" GCSSH_UNDER_TEST="$T/stub" bash "$0" 2>&1 | tail -1); echo "stub: $r"
+  r=$(GCSSH_MUTANT=1 GCSSH_ONLY="proto,dry,cap,down,ident,conf,guard,gate,lay,prep,wt,adm,gui,diag,acct,gacct,prof" GCSSH_UNDER_TEST="$T/stub" bash "$0" 2>&1 | tail -1); echo "stub: $r"
   case "$r" in "RESULT 0/"*|"") ok 1 "stub deveria falhar quase tudo ($r)";; *) ok 0 "stub falha os casos novos ($r)";; esac
   }
   echo "== final: $((n-fails))/$n ok =="

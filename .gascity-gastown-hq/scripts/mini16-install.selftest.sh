@@ -62,6 +62,8 @@ ok(b["presence_gate"] is False and b["sleeps"] is False and b["cap"] == 3 and b[
 ok(b["session_env"]["path"][0] == m.SHIMBIN and "/Users/athos/.local/bin" not in b["session_env"]["path"] and not any("go/bin" in x for x in b["session_env"]["path"]), "PATH da sessão: atalho primeiro, sem ~/.local/bin nem go/bin")
 ok(set(b["worktree_rigs"]) == {"gate-reviewer", "wa-worker", "dog"} and b["worktree_rigs"]["wa-worker"] == "whatsapp_automation", "worktree_rigs dos três papéis")
 ok(re.search(r"ga-svly3kb\.2\.2\.1", b["real_sessions_released_by"]) and re.search(r"20\d\d-\d\d-\d\d \d\d:\d\d", b["real_sessions_released_by"]), "carimbo da liberação cita a bead e a data/hora do comentário (conferível com bd show), não só prosa", b["real_sessions_released_by"])
+ad = b["admission"]
+ok(ad["brake_mem_free_pct"] == 20 and ad["disk_min_gb"] == 15 and ad["browser_procs"] == m.BROWSER_PROCS and "pbh_protocolos_feed.js" in ad["browser_procs"] and all(re.fullmatch(r"[A-Za-z0-9_./-]{3,80}", n) for n in ad["browser_procs"]), "bloco: o freio (20 % de memória, piso de 15 GB, os nomes dos jobs de navegador no formato que o provider aceita)")
 w = m.wrapper_config()
 ok(w["gate_done_bin"] is None and "mini16" in w["log"], "wrapper: gate_done_bin nulo, log próprio")
 live = json.load(open(os.path.join(t, "city/.gc/session-ssh.json"))); mg = m.merged_config(live)
@@ -133,11 +135,12 @@ def _():
     d = os.path.join(t, "fakeprov"); os.makedirs(d); open(os.path.join(d, "gc-session-ssh"), "w").write("#!/bin/sh\nsleep 5\n"); os.chmod(os.path.join(d, "gc-session-ssh"), 0o755)
     here0, m.HERE = m.HERE, d; r = m.prov(["stop", "x"], timeout=1); m.HERE = here0
     ok(r.returncode == 255 and b"TimeoutExpired" in r.stderr, "prov: provider que estoura o prazo vira rc 255 com a causa (sem traceback)", f"{r.returncode} {r.stderr}")
-def fprov(calls, start_rc=0):   # o provider de mentira: o prove roda de verdade, com wt-add/wt-rm reais (helper + git) e o tmux de mentira, os dois pelo ssh falso
+GATE_OK = (0, b'{"ok": true, "admission": true}')
+def fprov(calls, start_rc=0, gate=GATE_OK):   # o provider de mentira: o prove roda de verdade, com wt-add/wt-rm reais (helper + git) e o tmux de mentira, os dois pelo ssh falso
     st = {"alive": False}
     def fp(args, stdin="", timeout=200, env_extra=None):
         op = args[0]; calls.append(op)
-        if op == "gate": return CP(args, 0, b'{"ok": true}', b"")
+        if op == "gate": return CP(args, gate[0], gate[1], b"")
         if op == "start": st["alive"] = start_rc == 0; return CP(args, start_rc, b"", b"" if start_rc == 0 else b"TimeoutExpired: start")
         if op == "stop": st["alive"] = False; return CP(args, 0, b"", b"")
         if op == "is-running": return CP(args, 0, b"true" if st["alive"] else b"false", b"")
@@ -152,6 +155,12 @@ def _():
     for tm, ssh, rc_w, txt in (("none", None, 0, "PROVA OK: 13/13"), ("live", None, 1, "12/13"), ("silent", None, 1, "12/13"), ("none", "down-tmux", 1, "12/13")):
         fake(ssh, tm); m.prov = fprov([]); rc, out = quiet(m.cmd_prove, argparse.Namespace(keep=False))
         ok(rc == rc_w and txt in out, f"prove: tmux={tm} ssh={ssh} → rc {rc_w} e {txt}", f"rc {rc} {out[-260:]}")
+    # o gate do 16 tem de ter AVALIADO o freio (a chave `admission`): config viva sem o bloco = prove reprova; o freio segurando AGORA não reprova (o prove prova o host, não a folga do momento)
+    for gate, rc_w, txt, why in (((1, b'{"ok": false, "admission": true, "reason": "freio: job de navegador"}'), 0, "PROVA OK: 13/13", "o freio segurando agora NÃO reprova"),
+                                 ((0, b'{"ok": true}'), 1, "12/13", "gate sem a chave admission (config viva sem o freio) reprova"), ((0, b""), 1, "12/13", "gate sem resposta reprova"),
+                                 ((1, b'{"ok": false, "reason": "helper do worktree ausente"}'), 1, "12/13", "recusa que não é do freio (helper ausente) reprova")):
+        fake(None, "none"); m.prov = fprov([], gate=gate); rc, out = quiet(m.cmd_prove, argparse.Namespace(keep=False))
+        ok(rc == rc_w and txt in out, f"prove: {why}", f"rc {rc} {out[-260:]}")
     fake(None, "none"); calls = []; m.prov = fprov(calls, start_rc=255); rc, out = quiet(m.cmd_prove, argparse.Namespace(keep=False))
     ok(rc == 1 and "stop" in calls and os.listdir(os.path.join(m.GITROOT, "gascity", "wt")) == [], "prove: start que falha ainda tenta o stop e recolhe o worktree de teste (o 16 fica como estava)", f"rc {rc} {calls} {out[-200:]}")
 # QUEBRA: o passo 4 (wrapper + bloco na config viva) estourar com traceback no 16 já instalado, ou mesclar uma config VELHA em vez da de agora

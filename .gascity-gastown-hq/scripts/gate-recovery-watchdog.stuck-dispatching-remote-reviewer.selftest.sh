@@ -182,6 +182,19 @@ if seg is not None:
     else:
         bad("reap_frozen_reviewers() candidate filter changed — a remote reviewer must stay out of the frozen-pane kill")
 
+# ── Scenario 9: the mini 16's reviewer template counts too (ga-o3jae1a) ──────────────────
+# By TEMPLATE alone (a bare roster row has no usable name): without this the 16's reviewer would look absent and a live run would read as abandoned.
+r9 = run(LINE, [{"template": "gate-reviewer-remote-mini16", "state": "active"}])
+if r9 is False:
+    ok("an ACTIVE gate-reviewer-remote-mini16 session (template only) — correctly NOT stuck")
+else:
+    bad("the 16's reviewer template does not count as a live reviewer: %r" % (r9,))
+r9b = run(LINE, [{"template": "gate-reviewer-remote-mini16", "state": "start-pending"}])
+if r9b is True:
+    ok("…and a start-pending one still does not (state AND template are required)")
+else:
+    bad("a non-active 16 reviewer suppressed a real alarm: %r" % (r9b,))
+
 print("")
 print("RESULT: %d passed, %d failed" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)

@@ -624,7 +624,7 @@ STUCK_BRANCH_RE = re.compile(r"gate-run \S+ \(branch=([^)\s]+)\)")
 # (measured 29/10 02:27: false "marcador dispatching travado" with the remote reviewer alive at 787s/2160s).
 # NOT used by reap_frozen_reviewers(): that one measures the silence of a LOCAL tmux pane, which a remote
 # reviewer does not have, so leaving the remote out there is the inert side.
-ACTIVE_REVIEWER_TEMPLATES = ("gate-reviewer", "gate-reviewer-remote")
+ACTIVE_REVIEWER_TEMPLATES = ("gate-reviewer", "gate-reviewer-remote", "gate-reviewer-remote-mini16")  # + o revisor do mini 16 (ga-o3jae1a)
 # ga-fwuo49i: "alive" is the city's canonical LIVE set (= bead_state.LIVE_SESSION_STATES, the two words the Hetzner reaper and the
 # occupancy watch read), not the single word `active`.
 LIVE_REVIEWER_STATES = frozenset({"active", "awake"})

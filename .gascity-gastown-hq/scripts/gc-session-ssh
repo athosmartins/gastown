@@ -522,6 +522,9 @@ class Cfg:
         self.gate_cmd = h.get("gate_cmd") or [os.path.join(self.city_guess, "scripts", "mbp-run.sh"), "--check"]
         if not isinstance(self.gate_cmd, list) or not all(isinstance(x, str) and x for x in self.gate_cmd):
             raise Fail(f"host {self.host}: 'gate_cmd' tem que ser uma lista de textos")
+        self.admission = h.get("admission")  # freio do host (ga-o3jae1a): só o admission_check valida a forma (o gate e o start só olham se o bloco existe); forma errada NÃO derruba a config (stop e list-running seguem), é o gate que recusa
+        if self.admission is not None and self.gate:
+            raise Fail(f"host {self.host}: 'admission' não vale num host com presence_gate (a regra de presença já decide o start; um dos dois seria ignorado em silêncio)")
         self.watch_s = self.num(h, "watch_s", 5)
         self.shim = isinstance(h.get("shim"), dict)  # bloco `shim` = o mini PUXA os pedidos de bd/gc das sessões (remote-shim-pump.py); sem ele, nada muda
         rb = h.get("real_sessions_released_by")
@@ -939,6 +942,49 @@ def gate_check(cfg: Cfg) -> dict:
     return {"host": cfg.host, "ok": True, "reason": "Athos fora e MBP saudável", "slot_cap": int(cap), "mem_free_pct": mem}
 
 
+ADM_PROC_RE = re.compile(r"[A-Za-z0-9_./-]{3,80}")  # nome de job = pedaço FIXO da linha de comando (não é regex); o alfabeto não tem espaço, aspa, `$`, crase nem quebra de linha, então o shlex.quote o deixa como está e o sh do host nunca o lê como código
+
+
+def admission_probe(procs: list) -> str:
+    """O sh que mede o host (macOS: o memory_pressure e o sed são os do mbp-run.sh): memória livre %, disco livre da casa em GB e se roda algum job de navegador.
+    Campo VAZIO = não consegui ler (nunca 0, nunca «livre»). O ps é lido ANTES do laço e o script chega pela entrada padrão, então nenhum nome da lista está na linha de comando de ninguém: nada casa consigo mesmo."""
+    return ("mp=$(memory_pressure 2>/dev/null | sed -n 's/^System-wide memory free percentage: \\([0-9][0-9]*\\)%.*/\\1/p' | head -1)\necho \"mem_free_pct=$mp\"\n"
+            "echo \"disk_gb=$(df -Pk \"$HOME\" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print int($4 / 1048576) }')\"\n"
+            "b=; if p=$(ps -axww -o command= 2>/dev/null) && [ -n \"$p\" ]; then b=0; for x in " + " ".join(q(x) for x in procs) + "; do case \"$p\" in *\"$x\"*) b=1;; esac; done; fi\necho \"browser=$b\"\n")
+
+
+def admission_check(cfg: Cfg) -> dict:
+    """ga-o3jae1a: o veredito de abrir uma sessão NOVA num host com `admission` (o mini 16, onde rodam os jobs de navegador que entregam arquivo). Só evidência POSITIVA libera: o disco no piso ou acima, a memória lida e,
+    com a memória abaixo do piso do freio, a leitura de que NÃO há job de navegador. Leitura que falha ou vem incompleta vale «não sei» e recusa; o ssh que não respondeu também. Num veredito POSITIVO a chave
+    `admission: true` do JSON diz que o freio FOI avaliado (um host sem o bloco libera sem ela, e quem lê a resposta, a lib do gate, não pode tomar um freio ausente por um freio que passou); a recusa não precisa dela. O freio só bloqueia sessão NOVA; sessão viva segue."""
+    def no(why: str, **f) -> dict:
+        return dict({"host": cfg.host, "ok": False, "reason": why, "slot_cap": None, "admission": True}, **f)
+    a = cfg.admission if isinstance(cfg.admission, dict) else {}
+    pct, gb, procs = a.get("brake_mem_free_pct"), a.get("disk_min_gb"), a.get("browser_procs")
+    isint = lambda v, lo, hi: isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
+    if not (isint(pct, 1, 99) and isint(gb, 1, 1000) and isinstance(procs, list) and 1 <= len(procs) <= 40 and all(isinstance(x, str) and ADM_PROC_RE.fullmatch(x) for x in procs)):
+        return no("`admission` do host ausente ou mal formada (brake_mem_free_pct de 1 a 99, disk_min_gb de 1 a 1000 e browser_procs com 1 a 40 nomes): sem o freio configurado não abro sessão")
+    try:
+        _rc, out, err = remote(cfg, admission_probe(procs), 30)  # o rc não decide: só leitura completa libera (um script que morreu cedo, como o `tmux não está instalado` do PRELUDE, deixa a saída vazia)
+    except Fail as e:  # ssh fora ou sem resposta: não medi, e não medir não é «tem folga»
+        return no(f"não consegui medir o host ({e})")
+    kv = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+    num = lambda v, n: int(v) if v.isascii() and v.isdigit() and len(v) <= n else None  # só inteiro ASCII sem sinal e sem zeros demais; o resto é «não li»
+    mem, disk, b = num(kv.get("mem_free_pct", ""), 3), num(kv.get("disk_gb", ""), 6), {"1": True, "0": False}.get(kv.get("browser"))
+    if mem is not None and mem > 100:
+        mem = None
+    f = {"mem_free_pct": mem, "disk_gb": disk, "browser": b}
+    if mem is None or disk is None:
+        return no(f"não sei: a leitura do host veio incompleta (memória livre {mem}, disco livre {disk} GB{': ' + err.strip()[:100] if err.strip() else ''}): sem leitura positiva não abro sessão", **f)
+    if disk < gb:
+        return no(f"disco livre {disk} GB abaixo do piso de {gb} GB", **f)
+    if mem < pct and b is None:
+        return no(f"não sei se há job de navegador rodando (o ps não respondeu) e a memória livre é {mem}%, abaixo de {pct}%: não abro sessão", **f)
+    if mem < pct and b:
+        return no(f"freio: job de navegador rodando com memória livre {mem}% < {pct}%", **f)
+    return dict({"host": cfg.host, "ok": True, "reason": "host com folga", "slot_cap": None, "admission": True}, **f)
+
+
 def wt_helper_gap(cfg: Cfg) -> str:
     """ga-dzexg3i: "" = o start não vai esbarrar no helper do worktree; texto = por que vai. Só host com `worktree_rigs` (os outros não chamam o wt-add). O helper tem que ser executável NO host: sem ele o start
     morre em exit 13 e o Pilot, que só leu "libera", dava a bead como "avisada" para um alias que nunca existiu. Host mudo ou que não responde → texto também: "não sei" não é "libera"."""
@@ -960,7 +1006,10 @@ def op_gate(cfg: Cfg, name: str, args: list, dry: bool) -> int:
         print(json.dumps({"host": cfg.host, "ok": None, "slot_cap": None, "cap": cfg.cap, "reason": "dry-run: não consultei a presença"},
                          ensure_ascii=False, sort_keys=True))
         return 2
-    v = gate_check(cfg) if cfg.gate else {"host": cfg.host, "ok": True, "slot_cap": None, "reason": "este host não tem regra de presença"}
+    if cfg.admission is not None and dry:  # o freio também mede o host: o dry-run não o consulta (exit 2), e um GC_SSH_DRYRUN vazado não vira «sempre libera»
+        print(json.dumps({"host": cfg.host, "ok": None, "slot_cap": None, "cap": cfg.cap, "reason": "dry-run: não consultei o freio do host"}, ensure_ascii=False, sort_keys=True))
+        return 2
+    v = gate_check(cfg) if cfg.gate else admission_check(cfg) if cfg.admission is not None else {"host": cfg.host, "ok": True, "slot_cap": None, "reason": "este host não tem regra de presença"}
     if v["ok"]:
         why = wt_helper_gap(cfg)
         if why:  # o host diria "libera" e o start morreria no wt-add (MBP, 24-25/11): o veredito tem que ser o do start
@@ -1092,6 +1141,11 @@ def op_start(cfg: Cfg, name: str, args: list, dry: bool) -> int:
             cfg.event("refused", name, reason=g["reason"])
             raise Fail(f"host {cfg.host}: não abro sessão nova — {g['reason']}")
         cap = min(cap, g["slot_cap"])  # o teto de RAM do mbp-run.sh (slot_cap) também vale para as sessões
+    if cfg.admission is not None and not dry and not TEST_RE.fullmatch(name):  # freio do host (ga-o3jae1a): sessão REAL nova só com folga medida na hora (o veredito do `gate` é o do start); a de teste, a prova do instalador, não passa por ele
+        g = admission_check(cfg)
+        if not g["ok"]:
+            cfg.event("refused", name, reason=g["reason"])
+            raise Fail(f"host {cfg.host}: não abro sessão nova — {g['reason']}")
     secrets, acct_view = {}, None  # a chave da conta atual do pool (ga-2hd02v.7.1): só sessão claude de host com `claude_account`; o resto do start não a vê
     prof = model_profile(cfg, name) if runs_claude(p["command"]) else None
     prof_view = {"base_url": prof["base_url"], "model": prof["model"], "small_model": prof["small_model"], "key": "não lida no dry-run" if dry else "lida"} if prof else None

@@ -1,0 +1,18 @@
+# gate-reviewer-remote-mini16 — o revisor do gate que roda no mini 16, em casa (ga-o3jae1a, passo 1: «1 gate-reviewer-remote no 16»)
+#
+# Irmão do gate-reviewer-remote (Hetzner): mesma tarefa, mesmo veredito por `bd comment` + `bd close`. Muda o host: o provider o tira do NOME da sessão
+# (`gate-reviewer-remote-mini16-adhoc-<10>` casa `-remote-mini16-`), por isso há um template por host. INERTE: sem a bandeira $GC_CITY/.gc/gate-remote-mini16.on
+# ninguém abre este template. Quem escolhe é o dispatcher (gate-remote-reviewers.lib.sh): o 16 primeiro, o Hetzner depois, o mini por último.
+# max_active_sessions = 1: UM revisor por vez no 16 até a 1ª revisão completa ser provada e medida; o cap do host (3, .gc/session-ssh.json) é o teto de TODAS as
+# funções dele, e o freio do host (`admission`) segura sessão nova quando um job de navegador roda com pouca memória. O crew-session-dedup lê teto 1 como
+# singleton, mas só age em DUPLICATA (e só drena a sessão em estado ruim): uma 2ª sessão legítima não existe aqui, o teto é o limite. Suba o teto só com medida.
+# min_active_sessions = 0 e nada de `gc hook`: a sessão só existe porque o dispatcher a abriu para uma verdict bead; idle_timeout curto devolve a vaga do 16.
+# work_dir, overlay_dir e env NÃO viajam (o provider os ignora). Runbook: docs/runbooks/gate-reviewer-remote.md, «O mini 16».
+idle_timeout = "10m"
+max_active_sessions = 1
+min_active_sessions = 0
+model = "sonnet"
+provider = "claude-headless"
+work_dir = ".gc/agents/gate-reviewer-remote-mini16"
+scope = "city"
+wake_mode = "fresh"

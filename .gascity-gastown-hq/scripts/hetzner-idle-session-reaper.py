@@ -10,7 +10,7 @@ Quando o patch entrar: descarregar o job (docs/runbooks/hetzner-idle-session-rea
 REGRA  o launchd do mini roda isto a cada 600 s (com.gascity.hetzner-idle-session-reaper). Duas leituras, cada uma com três estados (leu / não consegui ler / vale X):
          `gc session list --json`   as sessões dos templates HETZNER_REAP_TEMPLATES (dog-remote, gate-reviewer-remote, kimi-worker-remote), com state e closed.
                                     Duas portas (ga-2hd02v.3.27): o campo `template` OU o NOME (session_name/name/alias/agent_name == <template> ou <template>-...), porque a sessão
-                                    re-adotada pelo engine vira bead-casca, sem `template` (a lista tende a sair assim). Nome com `-remote-<host>-` (HETZNER_REAP_OTHER_HOSTS, padrão mbp) é de outro nó: fora.
+                                    re-adotada pelo engine vira bead-casca, sem `template` (a lista tende a sair assim). Nome com `-remote-<host>-` (HETZNER_REAP_OTHER_HOSTS, padrão mbp,mini16) é de outro nó: fora.
          `bd list --include-infra --status open,in_progress --json --limit 0`   quem SEGURA bead: assignee = o id, o session_name, o name, o alias ou o agent_name da sessão.
                                     Bead de issue_type "message" (mail, "context cycle") NÃO segura (ga-uga2a2j); issue_type ausente ou de outro valor segura.
        "não consegui ler" (qualquer das duas) = ninguém é fechado e o estado nem anda. Bead ABERTA também segura a sessão (a in_progress sozinha não basta).
@@ -65,8 +65,8 @@ def load_config(env):
     templates = [s.strip() for s in env.get("HETZNER_REAP_TEMPLATES", "dog-remote,gate-reviewer-remote,kimi-worker-remote").split(",") if s.strip()]
     if not templates:
         raise ValueError("HETZNER_REAP_TEMPLATES vazio")
-    # sessão de outro host remoto (o MBP: `-remote-mbp-`) não é ocupação do Hetzner; vazio na variável = nenhum host excluído (mesma convenção do vigia de ocupação)
-    hosts = [s.strip().lower() for s in env.get("HETZNER_REAP_OTHER_HOSTS", "mbp").split(",") if s.strip()]
+    # sessão de outro host remoto (o MBP `-remote-mbp-` e o mini 16 `-remote-mini16-`) não é ocupação do Hetzner; vazio na variável = nenhum host excluído (mesma convenção do vigia de ocupação)
+    hosts = [s.strip().lower() for s in env.get("HETZNER_REAP_OTHER_HOSTS", "mbp,mini16").split(",") if s.strip()]
     return SimpleNamespace(
         city=city, gc_dir=os.path.join(city, ".gc"), templates=templates,
         other_hosts_re=re.compile(r"-remote-(%s)(-|$)" % "|".join(re.escape(h) for h in hosts)) if hosts else None,
