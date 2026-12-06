@@ -773,6 +773,73 @@ open_verdict_ids_from_json() {
 }
 # SELFTEST-EXTRACT open-verdict-ids-from-json-fn: END
 
+# verdicts_delivered_from_query <rc> <verdict_beads_json> — pure fn (ga-ulch8ei).
+# Same input shape as verdict_count_from_query (the JSON array from `bd list --json --all
+# -l type:quality-gate-verdict -l gate-run:<id>`). Prints ONE of three tokens:
+#   yes      — the run has >=1 verdict bead and EVERY one is closed AND carries verdict:PASS or
+#              verdict:FAIL: the reviewers finished and judged; all that is left is for the
+#              dispatcher's Phase C to collect them.
+#   no       — a confirmed list where at least one verdict is still open, closed without a
+#              verdict:* label (the reviewer died before judging), or the list is empty.
+#   unknown  — bd failed (rc != 0), or the body is not a JSON array: "can't know" is its own state.
+# THE POINT (ga-ulch8ei, 06/12, gate-run ga-qmyeuiw): reviewers_alive_for_run only looks at OPEN
+# verdict beads, so a run whose verdicts are ALL closed has an empty assignee list and reads as
+# "no live reviewer" — the same value as "the reviewer vanished without delivering". The guard
+# then closed a finished review as a zombie and re-queued it: the review was paid twice. "no
+# reviewer left because they are done" and "no reviewer left because they died" must not be one
+# state. status absent is NOT closed, and labels absent is NOT a verdict (each lands on "no").
+# SELFTEST-EXTRACT verdicts-delivered-from-query-fn: BEGIN
+verdicts_delivered_from_query() {
+  local rc="${1:-1}" out="${2:-}" t
+  case "$rc" in ''|*[!0-9]*) echo "unknown"; return ;; esac
+  [ "$rc" -ne 0 ] && { echo "unknown"; return; }           # failed query → never "no"
+  # vazio (corpo sem saída do jq) → unknown; falhou/ilegível (jq erra) → unknown
+  t=$(printf '%s\n' "$out" | jq -r '
+      if type != "array" then "unknown"
+      elif length == 0 then "no"
+      elif all(.[]; ((.status // "") == "closed")
+                    and ((.labels // []) | any(. == "verdict:PASS" or . == "verdict:FAIL"))) then "yes"
+      else "no" end' 2>/dev/null) || t=""
+  case "$t" in yes|no|unknown) echo "$t" ;; *) echo "unknown" ;; esac
+}
+# SELFTEST-EXTRACT verdicts-delivered-from-query-fn: END
+
+# gaterun_action_after_delivery_check <action> <delivered: yes|no|unknown> — pure fn (ga-ulch8ei).
+# Sits between reconcile_gaterun_action and confirm_gaterun_action. Only supersede:dead-reviewers
+# is touched — it is the one whose "no live reviewer" premise is false for a run whose verdicts
+# are already delivered:
+#   yes      → skip:verdicts-delivered   (leave the run to Phase C; never close, never re-queue)
+#   no       → supersede:dead-reviewers  (unchanged: a real zombie)
+#   anything else (unknown, "", an unexpected token) → skip:verdicts-unreadable — the read failed,
+#              and a destructive close lands on the inert side when we cannot tell.
+# abort:age and supersede:marker are NOT touched on purpose: abort:age is the hard TTL backstop
+# and supersede:marker answers a terminal/gone marker, where the verdicts have nothing left to feed.
+# BUT reconcile_gaterun_action returns supersede:dead-reviewers BEFORE it reaches abort:age, so
+# turning that answer into a plain skip would hide the TTL: a delivered run whose dispatcher is
+# truly dead would sit running forever. Hence the optional 3rd/4th args <age> <ttl> (minutes): with
+# delivered=yes and age > ttl the answer is abort:age — exactly what reconcile_gaterun_action
+# would have said had the reviewers been counted alive. age/ttl absent or not digits → no TTL is
+# known → the inert skip (the caller always passes them; the 2-arg form exists for the pure tests).
+# SELFTEST-EXTRACT gaterun-action-after-delivery-check-fn: BEGIN
+gaterun_action_after_delivery_check() {
+  local action="${1:-skip}" delivered="${2:-}" age="${3:-}" ttl="${4:-}"
+  [ "$action" = "supersede:dead-reviewers" ] || { echo "$action"; return; }
+  case "$delivered" in
+    yes)
+      case "$age" in
+        ''|*[!0-9]*) ;;
+        *) case "$ttl" in
+             ''|*[!0-9]*) ;;
+             *) if [ "$age" -gt "$ttl" ]; then echo "abort:age"; return; fi ;;
+           esac ;;
+      esac
+      echo "skip:verdicts-delivered" ;;
+    no)  echo "$action" ;;
+    *)   echo "skip:verdicts-unreadable" ;;
+  esac
+}
+# SELFTEST-EXTRACT gaterun-action-after-delivery-check-fn: END
+
 # companion_liveness_from_query <query_ok: 0|1> <marker_found_running: 0|1>
 # Pure decision (ga-qj1xh): what has_live_companion_run should be, given whether
 # the SHARED gate-runs query (Vector A/B prelude, GATE_RUNS_JSON below) actually
@@ -6431,6 +6498,24 @@ verdict_bead_count_for_run() {
   verdict_count_from_query "$rc" "$vbs"
 }
 
+# gate_run_verdicts_delivered <gate_run_id> — I/O helper (ga-ulch8ei).
+# Prints yes | no | unknown (see verdicts_delivered_from_query). Reads the run's verdict beads
+# DIRECTLY from bd, not through the 5 s read-cache shim: this runs only for a run that is about
+# to be closed as a zombie, and a stale "still open" read is exactly the answer that closes a
+# finished review. --limit 0: a sweep must never stop at bd's default 50 (ga-21kmp).
+# vazio (lista confirmada sem beads) → "no"; falhou/ilegível (bd rc≠0, corpo não-lista) → "unknown"
+gate_run_verdicts_delivered() {
+  local gr_id="${1:-}" vbs rc
+  [ -z "$gr_id" ] && { echo "unknown"; return; }
+  if vbs=$(bd -C "$GC_CITY" list --json --all --limit 0 \
+      -l type:quality-gate-verdict -l "gate-run:$gr_id" 2>/dev/null); then
+    rc=0
+  else
+    rc=$?
+  fi
+  verdicts_delivered_from_query "$rc" "$vbs"
+}
+
 # GATE_RUNS_JSON / GATE_RUN_COUNT: already fetched once in the shared prelude
 # above Step 0 (ga-cgynn) — reused here unchanged so Vector A's companion-
 # liveness check and Vector B see the identical snapshot instead of two
@@ -6646,6 +6731,17 @@ if [ "$GATE_RUN_COUNT" -gt 0 ]; then
     fi
 
     ACTION=$(reconcile_gaterun_action "$GR_AGE" "$GR_TTL" "$MARKER_ACTIVE" "$GR_ZOMBIE_AGE" "$REVIEWERS_ALIVE")
+    # ga-ulch8ei: "no live reviewer" is also what a FINISHED review looks like — every verdict
+    # bead closed leaves reviewers_alive_for_run nothing open to find, so it answers 0, the same
+    # value as "the reviewer vanished". Before closing a run as a zombie, read its verdict
+    # beads: all closed with verdict:PASS/FAIL → leave it for Phase C to collect (never close,
+    # never re-queue — that paid the review twice, ga-qmyeuiw 06/12). The read happens only for
+    # a run about to be closed, so young/in-flight runs cost nothing extra. unknown → inert.
+    # The hard TTL stays the backstop if Phase C never collects: past it, the answer is abort:age.
+    if [ "$ACTION" = "supersede:dead-reviewers" ]; then
+      GR_DELIVERED=$(gate_run_verdicts_delivered "$GR_ID")
+      ACTION=$(gaterun_action_after_delivery_check "$ACTION" "$GR_DELIVERED" "$GR_AGE" "$GR_TTL")
+    fi
     # ga-7dl5vp: the decision above rests on reads made up to several bd round-trips
     # ago (marker, verdict count, reviewer sessions). Re-read the run immediately
     # before the destructive case and act only if it is STILL running/claimed.
@@ -6698,6 +6794,14 @@ if [ "$GATE_RUN_COUNT" -gt 0 ]; then
         ;;
       skip)
         log "  Gate-run $GR_ID active (age=${GR_AGE}m, marker_active=${MARKER_ACTIVE}, reviewers_alive=${REVIEWERS_ALIVE}) — skipping."
+        ;;
+      skip:verdicts-delivered)
+        # ga-ulch8ei: every verdict bead of this run is closed with a verdict:PASS/FAIL label — the
+        # reviewers are gone because they FINISHED, not because they died. Phase C collects it.
+        log "  Vector B (ga-ulch8ei): gate-run $GR_ID is past its zombie age (age=${GR_AGE}m > ${GR_ZOMBIE_AGE}m) with no live reviewer, but ALL its verdict beads are already closed with a verdict — NOT a zombie, leaving it for the dispatcher's Phase C to collect (never superseding or re-queuing a finished review). The hard TTL (${GR_TTL}m) still backstops a Phase C that never comes."
+        ;;
+      skip:verdicts-unreadable)
+        warn "Vector B (ga-ulch8ei): gate-run $GR_ID looked like a zombie (age=${GR_AGE}m > ${GR_ZOMBIE_AGE}m, no live reviewer) but its verdict beads could not be read (state=${GR_DELIVERED:-?}) — skipping this sweep rather than closing a run that may have a delivered verdict."
         ;;
       skip:terminal|skip:gone)
         # ga-7dl5vp: the dispatcher finished the run while this iteration was deciding.
