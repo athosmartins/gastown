@@ -1,0 +1,27 @@
+# dog-remote-mini16: o dog que roda no mini 16, em casa (ga-svly3kb.2.2.2, fatia do «mini16 primeiro» do Pilot). Irmão do dog-remote (Hetzner): mesma tarefa, mesmo protocolo; muda o host.
+#
+# FATIA 1/4 de ga-svly3kb.2.2.2: aqui entram só este template e o oráculo scripts/mini16-node-capacity.py. A casca mini16-node-dispatch.sh e o Pilot (que é quem manda o dog para o 16, atrás da bandeira .gc/pilot-remote-mini16.on) vêm nas fatias 2 a 4; até lá nada abre sessão deste template, e os caminhos citados abaixo que ainda não existem são os dessas fatias.
+#
+# Contents
+#   O que é · INERTE até ligar · Por que 3 · O que o provider faz com este arquivo · Como a bead chega · O que NÃO tem aqui
+#
+# O QUE É: um dog de pool (headless, sonnet) cujo nome de sessão contém `-remote-mini16-`; o `remote_match` do provider híbrido manda essa sessão ao host `mini16` (scripts/gc-session-ssh; o host sai do NOME da sessão,
+#   por isso há um template por host, como no wa-worker-remote-mbp). QUE bead vem para cá e QUANDO é do Pilot (_pilot_node_first_shadow / _pilot_node_first_dispatch com a bandeira $GC_CITY/.gc/pilot-remote-mini16.on);
+#   QUANTAS sessões cabem AGORA é o oráculo scripts/mini16-node-capacity.py (`--template dog-remote-mini16`). A cadeia é 16 → Hetzner (dog-remote) → mini. Runbook: docs/runbooks/gc-session-ssh.md, «Os construtores no 16».
+# INERTE ATÉ LIGAR: min_active_sessions = 0 e a bandeira nasce AUSENTE: sem ela o Pilot nem pergunta ao 16 e nenhuma bead leva este dono. Quem a liga é o Mayor, depois de a prova ao vivo fechar (ga-m7swpln).
+# POR QUE 3: é o `cap` do host mini16 em .gc/session-ssh.json (3), e é só o TETO do engine. O cap vale para o host INTEIRO (revisor do gate, wa-worker e dog dividem as 3 vagas) e o freio do provider (`admission`: disco,
+#   memória, job de navegador) segura sessão nova antes: quem decide quantas cabem agora é o oráculo, a cada bead. Suba o teto só com medida.
+# O QUE O PROVIDER FAZ COM ESTE ARQUIVO: ignora `work_dir` (a pasta <cidade>/.gc/agents/dogs/… não existe no host) e abre a sessão num worktree git novo do rig `gascity` (clone parcial direto do GitHub, criado pelo wt-add no
+#   start e recolhido no stop quando está limpo e publicado; config do host: "worktree_rigs": {"dog": "gascity"}). `pre_start` não existe aqui de propósito: o provider não o executa no host.
+# COMO A BEAD CHEGA: JÁ ATRIBUÍDA ao alias da sessão (dog-remote-mini16-<n>); o atalho do 16 não deixa passar `bd ready`, `bd query`, `bd update --claim` nem `gc runtime drain-ack`, então este dog não sonda o pool. Ver prompt.template.md.
+# O QUE NÃO TEM AQUI: Dolt, a árvore da cidade, credencial de produção, dado de lead/cliente, `gate-done` (gate_done_bin é null no 16: quem entrega o ref ao gate é o Mayor, à mão). O `git push` sai DIRETO ao GitHub com o
+#   `gh` do dono da máquina (Risco 2 do runbook): é regra de prompt, não de rede.
+# literal, sem {{.AgentBase}}: o provider ignora a pasta (troca pelo worktree do host), então as sessões não precisam de pasta própria; só o engine a exige
+work_dir = ".gc/agents/dog-remote-mini16"
+min_active_sessions = 0
+max_active_sessions = 3
+# Sem `gc runtime drain-ack` no atalho, quem encerra a sessão ociosa é este prazo (o stop do provider recolhe o worktree se nada se perde). Curto de propósito: sessão parada segura uma das 3 vagas do 16.
+idle_timeout = "15m"
+wake_mode = "fresh"
+model = "sonnet"
+provider = "claude-headless"

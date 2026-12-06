@@ -58,7 +58,7 @@
 #
 # Env (tests only): E12_ARMS = the e12-arms.sh to render from; E12_CREW_AGENTS_DIR = the agents/ directory holding <crew>-wa/prompt.template.md;
 # E12_CREW_NAMES = the crews (default: thies oracle digo mila peter batista); E12_EXTRA_AGENTS = more agents whose own prompt gets the region
-# (default: batista-ps thies-ps batista-lx dog-remote wa-worker-remote ps-worker-remote wa-worker-remote-mbp kimi-worker-remote kimi-worker-wa-remote; set but empty = none); E12_FRAGMENT = the fragment file (default: ../template-fragments/town-deltas.template.md;
+# (default: batista-ps thies-ps batista-lx dog-remote wa-worker-remote ps-worker-remote wa-worker-remote-mbp dog-remote-mini16 wa-worker-remote-mini16 kimi-worker-remote kimi-worker-wa-remote; set but empty = none); E12_FRAGMENT = the fragment file (default: ../template-fragments/town-deltas.template.md;
 # set but empty = no fragment target); E12_CITY_TOML = the city.toml that coverage reads (default: three levels above this file).
 set -uo pipefail
 
@@ -67,7 +67,7 @@ ARMS="${E12_ARMS:-$SD/e12-arms.sh}"
 AGENTS="${E12_CREW_AGENTS_DIR:-$SD/../../../agents}"
 AGENTS="$(cd "$AGENTS" 2>/dev/null && pwd || printf '%s' "$AGENTS")"   # a normalised path in messages; an unreachable one stays as given
 CREWS="${E12_CREW_NAMES:-thies oracle digo mila peter batista}"
-EXTRA="${E12_EXTRA_AGENTS-batista-ps thies-ps batista-lx dog-remote wa-worker-remote ps-worker-remote wa-worker-remote-mbp kimi-worker-remote kimi-worker-wa-remote}"   # no colon: set-but-empty means "none", unset means the default
+EXTRA="${E12_EXTRA_AGENTS-batista-ps thies-ps batista-lx dog-remote wa-worker-remote ps-worker-remote wa-worker-remote-mbp dog-remote-mini16 wa-worker-remote-mini16 kimi-worker-remote kimi-worker-wa-remote}"   # no colon: set-but-empty means "none", unset means the default
 FRAGMENT="${E12_FRAGMENT-$SD/../template-fragments/town-deltas.template.md}"
 CITY_TOML="${E12_CITY_TOML-$SD/../../../city.toml}"
 HEADER="## Write-time doctrine"
