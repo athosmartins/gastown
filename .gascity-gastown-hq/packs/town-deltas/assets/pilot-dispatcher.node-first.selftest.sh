@@ -200,7 +200,7 @@ open(sys.argv[4],"w",encoding="utf-8").write(s.replace(sys.argv[2],sys.argv[3]))
   # ga-2hd02v.1.14 — o modo on
   mutant "on aceita node sem número de vagas" "case \"\$_nf_eff\" in ''|*[!0-9]*|0*) _nf_why" "case \"\$_nf_eff\" in NUNCA) _nf_why"
   mutant "shadow também deixa veredito para o despacho" $'  if [ "$PILOT_NODE_FIRST" = "on" ]; then\n    _PNF_VERDICT="$_nf_v"' $'  if :; then\n    _PNF_VERDICT="$_nf_v"'
-  mutant "o veredito vaza para a bead seguinte" $'  _PNF_VERDICT=""; _PNF_EFFECTIVE=""\n' ''
+  mutant "o veredito vaza para a bead seguinte" $'  _PNF_VERDICT=""; _PNF_EFFECTIVE=""; _PNF_HOST=""\n' ''
   mutant "DRY_RUN consulta o nó em modo on" $'  if [ "${DRY_RUN:-0}" = "1" ]; then\n    if [ "$PILOT_NODE_FIRST" = "on" ]' $'  if false; then\n    if [ "$PILOT_NODE_FIRST" = "on" ]'
   mutant "on registra shadow=true" 'on) _nf_sh=false; _nf_tag="on" ;;' 'on) _nf_sh=true; _nf_tag="on" ;;'
   mutant "valor desconhecido segue como se existisse" 'não existe (valores: off | shadow | on); tratado como off" >&2; return 0 ;;' 'não existe (valores: off | shadow | on); tratado como off" >&2 ;;'
