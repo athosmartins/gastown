@@ -9,15 +9,21 @@ dos papéis de worktree_rigs morreria no wt-add» (a checagem nasceu do 25/11, q
 O QUE FAZ (`apply`; sem ele nada é conectado nem gravado). Tudo sob ~/gt-remote do MBP, nada em ~/.claude, ~/.config nem ~/.ssh:
   0. confere ANTES de tocar no MBP: o bloco `mbp` da config viva (.gc/session-ssh.json) existe, tem `ssh`/`remote_home` e `worktree_rigs`, e NÃO tem `worktree_bin`/`worktree_git` diferentes dos nossos (valor alheio = recusa, não sobrescreve);
      o MBP livre (`scripts/mbp-run.sh --check` rc 0 e presence=livre: Athos fora). Qualquer «não sei» (check que não responde, saída sem `presence=`) = não instala;
-  1. envia scripts/node-remote-git.sh (o mesmo do mini 16: busca DIRETO do GitHub, sem o espelho do Hetzner; a credencial é a do git do MBP) para <home>/gt-remote/bin e CONFERE LÁ o sha256 e o modo;
-  2. clona os rigs de `worktree_rigs` em <home>/gt-remote/git (clone parcial) — vale o rc do helper E a linha `pull <rig>: ok`;
+  1. envia scripts/node-remote-git.sh (o mesmo do mini 16: busca DIRETO do GitHub, sem o espelho do Hetzner) para <home>/gt-remote/bin e CONFERE LÁ o sha256 e o modo;
+  1b. rig com URL ssh (ga-kh8d3mi: o git do MBP não lê o Keychain fora da sessão gráfica; decisão do Athos, 06/12: «chave só de leitura no MBP»): gera NO MBP um par ed25519 em <home>/gt-remote/secrets
+     (dir 0700, chave 0600, sem senha; a PRIVADA nunca sai de lá), grava lá o known_hosts com as host keys do GitHub (de `gh api meta` no mini: pinadas, nunca ssh-keyscan) e registra a PÚBLICA como
+     deploy key SOMENTE LEITURA em <dono>/<repo> (`gh api`, relida: se o GitHub gravou com escrita, apaga e falha). Sem permissão de admin no gh → rc 5 com a chave e o passo a passo;
+  2. clona os rigs de `worktree_rigs` em <home>/gt-remote/git (clone parcial; os de URL ssh com a chave, o known_hosts e o pushurl https) — vale o rc do helper E a linha `pull <rig>: ok`;
   3. SÓ DEPOIS grava `worktree_bin` e `worktree_git` no bloco `mbp` da config viva (cópia de segurança antes; arquivo temporário + replace; relida na hora). Os outros hosts e chaves não são tocados;
   4. relê o veredito do provider (`gc-session-ssh gate mbp`) e o imprime: a prova de que a falha do helper saiu (o veredito pode seguir «não» por OUTRO motivo, e então diz qual).
 Repetir é seguro: o que já está igual não é regravado (nenhuma cópia nova de segurança).
-CÓDIGOS  0 ok · 1 falhou (config inválida, envio, clone, gravação) · 2 uso · 3 não instalei: o MBP não está livre ou não consegui saber · 4 o clone parou porque o git do MBP NÃO autentica no GitHub fora da sessão gráfica
-         (Keychain travado, -25308, ou sem chave ssh): precisa de decisão do Athos sobre como o MBP recebe o código (runbook mbp-wa-node.md); a config NÃO foi gravada.
+CÓDIGOS  0 ok · 1 falhou (config inválida, envio, clone, gravação, chave) · 2 uso · 3 não instalei: o MBP não está livre ou não consegui saber · 4 o clone parou porque o git do MBP NÃO autentica no GitHub
+         (Keychain travado, -25308, ou a chave de deploy não vale): ver runbook mbp-wa-node.md; a config NÃO foi gravada · 5 a chave pública NÃO foi registrada no GitHub (gh sem admin, rede, chave com escrita):
+         ela é impressa com o passo a passo (GitHub > repo > Settings > Deploy keys > Add deploy key, «Allow write access» DESMARCADO); registrada, repita o apply.
 CONFIGURAÇÃO (ambiente, para o selftest): GC_CITY_PATH · GC_SSH_BIN (o ssh) · MBP_WT_CHECK (o comando do veredito de presença; padrão <cidade>/scripts/mbp-run.sh --check) · MBP_WT_GATE (o do gate do provider; padrão
-  <cidade>/scripts/gc-session-ssh gate mbp) · MBP_WT_URL_<RIG> (a URL do rig; só o selftest troca, com NODE_GIT_ALLOW_FILE=1 no ambiente do MBP falso).
+  <cidade>/scripts/gc-session-ssh gate mbp) · MBP_WT_URL_<RIG> (a URL do rig; só o selftest troca, com NODE_GIT_ALLOW_FILE=1 no ambiente do MBP falso) · MBP_WT_GH (o gh; padrão `gh`) ·
+  MBP_WT_REMOTE_PATH (o PATH do MBP onde o helper roda; padrão /opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin).
+REVOGAR a chave: GitHub > repo > Settings > Deploy keys > Delete (ou `gh api -X DELETE repos/<dono>/<repo>/keys/<id>`); o MBP perde a leitura na hora. Detalhe: docs/runbooks/mbp-wa-node.md.
 """
 from __future__ import annotations
 
@@ -25,6 +31,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -36,8 +43,14 @@ CONFIG = os.path.join(CITY, ".gc", "session-ssh.json")
 HELPER_SRC = os.path.join(HERE, "node-remote-git.sh")
 SSH = os.environ.get("GC_SSH_BIN") or "ssh"
 RIG_URLS = {"gascity": "https://github.com/athosmartins/gastown.git", "whatsapp_automation": "https://github.com/athosmartins/whatsapp-automation.git"}
+SSH_URLS = {"whatsapp_automation": "git@github.com:athosmartins/whatsapp-automation.git"}  # o MBP LÊ por chave de deploy (ga-kh8d3mi) e EMPURRA pelo https de RIG_URLS (pushurl)
+RE_SSH_URL = re.compile(r"^git@github\.com:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\.git$")
+RE_HOST_KEY = re.compile(r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256) [A-Za-z0-9+/=]+$")
+GH = shlex.split(os.environ.get("MBP_WT_GH") or "gh")
+REMOTE_PATH = os.environ.get("MBP_WT_REMOTE_PATH") or "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 HOST = "mbp"
 TAG = "ga-pvnh5al"
+TAG_KEY = "ga-kh8d3mi"
 
 
 def say(msg: str) -> None:
@@ -45,12 +58,12 @@ def say(msg: str) -> None:
 
 
 def rig_url(rig: str) -> str:
-    return os.environ.get("MBP_WT_URL_" + rig.upper()) or RIG_URLS.get(rig, "")
+    return os.environ.get("MBP_WT_URL_" + rig.upper()) or SSH_URLS.get(rig) or RIG_URLS.get(rig, "")
 
 
 def paths(block: dict) -> dict:
     home = str(block.get("remote_home") or "").rstrip("/")
-    return {"bin": f"{home}/gt-remote/bin/node-remote-git.sh", "git": f"{home}/gt-remote/git", "bindir": f"{home}/gt-remote/bin"}
+    return {"bin": f"{home}/gt-remote/bin/node-remote-git.sh", "git": f"{home}/gt-remote/git", "bindir": f"{home}/gt-remote/bin", "secrets": f"{home}/gt-remote/secrets"}
 
 
 def load_config(path: str = CONFIG):
@@ -148,9 +161,98 @@ def diagnose_git_auth(text: str) -> str:
     a credencial que o Athos usa no Mac existe, mas esta sessão não consegue lê-la. Texto que não casa → "" (outra falha: segue como rc 1, nunca rotulada como autenticação por palpite)."""
     low = (text or "").lower()
     if any(m in low for m in AUTH_MARKS):
-        return ("o git do MBP não autentica no GitHub nesta sessão (ssh sem interface gráfica: Keychain travado, -25308, ou sem chave ssh). Nenhum worktree de wa-worker nasce no MBP sem o clone: "
-                "decisão do Athos sobre como o MBP recebe o código (espelho empurrado pelo mini, ou credencial de leitura SÓ deste repo) — ver docs/runbooks/mbp-wa-node.md")
+        return ("o git do MBP não autentica no GitHub nesta sessão (ssh sem interface gráfica: Keychain travado, -25308, ou a chave de deploy não vale). Nenhum worktree de wa-worker nasce no MBP sem o clone: "
+                "a decisão do Athos é uma chave de deploy SOMENTE LEITURA deste repo (rig de URL ssh); se a URL do rig ainda é https, ou a chave foi revogada no GitHub, confira docs/runbooks/mbp-wa-node.md")
     return ""
+
+
+def gh_api(*args, body: bool = True):
+    """(dado, motivo). gh ausente, timeout, rc≠0 ou resposta que não é JSON → (None, motivo): «não sei» nunca vira lista vazia nem «registrada». body=False (DELETE, sem corpo) → (True, "")."""
+    try:
+        r = subprocess.run([*GH, "api", *args], capture_output=True, text=True, timeout=60)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return None, f"gh não respondeu ({type(exc).__name__})"
+    if r.returncode != 0:
+        return None, f"gh api {' '.join(args)} saiu {r.returncode}: {(r.stderr or r.stdout).strip()[:200]}"
+    if not body:
+        return True, ""
+    try:
+        return json.loads(r.stdout), ""
+    except ValueError:
+        return None, f"gh api {' '.join(args)}: a resposta não é JSON"
+
+
+def key_blob(pub: str) -> str:
+    """«tipo base64» da chave pública (sem o comentário: é o que o GitHub devolve e o que se compara); forma estranha → "" (nunca compara com vazio)."""
+    f = (pub or "").split()
+    return " ".join(f[:2]) if len(f) >= 2 and f[0].startswith("ssh-") and f[1] else ""
+
+
+def github_host_keys():
+    """(texto de known_hosts, motivo): as host keys PUBLICADAS pelo GitHub (`gh api meta`, TLS autenticado) — pinadas, nunca ssh-keyscan (aprender no 1º contato é o que o StrictHostKeyChecking existe para evitar)."""
+    meta, why = gh_api("meta")
+    keys = [k.strip() for k in (meta.get("ssh_keys") if isinstance(meta, dict) else None) or [] if isinstance(k, str) and RE_HOST_KEY.match(k.strip())]
+    if not keys:
+        return None, f"não consegui as host keys do GitHub ({why or 'gh api meta veio sem ssh_keys'})"
+    return "".join(f"github.com {k}\n" for k in keys), ""
+
+
+def register_deploy_key(slug: str, pub: str, title: str):
+    """(ok, mensagem). Só «ok» com a chave LIDA DE VOLTA no GitHub como somente leitura. Já registrada e leitura → ok sem recriar; já registrada COM escrita → recusa (não escolho por quem pôs);
+    gravada pelo GitHub com escrita → apaga e recusa; qualquer falha do gh → não registrada (nunca «ok» por falta de erro)."""
+    blob, path = key_blob(pub), f"repos/{slug}/keys"
+    if not blob:
+        return False, "a chave pública que o MBP devolveu não tem a forma «ssh-… base64»"
+    def find(keys):
+        return next((k for k in keys if isinstance(k, dict) and " ".join(str(k.get("key", "")).split()[:2]) == blob), None) if isinstance(keys, list) else None
+    keys, why = gh_api(path + "?per_page=100")
+    if not isinstance(keys, list):
+        return False, f"não consegui listar as chaves de deploy de {slug}: {why or 'a resposta não é uma lista'}"
+    k = find(keys)
+    if k is not None:
+        if k.get("read_only") is True:
+            return True, f"chave de deploy já registrada em {slug}, somente leitura (id {k.get('id')})"
+        return False, f"a chave já registrada em {slug} (id {k.get('id')}) NÃO é somente leitura: apague-a no GitHub (Settings > Deploy keys) e repita; não registro outra igual"
+    made, why = gh_api("-X", "POST", path, "-f", f"title={title}", "-f", f"key={blob}", "-F", "read_only=true")
+    if not isinstance(made, dict):
+        return False, f"não consegui registrar a chave em {slug}: {why or 'resposta inesperada'}"
+    keys, why = gh_api(path + "?per_page=100")
+    k = find(keys)
+    if k is None:
+        return False, f"registrei, mas a releitura de {slug} não achou a chave ({why or 'ausente'})"
+    if k.get("read_only") is not True:
+        gone, dwhy = gh_api("-X", "DELETE", f"{path}/{k.get('id')}", body=False)
+        return False, f"o GitHub gravou a chave de {slug} COM escrita (read_only={k.get('read_only')!r}); " + (f"apaguei (id {k.get('id')})" if gone else f"NÃO consegui apagar (id {k.get('id')}: {dwhy}): apague à mão")
+    return True, f"chave de deploy registrada em {slug}, somente leitura (id {k.get('id')})"
+
+
+def ensure_deploy_key(target: str, p: dict, rig: str, url: str):
+    """(rc, env do helper). Gera a chave no MBP (se faltar), grava o known_hosts pinado lá e registra a pública no GitHub como somente leitura. rc 0 = pronta; 1 = falhou; 5 = pública NÃO registrada."""
+    m = RE_SSH_URL.match(url)
+    q, key, kh, push = shlex.quote, f"{p['secrets']}/deploy-{rig}", f"{p['secrets']}/known_hosts", RIG_URLS.get(rig, "")
+    if not m or not push.startswith("https://github.com/"):
+        say(f"NAO INSTALEI: URL ssh {url!r} ou pushurl {push!r} fora do formato do GitHub")
+        return 1, ""
+    r = rsh(target, f"umask 077; mkdir -p {q(p['secrets'])} && chmod 700 {q(p['secrets'])} && {{ [ -f {q(key)} ] || ssh-keygen -q -t ed25519 -N '' -C {q('gt-remote deploy key ' + rig)} -f {q(key)}; }} "
+                    f"&& chmod 600 {q(key)} && [ -n \"$(find {q(key)} -maxdepth 0 -perm 600)\" ] && ssh-keygen -y -f {q(key)}")
+    pub = r.stdout.decode(errors="replace").strip()
+    if r.returncode != 0 or not key_blob(pub):
+        say(f"NAO INSTALEI: a chave {key} no MBP não ficou pronta (rc {r.returncode}): {r.stderr.decode(errors='replace')[:200]}")
+        return 1, ""
+    hosts, why = github_host_keys()
+    if hosts is None:
+        say(f"NAO INSTALEI: {why}")
+        return 1, ""
+    w = rsh(target, f"umask 022; t={q(kh)}.new.$$ && cat > \"$t\" && chmod 644 \"$t\" && mv \"$t\" {q(kh)} && cat {q(kh)}", hosts.encode())
+    if w.returncode != 0 or w.stdout.decode(errors="replace") != hosts:
+        say(f"NAO INSTALEI: o known_hosts do MBP ({kh}) não ficou igual ao do GitHub (rc {w.returncode}): {w.stderr.decode(errors='replace')[:200]}")
+        return 1, ""
+    ok, msg = register_deploy_key(m.group(1), pub, f"gt-remote {HOST} {rig} (somente leitura, {TAG_KEY})")
+    say(msg)
+    if not ok:
+        say(f"CHAVE NÃO REGISTRADA. Registre à mão: GitHub > {m.group(1)} > Settings > Deploy keys > Add deploy key; cole a linha abaixo e deixe «Allow write access» DESMARCADO; depois repita o apply.\n{pub}")
+        return 5, ""
+    return 0, f"NODE_GIT_SSH_KEY={q(key)} NODE_GIT_KNOWN_HOSTS={q(kh)} NODE_GIT_PUSH_URL={q(push)} "
 
 
 def sha256_file(p: str) -> str:
@@ -171,6 +273,9 @@ def cmd_plan(a) -> int:
         return 1
     say(f"1. enviar {HELPER_SRC} para {block['ssh']}:{p['bin']} (modo 755) e conferir o sha256 lá")
     for rig in sorted(set(block["worktree_rigs"].values())):
+        if RE_SSH_URL.match(rig_url(rig)):
+            say(f"1b. no MBP: gerar {p['secrets']}/deploy-{rig} (ed25519, 0600; dir 0700; a privada nunca sai de lá) e gravar {p['secrets']}/known_hosts com as host keys do GitHub (gh api meta)")
+            say(f"1c. registrar a PÚBLICA como deploy key SOMENTE LEITURA em {RE_SSH_URL.match(rig_url(rig)).group(1)} (gh api; sem admin → rc 5 com o passo a passo) e reler")
         say(f"2. clonar {rig} ({rig_url(rig)}) em {p['git']} pelo helper (clone parcial)")
     say(f"3. gravar no bloco `{HOST}` de {CONFIG}: worktree_bin={p['bin']} worktree_git={p['git']}" + (" (JÁ estão lá: nada a gravar)" if igual else ""))
     say("4. reler o veredito do provider (gc-session-ssh gate mbp)")
@@ -211,7 +316,13 @@ def cmd_apply(a) -> int:
     say(f"helper instalado e conferido (sha256 {want_sha[:12]})")
     for rig in sorted(set(block["worktree_rigs"].values())):
         env = f"GT_REMOTE_GIT={q(p['git'])} " + (f"NODE_GIT_ALLOW_FILE={q(os.environ['NODE_GIT_ALLOW_FILE'])} " if os.environ.get("NODE_GIT_ALLOW_FILE") else "")
-        r = rsh(target, f"{env}PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin {q(p['bin'])} bootstrap {q(rig)} {q(rig_url(rig))}", timeout=1500)
+        if RE_SSH_URL.match(rig_url(rig)):
+            rc, extra = ensure_deploy_key(target, p, rig, rig_url(rig))
+            if rc:
+                say("A config NÃO foi gravada (o veredito do provider segue recusando o host, de propósito).")
+                return rc
+            env += extra
+        r = rsh(target, f"{env}PATH={q(REMOTE_PATH)} {q(p['bin'])} bootstrap {q(rig)} {q(rig_url(rig))}", timeout=1500)
         out = r.stdout.decode(errors="replace")
         if r.returncode != 0 or f"pull {rig}: ok" not in out:
             say(f"clone de {rig} NÃO confere (rc {r.returncode}): {(out + r.stderr.decode(errors='replace'))[-240:]}")
