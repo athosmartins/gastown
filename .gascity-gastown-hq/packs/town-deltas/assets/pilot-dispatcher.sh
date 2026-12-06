@@ -5768,6 +5768,14 @@ _filter_built() {
   # store (GC_CITY) regardless of the bead's rig. FAIL-OPEN throughout: every gate
   # read returns "not in gate" on any error, so an unreadable query NEVER drops a
   # candidate (never wedge dispatch on a bad read).
+  #
+  # ga-paum19s: gate:priority is no lifecycle label either. It is an operator flag (the Mayor
+  # sets it by hand to move a bead up the gate queue; the gate's queue order has not used it
+  # since ga-q8tj7p, and no code in this repo writes it), so on a bead that was not built yet
+  # it vetoed the dispatch in every sweep. Like gate:prod-deploy:* it is carved out of the label
+  # test below, but by EXACT name, not by prefix: any other gate:* label nobody classified still
+  # vetoes (the inert default). A bead that really is in the gate still has its state label or
+  # its open marker next to the flag, and either one still drops it.
   while IFS=$'\t' read -r id _bounced _glabel; do
     [ -z "$id" ] && continue
     # ga-it7qiq: "does an OPEN type:quality-gate-marker name this bead" is a question about a SET (8 open markers in the
@@ -5823,6 +5831,7 @@ _filter_built() {
                 and (. != "gate:needs-human") and (startswith("gate:needs-human") | not)
                 and (startswith("gate:fix-attempt:") | not)
                 and (startswith("gate:prod-deploy") | not)
+                and (. != "gate:priority")
               )) | length) > 0) then "1" else "0" end)
         ] | @tsv' 2>/dev/null)
 
@@ -9777,7 +9786,10 @@ _pilot_dog_store_try_migrate() {
 # until a human noticed and manually re-slung it (ga-pb8z5). Every OTHER gate:*
 # label (queued, reviewing, passed, failed, needs-human) still means "definitely
 # active or needs a human" and keeps blocking — matching this function's
-# fail-safe-to-KEEP default. Split out of _neverstarted_recover_db so this
+# fail-safe-to-KEEP default — except gate:priority (ga-paum19s): an operator flag the
+# Mayor sets by hand, no state of the gate, so it says nothing about whether THIS
+# attempt reached the gate and never blocks the release (exact name; a gate:* label
+# nobody classified still blocks). Split out of _neverstarted_recover_db so this
 # predicate is independently testable (see pilot-dispatcher.selftest.sh
 # Scenario 16d/16d2-16d7).
 #
@@ -9797,7 +9809,7 @@ _ns_label_blocks_release() {
   local _label
   while IFS= read -r _label; do
     case "$_label" in
-      ""|gate:needs-fix) continue ;;
+      ""|gate:needs-fix|gate:priority) continue ;;
     esac
     printf '%s\n' "$_label" | grep '^gate:fix-attempt:[0-9]\{1,\}$' >/dev/null && continue
     case "$_label" in
@@ -10512,6 +10524,8 @@ fi
 # This does NOT reopen the bead for redispatch — that's a SEPARATE filter
 # (_filter_built independently vetoes any candidate carrying a gate:* label),
 # so freeing its lane slot here can only let a DIFFERENT, fresh bead use it.
+# ga-paum19s: gate:priority (the operator flag _filter_built carves out, by exact name) is no gate state either: a bead that is
+# still being built and carries only that flag is NOT gate-resident, so it stays counted against the lane cap while it builds.
 IN_FLIGHT_GATE_RESIDENT_JSON=$(echo "$IN_FLIGHT_JSON" | jq '
   [ .[] | select((.labels // []) | any(
       (. == "gate" or startswith("gate:"))
@@ -10519,6 +10533,7 @@ IN_FLIGHT_GATE_RESIDENT_JSON=$(echo "$IN_FLIGHT_JSON" | jq '
       and (. != "gate:needs-human") and (startswith("gate:needs-human") | not)
       and (startswith("gate:fix-attempt:") | not)
       and (startswith("gate:prod-deploy") | not)
+      and (. != "gate:priority")
     )) ]' 2>/dev/null || echo "[]")
 [ -z "$IN_FLIGHT_GATE_RESIDENT_JSON" ] && IN_FLIGHT_GATE_RESIDENT_JSON="[]"
 GATE_RESIDENT=$(echo "$IN_FLIGHT_GATE_RESIDENT_JSON" | jq 'length' 2>/dev/null || echo "0")

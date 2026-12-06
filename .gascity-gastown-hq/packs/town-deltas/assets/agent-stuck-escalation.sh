@@ -1006,7 +1006,10 @@ send_escalation() {
 # actively working there (a frozen fixer is a real stall — must still
 # escalate); gate:needs-human means the gate's own quorum already bounced
 # to a human (leave today's failure_markers escalation behavior alone —
-# don't newly suppress it).
+# don't newly suppress it). ga-paum19s adds a third exemption, gate:priority
+# (exact name; the Pilot's _filter_built carves it out the same way): an operator
+# flag the Mayor sets by hand, no state of the gate, so a frozen builder on a bead
+# that carries only it is a real stall and must still escalate.
 gate_label_present() {
     local labels_csv="${1:-}" lbl
     local -a lbls=()
@@ -1019,7 +1022,7 @@ gate_label_present() {
     for lbl in "${lbls[@]:-}"; do
         [ -z "$lbl" ] && continue
         case "$lbl" in
-            gate:needs-fix|gate:needs-fix:*|gate:needs-human|gate:needs-human:*)
+            gate:needs-fix|gate:needs-fix:*|gate:needs-human|gate:needs-human:*|gate:priority)
                 ;;
             gate|gate:*)
                 return 0

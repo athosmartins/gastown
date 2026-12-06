@@ -272,10 +272,17 @@ def _label_is_gate_inflight(label):
     is a fresh dispatch candidate again (mirrors the Pilot's _filter_built carve-out).
     The caller gates the label path on `bounced` so gate:needs-fix stays eligible to
     be flagged when there is NO active gate run (no open marker) holding it.
-    gate:needs-human is handled by PARKING_LABELS above; excluded here defensively."""
+    gate:needs-human is handled by PARKING_LABELS above; excluded here defensively.
+
+    EXCEPTION — gate:priority (ga-paum19s): an operator flag the Mayor sets by hand to move a bead
+    up the gate queue, no state of the gate (exact name, mirrors the Pilot's _filter_built carve-out).
+    A bead that carries only it shows no sign of being in the gate, so it is judged like any other
+    buildable bead: read as "in the gate" it hid a stall of exactly the beads the Mayor wants served first."""
     if not (label == "gate" or label.startswith("gate:")):
         return False
     if _label_matches(label, "gate:needs-fix") or _label_matches(label, "gate:needs-human"):
+        return False
+    if label == "gate:priority":
         return False
     return True
 
