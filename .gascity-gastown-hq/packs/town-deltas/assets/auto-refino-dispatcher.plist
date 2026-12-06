@@ -30,6 +30,8 @@
 
   <key>EnvironmentVariables</key>
   <dict>
+		<key>AUTO_REFINO_DOLT_CPU_MAX</key>
+		<string>300</string>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/athos/go/bin:/Users/athos/.local/bin</string>
     <key>HOME</key>

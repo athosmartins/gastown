@@ -518,7 +518,7 @@ provider = "claude-headless"
 [[patches.agent]]
 dir = ""
 name = "gastown.dog"
-max_active_sessions = 1
+max_active_sessions = 3
 
 [[patches.agent]]
 dir = ""
@@ -798,7 +798,7 @@ option_defaults = { effort = "high" }
 # sessões em execução (ga-2hd02v.1.6).
 [session]
 provider = "hybrid"
-startup_timeout = "180s"
+startup_timeout = "600s"  # Mayor 06/12: 180->600 — 39 de 71 inícios recentes caíram em "lease expired and no live runtime" (o lease do pending-create = startup_timeout); revisores do gate nunca subiam
 setup_timeout = "60s"
 remote_match = "-remote-"
 remote_exec = "/Users/athos/gt/.gascity-gastown-hq/scripts/gc-session-ssh"

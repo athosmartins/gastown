@@ -1,11 +1,32 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  FONTE VERSIONADA do launchd do quality-gate-dispatcher (ga-4158gs, Mayor 19/09/2026).
+  Instalado em: ~/Library/LaunchAgents/com.gascity.quality-gate-dispatcher.plist
+  Até 19/09 este plist só existia instalado, sem fonte no repo: uma reinstalação
+  apagaria em silêncio o que foi mudado nele. Mude AQUI e copie pro instalado
+  (launchctl bootout + bootstrap com o dispatcher ocioso), nunca só no instalado.
+  - GC_VARIABLE_SESSION_MAX=9: decisão do Athos 19/09 ~03:3x ("WA 4, cidade 9");
+    o mesmo valor está em scripts/com.gascity.pilot.plist. Voltar pra 6 = pergunta pra ele.
+  - VERDICT_TIMEOUT_MINUTES fica AUSENTE de propósito (default 22 no script). O
+    45 provisório de 19/09 05:31 saiu às 06:30, quando o piso por custo de selftest
+    (ga-4158gs, gate_heavy_selftest_floor_minutes) entrou no ar.
+  - GATE_PREADMIT_BUDGET_SECS=60 (Mayor 01/11 01:2x; default 150): medido 31/10 23:00-01/11 01:10,
+    cada rodada de admissão gastava 30-305 s reconferindo runs em voo (Phase C) antes de abrir a
+    próxima; o gate abria ~6 revisões/h, que com revisão de ~27 min dá ~3 revisores ao mesmo tempo,
+    com o Hetzner ocioso (load 3/16) e o teto remoto em 7. Run não alcançada vai para a frente da
+    próxima rodada (GATE_PHASE_C_DEFERRED_FILE); custo = finalize/timeout de uma run atrasa ~1 rodada.
+  - GATE_FULL_SUITE_ADVISORY_RIGS=whatsapp_automation: estava só no instalado (drift), trazido p/ cá.
+  - SEM BEADS_DOLT_PORT (ga-3v2zt00, 23/11): a porta do Dolt muda a cada start (52756 -> 52757 -> 52756 em 24 h);
+    o numero fixo aqui cegou o gate (leitura do marker falhava -> "raced away", 80 min de fila parada). O `bd -C`
+    acha a porta sozinho por .beads/dolt-server.port. NAO volte a escrever porta neste arquivo.
+-->
 <plist version="1.0">
 <dict>
 	<key>EnvironmentVariables</key>
 	<dict>
-		<key>BEADS_DOLT_AUTO_START</key>
-		<string>0</string>
+		<key>GATE_SESSION_LIST_TIMEOUT_SECS</key>
+		<string>75</string>
 		<key>GATE_CODE_REVIEWERS</key>
 		<string>1</string>
 		<key>GATE_DOLT_CPU_HOT</key>
@@ -14,10 +35,10 @@
 		<string>280</string>
 		<key>GATE_FULL_SUITE_ADVISORY_RIGS</key>
 		<string>whatsapp_automation</string>
-		<key>GATE_MAX_ADMITS_PER_SWEEP</key>
-		<string>3</string>
 		<key>GATE_PREADMIT_BUDGET_SECS</key>
 		<string>600</string>
+		<key>GATE_MAX_ADMITS_PER_SWEEP</key>
+		<string>3</string>
 		<key>GC_CITY_PATH</key>
 		<string>/Users/athos/gt/.gascity-gastown-hq</string>
 		<key>GC_VARIABLE_SESSION_MAX</key>
@@ -26,6 +47,8 @@
 		<string>/Users/athos</string>
 		<key>PATH</key>
 		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/athos/go/bin:/Users/athos/.local/bin</string>
+		<key>BEADS_DOLT_AUTO_START</key>
+		<string>0</string>
 	</dict>
 	<key>Label</key>
 	<string>com.gascity.quality-gate-dispatcher</string>

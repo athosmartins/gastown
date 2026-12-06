@@ -4,6 +4,8 @@
 <dict>
 	<key>EnvironmentVariables</key>
 	<dict>
+		<key>PILOT_SLOW_SPAWN_SECS</key>
+		<string>150</string>
 		<!-- ga-3v2zt00 (Mayor 23/11): sem porta fixa do Dolt; bd acha a porta viva por .beads/dolt-server.port -->
 		<key>GC_CITY_PATH</key>
 		<string>/Users/athos/gt/.gascity-gastown-hq</string>
@@ -34,7 +36,7 @@
 		<!-- Mayor 2026-12-02 (ga-ke5w2ie.7, D+1 no mini 64 / 1 TB; Athos «Pode seguir» ao plano de subir em degraus): 3 -> 6. O freio de 21/11 (disco < 6000 MB / swap > 6 GB) segue valendo e com 711 GB livres nao dispara -->
 		<!-- Mayor 2026-12-05 (Athos «4 -> 8, com freio»): PILOT_LOCAL_BUILDER_MAX 6 -> 10 -->
 		<key>PILOT_LOCAL_BUILDER_MAX</key>
-		<string>10</string>
+		<string>12</string>
 		<key>PILOT_NODE_FIRST</key>
 		<string>on</string>
 		<key>PILOT_PS_NODE_ROUTE</key>
