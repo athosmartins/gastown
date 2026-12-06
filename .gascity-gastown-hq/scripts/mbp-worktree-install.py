@@ -219,7 +219,7 @@ def register_deploy_key(slug: str, pub: str, title: str):
     keys, why = gh_api(path + "?per_page=100")
     k = find(keys)
     if k is None:
-        return False, f"registrei, mas a releitura de {slug} não achou a chave ({why or 'ausente'})"
+        return False, f"registrei (id {made.get('id')}), mas a releitura de {slug} não achou a chave ({why or 'ausente'}): confira em Settings > Deploy keys que ela é somente leitura, ou apague-a"
     if k.get("read_only") is not True:
         gone, dwhy = gh_api("-X", "DELETE", f"{path}/{k.get('id')}", body=False)
         return False, f"o GitHub gravou a chave de {slug} COM escrita (read_only={k.get('read_only')!r}); " + (f"apaguei (id {k.get('id')})" if gone else f"NÃO consegui apagar (id {k.get('id')}: {dwhy}): apague à mão")
