@@ -2,7 +2,7 @@
 
 ## Contents
 
-• Estado · Como a bead chega ao MBP (a cadeia) · O resumo por varredura do passo da carimbada (corte 6) · Decisões · O teto dinâmico: até 4 construtores (ga-ixr6fh4) · Como ligar (passos do Mayor — nada disto foi feito) · O que falta antes de uma sessão real · Athos volta e o notebook cai da rede (corte 3) · Sessão que nasce morta (failed-create, ga-dzexg3i.1) · Medido, inferido, não testado
+• Estado · Como a bead chega ao MBP (a cadeia) · Por que o Pilot nunca ofereceu nada ao MBP (ga-pvnh5al, 06/12) · O resumo por varredura do passo da carimbada (corte 6) · Decisões · O teto dinâmico: até 4 construtores (ga-ixr6fh4) · Como ligar (passos do Mayor — nada disto foi feito) · O que falta antes de uma sessão real · Athos volta e o notebook cai da rede (corte 3) · Sessão que nasce morta (failed-create, ga-dzexg3i.1) · Medido, inferido, não testado
 
 ## Estado
 
@@ -30,6 +30,15 @@ ga-w7qwl1.2.6: passo da carimbada no MBP (modo=on): candidatas=5 · puladas: has
 * **`checks`/`sondas=`**: o veredito de cada `check`. `timeout`, `error` e `missing` AVISAM (um aviso por sonda, o orçamento de sondas limita); `node`, `mini` e `unknown` limpos não avisam. `missing` (despachante ausente) para o passo.
 * **`parou:`** quem fechou o passo: `gate`, `budget-probes`, `taken-limit`, `slow-spawn`, `check-missing`, `dolt-saturated`, `capacity` (apply 12), `hook-held` (gancho segurou a bead) ou `max-fails`.
 * **Quem lê o log**: `oráculo=` diferente de `ok`/`not-asked`/`local` ou `timeout`/`erro` > 0 em `sondas=` é passo cego, não "MBP cheio". Um mapa `{"tally-unreadable":1}` (ou `puladas: ilegível`) é o resumo dizendo que não soube contar (jq com defeito), nunca "nada aconteceu". O resumo que não consegue gravar o evento AVISA (`resumo do passo da carimbada NÃO gravado`) e a linha de log vira o único registro; ele nunca derruba a varredura.
+
+## Por que o Pilot nunca ofereceu nada ao MBP (ga-pvnh5al, 06/12)
+
+Medido em 05/12: MBP ocioso 10 h, `PILOT_WA_MBP_ROUTE=shadow`, `offered=0 taken=0` o dia todo. A cadeia quebra em DUAS camadas, medidas ao vivo em 06/12 de madrugada (MBP livre: `mbp-run.sh --check` rc 0, `presence=livre`, idle 16 h):
+
+1. **O veredito do provider recusa o host.** `gc-session-ssh gate mbp` sai `ok:false` com «o host mbp não tem o helper do worktree executável (/Users/athos/gt-remote/bin/hetzner-remote-git.sh)»: o bloco `mbp` de `.gc/session-ssh.json` nunca teve `worktree_bin`/`worktree_git`, e o MBP nunca recebeu um helper (só o Hetzner e o mini 16 têm). O oráculo (`mbp-node-capacity.py`) lê esse veredito, então dizia «não» todo dia — e a checagem está certa em recusar: foi ela que acabou com o «sessão new, avisada» de 25/11 para um alias que nunca existiu. **Conserto:** `scripts/mbp-worktree-install.py plan|apply` (selftest `mbp-worktree-install.selftest.sh`, 23 casos): confere a config e o MBP livre ANTES de tocar, envia `node-remote-git.sh` para `~/gt-remote/bin` (sha256 conferido lá), clona os rigs em `~/gt-remote/git` e SÓ DEPOIS grava `worktree_bin`/`worktree_git` no bloco (cópia de segurança, relida). Repetir é seguro.
+2. **O git do MBP não autentica no GitHub fora da sessão gráfica.** O `apply` ao vivo instalou o helper (sha256 `060e41cbac03` conferido) e o clone parou: `pull whatsapp_automation: ERRO failed to get: -25308` (o osxkeychain não lê a credencial pelo ssh sem interface gráfica; `ssh -T git@github.com` → `Permission denied (publickey)`; não há `gh`, nem `~/.git-credentials`). O instalador sai **rc 4** e NÃO grava a config (o gate segue recusando, de propósito). `~/gt-remote/git/whatsapp_automation/repo.git` ficou criado e VAZIO (o `bootstrap` repete com segurança). O `wt-add` do provider roda por ssh, o mesmo contexto: sem um clone COM dados ele também não cria o worktree. O que NÃO foi medido: se a sessão, já dentro do domínio gráfico, empurra `worker/<nome>` com o Keychain (o precedente do runbook do mini 16 diz que sim; a prova ao vivo 5 de 05/11 empurrou, mas por um caminho que hoje não autentica — conferir).
+
+**Decisão que falta (do Athos — credencial/segredo no notebook dele):** como o MBP recebe o código — (1) **espelho empurrado pelo mini** (o mini tem a credencial; empurra `origin/main` ao bare do MBP por ssh; zero segredo novo no MBP; a base envelhece entre empurrões e precisa de um job de atualização; ~680 MB de pack na 1ª vez); (2) **credencial de leitura só deste repo** no MBP (deploy key ou token fine-grained, fora do Keychain, legível pela sessão); (3) **desistir do MBP como construtor** (ele segue só rodando testes por offload). Depois da escolha: `mbp-worktree-install.py apply`, depois a prova de ponta a ponta (`gc session peek` mostrando o claude trabalhando numa bead `wa-` do MBP) e SÓ ENTÃO `PILOT_WA_MBP_ROUTE=shadow`→`on` (com o Athos ausente, `mbp-presence`). **Não ligue a rota antes da prova.**
 
 ## Decisões
 
