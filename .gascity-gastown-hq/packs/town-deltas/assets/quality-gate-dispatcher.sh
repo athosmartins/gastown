@@ -13430,6 +13430,9 @@ gate_check_verdict_identity_link() {
   # (ga-kf0v); this check stays silent rather than false-flag on top of it.
   [ -z "$_comment_author" ] && return 0
 
+  # ga-cglcrnw: um revisor do mini 16 entregou com a identidade que bate: fecha o disjuntor do degrau (os outros revisores não deixam rastro). Fica ANTES do if abaixo de propósito: o mutante do selftest ancora nas 3 linhas dele
+  if [ -n "$_linked_id" ] && [ "$_linked_id" = "$_comment_author" ] && declare -F gate_remote_mini16_note >/dev/null 2>&1; then gate_remote_mini16_note ok "$_vb" "$_linked_id" || true; fi
+
   if [ -n "$_linked_id" ] && [ "$_linked_id" = "$_comment_author" ]; then
     return 0  # durable link present and matches who actually wrote it.
   fi
@@ -13440,6 +13443,8 @@ gate_check_verdict_identity_link() {
     warn "  Verdict bead $_vb: NO DURABLE LINK at collection time (assignee and metadata.gc.session_name both empty) — the VERDICT comment was authored by '$_comment_author', an identity this bead's own record never named (ga-6wel0o). Counting the verdict but flagging for audit."
   fi
   bd -C "$GC_CITY" label add "$_vb" "verdict:identity-unlinked" -q 2>/dev/null || true
+  # ga-cglcrnw: o veredito de um revisor do mini 16 que chegou com identidade que não bate é desfecho ruim do degrau (o vínculo OU o autor serem do 16 basta)
+  if declare -F gate_remote_mini16_note >/dev/null 2>&1; then gate_remote_mini16_note unlinked "$_vb" "$_linked_id" "$_comment_author" || true; fi
   bd -C "$GC_CITY" comment "$_vb" "ga-6wel0o: this verdict was accepted, but the reviewer identity that recorded it ('$_comment_author') does not match this bead's durable ownership link ('${_linked_id:-<none>}'). The review content itself was not re-evaluated by this check." >/dev/null 2>&1 || true
   return 0
 }
@@ -14720,6 +14725,8 @@ if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ]; then
                 bd -C "$GC_CITY" comment "$PC_VB" "VERDICT: TIMEOUT — reviewer session did not complete within ${PC_WAIT_DESC:-${PC_TIMEOUT_MIN} minutes}" 2>/dev/null || true
                 # ga-9ophv2: same refused-close-hidden-by-2>/dev/null as the requeue branches (see close_gate_verdict in the guard lib).
                 close_gate_verdict "$PC_VB" "parked as TIMEOUT — reviewer session did not complete within ${PC_WAIT_DESC:-${PC_TIMEOUT_MIN} minutes}. Closed by dispatcher (ga-9ophv2)." || true
+                # ga-cglcrnw: o revisor do mini 16 que estourou o prazo conta para o disjuntor do degrau (nenhum outro revisor deixa rastro); nome vazio/ilegível = não é do 16, nada é gravado
+                if declare -F gate_remote_mini16_note >/dev/null 2>&1; then gate_remote_mini16_note timeout "$PC_VB" "$(printf '%s' "$PC_VB_JSON" | jq -r 'if type=="array" then .[0] else . end | ([.assignee, .metadata["gc.session_name"]?] | map(select(. != null and . != "")) | first) // ""' 2>/dev/null || true)" || true; fi
                 ;;
             esac
           done

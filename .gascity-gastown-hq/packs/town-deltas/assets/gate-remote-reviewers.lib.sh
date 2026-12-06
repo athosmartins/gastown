@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # gate-remote-reviewers.lib.sh — qual revisor o gate abre: o do nó Hetzner primeiro, o local só se o nó não puder (ga-2hd02v.1.9)
 #
-# Contents: O que é · A flag · O nó · O mini 16 · gate_remote_flag_state · gate_remote_node_state · _gate_remote_admission_state · gate_remote_pick_template
+# Contents: O que é · A flag · O nó · O mini 16 · O disjuntor do 16 · gate_remote_flag_state · gate_remote_node_state · _gate_remote_admission_state · gate_remote_mini16_note · gate_remote_pick_template
 #
 # O QUE É. Escolhe, a cada revisor que o quality-gate-dispatcher vai abrir, entre `gate-reviewer` (mini) e `gate-reviewer-remote` (a
 # sessão tem `-remote-` no nome; o provider híbrido a manda ao nó). A TAREFA é a mesma: esta lib decide ONDE o Claude roda, nunca O QUE
@@ -10,6 +10,9 @@
 # O MINI 16 (ga-o3jae1a): um degrau ANTES do nó, com bandeira própria $GC_CITY/.gc/gate-remote-mini16.on (ausente = nada é perguntado a ele), host `mini16` e
 # template gate-reviewer-remote-mini16 (teto 1). É a MESMA pergunta do nó, feita a ele; no lugar do login do Hetzner entra o freio do provider
 # (`gc-session-ssh gate mini16`) e só um `ok` que diz ter AVALIADO o freio vale `room`. A cadeia por revisor: 16 → nó Hetzner → mini. Runbook: docs/runbooks/gate-reviewer-remote.md.
+# O DISJUNTOR DO 16 (ga-cglcrnw): a escolha acima só olha VAGA, e um 16 com vaga que nunca entrega veredito era escolhido de novo a cada revisão (medido 06/12: TIMEOUT 24+24, o 2º despacho 2 min depois do 1º).
+# O dispatcher conta o desfecho de cada revisor do 16 (`gate_remote_mini16_note`: TIMEOUT, verdict:identity-unlinked ou entregue); N=2 ruins SEGUIDOS gravam .gc/gate-remote-mini16.cooldown e o 16 fica fora por 2 h
+# (a escolha nem pergunta a ele), com o motivo na linha de log. Depois do prazo o 16 é perguntado de novo e UM desfecho ruim o tira outra vez; um bom fecha o disjuntor. Runbook, "Disjuntor".
 # O dispatcher a carrega à prova de falha (lib ausente ou quebrada = tudo local) e chama `gate_remote_pick_template` SEM `$(...)` (o
 # log escreve em stdout e seria engolido), lendo GATE_REMOTE_PICK_TEMPLATE, GATE_REMOTE_PICK_KIND (inert = flag desligada | node |
 # fallback = flag ligada e o nó não serve) e GATE_REMOTE_PICK_WHY (uma linha de log).
@@ -27,6 +30,9 @@ GATE_REMOTE_TEMPLATE="${GATE_REMOTE_TEMPLATE:-gate-reviewer-remote}"
 GATE_REMOTE_LOCAL_TEMPLATE="${GATE_REMOTE_LOCAL_TEMPLATE:-gate-reviewer}"
 GATE_REMOTE_MINI16_TEMPLATE="${GATE_REMOTE_MINI16_TEMPLATE:-gate-reviewer-remote-mini16}"
 GATE_REMOTE_MINI16_HOST="${GATE_REMOTE_MINI16_HOST:-mini16}"
+# Disjuntor do 16: quantos desfechos ruins SEGUIDOS o abrem e por quantos segundos o 16 fica fora. Só inteiro >= 1; vazio, texto ou 0 voltam ao padrão (2 e 2 h).
+GATE_REMOTE_MINI16_BREAKER_N="${GATE_REMOTE_MINI16_BREAKER_N:-2}"
+GATE_REMOTE_MINI16_COOLDOWN_SECS="${GATE_REMOTE_MINI16_COOLDOWN_SECS:-7200}"
 # Segundos que o `list-running` pode levar. Só inteiro >= 1; vazio, texto ou 0 voltam ao padrão (`timeout 0` = sem limite).
 GATE_REMOTE_PROBE_SECS="${GATE_REMOTE_PROBE_SECS:-30}"
 # Segundos que o `hetzner-claude.py gate` pode levar (com o cache vencido custa 1 ssh e, de hora em hora, uma chamada de modelo). Mesma regra: inteiro >= 1, senão o padrão.
@@ -212,6 +218,108 @@ _gate_remote_mini16_state() {
   GATE_REMOTE_TEMPLATE="$GATE_REMOTE_MINI16_TEMPLATE" GATE_REMOTE_AGENT_TOML="" GC_SSH_HOST="$GATE_REMOTE_MINI16_HOST" GATE_REMOTE_ADMISSION=1 gate_remote_node_state
 }
 
+# _gate_remote_mini16_say <linha> — a linha de log do disjuntor: o `warn` do dispatcher quando existe (é o log do gate), senão o stderr
+_gate_remote_mini16_say() {
+  if declare -F warn >/dev/null 2>&1; then warn "$*"; else printf '%s\n' "$*" >&2; fi
+  return 0
+}
+
+# _gate_remote_is_mini16 <nome> — 0 se é identidade ou sessão do 16 (o template, ou template-<sufixo>), 1 se não. O nome vem de bead e de comentário, isto é, de fora: só [A-Za-z0-9_.-] passa e vazio não é do 16.
+_gate_remote_is_mini16() {
+  case "${1:-}" in
+    ''|*[!A-Za-z0-9_.-]*) return 1 ;;
+    "$GATE_REMOTE_MINI16_TEMPLATE"|"$GATE_REMOTE_MINI16_TEMPLATE"-*) return 0 ;;
+  esac
+  return 1
+}
+
+# _gate_remote_mini16_file <cooldown|outcomes> — o arquivo do disjuntor (o override do teste, senão $GC_CITY/.gc/gate-remote-mini16.<tipo>), ou NADA quando não há de onde derivá-lo (GC_CITY vazio)
+_gate_remote_mini16_file() {
+  local o="" b=""
+  case "${1:-}" in
+    cooldown) o="${GATE_REMOTE_MINI16_COOLDOWN_FILE:-}"; b="gate-remote-mini16.cooldown" ;;
+    *)        o="${GATE_REMOTE_MINI16_OUTCOMES_FILE:-}"; b="gate-remote-mini16.outcomes" ;;
+  esac
+  if [ -n "$o" ]; then printf '%s' "$o"; elif [ -n "${GC_CITY:-}" ]; then printf '%s/.gc/%s' "$GC_CITY" "$b"; fi
+  return 0
+}
+
+# _gate_remote_mini16_cooldown — "" (o 16 pode ser perguntado), "cooldown:<min> min left: <motivo>" (fora por mais um tempo) ou "unknown:<porquê>" (há arquivo e não deu para ler o prazo).
+#   O arquivo é UMA linha, "<instante-limite em segundos> <motivo>".
+#   vazio (sem arquivo, ou prazo já vencido) → "": o 16 volta a ser perguntado e o próximo desfecho dele decide (um ruim o tira na hora, um bom fecha o disjuntor)
+#   falhou/ilegível (sem caminho, não é arquivo comum que se lê, linha vazia, 1ª palavra que não é um instante, relógio mudo) → unknown: o 16 FICA FORA e o log diz; sem saber se o prazo vale, o degrau que sempre serviu é o seguro
+_gate_remote_mini16_cooldown() {
+  local f="" line="" dl="" now="" why=""
+  f="$(_gate_remote_mini16_file cooldown)"
+  [ -n "$f" ] || { printf 'unknown:no path for the cooldown file (GC_CITY empty)'; return 0; }
+  if [ ! -e "$f" ]; then
+    if [ -L "$f" ]; then printf 'unknown:cooldown file is a broken link'; fi
+    return 0
+  fi
+  { [ -f "$f" ] && [ -r "$f" ]; } || { printf 'unknown:cooldown file is not a readable file'; return 0; }
+  IFS= read -r line < "$f" || true
+  dl="${line%% *}"
+  case "$dl" in ''|*[!0-9]*) printf 'unknown:cooldown file has no deadline'; return 0 ;; esac
+  [ "${#dl}" -le 12 ] || { printf 'unknown:cooldown deadline is not a plausible time'; return 0; }
+  now="$(date +%s 2>/dev/null)" || now=""
+  case "$now" in ''|*[!0-9]*) printf 'unknown:the clock did not answer'; return 0 ;; esac
+  [ "$now" -lt "$dl" ] || return 0
+  why="$(printf '%s' "${line#"$dl"}" | tr -cd '[:print:]' | cut -c1-160)" || why=""
+  printf 'cooldown:%s min left:%s' "$(( (dl - now + 59) / 60 ))" "${why:- no reason recorded}"
+  return 0
+}
+
+# gate_remote_mini16_note <ok|timeout|unlinked> <bead-de-veredito> <nome>... — o desfecho de um revisor, para o disjuntor do degrau do 16 (ga-cglcrnw). O dispatcher a chama onde decide cada desfecho: `timeout` no ramo de
+#   TIMEOUT da Fase C, `unlinked` no veredito que chegou com identidade que não bate (verdict:identity-unlinked) e `ok` no que chegou com o vínculo conferido. Vale só se ALGUM dos nomes é do 16: os outros passam sem rastro.
+#   Grava "<instante> <bead> <desfecho>" em .gc/gate-remote-mini16.outcomes (uma vez por bead: a coleta relê a mesma bead a cada varredura). `ok` fecha o disjuntor (apaga o .cooldown); GATE_REMOTE_MINI16_BREAKER_N
+#   desfechos ruins SEGUIDOS (nenhum `ok` no meio) gravam o .cooldown por GATE_REMOTE_MINI16_COOLDOWN_SECS. Os desfechos ficam: vencido o prazo o 16 é perguntado de novo e UM ruim o tira outra vez.
+#   Devolve sempre 0. O que não deu para registrar ou aplicar (sem caminho, arquivo ilegível, escrita ou remoção que falhou) sai como aviso e o 16 segue como estava: nenhum cooldown novo, nenhum fechado.
+gate_remote_mini16_note() {
+  local what="${1:-}" vb="${2:-}" n="" hit=0 of="" cf="" now="" rc=0 lines="" streak="" lim="$GATE_REMOTE_MINI16_BREAKER_N" secs="$GATE_REMOTE_MINI16_COOLDOWN_SECS"
+  case "$what" in ok|timeout|unlinked) : ;; *) return 0 ;; esac
+  case "$vb" in ''|*[!A-Za-z0-9_.-]*) return 0 ;; esac
+  [ "$#" -ge 3 ] || return 0
+  shift 2
+  for n in "$@"; do if _gate_remote_is_mini16 "$n"; then hit=1; fi; done
+  [ "$hit" = 1 ] || return 0
+  of="$(_gate_remote_mini16_file outcomes)"; cf="$(_gate_remote_mini16_file cooldown)"
+  if [ -z "$of" ] || [ -z "$cf" ]; then _gate_remote_mini16_say "mini16 breaker: no path for its state files (GC_CITY empty) - $what of $vb NOT recorded"; return 0; fi
+  # vazio/falhou/ilegível (o relógio não respondeu um número) → nada é gravado e o aviso diz: o 16 segue como estava
+  now="$(date +%s 2>/dev/null)" || now=""
+  case "$now" in ''|*[!0-9]*) _gate_remote_mini16_say "mini16 breaker: the clock did not answer - $what of $vb NOT recorded"; return 0 ;; esac
+  # vazio (sem arquivo) → nenhum desfecho antes, segue; a bead já está lá → o desfecho dela já contou, nada a fazer; falhou/ilegível (grep rc >= 2) → não dá para deduplicar nem contar: nada é gravado
+  if [ -e "$of" ]; then
+    grep -q -F -e " $vb " "$of" 2>/dev/null && rc=0 || rc=$?
+    case "$rc" in
+      0) return 0 ;;
+      1) : ;;
+      *) _gate_remote_mini16_say "mini16 breaker: $of is unreadable - $what of $vb NOT recorded"; return 0 ;;
+    esac
+  fi
+  { printf '%s %s %s\n' "$now" "$vb" "$what" >> "$of"; } 2>/dev/null || { _gate_remote_mini16_say "mini16 breaker: cannot write $of - $what of $vb NOT recorded"; return 0; }
+  # o mais velho sai quando passa de 60 linhas (ficam as 30 últimas); falhou → o arquivo só fica maior, sem perda
+  lines="$(wc -l < "$of" 2>/dev/null | tr -d ' ')" || lines=0
+  case "$lines" in ''|*[!0-9]*) lines=0 ;; esac
+  if [ "$lines" -gt 60 ]; then { tail -n 30 "$of" > "$of.tmp.$$"; } 2>/dev/null && mv -f "$of.tmp.$$" "$of" 2>/dev/null || rm -f "$of.tmp.$$" 2>/dev/null || true; fi
+  if [ "$what" = ok ]; then
+    # vazio (sem .cooldown) → nada a apagar; falhou (rm) → o aviso diz e o prazo segue valendo até vencer
+    if [ -e "$cf" ] || [ -L "$cf" ]; then
+      if rm -f "$cf" 2>/dev/null; then _gate_remote_mini16_say "mini16 breaker CLOSED: a 16 reviewer delivered ($vb) - $cf removed"; else _gate_remote_mini16_say "mini16 breaker: a 16 reviewer delivered ($vb) but $cf could not be removed"; fi
+    fi
+    return 0
+  fi
+  # vazio (nenhum ruim no fim do arquivo) → 0, nada a fazer; falhou/ilegível (awk não rodou, saída que não é número) → nada decidido e o aviso diz
+  streak="$(awk '$3 == "ok" { n = 0; next } $3 == "timeout" || $3 == "unlinked" { n++ } END { print n + 0 }' "$of" 2>/dev/null)" || streak=""
+  case "$streak" in ''|*[!0-9]*) _gate_remote_mini16_say "mini16 breaker: could not count the outcomes in $of - no cooldown decided"; return 0 ;; esac
+  case "$lim" in ''|*[!0-9]*|0) lim=2 ;; esac
+  case "$secs" in ''|*[!0-9]*|0) secs=7200 ;; esac
+  [ "$streak" -ge "$lim" ] || return 0
+  { printf '%s %s in a row, last %s on %s at %s\n' "$((now + secs))" "$streak" "$what" "$vb" "$(date -u '+%Y-%m-%dT%H:%MZ')" > "$cf.tmp.$$"; } 2>/dev/null && mv -f "$cf.tmp.$$" "$cf" 2>/dev/null \
+    || { rm -f "$cf.tmp.$$" 2>/dev/null || true; _gate_remote_mini16_say "mini16 breaker: $streak bad outcomes in a row but $cf could not be written - the 16 stays in the step"; return 0; }
+  _gate_remote_mini16_say "mini16 breaker TRIPPED: $streak bad outcomes in a row (last $what on $vb) - the 16 is out of the reviewer step for ${secs}s (cooldown file $cf)"
+  return 0
+}
+
 # _gate_remote_pick_node — a escolha de antes do 16: o nó Hetzner primeiro, o mini se o nó não puder. Seta as três globais; devolve sempre 0.
 _gate_remote_pick_node() {
   local fs="" ns=""
@@ -239,19 +347,25 @@ _gate_remote_pick_node() {
 
 # gate_remote_pick_template — decide o template do PRÓXIMO revisor: o mini 16 primeiro (só com a bandeira própria), depois o nó Hetzner, depois o mini. Seta as três globais; devolve sempre 0.
 gate_remote_pick_template() {
-  local m16f="" m16s="" m16why=""
+  local m16f="" m16s="" m16why="" m16c=""
   # vazio (bandeira ausente) → off: ninguém ligou o 16, nada é perguntado a ele; falhou/ilegível → unreadable: o 16 fica fora, o Hetzner segue e o log DIZ que a bandeira não se leu
   m16f="$(gate_remote_flag_state "${GATE_REMOTE_MINI16_FLAG_FILE:-}" gate-remote-mini16.on)" || m16f="unreadable"
   case "$m16f" in
     off) ;;
     on)
-      m16s="$(_gate_remote_mini16_state)" || m16s="unknown:mini16 state call failed"
+      # vazio (sem cooldown, ou prazo vencido) → o 16 é perguntado como antes; cooldown ou falhou/ilegível (unknown) → o 16 fica fora SEM pergunta (nem ssh a uma máquina que falha) e o motivo abre a linha de log
+      m16c="$(_gate_remote_mini16_cooldown)" || m16c="unknown:cooldown state call failed"
+      if [ -n "$m16c" ]; then
+        m16s="$m16c"
+      else
+        m16s="$(_gate_remote_mini16_state)" || m16s="unknown:mini16 state call failed"
+      fi
       case "$m16s" in
         room)
           GATE_REMOTE_PICK_TEMPLATE="$GATE_REMOTE_MINI16_TEMPLATE"; GATE_REMOTE_PICK_KIND="node"
           GATE_REMOTE_PICK_WHY="mini16 has room - remote reviewer first"
           return 0 ;;
-        full:*|unready:*|unknown:*) m16why="mini16 ${m16s%%:*} (${m16s#*:}); " ;;
+        full:*|unready:*|unknown:*|cooldown:*) m16why="mini16 ${m16s%%:*} (${m16s#*:}); " ;;
         *) m16why="mini16 state not understood; " ;;
       esac ;;
     *) m16why="mini16 flag UNREADABLE; " ;;
