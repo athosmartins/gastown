@@ -13763,6 +13763,47 @@ gate_collect_verdicts() {
 }
 # SELFTEST-EXTRACT gate-collect-verdicts-fn: END
 
+# ── ga-p41xpzt: Phase C reads the live roster ONCE per pass, not once per in-flight run ──────────────────────
+# gate_phase_c_all_pending_closed asked `gc session list --json` for EVERY run that was still in flight, with no
+# timeout of its own. The roster takes 25 s on the mini 64 and 30-120 s when the box is saturated (ga-p41xpzt), so a
+# pass over 5 runs spent 2-10 minutes re-reading the same list while the merge lock was held.
+#
+# gate_phase_c_roster — sets _GPCR_OUT to the roster JSON and returns 0, or returns 1 with _GPCR_OUT empty when it
+# cannot be READ (the cases gc_json_or_unknown refuses: failed, empty, not JSON, ok:false). Call it in the caller's
+# shell (never via $(...): the memo lives there). A GOOD answer is kept for GATE_PHASE_C_ROSTER_TTL_SECS (default 120;
+# 0 = no memory, the read-per-run of before; a value that is not a whole number is 0), counted from when the read was
+# asked for. A failed read is never kept.
+# Why a stale roster is safe HERE and nowhere else: the caller only ever CONFIRMS a reviewer dead from a session
+# that is closed, and a closed session never reopens (see gate_phase_c_all_pending_closed). A stale roster can only
+# make the check say "still alive / keep waiting" for one more pass, the conservative answer. It is NOT used for the
+# decisions that act on "the reviewer is gone" at the run timeout (PC_SESS_JSON below) nor by the admission gates
+# (_gate_variable_session_count), which read fresh.
+# SELFTEST-EXTRACT phase-c-roster-memo-fn: BEGIN
+_GPCR_JSON=""   # the last GOOD roster of this process ("" = none: never read or expired)
+_GPCR_AT=""     # $SECONDS when _GPCR_JSON was read
+_GPCR_OUT=""    # out-param of gate_phase_c_roster
+gate_phase_c_roster() {
+  local _gpcr_ttl="${GATE_PHASE_C_ROSTER_TTL_SECS:-120}" _gpcr_new _gpcr_t0
+  _GPCR_OUT=""
+  # vazio (variável ausente ou vazia) → 120 pelo :- acima; falhou/ilegível (não é inteiro) → 0, sem memória
+  case "$_gpcr_ttl" in *[!0-9]*) _gpcr_ttl=0 ;; esac
+  if [ "$_gpcr_ttl" -gt 0 ] && [ -n "$_GPCR_JSON" ] && [ -n "$_GPCR_AT" ] && [ $(( SECONDS - _GPCR_AT )) -le "$_gpcr_ttl" ]; then
+    _GPCR_OUT="$_GPCR_JSON"
+    return 0
+  fi
+  _GPCR_JSON=""; _GPCR_AT=""
+  # vazio/falhou/ilegível (rc≠0, sem saída, não JSON, ok:false) → rc 1 e nada guardado; quem chama não confirma nenhum revisor morto e a execução segue esperando
+  # a idade da memória conta de quando a leitura FOI PEDIDA (esta leitura não tem timeout: uma de 90 s traz uma lista de 90 s atrás), não de quando voltou
+  _gpcr_t0=$SECONDS
+  if ! _gpcr_new=$(gc_json_or_unknown gc --city "$GC_CITY" session list --json); then
+    return 1
+  fi
+  _GPCR_OUT="$_gpcr_new"
+  if [ "$_gpcr_ttl" -gt 0 ]; then _GPCR_JSON="$_gpcr_new"; _GPCR_AT=$_gpcr_t0; fi
+  return 0
+}
+# SELFTEST-EXTRACT phase-c-roster-memo-fn: END
+
 # reviewer_session_bead_state <session-name> [window-hours] → echoes one of
 #   closed    ≥1 session bead of that name is closed AND none is still open
 #   open      some session bead of that name is not closed (a live or booting
@@ -13854,7 +13895,14 @@ reviewer_session_bead_state() {
 # check carries no such tradeoff and can safely run every sweep, independent of elapsed time.
 gate_phase_c_all_pending_closed() {
   local _pcc_sess_json _pcc_any_pending=0 _pcc_primary_pending=0 _pcc_skipped=0 _pcc_j _pcc_vb _pcc_vb_json _pcc_vb_st _pcc_sid _pcc_hours _pcc_bst _pcc_lstate _pcc_kind _pcc_how
-  _pcc_sess_json=$(gc_json_or_unknown gc --city "$GC_CITY" session list --json) || true
+  # ga-p41xpzt: one roster per Phase C pass (see gate_phase_c_roster); a harness that extracts only this block has no memo and reads fresh, as before
+  # vazio/falhou/ilegível → "" e o aviso abaixo (nenhum revisor é confirmado morto; a execução segue esperando)
+  if declare -F gate_phase_c_roster >/dev/null 2>&1; then
+    gate_phase_c_roster || true
+    _pcc_sess_json="$_GPCR_OUT"
+  else
+    _pcc_sess_json=$(gc_json_or_unknown gc --city "$GC_CITY" session list --json) || true
+  fi
   if [ -z "$_pcc_sess_json" ]; then
     warn "  Phase C: gate-run ${GATE_RUN_ID:-?}: 'gc session list' unreadable this sweep — not confirming any reviewer dead; run keeps waiting (root-class:error-vs-empty, ga-uk0km5)."
     return 1
