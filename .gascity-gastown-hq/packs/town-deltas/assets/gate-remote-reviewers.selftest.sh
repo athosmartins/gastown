@@ -302,6 +302,85 @@ R="$(pick "$LIB" "$TMP/q6" FAKE_SSH_MODE=byhost)"; eq "the 16's template agent.t
 R="$(env GC_CITY="$Q" FAKE_SSH_MODE=byhost /bin/bash -c 'set -euo pipefail; source "$0"; gate_remote_pick_template; printf "%s" "$GATE_REMOTE_PICK_TEMPLATE"' "$LIB" 2>&1)"
 eq "/bin/bash (3.2) under set -euo pipefail: the 16 is picked" "$R" "$M16T"
 
+echo "── 2e. the 16's circuit breaker: 2 bad outcomes in a row take it out of the step for 2 h (ga-cglcrnw) ──"
+# The dispatcher feeds the breaker (`gate_remote_mini16_note <ok|timeout|unlinked> <bead> <name>...`) and the pick reads its cooldown file. The end-to-end TIMEOUT repro (the real Phase C branch, then the real pick) is gate-mini16-timeout-breaker.selftest.sh.
+GUARD="$SELF_DIR/quality-gate-guard.sh"; B16ENV=""; N1="$M16T-adhoc-Aa11Bb22Cc"; N2="$M16T-adhoc-Dd33Ee44Ff"
+bc()  { mkcity "$TMP/$1"; add_mini16 "$TMP/$1"; flag16 "$TMP/$1"; printf '%s' "$TMP/$1"; }   # a fresh city, the 16 on, its brake open
+b16() { local lib="$1" city="$2"; shift 2; env GC_CITY="$city" ${B16ENV:-} bash -c 'set -euo pipefail; source "$0"; gate_remote_mini16_note "$@"; echo END' "$lib" "$@" 2>&1; }
+cdf() { printf '%s/.gc/gate-remote-mini16.cooldown' "$1"; }
+ldg() { printf '%s/.gc/gate-remote-mini16.outcomes' "$1"; }
+dln() { cut -d' ' -f1 "$(cdf "$1")" 2>/dev/null; }
+C="$(bc e1)"; b16 "$LIB" "$C" timeout vb-1 "$N1" >/dev/null
+[ ! -e "$(cdf "$C")" ] && ok "1 bad outcome: no cooldown (N is 2)" || bad "1 bad outcome already wrote a cooldown"
+R="$(b16 "$LIB" "$C" unlinked vb-2 "" "$M16T")"
+has "the 2nd (identity-unlinked, named by its AUTHOR, no link) trips: the warning says so" "$R" "mini16 breaker TRIPPED: 2 bad outcomes in a row"; has "…and the call ended well under set -e" "$R" "END"
+DL="$(dln "$C")"; NOW="$(date +%s)"; [ -n "$DL" ] && [ "$DL" -gt $((NOW + 7100)) ] && [ "$DL" -le $((NOW + 7200)) ] && ok "…the cooldown file's deadline is 2 h ahead" || bad "deadline off: [$DL] now [$NOW]"
+has "…and its reason travels in the file" "$(cat "$(cdf "$C")")" "2 in a row, last unlinked on vb-2"
+: > "$SSHLOG"; R="$(pick "$LIB" "$C" FAKE_SSH_LOG="$SSHLOG" FAKE_SSH_MODE=byhost)"
+eq "cooldown, Hetzner flag off: the pick leaves the 16 for the local reviewer, kind=fallback" "$(tpl "$R")/$(kind "$R")" "gate-reviewer/fallback"
+has "…the log line gives the minutes left and the reason" "$R" "mini16 cooldown (120 min left: 2 in a row, last unlinked on vb-2"
+eq "…and nobody was asked anything (no ssh to a machine that is failing)" "$(wc -c < "$SSHLOG" | tr -d ' ')" "0"
+flag_on "$C"; R="$(pick "$LIB" "$C" FAKE_SSH_LOG="$SSHLOG" FAKE_SSH_MODE=byhost)"
+eq "cooldown, Hetzner flag on: the Hetzner node takes the reviewer" "$(tpl "$R")/$(kind "$R")" "gate-reviewer-remote/node"; has "…the log line still opens with the 16's cooldown" "$R" "mini16 cooldown ("
+eq "…and the 16's brake was not asked" "$(grep -c '^gate' "$SSHLOG" | tr -d ' ')" "0"
+C="$(bc e2)"; b16 "$LIB" "$C" timeout vb-1 "$N1" >/dev/null; b16 "$LIB" "$C" ok vb-2 "$N2" >/dev/null; b16 "$LIB" "$C" timeout vb-3 "$N1" >/dev/null
+[ ! -e "$(cdf "$C")" ] && ok "timeout, ok, timeout: an ok in the middle resets the count (IN A ROW)" || bad "an ok in the middle did not reset the count"
+C="$(bc e3)"; b16 "$LIB" "$C" timeout vb-1 "$N1" >/dev/null; b16 "$LIB" "$C" timeout vb-1 "$N1" >/dev/null
+{ [ ! -e "$(cdf "$C")" ] && [ "$(wc -l < "$(ldg "$C")" | tr -d ' ')" = 1 ]; } && ok "the same verdict bead seen twice counts once (the collect re-reads it every sweep)" || bad "the same bead counted twice"
+C="$(bc e4)"; i=0; for nm in gate-reviewer-remote-adhoc-0123456789 gate-reviewer-adhoc-0123456789 "${M16T}x" "$M16T-a;b" "" dog-remote-mini16-1; do
+  i=$((i + 1)); b16 "$LIB" "$C" timeout "vb-n$i" "$nm" >/dev/null; b16 "$LIB" "$C" timeout "vb-m$i" "$nm" >/dev/null; done
+{ [ ! -e "$(ldg "$C")" ] && [ ! -e "$(cdf "$C")" ]; } && ok "reviewers that are not the 16's (Hetzner, local, lookalike, unsafe, empty, another role on the 16) leave NO trace" || bad "a non-16 name left a trace: $(ls "$C/.gc")"
+C="$(bc e5)"; b16 "$LIB" "$C" explode vb-1 "$N1" >/dev/null; b16 "$LIB" "$C" timeout "vb 1" "$N1" >/dev/null; b16 "$LIB" "$C" timeout vb-1 >/dev/null; b16 "$LIB" "$C" >/dev/null
+[ ! -e "$(ldg "$C")" ] && ok "an unknown outcome word, a bead id with a space, too few arguments, none: nothing is written" || bad "bad arguments wrote the ledger"
+C="$(bc e6)"; B16ENV="GATE_REMOTE_MINI16_BREAKER_N=3 GATE_REMOTE_MINI16_COOLDOWN_SECS=60"; b16 "$LIB" "$C" timeout vb-1 "$N1" >/dev/null; b16 "$LIB" "$C" timeout vb-2 "$N2" >/dev/null
+[ ! -e "$(cdf "$C")" ] && ok "N=3: two bad outcomes are not enough" || bad "N=3 tripped at two"
+b16 "$LIB" "$C" timeout vb-3 "$N1" >/dev/null; DL="$(dln "$C")"; NOW="$(date +%s)"; [ -n "$DL" ] && [ "$DL" -gt "$NOW" ] && [ "$DL" -le $((NOW + 60)) ] && ok "…the third trips, for the 60 s asked" || bad "N=3/60 s: deadline [$DL] now [$NOW]"
+C="$(bc e7)"; B16ENV="GATE_REMOTE_MINI16_BREAKER_N=abc GATE_REMOTE_MINI16_COOLDOWN_SECS=0"; b16 "$LIB" "$C" timeout vb-1 "$N1" >/dev/null; b16 "$LIB" "$C" timeout vb-2 "$N2" >/dev/null; B16ENV=""
+DL="$(dln "$C")"; NOW="$(date +%s)"; [ -n "$DL" ] && [ "$DL" -gt $((NOW + 7100)) ] && ok "N and seconds that are not integers >= 1 fall back to 2 and 2 h" || bad "bad knobs: deadline [${DL:-none}]"
+C="$(bc e8)"; b16 "$LIB" "$C" timeout vb-1 "$N1" >/dev/null; b16 "$LIB" "$C" timeout vb-2 "$N2" >/dev/null; printf '%s old reason\n' $(( $(date +%s) - 5 )) > "$(cdf "$C")"
+eq "deadline passed: the 16 is asked again and serves (half-open)" "$(tpl "$(pick "$LIB" "$C" FAKE_SSH_MODE=byhost)")" "$M16T"
+R="$(b16 "$LIB" "$C" timeout vb-3 "$N1")"; has "…and ONE more bad outcome trips it again at once (the count survives the wait)" "$R" "TRIPPED: 3 bad outcomes in a row"
+eq "…out again" "$(tpl "$(pick "$LIB" "$C" FAKE_SSH_MODE=byhost)")" "gate-reviewer"
+R="$(b16 "$LIB" "$C" ok vb-4 "$N2")"; has "a 16 reviewer that delivers closes the breaker" "$R" "mini16 breaker CLOSED"
+{ [ ! -e "$(cdf "$C")" ] && [ "$(tpl "$(pick "$LIB" "$C" FAKE_SSH_MODE=byhost)")" = "$M16T" ]; } && ok "…the cooldown file is gone and the 16 serves again" || bad "the cooldown file survived an ok"
+C="$(bc e9)"; for spec in "empty:" "garbage:no deadline here" "negative:-5 x" "huge:99999999999999999999 x"; do
+  printf '%s' "${spec#*:}" > "$(cdf "$C")"; R="$(pick "$LIB" "$C" FAKE_SSH_MODE=byhost)"
+  eq "a cooldown file that cannot be read [${spec%%:*}]: the 16 stays OUT, it is not 'empty'" "$(tpl "$R")" "gate-reviewer"; has "…and the log says unknown" "$R" "mini16 unknown (cooldown"; done
+C="$(bc e10)"; mkdir "$(cdf "$C")"; R="$(pick "$LIB" "$C" FAKE_SSH_MODE=byhost)"; eq "the cooldown path is a directory: the 16 stays out" "$(tpl "$R")" "gate-reviewer"; has "…and the log says it is not a readable file" "$R" "not a readable file"
+C="$(bc e11)"; ln -s "$TMP/nowhere" "$(cdf "$C")"; R="$(pick "$LIB" "$C" FAKE_SSH_MODE=byhost)"; eq "the cooldown path is a broken link: the 16 stays out" "$(tpl "$R")" "gate-reviewer"; has "…and the log says broken link" "$R" "broken link"
+C="$(bc e12)"; mkdir "$(ldg "$C")"; R="$(b16 "$LIB" "$C" timeout vb-1 "$N1")"; has "the ledger cannot be read (a directory): said out loud, nothing recorded" "$R" "is unreadable"; has "…and the call still ends well" "$R" "END"
+R="$(B16ENV="GATE_REMOTE_MINI16_OUTCOMES_FILE=$TMP/no/such/dir/x" b16 "$LIB" "$C" timeout vb-1 "$N1")"; has "the ledger cannot be written: said out loud" "$R" "cannot write"
+R="$(env -u GC_CITY bash -c 'set -euo pipefail; source "$0"; gate_remote_mini16_note timeout vb-1 "$1"; echo END' "$LIB" "$N1" 2>&1)"; has "no GC_CITY and no override: said out loud, nothing recorded" "$R" "no path for its state files"
+C="$(bc e13)"; R="$(env GC_CITY="$C" bash -c 'set -euo pipefail; warn() { echo "W:$*"; }; source "$0"; gate_remote_mini16_note timeout vb-a "$1"; gate_remote_mini16_note timeout vb-b "$1"' "$LIB" "$N1" 2>&1)"; has "inside the dispatcher the breaker's lines go through its own warn" "$R" "W:mini16 breaker TRIPPED"
+C="$(bc e14)"; R="$(env GC_CITY="$C" FAKE_SSH_MODE=byhost /bin/bash -c 'set -euo pipefail; source "$0"; gate_remote_mini16_note timeout vb-a "$1" 2>/dev/null; gate_remote_mini16_note timeout vb-b "$1" 2>/dev/null; gate_remote_pick_template; printf "%s" "$GATE_REMOTE_PICK_TEMPLATE"' "$LIB" "$N1" 2>&1)"
+eq "/bin/bash (3.2) under set -euo pipefail: two bad outcomes take the 16 out" "$R" "gate-reviewer"
+# The dispatcher's three hooks, run from the REAL blocks (SELFTEST-EXTRACT) with `bd` and the breaker faked: who is told what.
+xb() { sed -n "/# SELFTEST-EXTRACT $2: BEGIN/,/# SELFTEST-EXTRACT $2: END/p" "$1" | sed '1d;$d'; }
+xb "$DISPATCHER" gate-verdict-identity-link-fn > "$TMP/idl.fn"; { xb "$DISPATCHER" vb-status-action-fn; xb "$GUARD" close-gate-verdict-fns; xb "$DISPATCHER" phase-c-timeout-close-fn; } > "$TMP/tmo.fn"
+cat > "$TMP/idl.sh" <<'SH'
+set -euo pipefail
+GC_CITY=/x; VBJ="$1"; AUTHOR="$2"
+bd() { case " $* " in *" show "*) printf '%s' "$VBJ" ;; *" comments "*) printf '[{"author":"%s","text":"VERDICT: PASS"}]' "$AUTHOR" ;; esac; return 0; }
+warn() { :; }; gate_remote_mini16_note() { echo "NOTE $*" >> "$NOTELOG"; }
+source "$3"; gate_check_verdict_identity_link vb-9
+SH
+cat > "$TMP/tmo.sh" <<'SH'
+set -euo pipefail
+GC_CITY=/x; VERDICT_BEAD_IDS=(vb-t); PC_TIMEOUT_MIN=24; VBJ="$1"
+bd() { case " $* " in *" show "*) printf '%s' "$VBJ" ;; esac; return 0; }
+log() { :; }; warn() { :; }; gate_remote_mini16_note() { echo "NOTE $*" >> "$NOTELOG"; }
+source "$3"
+SH
+told() { : > "$TMP/note.log"; env NOTELOG="$TMP/note.log" bash "$TMP/$1.sh" "$2" "$3" "$TMP/$1.fn" >/dev/null 2>&1; cat "$TMP/note.log"; }
+L1='{"assignee":"S1","metadata":{"gc.session_name":"S1"},"labels":[]}'
+eq "identity link, the link matches the author: the breaker is told ok, with the linked name" "$(told idl "$L1" S1)" "NOTE ok vb-9 S1"
+eq "…the author is not the linked name: told unlinked, with both names" "$(told idl "$L1" A2)" "NOTE unlinked vb-9 S1 A2"
+eq "…no durable link at all: told unlinked, with an empty linked name and the author" "$(told idl '{"labels":[]}' A2)" "NOTE unlinked vb-9  A2"
+eq "…already flagged: not told again (the label stops the second look)" "$(told idl '{"assignee":"S1","labels":["verdict:identity-unlinked"]}' A2)" ""
+eq "TIMEOUT park: the breaker is told the reviewer's assignee" "$(told tmo '{"status":"open","assignee":"S1","metadata":{"gc.session_name":"S2"}}' x)" "NOTE timeout vb-t S1"
+eq "…and falls back to metadata.gc.session_name when the assignee is empty" "$(told tmo '{"status":"open","assignee":"","metadata":{"gc.session_name":"S2"}}' x)" "NOTE timeout vb-t S2"
+eq "…a verdict bead that is already closed is no TIMEOUT: nobody is told" "$(told tmo '{"status":"closed","assignee":"S1"}' x)" ""
+
 echo "── 3. Bash 3.2 under the dispatcher's own strict mode ──"
 mkcity "$TMP/c4"; flag_on "$TMP/c4"
 R="$(env GC_CITY="$TMP/c4" /bin/bash -c 'set -euo pipefail; source "$0"; gate_remote_pick_template; printf "%s" "$GATE_REMOTE_PICK_TEMPLATE"' "$LIB" 2>&1)"
@@ -739,6 +818,37 @@ MLIB="$(mutate_lib m16-flag 'm16f="$(gate_remote_flag_state "${GATE_REMOTE_MINI1
 if [ -n "$MLIB" ]; then mkcity "$MC"; flag_on "$MC"; add_mini16 "$MC"; killed "the 16 is asked even though its flag is absent" "$MLIB" "$(tpl "$(pick "$MLIB" "$MC" FAKE_SSH_MODE=byhost)")" "gate-reviewer-remote"; else killed "the 16 is asked even though its flag is absent" "" "" ""; fi
 MLIB="$(mutate_lib m16-fallback '[ "$GATE_REMOTE_PICK_KIND" != "inert" ] || GATE_REMOTE_PICK_KIND="fallback"' ': ')"
 if [ -n "$MLIB" ]; then mkcity "$MC"; add_mini16 "$MC"; flag16 "$MC"; killed "a tried-and-failed 16 stays inert (the log says nothing about it)" "$MLIB" "$(kind "$(pick "$MLIB" "$MC" FAKE_SSH_MODE=byhost FAKE_GATE_MODE=brake)")" "fallback"; else killed "a tried-and-failed 16 stays inert (the log says nothing about it)" "" "" ""; fi
+
+# o disjuntor do 16 (ga-cglcrnw): cada regra reprova quando some. `kept`/`out` = o 16 continua no degrau ou saiu depois do cenário; o 4º argumento de `killed` é a resposta de quem SOBREVIVEU (= a da lib boa).
+bscen() { # <lib> <cenário> → kept | out, a escolha da lib dada numa cidade NOVA (mktemp: roda em $(...), um contador se perderia) depois do cenário
+  local lib="$1" c; c="$(mktemp -d "$TMP/bm.XXXXXX")"; mkcity "$c"; add_mini16 "$c"; flag16 "$c"
+  case "$2" in
+    two)     b16 "$lib" "$c" timeout vb-1 "$N1" >/dev/null; b16 "$lib" "$c" timeout vb-2 "$N2" >/dev/null ;;
+    reset)   b16 "$lib" "$c" timeout vb-1 "$N1" >/dev/null; b16 "$lib" "$c" ok vb-2 "$N2" >/dev/null; b16 "$lib" "$c" timeout vb-3 "$N1" >/dev/null ;;
+    other)   b16 "$lib" "$c" timeout vb-1 gate-reviewer-remote-adhoc-0123456789 >/dev/null; b16 "$lib" "$c" timeout vb-2 gate-reviewer-remote-adhoc-0123456789 >/dev/null ;;
+    dup)     b16 "$lib" "$c" timeout vb-1 "$N1" >/dev/null; b16 "$lib" "$c" timeout vb-1 "$N1" >/dev/null ;;
+    expired) b16 "$lib" "$c" timeout vb-1 "$N1" >/dev/null; b16 "$lib" "$c" timeout vb-2 "$N2" >/dev/null; printf '%s x\n' $(( $(date +%s) - 5 )) > "$(cdf "$c")" ;;
+    garbage) printf 'no deadline' > "$(cdf "$c")" ;;
+    closed)  b16 "$lib" "$c" timeout vb-1 "$N1" >/dev/null; b16 "$lib" "$c" timeout vb-2 "$N2" >/dev/null; b16 "$lib" "$c" ok vb-3 "$N1" >/dev/null ;;
+    badn)    B16ENV="GATE_REMOTE_MINI16_BREAKER_N=abc"; b16 "$lib" "$c" timeout vb-1 "$N1" >/dev/null; b16 "$lib" "$c" timeout vb-2 "$N2" >/dev/null; B16ENV="" ;;
+    zero)    B16ENV="GATE_REMOTE_MINI16_COOLDOWN_SECS=0"; b16 "$lib" "$c" timeout vb-1 "$N1" >/dev/null; b16 "$lib" "$c" timeout vb-2 "$N2" >/dev/null; B16ENV="" ;;
+  esac
+  if [ "$(tpl "$(pick "$lib" "$c" FAKE_SSH_MODE=byhost)")" = "$M16T" ]; then echo kept; else echo out; fi
+}
+killedb() { # <label> <lib> <cenário> <resposta da lib boa>: a lib mutada que já não serve a cidade sem desfechos não prova nada
+  if [ -n "$2" ] && [ "$(bscen "$2" none)" != kept ]; then bad "mutant '$1' is dead on arrival (the good city no longer picks the 16 under it): its kill proves nothing"; return; fi
+  killed "$1" "$2" "$([ -z "$2" ] || bscen "$2" "$3")" "$4"
+}
+MLIB="$(mutate_lib b-thr '[ "$streak" -ge "$lim" ] || return 0' '[ "$streak" -gt "$lim" ] || return 0')"; killedb "the breaker needs N+1 bad outcomes, not N" "$MLIB" two out
+MLIB="$(mutate_lib b-reset '$3 == "ok" { n = 0; next }' '$3 == "ok" { next }')"; killedb "an ok in the middle does not reset the count" "$MLIB" reset kept
+MLIB="$(mutate_lib b-name '"$GATE_REMOTE_MINI16_TEMPLATE"|"$GATE_REMOTE_MINI16_TEMPLATE"-*) return 0 ;;' '*) return 0 ;;')"; killedb "any reviewer counts against the 16" "$MLIB" other kept
+MLIB="$(mutate_lib b-dup '      0) return 0 ;;' '      0) : ;;')"; killedb "the same verdict bead counts every sweep" "$MLIB" dup kept
+MLIB="$(mutate_lib b-expiry '[ "$now" -lt "$dl" ] || return 0' '[ "$now" -lt "$dl" ] || true')"; killedb "an expired cooldown still holds the 16 out" "$MLIB" expired kept
+MLIB="$(mutate_lib b-unknown "printf 'unknown:cooldown file has no deadline'; return 0 ;; esac" 'return 0 ;; esac')"; killedb "a cooldown file with no readable deadline reads as no cooldown" "$MLIB" garbage out
+MLIB="$(mutate_lib b-close 'if rm -f "$cf" 2>/dev/null; then' 'if true; then')"; killedb "an ok leaves the cooldown file standing" "$MLIB" closed kept
+MLIB="$(mutate_lib b-skip 'if [ -n "$m16c" ]; then' 'if false; then')"; killedb "the pick never looks at the cooldown" "$MLIB" two out
+MLIB="$(mutate_lib b-n 'case "$lim" in '"''"'|*[!0-9]*|0) lim=2 ;; esac' ': ')"; killedb "a bad N never trips the breaker" "$MLIB" badn out
+MLIB="$(mutate_lib b-secs 'case "$secs" in '"''"'|*[!0-9]*|0) secs=7200 ;; esac' ': ')"; killedb "0 seconds of cooldown expire at once" "$MLIB" zero out
 
 echo
 echo "gate-remote-reviewers selftest: $PASS passed, $FAIL failed"
