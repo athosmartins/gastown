@@ -27,9 +27,10 @@ Bead open P2+ não conta. NÃO conta: bead que espera outra pessoa ou o gate (`n
 `gate:queued|reviewing|merging|passed`) nem bead com ESPERA DECLARADA vigente (metadata `wait.until` no futuro + `wait.reason`, a mesma regra do crew-stop-gate).
 `pilot:no-auto-dispatch` (e o alias `no-auto-dispatch`) CONTA como pendente (é o caso do Peter: a crew recebe a ordem), mas NUNCA é solta: o Pilot está proibido de despachá-la, e soltar só a deixaria sem dono.
 A soltura vale só para CREW: o Mayor segue recebendo as ordens de sempre e nunca é esvaziado.
-Épico (issue_type ou título «EPIC:») e os rótulos de espera/retenção acima também tiram da conta a bead in_progress. A lista de RETENÇÃO HUMANA (gate:needs-human*, needs-human*, story:needs-human,
-story:needs-approval, needs:engine-window) é a que o PILOT não despacha, não a do crew-stop-gate (que só exclui gate:queued|reviewing|merging|passed e os prefixos): as duas listas divergem, e a deste vigia
-segue a do Pilot de propósito, porque é o Pilot que receberia a bead solta. `pilot:no-auto-dispatch`/`no-auto-dispatch` conta como pendente mas nunca é solta.
+Épico (issue_type ou título «EPIC:») e os rótulos de espera/retenção acima também tiram da conta a bead in_progress. O veto da soltura é a cadeia INTEIRA de exclusão de candidata do PILOT (`_filter_candidates`: gate:needs-human*, needs-human*, pool:refused*, pilot:refused-reason:*, story:needs-human, story:needs-approval, story:needs-device, on-device,
+engine-window:pending, needs:engine-window, framework:engine, story:awaiting-external-merge, story:blocked, pinned, gt:message) MAIS o park canônico (scripts/park_labels.py, carregado em tempo de execução; ausente = nada é solto),
+não a lista do crew-stop-gate (que só exclui gate:queued|reviewing|merging|passed e os prefixos): é o Pilot que receberia a bead solta, e o gate MANTÉM a crew-autora como dona da gate:needs-human. As marcas do trabalho da
+própria crew (story:in-flight, pilot:dispatched, pilot:dispatching) nunca vetam. `pilot:no-auto-dispatch`/`no-auto-dispatch` conta como pendente mas nunca é solta.
 
 O que faz: escreve a ordem no pane (`tmux send-keys -l` + Enter em outra chamada) — vira um turno de verdade. Conta as
 tentativas; 3 seguidas sem a bead andar (updated_at) → mail ao Mayor (uma vez por episódio) e para de insistir até ela
@@ -74,15 +75,53 @@ BLIND_ALARM_PASSES = 5
 # gate ga-d0n3664: lista POSITIVA — o vigia só digita no pane do Mayor e das crews nomeadas de load_crews() (a regra da
 # camada 1). Pool, dog, reviewer ou sessão de nome que ninguém cadastrou: fora, e contada na linha final da passada.
 AGENTS_DIR = Path(os.environ.get("CREW_IDLE_WAKE_AGENTS", CITY / "agents"))
-# gate ga-vf585df: a lista dos rótulos que PARAM a bead para decisão humana é a MESMA que o Pilot usa para não despachá-la (pilot-dispatcher.sh: _pilot_hold ~3511-3520, _filter_candidates ~4286-4355, as varreduras
-# `--exclude-label` ~6144 e ~12471), não uma lista própria: «dois guichês com listas diferentes» foi o defeito do ga-bwtrrf. O gate MANTÉM a crew-autora viva como dona de uma bead `gate:needs-human`: é o estado
-# NORMAL de bead de crew parada em decisão humana, e soltá-la a deixaria sem dono, sem next-action e vetada ao pool. Retenção humana = não é trabalho pendente (a ordem de «retome» não adianta) e nunca é solta.
-RETENCAO_HUMANA_EXATOS = {"needs-human", "needs-human-decision", "story:needs-human", "story:needs-approval", "needs:engine-window"}
-RETENCAO_HUMANA_PREFIXOS = ("gate:needs-human", "needs-human")      # gate:needs-human:technical, needs-human*…
-# «não despache, o dono está fazendo» (o caso do Peter): CONTA como pendente (a crew recebe a ordem) mas nunca é solta (soltá-la a deixaria sem dono, e o Pilot continuaria proibido de despachá-la)
+# gate ga-vf585df / ga-ff2…: a lista dos rótulos que PARAM a bead (decisão humana, dispositivo, janela do engine, recusa do pool…) é a do PILOT, não uma própria: «dois guichês com listas diferentes» foi o defeito do ga-bwtrrf, e
+# cada gate achou mais um subconjunto parcial. Três fontes, nesta ordem de força:
+#   1. a cadeia de exclusão de candidata do Pilot (`_filter_candidates`, pilot-dispatcher.sh ~4286-4355, e `_pilot_hold_or_escalate` ~3511-3520; `needs:engine-window` das varreduras `--exclude-label` ~6144/12471) —
+#      copiada AQUI; o selftest LÊ essas cadeias no pilot-dispatcher.sh e confere cada rótulo contra `veta_soltura()` (a guarda das duas listas);
+#   2. as listas CANÔNICAS de park (scripts/park_labels.py: PARK_LABELS + GATE_PARK_LABELS + story:done, e o teto de reclaim), carregadas em tempo de execução: rótulo novo no canônico passa a valer aqui sem mexer neste arquivo.
+#      Canônico que não carrega (arquivo ausente/ilegível) = NÃO sei = nada é solto (as ordens seguem);
+#   3. as marcas do trabalho da PRÓPRIA crew (story:in-flight, pilot:dispatched, pilot:dispatching) NUNCA vetam: o reclaim as tira.
+# O gate MANTÉM a crew-autora viva como dona de uma bead `gate:needs-human`: soltá-la a deixaria sem dono, sem next-action e vetada ao pool.
+PILOT_VETO_EXATOS = {"story:needs-human", "story:needs-approval", "needs-human", "needs-human-decision", "pilot:no-auto-dispatch", "no-auto-dispatch", "story:needs-device", "on-device", "engine-window:pending",
+                     "framework:engine", "story:awaiting-external-merge", "pinned", "gt:message", "story:blocked", "needs:engine-window"}
+PILOT_VETO_PREFIXOS = ("gate:needs-human", "needs-human", "pool:refused", "pilot:refused-reason:")      # gate:needs-human:technical, needs-human*, pool:refused:<motivo>…
+# «não despache, o dono está fazendo» (o caso do Peter) e a bead em retry de gate: CONTAM como pendentes (a crew recebe a ordem), mas nunca são soltas
 NAO_DESPACHAR_EXATOS = {"pilot:no-auto-dispatch", "no-auto-dispatch"}
+PENDENTE_MAS_NAO_SOLTA = NAO_DESPACHAR_EXATOS | {"gate:failed", "gate:needs-fix", "gate:needs-rebase"}
+# (as marcas do trabalho da PRÓPRIA crew — story:in-flight, pilot:dispatched, pilot:dispatching — não estão em nenhuma dessas listas: nunca vetam; o selftest I2 trava isso)
+def _park_labels_padrao() -> Path:
+    """<cidade>/scripts/park_labels.py: relativo a ESTE arquivo (packs/town-deltas/assets/scripts/ → 4 acima = a cidade); numa pasta rasa (cópia em /tmp) cai em CITY/scripts: nunca levanta no import."""
+    try:
+        return Path(__file__).resolve().parents[4] / "scripts" / "park_labels.py"
+    except IndexError:
+        return CITY / "scripts" / "park_labels.py"
+
+
+PARK_LABELS_PATH = Path(os.environ.get("CREW_IDLE_WAKE_PARK_LABELS") or _park_labels_padrao())
+_PARK_CACHE: dict = {}
+
+
+def park_labels():
+    """O módulo canônico scripts/park_labels.py, ou None («não sei»). Carrega UMA vez por processo; ausente, ilegível ou sem a API esperada → None e uma linha no log (nunca um conjunto vazio que deixasse soltar)."""
+    if "mod" not in _PARK_CACHE:
+        mod = None
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("park_labels_canonico", PARK_LABELS_PATH)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if not (hasattr(mod, "PARK_LABELS") and hasattr(mod, "GATE_PARK_LABELS") and callable(getattr(mod, "label_matches", None)) and callable(getattr(mod, "is_reclaim_exhausted", None))):
+                raise AttributeError("falta PARK_LABELS/GATE_PARK_LABELS/label_matches/is_reclaim_exhausted")
+        except Exception as exc:  # noqa: BLE001 — qualquer falha de carga é «não sei»
+            log(f"park_labels.py indisponível ({PARK_LABELS_PATH}: {type(exc).__name__}: {exc}) — NADA é solto nesta passada; as ordens seguem")
+            mod = None
+        _PARK_CACHE["mod"] = mod
+    return _PARK_CACHE["mod"]
+
+
 NAO_PENDENTE_PREFIXOS = ("next-action:", "waiting-on:", "aguarda:", "blocked")
-NAO_PENDENTE_EXATOS = {"gate:queued", "gate:reviewing", "gate:merging", "gate:passed"} | RETENCAO_HUMANA_EXATOS
+NAO_PENDENTE_EXATOS = {"gate:queued", "gate:reviewing", "gate:merging", "gate:passed", "story:done"}   # story:done = já concluída: a ordem de «retome» não adianta (e nunca é solta: ver veta_soltura)
 # ga-tnd1fg2: soltura de P0/P1 presa com crew parado. 2 ordens sem efeito E o episódio ocioso há 1 h (decisão do Athos 03/12)
 RELEASE_MIN_KICKS = int(os.environ.get("CREW_IDLE_WAKE_RELEASE_KICKS", "2"))
 RELEASE_AFTER_SEC = int(os.environ.get("CREW_IDLE_WAKE_RELEASE_SEC", "3600"))
@@ -273,7 +312,9 @@ def pendente(bead: dict, agora=None) -> bool:
     labels = set(bead.get("labels") or [])
     if labels & NAO_PENDENTE_EXATOS:
         return False
-    if any(l.startswith(NAO_PENDENTE_PREFIXOS) or l.startswith(RETENCAO_HUMANA_PREFIXOS) for l in labels):
+    if any(l.startswith(NAO_PENDENTE_PREFIXOS) for l in labels):
+        return False
+    if retencao_humana(labels):          # decisão humana, dispositivo, janela do engine, recusa do pool…: não é trabalho que a ordem de «retome» adiante
         return False
     if espera_declarada(bead, agora if agora is not None else time.time()):
         return False
@@ -291,19 +332,42 @@ def p01_exec_auto(bead: dict) -> bool:
     return prioridade_p01(bead) and "exec:auto" in set(bead.get("labels") or [])
 
 
+def _veta_pelo_pilot(l: str) -> bool:
+    return l in PILOT_VETO_EXATOS or l.startswith(PILOT_VETO_PREFIXOS)
+
+
 def retencao_humana(labels) -> list:
-    """Os rótulos de RETENÇÃO HUMANA da lista (os mesmos que o Pilot não despacha: ver RETENCAO_HUMANA_*)."""
-    return sorted(l for l in set(labels or []) if l in RETENCAO_HUMANA_EXATOS or l.startswith(RETENCAO_HUMANA_PREFIXOS))
+    """Rótulos que PARAM a bead (não é trabalho pendente e nunca é solta): a cadeia do Pilot e as famílias canônicas de human/dispositivo/blocked/não-pronta. `pilot:no-auto-dispatch` e o retry de gate
+    NÃO entram (contam como pendentes: ver PENDENTE_MAS_NAO_SOLTA)."""
+    ls = set(labels or [])
+    achados = {l for l in ls if _veta_pelo_pilot(l) and l not in NAO_DESPACHAR_EXATOS}
+    pk = park_labels()
+    if pk is not None:
+        familias = (getattr(pk, "NEEDS_HUMAN_LABELS", frozenset()) | getattr(pk, "MANUAL_EXEC_LABELS", frozenset()) | getattr(pk, "BLOCKED_FAMILY_LABELS", frozenset())
+                    | getattr(pk, "NOT_READY_LABELS", frozenset()) | frozenset({getattr(pk, "PILOT_HELD_LABEL", "pilot:held")}))
+        achados |= {l for l in ls if any(pk.label_matches(l, base) for base in familias)}
+    return sorted(achados)
 
 
 def veta_soltura(labels) -> list:
-    """Tudo o que impede a soltura ao pool: retenção humana E «não despache» (pilot:no-auto-dispatch / no-auto-dispatch)."""
-    return sorted(set(retencao_humana(labels)) | (set(labels or []) & NAO_DESPACHAR_EXATOS))
+    """Tudo o que impede a soltura ao pool: a cadeia do Pilot, TODO o canônico de park (PARK_LABELS + GATE_PARK_LABELS + story:done + teto de reclaim) e «não despache». As marcas do trabalho da PRÓPRIA crew
+    nunca vetam. Canônico que não carrega → um veto «park_labels.py indisponível» (sob dúvida, nada é solto)."""
+    ls = set(labels or [])
+    achados = {l for l in ls if _veta_pelo_pilot(l)}
+    pk = park_labels()
+    if pk is None:
+        achados.add("park_labels.py indisponível")
+    else:
+        bases = frozenset(pk.PARK_LABELS) | frozenset(pk.GATE_PARK_LABELS) | {"story:done"}
+        achados |= {l for l in ls if any(pk.label_matches(l, base) for base in bases)}
+        if pk.is_reclaim_exhausted(sorted(ls)):
+            achados.add("pilot:reclaim-count (teto)")
+    return sorted(achados)
 
 
 def liberavel(bead: dict) -> bool:
-    """Só P0/P1 exec:auto vai ao pool (o pool só pega o que é exec:auto; P2 fica com a crew) e SEM rótulo que o Pilot não despacha (retenção humana ou «não despache»): soltá-la a deixaria sem dono,
-    sem next-action e vetada ao pool, e o comentário «Volta ao pool» seria falso (gate ga-vf585df)."""
+    """Só P0/P1 exec:auto vai ao pool (o pool só pega o que é exec:auto; P2 fica com a crew) e SEM rótulo que o Pilot não despacha nem park canônico (ver veta_soltura): soltá-la a deixaria sem dono,
+    sem next-action e vetada ao pool, e o comentário «Volta ao pool» seria falso (gates ga-vf585df e ga-v6va80l)."""
     return p01_exec_auto(bead) and not veta_soltura(bead.get("labels"))
 
 
@@ -438,7 +502,12 @@ def soltar(sess: str, bead: dict, store: str, ordens: int, parado_min: int, dry:
     if mudou or not pendente(atual) or not liberavel(atual):
         return "adiada", ("a bead mudou depois da nota (dono ou status diferentes)" if mudou else
                           f"a bead deixou de ser solta depois da nota (retenção/espera/next-action: {','.join(veta_soltura(atual.get('labels'))) or 'espera ou next-action'})")
-    problema, depois = _rodada_reclaim(bid, store, run)
+    if atual.get("status") == "open" and not marcas_do_pilot(atual):
+        # bead JÁ open e sem as marcas do Pilot: o reclaim não tem lease para soltar e o script SOMARIA +1 em pilot:reclaim-count (no MAX_RECLAIMS=3 do inflight-reclaim-guard a bead vira gate:needs-human):
+        # só tira o dono (--if-assignee, abaixo), sem gastar uma «greve» de reclaim à toa (gate ga-v6va80l, não bloqueante)
+        problema, depois = None, atual
+    else:
+        problema, depois = _rodada_reclaim(bid, store, run)
     for segunda in (False, True):
         # vazio (a bead não está mais com a crew) → segue; falhou/ilegível (releitura sem resposta ou sem etiquetas) → «não sei», nada é afirmado
         if depois is None:

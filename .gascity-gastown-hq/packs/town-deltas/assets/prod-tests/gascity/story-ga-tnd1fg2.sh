@@ -6,7 +6,7 @@
 #
 # O QUE VERIFICA (nos arquivos IMPLANTADOS): o vigia parseia; os dois programas que a soltura chama — crew-context-note.py e pilot-manual-reclaim.sh — existem NOS CAMINHOS QUE O VIGIA USA
 #   (um caminho errado faria toda soltura sair «nota não gravada», em silêncio: o estado inerte esconde o defeito); os três selftests passam contra a árvore viva: o que reproduz o defeito, o
-#   da soltura (180 verificações: nota antes do reclaim, bead relida depois da nota, rc do reclaim e marcas do Pilot relidos, lista de retenção do Pilot, Mayor nunca, uma por passada, espera declarada, três estados) e o de sempre do vigia.
+#   da soltura (282 verificações: nota antes do reclaim, bead relida depois da nota, rc do reclaim e marcas do Pilot relidos, cadeia inteira do Pilot + park canônico, Mayor nunca, uma por passada, espera declarada, três estados) e o de sempre do vigia.
 # O QUE NÃO VERIFICA — e não diz que verifica: uma soltura de verdade (a nota chama o claude headless e o reclaim muda bead de produção) nem o comportamento do tmux real. Isso é a primeira
 #   noite com crew ociosa e bead P0/P1 presa, e o log do vigia (.gc/logs/crew-idle-wake.log) mostra «SOLTA ao pool» ou «NÃO solta (…)» com o motivo.
 # POR QUE É SEGURO RODAR: os selftests usam runner falso e diretório temporário; nada é digitado em pane, nada é solto, nenhum bead é lido ou escrito.
@@ -44,7 +44,7 @@ run_st() { # <rótulo> <mínimo de verificações> <arquivo>
   log "$label: $line ✓"
 }
 run_st "reprodução do defeito (open P0 recebe ordem)" 3 crew-idle-wake-open-p01.selftest.py
-run_st "soltura, espera declarada e três estados" 170 crew-idle-wake-release.selftest.py
+run_st "soltura, espera declarada e três estados" 270 crew-idle-wake-release.selftest.py
 run_st "vigia: selftest de sempre" 55 crew-idle-wake.selftest.py
 
 log "PASS"
