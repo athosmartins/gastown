@@ -3054,6 +3054,112 @@ gate_phase_c_order_deferred_first() {
 }
 # SELFTEST-EXTRACT gate-phase-c-order-fn: END
 
+# ── ga-epog6xe: the order Phase C checks the in-flight runs in ──────────────────
+# Phase C walks the runs one finalize at a time (2.5-4 min each) and the pre-admission budget (ga-yjrg7n6) cuts the round, so the order
+# decides who is finalized now and who waits a round. bd lists them oldest first, which put a run whose reviewers had ALREADY delivered
+# (every verdict bead closed — its merge or its FAIL was one finalize away) behind runs that were merely "still in flight" (a check that
+# ends in "not yet"), and a P0 that is hurting a customer behind a P3. The order, front to back:
+#   1. ready — every verdict bead of the run is closed, at least one, and at least as many as the run requires (required_reviewers; 1
+#      when the field cannot be read). A run with NO verdict bead is not ready: nothing was delivered, and "no bead" must never read as
+#      "all of them closed". A closed verdict bead counts whatever its verdict:* label says: a reviewer that died, or whose label lost
+#      the race (ga-86l90a8), is finalized by Phase C at once too — it is the OPEN ones that wait for someone.
+#   2. inside each group, the source bead that is a P0 bug carrying impacto:dano-ao-vivo first (the marker queue's own exception,
+#      ga-emgkvn: the same test, from the same Step 0b-1 annotation, `.src_class`) …
+#   3. … then the runs the previous round did not reach (the ga-yjrg7n6 rotation: it is what keeps a low-priority run from being left
+#      behind forever, so it stays above plain priority) …
+#   4. … then the source bead's priority P0..P4. A source bead that was not READ has no priority: it goes after every known one and is
+#      never taken for P0 (the inert state of the marker queue); equal keys keep the order they came in.
+# Three-state reads (E12): a verdict list that cannot be read is "cannot know", and the answer is the order Phase C always had — never
+# an order invented from half of what was read (so the priority is not applied either). A source bead that cannot be read only costs
+# that run its priority. A not-ready run waits behind the ready ones; it is checked as soon as they are done, and checking it is cheap
+# ("not yet") unless it has timed out — the cost of this order is bounded by the number of runs that are ready, which only shrinks.
+# The function adds `.gate_pc_rank` {ready, dano, deferred, prio} to each run (the sweep log reads it); nothing else of the run changes.
+# $1 runs (array) $2 verdict beads that are NOT closed (array) $3 verdict beads that ARE closed (array) $4 the ids deferred last round.
+# Unreadable input → $1 unchanged, said on STDERR (stdout is the array its caller captures).
+# SELFTEST-EXTRACT gate-phase-c-ready-first-fn: BEGIN
+gate_phase_c_order_ready_first() {
+  local _out
+  if _out=$(printf '%s' "${1-}" | jq -c --argjson open "${2:-null}" --argjson closed "${3:-null}" --arg ids "${4-}" '
+      def vruns: [ (.labels // [])[]? | select(type == "string" and startswith("gate-run:")) | sub("^gate-run:"; "") ];
+      def by_run: reduce (.[] | select(type == "object") | vruns[]) as $r ({}; .[$r] = ((.[$r] // 0) + 1));
+      def need: (try ([ (.description // "") | scan("(?:^|\n)required_reviewers:[ ]*([0-9]+)") ] | (.[0][0] // "1") | tonumber) catch 1) | if . < 1 then 1 else . end;
+      # the same reading of `.src_class` as the marker queue (Step 0b-1 / marker-select): only state "ok" counts as READ
+      def sc: (.src_class // {}) | if type == "object" then . else {} end;
+      def src_ok: (sc.state // null) == "ok";
+      def src_priority: (sc.priority // null) as $p | if (($p | type) == "number" and $p >= 0 and $p <= 4 and $p == ($p | floor)) then $p else 2 end;
+      def is_dano: src_ok and (src_priority == 0) and ((sc.type // "") == "bug") and ((sc.dano // null) == "yes");
+      if (type != "array") or ($open | type) != "array" or ($closed | type) != "array" then error("not an array") else . end
+      | ($open   | map(select(type == "object" and ((.status // "") != "closed"))) | by_run) as $o
+      | ($closed | map(select(type == "object" and ((.status // "") == "closed"))) | by_run) as $c
+      | ($ids | [ scan("[^ \n\t]+") ]) as $d
+      | to_entries
+      | map( .key as $ix | .value as $r
+           | ($r | (.id // "" | tostring)) as $id
+           | { ix: $ix,
+               r: ($r + { gate_pc_rank: {
+                    ready:    ($id != "" and (($c[$id] // 0) >= ($r | need)) and (($o[$id] // 0) == 0)),
+                    dano:     ($r | is_dano),
+                    deferred: ($id != "" and ($d | index($id)) != null),
+                    prio:     (if ($r | src_ok) then ($r | src_priority) else 9 end) } }) } )
+      | sort_by([ (if (.r.gate_pc_rank.ready) then 0 else 1 end), (if .r.gate_pc_rank.dano then 0 else 1 end),
+                  (if .r.gate_pc_rank.deferred then 0 else 1 end), .r.gate_pc_rank.prio, .ix ])
+      | map(.r)
+    ' 2>/dev/null) && [ -n "$_out" ]; then
+    printf '%s' "$_out"
+  else
+    warn "Phase C: the in-flight runs could not be ordered by verdict and priority (the runs or a verdict list is not a JSON array, or jq failed) — checking them in natural order this round (ga-epog6xe)." >&2
+    printf '%s' "${1-}"
+  fi
+}
+# SELFTEST-EXTRACT gate-phase-c-ready-first-fn: END
+
+# The reads for gate_phase_c_order_ready_first, and the decision to use them. $1 = the in-flight runs (array), $2 = the ids the previous
+# round deferred. stdout: the runs in the order Phase C is to check them — $1 itself (byte for byte) whenever anything cannot be read,
+# with the reason on STDERR; never fewer or more runs than it was given. Always rc 0 (an ordering must never stop a sweep).
+# Two LIVE reads (_gate_midsweep_read: never the cache shim, whose fail-open "last good answer" would pass a stale "verdict delivered"
+# off as fresh): the verdict beads that are not closed, and the ones closed since the OLDEST run was created (a verdict bead is
+# created after its run, so one closed earlier cannot belong to any of them — the bound needs no tunable). Plus the same source-bead
+# classes as the marker queue (gate_src_class_enrich: batched, cached 60 s, never fails — an unreadable class is "no priority").
+# One run (or none) has nothing to order and costs no read. Off switch: GATE_PHASE_C_READY_FIRST=0, at the call site.
+gate_phase_c_order_ready_first_run() {
+  local _runs="${1-}" _prev="${2-}" _n _min _open _closed _enr _enr_n _out _out_n _line
+  if ! _n=$(printf '%s' "$_runs" | jq -e 'if type == "array" then length else empty end' 2>/dev/null); then
+    warn "Phase C: the list of in-flight runs is not a JSON array — checking them in natural order (ga-epog6xe)." >&2
+    printf '%s' "$_runs"; return 0
+  fi
+  case "$_n" in ''|*[!0-9]*) printf '%s' "$_runs"; return 0 ;; esac
+  [ "$_n" -ge 2 ] || { printf '%s' "$_runs"; return 0; }
+  _min=$(printf '%s' "$_runs" | jq -r '[ .[] | select(type == "object") | .created_at? | select(type == "string") ] | (min // empty)' 2>/dev/null) || _min=""
+  if [ -z "$_min" ]; then
+    warn "Phase C: no in-flight run carries a created_at, so the closed verdict beads cannot be bounded — checking the runs in natural order (ga-epog6xe)." >&2
+    printf '%s' "$_runs"; return 0
+  fi
+  if ! _open=$(_gate_midsweep_read -l type:quality-gate-verdict) \
+     || ! _closed=$(_gate_midsweep_read --status closed --closed-after "$_min" -l type:quality-gate-verdict) \
+     || ! printf '%s' "$_open" | jq -e 'type == "array"' >/dev/null 2>&1 \
+     || ! printf '%s' "$_closed" | jq -e 'type == "array"' >/dev/null 2>&1; then
+    warn "Phase C: the verdict beads could not be read (bd failed, or answered something that is not a list) — cannot tell which runs have all their verdicts in, so checking them in natural order (ga-epog6xe)." >&2
+    printf '%s' "$_runs"; return 0
+  fi
+  # The class of each source bead. An answer that is not a list of the SAME length is not used (a run must never be lost to it): the
+  # runs go on without a priority, and ready-first alone applies.
+  _enr=$(gate_src_class_enrich "$_runs") || _enr=""
+  _enr_n=$(printf '%s' "$_enr" | jq 'if type == "array" then length else -1 end' 2>/dev/null) || _enr_n=-1
+  [ "$_enr_n" = "$_n" ] || _enr="$_runs"
+  if ! _out=$(gate_phase_c_order_ready_first "$_enr" "$_open" "$_closed" "$_prev") \
+     || ! _out_n=$(printf '%s' "$_out" | jq -e 'if type == "array" then length else empty end' 2>/dev/null) || [ "$_out_n" != "$_n" ]; then
+    warn "Phase C: the order could not be worked out — checking the runs in natural order (ga-epog6xe)." >&2
+    printf '%s' "$_runs"; return 0
+  fi
+  _line=$(printf '%s' "$_out" | jq -r '
+      def lab: if .gate_pc_rank.dano then "P0/dano-ao-vivo" elif .gate_pc_rank.prio == 9 then "P?" else "P\(.gate_pc_rank.prio)" end;
+      def ids(f): ([ .[] | select(f) | "\(.id)(\(lab)\(if .gate_pc_rank.deferred then ",deferred" else "" end))" ] | join(" ")) | if . == "" then "none" else . end;
+      "verdicts all delivered, checked first: " + ids(.gate_pc_rank.ready) + " | then: " + ids(.gate_pc_rank.ready | not)' 2>/dev/null) || _line=""
+  [ -n "$_line" ] && log "Phase C order (ga-epog6xe): $_n in-flight run(s) — $_line." >&2
+  printf '%s' "$_out"
+  return 0
+}
+
 # The runs the previous round's Phase C left unchecked, one line of blank-separated ids; "" when there are none.
 # vazio / file absent → "" (nothing was deferred). falhou/ilegível (a directory, no permission) → "" too (the natural order this
 # round), and said — on STDERR: the caller is  gate_phase_c_order_deferred_first "$JSON" "$(gate_phase_c_deferred_read)", so what
@@ -14182,6 +14288,164 @@ if [ "${GATE_HEADROOM_ENABLED:-1}" = "1" ]; then
   GATE_AMBIENT_DOLT_CPU=$(gate_dolt_cpu "${GATE_AMBIENT_DOLT_PID:-}")
 fi
 
+# ── ga-epog6xe: the source-bead class reader, defined here (it used to sit just before Step 0b-1, below) ──
+# Phase C, which comes first in a sweep, orders the in-flight runs by the same P0-bug/dano/priority class the marker queue uses
+# (gate_phase_c_order_ready_first_run). Bash needs a function defined before the call, so the block moved up; its text is unchanged
+# and it still carries the SELFTEST-EXTRACT markers the selftests cut it out by. Its documentation is the Step 0b-1 comment below.
+# SELFTEST-EXTRACT gate-src-class: BEGIN
+GATE_DANO_LABEL="impacto:dano-ao-vivo"
+GATE_SRC_CLASS_TTL="${GATE_SRC_CLASS_TTL:-60}"
+case "$GATE_SRC_CLASS_TTL" in ''|*[!0-9]*) GATE_SRC_CLASS_TTL=60 ;; esac
+GATE_SRC_SHOW_SCRIPT="${GATE_SRC_SHOW_SCRIPT:-$GC_CITY/scripts/bd-list-cached.sh}"
+
+# jq helpers shared by the plan and the merge, so the two can never disagree about
+# which bead a marker is for. The routing is read the way extract()/label_fallback()
+# read it (description line first, label second) and then VALIDATED: the id goes onto
+# a bd command line, and a marker's text is worker-written, so an id that is not a
+# plain bead id (e.g. "--all") is treated as "no source bead", never passed on.
+_GATE_SRC_JQ_DEFS='
+  def desc_field($k): ((.description // "") | [scan("(?:^|\n)" + $k + ":[ ]*([^\n]*)")] | (.[0] // []) | (.[0] // "") | gsub("^[ \t\r]+|[ \t\r]+$"; ""));
+  def src_bead: (desc_field("bead_id")) as $d
+    | (if $d != "" then $d else ([(.labels // [])[] | select(type == "string" and startswith("source-bead:")) | sub("^source-bead:"; "")] | (.[0] // "")) end)
+    | if test("^[A-Za-z0-9][A-Za-z0-9._-]*$") then . else "" end;
+  def src_rig: (desc_field("bead_rig")) as $d
+    | if ($d != "" and $d != "unknown") then $d else ([(.labels // [])[] | select(type == "string" and startswith("bead-rig:")) | sub("^bead-rig:"; "")] | (.[0] // "")) end;
+'
+
+# The rig registry, memoized per sweep in the same variable gate_resolve_rig_context
+# uses and under its rule: only a fetch that really returned rigs is cached, so a
+# transient `gc` hiccup is retried on the next call instead of poisoning the sweep.
+_gate_src_rig_list() {
+  if [ -z "${_GATE_RIG_LIST_CACHE:-}" ]; then
+    local _gsr_fetch _gsr_count
+    _gsr_fetch=$(gc_json_or_unknown gc --city "$GC_CITY" rig list --json) || _gsr_fetch=""
+    _gsr_count=$(printf '%s' "$_gsr_fetch" | jq '.rigs | length' 2>/dev/null || echo "0")
+    case "$_gsr_count" in ''|*[!0-9]*) _gsr_count=0 ;; esac
+    if [ "$_gsr_count" -gt 0 ]; then _GATE_RIG_LIST_CACHE="$_gsr_fetch"; fi
+  fi
+  printf '%s' "${_GATE_RIG_LIST_CACHE:-}"
+}
+
+# gate_src_class_read_store <store> <bead-id>... — stdout: a JSON array of
+# {id, priority, type, dano} for the requested ids that came back as records; rc 1 and
+# nothing on stdout when the READ failed or came back as something other than a list
+# of records (store down, error object, junk). A requested id that is merely absent
+# from a good answer is not an error here — bd answers a partial miss with rc 0 and
+# only the ids it found, so absence is how "not in this store" arrives, and the
+# caller then tries that bead's next candidate store.
+gate_src_class_read_store() {
+  local store="$1" out want
+  shift
+  out=$(BD_CACHE_TTL="$GATE_SRC_CLASS_TTL" bash "$GATE_SRC_SHOW_SCRIPT" -C "$store" show "$@" --json 2>/dev/null) || return 1
+  want=$(printf '%s\n' "$@" | jq -R . | jq -sc .) || return 1
+  printf '%s' "$out" | jq -ce --argjson want "$want" --arg lbl "$GATE_DANO_LABEL" '
+    # The verdict on the labels of ONE record (ga-emgkvn) — the three values are in the header above.
+    def dano_verdict:
+      if has("labels") | not then "no"
+      elif ((.labels | type) != "array") or ((.labels | all(type == "string")) | not) then "unreadable"
+      elif (.labels | index($lbl)) != null then "yes"
+      else "no" end;
+    if type == "array" then
+      [ .[] | select(type == "object" and (.id | type == "string") and (.id as $i | ($want | index($i)) != null))
+            | {id: .id, priority: (.priority? // null), type: (.issue_type? // null), dano: dano_verdict} ]
+    else error("not a list of records") end' 2>/dev/null
+}
+
+# gate_src_class_apply <markers-json> <records-object> — pure: markers + `.src_class`.
+# <records-object> is {bead-id: {priority, type, dano}} for the beads that were READ; a
+# marker whose bead is not in it is "unreadable", whatever the reason. A record that
+# arrives without a label verdict has dano "unreadable" — "no verdict" is "cannot tell",
+# never "no".
+gate_src_class_apply() {
+  printf '%s' "$1" | jq -c --argjson rec "$2" "$_GATE_SRC_JQ_DEFS"'
+    map( src_bead as $b
+       | . + { src_class: (
+           if $b == "" then {state: "unreadable", why: "no-source-bead"}
+           elif ($rec[$b] // null) != null then {state: "ok", bead: $b, priority: $rec[$b].priority, type: $rec[$b].type, dano: ($rec[$b].dano // "unreadable")}
+           else {state: "unreadable", bead: $b, why: "not-read"} end) } )'
+}
+
+# gate_src_class_enrich <markers-json> — stdout: the markers with `.src_class`, or the
+# input UNCHANGED if anything inside this step fails (a marker without `.src_class` is
+# read by the selection block as unreadable — the inert state — so a failure here
+# degrades the order to oldest-first, never aborts the sweep). Always rc 0. Progress
+# goes to stderr: stdout is the JSON.
+gate_src_class_enrich() {
+  local markers="$1" t0 rigs plan pending records pass stores store ids found n unread ndano nlbl nreads=0 nfail=0 out _gsc_next
+  t0=$(date +%s)
+  rigs=$(_gate_src_rig_list)
+  [ -n "$rigs" ] || rigs="null"
+  plan=$(printf '%s' "$markers" | jq -c --argjson rigs "$rigs" --arg city "$GC_CITY" "$_GATE_SRC_JQ_DEFS"'
+    def rig_path($n): if ($n == "" or $rigs == null) then empty else ([$rigs.rigs[]? | select(.name == $n or .prefix == $n) | .path] | (.[0] // empty)) end;
+    def uniq_keep: reduce .[] as $x ([]; if (map(. == $x) | any) then . else . + [$x] end);
+    [ .[] | src_bead as $b | select($b != "") | {bead: $b, rig: src_rig} ]
+    | group_by(.bead)
+    | map( .[0].bead as $b
+         | ([.[].rig | select(. != "")] | (.[0] // "")) as $r
+         | {bead: $b, cands: ([rig_path($r), rig_path($b | split("-")[0]), $city] | uniq_keep)} )' 2>/dev/null) || plan=""
+  if [ -z "$plan" ]; then
+    warn "Step 0b-1 (ga-q8tj7p): could not read the queue's source-bead routing — leaving every marker unclassified (the selection block reads that as unreadable: oldest-first)." >&2
+    printf '%s' "$markers"
+    return 0
+  fi
+  pending="$plan"
+  records="{}"
+  pass=0
+  while [ "$pass" -lt 3 ]; do
+    stores=$(printf '%s' "$pending" | jq -r --argjson p "$pass" '[.[] | .cands[$p] // empty] | unique | .[]' 2>/dev/null) || stores=""
+    [ -n "$stores" ] || break
+    while IFS= read -r store; do
+      [ -n "$store" ] || continue
+      ids=$(printf '%s' "$pending" | jq -r --argjson p "$pass" --arg s "$store" '.[] | select(.cands[$p] == $s) | .bead' 2>/dev/null) || ids=""
+      [ -n "$ids" ] || continue
+      nreads=$((nreads + 1))
+      # $ids is deliberately unquoted: one validated bead id per word (no spaces, no glob characters).
+      # Each step computes into a throwaway first and commits it only on success: the
+      # one-line `VAR=$(jq ...) || VAR="$VAR"` form is a no-op "recovery" (bash performs
+      # the assignment, with the failed call's EMPTY stdout, BEFORE `||` runs — see
+      # gate_diff_size_map_accumulate's history, ga-r8u92), and here it would have
+      # wiped every record read so far.
+      if found=$(gate_src_class_read_store "$store" $ids); then
+        if _gsc_next=$(printf '%s' "$records" | jq -c --argjson f "$found" '. + ($f | map({(.id): {priority: .priority, type: .type, dano: .dano}}) | add // {})' 2>/dev/null); then
+          records="$_gsc_next"
+          if _gsc_next=$(printf '%s' "$pending" | jq -c --argjson f "$found" '($f | map(.id)) as $got | map(select(.bead as $b | ($got | index($b)) == null))' 2>/dev/null); then
+            pending="$_gsc_next"
+          fi
+        else
+          warn "Step 0b-1 (ga-q8tj7p): could not merge the records read from $store — those beads stay unreadable this sweep." >&2
+        fi
+      else
+        nfail=$((nfail + 1))
+      fi
+    done <<EOF
+$stores
+EOF
+    pass=$((pass + 1))
+  done
+  out=$(gate_src_class_apply "$markers" "$records" 2>/dev/null) || out=""
+  if [ -z "$out" ]; then
+    warn "Step 0b-1 (ga-q8tj7p): could not annotate the queue with source-bead classes — leaving every marker unclassified (oldest-first this sweep)." >&2
+    printf '%s' "$markers"
+    return 0
+  fi
+  n=$(printf '%s' "$out" | jq 'length' 2>/dev/null || echo "?")
+  unread=$(printf '%s' "$out" | jq '[.[] | select((.src_class.state // "") != "ok")] | length' 2>/dev/null || echo "?")
+  # ga-emgkvn: how many source beads carry the label, and for how many the labels could not be read.
+  # A record that was read but has no verdict at all counts as unreadable, like apply does.
+  ndano=$(printf '%s' "$out" | jq '[.[] | select((.src_class.dano // "") == "yes")] | length' 2>/dev/null || echo "?")
+  nlbl=$(printf '%s' "$out" | jq '[.[] | select((.src_class.state // "") == "ok" and ((.src_class.dano // "unreadable") == "unreadable"))] | length' 2>/dev/null || echo "?")
+  log "Step 0b-1 (ga-q8tj7p): source-bead class of $n queued marker(s): $unread unreadable, $ndano carry $GATE_DANO_LABEL, $nreads store read(s) ($nfail failed), $(( $(date +%s) - t0 ))s." >&2
+  if [ "$unread" != "0" ]; then
+    warn "Step 0b-1 (ga-q8tj7p): source class UNREADABLE for $unread of $n queued marker(s) — they sort after every readable class and are never treated as P0 (ids: $(printf '%s' "$out" | jq -r '[.[] | select((.src_class.state // "") != "ok") | .id] | join(",")' 2>/dev/null))." >&2
+  fi
+  if [ "$nlbl" != "0" ]; then
+    warn "Step 0b-1 (ga-emgkvn): source bead labels UNREADABLE for $nlbl of $n queued marker(s) — $GATE_DANO_LABEL is treated as ABSENT for them, so they are never promoted (ids: $(printf '%s' "$out" | jq -r '[.[] | select((.src_class.state // "") == "ok" and ((.src_class.dano // "unreadable") == "unreadable")) | .id] | join(",")' 2>/dev/null))." >&2
+  fi
+  printf '%s' "$out"
+  return 0
+}
+# SELFTEST-EXTRACT gate-src-class: END
+
 # ── Phase C (ga-eqjo): finalize any in-flight gate-runs whose verdicts are
 # complete or whose timeout has elapsed. This is what makes Step 8 (Phase A's
 # tail) non-blocking: an EARLIER sweep's Phase A spawned reviewers and exited
@@ -14205,6 +14469,16 @@ fi
 # runs reached per round (several when each is only "still in flight", ONE when
 # a 2.5-4 min finalize comes first) the last of N waits up to ceil(N/k) rounds.
 # By reading the code, not measured.
+#
+# ga-epog6xe: the order itself is no longer bd's. The runs whose verdict beads are
+# ALL closed (delivered: collecting them costs a finalize, not a wait for a
+# reviewer) go first — ga-qmyeuiw sat 28 min with its PASS closed behind runs that
+# were only "still in flight" — and inside each group a P0 bug carrying
+# impacto:dano-ao-vivo goes first, then the runs the last round left over, then the
+# source bead's priority (gate_phase_c_order_ready_first_run). A verdict list that
+# cannot be read leaves the order above untouched (never an invented one);
+# GATE_PHASE_C_READY_FIRST=0 switches it off. Cost: two live `bd list` reads and
+# the cached source-bead class read per sweep, only with 2+ runs in flight.
 #
 # Context for each running gate-run is re-derived from its bead state (never
 # from process-local variables — a DIFFERENT process may have claimed it):
@@ -14250,10 +14524,19 @@ if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ]; then
     # ga-yjrg7n6: the pre-admission budget. The runs the previous round did not reach go first (gate_phase_c_order_deferred_first);
     # once the budget is spent no NEW run is started below (one whose finalize is running is never cut) and the rest are written
     # down for the next round. A Phase-C-only child is handed exactly the runs to collect, so it neither reorders nor stops.
-    PC_BUDGET_ON=0; PC_STARTED_N=0; PC_DEFERRED_IDS=""; PC_CUT_OFF=0
+    PC_BUDGET_ON=0; PC_STARTED_N=0; PC_DEFERRED_IDS=""; PC_CUT_OFF=0; PC_PREV_DEFERRED=""
     if [ "${GATE_PHASE_C_ONLY:-0}" != "1" ] && [ "${GATE_PREADMIT_BUDGET_SECS:-0}" != "0" ]; then
       PC_BUDGET_ON=1
-      PHASE_C_RUNNING_JSON=$(gate_phase_c_order_deferred_first "$PHASE_C_RUNNING_JSON" "$(gate_phase_c_deferred_read)")
+      PC_PREV_DEFERRED="$(gate_phase_c_deferred_read)"
+      PHASE_C_RUNNING_JSON=$(gate_phase_c_order_deferred_first "$PHASE_C_RUNNING_JSON" "$PC_PREV_DEFERRED")
+    fi
+    # ga-epog6xe: the runs whose verdict beads are ALL closed are checked first, then P0 bug + impacto:dano-ao-vivo, the runs the last
+    # round left over, and the source bead's priority (gate_phase_c_order_ready_first, above). Whatever cannot be read leaves bd's own
+    # order (and the deferred-first one just above) as it is. A Phase-C-only child is handed exactly the runs to collect and keeps its
+    # list as it is. GATE_PHASE_C_READY_FIRST=0 switches it off. The `||` keeps a failing function from ever stopping the sweep.
+    if [ "${GATE_PHASE_C_ONLY:-0}" != "1" ] && [ "${GATE_PHASE_C_READY_FIRST:-1}" != "0" ]; then
+      PC_ORDERED=$(gate_phase_c_order_ready_first_run "$PHASE_C_RUNNING_JSON" "$PC_PREV_DEFERRED") || PC_ORDERED=""
+      if [ -n "$PC_ORDERED" ]; then PHASE_C_RUNNING_JSON="$PC_ORDERED"; fi
     fi
     for PC_I in $(seq 0 $((PHASE_C_COUNT - 1))); do
       # ga-bk5j8u.1: a Phase-C-only child re-proves its borrow before EACH run. If its parent died
@@ -15876,159 +16159,9 @@ fi
 # which re-checks priority 0 and type bug itself. The match is the exact string — a near
 # miss or another case is "no". The label name is a constant, not a knob: a typo in an env
 # override would switch the exception off with no signal.
-# SELFTEST-EXTRACT gate-src-class: BEGIN
-GATE_DANO_LABEL="impacto:dano-ao-vivo"
-GATE_SRC_CLASS_TTL="${GATE_SRC_CLASS_TTL:-60}"
-case "$GATE_SRC_CLASS_TTL" in ''|*[!0-9]*) GATE_SRC_CLASS_TTL=60 ;; esac
-GATE_SRC_SHOW_SCRIPT="${GATE_SRC_SHOW_SCRIPT:-$GC_CITY/scripts/bd-list-cached.sh}"
-
-# jq helpers shared by the plan and the merge, so the two can never disagree about
-# which bead a marker is for. The routing is read the way extract()/label_fallback()
-# read it (description line first, label second) and then VALIDATED: the id goes onto
-# a bd command line, and a marker's text is worker-written, so an id that is not a
-# plain bead id (e.g. "--all") is treated as "no source bead", never passed on.
-_GATE_SRC_JQ_DEFS='
-  def desc_field($k): ((.description // "") | [scan("(?:^|\n)" + $k + ":[ ]*([^\n]*)")] | (.[0] // []) | (.[0] // "") | gsub("^[ \t\r]+|[ \t\r]+$"; ""));
-  def src_bead: (desc_field("bead_id")) as $d
-    | (if $d != "" then $d else ([(.labels // [])[] | select(type == "string" and startswith("source-bead:")) | sub("^source-bead:"; "")] | (.[0] // "")) end)
-    | if test("^[A-Za-z0-9][A-Za-z0-9._-]*$") then . else "" end;
-  def src_rig: (desc_field("bead_rig")) as $d
-    | if ($d != "" and $d != "unknown") then $d else ([(.labels // [])[] | select(type == "string" and startswith("bead-rig:")) | sub("^bead-rig:"; "")] | (.[0] // "")) end;
-'
-
-# The rig registry, memoized per sweep in the same variable gate_resolve_rig_context
-# uses and under its rule: only a fetch that really returned rigs is cached, so a
-# transient `gc` hiccup is retried on the next call instead of poisoning the sweep.
-_gate_src_rig_list() {
-  if [ -z "${_GATE_RIG_LIST_CACHE:-}" ]; then
-    local _gsr_fetch _gsr_count
-    _gsr_fetch=$(gc_json_or_unknown gc --city "$GC_CITY" rig list --json) || _gsr_fetch=""
-    _gsr_count=$(printf '%s' "$_gsr_fetch" | jq '.rigs | length' 2>/dev/null || echo "0")
-    case "$_gsr_count" in ''|*[!0-9]*) _gsr_count=0 ;; esac
-    if [ "$_gsr_count" -gt 0 ]; then _GATE_RIG_LIST_CACHE="$_gsr_fetch"; fi
-  fi
-  printf '%s' "${_GATE_RIG_LIST_CACHE:-}"
-}
-
-# gate_src_class_read_store <store> <bead-id>... — stdout: a JSON array of
-# {id, priority, type, dano} for the requested ids that came back as records; rc 1 and
-# nothing on stdout when the READ failed or came back as something other than a list
-# of records (store down, error object, junk). A requested id that is merely absent
-# from a good answer is not an error here — bd answers a partial miss with rc 0 and
-# only the ids it found, so absence is how "not in this store" arrives, and the
-# caller then tries that bead's next candidate store.
-gate_src_class_read_store() {
-  local store="$1" out want
-  shift
-  out=$(BD_CACHE_TTL="$GATE_SRC_CLASS_TTL" bash "$GATE_SRC_SHOW_SCRIPT" -C "$store" show "$@" --json 2>/dev/null) || return 1
-  want=$(printf '%s\n' "$@" | jq -R . | jq -sc .) || return 1
-  printf '%s' "$out" | jq -ce --argjson want "$want" --arg lbl "$GATE_DANO_LABEL" '
-    # The verdict on the labels of ONE record (ga-emgkvn) — the three values are in the header above.
-    def dano_verdict:
-      if has("labels") | not then "no"
-      elif ((.labels | type) != "array") or ((.labels | all(type == "string")) | not) then "unreadable"
-      elif (.labels | index($lbl)) != null then "yes"
-      else "no" end;
-    if type == "array" then
-      [ .[] | select(type == "object" and (.id | type == "string") and (.id as $i | ($want | index($i)) != null))
-            | {id: .id, priority: (.priority? // null), type: (.issue_type? // null), dano: dano_verdict} ]
-    else error("not a list of records") end' 2>/dev/null
-}
-
-# gate_src_class_apply <markers-json> <records-object> — pure: markers + `.src_class`.
-# <records-object> is {bead-id: {priority, type, dano}} for the beads that were READ; a
-# marker whose bead is not in it is "unreadable", whatever the reason. A record that
-# arrives without a label verdict has dano "unreadable" — "no verdict" is "cannot tell",
-# never "no".
-gate_src_class_apply() {
-  printf '%s' "$1" | jq -c --argjson rec "$2" "$_GATE_SRC_JQ_DEFS"'
-    map( src_bead as $b
-       | . + { src_class: (
-           if $b == "" then {state: "unreadable", why: "no-source-bead"}
-           elif ($rec[$b] // null) != null then {state: "ok", bead: $b, priority: $rec[$b].priority, type: $rec[$b].type, dano: ($rec[$b].dano // "unreadable")}
-           else {state: "unreadable", bead: $b, why: "not-read"} end) } )'
-}
-
-# gate_src_class_enrich <markers-json> — stdout: the markers with `.src_class`, or the
-# input UNCHANGED if anything inside this step fails (a marker without `.src_class` is
-# read by the selection block as unreadable — the inert state — so a failure here
-# degrades the order to oldest-first, never aborts the sweep). Always rc 0. Progress
-# goes to stderr: stdout is the JSON.
-gate_src_class_enrich() {
-  local markers="$1" t0 rigs plan pending records pass stores store ids found n unread ndano nlbl nreads=0 nfail=0 out _gsc_next
-  t0=$(date +%s)
-  rigs=$(_gate_src_rig_list)
-  [ -n "$rigs" ] || rigs="null"
-  plan=$(printf '%s' "$markers" | jq -c --argjson rigs "$rigs" --arg city "$GC_CITY" "$_GATE_SRC_JQ_DEFS"'
-    def rig_path($n): if ($n == "" or $rigs == null) then empty else ([$rigs.rigs[]? | select(.name == $n or .prefix == $n) | .path] | (.[0] // empty)) end;
-    def uniq_keep: reduce .[] as $x ([]; if (map(. == $x) | any) then . else . + [$x] end);
-    [ .[] | src_bead as $b | select($b != "") | {bead: $b, rig: src_rig} ]
-    | group_by(.bead)
-    | map( .[0].bead as $b
-         | ([.[].rig | select(. != "")] | (.[0] // "")) as $r
-         | {bead: $b, cands: ([rig_path($r), rig_path($b | split("-")[0]), $city] | uniq_keep)} )' 2>/dev/null) || plan=""
-  if [ -z "$plan" ]; then
-    warn "Step 0b-1 (ga-q8tj7p): could not read the queue's source-bead routing — leaving every marker unclassified (the selection block reads that as unreadable: oldest-first)." >&2
-    printf '%s' "$markers"
-    return 0
-  fi
-  pending="$plan"
-  records="{}"
-  pass=0
-  while [ "$pass" -lt 3 ]; do
-    stores=$(printf '%s' "$pending" | jq -r --argjson p "$pass" '[.[] | .cands[$p] // empty] | unique | .[]' 2>/dev/null) || stores=""
-    [ -n "$stores" ] || break
-    while IFS= read -r store; do
-      [ -n "$store" ] || continue
-      ids=$(printf '%s' "$pending" | jq -r --argjson p "$pass" --arg s "$store" '.[] | select(.cands[$p] == $s) | .bead' 2>/dev/null) || ids=""
-      [ -n "$ids" ] || continue
-      nreads=$((nreads + 1))
-      # $ids is deliberately unquoted: one validated bead id per word (no spaces, no glob characters).
-      # Each step computes into a throwaway first and commits it only on success: the
-      # one-line `VAR=$(jq ...) || VAR="$VAR"` form is a no-op "recovery" (bash performs
-      # the assignment, with the failed call's EMPTY stdout, BEFORE `||` runs — see
-      # gate_diff_size_map_accumulate's history, ga-r8u92), and here it would have
-      # wiped every record read so far.
-      if found=$(gate_src_class_read_store "$store" $ids); then
-        if _gsc_next=$(printf '%s' "$records" | jq -c --argjson f "$found" '. + ($f | map({(.id): {priority: .priority, type: .type, dano: .dano}}) | add // {})' 2>/dev/null); then
-          records="$_gsc_next"
-          if _gsc_next=$(printf '%s' "$pending" | jq -c --argjson f "$found" '($f | map(.id)) as $got | map(select(.bead as $b | ($got | index($b)) == null))' 2>/dev/null); then
-            pending="$_gsc_next"
-          fi
-        else
-          warn "Step 0b-1 (ga-q8tj7p): could not merge the records read from $store — those beads stay unreadable this sweep." >&2
-        fi
-      else
-        nfail=$((nfail + 1))
-      fi
-    done <<EOF
-$stores
-EOF
-    pass=$((pass + 1))
-  done
-  out=$(gate_src_class_apply "$markers" "$records" 2>/dev/null) || out=""
-  if [ -z "$out" ]; then
-    warn "Step 0b-1 (ga-q8tj7p): could not annotate the queue with source-bead classes — leaving every marker unclassified (oldest-first this sweep)." >&2
-    printf '%s' "$markers"
-    return 0
-  fi
-  n=$(printf '%s' "$out" | jq 'length' 2>/dev/null || echo "?")
-  unread=$(printf '%s' "$out" | jq '[.[] | select((.src_class.state // "") != "ok")] | length' 2>/dev/null || echo "?")
-  # ga-emgkvn: how many source beads carry the label, and for how many the labels could not be read.
-  # A record that was read but has no verdict at all counts as unreadable, like apply does.
-  ndano=$(printf '%s' "$out" | jq '[.[] | select((.src_class.dano // "") == "yes")] | length' 2>/dev/null || echo "?")
-  nlbl=$(printf '%s' "$out" | jq '[.[] | select((.src_class.state // "") == "ok" and ((.src_class.dano // "unreadable") == "unreadable"))] | length' 2>/dev/null || echo "?")
-  log "Step 0b-1 (ga-q8tj7p): source-bead class of $n queued marker(s): $unread unreadable, $ndano carry $GATE_DANO_LABEL, $nreads store read(s) ($nfail failed), $(( $(date +%s) - t0 ))s." >&2
-  if [ "$unread" != "0" ]; then
-    warn "Step 0b-1 (ga-q8tj7p): source class UNREADABLE for $unread of $n queued marker(s) — they sort after every readable class and are never treated as P0 (ids: $(printf '%s' "$out" | jq -r '[.[] | select((.src_class.state // "") != "ok") | .id] | join(",")' 2>/dev/null))." >&2
-  fi
-  if [ "$nlbl" != "0" ]; then
-    warn "Step 0b-1 (ga-emgkvn): source bead labels UNREADABLE for $nlbl of $n queued marker(s) — $GATE_DANO_LABEL is treated as ABSENT for them, so they are never promoted (ids: $(printf '%s' "$out" | jq -r '[.[] | select((.src_class.state // "") == "ok" and ((.src_class.dano // "unreadable") == "unreadable")) | .id] | join(",")' 2>/dev/null))." >&2
-  fi
-  printf '%s' "$out"
-  return 0
-}
-# SELFTEST-EXTRACT gate-src-class: END
+# (ga-epog6xe: the source-bead class reader — GATE_DANO_LABEL .. gate_src_class_enrich, the SELFTEST-EXTRACT gate-src-class block — is
+# defined ABOVE, before Phase C, which now orders the in-flight runs by the same source-bead priority. Only the definitions moved:
+# the call is still the one just below. Nothing between the two places uses them.)
 
 _GATE_SRC_ENRICHED=$(gate_src_class_enrich "$MARKERS_JSON") || _GATE_SRC_ENRICHED=""
 if [ -n "$_GATE_SRC_ENRICHED" ]; then
