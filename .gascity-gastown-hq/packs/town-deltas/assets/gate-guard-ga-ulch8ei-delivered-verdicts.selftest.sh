@@ -44,9 +44,12 @@ echo "== 1. verdicts_delivered_from_query: yes / no / unknown =="
 eq "o caso medido (um veredito fechado PASS)"             "$(verdicts_delivered_from_query 0 "$CLOSED_PASS")"      "yes"
 eq "dois vereditos fechados, PASS e FAIL"                 "$(verdicts_delivered_from_query 0 "$CLOSED_PASS_FAIL")" "yes"
 eq "um veredito ainda aberto → não está entregue"         "$(verdicts_delivered_from_query 0 "$ONE_OPEN")"         "no"
-eq "fechado SEM rótulo verdict:* → não é entrega"         "$(verdicts_delivered_from_query 0 "$CLOSED_NO_LABEL")"  "no"
+# Gate-fix 1 (trava liberada, motivo no commit e na bead): estas duas fixtures afirmavam "no" ("o revisor morreu"). Fechada
+# SEM rótulo é AMBÍGUO — o revisor remoto entrega só por comentário, com verdict:pending —, e sem ler os comentários não se
+# sabe: "unknown". O "no" de verdade (comentários lidos e sem veredito) está em ...-remote-verdict-comments.selftest.sh.
+eq "fechado SEM rótulo, comentários não lidos → unknown"  "$(verdicts_delivered_from_query 0 "$CLOSED_NO_LABEL")"  "unknown"
 eq "status ausente nunca conta como fechado"              "$(verdicts_delivered_from_query 0 "$NO_STATUS")"        "no"
-eq "chave labels ausente → não é entrega"                 "$(verdicts_delivered_from_query 0 "$NO_LABELS_KEY")"    "no"
+eq "chave labels ausente (fechada), sem ler comentários → unknown" "$(verdicts_delivered_from_query 0 "$NO_LABELS_KEY")" "unknown"
 eq "lista vazia (confirmada) → no, não yes"               "$(verdicts_delivered_from_query 0 '[]')"                "no"
 eq "bd falhou (rc≠0) → unknown, nunca no"                 "$(verdicts_delivered_from_query 1 "$CLOSED_PASS")"      "unknown"
 eq "corpo ilegível → unknown"                             "$(verdicts_delivered_from_query 0 'not json')"          "unknown"

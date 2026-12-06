@@ -5,8 +5,9 @@
 # reconcile_gaterun_action devolve supersede:dead-reviewers ANTES de chegar em abort:age; se a
 # checagem de entrega só trocasse isso por "skip", um dispatcher morto deixaria a rodada
 # "running" para sempre. Com <age> e <ttl> a checagem devolve abort:age depois do TTL.
-# (O arquivo gate-guard-ga-ulch8ei-delivered-verdicts.selftest.sh cobre o resto e está travado
-# por repro-lock; estes casos moram aqui por isso.)
+# O mesmo teto vale quando a leitura dos vereditos NÃO funciona (unknown), no gate-fix 1. (O arquivo
+# gate-guard-ga-ulch8ei-delivered-verdicts.selftest.sh cobre o resto; estes casos nasceram aqui porque ele
+# estava travado por repro-lock, trava liberada no gate-fix 1.)
 set -euo pipefail
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GUARD="$SELF_DIR/quality-gate-guard.sh"
@@ -27,9 +28,17 @@ eq "idade vazia"        "$($F supersede:dead-reviewers yes '' 120)"   "skip:verd
 eq "ttl vazio"          "$($F supersede:dead-reviewers yes 500 '')"   "skip:verdicts-delivered"
 eq "idade não numérica" "$($F supersede:dead-reviewers yes abc 120)"  "skip:verdicts-delivered"
 eq "ttl não numérico"   "$($F supersede:dead-reviewers yes 500 x1)"   "skip:verdicts-delivered"
-echo "== o TTL só vale para 'entregue': o resto não muda =="
+echo "== leitura que não funciona: inerte DENTRO do teto, abort:age depois (gate-fix 1) =="
+# Uma leitura que falha em toda varredura (corpo que o jq recusa) deixaria a rodada running para sempre: o reconcile devolve
+# supersede:dead-reviewers antes de chegar em abort:age. O teto é o que toda rodada já tem; a espera inerte só vale dentro dele.
+eq "unknown + idade 100 <= ttl 120 → inerte"                "$($F supersede:dead-reviewers unknown 100 120)" "skip:verdicts-unreadable"
+eq "unknown + idade 120 == ttl 120 → ainda inerte"          "$($F supersede:dead-reviewers unknown 120 120)" "skip:verdicts-unreadable"
+eq "unknown + idade 121 > ttl 120 → abort:age (o teto)"     "$($F supersede:dead-reviewers unknown 121 120)" "abort:age"
+eq "token inesperado + idade > ttl → abort:age também"      "$($F supersede:dead-reviewers '' 500 120)"      "abort:age"
+eq "unknown com idade ilegível → inerte, nunca abort"       "$($F supersede:dead-reviewers unknown abc 120)" "skip:verdicts-unreadable"
+eq "unknown com ttl ilegível → inerte, nunca abort"         "$($F supersede:dead-reviewers unknown 500 '')"  "skip:verdicts-unreadable"
+echo "== o TTL não toca o que não é 'entregue/desconhecido': o resto não muda =="
 eq "no + idade > ttl → continua zumbi (a decisão original)" "$($F supersede:dead-reviewers no 500 120)"      "supersede:dead-reviewers"
-eq "unknown + idade > ttl → inerte, não aborta"             "$($F supersede:dead-reviewers unknown 500 120)" "skip:verdicts-unreadable"
 eq "outra ação passa intacta"                               "$($F supersede:marker yes 500 120)"             "supersede:marker"
 echo
 echo "PASS=$PASS FAIL=$FAIL"
