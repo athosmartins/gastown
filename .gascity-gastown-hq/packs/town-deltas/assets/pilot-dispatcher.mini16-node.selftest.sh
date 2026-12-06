@@ -474,15 +474,12 @@ mutate cool-sempre-livre      '  _c_now=$(date +%s 2>/dev/null) || return 0
 }' '  _c_now=$(date +%s 2>/dev/null) || return 0
   return 1
 }'
-mutate sonda-so-no-sem-16     '  _rc=0
-  timeout "${PILOT_MINI16_NODE_TIMEOUT:-90}" "$_dir/mini16-node-dispatch.sh" apply "$_id" --basis "$_basis" --dry-run >/dev/null 2>&1 || _rc=$?
-  [ "$_rc" = 0 ]' '  _rc=1
-  [ "$_rc" = 0 ]'
-mutate sonda-so-no-16-sempre  '  [ "$_rc" != 0 ] || return 0
-  # ga-svly3kb.2.2.2: o Hetzner não levaria' '  : # ga-svly3kb.2.2.2: o Hetzner não levaria'
-mutate sonda-so-no-flag-off   '  [ -e "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ] || [ -L "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ] || return 1
-  _pilot_mini16_flag_on || return 1
-  _dir=' '  _dir='
+mutate sonda-so-no-sem-16     '      _rc=0
+      timeout "${PILOT_MINI16_NODE_TIMEOUT:-90}" "$_dir/mini16-node-dispatch.sh" apply "$_id" --basis "$_basis" --dry-run >/dev/null 2>&1 || _rc=$?' '      _rc=1'
+mutate sonda-so-no-16-sempre  '  if [ "$_rc" != 0 ] && { [ -e "${PILOT_MINI16_FLAG_FILE' '  if true && { [ -e "${PILOT_MINI16_FLAG_FILE'
+mutate sonda-so-no-flag-off   'pilot-remote-mini16.on}" ]; } && _pilot_mini16_flag_on; then
+    _dir="${PILOT_MINI16_NODE_SCRIPTS' 'pilot-remote-mini16.on}" ]; } || true; then
+    _dir="${PILOT_MINI16_NODE_SCRIPTS'
 mutate failed-create-sem-mini16 'test("^(wa|ps)-worker-remote(-mbp|-mini16)?-[0-9]+$")' 'test("^(wa|ps)-worker-remote(-mbp)?-[0-9]+$")'
 mutate failed-create-nao-esfria '    wa-worker-remote-mini16-*)' '    wa-worker-remote-mini16-NUNCA-*)'
 echo "---"; echo "$PASS/$((PASS+FAIL)) ok (com os mutantes)"

@@ -13698,16 +13698,17 @@ _pilot_node_only_wa_pre() {
   _PNW_PROBES=$((_PNW_PROBES + 1))
   # modo e N de slots iguais aos do apply de verdade (ga-2hd02v.3): vazio → o script assume pool e 1 slot; ilegível → o script cai no mesmo pool/1 (a sonda nunca acha vaga que o apply não acharia)
   WA_NODE_SPAWN="${PILOT_WA_NODE_SPAWN:-}" WA_NODE_SLOTS="${PILOT_WA_NODE_SLOTS:-}" timeout "${PILOT_WA_NODE_TIMEOUT:-90}" "$_dir/wa-node-dispatch.sh" apply "$_id" --dry-run --basis "$_basis" >/dev/null 2>&1 || _rc=$?
-  [ "$_rc" != 0 ] || return 0
   # ga-svly3kb.2.2.2: o Hetzner não levaria (cheio, ou a bead não é dele); com a bandeira do 16 ligada a MESMA candidata ainda vale a claim se o 16 a levaria. Esta sonda só responde «algum nó levaria?»: quem escolhe é o gancho
   # (_pilot_wa_node_decide), que pergunta ao 16 ANTES do Hetzner; perguntar ao Hetzner primeiro aqui só poupa a chamada ao 16 quando o Hetzner já diz sim. A passada só roda com o mini 64 pausado.
-  # vazio (bandeira off) → NÃO, em silêncio; falhou/ilegível (bandeira que não lê, script ausente, sonda que não sai 0) → NÃO, o inerte: o dry-run do 16 é a mesma conferência do apply (classifica, oráculo, slots) e não escreve.
-  [ -e "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ] || [ -L "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ] || return 1
-  _pilot_mini16_flag_on || return 1
-  _dir="${PILOT_MINI16_NODE_SCRIPTS:-$GC_CITY/scripts}"
-  [ -x "$_dir/mini16-node-dispatch.sh" ] || return 1
-  _rc=0
-  timeout "${PILOT_MINI16_NODE_TIMEOUT:-90}" "$_dir/mini16-node-dispatch.sh" apply "$_id" --basis "$_basis" --dry-run >/dev/null 2>&1 || _rc=$?
+  # vazio (bandeira off) → o rc do Hetzner fica, em silêncio; falhou/ilegível (bandeira que não lê, script ausente, sonda que não sai 0) → o rc do Hetzner (ou o da sonda do 16) fica, o inerte: o dry-run do 16 é a mesma
+  # conferência do apply (classifica, oráculo, slots) e não escreve.
+  if [ "$_rc" != 0 ] && { [ -e "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ] || [ -L "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ]; } && _pilot_mini16_flag_on; then
+    _dir="${PILOT_MINI16_NODE_SCRIPTS:-$GC_CITY/scripts}"
+    if [ -x "$_dir/mini16-node-dispatch.sh" ]; then
+      _rc=0
+      timeout "${PILOT_MINI16_NODE_TIMEOUT:-90}" "$_dir/mini16-node-dispatch.sh" apply "$_id" --basis "$_basis" --dry-run >/dev/null 2>&1 || _rc=$?
+    fi
+  fi
   [ "$_rc" = 0 ]
 }
 
