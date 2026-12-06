@@ -2547,6 +2547,62 @@ gc_variable_session_count() {
     || echo "0"
 }
 
+# ── ga-p41xpzt: ONE read of the live roster feeds every count gate until the Pilot itself spawns ──────────────
+# `gc session list --json` is the slowest read this script makes: ~25 s on the mini 64 (gc-session-list-cached.sh),
+# 30-120 s when the box is saturated (ga-p41xpzt), against a default budget of PILOT_SESSION_LIST_TIMEOUT_SECS=30.
+# Every count gate used to ask for it again. The top-up step alone walks, per pool, the pool count, the global
+# wa-worker+ps-worker+gate-reviewer count and (once) the local builder count BEFORE it looks at demand: a sweep that
+# spawned nothing made five back-to-back reads of the same roster there, on top of the one at its start, and every
+# extra read was one more chance to hit the 30 s timeout (which fails CLOSED and halts the dispatch phase, ga-5je3zv).
+#
+# _pilot_session_roster — sets _PSR_OUT to the roster JSON and returns 0, or returns 1 with _PSR_OUT empty when it
+# cannot be READ (probe failed / timed out / empty / not JSON / ok:false, the cases gc_json_or_unknown refuses, or no
+# .sessions array). NEVER call via $(...): the memo lives in the caller's shell and a subshell would throw it away (a
+# harmless loss: that caller just reads fresh).
+#   * A GOOD answer is kept for PILOT_SESSION_ROSTER_TTL_SECS (default 120; 0 = no memory, the read-per-gate of
+#     before), counted from when the read was ASKED for. A failed read is NEVER kept, so one blip cannot pin
+#     "unreadable" or a look-alike answer.
+#   * The memo is dropped (_pilot_session_roster_drop) by _pilot_note_spawn_timing, which every `gc session new|wake`
+#     that opens a builder or pool session here calls, and by `_pilot_local_builder_gate fresh`. So "a session spawned
+#     for an earlier candidate in THIS sweep must be visible to the next candidate's check" (gc_variable_session_count
+#     above) holds as it did with a fresh read per gate. Not dropped by `gc sling` (the controller creates that session
+#     later, a re-read would not show it either: _PLB_LIVE / _PDL_LENT count it) nor by the REUSE wake of a named
+#     crew (no gate that reads the memo counts a crew template).
+#   * What it cannot see: a session someone ELSE opens inside the TTL (the gate dispatcher's reviewers, the Mayor).
+#     The local builder gate already makes that trade ("cached"; the pool's own cap in the engine is the belt).
+# A TTL that is not a whole number is 0 (off): a typo lands on the old behaviour, never on a longer memory.
+_PSR_JSON=""   # the last GOOD roster of this sweep ("" = none: never read, dropped, or expired)
+_PSR_AT=""     # $SECONDS when _PSR_JSON was read
+_PSR_OUT=""    # out-param of _pilot_session_roster
+_pilot_session_roster() {
+  local _psr_ttl="${PILOT_SESSION_ROSTER_TTL_SECS:-120}" _psr_new _psr_t0
+  _PSR_OUT=""
+  # vazio (variável ausente ou vazia) → 120 pelo :- acima; falhou/ilegível (não é inteiro) → 0, sem memória
+  case "$_psr_ttl" in *[!0-9]*) _psr_ttl=0 ;; esac
+  if [ "$_psr_ttl" -gt 0 ] && [ -n "$_PSR_JSON" ] && [ -n "$_PSR_AT" ] && [ $(( SECONDS - _PSR_AT )) -le "$_psr_ttl" ]; then
+    _PSR_OUT="$_PSR_JSON"
+    return 0
+  fi
+  _PSR_JSON=""; _PSR_AT=""
+  # vazio/falhou/ilegível (rc≠0, sem saída, não JSON, ok:false) → rc 1 e nada guardado; quem chama decide (o fail-closed dos portões fica onde estava)
+  # a idade da memória conta de quando a leitura FOI PEDIDA (uma leitura de 90 s traz uma lista de 90 s atrás), não de quando voltou
+  _psr_t0=$SECONDS
+  if ! _psr_new=$(gc_json_or_unknown timeout "${PILOT_SESSION_LIST_TIMEOUT_SECS:-30}" gc --city "$GC_CITY" session list --json); then
+    return 1
+  fi
+  # sem o array .sessions → rc 1 e nada guardado: `.sessions[]?` sobre um não-array daria "zero sessões", a leitura errada que o fail-closed existe para evitar
+  printf '%s' "$_psr_new" | jq -e '.sessions | type == "array"' >/dev/null 2>&1 || return 1
+  _PSR_OUT="$_psr_new"
+  if [ "$_psr_ttl" -gt 0 ]; then _PSR_JSON="$_psr_new"; _PSR_AT=$_psr_t0; fi
+  return 0
+}
+
+# _pilot_session_roster_drop — forget the memo: the next _pilot_session_roster reads the roster again. Always 0.
+_pilot_session_roster_drop() {
+  _PSR_JSON=""; _PSR_AT=""
+  return 0
+}
+
 # ── ga-oa004t: fail-CLOSED live-session count for every SPAWN gate ────────────
 # gc_variable_session_count above (and the per-pool probes it was copied from)
 # read `timeout 10 gc session list | jq … || echo "0"`: a probe that fails or
@@ -2594,7 +2650,14 @@ _pilot_live_session_count() {
     _PLSC_UNREADABLE=1
     return 1
   fi
-  if ! _plsc_json=$(gc_json_or_unknown timeout "${PILOT_SESSION_LIST_TIMEOUT_SECS:-30}" gc --city "$GC_CITY" session list --json); then
+  # ga-p41xpzt: through the sweep's memoized roster (see _pilot_session_roster); a harness that extracts only this function has no memo and reads fresh, as before
+  if declare -F _pilot_session_roster >/dev/null 2>&1; then
+    if ! _pilot_session_roster; then
+      _PLSC_UNREADABLE=1
+      return 1
+    fi
+    _plsc_json="$_PSR_OUT"
+  elif ! _plsc_json=$(gc_json_or_unknown timeout "${PILOT_SESSION_LIST_TIMEOUT_SECS:-30}" gc --city "$GC_CITY" session list --json); then
     _PLSC_UNREADABLE=1
     return 1
   fi
@@ -2666,6 +2729,8 @@ _pilot_local_builder_gate() {
   _PLB_N=""
   _PLB_MAX=$(_pilot_local_builder_max)
   [ -n "$_PLB_MAX" ] || return 0
+  # ga-p41xpzt: `fresh` asks for a new read (the dog lend): it must not be served from the sweep's memoized roster
+  if [ "$_mode" = "fresh" ] && declare -F _pilot_session_roster_drop >/dev/null 2>&1; then _pilot_session_roster_drop; fi
   # vazio (sem semente e sem número da varredura) → lê o gc; falhou/ilegível (gc, JSON ou .sessions que não se leem; semente que não é inteiro) → 2, nunca "0 vivos"
   if [ -n "${PILOT_TEST_LOCAL_BUILDER_COUNT:-}" ]; then
     _n="$PILOT_TEST_LOCAL_BUILDER_COUNT"
@@ -10994,6 +11059,8 @@ _pilot_slow_spawn_budget_spent() {
 # Always returns 0; runs in the caller's shell (never call it via $(...), the flag would be lost).
 _pilot_note_spawn_timing() {
   local _rc="$1" _t0="${2:-}" _slow="${PILOT_SLOW_SPAWN_SECS:-60}"
+  # ga-p41xpzt: a session was just opened (or tried): the memoized roster no longer describes the town — the next count gate reads again
+  if declare -F _pilot_session_roster_drop >/dev/null 2>&1; then _pilot_session_roster_drop; fi
   case "$_slow" in ''|*[!0-9]*) _slow=60 ;; esac
   case "$_t0" in
     ''|*[!0-9]*) _PILOT_SLOW_SPAWN_SEEN=1; return 0 ;;
