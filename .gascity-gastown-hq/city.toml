@@ -820,7 +820,7 @@ remote_exec = "/Users/athos/gt/.gascity-gastown-hq/scripts/gc-session-ssh"
 formula_v2 = true
 patrol_interval = "120s"
 
-# max_wakes_per_tick: 5 -> 2 (ga-nawd3, 2026-08-07). Root cause: the reconciler's
+# max_wakes_per_tick: 5 -> 2 (ga-nawd3, 2026-08-07); 2 -> 6 (Mayor 06/12: mini 64, Dolt saudavel; com 2/tick e patrol 120s a fila de inicio segurou revisores do gate 5-40 min, 577 deferred_by_wake_budget). Root cause of the 2: the reconciler's
 # per-tick wake budget was uncapped enough (default 5) that a mass respawn (5
 # crew sessions all reset to open+unassigned within ~36s, after an operator
 # mistakenly killed 7 crew sessions) fit inside a SINGLE tick and fired fully
@@ -854,6 +854,6 @@ patrol_interval = "120s"
 # Does NOT fix: true per-spawn stagger within a tick (Go engine change,
 # refused by dog doctrine — pool:refused:engine-rebuild-required). Follow-up
 # tracked for that half of the fix.
-max_wakes_per_tick = 2
+max_wakes_per_tick = 6
 nudge_dispatcher = "legacy"
 
