@@ -43,7 +43,7 @@
 #   - the town-deltas fragment, as the guarded section td:e12-write-time-doctrine (TD_ROLE dog / ps-worker / wa-worker, show_unset=false: a
 #     crew has no TD_ROLE and already carries its own region, so it must not get the block twice);
 #   - three more crew prompts that build and finish through the gate (batista-ps, thies-ps, batista-lx), as the same marked region;
-#   - the three Hetzner remote builders (dog-remote, wa-worker-remote, ps-worker-remote; ga-wmylcp, ga-2hd02v.4) and the MBP builder (wa-worker-remote-mbp; ga-w7qwl1.2.1), and the Kimi workers on Hetzner (kimi-worker-remote; ga-do1ixn.5, kimi-worker-wa-remote; ga-do1ixn.6.1): they run gate-done and have no TD_ROLE, so the fragment never
+#   - the three Hetzner remote builders (dog-remote, wa-worker-remote, ps-worker-remote; ga-wmylcp, ga-2hd02v.4) and the MBP builder (wa-worker-remote-mbp; ga-w7qwl1.2.1), and the two builders on the mini 16 (dog-remote-mini16, wa-worker-remote-mini16; ga-svly3kb.2.2.2.1), and the Kimi workers on Hetzner (kimi-worker-remote; ga-do1ixn.5, kimi-worker-wa-remote; ga-do1ixn.6.1): they run gate-done and have no TD_ROLE, so the fragment never
 #     reaches them. gate-reviewer-remote is NOT a target: a reviewer does not deliver through the gate, its prompt does not name gate-done,
 #     and the coverage rule below (3) is what keeps it that way.
 # The fragment section is plain text between its guard line and `{{ end -}}` (no markers inside: pool-preamble-build.py compares the rendered
