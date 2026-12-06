@@ -21,7 +21,8 @@ TRÊS ESTADOS  tem / não tem / não consegui saber: cada leitura abaixo diz, em
   Lista vazia com rc 0 é "nenhuma sessão" (vaga cheia); lista com rc ≠ 0, estourada ou com uma linha que não é nome de sessão é "não sei".
 
 Env (teste): MINI16_NODE_GATE_CMD e MINI16_NODE_LIST_CMD (lista JSON de argv que troca `gc-session-ssh gate mini16` / `gc-session-ssh list-running`; texto não-JSON ou lista vazia = unknown, nunca o padrão),
-  MINI16_NODE_GATE_TIMEOUT_S (25) e MINI16_NODE_LIST_TIMEOUT_S (25): inteiro de 1 a 40; outro valor volta ao padrão (nunca a um prazo maior que o do consumidor),
+  MINI16_NODE_GATE_TIMEOUT_S (25) e MINI16_NODE_LIST_TIMEOUT_S (25): inteiro de 1 a 40; outro valor volta ao padrão (um erro de digitação não alonga o prazo além de 40 s por leitura;
+  com os 5 s de espera da thread o pior caso é 45 s, o prazo do wa-node-dispatch; o padrão fecha em até 30 s, dentro dos 40 s com que o Pilot chama o do dog),
   MINI16_NODE_AGENTS_DIR (a pasta dos agentes; padrão <cidade>/agents). GC_CITY: a cidade.
 """
 import argparse
@@ -77,10 +78,10 @@ class Job:
         self.thread.start()
 
     def _run(self):
-        # não rodou (script ausente, sem permissão) → unknown; rodou → o que ele disse, inclusive rc ≠ 0 (quem lê decide)
+        # não rodou (script ausente, sem permissão, argv com byte NUL → ValueError) → unknown com o motivo certo; rodou → o que ele disse, inclusive rc ≠ 0 (quem lê decide)
         try:
             self.proc = subprocess.Popen(self.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, env=self.env)
-        except OSError as e:
+        except (OSError, ValueError) as e:
             self.result = ("unknown", f"{self.label}_nao_roda", f"{type(e).__name__}: {e}")
             return
         try:

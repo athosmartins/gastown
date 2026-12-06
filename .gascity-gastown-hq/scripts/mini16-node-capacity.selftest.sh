@@ -6,7 +6,7 @@
 #
 # CASOS: gate libera COM `admission true` (vaga = min(cap do host − sessões do host, teto do template − sessões do template); `effective` = vivas do template + vagas) · gate RECUSA (o motivo passa adiante; a lista nem
 #   é esperada) · gate ilegível/incoerente/sem freio/sem teto/de outro host/prazo NUNCA vira node · lista ilegível, com linha que não é nome ou com rc ≠ 0 = unknown · lista VAZIA com rc 0 = nenhuma sessão ·
-#   o host é do 16 inteiro (o revisor do gate gasta vaga do wa-worker e do dog) · template fora da lista, agent.toml ausente ou sem teto = unknown · config de teste ilegível = unknown · prazo mata o GRUPO ·
+#   o host é do 16 inteiro (o revisor do gate gasta vaga do wa-worker e do dog) · template fora da lista, agent.toml ausente ou sem teto = unknown · config de teste ilegível = unknown · argv com NUL = nao_roda · o prazo que verdict() monta (1..40, padrão 25, gate e lista separados) · prazo mata o GRUPO ·
 #   o oráculo pergunta ao `list-running` com GC_SSH_HOST=mini16 · saída é UM objeto JSON.
 # CONTROLE NEGATIVO: cada mutante troca UMA linha do oráculo numa cópia e o caso designado tem de reprovar; mutante que sobrevive reprova esta bateria.
 # COMO RODAR: bash scripts/mini16-node-capacity.selftest.sh   (macOS /bin/bash 3.2 e Linux; precisa de jq e python3)
@@ -14,7 +14,8 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REAL="$HERE/mini16-node-capacity.py"
 T=$(mktemp -d "${TMPDIR:-/tmp}/mini16-node-cap.XXXXXX")
-trap 'pkill -f "sleep 37.32" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null' EXIT
+SLP="37.$$"   # duração única por execução: pkill/pgrep -f só enxerga o sleep DESTA rodada
+trap 'pkill -f "sleep $SLP" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null' EXIT
 fails=0; n=0
 ok()  { n=$((n+1)); echo "ok   $1"; }
 bad() { n=$((n+1)); echo "FAIL $1"; fails=$((fails+1)); }
@@ -32,11 +33,11 @@ cat "$STUB_LISTOUT"; exit "$(cat "$STUB_LISTRC")"
 SHEOF
 cat > "$T/hang.sh" <<'SHEOF'
 #!/bin/sh
-sleep 37.32 &
+sleep "$STUB_SLEEP" &
 wait
 SHEOF
 chmod +x "$T/gate.sh" "$T/list.sh" "$T/hang.sh"
-export STUB_GATEOUT="$GATEOUT" STUB_GATERC="$GATERC" STUB_LISTOUT="$LISTOUT" STUB_LISTRC="$LISTRC" STUB_HOSTSEEN="$HOSTSEEN"
+export STUB_SLEEP="$SLP" STUB_GATEOUT="$GATEOUT" STUB_GATERC="$GATERC" STUB_LISTOUT="$LISTOUT" STUB_LISTRC="$LISTRC" STUB_HOSTSEEN="$HOSTSEEN"
 
 # os agentes de teste: wa-worker-remote-mini16 com teto 3, dog-remote-mini16 com teto 2
 AG="$T/agents"; mkdir -p "$AG/wa-worker-remote-mini16" "$AG/dog-remote-mini16" "$AG/sem-teto" "$AG/zero"
@@ -128,7 +129,7 @@ reset; gate '{"admission":true,"cap":3,"host":"mini16","ok":true}' 255; verd
 expect "gate com rc 255 e ok true: unknown" 2 unknown gate_incoerente
 reset; export MINI16_NODE_GATE_CMD="[\"$T/hang.sh\"]" MINI16_NODE_GATE_TIMEOUT_S=1; verd
 expect "gate que não responde no prazo: unknown, não node" 2 unknown gate_prazo
-sleep 1; pgrep -f "sleep 37.32" >/dev/null 2>&1 && bad "o prazo NÃO matou o grupo do gate (sleep órfão)" || ok "o prazo mata o GRUPO do gate (nenhum sleep órfão)"
+sleep 1; pgrep -f "sleep $SLP" >/dev/null 2>&1 && bad "o prazo NÃO matou o grupo do gate (sleep órfão)" || ok "o prazo mata o GRUPO do gate (nenhum sleep órfão)"
 
 # ---- a lista: três estados
 reset; lst '' 0; verd
@@ -153,7 +154,7 @@ reset; verd --template wa-worker-remote
 expect "template do Hetzner: unknown, nunca decidido aqui" 2 unknown template
 reset; MINI16_NODE_AGENTS_DIR="$T/nao-existe" verd
 expect "pasta de agentes ausente: unknown" 2 unknown template_sem_teto
-reset; mkdir -p "$AG/wa-worker-remote-mini16-x"; cp "$AG/sem-teto/agent.toml" "$AG/wa-worker-remote-mini16-x/agent.toml"
+reset
 mv "$AG/wa-worker-remote-mini16/agent.toml" "$AG/wa-worker-remote-mini16/agent.toml.bak"; cp "$AG/sem-teto/agent.toml" "$AG/wa-worker-remote-mini16/agent.toml"; verd
 expect "agent.toml sem max_active_sessions: unknown, nunca um teto inventado" 2 unknown template_sem_teto
 cp "$AG/zero/agent.toml" "$AG/wa-worker-remote-mini16/agent.toml"; verd
@@ -165,8 +166,44 @@ reset; export MINI16_NODE_GATE_CMD='isto não é json'; verd
 expect "MINI16_NODE_GATE_CMD que não é JSON: unknown config" 2 unknown config
 reset; export MINI16_NODE_LIST_CMD='[]'; verd
 expect "MINI16_NODE_LIST_CMD lista vazia: unknown config" 2 unknown config
-reset; export MINI16_NODE_GATE_TIMEOUT_S=900; export MINI16_NODE_GATE_CMD="[\"$T/gate.sh\"]"; verd
-expect "prazo fora de 1..40 volta ao padrão (nunca a um prazo maior que o do consumidor)" 0 node ok
+reset; export MINI16_NODE_GATE_CMD='["x\u0000y"]' MINI16_NODE_GATE_TIMEOUT_S=1; verd
+expect "argv com byte NUL (ValueError do Popen): unknown nao_roda, não 'prazo'" 2 unknown gate_nao_roda
+
+# ---- o prazo: o que verdict() MONTA pra cada leitura. O stub responde na hora, então olhar o veredito não enxerga o prazo; este probe carrega o oráculo por importlib (o guarda __main__
+# protege o import), troca Job por um registro e imprime «prazo do gate, prazo da lista». Nenhum comando roda e nenhum prazo é esperado.
+PRAZO_PROBE="$T/prazo_probe.py"
+cat > "$PRAZO_PROBE" <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("mini16_node_capacity", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+seen = {}
+class Rec:
+    def __init__(self, label, cmd, timeout, env=None):
+        seen[label] = timeout
+    def start(self): pass
+    def kill(self): pass
+    def wait(self): return ("unknown", "gate_prazo", "probe")
+m.Job = Rec
+m.verdict("wa-worker-remote-mini16")
+print(seen.get("gate"), seen.get("lista"))
+PYEOF
+prazo_get() { env "${@:2}" python3 -I -X utf8 "$PRAZO_PROBE" "$1" 2>&1 | tail -n 3; }   # prazo_get <oráculo> [VAR=valor ...]
+prazo_case() { # prazo_case <rótulo> <esperado> [VAR=valor ...]
+  local got; reset; got=$(prazo_get "$REAL" "${@:3}")
+  [ "$got" = "$2" ] && ok "$1" || bad "$1 :: prazos='$got' (esperado '$2')"
+}
+prazo_case "sem variável: gate 25 e lista 25 (os padrões)" "25 25" MINI16_NODE_PRAZO_NENHUM=1
+for nm in MINI16_NODE_GATE_TIMEOUT_S MINI16_NODE_LIST_TIMEOUT_S; do
+  if [ "$nm" = MINI16_NODE_GATE_TIMEOUT_S ]; then pos=1; else pos=2; fi
+  for v in 1 7 40; do
+    if [ "$pos" = 1 ]; then want="$v 25"; else want="25 $v"; fi
+    prazo_case "$nm=$v vale, e só na leitura dele" "$want" "$nm=$v"
+  done
+  for v in 900 41 0 -1 abc "" 1.5 " 7" $'\xd9\xa3' $'\xc2\xb2'; do
+    prazo_case "$nm='${v:-<vazio>}' volta ao padrão 25 (nunca alonga o prazo)" "25 25" "$nm=$v"
+  done
+done
 
 # ---- a saída
 reset; verd; printf '%s' "$OUT" | jq -e 'type == "object"' >/dev/null 2>&1 && [ "$(printf '%s\n' "$OUT" | wc -l | tr -d ' ')" = 1 ] && ok "a saída é UM objeto JSON numa linha" || bad "saída não é um objeto numa linha: $OUT"
@@ -184,7 +221,7 @@ open(dst, "w", encoding="utf-8").write(t.replace(old, new))
 EOF
 }
 mutant() { # mutant <nome> <trecho original> <trecho novo> <cenário> <rc esperado> <reason esperado>
-  local name="$1" vx="${7:-true}"
+  local name="$1"
   mk_mutant "$2" "$3" || { bad "mutante $name: o trecho original não existe (o oráculo mudou? atualize o mutante)"; return; }
   reset; "$4"; run_oracle "$REAL" --json verdict "${@:8}"
   if [ "$RC" != "$5" ] || [ "$(jget reason)" != "$6" ]; then bad "mutante $name VAZIO: o oráculo ORIGINAL já reprova o caso designado (rc=$RC reason=$(jget reason), esperado $5/$6)"; return; fi
@@ -217,6 +254,25 @@ mutant lista-rc-ignorado   'if rc != 0:'                                        
 mutant linha-ruim-passa    'if not SESSION_NAME_RE.fullmatch(line):'                           'if False:'                                              sc_badline 2 lista_ilegivel
 mutant conta-so-o-template 'total += 1'                                                        'total += 0'                                             sc_hostfull 1 sem_vaga
 mutant prefixo-sem-traco   'if line.startswith(template + "-"):'                               'if line.startswith(template):'                          sc_prefix 0 ok true --template dog-remote-mini16
+
+mutant_prazo() { # mutant_prazo <nome> <trecho original> <trecho novo> <prazos do ORIGINAL> <prazos do MUTANTE> [VAR=valor ...]
+  local name="$1" got
+  mk_mutant "$2" "$3" || { bad "mutante $name: o trecho original não existe (o oráculo mudou? atualize o mutante)"; return; }
+  reset; got=$(prazo_get "$REAL" "${@:6}")
+  [ "$got" = "$4" ] || { bad "mutante $name VAZIO: o oráculo ORIGINAL já reprova o cenário (prazos='$got', esperado '$4')"; return; }
+  got=$(prazo_get "$MUT" "${@:6}")
+  if [ "$got" = "$5" ]; then ok "mutante $name morreu"
+  elif [ "$got" = "$4" ]; then bad "mutante $name SOBREVIVEU (prazos='$got', igual ao original)"
+  else bad "mutante $name deu um resultado que não é nem o do original nem o esperado (prazos='$got', esperado '$5')"; fi
+}
+mutant_prazo prazo-sem-teto-40    '1 <= int(raw) <= 40'                                   '1 <= int(raw) <= 99999'                                  "25 25" "900 25" MINI16_NODE_GATE_TIMEOUT_S=900
+mutant_prazo prazo-lista-sem-teto '1 <= int(raw) <= 40'                                   '1 <= int(raw) <= 99999'                                  "25 25" "25 900" MINI16_NODE_LIST_TIMEOUT_S=900
+mutant_prazo prazo-aceita-zero    '1 <= int(raw) <= 40'                                   '0 <= int(raw) <= 40'                                     "25 25" "0 25" MINI16_NODE_GATE_TIMEOUT_S=0
+mutant_prazo prazo-aceita-nao-ascii 'raw.isdigit() and raw.isascii() and 1'               'raw.isdigit() and 1'                                     "25 25" "3 25" MINI16_NODE_GATE_TIMEOUT_S=$'\xd9\xa3'
+mutant_prazo gate-le-a-var-da-lista 'timeout_s("MINI16_NODE_GATE_TIMEOUT_S", 25)'         'timeout_s("MINI16_NODE_LIST_TIMEOUT_S", 25)'             "7 25" "25 25" MINI16_NODE_GATE_TIMEOUT_S=7
+mutant_prazo lista-le-a-var-do-gate 'timeout_s("MINI16_NODE_LIST_TIMEOUT_S", 25)'         'timeout_s("MINI16_NODE_GATE_TIMEOUT_S", 25)'             "25 9" "25 25" MINI16_NODE_LIST_TIMEOUT_S=9
+mutant_prazo padrao-do-gate-400   'timeout_s("MINI16_NODE_GATE_TIMEOUT_S", 25)'         'timeout_s("MINI16_NODE_GATE_TIMEOUT_S", 400)'            "25 25" "400 25" MINI16_NODE_PRAZO_NENHUM=1
+mutant_prazo padrao-da-lista-400  'timeout_s("MINI16_NODE_LIST_TIMEOUT_S", 25)'         'timeout_s("MINI16_NODE_LIST_TIMEOUT_S", 400)'            "25 25" "25 400" MINI16_NODE_PRAZO_NENHUM=1
 
 echo "$n verificações, $fails falha(s)"
 [ "$fails" = 0 ] && { echo "SELFTEST OK"; exit 0; } || { echo "SELFTEST FALHOU"; exit 1; }
