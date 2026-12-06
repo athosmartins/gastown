@@ -61,17 +61,24 @@ MUTANTS = [
     ("rotulo-do-veredito-passa", "w", '    Rule("bd", ["close"], [("id", 1, 1)], {**_J, "--reason": F("text", short="-r")}, owner_lock=True),\n',
      '    Rule("bd", ["close"], [("id", 1, 1)], {**_J, "--reason": F("text", short="-r")}, owner_lock=True),\n    Rule("bd", ["label"], [("word", 1, 1), ("id", 1, 1), ("word", 1, 1)], {}),\n', r"rótulo do veredito: bd label remove"),
     # ga-2hd02v.1.16: a trava de DONO (bd comment/close em bead de veredito só pelo assignee == alias; estado que não li = recusa). Cada guarda dela, apagada, reprova o caso que a exercita.
-    ("dono-sem-checagem", "w", '            owner_gate(read_bead(exe, cwd, child, bead, cfg["timeout_s"]), bead, alias)\n',
-     '            read_bead(exe, cwd, child, bead, cfg["timeout_s"])\n', r"bd comment em bead de veredito de OUTRA sessão"),
+    ("dono-sem-checagem", "w", '            actor = owner_gate(read_bead(exe, cwd, child, bead, cfg["timeout_s"]), bead, alias, env.get("GC_SESSION_NAME", ""))',
+     '            actor = alias; read_bead(exe, cwd, child, bead, cfg["timeout_s"])', r"bd comment em bead de veredito de OUTRA sessão"),
     ("trava-so-sem-comment", "w", '    Rule("bd", ["comment"], [("id", 1, 1), ("text", 1, 50)], {}, owner_lock=True),\n',
      '    Rule("bd", ["comment"], [("id", 1, 1), ("text", 1, 50)], {}),\n', r"a leitura de estado é UM bd show|bd comment em bead de veredito de OUTRA sessão"),  # (a asserção da leitura vem antes do caso de recusa: sem a trava a regra nem lê)
     ("trava-so-sem-stdin", "w", '    Rule("bd", ["comment"], [("id", 1, 1)], {"--stdin": F(req=True)}, owner_lock=True),\n',
      '    Rule("bd", ["comment"], [("id", 1, 1)], {"--stdin": F(req=True)}),\n', r"bd comment --stdin em bead de veredito de outra sessão"),
     ("trava-so-sem-close", "w", '    Rule("bd", ["close"], [("id", 1, 1)], {**_J, "--reason": F("text", short="-r")}, owner_lock=True),\n',
      '    Rule("bd", ["close"], [("id", 1, 1)], {**_J, "--reason": F("text", short="-r")}),\n', r"bd close em bead de veredito de outra sessão"),
-    ("tipo-sempre-casa", "w", "if VERDICT_LABEL in labels and owner != alias:", "if owner != alias:", r"bd comment <id> palavras|bd comment em bead COMUM de outro dono"),  # bloquearia a entrega dos dogs (comentar/fechar a própria bead)
-    ("rotulo-por-substring", "w", "if VERDICT_LABEL in labels and owner != alias:", "if any(VERDICT_LABEL in x for x in labels) and owner != alias:", r"rótulo parecido não é o rótulo"),
-    ("assignee-vazio-passa", "w", "if VERDICT_LABEL in labels and owner != alias:", "if VERDICT_LABEL in labels and owner and owner != alias:", r"bead de veredito SEM dono"),
+    ("tipo-sempre-casa", "w", "    if VERDICT_LABEL not in labels:\n        return alias\n", "    if False:\n        return alias\n", r"bd comment <id> palavras|bd comment em bead COMUM de outro dono"),  # bloquearia a entrega dos dogs (comentar/fechar a própria bead)
+    ("rotulo-por-substring", "w", "    if VERDICT_LABEL not in labels:\n", "    if not any(VERDICT_LABEL in x for x in labels):\n", r"rótulo parecido não é o rótulo"),
+    ("assignee-vazio-passa", "w", "    if owner == alias:  # (alias nunca é vazio: o decide() recusa sem ele)\n", "    if owner == alias or not owner:  # (alias nunca é vazio: o decide() recusa sem ele)\n", r"bead de veredito SEM dono"),
+    # ga-m7swpln: o assignee da bead de veredito é o NOME da sessão (o despachante a atribui a ele); no revisor do mini 16 o alias é o nome do TEMPLATE. A trava aceita o alias OU o nome, e o comando sai em nome de quem casou.
+    ("dono-ignora-o-nome-da-sessao", "w", "    if session and owner == session:", "    if False:", r"bd comment em bead de veredito do NOME da sessão"),
+    ("dono-aceita-qualquer-nome", "w", "    if session and owner == session:", "    if session:", r"bd comment em bead de veredito de OUTRA sessão"),  # (declarar um nome liberaria QUALQUER bead de veredito)
+    ("dono-sem-exigir-o-nome-declarado", "w", "    if session and owner == session:", "    if owner == session:", r"nome da sessão NÃO declarado"),  # ("" == "" casaria a bead sem dono quando o cliente não manda o nome)
+    ("ator-nao-alinhado", "w", '            child["BEADS_ACTOR"] = actor\n', '            child["BEADS_ACTOR"] = alias\n', r"o autor do comando é o NOME da sessão"),
+    ("ator-muda-em-bead-comum", "w", "    if VERDICT_LABEL not in labels:\n        return alias\n", "    if VERDICT_LABEL not in labels:\n        return session or alias\n", r"o log guarda alias, veredito e a regra|o autor segue o alias"),  # (o caso do log, mais antigo, já exercita o ator de uma bead comum: ele reprova antes)
+    ("log-sem-o-ator", "w", '            audit(cfg, ts, client, actor, "ok", rule.label(), rid)', '            audit(cfg, ts, client, alias, "ok", rule.label(), rid)', r"o log de auditoria guarda quem agiu"),
     ("leitura-rc-ignorado", "w", "    if p.returncode != 0:\n", "    if False:\n", r"bd show com rc≠0"),
     ("leitura-lista-vazia-passa", "w", "    if not (isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict)):\n", "    if False:\n", r"lista vazia"),
     ("leitura-labels-torto-passa", "w", "    if not (isinstance(labels, list) and all(isinstance(x, str) for x in labels)):\n", "    if False:\n", r"labels null"),

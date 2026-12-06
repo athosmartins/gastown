@@ -521,6 +521,26 @@ gone "$FB/read-sleep.pid"; ok $? "  e a leitura pendurada é encerrada com o gru
 rm -f "$FB/beads/ga-t1.sleep"
 has "$LOGF" "gastown.dog-1	ok	bd [-C <rig>] comment <id> <text>... +dono"; ok $? "o log de auditoria guarda a regra com '+dono'"
 grep -F "refused" "$LOGF" | grep -qF "ga-v2 é bead de veredito"; ok $? "  e a recusa por dono fica no log como 'refused', com o motivo"
+# ga-m7swpln: o despachante atribui a bead de veredito ao NOME da sessão. No revisor do mini 16 o alias é o nome do TEMPLATE (aqui: alias gastown.dog-1, nome dog-gavycydh): a trava aceita o alias OU o nome
+# declarado, e o COMANDO sai em nome de quem casou (o autor do VERDICT tem de ser o gc.session_name da bead, e o `bd close` de verdade só fecha em nome do assignee). O caso real, com a identity_pattern
+# de produção, é o remote-shim-session-owner.selftest.sh (travado pelo repro-lock).
+bead ga-s1 "[{\"id\":\"ga-s1\",\"status\":\"in_progress\",\"assignee\":\"dog-gavycydh\",$VL}]"
+r=$(reads); allowed "bd comment em bead de veredito do NOME da sessão (alias ≠ nome)" bd comment ga-s1 'VERDICT: PASS'
+lastis "actor=dog-gavycydh" && lastis "alias=gastown.dog-1"; ok $? "  o autor do comando é o NOME da sessão (o do VERDICT que o despachante confere); o alias declarado segue o mesmo"
+[ "$(reads)" = $((r+1)) ] && lastread "actor=gastown.dog-1"; ok $? "  e a leitura de estado roda com o ator de sempre (o alias): só o COMANDO muda de autor"
+printf 'VERDICT: PASS' > "$T/stdin.txt"; STDIN_FILE="$T/stdin.txt" allowed "bd comment --stdin em bead de veredito do nome da sessão" bd comment ga-s1 --stdin
+allowed "bd close em bead de veredito do nome da sessão" bd close ga-s1 --reason ok
+lastis "actor=dog-gavycydh"; ok $? "  o close também sai em nome da sessão"
+has "$LOGF" "dog-gavycydh"$'\t'"ok"$'\t'"bd [-C <rig>] comment <id> <text>... +dono"; ok $? "  o log de auditoria guarda quem agiu (o nome da sessão), não só o alias declarado"
+bead ga-s2 "[{\"id\":\"ga-s2\",\"status\":\"closed\",\"assignee\":\"dog-outra\",$VL}]"
+denied "bd comment em bead de veredito de um TERCEIRO nome (nem o alias nem o nome da sessão)" "ga-s2 é bead de veredito" bd comment ga-s2 'VERDICT: PASS'
+has "$T/err" "(sessão 'dog-gavycydh')"; ok $? "  a recusa diz também o nome da sessão que pediu"
+bead ga-s3 '[{"id":"ga-s3","status":"closed","labels":["type:quality-gate-verdict"]}]'
+b=$(calls); wrap "$(rq bd '{"GC_ALIAS":"gastown.dog-1","GC_AGENT":"gastown.dog-1"}' comment ga-s3 'VERDICT: PASS')"
+[ "$RC" = 77 ] && [ "$(calls)" = "$b" ] && has "$T/err" "ga-s3 é bead de veredito"; ok $? "bead de veredito SEM dono e nome da sessão NÃO declarado: recusada (\"\" nunca casa com \"\")"
+bead ga-s4 '[{"id":"ga-s4","status":"in_progress","assignee":"dog-gavycydh","labels":["area:infra"]}]'
+allowed "bd comment em bead COMUM cujo assignee é o nome da sessão" bd comment ga-s4 oi
+lastis "actor=gastown.dog-1"; ok $? "  o autor segue o alias (só a bead de veredito é do nome da sessão)"
 
 # harness: roda o serve() REAL do wrapper com UMA falha forçada em ponto escolhido (no ambiente de um sshd, como o wrap)
 cat > "$T/race.py" <<'EOF2'

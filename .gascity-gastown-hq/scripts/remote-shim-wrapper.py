@@ -27,7 +27,8 @@ LISTA PERMITIDA
   um rig da routes.jsonl (caminho real ou nome); sem routes.jsonl legível o `-C` é recusado. `bd update` só grava chaves ALLOW_META; o alvo
   de `gc session nudge` tem que casar com `nudge_pattern` (sem a chave na config, nudge não roda).
   TRAVA DE DONO (`+dono` na lista; ga-2hd02v.1.16): `bd comment` e `bd close` leem a bead antes (`bd show <id> --json`, mesmo cwd e ambiente, BD_READONLY=true) e, se ela
-  tem o rótulo `type:quality-gate-verdict`, só passam quando o assignee é o alias declarado da sessão (o dispatcher lê o `VERDICT:` dos comentários dela, PASS antes de FAIL: uma sessão
+  tem o rótulo `type:quality-gate-verdict`, só passam quando o assignee é o alias declarado da sessão OU o nome dela (GC_SESSION_NAME: o despachante atribui a bead de veredito ao NOME, e no revisor
+  do mini 16 o alias é o nome do template; ga-m7swpln) e o comando roda com BEADS_ACTOR = quem casou (o dispatcher lê o `VERDICT:` dos comentários dela, PASS antes de FAIL: uma sessão
   do nó que comentasse na bead de um revisor morto forjaria o veredito). Bead sem esse rótulo passa como antes. Leitura que falhou ou veio fora da forma = recusa (77, "nada foi executado, pode repetir").
   DEVOLVER A BEAD (ga-dxszii): `bd update <id> --if-assignee <alias> --if-status in_progress --assignee '' --status open --add-label node:never [--remove-label <rótulo do despacho>]...`.
   Cada flag leva o valor EXATO (F(lit=…)); `<alias>` tem que ser o da sessão (Rule.apply); só na cidade (`city_only`) e no rig whatsapp_automation (`also_rigs`, ga-31u0zl7); a guarda de dono é o compare-and-swap do próprio bd, então o wrapper
@@ -451,8 +452,11 @@ def read_bead(exe: str, cwd: str, child: dict, bead: str, timeout_s: float) -> d
     return data[0]
 
 
-def owner_gate(state: dict, bead: str, alias: str) -> None:
-    """A trava de DONO (ga-2hd02v.1.16): bd comment/close em bead de veredito só passa se o assignee for o alias declarado da sessão. Três estados:
+def owner_gate(state: dict, bead: str, alias: str, session: str = "") -> str:
+    """A trava de DONO (ga-2hd02v.1.16): bd comment/close em bead de veredito só passa se o assignee for a sessão que pede: o alias declarado dela OU o NOME dela (ga-m7swpln). O despachante atribui a bead
+    de veredito ao NOME da sessão. Nas sessões `-adhoc-<hex>` (os revisores do Hetzner e os locais) nome e alias são o mesmo texto; a sessão `<template>-gawisp<hash>` do mini 16 tem como alias o nome do
+    TEMPLATE, e conferir só o alias recusava o veredito do próprio dono, sempre (reproduzido em remote-shim-session-owner.selftest.sh; as 2 revisões reais no 16 deram TIMEOUT). Devolve quem AGE, o BEADS_ACTOR do comando: o nome da sessão quando foi ele que casou com
+    o dono (o autor do comentário tem de ser o `gc.session_name` da bead, que o despachante confere), senão o alias, como sempre. Três estados:
     tem (rótulo/dono lidos) · não tem (a chave AUSENTE: o bd a omite quando não há — 55 de 60 beads fechadas não têm `assignee`) · não consegui ler (tipo errado: nunca vira "não tem")."""
     labels = state.get("labels", [])
     if not (isinstance(labels, list) and all(isinstance(x, str) for x in labels)):
@@ -460,8 +464,14 @@ def owner_gate(state: dict, bead: str, alias: str) -> None:
     owner = state.get("assignee", "")
     if not isinstance(owner, str):  # null, número, lista: o bd não escreve isso; ler como "sem dono" liberaria o comando por um dado que não entendi
         raise Refused(f"não consegui ler o estado de {bead} (assignee fora do formato); nada foi executado, pode repetir")
-    if VERDICT_LABEL in labels and owner != alias:  # (alias nunca é vazio: o decide() recusa sem ele; então "sem dono" também recusa)
-        raise Refused(f"{bead} é bead de veredito ({VERDICT_LABEL}) de {owner[:60]!r}, não de {alias[:60]!r}: bd comment/close nela só o dono faz; não repita")
+    if VERDICT_LABEL not in labels:
+        return alias
+    if session and owner == session:  # (`session` vazio = o cliente não o declarou: não conta; e "sem dono" nunca casa, porque nenhum dos dois é vazio)
+        return session
+    if owner == alias:  # (alias nunca é vazio: o decide() recusa sem ele)
+        return alias
+    raise Refused(f"{bead} é bead de veredito ({VERDICT_LABEL}) de {owner[:60]!r}, não de {alias[:60]!r}" + (f" (sessão {session[:60]!r})" if session and session != alias else "")
+                  + ": bd comment/close nela só o dono faz; não repita")
 
 
 def serve(config: str) -> int:
@@ -488,15 +498,17 @@ def serve(config: str) -> int:
         home, user = cfg["home"], pwd.getpwuid(os.getuid()).pw_name
         child = {"HOME": home, "USER": user, "LOGNAME": user, "LANG": "en_US.UTF-8",
                  "PATH": ":".join(cfg["bin_dirs"] + ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]), "BEADS_ACTOR": alias, **env}
+        actor = alias  # em nome de quem o comando roda (BEADS_ACTOR e a coluna do log): o alias, salvo na bead de veredito, que é do NOME da sessão (owner_gate)
         if rule.owner_lock:  # antes de gravar o `ok`: recusa por dono ou por leitura que falhou não executa nada, e fica no log como `refused`
             bead = rule.apply(final[len(rule.words):], alias)[1][0]  # o <id> (a 1ª posicional; `bd close --reason x <id>` tem flag antes dele em `final`)
-            owner_gate(read_bead(exe, cwd, child, bead, cfg["timeout_s"]), bead, alias)
+            actor = owner_gate(read_bead(exe, cwd, child, bead, cfg["timeout_s"]), bead, alias, env.get("GC_SESSION_NAME", ""))  # a leitura acima roda com o ator de sempre (o alias): só o COMANDO muda de autor
+            child["BEADS_ACTOR"] = actor
         t0 = time.time()
         rid = hashlib.sha256(json.dumps([tool, argv]).encode()).hexdigest()[:12]  # a linha `ok` e a `done` do mesmo pedido levam o mesmo ts e esta hash: é assim que se pareiam
 
         def outcome(what: str) -> None:  # a linha de desfecho: dizer que não gravou é melhor que calar (a linha `ok` sozinha seria lida como "rodou")
             try:
-                audit(cfg, ts, client, alias, what, rule.label(), f"{time.time() - t0:.1f}s", rid)
+                audit(cfg, ts, client, actor, what, rule.label(), f"{time.time() - t0:.1f}s", rid)
             except OSError as e:
                 say(f"aviso: não consegui gravar o desfecho ({what}) no log ({e.strerror})")
 
@@ -509,7 +521,7 @@ def serve(config: str) -> int:
         for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):  # antes do Popen: depois dele a janela com o filho vivo e sem handler seria a do wait inteiro
             signal.signal(s, die)
         try:
-            audit(cfg, ts, client, alias, "ok", rule.label(), rid)
+            audit(cfg, ts, client, actor, "ok", rule.label(), rid)
         except OSError as e:
             raise Refused(f"não consegui gravar o log de auditoria ({e.strerror}); não executo sem rastro")
     except Exception as e:  # Refused é o caso normal; um erro que não previ, ainda ANTES do Popen, também não executa nada — e também fica no log
