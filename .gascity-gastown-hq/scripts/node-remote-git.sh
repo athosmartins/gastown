@@ -7,11 +7,16 @@
 #
 # SUBCOMANDOS: bootstrap <rig> <url> | pull <rig> | wt-add <rig> <nome> [base] | wt-rm <rig> <nome> | status [rig]
 # CÓDIGOS: 0 ok · 2 uso/nome inválido/clone desconhecido · 3 recusado por não poder conferir (fetch sem origin/<base>, checkout incompleto, remove falhou)
-# A URL só pode ser https://github.com/<dono>/<repo>.git (file:///… só com NODE_GIT_ALLOW_FILE=1, que é do selftest). Nenhum segredo aqui: a credencial é a do `git` do host (gh).
+# A URL só pode ser https://github.com/<dono>/<repo>.git (a credencial é a do `git` do host, gh) OU git@github.com:<dono>/<repo>.git (ga-kh8d3mi: o MBP, fora da sessão gráfica, não lê o Keychain;
+# lê por uma CHAVE DE DEPLOY SOMENTE LEITURA, em NODE_GIT_SSH_KEY + NODE_GIT_KNOWN_HOSTS, caminhos absolutos que EXISTEM; sem eles a URL ssh é recusada, nunca cai na chave/agente de quem chama).
+# file:///… só com NODE_GIT_ALLOW_FILE=1, que é do selftest. NODE_GIT_PUSH_URL (opcional, https) vira remote.origin.pushurl: a chave só lê, quem empurra usa https. Nenhum segredo aqui: só o CAMINHO da chave.
 set -u
+unset GIT_SSH_COMMAND GIT_SSH   # a chave do clone (core.sshCommand) manda; o ambiente de quem chama não a troca por outra
 GR=${GT_REMOTE_GIT:-$HOME/gt-remote/git}
 RE_RIG='^[a-z][a-z0-9_-]{0,40}$'; RE_BEAD='^[a-z0-9][a-z0-9._-]{0,60}$'
 RE_URL='^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git$'
+RE_URL_SSH='^git@github\.com:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git$'
+RE_PATH='^/[A-Za-z0-9_./-]+$'   # o caminho vai CRU para o core.sshCommand (uma shell o lê): sem espaço, aspas nem cifrão
 TMO=$(command -v timeout || command -v gtimeout || true)   # o host pode não ter coreutils: sem prazo é melhor que sem fetch (o provider já limita o start)
 die() { local rc=$1; shift; echo "node-remote-git: $*" >&2; exit "$rc"; }
 g() { git -C "$GR/$RIG/repo.git" "$@"; }
@@ -27,10 +32,15 @@ cmd_pull() {   # busca o origin e grava o resultado; falha NÃO é fatal sozinha
 }
 cmd_bootstrap() {
   local rig=${1:-} url=${2:-}
+  local ssh=0 key=${NODE_GIT_SSH_KEY:-} kh=${NODE_GIT_KNOWN_HOSTS:-} push=${NODE_GIT_PUSH_URL:-}
   [[ "$rig" =~ $RE_RIG ]] || die 2 "rig inválido: $rig"
-  if ! [[ "$url" =~ $RE_URL ]]; then
-    { [ "${NODE_GIT_ALLOW_FILE:-}" = 1 ] && [[ "$url" =~ ^file:///[A-Za-z0-9_./-]+$ ]]; } || die 2 "url inválida (esperado https://github.com/<dono>/<repo>.git): $url"
+  if [[ "$url" =~ $RE_URL_SSH ]]; then
+    ssh=1
+    { [[ "$key" =~ $RE_PATH ]] && [ -f "$key" ] && [[ "$kh" =~ $RE_PATH ]] && [ -f "$kh" ]; } || die 2 "url ssh exige NODE_GIT_SSH_KEY e NODE_GIT_KNOWN_HOSTS (caminhos absolutos de arquivos que existem, sem espaço): sem eles o ssh cairia na chave de quem chama"
+  elif ! [[ "$url" =~ $RE_URL ]]; then
+    { [ "${NODE_GIT_ALLOW_FILE:-}" = 1 ] && [[ "$url" =~ ^file:///[A-Za-z0-9_./-]+$ ]]; } || die 2 "url inválida (esperado https://github.com/<dono>/<repo>.git ou git@github.com:<dono>/<repo>.git): $url"
   fi
+  [ -z "$push" ] || [[ "$push" =~ $RE_URL ]] || die 2 "NODE_GIT_PUSH_URL tem de ser https://github.com/<dono>/<repo>.git: $push"
   if [ ! -d "$GR/$rig/repo.git" ]; then
     mkdir -p "$GR/$rig" && git init -q --bare "$GR/$rig/repo.git" || die 3 "não criei $GR/$rig/repo.git"
     git -C "$GR/$rig/repo.git" remote add origin "$url" || die 3 "remote add falhou"
@@ -44,7 +54,12 @@ cmd_bootstrap() {
   else
     [ "$(git -C "$GR/$rig/repo.git" config --get remote.origin.url)" = "$url" ] || die 2 "$rig já existe com OUTRA url ($(git -C "$GR/$rig/repo.git" config --get remote.origin.url)); não troco"
   fi
-  echo "bootstrap rig=$rig url=$url"; cmd_pull "$rig"
+  # a chave e o pushurl são regravados a cada bootstrap (trocar a chave = repetir o bootstrap com a nova); o clone parcial e o fetch dos worktrees leem o MESMO config
+  if [ "$ssh" = 1 ]; then
+    git -C "$GR/$rig/repo.git" config core.sshCommand "ssh -i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$kh" || die 3 "não gravei core.sshCommand"
+  fi
+  if [ -n "$push" ]; then git -C "$GR/$rig/repo.git" config remote.origin.pushurl "$push" || die 3 "não gravei remote.origin.pushurl"; fi
+  echo "bootstrap rig=$rig url=$url${push:+ pushurl=$push}"; cmd_pull "$rig"
 }
 cmd_wt_add() {
   rig_of "${1:-}"; local bead=${2:-} base=${3:-main} path pull=ok line
