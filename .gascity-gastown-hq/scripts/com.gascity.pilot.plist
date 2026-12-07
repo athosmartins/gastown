@@ -4,6 +4,8 @@
 <dict>
 	<key>EnvironmentVariables</key>
 	<dict>
+		<key>MBP_NODE_SLOTS</key>
+		<string>4</string>
 		<key>PILOT_SLOW_SPAWN_SECS</key>
 		<string>150</string>
 		<!-- ga-3v2zt00 (Mayor 23/11): sem porta fixa do Dolt; bd acha a porta viva por .beads/dolt-server.port -->
@@ -52,7 +54,7 @@
 		<key>PILOT_SUSPENDED_CREWS_OVERRIDE</key>
 		<string>batista-ps</string>
 		<key>PILOT_WA_MBP_ROUTE</key>
-		<string>shadow</string>
+		<string>on</string>
 		<key>PILOT_WA_NODE_EXEMPT</key>
 		<string>on</string>
 		<key>PILOT_WA_NODE_ROUTE</key>
