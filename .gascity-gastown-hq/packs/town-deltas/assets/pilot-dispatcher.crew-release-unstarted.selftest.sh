@@ -6,7 +6,8 @@
 #
 # Two parts, both hermetic (no live bd/gc/Dolt, safe on a live host):
 #   A. the "did it start?" index against REAL git repos built in a temp dir: branch / traco-bim branch / registered worktree / unregistered worktree dir /
-#      commit message → started; nothing → not started; a git that fails → "could not tell" (never "not started").
+#      commit message → started; nothing → not started; a git that fails, a repo git cannot open (rc 128 like a plain dir), zero repos read, the city-root
+#      repo missing from the read set, or a spent time budget → "could not tell" (never "not started"); plus the definition order in the real dispatcher.
 #   B. the pass itself, with the evidence index stubbed and bd/gc faked over a JSON state file: only the unstarted bead of a crew is released; eligibility
 #      labels; P0→P3 order and the per-sweep cap; the kill switch and the SKIP-ALL gates; every unreadable read lands in the inert state.
 #
@@ -38,10 +39,10 @@ need() {
     if [ -z "$(extract "$_f")" ]; then echo "FATAL: $_f() not found in $DISPATCHER" >&2; exit 2; fi
   done
 }
-need _pilot_crew_release_mode _pilot_crew_release_free_slots _pilot_crew_release_verdict _pilot_crew_release_index_drop _pilot_crew_release_index_build \
+need _pilot_crew_release_mode _pilot_crew_release_free_slots _pilot_crew_release_verdict _pilot_crew_release_index_drop _pilot_crew_release_tmo _pilot_crew_release_index_build \
      _pilot_crew_release_started _pilot_crew_release_one _pilot_crew_release_pass _pilot_owner_state _pilot_release_owner
 
-INDEX_FNS="$(extract _pilot_crew_release_index_drop; extract _pilot_crew_release_index_build; extract _pilot_crew_release_started)"
+INDEX_FNS="$(extract _pilot_crew_release_index_drop; extract _pilot_crew_release_tmo; extract _pilot_crew_release_index_build; extract _pilot_crew_release_started)"
 PASS_FNS="$(extract _pilot_crew_release_mode; extract _pilot_crew_release_verdict; extract _pilot_crew_release_index_drop; extract _pilot_crew_release_one; extract _pilot_crew_release_pass
             extract _pilot_owner_state; extract _pilot_release_owner)"
 
@@ -69,16 +70,20 @@ REPOS="$RIG
 $TRACO
 $NOTREPO
 $WORK/does-not-exist"
+BROKEN="$WORK/broken-repo"; mkrepo "$BROKEN"; GITQ -C "$BROKEN" branch "fix/wa-broke222-x"; echo garbage > "$BROKEN/.git/HEAD"   # a repo git cannot open: rev-parse exits 128, like a plain dir
 
-run_index() {   # run_index <git-fail: 0|1> <bead-id>...  → prints "<build rc> <id>:<rc>..."
-  local _gf="$1"; shift
+# run_index <git-fail: 0|1> <repos> <required repo> <seconds-preset|-> <deadline|0> <bead-id>...  → prints "<build rc> <id>:<rc>..."
+# (seconds-preset: SECONDS is set to it before the build, "-" = left alone; deadline is in $SECONDS terms, 0 = no deadline)
+run_index() {
+  local _gf="$1" _repos="$2" _req="$3" _sec="$4" _dl="$5"; shift 5
   cat > "$WORK/idx.sh" <<EOF
 set -uo pipefail
 warn() { echo "[WARN] \$*" >&2; }
 timeout() { shift; "\$@"; }
 git() { if [ "$_gf" = 1 ] && [ "\${1:-}" = -C ] && [ "\${3:-}" = for-each-ref ]; then return 128; fi; command git "\$@"; }
 $INDEX_FNS
-brc=0; _pilot_crew_release_index_build '$REPOS' '$TRACO_WT' || brc=\$?
+[ "$_sec" = "-" ] || SECONDS=$_sec
+brc=0; _pilot_crew_release_index_build '$_repos' '$TRACO_WT' '$_req' '$_dl' || brc=\$?
 out="\$brc"
 for id in $*; do rc=0; _pilot_crew_release_started "\$id" >/dev/null || rc=\$?; out="\$out \$id:\$rc"; done
 echo "\$out"
@@ -87,7 +92,7 @@ EOF
 }
 
 echo "Part A — evidence index (real git, temp repos)"
-OUT_A="$(run_index 0 wa-aaa111 wa-bbb222 wa-ccc333 wa-ddd444 wa-eee555 wa-fff666 wa-ggg777 wa-hhh888 wa-old999)"
+OUT_A="$(run_index 0 "$REPOS" "$RIG" - 0 wa-aaa111 wa-bbb222 wa-ccc333 wa-ddd444 wa-eee555 wa-fff666 wa-ggg777 wa-hhh888 wa-old999)"
 echo "    $OUT_A"
 chk() {   # chk <label> <id> <want-rc>
   case " $OUT_A " in *" $2:$3 "*) ok "$1" ;; *) bad "$1 (want $2:$3, got: $OUT_A)" ;; esac
@@ -103,9 +108,78 @@ chk "A7: a branch of wa-ggg7770 does not make wa-ggg777 started (id boundary)" w
 chk "A8: a branch of a CHILD (wa-hhh888.2) counts as started for the parent (when in doubt, keep)" wa-hhh888 0
 chk "A9: a commit older than the window is not read (PILOT_CREW_RELEASE_COMMIT_DAYS)" wa-old999 1
 
-OUT_A="$(run_index 1 wa-fff666 wa-aaa111)"
+OUT_A="$(run_index 1 "$REPOS" "$RIG" - 0 wa-fff666 wa-aaa111)"
 echo "    $OUT_A"
 case "$OUT_A" in "2 wa-fff666:2 wa-aaa111:2") ok "A10: git that fails reading refs → index rc 2 and EVERY bead reads 'could not tell' (rc 2), never 'not started'" ;; *) bad "A10: got '$OUT_A'" ;; esac
+
+
+# A11: the gate's finding (ga-5apvwd3 round 1) — rev-parse exits 128 for a repo git cannot OPEN too, so a repo WITH a .git entry that git does not open is
+# "could not tell", never "nothing there". The broken repo holds a branch for wa-broke222; the old code skipped it and read that bead as NOT started.
+OUT_A="$(run_index 0 "$RIG
+$BROKEN" "$RIG" - 0 wa-broke222 wa-fff666 wa-aaa111)"
+echo "    $OUT_A"
+case "$OUT_A" in "2 wa-broke222:2 wa-fff666:2 wa-aaa111:2") ok "A11: a repo with a .git entry that git cannot open (garbage .git/HEAD) → index rc 2 and EVERY bead 'could not tell', even those the good repos could answer" ;; *) bad "A11: got '$OUT_A' ($(cat "$WORK/idx.stderr"))" ;; esac
+grep -q 'could not open' "$WORK/idx.stderr" && ok "A11b: and the warn names the repo git could not open" || bad "A11b: stderr: $(cat "$WORK/idx.stderr")"
+
+# A12: an index built from zero readable repos is not an empty index, it is no index
+OUT_A="$(run_index 0 "$BROKEN" "$RIG" - 0 wa-fff666 wa-broke222)"
+case "$OUT_A" in "2 wa-fff666:2 wa-broke222:2") ok "A12: only a broken repo → rc 2, every bead 'could not tell'" ;; *) bad "A12: got '$OUT_A'" ;; esac
+OUT_A="$(run_index 0 "$NOTREPO
+$WORK/does-not-exist" "$RIG" - 0 wa-fff666 wa-aaa111)"
+case "$OUT_A" in "2 wa-fff666:2 wa-aaa111:2") ok "A13: only plain / missing paths (zero repos read) → rc 2, every bead 'could not tell' (not 'not started')" ;; *) bad "A13: got '$OUT_A'" ;; esac
+
+# A14: the city-root repo is where the HQ beads' branches live — a good index that never read it says nothing about them
+OUT_A="$(run_index 0 "$TRACO" "$RIG" - 0 wa-fff666 wa-bbb222)"
+case "$OUT_A" in "2 wa-fff666:2 wa-bbb222:2") ok "A14: the city-root repo was not among the repos read → rc 2 even though traco-bim read fine" ;; *) bad "A14: got '$OUT_A'" ;; esac
+OUT_A="$(run_index 0 "$RIG
+$TRACO" "" - 0 wa-fff666)"
+case "$OUT_A" in "2 wa-fff666:2") ok "A14b: no city-root repo given by the caller → rc 2 (inert), never an index nobody checked" ;; *) bad "A14b: got '$OUT_A'" ;; esac
+OUT_A="$(run_index 0 "$RIG/
+$TRACO" "$RIG" - 0 wa-fff666 wa-aaa111)"
+case "$OUT_A" in "0 wa-fff666:1 wa-aaa111:0") ok "A14c: a trailing slash on the repo path does not hide the city-root repo" ;; *) bad "A14c: got '$OUT_A'" ;; esac
+
+# A15: a plain dir that is NOT a repo stays skippable when the repos that matter were read (A0 again, with the broken one absent)
+OUT_A="$(run_index 0 "$RIG
+$NOTREPO
+$TRACO" "$RIG" - 0 wa-fff666 wa-aaa111 wa-bbb222)"
+case "$OUT_A" in "0 wa-fff666:1 wa-aaa111:0 wa-bbb222:0") ok "A15: a plain dir among good repos is skipped, the rest answer normally" ;; *) bad "A15: got '$OUT_A'" ;; esac
+
+# A16: PILOT_CREW_RELEASE_COMMIT_DAYS=0 would empty the commit window (every commit-only trace ignored) → treated as the default 60
+OUT_A="$(PILOT_CREW_RELEASE_COMMIT_DAYS=0 run_index 0 "$REPOS" "$RIG" - 0 wa-eee555 wa-old999)"
+case "$OUT_A" in "0 wa-eee555:0 wa-old999:1") ok "A16: COMMIT_DAYS=0 → the default window: a recent commit still counts, an old one still does not" ;; *) bad "A16: got '$OUT_A'" ;; esac
+OUT_A="$(PILOT_CREW_RELEASE_COMMIT_DAYS=abc run_index 0 "$REPOS" "$RIG" - 0 wa-eee555)"
+case "$OUT_A" in "0 wa-eee555:0") ok "A16b: COMMIT_DAYS=abc → the default window" ;; *) bad "A16b: got '$OUT_A'" ;; esac
+
+# A17: the pass's time budget also bounds reading the index — a deadline already passed → rc 2 (not a partial index), and a far one changes nothing
+OUT_A="$(run_index 0 "$REPOS" "$RIG" 50 10 wa-fff666 wa-aaa111)"
+case "$OUT_A" in "2 wa-fff666:2 wa-aaa111:2") ok "A17: the deadline passed before the first git call → index rc 2, every bead 'could not tell'" ;; *) bad "A17: got '$OUT_A'" ;; esac
+grep -q 'time budget' "$WORK/idx.stderr" && ok "A17b: and the warn says it was the time budget" || bad "A17b: stderr: $(cat "$WORK/idx.stderr")"
+OUT_A="$(run_index 0 "$REPOS" "$RIG" 0 600 wa-fff666 wa-aaa111)"
+case "$OUT_A" in "0 wa-fff666:1 wa-aaa111:0") ok "A17c: a deadline 600 s away → read as usual" ;; *) bad "A17c: got '$OUT_A'" ;; esac
+
+# A18: _pilot_crew_release_tmo — the default, capped by what is left of the deadline; a spent or garbage deadline = no timeout to give (rc 1)
+TMO_FN="$(extract _pilot_crew_release_tmo)"
+tmo() { bash -c "$TMO_FN"$'\n'"SECONDS=\$1; shift; _pilot_crew_release_tmo \"\$@\"; echo \" rc=\$?\"" _ "$@"; }
+[ "$(tmo 0 0 20)" = "20 rc=0" ]   && ok "A18a: no deadline (0) → the default timeout"                          || bad "A18a: '$(tmo 0 0 20)'"
+[ "$(tmo 0 100 20)" = "20 rc=0" ] && ok "A18b: deadline far away → the default timeout"                        || bad "A18b: '$(tmo 0 100 20)'"
+R18="$(tmo 995 1000 20)"   # ~5 s left of the deadline (a loaded host may tick the clock once or twice before the call): capped to what is left, never above it
+case "$R18" in [1-5]" rc=0") ok "A18c: deadline closer than the default → what is left of it ($R18)" ;; *) bad "A18c: '$R18'" ;; esac
+[ "$(tmo 9 5 20)" = " rc=1" ]     && ok "A18d: deadline already passed → rc 1, no timeout printed"             || bad "A18d: '$(tmo 9 5 20)'"
+[ "$(tmo 0 abc 20)" = " rc=1" ]   && ok "A18e: a deadline that is not a number → rc 1 (not 'no limit')"        || bad "A18e: '$(tmo 0 abc 20)'"
+[ "$(tmo 0 5 '')" = " rc=1" ]     && ok "A18f: an empty default → rc 1"                                         || bad "A18f: '$(tmo 0 5 '')'"
+
+# A19: definition order in the REAL dispatcher (part B stubs most of it): everything the pass calls is defined above both of its call sites
+FIRST_CALL="$(grep -n '^ *_pilot_crew_release_pass "' "$DISPATCHER" | head -1 | cut -d: -f1)"
+LAST_CALL="$(grep -n '^ *_pilot_crew_release_pass "' "$DISPATCHER" | tail -1 | cut -d: -f1)"
+N_CALLS="$(grep -c '^ *_pilot_crew_release_pass "' "$DISPATCHER")"
+ORDER_BAD=""
+for _f in _pilot_crew_release_pass _pilot_crew_release_mode _pilot_crew_release_free_slots _pilot_crew_release_verdict _pilot_crew_release_index_drop _pilot_crew_release_tmo \
+          _pilot_crew_release_index_build _pilot_crew_release_started _pilot_crew_release_one _pilot_dispatch_should_stop _ns_extra_repos gc_json_or_unknown _pilot_order_pool \
+          _pilot_release_owner _pilot_owner_state; do
+  _ln="$(grep -n "^$_f() {" "$DISPATCHER" | head -1 | cut -d: -f1)"
+  { [ -n "$_ln" ] && [ -n "$FIRST_CALL" ] && [ "$_ln" -lt "$FIRST_CALL" ]; } || ORDER_BAD="$ORDER_BAD $_f(def=${_ln:-none},first-call=${FIRST_CALL:-none})"
+done
+if [ "$N_CALLS" -eq 2 ] && [ -z "$ORDER_BAD" ]; then ok "A19: the pass is called at 2 sites (lines $FIRST_CALL, $LAST_CALL) and every function it uses is defined above the first"; else bad "A19: calls=$N_CALLS late/missing:$ORDER_BAD"; fi
 
 # ════════════════════════════════════════════════════════════════════════════
 # PART B — the pass (evidence stubbed, bd/gc faked over a JSON state file)
@@ -143,7 +217,10 @@ gc_json_or_unknown() { [ -e "$WORK/riglist.fail" ] && return 1; cat "$WORK/rigli
 gc() { echo "gc \$*" >> "$WORK/gc.log"; [ -e "$WORK/nudge.fail" ] && return 1; return 0; }
 # the work order's contract only: priority first, then age, then id
 _pilot_order_pool() { printf '%s' "\$1" | jq -c 'sort_by(.priority, .created_at, .id)'; }
-_pilot_crew_release_index_build() { [ -z "\${PCR_BURN:-}" ] || SECONDS=\$((SECONDS + 500)); return \${PCR_IDX_RC:-0}; }
+_pilot_crew_release_index_build() {
+  { printf 'REPOS<<%s>>\n' "\$1"; printf 'WT<<%s>>\n' "\$2"; printf 'REQ=%s\n' "\$3"; printf 'DL=%s\n' "\$4"; } > "$WORK/idx.args"
+  [ -z "\${PCR_BURN:-}" ] || SECONDS=\$((SECONDS + 500)); return \${PCR_IDX_RC:-0}
+}
 _pilot_crew_release_started() {
   if grep -qxF "\$1" "$WORK/unknown.list"; then return 2; fi
   if grep -qxF "\$1" "$WORK/started.list"; then printf 'branch fix/%s-x' "\$1"; return 0; fi
@@ -221,19 +298,28 @@ if survived && [ "$(asg wa-new3)" = batista-wa ] && ! grep -qE '^bd -C [^ ]+ (up
 
 # ── B4: labels that keep a bead out
 reset_state
-for L in blocked blocked-on:wa-x waiting-on:henrique exec:manual on-device next-action:athos gate:reviewing delivery:pending pilot:refused-reason:traco-bim-out-of-scope story:in-flight story:epic-split pilot:dispatched; do
+for L in blocked blocked-on:wa-x waiting-on:henrique exec:manual on-device next-action:athos gate:reviewing delivery:pending pilot:refused-reason:traco-bim-out-of-scope story:in-flight story:epic-split pilot:dispatched \
+         depends-on:wa-other next-action:mayor next-action:oracle needs-human story:needs-human story:needs-approval story:needs-device needs:engine-window ctx:thin no-auto-dispatch pilot:held pilot:held-until:9999999999; do
   add_bead "wa-x-${L//[:]/_}" 1 batista-wa "story:approved,$L"
 done
 add_bead wa-epic1 1 batista-wa "story:approved" wa feature epic
 add_bead wa-inprog 1 batista-wa "story:approved" wa in_progress
 add_bead wa-p4 4 batista-wa "story:approved"
+add_bead wa-epict 1 batista-wa "story:approved"
+jq '[.[] | if .id == "wa-epict" then .title = "EPIC: tudo" else . end]' "$WORK/state.json" > "$WORK/state.tmp" && mv "$WORK/state.tmp" "$WORK/state.json"
 add_bead wa-clean 2 batista-wa "story:approved"
+add_bead wa-ctl-fix 2 batista-wa "story:approved,next-action:corrige-gate"
+add_bead wa-ctl-build 2 batista-wa "story:approved,next-action:batista-constroi"
+add_bead wa-ctl-hc 2 batista-wa "story:approved,pilot:held-count:oracle:2"
 run_pass 40
 EXCL_BAD=""
-for id in $(jq -r '.[]|select(.id|test("^wa-x-|^wa-epic1|^wa-inprog|^wa-p4"))|.id' "$WORK/state.json"); do
+for id in $(jq -r '.[]|select(.id|test("^wa-x-|^wa-epic1|^wa-epict|^wa-inprog|^wa-p4"))|.id' "$WORK/state.json"); do
   [ "$(asg "$id")" = batista-wa ] && ! wrote_to "$id" || EXCL_BAD="$EXCL_BAD $id"
 done
 if survived && [ -z "$EXCL_BAD" ] && [ -z "$(asg wa-clean)" ]; then ok "B4: blocked/blocked-on/waiting-on/exec:manual/on-device/next-action:athos/gate:*/delivery:*/pilot:refused-reason/in-flight/dispatched/epic/in_progress/P4 → untouched; the clean control is released"; else bad "B4: touched:$EXCL_BAD clean='$(asg wa-clean)'"; fi
+# B4b: "released" has to mean "the Pilot will dispatch it" (gate round 1, non-blocking finding): the Pilot's own vetoes keep a bead with its crew too, and the
+# Pilot's pass-through suffixes (next-action:*-constroi / corrige-gate / corrige) and the pilot:held-count counter do not
+if survived && [ -z "$(asg wa-ctl-fix)" ] && [ -z "$(asg wa-ctl-build)" ] && [ -z "$(asg wa-ctl-hc)" ]; then ok "B4b: next-action:corrige-gate / next-action:<x>-constroi / pilot:held-count:* do NOT veto (the Pilot dispatches them), the other next-action:*, depends-on:, needs-human*, story:needs-*, needs:engine-window, ctx:thin, no-auto-dispatch, pilot:held[-until:], an EPIC title all do"; else bad "B4b: fix='$(asg wa-ctl-fix)' build='$(asg wa-ctl-build)' hc='$(asg wa-ctl-hc)'"; fi
 
 # ── B5: order P0→P3 and the cap = free slots
 reset_state
@@ -332,6 +418,18 @@ reset_state
 add_bead wa-fast 1 batista-wa "story:approved"
 run_pass 3 PILOT_CREW_RELEASE_MAX_SECS=60
 if survived && [ -z "$(asg wa-fast)" ]; then ok "B14c: inside the budget → released as usual"; else bad "B14c: asg='$(asg wa-fast)'"; fi
+
+# ── B15: what the pass hands the index build (part A tests the build; this tests the CALL): the city-root repo is required and listed first, and the pass's
+# time budget becomes the build's deadline (an absolute $SECONDS value; 0 when the budget is off)
+reset_state
+add_bead wa-arg1 1 batista-wa "story:approved"
+run_pass 3 PILOT_CREW_RELEASE_MAX_SECS=60
+DL="$(sed -n 's/^DL=//p' "$WORK/idx.args")"
+if survived && [ "$(sed -n 's/^REQ=//p' "$WORK/idx.args")" = "$WORK" ] && [ "$(sed -n '1,2p' "$WORK/idx.args" | sed -n 's/^REPOS<<//p')" = "$WORK" ]; then ok "B15a: the city-root repo (dirname GC_CITY) is passed as the required repo and is the first one listed"; else bad "B15a: $(cat "$WORK/idx.args")"; fi
+case "$DL" in ''|*[!0-9]*) bad "B15b: deadline '$DL' is not a number" ;; *) if [ "$DL" -ge 60 ] && [ "$DL" -le 300 ]; then ok "B15b: budget 60 s → the build gets an absolute deadline (t0+60 = $DL)"; else bad "B15b: deadline $DL"; fi ;; esac
+reset_state; add_bead wa-arg2 1 batista-wa "story:approved"; rm -f "$WORK/idx.args"   # the first run released wa-arg1: a pass with nothing crew-held never builds the index
+run_pass 3 PILOT_CREW_RELEASE_MAX_SECS=0
+[ "$(sed -n 's/^DL=//p' "$WORK/idx.args")" = "0" ] && ok "B15c: budget 0 (off) → deadline 0 (none)" || bad "B15c: $(cat "$WORK/idx.args")"
 
 # ── B13: the free-slot arithmetic (sweep-end call site): slots − dispatched, and 0 whenever demand is waiting or a number is not a number
 FREE_FN="$(extract _pilot_crew_release_free_slots)"

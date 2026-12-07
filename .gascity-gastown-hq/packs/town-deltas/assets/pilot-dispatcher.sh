@@ -13373,10 +13373,20 @@ _pilot_crew_release_verdict() {
       elif ((($b.labels // []) | index("story:approved")) == null) then "not-approved"
       else
         ($b.labels // []) as $l
-        | ([ "blocked", "waiting-on", "exec:manual", "on-device", "next-action:athos", "gate", "delivery", "pilot:refused-reason",
+        # "soltada" tem de querer dizer "o Pilot despacha": os vetos do Pilot (_filter_candidates / _filter_label_vetoes) entram aqui também, senão a bead
+        # perde o dono, ganha comentário e aviso, e nenhum worker a pega (e ainda gasta uma vaga do teto da rodada). Um veto a mais só deixa a bead com a crew.
+        | ([ "blocked", "waiting-on", "depends-on", "exec:manual", "on-device", "needs-human", "story:needs-human", "story:needs-approval", "story:needs-device",
+             "needs:engine-window", "ctx:thin", "no-auto-dispatch", "gate", "delivery", "pilot:refused-reason",
              "story:in-flight", "story:epic-split", "pilot:dispatched", "pilot:dispatching" ]
            | map(select(. as $p | $l | hit($p))) | .[0] // "") as $why
+        # next-action:<qualquer um> veta, menos os sufixos de construção/conserto que o próprio Pilot deixa passar; pilot:held só exato / pilot:held-until:<n>
+        # (pilot:held-count:<slug>:<n> é outro prefixo, igual ao Pilot)
+        | (if ($l | any(.[]; startswith("next-action:") and (test("(constroi|corrige-gate|corrige)$") | not))) then "next-action"
+           elif ($l | any(.[]; . == "pilot:held" or startswith("pilot:held-until:"))) then "pilot:held"
+           else "" end) as $why2
         | if $why != "" then "label:" + $why
+          elif $why2 != "" then "label:" + $why2
+          elif (($b.title // "") | test("^(EPIC|ÉPICO)[:\\s]"; "i")) then "epic-title"
           elif ($b | pri) > 3 then "priority"
           else "ok" end
       end' 2>/dev/null) || _v=""
@@ -13396,32 +13406,55 @@ _pilot_crew_release_index_drop() {
   _PCR_INDEX_OK=0
 }
 
-# _pilot_crew_release_index_build <repos, um por linha> <diretórios de worktree, um por linha> — monta UMA vez por passada o que existe nos repos, para que
-# cada bead custe só um grep: refs (branches locais e remotas), worktrees (caminho e branch) + nomes de diretório em <diretórios de worktree>, e as mensagens
-# de commit dos últimos PILOT_CREW_RELEASE_COMMIT_DAYS dias (60; `git log --all`, ~4 s no maior repo). rc 0 = índice pronto; rc 2 = NÃO SEI (sem git, ou
-# um repo que git abre mas não lê / estourou o prazo): nada é solto com um índice assim.
-# vazio: diretório ausente, ou diretório que não é repo git (rev-parse sai 128) → nada lá, pula; falhou/ilegível: qualquer outra saída de git → rc 2.
+# _pilot_crew_release_tmo <prazo, em $SECONDS; 0 = sem prazo> <timeout padrão> — imprime o timeout de UMA chamada de git: o padrão, ou o que sobra do prazo se for
+# menor (mínimo 1 s). rc 1 = o prazo acabou, ou um dos dois não é número: quem chama trata como "não sei", nunca como "vazio".
+_pilot_crew_release_tmo() {
+  local _dl="${1:-}" _def="${2:-}" _rem
+  case "$_dl" in ''|*[!0-9]*) return 1 ;; esac
+  case "$_def" in ''|*[!0-9]*) return 1 ;; esac
+  if [ "$_dl" -eq 0 ]; then printf '%s' "$_def"; return 0; fi
+  _rem=$(( _dl - SECONDS ))
+  [ "$_rem" -gt 0 ] || return 1
+  [ "$_rem" -ge "$_def" ] || _def="$_rem"
+  printf '%s' "$_def"
+}
+
+# _pilot_crew_release_index_build <repos, um por linha> <diretórios de worktree, um por linha> <repo da raiz da cidade> [<prazo em $SECONDS; 0/ausente = sem prazo>]
+# — monta UMA vez por passada o que existe nos repos, para que cada bead custe só um grep: refs (branches locais e remotas), worktrees (caminho e branch) +
+# nomes de diretório em <diretórios de worktree>, e as mensagens de commit dos últimos PILOT_CREW_RELEASE_COMMIT_DAYS dias (60; 0 ou não-número = 60;
+# `git log --all`, ~4 s no maior repo). rc 0 = índice pronto; rc 2 = NÃO SEI: sem git, um repo que git não abre / não lê / estourou o prazo, o repo da raiz da
+# cidade (onde moram as branches das beads do HQ) que não entrou no índice, ou o prazo da passada que acabou: nada é solto com um índice assim.
+# vazio: o caminho não existe ou não tem entrada `.git` (não é a raiz de um repo: um repo de cima só é lido se ele mesmo estiver na lista, e o da raiz da cidade é
+#   EXIGIDO no fim) → nada a ler neste caminho, pula; falhou/ilegível: tem `.git` e o git não o abre (rev-parse sai 128 TAMBÉM para .git/HEAD corrompido, gitdir quebrado e "dubious
+#   ownership": o 128 sozinho NÃO é "não é repo") ou qualquer chamada seguinte falha → rc 2. Um índice sem nenhum repo lido não é um índice vazio, é um
+#   índice que não existe: sem a raiz da cidade lida, rc 2.
 _pilot_crew_release_index_build() {
-  local _repos="${1:-}" _wtdirs="${2:-}" _repo _d _out _rc _days
+  local _repos="${1:-}" _wtdirs="${2:-}" _req="${3:-}" _dl="${4:-0}" _repo _d _out _rc _days _tm _req_read=0
   _pilot_crew_release_index_drop
   _days="${PILOT_CREW_RELEASE_COMMIT_DAYS:-60}"; case "$_days" in ''|*[!0-9]*) _days=60 ;; esac
+  [ "$_days" -gt 0 ] || _days=60   # 0 dias = a janela de commits vazia = todo commit ignorado: "não achei" que não vale nada
   if ! command -v git >/dev/null 2>&1; then warn "ga-5apvwd3: crew-release — no git on this host; cannot tell whether a bead started, releasing nothing"; return 2; fi
   _PCR_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pilot-crew-release.XXXXXX" 2>/dev/null) || { _PCR_DIR=""; warn "ga-5apvwd3: crew-release — could not create the evidence directory, releasing nothing"; return 2; }
   : > "$_PCR_DIR/refs"; : > "$_PCR_DIR/wts"; : > "$_PCR_DIR/msgs"
   while IFS= read -r _repo; do
-    [ -n "$_repo" ] && [ -d "$_repo" ] || continue
-    _rc=0; timeout 20 git -C "$_repo" rev-parse --git-dir >/dev/null 2>&1 || _rc=$?
-    [ "$_rc" -ne 128 ] || continue
-    if [ "$_rc" -ne 0 ]; then warn "ga-5apvwd3: crew-release — git could not open $_repo (rc=$_rc); cannot tell whether a bead started, releasing nothing"; _pilot_crew_release_index_drop; return 2; fi
-    _rc=0; _out=$(timeout 30 git -C "$_repo" for-each-ref --format='%(refname)' refs/heads refs/remotes 2>/dev/null) || _rc=$?
+    [ -n "$_repo" ] || continue
+    if [ ! -d "$_repo" ] || [ ! -e "$_repo/.git" ]; then continue; fi
+    _tm=$(_pilot_crew_release_tmo "$_dl" 20) || { warn "ga-5apvwd3: crew-release — the time budget ran out while reading the evidence (before $_repo); releasing nothing"; _pilot_crew_release_index_drop; return 2; }
+    _rc=0; timeout "$_tm" git -C "$_repo" rev-parse --git-dir >/dev/null 2>&1 || _rc=$?
+    if [ "$_rc" -ne 0 ]; then warn "ga-5apvwd3: crew-release — git could not open $_repo although it has a .git entry (rc=$_rc: corrupt, dubious ownership or too slow); cannot tell whether a bead started, releasing nothing"; _pilot_crew_release_index_drop; return 2; fi
+    _tm=$(_pilot_crew_release_tmo "$_dl" 30) || { warn "ga-5apvwd3: crew-release — the time budget ran out while reading the evidence (refs of $_repo); releasing nothing"; _pilot_crew_release_index_drop; return 2; }
+    _rc=0; _out=$(timeout "$_tm" git -C "$_repo" for-each-ref --format='%(refname)' refs/heads refs/remotes 2>/dev/null) || _rc=$?
     if [ "$_rc" -ne 0 ]; then warn "ga-5apvwd3: crew-release — could not list the refs of $_repo (rc=$_rc); releasing nothing"; _pilot_crew_release_index_drop; return 2; fi
     printf '%s\n' "$_out" >> "$_PCR_DIR/refs"
-    _rc=0; _out=$(timeout 30 git -C "$_repo" worktree list --porcelain 2>/dev/null) || _rc=$?
+    _tm=$(_pilot_crew_release_tmo "$_dl" 30) || { warn "ga-5apvwd3: crew-release — the time budget ran out while reading the evidence (worktrees of $_repo); releasing nothing"; _pilot_crew_release_index_drop; return 2; }
+    _rc=0; _out=$(timeout "$_tm" git -C "$_repo" worktree list --porcelain 2>/dev/null) || _rc=$?
     if [ "$_rc" -ne 0 ]; then warn "ga-5apvwd3: crew-release — could not list the worktrees of $_repo (rc=$_rc); releasing nothing"; _pilot_crew_release_index_drop; return 2; fi
     printf '%s\n' "$_out" | awk '/^(worktree|branch) /{ print substr($0, index($0, " ") + 1) }' >> "$_PCR_DIR/wts"
-    _rc=0; _out=$(timeout 90 git -C "$_repo" log --all --since="${_days}.days" --format='%s%n%b' 2>/dev/null) || _rc=$?
+    _tm=$(_pilot_crew_release_tmo "$_dl" 90) || { warn "ga-5apvwd3: crew-release — the time budget ran out while reading the evidence (commits of $_repo); releasing nothing"; _pilot_crew_release_index_drop; return 2; }
+    _rc=0; _out=$(timeout "$_tm" git -C "$_repo" log --all --since="${_days}.days" --format='%s%n%b' 2>/dev/null) || _rc=$?
     if [ "$_rc" -ne 0 ]; then warn "ga-5apvwd3: crew-release — could not read the commit messages of $_repo (rc=$_rc); releasing nothing"; _pilot_crew_release_index_drop; return 2; fi
     printf '%s\n' "$_out" >> "$_PCR_DIR/msgs"
+    if [ -n "$_req" ] && [ "${_repo%/}" = "${_req%/}" ]; then _req_read=1; fi
   done <<< "$_repos"
   while IFS= read -r _d; do
     [ -n "$_d" ] && [ -d "$_d" ] || continue
@@ -13429,6 +13462,10 @@ _pilot_crew_release_index_build() {
     if [ "$_rc" -ne 0 ]; then warn "ga-5apvwd3: crew-release — could not list $_d (rc=$_rc); releasing nothing"; _pilot_crew_release_index_drop; return 2; fi
     printf '%s\n' "$_out" >> "$_PCR_DIR/wts"
   done <<< "$_wtdirs"
+  if [ "$_req_read" -ne 1 ]; then
+    warn "ga-5apvwd3: crew-release — the city-root repo (${_req:-none given}) was not among the repos read; an index without it says nothing about the HQ beads, releasing nothing"
+    _pilot_crew_release_index_drop; return 2
+  fi
   _PCR_INDEX_OK=1
   return 0
 }
@@ -13491,7 +13528,7 @@ _pilot_crew_release_one() {
 # _pilot_crew_release_free_slots). Sem vaga, desligada, ou com qualquer dos portões SKIP-ALL da passada de dog-lend → não faz nada.
 _pilot_crew_release_pass() {
   local _free="${1:-0}" _mode _cap _mx _rj="" _stores _store _list _rows _elig _all="[]" _ordered _row _id _db _asg _ev _rc _v
-  local _seen=0 _started=0 _unknown=0 _released=0 _failed=0 _unread=0 _repos _wtdirs _x _t0="$SECONDS" _bud _cut=""
+  local _seen=0 _started=0 _unknown=0 _released=0 _failed=0 _unread=0 _repos _wtdirs _x _t0="$SECONDS" _bud _cut="" _croot _dl
   _mode=$(_pilot_crew_release_mode)
   case "${PILOT_CREW_RELEASE:-}" in ''|on|1|shadow|off|0) ;; *) warn "crew-release: PILOT_CREW_RELEASE='${PILOT_CREW_RELEASE}' is not on/shadow/off — the pass stays OFF (only an explicit on/shadow, or nothing, turns it on)" ;; esac
   [ "$_mode" != "off" ] || return 0
@@ -13531,10 +13568,13 @@ _pilot_crew_release_pass() {
   [ "$_all" != "[]" ] || return 0
   if ! _ordered=$(_pilot_order_pool "$_all") || [ -z "$_ordered" ]; then warn "crew-release: could not order the crew-held beads (work-order unreadable) — releasing nothing this sweep"; return 0; fi
   # os repos onde o trabalho de uma bead pode estar: a raiz da cidade + cada rig + os que não são rig (traco-bim) e os worktrees deles (<repo>-wt)
-  _repos=$( { dirname "$GC_CITY"; printf '%s' "$_rj" | jq -r '.rigs[]?.path // empty' 2>/dev/null || true; _ns_extra_repos; } | awk 'NF && !seen[$0]++')
+  _croot=$(dirname "$GC_CITY")
+  _repos=$( { printf '%s\n' "$_croot"; printf '%s' "$_rj" | jq -r '.rigs[]?.path // empty' 2>/dev/null || true; _ns_extra_repos; } | awk 'NF && !seen[$0]++')
   _wtdirs=""
   while IFS= read -r _x; do [ -n "$_x" ] && _wtdirs="$_wtdirs${_x}-wt"$'\n'; done < <(_ns_extra_repos)
-  if ! _pilot_crew_release_index_build "$_repos" "$_wtdirs"; then
+  # o prazo da passada vale também para ler o índice (um `git log --all` num mini a load 100+ passa de minutos): estourou → "não sei", nada é solto
+  _dl=0; [ "$_bud" -le 0 ] || _dl=$(( _t0 + _bud ))
+  if ! _pilot_crew_release_index_build "$_repos" "$_wtdirs" "$_croot" "$_dl"; then
     warn "crew-release: the 'did it start?' evidence could not be read — releasing nothing this sweep (inert, retried next sweep)"
     return 0
   fi
