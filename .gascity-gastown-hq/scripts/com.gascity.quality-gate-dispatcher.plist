@@ -36,7 +36,7 @@
 		<key>GATE_FULL_SUITE_ADVISORY_RIGS</key>
 		<string>whatsapp_automation</string>
 		<key>GATE_PREADMIT_BUDGET_SECS</key>
-		<string>600</string>
+		<string>120</string>
 		<key>GATE_MAX_ADMITS_PER_SWEEP</key>
 		<string>6</string>
 		<key>GC_CITY_PATH</key>
