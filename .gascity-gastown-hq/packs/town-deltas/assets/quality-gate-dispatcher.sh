@@ -14234,6 +14234,192 @@ gate_phase_c_all_pending_closed() {
 }
 # SELFTEST-EXTRACT phase-c-closed-reviewer-classify-fn: END
 
+# SELFTEST-EXTRACT gate-remote-redeliver-fn: BEGIN
+# ga-ns4nq8a: a tarefa de revisão chega a um revisor REMOTO (mini 16 / Hetzner) UMA vez, como nudge `queue` que o hook UserPromptSubmit
+# (`gc nudge drain --inject`) esvazia no 1º prompt da sessão. O atalho do nó não devolve corpo de comentário (`bd comments` → rc 77), então a cópia durável
+# na verdict bead é ilegível para o revisor e o prompt dele manda «termine o turno, o nudge acorda a sessão». Se a sessão que consumiu o nudge morre no meio
+# (limite semanal, queda) o engine a reabre FRESCA (wake_mode=fresh): as reaberturas seguintes acham a fila VAZIA, terminam o turno e ficam ociosas. Nada mais
+# manda a tarefa, e a graça E13 vê a saída do boot como «pane ocupado» e espera o teto — a rodada fecha por TIMEOUT sem veredito (ga-203s76l, 07/12: 4 reinícios em 1 h).
+#
+# gate_phase_c_redeliver_task — por slot PENDENTE de revisor remoto, re-entrega a tarefa INTEIRA (lida da verdict bead) quando TODAS valem:
+#   · o slot é primário (não e5-extra), a verdict bead está aberta, a sessão é gate-reviewer-remote* e está no roster, `active`, não closed, ociosa há ≥ GATE_REDELIVER_IDLE_SECS (90)
+#   · a ENCARNAÇÃO viva acordou DEPOIS do último nudge entregue (metadata last_woke_at > last_nudge_delivered_at; nunca entregou = 0): esta incarnação nunca recebeu nada
+#   · a fila de nudges não tem a tarefa pendente nem em voo (o próximo prompt a esvazia; enviar empilharia uma cópia)
+#   · esta encarnação ainda não foi atendida: rótulo task-redelivered:<epoch do last_woke_at> na verdict bead, e há menos de GATE_REDELIVER_MAX (3) desses rótulos
+#   · a bead tem a tarefa embutida e COMPLETA (abre com o cabeçalho e termina com a última linha que o builder escreve)
+# O rótulo é gravado ANTES do envio (sem como gravar = não envia; envio recusado = desfaz o rótulo e a próxima varredura tenta). O envio é `gc session submit`
+# (o runtime acorda uma sessão ociosa; um nudge `queue` não acordaria, e é ele que já se perdeu). Falhou ≠ vazio: qualquer leitura ilegível (roster, bead, metadado,
+# fila) pula o slot com aviso, nunca adivinha. Desliga com GATE_REMOTE_REDELIVER=0 ou o arquivo $GC_CITY/.gc/gate-remote-redeliver.off. Sempre rc 0; o chamador usa `|| true`.
+# O caso «tarefa ainda PENDENTE numa sessão ociosa» (hook que falhou com rc 75 antes de o pump estar vivo) NÃO é tratado aqui: a fila esvazia no próximo prompt/acordar.
+gate_redeliver_iso_epoch() {
+  local _x="${1:-}" _t _e
+  case "$_x" in ''|0001-*) echo 0; return 0 ;; esac
+  _t="${_x%%Z*}"; _t="${_t%%.*}"   # só UTC com Z (o formato do gc); fração descartada; qualquer outro formato → 0 = ilegível
+  _e=$(date -j -u -f "%Y-%m-%dT%H:%M:%S" "$_t" "+%s" 2>/dev/null || date -u -d "$_x" +%s 2>/dev/null || echo 0)
+  case "$_e" in ''|*[!0-9]*) _e=0 ;; esac
+  echo "$_e"
+}
+
+gate_phase_c_redeliver_task() {
+  local _rd_idle="${GATE_REDELIVER_IDLE_SECS:-90}" _rd_max="${GATE_REDELIVER_MAX:-3}" _rd_now _rd_run="${GATE_RUN_ID:-?}"
+  local _rd_roster="" _rd_roster_done=0 _rd_j _rd_vb _rd_sid _rd_vbj _rd_st _rd_labels _rd_nlab _rd_row _rd_sbid _rd_state _rd_closed _rd_la _rd_la_e _rd_idle_for
+  local _rd_meta _rd_woke _rd_deliv _rd_woke_e _rd_deliv_e _rd_nq _rd_pc _rd_task _rd_last _rd_chars _rd_cj
+  case "${GATE_REMOTE_REDELIVER:-}" in 0) return 0 ;; esac
+  [ -e "${GC_CITY:-}/.gc/gate-remote-redeliver.off" ] && return 0
+  case "$_rd_idle" in ''|*[!0-9]*) warn "  Phase C: GATE_REDELIVER_IDLE_SECS='$_rd_idle' não é inteiro — usando 90"; _rd_idle=90 ;; esac
+  case "$_rd_max" in ''|*[!0-9]*) warn "  Phase C: GATE_REDELIVER_MAX='$_rd_max' não é inteiro — usando 3"; _rd_max=3 ;; esac
+  [ "${#VERDICT_BEAD_IDS[@]}" -gt 0 ] 2>/dev/null || return 0
+  _rd_now="${GATE_REDELIVER_NOW:-$(date +%s)}"
+  for _rd_j in "${!VERDICT_BEAD_IDS[@]}"; do
+    _rd_vb="${VERDICT_BEAD_IDS[$_rd_j]}"
+    _rd_sid="${SESSION_IDS[$_rd_j]:-}"
+    case "$_rd_sid" in gate-reviewer-remote-*) ;; *) continue ;; esac   # revisor local lê a tarefa da bead sozinho; '' e __UNKNOWN__ não nomeiam ninguém
+    # a verdict bead: aberta, primária, e os rótulos que contam re-entregas — falhou/ilegível ≠ vazio
+    if ! _rd_vbj=$(bd -C "$GC_CITY" show "$_rd_vb" --json 2>/dev/null); then
+      warn "  Phase C: gate-run $_rd_run: re-entrega (ga-ns4nq8a): verdict bead $_rd_vb ilegível nesta varredura (bd show falhou) — slot pulado."
+      continue
+    fi
+    _rd_st=$(printf '%s' "$_rd_vbj" | jq -r 'if type=="array" then .[0] else . end | .status // "open"' 2>/dev/null) || _rd_st=""
+    [ -n "$_rd_st" ] || { warn "  Phase C: gate-run $_rd_run: re-entrega: status de $_rd_vb ilegível — slot pulado."; continue; }
+    [ "$_rd_st" = "closed" ] && continue
+    _rd_labels=$(printf '%s' "$_rd_vbj" | jq -r 'if type=="array" then .[0] else . end | (.labels // []) | if type=="array" then ("L\n" + (map(tostring) | join("\n"))) else "X" end' 2>/dev/null) || _rd_labels=""
+    case "$_rd_labels" in
+      L*) ;;
+      *) warn "  Phase C: gate-run $_rd_run: re-entrega: rótulos de $_rd_vb ilegíveis (não são uma lista) — slot pulado."; continue ;;
+    esac
+    # (casamento por case, não por pipe com grep -q: o SIGPIPE de um grep que sai cedo derrubaria o pipeline sob pipefail)
+    case $'\n'"$_rd_labels"$'\n' in *$'\n'e5-extra$'\n'*) continue ;; esac   # o hook do E5 aposenta o extra
+    _rd_nlab=$(printf '%s\n' "$_rd_labels" | grep -c '^task-redelivered:' || true)
+    case "$_rd_nlab" in ''|*[!0-9]*) _rd_nlab=0 ;; esac
+    if [ "$_rd_nlab" -ge "$_rd_max" ]; then
+      log "  Phase C: gate-run $_rd_run: re-entrega: $_rd_vb já teve $_rd_nlab re-entregas (teto GATE_REDELIVER_MAX=$_rd_max) — não envia mais; a rodada segue para o timeout/re-fila."
+      continue
+    fi
+    # o roster (uma leitura por varredura, memoizada pela Fase C): a sessão do slot, viva, `active`, ociosa
+    if [ "$_rd_roster_done" = "0" ]; then
+      _rd_roster_done=1
+      if declare -F gate_phase_c_roster >/dev/null 2>&1; then
+        gate_phase_c_roster || true
+        _rd_roster="$_GPCR_OUT"
+      else
+        _rd_roster=$(gc_json_or_unknown gc --city "$GC_CITY" session list --json) || _rd_roster=""
+      fi
+      [ -n "$_rd_roster" ] || warn "  Phase C: gate-run $_rd_run: re-entrega: 'gc session list' ilegível nesta varredura — nenhum revisor remoto é tocado."
+    fi
+    [ -n "$_rd_roster" ] || continue
+    _rd_row=$(printf '%s' "$_rd_roster" | jq -c --arg n "$_rd_sid" '[ (if type=="array" then . else (.sessions // []) end)[]? | select(.session_name == $n) ] | sort_by(.closed == true) | .[0] // empty' 2>/dev/null) || _rd_row=""
+    if [ -z "$_rd_row" ]; then
+      log "  Phase C: gate-run $_rd_run: re-entrega: sessão $_rd_sid (verdict bead $_rd_vb) fora do roster — nada a re-entregar (a Fase C trata o revisor morto)."
+      continue
+    fi
+    _rd_sbid=$(printf '%s' "$_rd_row" | jq -r '.id // ""' 2>/dev/null) || _rd_sbid=""
+    _rd_state=$(printf '%s' "$_rd_row" | jq -r '.state // ""' 2>/dev/null) || _rd_state=""
+    _rd_closed=$(printf '%s' "$_rd_row" | jq -r '.closed // false' 2>/dev/null) || _rd_closed=""
+    _rd_la=$(printf '%s' "$_rd_row" | jq -r '.last_active // ""' 2>/dev/null) || _rd_la=""
+    if [ "$_rd_closed" = "true" ]; then
+      log "  Phase C: gate-run $_rd_run: re-entrega: sessão $_rd_sid está closed — nada a re-entregar (a Fase C trata o revisor morto)."
+      continue
+    fi
+    if [ -z "$_rd_sbid" ] || [ -z "$_rd_state" ] || [ "$_rd_closed" != "false" ]; then
+      warn "  Phase C: gate-run $_rd_run: re-entrega: a linha de $_rd_sid no roster está ilegível (id/state/closed) — slot pulado."
+      continue
+    fi
+    if [ "$_rd_state" != "active" ]; then
+      log "  Phase C: gate-run $_rd_run: re-entrega: sessão $_rd_sid está '$_rd_state' (não active) — o 1º prompt dela ainda esvazia a fila; nada a fazer."
+      continue
+    fi
+    _rd_la_e=$(gate_redeliver_iso_epoch "$_rd_la")
+    if [ "$_rd_la_e" -le 0 ]; then
+      warn "  Phase C: gate-run $_rd_run: re-entrega: last_active de $_rd_sid ilegível ('$_rd_la') — não sei há quanto tempo está ociosa; slot pulado."
+      continue
+    fi
+    _rd_idle_for=$(( _rd_now - _rd_la_e ))
+    if [ "$_rd_idle_for" -lt "$_rd_idle" ]; then
+      log "  Phase C: gate-run $_rd_run: re-entrega: sessão $_rd_sid ativa há ${_rd_idle_for}s (< ${_rd_idle}s ocioso) — ainda no turno; espera."
+      continue
+    fi
+    # a encarnação: acordou depois do último nudge entregue?
+    if ! _rd_meta=$(bd -C "$GC_CITY" show "$_rd_sbid" --json 2>/dev/null); then
+      warn "  Phase C: gate-run $_rd_run: re-entrega: bead da sessão $_rd_sbid ilegível (bd show falhou) — não sei se a encarnação recebeu a tarefa; slot pulado."
+      continue
+    fi
+    _rd_woke=$(printf '%s' "$_rd_meta" | jq -r 'if type=="array" then .[0] else . end | .metadata.last_woke_at // ""' 2>/dev/null) || _rd_woke=""
+    _rd_deliv=$(printf '%s' "$_rd_meta" | jq -r 'if type=="array" then .[0] else . end | .metadata.last_nudge_delivered_at // ""' 2>/dev/null) || _rd_deliv=""
+    _rd_woke_e=$(gate_redeliver_iso_epoch "$_rd_woke")
+    _rd_deliv_e=$(gate_redeliver_iso_epoch "$_rd_deliv")
+    if [ "$_rd_woke_e" -le 0 ]; then
+      warn "  Phase C: gate-run $_rd_run: re-entrega: last_woke_at de $_rd_sid ausente/ilegível ('$_rd_woke') — não sei se esta encarnação é nova; slot pulado."
+      continue
+    fi
+    if [ -n "$_rd_deliv" ] && [ "$_rd_deliv_e" -le 0 ]; then
+      warn "  Phase C: gate-run $_rd_run: re-entrega: last_nudge_delivered_at de $_rd_sid ilegível ('$_rd_deliv') — slot pulado."
+      continue
+    fi
+    if [ "$_rd_deliv_e" -ge "$_rd_woke_e" ]; then
+      log "  Phase C: gate-run $_rd_run: re-entrega: a encarnação de $_rd_sid (acordou $_rd_woke) já recebeu um nudge ($_rd_deliv) — a tarefa chegou; nada a re-entregar."
+      continue
+    fi
+    case $'\n'"$_rd_labels"$'\n' in
+      *$'\n'"task-redelivered:$_rd_woke_e"$'\n'*)
+      log "  Phase C: gate-run $_rd_run: re-entrega: esta encarnação de $_rd_sid (acordou $_rd_woke) já foi atendida (task-redelivered:$_rd_woke_e em $_rd_vb) — não repete."
+      continue ;;
+    esac
+    # a fila de nudges: a tarefa já está a caminho?
+    if ! _rd_nq=$(gc_json_or_unknown gc --city "$GC_CITY" nudge status "$_rd_sid" --json); then
+      warn "  Phase C: gate-run $_rd_run: re-entrega: 'gc nudge status $_rd_sid' ilegível — não sei se a tarefa está na fila; slot pulado."
+      continue
+    fi
+    _rd_pc=$(printf '%s' "$_rd_nq" | jq -r '[ ((.pending // []) | map(select((.message // "") | contains("QUALITY GATE REVIEW"))) | length), ((.in_flight // []) | map(select((.message // "") | contains("QUALITY GATE REVIEW"))) | length) ] | "\(.[0]) \(.[1])"' 2>/dev/null) || _rd_pc=""
+    case "$_rd_pc" in
+      [0-9]*" "[0-9]*) ;;
+      *) warn "  Phase C: gate-run $_rd_run: re-entrega: a fila de nudges de $_rd_sid veio em formato ilegível — slot pulado."; continue ;;
+    esac
+    if [ "${_rd_pc%% *}" != "0" ]; then
+      log "  Phase C: gate-run $_rd_run: re-entrega: a tarefa de $_rd_vb está pendente na fila de $_rd_sid (${_rd_pc%% *}) — o próximo prompt a esvazia; não empilha outra cópia."
+      continue
+    fi
+    if [ "${_rd_pc##* }" != "0" ]; then
+      log "  Phase C: gate-run $_rd_run: re-entrega: a tarefa de $_rd_vb está EM VOO (in-flight) para $_rd_sid (${_rd_pc##* }) — aguardando a confirmação; não empilha outra cópia."
+      continue
+    fi
+    # a tarefa: o comentário embutido na verdict bead, inteiro (aberto pelo cabeçalho, fechado pela última linha do builder)
+    if ! _rd_cj=$(bd -C "$GC_CITY" comments "$_rd_vb" --json 2>/dev/null); then
+      warn "  Phase C: gate-run $_rd_run: re-entrega: comentários de $_rd_vb ilegíveis (bd comments falhou) — sem tarefa para re-entregar; slot pulado."
+      continue
+    fi
+    _rd_task=$(printf '%s' "$_rd_cj" | jq -r '[ .[]? | (.text // .body // "") | select(startswith("QUALITY GATE REVIEW — You are reviewer ")) ] | first // ""' 2>/dev/null) || _rd_task=""
+    if [ -z "$_rd_task" ]; then
+      warn "  Phase C: gate-run $_rd_run: re-entrega: $_rd_vb não tem a tarefa embutida (nenhum comentário abre com «QUALITY GATE REVIEW — You are reviewer ») — não há o que re-entregar a $_rd_sid."
+      continue
+    fi
+    _rd_last=$(printf '%s\n' "$_rd_task" | awk 'NF{l=$0} END{print l}')
+    case "$_rd_last" in
+      "Run those commands and then exit your session."*) ;;
+      *)
+        warn "  Phase C: gate-run $_rd_run: re-entrega: a tarefa embutida em $_rd_vb está TRUNCADA/incompleta (última linha: '${_rd_last:0:60}', sem o comando de veredito até o fim) — não envia uma tarefa que o revisor não consegue entregar."
+        continue ;;
+    esac
+    case "$_rd_task" in
+      *"close \"$_rd_vb\""*) ;;
+      *) warn "  Phase C: gate-run $_rd_run: re-entrega: a tarefa embutida em $_rd_vb não traz o comando de veredito (close \"$_rd_vb\") — não envia."; continue ;;
+    esac
+    _rd_chars=${#_rd_task}
+    # trava ANTES do envio (uma re-entrega por encarnação); sem como gravar, não envia — a próxima varredura mandaria outra cópia
+    if ! bd -C "$GC_CITY" label add "$_rd_vb" "task-redelivered:$_rd_woke_e" -q >/dev/null 2>&1; then
+      warn "  Phase C: gate-run $_rd_run: re-entrega: não consegui gravar task-redelivered:$_rd_woke_e em $_rd_vb — não envia (sem a trava, cada varredura mandaria outra cópia)."
+      continue
+    fi
+    if ${GATE_NUDGE_TIMEOUT:-} gc --city "$GC_CITY" session submit "$_rd_sid" "$_rd_task" >/dev/null 2>&1; then
+      log "  Phase C: gate-run $_rd_run: re-entrega: tarefa de $_rd_vb ($_rd_chars chars) enviada a $_rd_sid — a encarnação acordou $_rd_woke e o último nudge entregue é ${_rd_deliv:-nenhum}; fila sem a tarefa; ociosa há ${_rd_idle_for}s (ga-ns4nq8a)."
+    else
+      bd -C "$GC_CITY" label remove "$_rd_vb" "task-redelivered:$_rd_woke_e" -q >/dev/null 2>&1 || true
+      warn "  Phase C: gate-run $_rd_run: re-entrega: 'gc session submit $_rd_sid' falhou — desfiz task-redelivered:$_rd_woke_e; a próxima varredura tenta de novo."
+    fi
+  done
+  return 0
+}
+# SELFTEST-EXTRACT gate-remote-redeliver-fn: END
+
 # extract <field-name> — parse a "<field-name>: value" line out of $DESC.
 # Hoisted (ga-eqjo) so Phase C can reuse it on a run bead's description the
 # same way Step 2 uses it on a marker's. ga-7zjs1: trailing `|| true` keeps a
@@ -14943,6 +15129,10 @@ if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ]; then
         if [ "$_e5_hook" = "1" ]; then gate_e5_phase_c_hook || true; fi
       fi
       # SELFTEST-EXTRACT e5-phase-c-hook-call: END
+
+      # ga-ns4nq8a: um revisor REMOTO que reiniciou depois de consumir o nudge `queue` nunca mais recebe a tarefa — re-entrega, ANTES da decisão abaixo,
+      # só enquanto faltar veredito. `|| true`: nada daqui derruba a varredura (o dispatcher roda sob set -e); desliga com GATE_REMOTE_REDELIVER=0.
+      if [ "$VERDICTS_RECEIVED" -lt "$REQUIRED_REVIEWERS" ]; then gate_phase_c_redeliver_task || true; fi
 
       # SELFTEST-EXTRACT phase-c-verdict-decision: BEGIN
       # ga-ufskhy E13: grace budget for THIS run, inside the decision block so the harnesses that
