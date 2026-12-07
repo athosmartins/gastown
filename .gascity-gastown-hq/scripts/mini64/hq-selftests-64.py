@@ -66,6 +66,10 @@ CACHE_NOME = "repo-cache.git"   # a cópia persistente do repositório (bare), e
 CACHE_SEMEAR_S = 3600     # a cópia inteira, UMA vez (a primeira, ou depois de apagada): 900 s era o prazo da cópia de TODA noite e estourou de madrugada (ga-svly3kb.2.5.1)
 CACHE_ATUALIZAR_S = 900   # o delta de cada noite: só o que mudou desde a anterior
 REF_PONTA = "refs/hq64/ponta"   # a ponta que a última rodada pediu; o fetch de cada noite a move e leva só o que falta
+PRIORIDADES = ("fundo", "nice")   # fundo = `taskpolicy -b` (o do 64); nice = `nice -n 10` (o do 16, ocioso à noite: usa todos os núcleos e cede aos outros; hq-selftests-16.py)
+NICE_PADRAO = "/usr/bin/nice"
+PULL_TENTATIVAS = 3       # o `git fetch origin main` da noite: lock disputada ou rede que pisca passa na 2ª ou 3ª (07/12: pull=falhou sem dizer por quê, ga-8om9rue)
+PULL_ESPERA_S = 10        # a espera antes da 2ª tentativa; antes da 3ª, o dobro
 
 
 def perfil(scratch, home=""):
@@ -128,6 +132,11 @@ class Config:
         self.sandbox_exec = env.get("HQ64_SANDBOX_EXEC") or SANDBOX_EXEC_PADRAO
         self.taskpolicy = env.get("HQ64_TASKPOLICY") or TASKPOLICY_PADRAO
         self.home = env.get("HOME", "")
+        self.host = env.get("HQ64_HOST") or HOST   # o nome que o resumo e o histórico levam: mini64 aqui; mini16 quando o orquestrador (hq-selftests-16.py) roda o motor lá
+        self.prio = env.get("HQ64_PRIORIDADE") or "fundo"
+        self.nice = env.get("HQ64_NICE") or NICE_PADRAO
+        self.pull_espera_s = PULL_ESPERA_S
+        self.extra_fixo = {}   # campos que entram em TODO resumo depois de postos (o diagnóstico do fetch)
         self.run_id = env.get("HQ64_RUN_ID") or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-%d" % os.getpid()   # HQ64_RUN_ID: só o selftest (id previsível para forçar uma falha dentro da pasta da rodada)
         self.t0 = time.time()
         self.args = args
@@ -149,6 +158,11 @@ class Config:
         self.amostra_s = numero_positivo("HQ64_AMOSTRA_S", env.get("HQ64_AMOSTRA_S"), AMOSTRA_S)
         self.graca_s = numero_positivo("HQ64_GRACA_S", env.get("HQ64_GRACA_S"), GRACA_VAZAMENTO_S)
         self.fsize_mb = inteiro_positivo("HQ64_FSIZE_MB", env.get("HQ64_FSIZE_MB"), FSIZE_MB)
+        self.pull_espera_s = numero_positivo("HQ64_PULL_ESPERA_S", env.get("HQ64_PULL_ESPERA_S"), PULL_ESPERA_S)
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,19}", self.host):
+            raise ValueError("HQ64_HOST=%r não é um nome curto (a-z, 0-9 e hífen)" % self.host)
+        if self.prio not in PRIORIDADES:
+            raise ValueError("HQ64_PRIORIDADE=%r não é fundo nem nice" % self.prio)
 
 
 def _pedido_de_parar(signum, frame):
@@ -182,14 +196,15 @@ def tentar(fn, *args):
 
 
 def montar_resumo(cfg, resultado, extra):
-    d = {"result": resultado, "host": HOST, "sandbox": "seatbelt", "round": cfg.run_id}
+    d = {"result": resultado, "host": cfg.host, "sandbox": "seatbelt", "round": cfg.run_id}
+    d.update(cfg.extra_fixo)
     d.update(extra)
     return d
 
 
 def registrar(cfg, resumo, rc):
     """Acrescenta UMA linha a results.jsonl no formato das linhas do nó (ts, item, run, secs, rc, summary). Devolve True/False; False = o histórico não gravou."""
-    linha = json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "item": "hq-selftests", "host": HOST, "run": cfg.run_id,
+    linha = json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "item": "hq-selftests", "host": cfg.host, "run": cfg.run_id,
                         "secs": int(time.time() - cfg.t0), "rc": rc, "summary": resumo}) + "\n"
     try:
         fd = os.open(os.path.join(cfg.state, "results.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
@@ -384,6 +399,21 @@ def git(cfg, argv, cwd=None, timeout=300, env_extra=None):
     except OSError as e:
         return 127, "", "git não executa: %s" % e
     return r.returncode, r.stdout, r.stderr
+
+
+def puxar(cfg, repo):
+    """`git fetch origin main` em `repo`, até PULL_TENTATIVAS vezes. Devolve (rc, erro, tentativas); rc e erro são os da ÚLTIMA tentativa (rc 0 = trouxe ou já tinha).
+
+    Tentar de novo é para o que passa sozinho (a lock de uma ref disputada com outro git, a rede que pisca); o 127 (git que não executa) não melhora com a espera. Falhar NÃO para a rodada
+    (código velho não é código errado), mas o motivo vai no resumo (pull_rc, pull_erro): em 07/12 o resumo só dizia «falhou» e a causa ficava no .err."""
+    rc, err, n = 1, "", 0
+    for n in range(1, PULL_TENTATIVAS + 1):
+        # vazio → n/a (o git sempre responde com um rc); falhou (rc ≠ 0: rede, lock, credencial; 124 = prazo) → espera e tenta de novo, e o rc/erro da última sobem para o resumo; 127 → desiste na hora
+        rc, _, err = git(cfg, ["-C", repo, "fetch", "--quiet", "origin", "main"], timeout=300, env_extra={"GIT_TERMINAL_PROMPT": "0"})
+        if rc in (0, 127) or n == PULL_TENTATIVAS:
+            break
+        time.sleep(cfg.pull_espera_s * n)
+    return rc, re.sub(r"://[^/@\s]*@", "://***@", err.strip()), n   # a mensagem sobe para o resumo, o histórico e o mail: nenhuma credencial embutida numa URL vai junto
 
 
 def achar_repo(cfg):
@@ -680,8 +710,15 @@ class Tarefa:
         self.matar = False     # a rodada parou (sinal ou disco): o grupo inteiro vai junto e isso não é vazamento
 
 
+def prefixo_prio(cfg):
+    """O comando que põe um selftest em baixa prioridade. fundo: `taskpolicy -b`, o do 64 (com o 64 a ~60% de CPU de madrugada a rodada fez ~245 de ~700 em 5 h, com 4 jobs e com 10: a vazão não
+    sobe com o paralelismo, o que é compatível com o fundo ficar restrito aos núcleos de eficiência; hipótese, não medida). nice: `nice -n 10`, o do 16 (ocioso à noite): usa todos os núcleos
+    e cede quando outra coisa pede. Um ou outro, nunca os dois."""
+    return [cfg.taskpolicy, "-b"] if cfg.prio == "fundo" else [cfg.nice, "-n", "10"]
+
+
 def iniciar(cfg, rod, rel):
-    """Dispara UM selftest: sob taskpolicy -b (baixa prioridade), ambiente limpo e o perfil do Seatbelt, no grupo de processos próprio. None = não consegui disparar."""
+    """Dispara UM selftest: sob a baixa prioridade da rodada (prefixo_prio), ambiente limpo e o perfil do Seatbelt, no grupo de processos próprio. None = não consegui disparar."""
     rod.slot += 1
     t = Tarefa(rel, rod.slot)
     tmpdir = os.path.join(rod.tmp, str(t.slot))
@@ -691,7 +728,7 @@ def iniciar(cfg, rod, rel):
         if falha and falha in rel:
             raise OSError(errno.EAGAIN, "disparo recusado (simulado pelo selftest)")
         os.makedirs(tmpdir)
-        cmd = [cfg.taskpolicy, "-b", ENV_BIN, "-i"] + ambiente_do_selftest(rod, tmpdir) + [cfg.sandbox_exec, "-p", rod.profile, rod.bash, rel]
+        cmd = prefixo_prio(cfg) + [ENV_BIN, "-i"] + ambiente_do_selftest(rod, tmpdir) + [cfg.sandbox_exec, "-p", rod.profile, rod.bash, rel]
         t.log = os.path.join(rod.out, "%s.%d.log" % (nome, t.slot))
         with open(t.log, "wb") as log:
             t.popen = subprocess.Popen(cmd, cwd=rod.tree, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
@@ -706,14 +743,14 @@ def iniciar(cfg, rod, rel):
 
 
 def prefixo_roda(cfg, rod):
-    """A sonda do prefixo INTEIRO: taskpolicy -b, env -i, sandbox-exec com o perfil desta rodada e o bash dos selftests executam um `exit 0`? Devolve (True, "") ou (False, motivo).
+    """A sonda do prefixo INTEIRO: a baixa prioridade, env -i, sandbox-exec com o perfil desta rodada e o bash dos selftests executam um `exit 0`? Devolve (True, "") ou (False, motivo).
 
     A sonda do sandbox prova que o perfil prende; esta prova que o COMANDO de cada selftest roda. Sem ela, um prefixo quebrado (um taskpolicy que recusa o -b sob o launchd, um perfil que o
     sandbox-exec não aceita) faria os ~660 selftests saírem todos com o mesmo rc, e a rodada seria registrada como completa com 660 vermelhos."""
     tmpdir = os.path.join(rod.tmp, "sonda")
     try:
         os.makedirs(tmpdir)
-        cmd = [cfg.taskpolicy, "-b", ENV_BIN, "-i"] + ambiente_do_selftest(rod, tmpdir) + [cfg.sandbox_exec, "-p", rod.profile, rod.bash, "-c", "exit 0"]
+        cmd = prefixo_prio(cfg) + [ENV_BIN, "-i"] + ambiente_do_selftest(rod, tmpdir) + [cfg.sandbox_exec, "-p", rod.profile, rod.bash, "-c", "exit 0"]
         r = subprocess.run(cmd, cwd=rod.tree, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
     except (OSError, subprocess.SubprocessError) as e:
         return False, "sonda-do-prefixo:%s" % type(e).__name__
@@ -917,9 +954,10 @@ def cmd_run(args):
     if not executavel(cfg.sandbox_exec):
         sys.stderr.write("hq-selftests-64: sem sandbox-exec executável (%s): nada roda sem sandbox\n" % cfg.sandbox_exec)
         return emitir(cfg, "sem-sandbox", 3)
-    if not executavel(cfg.taskpolicy):
-        sys.stderr.write("hq-selftests-64: sem taskpolicy executável (%s): a baixa prioridade é requisito, nada roda sem ela\n" % cfg.taskpolicy)
-        return emitir(cfg, "sem-taskpolicy", 3)
+    prio_bin = prefixo_prio(cfg)[0]
+    if not executavel(prio_bin):
+        sys.stderr.write("hq-selftests-64: sem %s executável (%s): a baixa prioridade é requisito, nada roda sem ela\n" % ("taskpolicy" if cfg.prio == "fundo" else "nice", prio_bin))
+        return emitir(cfg, "sem-taskpolicy" if cfg.prio == "fundo" else "sem-nice", 3)
     base = os.path.join(cfg.state, "scratch")
     try:
         os.makedirs(base, exist_ok=True)
@@ -949,10 +987,13 @@ def cmd_run(args):
         sys.stderr.write("hq-selftests-64: não achei o repositório (%s)\n" % why)
         return emitir(cfg, "repo-ilegivel", 3)
     # o fetch falhar NÃO é motivo para parar: código velho não é código errado; o resumo diz pull=falhou
-    rc, _, err = git(cfg, ["-C", repo, "fetch", "--quiet", "origin", "main"], timeout=300)
+    rc, err, tentativas = puxar(cfg, repo)
     pull = "ok" if rc == 0 else "falhou"
     if pull == "falhou":
-        sys.stderr.write("hq-selftests-64: git fetch falhou (rc %d): sigo com o origin/main que o clone já tem: %s\n" % (rc, err.strip()[:160]))
+        sys.stderr.write("hq-selftests-64: git fetch falhou (rc %d, %d tentativa(s)): sigo com o origin/main que o clone já tem: %s\n" % (rc, tentativas, err[:160]))
+        cfg.extra_fixo.update(pull_rc=rc, pull_erro=err[:160], pull_tentativas=tentativas)
+    elif tentativas > 1:
+        cfg.extra_fixo.update(pull_tentativas=tentativas)   # passou na 2ª ou 3ª: a rodada diz que a 1ª falhou
     est, sha = resolver_sha(cfg, repo, cfg.sha_arg or "")
     if est != "ok":
         sys.stderr.write("hq-selftests-64: não achei a ponta a testar (%s)\n" % est)

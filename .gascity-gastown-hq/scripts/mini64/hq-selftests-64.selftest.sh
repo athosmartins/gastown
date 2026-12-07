@@ -65,14 +65,18 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/hq64-st.XXXXXX")" && TMP="$(cd "$TMP" && pwd -
 # não deixa órfão que contamine a rodada seguinte (o trap mata, por argumento exato e nunca por padrão, o que sobrar)
 SL_E=$((30000 + $$ % 9000)); SL_D=$((40000 + $$ % 9000))
 cleanup() { chmod -R u+rwX "$TMP" 2>/dev/null; rm -rf "$TMP"; ps -axo pid=,args= | awk -v a="sleep $SL_E" -v b="sleep $SL_D" '{ p = $1; sub(/^ *[0-9]+ +/, ""); if ($0 == a || $0 == b) print p }' | xargs kill -KILL 2>/dev/null; true; }; trap cleanup EXIT; trap 'exit 143' TERM INT HUP   # TERM, INT e HUP viram um exit: sem isso o prazo estourado de quem roda este teste deixaria os `sleep` de mentira órfãos
-BIN="$TMP/bin"; CTL="$TMP/ctl"; LOGD="$TMP/log"; RAN="$TMP/ran"; STATE="$TMP/state"; PUSHER="$TMP/pusher"
-mkdir -p "$BIN" "$CTL" "$LOGD" "$RAN" "$TMP/home"
+BIN="$TMP/bin"; CTL="$TMP/ctl"; LOGD="$TMP/log"; RAN="$TMP/ran"; STATE="$TMP/state"; PUSHER="$TMP/pusher"; RH="$TMP/rhome"   # RH: a casa do «mini 16» do S12
+mkdir -p "$BIN" "$CTL" "$LOGD" "$RAN" "$TMP/home" "$RH"
 export HOME="$TMP/home" HQ64_STATE="$STATE" HQ64_REPO="$TMP/repo" HQ64_SANDBOX_EXEC="$BIN/sandbox-exec" HQ64_TASKPOLICY="$BIN/taskpolicy" HQ_SELFTEST_TIMEOUT=3
 export HQ64_GRACA_S=0.1   # a espera antes de olhar o que ficou vivo no grupo é de 1 s de verdade; o selftest a encurta (só o teste da graça, S3c, usa a de verdade)
+export HQ64_PULL_ESPERA_S=0.01   # a espera entre as tentativas do git fetch é de 10 s de verdade; sem isto cada caso de fetch que falha custaria 30 s
+export HQ16_SSH="$TMP/nao-existe-ssh"   # nenhum caso fala com o mini 16 de verdade (no 64 o tailnet o alcança): um wrapper que chamasse o orquestrador real cairia em 16-ssh-falhou. O S12 troca por o ssh falso
+export HQ16_ESPERA_S=0.05   # a espera entre as 3 tentativas do ssh é de 20 s de verdade: um wrapper que caísse no orquestrador real gastaria 40 s por chamada; assim a regressão falha rápido
+unset MINI16_SSH HQ16_MOTOR HQ16_PRIORIDADE   # os padrões do orquestrador são o que o S12 mede: nada herdado de quem roda o selftest muda o alvo, o motor ou a prioridade
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 export USER="${USER:-hq64-teste}" GC_CITY_PATH="$TMP/cidade-que-nao-existe" HQ64_SEGREDO=do-pai   # o motor limpa o ambiente do selftest (env -i): estas duas NÃO podem chegar lá
 REALGIT="$(command -v git)"
-mkfake() { sed -e "s|__CTL__|$CTL|g" -e "s|__LOG__|$LOGD|g" -e "s|__RAN__|$RAN|g" -e "s|__SCRATCH__|$STATE/scratch|g" -e "s|__REALGIT__|$REALGIT|g" -e "s|__NODE__|$TMP/node|g" > "$1"; chmod +x "$1"; }
+mkfake() { sed -e "s|__CTL__|$CTL|g" -e "s|__LOG__|$LOGD|g" -e "s|__RAN__|$RAN|g" -e "s|__SCRATCH__|$STATE/scratch|g" -e "s|__REALGIT__|$REALGIT|g" -e "s|__NODE__|$TMP/node|g" -e "s|__RHOME__|$RH|g" > "$1"; chmod +x "$1"; }
 # sandbox-exec falso: -p PERFIL cmd...; guarda o perfil que recebeu e EMULA a negação de escrita só na sonda (touch fora do scratch falha), a menos que $CTL/sbx.leaky exista
 mkfake "$BIN/sandbox-exec" <<'EOF'
 #!/bin/bash
@@ -92,6 +96,12 @@ mkfake "$BIN/taskpolicy" <<'EOF'
 echo "$*" >> __LOG__/taskpolicy.calls
 [ "${1:-}" = "-b" ] || { echo "taskpolicy falso: só entendo -b" >&2; exit 64; }
 shift; exec "$@"
+EOF
+mkfake "$BIN/nice" <<'EOF'
+#!/bin/bash
+echo "$*" >> __LOG__/nice.calls
+[ "${1:-}" = -n ] && [ "${2:-}" = 10 ] || { echo "nice falso: só entendo -n 10" >&2; exit 64; }
+shift 2; exec "$@"
 EOF
 # um selftest de mentira: fake_st <caminho relativo ao hq> (o corpo vem no stdin; __RAN__ vira a pasta de marcadores)
 fake_st() { local f="$PUSHER/.gascity-gastown-hq/$1"; mkdir -p "$(dirname "$f")"; { printf '#!/bin/bash\n'; sed -e "s|__RAN__|$RAN|g" -e "s|__CTL__|$CTL|g" -e "s|__SCRATCH__|$STATE/scratch|g" -e "s|__SL_E__|$SL_E|g" -e "s|__SL_D__|$SL_D|g" -e "s|__USER__|$USER|g"; } > "$f"; chmod +x "$f"; }
@@ -178,16 +188,19 @@ runP() { OUT="$(tmo "${HQ64_TEST_PRAZO:-150}" "$PY" -I -c 'import argparse, impo
 spec = importlib.util.spec_from_file_location("hq64", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 exec(sys.argv[2])' "$ENGINE" "$1" 2>"$TMP/err")"; RC=$?; ERR="$(cat "$TMP/err")"; SUM="$(printf '%s\n' "$OUT" | sed -n 's/^BALLAST-SUMMARY: //p' | tail -n 1)"; }
 modo() { "$PY" -I -c 'import os, sys; print("%o" % (os.stat(sys.argv[1]).st_mode & 0o777))' "$1"; }   # as permissões (octal) de um caminho
-# jf <campo[.sub]>: um campo do resumo JSON da última rodada ($SUM); "<ausente>" quando a linha ou o campo não existem
-jf() { "$PY" -I -c 'import json, sys
+# jj <json> <campo[.sub]>: um campo de um JSON dado; "<ausente>" quando o JSON ou o campo não existem. jf <campo>: o mesmo sobre o resumo da última rodada ($SUM)
+jj() { "$PY" -I -c 'import json, sys
 try:
     v = json.loads(sys.argv[1])
     for k in sys.argv[2].split("."):
         v = v[int(k)] if isinstance(v, list) else v[k]
 except Exception:
     print("<ausente>"); sys.exit(0)
-print(json.dumps(v) if isinstance(v, (list, dict, bool)) else ("null" if v is None else v))' "$SUM" "$1"; }
+print(json.dumps(v) if isinstance(v, (list, dict, bool)) else ("null" if v is None else v))' "$1" "$2"; }
+jf() { jj "$SUM" "$1"; }
 ranlist() { ls "$RAN" | tr '\n' ' ' | sed 's/ $//'; }
+# mascara <texto>: «sim» se a credencial da URL saiu mascarada (://***@github.com), «nao» se não. Função, e não um `case` dentro de $( ): o bash 3.2 do macOS fecha o $( no `)` do padrão e imprime o resto do comando como texto
+mascara() { case "$1" in *'://***@github.com'*) echo sim ;; *) echo nao ;; esac; }
 # helpers que mais de uma seção usa
 alive() { ps -axo args= | grep -c "^sleep $1\$"; }   # quantos processos "sleep N" ainda vivem (a sobra que o selftest de mentira deixou; N é único desta execução)
 nl() { if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }   # quantas execuções o selftest de mentira registrou (0 = nunca rodou)
@@ -1157,6 +1170,30 @@ for sh in bash $B32; do
   eq "S9 (bash $v) ...e o arquivo temporário do wrapper também some (o trap EXIT roda no caminho do TERM)" "" "$(ls -A "$TMP/wtmp")"
   hasnt "S9 (bash $v) ...sem erro de variável no stderr" "unbound variable" "$(cat "$TMP/err")"
 done
+# a bandeira do 16 (ga-8om9rue): o wrapper chama o orquestrador no lugar do motor; o heavy-guard e o taskpolicy são do 64 (que não faz o trabalho) e não rodam; o mail e o rc valem igual
+mkfake "$BIN/orq-falso" <<'EOF'
+#!/usr/bin/env python3
+import os, sys
+open("__LOG__/orq.calls", "a").write(" ".join(sys.argv[1:]) + "\n")
+ler = lambda n, d: open("__CTL__/" + n).read().strip() if os.path.exists("__CTL__/" + n) else d
+print('BALLAST-SUMMARY: {"result": "%s", "host": "mini16"}' % ler("orq.res", "completo"))
+sys.exit(int(ler("orq.rc", "0")))
+EOF
+mkdir -p "$GC_CITY_PATH/.gc"
+for sh in bash $B32; do
+  v="$("$sh" -c 'echo "${BASH_VERSION%%[!0-9.]*}"')"
+  reset_state; rm -f "$LOGD"/*.calls "$CTL"/orq.*; : > "$GC_CITY_PATH/.gc/hq-selftests-mini16.on"
+  WRAPSH="$sh" HQ64_ORQ="$BIN/orq-falso" wrapE run --sha abc1234
+  eq "S9 (bash $v) bandeira do 16: o wrapper chama o orquestrador (com os argumentos) e o resumo dele sai" "0 completo mini16 run --sha abc1234" "$RC $(jf result) $(jf host) $(cat "$LOGD/orq.calls")"
+  eq "S9 (bash $v) ...sem heavy-guard nem taskpolicy, e sem mail" "0 0 0" "$(grep -c . "$LOGD/hg.calls" 2>/dev/null || echo 0) $(grep -c . "$LOGD/taskpolicy.calls" 2>/dev/null || echo 0) $(grep -c . "$LOGD/gc.calls" 2>/dev/null || echo 0)"
+done
+rm -f "$LOGD"/*.calls "$CTL"/orq.*; HQ64_TASKPOLICY="$BIN/nao-existe" HQ64_HEAVY_GUARD="$BIN/nao-existe" HQ64_ORQ="$BIN/orq-falso" wrapE run
+eq "S9 bandeira do 16: sem taskpolicy e sem heavy-guard no 64 a rodada vai ao 16 do mesmo jeito (esses dois são do 64, que não faz o trabalho)" "0 completo" "$RC $(jf result)"
+echo 3 > "$CTL/orq.rc"; echo 16-ssh-falhou > "$CTL/orq.res"; rm -f "$LOGD"/*.calls; HQ64_ORQ="$BIN/orq-falso" wrapE run
+eq "S9 bandeira do 16, desfecho 16-ssh-falhou (rc 3): o mesmo mail ao Mayor de sempre, com o desfecho no assunto" "3 1" "$RC $(grep -c 'hq-selftests 64: 16-ssh-falhou' "$LOGD/gc.calls")"
+rm -f "$GC_CITY_PATH/.gc/hq-selftests-mini16.on" "$CTL"/orq.*; mk_mini; reset_state; rm -f "$LOGD"/*.calls; HQ64_ORQ="$BIN/orq-falso" wrapE run
+eq "S9 sem a bandeira nada muda: o motor roda sob heavy-guard e taskpolicy, e o orquestrador não é chamado" "completo 1 0" "$(jf result) $(grep -c 'hq-selftests-64.py run' "$LOGD/taskpolicy.calls") $(grep -c . "$LOGD/orq.calls" 2>/dev/null || echo 0)"
+rm -rf "$TMP/cidade-que-nao-existe"   # a cidade de mentira (GC_CITY_PATH, exportada no topo) volta a não existir: os outros casos contam com isso; o caminho é literal sob $TMP, nunca uma variável que pudesse apontar a cidade de verdade
 
 fi
 if quer S10; then
@@ -1182,8 +1219,8 @@ eq "S10 baixa prioridade: ProcessType Background" Background "$(pl ProcessType)"
 case "$(pl Nice)" in [1-9]|1[0-9]|20) ok "S10 baixa prioridade: Nice positivo" ;; *) bad "S10 Nice" "$(pl Nice)" ;; esac
 eq "S10 baixa prioridade de disco: LowPriorityIO" True "$(pl LowPriorityIO)"
 H="$(pl StartCalendarInterval.Hour)"; M="$(pl StartCalendarInterval.Minute)"
-case "$H" in [1-6]) ok "S10 roda de madrugada (hora 1 a 6), fora do pico do dia" ;; *) bad "S10 hora" "$H" ;; esac
-case "$M" in 0|30|"<ausente>") bad "S10 minuto fora das marcas :00/:30" "$M" ;; *) ok "S10 minuto fora das marcas :00/:30" ;; esac
+case "$H" in [0-6]) ok "S10 roda de madrugada (hora 0 a 6), fora do pico do dia" ;; *) bad "S10 hora" "$H" ;; esac
+case "$M" in [0-9]|[1-5][0-9]) ok "S10 tem minuto (o 00:30 veio no commit e9d66822a, 06/12, ga-svly3kb.2.5: a janela de 5 h fecha às 05:30; a regra «fora das marcas :00/:30» saiu)" ;; *) bad "S10 minuto" "$M" ;; esac
 eq "S10 BEADS_DOLT_AUTO_START=0 (catraca da cidade)" 0 "$(pl EnvironmentVariables.BEADS_DOLT_AUTO_START)"
 eq "S10 GC_CITY_PATH aponta a cidade do mini" "$CITY_MINI" "$(pl EnvironmentVariables.GC_CITY_PATH)"
 case "$(pl EnvironmentVariables.PATH)" in */usr/bin*) ok "S10 PATH com /usr/bin (git, python3, ps)" ;; *) bad "S10 PATH" "$(pl EnvironmentVariables.PATH)" ;; esac
@@ -1208,6 +1245,194 @@ fi
 "$PY" -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), feature_version=(3, 9))' "$ENGINE" 2>"$TMP/syn" && ok "S10 o motor é sintaxe de python 3.9 (a do macOS)" || bad "S10 sintaxe 3.9" "$(cat "$TMP/syn")"
 P39="$ORIG_HOME/.local/bin/python3.9"
 if [ -x "$P39" ]; then eq "S10 o motor roda no python 3.9 de verdade (o perfil sai igual ao do gate)" "$(gate_profile /scratch/a /Users/athos)" "$("$P39" -I "$ENGINE" perfil /scratch/a /Users/athos)"; else ok "S10 (sem python 3.9 nesta máquina)"; fi
+
+fi
+if quer S11; then
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+# S11 — o motor também roda no mini 16 (ga-8om9rue). O nome do host que o resumo e o histórico levam (HQ64_HOST); a baixa prioridade por `nice -n 10` no lugar do `taskpolicy -b` (HQ64_PRIORIDADE: o
+# fundo do 64 não completou em duas noites); e o `git fetch` da noite com até 3 tentativas e o motivo no resumo (07/12: pull=falhou sem dizer por quê). Configuração torta é rc 2, nunca o padrão calado;
+# credencial embutida numa URL não vai para o resumo, que vira histórico e mail.
+# git falso só do fetch da noite (`fetch --quiet origin main`; o da cópia persistente passa direto): conta as chamadas, anota o GIT_TERMINAL_PROMPT e falha nas primeiras $CTL/fetch.falha («sempre» = todas)
+mkfake "$BIN/git-fetch" <<'EOF'
+#!/bin/bash
+case "$*" in
+  *"fetch --quiet origin main")
+    n=$(( $(cat __CTL__/fetch.n 2>/dev/null || echo 0) + 1 )); echo "$n" > __CTL__/fetch.n; echo "${GIT_TERMINAL_PROMPT:-sem}" >> __LOG__/fetch.prompt
+    f="$(cat __CTL__/fetch.falha 2>/dev/null || echo 0)"
+    if [ "$f" = sempre ] || [ "$n" -le "$f" ]; then echo "fatal: unable to access 'https://u:SEGREDO@github.com/a/b.git/': boom" >&2; exit 128; fi ;;
+esac
+exec __REALGIT__ "$@"
+EOF
+mk_mini
+reset_state; HQ64_HOST=mini16 runE run
+eq "S11 HQ64_HOST: o resumo e as duas pontas da linha do histórico levam o nome do host" "mini16 mini16 mini16" "$(jf host) $(jj "$(tail -n 1 "$STATE/results.jsonl")" host) $(jj "$(tail -n 1 "$STATE/results.jsonl")" summary.host)"
+reset_state; HQ64_HOST='Mini 16' runE run
+eq "S11 HQ64_HOST que não é um nome curto: config-invalida (rc 2) e nada roda" "2 config-invalida " "$RC $(jf result) $(ranlist)"
+reset_state; HQ64_PRIORIDADE=nice HQ64_NICE="$BIN/nice" runE run
+eq "S11 HQ64_PRIORIDADE=nice: o selftest e a sonda do prefixo rodam sob nice -n 10, e o taskpolicy nem é chamado" "completo 2 0" "$(jf result) $(grep -c '^-n 10 /usr/bin/env -i' "$LOGD/nice.calls") $(grep -c . "$LOGD/taskpolicy.calls" 2>/dev/null || echo 0)"
+reset_state; HQ64_PRIORIDADE=nice HQ64_NICE="$BIN/nao-existe" runE run
+eq "S11 nice que não executa: sem-nice (rc 3), nada roda" "3 sem-nice " "$RC $(jf result) $(ranlist)"
+reset_state; HQ64_PRIORIDADE=lixo runE run
+eq "S11 HQ64_PRIORIDADE que não é fundo nem nice: config-invalida (rc 2), nunca o padrão calado" "2 config-invalida" "$RC $(jf result)"
+reset_state; runE run
+eq "S11 sem HQ64_PRIORIDADE o 64 segue no taskpolicy -b (o padrão não mudou)" "completo 2" "$(jf result) $(grep -c '^-b /usr/bin/env -i' "$LOGD/taskpolicy.calls")"
+git -C "$TMP/repo" remote set-url origin "$TMP/nao-existe.git"
+reset_state; runE run
+eq "S11 fetch que falha de vez: 3 tentativas, e o resumo diz o rc e o motivo (07/12 dizia só «falhou»)" "completo falhou 3 sim sim" "$(jf result) $(jf pull) $(jf pull_tentativas) $([ "$(jf pull_rc)" != 0 ] && [ "$(jf pull_rc)" != "<ausente>" ] && echo sim) $([ -n "$(jf pull_erro)" ] && [ "$(jf pull_erro)" != "<ausente>" ] && echo sim)"
+git -C "$TMP/repo" remote set-url origin "$TMP/origin.git"
+reset_state; echo sempre > "$CTL/fetch.falha"; HQ64_GIT="$BIN/git-fetch" runE run
+eq "S11 credencial embutida na URL da mensagem do git: não vai para o resumo nem para o stderr" "completo falhou 0 0 sim" "$(jf result) $(jf pull) $(printf '%s' "$SUM" | grep -c SEGREDO) $(printf '%s' "$ERR" | grep -c SEGREDO) $(mascara "$(jf pull_erro)")"
+reset_state; echo 2 > "$CTL/fetch.falha"; HQ64_GIT="$BIN/git-fetch" runE run
+eq "S11 fetch que falha duas vezes e passa na 3ª: pull ok, e o resumo diz que precisou de 3 tentativas" "completo ok 3 <ausente>" "$(jf result) $(jf pull) $(jf pull_tentativas) $(jf pull_rc)"
+eq "S11 ...cada tentativa roda sem prompt de terminal (GIT_TERMINAL_PROMPT=0)" "0 0 0" "$(tail -n 3 "$LOGD/fetch.prompt" | tr '\n' ' ' | sed 's/ $//')"
+reset_state; HQ64_GIT="$BIN/git-fetch" runE run
+eq "S11 fetch que passa de primeira: o resumo não tem pull_tentativas (o campo só aparece quando houve repetição)" "completo ok <ausente>" "$(jf result) $(jf pull) $(jf pull_tentativas)"
+reset_state; HQ64_GIT="$TMP/nao-existe" runE run
+eq "S11 git que não executa (127): UMA tentativa só, porque esperar não o conserta" "git-falhou falhou 1 127" "$(jf result) $(jf pull) $(jf pull_tentativas) $(jf pull_rc)"
+
+fi
+if quer S12; then
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+# S12 — o orquestrador (hq-selftests-16.py, ga-8om9rue): a rodada no mini 16, disparada do 64. O «16» é a pasta $RH e o ssh é um falso que roda o comando AQUI com HOME=$RH, como o shell remoto faria;
+# lá roda o motor de verdade, ou um motor de mentira que só ecoa o ambiente e os argumentos que recebeu. Exige: o motor chega inteiro (hash) e o espelho é completo só da main; o 64 só dispara e
+# traz o resumo e o histórico; o 16 que não responde é falha dita (nunca plano B no 64); a conexão pode piscar; o TERM chega ao 16; e o que o 16 devolve de torto não derruba nem vira sucesso.
+ORQ="${HQ16_ORQ:-$HERE/hq-selftests-16.py}"; H16="$RH/gt-remote/hq-selftests"; MF="$BIN/motor-falso.py"
+mkfake "$BIN/ssh16" <<'EOF'
+#!/bin/bash
+# pula as opções (-o X) e o alvo e roda o comando como o shell remoto, com o HOME do 16. $CTL/ssh.down = não responde (255); ssh.de e ssh.ate = as chamadas de N a M-1 falham (255)
+OPTS=""; while [ "${1:-}" = -o ]; do OPTS="$OPTS $2"; shift 2; done
+echo "${OPTS# } $1" >> __LOG__/ssh.calls   # as opções e o alvo que o orquestrador deu ao ssh (o comando remoto não entra)
+shift
+# o sshd do 16 não passa o ambiente do 64: o motor de lá recebe só o que o orquestrador põe no comando. Estas são as variáveis que ele repassa; sem tirá-las aqui, o repasse que sumisse passava (o falso as herdava)
+unset HQ_SELFTESTS_JOBS HQ_SELFTESTS_BUDGET_S HQ_SELFTEST_TIMEOUT HQ_SELFTESTS_RSS_CEILING_MB DISK_PUSH_STOP_MB HQ64_PRIORIDADE HQ64_HOST HQ64_RUN_ID HQ64_STATE HQ64_REPO
+n=$(( $(cat __CTL__/ssh.n 2>/dev/null || echo 0) + 1 )); echo "$n" > __CTL__/ssh.n
+[ -e __CTL__/ssh.down ] && { echo "ssh: connect to host mini-16: Connection refused" >&2; exit 255; }
+if [ -f __CTL__/ssh.de ] && [ "$n" -ge "$(cat __CTL__/ssh.de)" ] && [ "$n" -lt "$(cat __CTL__/ssh.ate)" ]; then echo "ssh: Operation timed out" >&2; exit 255; fi
+# ssh.depois = N: a chamada N RODA o comando e só então perde a conexão (255): o 16 fez o trabalho e o 64 não soube
+[ -f __CTL__/ssh.depois ] && [ "$n" = "$(cat __CTL__/ssh.depois)" ] && { HOME=__RHOME__ sh -c "$1" > /dev/null 2>&1; echo "ssh: Connection reset by peer" >&2; exit 255; }
+HOME=__RHOME__ exec sh -c "$1"
+EOF
+# o motor de mentira: grava no histórico e imprime o resumo como o de verdade, com o ambiente e os argumentos que recebeu. Modo em $CTL/motor.modo: ok · incompleto (rc 3) · demora (2 s) · lixo
+# (linhas tortas no histórico) · mudo (sai 0 sem resumo) · trava (10 s; no TERM sai 143 «interrompido»)
+mkfake "$MF" <<'EOF'
+#!/usr/bin/env python3
+import json, os, signal, sys, time
+env, rid = os.environ, os.environ["HQ64_RUN_ID"]
+open("__LOG__/motor.calls", "a").write("x\n")
+modo = open("__CTL__/motor.modo").read().strip() if os.path.exists("__CTL__/motor.modo") else "ok"
+def fim(resultado, rc):
+    d = {"result": resultado, "host": env["HQ64_HOST"], "round": rid, "args": sys.argv[1:], "env": {k: v for k, v in env.items() if k.startswith(("HQ64_", "HQ_SELFT", "DISK_"))}}
+    os.makedirs(env["HQ64_STATE"], exist_ok=True)
+    with open(os.path.join(env["HQ64_STATE"], "results.jsonl"), "a") as f:
+        if modo == "lixo":
+            f.write("{garbage truncated\n" + json.dumps({"sem": "run"}) + "\n")
+        f.write(json.dumps({"ts": "t", "item": "hq-selftests", "host": env["HQ64_HOST"], "run": rid, "secs": 1, "rc": rc, "summary": d}) + "\n")
+    if modo != "mudo":
+        print("BALLAST-SUMMARY: " + json.dumps(d))
+    sys.exit(rc)
+if modo == "trava":
+    signal.signal(signal.SIGTERM, lambda s, f: fim("interrompido", 143))
+    time.sleep(10)
+if modo == "demora":
+    time.sleep(2)
+fim("incompleto" if modo == "incompleto" else "completo", 3 if modo == "incompleto" else 0)
+EOF
+runO() { OUT="$(HQ16_SSH="$BIN/ssh16" HQ16_SONDA_S="${HQ16_SONDA_S:-0.2}" HQ16_ESPERA_S=0.05 HQ16_MAX_FALHAS="${HQ16_MAX_FALHAS:-4}" tmo "${HQ64_TEST_PRAZO:-150}" "$PY" -I "$ORQ" "$@" 2>"$TMP/err")"; RC=$?; ERR="$(cat "$TMP/err")"; SUM="$(printf '%s\n' "$OUT" | sed -n 's/^BALLAST-SUMMARY: //p' | tail -n 1)"; }
+mk16() { rm -rf "$RH/gt-remote" "$RH/.local"; reset_state; mkdir -p "$RH/gt-remote/git/gascity"; git init -q --bare "$RH/gt-remote/git/gascity/repo.git"; git -C "$RH/gt-remote/git/gascity/repo.git" config remote.origin.url "$TMP/origin.git"; }   # o clone do instalador (a URL é o que o orquestrador lê dele)
+sem_motor16() { local i; for i in $(seq 1 100); do [ "$(ps -axo args= | awk -v p="$H16/bin/hq-selftests-64.py" 'index($0, p) && !/awk/ { n++ } END { print n + 0 }')" = 0 ] && return 0; sleep 0.2; done; return 1; }   # o motor de mentira que sobrou acaba antes do caso seguinte
+mk_mini; mk16; echo ok > "$CTL/motor.modo"
+HQ16_MOTOR="$MF" HQ_SELFTESTS_JOBS=3 runO run --sha abc1234 --forcar
+eq "S12 rodada no 16 com o motor de mentira: rc 0, completo, host mini16" "0 completo mini16" "$RC $(jf result) $(jf host)"
+eq "S12 o motor recebe os argumentos do pedido e nada além" '["run", "--sha", "abc1234", "--forcar"]' "$(jf args)"
+eq "S12 o motor recebe o ambiente do 16: nice, a janela de 6 h, o teto de 4096 MB, os jobs do plist e o nome do host" "nice 21600 4096 3 mini16" "$(jf env.HQ64_PRIORIDADE) $(jf env.HQ_SELFTESTS_BUDGET_S) $(jf env.HQ_SELFTESTS_RSS_CEILING_MB) $(jf env.HQ_SELFTESTS_JOBS) $(jf env.HQ64_HOST)"
+eq "S12 o estado e o espelho do motor moram DENTRO de ~/gt-remote/hq-selftests do 16" "$H16/state $H16/mirror.git" "$(jf env.HQ64_STATE) $(jf env.HQ64_REPO)"
+cmp -s "$MF" "$H16/bin/hq-selftests-64.py" && ok "S12 o motor chega ao 16 byte a byte (o hash é conferido LÁ antes de publicar)" || bad "S12 o motor chega ao 16 byte a byte" "$(ls -l "$H16/bin" 2>&1)"
+eq "S12 o espelho: só refs/remotes/origin/main, na ponta da origem e sem filtro de blobs (o clone do instalador é parcial)" "refs/remotes/origin/main $(git -C "$TMP/origin.git" rev-parse main) 0" "$(git -C "$H16/mirror.git" for-each-ref --format='%(refname)' | tr '\n' ' ' | sed 's/ $//') $(git -C "$H16/mirror.git" rev-parse refs/remotes/origin/main 2>&1) $(git -C "$H16/mirror.git" config --get-regexp 'promisor|partialclone' | wc -l | tr -d ' ')"
+eq "S12 o results.jsonl do 64 ganha a linha da rodada do 16" "1 mini16 $(jf round)" "$(wc -l < "$STATE/results.jsonl" | tr -d ' ') $(jj "$(tail -n 1 "$STATE/results.jsonl")" host) $(jj "$(tail -n 1 "$STATE/results.jsonl")" run)"
+eq "S12 o ssh sai SEM gente por perto (BatchMode, prazo de conexão, keepalive) e para o alvo do instalador, em TODA chamada" "BatchMode=yes ConnectTimeout=10 ServerAliveInterval=15 ServerAliveCountMax=4 athos@mini-16.tail707232.ts.net" "$(sort -u "$LOGD/ssh.calls")"
+rm -f "$LOGD/ssh.calls"; MINI16_SSH=outro@host-16 runO coletar
+eq "S12 MINI16_SSH troca o alvo do ssh (a variável do instalador)" "outro@host-16" "$(sed 's/.* //' "$LOGD/ssh.calls" | sort -u)"
+runO coletar
+eq "S12 coletar de novo não duplica a linha (idempotente pelo run)" "0 coletar: 0 linha(s) nova(s) 1" "$RC $OUT $(wc -l < "$STATE/results.jsonl" | tr -d ' ')"
+rm -f "$STATE/results.jsonl"; runO coletar
+eq "S12 a conexão que caiu no fim da noite: coletar traz de volta a linha do histórico que faltava" "0 coletar: 1 linha(s) nova(s) 1" "$RC $OUT $(wc -l < "$STATE/results.jsonl" | tr -d ' ')"
+printf '%s\n' '{corrupt truncated "run": ' >> "$STATE/results.jsonl"; runO coletar
+eq "S12 linha torta no histórico do 64 (JSON truncado): não derruba a leitura nem esconde a rodada que já está lá, e coletar não a duplica" "0 coletar: 0 linha(s) nova(s) 2" "$RC $OUT $(wc -l < "$STATE/results.jsonl" | tr -d ' ')"
+rm -rf "$STATE/results.jsonl"; echo 1 > "$CTL/ssh.de"; echo 3 > "$CTL/ssh.ate"; rm -f "$CTL/ssh.n"; runO coletar; rm -f "$CTL/ssh.de" "$CTL/ssh.ate"
+eq "S12 a coleta repete o ssh que não falou com o 16 (2 falhas e a 3ª passa): coletar traz a linha" "0 coletar: 1 linha(s) nova(s)" "$RC $OUT"
+rm -rf "$STATE/results.jsonl"; mkdir -p "$STATE/results.jsonl"; runO coletar
+eq "S12 coletar com o results.jsonl do 64 ilegível (é uma pasta): rc 3 e o AVISO dito no stdout, nada acrescentado" "3 1" "$RC $(printf '%s' "$OUT" | grep -c 'AVISO: o results.jsonl do 64')"
+: > "$CTL/ssh.down"; runO coletar
+eq "S12 coletar com o 16 fora do ar: rc 3 e diz que não leu (nunca rc 0 nem «0 linhas»)" "3 1" "$RC $(printf '%s' "$ERR" | grep -c 'não consegui ler o histórico do 16')"
+mk16; echo lixo > "$CTL/motor.modo"; HQ16_MOTOR="$MF" runO run
+eq "S12 linha torta no histórico do 16 (JSON ruim, sem run) NÃO entra e não derruba a boa: só a linha da rodada" "0 completo 1" "$RC $(jf result) $(wc -l < "$STATE/results.jsonl" | tr -d ' ')"
+mk16; echo ok > "$CTL/motor.modo"; mkdir -p "$STATE/results.jsonl"; HQ16_MOTOR="$MF" runO run
+eq "S12 results.jsonl do 64 que não abre (é uma pasta): o resumo sai e o rc é o do motor, mas o stderr avisa que o histórico NÃO foi gravado" "0 completo 1" "$RC $(jf result) $(printf '%s' "$ERR" | grep -c 'AVISO: o results.jsonl do 64')"
+mk16; echo ok > "$CTL/motor.modo"; mkdir -p "$RH/.local/bin"; mkfake "$RH/.local/bin/tail" <<'EOF'
+#!/bin/sh
+case " $* " in *" -n "*) echo "tail: results.jsonl: Permission denied" >&2; exit 1 ;; esac
+exec /usr/bin/tail "$@"
+EOF
+HQ16_MOTOR="$MF" runO run
+eq "S12 o 16 não consegue ler o histórico dele: o resumo e o rc do motor chegam, e o stderr AVISA que nada foi acrescentado (nunca «0 linhas novas» calado)" "0 completo 0 1" "$RC $(jf result) $(cat "$STATE/results.jsonl" 2> /dev/null | wc -l | tr -d ' ') $(printf '%s' "$ERR" | grep -c 'AVISO: o 16 não conseguiu ler o results.jsonl')"
+mk16; echo incompleto > "$CTL/motor.modo"; HQ16_MOTOR="$MF" runO run
+eq "S12 motor que não completou: o rc 3 e o resumo dele chegam (o wrapper manda o mail)" "3 incompleto" "$RC $(jf result)"
+mk16; echo mudo > "$CTL/motor.modo"; HQ16_MOTOR="$MF" runO run
+eq "S12 motor que sai 0 SEM resumo: o orquestrador não inventa sucesso (16-motor-sem-resumo, rc 3)" "3 16-motor-sem-resumo" "$RC $(jf result)"
+mk16; : > "$CTL/ssh.down"; HQ16_MOTOR="$MF" runO run
+eq "S12 o 16 não responde: 16-ssh-falhou (rc 3, 3 tentativas, orquestrador:true), e NADA roda no 16 nem no 64" "3 16-ssh-falhou true 3 nao" "$RC $(jf result) $(jf orquestrador) $(cat "$CTL/ssh.n") $([ -e "$H16" ] && echo sim || echo nao)"
+mk16; mkdir -p "$RH/.local/bin"; printf '#!/bin/sh\necho 0000000000000000000000000000000000000000000000000000000000000000  -\n' > "$RH/.local/bin/shasum"; chmod +x "$RH/.local/bin/shasum"; HQ16_MOTOR="$MF" runO run
+eq "S12 o hash do motor no 16 não bate: 16-preparo-falhou (passo 72) e o motor NÃO é publicado" "3 16-preparo-falhou 72 nao" "$RC $(jf result) $(jf passo) $([ -e "$H16/bin/hq-selftests-64.py" ] && echo sim || echo nao)"
+mk16; rm -rf "$RH/gt-remote/git"; HQ16_MOTOR="$MF" runO run
+eq "S12 sem o clone do instalador no 16: 16-preparo-falhou (passo 74), com a instrução na mensagem" "3 16-preparo-falhou 74 1" "$RC $(jf result) $(jf passo) $(printf '%s' "$SUM" | grep -c 'mini16-install.py')"
+: > "$BIN/vazio.py"
+for m in "$BIN/nao-existe.py" "$BIN/vazio.py"; do mk16; HQ16_MOTOR="$m" runO run; eq "S12 motor que não abre ou tem 0 bytes ($(basename "$m")): 16-sem-motor (rc 3) e o 16 nem é tocado" "3 16-sem-motor 0" "$RC $(jf result) $(cat "$CTL/ssh.n" 2>/dev/null || echo 0)"; done
+mk16; HQ16_MOTOR="$MF" runO run --budget-s abc
+eq "S12 configuração torta (--budget-s abc): config-invalida, rc 2, e o 16 nem é tocado" "2 config-invalida 0" "$RC $(jf result) $(cat "$CTL/ssh.n" 2>/dev/null || echo 0)"
+mk16; HQ16_MOTOR="$MF" runO run --per-test-s 0
+eq "S12 configuração torta (--per-test-s 0: zero não é prazo): config-invalida, rc 2, e o 16 nem é tocado" "2 config-invalida 0" "$RC $(jf result) $(cat "$CTL/ssh.n" 2>/dev/null || echo 0)"
+mk16; echo demora > "$CTL/motor.modo"; echo 5 > "$CTL/ssh.de"; echo 7 > "$CTL/ssh.ate"; HQ16_MOTOR="$MF" runO run
+eq "S12 duas consultas seguidas sem resposta (a conexão piscou): a rodada espera e completa" "0 completo" "$RC $(jf result)"
+mk16; echo demora > "$CTL/motor.modo"; echo 3 > "$CTL/ssh.depois"; HQ16_MOTOR="$MF" runO run
+eq "S12 a conexão cai DEPOIS de o motor ser lançado: o lançamento repetido devolve o pid que já vive, e há UM motor só (nunca dois na mesma rodada)" "0 completo 1" "$RC $(jf result) $(grep -c . "$LOGD/motor.calls")"
+mk16; mkdir -p "$RH/.local/bin"; mkfake "$RH/.local/bin/git" <<'EOF'
+#!/bin/sh
+case " $* " in *" fetch "*) echo "fatal: unable to access 'https://u:SEGREDO@github.com/a/b.git/': boom" >&2; exit 128 ;; esac
+exec __REALGIT__ "$@"
+EOF
+HQ16_MOTOR="$MF" runO run
+eq "S12 o 1º fetch do espelho falha com credencial na mensagem: 16-preparo-falhou (passo 76), e a credencial NÃO vai para o resumo nem para o stderr" "3 16-preparo-falhou 76 0 0 sim" "$RC $(jf result) $(jf passo) $(printf '%s' "$SUM" | grep -c SEGREDO) $(printf '%s' "$ERR" | grep -c SEGREDO) $(mascara "$(jf motivo)")"
+sem_motor16
+mk16; echo demora > "$CTL/motor.modo"; echo 5 > "$CTL/ssh.de"; echo 999 > "$CTL/ssh.ate"; HQ16_MAX_FALHAS=3 HQ16_MOTOR="$MF" runO run
+eq "S12 o 16 deixa de responder de vez: 16-sem-resposta (rc 3), sem fingir que acabou nem que sumiu" "3 16-sem-resposta" "$RC $(jf result)"
+sem_motor16
+Q="$("$PY" -I -c 'import importlib.util, sys
+spec = importlib.util.spec_from_file_location("hq16", sys.argv[1]); o = importlib.util.module_from_spec(spec); spec.loader.exec_module(o)
+cfg = o.Cfg(); cfg.sonda_s = 0.01; cfg.max_falhas = 3
+def roda(seq):
+    it = iter(seq); o.rsh = lambda *a, **k: next(it)
+    return o.esperar(cfg, "x", o.time.monotonic() + 30)
+R = lambda t: (0, t, "")
+print(roda([R("SUMIU\n"), R("VIVO\n"), R("SUMIU\n"), R("FIM 3\n")]), roda([R("SUMIU\n"), R("SUMIU\n")]), roda([(255, "", "x")] * 3), roda([R("banana\n")] * 3), roda([(1, "VIVO\n", "")] * 3), roda([R("FIM 143\n")]))' "$ORQ" 2>&1)"
+eq "S12 a consulta: SUMIU só vale na 2ª seguida; ssh mudo, saída torta ou rc ≠ 0 é «não sei» (3 seguidas: sem-resposta), nunca «sumiu»; FIM traz o rc" "('fim', 3) ('sumiu', None) ('sem-resposta', None) ('sem-resposta', None) ('sem-resposta', None) ('fim', 143)" "$Q"
+Q2="$("$PY" -I -c 'import contextlib, importlib.util, io, sys
+spec = importlib.util.spec_from_file_location("hq16", sys.argv[1]); o = importlib.util.module_from_spec(spec); spec.loader.exec_module(o)
+cfg = o.Cfg(); cfg.sonda_s = 0.01
+it = iter([(0, "VIVO\n", "")] * 30 + [(0, "FIM 0\n", "")]); o.rsh = lambda *a, **k: next(it)
+b = io.StringIO()
+with contextlib.redirect_stderr(b):
+    est = o.esperar(cfg, "x", o.time.monotonic() + 30)
+print(est, b.getvalue().count("segue no 16"))' "$ORQ" 2>&1)"
+eq "S12 a rodada viva avisa no .err de meia em meia hora (a 30ª consulta), uma vez só" "('fim', 0) 1" "$Q2"
+mk16; echo trava > "$CTL/motor.modo"
+HQ16_MOTOR="$MF" HQ16_SSH="$BIN/ssh16" HQ16_SONDA_S=0.2 HQ16_ESPERA_S=0.05 "$PY" -I "$ORQ" run > "$TMP/o" 2> "$TMP/err" & OP=$!
+for i in $(seq 1 300); do ls "$H16"/state/run.*.pid > /dev/null 2>&1 && break; sleep 0.1; done
+sleep 1; kill -TERM "$OP"; wait "$OP"; RC=$?; SUM="$(sed -n 's/^BALLAST-SUMMARY: //p' "$TMP/o" | tail -n 1)"
+eq "S12 TERM no orquestrador chega ao motor do 16 e o rc volta: 143, interrompido (o resumo do motor), e o motor não fica de pé" "143 interrompido 0" "$RC $(jf result) $(ps -axo args= | awk -v p="$H16/bin/hq-selftests-64.py" 'index($0, p) && !/awk/ { n++ } END { print n + 0 }')"
+mk_mini; mk16; HQ64_NICE="$BIN/nice" runO run
+eq "S12 com o motor de VERDADE no «16»: completo, host mini16, 1 selftest, sob nice -n 10 (e o taskpolicy do 64 nem é chamado)" "0 completo mini16 1 sim 0" "$RC $(jf result) $(jf host) $(jf total) $([ -s "$LOGD/nice.calls" ] && echo sim) $(grep -c . "$LOGD/taskpolicy.calls" 2>/dev/null || echo 0)"
+HQ64_NICE="$BIN/nice" runO run
+eq "S12 a mesma ponta de novo: sem-novidade (rc 0): o estado do 16 sobreviveu e o espelho estava em dia; o histórico do 64 tem as 2 linhas" "0 sem-novidade 2" "$RC $(jf result) $(wc -l < "$STATE/results.jsonl" | tr -d ' ')"
 
 fi
 printf '== %d ok, %d BAD\n' "$PASS" "$FAIL"

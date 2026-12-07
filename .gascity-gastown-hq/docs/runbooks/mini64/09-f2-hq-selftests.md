@@ -2,7 +2,7 @@
 
 ## Contents
 
-• Estado desta entrega · O que roda, quando e como · Instalar e conferir · A aceitação: 3 rodadas com o nó como referência · Ler o resultado · A cópia persistente do repositório (ga-svly3kb.2.5.1) · O que o Seatbelt muda · Limites e o que não foi medido · Parar e voltar atrás · Quando revisar
+• Estado desta entrega · O que roda, quando e como · Instalar e conferir · A aceitação: 3 rodadas com o nó como referência · Ler o resultado · A cópia persistente do repositório (ga-svly3kb.2.5.1) · No mini 16 (ga-8om9rue) · O que o Seatbelt muda · Limites e o que não foi medido · Parar e voltar atrás · Quando revisar
 
 Programa ga-ke5w2ie, bead ga-ke5w2ie.24: a F2 da seção «Pedidos ao Mayor» do `09-hetzner.md` (`lastro-hq-selftests` na tabela de jobs). Hoje o item `hq-selftests` do lastro do nó roda todo `*.selftest.sh` do hq contra o `origin/main` para achar vermelho antes do gate; sem o servidor pago essa rodada precisa de casa. A casa nova é o 64: **uma rodada por noite, em baixa prioridade, sob o mesmo Seatbelt que o gate já põe em todo pytest**, e um comparador que põe o resultado do 64 ao lado do que o nó achou na mesma ponta.
 
@@ -18,9 +18,9 @@ Programa ga-ke5w2ie, bead ga-ke5w2ie.24: a F2 da seção «Pedidos ao Mayor» do
 
 | o quê | valor | onde se muda |
 |---|---|---|
-| quando | todo dia 04:07 (fora do pico do dia e das marcas :00/:30). **Sem RunAtLoad**: instalar não dispara a rodada | `StartCalendarInterval` do plist |
+| quando | todo dia 00:30 (decisão do Mayor em 06/12, comentário da ga-svly3kb.2.5 e commit e9d66822a: a janela de 5 h fecha às 05:30; era 04:07, fora das marcas :00/:30). **Sem RunAtLoad**: instalar não dispara a rodada | `StartCalendarInterval` do plist |
 | janela | 5 h (`HQ_SELFTESTS_BUDGET_S`, 18000): depois dela nenhum selftest novo começa, **nem no reteste dos reprovados**; o que está rodando termina no prazo dele; a rodada vira `incompleto` e NADA vai para a linha de base | `EnvironmentVariables` do plist |
-| paralelismo | 4 (`HQ_SELFTESTS_JOBS`, o do nó); o reteste dos reprovados usa metade e vale a mesma janela: reprovado que não deu tempo (ou não deu para disparar) de refazer deixa a rodada `incompleto`, nunca «reprovou duas vezes» na linha de base | idem |
+| paralelismo | 10 (`HQ_SELFTESTS_JOBS` no plist desde 06/12, commit e9d66822a; sem a variável o motor usa 4, o do nó); o reteste dos reprovados usa metade e vale a mesma janela: reprovado que não deu tempo (ou não deu para disparar) de refazer deixa a rodada `incompleto`, nunca «reprovou duas vezes» na linha de base | idem |
 | prazo por selftest | 1200 s (`HQ_SELFTEST_TIMEOUT`, o nome que o nó usa); TERM, 10 s, KILL no grupo inteiro | idem |
 | prioridade | plist: `ProcessType` Background, `Nice` 10, `LowPriorityIO`; o wrapper roda o motor sob `taskpolicy -b` e o motor põe `taskpolicy -b` em cada selftest | plist e wrapper |
 | sandbox | o perfil do gate (rede inteira negada, escrita só no scratch, `launchctl` e `osascript` negados, pastas do TCC sem leitura), `sandbox-exec -p`. Antes de rodar, duas sondas: (1) escrever dentro do scratch passa e escrever logo fora é recusado, senão nada roda (`sandbox-nao-prende`); (2) o comando INTEIRO de um selftest (`taskpolicy -b`, `env -i`, `sandbox-exec` com o perfil da rodada e o bash) executa um `exit 0`, senão nada roda (`prefixo-nao-roda`): sem a 2ª, um `taskpolicy` que recusa o `-b` faria os ~660 selftests saírem iguais e a rodada ficaria «completa» com tudo vermelho | `perfil` do motor |
@@ -49,7 +49,7 @@ cp scripts/com.gascity.hq-selftests-mini64.plist ~/Library/LaunchAgents/ && plut
 launchctl bootout gui/$(id -u)/com.gascity.hq-selftests-mini64 2>/dev/null
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gascity.hq-selftests-mini64.plist
 launchctl print gui/$(id -u)/com.gascity.hq-selftests-mini64 | grep -E 'state|runs|last exit|program'
-launchctl kickstart gui/$(id -u)/com.gascity.hq-selftests-mini64      # a 1ª rodada pelo caminho do launchd, sem esperar as 04:07
+launchctl kickstart gui/$(id -u)/com.gascity.hq-selftests-mini64      # a 1ª rodada pelo caminho do launchd, sem esperar as 00:30
 tail -n 3 .gc/logs/hq-selftests-mini64.out
 ```
 
@@ -92,7 +92,52 @@ Com qualquer rc que não seja 0, 4, 130 nem 143 (os 2 e 3 da tabela, mas também
 - **Semear de dia**: a primeira cópia custa o mesmo que o clone antigo (medido em 05/12 com load ~94: 292 s). Faça-a antes da primeira noite: `taskpolicy -b python3 scripts/mini64/hq-selftests-64.py semear` (imprime uma linha `HQ64-CACHE: {...}`; rc 0 pronta, 3 não consegui, 4 outra rodada segura a trava). Sem isso a primeira rodada semeia com prazo próprio de 3600 s.
 - **Refazer**: `... semear --refazer` apaga a cópia e semeia de novo. A rodada só refaz sozinha, UMA vez, quando a sonda da cópia (`git --git-dir=<cópia> rev-parse --git-dir`) responde «not a git repository» (rc 128); fetch que estoura o prazo, `~/gt` que não responde, sonda que estoura o prazo, git que não executa ou que recusa a cópia (dono suspeito) NÃO apagam a cópia e a rodada sai `cache-falhou` (rc 3, mail ao Mayor). Todo `git` sobre a cópia usa `--git-dir=` (nunca `-C`: a pasta da cópia mora dentro do repositório de produção, e uma que deixou de ser repositório faria o git subir e usar o `~/gt`) e o ambiente leva `GIT_CEILING_DIRECTORIES=<estado>`.
 - **O que o resumo mostra**: `clone_s` (segundos de cópia + checkout da rodada). A aceitação da ga-svly3kb.2.5 (3 rodadas noturnas seguidas sem `clone-falhou`) lê isso e o desfecho.
-- **Não faz**: não mudei o horário (04:07, dentro da janela dos noturnos do WA, 00:00-05:38): o custo que estourava era a cópia inteira, que saiu da rodada. Se `clone_s` voltar a passar de alguns minutos, o horário é o próximo número a medir.
+- **Não faz**: não mudei o horário nessa entrega (era 04:07, dentro da janela dos noturnos do WA, 00:00-05:38; o Mayor o levou para 00:30 em 06/12): o custo que estourava era a cópia inteira, que saiu da rodada. Se `clone_s` voltar a passar de alguns minutos, o horário é o próximo número a medir.
+
+## No mini 16 (ga-8om9rue)
+
+- **Por quê**: as rodadas de 06/12 (4 jobs) e de 07/12 (10 jobs, `pull=falhou`) pararam em 240/691 e 248/701, `incompleto`: a vazão não sobe com o paralelismo. É compatível com o `taskpolicy -b` de um 64 a ~60% de CPU de madrugada ficar restrito aos núcleos de eficiência; **hipótese, não medida**. O 16 (10 núcleos, 16 GB) fica ocioso à noite.
+- **Ligar e desligar**: a bandeira `<cidade>/.gc/hq-selftests-mini16.on`; o plist NÃO muda. Com ela o wrapper chama `scripts/mini64/hq-selftests-16.py` no lugar do motor e o 64 só dispara (sem heavy-guard nem taskpolicy: são do 64); sem ela, tudo como antes. **Sem plano B**: o 16 fora do ar é `16-ssh-falhou` (rc 3 e o mail de sempre ao Mayor), nunca uma rodada no 64 em silêncio.
+- **Em ordem**: (1) o orquestrador envia o motor por ssh e o 16 confere o hash antes de publicar em `~/gt-remote/hq-selftests/bin/`; (2) o 16 deixa um espelho COMPLETO só da main em `~/gt-remote/hq-selftests/mirror.git`, criado com a URL do clone do instalador (a mesma credencial do git do host); (3) lança lá o MESMO motor, em segundo plano e com a saída em arquivos do 16 (uma conexão que cai não mata a rodada); (4) consulta de 60 em 60 s: `VIVO`, `FIM <rc>` ou `SUMIU` (só vale na 2ª vez seguida; ssh mudo ou resposta torta é «não sei» e nunca vira «sumiu»; 60 seguidas = `16-sem-resposta`); (5) traz o resumo (a linha `BALLAST-SUMMARY` vai ao `.out` do 64 e o rc do motor é o do wrapper, que manda o mail como sempre) e as linhas novas do histórico do 16 para o `results.jsonl` do 64 (idempotente pelo `run`).
+- **O que muda no 16**: `HQ64_HOST=mini16` (o `host` das linhas); `nice -n 10` no lugar do `taskpolicy -b` (`HQ16_PRIORIDADE=fundo` volta ao fundo); janela de 6 h e teto de memória de 4096 MB (os do plist, `HQ_SELFTESTS_BUDGET_S` e `HQ_SELFTESTS_RSS_CEILING_MB`, valem se definidos); os jobs vêm do plist (`HQ_SELFTESTS_JOBS=10`); o prazo por selftest (`HQ_SELFTEST_TIMEOUT`) e o piso de disco (`DISK_PUSH_STOP_MB`) só seguem para o 16 se o plist os definir (hoje não: valem os padrões do motor). O estado fica em `~/gt-remote/hq-selftests/state/` do 16 (`last`, `failed`, `durations`, `rounds/<id>/` com o log de quem não passou, as 30 últimas): a linha de base do 16 é só dele, e `referencia`/`compara` NÃO valem para rodadas do 16.
+- **Por que um espelho e não o clone do instalador**: `~/gt-remote/git/gascity/repo.git` é PARCIAL (`blob:none`) e o git hermético do motor, sem credencial e sem rede, não busca os blobs que faltam. Medido no git 2.43: o fetch da cópia aborta («could not fetch ... from promisor remote», rc 128) e o checkout sai sem os arquivos. O espelho é completo só da main e o `fetch` do próprio motor o põe em dia a cada noite.
+
+Provar à mão e ligar (no 64, na cidade; a 1ª vez traz a história inteira da main ao 16 e leva minutos):
+
+```bash
+python3 scripts/mini64/hq-selftests-16.py run --sha "$(git rev-parse origin/main)" --budget-s 900   # prova curta: termina `incompleto` de propósito e não mexe na linha de base; chame o orquestrador, não o wrapper (rc 3 manda mail)
+touch .gc/hq-selftests-mini16.on                                                                      # a rodada das 00:30 passa a ser no 16; apagar o arquivo volta ao 64
+tail -n 1 .gc/logs/hq-selftests-mini64.out; tail -n 1 .gc/hq-selftests-mini64/results.jsonl          # de manhã: o resumo (host mini16) e a linha do histórico
+python3 scripts/mini64/hq-selftests-16.py coletar                                                     # só se a conexão caiu: traz do 16 as linhas do histórico que faltam
+```
+
+| `result` | o que é | o que fazer |
+|---|---|---|
+| `16-ssh-falhou` | não falei com o 16 (ssh recusou, caiu ou estourou o prazo; o envio, o lançamento e a coleta tentam 3 vezes) | rede, tailnet, chave; se a rodada já tinha sido lançada ela segue lá: `coletar` |
+| `16-envio-falhou` `16-lancamento-falhou` | o comando remoto saiu com rc ≠ 0 (`rc` e `motivo` no resumo) | ler o `motivo` |
+| `16-preparo-falhou` | o campo `passo`: 70 pasta, 71 falta python3, git ou shasum, 72 o hash do motor no 16 não bate, 73 não publicou, 74 sem o clone do instalador (`mini16-install.py install --apply`), 75 config do espelho, 76 o 1º fetch da main falhou | o `passo` e o `motivo` |
+| `16-sem-resposta` | 60 consultas seguidas (1 h) sem resposta: a rodada pode estar viva | `coletar` quando o 16 voltar |
+| `16-motor-sumiu` | nem rc nem processo: o 16 reiniciou no meio? | `run.<id>.err` em `state/` do 16 |
+| `16-prazo` | passou a janela, o prazo de um selftest e 2 h: o orquestrador mandou TERM ao motor | ver o 16 |
+| `16-motor-sem-resumo` `16-coleta-falhou` | o motor saiu sem linha de resumo, ou não consegui ler a saída dele | `stderr` e `rc_motor` no resumo |
+| `16-sem-motor` `config-invalida` | o arquivo do motor não abre ou tem 0 bytes; flag ou variável torta (rc 2) | corrigir |
+| `interrompido` | TERM do launchd: repassado ao motor do 16 (rc 143). Um TERM durante o preparo só é visto quando ele termina | nada |
+
+O ssh usa `MINI16_SSH` (a variável do instalador; padrão `athos@mini-16.tail707232.ts.net`).
+
+### O `pull=falhou` de 07/12
+
+- **O que sei**: o `git fetch origin main` em `~/gt` saiu com rc ≠ 0; o motor segue com o `origin/main` que o clone já tem («código velho não é código errado»), então isso NÃO causou o `incompleto`. O resumo só guardava «falhou»: a causa ficava no `.err` do 64.
+- **O que NÃO sei**: a causa. Este nó não lê o `.err` do 64. Hipóteses a conferir lá: disputa da lock da ref com outro git em `~/gt` (o reconciliador de raiz puxa a cada ~25 s e outros jobs rodam nas marcas :00/:30, onde 00:30 cai) ou a rede. Para ler agora: `grep 'git fetch falhou' $CITY/.gc/logs/hq-selftests-mini64.err | tail -3`.
+- **O que mudou**: até 3 tentativas (espera de 10 s e depois 20 s), `GIT_TERMINAL_PROMPT=0` e o resumo passa a carregar `pull_rc`, `pull_erro` (160 caracteres, sem credencial embutida em URL) e `pull_tentativas` (também quando passou na 2ª ou na 3ª). No 16 o fetch é de um espelho que só esta rodada toca: sem a disputa de ref com outros jobs.
+
+### O que NÃO está provado
+
+- **Nada rodou no 16 de verdade.** Provado no nó Linux: o orquestrador contra um ssh de mentira que roda o comando local com outro HOME (o motor de verdade e um de mentira; o ssh que cai, pisca ou não responde; o hash que não bate; o clone do instalador ausente; o TERM; o histórico torto ou ilegível), o espelho completo e o fluxo hermético com o git 2.43, o wrapper no bash 3.2.57. NÃO provado: o `sandbox-exec`, o `nice`, o `ps`, o `find` e o `shasum` do macOS, o ssh pelo tailnet, o motor lançado com `nohup` seguir de pé depois que o ssh que o lançou fecha (a prova curta acima confere: cada consulta é uma conexão nova), o fetch do GitHub com a credencial do 16, o tamanho e o tempo da 1ª cópia do espelho e a duração da rodada.
+- **`nice` no lugar do `-b` é inferência** da vazão que não subiu com o paralelismo. Se a rodada no 16 também acabar `incompleto`, ler `secs`, `secs_tests`, `peak_rss_mb` e `load1_*` do resumo antes de mexer em jobs ou janela.
+- **Memória**: o 16 tem 16 GB. O freio de admissão do instalador só segura sessão NOVA (memória livre abaixo de 20%): uma rodada de 10 jobs pode acioná-lo por horas, e a cadeia do Pilot cai então no destino seguinte.
+- **Reinício noturno**: em 02/12 o 16 tinha o `com.gascity.nightly-reboot` (reinícios às 22:18 e 23:40). Conferir que a hora dele não cai em 00:30-06:30: um reinício no meio vira `16-motor-sumiu`.
+- **Aceite da bead**: 1 rodada `completo` numa noite, lida no `.out` e no `results.jsonl` do 64 depois de ligar a bandeira.
 
 ## O que o Seatbelt muda
 
@@ -124,6 +169,6 @@ O nó roda os selftests sem sandbox; no 64 cada um roda preso. O que isso derrub
 ## Quando revisar
 
 - Quando o `gate_base_test_sandbox_profile` do `quality-gate-guard.sh` mudar: o S1 do selftest reprova até o motor acompanhar.
-- Quando o Mayor abrir a F1 (testes noturnos às 02:00 no 64): conferir que as duas rodadas não se atropelam (esta começa às 04:07 e a janela vai até as 09:07).
+- Quando o Mayor abrir a F1 (testes noturnos às 02:00 no 64): conferir que as duas rodadas não se atropelam (esta começa às 00:30 e a janela vai até as 05:30).
 - Quando a 1ª rodada real acontecer: preencher `hq-selftests-64.divergencias.tsv` com as causas, e decidir se o loopback entra no perfil e se o guard endurece a negação de exec (ver «Limites»).
 - Depois da aceitação: decidir quem lê o resultado da noite (uma order «newfail», como as dos outros itens do lastro, e o registro no `daemon-presence-watchdog.sh` com o batimento do `.out`), e então apagar `referencia`, `compara` e a tabela de divergências junto com o cancelamento do nó.
