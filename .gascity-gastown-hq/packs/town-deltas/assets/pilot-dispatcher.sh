@@ -2752,6 +2752,127 @@ _pilot_variable_session_count() {
   _pilot_live_session_count wa-worker ps-worker gate-reviewer
 }
 
+# ── ga-kzulj9w: REVISAR ANTES DE CONSTRUIR — marker na fila + vaga de revisor livre → o Pilot não abre construtor que tire a vaga ──
+# Decisão do Athos (07/12): com uma bead pronta esperando o gate, o recurso vai primeiro para REVISAR. Medido 07/12 15:4x: 10 beads no gate (7 queued), só 2 revisores
+# vivos de teto 6, e o Pilot abrindo construtor novo no mesmo período — o teto global (GC_VARIABLE_SESSION_MAX, wa-worker+ps-worker+gate-reviewer) enche de construtores, e a
+# vaga que um fim de sessão libera é de quem varre primeiro: o Pilot (a cada ~1-2 min), não o gate (a cada ~8 min).
+# A regra: com N markers na fila e M vagas livres de revisor, R = min(N, M, teto) vagas do teto global ficam RESERVADAS aos revisores; um construtor novo só abre
+# enquanto a contagem global for menor que (teto - R). Não derruba construtor que já roda. R=0 em qualquer dúvida (o Pilot de antes).
+# PILOT_REVIEW_FIRST=0 desliga (a regra de antes). PILOT_REVIEW_FIRST_MAX_HOLD_SECS (1200): uma reserva que o gate não consumiu em tanto tempo (headroom, cota, rebase: coisa
+# fora das vagas) é solta — o Pilot não fica parado atrás de um gate que não admite; o relógio recomeça quando a condição cai (fila vazia ou sem vaga de revisor).
+PILOT_REVIEW_FIRST="${PILOT_REVIEW_FIRST:-1}"
+case "$PILOT_REVIEW_FIRST" in 0|1) ;; *) PILOT_REVIEW_FIRST=1 ;; esac              # erro de digitação = o padrão (ligado), não um terceiro estado
+PILOT_REVIEW_FIRST_MAX_HOLD_SECS="${PILOT_REVIEW_FIRST_MAX_HOLD_SECS:-1200}"
+case "$PILOT_REVIEW_FIRST_MAX_HOLD_SECS" in ''|*[!0-9]*) PILOT_REVIEW_FIRST_MAX_HOLD_SECS=1200 ;; esac
+PILOT_REVIEW_FIRST_STATE_FILE="${PILOT_REVIEW_FIRST_STATE_FILE:-${GC_CITY:-}/.gc/pilot-review-first-hold}"
+PILOT_REVIEW_RESERVE=0      # vagas do teto global guardadas aos revisores NESTA varredura (0 = nenhuma)
+
+# _pilot_review_first_calc <ligado 0|1> <markers na fila> <vagas livres de revisor> <teto global> <desde quando segura (epoch, "" = não segura)> <agora> <máx segurar s>
+# PURA, sem I/O. Imprime "<R> <motivo>"; rc 0 sempre.
+# vazio (nenhum marker na fila, ou nenhuma vaga de revisor livre) → "0": nada a guardar. falhou/ilegível (qualquer leitura que não é número: fila, vagas, teto, relógio) → "0":
+# o Pilot de antes, nunca um construtor segurado por um palpite. "desde quando" vazio é uma segurada que começa agora (R>0); um relógio de volta (agora < desde) ou uma segurada
+# mais velha que o máximo → "0" (solta).
+# SELFTEST-EXTRACT pilot-review-first-calc-fn: BEGIN
+_pilot_review_first_calc() {
+  local _on="${1:-}" _q="${2:-}" _free="${3:-}" _max="${4:-}" _since="${5:-}" _now="${6:-}" _hold="${7:-}" _v _r
+  [ "$_on" = "1" ] || { echo "0 PILOT_REVIEW_FIRST is off"; return 0; }
+  for _v in "$_q" "$_free" "$_max" "$_now" "$_hold"; do
+    case "$_v" in ''|*[!0-9]*) echo "0 a reading is missing or not a number (queued/free reviewer slots/ceiling/clock/max hold)"; return 0 ;; esac
+  done
+  _q=$((10#$_q)); _free=$((10#$_free)); _max=$((10#$_max)); _now=$((10#$_now)); _hold=$((10#$_hold))
+  if [ "$_q" -lt 1 ]; then echo "0 no marker is queued at the gate"; return 0; fi
+  if [ "$_free" -lt 1 ]; then echo "0 no reviewer slot is free"; return 0; fi
+  _r=$_q; [ "$_free" -lt "$_r" ] && _r=$_free; [ "$_max" -lt "$_r" ] && _r=$_max
+  if [ "$_r" -lt 1 ]; then echo "0 the global ceiling is 0"; return 0; fi
+  if [ -n "$_since" ]; then
+    case "$_since" in *[!0-9]*) echo "0 the start of the hold cannot be read as a number"; return 0 ;; esac
+    _since=$((10#$_since))
+    if [ "$_now" -lt "$_since" ]; then echo "0 the clock went back (hold since $_since, now $_now)"; return 0; fi
+    if [ "$_hold" -lt 1 ] || [ $(( _now - _since )) -ge "$_hold" ]; then
+      echo "0 the reserve has stood $(( _now - _since ))s without the gate taking it (limit ${_hold}s) — released"; return 0
+    fi
+  fi
+  echo "$_r ${_q} marker(s) queued, ${_free} reviewer slot(s) free: ${_r} of the ${_max} global slot(s) kept for reviewers"
+  return 0
+}
+# SELFTEST-EXTRACT pilot-review-first-calc-fn: END
+
+# rc 0 iff the reserve — not the plain global cap — is what keeps a NEW builder out at this global count. Lê PILOT_REVIEW_RESERVE (0 = nunca bloqueia).
+# vazio (reserva 0) → 1; falhou/ilegível (contagem que não é número) → 1: a contagem ilegível é do ramo fail-closed de quem chama, não deste.
+_pilot_review_first_blocks() {
+  local _c="${1:-}"
+  case "${PILOT_REVIEW_RESERVE:-0}" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$((10#${PILOT_REVIEW_RESERVE:-0}))" -ge 1 ] || return 1
+  case "$_c" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$((10#$_c))" -lt "$GC_VARIABLE_SESSION_MAX" ] || return 1
+  [ "$((10#$_c))" -ge "$(( GC_VARIABLE_SESSION_MAX - 10#$PILOT_REVIEW_RESERVE ))" ]
+}
+
+# Solta a bead segurada pela reserva: o mesmo desfecho do teto global (claim solto, story:approved mantido, conta de saturação), com a linha que diz POR QUÊ.
+# $1 story  $2 cidade da bead  $3 alvo do construtor  $4 contagem global. Chamada direto (não em $(...)): o rc é sempre 0 e quem chama define DISPATCH_RESULT.
+_pilot_review_first_hold_story() {
+  log "  ga-kzulj9w: review-first — NOT opening a builder for $1: ${PILOT_REVIEW_RESERVE} of the ${GC_VARIABLE_SESSION_MAX} global session slot(s) are kept for the gate's reviewers (marker(s) queued + reviewer slot free), global count ${4:-?}/${GC_VARIABLE_SESSION_MAX} — QUEUED (claim released, story:approved retained; the next sweep re-checks)."
+  bd -C "$2" label remove "$1" "pilot:dispatching" -q 2>/dev/null || true
+  bd -C "$2" update "$1" --unset-metadata "pilot.dispatching_at" -q 2>/dev/null || true
+  _pilot_capacity_queued "$1" "$3"
+  return 0
+}
+
+# _pilot_review_first_sweep — computa PILOT_REVIEW_RESERVE desta varredura. Sem argumentos; lê MAX_REVIEWERS, GC_CITY, GC_VARIABLE_SESSION_MAX, PILOT_REVIEW_FIRST*; rc 0 sempre.
+# Marker queued no gate E vaga de revisor livre → PILOT_REVIEW_RESERVE vagas do teto global ficam para os revisores e nenhum construtor novo as toma (os três pontos
+# que checam o teto global: wa-worker, ps-worker e o top-up do pool). Lê, nesta ordem e só enquanto precisa: as vagas livres (contagem viva, com estado, a mesma do teto
+# global: fail-closed) → a fila de markers (a consulta que o próprio gate faz; --include-infra, --limit 0) → o relógio da segurada.
+# vazio (fila [] ou sem vaga livre) → R=0 e o relógio da segurada é apagado; falhou/ilegível (a contagem, a consulta, o arquivo do relógio) → R=0 DITO no log: o Pilot de antes.
+_pilot_review_first_sweep() {
+  local _rf_free="" _rf_q="" _rf_since="" _rf_state_ok=1 _rf_json _rf_now _rf_out
+  PILOT_REVIEW_RESERVE=0
+  [ "${PILOT_REVIEW_FIRST:-1}" = "1" ] || return 0
+  if _pilot_live_session_count gate-reviewer; then
+    _rf_free=$((MAX_REVIEWERS - _PLSC_N)); [ "$_rf_free" -lt 0 ] && _rf_free=0
+  else
+    log "  ga-kzulj9w: review-first — the live gate-reviewer count cannot be read (session list unreadable/timed out) — no slot reserved this sweep (the Pilot as before)."
+  fi
+  if [ -n "$_rf_free" ] && [ "$_rf_free" -ge 1 ]; then
+    if _rf_json=$(GC_CITY="$GC_CITY" timeout 15 bd -C "$GC_CITY" list --json --include-infra --limit 0 -l type:quality-gate-marker -l gate-status:queued 2>/dev/null); then
+      _rf_q=$(printf '%s' "$_rf_json" | jq -r 'if type == "array" then length else empty end' 2>/dev/null) || _rf_q=""
+    fi
+    [ -n "$_rf_q" ] || log "  ga-kzulj9w: review-first — the gate's queued-marker list cannot be read — no slot reserved this sweep (the Pilot as before)."
+  fi
+  if [ -e "$PILOT_REVIEW_FIRST_STATE_FILE" ]; then
+    if _rf_since=$(cat "$PILOT_REVIEW_FIRST_STATE_FILE" 2>/dev/null); then
+      _rf_since=$(printf '%s' "$_rf_since" | tr -d '[:space:]')
+      case "$_rf_since" in *[!0-9]*) _rf_state_ok=0 ;; esac
+    else
+      _rf_since=""; _rf_state_ok=0
+    fi
+  fi
+  _rf_now=$(date +%s)
+  # relógio ilegível → "x": a calculadora lê como "não consegui ler" e devolve R=0
+  [ "$_rf_state_ok" = "1" ] || _rf_since="x"
+  _rf_out=$(_pilot_review_first_calc 1 "$_rf_q" "$_rf_free" "$GC_VARIABLE_SESSION_MAX" "$_rf_since" "$_rf_now" "$PILOT_REVIEW_FIRST_MAX_HOLD_SECS")
+  PILOT_REVIEW_RESERVE="${_rf_out%% *}"
+  case "$PILOT_REVIEW_RESERVE" in ''|*[!0-9]*) PILOT_REVIEW_RESERVE=0 ;; esac
+  if [ "$PILOT_REVIEW_RESERVE" -ge 1 ]; then
+    # a segurada começa agora (ou continua do relógio que já existe); gravar falhando só solta mais cedo na próxima: o relógio fica sem arquivo = começa de novo
+    if [ -z "$_rf_since" ]; then
+      { printf '%s\n' "$_rf_now" > "$PILOT_REVIEW_FIRST_STATE_FILE.tmp.$$" && mv -f "$PILOT_REVIEW_FIRST_STATE_FILE.tmp.$$" "$PILOT_REVIEW_FIRST_STATE_FILE"; } 2>/dev/null \
+        || { rm -f "$PILOT_REVIEW_FIRST_STATE_FILE.tmp.$$" 2>/dev/null || true; log "  ga-kzulj9w: review-first — could not record the start of the hold in $PILOT_REVIEW_FIRST_STATE_FILE (the reserve still applies this sweep; it is released at the limit only if the file can be written)."; }
+    fi
+    log "  ga-kzulj9w: review-first — ${_rf_out#* } (new builders open only while the global session count is below $((GC_VARIABLE_SESSION_MAX - PILOT_REVIEW_RESERVE)) of ${GC_VARIABLE_SESSION_MAX}; running builders are left alone)."
+  else
+    # condição caiu (fila vazia ou sem vaga livre; uma leitura que falhou NÃO apaga o relógio) → o relógio recomeça na próxima segurada
+    if { [ -n "$_rf_q" ] && [ "$_rf_q" = "0" ]; } || { [ -n "$_rf_free" ] && [ "$_rf_free" = "0" ]; }; then
+      rm -f "$PILOT_REVIEW_FIRST_STATE_FILE" 2>/dev/null || true
+    fi
+    # um relógio que não se lê (lixo no arquivo) não segura nada NESTA varredura e é apagado: a próxima começa um relógio novo (um diretório no lugar do arquivo não se apaga: fica inerte, o lado seguro)
+    if [ "$_rf_state_ok" != "1" ]; then rm -f "$PILOT_REVIEW_FIRST_STATE_FILE" 2>/dev/null || true; fi
+    if [ -n "$_rf_q" ] && [ "$_rf_q" != "0" ]; then
+      log "  ga-kzulj9w: review-first — no slot reserved: ${_rf_out#* }."
+    fi
+  fi
+  return 0
+}
+
 # ── ga-2hd02v.17: TETO DE CONSTRUTORES LOCAIS — "Construtores todos no Hetzner" (Athos, 19/11 ~12:10, AskUserQuestion na sessão do Mayor) ──
 # O mini (16 GB) não comporta ~16 sessões Claude (~350 MB cada) + Dolt (2,4 GB) + Chrome + painéis: cada GB acima vira swapfile permanente no disco e o piso de disco pausa o mini (gate a 0,3/h às 12:00 de
 # 19/11; ga-1p1i5jr.13/.14). Os construtores (dog, wa-worker, ps-worker) rodam no nó Hetzner; no mini fica UMA vaga, para o que só o mini faz (celular/ADB, Chrome logado, dado local) e para o transbordo do nó.
@@ -10727,6 +10848,10 @@ REVIEWER_SLOTS=$((MAX_REVIEWERS - REVIEWERS_ACTIVE))
 [ "$REVIEWER_SLOTS" -lt "0" ] && REVIEWER_SLOTS=0
 log "Gate reviewers: active=${REVIEWERS_ACTIVE}/${MAX_REVIEWERS}  free=${REVIEWER_SLOTS}"
 
+
+# ── ga-kzulj9w: revisar antes de construir — a reserva desta varredura (ver _pilot_review_first_sweep) ──
+_pilot_review_first_sweep
+
 # ── Step 2d: ga-93yxc pool top-up ─────────────────────────────────────────────
 # The wa-worker/ps-worker cap-skip a few hundred lines down (ga-mfeip,
 # ga-v3o6i) sets gc.routed_to=<pool> and used to log "supervisor picks it up
@@ -12287,7 +12412,19 @@ _pilot_pool_topup() {
     return 0
   fi
 
+  # ga-kzulj9w: the slots kept for the gate's reviewers are not the pool's to top up (PILOT_REVIEW_RESERVE; 0 = this check never fires).
+  # `type -t` first: a harness that extracts only this function (the topup selftests) has no _pilot_review_first_blocks — it is "not blocked", and silent.
+  if type -t _pilot_review_first_blocks >/dev/null 2>&1 && _pilot_review_first_blocks "$_global"; then
+    log "  ga-kzulj9w: review-first — top-up of $_pool held: global session count ${_global}/${GC_VARIABLE_SESSION_MAX} is inside the ${PILOT_REVIEW_RESERVE} slot(s) kept for the gate's reviewers (marker(s) queued + reviewer slot free)."
+    return 0
+  fi
   while [ "$_live" -lt "$_max" ] && [ "$_global" -lt "$GC_VARIABLE_SESSION_MAX" ]; do
+    # ga-kzulj9w: the reserve is re-checked every turn — _global grows with each spawn below and may walk into the reserved slots (the loop line itself stays as the
+    # local-builder-cap selftest pins it). The first turn never fires here: the check above already passed on the same count.
+    if type -t _pilot_review_first_blocks >/dev/null 2>&1 && _pilot_review_first_blocks "$_global"; then
+      log "  ga-kzulj9w: review-first — top-up of $_pool stops: global session count ${_global}/${GC_VARIABLE_SESSION_MAX} reached the ${PILOT_REVIEW_RESERVE} slot(s) kept for the gate's reviewers."
+      break
+    fi
     # Test seam mirrors PILOT_TEST_WA_WORKER_LIVE_COUNT above: set to (even an
     # empty string) to bypass the live bd probe entirely for hermetic tests.
     if [ "$_pool" = "wa-worker" ] && [ -n "${PILOT_TEST_WA_WORKER_TOPUP_PENDING+x}" ]; then
@@ -18744,6 +18881,12 @@ TASK
             DISPATCH_RESULT="rig_native_global_session_cap_queued"
             return 1
           fi
+          # ga-kzulj9w: below the plain cap but inside the slots kept for the gate's reviewers (PILOT_REVIEW_RESERVE) → no new builder this sweep.
+          if _pilot_review_first_blocks "$_gc_variable_count"; then
+            _pilot_review_first_hold_story "$STORY_ID" "$STORY_BEAD_CITY" "$BUILDER_TARGET" "$_gc_variable_count"
+            DISPATCH_RESULT="rig_native_global_session_cap_queued"
+            return 1
+          fi
           # ── ga-2hd02v.17: teto de construtores LOCAIS (wa-worker+ps-worker+gastown.dog no mini; PILOT_LOCAL_BUILDER_MAX, vazio = sem teto) — ver _pilot_local_builder_arm ──
           if ! _pilot_local_builder_arm "$STORY_ID" "$STORY_BEAD_CITY" "$BUILDER_TARGET" "a wa-worker session"; then return 1; fi
           # ── ga-v3o6i: max-cap guard — count live sessions before spawning ──────
@@ -18864,6 +19007,12 @@ TASK
             bd -C "$STORY_BEAD_CITY" update "$STORY_ID" --unset-metadata "pilot.dispatching_at" -q 2>/dev/null || true
             # ga-in9ebr: a global-cap queue is saturation too — same accounting as the per-pool cap.
             _pilot_capacity_queued "$STORY_ID" "$BUILDER_TARGET"
+            DISPATCH_RESULT="rig_native_global_session_cap_queued"
+            return 1
+          fi
+          # ga-kzulj9w: below the plain cap but inside the slots kept for the gate's reviewers (PILOT_REVIEW_RESERVE) → no new builder this sweep.
+          if _pilot_review_first_blocks "$_gc_variable_count"; then
+            _pilot_review_first_hold_story "$STORY_ID" "$STORY_BEAD_CITY" "$BUILDER_TARGET" "$_gc_variable_count"
             DISPATCH_RESULT="rig_native_global_session_cap_queued"
             return 1
           fi
