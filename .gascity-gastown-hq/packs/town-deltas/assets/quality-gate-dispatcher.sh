@@ -3032,6 +3032,126 @@ gate_preadmit_budget_spent() {
 }
 # SELFTEST-EXTRACT gate-preadmit-budget-spent-fn: END
 
+# ── ga-kzulj9w: revisar antes de construir — a queued marker never waits behind a free reviewer slot ──
+# Athos' decision (07/12): with a bead ready for the gate, the resource goes to REVIEWING it before it goes to opening another one.
+# MEASURED 07/12 on the live dispatcher log (16 rounds, deployed GATE_MAX_ADMITS_PER_SWEEP=3, GATE_CODE_REVIEWERS=1, ceiling 6, budget
+# GATE_PREADMIT_BUDGET_SECS=600): a round reached "Found N queued marker(s)" 120-542 s after its banner (median ~250 s) — the budget of
+# 600 s was never spent, so it never moved anything — and the burst stopped at 3 admits with 7-9 markers queued and 2-4 of the 6
+# reviewer slots free. Two changes, both below, both off-switchable and both inert on any reading that cannot be trusted:
+#   · gate_burst_extend_decision: past the fixed GATE_MAX_ADMITS_PER_SWEEP the burst goes on while a reviewer slot is free AND a
+#     marker is still queued (bounded by GATE_MAX_ROUNDS_PER_SWEEP and, in the next round, by that round's own headroom probe).
+#   · gate_admit_first_decision: Phase C's pre-admission turn is ZERO runs when a marker is queued and the in-flight runs leave a
+#     reviewer slot free. The runs it did not reach are the FIRST thing the next round's Phase C checks (the deferred file of
+#     ga-yjrg7n6), and the guard below (GATE_ADMIT_FIRST_MAX_STALE_SECS) keeps a Phase C that was cut from starving.
+# GATE_ADMIT_FIRST=0 is the old behaviour of the second one (the budget alone).
+GATE_ADMIT_FIRST="${GATE_ADMIT_FIRST:-1}"
+case "$GATE_ADMIT_FIRST" in 0|1) ;; *) GATE_ADMIT_FIRST=1 ;; esac      # a typo is the default (on), not an invented third state
+GATE_ADMIT_FIRST_MAX_STALE_SECS="${GATE_ADMIT_FIRST_MAX_STALE_SECS:-900}"
+case "$GATE_ADMIT_FIRST_MAX_STALE_SECS" in ''|*[!0-9]*) GATE_ADMIT_FIRST_MAX_STALE_SECS=900 ;; esac
+GATE_ADMIT_FIRST_MAX_STALE_SECS=$(printf '%s' "$GATE_ADMIT_FIRST_MAX_STALE_SECS" | sed 's/^0*\([0-9]\)/\1/')
+GATE_PHASE_C_LAST_FULL_FILE="${GATE_PHASE_C_LAST_FULL_FILE:-${GC_CITY:-}/.gc/gate-phase-c-last-full}"
+
+# Pure; no I/O. Decides whether the multi-admit burst goes on to another round after a round that just admitted a run.
+#   $1 admits so far INCLUDING the one just made   $2 fixed cap (GATE_MAX_ADMITS_PER_SWEEP)
+#   $3 rounds so far INCLUDING this one            $4 rounds cap (GATE_MAX_ROUNDS_PER_SWEEP)
+#   $5 live reviewers measured at the START of this round (LIVE_REVIEWERS — already counts the burst's own earlier spawns, ga-wcd86)
+#   $6 the ceiling this round admitted against (HR_CEILING)   $7 reviewers per run (GATE_REVIEWERS_PER_RUN)
+#   $8 queued markers LEFT after the one this round claimed (COUNT - 1)
+# Echoes "continue <why>" or "stop <why>"; rc 0 always (the caller reads the word, never the rc).
+# Under the fixed cap the answer is the old one (round budget only). Past it, it goes on only on evidence of BOTH a free slot and a
+# queued marker: this round's own run adds $7 reviewers to $5, and a further run needs $7 more slots under the ceiling.
+# vazio ($5/$6/$7/$8 empty or HR_CEILING never set: headroom off) → "stop": the fixed cap is the old behaviour, so an unknown reading
+# is never a reason to spawn more; falhou/ilegível (not a number) → the same "stop". Rounds budget spent → "stop" in every case.
+# SELFTEST-EXTRACT gate-burst-extend-decision-fn: BEGIN
+gate_burst_extend_decision() {
+  local _adm="${1:-}" _cap="${2:-}" _rnd="${3:-}" _rcap="${4:-}" _live="${5:-}" _ceil="${6:-}" _per="${7:-}" _left="${8:-}" _v _free
+  for _v in "$_adm" "$_cap" "$_rnd" "$_rcap"; do
+    case "$_v" in ''|*[!0-9]*) echo "stop a burst counter cannot be read as a number"; return 0 ;; esac
+  done
+  _adm=$((10#$_adm)); _cap=$((10#$_cap)); _rnd=$((10#$_rnd)); _rcap=$((10#$_rcap))
+  if [ "$_rnd" -ge "$_rcap" ]; then echo "stop round budget spent (${_rnd}/${_rcap})"; return 0; fi
+  if [ "$_adm" -lt "$_cap" ]; then echo "continue admit ${_adm}/${_cap} of the fixed cap"; return 0; fi
+  for _v in "$_live" "$_ceil" "$_per" "$_left"; do
+    case "$_v" in ''|*[!0-9]*) echo "stop fixed cap ${_cap} reached and the slot reading cannot be trusted (live/ceiling/per-run/queued unreadable)"; return 0 ;; esac
+  done
+  _live=$((10#$_live)); _ceil=$((10#$_ceil)); _per=$((10#$_per)); _left=$((10#$_left))
+  if [ "$_per" -lt 1 ]; then echo "stop reviewers per run is 0"; return 0; fi
+  if [ "$_left" -lt 1 ]; then echo "stop no marker left in the queue"; return 0; fi
+  _free=$(( _ceil - _live - _per ))
+  if [ "$_free" -ge "$_per" ]; then
+    echo "continue fixed cap ${_cap} reached but ${_free} reviewer slot(s) are still free under ceiling ${_ceil} (live ${_live} + this run ${_per}) and ${_left} marker(s) wait"
+  else
+    echo "stop reviewer slots full (live ${_live} + this run ${_per} of ceiling ${_ceil}, ${_free} free, ${_per} needed)"
+  fi
+  return 0
+}
+# SELFTEST-EXTRACT gate-burst-extend-decision-fn: END
+
+# Pure; no I/O. Decides whether Phase C starts NO in-flight run before this round's admission (the runs go to the deferred file).
+#   $1 queued markers now (empty = the list could not be read)   $2 in-flight gate-run count (PHASE_C_COUNT)
+#   $3 reviewers per run   $4 the ceiling (the fixed/engine-clamped GATE_MAX_REVIEWERS; the dynamic one can only be lower)
+#   $5 epoch of the last Phase C that checked EVERY run ("" = never / unreadable)   $6 now   $7 max age of $5 in s   $8 GATE_ADMIT_FIRST
+# Echoes "yes <why>" or "no <why>"; rc 0 always.
+# The free slot is PROVEN from the in-flight RUN count, not from a `gc session list` (75 s timeout, taken later by Step 0a-2): every
+# in-flight run is counted as holding its reviewers, finished or not, so the proxy can only OVER-count the live ones — a doubt reads
+# "no free slot" and Phase C goes first as before. vazio (no queued marker, or the list unreadable) → "no"; falhou/ilegível (a
+# number that is not one, a last-full time that is missing, in the future or older than $7) → "no": the old order, never a guess.
+# The age guard is what keeps the finalize side from starving when the headroom probe later defers (dynamic ceiling lower than the
+# fixed one): without a Phase C that checked everything inside $7 s, the next round does it before admitting, as before.
+# SELFTEST-EXTRACT gate-admit-first-decision-fn: BEGIN
+gate_admit_first_decision() {
+  local _q="${1:-}" _n="${2:-}" _per="${3:-}" _ceil="${4:-}" _last="${5:-}" _now="${6:-}" _max="${7:-}" _on="${8:-}" _v
+  [ "$_on" = "1" ] || { echo "no GATE_ADMIT_FIRST is off"; return 0; }
+  for _v in "$_q" "$_n" "$_per" "$_ceil" "$_max"; do
+    case "$_v" in ''|*[!0-9]*) echo "no a reading is missing or not a number (queued/in-flight/per-run/ceiling/max-age)"; return 0 ;; esac
+  done
+  _q=$((10#$_q)); _n=$((10#$_n)); _per=$((10#$_per)); _ceil=$((10#$_ceil)); _max=$((10#$_max))
+  if [ "$_q" -lt 1 ]; then echo "no no marker is queued"; return 0; fi
+  if [ "$_per" -lt 1 ] || [ "$_max" -lt 1 ]; then echo "no reviewers per run or the max age is 0"; return 0; fi
+  if [ $(( (_n + 1) * _per )) -gt "$_ceil" ]; then
+    echo "no no reviewer slot is provably free (${_n} in-flight run(s) x ${_per} + this one > ceiling ${_ceil})"; return 0
+  fi
+  for _v in "$_last" "$_now"; do
+    case "$_v" in ''|*[!0-9]*) echo "no the time of the last full Phase C cannot be read"; return 0 ;; esac
+  done
+  _last=$((10#$_last)); _now=$((10#$_now))
+  if [ "$_now" -lt "$_last" ] || [ $(( _now - _last )) -ge "$_max" ]; then
+    echo "no the last full Phase C is $(( _now - _last ))s old (limit ${_max}s) — it goes first this round"; return 0
+  fi
+  echo "yes ${_q} marker(s) queued, ${_n} in-flight run(s) x ${_per} + this one fit under ceiling ${_ceil}, last full Phase C $(( _now - _last ))s ago (limit ${_max}s)"
+  return 0
+}
+# SELFTEST-EXTRACT gate-admit-first-decision-fn: END
+
+# The epoch of the last Phase C that checked every in-flight run; "" when there is none or it cannot be read.
+# vazio / file absent → "" (no full Phase C on record: admit-first stays off). falhou/ilegível (a directory, no permission, not a
+# number) → "" too, and said on STDERR (the caller is  $(gate_phase_c_last_full_read), so stdout IS the value).
+gate_phase_c_last_full_read() {
+  local _f="${GATE_PHASE_C_LAST_FULL_FILE:-}" _t
+  [ -n "$_f" ] && [ -e "$_f" ] || return 0
+  if ! _t=$(cat "$_f" 2>/dev/null); then
+    warn "Phase C: $_f exists but cannot be read — admit-first stays off until a full Phase C rewrites it (ga-kzulj9w)." >&2
+    return 0
+  fi
+  _t=$(printf '%s' "$_t" | tr -d '[:space:]')
+  case "$_t" in ''|*[!0-9]*) warn "Phase C: $_f does not hold an epoch — admit-first stays off until a full Phase C rewrites it (ga-kzulj9w)." >&2; return 0 ;; esac
+  printf '%s' "$_t"
+}
+
+# $1 = epoch of a Phase C that checked every run. Atomic (tmp + mv). A write that fails is said (stderr) and is not fatal: the file
+# then keeps its old (older) time, so admit-first only ever ends sooner — the safe direction.
+gate_phase_c_last_full_write() {
+  local _f="${GATE_PHASE_C_LAST_FULL_FILE:-}" _tmp
+  [ -n "$_f" ] || return 0
+  _tmp="$_f.tmp.$$"
+  if [ ! -d "$_f" ] && { printf '%s\n' "${1:-}" > "$_tmp"; } 2>/dev/null && mv -f "$_tmp" "$_f" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$_tmp" 2>/dev/null || true
+  warn "Phase C: could not record the time of this full Phase C in $_f — admit-first ends sooner, never later (ga-kzulj9w)." >&2
+  return 0
+}
+
 # Pure. $1 = JSON array of running gate-runs, $2 = ids the previous round left unchecked (blank-separated). Prints the array with
 # those runs FIRST, in the order of $2 (the previous round's own order — that is what makes the rounds a rotation: a run it
 # deferred was never reached, one it wrapped to the tail goes after the unreached ones); the others follow in the order they came
@@ -14538,6 +14658,21 @@ if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ]; then
       PC_ORDERED=$(gate_phase_c_order_ready_first_run "$PHASE_C_RUNNING_JSON" "$PC_PREV_DEFERRED") || PC_ORDERED=""
       if [ -n "$PC_ORDERED" ]; then PHASE_C_RUNNING_JSON="$PC_ORDERED"; fi
     fi
+    # ga-kzulj9w: a marker is queued and the in-flight runs leave a reviewer slot free → this round admits BEFORE it checks any run
+    # (the deferral below, with zero runs started). The queue is read with the query Step 0b makes (bd-list-cached, 5 s TTL: one more
+    # read, no extra Dolt work when it is reused). vazio ([] or no reading) → "no": the budget alone, as before; falhou (bd/jq) → ""
+    # → the same "no", said once. Phase-C-only children never get here with PC_BUDGET_ON=1.
+    PC_ADMIT_FIRST=0
+    if [ "$PC_BUDGET_ON" = "1" ] && [ "${GATE_ADMIT_FIRST:-1}" = "1" ]; then
+      PC_QN=$(bash "$GC_CITY/scripts/bd-list-cached.sh" -C "$GC_CITY" list --json --include-infra --limit 0 -l type:quality-gate-marker -l gate-status:queued 2>/dev/null \
+              | jq -er 'if type == "array" then length else empty end' 2>/dev/null) || PC_QN=""
+      PC_AF=$(gate_admit_first_decision "$PC_QN" "$PHASE_C_COUNT" "${GATE_REVIEWERS_PER_RUN:-}" "${GATE_MAX_REVIEWERS:-}" \
+                "$(gate_phase_c_last_full_read)" "$(date +%s)" "$GATE_ADMIT_FIRST_MAX_STALE_SECS" "$GATE_ADMIT_FIRST")
+      case "$PC_AF" in
+        yes*) PC_ADMIT_FIRST=1; log "Phase C: admit-first — ${PC_AF#yes } — no in-flight run is started before this round's admission; all ${PHASE_C_COUNT} go to the next round's head of line (ga-kzulj9w)." ;;
+        *)    if [ -n "$PC_QN" ] && [ "$PC_QN" != "0" ]; then log "Phase C: admit-first not applied — ${PC_AF#no } (ga-kzulj9w)."; fi ;;
+      esac
+    fi
     for PC_I in $(seq 0 $((PHASE_C_COUNT - 1))); do
       # ga-bk5j8u.1: a Phase-C-only child re-proves its borrow before EACH run. If its parent died
       # (SIGKILL: the child would otherwise outlive it, finalizing under a dead holder's token while a
@@ -14566,13 +14701,19 @@ if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ]; then
       # can be spent before Phase C even begins), so a round never makes zero progress. vazio (no id in the rest) → nothing is
       # deferred and the loop goes on; falhou (jq cannot list the rest) → said, once, and the loop goes on for the rest of the round
       # as it did before the budget: a list that could not be read must not cut a run, only cost time.
-      if [ "$PC_BUDGET_ON" = "1" ] && [ "$PC_CUT_OFF" != "1" ] && [ "$PC_STARTED_N" -gt 0 ] \
-         && gate_preadmit_budget_spent "${GATE_ROUND_T0:-}" "$(date +%s)" "$GATE_PREADMIT_BUDGET_SECS"; then
+      # ga-kzulj9w: admit-first (decided above) is the same cut with a budget of zero and NO run started first.
+      if [ "$PC_BUDGET_ON" = "1" ] && [ "$PC_CUT_OFF" != "1" ] \
+         && { [ "${PC_ADMIT_FIRST:-0}" = "1" ] \
+              || { [ "$PC_STARTED_N" -gt 0 ] && gate_preadmit_budget_spent "${GATE_ROUND_T0:-}" "$(date +%s)" "$GATE_PREADMIT_BUDGET_SECS"; }; }; then
         if ! PC_DEFERRED_IDS=$(printf '%s' "$PHASE_C_RUNNING_JSON" | jq -r --argjson i "$PC_I" '[ .[$i:][] | .id // empty ] | join(" ")' 2>/dev/null); then
           PC_DEFERRED_IDS=""; PC_CUT_OFF=1
           warn "Phase C: the pre-admission budget is spent, but the list of runs still to check could not be listed — checking them now, as before the budget (ga-yjrg7n6)."
         elif [ -n "$PC_DEFERRED_IDS" ]; then
-          log "Phase C: pre-admission budget of ${GATE_PREADMIT_BUDGET_SECS}s spent after $(( $(date +%s) - GATE_ROUND_T0 ))s — $((PHASE_C_COUNT - PC_I)) of ${PHASE_C_COUNT} in-flight run(s) left for the next round, which checks them first: ${PC_DEFERRED_IDS} (ga-yjrg7n6)."
+          if [ "${PC_ADMIT_FIRST:-0}" = "1" ]; then
+            log "Phase C: admit-first — $((PHASE_C_COUNT - PC_I)) of ${PHASE_C_COUNT} in-flight run(s) left for the next round, which checks them first: ${PC_DEFERRED_IDS} (ga-kzulj9w)."
+          else
+            log "Phase C: pre-admission budget of ${GATE_PREADMIT_BUDGET_SECS}s spent after $(( $(date +%s) - GATE_ROUND_T0 ))s — $((PHASE_C_COUNT - PC_I)) of ${PHASE_C_COUNT} in-flight run(s) left for the next round, which checks them first: ${PC_DEFERRED_IDS} (ga-yjrg7n6)."
+          fi
           break
         fi
       fi
@@ -15073,6 +15214,9 @@ if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ]; then
     GATE_SWEEP_HAS_MORE_WORK=0
     # ga-yjrg7n6: the next round's head of line (empty when this round reached every run).
     if [ "$PC_BUDGET_ON" = "1" ]; then gate_phase_c_deferred_write "$PC_DEFERRED_IDS"; fi
+    # ga-kzulj9w: a Phase C that reached EVERY in-flight run (nothing deferred) is the evidence admit-first needs that the finalize
+    # side is not starving; a cut one writes nothing, so the time on file only ever ages.
+    if [ "$PC_BUDGET_ON" = "1" ] && [ -z "$PC_DEFERRED_IDS" ]; then gate_phase_c_last_full_write "$(date +%s)"; fi
   fi
 fi
 
@@ -20761,15 +20905,22 @@ else
   # round's own headroom probe.
   # ga-991au: this round DID admit, so it is bounded by the ADMIT cap (and must
   # also respect the total-round cap). GATE_ADMITS_DONE advances only here.
-  if [ "$((GATE_ADMITS_DONE + 1))" -lt "$GATE_MAX_ADMITS_PER_SWEEP" ] 2>/dev/null \
-     && [ "$((GATE_ADMIT_ROUND + 1))" -lt "$GATE_MAX_ROUNDS_PER_SWEEP" ] 2>/dev/null; then
+  # ga-kzulj9w: the fixed admit cap is no longer the end of the burst while a reviewer slot is free and a marker waits — see
+  # gate_burst_extend_decision. HR_CEILING is this round's own (unset with the headroom gate off → the decision stops at the fixed cap).
+  BURST_DECISION=$(gate_burst_extend_decision "$((GATE_ADMITS_DONE + 1))" "$GATE_MAX_ADMITS_PER_SWEEP" "$((GATE_ADMIT_ROUND + 1))" "$GATE_MAX_ROUNDS_PER_SWEEP" \
+                     "${LIVE_REVIEWERS:-}" "${HR_CEILING:-}" "${GATE_REVIEWERS_PER_RUN:-}" "$(( ${COUNT:-0} - 1 ))" 2>/dev/null) || BURST_DECISION="stop the burst decision could not be computed"
+  # The end of a burst is logged only where this change decided it (past the fixed cap), so an ordinary sweep adds no line.
+  if [ "${BURST_DECISION%% *}" != "continue" ] && [ "$((GATE_ADMITS_DONE + 1))" -ge "$GATE_MAX_ADMITS_PER_SWEEP" ] 2>/dev/null; then
+    log "Multi-admit: burst ends after admit $((GATE_ADMITS_DONE + 1)) — ${BURST_DECISION#stop } (ga-kzulj9w)."
+  fi
+  if [ "${BURST_DECISION%% *}" = "continue" ]; then
     # Keep the lock across the re-exec: cleanup_reviewer_sessions releases it
     # unless this flag is set, and `exec` would otherwise fire no trap at all —
     # set it FIRST so both the explicit call below and any signal path agree.
     GATE_SWEEP_HAS_MORE_WORK=1
     cleanup_reviewer_sessions
     trap - EXIT
-    log "Multi-admit: round $GATE_ADMIT_ROUND done (admit $((GATE_ADMITS_DONE + 1))/$GATE_MAX_ADMITS_PER_SWEEP), re-exec for round $((GATE_ADMIT_ROUND + 1))/$GATE_MAX_ROUNDS_PER_SWEEP under the same lock (ga-309v3)."
+    log "Multi-admit: round $GATE_ADMIT_ROUND done (admit $((GATE_ADMITS_DONE + 1))/$GATE_MAX_ADMITS_PER_SWEEP), re-exec for round $((GATE_ADMIT_ROUND + 1))/$GATE_MAX_ROUNDS_PER_SWEEP under the same lock (ga-309v3; ${BURST_DECISION#continue }, ga-kzulj9w)."
     export GATE_LOCK_TOKEN
     export GATE_ADMIT_ROUND="$((GATE_ADMIT_ROUND + 1))"
     export GATE_ADMITS_DONE="$((GATE_ADMITS_DONE + 1))"

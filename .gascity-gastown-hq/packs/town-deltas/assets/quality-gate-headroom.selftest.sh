@@ -664,8 +664,10 @@ fi
 
 # AC4 + bound: the burst is capped by the counter, and every round re-runs the
 # real headroom probe (no duplicated policy that could drift from Step 0b-1).
-has "$DISPATCHER" '\$\(\(GATE_ADMITS_DONE \+ 1\)\)" -lt "\$GATE_MAX_ADMITS_PER_SWEEP' \
-  "ga-309v3 AC1: admissions are hard-bounded by GATE_MAX_ADMITS_PER_SWEEP (ga-991au split the counter: admits, not rounds)"
+# ga-kzulj9w: the fixed admit cap now goes through gate_burst_extend_decision (past it the burst goes on only while a reviewer slot is
+# free and a marker waits); the ROUND cap stays the hard bound of the sweep, and both caps are still what the decision is handed.
+has "$DISPATCHER" 'gate_burst_extend_decision "\$\(\(GATE_ADMITS_DONE \+ 1\)\)" "\$GATE_MAX_ADMITS_PER_SWEEP" "\$\(\(GATE_ADMIT_ROUND \+ 1\)\)" "\$GATE_MAX_ROUNDS_PER_SWEEP"' \
+  "ga-309v3 AC1: admissions are bounded by GATE_MAX_ADMITS_PER_SWEEP + the round cap, both handed to gate_burst_extend_decision (ga-991au split the counter; ga-kzulj9w moved the decision)"
 has "$DISPATCHER" 'export GATE_ADMIT_ROUND=' \
   "ga-309v3: the round counter is exported so the bound actually advances across the exec"
 
