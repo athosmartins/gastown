@@ -155,7 +155,8 @@ echo "── 0. the recipe, the dispatcher text and the guard block are in place
 BLK="$TMPD/born-queued-block.sh"
 sed -n '/# SELFTEST-EXTRACT born-queued-sweep: BEGIN/,/# SELFTEST-EXTRACT born-queued-sweep: END/p' "$GUARD" > "$BLK"
 STEP1="$TMPD/step1.sh"
-awk '/^MARKERS_JSON=\$\(bd -C/,/echo "\[\]"\)$/' "$GUARD" > "$STEP1"
+# ga-4ol04j7: Step 1 is now `if ! MARKERS_JSON=$(bd -C … ) || ! jq -e … ; then warn …; exit 0; fi` (a failed list ends the sweep), no longer one statement ending in `|| echo "[]")`
+awk '/^if ! MARKERS_JSON=\$\(bd -C/,/^fi$/' "$GUARD" > "$STEP1"
 
 [ -f "$RECIPE" ] && ok "recipe found" || bad "recipe not found at $RECIPE"
 RLOOP=$(grep -n -A1 -E '^for L in type:quality-gate-marker' "$RECIPE" 2>/dev/null | tr '\n' ' ')
@@ -172,7 +173,7 @@ lacks "dispatcher repair text no longer promises a bare 'o guard supersede o mar
 
 if [ -s "$BLK" ]; then ok "Step 0d block found between its SELFTEST-EXTRACT sentinels ($(wc -l < "$BLK" | tr -d ' ') lines)"
 else bad "Step 0d SELFTEST-EXTRACT sentinels not found in $GUARD"; fi
-[ -s "$STEP1" ] && ok "Step 1 query found" || bad "Step 1 'MARKERS_JSON=\$(bd -C' statement not found in $GUARD"
+[ -s "$STEP1" ] && ok "Step 1 query found" || bad "Step 1 'if ! MARKERS_JSON=\$(bd -C' block not found in $GUARD"
 if [ "$(type -t gate_born_queued_ids)" = "function" ]; then ok "gate_born_queued_ids is defined by the guard's lib region"
 else bad "gate_born_queued_ids is not defined by the guard"; fi
 if [ ! -s "$BLK" ] || [ "$(type -t gate_born_queued_ids)" != "function" ] || [ ! -s "$STEP1" ]; then
