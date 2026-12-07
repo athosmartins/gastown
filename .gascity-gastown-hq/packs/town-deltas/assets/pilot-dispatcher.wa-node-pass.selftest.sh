@@ -1344,6 +1344,41 @@ reset; bead '{"id":"wa-a","status":"open","labels":["story:approved"],"metadata"
 reset; r=$( ( eval "$PRELUDE"; eval "$F_DECIDE"; _PWN_APPLY_RC=12; PILOT_WA_NODE_ROUTE=off; x=0; _pilot_wa_node_decide wa-a "$WORK/store" wa-worker || x=$?; echo "ret=$x apply_rc=${_PWN_APPLY_RC:-<vazio>}" ) 2>&1 | tail -1 )
 [ "$r" = "ret=1 apply_rc=<vazio>" ] && ok "gancho que sai antes do apply (rota off): zera o rc — um rc velho nunca é lido como o desta bead" || bad "rc velho vazou: $r"
 
+echo "── (8b) ga-svly3kb.2.2.2.4: o gancho do mini 16 fala com a passada pelo MESMO canal do Hetzner (_PWN_APPLY_RC) — braço REAL do dispatch_one + decide REAL + try REAL do 16 + despachante do 16 falso"
+# O 2 do 16 («a escrita pode ter acontecido») sem rc de apply lia-se como «nada chegou ao apply»: a passada contava falha, memorizava released e SEGUIA despachando. fn_src (não need_fn) DE PROPÓSITO: num dispatcher sem a fatia os casos reprovam, o arquivo não aborta
+F_M16=""; for _f in _pilot_mini16_flag_state _pilot_mini16_flag_on _pilot_mini16_node_try _pilot_mini16_node_open _pilot_mini16_node_settle _pilot_mini16_cooling _pilot_wa_node_read; do F_M16="$F_M16"$'\n'"$(fn_src "$_f")"; done
+cat > "$WORK/scripts/mini16-node-dispatch.sh" <<'EOF'
+#!/bin/sh
+W="${SELFTEST_WORK:?}"
+echo "$*" >> "$W/m16.calls"
+exit "$(cat "$W/m16.rc" 2>/dev/null || echo 12)"
+EOF
+chmod +x "$WORK/scripts/mini16-node-dispatch.sh"
+D16='eval "$F_M16"; eval "$F_DECIDE"
+  PILOT_MINI16_NODE_SCRIPTS="$WORK/scripts"
+  _pilot_slow_spawn_budget_spent() { return 1; }
+  _pilot_node_remote_rollback() { return 0; }
+  _pilot_priority_yield_release() { :; }
+  unmark_pool_builder() { :; }
+  dispatch_one() {
+    local STORY_ID BUILDER_TARGET=wa-worker-1 _SLING_TARGET=wa-worker STORY_BEAD_CITY="$WORK/store"
+    STORY_ID=$(printf "%s" "$1" | jq -r .id); echo "$STORY_ID" >> "$WORK/d1.calls"
+    eval "$ARM_SRC"
+    return 0
+  }'
+p16() { SJ="$1" run_t "$D16"'; SMALL_CANDIDATES="$SJ"; BIG_CANDIDATES="[]"; _pilot_wa_node_pass; echo "BOUND=[$_PWP_NODE_BOUND] STOP=[$_PWP_LAST_STOP]"'; }
+m16case() { rm -f "$WORK"/m16.calls; reset; : > "$WORK/city/.gc/pilot-remote-mini16.on"; chk wa-n1 0; chk wa-n2 0; bead '{"id":"wa-n1","status":"open","metadata":{}}'; echo "$1" > "$WORK/m16.rc"; echo "${2:-12}" > "$WORK/apply.rc"; }
+S2P="[$(jb wa-n1 U1 - story:approved),$(jb wa-n2 U1 - story:approved)]"
+m16case 13; r=$(p16 "$S2P")
+[ "$r" = "BOUND=[ wa-n1] STOP=[hook-held]" ] && [ "$(d1)" = "wa-n1;" ] && [ "$(wc -l < "$WORK/m16.calls" | tr -d ' ')" = 1 ] && ok "(8b) o 16 com escrita incerta (rc 13): a passada PARA em hook-held, a bead fica em _PWP_NODE_BOUND (o MBP não a toma) e a seguinte nem é despachada" || bad "(8b) 16 rc 13: $r d1=$(d1)"
+m16case 137; r=$(p16 "$S2P")
+[ "$r" = "BOUND=[ wa-n1] STOP=[hook-held]" ] && [ "$(d1)" = "wa-n1;" ] && ok "(8b) o 16 morto por sinal (137): o mesmo — para e retém" || bad "(8b) 16 rc 137: $r d1=$(d1)"
+m16case 0; r=$(p16 "$S2P")
+[ "$r" = "BOUND=[ wa-n1] STOP=[hook-held]" ] && [ "$(d1)" = "wa-n1;" ] && ok "(8b) o 16 escreveu (apply 0) e a bead não ficou com a cara do apply (o open devolve 2): rc 0 também está fora da tabela — para e retém" || bad "(8b) 16 rc 0 sem sessão: $r d1=$(d1)"
+m16case 12 12; r=$(p16 "$S2P")
+[ "$r" = "BOUND=[] STOP=[capacity]" ] && [ "$(wc -l < "$WORK/m16.calls" | tr -d ' ')" = 1 ] && ok "(8b) controle: o 16 sem vaga (12) e o Hetzner cheio (12): a cadeia seguiu ao Hetzner e a passada leu o rc DELE — para em capacity, nada retido" || bad "(8b) controle 16 12 + Hetzner 12: $r"
+rm -f "$WORK/city/.gc/pilot-remote-mini16.on" "$WORK"/m16.*
+
 echo "── (9) a ordem no dispatcher"
 L_PASSDEF=$(grep -n '^_pilot_wa_node_pass() {' "$DISPATCHER" | head -1 | cut -d: -f1)
 L_CALL=$(grep -n '^_pilot_wa_node_pass$\|^_pilot_wa_node_pass || true$' "$DISPATCHER" | head -1 | cut -d: -f1)

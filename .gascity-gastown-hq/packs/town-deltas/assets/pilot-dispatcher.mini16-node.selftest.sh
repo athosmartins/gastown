@@ -9,9 +9,10 @@
 #   A. a bandeira: ausente = off (nada é perguntado), legível = on, ilegível (pasta sem acesso, link quebrado, arquivo sem leitura) = o 16 FORA com UM aviso.
 #   B. _pilot_mini16_node_try: mapa de rc do despachante, DRY_RUN, orçamento de spawn, resfriamento, base label|any, só wa-*.
 #   C. abrir e desfazer a sessão: só a cara exata do apply (wa-worker-remote-mini16-1..3); o alias do Hetzner e o do MBP nunca valem.
-#   D. a fiação em _pilot_wa_node_decide: o 16 antes do Hetzner (0 → sem Hetzner · 1 → Hetzner · 2 → segura), bandeira off = só o Hetzner, shadow nunca chama o 16.
-#   D2. a passada só-nó (disk floor): a sonda do 16 só roda com o Hetzner cheio e a bandeira on, e nunca escreve.
-#   E. o resfriamento: grava, expira, nunca encurta, ilegível = o 16 fora.
+#   D. a fiação em _pilot_wa_node_decide: o 16 antes do Hetzner (0 → sem Hetzner · 1 → Hetzner · 2 → segura), bandeira off = só o Hetzner, shadow nunca chama o 16; e o rc do apply que o decide DEIXA em _PWN_APPLY_RC, que é por onde
+#       a passada de WA decide (o 0 e o 2 do 16 deixam o rc do apply dele; o 1 nunca vaza o rc do 16 para o Hetzner). Dentro da própria passada isso é provado em pilot-dispatcher.wa-node-pass.selftest.sh, seção (8b).
+#   D2. a passada só-nó (disk floor): a sonda do 16 só roda com o Hetzner cheio, a bandeira on, sem resfriamento e sem orçamento de spawn gasto (os mesmos nãos do gancho), e nunca escreve.
+#   E. o resfriamento: grava, expira, nunca encurta, ilegível = o 16 fora COM aviso (arquivo sem inteiro, link quebrado, fim a mais de 1 dia); o cool_set avisa o que não consegue gravar.
 #   F. as constantes no arquivo: a vigia do failed-create, o resfriamento do failed-create, o teto 3, a bandeira.
 #   G. mutantes: cada quebra tem de derrubar este selftest. Cada um roda o arquivo inteiro e para no 1º FAIL.
 #
@@ -135,6 +136,7 @@ log(){ echo "LOG $*" >&2; }
 timeout(){ shift; "$@"; }
 _pilot_node_reserved_for(){ return 1; }
 _pilot_node_reserve_set(){ echo "reserve:$*" >> "$FAKE_ORDER"; return 0; }
+_pilot_node_reserve_clear(){ echo "clear:$*" >> "$FAKE_ORDER"; return 0; }
 _pilot_wa_node_settle(){ echo "hz-settle" >> "$FAKE_ORDER"; return 0; }
 _pilot_wa_node_open(){ echo "hz-open" >> "$FAKE_ORDER"; return "${FAKE_HZ_OPEN_RC:-0}"; }
 _pilot_node_p2_hold_for(){ return 1; }'
@@ -264,6 +266,17 @@ reset; flag_on; r=$(PILOT_WA_NODE_ROUTE=auto FAKE_RC=12 FAKE_HZ_RC=12 DEC); eq "
 reset; flag_on; r=$(PILOT_WA_NODE_ROUTE=auto FAKE_RC=11 FAKE_HZ_RC=12 DEC); eq "o 16 não soube decidir (rc 11): segue para o Hetzner" "$r $(nm16) $(nhz)" "rc=1 1 1"
 reset; flag_on; r=$(PILOT_WA_NODE_ROUTE=auto FAKE_RC=13 FAKE_APPLY_WRITES=1 FAKE_HZ_RC=0 DEC); eq "o 16 com escrita incerta (13): 2 (segura) e o Hetzner NUNCA é chamado por cima" "$r $(nm16) $(nhz)" "rc=2 1 0"
 ord | grep -q 'reserve:' && ok "...e o nó fica reservado para o P0/P1 (o mesmo que o Hetzner faz no rc incerto)" || fail "sem reserva: $(ord)"
+# gate-fix 1: a passada de WA age sobre _PWN_APPLY_RC e não sobre o rc do decide. O 2 do 16 tem de deixar nele o rc do apply (fora da tabela 10/11/12/14 = «a escrita pode ter acontecido»: a passada PARA e retém a bead), nunca vazio («nada chegou ao apply»: ela SEGUE despachando)
+DV() { HV "${1:-:}"$'\n'"PILOT_WA_NODE_ROUTE=auto; x=0; _pilot_wa_node_decide $ID $ST wa-worker || x=\$?; echo \"ret=\$x apply_rc=\${_PWN_APPLY_RC-<ausente>}\"" | tail -1; }
+reset; flag_on; r=$(FAKE_RC=13 FAKE_APPLY_WRITES=1 FAKE_HZ_RC=0 DV); eq "o 16 com escrita incerta (13) que PEGOU: o decide devolve 2 e deixa _PWN_APPLY_RC=13, o rc do apply" "$r" "ret=2 apply_rc=13"
+reset; flag_on; r=$(FAKE_RC=137 FAKE_APPLY_WRITES=0 DV); eq "o 16 morto por sinal (137): 2 e _PWN_APPLY_RC=137" "$r" "ret=2 apply_rc=137"
+reset; flag_on; export FAKE_BEAD2="$T/b.hz1.json"; r=$(DV); eq "o 16 escreve (apply 0) mas a bead não tem a cara do apply (o open devolve 2): 2 e _PWN_APPLY_RC=0, que a passada também lê como «pode ter escrito»" "$r" "ret=2 apply_rc=0"
+reset; flag_on; r=$(DV); eq "o 16 leva (apply 0, sessão aberta): 0 e _PWN_APPLY_RC=0, como o gancho do Hetzner deixa" "$r" "ret=0 apply_rc=0"
+ord | grep -q 'clear:wa-abc12' && ok "...e a reserva do nó sai dessa bead (o mesmo que _pilot_wa_node_open faz no rc 0 do Hetzner)" || fail "sem clear: $(ord)"
+# o rc do 16 que NÃO é terminal não vaza: com a cadeia seguindo, o rc é o do Hetzner; o Hetzner que nem é perguntado deixa VAZIO (um 12 do 16 lido como «nó cheio» pararia a passada sem o Hetzner ter sido consultado)
+reset; flag_on; r=$(FAKE_RC=11 FAKE_HZ_RC=12 DV); eq "o 16 diz 11 e o Hetzner diz 12: _PWN_APPLY_RC é o do Hetzner (12)" "$r" "ret=1 apply_rc=12"
+reset; flag_on; mv "$T/scripts/wa-node-dispatch.sh" "$T/scripts/x.sh"; r=$(FAKE_RC=12 DV); mv "$T/scripts/x.sh" "$T/scripts/wa-node-dispatch.sh"; eq "o 16 diz 12 e o Hetzner nem roda (script ausente): _PWN_APPLY_RC fica VAZIO — o 12 do 16 não é «nó cheio»" "$r" "ret=1 apply_rc="
+reset; flag_on; r=$(DV '_pilot_mini16_node_try() { _PM16_APPLY_RC=""; return 2; }'); eq "try que devolve 2 SEM rc de apply (não deveria): _PWN_APPLY_RC=13 (incerto), nunca vazio" "$r" "ret=2 apply_rc=13"
 reset; flag_on; r=$(PILOT_WA_NODE_ROUTE=shadow FAKE_RC=0 FAKE_HZ_RC=12 DEC); eq "modo shadow: o 16 NUNCA é chamado (o shadow não escreve)" "$r $(nm16)" "rc=1 0"
 reset; flag_on; r=$(PILOT_WA_NODE_ROUTE=off FAKE_RC=0 DEC); eq "rota do nó off: nada é chamado, nem o 16" "$r $(nm16) $(nhz)" "rc=1 0 0"
 reset; flag_on; r=$(PILOT_WA_NODE_ROUTE=auto TGT=ps-worker DEC); eq "alvo que não é wa-worker: 1, nada chamado" "$r $(nm16) $(nhz)" "rc=1 0 0"
@@ -286,6 +299,11 @@ reset; flag_on; r=$(PILOT_WA_NODE_ROUTE=auto FAKE_HZ_RC=12 FAKE_RC=12 NP); eq "b
 reset; flag_on; r=$(PILOT_WA_NODE_ROUTE=auto FAKE_HZ_RC=12 FAKE_RC=11 NP); eq "o 16 não soube dizer (11): NÃO é candidata" "$r" "rc=1"
 reset; flag_on; mv "$T/scripts/mini16-node-dispatch.sh" "$T/scripts/x.sh"; r=$(PILOT_WA_NODE_ROUTE=auto FAKE_HZ_RC=12 NP); mv "$T/scripts/x.sh" "$T/scripts/mini16-node-dispatch.sh"; eq "despachante do 16 ausente: NÃO é candidata" "$r" "rc=1"
 reset; flag_on; r=$(PILOT_WA_NODE_ROUTE=auto DRY_RUN=1 FAKE_HZ_RC=12 FAKE_RC=0 NP); eq "DRY_RUN: a passada só-nó nem liga (route_on é falso): nada sondado" "$r $(nm16) $(nhz)" "rc=1 0 0"
+# gate-fix 1: a sonda do 16 tem de dar os MESMOS nãos que o gancho (resfriamento, orçamento de spawn); senão a candidata é claimada, o gancho pula o 16, o Hetzner está cheio e a claim solta: as 5 escritas por bead que a pré-sonda existe para poupar
+reset; flag_on; echo $(( $(date +%s) + 600 )) > "$COOL"; r=$(PILOT_WA_NODE_ROUTE=auto FAKE_HZ_RC=12 FAKE_RC=0 NP); eq "16 em resfriamento e Hetzner cheio: NÃO é candidata e o 16 nem é sondado" "$r $(nm16) $(nhz)" "rc=1 0 1"
+reset; flag_on; r=$(PRE_SLOW=1 PILOT_WA_NODE_ROUTE=auto FAKE_HZ_RC=12 FAKE_RC=0 NP); eq "orçamento de spawn gasto e Hetzner cheio: NÃO é candidata e o 16 nem é sondado" "$r $(nm16) $(nhz)" "rc=1 0 1"
+reset; flag_on; echo "isso nao e numero" > "$COOL"; r=$(PILOT_WA_NODE_ROUTE=auto FAKE_HZ_RC=12 FAKE_RC=0 NP); eq "arquivo de resfriamento ilegível: NÃO é candidata e o 16 não é sondado (não sei = fora)" "$r $(nm16)" "rc=1 0"
+reset; flag_on; echo $(( $(date +%s) - 5 )) > "$COOL"; r=$(PILOT_WA_NODE_ROUTE=auto FAKE_HZ_RC=12 FAKE_RC=0 NP); eq "resfriamento vencido (controle): candidata e o 16 é sondado" "$r $(nm16) $(nhz)" "rc=0 1 1"
 
 echo; echo "=== E. o resfriamento ==="
 CS() { H _pilot_mini16_cool_set "$1"; }
@@ -299,6 +317,13 @@ reset; r=$(H _pilot_mini16_cooling); eq "sem arquivo: não esfria (1)" "$r" "rc=
 reset; echo $(( $(date +%s) - 1 )) > "$COOL"; r=$(H _pilot_mini16_cooling); eq "arquivo vencido: não esfria (1)" "$r" "rc=1"
 reset; : > "$COOL"; r=$(H _pilot_mini16_cooling); eq "arquivo vazio: esfria (0) COM aviso — o inerte" "$r $(grep -c 'não tem um inteiro legível' "$T/err")" "rc=0 1"
 reset; echo 1234567890123 > "$COOL"; r=$(H _pilot_mini16_cooling); eq "inteiro de 13 dígitos (não vem da vigia): esfria (0)" "$r" "rc=0"
+# gate-fix 1: «não sei» nunca lê como «nunca esfriou»: o link quebrado e o fim a mais de 1 dia à frente esfriam COM aviso (o 16 fica fora e o log diz o que apagar); um fim abaixo desse limiar esfria em silêncio
+reset; ln -s "$T/alvo-que-nao-existe" "$COOL"; r=$(H _pilot_mini16_cooling); eq "link quebrado no lugar do arquivo: esfria (0) COM aviso" "$r $(grep -c 'não consigo consultar' "$T/err")" "rc=0 1"; rm -f "$COOL"
+reset; echo $(( $(date +%s) + 200000 )) > "$COOL"; r=$(H _pilot_mini16_cooling); eq "fim a mais de 1 dia à frente (a vigia grava agora + 30 min por padrão): esfria (0) COM aviso" "$r $(grep -c 'mais de 1 dia' "$T/err")" "rc=0 1"
+reset; echo $(( $(date +%s) + 3000 )) > "$COOL"; r=$(H _pilot_mini16_cooling); eq "fim a 50 min (abaixo do limiar de 1 dia): esfria (0) SEM aviso" "$r $(wc -c < "$T/err" | tr -d ' ')" "rc=0 0"
+reset; r=$(CS abc); eq "cool_set 'abc': 1 COM aviso (a promessa do comentário da função)" "$r $(grep -c 'não é um inteiro' "$T/err")" "rc=1 1"
+reset; r=$(CS 1234567890); eq "cool_set com 10 dígitos (PILOT_MINI16_COOL_SECS passa pela sanitização do chamador): 1, nada gravado, COM aviso" "$r $([ -e "$COOL" ] && echo gravou || echo nada) $(grep -c 'mais de 9 dígitos' "$T/err")" "rc=1 nada 1"
+reset; r=$(CS ""); eq "cool_set vazio: 1 em silêncio" "$r $(wc -c < "$T/err" | tr -d ' ')" "rc=1 0"
 
 echo; echo "=== F. as constantes e a fiação no arquivo ==="
 PILOT="$DISPATCHER"
@@ -371,10 +396,16 @@ mutate template-do-hetzner    '_pilot_node_remote_open wa-worker-remote-mini16 "
 mutate decide-sem-o-16        '    _PM16_RC=0
     if [ "$_mode" = label ]' '    _PM16_RC=1
     if false && [ "$_mode" = label ]'
-mutate decide-16-rc2-segue    '      2) _pilot_node_reserve_set "$_bj" "$_id" "mini16 apply rc=${_PM16_APPLY_RC:-?} (resultado incerto)" 2; return 2 ;;' '      2) : ;;'
-mutate decide-16-rc0-segue    '      0) return 0 ;;
-      2) _pilot_node_reserve_set "$_bj"' '      0) : ;;
-      2) _pilot_node_reserve_set "$_bj"'
+mutate decide-16-rc2-segue    '      2) _PWN_APPLY_RC="${_PM16_APPLY_RC:-13}"; _pilot_node_reserve_set "$_bj" "$_id" "mini16 apply rc=${_PM16_APPLY_RC:-?} (resultado incerto)" 2; return 2 ;;' '      2) : ;;'
+mutate decide-16-rc0-segue    '      0) _PWN_APPLY_RC="${_PM16_APPLY_RC:-}"; _pilot_node_reserve_clear "$_id"; return 0 ;;' '      0) : ;;'
+mutate decide-16-rc2-sem-rc   '      2) _PWN_APPLY_RC="${_PM16_APPLY_RC:-13}"; _pilot_node_reserve_set' '      2) _pilot_node_reserve_set'
+mutate decide-16-rc2-sem-13   '_PWN_APPLY_RC="${_PM16_APPLY_RC:-13}"' '_PWN_APPLY_RC="${_PM16_APPLY_RC:-}"'
+mutate decide-16-rc0-sem-rc   '      0) _PWN_APPLY_RC="${_PM16_APPLY_RC:-}"; _pilot_node_reserve_clear' '      0) _pilot_node_reserve_clear'
+mutate decide-16-rc0-sem-clear '; _pilot_node_reserve_clear "$_id"; return 0 ;;' '; return 0 ;;'
+mutate decide-16-rc-vaza-no-1 '    case "$_PM16_RC" in
+      0) _PWN_APPLY_RC=' '    _PWN_APPLY_RC="${_PM16_APPLY_RC:-}"
+    case "$_PM16_RC" in
+      0) _PWN_APPLY_RC='
 mutate decide-shadow-chama    'if [ "$_mode" != shadow ] && { [ -e "${PILOT_MINI16_FLAG_FILE' 'if true && { [ -e "${PILOT_MINI16_FLAG_FILE'
 mutate cool-encurta           '  _until=$((_now + 10#$_s))
   if [ -e "$_file" ]; then { IFS= read -r _cur < "$_file"; } 2>/dev/null || true; fi
@@ -384,17 +415,25 @@ mutate cool-encurta           '  _until=$((_now + 10#$_s))
 mutate cool-ilegivel-livre    '    if [ "${_PM16C_WARNED:-0}" != 1 ]; then _PM16C_WARNED=1; warn "ga-svly3kb.2.2.2: $_c_file existe e não tem um inteiro legível — não sei se a rota do 16 está esfriando; o 16 fica FORA até apagar esse arquivo"; fi
     return 0' '    if [ "${_PM16C_WARNED:-0}" != 1 ]; then _PM16C_WARNED=1; warn "ga-svly3kb.2.2.2: $_c_file existe e não tem um inteiro legível — não sei se a rota do 16 está esfriando; o 16 fica FORA até apagar esse arquivo"; fi
     return 1'
-mutate cool-sempre-livre      '  _c_now=$(date +%s 2>/dev/null) || return 0
+mutate cool-sempre-livre      'o 16 fica FORA; se o valor está errado, apague o arquivo"
+  fi
   [ "$((10#$_c_until))" -gt "$_c_now" ]
-}' '  _c_now=$(date +%s 2>/dev/null) || return 0
+}' 'o 16 fica FORA; se o valor está errado, apague o arquivo"
+  fi
   return 1
 }'
 mutate sonda-so-no-sem-16     '      _rc=0
       timeout "${PILOT_MINI16_NODE_TIMEOUT:-90}" "$_dir/mini16-node-dispatch.sh" apply "$_id" --basis "$_basis" --dry-run >/dev/null 2>&1 || _rc=$?' '      _rc=1'
 mutate sonda-so-no-16-sempre  '  if [ "$_rc" != 0 ] && { [ -e "${PILOT_MINI16_FLAG_FILE' '  if true && { [ -e "${PILOT_MINI16_FLAG_FILE'
-mutate sonda-so-no-flag-off   'pilot-remote-mini16.on}" ]; } && _pilot_mini16_flag_on; then
+mutate sonda-so-no-flag-off   'pilot-remote-mini16.on}" ]; } && _pilot_mini16_flag_on && ! _pilot_mini16_cooling && ! _pilot_slow_spawn_budget_spent; then
     _dir="${PILOT_MINI16_NODE_SCRIPTS' 'pilot-remote-mini16.on}" ]; } || true; then
     _dir="${PILOT_MINI16_NODE_SCRIPTS'
+mutate sonda-sem-resfriamento '&& _pilot_mini16_flag_on && ! _pilot_mini16_cooling && ! _pilot_slow_spawn_budget_spent; then' '&& _pilot_mini16_flag_on && ! _pilot_slow_spawn_budget_spent; then'
+mutate sonda-sem-orcamento    '&& _pilot_mini16_flag_on && ! _pilot_mini16_cooling && ! _pilot_slow_spawn_budget_spent; then' '&& _pilot_mini16_flag_on && ! _pilot_mini16_cooling; then'
+mutate cooling-link-livre     'if [ -L "$_c_file" ] || { [ -d "${_c_file%/*}" ]' 'if false || { [ -d "${_c_file%/*}" ]'
+mutate cooling-sem-aviso-dia  '-gt $((_c_now + 86400)) ] && [ "${_PM16C_WARNED:-0}" != 1 ]; then' '-gt $((_c_now + 86400000000)) ] && [ "${_PM16C_WARNED:-0}" != 1 ]; then'
+mutate cool-set-mudo-inteiro  'warn "ga-svly3kb.2.2.2: o tempo de resfriamento '"'"'$_s'"'"' não é um inteiro — a rota do 16 NÃO foi esfriada"; return 1 ;; esac' 'return 1 ;; esac'
+mutate cool-set-mudo-digitos  '[ "${#_s}" -le 9 ] || { warn "ga-svly3kb.2.2.2: o tempo de resfriamento '"'"'$_s'"'"' tem mais de 9 dígitos — a rota do 16 NÃO foi esfriada"; return 1; }' '[ "${#_s}" -le 9 ] || return 1'
 mutate failed-create-sem-mini16 'test("^(wa|ps)-worker-remote(-mbp|-mini16)?-[0-9]+$")' 'test("^(wa|ps)-worker-remote(-mbp)?-[0-9]+$")'
 mutate failed-create-nao-esfria '    wa-worker-remote-mini16-*)' '    wa-worker-remote-mini16-NUNCA-*)'
 echo "---"; echo "$PASS/$((PASS+FAIL)) ok (com os mutantes)"

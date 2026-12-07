@@ -2185,9 +2185,10 @@ _pilot_mbp_cool_set() {
 _pilot_mini16_cooling() {
   local _c_file _c_until="" _c_now=0
   _c_file="${PILOT_MINI16_COOL_FILE:-${GC_CITY:-/nonexistent}/.gc/state/pilot-mini16-cool-until}"
+  # vazio (arquivo ausente numa pasta que se lê) → 1, a rota nunca esfriou; falhou (link quebrado, ou a pasta existe e não deixa nem consultar o arquivo: sem x) → 0 COM aviso, o inerte, e nunca «nunca esfriou»
   if [ ! -e "$_c_file" ]; then
-    if [ -d "${_c_file%/*}" ] && [ ! -x "${_c_file%/*}" ]; then
-      if [ "${_PM16C_WARNED:-0}" != 1 ]; then _PM16C_WARNED=1; warn "ga-svly3kb.2.2.2: não consigo consultar $_c_file (a pasta não deixa) — não sei se a rota do 16 está esfriando; o 16 fica FORA até a pasta voltar a ser legível"; fi
+    if [ -L "$_c_file" ] || { [ -d "${_c_file%/*}" ] && [ ! -x "${_c_file%/*}" ]; }; then
+      if [ "${_PM16C_WARNED:-0}" != 1 ]; then _PM16C_WARNED=1; warn "ga-svly3kb.2.2.2: não consigo consultar $_c_file (link quebrado, ou a pasta não deixa) — não sei se a rota do 16 está esfriando; o 16 fica FORA até o link ou a pasta voltarem a ser legíveis"; fi
       return 0
     fi
     return 1
@@ -2202,15 +2203,21 @@ _pilot_mini16_cooling() {
     return 0
   fi
   _c_now=$(date +%s 2>/dev/null) || return 0
+  # um fim de resfriamento a mais de 1 dia à frente não é o que a vigia grava (agora + PILOT_MINI16_COOL_SECS, padrão 1800 s): esfria mesmo assim (o inerte), mas COM aviso e a dica de apagar o arquivo, uma vez por varredura
+  if [ "$((10#$_c_until))" -gt $((_c_now + 86400)) ] && [ "${_PM16C_WARNED:-0}" != 1 ]; then
+    _PM16C_WARNED=1
+    warn "ga-svly3kb.2.2.2: $_c_file diz que a rota do 16 esfria até $_c_until (mais de 1 dia à frente; a vigia grava agora + PILOT_MINI16_COOL_SECS, padrão 1800 s) — o 16 fica FORA; se o valor está errado, apague o arquivo"
+  fi
   [ "$((10#$_c_until))" -gt "$_c_now" ]
 }
 
 # _pilot_mini16_cool_set <segundos> — grava (tmp + mv) o fim do resfriamento = agora + <segundos>, e NUNCA encurta um que já vale mais. 0 gravou (ou nada a gravar: 0 s desliga), 1 não gravou.
-# vazio (sem argumento) → 1; falhou/ilegível (argumento que não é inteiro, date, mkdir ou escrita que falham) → 1 com aviso: o 16 NÃO esfria e a próxima sessão morta ao nascer tenta de novo (o aviso da vigia já saiu).
+# vazio (sem argumento) → 1, em silêncio; falhou/ilegível (argumento que não é inteiro ou tem mais de 9 dígitos, date, mkdir ou escrita que falham) → 1 com aviso: o 16 NÃO esfria e a próxima sessão morta ao nascer tenta de novo (o aviso da vigia já saiu).
 _pilot_mini16_cool_set() {
   local _s="${1:-}" _file _now=0 _until=0 _cur="" _tmp
-  case "$_s" in ''|*[!0-9]*) return 1 ;; esac
-  [ "${#_s}" -le 9 ] || return 1
+  [ -n "$_s" ] || return 1
+  case "$_s" in *[!0-9]*) warn "ga-svly3kb.2.2.2: o tempo de resfriamento '$_s' não é um inteiro — a rota do 16 NÃO foi esfriada"; return 1 ;; esac
+  [ "${#_s}" -le 9 ] || { warn "ga-svly3kb.2.2.2: o tempo de resfriamento '$_s' tem mais de 9 dígitos — a rota do 16 NÃO foi esfriada"; return 1; }
   [ "$((10#$_s))" -gt 0 ] || return 0
   _file="${PILOT_MINI16_COOL_FILE:-${GC_CITY:-/nonexistent}/.gc/state/pilot-mini16-cool-until}"
   _now=$(date +%s 2>/dev/null) || { warn "ga-svly3kb.2.2.2: date falhou — a rota do 16 NÃO foi esfriada"; return 1; }
@@ -14080,9 +14087,11 @@ _pilot_node_only_wa_pre() {
   WA_NODE_SPAWN="${PILOT_WA_NODE_SPAWN:-}" WA_NODE_SLOTS="${PILOT_WA_NODE_SLOTS:-}" timeout "${PILOT_WA_NODE_TIMEOUT:-90}" "$_dir/wa-node-dispatch.sh" apply "$_id" --dry-run --basis "$_basis" >/dev/null 2>&1 || _rc=$?
   # ga-svly3kb.2.2.2: o Hetzner não levaria (cheio, ou a bead não é dele); com a bandeira do 16 ligada a MESMA candidata ainda vale a claim se o 16 a levaria. Esta sonda só responde «algum nó levaria?»: quem escolhe é o gancho
   # (_pilot_wa_node_decide), que pergunta ao 16 ANTES do Hetzner; perguntar ao Hetzner primeiro aqui só poupa a chamada ao 16 quando o Hetzner já diz sim. A passada só roda com o mini 64 pausado.
-  # vazio (bandeira off) → o rc do Hetzner fica, em silêncio; falhou/ilegível (bandeira que não lê, script ausente, sonda que não sai 0) → o rc do Hetzner (ou o da sonda do 16) fica, o inerte: o dry-run do 16 é a mesma
-  # conferência do apply (classifica, oráculo, slots) e não escreve.
-  if [ "$_rc" != 0 ] && { [ -e "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ] || [ -L "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ]; } && _pilot_mini16_flag_on; then
+  # A sonda dá ao 16 os MESMOS nãos do gancho (_pilot_mini16_node_try): o dry-run do script só cobre o que o script sabe (classifica, oráculo, slots), e o resfriamento e o orçamento de spawn são do gancho; sem eles o 16 diria «levaria», a bead
+  # seria claimada, o gancho pularia o 16, o Hetzner estaria cheio e a claim soltaria: as 5 escritas por bead que esta pré-sonda existe para poupar.
+  # vazio (bandeira off) → o rc do Hetzner fica, em silêncio; 16 que nunca esfriou (arquivo ausente) e orçamento de spawn de pé → segue para a sonda do 16, e o rc dela é o que vale; falhou/ilegível (bandeira ou arquivo de
+  # resfriamento que não se leem, resfriamento vigente, orçamento gasto, script ausente, sonda que não sai 0) → o rc do Hetzner (ou o da sonda do 16) fica, o inerte: nenhuma bead é claimada por uma sonda do 16 que o gancho desmentiria.
+  if [ "$_rc" != 0 ] && { [ -e "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ] || [ -L "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ]; } && _pilot_mini16_flag_on && ! _pilot_mini16_cooling && ! _pilot_slow_spawn_budget_spent; then
     _dir="${PILOT_MINI16_NODE_SCRIPTS:-$GC_CITY/scripts}"
     if [ -x "$_dir/mini16-node-dispatch.sh" ]; then
       _rc=0
@@ -14743,9 +14752,12 @@ _pilot_wa_node_decide() {
   if [ "$_mode" != shadow ] && { [ -e "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ] || [ -L "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ]; }; then
     _PM16_RC=0
     if [ "$_mode" = label ]; then _pilot_mini16_node_try "$_id" "$_store" label || _PM16_RC=$?; else _pilot_mini16_node_try "$_id" "$_store" any || _PM16_RC=$?; fi
+    # A passada de WA decide por _PWN_APPLY_RC e não por este retorno (rc fora da tabela 10/11/12/14 = «a escrita pode ter acontecido»: PARA e retém a bead; vazio = «nada chegou ao apply»: solta e SEGUE despachando). O 0 e o 2 do 16 são terminais e só saem
+    # depois do apply de verdade (com DRY_RUN o try só sonda com --dry-run e devolve 1), então deixam o rc DESSE apply, como o Hetzner; o 1 segue ao Hetzner, que deixa o rc DELE (deixar o do 16 ali leria um 12 do 16 como «nó cheio»).
+    # vazio (o try devolveu 2 sem rc de apply: não deveria) → 13, o «incerto» da própria tabela, nunca vazio (no 0 não importa: a passada só lê o rc quando o despacho falha); falhou/ilegível → n/a (o rc é um inteiro que o try acabou de gravar).
     case "$_PM16_RC" in
-      0) return 0 ;;
-      2) _pilot_node_reserve_set "$_bj" "$_id" "mini16 apply rc=${_PM16_APPLY_RC:-?} (resultado incerto)" 2; return 2 ;;
+      0) _PWN_APPLY_RC="${_PM16_APPLY_RC:-}"; _pilot_node_reserve_clear "$_id"; return 0 ;;
+      2) _PWN_APPLY_RC="${_PM16_APPLY_RC:-13}"; _pilot_node_reserve_set "$_bj" "$_id" "mini16 apply rc=${_PM16_APPLY_RC:-?} (resultado incerto)" 2; return 2 ;;
     esac
   fi
   _dir="${PILOT_WA_NODE_SCRIPTS:-$GC_CITY/scripts}"
@@ -15302,7 +15314,7 @@ _pilot_mbp_node_settle() {
 # quem a liga é o Mayor, depois da prova ao vivo (ga-m7swpln). O 16 é um host por NOME de sessão (`-remote-mini16-`), então há um template por papel: wa-worker-remote-mini16 (esta fatia) e dog-remote-mini16 (fatia 4/4).
 #   WA   _pilot_mini16_node_try roda DENTRO de _pilot_wa_node_decide (depois da leitura de três estados, do veto e da reserva, antes do despachante do Hetzner): scripts/mini16-node-dispatch.sh apply (a MESMA casca do
 #        wa-node-dispatch.sh: classifica, consulta o oráculo mini16-node-capacity.py e escreve dono + marca pilot.wa_node_alias). rc 0 → a sessão do alias é aberta aqui e a bead é do 16 (o decide devolve 0);
-#        10/11/12/14 e o resto → NADA escrito, o decide segue para o Hetzner; rc incerto (13, prazo, sinal) → desfaz o que tem a cara do apply e o decide devolve 2 (segura).
+#        10/11/12/14 e o resto → NADA escrito, o decide segue para o Hetzner; rc incerto (13, prazo, sinal) → desfaz o que tem a cara do apply e o decide devolve 2 (segura), deixando o rc do apply em _PWN_APPLY_RC (é por ele que a passada de WA decide).
 # Três estados, nunca dois: a bandeira ausente (off) é silêncio; a que não se lê (unreadable) deixa o 16 FORA e AVISA; o oráculo que não soube dizer (prazo, JSON ruim, contradição) é «não sei» e a cadeia segue para o Hetzner, nunca «tem vaga».
 # PILOT_MINI16_NODE_SCRIPTS (padrão $GC_CITY/scripts) · PILOT_MINI16_NODE_TIMEOUT (90) · PILOT_MINI16_COOL_SECS (1800, resfriamento depois de um failed-create).
 _PM16_APPLY_RC=""       # o rc do `apply` da última _pilot_mini16_node_try (vazio = não chegou ao apply de verdade)
@@ -15365,7 +15377,7 @@ _pilot_mini16_node_try() {
   fi
   # vazio (arquivo ausente: o 16 nunca esfriou) → 1 de _pilot_mini16_cooling, segue; falhou/ilegível (o arquivo não lê) → 0 de _pilot_mini16_cooling = o 16 fica fora, com o aviso dele
   if _pilot_mini16_cooling; then
-    log "  ga-svly3kb.2.2.2: $_id não vai ao 16 — a rota do 16 está em resfriamento (uma sessão do 16 virou failed-create ao nascer); nada escrito, a cadeia segue para o Hetzner"
+    log "  ga-svly3kb.2.2.2: $_id não vai ao 16 — a rota do 16 está em resfriamento (a vigia viu uma sessão do 16 morrer ao nascer, ou o arquivo de resfriamento é ilegível ou tem um fim absurdo: veja o aviso dele); nada escrito, a cadeia segue para o Hetzner"
     return 1
   fi
   _out=$(timeout "${PILOT_MINI16_NODE_TIMEOUT:-90}" "$_dir/mini16-node-dispatch.sh" apply "$_id" --store "$_store" --basis "$_basis" 2>/dev/null) || _rc=$?
