@@ -38,7 +38,7 @@
 		<key>GATE_PREADMIT_BUDGET_SECS</key>
 		<string>600</string>
 		<key>GATE_MAX_ADMITS_PER_SWEEP</key>
-		<string>3</string>
+		<string>6</string>
 		<key>GC_CITY_PATH</key>
 		<string>/Users/athos/gt/.gascity-gastown-hq</string>
 		<key>GC_VARIABLE_SESSION_MAX</key>
