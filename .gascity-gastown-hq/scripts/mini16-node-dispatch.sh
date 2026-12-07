@@ -10,7 +10,7 @@
 #       --store DIR  pasta do store da bead (default: o que routes.jsonl diz para o prefixo `wa`)
 # O QUE É: o MESMO despachante do WA (scripts/wa-node-dispatch.sh: comparação atômica, slots, três estados, desfazer com releitura) apontado para o mini 16 por variável de ambiente, como o mbp-node-dispatch.sh o aponta
 #   para o MBP: não há segunda cópia da lógica de escrita. Sempre no modo pilot (dono + marca pilot.wa_node_alias, SEM gc.routed_to): nenhuma bead é roteada ao pool do 16, que pede ZERO sessões por construção. Quem o
-#   chama é o gancho do Pilot (_pilot_mini16_node_decide, dentro de _pilot_wa_node_decide, com a bandeira .gc/pilot-remote-mini16.on); sem a bandeira o gancho nem o executa. A cadeia é 16 → Hetzner → mini:
+#   chama é o gancho do Pilot (_pilot_mini16_node_try, dentro de _pilot_wa_node_decide, com a bandeira .gc/pilot-remote-mini16.on); sem a bandeira o gancho nem o executa. A cadeia é 16 → Hetzner → mini:
 #   rc 10/11/12 daqui = "o 16 não ficou com a bead" e o gancho segue para o Hetzner. Cadeia e decisões: docs/runbooks/gc-session-ssh.md, «O mini 16 como host», «Os construtores no 16».
 # O QUE ESTA CASCA GARANTE (e o selftest cobra):
 #   1. alias `wa-worker-remote-mini16-1..3`, template, classificador, log (.gc/mini16-node-route.jsonl), modo pilot, slots e, acima de tudo, O ORÁCULO (mini16-node-capacity.py: freio do provider + teto do host + teto do
