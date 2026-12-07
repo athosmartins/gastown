@@ -4875,6 +4875,14 @@ _gate_base_test_pymut_put() {
   git -C "$1" diff --quiet HEAD -- "$2" 2>/dev/null
 }
 
+# _gate_base_test_pymut_poison  — marks the scratch as one whose base tree may no longer be base: the measurement loop measures nothing more on it. The name is removed FIRST
+#   (a sandboxed run can write anywhere in the scratch, and `>` would follow a link left under that name; rm removes the link itself, never its target). Reads: scratch.
+_gate_base_test_pymut_poison() {
+  rm -f "$scratch/.mut-poisoned" 2>/dev/null
+  : > "$scratch/.mut-poisoned" 2>/dev/null
+  return 0
+}
+
 # _gate_base_test_pymut_one <relfile> <full> <passing-ids> <workdir> <production-file> <old> <new>
 #   ONE mutant against ONE test. Prints exactly one word, the whole answer:  killed | green | basecaught | defective:<why> | unknown:<why>
 #   killed: RED twice on a test that passed unmutated, GREEN again with the file put back, and base's own copy of the test GREEN with the same mutant.
@@ -4914,7 +4922,8 @@ _gate_base_test_pymut_one() {
     (1) printf 'defective:mutant-is-not-valid-python'; return 0 ;;
     (*) printf 'unknown:ast-rc%s' "$rc"; return 0 ;;
   esac
-  if ! cat "$wd/mutant" > "$basewt/$prod" 2>/dev/null; then
+  # every write into the tree is asked about right before it happens: a sandboxed run (this tree is inside its scratch) may have swapped a path for a link
+  if ! { _gate_base_test_write_stays_inside "$basewt" "$prod" && cat "$wd/mutant" > "$basewt/$prod"; } 2>/dev/null; then
     ans="unknown:write-mutant"
   else
     r1=$(_gate_base_test_pymut_run "$relf" "$pass")
@@ -4930,7 +4939,7 @@ _gate_base_test_pymut_one() {
       (*) ans="unknown:run-$r1" ;;
     esac
   fi
-  if ! _gate_base_test_pymut_put "$basewt" "$prod" "$wd/orig"; then : > "$scratch/.mut-poisoned" 2>/dev/null; printf 'unknown:not-restored'; return 0; fi
+  if ! _gate_base_test_pymut_put "$basewt" "$prod" "$wd/orig"; then _gate_base_test_pymut_poison; printf 'unknown:not-restored'; return 0; fi
   if [ -n "$ans" ]; then printf '%s' "$ans"; return 0; fi
   # GREEN again with the file put back, in the same scratch: only that tells "the mutant did it" from "what the earlier runs left behind"
   if _gate_base_test_over_budget; then printf 'unknown:budget'; return 0; fi
@@ -4941,15 +4950,18 @@ _gate_base_test_pymut_one() {
   # a failed extraction leaves the test file truncated by the redirect, so even then the code below puts the branch's copy back
   if ! { _gate_base_test_write_stays_inside "$basewt" "$full" && git -C "$rig" show "${base}:${full}" > "$basewt/$full"; } 2>/dev/null; then
     ans="unknown:old-copy"
-  elif cat "$wd/mutant" > "$basewt/$prod" 2>/dev/null; then
+  elif { _gate_base_test_write_stays_inside "$basewt" "$prod" && cat "$wd/mutant" > "$basewt/$prod"; } 2>/dev/null; then
     # vazio/falhou → sem tabela: old_form_state diz unknown
     O=$(gate_base_test_run_table py "$rig" "$basedir" "$scratch" "$relf" "" "$failfast") || O=""
     ans=$(gate_base_test_old_form_state "$O")
   else
     ans="unknown"
   fi
-  if ! _gate_base_test_pymut_put "$basewt" "$prod" "$wd/orig"; then : > "$scratch/.mut-poisoned" 2>/dev/null; printf 'unknown:not-restored'; return 0; fi
-  if ! { _gate_base_test_write_stays_inside "$basewt" "$full" && git -C "$rig" show "${tip}:${full}" > "$basewt/$full"; } 2>/dev/null; then : > "$scratch/.mut-poisoned" 2>/dev/null; printf 'unknown:not-restored'; return 0; fi
+  # both files are put back, each tried even when the other could not be: one that does not come back poisons the scratch
+  rc=0
+  _gate_base_test_pymut_put "$basewt" "$prod" "$wd/orig" || rc=1
+  { _gate_base_test_write_stays_inside "$basewt" "$full" && git -C "$rig" show "${tip}:${full}" > "$basewt/$full"; } 2>/dev/null || rc=1
+  if [ "$rc" -ne 0 ]; then _gate_base_test_pymut_poison; printf 'unknown:not-restored'; return 0; fi
   case "$ans" in
     (old-passes)  printf 'killed' ;;
     (old-fails)   printf 'basecaught' ;;
@@ -5005,6 +5017,7 @@ GATE_ABT_PYMUT_CHG_EOF
       (defective:*) defect=$((defect + 1)); dwhy="${dwhy:-${r#defective:}}" ;;
       (*)           unk=$((unk + 1)); uwhy="${uwhy:-${r#unknown:}}" ;;
     esac
+    if [ -e "$scratch/.mut-poisoned" ]; then break; fi   # a file that did not come back: no further mutant is applied on this tree
   done <<GATE_ABT_PYMUT_ROW_EOF
 $rows
 GATE_ABT_PYMUT_ROW_EOF

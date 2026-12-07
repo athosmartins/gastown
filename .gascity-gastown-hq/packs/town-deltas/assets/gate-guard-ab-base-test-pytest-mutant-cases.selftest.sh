@@ -29,6 +29,8 @@ for _fn in gate_base_test_pymut_decls _gate_base_test_pymut_one _gate_base_test_
 done
 T="$(mktemp -d "${TMPDIR:-/tmp}/gate-xz8lshy-cases.XXXXXX")"; T="$(cd "$T" && pwd -P)"
 trap 'rm -rf "$T"' EXIT
+# GATE_SELFTEST_ONLY="1 2 3" roda só as seções puras (segundos); vazio = tudo (as seções 4 e 5 rodam pytest de verdade, ~2 min)
+want() { [ -z "${GATE_SELFTEST_ONLY:-}" ] && return 0; case " $GATE_SELFTEST_ONLY " in (*" $1 "*) return 0 ;; (*) return 1 ;; esac; }
 gitq() { git -C "$1" init -q . && git -C "$1" config user.email t@t && git -C "$1" config user.name t; }
 j() { jq -nc --arg test "$1" --arg file "$2" --arg old "$3" --arg new "$4" '$ARGS.named'; }
 TAB=$(printf '\t')
@@ -82,14 +84,17 @@ eval "$(declare -f _gate_base_test_pymut_put | sed '1s/^_gate_base_test_pymut_pu
 Q="$T/q"; RL="$T/runs.log"; : > "$RL"
 snap() { printf 'run prod=%s %s\n' "$(grep -c MUT "$basewt/lib/mod.py")" "$(grep -o '# [a-z]*' "$basewt/$TM")" >> "$RL"; }
 _gate_base_test_pymut_run() { [ "${STUB:-0}" = 1 ] || { _orig_pymut_run "$@"; return 0; }; local a; a=$(head -n1 "$Q"); sed -i.bak 1d "$Q"; rm -f "$Q.bak"; snap
+  case "$a" in (*'!swaplib') a="${a%!swaplib}"; rm -rf "$basewt/lib"; ln -s "$T/outside" "$basewt/lib" ;; esac   # um teste no sandbox trocando a pasta por um link
   case "$a" in (red:*) printf 'red\n%s' "${a#red:}" ;; (*) printf '%s' "$a" ;; esac; }
 gate_base_test_run_table() { [ "${STUB:-0}" = 1 ] || { _orig_run_table "$@"; return $?; }; snap; cat "$T/old.table"; [ -s "$T/old.table" ]; }
 _gate_base_test_pymut_put() { [ "${STUB_PUT_FAIL:-0}" = 1 ] && return 1; _orig_pymut_put "$@"; }
+eval "$(declare -f _gate_base_test_over_budget | sed '1s/^_gate_base_test_over_budget/_orig_over_budget/')"   # STUB_OVER_AT=N: a N-ésima pergunta de orçamento diz «estourou»
+_gate_base_test_over_budget() { [ -n "${STUB_OVER_AT:-}" ] || { _orig_over_budget; return $?; }; local n; n=$(cat "$T/ob.n" 2>/dev/null || echo 0); echo $((n + 1)) > "$T/ob.n"; [ $((n + 1)) = "$STUB_OVER_AT" ]; }
 STUB=1
 q() { : > "$RL"; printf '%s' "$1" | tr ',' '\n' > "$Q"; printf '\n' >> "$Q"; }
 OLDG=$(printf '#ok\n%s\tpass' "$PID"); OLDR=$(printf '#ok\n%s\tfail' "$PID")
 one() { _gate_base_test_pymut_one "$TM" "$TM" "$PID" "$WD" "${3:-lib/mod.py}" "$1" "$2"; }
-back() { git -C "$basewt" diff --quiet HEAD -- lib/mod.py && [ "$(cat "$basewt/$TM")" = "$(git -C "$H" show "$HT:$TM")" ] && echo back || echo NOT-BACK; }
+back() { local a=ok b=ok; git -C "$basewt" diff --quiet HEAD -- lib/mod.py || a=prod-differs; [ "$(cat "$basewt/$TM")" = "$(git -C "$H" show "$HT:$TM")" ] || b=test-differs; [ "$a$b" = okok ] && echo back || echo "NOT-BACK($a,$b)"; }
 SO='sorted(set(xs))'
 printf '%s\n' "$OLDG" > "$T/old.table"; q "red:$PID,red:$PID,green"
 eq "VERMELHO duas vezes, VERDE com o arquivo de volta, cópia velha VERDE -> killed" "$(one "$SO" 'MUT(xs)')" "killed"
@@ -111,7 +116,7 @@ eq "cópia velha sem tabela legível -> unknown" "$(one "$SO" 'MUT(xs)')" "unkno
 printf '%s\n' "$OLDG" > "$T/old.table"; q "green"
 for c in "NOPE|X|lib/mod.py|defective:old-found-0-times" "xs|X|lib/mod.py|defective:old-found-2-times" "$SO|$SO|lib/mod.py|defective:mutant-changes-nothing" \
          "$SO|sorted(set(xs)|lib/mod.py|defective:mutant-is-not-valid-python" "$SO|X|tests/helper.py|defective:not-a-production-py-path" "$SO|X|../x.py|defective:not-a-production-py-path" \
-         "$SO|X|lib/mod.txt|defective:not-a-production-py-path" "$SO|X|lib/none.py|defective:not-a-regular-file-at-base" "$SO|X|lib/link.py|defective:not-a-regular-file-at-base"; do
+         "$SO|X|lib/mod.txt|defective:not-a-production-py-path" "$SO|X|lib/./mod.py|defective:not-a-production-py-path" "$SO|X|lib/none.py|defective:not-a-regular-file-at-base" "$SO|X|lib/link.py|defective:not-a-regular-file-at-base"; do
   IFS='|' read -r o n p want <<< "$c"
   eq "declaração errada -> $want" "$(one "$o" "$n" "$p")" "$want"
 done
@@ -126,6 +131,33 @@ rig=/nonexistent-rig; eq "git que não responde sobre a base -> unknown, não de
 q "green"; STUB_PUT_FAIL=1; ANS=$(one "$SO" 'MUT(xs)'); STUB_PUT_FAIL=0
 eq "produção que não volta -> unknown:not-restored" "$ANS" "unknown:not-restored"; eq "...e a medição fica envenenada para o resto da árvore" "$([ -e "$scratch/.mut-poisoned" ] && echo poisoned)" "poisoned"
 rm -f "$scratch/.mut-poisoned"; git -C "$basewt" checkout -q -- lib/mod.py
+# TOCTOU: o teste do 3º run (sandbox escreve em todo o scratch, e a árvore base mora nele) troca lib/ por um link para FORA; a escrita do mutante na fase da cópia velha tem de ser recusada
+mkdir -p "$T/outside"; q "red:$PID,red:$PID,green!swaplib"; ANS=$(one "$SO" 'MUT(xs)')
+eq "pasta trocada por link durante um run -> nada é escrito através dele: unknown:not-restored" "$ANS" "unknown:not-restored"
+eq "...nada apareceu FORA da árvore" "$(ls -A "$T/outside" | wc -l | tr -d ' ')" "0"
+eq "...e a medição ficou envenenada" "$([ -e "$scratch/.mut-poisoned" ] && echo poisoned)" "poisoned"
+git -C "$H" show "$HB:lib/mod.py" > "$T/base.py"
+_orig_pymut_put "$basewt" lib/mod.py "$T/base.py"; eq "put com um link no caminho -> status 1 e nada escrito fora" "$?|$(ls -A "$T/outside" | wc -l | tr -d ' ')" "1|0"
+rm -f "$basewt/lib" "$scratch/.mut-poisoned"; git -C "$basewt" checkout -q -- lib
+printf 'x = 1\n' > "$T/notbase.py"; _orig_pymut_put "$basewt" lib/mod.py "$T/notbase.py"
+eq "put com uma cópia que não é a da base -> status 1 (a prova de que voltou é o git diff, não o cat)" "$?" "1"; git -C "$basewt" checkout -q -- lib/mod.py
+_orig_pymut_put "$basewt" lib/mod.py "$T/base.py"; eq "put com a cópia pristina -> status 0" "$?" "0"
+mkdir -p "$T/victim-dir"; printf 'keep\n' > "$T/victim-dir/f"; ln -s "$T/victim-dir/f" "$scratch/.mut-poisoned"; _gate_base_test_pymut_poison
+eq "o envenenamento não segue um link plantado sob o nome da marca: o alvo fica intacto e a marca vira arquivo comum" "$(cat "$T/victim-dir/f")|$([ -f "$scratch/.mut-poisoned" ] && [ ! -L "$scratch/.mut-poisoned" ] && echo plain)" "keep|plain"
+rm -f "$scratch/.mut-poisoned"
+printf '%s\n' "$OLDG" > "$T/old.table"
+for N in 1 2 3; do
+  echo 0 > "$T/ob.n"; q "red:$PID,red:$PID,green"; STUB_OVER_AT=$N; ANS=$(one "$SO" 'MUT(xs)'); STUB_OVER_AT=""
+  eq "orçamento estourado na pergunta $N dentro de um mutante -> unknown:budget, com produção e teste de volta" "$ANS|$(back)" "unknown:budget|back"
+done
+# a classificação REAL de um run (a tabela vem da fila de tabelas fixas)
+rt() { printf '%s\n' "$1" > "$T/old.table"; _orig_pymut_run "$TM" "$PID" | paste -sd ' ' -; }
+eq "run com erro de coleta -> broken" "$(rt "$(printf '#ok\n%s\tcollect-error' "$TM")")" "broken"
+eq "falha só em teste que não passava sem o mutante -> unfit" "$(rt "$(printf '#ok\nother::t\tfail\n%s\tpass' "$PID")")" "unfit"
+eq "falha num teste que passava -> red + o id" "$(rt "$(printf '#ok\n%s\tfail' "$PID")")" "red $PID"
+eq "nada falhou e algo passou -> green" "$(rt "$(printf '#ok\n%s\tpass' "$PID")")" "green"
+eq "nada falhou mas nada passou (tudo skip) -> unreadable, nunca green" "$(rt "$(printf '#ok\n%s\tskip' "$PID")")" "unreadable"
+eq "run sem tabela -> unreadable" "$(rt "")" "unreadable"
 
 echo "── 3. estado ──"
 mkdir -p "$H/venv/bin"; printf '#!/bin/sh\ncase "$*" in *"import pytest"*) exit 0 ;; esac\nexec python3 "$@"\n' > "$H/venv/bin/python"; chmod +x "$H/venv/bin/python"
@@ -140,7 +172,12 @@ eq "...o contador diz o que houve" "$(grep -c 'answer=killed declared=3 tried=3 
 q "green,green"; eq "só verdes e defeito -> survived, com o motivo do defeito (a declaração é que está errada)" "$(st)" "survived:old-found-0-times"
 q "unreadable,green"; eq "um run ilegível e nenhum kill -> unknown, com o motivo do run (não o do defeito)" "$(st)" "unknown:run-unreadable"
 base=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef; eq "histórico ilegível -> unknown, nunca -" "$(st)" "unknown:history-unreadable"; base="$HB"
+q "green,green"; STUB_PUT_FAIL=1; ANS=$(st); STUB_PUT_FAIL=0
+eq "um arquivo que não voltou -> unknown:not-restored e NENHUM outro mutante é aplicado nesta árvore (1 run só)" "$ANS|$(wc -l < "$RL" | tr -d ' ')|$(grep -c 'tried=2 green=0 basecaught=0 defective=1 unknown=1' "$T/err")" "unknown:not-restored|1|1"
+rm -f "$scratch/.mut-poisoned"; git -C "$basewt" checkout -q -- lib/mod.py
 mv "$H/venv" "$H/venv.off"; eq "rig sem interpretador -> unknown, nunca refusável" "$(st)" "unknown:no-interpreter"; mv "$H/venv.off" "$H/venv"
+eq "controle em que nada passou (tudo skip) -> unknown, não há contra o que medir" "$(_gate_base_test_pymut_state "$TM" "$TM" "$(printf '#ok\n%s\tskip' "$PID")" 2>/dev/null)" "unknown:control-has-no-passing-test"
+eq "sem diretório temporário -> unknown" "$(TMPDIR=/nonexistent-tmp st)" "unknown:no-temp-dir"
 t0=$((SECONDS - 100)); budget=1; eq "orçamento gasto -> unknown" "$(st)" "unknown:budget"; t0=$SECONDS; budget=9999
 printf 'def dedupe(xs):\n    return sorted(set(xs))  # tocado\n' > "$H/lib/mod.py"; git -C "$H" commit -q -am "producao tambem muda"; tip=$(git -C "$H" rev-parse HEAD)
 eq "o diff mexe em código de produção -> survived:not-test-only (a saída é para fatia só de teste) e nada rodou" "$(st)" "survived:not-test-only:lib/mod.py"; eq "...0 runs" "$(wc -l < "$RL" | tr -d ' ')" "0"
@@ -173,7 +210,8 @@ harden() { printf 'from mod import dedupe\n\n\ndef test_dedupe():\n    assert de
 scan() { gate_base_test_pyjs_scan "$1" "$2" "$(git -C "$1" rev-parse HEAD)" 2>"$T/scan.err"; }
 verdict() { local o="$1" f; f() { gate_base_test_totals_field "$o" "$1" || echo 0; }
   gate_base_test_verdict "$(f counted)" "$(f copy_ok)" "$(f ran)" "$(f failed)" "$(f repaired)" "$(f unclassified)" 0 "$(f killed)"; }
-if [ -z "$VENV" ]; then skip "no pytest-capable venv on this host: sections 4 and 5 measured nothing"; else
+if ! want 4; then :
+elif [ -z "$VENV" ]; then skip "no pytest-capable venv on this host: sections 4 and 5 measured nothing"; else
   R1="$T/r1"; mk_rig "$R1"; B1=$(git -C "$R1" rev-parse HEAD); harden "$R1"
   git -C "$R1" commit -q -am "harden" -m "Gate-Mutant: $(j tests/test_mod.py lib/nothere.py a b)" -m "Gate-Mutant: $(j tests/test_mod.py lib/mod.py "$SO" 'sorted(set(xs)')" -m "Gate-Mutant: $(j tests/test_mod.py lib/mod.py "$SO" 'list(xs)')"
   O1=$(scan "$R1" "$B1")
@@ -212,6 +250,12 @@ if [ -z "$VENV" ]; then skip "no pytest-capable venv on this host: sections 4 an
   O8=$(scan "$R7" "$B7")
   eq "envenenada pelo 1º, o 2º vira unmeasured mutant-not-restored (nunca recusa)" "$(printf '%s\n' "$O8" | grep -c 'tests/test_z.py kind=py state=unmeasured why=mutant-not-restored')|$(verdict "$O8")" "1|nao-consegui-medir"
   eval "$(declare -f _orig_measure_one | sed '1s/^_orig_measure_one/_gate_base_test_measure_one/')"
+  # um mutante que o guard não consegue fechar (unknown) conta como não classificado, nunca como recusável
+  eval "$(declare -f _gate_base_test_pymut_state | sed '1s/^_gate_base_test_pymut_state/_orig_pymut_state/')"
+  _gate_base_test_pymut_state() { echo "unknown:budget"; }
+  O9=$(scan "$R2" "$B2")
+  eq "mut=unknown -> unclassified=1, sem recusa (nao-consegui-medir)" "$(printf '%s\n' "$O9" | grep -c 'old=old-passes mut=unknown:budget$')|$(printf '%s\n' "$O9" | grep -c 'unclassified=1 py=1 js=0 killed=0$')|$(verdict "$O9")" "1|1|nao-consegui-medir"
+  eval "$(declare -f _orig_pymut_state | sed '1s/^_orig_pymut_state/_gate_base_test_pymut_state/')"
 
   echo "── 5. ponto de chamada (bloco verbatim) ──"
   BLOCK=$(awk '/Step 5b-pre2 \(ga-rstae\)/,/^fi$/' "$GUARD")
