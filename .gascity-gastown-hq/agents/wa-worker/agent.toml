@@ -164,7 +164,7 @@ min_active_sessions = 0
 #   (2 revisoes/h); RAM 79% livre, swap 0, CPU 47% ociosa, Dolt 51% de 1 nucleo. Freios: pool-ceiling-engine (swap > 6 GB
 #   ou disco < 6 GB) e PILOT_DOLT_CPU_MAX do Pilot (banco sobrecarregado segura o despacho).
 max_active_sessions = 10  # Mayor 07/12: 8->10 — Pilot com 17 candidatas e 1-4 vagas por rodada; mini 64 a ~64% de CPU
-idle_timeout = "2h"
+idle_timeout = "30m"  # Mayor 07/12: 2h->30m — sessão adormecida segurava vaga do pool por horas (2 com bead já fechada às 13:4x, pool 10/10 com 20 candidatas)
 wake_mode = "fresh"
 model = "sonnet"
 provider = "claude-headless"
