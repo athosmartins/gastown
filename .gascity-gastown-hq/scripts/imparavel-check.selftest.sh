@@ -183,6 +183,12 @@ eq("gate:passed in-flight", m._label_is_gate_inflight("gate:passed"), True)
 eq("gate:needs-fix NOT in-flight (re-dispatchable)", m._label_is_gate_inflight("gate:needs-fix"), False)
 eq("gate:needs-human NOT in-flight (parked separately)", m._label_is_gate_inflight("gate:needs-human"), False)
 eq("ctx:ready NOT gate-inflight", m._label_is_gate_inflight("ctx:ready"), False)
+# ga-paum19s: gate:priority e flag que o Mayor poe a mao, nao estado do gate (nome exato): a bead que leva SO ele nao parece ja construida
+eq("gate:priority NOT in-flight (flag do operador, nome exato)", m._label_is_gate_inflight("gate:priority"), False)
+eq("gate:priority:x e gate:priorityx seguem in-flight (a excecao e o nome exato, nao o prefixo)",
+   (m._label_is_gate_inflight("gate:priority:x"), m._label_is_gate_inflight("gate:priorityx")), (True, True))
+eq("classify: so gate:priority -> stuck (construivel parada, nao in-gate); com gate:reviewing junto -> parked in-gate",
+   (C("b", ["gate:priority"], NONE), C("b", ["gate:priority", "gate:reviewing"], NONE)), (("stuck", ""), ("parked", "in-gate")))
 
 print("── _read_pilot_log_tail()+_pilot_slots(): parses the Pilot's 'Available slots' log line ──")
 import types
@@ -1883,14 +1889,19 @@ eq("fallback: so 3 ficam paradas, na ordem das rigs, com idade em minutos (ou 'i
 eq("fallback: marca o caminho como NAO-dispatchable, sem idade de snapshot, e herda os avisos",
    (_r["from_dispatchable"], _r["snap_age_min"], _r["warns"], _r["read_err"]), (False, None, ["herdado"], []))
 # Equivalentes que NENHUM caso pega (o lastro continua listando): no fallback, o ramo do teto de held-loop (len(held) > HELD_LOOP_MAX, o titulo, `future` e o
-# float(...) > NOW) e codigo morto, porque o `any(l.startswith("pilot:held-until"))` anterior ja deu `continue` em toda bead com esse label e `held` ali e sempre []:
-# 034ff3c5c7 28aef54d0b 65d267fb2c 7b6ccba54c 11c28b96bf 103b46b79f 23488fecc2 b5f5119856 ccbe12616b 7b47daf7fe 530e68166d. Mais cb7a532be1 f4d95ae8c3 (os booleanos
-# flowing/held do dicionario de `buildable` nunca sao lidos: so len(buildable) sai) e 561c28a6c7 (`>=` atribui o mesmo valor). O caso abaixo prova a premissa do ramo morto.
-# EQUIVALENT 034ff3c5c7 28aef54d0b 65d267fb2c 7b6ccba54c 11c28b96bf 103b46b79f 23488fecc2 b5f5119856 ccbe12616b 7b47daf7fe 530e68166d: o ramo do teto de held-loop do fallback e codigo morto: o `any(l.startswith("pilot:held-until"))` anterior ja deu `continue` em toda bead com esse label, e `held` ali e sempre []
-# EQUIVALENT cb7a532be1 f4d95ae8c3: os booleanos flowing/held do dicionario de `buildable` nunca sao lidos: so len(buildable) sai
-# EQUIVALENT 561c28a6c7: `age > oldest_active_min` -> `>=`: no empate atribui o mesmo valor
+# float(...) > NOW) e codigo morto, porque o `any(l.startswith("pilot:held-until"))` anterior ja deu `continue` em toda bead com esse label e `held` ali e sempre [];
+# os booleanos flowing/held do dicionario de `buildable` nunca sao lidos (so len(buildable) sai); e `>=` no empate de idade atribui o mesmo valor. O id leva a linha: quando o
+# ga-paum19s pos 7 linhas acima delas, as 14 declaracoes voltaram a lista com id novo e o MESMO texto (re-declaradas abaixo). O caso abaixo prova a premissa do ramo morto.
+# EQUIVALENT 0868135789 fbd8404ff7 6eca66d51a b5849e9272 8b81873bbc 1b27f96e23 1f97763f64 7aba9ff53c 955c47c755 f53831d213 9d9c8ea3ff: o ramo do teto de held-loop do fallback e codigo morto: o `any(l.startswith("pilot:held-until"))` anterior ja deu `continue` em toda bead com esse label, e `held` ali e sempre [] (medido em 4000 mundos aleatorios: 0 divergencias com a guarda ligada; com a guarda desligada, de controle, cada um dos 11 diverge)
+# EQUIVALENT 8cf67bedb0 f58bcffd03: os booleanos flowing/held do dicionario de `buildable` nunca sao lidos: so len(buildable) sai
+# EQUIVALENT 5e7b6c1734: `age > oldest_active_min` -> `>=`: no empate atribui o mesmo valor
 eq("fallback: qualquer pilot:held-until:* (6 labels, passado ou futuro) e held, nunca parada - o ramo do teto de held-loop fica atras deste",
    [b["id"] for b in _r["stuck"] if b["id"] in ("hl6", "pasth", "hd")], [])
+# ga-paum19s no fallback: so gate:priority nao e do gate (a bead sem movimento ha 61 min fica parada); com um gate:* de verdade junto continua in-gate
+_r = _fb({"/hq": ([{"id": "gp", "labels": ["gate:priority"], "updated_at": _iso(61 * 60)},
+                   {"id": "gpr", "labels": ["gate:priority", "gate:reviewing"], "updated_at": _iso(61 * 60)}], True)}, [("HQ", "/hq")])
+eq("fallback: so gate:priority -> parada, nao in-gate; com gate:reviewing junto -> in-gate",
+   ([b["id"] for b in _r["stuck"]], _r["in_gate_count"]), (["gp"], 1))
 _r = _fb({"/hq": ([], True)}, [("HQ", "/hq")])
 eq("fallback sem nenhuma aprovada: tudo zero (total, baldes, in-flight)",
    (_r["total"], _r["flowing_count"], _r["buildable_count"], _r["_ok_reasons"]),

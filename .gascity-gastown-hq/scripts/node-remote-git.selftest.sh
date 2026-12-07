@@ -2,7 +2,7 @@
 # node-remote-git.selftest.sh — hermético (origin = um bare local em file://, sem rede, sem GitHub). ga-svly3kb.2.2.1.
 # Prova o CONTRATO que o provider (gc-session-ssh) espera do helper do host: wt-add cria <GR>/<rig>/wt/<nome> no branch worker/<nome> a partir de refs/remotes/origin/main,
 # é idempotente, recusa nome/url/rig inválido, wt-rm recolhe, e o wtclean do provider (merge-base com refs/remotes/origin/main) enxerga o clone.
-# EQUIVALENT 5202279da7: `TMO=$(command -v timeout || command -v gtimeout || true)` -> o 2º `||` virar `&&` (`(a || b) && true`): só muda o rc da substituição (0 -> 1 quando nenhum dos dois existe), e o TMO é uma atribuição: o script não tem `set -e` (só `set -u`) e ninguém lê o `$?` depois dela; o valor de TMO é o mesmo
+# EQUIVALENT a7a955030a: `TMO=$(command -v timeout || command -v gtimeout || true)` -> o 2º `||` virar `&&` (`(a || b) && true`): só muda o rc da substituição (0 -> 1 quando nenhum dos dois existe), e o TMO é uma atribuição: o script não tem `set -e` (só `set -u`) e ninguém lê o `$?` depois dela; o valor de TMO é o mesmo (medido nas 4 combinações de timeout/gtimeout, em bash 5.2 e no 3.2.57, com e sem `set -u`: 0 divergências de valor; o 1º `||` virado `&&`, de controle, muda o valor em 8 das 16 células). O id leva a linha: o ga-kh8d3mi pôs 5 linhas acima e o id antigo (5202279da7) voltou à lista como este
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd); H="$HERE/node-remote-git.sh"
 T=$(mktemp -d "${TMPDIR:-/tmp}/node-git-st.XXXXXX"); trap 'rm -rf "$T"' EXIT
