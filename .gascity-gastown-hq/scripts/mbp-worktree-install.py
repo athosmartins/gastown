@@ -153,13 +153,16 @@ def patch_config(block_paths: dict, path: str = CONFIG):
     return True, f"gravado worktree_bin/worktree_git no bloco `{HOST}` (cópia: {backup})"
 
 
-AUTH_MARKS = ("-25308", "could not read username", "could not read password", "permission denied (publickey)", "terminal prompts disabled", "authentication failed")
+AUTH_MARKS = ("-25308", "could not read username", "could not read password", "permission denied (publickey)", "terminal prompts disabled", "authentication failed", "host key verification failed")
 
 
 def diagnose_git_auth(text: str) -> str:
     """O texto de um clone que falhou por AUTENTICAÇÃO (e não por rede, URL ou disco), ou "". `-25308` é o erro do osxkeychain quando o git roda fora da sessão gráfica (ssh sem GUI, Keychain sem interação):
     a credencial que o Athos usa no Mac existe, mas esta sessão não consegue lê-la. Texto que não casa → "" (outra falha: segue como rc 1, nunca rotulada como autenticação por palpite)."""
     low = (text or "").lower()
+    if "host key verification failed" in low:
+        return ("o ssh do MBP recusou o host do GitHub: o known_hosts pinado (gt-remote/secrets/known_hosts, de `gh api meta` no dia do apply) não bate com as host keys que o GitHub serve agora (rotação). "
+                "Repita o `apply`: ele refaz o known_hosts a partir de `gh api meta` (nada mais muda); não aceite a chave nova no 1º contato.")
     if any(m in low for m in AUTH_MARKS):
         return ("o git do MBP não autentica no GitHub nesta sessão (ssh sem interface gráfica: Keychain travado, -25308, ou a chave de deploy não vale). Nenhum worktree de wa-worker nasce no MBP sem o clone: "
                 "a decisão do Athos é uma chave de deploy SOMENTE LEITURA deste repo (rig de URL ssh); se a URL do rig ainda é https, ou a chave foi revogada no GitHub, confira docs/runbooks/mbp-wa-node.md")
@@ -197,33 +200,62 @@ def github_host_keys():
     return "".join(f"github.com {k}\n" for k in keys), ""
 
 
+MAX_KEY_PAGES = 30   # 3000 chaves de deploy: mais que isso não é um repo normal, e o apply diz que não consegue listar (em vez de adivinhar)
+
+
+def list_deploy_keys(path: str):
+    """(lista COMPLETA, motivo). Segue as páginas de 100 até uma página curta. Uma página que falha, que não é lista, ou o teto de páginas → (None, motivo): lista PARCIAL nunca é devolvida
+    (a chave «que não apareceu» numa lista cortada levaria a registrar duplicata ou a dar a chave por ausente)."""
+    out = []
+    for page in range(1, MAX_KEY_PAGES + 1):
+        # página lida → soma e segue até uma página com menos de 100 (a última); falhou/não veio lista → (None, motivo) e o chamador não registra nem apaga nada
+        chunk, why = gh_api(f"{path}?per_page=100&page={page}")
+        if not isinstance(chunk, list):
+            return None, f"página {page}: {why or 'a resposta não é uma lista'}"
+        out += chunk
+        if len(chunk) < 100:
+            return out, ""
+    return None, f"mais de {MAX_KEY_PAGES * 100} chaves de deploy: não listo tudo"
+
+
 def register_deploy_key(slug: str, pub: str, title: str):
-    """(ok, mensagem). Só «ok» com a chave LIDA DE VOLTA no GitHub como somente leitura. Já registrada e leitura → ok sem recriar; já registrada COM escrita → recusa (não escolho por quem pôs);
-    gravada pelo GitHub com escrita → apaga e recusa; qualquer falha do gh → não registrada (nunca «ok» por falta de erro)."""
+    """(ok, mensagem, colar). Só «ok» com a chave LIDA DE VOLTA no GitHub como somente leitura. Já registrada e leitura → ok sem recriar; já registrada COM escrita → recusa (não escolho por quem pôs);
+    gravada pelo GitHub com escrita → apaga e recusa; qualquer falha do gh → não registrada (nunca «ok» por falta de erro). `colar` = True só quando SEI que nenhuma chave nossa ficou no GitHub
+    (então colar a pública à mão é o remédio); False quando ela existe ou pode existir (o remédio é conferir/apagar lá, colar de novo daria «key is already in use»)."""
     blob, path = key_blob(pub), f"repos/{slug}/keys"
     if not blob:
-        return False, "a chave pública que o MBP devolveu não tem a forma «ssh-… base64»"
+        return False, "a chave pública que o MBP devolveu não tem a forma «ssh-… base64»", True
     def find(keys):
         return next((k for k in keys if isinstance(k, dict) and " ".join(str(k.get("key", "")).split()[:2]) == blob), None) if isinstance(keys, list) else None
-    keys, why = gh_api(path + "?per_page=100")
-    if not isinstance(keys, list):
-        return False, f"não consegui listar as chaves de deploy de {slug}: {why or 'a resposta não é uma lista'}"
+    # lista vazia → a chave não está (segue para registrar); lista que falhou ou veio parcial → nada é registrado nem apagado: não sei se está
+    keys, why = list_deploy_keys(path)
+    if keys is None:
+        return False, f"não consegui listar as chaves de deploy de {slug}: {why}", True
     k = find(keys)
     if k is not None:
         if k.get("read_only") is True:
-            return True, f"chave de deploy já registrada em {slug}, somente leitura (id {k.get('id')})"
-        return False, f"a chave já registrada em {slug} (id {k.get('id')}) NÃO é somente leitura: apague-a no GitHub (Settings > Deploy keys) e repita; não registro outra igual"
+            return True, f"chave de deploy já registrada em {slug}, somente leitura (id {k.get('id')})", False
+        return False, f"a chave já registrada em {slug} (id {k.get('id')}) NÃO é somente leitura: apague-a no GitHub (Settings > Deploy keys) e repita; não registro outra igual", False
     made, why = gh_api("-X", "POST", path, "-f", f"title={title}", "-f", f"key={blob}", "-F", "read_only=true")
     if not isinstance(made, dict):
-        return False, f"não consegui registrar a chave em {slug}: {why or 'resposta inesperada'}"
-    keys, why = gh_api(path + "?per_page=100")
+        return False, f"não consegui registrar a chave em {slug}: {why or 'resposta inesperada'}", True
+    def apaga(kid, dono):
+        # apagou → o GitHub não guarda mais a chave (colar à mão serve); não apagou → ela segue lá COM escrita (conferir/apagar no GitHub)
+        gone, dwhy = gh_api("-X", "DELETE", f"{path}/{kid}", body=False)
+        return f"o GitHub gravou a chave de {slug} COM escrita ({dono}); " + (f"apaguei (id {kid})" if gone else f"NÃO consegui apagar (id {kid}: {dwhy}): apague à mão"), bool(gone)
+    # a resposta do POST diz read_only=False → o GitHub já respondeu «com escrita»: apago pelo id dela sem depender da releitura; read_only ausente ou True → a releitura decide
+    if made.get("read_only") is False and made.get("id") is not None:
+        msg, gone = apaga(made.get("id"), "resposta do POST: read_only=False")
+        return False, msg, gone
+    # relida com a chave presente → confere read_only; lista que falhou ou sem a chave → «estado desconhecido» (não apago, não declaro registrada, não mando colar de novo)
+    keys, why = list_deploy_keys(path)
     k = find(keys)
     if k is None:
-        return False, f"registrei (id {made.get('id')}), mas a releitura de {slug} não achou a chave ({why or 'ausente'}): confira em Settings > Deploy keys que ela é somente leitura, ou apague-a"
+        return False, f"registrei (id {made.get('id')}, o POST respondeu read_only={made.get('read_only')!r}), mas a releitura de {slug} não achou a chave ({why or 'ausente'}): o estado dela no GitHub é DESCONHECIDO; confira em Settings > Deploy keys que está somente leitura, ou apague-a", False
     if k.get("read_only") is not True:
-        gone, dwhy = gh_api("-X", "DELETE", f"{path}/{k.get('id')}", body=False)
-        return False, f"o GitHub gravou a chave de {slug} COM escrita (read_only={k.get('read_only')!r}); " + (f"apaguei (id {k.get('id')})" if gone else f"NÃO consegui apagar (id {k.get('id')}: {dwhy}): apague à mão")
-    return True, f"chave de deploy registrada em {slug}, somente leitura (id {k.get('id')})"
+        msg, gone = apaga(k.get("id"), f"releitura: read_only={k.get('read_only')!r}")
+        return False, msg, gone
+    return True, f"chave de deploy registrada em {slug}, somente leitura (id {k.get('id')})", False
 
 
 def ensure_deploy_key(target: str, p: dict, rig: str, url: str):
@@ -247,12 +279,55 @@ def ensure_deploy_key(target: str, p: dict, rig: str, url: str):
     if w.returncode != 0 or w.stdout.decode(errors="replace") != hosts:
         say(f"NAO INSTALEI: o known_hosts do MBP ({kh}) não ficou igual ao do GitHub (rc {w.returncode}): {w.stderr.decode(errors='replace')[:200]}")
         return 1, ""
-    ok, msg = register_deploy_key(m.group(1), pub, f"gt-remote {HOST} {rig} (somente leitura, {TAG_KEY})")
+    ok, msg, colar = register_deploy_key(m.group(1), pub, f"gt-remote {HOST} {rig} (somente leitura, {TAG_KEY})")
     say(msg)
-    if not ok:
+    if not ok and colar:
         say(f"CHAVE NÃO REGISTRADA. Registre à mão: GitHub > {m.group(1)} > Settings > Deploy keys > Add deploy key; cole a linha abaixo e deixe «Allow write access» DESMARCADO; depois repita o apply.\n{pub}")
         return 5, ""
+    if not ok:
+        say(f"ESTADO DA CHAVE: ela existe ou pode existir no GitHub (veja a linha acima); NÃO cole de novo (daria «key is already in use»). Em GitHub > {m.group(1)} > Settings > Deploy keys, confira que esta pública está SOMENTE LEITURA "
+            f"(ou apague-a) e repita o apply.\n{pub}")
+        return 5, ""
     return 0, f"NODE_GIT_SSH_KEY={q(key)} NODE_GIT_KNOWN_HOSTS={q(kh)} NODE_GIT_PUSH_URL={q(push)} "
+
+
+CLONE_STATES = ("absent", "same", "empty", "data", "error", "migrated")
+
+
+def clone_state(target: str, p: dict, rig: str, url: str, mutate: bool = False):
+    """(estado, origin atual). Olha o clone de `rig` NO MBP antes de gerar ou registrar qualquer chave. Estados: absent (não há clone: o bootstrap cria), same (origin já é `url`), empty (outra url, nunca buscou nada),
+    data (outra url e já tem refs, last-pull-ok ou worktrees), error (não consegui ler, ou o MBP respondeu algo que não é um estado). Só `empty` migra, e só com mutate=True (troca o origin → migrated);
+    `data` e `error` NUNCA são tocados: o origin de um clone que já trabalhou não se troca por palpite, e «não li» não é «vazio»."""
+    q = shlex.quote
+    cl = f"{p['git']}/{rig}/repo.git"
+    lines = [
+        f"gr={q(p['git'])}; rig={q(rig)}; url={q(url)}; cl=\"$gr/$rig/repo.git\"",
+        # ausente (nem pasta nem arquivo) → absent (pasta pai ilegível cai aqui também: o bootstrap então falha ao criar, alto, sem tocar em nada); existe mas não é pasta → error (não sei o que é, não toco)
+        "[ -e \"$cl\" ] || { echo STATE=absent; exit 0; }",
+        "[ -d \"$cl\" ] || { echo STATE=error; exit 0; }",
+        # origin lido → compara com `url`; sem origin ou git falhou → error (o bootstrap recusaria de qualquer jeito, e trocar o que não li não)
+        "cur=$(git -C \"$cl\" config --get remote.origin.url) || { echo STATE=error; exit 0; }",
+        "echo \"URL=$cur\"",
+        "[ \"$cur\" != \"$url\" ] || { echo STATE=same; exit 0; }",
+        # nenhuma ref → vazio (segue); alguma ref → data; git falhou → error (nunca lido como «sem refs»)
+        "refs=$(git -C \"$cl\" for-each-ref --count=1 refs/) || { echo STATE=error; exit 0; }",
+        "[ -z \"$refs\" ] || { echo STATE=data; exit 0; }",
+        # last-pull-ok e wt/ ausentes → vazio; qualquer um presente → data (já buscou ou já serviu worktree, mesmo sem refs hoje)
+        "{ [ ! -e \"$gr/$rig/last-pull-ok\" ] && [ ! -e \"$gr/$rig/wt\" ]; } || { echo STATE=data; exit 0; }",
+    ]
+    if mutate:
+        # set-url deu certo → migrated; falhou → error (o origin segue como estava e o apply para com rc 1)
+        lines.append("git -C \"$cl\" remote set-url origin \"$url\" && echo STATE=migrated || echo STATE=error")
+    else:
+        lines.append("echo STATE=empty")
+    # a resposta tem de trazer UM `STATE=` conhecido e rc 0; sem isso (ssh caiu, saída estranha) → error, nunca absent/empty
+    r = rsh(target, f"PATH={q(REMOTE_PATH)}; export PATH\n" + "\n".join(lines))
+    out = r.stdout.decode(errors="replace").splitlines()
+    states = [x[6:] for x in out if x.startswith("STATE=")]
+    cur = next((x[4:] for x in out if x.startswith("URL=")), "")
+    if r.returncode != 0 or len(states) != 1 or states[0] not in CLONE_STATES:
+        return "error", cur
+    return states[0], cur
 
 
 def sha256_file(p: str) -> str:
@@ -274,6 +349,7 @@ def cmd_plan(a) -> int:
     say(f"1. enviar {HELPER_SRC} para {block['ssh']}:{p['bin']} (modo 755) e conferir o sha256 lá")
     for rig in sorted(set(block["worktree_rigs"].values())):
         if RE_SSH_URL.match(rig_url(rig)):
+            say(f"1a. no MBP: se já há clone de {rig} com outra url — vazio: troco o origin para {rig_url(rig)} depois da chave; com dados ou ilegível: recuso ANTES de gerar ou registrar chave")
             say(f"1b. no MBP: gerar {p['secrets']}/deploy-{rig} (ed25519, 0600; dir 0700; a privada nunca sai de lá) e gravar {p['secrets']}/known_hosts com as host keys do GitHub (gh api meta)")
             say(f"1c. registrar a PÚBLICA como deploy key SOMENTE LEITURA em {RE_SSH_URL.match(rig_url(rig)).group(1)} (gh api; sem admin → rc 5 com o passo a passo) e reler")
         say(f"2. clonar {rig} ({rig_url(rig)}) em {p['git']} pelo helper (clone parcial)")
@@ -317,11 +393,28 @@ def cmd_apply(a) -> int:
     for rig in sorted(set(block["worktree_rigs"].values())):
         env = f"GT_REMOTE_GIT={q(p['git'])} " + (f"NODE_GIT_ALLOW_FILE={q(os.environ['NODE_GIT_ALLOW_FILE'])} " if os.environ.get("NODE_GIT_ALLOW_FILE") else "")
         if RE_SSH_URL.match(rig_url(rig)):
+            # o clone que um apply anterior deixou (https, vazio) trava o bootstrap para sempre: olho ANTES de gerar ou registrar chave
+            state, cur = clone_state(target, p, rig, rig_url(rig))
+            if state in ("data", "error"):
+                if state == "data":
+                    say(f"NAO INSTALEI: o clone de {rig} no MBP ({p['git']}/{rig}/repo.git) tem origin {cur[:160]!r}, não {rig_url(rig)}, e já tem dados (refs, last-pull-ok ou worktrees): não troco o origin de um clone que já trabalhou. "
+                        f"Nenhuma chave foi gerada nem registrada e a config NÃO foi gravada. Remédio: apague {p['git']}/{rig} no MBP (confira antes que nenhuma sessão usa um worktree dali) e repita o apply.")
+                else:
+                    say(f"NAO INSTALEI: não consegui ler o estado do clone de {rig} no MBP ({p['git']}/{rig}/repo.git); sem saber, não gero nem registro chave e não toco no clone. Confira o MBP à mão e repita o apply.")
+                return 1
+            if state == "empty":
+                say(f"clone de {rig} no MBP está VAZIO (nunca buscou nada) com origin {cur[:160]!r}: troco para {rig_url(rig)} depois da chave")
             rc, extra = ensure_deploy_key(target, p, rig, rig_url(rig))
             if rc:
                 say("A config NÃO foi gravada (o veredito do provider segue recusando o host, de propósito).")
                 return rc
             env += extra
+            if state == "empty":
+                # migrated → o bootstrap abaixo vê a url igual; qualquer outra coisa → para aqui, com o origin como estava
+                if clone_state(target, p, rig, rig_url(rig), mutate=True)[0] != "migrated":
+                    say(f"NAO INSTALEI: não consegui trocar o origin do clone vazio de {rig} para {rig_url(rig)}; a config NÃO foi gravada.")
+                    return 1
+                say(f"clone de {rig}: origin trocado para {rig_url(rig)} (estava vazio)")
         r = rsh(target, f"{env}PATH={q(REMOTE_PATH)} {q(p['bin'])} bootstrap {q(rig)} {q(rig_url(rig))}", timeout=1500)
         out = r.stdout.decode(errors="replace")
         if r.returncode != 0 or f"pull {rig}: ok" not in out:
