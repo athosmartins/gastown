@@ -4818,8 +4818,8 @@ gate_base_test_pymut_decls() {
   lines=$(printf '%s\n' "$msgs" | sed -n 's/^Gate-Mutant: //p')
   while IFS= read -r l; do
     [ -z "$l" ] && continue
-    # vazio/ilegível (não é JSON, não é objeto de 4 textos, várias linhas, longo demais) → conta em bad e nunca vira mutante
-    row=$(printf '%s' "$l" | jq -r 'select(type == "object" and ([.test, .file, .old, .new] | all(type == "string")) and (.old | length > 0) and ([.test, .file, .old, .new | length] | max <= 400) and ([.test, .file, .old, .new | test("[\\n\\r]")] | any | not)) | [.test, .file, .old, .new] | @tsv' 2>/dev/null) || row=""
+    # vazio/ilegível (não é JSON, não é objeto de 4 textos, várias linhas, longo demais) → conta em bad e nunca vira mutante (um valor que não é texto faz o test() errar ou dá length 0: nada sai)
+    row=$(printf '%s' "$l" | jq -r 'select(type == "object" and (.old | length > 0) and ([.test, .file, .old, .new | length] | max <= 400) and ([.test, .file, .old, .new | test("[\\n\\r]")] | any | not)) | [.test, .file, .old, .new] | @tsv' 2>/dev/null) || row=""
     if [ -z "$row" ]; then bad=$((bad + 1)); continue; fi
     if [ "${row%%$'\t'*}" = "$test" ]; then
       if [ "$n" -lt "$max" ]; then out="${out}${row#*$'\t'}"$'\n'; n=$((n + 1)); else bad=$((bad + 1)); fi
@@ -4902,8 +4902,7 @@ _gate_base_test_pymut_one() {
     ("100644 blob "*|"100755 blob "*) ;;
     (*) printf 'defective:not-a-regular-file-at-base'; return 0 ;;
   esac
-  if ! _gate_base_test_write_stays_inside "$basewt" "$prod"; then printf 'defective:path-goes-through-a-link'; return 0; fi
-  # falhou → a árvore não está como a base (sobra de um mutante anterior): não se muta em cima
+  # falhou → a árvore não está como a base (sobra de um mutante anterior, ou o caminho trocado por um link: o git o vê como mudado, mesmo com o mesmo conteúdo): não se muta em cima
   if ! git -C "$basewt" diff --quiet HEAD -- "$prod" 2>/dev/null; then printf 'unknown:target-not-pristine'; return 0; fi
   # vazio/falhou → sem contagem: unknown; 0 ou 2+ ocorrências de old → defeito da declaração
   cnt=$(GATE_MUT_OLD="$old" awk 'BEGIN { o = ENVIRON["GATE_MUT_OLD"] } { s = $0; while ((i = index(s, o)) > 0) { n++; s = substr(s, i + length(o)) } } END { print n + 0 }' "$basewt/$prod" 2>/dev/null) || cnt=""

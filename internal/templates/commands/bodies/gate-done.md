@@ -105,11 +105,13 @@ to a copy of base and counts the file as `matou-mutantes` (never refused) when
 your test is GREEN without it, RED with it (twice, and GREEN again with the file
 put back) and base's own copy of the test stays GREEN with it. It exists only
 for a pytest file you MODIFIED (a new file has no old form to compare) in a
-branch whose every changed file is test-side (tests, `conftest.py`, `tests/`,
-`fixtures/`): a diff that also changes production code is what the check is for.
+branch whose every changed file is test-side (test files, `conftest.py`, anything
+under `tests/`, `test/`, `tests-js/`, `__tests__/` or `fixtures/`): a diff that also
+changes production code is what the check is for.
 A mutant your test does not catch, that the old test catches too, that does not
 apply (`old` not there exactly once) or that only breaks the import leaves the
-file refused, and the refusal comment lists what the guard made of each; what the
+file refused, and the refusal comment says, per file, what the guard made of its
+declared mutants (`survived`, with the first defect found, if any); what the
 guard could not measure is `nao-consegui-medir`, never a refusal.
 `teste:endurece-mutantes` stays what it was: the lastro's list for `*.selftest.sh`.
 

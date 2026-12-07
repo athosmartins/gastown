@@ -139,6 +139,16 @@ eq "...e a medição ficou envenenada" "$([ -e "$scratch/.mut-poisoned" ] && ech
 git -C "$H" show "$HB:lib/mod.py" > "$T/base.py"
 _orig_pymut_put "$basewt" lib/mod.py "$T/base.py"; eq "put com um link no caminho -> status 1 e nada escrito fora" "$?|$(ls -A "$T/outside" | wc -l | tr -d ' ')" "1|0"
 rm -f "$basewt/lib" "$scratch/.mut-poisoned"; git -C "$basewt" checkout -q -- lib
+# pasta que já é um link quando o mutante é pedido, para uma cópia IDÊNTICA do arquivo: o git a vê mudada mesmo assim, então nem se tenta
+mkdir -p "$T/lookalike"; cp "$T/base.py" "$T/lookalike/mod.py"; rm -rf "$basewt/lib"; ln -s "$T/lookalike" "$basewt/lib"; q "green"
+eq "pasta que já é um link para uma cópia idêntica -> unknown:target-not-pristine, a cópia intacta e nenhum run" \
+  "$(one "$SO" 'MUT(xs)')|$(cmp -s "$T/base.py" "$T/lookalike/mod.py" && echo intact)|$(wc -l < "$RL" | tr -d ' ')" "unknown:target-not-pristine|intact|0"
+rm -f "$basewt/lib"; git -C "$basewt" checkout -q -- lib
+# TOCTOU na 1ª escrita: o interpretador do AST é o único comando entre a pergunta e a escrita; um que troca lib/ por um link prova que a escrita pergunta DE NOVO
+SW="$T/swap-interp"; printf '#!/bin/sh\nrm -rf "%s/lib" && ln -s "%s/outside" "%s/lib"\nexec "%s" "$@"\n' "$basewt" "$T" "$basewt" "$(command -v python3)" > "$SW"; chmod +x "$SW"
+q "green"; interp="$SW"; ANS=$(one "$SO" 'MUT(xs)'); interp=$(command -v python3)
+eq "pasta trocada por link entre a pergunta e a 1ª escrita -> nada é escrito através dele: unknown:not-restored" "$ANS|$(ls -A "$T/outside" | wc -l | tr -d ' ')" "unknown:not-restored|0"
+rm -f "$basewt/lib" "$scratch/.mut-poisoned"; git -C "$basewt" checkout -q -- lib
 printf 'x = 1\n' > "$T/notbase.py"; _orig_pymut_put "$basewt" lib/mod.py "$T/notbase.py"
 eq "put com uma cópia que não é a da base -> status 1 (a prova de que voltou é o git diff, não o cat)" "$?" "1"; git -C "$basewt" checkout -q -- lib/mod.py
 _orig_pymut_put "$basewt" lib/mod.py "$T/base.py"; eq "put com a cópia pristina -> status 0" "$?" "0"
@@ -178,6 +188,11 @@ rm -f "$scratch/.mut-poisoned"; git -C "$basewt" checkout -q -- lib/mod.py
 mv "$H/venv" "$H/venv.off"; eq "rig sem interpretador -> unknown, nunca refusável" "$(st)" "unknown:no-interpreter"; mv "$H/venv.off" "$H/venv"
 eq "controle em que nada passou (tudo skip) -> unknown, não há contra o que medir" "$(_gate_base_test_pymut_state "$TM" "$TM" "$(printf '#ok\n%s\tskip' "$PID")" 2>/dev/null)" "unknown:control-has-no-passing-test"
 eq "sem diretório temporário -> unknown" "$(TMPDIR=/nonexistent-tmp st)" "unknown:no-temp-dir"
+eq "o porquê vira UM token (o que não é [A-Za-z0-9._:/=-] vira _), na resposta e na linha AB-BASE-TEST-MUTANTS" \
+  "$(_gate_base_test_pymut_say f.py survived 'n=1' 'not test only: a "b"' 2>"$T/say.err")|$(cat "$T/say.err")" \
+  "survived:not_test_only:_a__b_|AB-BASE-TEST-MUTANTS file=f.py answer=survived n=1 why=not_test_only:_a__b_"
+eq "...cortado em 80 caracteres" "$(_gate_base_test_pymut_say f.py survived 'n=1' "$(printf 'x%.0s' $(seq 200))" 2>/dev/null | wc -c | tr -d ' ')" "89"
+eq "sem porquê, a resposta é só a palavra" "$(_gate_base_test_pymut_say f.py unknown 'n=1' 2>/dev/null)" "unknown"
 t0=$((SECONDS - 100)); budget=1; eq "orçamento gasto -> unknown" "$(st)" "unknown:budget"; t0=$SECONDS; budget=9999
 printf 'def dedupe(xs):\n    return sorted(set(xs))  # tocado\n' > "$H/lib/mod.py"; git -C "$H" commit -q -am "producao tambem muda"; tip=$(git -C "$H" rev-parse HEAD)
 eq "o diff mexe em código de produção -> survived:not-test-only (a saída é para fatia só de teste) e nada rodou" "$(st)" "survived:not-test-only:lib/mod.py"; eq "...0 runs" "$(wc -l < "$RL" | tr -d ' ')" "0"
@@ -185,6 +200,9 @@ eq "o diff mexe em código de produção -> survived:not-test-only (a saída é 
 printf 'def test_dedupe():\n    assert True  # unico\n' > "$H/$TM"; git -C "$H" commit -q -am unico -m "Gate-Mutant: $(j $TM lib/mod.py "$SO" 'MUT(xs)')"; tip=$(git -C "$H" rev-parse HEAD)
 TR=$(git -C "$H" rev-parse "$tip^{tree}"); rm -f "$H/.git/objects/${TR:0:2}/${TR:2}"
 eq "o git diff dos arquivos mudados falha -> unknown:changed-files-unreadable" "$(st)" "unknown:changed-files-unreadable"
+# git responde (rc 0) mas a lista vem VAZIA (só commits sem arquivo, o repo da seção 1): um teste mudado nunca tem diff vazio, então não é «todo arquivo é de teste»
+ANS=$(rig="$D"; base="$D0"; tip=$(git -C "$D" rev-parse HEAD); _gate_base_test_pymut_state tests/t.py tests/t.py "$CTL" 2>/dev/null)
+eq "a lista de arquivos mudados vem VAZIA (o git respondeu) -> unknown:changed-files-unreadable, nunca «só teste»" "$ANS" "unknown:changed-files-unreadable"
 STUB=0
 git -C "$H" worktree remove --force "$basewt" 2>/dev/null
 
