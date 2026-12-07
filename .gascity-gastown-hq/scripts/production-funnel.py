@@ -10,7 +10,7 @@ USO  production-funnel.py [--city DIR] [--agora ISO|epoch] [--dias N=7] [--horas
 
 OS 8 INDICADORES  mergeadas 160/dia · despachadas 200 · enviadas ao gate 200 · revisadas 200 · aprovação na 1ª tentativa 80% · mergeadas no ar em ≤ 2 h 95% · fila despachável ≥ 20 · vagas ocupadas ≥ 80% por máquina.
   De onde vem cada um, a definição e o que fica de fora: docs/runbooks/production-funnel.md.
-ERRO × VAZIO  cada célula é um valor medido (0 medido incluso) ou null com a `nota` do motivo. Fonte que não abre, que não cobre a janela inteira (log girado) ou que falha dá null: nunca 0.
+ERRO × VAZIO  cada célula é um valor medido (0 medido incluso) ou null com a `nota` do motivo. Fonte que não abre, que não cobre a janela inteira (log girado), que falha ou que não distingue zero de «não respondeu» (lista vazia de notebook: o provider cala o que não responde) dá null: nunca 0.
   Entrega lida só em parte (o gc ou o bd falhou): a célula do indicador 6 traz `merges` e `sem_leitura` com a `nota`, a linha do placar diz «(entregas lidas X de Y)», e com mais de 10% sem leitura a célula perde o status.
 SAÍDA  exit 0 = relatório impresso (células null são válidas) · 2 = uso errado · 3 = erro interno nosso (mensagem no stderr, sem traceback).
 """
@@ -32,7 +32,7 @@ META_ATE = "2026-12-20"
 METAS = {"mergeadas": 160, "despachadas": 200, "enviadas": 200, "revisadas": 200, "aprovacao_1a": 80, "no_ar_2h": 95, "fila": 20, "vagas": 80}
 TIPO = {"aprovacao_1a": "pct", "no_ar_2h": "pct", "vagas": "pct", "fila": "nivel"}  # o resto é "taxa": a meta é POR DIA e o esperado cresce com o relógio
 PISO = {"taxa": 0.7, "nivel": 0.7, "pct": 0.9}  # amarelo a partir de PISO × esperado; abaixo disso, vermelho
-MIN_FRAC, MIN_N, MAX_SEM, NO_AR_S, RIGS_S, NOITE = 0.1, 5, 0.1, 7200, 120, (20, 8)  # sem status: janela com <10% decorrido, % com n<5 e indicador 6 com >10% das merges sem leitura · NO_AR_S: prazo do indicador 6 · RIGS_S: prazo do `gc rig list` (21–31 s ao vivo) · NOITE: o MBP só conta nas vagas das 20 às 08 h
+MIN_FRAC, MIN_N, MAX_SEM, NO_AR_S, RIGS_S, NOITE = 0.1, 5, 0.1, 7200, 120, (20, 8)  # sem status: janela com <10% decorrido, % com n<5 e indicador 6 com >10% das merges sem leitura · NO_AR_S: prazo do indicador 6 · RIGS_S: prazo do `gc rig list` (21–46 s medidos pelo gate) · NOITE: o MBP só conta nas vagas das 20 às 08 h
 BD_BIN, GC_BIN = os.environ.get("BD_BIN", "bd"), os.environ.get("GC_BIN", "gc")
 SEMAFORO = {"verde": "🟢", "amarelo": "🟡", "vermelho": "🔴", None: "⚪"}
 PILOT_TS = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] ")
@@ -212,7 +212,7 @@ def noite(agora):
 
 
 def ler_vagas(city, agora):
-    """{host: {vivas, cap, pct, estado}} do INSTANTE: sessões vivas (`gc-session-ssh list-running`, uma por linha) ÷ `cap` do host."""
+    """{host: {vivas, cap, pct, estado}} do INSTANTE da execução (o `--agora` só decide a janela da noite): sessões vivas (`gc-session-ssh list-running`, uma por linha) ÷ `cap` do host. Notebook (`sleeps`) com lista vazia = nao_medido."""
     cfg = os.environ.get("GC_SSH_CONFIG") or os.path.join(city, ".gc", "session-ssh.json")
     # vazio → config sem a chave `hosts` = {} (nada a medir); falhou/ilegível (não abre, não é JSON, `hosts` não é objeto) → nao_medido com o motivo, nunca 0 vagas ocupadas
     try:
@@ -230,13 +230,15 @@ def ler_vagas(city, agora):
         elif c.get("presence_gate") and not noite(agora):
             out[h] = {"estado": "fora_da_janela", "cap": cap, "nota": "notebook: só conta das %02d às %02d h" % NOITE}
         else:
-            # vazio → host respondeu sem sessão: 0 vivas medido; falhou/ilegível (rc ≠ 0, prazo) → nao_medido, nunca 0 vivas
+            # vazio → host que NÃO dorme respondeu e não tem sessão: 0 vivas medido (se não respondesse, o provider daria erro); host que DORME (`sleeps`, o notebook) → nao_medido: o provider o tira da lista em silêncio (rc 0, sem stdout nem stderr) quando não responde e não há sessão nossa registrada, e «ligado sem sessão» sai igual; falhou/ilegível (rc ≠ 0, prazo) → nao_medido, nunca 0 vivas
             rc, lista = run([os.path.join(city, "scripts", "gc-session-ssh"), "list-running", ""], 40, dict(os.environ, GC_SSH_HOST=h))
+            vivas = sum(1 for x in lista.splitlines() if x.strip())
             if rc != 0:
                 out[h] = {"estado": "nao_medido", "cap": cap, "nota": "list-running falhou (rc %s)" % rc}
-                continue
-            vivas = sum(1 for x in lista.splitlines() if x.strip())
-            out[h] = {"estado": "ok", "vivas": vivas, "cap": cap, "pct": round(100.0 * vivas / cap, 1)}
+            elif not vivas and c.get("sleeps"):
+                out[h] = {"estado": "nao_medido", "cap": cap, "nota": "notebook: lista vazia não distingue «ligado sem sessão» de «fora do ar» (o provider cala o que não responde)"}
+            else:
+                out[h] = {"estado": "ok", "vivas": vivas, "cap": cap, "pct": round(100.0 * vivas / cap, 1)}
     return out
 
 
@@ -334,14 +336,16 @@ def montar(city, agora, ndias, nhoras):
     for f in (pil, gate):  # o retrato é "até agora": com --agora no passado, o que o log tem depois dele não conta
         f.ev = [e for e in f.ev if e[0] <= agora]
     dj, hj = janelas(agora, ndias, "dia"), janelas(agora, nhoras, "hora")
-    ini, merges, sem_id = min(dj[0][1], hj[0][1]), {}, []
+    ini, merges, sem_id, rep = min(dj[0][1], hj[0][1]), {}, [], 0
     for t, k, d in sorted(gate.ev, key=lambda e: e[0]):
         b = d.get("bead")
         if k != "veredito" or d.get("result") != "PASS" or not ini <= t <= agora:
             continue
         if not isinstance(b, str) or not ID_OK.fullmatch(b):
             sem_id.append(t)  # merge sem id de bead que o bd aceite (ausente, não-string, com lixo): fica na população do indicador 6 como `sem_leitura`, nunca some
-        elif b not in merges:
+        elif b in merges:
+            rep += 1  # a 2ª merge do MESMO bead: o indicador 1 a conta, o 6 mede a 1ª (o bead fecha uma vez); fica em `entregas.repetidas`, não some
+        else:
             merges[b] = (t, d.get("rig") if isinstance(d.get("rig"), str) else "")
     res, nota = ler_entrega(city, merges, agora) if merges else ({}, None)
     ent = [(t, "ent", res.get(b, "sem_leitura")) for b, (t, _) in merges.items()] + [(t, "ent", "sem_leitura") for t in sem_id]
@@ -350,6 +354,8 @@ def montar(city, agora, ndias, nhoras):
     entregas = {"estado": "ok" if not sem else "nao_medido" if sem == len(ent) else "parcial", "merges": len(ent), "sem_leitura": sem}
     if nota:
         entregas["nota"] = nota
+    if rep:
+        entregas["repetidas"] = rep
     vagas = ler_vagas(city, agora)
     vagas["local"] = {"estado": "nao_medido", "nota": "vagas da máquina local: o teto é dinâmico por pool e não há número único (ver o runbook)"}
     medidas = [v["pct"] for v in vagas.values() if v["estado"] == "ok"]

@@ -62,8 +62,10 @@ BEADS = {"hq": [{"id": "ga-a", "status": "closed", "closed_at": "2026-12-06T15:3
          "wa": [{"id": "wa-z", "status": "open"}]}
 BD = "b = json.load(open(%r))\na = sys.argv[1:]\nstore, ids = a[a.index('-C') + 1], a[a.index('--id') + 1].split(',')\nprint(json.dumps([r for r in b.get(store, []) if r['id'] in ids]))\n"
 GCRIGS = "print(json.dumps({'rigs': [{'name': 'gascity', 'hq': True, 'path': %r}, {'name': 'whatsapp_automation', 'hq': False, 'path': %r}]}))\n"
+# mbp sai 0 sem imprimir nada: a forma que o gc-session-ssh de verdade dá ao notebook (`sleeps`) que não respondeu e não tem sessão nossa registrada (medido com o provider e um ssh que sai 255); caido sai ≠ 0, como o host comum que não responde
 SSH = "case \"$GC_SSH_HOST\" in mini16) printf 'a\\nb\\nc\\n';; mbp) ;; capbool) printf 'a\\n';; *) exit 3;; esac\n"
-HOSTS = {"hosts": {"mini16": {"cap": 4}, "mbp": {"cap": 6, "presence_gate": True}, "caido": {"cap": 2}, "semcap": {}, "capbool": {"cap": True}}}
+HOSTS = {"hosts": {"mini16": {"cap": 4}, "mbp": {"cap": 6, "presence_gate": True, "sleeps": True}, "caido": {"cap": 2}, "semcap": {}, "capbool": {"cap": True}}}
+NOITE_T = M._utc("2026-12-07T01:00:00Z")  # 22:00 locais: o MBP conta nas vagas
 
 
 def W(path, txt, mode=None):
@@ -88,7 +90,7 @@ class Mundo(unittest.TestCase):
         if self.gate is not None:
             W(c + "/.gc/quality-gate.jsonl", "\n".join(self.gate) + "\n")
         W(c + "/.gc/session-ssh.json", json.dumps(self.hosts))
-        W(c + "/scripts/gc-session-ssh", "#!/bin/sh\n" + SSH, 0o755)
+        self.prov(SSH)
         W(d + "/beads.json", json.dumps({c: self.beads["hq"], c + "/wa": self.beads["wa"]}))
         self.bd = self.fake("bd", BD % (d + "/beads.json"))
         self.gc = self.fake("gc", GCRIGS % (c, c + "/wa"))
@@ -101,6 +103,9 @@ class Mundo(unittest.TestCase):
         p = "%s/fake-%s" % (self.d, nome)
         W(p, "#!/usr/bin/env python3\nimport json, sys\n" + corpo, 0o755)
         return p
+
+    def prov(self, corpo):
+        W(self.city + "/scripts/gc-session-ssh", "#!/bin/sh\n" + corpo, 0o755)
 
     def rel(self, dias=4, horas=3):
         return M.montar(self.city, T, dias, horas)
@@ -145,6 +150,11 @@ class TestFontes(Mundo):
         h = rel["dias"][-1]
         self.assertEqual((h["mergeadas"]["valor"], h["enviadas"]["valor"], h["despachadas"]["valor"]), (2, 2, 3))
         self.assertEqual(rel["fontes"]["entregas"], {"estado": "ok", "merges": 2, "sem_leitura": 0})
+
+    def test_bead_com_dois_pass_conta_duas_mergeadas_e_uma_entrega_e_a_sobra_aparece_em_repetidas(self):
+        h = self.gate_com(V("2026-12-06T15:00:00Z", "ga-j", "PASS", "r1"), V("2026-12-06T16:00:00Z", "ga-j", "PASS", "r2"))
+        e = self.rel()["fontes"]["entregas"]
+        self.assertEqual((h["mergeadas"]["valor"], e["merges"], e["repetidas"]), (2, 1, 1))   # o 1 e o 6 não medem a mesma população: a diferença tem nome, não some
 
     def test_veredito_sem_bead_conta_em_ilegiveis(self):
         W(self.city + "/.gc/quality-gate.jsonl", V("2026-12-06T15:00:00Z", "", "PASS", "r9") + "\n")
@@ -210,6 +220,7 @@ class TestStatus(unittest.TestCase):
             self.assertEqual(M.celula("mergeadas", v, meio, dia)["status"], st, v)   # esperado até as 12h = 80
         self.assertEqual(M.celula("mergeadas", 80, meio, dia)["esperado"], 80.0)
         self.assertIsNone(M.celula("mergeadas", 0, 8000, dia)["status"])             # 9% do dia decorrido (< 10%)
+        self.assertEqual(M.celula("mergeadas", 80, 8640, dia)["status"], "verde")    # exatamente 10%: já tem status
         self.assertEqual([M.celula("despachadas", v, 3600, 3600)["status"] for v in (9, 8, 5)], ["verde", "amarelo", "vermelho"])   # hora cheia: 200/24 = 8,3 esperado
         self.assertIsNone(M.celula("mergeadas", None, dia, dia)["status"])
 
@@ -228,6 +239,7 @@ class TestStatus(unittest.TestCase):
         for v, st in ((20, "verde"), (14, "amarelo"), (13.9, "vermelho")):
             self.assertEqual(M.celula("fila", v, 1, 1)["status"], st, v)
         self.assertIsNone(M.celula("aprovacao_1a", 100, 1, 1, n=4)["status"])        # n<5
+        self.assertEqual(M.celula("aprovacao_1a", 100, 1, 1, n=5)["status"], "verde")   # n=5 já tem status
 
 
 class TestEntrega(Mundo):
@@ -245,8 +257,17 @@ class TestEntrega(Mundo):
         self.assertEqual(res, {"ga-a": "no_prazo", "ga-b": "atrasada", "ga-c": "atrasada", "wa-z": "pendente"})
         self.assertEqual((len(self.merges()) - len(res), nota), (4, None))   # o gc respondeu: nenhuma nota
 
+    def test_a_fronteira_de_2_h_e_inclusiva_na_fechada_e_na_aberta(self):
+        h = 3600
+        merges = {"ga-1": (T - 8 * h, "gascity"), "ga-2": (T - 8 * h, "gascity"), "ga-3": (T - 2 * h, "gascity"), "ga-4": (T - 2 * h + 1, "gascity")}
+        hq = [{"id": "ga-1", "status": "closed", "closed_at": M.iso(T - 6 * h)}, {"id": "ga-2", "status": "closed", "closed_at": M.iso(T - 6 * h + 1)}, {"id": "ga-3", "status": "open"}, {"id": "ga-4", "status": "open"}]
+        W(self.d + "/beads.json", json.dumps({self.city: hq, self.city + "/wa": []}))
+        # fechada em exatamente 2 h = no prazo, 1 s depois = atrasada; aberta há exatamente 2 h = atrasada, 1 s a menos = ainda pendente
+        self.assertEqual(M.ler_entrega(self.city, merges, T)[0], {"ga-1": "no_prazo", "ga-2": "atrasada", "ga-3": "atrasada", "ga-4": "pendente"})
+
     def test_bd_que_falha_ou_responde_torto_deixa_o_rig_sem_leitura_nunca_no_prazo(self):
-        for corpo in ("sys.exit(1)\n", "print('{not json')\n", "print(json.dumps({'error': 'no issues found'}))\n", "print('')\n", "print('5')\n"):
+        corpo_bom_e_rc_1 = "print(json.dumps([{'id': 'ga-a', 'status': 'closed', 'closed_at': %r}]))\nsys.exit(1)\n" % M.iso(T - 6 * 3600 + 1800)   # a resposta que valeria «no prazo», mas o bd saiu 1
+        for corpo in ("sys.exit(1)\n", "print('{not json')\n", "print(json.dumps({'error': 'no issues found'}))\n", "print('')\n", "print('5')\n", corpo_bom_e_rc_1):
             with mock.patch.object(M, "BD_BIN", self.fake("bd2", corpo)):
                 self.assertEqual(M.ler_entrega(self.city, self.merges(), T), ({}, None), corpo)
         with mock.patch.object(M.subprocess, "run", side_effect=subprocess.TimeoutExpired("bd", 1)):
@@ -261,7 +282,7 @@ class TestEntrega(Mundo):
             self.assertEqual(res, {"ga-b": "atrasada"}, corpo)
             self.assertIn("gc rig list sem resposta válida (rc %d)" % rc, nota, corpo)
 
-    def test_gc_rig_list_tem_prazo_acima_dos_21_a_31_s_que_ele_leva_ao_vivo(self):
+    def test_gc_rig_list_tem_prazo_acima_dos_21_a_46_s_que_ele_leva_ao_vivo(self):
         with mock.patch.object(M, "run", return_value=(0, "{}")) as run:
             M.ler_entrega(self.city, {"ga-b": (T - 4 * 3600, "gascity")}, T)
         self.assertEqual(run.call_args_list[0].args[0][1:], ["--city", self.city, "rig", "list", "--json"])   # a 1ª chamada é o gc
@@ -329,11 +350,36 @@ class TestVagas(Mundo):
         self.assertEqual(v["mini16"], {"estado": "ok", "vivas": 3, "cap": 4, "pct": 75.0})
         self.assertEqual(v["mbp"]["estado"], "fora_da_janela")
         self.assertEqual(v["caido"]["estado"], "nao_medido")   # o provider saiu 3: nunca «0 vivas»
+        self.assertIn("rc 3", v["caido"]["nota"])              # e o motivo vai na nota
         self.assertEqual((v["semcap"]["estado"], v["capbool"]["estado"]), ("nao_medido", "nao_medido"))   # `true` não é um cap de 1
 
-    def test_notebook_a_noite_vazio_e_zero_medido(self):
-        v = M.ler_vagas(self.city, M._utc("2026-12-07T01:00:00Z"))   # 22:00 locais
-        self.assertEqual(v["mbp"], {"estado": "ok", "vivas": 0, "cap": 6, "pct": 0.0})
+    def test_notebook_a_noite_com_lista_vazia_nao_e_medido_porque_vazio_nao_distingue_ligado_de_fora_do_ar(self):
+        v = M.ler_vagas(self.city, NOITE_T)   # SSH falso: o mbp sai 0 sem nada, igual ao notebook desligado
+        self.assertEqual((v["mbp"]["estado"], v["mbp"]["cap"]), ("nao_medido", 6))
+        self.assertIn("fora do ar", v["mbp"]["nota"])
+        self.assertNotIn("pct", v["mbp"])   # nunca «0%»
+
+    def test_so_o_host_que_dorme_tem_lista_vazia_ambigua_e_o_notebook_com_sessao_e_medido(self):
+        W(self.city + "/.gc/session-ssh.json", json.dumps({"hosts": {"mbp": {"cap": 4, "presence_gate": True, "sleeps": True}, "so_gate": {"cap": 4, "presence_gate": True}, "srv": {"cap": 4}}}))
+        self.prov("printf '\\n  \\n'\n")   # os três respondem 0 e só linhas em branco: nenhuma sessão
+        v = M.ler_vagas(self.city, NOITE_T)
+        self.assertEqual(v["mbp"]["estado"], "nao_medido")
+        # sem `sleeps` o provider dá erro (≠ 0) no host que não responde: vazio com rc 0 é host que respondeu e não tem sessão, 0 medido
+        self.assertEqual((v["so_gate"], v["srv"]), ({"estado": "ok", "vivas": 0, "cap": 4, "pct": 0.0},) * 2)
+        self.prov("printf 'a\\n\\n  \\nb\\n'\n")   # o mesmo notebook com 2 sessões (e linhas em branco no meio): respondeu
+        self.assertEqual(M.ler_vagas(self.city, NOITE_T)["mbp"], {"estado": "ok", "vivas": 2, "cap": 4, "pct": 50.0})
+
+    def test_a_noite_vai_das_20_as_8_h_locais(self):
+        # 19:59 · 20:00 · 07:59 · 08:00 locais (UTC-3)
+        self.assertEqual([M.noite(M._utc(x)) for x in ("2026-12-06T22:59:00Z", "2026-12-06T23:00:00Z", "2026-12-07T10:59:00Z", "2026-12-07T11:00:00Z")], [False, True, True, False])
+
+    def test_o_placar_nao_puxa_o_pior_para_zero_por_notebook_que_nao_se_sabe_se_esta_ligado(self):
+        W(self.city + "/.gc/session-ssh.json", json.dumps({"hosts": {"mbp": {"cap": 4, "presence_gate": True, "sleeps": True}, "srv": {"cap": 4}, "srv2": {"cap": 4}}}))
+        self.prov("case \"$GC_SSH_HOST\" in srv) printf 'a\\nb\\nc\\n';; srv2) printf 'a\\nb\\n';; esac\n")
+        rel = M.montar(self.city, NOITE_T, 1, 1)
+        a = rel["agora"]
+        self.assertEqual((a["vagas_pior_pct"], a["vagas_status"], a["vagas_medidas"], a["vagas_total"]), (50.0, "vermelho", 2, 4))   # srv 75% e srv2 50%: vale o menor; o mbp e o local não foram medidos
+        self.assertIn("vagas 50%/80% 🔴 (2 de 4 máquinas)", M.linha_placar(rel))
 
     def test_config_ausente_torta_ou_sem_hosts(self):
         cfg = self.city + "/.gc/session-ssh.json"
