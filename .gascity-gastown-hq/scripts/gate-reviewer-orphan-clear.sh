@@ -11,9 +11,26 @@
 # so the count stays honest and the gate self-heals.
 #
 # SAFE: only closes sessions that are past MIN_AGE_SECS, NOT in state=creating,
-# NOT in state=active, and whose `gc session peek` reports GONE (exit != 0).
-# A live reviewer — active OR asleep-between-turns — peeks exit 0 and is NEVER
-# touched.
+# NOT in state=active, have NO open bead assigned to them (ga-vm1phas, below),
+# and whose `gc session peek` reports GONE (exit != 0).
+# (The pre-ga-vm1phas text said an asleep-between-turns reviewer "peeks exit 0".
+# That is false for a session whose runtime was idle-killed: it is state=asleep
+# with NO runtime, and peek reports gone exactly as for a dead one.)
+#
+# ga-vm1phas: state + age + peek cannot tell "idle-killed, about to be re-woken"
+# from "dead". 07/12 10:43-14:08Z, remote reviewer ga-wisp-ao9te6 (mini 16): the
+# engine idle-killed it after 10 min of pane silence (idle_timeout), re-woke it
+# at 14:07:46 (engine code read, not re-measured here: the "sessions with assigned
+# work" pass keeps awake any open session that has a bead assigned), and this sweep
+# closed it (session bead closed 14:07:49Z, this log line 14:07:59Z) —
+# state=asleep, age=1456s, peek gone, state unchanged on the re-read. The reviewer
+# was alive and mid-review; the close made the dispatcher park the run as
+# "reviewer session died" (REQUEUED). What separates the two cases is an OPEN bead
+# assigned to the session's name (the verdict bead): a dead/drained reviewer has
+# none (the verdict was written, or the run was parked and the engine released the
+# assignee), a reviewer waiting for its re-wake still has it. So an open assigned
+# bead keeps the session — and so does "cannot tell" (bd down/unreadable, or the
+# listing carries no session_name): unknown is never "none".
 #
 # ga-flfo: a `gc session new --no-attach` deferred start can take ~210s under
 # load/Dolt pressure before the tmux runtime actually appears. During that
@@ -142,6 +159,30 @@ for s in sessions:
 ' "$1" 2>/dev/null
 }
 
+# orphan_clear_open_work <session_name> → yes | no | unknown   (ga-vm1phas)
+# yes = at least one bead in an OPEN status (open/in_progress/blocked/deferred) is assigned to this session name;
+# no = bd answered a readable, empty list. The statuses are named on purpose: bd's default filter hides closed
+# beads today, but a verdict bead that is `blocked` or `deferred` still belongs to a session that must wake.
+# Only an explicit "no" lets the sweep go on to close.
+orphan_clear_open_work() {
+  local name="$1" out
+  # vazio (sem session_name na listagem) → unknown: não dá para perguntar de quem é o trabalho, então não fecha
+  [ -z "$name" ] && { echo "unknown"; return 0; }
+  # vazio ("[]") → no; falhou (bd fora do ar / saída != 0) → unknown (inerte: a sessão fica); ilegível → unknown
+  out=$(bd list --assignee "$name" --status open,in_progress,blocked,deferred --json --limit 0 2>/dev/null) \
+    || { echo "unknown"; return 0; }
+  printf '%s' "$out" | python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("unknown"); sys.exit(0)
+if not isinstance(d, list):
+    print("unknown"); sys.exit(0)
+print("yes" if d else "no")
+' 2>/dev/null || echo "unknown"
+}
+
 # Sourcing guard: a selftest sources this file to unit-test the pure helpers
 # above WITHOUT running a sweep. Mirrors adhoc-session-reaper.sh's
 # ADHOC_REAPER_SOURCE_ONLY convention.
@@ -166,6 +207,7 @@ kept_young=0
 kept_creating=0
 kept_start_pending=0
 kept_recheck=0
+kept_has_work=0
 
 NOW_EPOCH=$(now_epoch)
 
@@ -173,7 +215,7 @@ NOW_EPOCH=$(now_epoch)
 # whose template contains "gate-reviewer" (substring match preserves the
 # original plain-list grep's scope: covers both "gate-reviewer" and
 # "refino-gate-reviewer" templates).
-while IFS=$'\t' read -r sid state created; do
+while IFS=$'\t' read -r sid state created sname; do
   [ -z "$sid" ] && continue
   age=$(session_age_secs "$created" "$NOW_EPOCH")
   decision=$(orphan_clear_decision "$state" "$age" "$MIN_AGE_SECS" "$START_PENDING_MIN_AGE_SECS")
@@ -186,6 +228,14 @@ while IFS=$'\t' read -r sid state created; do
   esac
   # decision == "eligible" → proceed to the peek probe.
   checked=$((checked + 1))
+  # ga-vm1phas: an open bead assigned to this session = the engine still wants it awake (a reviewer idle-killed and
+  # waiting for its re-wake looks exactly like a dead one to peek). Only an explicit "no" goes on to the peek/close.
+  work=$(orphan_clear_open_work "$sname")
+  if [ "$work" != "no" ]; then
+    kept_has_work=$((kept_has_work + 1))
+    [ "$work" = "yes" ] || echo "[$(ts)] kept gate-reviewer $sid (cannot tell whether work is assigned: session_name=${sname:-missing}, answer=${work:-empty}) — unknown is never none" >> "$LOG"
+    continue
+  fi
   # peek is a pure read probe: exit 0 => alive (keep); non-zero => gone (close).
   if gc session peek "$sid" >/dev/null 2>&1; then
     continue
@@ -218,10 +268,11 @@ for s in sessions:
         str(s.get("id","")),
         str(s.get("state","")),
         str(s.get("created_at","")),
+        str(s.get("session_name") or s.get("name") or ""),
     ]))
 ' 2>/dev/null)
 
-if [ "$cleared" -gt 0 ] || [ "$kept_young" -gt 0 ] || [ "$kept_creating" -gt 0 ] || [ "$kept_start_pending" -gt 0 ] || [ "$kept_recheck" -gt 0 ]; then
-  echo "[$(ts)] sweep: checked=$checked cleared=$cleared kept_young=$kept_young kept_creating=$kept_creating kept_start_pending=$kept_start_pending kept_recheck=$kept_recheck min_age_secs=$MIN_AGE_SECS start_pending_min_age_secs=$START_PENDING_MIN_AGE_SECS" >> "$LOG"
+if [ "$cleared" -gt 0 ] || [ "$kept_young" -gt 0 ] || [ "$kept_creating" -gt 0 ] || [ "$kept_start_pending" -gt 0 ] || [ "$kept_recheck" -gt 0 ] || [ "$kept_has_work" -gt 0 ]; then
+  echo "[$(ts)] sweep: checked=$checked cleared=$cleared kept_young=$kept_young kept_creating=$kept_creating kept_start_pending=$kept_start_pending kept_recheck=$kept_recheck kept_has_work=$kept_has_work min_age_secs=$MIN_AGE_SECS start_pending_min_age_secs=$START_PENDING_MIN_AGE_SECS" >> "$LOG"
 fi
 exit 0
