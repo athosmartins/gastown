@@ -83,6 +83,6 @@
 	<key>StandardOutPath</key>
 	<string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/pilot-dispatcher-launchd.out</string>
 	<key>StartInterval</key>
-	<integer>600</integer>
+	<integer>120</integer>
 </dict>
 </plist>
