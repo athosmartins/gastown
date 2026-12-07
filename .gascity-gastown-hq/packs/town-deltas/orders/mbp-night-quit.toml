@@ -1,0 +1,19 @@
+# ga-niwhqu6: à noite, com o MBP livre (o Athos fora), fecha os apps abertos dele (quit NORMAL) para liberar memória à produção.
+# Decisão do Athos em 07/12 ~17:10: «depois das 10 horas da noite, você tem autonomia para fechar tudo que tiver aberto no MacBook Pro».
+#
+# CRON É UTC (ver engine-window-reboot-noon.toml; o Brasil não tem horário de verão desde 2019): 01h-09h UTC = 22:00-06:59 locais (-03). A janela de verdade é a do
+# SCRIPT (MBP_NQ_FROM_H/TO_H, hora local do mini, 22 → 7): este cron só evita acordar o order, e criar bead de rastreio, fora da noite. De 10 em 10 min porque o
+# que o Athos reabre ou o que ficou para trás (app que pediu para salvar não é reperguntado na mesma noite) é pego na rodada seguinte.
+# Inerte sem .gc/mbp-offload.on; desligar SEM deploy: criar $GC_CITY_PATH/.gc/mbp-night-quit.off. Regras, o que nunca fecha e a 1ª noite: docs/runbooks/mbp-noite-fechar-apps.md
+#
+# timeout 300s: o corpo no MBP para sozinho em 150 s (MBP_NQ_TOTAL_S), mais ~20 s de espera pela memória e as duas leituras do mbp-run.sh --check; um 2º disparo nunca empilha
+# (o script tem lock de instância única).
+#
+# Conferir depois de um reload:  gc order show mbp-night-quit   -> Source: .../packs/town-deltas/orders/...
+#                                tail -n 3 $GC_CITY_PATH/.gc/logs/mbp-night-quit.jsonl
+[order]
+description = "À noite (22:00-07:00), com o MBP livre: fecha os apps abertos do Athos (quit normal, nunca kill) para liberar memória à produção; log do que fechou, recusou e manteve (ga-niwhqu6)"
+trigger = "cron"
+schedule = "*/10 1-9 * * *"
+timeout = "300s"
+exec = "bash $PACK_DIR/../../scripts/mbp-night-quit.sh"
