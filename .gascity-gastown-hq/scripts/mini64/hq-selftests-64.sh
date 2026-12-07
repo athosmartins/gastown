@@ -11,7 +11,7 @@
 #   nunca uma rodada sem guarda) (2) o motor sob `taskpolicy -b` (baixa prioridade: o motor e tudo o que ele solta herdam a política) (3) repassa TERM e INT ao motor, que mata os
 #   grupos dos selftests, apaga o scratch e solta a trava (o plist dá 60 s de ExitTimeOut) (4) conforme o desfecho, avisa o Mayor.
 # ONDE RODA (ga-8om9rue): com a bandeira <cidade>/.gc/hq-selftests-mini16.on a rodada vai ao mini 16 pelo orquestrador (hq-selftests-16.py): o 64 só dispara. Os passos (1) e (2) NÃO rodam aqui (o piso de disco e a
-#   taskpolicy são do 64, que não faz o trabalho; o motor confere o disco do 16 e usa nice lá); o (3) e o (4) valem igual (o orquestrador repassa o TERM ao 16). Sem a bandeira, tudo como sempre. Desligar: apagar a bandeira.
+#   taskpolicy são do 64, que não faz o trabalho; o motor confere o disco do 16 e usa nice lá); o (3) e o (4) valem igual (o orquestrador pede o TERM ao motor do 16, e o resumo diz no campo `parar` se chegou). Sem a bandeira, tudo como sempre. Desligar: apagar a bandeira.
 # CÓDIGOS DE SAÍDA (os do motor, e os do próprio wrapper): 0 rodada completa (selftest vermelho é dado, não falha) · 2 uso ou configuração torta · 3 não rodou ou não completou (o resumo diz
 #   por quê) · 4 outra rodada segura a trava · 130/143 parado por sinal.
 # MAIL AO MAYOR: `gc mail send mayor/` quando o rc NÃO é 0, 4, 130 nem 143 (a rodada não completou: o 2 e o 3, e qualquer outro, como o 1, 127 ou 137 de um motor que nem imprimiu o resumo);

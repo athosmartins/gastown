@@ -9,11 +9,12 @@ O QUE É: o 64 só dispara. O wrapper hq-selftests-64.sh chama este arquivo, no 
   SUBCOMANDOS: run [--sha SHA] [--forcar] [--jobs N] [--budget-s S] [--per-test-s S] (os do motor) · coletar (só traz as linhas do histórico que faltam, de uma rodada cuja conexão caiu).
 POR QUE UM ESPELHO COMPLETO: o clone do gascity que o mini16-install.py mantém no 16 (repo.git) é PARCIAL (blob:none) e o git hermético do motor (sem credencial, sem rede) não busca o que falta (medido no git 2.43:
   o fetch da cópia aborta com «could not fetch ... from promisor remote» e o checkout sai sem os arquivos). O espelho é um repositório completo SÓ da main, em ~/gt-remote/hq-selftests/mirror.git, criado com a
-  URL que está no clone do instalador (a mesma credencial do git do host) e posto em dia pelo fetch do próprio motor a cada noite.
-O QUE RODA NO 16: o motor com HQ64_HOST=mini16, HQ64_PRIORIDADE=nice (todos os núcleos, cede aos outros), estado em ~/gt-remote/hq-selftests/state, janela de 6 h e teto de memória de 4096 MB (o 16 tem 16 GB);
-  jobs, prazo por selftest e disco pelas mesmas variáveis do plist (HQ_SELFTESTS_JOBS...). No 64 só roda o ssh.
+  URL que está no clone do instalador (a mesma credencial do git do host) e posto em dia TODA noite pelo preparo (3 tentativas; falhou = 16-preparo-falhou, passo 76: nunca uma rodada calada sobre a main velha) e de novo pelo fetch do motor.
+O QUE RODA NO 16: o motor com HQ64_HOST=mini16, HQ64_PRIORIDADE=nice (todos os núcleos, cede aos outros), estado em ~/gt-remote/hq-selftests/state, janela de 6 h e teto de memória de 4096 MB (o 16 tem 16 GB; são PADRÕES:
+  HQ_SELFTESTS_BUDGET_S, HQ_SELFTESTS_RSS_CEILING_MB e --budget-s, se definidos, os trocam SEM aviso; hoje o plist só define HQ_SELFTESTS_JOBS); jobs, prazo por selftest e disco pelas mesmas variáveis do plist. No 64 só roda o ssh.
 CÓDIGOS DE SAÍDA: os do motor (0 completa ou sem-novidade · 2 configuração · 3 não completou · 4 outra rodada segura a trava · 128+sinal) e 3 para o que é do orquestrador (resultado `16-...` na linha
-  BALLAST-SUMMARY, com orquestrador:true). Nunca roda a rodada no 64 no lugar do 16: ssh fora é falha, não plano B.
+  BALLAST-SUMMARY, com orquestrador:true). Nunca roda a rodada no 64 no lugar do 16: ssh fora é falha, não plano B. O TERM do launchd pede o TERM ao motor do 16. Se o motor ouviu e parou, o resumo é o dele (`interrompido`, rc 143: a
+  prova de que chegou); senão o do orquestrador (`interrompido` ou `16-prazo`) diz no campo `parar`: enviado · nada (não havia motor vivo) · nao-repassado (o 16 não ouviu: a rodada de lá segue até a janela dela acabar).
 AS LEITURAS: toda leitura (arquivo local, ssh, saída do 16) tem TRÊS respostas — tem · não tem · não consegui saber — e a terceira nunca vira «vazio» nem «sumiu».
 Python 3.9 de propósito: é o python3 do macOS, no 64 e no 16."""
 from __future__ import annotations
@@ -35,20 +36,25 @@ SSH_ALVO = "athos@mini-16.tail707232.ts.net"   # o do mini16-install.py (MINI16_
 BUDGET_16_S, POR_TESTE_S, RSS_16_MB = 21600, 1200, 4096   # a janela do 16 (6 h: ele é ocioso à noite), o prazo por selftest do motor e o teto de memória (16 GB de RAM)
 FOLGA_S = 7200            # além da janela e do prazo de um selftest: o clone, o reteste e a coleta
 _PARAR = [0]              # 0 = seguir · senão o número do sinal (TERM ou INT) que mandou parar
+_PARADO = [None]          # a melhor resposta do 16 aos pedidos de TERM no motor dele (do pior ao melhor: ORDEM_PARADO); None = ninguém pediu
+ORDEM_PARADO = ("nao-repassado", "nada", "enviado")
 ENVIA = 'mkdir -p "$HOME/gt-remote/hq-selftests/bin" && cat > "$HOME/gt-remote/hq-selftests/bin/hq-selftests-64.py.novo"'
 CAB = ('set -u\nPATH="/opt/homebrew/bin:$HOME/.local/bin:$PATH"; export PATH\nR="$HOME/gt-remote/hq-selftests"; S="$R/state"; M="$R/mirror.git"; ID=@ID@\n')
-# PREPARA: confere o motor que chegou (hash), publica, e deixa o espelho completo da main. Os códigos de saída 70-76 dizem qual passo falhou.
+# PREPARA: confere o motor que chegou (hash), publica, e deixa o espelho completo da main EM DIA, toda noite e com até 3 tentativas (o espelho só anda por aqui e pelo fetch do motor, que tolera a falha: sem isto um fetch que
+# falha toda noite viraria rodada «completo» calada sobre a main velha). Os códigos de saída 70-76 dizem qual passo falhou; o 76 é o fetch que falhou nas 3 tentativas.
 PREPARA = r'''for c in python3 git shasum; do command -v "$c" > /dev/null 2>&1 || { echo "FALTA $c"; exit 71; }; done
 mkdir -p "$R/bin" "$S" || exit 70
 [ "$(shasum -a 256 "$R/bin/hq-selftests-64.py.novo" | cut -d' ' -f1)" = @HASH@ ] || exit 72
 mv -f "$R/bin/hq-selftests-64.py.novo" "$R/bin/hq-selftests-64.py" || exit 73
 U=$(git -C "$HOME/gt-remote/git/gascity/repo.git" config --get remote.origin.url) && [ -n "$U" ] || { echo "sem o clone do instalador (mini16-install.py install --apply)"; exit 74; }
 git init -q --bare "$M" && git -C "$M" config remote.origin.url "$U" && git -C "$M" config remote.origin.fetch '+refs/heads/main:refs/remotes/origin/main' && git -C "$M" config remote.origin.tagopt --no-tags || exit 75
-git -C "$M" rev-parse -q --verify refs/remotes/origin/main > /dev/null 2>&1 || GIT_TERMINAL_PROMPT=0 git -C "$M" fetch -q --no-tags origin main || exit 76
+t=0; until GIT_TERMINAL_PROMPT=0 git -C "$M" fetch -q --no-tags origin main; do t=$((t + 1)); [ "$t" -lt 3 ] || exit 76; sleep @PAUSA@; done
 '''
-# LANCA: o motor em segundo plano, com a saída em arquivos do 16 e o rc em run.<id>.rc. Lançar duas vezes a mesma rodada devolve o pid que já vive (o ssh que caiu no meio pode ser repetido).
+# LANCA: o motor em segundo plano, com a saída em arquivos do 16 e o rc em run.<id>.rc. Lançar duas vezes a mesma rodada NÃO lança de novo: devolve o pid que já vive, ou o de uma rodada que já deixou o rc (o ssh que caiu no meio pode
+# ser repetido, e uma saída rápida — sem-novidade, trava ocupada, configuração torta — já acabou quando a repetição chega: sem olhar o rc o motor rodaria de novo). Sem rc e sem pid vivo → lança. O `[ -f ]` não distingue «não existe»
+# de «não consigo ver» e os dois lançam: a pasta de estado é nossa (o preparo a cria na mesma conexão e sai 70 se não puder).
 LANCA = r'''P="$S/run.$ID.pid"
-if [ -s "$P" ] && kill -0 "$(cat "$P")" 2> /dev/null; then echo "LANCADO $(cat "$P")"; exit 0; fi
+if [ -f "$S/run.$ID.rc" ] || { [ -s "$P" ] && kill -0 "$(cat "$P")" 2> /dev/null; }; then echo "LANCADO $(cat "$P" 2> /dev/null)"; exit 0; fi
 find "$S" -maxdepth 1 -name 'run.*' -mtime +7 -delete 2> /dev/null
 ( sh -c 'echo $$ > "$1"; shift; exec "$@"' _ "$P" nohup env @ENV@ python3 "$R/bin/hq-selftests-64.py" @ARGS@ > "$S/run.$ID.out" 2> "$S/run.$ID.err" < /dev/null
   echo $? > "$S/run.$ID.rc.tmp" && mv "$S/run.$ID.rc.tmp" "$S/run.$ID.rc" ) > /dev/null 2>&1 < /dev/null &
@@ -60,8 +66,10 @@ VIVO = 'ps -p "$p" -o command= 2> /dev/null | grep -q hq-selftests-64.py'
 CONSULTA = ('if [ -f "$S/run.$ID.rc" ]; then echo "FIM $(cat "$S/run.$ID.rc")"\n'
             'elif p=$(cat "$S/run.$ID.pid" 2> /dev/null) && [ -n "$p" ] && ' + VIVO + '; then echo VIVO\nelse echo SUMIU; fi\n')
 PARA = 'p=$(cat "$S/run.$ID.pid" 2> /dev/null) && [ -n "$p" ] && ' + VIVO + ' && kill -TERM "$p" && echo ENVIADO || echo NADA\n'
-COLETA = ('echo @@OUT; cat "$S/run.$ID.out" 2> /dev/null\necho @@ERR; tail -c 600 "$S/run.$ID.err" 2> /dev/null\n'
-          'echo @@HIST; if [ -f "$S/results.jsonl" ]; then tail -n 200 "$S/results.jsonl" || echo @@HIST-ILEGIVEL; else echo @@SEM-HIST; fi\necho @@FIM\n')
+# COLETA: toda marca que vem depois de conteúdo do 16 (@@ERR, @@HIST, @@HIST-ILEGIVEL, @@FIM) leva um `echo` vazio antes: um .out, .err ou histórico que não termina em quebra de linha (o motor morto no meio de uma escrita)
+# não cola a marca na última linha e não derruba a coleta de uma rodada que completou
+COLETA = ('echo @@OUT; cat "$S/run.$ID.out" 2> /dev/null\necho; echo @@ERR; tail -c 600 "$S/run.$ID.err" 2> /dev/null\n'
+          'echo; echo @@HIST; if [ -f "$S/results.jsonl" ]; then tail -n 200 "$S/results.jsonl" || { echo; echo @@HIST-ILEGIVEL; }; else echo @@SEM-HIST; fi\necho; echo @@FIM\n')
 
 
 def limpar(texto):
@@ -143,15 +151,31 @@ def consultar(cfg, rid):
     return ("fim", int(m.group(2))) if m.group(2) else (m.group(1).lower(), None)
 
 
+def parar(cfg, rid):
+    """Pede ao 16 o TERM no motor da rodada e guarda a resposta em _PARADO (a melhor de todos os pedidos): "enviado" (o TERM foi entregue) · "nada" (o 16 respondeu que não há motor vivo: nada a parar) ·
+    "nao-repassado" (o 16 não respondeu ou respondeu torto: o TERM NÃO chegou e a rodada de lá segue até a janela dela acabar). Devolve a resposta deste pedido."""
+    rc, out, _ = rsh(cfg, "sh -s", roteiro(PARA, rid), timeout=30)
+    # vazio (rc 0 sem texto) ou falhou/ilegível (ssh que não falou com o 16, rc ≠ 0, texto que não é ENVIADO nem NADA) → nao-repassado: sem a resposta do 16 não se sabe que o TERM chegou
+    est = {"ENVIADO": "enviado", "NADA": "nada"}.get(out.strip() if rc == 0 else "", "nao-repassado")
+    if _PARADO[0] is None or ORDEM_PARADO.index(est) > ORDEM_PARADO.index(_PARADO[0]):
+        _PARADO[0] = est
+    return est
+
+
+def parado():
+    """O que o resumo diz do pedido de parar: {"parar": <a melhor resposta do 16>} se alguém pediu, {} se não."""
+    return {"parar": _PARADO[0]} if _PARADO[0] else {}
+
+
 def esperar(cfg, rid, limite):
     """Consulta o 16 até o motor acabar. Devolve ("fim", rc) | ("sumiu", None) | ("sem-resposta", None) | ("prazo", None). SUMIU (nem rc nem processo) só vale na 2ª vez seguida: o rc é
-    gravado um instante depois de o motor sair. Um TERM nosso vira TERM no motor do 16, que tem 40 s para parar."""
+    gravado um instante depois de o motor sair. Um TERM nosso pede o TERM ao motor do 16 (`parar`: o 16 pode não ter ouvido, e a resposta vai ao resumo), que tem 40 s para parar."""
     falhas = sumiu = consultas = 0
     parou, t0 = False, time.monotonic()
     while True:
         if _PARAR[0] and not parou:
             parou = True
-            rsh(cfg, "sh -s", roteiro(PARA, rid), timeout=30)
+            parar(cfg, rid)
             limite = min(limite, time.monotonic() + 40)
         if time.monotonic() > limite:
             return "prazo", None
@@ -168,7 +192,7 @@ def esperar(cfg, rid, limite):
         if est == "vivo" and consultas % 30 == 0:   # o .err do launchd mostra de meia em meia hora que a rodada segue
             sys.stderr.write("hq-selftests-16: a rodada %s segue no 16 (%d min)\n" % (rid, (time.monotonic() - t0) // 60))
         if parou:
-            time.sleep(min(1.0, cfg.sonda_s))   # o TERM já foi repassado: o `dormir` voltaria na hora, e a consulta viraria laço sem pausa nos 40 s de espera
+            time.sleep(min(1.0, cfg.sonda_s))   # o pedido de TERM ao 16 já foi feito (`parar`, que pode não ter chegado): o `dormir` voltaria na hora, e a consulta viraria laço sem pausa nos 40 s de espera
         else:
             dormir(min(5.0, cfg.sonda_s) if est == "sumiu" else cfg.sonda_s)
 
@@ -239,7 +263,7 @@ def coletar_do_16(cfg, rid):
     if rc != 0 or "@@FIM" not in partes or "@@HIST" not in partes:
         return None
     hist = None if "@@HIST-ILEGIVEL" in partes["@@HIST"] else [l for l in partes["@@HIST"] if l.strip() and not l.startswith("@@")]
-    return "\n".join(partes.get("@@OUT", [])), "\n".join(partes.get("@@ERR", [])), hist
+    return "\n".join(partes.get("@@OUT", [])).rstrip("\n"), "\n".join(partes.get("@@ERR", [])), hist   # o rstrip tira a linha em branco que o `echo` antes da marca deixa no fim da saída (o 64 imprime a saída: a última linha é o resumo)
 
 
 def trazer(cfg, rid, rc_motor):
@@ -279,7 +303,7 @@ def cmd_run(args):
     rc, out, err = rsh(cfg, ENVIA, motor, timeout=180, tentativas=3)
     if rc != 0:
         return propria(rid, "16-ssh-falhou" if rc == 255 else "16-envio-falhou", 3, rc=rc, motivo=limpar(err))
-    rc, out, err = rsh(cfg, "sh -s", roteiro(PREPARA, rid, HASH=hashlib.sha256(motor).hexdigest()), timeout=2400)   # a 1ª noite traz a história inteira da main: minutos
+    rc, out, err = rsh(cfg, "sh -s", roteiro(PREPARA, rid, HASH=hashlib.sha256(motor).hexdigest(), PAUSA="%g" % cfg.espera_s), timeout=2400)   # a 1ª noite traz a história inteira da main: minutos
     if rc != 0:
         return propria(rid, "16-ssh-falhou" if rc == 255 else "16-preparo-falhou", 3, passo=rc, motivo=limpar(out + err))
     if _PARAR[0]:   # o TERM chegou durante o preparo (minutos, na 1ª noite): o motor nem chega a ser lançado
@@ -297,13 +321,13 @@ def cmd_run(args):
     if est == "fim":
         return trazer(cfg, rid, rc_motor)   # o rc do motor (um TERM nosso o fez sair 143 com a linha «interrompido»)
     if est == "prazo":
-        rsh(cfg, "sh -s", roteiro(PARA, rid), timeout=30)   # estourou a folga: a rodada não fica de pé de dia
+        parar(cfg, rid)   # estourou a folga: a rodada não fica de pé de dia (se o 16 não ouviu, o resumo diz parar=nao-repassado)
     parcial = coletar_do_16(cfg, rid)   # melhor esforço: o histórico do que o 16 já gravou entra mesmo sem rc
     if parcial is not None:
         sincronizar(cfg, parcial[2])
     if _PARAR[0]:
-        return propria(rid, "interrompido", 128 + _PARAR[0])
-    return propria(rid, {"sumiu": "16-motor-sumiu", "sem-resposta": "16-sem-resposta", "prazo": "16-prazo"}[est], 3, stderr=limpar(parcial[1]) if parcial else "")
+        return propria(rid, "interrompido", 128 + _PARAR[0], **parado())
+    return propria(rid, {"sumiu": "16-motor-sumiu", "sem-resposta": "16-sem-resposta", "prazo": "16-prazo"}[est], 3, stderr=limpar(parcial[1]) if parcial else "", **parado())
 
 
 def cmd_coletar(args):

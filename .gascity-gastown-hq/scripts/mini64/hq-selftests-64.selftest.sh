@@ -1308,12 +1308,14 @@ unset HQ_SELFTESTS_JOBS HQ_SELFTESTS_BUDGET_S HQ_SELFTEST_TIMEOUT HQ_SELFTESTS_R
 n=$(( $(cat __CTL__/ssh.n 2>/dev/null || echo 0) + 1 )); echo "$n" > __CTL__/ssh.n
 [ -e __CTL__/ssh.down ] && { echo "ssh: connect to host mini-16: Connection refused" >&2; exit 255; }
 if [ -f __CTL__/ssh.de ] && [ "$n" -ge "$(cat __CTL__/ssh.de)" ] && [ "$n" -lt "$(cat __CTL__/ssh.ate)" ]; then echo "ssh: Operation timed out" >&2; exit 255; fi
-# ssh.depois = N: a chamada N RODA o comando e só então perde a conexão (255): o 16 fez o trabalho e o 64 não soube
-[ -f __CTL__/ssh.depois ] && [ "$n" = "$(cat __CTL__/ssh.depois)" ] && { HOME=__RHOME__ sh -c "$1" > /dev/null 2>&1; echo "ssh: Connection reset by peer" >&2; exit 255; }
-HOME=__RHOME__ exec sh -c "$1"
+# o comando como o shell remoto o roda, com o HOME do 16. O CAB do orquestrador põe /opt/homebrew/bin NA FRENTE do PATH do roteiro: num mac com o git do Homebrew o git de verdade venceria o falso de $HOME/.local/bin. Logo depois da linha PATH= do roteiro entra a pasta dos falsos de volta na frente: o que o caso mede não depende do que o host tem em /opt/homebrew
+no16() { if [ "$1" = "sh -s" ]; then awk '{ print } /^PATH=/ { print "PATH=\"$HOME/.local/bin:$PATH\"; export PATH" }' | HOME=__RHOME__ sh -c "$1"; else HOME=__RHOME__ sh -c "$1"; fi; }
+# ssh.depois = N: a chamada N RODA o comando e só então perde a conexão (255): o 16 fez o trabalho e o 64 não soube. Com ssh.espera-rc ela espera a rodada acabar (o rc aparece) antes de perder a conexão: é a saída rápida (sem-novidade, trava, erro de configuração)
+[ -f __CTL__/ssh.depois ] && [ "$n" = "$(cat __CTL__/ssh.depois)" ] && { no16 "$1" > /dev/null 2>&1; [ -e __CTL__/ssh.espera-rc ] && for i in $(seq 1 100); do ls __RHOME__/gt-remote/hq-selftests/state/run.*.rc > /dev/null 2>&1 && break; sleep 0.1; done; echo "ssh: Connection reset by peer" >&2; exit 255; }
+no16 "$1"; exit $?
 EOF
 # o motor de mentira: grava no histórico e imprime o resumo como o de verdade, com o ambiente e os argumentos que recebeu. Modo em $CTL/motor.modo: ok · incompleto (rc 3) · demora (2 s) · lixo
-# (linhas tortas no histórico) · mudo (sai 0 sem resumo) · trava (10 s; no TERM sai 143 «interrompido»)
+# (linhas tortas no histórico) · mudo (sai 0 sem resumo) · semnl (o resumo e o stderr SEM quebra de linha no fim: o motor morto no meio de uma escrita) · trava (10 s; no TERM sai 143 «interrompido»)
 mkfake "$MF" <<'EOF'
 #!/usr/bin/env python3
 import json, os, signal, sys, time
@@ -1326,8 +1328,11 @@ def fim(resultado, rc):
     with open(os.path.join(env["HQ64_STATE"], "results.jsonl"), "a") as f:
         if modo == "lixo":
             f.write("{garbage truncated\n" + json.dumps({"sem": "run"}) + "\n")
-        f.write(json.dumps({"ts": "t", "item": "hq-selftests", "host": env["HQ64_HOST"], "run": rid, "secs": 1, "rc": rc, "summary": d}) + "\n")
-    if modo != "mudo":
+        f.write(json.dumps({"ts": "t", "item": "hq-selftests", "host": env["HQ64_HOST"], "run": rid, "secs": 1, "rc": rc, "summary": d}) + ("" if modo == "semnl" else "\n"))
+    if modo == "semnl":
+        sys.stderr.write("fim sem quebra de linha")
+        sys.stdout.write("BALLAST-SUMMARY: " + json.dumps(d))
+    elif modo != "mudo":
         print("BALLAST-SUMMARY: " + json.dumps(d))
     sys.exit(rc)
 if modo == "trava":
@@ -1338,6 +1343,8 @@ if modo == "demora":
 fim("incompleto" if modo == "incompleto" else "completo", 3 if modo == "incompleto" else 0)
 EOF
 runO() { OUT="$(HQ16_SSH="$BIN/ssh16" HQ16_SONDA_S="${HQ16_SONDA_S:-0.2}" HQ16_ESPERA_S=0.05 HQ16_MAX_FALHAS="${HQ16_MAX_FALHAS:-4}" tmo "${HQ64_TEST_PRAZO:-150}" "$PY" -I "$ORQ" "$@" 2>"$TMP/err")"; RC=$?; ERR="$(cat "$TMP/err")"; SUM="$(printf '%s\n' "$OUT" | sed -n 's/^BALLAST-SUMMARY: //p' | tail -n 1)"; }
+# runF: como runO, mas o stdout CRU fica em $TMP/o (o $OUT do runO passa por $( ), que apaga as linhas vazias do fim: o que o 64 imprime por último só se vê no arquivo)
+runF() { HQ16_SSH="$BIN/ssh16" HQ16_SONDA_S=0.2 HQ16_MAX_FALHAS=4 tmo "${HQ64_TEST_PRAZO:-150}" "$PY" -I "$ORQ" "$@" > "$TMP/o" 2> "$TMP/err"; RC=$?; ERR="$(cat "$TMP/err")"; SUM="$(sed -n 's/^BALLAST-SUMMARY: //p' "$TMP/o" | tail -n 1)"; }
 mk16() { rm -rf "$RH/gt-remote" "$RH/.local"; reset_state; mkdir -p "$RH/gt-remote/git/gascity"; git init -q --bare "$RH/gt-remote/git/gascity/repo.git"; git -C "$RH/gt-remote/git/gascity/repo.git" config remote.origin.url "$TMP/origin.git"; }   # o clone do instalador (a URL é o que o orquestrador lê dele)
 sem_motor16() { local i; for i in $(seq 1 100); do [ "$(ps -axo args= | awk -v p="$H16/bin/hq-selftests-64.py" 'index($0, p) && !/awk/ { n++ } END { print n + 0 }')" = 0 ] && return 0; sleep 0.2; done; return 1; }   # o motor de mentira que sobrou acaba antes do caso seguinte
 mk_mini; mk16; echo ok > "$CTL/motor.modo"
@@ -1370,7 +1377,7 @@ mk16; echo ok > "$CTL/motor.modo"; mkdir -p "$STATE/results.jsonl"; HQ16_MOTOR="
 eq "S12 results.jsonl do 64 que não abre (é uma pasta): o resumo sai e o rc é o do motor, mas o stderr avisa que o histórico NÃO foi gravado" "0 completo 1" "$RC $(jf result) $(printf '%s' "$ERR" | grep -c 'AVISO: o results.jsonl do 64')"
 mk16; echo ok > "$CTL/motor.modo"; mkdir -p "$RH/.local/bin"; mkfake "$RH/.local/bin/tail" <<'EOF'
 #!/bin/sh
-case " $* " in *" -n "*) echo "tail: results.jsonl: Permission denied" >&2; exit 1 ;; esac
+case " $* " in *" -n "*) printf 'parcial'; echo "tail: results.jsonl: Permission denied" >&2; exit 1 ;; esac
 exec /usr/bin/tail "$@"
 EOF
 HQ16_MOTOR="$MF" runO run
@@ -1379,6 +1386,10 @@ mk16; echo incompleto > "$CTL/motor.modo"; HQ16_MOTOR="$MF" runO run
 eq "S12 motor que não completou: o rc 3 e o resumo dele chegam (o wrapper manda o mail)" "3 incompleto" "$RC $(jf result)"
 mk16; echo mudo > "$CTL/motor.modo"; HQ16_MOTOR="$MF" runO run
 eq "S12 motor que sai 0 SEM resumo: o orquestrador não inventa sucesso (16-motor-sem-resumo, rc 3)" "3 16-motor-sem-resumo" "$RC $(jf result)"
+mk16; echo ok > "$CTL/motor.modo"; HQ16_MOTOR="$MF" runF run
+eq "S12 a última linha que o 64 imprime é o resumo do motor (o tail -n 1 do runbook e o mail do wrapper a leem), nunca uma linha vazia" "0 BALLAST-SUMMARY" "$RC $(tail -n 1 "$TMP/o" | cut -c1-15)"
+mk16; echo semnl > "$CTL/motor.modo"; HQ16_MOTOR="$MF" runF run
+eq "S12 .out e .err do motor SEM quebra de linha no fim: a marca da coleta não cola na última linha, a rodada completa (nunca 16-coleta-falhou) e o resumo segue sendo a última linha" "0 completo BALLAST-SUMMARY" "$RC $(jf result) $(tail -n 1 "$TMP/o" | cut -c1-15)"
 mk16; : > "$CTL/ssh.down"; HQ16_MOTOR="$MF" runO run
 eq "S12 o 16 não responde: 16-ssh-falhou (rc 3, 3 tentativas, orquestrador:true), e NADA roda no 16 nem no 64" "3 16-ssh-falhou true 3 nao" "$RC $(jf result) $(jf orquestrador) $(cat "$CTL/ssh.n") $([ -e "$H16" ] && echo sim || echo nao)"
 mk16; mkdir -p "$RH/.local/bin"; printf '#!/bin/sh\necho 0000000000000000000000000000000000000000000000000000000000000000  -\n' > "$RH/.local/bin/shasum"; chmod +x "$RH/.local/bin/shasum"; HQ16_MOTOR="$MF" runO run
@@ -1395,13 +1406,37 @@ mk16; echo demora > "$CTL/motor.modo"; echo 5 > "$CTL/ssh.de"; echo 7 > "$CTL/ss
 eq "S12 duas consultas seguidas sem resposta (a conexão piscou): a rodada espera e completa" "0 completo" "$RC $(jf result)"
 mk16; echo demora > "$CTL/motor.modo"; echo 3 > "$CTL/ssh.depois"; HQ16_MOTOR="$MF" runO run
 eq "S12 a conexão cai DEPOIS de o motor ser lançado: o lançamento repetido devolve o pid que já vive, e há UM motor só (nunca dois na mesma rodada)" "0 completo 1" "$RC $(jf result) $(grep -c . "$LOGD/motor.calls")"
-mk16; mkdir -p "$RH/.local/bin"; mkfake "$RH/.local/bin/git" <<'EOF'
+mk16; echo ok > "$CTL/motor.modo"; echo 3 > "$CTL/ssh.depois"; : > "$CTL/ssh.espera-rc"; HQ16_MOTOR="$MF" runO run
+eq "S12 a conexão cai DEPOIS de o motor ser lançado e de ele JÁ ter acabado (saída rápida): o lançamento repetido enxerga o rc que ele deixou e não lança outra vez, e há UM motor só" "0 completo 1" "$RC $(jf result) $(grep -c . "$LOGD/motor.calls")"
+mk16; mkdir -p "$RH/.local/bin" "$TMP/fakebrew/bin"; ln -sf "$REALGIT" "$TMP/fakebrew/bin/git"; mkfake "$RH/.local/bin/git" <<'EOF'
 #!/bin/sh
-case " $* " in *" fetch "*) echo "fatal: unable to access 'https://u:SEGREDO@github.com/a/b.git/': boom" >&2; exit 128 ;; esac
+echo falso
+EOF
+Q3="$(HQ16_SSH="$BIN/ssh16" "$PY" -I -c 'import importlib.util, sys
+spec = importlib.util.spec_from_file_location("hq16", sys.argv[1]); o = importlib.util.module_from_spec(spec); spec.loader.exec_module(o)
+assert o.CAB.count("/opt/homebrew/bin") == 1, "o CAB mudou: a prova do PATH com Homebrew na frente precisa ser refeita"
+o.CAB = o.CAB.replace("/opt/homebrew/bin", sys.argv[2])
+print(o.rsh(o.Cfg(), "sh -s", o.roteiro("git --version\n", "x"))[1].strip())' "$ORQ" "$TMP/fakebrew/bin" 2>&1)"
+eq "S12 o git falso do 16 vence uma pasta com o git DE VERDADE posta na frente do PATH pelo CAB (o Homebrew do mac): os casos de git não dependem do /opt/homebrew do host" "falso" "$Q3"
+# o git falso do 16 (git16, depois de mk16, que apaga $RH/.local): o fetch falha as primeiras $CTL/git16.falha vezes («sempre» = todas), com a credencial na mensagem, e as chamadas ficam contadas em $CTL/git16.n
+mkfake "$BIN/git-do-16" <<'EOF'
+#!/bin/sh
+case " $* " in *" fetch "*)
+  n=$(( $(cat __CTL__/git16.n 2>/dev/null || echo 0) + 1 )); echo "$n" > __CTL__/git16.n; echo "${GIT_TERMINAL_PROMPT:-sem}" >> __CTL__/git16.prompt
+  f="$(cat __CTL__/git16.falha 2>/dev/null || echo 0)"
+  if [ "$f" = sempre ] || [ "$n" -le "$f" ]; then echo "fatal: unable to access 'https://u:SEGREDO@github.com/a/b.git/': boom" >&2; exit 128; fi ;;
+esac
 exec __REALGIT__ "$@"
 EOF
-HQ16_MOTOR="$MF" runO run
+git16() { mkdir -p "$RH/.local/bin"; ln -sf "$BIN/git-do-16" "$RH/.local/bin/git"; }
+mk16; git16; echo sempre > "$CTL/git16.falha"; HQ16_MOTOR="$MF" runO run
 eq "S12 o 1º fetch do espelho falha com credencial na mensagem: 16-preparo-falhou (passo 76), e a credencial NÃO vai para o resumo nem para o stderr" "3 16-preparo-falhou 76 0 0 sim" "$RC $(jf result) $(jf passo) $(printf '%s' "$SUM" | grep -c SEGREDO) $(printf '%s' "$ERR" | grep -c SEGREDO) $(mascara "$(jf motivo)")"
+eq "S12 ...depois de 3 tentativas (a rede que pisca passa na 2ª ou na 3ª), e o motor nem é lançado" "3 0" "$(cat "$CTL/git16.n") $(grep -c . "$LOGD/motor.calls" 2>/dev/null || echo 0)"
+mk16; git16; echo 2 > "$CTL/git16.falha"; echo ok > "$CTL/motor.modo"; HQ16_MOTOR="$MF" runO run
+eq "S12 o fetch do espelho falha 2 vezes e passa na 3ª: a rodada segue e completa" "0 completo 3" "$RC $(jf result) $(cat "$CTL/git16.n")"
+eq "S12 ...e cada tentativa roda sem prompt de terminal (GIT_TERMINAL_PROMPT=0)" "0 0 0" "$(tr '\n' ' ' < "$CTL/git16.prompt" | sed 's/ $//')"
+mk16; git16; echo ok > "$CTL/motor.modo"; HQ16_MOTOR="$MF" runO run; echo sempre > "$CTL/git16.falha"; rm -f "$CTL/git16.n"; HQ16_MOTOR="$MF" runO run
+eq "S12 2ª noite com o espelho já criado e o fetch que falha de vez: 16-preparo-falhou (passo 76), nunca uma rodada calada sobre a main velha (só a 1ª noite lançou o motor)" "3 16-preparo-falhou 76 3 1" "$RC $(jf result) $(jf passo) $(cat "$CTL/git16.n") $(grep -c . "$LOGD/motor.calls")"
 sem_motor16
 mk16; echo demora > "$CTL/motor.modo"; echo 5 > "$CTL/ssh.de"; echo 999 > "$CTL/ssh.ate"; HQ16_MAX_FALHAS=3 HQ16_MOTOR="$MF" runO run
 eq "S12 o 16 deixa de responder de vez: 16-sem-resposta (rc 3), sem fingir que acabou nem que sumiu" "3 16-sem-resposta" "$RC $(jf result)"
@@ -1429,6 +1464,31 @@ HQ16_MOTOR="$MF" HQ16_SSH="$BIN/ssh16" HQ16_SONDA_S=0.2 HQ16_ESPERA_S=0.05 "$PY"
 for i in $(seq 1 300); do ls "$H16"/state/run.*.pid > /dev/null 2>&1 && break; sleep 0.1; done
 sleep 1; kill -TERM "$OP"; wait "$OP"; RC=$?; SUM="$(sed -n 's/^BALLAST-SUMMARY: //p' "$TMP/o" | tail -n 1)"
 eq "S12 TERM no orquestrador chega ao motor do 16 e o rc volta: 143, interrompido (o resumo do motor), e o motor não fica de pé" "143 interrompido 0" "$RC $(jf result) $(ps -axo args= | awk -v p="$H16/bin/hq-selftests-64.py" 'index($0, p) && !/awk/ { n++ } END { print n + 0 }')"
+Q4="$("$PY" -I -c 'import importlib.util, sys
+spec = importlib.util.spec_from_file_location("hq16", sys.argv[1]); o = importlib.util.module_from_spec(spec); spec.loader.exec_module(o)
+cfg = o.Cfg()
+R = lambda t: (0, t, "")
+def p(r, zera=True):
+    if zera: o._PARADO[0] = None
+    o.rsh = lambda *a, **k: r
+    return o.parar(cfg, "x")
+a = [p(R("ENVIADO\n")), p(R("NADA\n")), p((255, "", "x")), p(R("banana\n")), p((1, "ENVIADO\n", "")), p(R(""))]
+b = [p(R("NADA\n"), False), p(R("ENVIADO\n"), False), p((255, "", "x"), False)]
+print(*a, "|", *b, "|", o._PARADO[0], o.parado(), end=" "); o._PARADO[0] = None; print(o.parado())' "$ORQ" 2>&1)"
+eq "S12 o TERM ao 16: ENVIADO e NADA são respostas; ssh mudo, rc ≠ 0, texto torto ou vazio é nao-repassado (nunca «enviado»); a melhor resposta fica, e um pedido a mais não a piora" "enviado nada nao-repassado nao-repassado nao-repassado nao-repassado | nada enviado nao-repassado | enviado {'parar': 'enviado'} {}" "$Q4"
+mk16; echo trava > "$CTL/motor.modo"
+HQ16_MOTOR="$MF" HQ16_SSH="$BIN/ssh16" HQ16_SONDA_S=0.2 HQ16_MAX_FALHAS=3 "$PY" -I "$ORQ" run > "$TMP/o" 2> "$TMP/err" & OP=$!
+for i in $(seq 1 300); do ls "$H16"/state/run.*.pid > /dev/null 2>&1 && break; sleep 0.1; done
+sleep 1; : > "$CTL/ssh.down"; kill -TERM "$OP"; wait "$OP"; RC=$?; SUM="$(sed -n 's/^BALLAST-SUMMARY: //p' "$TMP/o" | tail -n 1)"
+eq "S12 TERM com o 16 FORA do ar: o TERM não chegou ao motor de lá, e o resumo diz (interrompido, parar=nao-repassado, rc 143) em vez de deixar entender que foi repassado" "143 interrompido nao-repassado" "$RC $(jf result) $(jf parar)"
+kill -TERM "$(cat "$H16"/state/run.*.pid)" 2> /dev/null; sem_motor16
+mk16; echo trava > "$CTL/motor.modo"
+HQ16_MOTOR="$MF" HQ16_SSH="$BIN/ssh16" HQ16_SONDA_S=0.2 "$PY" -I -c 'import importlib.util, sys
+spec = importlib.util.spec_from_file_location("hq16", sys.argv[1]); o = importlib.util.module_from_spec(spec); spec.loader.exec_module(o)
+o.FOLGA_S = -100   # a janela já passou quando a espera começa
+sys.exit(o.main(["run", "--budget-s", "1", "--per-test-s", "1"]))' "$ORQ" > "$TMP/o" 2> "$TMP/err"; RC=$?; SUM="$(sed -n 's/^BALLAST-SUMMARY: //p' "$TMP/o" | tail -n 1)"
+eq "S12 a janela estourou: 16-prazo (rc 3), o TERM vai ao motor do 16 e o resumo diz parar=enviado (a rodada não fica de pé de dia)" "3 16-prazo enviado" "$RC $(jf result) $(jf parar)"
+sem_motor16
 mk_mini; mk16; HQ64_NICE="$BIN/nice" runO run
 eq "S12 com o motor de VERDADE no «16»: completo, host mini16, 1 selftest, sob nice -n 10 (e o taskpolicy do 64 nem é chamado)" "0 completo mini16 1 sim 0" "$RC $(jf result) $(jf host) $(jf total) $([ -s "$LOGD/nice.calls" ] && echo sim) $(grep -c . "$LOGD/taskpolicy.calls" 2>/dev/null || echo 0)"
 HQ64_NICE="$BIN/nice" runO run
