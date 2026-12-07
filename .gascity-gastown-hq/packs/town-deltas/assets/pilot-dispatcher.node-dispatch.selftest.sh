@@ -306,9 +306,9 @@ open(sys.argv[4],"w",encoding="utf-8").write(s[:a]+r.replace(sys.argv[2],sys.arg
   # JSON sem o array .sessions lido como "zero sessões"
   mutant "sem .sessions = vazio" $'  printf \'%s\' "$_pk_json" | jq -e \'.sessions | type == "array"\' >/dev/null 2>&1 || return 1\n' ''
   # as vagas deixam de contar por template
-  mutant "vagas não contadas" '[$live[] | select(.template == "dog-remote" and .state != "asleep")] | length) as $occ' '[$live[] | select(false)] | length) as $occ'
+  mutant "vagas não contadas" '[$live[] | select(.template == $tpl and .state != "asleep")] | length) as $occ' '[$live[] | select(false)] | length) as $occ'
   # alias preso por sessão de outro template é escolhido se ela dorme
-  mutant "alias de outro template" '($h | all(.template == "dog-remote" and .state == "asleep"))' '($h | all(.state == "asleep"))'
+  mutant "alias de outro template" '($h | all(.template == $tpl and .state == "asleep"))' '($h | all(.state == "asleep"))'
   # alias dormindo: cria outra sessão em vez de acordar
   mutant "asleep não acorda" 'if [ "$_nd_state" = "asleep" ]; then' 'if false; then'
   # a atribuição que falha segue adiante

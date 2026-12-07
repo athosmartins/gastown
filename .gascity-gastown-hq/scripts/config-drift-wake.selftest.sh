@@ -185,6 +185,9 @@ sessj ga-t5 x-5 wa-worker-remote config-drift > "$W/session.ga-t5.json"; sessj g
 store hq "$(bead b1 x-1)" "$(bead b2 x-2)" "$(bead b3 wa-worker-remote-mbp-1)" "$(bead b4 x-4)" "$(bead b5 x-5)" "$(bead b6 x-6)" "$(bead b7 x-7)" "$(bead b8 x-8)" "$(bead b9 x-9)" "$(bead b10 x-10)"; runit
 eq "9 template por qualificador e por nome, motivo normalizado (caixa, sublinhado, espaço); MBP/crew/outro motivo/sem motivo fora" "$(wakes)" "ga-t1 ga-t10 ga-t2 ga-t5 ga-t6 ga-t9"
 rows1; runit CONFIG_DRIFT_WAKE_TEMPLATES=ps-worker; eq "9 TEMPLATES do env" "$(wakes)" ""
+# o mini 16 (ga-svly3kb.2.2.2): o campo `template` sozinho qualifica (o alias x-N não é de pool), como o do Hetzner; sem os dois nomes na lista padrão a sessão ficaria asleep para sempre
+rows1; rows "$(row ga-m1 x-1 dog-remote-mini16 asleep config-drift)" "$(row ga-m2 x-2 wa-worker-remote-mini16 asleep config-drift)"; store hq "$(bead b1 x-1)" "$(bead b2 x-2)"; runit
+eq "9 o mini 16 pelo campo template (dog-remote-mini16, wa-worker-remote-mini16): é pool e acorda" "$(wakes)" "ga-m1 ga-m2"
 rows1; rows "$(row -x dog-remote-3 dog-remote asleep config-drift)" "$(row 'a b' dog-remote-3 dog-remote asleep config-drift)"; runit; eq "9 id que o gc leria como opção/texto: ninguém acorda, nenhuma leitura com ele" "$(wakes)/$(grep -c ' show -x' "$W/calls.log")/$(grep -c ' show a b' "$W/calls.log")" "/0/0"; has "9 id inaceitável dito" "$OUT" "id inaceitável"
 rows1; rows "$(row 'ga-s1\n' dog-remote-3 dog-remote asleep config-drift)"; runit; eq "9 id com quebra de linha no FIM (o fim-de-linha do regex a aceitaria): ninguém acorda, nenhuma leitura com ele" "$(wakes)/$(grep -c ' show ga-s1' "$W/calls.log")" "/0"; has "9 id com quebra de linha no fim dito" "$OUT" "id inaceitável"
 L100=$(printf 'a%.0s' $(seq 1 100)); L101="${L100}a"

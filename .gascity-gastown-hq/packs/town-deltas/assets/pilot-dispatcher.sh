@@ -2179,7 +2179,7 @@ _pilot_mbp_cool_set() {
 
 # ── ga-svly3kb.2.2.2: o resfriamento da rota do mini 16 (irmão do do MBP, mais curto) ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
 # Mesma ideia do MBP: a vigia viu uma sessão do 16 (wa-worker-remote-mini16-N) morrer ao nascer e grava em PILOT_MINI16_COOL_FILE (padrão $GC_CITY/.gc/state/pilot-mini16-cool-until) até quando (segundos-epoch); enquanto
-# vale, o gancho do 16 (_pilot_mini16_node_try) pula o 16 e a cadeia segue para o Hetzner (a escolha do dog, na fatia 4/4, passa a respeitar o mesmo resfriamento). NUNCA fecha sessão nem solta bead: só segura a PRÓXIMA ida ao 16.
+# vale, o gancho do 16 (_pilot_mini16_node_try) e a escolha do dog (_pilot_mini16_dog_first) pulam o 16 e a cadeia segue para o Hetzner. NUNCA fecha sessão nem solta bead: só segura a PRÓXIMA ida ao 16.
 # _pilot_mini16_cooling — exit 0 iff o 16 está em RESFRIAMENTO. vazio (arquivo ausente: a rota nunca esfriou) → 1, segue como sempre; falhou/ilegível (o arquivo existe e não abre, está vazio ou não tem um inteiro de até 12 dígitos,
 # ou a pasta não deixa consultar) → 0 COM aviso (uma vez por varredura): sem saber, o 16 fica FORA, o inerte de uma rota que escreve em bead; o aviso diz qual arquivo apagar.
 _pilot_mini16_cooling() {
@@ -14141,9 +14141,10 @@ _pilot_node_only_ps_pre() {
 # Em DRY_RUN não consulta (a consulta mede o nó e grava estado) e, em `on`, imprime o plano. _PNF_* é zerado a cada chamada: o veredito de uma bead não vaza para a seguinte.
 _PNF_VERDICT=""      # saída, só em `on`: node | local | unknown; vazio = esta bead não foi consultada (fora do pool, DRY_RUN, off/shadow)
 _PNF_EFFECTIVE=""    # saída, só em `on` com _PNF_VERDICT=node: quantas sessões remotas o oráculo deixa ter agora (inteiro > 0)
+_PNF_HOST=""         # saída, só em `on` com _PNF_VERDICT=node (ga-svly3kb.2.2.2): mini16 = o oráculo do 16 respondeu (alias dog-remote-mini16-<n>); vazio = o do Hetzner (dog-remote-<n>, o de sempre)
 _pilot_node_first_shadow() {
   local _nf_id="$1" _nf_target="$2" _nf_native="$3" _nf_labels="$4" _nf_out="" _nf_rc=0 _nf_v="" _nf_why="" _nf_l="" _nf_rec="" _nf_eff="" _nf_sh=true _nf_tag="sombra"
-  _PNF_VERDICT=""; _PNF_EFFECTIVE=""
+  _PNF_VERDICT=""; _PNF_EFFECTIVE=""; _PNF_HOST=""
   # ga-do1ixn.3/.6.1: na faixa Kimi o nó primeiro NÃO é consultado (a bead vai ao template Kimi do rig, nunca ao dog-remote); o veredito já está zerado acima.
   [ "${_PILOT_KIMI_PASS:-0}" != "1" ] || return 0
   case "$PILOT_NODE_FIRST" in
@@ -14159,6 +14160,7 @@ _pilot_node_first_shadow() {
         log "  node-first (on): DRY_RUN — $_nf_id ficaria no mini (veto:$_nf_l)"
       else
         log "  node-first (on): DRY_RUN — não consulto o nó (a consulta mede o nó e grava estado). Se o oráculo disser node, o plano para $_nf_id é:"
+        log "    0. com a bandeira do 16 ligada (.gc/pilot-remote-mini16.on) e vaga no 16: o alias é dog-remote-mini16-<n> (cadeia 16 → Hetzner → mini); sem a bandeira nada muda"
         log "    1. escolher o 1º alias livre dog-remote-<n> (n <= effective do oráculo), olhando gc session list"
         log "    2. bd update $_nf_id --assignee dog-remote-<n> --status in_progress"
         log "    3. gc session new dog-remote --alias dog-remote-<n> --no-attach   (gc session wake se o alias dorme)"
@@ -14173,6 +14175,11 @@ _pilot_node_first_shadow() {
   if [ "$_nf_target" != "gastown.dog" ] || [ "$_nf_native" != "0" ]; then return 0; fi
   _nf_l=$(_pilot_node_first_veto "$_nf_labels")
   if [ -n "$_nf_l" ]; then _nf_v="local"; _nf_why="veto:$_nf_l"; fi
+  # ga-svly3kb.2.2.2: o 16 primeiro (só em `on`, e só com a bandeira .gc/pilot-remote-mini16.on): o oráculo dele diz node com vaga → o veredito é node, host mini16, e o do Hetzner nem é consultado. Qualquer outra resposta
+  # (bandeira off, sem vaga, não sei) deixa _nf_v vazio e a cadeia segue para o Hetzner logo abaixo, exatamente como antes.
+  if [ -z "$_nf_v" ] && [ "$PILOT_NODE_FIRST" = "on" ] && { [ -e "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ] || [ -L "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ]; } && _pilot_mini16_dog_first; then
+    _nf_v="node"; _nf_rc=0; _nf_out="$_PM16_DOG_OUT"; _nf_eff="$_PM16_DOG_EFF"; _nf_why="mini16"; _PNF_HOST="mini16"
+  fi
   if [ -z "$_nf_v" ]; then
     # vazio (sem stdout) → "unknown"; falhou (rc 1 = mini, 2 = não sei, 124 = prazo, outro = não rodou) → fica como o que foi, nunca "node"
     _nf_out=$(timeout 40 python3 -I "$PILOT_NODE_CAPACITY_BIN" --json verdict 2>/dev/null </dev/null) || _nf_rc=$?
@@ -14203,7 +14210,7 @@ _pilot_node_first_shadow() {
     || warn "ga-2hd02v.1.11: não consegui gravar a decisão-sombra de $_nf_id em $PILOT_NODE_FIRST_LOG" >&2
   case "$_nf_v" in
     node)
-      if [ "$PILOT_NODE_FIRST" = "on" ]; then log "  node-first (on): $_nf_id VAI ao nó (effective=$_nf_eff)"
+      if [ "$PILOT_NODE_FIRST" = "on" ]; then log "  node-first (on): $_nf_id VAI ao nó${_PNF_HOST:+ ($_PNF_HOST)} (effective=$_nf_eff)"
       else log "  node-first (sombra): $_nf_id IRIA ao nó (hoje vai ao mini: o modo shadow só registra)"; fi ;;
     local) log "  node-first ($_nf_tag): $_nf_id ficaria no mini ($_nf_why)" ;;
     *) log "  node-first ($_nf_tag): $_nf_id ficaria no mini — não sei se o nó pode ($_nf_why)" ;;
@@ -14217,7 +14224,9 @@ _pilot_node_first_shadow() {
 # As vagas contam por TEMPLATE (dog-remote, fora closed e asleep), não só por alias: uma sessão sem alias também gasta vaga. Estado que não conheço conta como ocupado. Alias preso por sessão
 # de OUTRO template nunca é escolhido (a bead iria a quem não é o dog do nó).
 _pilot_node_pick_alias() {
-  local _pk_eff="${1:-}" _pk_json="" _pk_pick=""
+  local _pk_eff="${1:-}" _pk_json="" _pk_pick="" _pk_tpl="dog-remote"
+  # ga-svly3kb.2.2.2: com o veredito do 16 (_PNF_HOST=mini16) o template é dog-remote-mini16 e o alias dog-remote-mini16-<n>; vazio ou outro valor → dog-remote, byte a byte o de antes
+  [ "${_PNF_HOST:-}" != mini16 ] || _pk_tpl="dog-remote-mini16"
   _PNF_ALIAS=""; _PNF_ALIAS_STATE=""
   # vazio/ilegível (vazio, não-número, 0, fração, mais de 3 dígitos) → sem alias: sem teto numérico não há o que respeitar, e sem teto não se despacha
   case "$_pk_eff" in ''|*[!0-9]*|0*) return 1 ;; esac
@@ -14227,15 +14236,15 @@ _pilot_node_pick_alias() {
   # sem o array .sessions (ou não-array) → sem alias: `.sessions[]?` sobre um não-array dá "zero sessões", que é exatamente a leitura errada acima
   printf '%s' "$_pk_json" | jq -e '.sessions | type == "array"' >/dev/null 2>&1 || return 1
   # vazio = nenhum alias livre dentro do teto (→ sem alias); jq que falha → sem alias
-  _pk_pick=$(printf '%s' "$_pk_json" | jq -r --argjson eff "$_pk_eff" '
+  _pk_pick=$(printf '%s' "$_pk_json" | jq -r --argjson eff "$_pk_eff" --arg tpl "$_pk_tpl" '
     [.sessions[] | select(type == "object" and .closed != true)] as $live
-    | ([$live[] | select(.template == "dog-remote" and .state != "asleep")] | length) as $occ
+    | ([$live[] | select(.template == $tpl and .state != "asleep")] | length) as $occ
     | if $occ >= $eff then empty
       else ([range(1; $eff + 1)
-             | "dog-remote-\(.)" as $a
+             | "\($tpl)-\(.)" as $a
              | [$live[] | select(.alias == $a)] as $h
              | if ($h | length) == 0 then "\($a) new"
-               elif ($h | all(.template == "dog-remote" and .state == "asleep")) then "\($a) asleep"
+               elif ($h | all(.template == $tpl and .state == "asleep")) then "\($a) asleep"
                else empty end] | first // empty)
       end' 2>/dev/null) || return 1
   [ -n "$_pk_pick" ] || return 1
@@ -14276,7 +14285,9 @@ _PNF_RESULT=""        # saída: node | mini | stuck
 _PNF_ALIAS=""         # saída: dog-remote-<n> (node/stuck); vazio em mini
 _PNF_ALIAS_STATE=""   # interno de _pilot_node_pick_alias: new | asleep
 _pilot_node_first_dispatch() {
-  local _nd_id="$1" _nd_city="$2" _nd_title="$3" _nd_eff="${4:-}" _nd_alias="" _nd_state="" _nd_rc=0 _nd_t0=0 _nd_msg="" _nd_step="" _nd_sess=0
+  local _nd_id="$1" _nd_city="$2" _nd_title="$3" _nd_eff="${4:-}" _nd_alias="" _nd_state="" _nd_rc=0 _nd_t0=0 _nd_msg="" _nd_step="" _nd_sess=0 _nd_tpl="dog-remote"
+  # ga-svly3kb.2.2.2: veredito do 16 → o template da sessão nova é dog-remote-mini16 (o host sai do NOME da sessão); vazio ou outro valor → dog-remote, o de antes
+  [ "${_PNF_HOST:-}" != mini16 ] || _nd_tpl="dog-remote-mini16"
   _PNF_RESULT="mini"; _PNF_ALIAS=""
   if _pilot_slow_spawn_budget_spent; then
     log "  node-first (on): $_nd_id fica no mini — uma sessão lenta já gastou o orçamento de spawn deste sweep (uma por sweep)"
@@ -14296,7 +14307,7 @@ _pilot_node_first_dispatch() {
     if [ "$_nd_state" = "asleep" ]; then
       timeout "${PILOT_SPAWN_TIMEOUT_SECS:-150}" gc --city "$GC_CITY" session wake "$_nd_alias" >/dev/null 2>&1 || _nd_rc=$?
     else
-      timeout "${PILOT_SPAWN_TIMEOUT_SECS:-150}" gc --city "$GC_CITY" session new dog-remote --alias "$_nd_alias" --no-attach \
+      timeout "${PILOT_SPAWN_TIMEOUT_SECS:-150}" gc --city "$GC_CITY" session new "$_nd_tpl" --alias "$_nd_alias" --no-attach \
         --title-hint "build $_nd_id: $_nd_title" >/dev/null 2>&1 || _nd_rc=$?
     fi
     _pilot_note_spawn_timing "$_nd_rc" "$_nd_t0"
@@ -14323,6 +14334,25 @@ _pilot_node_first_dispatch() {
   fi
   _PNF_RESULT="node"; _PNF_ALIAS="$_nd_alias"
   log "  node-first (on): $_nd_id foi ao nó — alias $_nd_alias (${_nd_state}, effective=$_nd_eff)"
+  return 0
+}
+
+# _pilot_node_first_hetzner_retry <bead_id> <bead_city> <title> — ga-svly3kb.2.2.2: o 16 foi escolhido (_PNF_HOST=mini16) mas NÃO ficou com o dog (alias sem vaga, sessão que não abriu: tudo desfeito e confirmado, _PNF_RESULT=mini).
+# A cadeia é 16 → Hetzner → mini, então o Hetzner tem a segunda chance: pergunta ao oráculo dele (o mesmo da sombra) e, só com `node` + `effective` inteiro > 0, repete o despacho com _PNF_HOST vazio (dog-remote-<n>).
+# Sempre devolve 0 e deixa o resultado onde o despacho deixa (_PNF_RESULT node | mini | stuck). vazio (oráculo sem saída) → fica no mini; falhou/ilegível (prazo, rc fora do contrato, JSON ruim, node sem effective) → fica no mini, nunca «node».
+_pilot_node_first_hetzner_retry() {
+  local _hr_out="" _hr_rc=0 _hr_v="" _hr_eff=""
+  _hr_out=$(timeout 40 python3 -I "$PILOT_NODE_CAPACITY_BIN" --json verdict 2>/dev/null </dev/null) || _hr_rc=$?
+  _hr_v=$(printf '%s' "$_hr_out" | jq -r '.verdict // ""' 2>/dev/null) || _hr_v=""
+  if [ "$_hr_v:$_hr_rc" != "node:0" ]; then
+    log "  node-first (on): o 16 não ficou com $1 e o Hetzner também não serve (verdict='${_hr_v:-?}', rc=$_hr_rc) — segue no mini"
+    return 0
+  fi
+  _hr_eff=$(printf '%s' "$_hr_out" | jq -r '.effective // empty' 2>/dev/null) || _hr_eff=""
+  case "$_hr_eff" in ''|*[!0-9]*|0*) log "  node-first (on): o 16 não ficou com $1 e o oráculo do Hetzner disse node sem effective inteiro > 0 — segue no mini"; return 0 ;; esac
+  log "  node-first (on): o 16 não ficou com $1 — tento o Hetzner (effective=$_hr_eff)"
+  _PNF_HOST=""
+  _pilot_node_first_dispatch "$1" "$2" "$3" "$_hr_eff"
   return 0
 }
 
@@ -15309,15 +15339,19 @@ _pilot_mbp_node_settle() {
   return 0
 }
 
-# ── ga-svly3kb.2.2.2: o mini 16 PRIMEIRO — a bead WA vai ao 16 antes do Hetzner (o dog entra na fatia 4/4). PADRÃO: DESLIGADO ─────────────────────────────────────────────────────────────────────────────────────────
+# ── ga-svly3kb.2.2.2: o mini 16 PRIMEIRO — a bead WA e o dog vão ao 16 antes do Hetzner. PADRÃO: DESLIGADO ─────────────────────────────────────────────────────────────────────────────────────────
 # A cadeia é 16 → Hetzner → mini 64. A bandeira é um ARQUIVO, $GC_CITY/.gc/pilot-remote-mini16.on (PILOT_MINI16_FLAG_FILE troca o caminho): ausente = ninguém ligou, e nada é perguntado ao 16 (nem o oráculo, nem o despachante);
-# quem a liga é o Mayor, depois da prova ao vivo (ga-m7swpln). O 16 é um host por NOME de sessão (`-remote-mini16-`), então há um template por papel: wa-worker-remote-mini16 (esta fatia) e dog-remote-mini16 (fatia 4/4).
+# quem a liga é o Mayor, depois da prova ao vivo (ga-m7swpln). O 16 é um host por NOME de sessão (`-remote-mini16-`), então há um template por papel: wa-worker-remote-mini16 e dog-remote-mini16.
 #   WA   _pilot_mini16_node_try roda DENTRO de _pilot_wa_node_decide (depois da leitura de três estados, do veto e da reserva, antes do despachante do Hetzner): scripts/mini16-node-dispatch.sh apply (a MESMA casca do
 #        wa-node-dispatch.sh: classifica, consulta o oráculo mini16-node-capacity.py e escreve dono + marca pilot.wa_node_alias). rc 0 → a sessão do alias é aberta aqui e a bead é do 16 (o decide devolve 0);
 #        10/11/12/14 e o resto → NADA escrito, o decide segue para o Hetzner; rc incerto (13, prazo, sinal) → desfaz o que tem a cara do apply e o decide devolve 2 (segura), deixando o rc do apply em _PWN_APPLY_RC (é por ele que a passada de WA decide).
+#   dog  _pilot_mini16_dog_first roda DENTRO de _pilot_node_first_shadow (PILOT_NODE_FIRST=on): pergunta ao oráculo do 16 (`--template dog-remote-mini16`) antes do do Hetzner; `node` com `effective` deixa _PNF_HOST=mini16 e o
+#        _pilot_node_first_dispatch abre dog-remote-mini16-<n>. Qualquer outra resposta, e a sessão do 16 que não abre (desfeita e confirmada), segue para o Hetzner.
 # Três estados, nunca dois: a bandeira ausente (off) é silêncio; a que não se lê (unreadable) deixa o 16 FORA e AVISA; o oráculo que não soube dizer (prazo, JSON ruim, contradição) é «não sei» e a cadeia segue para o Hetzner, nunca «tem vaga».
-# PILOT_MINI16_NODE_SCRIPTS (padrão $GC_CITY/scripts) · PILOT_MINI16_NODE_TIMEOUT (90) · PILOT_MINI16_COOL_SECS (1800, resfriamento depois de um failed-create).
+# PILOT_MINI16_NODE_SCRIPTS (padrão $GC_CITY/scripts) · PILOT_MINI16_NODE_TIMEOUT (90) · PILOT_MINI16_CAPACITY_BIN (padrão $GC_CITY/scripts/mini16-node-capacity.py) · PILOT_MINI16_COOL_SECS (1800, resfriamento depois de um failed-create).
 _PM16_APPLY_RC=""       # o rc do `apply` da última _pilot_mini16_node_try (vazio = não chegou ao apply de verdade)
+_PM16_DOG_OUT=""        # saída de _pilot_mini16_dog_first: o JSON do oráculo quando disse node
+_PM16_DOG_EFF=""        # saída de _pilot_mini16_dog_first: o `effective` (inteiro > 0) quando disse node
 _PM16_FLAG_WARNED=0     # o aviso de bandeira ilegível sai uma vez por varredura
 
 # _pilot_mini16_flag_state — imprime on | off | unreadable (sempre devolve 0).
@@ -15428,6 +15462,38 @@ _pilot_mini16_node_settle() {
   if [ "$_PWR_STATUS" != in_progress ] || [ "$_PWR_MARK" != "$_PWR_ALIAS" ]; then return 0; fi
   warn "mini16-node: $_ms_id ficou com o alias $_PWR_ALIAS depois de um apply incerto e sem sessão — desfaço (a próxima varredura tenta de novo)"
   _pilot_node_remote_rollback "$_PWR_ALIAS" "$_ms_id" "$_ms_store" 0 pilot.wa_node_alias || true
+  return 0
+}
+
+# _pilot_mini16_dog_first — o dog também tenta o 16 primeiro (PILOT_NODE_FIRST=on). Pergunta ao oráculo do 16 (`mini16-node-capacity.py --json verdict --template dog-remote-mini16`) e devolve 0 SÓ com exit 0 + `verdict node` +
+# template dog-remote-mini16 + `effective` e `free` inteiros > 0 (guarda o JSON em _PM16_DOG_OUT e o número em _PM16_DOG_EFF); 1 em qualquer outra coisa, e a cadeia segue para o Hetzner.
+# vazio (bandeira off) → 1 em silêncio; falhou/ilegível (bandeira que não se lê, resfriamento que não se consulta: o aviso é do _pilot_mini16_flag_on e do _pilot_mini16_cooling) → 1; falhou/ilegível do oráculo (script ausente, saída sem nada, prazo,
+# rc fora do contrato 0/1/2, JSON ruim, node sem número de vagas, template trocado) → 1 COM aviso (warn). A recusa limpa (verdict local, rc 1) é o "não" normal: só uma linha de log com o motivo, sem aviso. Nunca devolve 0 por falta de resposta.
+_pilot_mini16_dog_first() {
+  local _bin _out="" _rc=0 _v="" _eff="" _free="" _tpl=""
+  _PM16_DOG_OUT=""; _PM16_DOG_EFF=""
+  _pilot_mini16_flag_on || return 1
+  if _pilot_mini16_cooling; then
+    log "  node-first (on): o 16 está em resfriamento (a vigia viu uma sessão do 16 morrer ao nascer, ou o arquivo de resfriamento é ilegível ou tem um fim absurdo: veja o aviso dele) — sigo para o Hetzner"
+    return 1
+  fi
+  _bin="${PILOT_MINI16_CAPACITY_BIN:-$GC_CITY/scripts/mini16-node-capacity.py}"
+  if [ ! -r "$_bin" ]; then warn "mini16-node: $_bin não se lê — o dog segue para o Hetzner"; return 1; fi
+  _out=$(timeout 40 python3 -I "$_bin" --json verdict --template dog-remote-mini16 2>/dev/null </dev/null) || _rc=$?
+  _v=$(printf '%s' "$_out" | jq -r '.verdict // ""' 2>/dev/null) || _v=""
+  case "$_v:$_rc" in
+    node:0) ;;
+    local:1) log "  node-first (on): o 16 não serve ($(printf '%s' "$_out" | jq -r '.reason // ""' 2>/dev/null)) — sigo para o Hetzner"; return 1 ;;
+    *) warn "mini16-node: o oráculo do 16 não soube dizer para o dog (rc=$_rc, verdict='${_v:-}') — sigo para o Hetzner"; return 1 ;;
+  esac
+  _eff=$(printf '%s' "$_out" | jq -r '.effective // empty' 2>/dev/null) || _eff=""
+  _free=$(printf '%s' "$_out" | jq -r '.free // empty' 2>/dev/null) || _free=""
+  _tpl=$(printf '%s' "$_out" | jq -r '.template // empty' 2>/dev/null) || _tpl=""
+  case "$_eff:$_free" in
+    ''|:*|*:|*[!0-9:]*|0*|*:0*) warn "mini16-node: o oráculo do 16 disse node sem effective/free inteiros > 0 — sigo para o Hetzner"; return 1 ;;
+  esac
+  [ "$_tpl" = dog-remote-mini16 ] || { warn "mini16-node: o oráculo do 16 respondeu pelo template '${_tpl:-?}', não dog-remote-mini16 — sigo para o Hetzner"; return 1; }
+  _PM16_DOG_OUT="$_out"; _PM16_DOG_EFF="$_eff"
   return 0
 }
 
@@ -18235,6 +18301,10 @@ TASK
   _PNF_RESULT=""; _PNF_ALIAS=""
   if [ "$DRY_RUN" != "1" ] && [ "$PILOT_NODE_FIRST" = "on" ] && [ "${_PNF_VERDICT:-}" = "node" ]; then
     _pilot_node_first_dispatch "$STORY_ID" "$STORY_BEAD_CITY" "$STORY_TITLE" "${_PNF_EFFECTIVE:-}"
+    # ga-svly3kb.2.2.2: o 16 foi o escolhido e não ficou com a bead (nada escrito, tudo desfeito e confirmado) → o Hetzner tem a segunda chance antes de a bead cair no mini. stuck NÃO tenta de novo: a bead pode estar com o alias do 16.
+    if [ "${_PNF_HOST:-}" = "mini16" ] && [ "$_PNF_RESULT" = "mini" ]; then
+      _pilot_node_first_hetzner_retry "$STORY_ID" "$STORY_BEAD_CITY" "$STORY_TITLE"
+    fi
     if [ "$_PNF_RESULT" = "stuck" ]; then
       warn "ga-2hd02v.1.14: $STORY_ID ficou entre o nó e o mini — o desfazer do despacho a ${_PNF_ALIAS:-?} não se confirmou. Deixo o claim para o TTL em vez de despachar ao mini por cima."
       DISPATCH_RESULT="node_rollback_unconfirmed"

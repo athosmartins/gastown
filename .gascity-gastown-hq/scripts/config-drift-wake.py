@@ -11,8 +11,8 @@ supervisor reiniciado depois da troca. Aí se descarrega o job e se apagam estes
 
 REGRA  Por rodada lê o roster (`gc session list --json`). A linha do roster NÃO traz o motivo do sono (o revisor do gate leu as 20 chaves ao vivo, 12/11: nenhuma de motivo): ele mora na BEAD DE SESSÃO, em
 `metadata.sleep_reason` (`bd -C <cidade> show <id> --json`; o id da linha é o id da bead, como o revisor leu). A coluna REASON do `gc session list` imprime esse mesmo campo (fonte aberto do motor,
-`lifecycleDisplayReasonFromViewInfo`) e `config-drift` é o literal que esse fonte define (`SleepReasonConfigDrift`); o Mayor viu `asleep · config-drift` nela em 12/11. CANDIDATA = sessão de template de pool (CONFIG_DRIFT_WAKE_TEMPLATES: dog, dog-remote, wa-worker, wa-worker-remote, ps-worker, ps-worker-remote; pelo campo `template` OU pelo
-nome; o MBP, `-remote-mbp-`, fica fora) com state `asleep` na linha, não fechada, e a bead de sessão dela com `sleep_reason` == `config-drift`. Sem sessão de pool asleep a rodada acaba ali (uma leitura só); com
+`lifecycleDisplayReasonFromViewInfo`) e `config-drift` é o literal que esse fonte define (`SleepReasonConfigDrift`); o Mayor viu `asleep · config-drift` nela em 12/11. CANDIDATA = sessão de template de pool (CONFIG_DRIFT_WAKE_TEMPLATES: dog, dog-remote, dog-remote-mini16, wa-worker, wa-worker-remote, wa-worker-remote-mini16, ps-worker, ps-worker-remote; pelo campo `template` OU pelo
+nome; o mini 16 (`-remote-mini16-`) é um servidor como o Hetzner e entra; o MBP, `-remote-mbp-`, fica fora) com state `asleep` na linha, não fechada, e a bead de sessão dela com `sleep_reason` == `config-drift`. Sem sessão de pool asleep a rodada acaba ali (uma leitura só); com
 elas é UMA leitura de bead de sessão por sessão (no máximo CONFIG_DRIFT_WAKE_MAX_PROBES, 30). Com candidata lê as in_progress de todas as lojas (`gc rig list` + `bd -C <loja> list`) e a acorda se há bead
 feature/bug/task/chore cujo assignee é um dos nomes dela (id, session_name, name, alias, agent_name), o `bead_state.derive` com o dono dado como morto diz `stranded` (park, gate e entrega ficam de fora), a bead
 não tem `pilot:dispatching`, nenhuma outra sessão não-morta responde pelo mesmo nome (gêmea viva = trabalho em dobro) e nenhuma outra candidata aponta para a mesma bead. UMA vez por sessão a cada
@@ -76,7 +76,7 @@ COOLDOWN_SEC = _int_env("CONFIG_DRIFT_WAKE_COOLDOWN_SEC", 900, 60)
 MAX_PER_RUN = _int_env("CONFIG_DRIFT_WAKE_MAX_PER_RUN", 6, 1)
 BD_TIMEOUT = _int_env("CONFIG_DRIFT_WAKE_BD_TIMEOUT", 60, 5)
 CALL_TIMEOUT = _int_env("CONFIG_DRIFT_WAKE_CALL_TIMEOUT", 40, 5)    # teto de cada `gc`; o plist põe 150 (sob load 26 o session list levou 58-90 s: ga-pdyayy2)
-TEMPLATES = _list_env("CONFIG_DRIFT_WAKE_TEMPLATES", ["dog", "dog-remote", "wa-worker", "wa-worker-remote", "ps-worker", "ps-worker-remote"])
+TEMPLATES = _list_env("CONFIG_DRIFT_WAKE_TEMPLATES", ["dog", "dog-remote", "dog-remote-mini16", "wa-worker", "wa-worker-remote", "wa-worker-remote-mini16", "ps-worker", "ps-worker-remote"])
 PROBE_MAX = _int_env("CONFIG_DRIFT_WAKE_MAX_PROBES", 30, 1)         # teto de leituras de bead de sessão por rodada (uma por sessão de pool asleep)
 REASON = _norm(os.environ.get("CONFIG_DRIFT_WAKE_REASON", "")) or "config-drift"
 
