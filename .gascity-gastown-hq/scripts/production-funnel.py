@@ -5,12 +5,13 @@ Contents
   Uso · Os 8 indicadores · Três estados · Saída
 
 USO  production-funnel.py [--city DIR] [--agora ISO|epoch] [--dias N=7] [--horas N=24] [--json]
-  Sem --json imprime UMA linha (o placar); com --json, o relatório (contrato do cartão do painel). Só lê: não grava nada, não escreve em bead, não manda aviso.
+  Sem --json imprime UMA linha (o placar); com --json, o relatório (contrato do cartão do painel). Só lê: não grava nada seu (o provider das vagas guarda o próprio cache de 10 s), não escreve em bead, não manda aviso.
   Dia e hora são os LOCAIS da máquina (os logs de texto carimbam hora local; os JSONL, UTC).
 
 OS 8 INDICADORES  mergeadas 160/dia · despachadas 200 · enviadas ao gate 200 · revisadas 200 · aprovação na 1ª tentativa 80% · mergeadas no ar em ≤ 2 h 95% · fila despachável ≥ 20 · vagas ocupadas ≥ 80% por máquina.
   De onde vem cada um, a definição e o que fica de fora: docs/runbooks/production-funnel.md.
 ERRO × VAZIO  cada célula é um valor medido (0 medido incluso) ou null com a `nota` do motivo. Fonte que não abre, que não cobre a janela inteira (log girado) ou que falha dá null: nunca 0.
+  Entrega lida só em parte (o gc ou o bd falhou): a célula do indicador 6 traz `merges` e `sem_leitura` com a `nota`, a linha do placar diz «(entregas lidas X de Y)», e com mais de 10% sem leitura a célula perde o status.
 SAÍDA  exit 0 = relatório impresso (células null são válidas) · 2 = uso errado · 3 = erro interno nosso (mensagem no stderr, sem traceback).
 """
 from __future__ import annotations
@@ -31,7 +32,7 @@ META_ATE = "2026-12-20"
 METAS = {"mergeadas": 160, "despachadas": 200, "enviadas": 200, "revisadas": 200, "aprovacao_1a": 80, "no_ar_2h": 95, "fila": 20, "vagas": 80}
 TIPO = {"aprovacao_1a": "pct", "no_ar_2h": "pct", "vagas": "pct", "fila": "nivel"}  # o resto é "taxa": a meta é POR DIA e o esperado cresce com o relógio
 PISO = {"taxa": 0.7, "nivel": 0.7, "pct": 0.9}  # amarelo a partir de PISO × esperado; abaixo disso, vermelho
-MIN_FRAC, MIN_N, NO_AR_S, NOITE = 0.1, 5, 7200, (20, 8)  # sem status: janela com <10% decorrido e % com n<5 · NO_AR_S: prazo do indicador 6 · NOITE: o MBP só conta nas vagas das 20 às 08 h
+MIN_FRAC, MIN_N, MAX_SEM, NO_AR_S, RIGS_S, NOITE = 0.1, 5, 0.1, 7200, 120, (20, 8)  # sem status: janela com <10% decorrido, % com n<5 e indicador 6 com >10% das merges sem leitura · NO_AR_S: prazo do indicador 6 · RIGS_S: prazo do `gc rig list` (21–31 s ao vivo) · NOITE: o MBP só conta nas vagas das 20 às 08 h
 BD_BIN, GC_BIN = os.environ.get("BD_BIN", "bd"), os.environ.get("GC_BIN", "gc")
 SEMAFORO = {"verde": "🟢", "amarelo": "🟡", "vermelho": "🔴", None: "⚪"}
 PILOT_TS = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] ")
@@ -130,7 +131,7 @@ def ler_pilot(path):
 
 
 def ler_gate(path):
-    """quality-gate.jsonl (UTC): `guard_queued` = enviada ao gate; `dispatcher_complete` PASS|FAIL fora do dry-run = veredito (um por gate_run)."""
+    """quality-gate.jsonl (UTC): `guard_queued` = enviada ao gate; `dispatcher_complete` PASS|FAIL fora do dry-run = veredito (um por gate_run e resultado)."""
     f, runs = Fonte("gate_jsonl"), set()
     # vazio → ok sem eventos (0 medido nas janelas que o arquivo cobre); falhou/ilegível → ausente/ilegivel e nenhum evento; linha com palavra-chave que não é JSON com ts → ilegiveis, nunca omitida
     try:
@@ -150,11 +151,13 @@ def ler_gate(path):
                 if d.get("event") == "guard_queued":
                     f.ev.append((t, "enviada", d))
                 elif d.get("event") == "dispatcher_complete" and str(d.get("dry_run")) != "1" and d.get("result") in ("PASS", "FAIL"):
-                    if not d.get("gate_run") or d["gate_run"] not in runs:  # o mesmo gate_run duas vezes é um veredito só; sem gate_run não há como dedupar
-                        runs.add(d.get("gate_run"))
+                    g = d.get("gate_run")
+                    ch = (g, d["result"]) if isinstance(g, str) and g else None  # o mesmo gate_run com o MESMO resultado é um veredito só; com resultado diferente (FAIL e depois PASS) são dois, e um merge nunca some; sem gate_run legível não há como dedupar
+                    if ch is None or ch not in runs:
+                        runs.add(ch)
                         f.ev.append((t, "veredito", d))
-                        if not isinstance(d.get("bead"), str) or not d["bead"].strip():
-                            f.ilegiveis += 1  # conta nas revisadas/mergeadas mas não tem bead para a 1ª tentativa: aparece em `ilegiveis`, não some
+                        if ch is None or not isinstance(d.get("bead"), str) or not d["bead"].strip():
+                            f.ilegiveis += 1  # conta nas revisadas/mergeadas mas sem gate_run (não dedupa) ou sem bead (sem 1ª tentativa) legível: aparece em `ilegiveis`, não some
     except FileNotFoundError:
         f.estado, f.ev = "ausente", []
     except OSError:
@@ -163,16 +166,16 @@ def ler_gate(path):
 
 
 def ler_entrega(city, merges, agora):
-    """merges {bead: (epoch do merge, rig)} -> ({bead: no_prazo|atrasada|pendente}, nº de beads sem leitura). Bead sem leitura NÃO entra em nenhum lado."""
-    paths = {"gascity": city}
-    # vazio → só o HQ tem store (os beads dos outros rigs ficam sem leitura); falhou/ilegível → o mesmo, nunca "tudo no prazo"
-    rc, out = run([GC_BIN, "--city", city, "rig", "list", "--json"], 30)
+    """merges {bead: (epoch do merge, rig)} -> ({bead: no_prazo|atrasada|pendente}, nota). Bead sem leitura NÃO entra no dict nem em lado nenhum da conta: quem chama a conta como `sem_leitura`. nota = por que o `gc rig list` não valeu (None se valeu)."""
+    paths, nota = {"gascity": city}, None
+    # vazio → `rigs` [] = só o HQ tem store (os beads dos outros rigs ficam sem leitura); falhou/ilegível (prazo, saída vazia ou JSON torto) → `nota` com o motivo e o mesmo: sem leitura, nunca "tudo no prazo"
+    rc, out = run([GC_BIN, "--city", city, "rig", "list", "--json"], RIGS_S)
     try:
         for r in json.loads(out)["rigs"]:
             paths[r["name"]] = city if r.get("hq") else r["path"]
     except (ValueError, KeyError, TypeError, AttributeError):
-        pass
-    por_rig, res, sem = {}, {}, 0
+        nota = "gc rig list sem resposta válida (rc %s): os rigs que ele não listou ficaram sem leitura" % rc
+    por_rig, res = {}, {}
     for b, (t, rig) in merges.items():
         por_rig.setdefault(rig, []).append(b)
     for rig, ids in por_rig.items():
@@ -200,9 +203,7 @@ def ler_entrega(city, merges, agora):
                 est = "atrasada" if t + NO_AR_S <= agora else "pendente"
             if est:
                 res[b] = est
-            else:
-                sem += 1
-    return res, sem
+    return res, nota
 
 
 def noite(agora):
@@ -262,24 +263,29 @@ def grupos(f, jans, tp, evs=None):
     return out
 
 
-def celula(k, valor, dur, full, nota=None, n=None):
-    """Uma célula do relatório: valor (null = não medido), meta do DIA, status por ritmo (taxa) ou por valor (pct, nivel)."""
+def celula(k, valor, dur, full, nota=None, n=None, sem=None):
+    """Uma célula do relatório: valor (null = não medido), meta do DIA, status por ritmo (taxa) ou por valor (pct, nivel). sem = (merges sem leitura, merges da janela) quando a população é lida por partes: o valor sai com a contagem e, com mais de MAX_SEM sem leitura, sem status."""
     meta, tp, st = METAS[k], tipo(k), None
     esp = meta * dur / 86400.0 if tp == "taxa" else float(meta)
-    if valor is not None and dur / full >= MIN_FRAC and (n is None or n >= MIN_N):
+    if valor is not None and dur / full >= MIN_FRAC and (n is None or n >= MIN_N) and not (sem and sem[0] > MAX_SEM * sem[1]):
         r = valor / esp
         st = "verde" if r >= 1 else "amarelo" if r >= PISO[tp] else "vermelho"
     c = {"valor": valor, "meta": meta, "status": st}
-    for nome, v in (("esperado", round(esp, 1) if tp == "taxa" else None), ("n", n), ("nota", nota)):
+    for nome, v in (("esperado", round(esp, 1) if tp == "taxa" else None), ("n", n), ("nota", nota), ("merges", sem and sem[1]), ("sem_leitura", sem and sem[0])):
         if v is not None:
             c[nome] = v
     return c
 
 
+def remerge(d):
+    """O gate escreve `remerge` como a string "0"|"1". O remerge reaproveita uma aprovação que revisores anteriores já deram e roda sem revisor (0 revisores, como a faixa rápida): não é tentativa nem revisão."""
+    return str(d.get("remerge")) == "1"
+
+
 def primeiras(gate):
-    """O 1º veredito de cada bead no arquivo INTEIRO (a definição do gate-refusal-meter): [(ts, "prim", aprovou)]."""
+    """O 1º veredito de cada bead no arquivo INTEIRO (a definição do gate-refusal-meter), sem os remerges (não são tentativa): [(ts, "prim", aprovou)]."""
     vistos, out = set(), []
-    for t, k, d in sorted((e for e in gate.ev if e[1] == "veredito"), key=lambda e: e[0]):
+    for t, k, d in sorted((e for e in gate.ev if e[1] == "veredito" and not remerge(e[2])), key=lambda e: e[0]):
         b = d.get("bead")
         if isinstance(b, str) and b.strip() and b not in vistos:
             vistos.add(b)
@@ -295,29 +301,29 @@ def pct(ok, n):
     return round(100.0 * ok / n, 1) if n else None
 
 
-def tabela(jans, agora, pil, gate, ent, aviso=None):
-    """Uma linha por janela com os 7 indicadores de histórico (o 8º, vagas, é do instante: vai em `agora`). ent = eventos (t, "ent", estado) ou None (sem leitura); aviso = nota das células de entrega quando só parte dos beads foi lida."""
+def tabela(jans, agora, pil, gate, ent):
+    """Uma linha por janela com os 7 indicadores de histórico (o 8º, vagas, é do instante: vai em `agora`). ent = um evento (t, "ent", no_prazo|atrasada|pendente|sem_leitura) por merge da população do indicador 6."""
     ver, env, prim = grupos(gate, jans, "veredito"), grupos(gate, jans, "enviada"), grupos(gate, jans, "prim", primeiras(gate))
-    desp, fila = grupos(pil, jans, "despacho"), grupos(pil, jans, "fila")
-    entg = grupos(gate, jans, "ent", ent) if ent is not None else [None] * len(jans)
+    desp, fila, entg = grupos(pil, jans, "despacho"), grupos(pil, jans, "fila"), grupos(gate, jans, "ent", ent)
     rows = []
     for i, (rot, ini, fim) in enumerate(jans):
         dur, full = max(min(fim, agora) - ini, 0.0), fim - ini
         r = {"dia" if len(rot) == 10 else "hora": rot, "parcial": fim > agora, "decorrido": round(dur / full, 3)}
 
-        def cel(k, v, fonte, vazio, n=None):  # v None = sem valor: o motivo é a fonte que não cobre a janela, ou `vazio` (a fonte cobre e não há o que medir)
-            r[k] = celula(k, v, dur, full, None if v is not None else (fonte.motivo() if not fonte.cobre(ini) else vazio), n)
+        def cel(k, v, fonte, vazio, n=None, sem=None):  # v None = sem valor: o motivo é a fonte que não cobre a janela, ou `vazio` (a fonte cobre e não há o que medir); sem = (merges sem leitura, merges da janela): a nota diz quantas foram lidas, com ou sem valor
+            nota = "entregas lidas %d de %d merges da janela" % (sem[1] - sem[0], sem[1]) if sem and sem[0] else None
+            r[k] = celula(k, v, dur, full, nota or (None if v is not None else (fonte.motivo() if not fonte.cobre(ini) else vazio)), n, sem)
         cel("mergeadas", cnt(ver[i], lambda d: d.get("result") == "PASS"), gate, "")
-        cel("revisadas", cnt(ver[i], lambda d: str(d.get("remerge")) != "1"), gate, "")
+        # vazio/ilegível (campo `reviewers` ausente ou não numérico) → conta como revisada: não dá para saber e o gate sempre o grava; ficam fora o 0 numérico (a faixa rápida e o remerge rodam com 0 revisores) e a linha marcada remerge
+        cel("revisadas", cnt(ver[i], lambda d: not remerge(d) and d.get("reviewers") != 0), gate, "")
         cel("despachadas", cnt(desp[i]), pil, "")
         cel("enviadas", cnt(env[i]), gate, "")
         cel("fila", round(sum(fila[i]) / len(fila[i]), 1) if fila[i] else None, pil, "nenhuma amostra da fila nesta janela")
         p = prim[i] or []
         cel("aprovacao_1a", pct(sum(p), len(p)), gate, "nenhum 1º veredito nesta janela", len(p) or None)
-        dec = [x for x in (entg[i] or []) if x != "pendente"]
-        cel("no_ar_2h", pct(sum(x == "no_prazo" for x in dec), len(dec)), gate, "nenhuma merge decidida (≥ 2 h) nesta janela" if ent is not None else "bd/gc sem leitura das entregas", len(dec) or None)
-        if aviso and r["no_ar_2h"]["valor"] is not None:
-            r["no_ar_2h"]["nota"] = aviso
+        e = entg[i]  # None = o gate não cobre a janela; senão um estado por merge, e `sem_leitura` conta na cobertura, nunca como no prazo nem como atrasada
+        dec = [x for x in e or [] if x in ("no_prazo", "atrasada")]
+        cel("no_ar_2h", pct(sum(x == "no_prazo" for x in dec), len(dec)), gate, "nenhuma merge decidida (≥ 2 h) nesta janela", len(dec) or None, None if e is None else (e.count("sem_leitura"), len(e)))
         rows.append(r)
     return rows
 
@@ -328,28 +334,32 @@ def montar(city, agora, ndias, nhoras):
     for f in (pil, gate):  # o retrato é "até agora": com --agora no passado, o que o log tem depois dele não conta
         f.ev = [e for e in f.ev if e[0] <= agora]
     dj, hj = janelas(agora, ndias, "dia"), janelas(agora, nhoras, "hora")
-    ini, merges, invalidos = min(dj[0][1], hj[0][1]), {}, 0
+    ini, merges, sem_id = min(dj[0][1], hj[0][1]), {}, []
     for t, k, d in sorted(gate.ev, key=lambda e: e[0]):
         b = d.get("bead")
-        if k == "veredito" and d.get("result") == "PASS" and ini <= t <= agora and b not in merges:
-            if isinstance(b, str) and ID_OK.fullmatch(b):
-                merges[b] = (t, d.get("rig") if isinstance(d.get("rig"), str) else "")
-            elif isinstance(b, str) and b.strip():
-                invalidos += 1
-    res, sem = ler_entrega(city, merges, agora) if merges else ({}, 0)
-    sem += invalidos
-    aviso = "parcial: %d de %d merges sem leitura de entrega ficaram fora" % (sem, len(merges) + invalidos) if res and sem else None
-    ent = [(merges[b][0], "ent", est) for b, est in res.items()] if (res or not merges) else None  # merges sem NENHUMA leitura de entrega = não medido, nunca "todos no prazo"
+        if k != "veredito" or d.get("result") != "PASS" or not ini <= t <= agora:
+            continue
+        if not isinstance(b, str) or not ID_OK.fullmatch(b):
+            sem_id.append(t)  # merge sem id de bead que o bd aceite (ausente, não-string, com lixo): fica na população do indicador 6 como `sem_leitura`, nunca some
+        elif b not in merges:
+            merges[b] = (t, d.get("rig") if isinstance(d.get("rig"), str) else "")
+    res, nota = ler_entrega(city, merges, agora) if merges else ({}, None)
+    ent = [(t, "ent", res.get(b, "sem_leitura")) for b, (t, _) in merges.items()] + [(t, "ent", "sem_leitura") for t in sem_id]
+    sem = sum(e[2] == "sem_leitura" for e in ent)
+    # nenhuma merge lida = não medido, nunca "todos no prazo"; lidas só em parte = parcial (a nota diz por que o gc não valeu, se foi ele)
+    entregas = {"estado": "ok" if not sem else "nao_medido" if sem == len(ent) else "parcial", "merges": len(ent), "sem_leitura": sem}
+    if nota:
+        entregas["nota"] = nota
     vagas = ler_vagas(city, agora)
     vagas["local"] = {"estado": "nao_medido", "nota": "vagas da máquina local: o teto é dinâmico por pool e não há número único (ver o runbook)"}
     medidas = [v["pct"] for v in vagas.values() if v["estado"] == "ok"]
     pior = min(medidas) if medidas else None
     return {
         "versao": 1, "gerado_em": iso(agora), "meta_ate": META_ATE, "metas": METAS,
-        "fontes": {"pilot_log": pil.resumo(), "gate_jsonl": gate.resumo(), "entregas": {"estado": "nao_medido" if ent is None else "parcial" if aviso else "ok", "sem_leitura": sem}},
+        "fontes": {"pilot_log": pil.resumo(), "gate_jsonl": gate.resumo(), "entregas": entregas},
         "agora": {"vagas": vagas, "vagas_pior_pct": pior, "vagas_status": celula("vagas", pior, 1, 1)["status"], "vagas_medidas": len(medidas),
                   "vagas_total": sum(v["estado"] != "fora_da_janela" for v in vagas.values())},
-        "dias": tabela(dj, agora, pil, gate, ent, aviso), "horas": tabela(hj, agora, pil, gate, ent, aviso),
+        "dias": tabela(dj, agora, pil, gate, ent), "horas": tabela(hj, agora, pil, gate, ent),
     }
 
 
@@ -359,7 +369,8 @@ def linha_placar(rel):
     for k, rot in (("mergeadas", "merge"), ("despachadas", "desp"), ("enviadas", "gate"), ("revisadas", "rev"), ("aprovacao_1a", "1ª tentativa"), ("no_ar_2h", "no ar≤2h"), ("fila", "fila")):
         c, suf = hoje[k], "%" if tipo(k) == "pct" else ""
         v = "n/m" if c["valor"] is None else "%g%s" % (c["valor"], suf)
-        partes.append("%s %s/%d%s %s" % (rot, v, c["meta"], suf, SEMAFORO[c["status"]]))
+        lidas = " (entregas lidas %d de %d)" % (c["merges"] - c["sem_leitura"], c["merges"]) if c.get("sem_leitura") else ""  # a cobertura que a célula traz (só o indicador 6): a linha diz quantas entregas foram lidas, em vez de dar a cor como se todas tivessem sido
+        partes.append("%s %s/%d%s %s%s" % (rot, v, c["meta"], suf, SEMAFORO[c["status"]], lidas))
     a = rel["agora"]
     v = "n/m" if a["vagas_pior_pct"] is None else "%g%%" % a["vagas_pior_pct"]
     partes.append("vagas %s/%d%% %s%s" % (v, METAS["vagas"], SEMAFORO[a["vagas_status"]], "" if a["vagas_medidas"] == a["vagas_total"] else " (%d de %d máquinas)" % (a["vagas_medidas"], a["vagas_total"])))
