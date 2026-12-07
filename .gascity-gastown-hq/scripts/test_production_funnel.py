@@ -113,9 +113,9 @@ class TestFontes(Mundo):
     def test_contagens_do_dia_com_as_tres_formas_de_despacho_e_o_que_fica_de_fora(self):
         h = self.dia(self.rel(), "2026-12-06")
         v = {k: h[k]["valor"] for k in ("mergeadas", "revisadas", "despachadas", "enviadas", "fila", "aprovacao_1a", "no_ar_2h")}
-        # dry-run, SKIPPED, o gate_run repetido e a linha com «Dispatch complete» no meio do texto não contam; o remerge é mergeada mas não é revisada
-        self.assertEqual(v, {"mergeadas": 3, "revisadas": 3, "despachadas": 3, "enviadas": 2, "fila": 20.0, "aprovacao_1a": 66.7, "no_ar_2h": 50.0})
-        self.assertEqual((h["aprovacao_1a"]["n"], h["no_ar_2h"]["n"]), (3, 2))  # n<5: o % aparece mas sem status
+        # dry-run, SKIPPED, o gate_run repetido e a linha com «Dispatch complete» no meio do texto não contam; o remerge é mergeada mas não é revisada nem 1ª tentativa
+        self.assertEqual(v, {"mergeadas": 3, "revisadas": 3, "despachadas": 3, "enviadas": 2, "fila": 20.0, "aprovacao_1a": 50.0, "no_ar_2h": 50.0})
+        self.assertEqual((h["aprovacao_1a"]["n"], h["no_ar_2h"]["n"]), (2, 2))  # n<5: o % aparece mas sem status
         self.assertEqual((h["aprovacao_1a"]["status"], h["no_ar_2h"]["status"]), (None, None))
 
     def test_log_que_nao_cobre_a_janela_e_null_e_zero_medido_e_zero(self):
@@ -137,18 +137,45 @@ class TestFontes(Mundo):
         self.assertTrue(horas["2026-12-06T19"]["parcial"])
 
     def test_primeira_tentativa_e_o_primeiro_veredito_do_bead_no_arquivo_inteiro(self):
-        self.assertEqual(M.primeiras(M.ler_gate(self.city + "/.gc/quality-gate.jsonl")), [(M._utc("2026-12-06T14:00:00Z"), "prim", False), (M._utc("2026-12-06T15:30:00Z"), "prim", True), (M._utc("2026-12-06T21:00:00Z"), "prim", True)])
+        # o remerge das 21:00Z (wa-z) não é tentativa: a repetição de uma rodada já aprovada, sem revisor
+        self.assertEqual(M.primeiras(M.ler_gate(self.city + "/.gc/quality-gate.jsonl")), [(M._utc("2026-12-06T14:00:00Z"), "prim", False), (M._utc("2026-12-06T15:30:00Z"), "prim", True)])
 
     def test_retrato_no_passado_nao_conta_o_que_veio_depois_de_agora(self):
         rel = M.montar(self.city, M._utc("2026-12-06T16:00:00Z"), 2, 2)   # 13:00 locais: ga-a (12:00) e ga-b (12:30) já tinham passado; o remerge das 18:00 locais não
         h = rel["dias"][-1]
         self.assertEqual((h["mergeadas"]["valor"], h["enviadas"]["valor"], h["despachadas"]["valor"]), (2, 2, 3))
-        self.assertEqual(rel["fontes"]["entregas"]["sem_leitura"], 0)
+        self.assertEqual(rel["fontes"]["entregas"], {"estado": "ok", "merges": 2, "sem_leitura": 0})
 
     def test_veredito_sem_bead_conta_em_ilegiveis(self):
         W(self.city + "/.gc/quality-gate.jsonl", V("2026-12-06T15:00:00Z", "", "PASS", "r9") + "\n")
         f = M.ler_gate(self.city + "/.gc/quality-gate.jsonl")
         self.assertEqual((len(f.ev), f.ilegiveis, M.primeiras(f)), (1, 1, []))
+
+    def gate_com(self, *linhas):
+        W(self.city + "/.gc/quality-gate.jsonl", "\n".join((GATE[0],) + linhas) + "\n")
+        return self.dia(self.rel(), "2026-12-06")
+
+    def test_o_mesmo_gate_run_com_resultado_diferente_conta_os_dois_e_o_igual_conta_um(self):
+        # r1: FAIL 3x e depois PASS; r2: PASS e depois FAIL (gate_run que reaparece no log de verdade): o merge nunca some, a linha repetida não conta de novo
+        h = self.gate_com(*[V("2026-12-06T14:00:00Z", "ga-j", "FAIL", "r1")] * 3, V("2026-12-06T15:00:00Z", "ga-j", "PASS", "r1"),
+                          V("2026-12-06T15:10:00Z", "ga-k", "PASS", "r2"), V("2026-12-06T15:20:00Z", "ga-k", "FAIL", "r2"))
+        self.assertEqual((h["mergeadas"]["valor"], h["revisadas"]["valor"]), (2, 4))
+
+    def test_linha_de_veredito_torta_nao_derruba_o_relatorio_e_nao_some_da_conta(self):
+        tortas = (J("2026-12-06T15:00:00Z", "dispatcher_complete", bead=["x"], result="PASS", gate_run="r1", dry_run="0", remerge="0", rig="gascity"),
+                  J("2026-12-06T15:10:00Z", "dispatcher_complete", bead="ga-a", result="PASS", gate_run=["r"], dry_run="0", remerge="0", rig="gascity"),
+                  J("2026-12-06T15:20:00Z", "dispatcher_complete", result="PASS", dry_run="0", remerge="0", rig="gascity"))
+        h, rel = self.gate_com(*tortas), self.rel()
+        # as três contam como merge (as duas sem gate_run legível nunca se deduplicam entre si); as três aparecem em `ilegiveis`; as duas sem id de bead valem `sem_leitura` no indicador 6
+        self.assertEqual((h["mergeadas"]["valor"], rel["fontes"]["gate_jsonl"]["ilegiveis"], rel["fontes"]["entregas"]["sem_leitura"]), (3, 3, 2))
+
+    def test_revisada_e_a_rodada_com_revisor_e_a_1a_tentativa_nao_e_remerge(self):
+        rapida = J("2026-12-06T15:00:00Z", "dispatcher_complete", bead="ga-f", result="PASS", gate_run="r1", dry_run="0", remerge="0", rig="gascity", reviewers=0, lane="fast")
+        normal = J("2026-12-06T15:10:00Z", "dispatcher_complete", bead="ga-n", result="FAIL", gate_run="r2", dry_run="0", remerge="0", rig="gascity", reviewers=2)
+        remerges = [J("2026-12-06T15:%d:00Z" % m, "dispatcher_complete", bead=b, result="PASS", gate_run="r%d" % m, dry_run="0", remerge="1", rig="gascity", reviewers=0) for m, b in ((20, "ga-n"), (30, "ga-r"))]
+        h = self.gate_com(rapida, normal, *remerges)
+        # a faixa rápida e o remerge são merge sem revisor: mergeadas conta, revisadas não; a faixa rápida é 1ª tentativa; o remerge não é tentativa (ga-r só tem esse veredito)
+        self.assertEqual((h["mergeadas"]["valor"], h["revisadas"]["valor"], h["aprovacao_1a"]["n"], h["aprovacao_1a"]["valor"]), (3, 1, 2, 50.0))
 
 
 class TestSemFonte(Mundo):
@@ -186,6 +213,15 @@ class TestStatus(unittest.TestCase):
         self.assertEqual([M.celula("despachadas", v, 3600, 3600)["status"] for v in (9, 8, 5)], ["verde", "amarelo", "vermelho"])   # hora cheia: 200/24 = 8,3 esperado
         self.assertIsNone(M.celula("mergeadas", None, dia, dia)["status"])
 
+    def test_entrega_com_mais_de_10_por_cento_sem_leitura_perde_o_status_e_diz_quantas(self):
+        c = M.celula("no_ar_2h", 60, 1, 1, n=10, sem=(1, 10))   # 10% sem leitura: ainda tem status
+        self.assertEqual((c["status"], c["merges"], c["sem_leitura"]), ("vermelho", 10, 1))
+        c = M.celula("no_ar_2h", 60, 1, 1, n=10, sem=(2, 10))   # 20%: o valor fica, o status não
+        self.assertEqual((c["valor"], c["status"], c["merges"], c["sem_leitura"]), (60, None, 10, 2))
+        c = M.celula("no_ar_2h", 99, 1, 1, n=10, sem=(0, 10))   # tudo lido: 0 medido
+        self.assertEqual((c["status"], c["sem_leitura"]), ("verde", 0))
+        self.assertNotIn("sem_leitura", M.celula("mergeadas", 1, 1, 1))   # a cobertura é só da população lida por partes
+
     def test_pct_e_nivel(self):
         for v, st in ((80, "verde"), (72, "amarelo"), (71.9, "vermelho")):
             self.assertEqual(M.celula("aprovacao_1a", v, 1, 1, n=10)["status"], st, v)
@@ -204,23 +240,32 @@ class TestEntrega(Mundo):
         hq = [{"id": "ga-a", "status": "closed", "closed_at": M.iso(T - 6 * 3600 + 1800)}, {"id": "ga-b", "status": "open"},
               {"id": "ga-c", "status": "closed", "closed_at": M.iso(T - 5 * 3600)}, {"id": "ga-d"}, {"id": "ga-e", "status": "closed"}]
         W(self.d + "/beads.json", json.dumps({self.city: hq, self.city + "/wa": [{"id": "wa-z", "status": "open"}]}))
-        res, sem = M.ler_entrega(self.city, self.merges(), T)
+        res, nota = M.ler_entrega(self.city, self.merges(), T)
         # ga-a fechada em 30 min · ga-b aberta há 4 h · ga-c fechada 3 h depois · wa-z aberta há 1 h (pendente) · ga-d veio sem status, ga-e fechada sem closed_at, ga-x o bd não devolveu, xx-1 é de um rig sem store
         self.assertEqual(res, {"ga-a": "no_prazo", "ga-b": "atrasada", "ga-c": "atrasada", "wa-z": "pendente"})
-        self.assertEqual(sem, 4)
+        self.assertEqual((len(self.merges()) - len(res), nota), (4, None))   # o gc respondeu: nenhuma nota
 
     def test_bd_que_falha_ou_responde_torto_deixa_o_rig_sem_leitura_nunca_no_prazo(self):
         for corpo in ("sys.exit(1)\n", "print('{not json')\n", "print(json.dumps({'error': 'no issues found'}))\n", "print('')\n", "print('5')\n"):
             with mock.patch.object(M, "BD_BIN", self.fake("bd2", corpo)):
-                self.assertEqual(M.ler_entrega(self.city, self.merges(), T), ({}, 8), corpo)
+                self.assertEqual(M.ler_entrega(self.city, self.merges(), T), ({}, None), corpo)
         with mock.patch.object(M.subprocess, "run", side_effect=subprocess.TimeoutExpired("bd", 1)):
-            self.assertEqual(M.ler_entrega(self.city, self.merges(), T), ({}, 8))
+            res, nota = M.ler_entrega(self.city, self.merges(), T)
+        self.assertEqual(res, {})
+        self.assertIn("gc rig list sem resposta válida (rc None)", nota)   # o prazo estourado do gc não some: a nota diz o porquê
 
-    def test_gc_rig_list_que_falha_ou_vem_torto_deixa_so_o_hq(self):
-        for corpo in ("sys.exit(1)\n", "print('{not json')\n", "print(json.dumps({'rigs': [{'name': 'whatsapp_automation'}]}))\n", "print(json.dumps({'rigs': 'x'}))\n"):
+    def test_gc_rig_list_que_falha_ou_vem_torto_deixa_so_o_hq_e_diz_por_que(self):
+        for corpo, rc in (("sys.exit(1)\n", 1), ("print('{not json')\n", 0), ("print(json.dumps({'rigs': [{'name': 'whatsapp_automation'}]}))\n", 0), ("print(json.dumps({'rigs': 'x'}))\n", 0)):
             with mock.patch.object(M, "GC_BIN", self.fake("gc2", corpo)):
-                res, _ = M.ler_entrega(self.city, {"ga-b": (T - 4 * 3600, "gascity"), "wa-z": (T - 4 * 3600, "whatsapp_automation")}, T)
+                res, nota = M.ler_entrega(self.city, {"ga-b": (T - 4 * 3600, "gascity"), "wa-z": (T - 4 * 3600, "whatsapp_automation")}, T)
             self.assertEqual(res, {"ga-b": "atrasada"}, corpo)
+            self.assertIn("gc rig list sem resposta válida (rc %d)" % rc, nota, corpo)
+
+    def test_gc_rig_list_tem_prazo_acima_dos_21_a_31_s_que_ele_leva_ao_vivo(self):
+        with mock.patch.object(M, "run", return_value=(0, "{}")) as run:
+            M.ler_entrega(self.city, {"ga-b": (T - 4 * 3600, "gascity")}, T)
+        self.assertEqual(run.call_args_list[0].args[0][1:], ["--city", self.city, "rig", "list", "--json"])   # a 1ª chamada é o gc
+        self.assertGreaterEqual(run.call_args_list[0].args[1], 90)
 
     def test_id_de_bead_com_lixo_nao_vai_para_o_argv_do_bd(self):
         W(self.city + "/.gc/quality-gate.jsonl", "\n".join([GATE[0], V("2026-12-06T15:00:00Z", "ga-a", "PASS", "r1"), V("2026-12-06T15:10:00Z", "--limit 1;x", "PASS", "r2")]) + "\n")
@@ -231,19 +276,51 @@ class TestEntrega(Mundo):
             argv = f.read()
         self.assertIn("--id ga-a", argv)
         self.assertNotIn("limit 1;x", argv)
-        self.assertEqual(rel["fontes"]["entregas"], {"estado": "nao_medido", "sem_leitura": 2})   # ga-a que o bd não devolveu + o id inválido: nenhum some sem rastro
+        self.assertEqual(rel["fontes"]["entregas"], {"estado": "nao_medido", "merges": 2, "sem_leitura": 2})   # ga-a que o bd não devolveu + o id inválido: nenhum some sem rastro
 
     def test_entrega_parcial_avisa_na_celula_e_na_fonte(self):
         W(self.d + "/beads.json", json.dumps({self.city: BEADS["hq"], self.city + "/wa": []}))   # o store do WA não devolve o wa-z
         rel = self.rel()
         c = self.dia(rel, "2026-12-06")["no_ar_2h"]
-        self.assertEqual((c["valor"], c["nota"], rel["fontes"]["entregas"]), (50.0, "parcial: 1 de 3 merges sem leitura de entrega ficaram fora", {"estado": "parcial", "sem_leitura": 1}))
+        self.assertEqual((c["valor"], c["nota"], c["merges"], c["sem_leitura"]), (50.0, "entregas lidas 2 de 3 merges da janela", 3, 1))
+        self.assertEqual(rel["fontes"]["entregas"], {"estado": "parcial", "merges": 3, "sem_leitura": 1})
 
     def test_merges_sem_nenhuma_leitura_e_nao_medido_no_relatorio(self):
         with mock.patch.object(M, "BD_BIN", self.fake("bd2", "sys.exit(1)\n")):
             rel = self.rel()
         c = self.dia(rel, "2026-12-06")["no_ar_2h"]
-        self.assertEqual((c["valor"], c["nota"], rel["fontes"]["entregas"]["estado"]), (None, "bd/gc sem leitura das entregas", "nao_medido"))
+        self.assertEqual((c["valor"], c["nota"], rel["fontes"]["entregas"]["estado"]), (None, "entregas lidas 0 de 3 merges da janela", "nao_medido"))
+
+    def test_gc_fora_do_ar_aparece_na_fonte_e_a_entrega_do_wa_fica_sem_leitura(self):
+        with mock.patch.object(M, "GC_BIN", self.fake("gc2", "sys.exit(1)\n")):
+            e = self.rel()["fontes"]["entregas"]
+        self.assertEqual((e["estado"], e["merges"], e["sem_leitura"]), ("parcial", 3, 1))   # ga-a e ga-b são do HQ e foram lidos; wa-z não
+        self.assertIn("gc rig list sem resposta válida (rc 1)", e["nota"])
+
+    def test_placar_diz_quantas_entregas_foram_lidas_quando_so_parte_foi(self):
+        sem_aviso = M.linha_placar(self.rel())   # tudo lido: nada a avisar (o caso sem aviso 1º: o positivo só vale se este passa)
+        self.assertIn("no ar≤2h 50%/95% ⚪ · fila", sem_aviso)
+        self.assertNotIn("entregas lidas", sem_aviso)
+        W(self.d + "/beads.json", json.dumps({self.city: BEADS["hq"], self.city + "/wa": []}))   # o store do WA não devolve o wa-z
+        self.assertIn("no ar≤2h 50%/95% ⚪ (entregas lidas 2 de 3) · fila", M.linha_placar(self.rel()))
+        with mock.patch.object(M, "GC_BIN", self.fake("gc2", "sys.exit(1)\n")):   # gc fora: só o HQ lido
+            self.assertIn("(entregas lidas 2 de 3)", M.linha_placar(self.rel()))
+        with mock.patch.object(M, "BD_BIN", self.fake("bd2", "sys.exit(1)\n")):   # nada lido: n/m, e a linha diz 0 de 3
+            self.assertIn("no ar≤2h n/m/95% ⚪ (entregas lidas 0 de 3)", M.linha_placar(self.rel()))
+
+    def test_gc_fora_e_a_maioria_das_merges_em_rig_nao_lido_o_valor_sai_sem_cor(self):
+        gate = [GATE[0]] + [V("2026-12-06T15:%02d:00Z" % m, "ga-h%d" % m, "PASS", "h%d" % m) for m in range(6)] + [V("2026-12-06T16:%02d:00Z" % m, "wa-w%d" % m, "PASS", "w%d" % m, rig="whatsapp_automation") for m in range(20)]
+        W(self.city + "/.gc/quality-gate.jsonl", "\n".join(gate) + "\n")
+        hq = [{"id": "ga-h%d" % m, "status": "closed", "closed_at": "2026-12-06T15:%02d:30Z" % m} for m in range(6)]
+        wa = [{"id": "wa-w%d" % m, "status": "closed", "closed_at": "2026-12-06T16:%02d:30Z" % m} for m in range(20)]
+        W(self.d + "/beads.json", json.dumps({self.city: hq, self.city + "/wa": wa}))
+        c = self.dia(self.rel(), "2026-12-06")["no_ar_2h"]
+        self.assertEqual((c["valor"], c["status"], c["merges"], c["sem_leitura"]), (100.0, "verde", 26, 0))   # gc respondendo: as 26 lidas, todas no prazo
+        with mock.patch.object(M, "GC_BIN", self.fake("gc2", "sys.exit(1)\n")):
+            rel = self.rel()
+        c = self.dia(rel, "2026-12-06")["no_ar_2h"]
+        self.assertEqual((c["valor"], c["n"], c["status"], c["merges"], c["sem_leitura"]), (100.0, 6, None, 26, 20))   # 6 lidas no prazo e 20 sem leitura: o valor sai, a cor não
+        self.assertIn("no ar≤2h 100%/95% ⚪ (entregas lidas 6 de 26)", M.linha_placar(rel))
 
 
 class TestVagas(Mundo):
@@ -286,9 +363,11 @@ class TestCli(Mundo):
         p = self.roda()
         self.assertEqual(p.returncode, 0)
         self.assertEqual(p.stdout.count("\n"), 1)
-        for pedaco in ("Funil 06/12 19:14", "merge 3/160 🔴", "desp 3/200", "gate 2/200", "rev 3/200", "1ª tentativa 66.7%/80% ⚪", "no ar≤2h 50%/95% ⚪", "fila 20/20 🟢", "vagas 75%/80% 🟡 (1 de 5 máquinas)"):
+        for pedaco in ("Funil 06/12 19:14", "merge 3/160 🔴", "desp 3/200", "gate 2/200", "rev 3/200", "1ª tentativa 50%/80% ⚪", "no ar≤2h 50%/95% ⚪", "fila 20/20 🟢", "vagas 75%/80% 🟡 (1 de 5 máquinas)"):
             self.assertIn(pedaco, p.stdout)
+        self.assertNotIn("entregas lidas", p.stdout)
         rel = json.loads(self.roda("--json", "--dias", "2", "--horas", "5").stdout)
+        self.assertEqual((rel["dias"][-1]["no_ar_2h"]["merges"], rel["dias"][-1]["no_ar_2h"]["sem_leitura"]), (3, 0))
         self.assertEqual((len(rel["dias"]), len(rel["horas"]), rel["versao"], rel["metas"]["mergeadas"]), (2, 5, 1, 160))
         self.assertEqual(sorted(k for k in rel["dias"][-1] if isinstance(rel["dias"][-1][k], dict)), sorted(("mergeadas", "revisadas", "despachadas", "enviadas", "fila", "aprovacao_1a", "no_ar_2h")))
 
