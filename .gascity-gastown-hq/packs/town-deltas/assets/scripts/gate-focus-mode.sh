@@ -22,7 +22,7 @@
 # long blind stretch goes stale in gate-focus-lib.sh and every reader falls back to
 # "unknown" (= not active, fail-open) instead of trusting a mode nobody re-checked.
 #
-# DEPTH = markers labelled gate-status:queued (the gate's own queue), counted with
+# DEPTH = markers labelled gate-status:queued OR gate-status:ready (everything waiting for review; Athos 07/12), counted with
 # --limit 0 (bd list truncates at 50 silently otherwise, ga-21kmp) and --include-infra
 # (markers are ephemeral and invisible without it, ga-vm20x). It does not subtract the
 # few phantom markers gate-queue-composition.sh can find (that script fetches git per
@@ -59,8 +59,10 @@ measure_depth() {
   if [ -n "${GATE_FOCUS_DEPTH_OVERRIDE:-}" ]; then printf '%s' "$GATE_FOCUS_DEPTH_OVERRIDE"; return 0; fi
   local raw n
   raw="$(GC_CITY="$GC_CITY" timeout 60 "$BD" -C "$GC_CITY" list --json --include-infra --limit 0 \
-           -l type:quality-gate-marker -l gate-status:queued 2>/dev/null)" || { printf 'unreadable'; return 0; }
-  n="$(printf '%s' "$raw" | jq 'if type=="array" then length else error("not an array") end' 2>/dev/null)"
+           -l type:quality-gate-marker 2>/dev/null)" || { printf 'unreadable'; return 0; }
+  # Athos 07/12: "beads no gate" = tudo que espera revisão — gate-status:queued E gate-status:ready
+  # (ready = guard já checou, falta o dispatcher admitir). Só queued media 13 com 25 esperando.
+  n="$(printf '%s' "$raw" | jq 'if type=="array" then [.[] | select(((.labels // []) | index("gate-status:queued")) or ((.labels // []) | index("gate-status:ready")))] | length else error("not an array") end' 2>/dev/null)"
   case "$n" in ''|*[!0-9]*) printf 'unreadable' ;; *) printf '%s' "$n" ;; esac
 }
 
