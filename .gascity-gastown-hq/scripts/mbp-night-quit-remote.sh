@@ -5,7 +5,7 @@
 # Contents
 #   Saída · Classificação · Fechar
 #
-# SAÍDA: linhas `nq:<tipo>|campos`, as únicas que o mini lê (stdout; nada vai ao stderr):
+# SAÍDA: linhas `nq:<tipo>|campos`, as únicas que o mini lê (stdout; o caminho normal não escreve no stderr):
 #   nq:start|presence=..|why=..|dry=..                 nq:app|<closed|refused|kept|would_close>|<id>|<nome>|<MB>|<código: texto>
 #   nq:stop|<presence_uso|pausado|tempo>|<porquê>      nq:fail|<motivo> (nada foi tocado)        nq:end|ok (a linha final: sem ela a saída é incompleta)
 # CLASSIFICAÇÃO (um app = um .app sob as raízes NQ_ROOTS; a soma do RSS de todos os processos dele, ajudantes inclusos, decide a ordem: o mais pesado primeiro)
@@ -17,8 +17,9 @@
 #   kept agente         LSUIElement/LSBackgroundOnly verdadeiro (barra de menu: a regra 3 do Athos protege «agentes do setup»). Chave AUSENTE depois de um
 #                       CFBundleIdentifier lido = app comum (o arquivo abriu, a chave não existe); arquivo que não abre já parou em `ilegivel`
 # FECHAR: `tell application id <id> to quit` (o id vai por argv, nunca no texto do AppleScript), com prazo NQ_APP_TIMEOUT_S; rc 0 ainda não é
-#   «fechou»: espera até NQ_WAIT_S o app sumir do ps (app que pediu para salvar FICA = recusou). Nunca kill no app; o único kill é o do prazo, no osascript.
-#   Antes de CADA app: prazo total NQ_TOTAL_S, pausa e presença (lib); o Athos voltou = para na hora. NQ_DRY=1 troca o `quit` por `get name` (inofensivo).
+#   «fechou»: espera até NQ_WAIT_S o app sumir do ps (app que pediu para salvar FICA = recusou). Nunca kill no app: os únicos kills são os do vigia do
+#   prazo (no osascript e no próprio vigia). Antes de CADA app: prazo total NQ_TOTAL_S, pausa e presença (lib); o Athos voltou = para antes do PRÓXIMO app
+#   (o que está em curso termina em até NQ_APP_TIMEOUT_S + NQ_WAIT_S). NQ_DRY=1 troca o `quit` por `get name` (inofensivo).
 
 NQ_DRY=${NQ_DRY:-0}; NQ_KEEP=${NQ_KEEP:-}; NQ_SKIP=${NQ_SKIP:-}
 NQ_ROOTS=${NQ_ROOTS:-/Applications:/System/Applications:/System/Volumes/Preboot/Cryptexes/App/System/Applications:$HOME/Applications}
@@ -31,9 +32,9 @@ nq_emit() { printf 'nq:%s\n' "$*"; }
 nq_clean() { tr -d '|\r\n\t' | cut -c1-140; }
 nq_app() { nq_emit "app|$1|$2|$3|$4|$(printf '%s' "$5" | nq_clean)"; }   # resultado id nome MB detalhe
 
-# apps em execução sob as raízes: rss_kb<TAB>bundle<TAB>automação(0|1), o mais pesado primeiro. rc 1 = o ps falhou ou veio vazio (o mundo real sempre tem
-# processo: lista vazia é ps quebrado, NUNCA «nenhum app»). O app é o PRIMEIRO `.app/` da linha de comando e a linha tem de COMEÇAR numa raiz: argumento que
-# cita um app não é o app.
+# apps em execução sob as raízes: rss_kb<TAB>bundle<TAB>automação(0|1), o mais pesado primeiro. O app é o PRIMEIRO `.app/` da linha de comando e a linha tem
+# de COMEÇAR numa raiz: argumento que cita um app não é o app.
+# vazio (ps sem NENHUMA linha: o mundo real sempre tem processo) → rc 1; falhou/ilegível (ps ou awk) → rc 1; ps com linhas mas nenhum app nas raízes → rc 0 e nada impresso
 nq_apps() {
   local out res
   out=$(ps -axwwo pid=,rss=,command= 2>/dev/null) && [ -n "$out" ] || return 1
@@ -51,7 +52,18 @@ nq_apps() {
 }
 nq_plist() { plutil -extract "$2" raw -o - "$1/Contents/Info.plist" 2>/dev/null </dev/null; }   # bundle chave
 nq_truthy() { case "$1" in true|TRUE|True|1|YES|yes|Yes) return 0 ;; esac; return 1; }
-nq_in_list() { [ -n "$2" ] && printf '%s\n' "$1" | tr 'A-Z' 'a-z' | tr '|' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -qxF -- "$2"; }   # lista(|) chave-minúscula; chave vazia casaria a linha vazia da lista: não casa nada
+# 0 = agente (barra de menu) · 1 = app comum · 2 = não sei. Chave ausente é app comum SÓ se o Info.plist ainda abre (releio o id depois de cada falha):
+# plutil que falha por outro motivo não pode virar «app comum» (e portanto «pode fechar»)
+nq_agent() {
+  local k v
+  for k in LSUIElement LSBackgroundOnly; do
+    if v=$(nq_plist "$1" "$k"); then if nq_truthy "$v"; then return 0; fi
+    else nq_plist "$1" CFBundleIdentifier >/dev/null || return 2; fi
+  done
+  return 1
+}
+# lista(|) chave-minúscula → 0 está, ou a chave é vazia (não sei quem é: o app FICA) · 1 não está. Só bash: nada que possa falhar em silêncio e virar «não está»
+nq_in_list() { [ -n "$2" ] || return 0; case "|$1|" in *"|$2|"*) return 0 ;; esac; return 1; }
 # 0 = ainda em execução · 1 = saiu · 2 = não consegui ver
 nq_alive() { local l; l=$(nq_apps) || return 2; printf '%s\n' "$l" | awk -F'\t' -v b="$1" '$2 == b { f = 1 } END { exit f ? 0 : 1 }'; }
 nq_wait_gone() { # bundle -> 0 saiu · 1 ficou · 2 não sei
@@ -92,24 +104,30 @@ nq_halt() { # imprime o motivo de parar, ou nada
 }
 
 nq_main() {
-  local list rss b auto name bid mb lname lbid halt r w
+  local list rss b auto name bid mb lname lbid halt r w keepall skipall
   NQ_T0=$SECONDS; NQ_TMP=$(mktemp "${TMPDIR:-/tmp}/nq.XXXXXX") || { nq_emit "fail|mktemp"; return 3; }
   trap 'rm -f "$NQ_TMP"' EXIT
+  # falhou (tr) → nada é tocado; vazio → só vale a lista embutida
+  keepall=$(printf '%s|%s' "$NQ_BUILTIN_KEEP" "$NQ_KEEP" | tr 'A-Z' 'a-z') && skipall=$(printf '%s' "$NQ_SKIP" | tr 'A-Z' 'a-z') || { nq_emit "fail|normalizar as listas (tr)"; return 3; }
   presence_eval; nq_emit "start|presence=${PR_MODE:-}|why=${PR_WHY:-}|dry=$NQ_DRY"
   list=$(nq_apps) || { nq_emit "fail|listagem_falhou (ps)"; return 3; }
   while IFS="$TAB" read -r rss b auto <&3; do
     [ -n "$b" ] || continue
     name=$(printf '%s' "${b##*/}" | sed 's/\.app$//' | nq_clean); mb=$((rss / 1024))
     if [ "$auto" = 1 ]; then nq_app kept - "$name" "$mb" "automacao: o app tem uma instância com chrome-cdp/remote-debugging-port"; continue; fi
+    # vazio/falhou/ilegível → bid vazio → «ilegivel» e o app FICA (nunca vira «pode fechar»); id fora do alfabeto → «id_invalido» e fica
     bid=$(nq_plist "$b" CFBundleIdentifier) || bid=""
     case "$bid" in
       '') nq_app kept - "$name" "$mb" "ilegivel: Info.plist sem CFBundleIdentifier legível"; continue ;;
       *[!A-Za-z0-9._-]*) nq_app kept - "$name" "$mb" "id_invalido: fora de [A-Za-z0-9._-]"; continue ;;
     esac
     lname=$(printf '%s' "$name" | tr 'A-Z' 'a-z'); lbid=$(printf '%s' "$bid" | tr 'A-Z' 'a-z')
-    if nq_in_list "$NQ_BUILTIN_KEEP|$NQ_KEEP" "$lname" || nq_in_list "$NQ_BUILTIN_KEEP|$NQ_KEEP" "$lbid"; then nq_app kept "$bid" "$name" "$mb" "lista: nunca fecha"; continue; fi
-    if nq_in_list "$NQ_SKIP" "$lbid"; then nq_app kept "$bid" "$name" "$mb" "recusou_esta_noite: não pergunto de novo"; continue; fi
-    if nq_truthy "$(nq_plist "$b" LSUIElement)" || nq_truthy "$(nq_plist "$b" LSBackgroundOnly)"; then nq_app kept "$bid" "$name" "$mb" "agente: barra de menu"; continue; fi
+    if nq_in_list "$keepall" "$lname" || nq_in_list "$keepall" "$lbid"; then nq_app kept "$bid" "$name" "$mb" "lista: nunca fecha"; continue; fi
+    if nq_in_list "$skipall" "$lbid"; then nq_app kept "$bid" "$name" "$mb" "recusou_esta_noite: não pergunto de novo"; continue; fi
+    # agente? chave ausente → app comum (desde que o Info.plist ainda abra); falhou/ilegível → «ilegivel» e o app FICA
+    nq_agent "$b"; r=$?
+    if [ "$r" -eq 0 ]; then nq_app kept "$bid" "$name" "$mb" "agente: barra de menu"; continue; fi
+    if [ "$r" -ne 1 ]; then nq_app kept "$bid" "$name" "$mb" "ilegivel: não consegui ler se é agente (o Info.plist parou de abrir)"; continue; fi
     halt=$(nq_halt)
     if [ -n "$halt" ]; then nq_emit "stop|$halt|${PR_WHY:-}"; break; fi
     if [ "$NQ_DRY" = 1 ]; then

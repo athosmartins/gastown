@@ -62,6 +62,9 @@ cat > "$T/fakebin/plutil" <<'EOF'
 #!/usr/bin/env bash
 [ "${1:-}" = -extract ] && [ "${3:-}" = raw ] && [ "${4:-}" = -o ] && [ "${5:-}" = - ] && [ $# -eq 6 ] || { echo "dublê plutil: argv inesperado: $*" >&2; exit 64; }
 [ -r "$6" ] || { echo "$6: file does not exist or is not readable or is not a regular file" >&2; exit 1; }
+if grep -q '^FLAKY=1$' "$6"; then   # E/S que falha depois da 1ª leitura (não é «chave ausente»)
+  k=$(printf '%s' "$6" | cksum | cut -d' ' -f1); echo x >> "$W/pl.$k"; [ "$(wc -l < "$W/pl.$k")" -le 1 ] || { echo "$6: Operation timed out" >&2; exit 1; }
+fi
 v=$(sed -n "s/^$2=//p" "$6" | head -n 1)
 [ -n "$v" ] || { echo "$6: Could not extract value, error: No value at that key path or invalid key path: $2" >&2; exit 1; }
 printf '%s\n' "$v"
@@ -179,6 +182,7 @@ reset; sleep 30 & holder=$!; mkdir "$LOCK"; echo "$holder" > "$LOCK/pid"; rc=$(r
 reset; mkdir "$LOCK"; echo 999999 > "$LOCK/pid"; rc=$(run); eq "lock de dono morto: toma e segue" 1 "$(ncheck)"; [ ! -d "$LOCK" ] && ok "lock liberado ao fim" || bad "lock ficou"
 reset; mkdir "$LOCK"; rc=$(run); verdict PULADO; eq "lock sem pid recém-criado: espera" 0 "$(ncheck)"; has "lock sem pid: motivo" "$JSONL" 'outro_comecando'
 reset; mkdir "$LOCK"; touch -t 202001010000 "$LOCK"; rc=$(run); eq "lock sem pid e velho: toma e segue" 1 "$(ncheck)"
+reset; sleep 30 & holder=$!; mkdir "$LOCK"; echo "$holder" > "$LOCK/pid"; touch -t 202001010000 "$LOCK"; rc=$(run); eq "lock de dono VIVO mas com mais de 15 min (pid reaproveitado): toma e segue" 1 "$(ncheck)"; kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
 # MBP fora × preflight que veio: «98 sem preflight» é MBP fora (PULADO); 97 e 127 não são
 reset; rm -f "$W/check.1"; echo 98 > "$W/check.1.rc"; rc=$(run); eq "MBP fora rc" 0 "$rc"; verdict PULADO; has "MBP fora: motivo" "$JSONL" 'inalcancavel'; eq "MBP fora: sem ssh" 0 "$(lines "$W/ssh.log")"
 reset; rm -f "$W/check.1"; echo 97 > "$W/check.1.rc"; rc=$(run); eq "check 97 (configuração) rc" 1 "$rc"; verdict FALHOU; hasnt "check 97 não é MBP fora" "$JSONL" 'inalcancavel'
@@ -226,12 +230,14 @@ reset; mkapp Zen app.zen-browser.zen 3000000; : > "$W/paused"; rc=$(run); eq "pa
 reset; mkapp Zen app.zen-browser.zen 3000000; mkapp Claude com.anthropic.claudefordesktop 1200000; echo "app.zen-browser.zen|hang" > "$W/osa.rules"; rc=$(MBP_NQ_APP_TIMEOUT_S=2 MBP_NQ_TOTAL_S=2 run); eq "prazo total estourado: o 2º app não é tocado" "quit|app.zen-browser.zen" "$(osalog)"; eq "parou por tempo" "tempo" "$(jl stop)"
 # o que não se consegue ler nunca vira «pode fechar»
 reset; mkapp Zen app.zen-browser.zen 3000000; mkapp Sem com.sem.plist 100000; rm -f "$W/Apps/Sem.app/Contents/Info.plist"; rc=$(run); eq "Info.plist sumido: só o outro é tocado" "quit|app.zen-browser.zen" "$(osalog)"; eq "Info.plist sumido: mantido, motivo ilegível" "ilegivel" "$(jl '.kept[]|select(.app=="Sem")|.why|split(":")[0]')"
+reset; mkapp Zen app.zen-browser.zen 3000000; mkapp Flaky com.flaky.app 100000 FLAKY=1; rc=$(run); eq "plist que falha por E/S (não por chave ausente): só o outro é tocado" "quit|app.zen-browser.zen" "$(osalog)"; eq "plist instável: mantido como ilegível" "ilegivel" "$(jl '.kept[]|select(.app=="Flaky")|.why|split(":")[0]')"
+reset; mkapp Zen app.zen-browser.zen 3000000; echo '# sem presence_eval' > "$T/lib-quebrada.sh"; rc=$(MBP_NQ_PRESENCE_LIB="$T/lib-quebrada.sh" run); eq "biblioteca de presença sem presence_eval: nada é tocado" 0 "$(lines "$W/osa.log")"; eq "biblioteca quebrada: parou por presença" "presence_uso" "$(jl stop)"
 reset; mkapp Mau 'com.evil"; do shell script "x' 100000; rc=$(run); eq "id fora do alfabeto nunca chega ao osascript" 0 "$(lines "$W/osa.log")"; eq "id fora do alfabeto: mantido" "id_invalido" "$(jl '.kept[0].why|split(":")[0]')"
 reset; mkapp Zen app.zen-browser.zen 3000000; rc=$(FAKE_PS_FAIL=1 run); eq "ps que falha rc" 1 "$rc"; verdict FALHOU; eq "ps que falha: nada tocado" 0 "$(lines "$W/osa.log")"; has "ps que falha: motivo" "$JSONL" 'listagem'
 reset; proc "/usr/sbin/sshd -i" 5000 ""; rc=$(run); eq "ps ok e nenhum app: OK, não FALHOU" 0 "$rc"; verdict OK; eq "nenhum app: nada fechado" 0 "$(jl '.closed|length')"; eq "nada fechado: sem memória de depois (não se mede à toa)" null "$(jl avail_after)"; eq "nada fechado: liberou 0" 0 "$(jl freed_mb)"
 # lista de manter do Athos (nome sem caixa ou id), lida por inteiro: linha ruim ao lado de boas = nada é tocado
 reset; mkapp Zen app.zen-browser.zen 3000000; mkapp Claude com.anthropic.claudefordesktop 1200000; mkapp WhatsApp net.whatsapp.WhatsApp 600000
-printf '# o que o Athos quer aberto\nwhatsapp\n\ncom.anthropic.claudefordesktop\n' > "$CITY/.gc/mbp-night-quit.keep"; rc=$(run); eq "lista de manter (nome e id): só o Zen é tocado" "quit|app.zen-browser.zen" "$(osalog)"; eq "lista de manter: motivo" "lista" "$(jl '.kept[]|select(.app=="WhatsApp")|.why|split(":")[0]')"
+printf '# o que o Athos quer aberto\nWhatsApp\n\ncom.anthropic.claudefordesktop\n' > "$CITY/.gc/mbp-night-quit.keep"; rc=$(run); eq "lista de manter (nome com caixa mista, e id): só o Zen é tocado" "quit|app.zen-browser.zen" "$(osalog)"; eq "lista de manter: motivo" "lista" "$(jl '.kept[]|select(.app=="WhatsApp")|.why|split(":")[0]')"
 again; printf 'whatsapp\nruim;nome\n' > "$CITY/.gc/mbp-night-quit.keep"; : > "$W/osa.log"; : > "$W/ssh.log"; rc=$(run); eq "linha ruim na lista: rc" 1 "$rc"; verdict FALHOU; eq "linha ruim: nem ssh" 0 "$(lines "$W/ssh.log")"; has "linha ruim: motivo" "$JSONL" 'lista_manter_invalida'
 if [ "$(id -u)" -ne 0 ]; then again; printf 'whatsapp\n' > "$CITY/.gc/mbp-night-quit.keep"; chmod 000 "$CITY/.gc/mbp-night-quit.keep"; rc=$(run); eq "lista ilegível: rc" 1 "$rc"; has "lista ilegível: motivo" "$JSONL" 'lista_manter_ilegivel'; eq "lista ilegível: nem ssh" 0 "$(lines "$W/ssh.log")"; fi
 # quem recusou não é reperguntado na mesma noite (uma noite = 22:00 até 07:00), e volta a ser na seguinte
@@ -287,7 +293,10 @@ sc_basic() { reset; world_basic; r; }
 sc_one() { reset; mkapp "$1" "$2" 100000 "${3:-}" "${4:-}"; r; }   # um app só: nome, id, linha extra do Info.plist, argumentos do processo
 sc_two() { reset; mkapp Zen app.zen-browser.zen 3000000; mkapp Claude com.anthropic.claudefordesktop 1200000; r; }
 sc_pyarg() { reset; mkapp WhatsApp net.whatsapp.WhatsApp 600000; proc "/usr/bin/python3 $W/Apps/WhatsApp.app/Contents/Resources/x.py" 700000 ""; r; }
-sc_keep() { reset; mkapp WhatsApp net.whatsapp.WhatsApp 600000; mkapp Claude com.anthropic.claudefordesktop 1200000; printf 'whatsapp\ncom.anthropic.claudefordesktop\n' > "$CITY/.gc/mbp-night-quit.keep"; r; }
+sc_keep() { reset; mkapp WhatsApp net.whatsapp.WhatsApp 600000; mkapp Claude com.anthropic.claudefordesktop 1200000; printf 'WhatsApp\ncom.anthropic.claudefordesktop\n' > "$CITY/.gc/mbp-night-quit.keep"; r; }
+sc_lockvelho() { reset; sleep 30 & local h=$!; mkdir "$LOCK"; echo "$h" > "$LOCK/pid"; touch -t 202001010000 "$LOCK"; r; kill "$h" 2>/dev/null; wait "$h" 2>/dev/null; }
+sc_flaky() { reset; mkapp Flaky com.flaky.app 100000 FLAKY=1; r; }
+sc_libq() { reset; mkapp Zen app.zen-browser.zen 3000000; echo '# sem presence_eval' > "$T/lib-quebrada.sh"; MBP_NQ_PRESENCE_LIB="$T/lib-quebrada.sh" r; }
 sc_slow() { reset; mkapp Zen app.zen-browser.zen 3000000; echo "app.zen-browser.zen|slow" > "$W/osa.rules"; MBP_NQ_WAIT_S=3 r; }
 sc_gone() { reset; mkapp Zen app.zen-browser.zen 3000000; echo "app.zen-browser.zen|gone" > "$W/osa.rules"; r; }
 sc_away() { reset; r; }; sc_h08() { reset; at 8 30; MBP_NQ_FROM_H=08 MBP_NQ_TO_H=09 r; }
@@ -317,20 +326,20 @@ M 8 SUT '[ "$(pf "$chk" paused)" != 1 ] || finish PULADO pausado_mbp' 'true' sc_
 M 9 SUT '[ -z "$bad" ] || finish FALHOU "lista_manter_invalida (linha: $bad)"' 'true' sc_keepbad reached "lista de manter com linha ruim segue (perde a proteção)"
 M 10 SUT '[ ! -r "$SKIPF" ] ||' 'true ||' sc_twice 'osan 2' "reergunta, na mesma noite, quem pediu para salvar (o mini)"
 M 11 SUT 'if ! out_has end; then' 'if false; then' sc_dropend '[ "$(jl verdict)" = OK ]' "saída truncada vira OK"
-M 12 SUT '[ -z "$o" ] || ! kill -0 "$o" 2>/dev/null || finish PULADO "outro_em_andamento (pid $o)"' 'true' sc_lockvivo '[ "$(ncheck)" = 1 ]' "toma o lock de um dono vivo"
+M 12 SUT '|| finish PULADO "outro_em_andamento (pid $o)"' '|| true' sc_lockvivo '[ "$(ncheck)" = 1 ]' "toma o lock de um dono vivo"
 M 13 SUT 'num_or "${MBP_NQ_FROM_H:-}" 22' 'num_or "${MBP_NQ_FROM_H:-}" 0' sc_knob '[ "$(ncheck)" = 0 ]' "limite ilegível não volta ao padrão"
 M 14 SUT 'NIGHT=$(( (NOW + TZOFF - TO_H * 3600) / 86400 ))' 'NIGHT=$(( (NOW + TZOFF) / 86400 ))' sc_noite 'osan 2' "a noite vira à meia-noite (a recusa das 22:30 não vale às 01:10)"
-M 15 REM 'nq_in_list "$NQ_BUILTIN_KEEP|$NQ_KEEP" "$lname" ||' 'false ||' 'sc_one Ghostty com.example.ghostty-fork' 'osahas ghostty-fork' "a lista embutida deixa de casar pelo NOME"
-M 34 REM '|| nq_in_list "$NQ_BUILTIN_KEEP|$NQ_KEEP" "$lbid"' '|| false' 'sc_one Shell com.googlecode.iterm2' 'osahas iterm2' "a lista embutida deixa de casar pelo ID"
-M 36 REM '"$NQ_BUILTIN_KEEP|$NQ_KEEP" "$lname"' '"$NQ_BUILTIN_KEEP" "$lname"' sc_keep 'osahas net.whatsapp' "a lista do Athos deixa de casar pelo nome"
-M 37 REM '"$NQ_BUILTIN_KEEP|$NQ_KEEP" "$lbid"' '"$NQ_BUILTIN_KEEP" "$lbid"' sc_keep 'osahas claudefordesktop' "a lista do Athos deixa de casar pelo id"
+M 15 REM 'nq_in_list "$keepall" "$lname" ||' 'false ||' 'sc_one Ghostty com.example.ghostty-fork' 'osahas ghostty-fork' "a lista embutida deixa de casar pelo NOME"
+M 34 REM '|| nq_in_list "$keepall" "$lbid"' '|| false' 'sc_one Shell com.googlecode.iterm2' 'osahas iterm2' "a lista embutida deixa de casar pelo ID"
+M 36 REM "'%s|%s' \"\$NQ_BUILTIN_KEEP\" \"\$NQ_KEEP\"" "'%s' \"\$NQ_BUILTIN_KEEP\"" sc_keep 'osahas net.whatsapp' "a lista do Athos deixa de valer (só a embutida)"
+M 37 REM "\"\$NQ_KEEP\" | tr 'A-Z' 'a-z')" "\"\$NQ_KEEP\" | cat)" sc_keep 'osahas net.whatsapp' "a lista do Athos deixa de ser sem caixa («WhatsApp» não casa «whatsapp»)"
 M 16 REM 'chrome-cdp|remote-debugging-port' 'remote-debugging-port' 'sc_one Arc company.thebrowser.arc "" " --user-data-dir=/Users/athos/.chrome-cdp"' 'osahas company.thebrowser.arc' "o perfil chrome-cdp deixa de proteger o app"
 M 35 REM 'chrome-cdp|remote-debugging-port' 'chrome-cdp' 'sc_one "Brave Browser" com.brave.Browser "" " --remote-debugging-port=9333"' 'osahas com.brave.Browser' "a porta de depuração deixa de proteger o app"
-M 17 REM 'if nq_truthy "$(nq_plist "$b" LSUIElement)" || nq_truthy "$(nq_plist "$b" LSBackgroundOnly)"; then' 'if false; then' 'sc_one Raycast com.raycast.macos LSUIElement=true' 'osahas com.raycast.macos' "fecha agente de barra de menu"
+M 17 REM 'if [ "$r" -eq 0 ]; then nq_app kept "$bid" "$name" "$mb" "agente' 'if false; then nq_app kept "$bid" "$name" "$mb" "agente' 'sc_one Raycast com.raycast.macos LSUIElement=true' '[ "$(jl ".kept[0].why|split(\":\")[0]")" != agente ]' "o agente de barra de menu perde o rótulo «agente» (segue protegido pela outra camada)"
 M 18 REM 'halt=$(nq_halt)' 'halt=' sc_flip 'osan 2' "não reavalia a presença entre os apps"
 M 19 REM 'if nq_osa "$bid" quit; then' 'if nq_osa "$bid" quit || true; then' sc_denied '[ "$(jl ".refused[0].why|split(\":\")[0]")" = ficou_aberto ]' "rc do osascript ignorado (negado vira «ficou aberto»)"
 M 20 REM 'nq_wait_gone "$b"; w=$?' 'w=0' sc_save '[ "$(jl "closed|join(\",\")")" = Notes ]' "rc 0 do quit vira «fechou» (o app que pediu para salvar fica)"
-M 21 REM "'') nq_app kept - \"\$name\" \"\$mb\" \"ilegivel: Info.plist sem CFBundleIdentifier legível\"; continue ;;" "'') ;;" sc_noplist 'osahas "^quit|\$"' "Info.plist ilegível vira «pode fechar»"
+M 21 REM "'') nq_app kept - \"\$name\" \"\$mb\" \"ilegivel: Info.plist sem CFBundleIdentifier legível\"; continue ;;" "'') ;;" sc_noplist '[ "$(jl ".kept[0].why|split(\":\")[0]")" != ilegivel ]' "Info.plist ilegível perde o rótulo «ilegivel» (segue protegido pela chave vazia)"
 M 22 REM '*[!A-Za-z0-9._-]*) nq_app kept - "$name" "$mb" "id_invalido: fora de [A-Za-z0-9._-]"; continue ;;' '*[!A-Za-z0-9._-]*) ;;' sc_evil 'osahas evil' "id estranho chega ao osascript"
 M 23 REM 'list=$(nq_apps) || { nq_emit "fail|listagem_falhou (ps)"; return 3; }' 'list=$(nq_apps) || list=""' sc_psfail '[ "$(jl verdict)" = OK ]' "ps quebrado vira «nenhum app»"
 M 24 REM 'index(b, R[k] "/") == 1' 'index(b, R[k] "/") > 0' sc_pyarg '[ "$(jl ".kept|length")" != 0 ]' "argumento que cita um app vira o app"
@@ -339,7 +348,7 @@ M 26 REM '[ $((SECONDS - NQ_T0)) -lt "$NQ_TOTAL_S" ] || { echo tempo; return; }'
 M 27 REM 'if [ "$NQ_DRY" = 1 ]; then' 'if false; then' sc_dry 'osahas "^quit|"' "o ensaio fecha de verdade"
 M 28 REM 'sort -t "$TAB" -k1,1nr' 'sort -t "$TAB" -k1,1n' sc_two '[ "$(head -n 1 "$W/osa.log")" != "quit|app.zen-browser.zen" ]' "fecha o mais leve primeiro"
 M 29 REM 'l=$(nq_apps) || return 2' 'l=$(nq_apps) || return 1' sc_psdie '[ "$(jl "closed|join(\",\")")" = Zen ]' "ps que falha depois do quit vira «saiu»"
-M 30 REM 'if nq_in_list "$NQ_SKIP" "$lbid"; then' 'if false; then' sc_twice 'osan 2' "reergunta quem recusou (o lado do MBP)"
+M 30 REM 'if nq_in_list "$skipall" "$lbid"; then' 'if false; then' sc_twice 'osan 2' "reergunta quem recusou (o lado do MBP)"
 M 31 REM 'elif [ "${PR_MODE:-}" != livre ]; then' 'elif false; then' sc_usoremoto 'osan 1' "age com a presença «uso» lida no MBP"
 M 32 REM 'if [ "${PR_PAUSED:-0}" = 1 ]; then' 'if false; then' sc_pausaremota 'osan 1' "ignora a pausa gravada no MBP no meio da rodada"
 M 33 REM ':$HOME/Applications}' '}' sc_roots 'osan 0' "as raízes padrão perdem o ~/Applications"
@@ -351,6 +360,9 @@ M 42 REM 'mb=$((rss / 1024))' 'mb=$((rss / 1000))' sc_two '[ "$(jl freed_mb)" !=
 M 43 REM 'sleep 1; i=$((i + 1))' 'return 1' sc_slow '[ "$(jl "closed|length")" = 0 ]' "não espera o app terminar de sair"
 M 44 REM "-e 'if application id bid is running then'" "-e 'if true then'" sc_gone 'osahas "^launched"' "o evento LANÇA o app que já tinha saído"
 M 45 SUT 'find "$STATE" -type f -mtime +3 -delete 2>/dev/null' 'true' sc_faxina '[ -e "$STATE/refused.1" ]' "a memória de recusas nunca é faxinada"
+M 46 SUT '|| [ -n "$(find "$LOCK" -maxdepth 0 -mmin +15 2>/dev/null)" ]' '' sc_lockvelho '[ "$(ncheck)" = 0 ]' "lock de pid reaproveitado desliga o job para sempre"
+M 47 REM 'else nq_plist "$1" CFBundleIdentifier >/dev/null || return 2; fi' 'else :; fi' sc_flaky 'osahas com.flaky.app' "plutil que falha por E/S vira «app comum» (e fecha)"
+M 48 REM 'elif [ "${PR_MODE:-}" != livre ]; then' 'elif [ "${PR_MODE:-}" = uso ]; then' sc_libq 'osan 1' "presença ilegível (lib sem presence_eval) vira «livre»"
 
 echo "---"; echo "$((n-fails))/$n ok"
 [ $fails -eq 0 ] && echo "SELFTEST OK" || { echo "SELFTEST FALHOU ($fails)"; exit 1; }

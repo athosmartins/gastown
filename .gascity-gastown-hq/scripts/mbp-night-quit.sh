@@ -17,13 +17,16 @@
 #   3  nunca fecha: Tailscale, terminais, o Chrome de automação (o MESMO Google Chrome.app do pessoal, achado pela linha de comando: o app
 #      INTEIRO fica), nem agente de barra de menu (LSUIElement). Mais nomes/ids em .gc/mbp-night-quit.keep (um por linha, # comenta; linha fora
 #      de [A-Za-z0-9 ._+()-] recusa a lista INTEIRA e nada é tocado).
-#   4  .gc/logs/mbp-night-quit.jsonl: o que fechou, recusou e manteve (com o porquê), avail_mb antes/depois (mbp-run.sh --check: o número do Pilot).
-#   5  o corpo remoto reavalia a presença antes de CADA app e para na hora se o Athos voltou (ou pausou); prazo total MBP_NQ_TOTAL_S.
+#   4  .gc/logs/mbp-night-quit.jsonl: o que fechou, recusou e manteve (com o porquê), avail_mb antes/depois (mbp-run.sh --check: o número do Pilot;
+#      o «depois» só é lido se algo fechou, senão é null).
+#   5  o corpo remoto reavalia a presença antes de CADA app e para antes do PRÓXIMO se o Athos voltou (ou pausou); o app em curso termina em até
+#      MBP_NQ_APP_TIMEOUT_S + MBP_NQ_WAIT_S. Prazo total MBP_NQ_TOTAL_S.
 #
 # O QUE NUNCA FAZ: kill/força, pkill, tocar em app que não conseguiu classificar (ps, Info.plist, lista de manter ilegíveis = fica aberto).
 #
-# VEREDITO (última linha do stdout, e `verdict` no jsonl): OK rodou até o fim ou parou por regra (campo `stop`) · PULADO nada tentado, por
-#   evidência positiva (fora da janela não grava jsonl; MBP fora = `inalcancavel`, sem ruído) · FALHOU não deu para SABER (exit 1).
+# VEREDITO (última linha do stdout, e `verdict` no jsonl): OK rodou até o fim ou parou por regra (campo `stop`) · PULADO nada tentado, por motivo
+#   conhecido (fora da janela não grava jsonl; `inalcancavel` = o mbp-run.sh --check não trouxe preflight e saiu 98: o MBP dormindo, sem ruído) ·
+#   FALHOU não deu para SABER (exit 1).
 #
 # ENSAIO: `mbp-night-quit.sh --dry-run` lista o que fecharia e testa a permissão de Automação do macOS (1ª vez por app o macOS pode pedir
 #   consentimento) com um evento inofensivo, sem fechar nada; vale a qualquer hora e ignora janela, chaves e presença.
@@ -59,7 +62,7 @@ record() { # veredito motivo segundos -> uma linha jsonl; falha de escrita nunca
         refused:[$a[] | select(.[1]=="refused") | {app:.[3], why:.[5]}], kept:[$a[] | select(.[1]=="kept") | {app:.[3], why:.[5]}]}' \
      >> "$LOG" 2>/dev/null || say "WARN: não consegui gravar $LOG"
 }
-finish() { # veredito motivo [nolog]  — único caminho de saída
+finish() { # veredito motivo [nolog]  — todo veredito sai por aqui (log, as duas linhas finais e o exit)
   [ "${3:-}" = nolog ] || record "$1" "${2:-}" "$(( $(date +%s) - T0 ))"
   say "$1${2:+ — $2}"; say "VEREDITO: $1"
   [ "$1" != FALHOU ] || exit 1
@@ -72,6 +75,7 @@ case "${1:-}" in '') ;; --dry-run) DRY=1 ;; *) echo "uso: mbp-night-quit.sh [--d
 # ---- relógio: tudo por epoch + deslocamento do fuso (portável: nada de date -d/-v), injetável pelo selftest ----------------------------------
 NOW=$(num_or "${MBP_NQ_NOW:-}" "$(date +%s)"); TZOFF=${MBP_NQ_TZOFF:-}
 if [ -z "$TZOFF" ]; then   # `date +%z` = ±hhmm
+  # vazio/ilegível → TZOFF fica vazio e a validação abaixo dá FALHOU (nunca chuta a janela); falhou → idem
   z=$(date +%z); s=${z%"${z#?}"}; hh=${z:1:2}; mm=${z:3:2}
   case "$s$hh$mm" in [+-][0-9][0-9][0-9][0-9]) TZOFF=$(( 10#$hh * 3600 + 10#$mm * 60 )); [ "$s" = - ] && TZOFF=$(( -TZOFF )) ;; esac
 fi
@@ -87,11 +91,13 @@ if [ "$DRY" = 0 ]; then
   [ ! -e "$OFFFILE" ] || finish PULADO desligado_off
   [ -f "$OFFLOAD_ON" ] || finish PULADO offload_desligado
   [ ! -e "$PAUSEFILE" ] || finish PULADO pausado_local
-  # instância única: mkdir atômico + pid. dono vivo = PULADO; dono morto, ou lock sem pid e velho = toma; nunca se apaga o lock de um dono vivo
+  # instância única: mkdir atômico + pid. Dono vivo e lock de menos de 15 min = PULADO; dono morto, lock sem pid e velho, ou lock de mais de 15 min = toma
+  # (o order mata a rodada em 300 s: um lock órfão cujo pid foi reaproveitado por outro processo desligaria o job a noite inteira em silêncio)
   if ! mkdir "$LOCK" 2>/dev/null; then
     [ -d "$LOCK" ] || finish FALHOU "lock_nao_criado ($LOCK)"
+    # vazio/ilegível → sem pid (nunca «vivo»); falhou → idem
     o=$(cat "$LOCK/pid" 2>/dev/null); case "$o" in ''|*[!0-9]*) o="" ;; esac
-    [ -z "$o" ] || ! kill -0 "$o" 2>/dev/null || finish PULADO "outro_em_andamento (pid $o)"
+    [ -z "$o" ] || ! kill -0 "$o" 2>/dev/null || [ -n "$(find "$LOCK" -maxdepth 0 -mmin +15 2>/dev/null)" ] || finish PULADO "outro_em_andamento (pid $o)"
     [ -n "$o" ] || [ -z "$(find "$LOCK" -maxdepth 0 -mmin -1 2>/dev/null)" ] || finish PULADO outro_comecando
     rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null
     mkdir "$LOCK" 2>/dev/null || finish FALHOU "lock_nao_tomado ($LOCK)"
@@ -105,6 +111,7 @@ fi
 export MBP_HOST
 pf() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n 1; }
 if [ "$DRY" = 0 ]; then
+  # vazio (rc 98: o MBP não respondeu) → PULADO inalcancavel; falhou (outro rc sem preflight) → FALHOU; presença ilegível → PULADO (nunca «livre»)
   chk=$("$RUN" --check 2>/dev/null); crc=$?
   PRES=$(pf "$chk" presence); PWHY=$(pf "$chk" presence_why); AVAIL_B=$(pf "$chk" avail_mb)
   if ! printf '%s\n' "$chk" | grep -q '^presence='; then   # nenhum preflight veio: 98 = o MBP não respondeu (dormindo); o resto não é «fora»
@@ -117,12 +124,14 @@ fi
 # ---- a lista de manter do Athos, lida por inteiro: uma linha fora do alfabeto recusa tudo (nada é tocado) ----------------------------------
 KEEP=""
 if [ -e "$KEEPFILE" ]; then
+  # vazio → só vale a lista embutida; falhou/ilegível → FALHOU e nada é tocado; linha fora do alfabeto → FALHOU (a lista inteira)
   KEEP=$(sed -e 's/#.*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$KEEPFILE" 2>/dev/null) || finish FALHOU "lista_manter_ilegivel ($KEEPFILE)"
   bad=$(printf '%s\n' "$KEEP" | grep -v '^[A-Za-z0-9 ._+()-]*$' | head -n 1)
   [ -z "$bad" ] || finish FALHOU "lista_manter_invalida (linha: $bad)"
   KEEP=$(printf '%s\n' "$KEEP" | grep -v '^$' | tr '\n' '|')
 fi
-SKIPF="$STATE/refused.$NIGHT"; SKIP=""   # quem recusou esta noite não é reperguntado; arquivo ilegível = sem memória (reperguntar é inofensivo)
+SKIPF="$STATE/refused.$NIGHT"; SKIP=""   # quem recusou esta noite não é reperguntado
+# vazio/ausente → ninguém recusou; ilegível → idem (só se repete um pedido que o app já recusou: nada é fechado por isso)
 [ ! -r "$SKIPF" ] || SKIP=$(grep -E '^[A-Za-z0-9._-]+$' "$SKIPF" | tr '\n' '|')
 
 # ---- o corpo remoto: cabeçalho de parâmetros + biblioteca de presença + corpo --------------------------------------------------------------
