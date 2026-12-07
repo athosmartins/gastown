@@ -8333,10 +8333,22 @@ fi
 #
 # Este é o par error-vs-empty: "não achei" e "não existe" produziam o mesmo valor,
 # e o valor significava "não há trabalho".
-MARKERS_JSON=$(bd -C "$GC_CITY" list --json --all --limit 0 --include-infra \
+#
+# ga-4ol04j7 (root-class:error-vs-empty): a outra metade do par. Um `bd list` que FALHOU (i/o timeout do
+# Dolt sob carga: rc=1 em 34 s, medido 06/12 20:14-20:27 com load ~114) terminava em `|| echo "[]"`, e o
+# guard logava "Found 0 unclaimed marker(s)" / "No work. Exiting." três varreduras seguidas com 4 markers
+# gate-status:ready na fila: um P0 esperou 35+ min e nada dizia que o gate estava cego. Uma lista ilegível
+# agora encerra a varredura inerte, com aviso próprio (a saída de lista vazia logo abaixo é a mesma saída,
+# então nada mais é pulado); a próxima varredura (~2 min) lê de novo, como as outras leituras que falham
+# neste guard. O marker-fetch do despachante tem esta forma desde o ga-g8dmmyf.
+# vazio ([] lido) → segue: "Found 0" / "No work. Exiting." são verdade; falhou/ilegível (bd list rc != 0, nada impresso, lixo, envelope de erro, não é lista) → WARN "could not be read ... NOT 'no work'", exit 0, nada reclamado
+if ! MARKERS_JSON=$(bd -C "$GC_CITY" list --json --all --limit 0 --include-infra \
   -l type:quality-gate-marker \
   -l gate-status:ready \
-  2>/dev/null || echo "[]")
+  2>/dev/null) || ! jq -e 'type == "array"' <<<"$MARKERS_JSON" >/dev/null 2>&1; then
+  warn "Ready-marker list could not be read this sweep (the read failed, or its answer is not a list) — NOT 'no work': markers may be waiting; claiming nothing, the next sweep reads it again (root-class:error-vs-empty, ga-4ol04j7)."
+  exit 0
+fi
 
 COUNT=$(printf '%s\n' "$MARKERS_JSON" | jq 'length' 2>/dev/null || echo "0")
 log "Found $COUNT unclaimed marker(s)"
