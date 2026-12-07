@@ -201,10 +201,28 @@ esac
 STUB
 chmod +x "$T9/bin/gc"
 
+# Stub bd (ga-vm1phas). The script asks `bd list --assignee <session_name> ... --json`; the stub answers from
+# $STUB/work.<session_name> (a JSON array) and defaults to "[]" = "no open work". $STUB/work.fail → exit 1
+# (bd down); $STUB/work.garbage → exit 0 with unreadable output. Every call is RECORDED in $STUB/bd.calls.
+cat > "$T9/bin/bd" <<'STUB'
+#!/bin/bash
+set -u
+S="${STUB_DIR:?}"
+echo "$*" >> "$S/bd.calls"
+[ "${1:-}" = "list" ] || exit 0
+name=""; prev=""
+for a in "$@"; do [ "$prev" = "--assignee" ] && name="$a"; prev="$a"; done
+[ -f "$S/work.fail" ] && exit 1
+[ -f "$S/work.garbage" ] && { echo "Error: not json {"; exit 0; }
+if [ -n "$name" ] && [ -f "$S/work.$name" ]; then cat "$S/work.$name"; else echo "[]"; fi
+STUB
+chmod +x "$T9/bin/bd"
+
 iso_ago() { python3 -c 'import sys,datetime
 print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(seconds=int(sys.argv[1]))).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$1"; }
-# session_json <id> <state> <age_secs> [template]
-session_json() { printf '[{"id":"%s","state":"%s","created_at":"%s","template":"%s"}]' "$1" "$2" "$(iso_ago "$3")" "${4:-gate-reviewer-remote}"; }
+# session_json <id> <state> <age_secs> [template] — session_name is what `gc session list --json` carries and
+# what the engine writes into a bead's assignee (verdict bead ← "gate-reviewer-remote-mini16-gawispao9te6").
+session_json() { printf '[{"id":"%s","state":"%s","created_at":"%s","template":"%s","session_name":"%s-name"}]' "$1" "$2" "$(iso_ago "$3")" "${4:-gate-reviewer-remote}" "$1"; }
 # run_sweep <name> : fresh STUB dir per scenario; caller pre-fills $S/list.1 (+ list.2, peek_rc)
 run_sweep() {
   S="$T9/$1"; rm -rf "$S"; mkdir -p "$S"; : > "$T9/orphan.log"
@@ -243,6 +261,45 @@ echo "  scenario F: NON-REGRESSION — alive (peek ok) is never closed, whatever
 run_sweep F; session_json ga-wisp-alive asleep 900 > "$S/list.1"; echo 0 > "$S/peek_rc"
 do_sweep
 eq "F: peek exit 0 → NOT closed" "$(closed_ids)" ""
+
+# ── 9b. (ga-vm1phas) a session with an OPEN bead assigned to it is never "orphaned" ──
+# The 07/12 incident: remote reviewer ga-wisp-ao9te6 was idle-killed (state=asleep, no runtime → peek "gone")
+# and re-woken 3 s before this sweep closed it at age=1456s. Its verdict bead (ga-5bv6dfd) was still open and
+# assigned to it for the whole 24 min. State+age+peek cannot tell "idle-killed, about to be re-woken" from
+# "dead"; the open assigned bead can — the engine itself keeps such a session awake (compute_awake_set).
+echo "── 9b. (ga-vm1phas) open bead assigned to the session → never closed ──"
+echo "  scenario G: the 07/12 incident — asleep 1456s, peek gone, state unchanged, verdict bead open+assigned"
+run_sweep G; session_json ga-wisp-ao9te6 asleep 1456 > "$S/list.1"; echo 1 > "$S/peek_rc"
+printf '[{"id":"ga-5bv6dfd","status":"in_progress","assignee":"ga-wisp-ao9te6-name"}]' > "$S/work.ga-wisp-ao9te6-name"
+do_sweep
+eq "G: open assigned verdict bead → NOT closed" "$(closed_ids)" ""
+has "$S/bd.calls" 'list .*--assignee ga-wisp-ao9te6-name' "G: the sweep asked bd for the beads assigned to THIS session's name"
+
+echo "  scenario H: NON-REGRESSION — asleep 1456s, peek gone, bd answers an empty list → still closed"
+run_sweep H; session_json ga-wisp-drained asleep 1456 > "$S/list.1"; echo 1 > "$S/peek_rc"; echo '[]' > "$S/work.ga-wisp-drained-name"
+do_sweep
+eq "H: no open work + peek gone + state unchanged → a genuinely drained reviewer IS still closed" "$(closed_ids)" "ga-wisp-drained"
+
+echo "  scenario I: bd is down (cannot tell whether work is assigned) → fail-safe"
+run_sweep I; session_json ga-wisp-bddown asleep 1456 > "$S/list.1"; echo 1 > "$S/peek_rc"; : > "$S/work.fail"
+do_sweep
+eq "I: unreadable bd (exit 1) → NOT closed (unknown ≠ none)" "$(closed_ids)" ""
+
+echo "  scenario J: bd answers with unreadable output (exit 0, not JSON) → fail-safe"
+run_sweep J; session_json ga-wisp-garbage asleep 1456 > "$S/list.1"; echo 1 > "$S/peek_rc"; : > "$S/work.garbage"
+do_sweep
+eq "J: unparseable bd output → NOT closed (unknown ≠ none)" "$(closed_ids)" ""
+
+echo "  scenario K: the session list carries no session_name (cannot ask whose work it is) → fail-safe"
+run_sweep K; printf '[{"id":"ga-wisp-noname","state":"asleep","created_at":"%s","template":"gate-reviewer-remote"}]' "$(iso_ago 1456)" > "$S/list.1"; echo 1 > "$S/peek_rc"
+do_sweep
+eq "K: no session_name → NOT closed (never close on incomplete info)" "$(closed_ids)" ""
+
+echo "  scenario L: only a CLOSED bead is left assigned (bd answers [] for open statuses) → closed"
+run_sweep L; session_json ga-wisp-done asleep 1456 > "$S/list.1"; echo 1 > "$S/peek_rc"
+do_sweep
+eq "L: nothing open assigned → closed" "$(closed_ids)" "ga-wisp-done"
+has "$S/bd.calls" 'status open,in_progress,blocked,deferred' "L: the query names the open statuses explicitly (does not lean on bd's default filter)"
 
 echo "── 10. drift-guard: the ga-2hd02v.1.23 wiring is still in the script under test ──"
 has "$SCRIPT" 'GATE_REVIEWER_ORPHAN_CLEAR_START_PENDING_MIN_AGE_SECS:-1500' "start-pending floor is configurable and defaults to 1500s (>> the 2-10 min wake queue)"
