@@ -7,7 +7,7 @@
 #
 # CASOS: a casca fixa a identidade do 16 (alias -mini16-1..3, template, log, modo pilot SEM gc.routed_to) mesmo com WA_NODE_* no ambiente, inclusive o ORÁCULO · o oráculo manda (freio do provider/sem vaga/ilegível/ausente
 #   = nada escrito) · até 3 slots (padrão 3; MINI16_NODE_SLOTS=1..3 baixa; qualquer outro valor definido = 1), slot só do 16 · só bead wa-* · despachante ausente = 11 · release só solta bead de alias do 16 · ponta a
-#   ponta com o oráculo e o classificador REAIS · o teto 3 é o mesmo no agente do wa-worker, no do dog e no padrão e no último valor aceito da casca. (A mesma conta nos padrões de alias do Pilot entra com o gancho do Pilot, na fatia ga-svly3kb.2.2.2.4: o arquivo dele ainda não existe aqui.)
+#   ponta com o oráculo e o classificador REAIS · o teto 3 é o mesmo no agente, na casca e nos padrões de alias do Pilot.
 # CONTROLE NEGATIVO: cada mutante troca UMA linha da casca numa cópia e o caso designado tem de reprovar; mutante que sobrevive reprova esta bateria.
 # COMO RODAR: bash scripts/mini16-node-dispatch.selftest.sh   (macOS /bin/bash 3.2 e Linux; precisa de jq e python3)
 set -u
@@ -227,16 +227,19 @@ fresh; cap "$CAP_NODE9" 0; live_m16 1
 MINI16_NODE_SLOTS=1 d apply wa-t1; expect_rc "1 sessão ativa com MINI16_NODE_SLOTS=1 -> 12 sem escrita" 12 w0
 fresh; echo '{"ok":true,"sessions":[{"template":"wa-worker-remote-mini16","state":"asleep","closed":false,"alias":"wa-worker-remote-mini16-1"}]}' > "$SESS"
 d apply wa-t1; expect_rc "sessão do wa-worker-remote-mini16 DORMINDO não segura o slot (o Pilot a acorda) -> 0" 0
-# ---- o teto 3 mora no agente, no padrão e no último valor aceito da casca (e no agente do dog), e tem de ser o MESMO número. Um deles diferente deixa bead dona de um alias que ninguém serve: o Pilot recusa abrir a
+# ---- o teto 3 mora no agente, no padrão e no último valor aceito da casca e nos padrões de alias do Pilot, e tem de ser o MESMO número. Um deles diferente deixa bead dona de um alias que ninguém serve: o Pilot recusa abrir a
 # sessão e a bead fica segura como "já é do nó". vazio (arquivo ou padrão que não achei) → o número fica vazio e o caso REPROVA; nunca "igual" por falta de leitura.
-AGENT_TOML="$HERE/../agents/wa-worker-remote-mini16/agent.toml"; DOG_TOML="$HERE/../agents/dog-remote-mini16/agent.toml"
+AGENT_TOML="$HERE/../agents/wa-worker-remote-mini16/agent.toml"; DOG_TOML="$HERE/../agents/dog-remote-mini16/agent.toml"; PILOT_SH="$HERE/../packs/town-deltas/assets/pilot-dispatcher.sh"
 t_agent=$(sed -n 's/^max_active_sessions *= *\([0-9][0-9]*\).*/\1/p' "$AGENT_TOML" 2>/dev/null | head -n 1)
 t_dog=$(sed -n 's/^max_active_sessions *= *\([0-9][0-9]*\).*/\1/p' "$DOG_TOML" 2>/dev/null | head -n 1)
 t_default=$(sed -n 's/^SLOTS=\([0-9][0-9]*\)$/\1/p' "$REAL" 2>/dev/null | head -n 1)
 t_upto=$(sed -n 's/.*case "\$MINI16_NODE_SLOTS" in \([0-9|]*\)) SLOTS=.*/\1/p' "$REAL" 2>/dev/null | tr '|' '\n' | sort -n | tail -n 1)
+t_pilot=$(grep -o 'wa-worker-remote-mini16-\[1-[0-9]\]' "$PILOT_SH" 2>/dev/null | sed 's/.*\[1-\([0-9]\)\]/\1/' | sort -u | tr '\n' ' ')
+t_pilot_n=$(grep -o 'wa-worker-remote-mini16-\[1-[0-9]\]' "$PILOT_SH" 2>/dev/null | wc -l | tr -d ' ')
 case "$t_agent" in ''|*[!0-9]*) bad "teto do agente ilegível em $AGENT_TOML ('$t_agent')" ;; *)
   [ "$t_default" = "$t_agent" ] && ok "o padrão de SLOTS da casca ($t_default) é o max_active_sessions do agente ($t_agent)" || bad "padrão de SLOTS da casca '$t_default' ≠ max_active_sessions do agente '$t_agent'"
   [ "$t_upto" = "$t_agent" ] && ok "o último valor que MINI16_NODE_SLOTS aceita ($t_upto) é o teto do agente ($t_agent)" || bad "MINI16_NODE_SLOTS aceita até '$t_upto' ≠ teto do agente '$t_agent'"
+  [ "$t_pilot" = "$t_agent " ] && [ "${t_pilot_n:-0}" -ge 2 ] && ok "os padrões de alias do Pilot (abrir e desfazer: $t_pilot_n) vão até -mini16-$t_agent, o teto do agente" || bad "padrões de alias do Pilot: '$t_pilot' ($t_pilot_n) ≠ -mini16-$t_agent"
   [ "$t_dog" = "$t_agent" ] && ok "o teto do dog-remote-mini16 ($t_dog) é o do wa-worker-remote-mini16 ($t_agent): os dois são limitados pelo cap do host (3), que o oráculo lê" || bad "teto do dog '$t_dog' ≠ teto do wa-worker '$t_agent'"
 ;; esac
 

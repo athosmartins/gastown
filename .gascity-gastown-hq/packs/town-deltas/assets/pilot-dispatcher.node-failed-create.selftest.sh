@@ -37,7 +37,7 @@ eq() { if [ "$2" = "$3" ]; then ok "$1"; else fail "$1 — obtido '$2', esperado
 [ -f "$DISPATCHER" ] || { echo "FATAL: $DISPATCHER não existe" >&2; exit 2; }
 fn_of() { awk -v n="$1" '$0 ~ "^"n"\\(\\)"{f=1} f{print} f&&/^}$/{exit}' "$DISPATCHER"; }
 FNS=""
-for _f in _pilot_node_failed_create_pass _pilot_node_failed_create_one _pilot_mbp_cooling _pilot_mbp_cool_set _pilot_node_remote_rollback _pilot_bead_home_store; do
+for _f in _pilot_node_failed_create_pass _pilot_node_failed_create_one _pilot_mbp_cooling _pilot_mbp_cool_set _pilot_mini16_cooling _pilot_mini16_cool_set _pilot_node_remote_rollback _pilot_bead_home_store; do
   _b="$(fn_of "$_f")"
   [ -n "$_b" ] || { echo "FATAL: $_f() não está em $DISPATCHER" >&2; exit 2; }
   FNS="$FNS"$'\n'"$_b"
@@ -51,7 +51,7 @@ WA_ST="$(cd "$T/wa_store" && pwd -P)"
 PS_ST="$(cd "$T/ps_store" && pwd -P)"
 CITY="$T/city"
 export FAKE_DIR="$T/beads" FAKE_OVER="$T/over" FAKE_BD_LOG="$T/bdcalls" FAKE_GC_LOG="$T/gccalls" FAKE_COMMENTS="$T/comments" FAKE_RACE="$T/race"
-COOL="$T/cool"
+COOL="$T/cool"; COOL16="$T/cool16"
 
 # bd falso COM ESTADO (um arquivo por bead em $FAKE_DIR): show <id> --json (rc 1 se a bead não existe; $FAKE_OVER/<id> troca a saída e <id>.rc o rc), list --status in_progress --has-metadata-key K --json --limit 0
 # ($FAKE_OVER/__list__ e __list__.rc), update <id> [--if-assignee A] [--assignee X] [--status S] [--set-metadata K=V] [--unset-metadata K]... -q (rc 13 se o dono não é o esperado; FAKE_BD_UPDATE_MODE=noop sai 0 e não
@@ -142,13 +142,13 @@ mkfail() { mksess "$1" failed-create "" "" closed "${2-lease expired and no live
 mkactive() { mksess "$1" awake 2026-11-25T22:03:16Z 2026-11-25T22:03:07Z open ""; }
 
 reset() {
-  rm -f "$FAKE_DIR"/*.json "$FAKE_OVER"/* "$FAKE_RACE" "$COOL" "$COOL".* 2>/dev/null || true
+  rm -f "$FAKE_DIR"/*.json "$FAKE_OVER"/* "$FAKE_RACE" "$COOL" "$COOL".* "$COOL16" "$COOL16".* 2>/dev/null || true
   : > "$FAKE_BD_LOG"; : > "$FAKE_GC_LOG"; : > "$FAKE_COMMENTS"; : > "$T/err"
-  unset FAKE_BD_UPDATE_MODE FAKE_COMMENT_RC FAKE_BD_SLEEP PILOT_NODE_FAILED_CREATE DRY_RUN PILOT_NODE_FC_MAX PILOT_NODE_FC_BUDGET_SECS PILOT_NODE_SESSION_KEY PILOT_MBP_COOL_SECS
+  unset FAKE_BD_UPDATE_MODE FAKE_COMMENT_RC FAKE_BD_SLEEP PILOT_NODE_FAILED_CREATE DRY_RUN PILOT_NODE_FC_MAX PILOT_NODE_FC_BUDGET_SECS PILOT_NODE_SESSION_KEY PILOT_MBP_COOL_SECS PILOT_MINI16_COOL_SECS
 }
 # H <função> <args…> — roda a função REAL (extraída) num shell novo, com os falsos no PATH; imprime só "rc=N".
 H() {
-  GC_CITY="$CITY" PILOT_MBP_COOL_FILE="$COOL" \
+  GC_CITY="$CITY" PILOT_MBP_COOL_FILE="$COOL" PILOT_MINI16_COOL_FILE="$COOL16" \
     bash -c "$PRELUDE"$'\n'"$FNS"$'\n''"$@"; echo "rc=$?"' _ "$@" 2>>"$T/err" | tail -1
 }
 P() { H _pilot_node_failed_create_pass; }
@@ -159,6 +159,7 @@ ngc()  { wc -l < "$FAKE_GC_LOG" | tr -d ' '; }
 ncom() { wc -l < "$FAKE_COMMENTS" | tr -d ' '; }
 errhas() { grep -qF -- "$1" "$T/err"; }
 cooled() { [ -s "$COOL" ] && echo cool || echo -; }
+cooled16() { [ -s "$COOL16" ] && echo cool || echo -; }
 FREE="open,-,-,-"
 nowts() { date +%s; }
 
@@ -396,6 +397,25 @@ r=$(P); eq "um failed-create não atrapalha a vizinha ativa na mesma varredura" 
 reset; mkbead wa-lll6 in_progress $NODE_MBP $NODE_MBP ga-s1; mkfail ga-s1; P >/dev/null; : > "$FAKE_BD_LOG"; : > "$FAKE_COMMENTS"; r=$(P)
 eq "2ª varredura depois de solta: a bead não tem mais a chave — nada lido, nada escrito (idempotente)" "$r $(nupd) $(ncom) $(grep -c '|show|' "$FAKE_BD_LOG")" "rc=0 0 0 0"
 
+echo; echo "=== D2. o alias do mini 16 (ga-svly3kb.2.2.2): solta como o do MBP e esfria a rota DELE ==="
+NODE_M16=wa-worker-remote-mini16-1
+reset; mkbead wa-mmm1 in_progress $NODE_M16 $NODE_M16 ga-m1; mkfail ga-m1
+r=$(P); eq "alias do 16 (wa-worker-remote-mini16-1), failed-create: solta a bead (o mesmo desfazer)" "$r $(stt wa-mmm1)" "rc=0 $FREE"
+eq "...e a rota do 16 esfria, a do MBP NÃO" "$(cooled16) $(cooled)" "cool -"
+errhas "rota do 16 esfriada por 1800s" && ok "o log diz o prazo padrão (1800 s)" || fail "log do resfriamento: $(cat "$T/err")"
+reset; mkbead wa-mmm2 in_progress $NODE_MBP $NODE_MBP ga-m2; mkfail ga-m2
+r=$(P); eq "alias do MBP, failed-create: esfria a rota do MBP e a do 16 NÃO" "$(cooled) $(cooled16)" "cool -"
+reset; mkbead wa-mmm3 in_progress $NODE_HZ $NODE_HZ ga-m3; mkfail ga-m3
+r=$(P); eq "alias do Hetzner, failed-create: solta, e NENHUMA rota esfria" "$(stt wa-mmm3) $(cooled) $(cooled16)" "$FREE - -"
+reset; mkbead wa-mmm4 in_progress $NODE_M16 $NODE_M16 ga-m4; mkactive ga-m4
+r=$(P); eq "alias do 16 com sessão ATIVA: nada escrito e a rota não esfria" "$r $(nupd) $(cooled16)" "rc=0 0 -"
+reset; mkbead wa-mmm5 in_progress $NODE_M16 $NODE_M16 ga-m5; mkfail ga-m5
+r=$(PILOT_MINI16_COOL_SECS=0 P); eq "PILOT_MINI16_COOL_SECS=0 desliga o resfriamento do 16 (a bead ainda é solta)" "$(stt wa-mmm5) $(cooled16)" "$FREE -"
+reset; mkbead wa-mmm6 in_progress $NODE_M16 $NODE_M16 ga-m6; mkfail ga-m6
+r=$(PILOT_MINI16_COOL_SECS=abc P); v=$(cat "$COOL16" 2>/dev/null); now=$(date +%s); [ -n "$v" ] && [ "$v" -ge $((now + 1700)) ] && [ "$v" -le $((now + 1900)) ] && ok "PILOT_MINI16_COOL_SECS ilegível volta ao padrão de 1800 s (nunca ao valor digitado)" || fail "cool com valor ilegível: '$v'"
+reset; mkbead wa-mmm7 in_progress $NODE_M16 $NODE_M16 ga-m7; mkfail ga-m7
+r=$(DRY_RUN=1 P); eq "DRY_RUN: não solta e NÃO esfria a rota do 16" "$(stt wa-mmm7) $(cooled16)" "in_progress,$NODE_M16,$NODE_M16,ga-m7 -"
+
 echo; echo "=== E. o resfriamento da rota do MBP ==="
 cool() { H _pilot_mbp_cooling; }
 reset; r=$(cool); eq "arquivo ausente: a rota NÃO está esfriando (1), sem aviso" "$r" "rc=1"; [ ! -s "$T/err" ] && ok "...e sem aviso nenhum" || fail "aviso à toa: $(cat "$T/err")"
@@ -560,6 +580,8 @@ mut sem-comentario            $ON 'timeout 15 bd -C "$_fo_store" comments add' '
 mut sem-warn-failed-create    $ON 'NÃO nasceu: failed-create' 'nasceu: ok'
 mut sem-motivo-no-warn        $ON '— motivo: ${_fo_why:-a bead da sessão não diz}"' '"'
 mut esfria-hetzner            $ON 'wa-worker-remote-mbp-*)' '*)'
+mut esfria-16-no-hetzner      $ON 'wa-worker-remote-mini16-*)' '*)'
+mut esfria-16-nunca           $ON 'wa-worker-remote-mini16-*)' 'wa-worker-remote-mini16-NUNCA-*)'
 mut esfria-so-se-solta        $ON '  case "$_fo_alias" in
     wa-worker-remote-mbp-*)' '  case "$_fo_alias$_FC_RESULT" in
     wa-worker-remote-mbp-*released)'
@@ -568,7 +590,7 @@ mut cool-secs-ruim            $ON '_fo_cool="${PILOT_MBP_COOL_SECS:-1800}"; case
 mut pass-sem-modo-off         $PA '[ "$_fp_mode" != off ] || return 0' ':'
 mut pass-modo-ruim-escreve    $PA '*) warn "ga-dzexg3i.1: PILOT_NODE_FAILED_CREATE='"'"'$_fp_mode'"'"' não é on|warn|off — uso warn (só avisa, não escreve)"; _fp_mode=warn ;;' '*) _fp_mode=on ;;'
 mut pass-lista-ilegivel       $PA 'if ! printf '"'"'%s'"'"' "$_fp_lj" | jq -e '"'"'type == "array"'"'"' >/dev/null 2>&1; then _fp_unk=$((_fp_unk + 1)); continue; fi' ':'
-mut pass-sem-regex-alias      $PA '| select($a | test("^(wa|ps)-worker-remote(-mbp)?-[0-9]+$"))' ''
+mut pass-sem-regex-alias      $PA '| select($a | test("^(wa|ps)-worker-remote(-mbp|-mini16)?-[0-9]+$"))' ''
 mut pass-sem-marca-igual-dono $PA '| select($mk == $a)' ''
 mut pass-sem-forma-sessao     $PA '| select(($s | type) == "string" and ($s | test("^[A-Za-z0-9][A-Za-z0-9._-]*$")))' ''
 mut pass-sem-teto             $PA '[ $((_fp_rel + _fp_seen + _fp_held)) -ge "$_fp_max" ] || ' 'false || '

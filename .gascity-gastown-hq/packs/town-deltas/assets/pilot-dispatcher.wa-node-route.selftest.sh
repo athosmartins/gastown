@@ -358,7 +358,7 @@ open(p, "w", encoding="utf-8").write(s)
   mutate sem-filtro-alvo  's = s.replace("  [ \"$_tgt\" = \"wa-worker\" ] || return 1\n", "", 1)'
   mutate sem-filtro-id    's = s.replace("  case \"$_id\" in wa-*) ;; *) return 1 ;; esac\n", "", 1)'
   mutate label-vira-any   's = s.replace("  [ \"$_mode\" = label ] && _basis=label\n", "", 1)'
-  mutate dry-escreve      's = s.replace(" --basis \"$_basis\" --dry-run", " --basis \"$_basis\"", 1)'
+  mutate dry-escreve      's = s.replace("wa-node-dispatch.sh\" apply \"$_id\" --store \"$_store\" --basis \"$_basis\" --dry-run", "wa-node-dispatch.sh\" apply \"$_id\" --store \"$_store\" --basis \"$_basis\"", 1)'
   mutate dry-devolve-0    's = s.replace("nothing written)\"; fi\n    return 1\n  fi\n  case", "nothing written)\"; fi\n    return 0\n  fi\n  case", 1)'
   mutate would-route-sempre 's = s.replace("if [ \"$_rc\" = 0 ]; then log \"  ga-2hd02v.1.10: WOULD route", "if true; then log \"  ga-2hd02v.1.10: WOULD route", 1)'
   # a leitura da bead ANTES do script (gate-fix 1, ga-9636op): cada peça dela tem de ser necessária

@@ -2177,6 +2177,54 @@ _pilot_mbp_cool_set() {
   return 1
 }
 
+# ── ga-svly3kb.2.2.2: o resfriamento da rota do mini 16 (irmão do do MBP, mais curto) ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+# Mesma ideia do MBP: a vigia viu uma sessão do 16 (wa-worker-remote-mini16-N) morrer ao nascer e grava em PILOT_MINI16_COOL_FILE (padrão $GC_CITY/.gc/state/pilot-mini16-cool-until) até quando (segundos-epoch); enquanto
+# vale, o gancho do 16 (_pilot_mini16_node_try) pula o 16 e a cadeia segue para o Hetzner (a escolha do dog, na fatia 4/4, passa a respeitar o mesmo resfriamento). NUNCA fecha sessão nem solta bead: só segura a PRÓXIMA ida ao 16.
+# _pilot_mini16_cooling — exit 0 iff o 16 está em RESFRIAMENTO. vazio (arquivo ausente: a rota nunca esfriou) → 1, segue como sempre; falhou/ilegível (o arquivo existe e não abre, está vazio ou não tem um inteiro de até 12 dígitos,
+# ou a pasta não deixa consultar) → 0 COM aviso (uma vez por varredura): sem saber, o 16 fica FORA, o inerte de uma rota que escreve em bead; o aviso diz qual arquivo apagar.
+_pilot_mini16_cooling() {
+  local _c_file _c_until="" _c_now=0
+  _c_file="${PILOT_MINI16_COOL_FILE:-${GC_CITY:-/nonexistent}/.gc/state/pilot-mini16-cool-until}"
+  if [ ! -e "$_c_file" ]; then
+    if [ -d "${_c_file%/*}" ] && [ ! -x "${_c_file%/*}" ]; then
+      if [ "${_PM16C_WARNED:-0}" != 1 ]; then _PM16C_WARNED=1; warn "ga-svly3kb.2.2.2: não consigo consultar $_c_file (a pasta não deixa) — não sei se a rota do 16 está esfriando; o 16 fica FORA até a pasta voltar a ser legível"; fi
+      return 0
+    fi
+    return 1
+  fi
+  { IFS= read -r _c_until < "$_c_file"; } 2>/dev/null || [ -n "$_c_until" ] || _c_until=""
+  case "$_c_until" in
+    ''|*[!0-9]*) _c_until="" ;;
+    *) if [ "${#_c_until}" -gt 12 ]; then _c_until=""; fi ;;
+  esac
+  if [ -z "$_c_until" ]; then
+    if [ "${_PM16C_WARNED:-0}" != 1 ]; then _PM16C_WARNED=1; warn "ga-svly3kb.2.2.2: $_c_file existe e não tem um inteiro legível — não sei se a rota do 16 está esfriando; o 16 fica FORA até apagar esse arquivo"; fi
+    return 0
+  fi
+  _c_now=$(date +%s 2>/dev/null) || return 0
+  [ "$((10#$_c_until))" -gt "$_c_now" ]
+}
+
+# _pilot_mini16_cool_set <segundos> — grava (tmp + mv) o fim do resfriamento = agora + <segundos>, e NUNCA encurta um que já vale mais. 0 gravou (ou nada a gravar: 0 s desliga), 1 não gravou.
+# vazio (sem argumento) → 1; falhou/ilegível (argumento que não é inteiro, date, mkdir ou escrita que falham) → 1 com aviso: o 16 NÃO esfria e a próxima sessão morta ao nascer tenta de novo (o aviso da vigia já saiu).
+_pilot_mini16_cool_set() {
+  local _s="${1:-}" _file _now=0 _until=0 _cur="" _tmp
+  case "$_s" in ''|*[!0-9]*) return 1 ;; esac
+  [ "${#_s}" -le 9 ] || return 1
+  [ "$((10#$_s))" -gt 0 ] || return 0
+  _file="${PILOT_MINI16_COOL_FILE:-${GC_CITY:-/nonexistent}/.gc/state/pilot-mini16-cool-until}"
+  _now=$(date +%s 2>/dev/null) || { warn "ga-svly3kb.2.2.2: date falhou — a rota do 16 NÃO foi esfriada"; return 1; }
+  _until=$((_now + 10#$_s))
+  if [ -e "$_file" ]; then { IFS= read -r _cur < "$_file"; } 2>/dev/null || true; fi
+  case "$_cur" in ''|*[!0-9]*) ;; *) if [ "${#_cur}" -le 12 ] && [ "$((10#$_cur))" -ge "$_until" ]; then return 0; fi ;; esac
+  mkdir -p "$(dirname "$_file")" 2>/dev/null || { warn "ga-svly3kb.2.2.2: não consegui criar a pasta de $_file — a rota do 16 NÃO foi esfriada"; return 1; }
+  _tmp="$_file.$$"
+  if printf '%s\n' "$_until" > "$_tmp" 2>/dev/null && mv -f "$_tmp" "$_file" 2>/dev/null; then return 0; fi
+  rm -f "$_tmp" 2>/dev/null || true
+  warn "ga-svly3kb.2.2.2: não consegui gravar $_file — a rota do 16 NÃO foi esfriada"
+  return 1
+}
+
 # _pilot_node_failed_create_one <id> <loja> <alias> <sid> <modo on|warn> — uma bead do nó com sessão guardada. Deixa em _FC_RESULT: alive (sessão viva ou que andou: nada feito) · unknown (bead da sessão ou do nó que não leu: nada feito) ·
 # stale (a bead do nó mudou desde a lista: dono, marca, status ou id da sessão diferentes: nada feito) · seen (failed-create visto, modo warn ou DRY_RUN: só avisou) · released (failed-create visto, bead solta e CONFIRMADA) · held (failed-create
 # visto e o desfazer NÃO se confirmou: a bead pode ainda estar com o alias, o aviso já saiu). Sempre devolve 0.
@@ -2221,6 +2269,11 @@ _pilot_node_failed_create_one() {
       _fo_cool="${PILOT_MBP_COOL_SECS:-1800}"; case "$_fo_cool" in ''|*[!0-9]*) _fo_cool=1800 ;; esac
       if [ "$_fo_cool" -eq 0 ]; then log "  ga-dzexg3i.1: rota do MBP NÃO esfriou (PILOT_MBP_COOL_SECS=0 desliga o resfriamento; alias $_fo_alias perdeu a sessão $_fo_sid ao nascer)"
       elif _pilot_mbp_cool_set "$_fo_cool"; then log "  ga-dzexg3i.1: rota do MBP esfriada por ${_fo_cool}s (alias $_fo_alias perdeu a sessão $_fo_sid ao nascer)"; fi ;;
+    wa-worker-remote-mini16-*)
+      # ga-svly3kb.2.2.2: o 16 que perdeu uma sessão ao nascer esfria como o MBP (PILOT_MINI16_COOL_SECS, padrão 1800; 0 desliga): a próxima bead não vai ao mesmo nó, e a cadeia segue para o Hetzner.
+      _fo_cool="${PILOT_MINI16_COOL_SECS:-1800}"; case "$_fo_cool" in ''|*[!0-9]*) _fo_cool=1800 ;; esac
+      if [ "$_fo_cool" -eq 0 ]; then log "  ga-svly3kb.2.2.2: rota do 16 NÃO esfriou (PILOT_MINI16_COOL_SECS=0 desliga o resfriamento; alias $_fo_alias perdeu a sessão $_fo_sid ao nascer)"
+      elif _pilot_mini16_cool_set "$_fo_cool"; then log "  ga-svly3kb.2.2.2: rota do 16 esfriada por ${_fo_cool}s (alias $_fo_alias perdeu a sessão $_fo_sid ao nascer)"; fi ;;
   esac
   return 0
 }
@@ -2254,7 +2307,7 @@ _pilot_node_failed_create_pass() {
     if ! printf '%s' "$_fp_lj" | jq -e 'type == "array"' >/dev/null 2>&1; then _fp_unk=$((_fp_unk + 1)); continue; fi
     _fp_rows=$(printf '%s' "$_fp_lj" | jq -r --arg k "$_fp_sk" '
         .[] | select(type == "object") | (.assignee // "") as $a | (.metadata["pilot.wa_node_alias"] // "") as $mk | (.metadata[$k] // "") as $s | (.id // "") as $id
-        | select($a | test("^(wa|ps)-worker-remote(-mbp)?-[0-9]+$")) | select($mk == $a) | select(($s | type) == "string" and ($s | test("^[A-Za-z0-9][A-Za-z0-9._-]*$"))) | select($id | test("^[A-Za-z0-9][A-Za-z0-9._-]*$"))
+        | select($a | test("^(wa|ps)-worker-remote(-mbp|-mini16)?-[0-9]+$")) | select($mk == $a) | select(($s | type) == "string" and ($s | test("^[A-Za-z0-9][A-Za-z0-9._-]*$"))) | select($id | test("^[A-Za-z0-9][A-Za-z0-9._-]*$"))
         | [$id, $a, $s] | join("\u001f")' 2>/dev/null) || { _fp_unk=$((_fp_unk + 1)); continue; }
     while IFS=$'\037' read -r _fp_id _fp_al _fp_sid; do
       [ -n "$_fp_id" ] || continue
@@ -14025,6 +14078,17 @@ _pilot_node_only_wa_pre() {
   _PNW_PROBES=$((_PNW_PROBES + 1))
   # modo e N de slots iguais aos do apply de verdade (ga-2hd02v.3): vazio → o script assume pool e 1 slot; ilegível → o script cai no mesmo pool/1 (a sonda nunca acha vaga que o apply não acharia)
   WA_NODE_SPAWN="${PILOT_WA_NODE_SPAWN:-}" WA_NODE_SLOTS="${PILOT_WA_NODE_SLOTS:-}" timeout "${PILOT_WA_NODE_TIMEOUT:-90}" "$_dir/wa-node-dispatch.sh" apply "$_id" --dry-run --basis "$_basis" >/dev/null 2>&1 || _rc=$?
+  # ga-svly3kb.2.2.2: o Hetzner não levaria (cheio, ou a bead não é dele); com a bandeira do 16 ligada a MESMA candidata ainda vale a claim se o 16 a levaria. Esta sonda só responde «algum nó levaria?»: quem escolhe é o gancho
+  # (_pilot_wa_node_decide), que pergunta ao 16 ANTES do Hetzner; perguntar ao Hetzner primeiro aqui só poupa a chamada ao 16 quando o Hetzner já diz sim. A passada só roda com o mini 64 pausado.
+  # vazio (bandeira off) → o rc do Hetzner fica, em silêncio; falhou/ilegível (bandeira que não lê, script ausente, sonda que não sai 0) → o rc do Hetzner (ou o da sonda do 16) fica, o inerte: o dry-run do 16 é a mesma
+  # conferência do apply (classifica, oráculo, slots) e não escreve.
+  if [ "$_rc" != 0 ] && { [ -e "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ] || [ -L "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ]; } && _pilot_mini16_flag_on; then
+    _dir="${PILOT_MINI16_NODE_SCRIPTS:-$GC_CITY/scripts}"
+    if [ -x "$_dir/mini16-node-dispatch.sh" ]; then
+      _rc=0
+      timeout "${PILOT_MINI16_NODE_TIMEOUT:-90}" "$_dir/mini16-node-dispatch.sh" apply "$_id" --basis "$_basis" --dry-run >/dev/null 2>&1 || _rc=$?
+    fi
+  fi
   [ "$_rc" = 0 ]
 }
 
@@ -14672,6 +14736,18 @@ _pilot_wa_node_decide() {
       return 1
     fi
   fi
+  # ga-svly3kb.2.2.2: o mini 16 PRIMEIRO (cadeia 16 → Hetzner → mini 64), só com a bandeira $GC_CITY/.gc/pilot-remote-mini16.on (nasce AUSENTE) e fora do shadow. A bead já foi lida acima (livre, sem veto, sem reserva): o 16 usa a MESMA
+  # leitura e o mesmo classificador. rc 0 = a bead é do 16 e a sessão está aberta (este decide devolve 0, sem tocar no Hetzner) · 1 = nada escrito: segue para o Hetzner logo abaixo · 2 = escrita incerta: segura, sem Hetzner por cima.
+  # A guarda de existência é inline (-e ou link) para o caminho de quem NÃO ligou a bandeira não chamar nada novo; com o arquivo ou o link presentes a função decide os três estados (on | off | ilegível). Uma pasta .gc sem acesso lê como
+  # off AQUI (nem o `-e` consegue olhar): sem essa pasta o Pilot inteiro já não escreve log nem estado, e o aviso de bandeira ilegível é do arquivo que existe e não se lê, do link quebrado e do caminho que não se monta.
+  if [ "$_mode" != shadow ] && { [ -e "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ] || [ -L "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ]; }; then
+    _PM16_RC=0
+    if [ "$_mode" = label ]; then _pilot_mini16_node_try "$_id" "$_store" label || _PM16_RC=$?; else _pilot_mini16_node_try "$_id" "$_store" any || _PM16_RC=$?; fi
+    case "$_PM16_RC" in
+      0) return 0 ;;
+      2) _pilot_node_reserve_set "$_bj" "$_id" "mini16 apply rc=${_PM16_APPLY_RC:-?} (resultado incerto)" 2; return 2 ;;
+    esac
+  fi
   _dir="${PILOT_WA_NODE_SCRIPTS:-$GC_CITY/scripts}"
   if [ ! -x "$_dir/wa-node-dispatch.sh" ]; then
     warn "wa-node: $_dir/wa-node-dispatch.sh não está executável — $_id segue no mini"
@@ -15217,6 +15293,128 @@ _pilot_mbp_node_settle() {
   case "$_PWR_ALIAS" in wa-worker-remote-mbp-[1-4]) ;; *) return 0 ;; esac
   if [ "$_PWR_STATUS" != in_progress ] || [ "$_PWR_MARK" != "$_PWR_ALIAS" ]; then return 0; fi
   warn "mbp-node: $_ms_id ficou com o alias $_PWR_ALIAS depois de um apply incerto e sem sessão — desfaço (a próxima varredura tenta de novo)"
+  _pilot_node_remote_rollback "$_PWR_ALIAS" "$_ms_id" "$_ms_store" 0 pilot.wa_node_alias || true
+  return 0
+}
+
+# ── ga-svly3kb.2.2.2: o mini 16 PRIMEIRO — a bead WA vai ao 16 antes do Hetzner (o dog entra na fatia 4/4). PADRÃO: DESLIGADO ─────────────────────────────────────────────────────────────────────────────────────────
+# A cadeia é 16 → Hetzner → mini 64. A bandeira é um ARQUIVO, $GC_CITY/.gc/pilot-remote-mini16.on (PILOT_MINI16_FLAG_FILE troca o caminho): ausente = ninguém ligou, e nada é perguntado ao 16 (nem o oráculo, nem o despachante);
+# quem a liga é o Mayor, depois da prova ao vivo (ga-m7swpln). O 16 é um host por NOME de sessão (`-remote-mini16-`), então há um template por papel: wa-worker-remote-mini16 (esta fatia) e dog-remote-mini16 (fatia 4/4).
+#   WA   _pilot_mini16_node_try roda DENTRO de _pilot_wa_node_decide (depois da leitura de três estados, do veto e da reserva, antes do despachante do Hetzner): scripts/mini16-node-dispatch.sh apply (a MESMA casca do
+#        wa-node-dispatch.sh: classifica, consulta o oráculo mini16-node-capacity.py e escreve dono + marca pilot.wa_node_alias). rc 0 → a sessão do alias é aberta aqui e a bead é do 16 (o decide devolve 0);
+#        10/11/12/14 e o resto → NADA escrito, o decide segue para o Hetzner; rc incerto (13, prazo, sinal) → desfaz o que tem a cara do apply e o decide devolve 2 (segura).
+# Três estados, nunca dois: a bandeira ausente (off) é silêncio; a que não se lê (unreadable) deixa o 16 FORA e AVISA; o oráculo que não soube dizer (prazo, JSON ruim, contradição) é «não sei» e a cadeia segue para o Hetzner, nunca «tem vaga».
+# PILOT_MINI16_NODE_SCRIPTS (padrão $GC_CITY/scripts) · PILOT_MINI16_NODE_TIMEOUT (90) · PILOT_MINI16_COOL_SECS (1800, resfriamento depois de um failed-create).
+_PM16_APPLY_RC=""       # o rc do `apply` da última _pilot_mini16_node_try (vazio = não chegou ao apply de verdade)
+_PM16_FLAG_WARNED=0     # o aviso de bandeira ilegível sai uma vez por varredura
+
+# _pilot_mini16_flag_state — imprime on | off | unreadable (sempre devolve 0).
+#   arquivo existe e se lê → on · arquivo não existe numa pasta que se lê → off (vazio É a resposta: ninguém ligou) · a pasta não se enxerga, o caminho não se monta (GC_CITY vazio), o arquivo existe e não se lê, ou link quebrado → unreadable
+_pilot_mini16_flag_state() {
+  local _f="${PILOT_MINI16_FLAG_FILE:-}" _d=""
+  if [ -z "$_f" ]; then
+    [ -n "${GC_CITY:-}" ] || { printf 'unreadable'; return 0; }
+    _f="${GC_CITY}/.gc/pilot-remote-mini16.on"
+  fi
+  _d="${_f%/*}"
+  if [ -z "$_d" ] || [ ! -d "$_d" ] || [ ! -x "$_d" ]; then printf 'unreadable'; return 0; fi
+  if [ -L "$_f" ] && [ ! -e "$_f" ]; then printf 'unreadable'; return 0; fi
+  if [ -e "$_f" ]; then
+    if [ -r "$_f" ]; then printf 'on'; else printf 'unreadable'; fi
+    return 0
+  fi
+  printf 'off'
+  return 0
+}
+
+# _pilot_mini16_flag_on — exit 0 iff a bandeira está ligada. off → 1 em silêncio; unreadable → 1 e UM aviso por varredura (o 16 fica fora, e o log diz por quê).
+_pilot_mini16_flag_on() {
+  local _fs=""
+  _fs=$(_pilot_mini16_flag_state) || _fs=unreadable
+  case "$_fs" in
+    on) return 0 ;;
+    off) return 1 ;;
+  esac
+  if [ "${_PM16_FLAG_WARNED:-0}" != 1 ]; then _PM16_FLAG_WARNED=1; warn "ga-svly3kb.2.2.2: a bandeira do mini 16 NÃO se lê (${PILOT_MINI16_FLAG_FILE:-$GC_CITY/.gc/pilot-remote-mini16.on}) — o 16 fica FORA e a cadeia segue para o Hetzner"; fi
+  return 1
+}
+
+# _pilot_mini16_node_try <id> <loja> <base any|label> — chamada por _pilot_wa_node_decide, que JÁ leu a bead (livre, sem veto, sem reserva). Devolve 0 = a bead ficou com o 16 e a sessão está aberta · 1 = nada ficou escrito (bandeira off,
+# resfriamento, sem vaga, bead que o 16 não leva, desfeito e confirmado): o decide segue para o Hetzner · 2 = o resultado da escrita é incerto: segura, sem Hetzner por cima.
+_pilot_mini16_node_try() {
+  local _id="${1:-}" _store="${2:-}" _basis="${3:-any}" _dir _out="" _rc=0
+  _PM16_APPLY_RC=""
+  _pilot_mini16_flag_on || return 1
+  case "$_id" in wa-*) ;; *) return 1 ;; esac
+  case "$_basis" in label) ;; *) _basis=any ;; esac
+  _dir="${PILOT_MINI16_NODE_SCRIPTS:-$GC_CITY/scripts}"
+  if [ ! -x "$_dir/mini16-node-dispatch.sh" ]; then
+    warn "mini16-node: $_dir/mini16-node-dispatch.sh não está executável — $_id segue a cadeia (Hetzner, depois o mini)"
+    return 1
+  fi
+  if [ "${DRY_RUN:-0}" = "1" ]; then
+    _out=$(timeout "${PILOT_MINI16_NODE_TIMEOUT:-90}" "$_dir/mini16-node-dispatch.sh" apply "$_id" --store "$_store" --basis "$_basis" --dry-run 2>/dev/null) || _rc=$?
+    if [ "$_rc" = 0 ]; then log "  ga-svly3kb.2.2.2: WOULD route $_id to the mini 16 (dry-run: nothing written)"
+    else log "  ga-svly3kb.2.2.2: dry-run: $_id would NOT go to the mini 16 (mini16-node-dispatch.sh rc=$_rc; nothing written)"; fi
+    return 1
+  fi
+  # a sessão lenta deste sweep já gastou o orçamento de spawn → nem escreve (o apply grava a bead; sem poder abrir a sessão seria só um desfazer a mais). Nada escrito → 1.
+  if _pilot_slow_spawn_budget_spent; then
+    log "  ga-svly3kb.2.2.2: $_id não vai ao 16 agora — uma sessão lenta já gastou o orçamento de spawn deste sweep (só uma por sweep); nada escrito"
+    return 1
+  fi
+  # vazio (arquivo ausente: o 16 nunca esfriou) → 1 de _pilot_mini16_cooling, segue; falhou/ilegível (o arquivo não lê) → 0 de _pilot_mini16_cooling = o 16 fica fora, com o aviso dele
+  if _pilot_mini16_cooling; then
+    log "  ga-svly3kb.2.2.2: $_id não vai ao 16 — a rota do 16 está em resfriamento (uma sessão do 16 virou failed-create ao nascer); nada escrito, a cadeia segue para o Hetzner"
+    return 1
+  fi
+  _out=$(timeout "${PILOT_MINI16_NODE_TIMEOUT:-90}" "$_dir/mini16-node-dispatch.sh" apply "$_id" --store "$_store" --basis "$_basis" 2>/dev/null) || _rc=$?
+  _PM16_APPLY_RC="$_rc"
+  # a linha da decisão é medição, não decisão: a que não grava avisa e o despacho segue o mesmo
+  mkdir -p "$GC_CITY/.gc" 2>/dev/null || true
+  jq -cn --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg b "$_id" --argjson rc "$_rc" --arg o "$_out" \
+    '{ts:$ts,event:"pilot-mini16-route",bead:$b,rc:$rc,out:$o}' >> "$GC_CITY/.gc/mini16-node-route.jsonl" 2>/dev/null \
+    || warn "mini16-node: linha de $_id (rc=$_rc) NÃO gravada em mini16-node-route.jsonl — a amostra do roteamento do 16 fica subcontada"
+  case "$_rc" in
+    0) ;;
+    13|124|137|143) warn "mini16-node: $_id — resultado da escrita desconhecido (rc=$_rc); não despacho esta varredura"; _pilot_mini16_node_settle "$_id" "$_store"; return 2 ;;
+    # morto por qualquer outro sinal (128+n) = o mesmo "não sei se já escreveu"; 125-127 (o timeout falhou, não deu para executar, não achou) e o resto (10/11/12/14): nada rodou ou nada foi escrito
+    12[89]|1[3-9][0-9]|2[0-4][0-9]|25[0-5]) warn "mini16-node: $_id — o despachante morreu por sinal (rc=$_rc); a escrita pode ter acontecido; não despacho esta varredura"; _pilot_mini16_node_settle "$_id" "$_store"; return 2 ;;
+    *) return 1 ;;
+  esac
+  # o apply só escreveu (dono + marca); a sessão do alias é do gancho: 0 aberta e avisada · 1 desfeito e confirmado (segue o Hetzner) · 2 segura
+  _pilot_mini16_node_open "$_id" "$_store"
+}
+
+# _pilot_mini16_node_open <id> <loja> — depois do apply: lê a bead e abre (ou acorda) a sessão do alias a que ela foi atribuída. Só abre para a cara exata do que o apply escreve (dono wa-worker-remote-mini16-1..3, marca
+# pilot.wa_node_alias igual ao dono, in_progress); o alias do Hetzner e o do MBP nunca valem aqui. Qualquer outra coisa = 2 sem escrever e sem abrir. A leitura e a abertura são as genéricas do WA.
+# vazio (dono ou marca vazios) → 2; falhou/ilegível (a bead não releu, dono fora de wa-worker-remote-mini16-1..3, marca diferente do dono, status que não é in_progress) → 2, sem sessão e sem desfazer: a próxima varredura relê.
+_pilot_mini16_node_open() {
+  local _mo_id="${1:-}" _mo_store="${2:-}" _mo_rc=0
+  if ! _pilot_wa_node_read "$_mo_id" "$_mo_store"; then
+    warn "mini16-node: não consegui reler $_mo_id depois do apply — não sei a qual alias abrir a sessão; seguro: sem sessão e sem desfazer; a próxima varredura relê"
+    return 2
+  fi
+  case "$_PWR_ALIAS" in
+    wa-worker-remote-mini16-[1-3]) ;;
+    *) warn "mini16-node: $_mo_id depois do apply está com dono '${_PWR_ALIAS:-}' (esperava wa-worker-remote-mini16-<1..3>) — seguro: sem sessão e sem desfazer; a próxima varredura relê"; return 2 ;;
+  esac
+  if [ "$_PWR_STATUS" != in_progress ] || [ "$_PWR_MARK" != "$_PWR_ALIAS" ]; then
+    warn "mini16-node: $_mo_id depois do apply está com marca '${_PWR_MARK:-}' e status '$_PWR_STATUS' (esperava marca=$_PWR_ALIAS e in_progress) — seguro: sem sessão e sem desfazer; a próxima varredura relê"
+    return 2
+  fi
+  _pilot_node_remote_open wa-worker-remote-mini16 "$_PWR_ALIAS" "$_mo_id" "$_mo_store" "$_PWR_TITLE" pilot.wa_node_alias "$(_pilot_node_idle_secs)" whatsapp_automation || _mo_rc=$?
+  return "$_mo_rc"
+}
+
+# _pilot_mini16_node_settle <id> <loja> — depois de um rc incerto do apply (13, prazo, sinal). A escrita pode ter pegado e então NINGUÉM abriria a sessão: a bead ficaria dona de um alias sem sessão. Desfaz SÓ o que tem a cara
+# do que o apply escreve (in_progress, dono wa-worker-remote-mini16-<1..3>, marca igual ao dono). Quem chama devolve 2 (segura) de qualquer jeito.
+_pilot_mini16_node_settle() {
+  local _ms_id="${1:-}" _ms_store="${2:-}"
+  _pilot_wa_node_read "$_ms_id" "$_ms_store" || return 0
+  case "$_PWR_ALIAS" in wa-worker-remote-mini16-[1-3]) ;; *) return 0 ;; esac
+  if [ "$_PWR_STATUS" != in_progress ] || [ "$_PWR_MARK" != "$_PWR_ALIAS" ]; then return 0; fi
+  warn "mini16-node: $_ms_id ficou com o alias $_PWR_ALIAS depois de um apply incerto e sem sessão — desfaço (a próxima varredura tenta de novo)"
   _pilot_node_remote_rollback "$_PWR_ALIAS" "$_ms_id" "$_ms_store" 0 pilot.wa_node_alias || true
   return 0
 }
