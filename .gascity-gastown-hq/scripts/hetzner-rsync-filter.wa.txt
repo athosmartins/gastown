@@ -138,6 +138,10 @@
 + /CLAUDE.md
 + /AGENTS.md
 + /docs/superpowers/runbooks/job-agendado-veredito-alerta.md
+# ga-4myl7b9: o registro de timeout dos jobs agendados e a baseline da catraca. 38 arquivos de tests/ os citam (a bead conta 62 FileNotFoundError no nightly de 30/11: a 3a só deixa passar extensão de código, e .tsv/.baseline não são).
+#   Medido em 07/12 no HEAD 6e2960cff do wa: `hetzner-pii-scan.py --min-phones 1 --min-cpfs 1` = 0 telefones e 0 CPFs nos dois; o que casa grep de segredo é prosa («`secret` com retry», «token de API»), nenhum valor. Só estes 2 CAMINHOS: `+ /launchd/*.tsv` abriria todo .tsv da pasta.
++ /launchd/job_timeouts.tsv
++ /launchd/job_timeouts.baseline
 # 3c — executável SEM extensão que um teste executa ou lê, UM CAMINHO por linha e ANCORADO (ga-2hd02v.16; mesma saída da Seção 4 do hetzner-rsync-filter.hq.txt, ga-q9vyyn). A 3a só deixa passar extensão, então scripts/notify ficava no mini:
 #   o teste que roda `bash scripts/notify` reprovava no nó com «No such file or directory», e test_notify_job_failure_wa_13hm19.py PULAVA (pytest.skip) em vez de rodar. NUNCA `+ /scripts/*` nem `+ /scripts/notify*`: nome-curinga sem ponto abre a pasta
 #   para todo nome sem extensão, e o filter_sane o recusa. Medido em 17/11 no HEAD 295bfd197 do wa: 13 rastreados sem extensão = 7 gitlinks (crew/, mayor/, refinery/) + .runtime/session_id (negado acima) + 5 executáveis. Entram os 3 que um teste
