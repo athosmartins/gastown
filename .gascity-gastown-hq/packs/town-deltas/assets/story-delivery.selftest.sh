@@ -48,7 +48,7 @@ for fn in rig_gitdir git_in token_bounded subject_impl_scopes_bead \
           extract_gate_merge_info derive_rig_from_comments story_merge_verdict \
           gate_delivery_looks_partial task_reconciler_is_partial \
           refino_criteria_status_line task_reconciler_gate_passed_too_fresh \
-          age_minutes_of task_gate_passed_age_anchor task_bead_last_event_at; do
+          age_minutes_of task_gate_passed_age_anchor task_bead_last_event_at task_max_acts_from; do
   type "$fn" >/dev/null 2>&1 || { echo "FATAL: $fn not defined by story-delivery.sh"; exit 1; }
 done
 
@@ -842,6 +842,32 @@ eq "hypothetical swallowed fetch+merge (|| true) -> NOT fatal, no reconcile (pro
 
 eq "empty deploy_cmd (e.g. gastown, marketing) -> no reconcile" \
    "$(classify "")" "0"
+
+# ── 13. task_max_acts_from (ga-itrqx8q: how many beads one Step 1b sweep may act on) ──
+# value|printed|quiet-or-warn. The value is read with $(...), so the WARN must stay on stderr: a WARN in the value would
+# be the cap. Wrap-around rows: $((10#18446744073709551617)) is 1 and $((10#9223372036854775808)) is negative.
+echo "── 13. task_max_acts_from (the per-sweep act cap) ──"
+warn() { echo "WARN: $*"; }   # the live script defines warn after the lib-only return
+while IFS='|' read -r val want flag; do
+  got=$(task_max_acts_from "$val" 2>"$TMPROOT/max-acts.err"); [ -s "$TMPROOT/max-acts.err" ] && got="$got/warn" || got="$got/quiet"
+  eq "13 task_max_acts_from '$val'" "$got" "$want/$flag"
+done <<'TABLE'
+|10|quiet
+1|1|quiet
+9|9|quiet
+10|10|quiet
+99|99|quiet
+0|10|warn
+00|10|warn
+007|10|warn
+100|10|warn
+-1|10|warn
+1.5|10|warn
+abc|10|warn
+ 3|10|warn
+18446744073709551617|10|warn
+9223372036854775808|10|warn
+TABLE
 
 echo ""
 echo "═══════════════════════════════════════"

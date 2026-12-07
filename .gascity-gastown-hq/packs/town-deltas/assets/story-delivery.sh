@@ -462,6 +462,20 @@ task_reconciler_is_partial() {
   fi
 }
 
+# task_max_acts_from <value>
+#   ga-itrqx8q: how many candidates ONE Step 1b sweep may act on (close, or re-arm). Always
+#   prints a number from 1 to 99 — the caller reads it with $(...), so the WARN goes to stderr.
+#   '' (unset) → 10, quietly; 1..99 without sign, zero padding or dot → itself; anything else
+#   (0 would switch the reconciler off; -1, 1.5, abc, 007, 100, and a digit string long enough
+#   to wrap $(( )) around to 1 or to a negative) → 10 and a WARN.
+task_max_acts_from() {
+  case "$1" in
+    '') echo 10 ;;
+    [1-9]|[1-9][0-9]) echo "$1" ;;
+    *) warn "TASK_MAX_ACTS_PER_SWEEP='$1' is not an integer from 1 to 99 — using the default 10" >&2; echo 10 ;;
+  esac
+}
+
 # refino_criteria_status_line <missing_meta>
 #   Pure decision (ga-t6wlfb): the Step 8 "Delivery COMPLETE" comment must
 #   reflect Step 7's OWN finding about refino metadata (story.estrela_guia,
@@ -526,13 +540,14 @@ refino_criteria_status_line() {
 #   directly, so a garbled timestamp can never reach age_minutes_of's unsafe
 #   fallback path at all.
 #
-#   Cost of this check: this reconciler is a crash-recovery fallback (the
-#   dispatcher's own direct-close, ga-esbg, is the primary path) that acts on
-#   at most one bead per ~5min sweep — a bounded extra delay here is not
-#   time-critical. Same asymmetric-cost reasoning ga-266z8 already uses
-#   elsewhere in this file: waiting longer costs a few extra sweeps; closing
-#   too early destroys a safety signal that is hard to reconstruct after the
-#   fact.
+#   Cost of this check: a bead waits at least min_age_minutes after gate:passed before
+#   this reconciler touches it, and that wait is paid for real — it is not only a
+#   crash-recovery fallback to the dispatcher's direct-close (ga-esbg): in a sample of 46
+#   gate:passed WA beads closed since 05/12 (the 200 `bd list` returns), 26 were closed here. Same asymmetric-cost
+#   reasoning ga-266z8 already uses elsewhere in this file: waiting longer costs delay;
+#   closing too early destroys a safety signal that is hard to reconstruct after the
+#   fact. (Since ga-itrqx8q a sweep may act on several beads, so the floor is not
+#   multiplied by one sweep per bead.)
 task_reconciler_gate_passed_too_fresh() {
   local updated_at="$1" now_epoch="$2" min_age_minutes="$3"
   case "$updated_at" in
@@ -1714,9 +1729,9 @@ log "Found $COUNT story/stories awaiting delivery"
 # indefinitely — story-delivery only sweeps story:approved beads (Step 1 above),
 # so task beads are invisible to the normal delivery path.
 #
-# This reconciler closes one gate:passed non-story bead per sweep (same "one per
-# run" discipline as story processing). No deploy/prod-test — the gate already
-# verified the merge. Terminal for artifact tasks.
+# This reconciler acts on up to TASK_MAX_ACTS_PER_SWEEP (default 10, ga-itrqx8q; it
+# was ONE per sweep) gate:passed non-story beads per sweep. No deploy/prod-test —
+# the gate already verified the merge. Terminal for artifact tasks.
 #
 # Skipped in forced single-story mode (FORCE_STORY_ID set).
 #
@@ -1747,6 +1762,14 @@ TASK_CLOSE_MAX_RETRIES=3
 # rationale and the measured 391-604s (6.5-10min) gap this guards against.
 # Overridable via env for tests/tuning, same idiom as the two constants above.
 TASK_GATE_PASSED_MIN_AGE_MINUTES="${TASK_GATE_PASSED_MIN_AGE_MINUTES:-20}"
+# ga-itrqx8q: how many candidates ONE sweep may act on (close, or re-arm story:approved). It was one ("one per
+# run"), so merged beads closed at ~1 per sweep, and a sweep is >= 6 min (launchd StartInterval=309s) and ~1 h
+# while stories are delivered: 104 min median from the gate PASS to the close over 21 closes in WA (05-07/12),
+# 126 min for the P0 wa-plbaqm, which blocks wa-5nl4cb. A candidate that is only skipped or held (veto label,
+# too fresh, no merge proof, partial) does not use it up; a close that FAILS does, so a broken bd is tried at most
+# this often per sweep. TASK_MAX_ACTS_PER_SWEEP=1 is the old behaviour.
+# vazio → 10 (o padrão); inválido/ilegível → 10 e um WARN (task_max_acts_from): nunca 0 (desliga o reconciliador) nem sem limite
+TASK_MAX_ACTS=$(task_max_acts_from "${TASK_MAX_ACTS_PER_SWEEP:-}")
 # ga-aqqj0: same cap idiom as TASK_CLOSE_MAX_RETRIES above, applied to a
 # DIFFERENT loop/step — Step 3 of the STORY delivery loop below (rig runbook
 # lookup), not the task reconciler. A rig value that can never have a runbook
@@ -1778,12 +1801,12 @@ if [ -z "$FORCE_STORY_ID" ]; then
   if [ "$TASK_COUNT" -gt 0 ]; then
     # ga-266z8: iterate candidates (not just .[0]) so a bead that fails the new
     # verification guards below doesn't head-of-line-block every other
-    # candidate forever — but still act on (close, or re-arm) AT MOST ONE per
-    # sweep, same "one per run" discipline as before.
-    TASK_ACTED=0
+    # candidate forever. ga-itrqx8q: act (close, or re-arm) on up to $TASK_MAX_ACTS
+    # per sweep (it was one); each candidate still passes every guard below on its own.
+    TASK_ACTS=0
     TASK_FETCHED_STORES=""
     _task_idx=0
-    while [ "$TASK_ACTED" = "0" ] && [ "$_task_idx" -lt "$TASK_COUNT" ]; do
+    while [ "$TASK_ACTS" -lt "$TASK_MAX_ACTS" ] && [ "$_task_idx" -lt "$TASK_COUNT" ]; do
       TASK_BEAD=$(echo "$TASK_BEADS_JSON" | jq ".[$_task_idx]")
       _task_idx=$((_task_idx + 1))
       TASK_BEAD_ID=$(echo "$TASK_BEAD" | jq -r '.id')
@@ -1820,7 +1843,7 @@ if [ -z "$FORCE_STORY_ID" ]; then
           bd -C "$TASK_STORE" label add "$TASK_BEAD_ID" "story:approved" -q 2>/dev/null || true
           bd -C "$TASK_STORE" comment "$TASK_BEAD_ID" "Delivery task reconciler (ga-iwv0): NOT closed — this bead carries delivery:deploy-pending, i.e. delivery ran and the deploy did NOT go live (a hot-path daemon needs a guarded restart). Closing here would mark done while the merged code is dormant in prod. Re-armed story:approved so the delivery sweep retries to completion; story:done is set only after the deploy (daemon-refresh) verifies the daemon is live on the new code." 2>/dev/null || true
         fi
-        TASK_ACTED=1
+        TASK_ACTS=$((TASK_ACTS + 1))
         continue
       fi
 
@@ -2136,7 +2159,7 @@ if [ -z "$FORCE_STORY_ID" ]; then
                 >> "$DELIVERY_LOG" 2>/dev/null || true
             fi
           fi
-          TASK_ACTED=1
+          TASK_ACTS=$((TASK_ACTS + 1))
           ;;
         keep:partial-delivery)
           if [ "$TASK_ALREADY_PARTIAL" = "1" ]; then
@@ -2185,6 +2208,7 @@ $TASK_PARTIAL_EVIDENCE" 2>/dev/null || true
           ;;
       esac
     done
+    log "Task reconciler: acted on $TASK_ACTS of $TASK_COUNT candidate(s) this sweep (cap $TASK_MAX_ACTS, examined $_task_idx; the rest waits for the next sweep)."
   fi
 fi
 # ── End Step 1b ──────────────────────────────────────────────────────────────
