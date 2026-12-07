@@ -13210,6 +13210,282 @@ elif [ -n "$_RIG_JOIN_HALTED" ] && { [ "${SMALL_SLOTS:-0}" -gt "0" ] || [ "${BIG
   log "ga-5je3zv: the live session count is unreadable this sweep — NOT scanning the rig DBs to join the HQ pool (a sweep that cannot read the count stops dispatching; the scan would be pure cost on the box that just could not answer 'session list'). The HQ pool is the whole pool."
 fi
 
+# ── ga-5apvwd3: com vaga livre e nada a despachar, solta ao pool o que uma CREW segura e NÃO começou ──────────────────────────────
+# Athos, 06/12: «se tem espaço para mais worker e a gente já terminou tudo que é P1 e P0, tem que automaticamente fazer as prioridades mais baixas».
+# O Pilot só despacha bead SEM dono; a bead aprovada que uma crew segura sem ter tocado nela (o dono é só uma etiqueta) fica invisível às pistas e o worker
+# ocioso espera — o Mayor soltava isso à mão (05/12: 10 beads; 06/12: 18). Esta passada faz o mesmo, sozinha, depois da varredura normal.
+#
+# Uma bead é solta quando TODAS valem: aberta, story:approved, dono = crew (PILOT_CREW_RELEASE_CREW_RE; worker de pool, dog e Mayor nunca), P0-P3, e nenhum
+# destes: blocked*, waiting-on*, exec:manual, on-device, next-action:athos, gate:*, delivery:*, pilot:refused-reason*, story:in-flight/epic-split,
+# pilot:dispatched/dispatching, épico. E NADA mostra que começou: nenhuma branch, nenhum commit (últimos PILOT_CREW_RELEASE_COMMIT_DAYS dias) e nenhum
+# worktree que nomeie a bead — nos rigs e no traco-bim (+ traco-bim-wt). Soltar = +exec:auto +ctx:ready, -pilot:no-auto-dispatch, tira o dono (escrita
+# guardada, lida de volta), comenta o motivo e avisa a crew. Ordem P0→P3 (a do work-order); no máximo as vagas livres por varredura, e no máximo
+# PILOT_CREW_RELEASE_MAX_SECS (120) de relógio na fase de julgar — estourou, a bead que faltava julgar fica com a crew até a próxima varredura (lado inerte).
+#
+# TRÊS estados, nunca dois. Começou (achou rastro) → fica com a crew. NÃO começou (olhou tudo e não achou) → solta. NÃO SEI (git falhou, `gc rig list`
+# falhou, o `bd list` de um store falhou, o re-read da bead falhou) → NÃO solta: vazio é só "nada achado", falhou/ilegível nunca vira "não começou". A ordem
+# das escritas faz o erro cair no lado inerte: etiquetas primeiro (idempotentes), dono POR ÚLTIMO — uma falha no meio deixa a bead com a crew e a próxima
+# varredura refaz; depois do dono vêm só o comentário e o aviso, que apenas avisam se falham.
+#
+# PILOT_CREW_RELEASE: ''|on|1 = liga; shadow = só loga o que soltaria; off|0|qualquer outra palavra = desliga (como PILOT_DOG_LEND).
+
+# _pilot_order_pool: movida (sem mudar uma linha) para cá — a passada abaixo roda no "No dispatchable candidates", ANTES de onde ela ficava.
+# _pilot_order_pool <json-array> — print the pool in dispatch order (one JSON array on stdout). Always rc 0 and
+# never empty for an array: when the order cannot be applied (the lib is not loaded, or it says "cannot tell") the
+# INPUT order is printed with a WARN on stderr, so a lib fault degrades the order, not the dispatch. That input
+# order is NOT the work order and NOT the pre-ga-9t9acg.2 Pilot order either: the pool reaches here through
+# `unique_by(.id)`, i.e. sorted by bead id — so in this degraded mode a lower-priority bead can be picked ahead of a
+# P0 for that sweep. The WARN says exactly that; it is a visible degradation, never a silent one.
+_pilot_order_pool() {
+  local _pop_in="$1" _pop_out="" _pop_rc=0
+  if ! command -v work_order_sort >/dev/null 2>&1; then
+    echo "pilot-dispatcher WARN: ga-9t9acg.2: work_order_sort is not loaded — cannot tell the dispatch order; keeping the pool's input order (sorted by bead id, NOT by priority: a lower-priority bead can be picked ahead of a P0 this sweep)" >&2
+    printf '%s\n' "$_pop_in"
+    return 0
+  fi
+  _pop_out=$(printf '%s' "$_pop_in" | work_order_sort --age "$_PILOT_WORK_ORDER_AGE") || _pop_rc=$?
+  if [ "$_pop_rc" -ne 0 ] || [ -z "$_pop_out" ]; then
+    echo "pilot-dispatcher WARN: ga-9t9acg.2: work_order_sort cannot tell (rc=$_pop_rc, see the work-order line above) — keeping the pool's input order (sorted by bead id, NOT by priority: a lower-priority bead can be picked ahead of a P0 this sweep), not treating it as an empty queue" >&2
+    printf '%s\n' "$_pop_in"
+    return 0
+  fi
+  printf '%s\n' "$_pop_out"
+}
+
+_pilot_crew_release_mode() {
+  case "${PILOT_CREW_RELEASE:-}" in
+    ''|on|1) printf 'on' ;;
+    shadow)  printf 'shadow' ;;
+    *)       printf 'off' ;;
+  esac
+}
+
+# _pilot_crew_release_free_slots <small_slots> <big_slots> <dispatched> <waiting> — as vagas LIVRES ao fim da varredura. Imprime um inteiro, sempre rc 0.
+# 0 quando: algum número não é número (não sei → nenhuma vaga é "livre"), ou há demanda esperando (<waiting> = fila de pool + cedidas + falhas + faixa Kimi:
+# o worker não está ocioso, a demanda é que está parada), ou não sobrou vaga depois do que a varredura despachou.
+_pilot_crew_release_free_slots() {
+  local _s="${1:-}" _b="${2:-}" _d="${3:-}" _w="${4:-}" _f
+  case "$_s$_b$_d$_w" in ''|*[!0-9]*) printf '0'; return 0 ;; esac
+  case "$_s" in ''|*[!0-9]*) printf '0'; return 0 ;; esac
+  case "$_b" in ''|*[!0-9]*) printf '0'; return 0 ;; esac
+  case "$_d" in ''|*[!0-9]*) printf '0'; return 0 ;; esac
+  case "$_w" in ''|*[!0-9]*) printf '0'; return 0 ;; esac
+  [ "$_w" -eq 0 ] || { printf '0'; return 0; }
+  _f=$(( _s + _b - _d ))
+  [ "$_f" -gt 0 ] || _f=0
+  printf '%s' "$_f"
+}
+
+# _pilot_crew_release_verdict <bead json (objeto ou array de 1)> — imprime `ok` ou o motivo de NÃO soltar. Sempre rc 0. Vale para a linha do `bd list` e,
+# de novo, para a releitura feita logo antes de escrever. Ilegível → `unreadable` (nunca `ok`).
+_pilot_crew_release_verdict() {
+  local _v=""
+  _v=$(printf '%s' "${1:-}" | jq -r --arg crew "${PILOT_CREW_RELEASE_CREW_RE:-^[a-z][a-z0-9]*-(wa|ma|ps|lx|traco)\$}" '
+    def hit($p): any(.[]; . == $p or startswith($p + ":") or startswith($p + "-"));
+    def pri: .priority | if type == "number" then . elif type == "string" then (sub("^[Pp]"; "") | (try tonumber catch 99)) else 99 end;
+    (if type == "array" then .[0] else . end) as $b
+    | if ($b | type) != "object" then "unreadable"
+      elif ($b.status // "") != "open" then "not-open"
+      elif ((($b.assignee // "") | test($crew)) | not) then "not-crew"
+      elif ($b.issue_type // "") == "epic" then "epic"
+      elif ((($b.labels // []) | index("story:approved")) == null) then "not-approved"
+      else
+        ($b.labels // []) as $l
+        | ([ "blocked", "waiting-on", "exec:manual", "on-device", "next-action:athos", "gate", "delivery", "pilot:refused-reason",
+             "story:in-flight", "story:epic-split", "pilot:dispatched", "pilot:dispatching" ]
+           | map(select(. as $p | $l | hit($p))) | .[0] // "") as $why
+        | if $why != "" then "label:" + $why
+          elif ($b | pri) > 3 then "priority"
+          else "ok" end
+      end' 2>/dev/null) || _v=""
+  [ -n "$_v" ] || _v="unreadable"
+  printf '%s' "$_v"
+}
+
+_PCR_DIR=""
+_PCR_INDEX_OK=0
+
+# _pilot_crew_release_index_drop — apaga o índice da passada (diretório temporário próprio; nunca outro caminho).
+_pilot_crew_release_index_drop() {
+  case "${_PCR_DIR:-}" in
+    */pilot-crew-release.*) rm -rf "$_PCR_DIR" 2>/dev/null || true ;;
+  esac
+  _PCR_DIR=""
+  _PCR_INDEX_OK=0
+}
+
+# _pilot_crew_release_index_build <repos, um por linha> <diretórios de worktree, um por linha> — monta UMA vez por passada o que existe nos repos, para que
+# cada bead custe só um grep: refs (branches locais e remotas), worktrees (caminho e branch) + nomes de diretório em <diretórios de worktree>, e as mensagens
+# de commit dos últimos PILOT_CREW_RELEASE_COMMIT_DAYS dias (60; `git log --all`, ~4 s no maior repo). rc 0 = índice pronto; rc 2 = NÃO SEI (sem git, ou
+# um repo que git abre mas não lê / estourou o prazo): nada é solto com um índice assim.
+# vazio: diretório ausente, ou diretório que não é repo git (rev-parse sai 128) → nada lá, pula; falhou/ilegível: qualquer outra saída de git → rc 2.
+_pilot_crew_release_index_build() {
+  local _repos="${1:-}" _wtdirs="${2:-}" _repo _d _out _rc _days
+  _pilot_crew_release_index_drop
+  _days="${PILOT_CREW_RELEASE_COMMIT_DAYS:-60}"; case "$_days" in ''|*[!0-9]*) _days=60 ;; esac
+  if ! command -v git >/dev/null 2>&1; then warn "ga-5apvwd3: crew-release — no git on this host; cannot tell whether a bead started, releasing nothing"; return 2; fi
+  _PCR_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pilot-crew-release.XXXXXX" 2>/dev/null) || { _PCR_DIR=""; warn "ga-5apvwd3: crew-release — could not create the evidence directory, releasing nothing"; return 2; }
+  : > "$_PCR_DIR/refs"; : > "$_PCR_DIR/wts"; : > "$_PCR_DIR/msgs"
+  while IFS= read -r _repo; do
+    [ -n "$_repo" ] && [ -d "$_repo" ] || continue
+    _rc=0; timeout 20 git -C "$_repo" rev-parse --git-dir >/dev/null 2>&1 || _rc=$?
+    [ "$_rc" -ne 128 ] || continue
+    if [ "$_rc" -ne 0 ]; then warn "ga-5apvwd3: crew-release — git could not open $_repo (rc=$_rc); cannot tell whether a bead started, releasing nothing"; _pilot_crew_release_index_drop; return 2; fi
+    _rc=0; _out=$(timeout 30 git -C "$_repo" for-each-ref --format='%(refname)' refs/heads refs/remotes 2>/dev/null) || _rc=$?
+    if [ "$_rc" -ne 0 ]; then warn "ga-5apvwd3: crew-release — could not list the refs of $_repo (rc=$_rc); releasing nothing"; _pilot_crew_release_index_drop; return 2; fi
+    printf '%s\n' "$_out" >> "$_PCR_DIR/refs"
+    _rc=0; _out=$(timeout 30 git -C "$_repo" worktree list --porcelain 2>/dev/null) || _rc=$?
+    if [ "$_rc" -ne 0 ]; then warn "ga-5apvwd3: crew-release — could not list the worktrees of $_repo (rc=$_rc); releasing nothing"; _pilot_crew_release_index_drop; return 2; fi
+    printf '%s\n' "$_out" | awk '/^(worktree|branch) /{ print substr($0, index($0, " ") + 1) }' >> "$_PCR_DIR/wts"
+    _rc=0; _out=$(timeout 90 git -C "$_repo" log --all --since="${_days}.days" --format='%s%n%b' 2>/dev/null) || _rc=$?
+    if [ "$_rc" -ne 0 ]; then warn "ga-5apvwd3: crew-release — could not read the commit messages of $_repo (rc=$_rc); releasing nothing"; _pilot_crew_release_index_drop; return 2; fi
+    printf '%s\n' "$_out" >> "$_PCR_DIR/msgs"
+  done <<< "$_repos"
+  while IFS= read -r _d; do
+    [ -n "$_d" ] && [ -d "$_d" ] || continue
+    _rc=0; _out=$(ls -A "$_d" 2>/dev/null) || _rc=$?
+    if [ "$_rc" -ne 0 ]; then warn "ga-5apvwd3: crew-release — could not list $_d (rc=$_rc); releasing nothing"; _pilot_crew_release_index_drop; return 2; fi
+    printf '%s\n' "$_out" >> "$_PCR_DIR/wts"
+  done <<< "$_wtdirs"
+  _PCR_INDEX_OK=1
+  return 0
+}
+
+# _pilot_crew_release_started <bead_id> — rc 0 = há rastro de que a bead começou (imprime onde: branch | worktree | commit); rc 1 = olhou o índice inteiro e não
+# há rastro; rc 2 = NÃO SEI (índice não montado, id com caracteres estranhos, grep falhou). O id casa por fronteira: `wa-abc` casa em `fix/wa-abc-x`,
+# `wa-abc.2` (filha: na dúvida, mantém) e `wa-abc`, mas não em `wa-abcd`.
+_pilot_crew_release_started() {
+  local _bid="${1:-}" _re _k _rc
+  [ -n "$_bid" ] || return 2
+  case "$_bid" in *[!A-Za-z0-9._-]*) return 2 ;; esac
+  [ "${_PCR_INDEX_OK:-0}" = "1" ] && [ -n "${_PCR_DIR:-}" ] && [ -d "$_PCR_DIR" ] || return 2
+  _re="(^|[^A-Za-z0-9])${_bid//./\\.}([^A-Za-z0-9]|\$)"
+  for _k in refs wts msgs; do
+    _rc=0; grep -Eiq -e "$_re" "$_PCR_DIR/$_k" 2>/dev/null || _rc=$?
+    case "$_rc" in
+      0) case "$_k" in refs) printf 'branch' ;; wts) printf 'worktree' ;; *) printf 'commit' ;; esac; return 0 ;;
+      1) ;;
+      *) return 2 ;;
+    esac
+  done
+  return 1
+}
+
+_PCR_WHY=""
+
+# _pilot_crew_release_one <store> <bead_id> <owner judged> <mode on|shadow> — solta UMA bead. rc 0 = soltada (ou, em shadow/DRY_RUN, "soltaria"); rc 1 = não soltou,
+# o motivo em $_PCR_WHY. Relê a bead agora (a linha da lista pode ter minutos) e só segue se ainda for elegível e do mesmo dono. Ordem das escritas: etiquetas
+# (idempotentes) → dono (escrita guardada com leitura de volta) → comentário → aviso; ver o cabeçalho do bloco.
+_pilot_crew_release_one() {
+  local _db="$1" _id="$2" _asg="$3" _mode="${4:-on}" _fresh="" _v _fa _pri _title _rc _msg _nt
+  _fresh=$(timeout 15 bd -C "$_db" show "$_id" --json 2>/dev/null | jq -c 'if type == "array" then .[0] else . end' 2>/dev/null) || _fresh=""
+  _v=$(_pilot_crew_release_verdict "$_fresh")
+  if [ "$_v" != "ok" ]; then _PCR_WHY="the re-read says $_v (not the bead that was listed)"; return 1; fi
+  _fa=$(printf '%s' "$_fresh" | jq -r '.assignee // ""' 2>/dev/null) || _fa=""
+  if [ "$_fa" != "$_asg" ]; then _PCR_WHY="owner changed since it was listed (now '${_fa//[[:cntrl:]]/?}')"; return 1; fi
+  _pri=$(printf '%s' "$_fresh" | jq -r '.priority // "?"' 2>/dev/null) || _pri="?"
+  _title=$(printf '%s' "$_fresh" | jq -r '.title // ""' 2>/dev/null | tr -d '\n\r' | cut -c1-80) || _title=""
+  if [ "$_mode" = "shadow" ]; then log "crew-release: SHADOW would release $_id (P$_pri, held by $_asg): $_title"; return 0; fi
+  if [ "${DRY_RUN:-0}" = "1" ]; then log "crew-release: WOULD release $_id (P$_pri, held by $_asg): $_title"; return 0; fi
+  _rc=0; timeout 15 bd -C "$_db" label add "$_id" "exec:auto,ctx:ready" -q >/dev/null 2>&1 || _rc=$?
+  if [ "$_rc" -ne 0 ]; then _PCR_WHY="bd label add exec:auto,ctx:ready answered rc=$_rc (owner NOT touched)"; return 1; fi
+  if printf '%s' "$_fresh" | jq -e '(.labels // []) | index("pilot:no-auto-dispatch")' >/dev/null 2>&1; then
+    _rc=0; timeout 15 bd -C "$_db" label remove "$_id" "pilot:no-auto-dispatch" -q >/dev/null 2>&1 || _rc=$?
+    if [ "$_rc" -ne 0 ]; then _PCR_WHY="bd label remove pilot:no-auto-dispatch answered rc=$_rc (owner NOT touched)"; return 1; fi
+  fi
+  _rc=0; _pilot_release_owner "$_db" "$_id" "$_asg" || _rc=$?
+  if [ "$_rc" -ne 0 ]; then _PCR_WHY="the owner release was not confirmed (rc=$_rc; the labels are in place and the next sweep retries)"; return 1; fi
+  timeout 15 bd -C "$_db" comment "$_id" "Pilot (ga-5apvwd3): bead aprovada, aberta e SEM nada começado (nenhuma branch, commit ou worktree com este id, nos rigs e no traco-bim) estava com $_asg enquanto havia vaga livre de worker; devolvida ao pool (dono tirado, +exec:auto +ctx:ready, -pilot:no-auto-dispatch). Se $_asg já tinha começado em algum lugar que o Pilot não enxerga, reassuma a bead e avise o Mayor." >/dev/null 2>&1 \
+    || warn "ga-5apvwd3: $_id was released but the reason comment was NOT written (bd refused it)"
+  _nt="${PILOT_CREW_RELEASE_NUDGE_TIMEOUT:-20}"; case "$_nt" in ''|*[!0-9]*) _nt=20 ;; esac
+  _msg="Pilot: a bead $_id (P$_pri${_title:+, $_title}) estava com você, aprovada e sem NADA começado (nenhuma branch, commit ou worktree), e havia vaga livre de worker — devolvi ao pool (exec:auto, ctx:ready). Se você já tinha começado em algum lugar que o Pilot não enxerga, reassuma a bead e avise o Mayor."
+  timeout "$_nt" gc --city "$GC_CITY" session nudge "$_asg" "$_msg" >/dev/null 2>&1 \
+    || warn "ga-5apvwd3: $_id was released but the nudge to $_asg failed (the crew will find the comment on the bead)"
+  return 0
+}
+
+# _pilot_crew_release_pass <vagas livres> — a passada. Sempre rc 0 (o `|| true` do chamador é a rede de segurança do set -e). Chamada em dois pontos: no
+# "No dispatchable candidates" (nada a despachar; vagas = as da varredura) e depois das pistas/dog-lend (vagas = <vagas> − o que despachou, ver
+# _pilot_crew_release_free_slots). Sem vaga, desligada, ou com qualquer dos portões SKIP-ALL da passada de dog-lend → não faz nada.
+_pilot_crew_release_pass() {
+  local _free="${1:-0}" _mode _cap _mx _rj="" _stores _store _list _rows _elig _all="[]" _ordered _row _id _db _asg _ev _rc _v
+  local _seen=0 _started=0 _unknown=0 _released=0 _failed=0 _unread=0 _repos _wtdirs _x _t0="$SECONDS" _bud _cut=""
+  _mode=$(_pilot_crew_release_mode)
+  case "${PILOT_CREW_RELEASE:-}" in ''|on|1|shadow|off|0) ;; *) warn "crew-release: PILOT_CREW_RELEASE='${PILOT_CREW_RELEASE}' is not on/shadow/off — the pass stays OFF (only an explicit on/shadow, or nothing, turns it on)" ;; esac
+  [ "$_mode" != "off" ] || return 0
+  case "$_free" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$_free" -gt 0 ] || return 0
+  if [ "${_PILOT_NODE_ONLY:-0}" = "1" ]; then log "crew-release: SKIP-ALL node-only sweep (the mini is short on disk/memory)"; return 0; fi
+  if [ "${PILOT_GATE_FOCUS:-0}" = "1" ]; then log "crew-release: SKIP-ALL gate focus mode is ON (the pools are clamped on purpose; new work is not released either)"; return 0; fi
+  if [ "${PILOT_DOLT_SATURATED_AT_START:-0}" = "1" ]; then log "crew-release: SKIP-ALL Dolt was saturated/unreadable at the start of the sweep"; return 0; fi
+  if _pilot_dispatch_should_stop; then log "crew-release: SKIP-ALL the dispatch phase was halted this sweep"; return 0; fi
+  # orçamento de tempo do passe (o mini fica com load 100+ e um `gc rig list` já levou 53 s): estourou → para de julgar; o que sobrou fica com a crew até a próxima rodada
+  _bud="${PILOT_CREW_RELEASE_MAX_SECS:-120}"; case "$_bud" in ''|*[!0-9]*) _bud=120 ;; esac
+  _cap="$_free"; _mx="${PILOT_CREW_RELEASE_MAX_PER_SWEEP:-}"
+  case "$_mx" in ''|*[!0-9]*) ;; *) [ "$_mx" -ge "$_cap" ] || _cap="$_mx" ;; esac
+  # falhou/ilegível (`gc rig list` ou o JSON dele): sem a lista de rigs o índice olharia só a raiz da cidade e "não achei" não valeria nada → não faz nada
+  if ! _rj=$(gc_json_or_unknown gc --city "$GC_CITY" rig list --json) || ! printf '%s' "$_rj" | jq -e '.rigs | type == "array"' >/dev/null 2>&1; then
+    warn "crew-release: gc rig list failed or answered garbage — cannot tell which repos to look at for 'did it start?', releasing nothing this sweep"
+    return 0
+  fi
+  _stores=$( { printf '%s\n' "$GC_CITY"; printf '%s' "$_rj" | jq -r '.rigs[] | select(.hq == false) | .path // empty' 2>/dev/null || true; } | awk 'NF && !seen[$0]++')
+  while IFS= read -r _store; do
+    [ -n "$_store" ] && [ -d "$_store" ] || continue
+    _rc=0; _list=$(timeout 60 bd -C "$_store" list --json --status open -l "story:approved" -n 0 2>/dev/null) || _rc=$?
+    if [ "$_rc" -ne 0 ]; then warn "crew-release: could not list the approved beads of $_store (rc=$_rc) — its beads are not judged this sweep"; _unread=$((_unread + 1)); continue; fi
+    # vazio ([]) → nada a julgar neste store; falhou/ilegível (não é JSON de lista) → avisa e não julga
+    if ! _rows=$(printf '%s' "$_list" | jq -c --arg db "$_store" '[ .[]? | select(type == "object" and ((.assignee // "") != "")) | . + {"_rig_db": $db} ]' 2>/dev/null); then
+      warn "crew-release: the approved-bead list of $_store is not readable JSON — its beads are not judged this sweep"; _unread=$((_unread + 1)); continue
+    fi
+    _elig="[]"
+    while IFS= read -r _row; do
+      [ -n "$_row" ] || continue
+      _v=$(_pilot_crew_release_verdict "$_row")
+      [ "$_v" = "ok" ] || continue
+      _elig=$(jq -cn --argjson a "$_elig" --argjson b "$_row" '$a + [$b]' 2>/dev/null) || continue
+    done < <(printf '%s' "$_rows" | jq -c '.[]' 2>/dev/null)
+    _all=$(jq -cn --argjson a "$_all" --argjson b "$_elig" '$a + $b' 2>/dev/null) || continue
+  done <<< "$_stores"
+  [ "$_all" != "[]" ] || return 0
+  if ! _ordered=$(_pilot_order_pool "$_all") || [ -z "$_ordered" ]; then warn "crew-release: could not order the crew-held beads (work-order unreadable) — releasing nothing this sweep"; return 0; fi
+  # os repos onde o trabalho de uma bead pode estar: a raiz da cidade + cada rig + os que não são rig (traco-bim) e os worktrees deles (<repo>-wt)
+  _repos=$( { dirname "$GC_CITY"; printf '%s' "$_rj" | jq -r '.rigs[]?.path // empty' 2>/dev/null || true; _ns_extra_repos; } | awk 'NF && !seen[$0]++')
+  _wtdirs=""
+  while IFS= read -r _x; do [ -n "$_x" ] && _wtdirs="$_wtdirs${_x}-wt"$'\n'; done < <(_ns_extra_repos)
+  if ! _pilot_crew_release_index_build "$_repos" "$_wtdirs"; then
+    warn "crew-release: the 'did it start?' evidence could not be read — releasing nothing this sweep (inert, retried next sweep)"
+    return 0
+  fi
+  while IFS= read -r _row; do
+    [ -n "$_row" ] || continue
+    _id=$(printf '%s' "$_row" | jq -r '.id // empty' 2>/dev/null) || _id=""
+    [ -n "$_id" ] || continue
+    _db=$(printf '%s' "$_row" | jq -r '._rig_db // empty' 2>/dev/null) || _db=""
+    _asg=$(printf '%s' "$_row" | jq -r '.assignee // empty' 2>/dev/null) || _asg=""
+    [ -n "$_db" ] && [ -n "$_asg" ] || continue
+    [ "$_released" -lt "$_cap" ] || break
+    if [ "$_bud" -gt 0 ] && [ $(( SECONDS - _t0 )) -ge "$_bud" ]; then _cut="budget"; warn "crew-release: the pass ran $(( SECONDS - _t0 ))s, over PILOT_CREW_RELEASE_MAX_SECS=${_bud}s — the beads not judged yet stay with their crews until the next sweep"; break; fi
+    if _pilot_dispatch_should_stop; then _cut="halted"; break; fi
+    _seen=$((_seen + 1))
+    _rc=0; _ev=$(_pilot_crew_release_started "$_id") || _rc=$?
+    case "$_rc" in
+      0) _started=$((_started + 1)); continue ;;
+      1) ;;
+      *) _unknown=$((_unknown + 1)); warn "crew-release: $_id — could not tell whether it started (evidence unreadable); NOT released"; continue ;;
+    esac
+    _PCR_WHY=""
+    if _pilot_crew_release_one "$_db" "$_id" "$_asg" "$_mode"; then
+      _released=$((_released + 1))
+      if [ "$_mode" = "on" ] && [ "${DRY_RUN:-0}" != "1" ]; then log "crew-release: RELEASED $_id (held by $_asg, nothing started) → pool"; fi
+    else
+      _failed=$((_failed + 1)); log "crew-release: FAILED $_id — ${_PCR_WHY:-unknown reason}"
+    fi
+  done < <(printf '%s' "$_ordered" | jq -c '.[]' 2>/dev/null)
+  _pilot_crew_release_index_drop
+  log "crew-release: pass done mode=$_mode free=$_free cap=$_cap judged=$_seen started=$_started unknown=$_unknown released=$_released failed=$_failed unread-stores=$_unread${_cut:+ cut=$_cut}"
+  return 0
+}
+
 ALL_CANDIDATES_COUNT=$(echo "$ALL_CANDIDATES_JSON" | jq 'length' 2>/dev/null || echo "0")
 
 if [ "$ALL_CANDIDATES_COUNT" = "0" ]; then
@@ -13227,6 +13503,9 @@ if [ "$ALL_CANDIDATES_COUNT" = "0" ]; then
     log "Candidates UNKNOWN: the children of ${_cih_n:-some} candidate(s) could not be read (or the mark of that could not be kept) — they were held back, so an empty pool is NOT proof that nothing is waiting. Exiting."
   else
     log "No dispatchable candidates (Tier 1 or Tier 2). Exiting."
+    # ga-5apvwd3: a fila do Pilot está limpa e sobrou vaga: solta ao pool o que as crews seguram sem ter começado. Só neste ramo — o das UNKNOWN acima diz que
+    # pode haver bead esperando que não foi lida, e então o worker não está ocioso por falta de trabalho. Sempre rc 0; o `|| true` é a rede de segurança do set -e.
+    _pilot_crew_release_pass "$(_pilot_crew_release_free_slots "${SMALL_SLOTS:-0}" "${BIG_SLOTS:-0}" 0 0)" || true
   fi
   exit 0
 fi
@@ -13293,27 +13572,6 @@ log "Candidates split: small=${SMALL_COUNT}  big=${BIG_COUNT}"
 # also owns _PILOT_WORK_ORDER_AGE — the emitted queue and the dispatch must serve the SAME order, so the age mode
 # is passed from that one constant, never spelled twice.
 
-# _pilot_order_pool <json-array> — print the pool in dispatch order (one JSON array on stdout). Always rc 0 and
-# never empty for an array: when the order cannot be applied (the lib is not loaded, or it says "cannot tell") the
-# INPUT order is printed with a WARN on stderr, so a lib fault degrades the order, not the dispatch. That input
-# order is NOT the work order and NOT the pre-ga-9t9acg.2 Pilot order either: the pool reaches here through
-# `unique_by(.id)`, i.e. sorted by bead id — so in this degraded mode a lower-priority bead can be picked ahead of a
-# P0 for that sweep. The WARN says exactly that; it is a visible degradation, never a silent one.
-_pilot_order_pool() {
-  local _pop_in="$1" _pop_out="" _pop_rc=0
-  if ! command -v work_order_sort >/dev/null 2>&1; then
-    echo "pilot-dispatcher WARN: ga-9t9acg.2: work_order_sort is not loaded — cannot tell the dispatch order; keeping the pool's input order (sorted by bead id, NOT by priority: a lower-priority bead can be picked ahead of a P0 this sweep)" >&2
-    printf '%s\n' "$_pop_in"
-    return 0
-  fi
-  _pop_out=$(printf '%s' "$_pop_in" | work_order_sort --age "$_PILOT_WORK_ORDER_AGE") || _pop_rc=$?
-  if [ "$_pop_rc" -ne 0 ] || [ -z "$_pop_out" ]; then
-    echo "pilot-dispatcher WARN: ga-9t9acg.2: work_order_sort cannot tell (rc=$_pop_rc, see the work-order line above) — keeping the pool's input order (sorted by bead id, NOT by priority: a lower-priority bead can be picked ahead of a P0 this sweep), not treating it as an empty queue" >&2
-    printf '%s\n' "$_pop_in"
-    return 0
-  fi
-  printf '%s\n' "$_pop_out"
-}
 
 # Order the pool and return the single top candidate. Empty output = the pool is not a JSON array at all (the
 # lib's ERROR is on stderr): dispatch_lane() breaks on empty as it does on `null`. Always rc 0: a non-zero rc from
@@ -19605,6 +19863,10 @@ fi
 # ga-hfx1kou: DEPOIS das duas pistas, o que o caminho normal não despachou e é P0/P1 aprovada de um rig com pool CHEIO pode ir a um dog do mini (PILOT_DOG_LEND, padrão on). Só roda quando a varredura chega
 # até aqui: com as DUAS pistas cheias o Pilot sai antes de varrer candidatos ("Both lanes full … backing off") e não há lista para emprestar. Sempre devolve 0; o `|| true` é a rede de segurança do set -e.
 _pilot_dog_lend_pass || true
+
+# ga-5apvwd3: DEPOIS das pistas e do empréstimo, com vaga livre que a varredura não usou e nenhuma demanda esperando (fila de pool, cedidas, falhas, faixa Kimi),
+# solta ao pool o que as crews seguram sem ter começado (PILOT_CREW_RELEASE, padrão on). Vagas = as da varredura − o que ela despachou. Sempre rc 0; o `|| true` é a rede de segurança do set -e.
+_pilot_crew_release_pass "$(_pilot_crew_release_free_slots "${SMALL_SLOTS:-0}" "${BIG_SLOTS:-0}" "${DISPATCHED:-0}" "$(( ${POOL_CAP_QUEUED:-0} + ${PRIORITY_YIELDED:-0} + ${NONQUEUE_FAILS:-0} + ${KIMI_LANE_WAITING:-0} ))")" || true
 
 # ── Step 4b: REMOVED (ga-9t9acg.2) ────────────────────────────────────────────
 # It rescanned the rig DBs when the HQ pool was non-empty but dispatched=0 (ga-y1m40: every HQ candidate vetoed,
