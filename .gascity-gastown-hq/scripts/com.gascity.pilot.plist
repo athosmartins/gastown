@@ -12,7 +12,7 @@
 		<!-- Mayor 2026-12-05 (Athos «4 -> 8, com freio»): GC_VARIABLE_SESSION_MAX 9 -> 12 -->
 		<!-- Mayor 2026-12-05 10:5x: 12 -> 15 (gate-reviewer 3 -> 6) -->
 		<key>GC_VARIABLE_SESSION_MAX</key>
-		<string>17</string>
+		<string>19</string>
 		<key>HOME</key>
 		<string>/Users/athos</string>
 		<key>MAX_BIG</key>
@@ -36,7 +36,7 @@
 		<!-- Mayor 2026-12-02 (ga-ke5w2ie.7, D+1 no mini 64 / 1 TB; Athos «Pode seguir» ao plano de subir em degraus): 3 -> 6. O freio de 21/11 (disco < 6000 MB / swap > 6 GB) segue valendo e com 711 GB livres nao dispara -->
 		<!-- Mayor 2026-12-05 (Athos «4 -> 8, com freio»): PILOT_LOCAL_BUILDER_MAX 6 -> 10 -->
 		<key>PILOT_LOCAL_BUILDER_MAX</key>
-		<string>14</string>
+		<string>16</string>
 		<key>PILOT_NODE_FIRST</key>
 		<string>on</string>
 		<key>PILOT_PS_NODE_ROUTE</key>
@@ -65,7 +65,7 @@
 		<!-- Mayor 2026-12-02 (ga-ke5w2ie.7): 3 -> 4, igual ao max_active_sessions do agents/wa-worker/agent.toml -->
 		<!-- Mayor 2026-12-05 (Athos «4 -> 8, com freio»): PILOT_WA_WORKER_MAX 4 -> 8 -->
 		<key>PILOT_WA_WORKER_MAX</key>
-		<string>10</string>
+		<string>12</string>
 		<key>BEADS_DOLT_AUTO_START</key>
 		<string>0</string>
 	</dict>
