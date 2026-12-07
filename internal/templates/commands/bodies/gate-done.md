@@ -94,6 +94,25 @@ is recorded as "could not measure" and never refused. Write tests that do not
 depend on order, wall-clock time or the network and you will never notice the
 check exists.
 
+**A test-only slice that HARDENS a pytest test (ga-xz8lshy).** Turning a vacuous
+pytest test into a real one changes no production code, so the new test passes
+on base by construction and arm B would refuse it. The honest exit is a mutant
+you bring, in a commit-message line of your branch:
+`Gate-Mutant: {"test":"<test path>","file":"<production .py>","old":"<exact text, once in that file>","new":"<broken text>"}`
+(`jq -nc --arg test … --arg file … --arg old … --arg new … '$ARGS.named'` writes
+it; one line, 400 characters per text, at most 3 per test). The guard applies it
+to a copy of base and counts the file as `matou-mutantes` (never refused) when
+your test is GREEN without it, RED with it (twice, and GREEN again with the file
+put back) and base's own copy of the test stays GREEN with it. It exists only
+for a pytest file you MODIFIED (a new file has no old form to compare) in a
+branch whose every changed file is test-side (tests, `conftest.py`, `tests/`,
+`fixtures/`): a diff that also changes production code is what the check is for.
+A mutant your test does not catch, that the old test catches too, that does not
+apply (`old` not there exactly once) or that only breaks the import leaves the
+file refused, and the refusal comment lists what the guard made of each; what the
+guard could not measure is `nao-consegui-medir`, never a refusal.
+`teste:endurece-mutantes` stays what it was: the lastro's list for `*.selftest.sh`.
+
 **Keep the minimum test that proves the behavior (ga-mzyghi).** The size cap
 counts tests and docs too: a submission over 1000 changed lines in total
 (generated files, vendor, lockfiles and changelog fragments excluded) is

@@ -119,3 +119,25 @@ if [ -r "$GUARD_LOG" ]; then
 else
   echo "  FALHA: nao consigo ler $GUARD_LOG — esta secao NAO foi apurada (isto nao e 'vazio')"
 fi
+echo
+# ga-xz8lshy: uma recusa do braco B que NAO era teste vacuo (ex.: wa-23u09n, so-teste que endurece pytest, sem saida honesta) e FALSA: o experimento mede o que o check
+# faz, nao o que ele errou. O registro (bead, marcador, motivo, conserto) e conferido a mao; aqui ele so e cruzado com o log do guard.
+FALSE_REG="${GATE_AB_FALSE_REG:-$HQ/scripts/gate-ab-recusas-falsas.tsv}"
+echo "  ── recusas FALSAS conhecidas do braco B (registro: $FALSE_REG) ──"
+# count_log <texto fixo>: ocorrencias no log do guard. vazio (nenhuma) → 0 com status 0; falhou/ilegivel (grep rc >= 2) → status 2 e nada impresso, nunca 0
+count_log() { local n="" rc=0; n=$(grep -c -F -- "$1" "$GUARD_LOG" 2>/dev/null) || rc=$?; [ "$rc" -le 1 ] || return 2; printf '%s' "$n"; }
+if [ ! -r "$FALSE_REG" ]; then
+  echo "  FALHA: nao consigo ler $FALSE_REG — esta secao NAO foi apurada (isto nao e 'nenhuma')"
+elif ! REFUSED=$(count_log 'arm=B verdict=passou-na-base '); then
+  echo "  FALHA: nao consigo ler $GUARD_LOG — o registro NAO foi cruzado com o log (isto nao e 'nenhuma')"
+else
+  NREG=0; NFALSE=0
+  while IFS=$'\t' read -r fbead fmarker fdate fwhy ffix; do
+    case "$fbead" in ''|'#'*) continue ;; esac
+    NREG=$((NREG+1))
+    if ! fn=$(count_log "bead=$fbead arm=B verdict=passou-na-base "); then fn="?"; else NFALSE=$((NFALSE+fn)); fi
+    printf '    %s  marcador %s  %s  recusas no log: %s  conserto: %s\n      %s\n' "$fbead" "${fmarker:-?}" "${fdate:-?}" "$fn" "${ffix:-?}" "${fwhy:-?}"
+  done < "$FALSE_REG"
+  [ "$NREG" -gt 0 ] || echo "    (nenhuma registrada)"
+  echo "    passou-na-base do braco B no log: $REFUSED; falsas conhecidas entre elas: $NFALSE; sem registro de falsa: $((REFUSED-NFALSE))"
+fi

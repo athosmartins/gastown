@@ -1,0 +1,4 @@
+# gate-ab-recusas-falsas.tsv — recusas do braço B do ga-rstae que o dono do experimento CONFERIU e reconhece como FALSAS (o check recusou o que não era teste vácuo).
+# Lido por gate-ab-apuracao.sh: cruza cada bead com as linhas `AB-BASE-TEST ... verdict=passou-na-base` do log do guard e mostra quantas das recusas do braço B já são conhecidas como falsas.
+# Colunas, separadas por TAB, nenhuma vazia: bead-fonte, marcador, data, motivo, bead-do-conserto. Só entra o que foi conferido no marcador; nunca por palpite. Linha que começa com # é comentário.
+wa-23u09n	ga-sd76o8l	2026-11-02	mudança só-de-teste que endurece teste pytest vácuo ([] == [] trocado por um caso que devolve conjunto): passa na base por construção e não havia saída honesta	ga-xz8lshy

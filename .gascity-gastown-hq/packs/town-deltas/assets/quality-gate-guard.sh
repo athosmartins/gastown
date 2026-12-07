@@ -4796,11 +4796,231 @@ _gate_base_test_first_confirmed() {
   if [ "$res" = "fails-on-base" ]; then echo "fails-on-base"; else echo "unmeasured"; fi
 }
 
+# ── Pytest hardening proved by a mutant (ga-xz8lshy) ──────────────────────────────────────────────────────────────
+# A slice that only HARDENS a vacuous pytest test ([] == [] swapped for a case that returns a set) changes no production code, so the new test passes on
+# base BY CONSTRUCTION and arm B refused it with no honest way out: teste:endurece-mutantes reads the lastro's list for *.selftest.sh only. The way out is
+# the same proof the selftest path asks for, with a mutant the BUILDER brings: a commit-message line  Gate-Mutant: {"test","file","old","new"}  (see
+# gate_base_test_pymut_decls). Declared in the branch, measured here: nothing is taken on trust and no label or bead edit is needed.
+
+# gate_base_test_pymut_decls <rig> <base> <tip> <test-path>
+#   The mutants a BRANCH declares for ONE pytest file: a line of a commit message in <base>..<tip> that reads
+#       Gate-Mutant: {"test":"<test path>","file":"<production .py>","old":"<exact text>","new":"<text it becomes>"}
+#   (jq -nc --arg test … --arg file … --arg old … --arg new … '$ARGS.named' writes it). Four strings, `old` not empty, one line each, at most 400 characters each.
+#   Prints `#ok <N>` first (N = Gate-Mutant lines, for ANY test, that are not such an object, or beyond the cap: a line that cannot be read is not a declaration),
+#   then one `file<TAB>old<TAB>new` per mutant that names <test-path>, in `jq @tsv` form (undo with _gate_base_test_untsv), oldest commit first, at most
+#   GATE_ABT_MUT_PER_FILE (default 3). Status 1, nothing printed, when git cannot be asked: "could not read the history" is never "nobody declared".
+gate_base_test_pymut_decls() {
+  local rig="${1-}" base="${2-}" tip="${3-}" test="${4-}" msgs="" lines="" l="" row="" bad=0 n=0 out="" max="${GATE_ABT_MUT_PER_FILE:-3}"
+  if [ -z "$rig" ] || [ -z "$base" ] || [ -z "$tip" ] || [ -z "$test" ]; then return 1; fi
+  case "$max" in ''|*[!0-9]*|0) max=3 ;; esac
+  # vazio → nenhum commit com a linha: nada declarado (#ok 0); falhou (git não respondeu) → status 1, nunca "ninguém declarou"
+  msgs=$(git -C "$rig" log --reverse --format=%B "${base}..${tip}" 2>/dev/null) || return 1
+  lines=$(printf '%s\n' "$msgs" | sed -n 's/^Gate-Mutant: //p')
+  while IFS= read -r l; do
+    [ -z "$l" ] && continue
+    # vazio/ilegível (não é JSON, não é objeto de 4 textos, várias linhas, longo demais) → conta em bad e nunca vira mutante
+    row=$(printf '%s' "$l" | jq -r 'select(type == "object" and ([.test, .file, .old, .new] | all(type == "string")) and (.old | length > 0) and ([.test, .file, .old, .new | length] | max <= 400) and ([.test, .file, .old, .new | test("[\\n\\r]")] | any | not)) | [.test, .file, .old, .new] | @tsv' 2>/dev/null) || row=""
+    if [ -z "$row" ]; then bad=$((bad + 1)); continue; fi
+    if [ "${row%%$'\t'*}" = "$test" ]; then
+      if [ "$n" -lt "$max" ]; then out="${out}${row#*$'\t'}"$'\n'; n=$((n + 1)); else bad=$((bad + 1)); fi
+    fi
+  done <<GATE_ABT_PYMUT_DECL_EOF
+$lines
+GATE_ABT_PYMUT_DECL_EOF
+  printf '#ok %s\n%s' "$bad" "$out"
+  return 0
+}
+
+# _gate_base_test_pymut_common <a> <b>  — the non-empty lines two newline-separated lists share. Pure.
+_gate_base_test_pymut_common() {
+  printf '%s\n--\n%s\n' "${1-}" "${2-}" | awk '$0 == "--" { s = 1; next } $0 == "" { next } !s { c[$0] = 1; next } ($0 in c) { print }'
+}
+
+# _gate_base_test_pymut_say <file> <word> <counters> [<why>]  — the answer on stdout (`word`, or `word:why` with the why cleaned to one token), the reason on
+#   stderr as AB-BASE-TEST-MUTANTS (the line the selftest path writes too). ALWAYS returns 0.
+_gate_base_test_pymut_say() {
+  local w=""
+  w=$(printf '%s' "${4-}" | tr -c 'A-Za-z0-9._:/=-' '_' | cut -c1-80)
+  echo "AB-BASE-TEST-MUTANTS file=${1-} answer=${2-} ${3-} why=${w:--}" >&2
+  printf '%s%s' "${2-}" "${w:+:$w}"
+  return 0
+}
+
+# _gate_base_test_pymut_run <relfile> <passing-ids>
+#   One run of the new form in the base tree AS IT IS NOW (a mutant may be in place). Prints a word, and for `red` one test id per line after it:
+#     unreadable  no table that can be trusted (never read as green)     broken  a collection error: the mutant stops the file from loading, a crash and not a test
+#     green       readable, something passed, nothing failed              unfit   red, but only on tests that did not pass unmutated (environment, not the mutant)
+#     red         a test that passed in the unmutated control now fails: its ids follow
+#   Reads its caller's locals (dynamic scope): rig basedir scratch failfast.
+_gate_base_test_pymut_run() {
+  local relf="${1-}" pass="${2-}" t="" f=""
+  # vazio/falhou → a execução não deu tabela legível: unreadable, nunca green
+  t=$(gate_base_test_run_table py "$rig" "$basedir" "$scratch" "$relf" "" "$failfast") || { printf 'unreadable'; return 0; }
+  case "$t" in (*$'\t'collect-error*) printf 'broken'; return 0 ;; esac
+  f=$(printf '%s\n' "$t" | awk -F'\t' 'NR > 1 && $2 == "fail" { print $1 }')
+  if [ -z "$f" ]; then
+    if [ "$(gate_base_test_old_form_state "$t")" = "old-passes" ]; then printf 'green'; else printf 'unreadable'; fi
+    return 0
+  fi
+  f=$(_gate_base_test_pymut_common "$pass" "$f")
+  if [ -n "$f" ]; then printf 'red\n%s' "$f"; else printf 'unfit'; fi
+  return 0
+}
+
+# _gate_base_test_pymut_put <worktree> <production-file> <pristine-copy>
+#   Puts base's production file back after a mutant and PROVES it is back (git diff against HEAD). Status 1 = not back: the caller poisons the measurement.
+_gate_base_test_pymut_put() {
+  _gate_base_test_write_stays_inside "$1" "$2" || return 1   # a sandboxed run may have swapped a path for a link
+  cat "$3" > "$1/$2" 2>/dev/null || return 1
+  git -C "$1" diff --quiet HEAD -- "$2" 2>/dev/null
+}
+
+# _gate_base_test_pymut_one <relfile> <full> <passing-ids> <workdir> <production-file> <old> <new>
+#   ONE mutant against ONE test. Prints exactly one word, the whole answer:  killed | green | basecaught | defective:<why> | unknown:<why>
+#   killed: RED twice on a test that passed unmutated, GREEN again with the file put back, and base's own copy of the test GREEN with the same mutant.
+#   defective: the DECLARATION is wrong and the mutant was never run (not a tracked production .py, test-side, `old` not there exactly once, no change, not python once
+#   applied, or it only breaks the import). unknown: the measurement could not settle it. A production file that could not be put back prints unknown:not-restored and
+#   leaves <scratch>/.mut-poisoned: nothing else is measured on that tree. Reads its caller's locals (dynamic scope): rig base tip basewt basedir scratch t0 budget failfast interp.
+_gate_base_test_pymut_one() {
+  local relf="$1" full="$2" pass="$3" wd="$4" prod="$5" old="$6" new="$7"
+  local nf="" mode="" cnt="" rc=0 r1="" r2="" r3="" i1="" i2="" O="" ans=""
+  nf=$(_gate_base_test_norm_path "$prod") || nf=""
+  if [ -z "$nf" ] || [ "$nf" != "$prod" ] || [ "${prod##*.}" != "py" ] || [ "$(gate_base_test_is_support "$prod")" = "yes" ]; then
+    printf 'defective:not-a-production-py-path'; return 0
+  fi
+  # vazio → o caminho não existe na base (declaração errada); falhou (git não respondeu) → unknown
+  mode=$(git -C "$rig" ls-tree --full-tree "$base" -- "$prod" 2>/dev/null) || { printf 'unknown:ls-tree'; return 0; }
+  case "$mode" in
+    ("100644 blob "*|"100755 blob "*) ;;
+    (*) printf 'defective:not-a-regular-file-at-base'; return 0 ;;
+  esac
+  if ! _gate_base_test_write_stays_inside "$basewt" "$prod"; then printf 'defective:path-goes-through-a-link'; return 0; fi
+  # falhou → a árvore não está como a base (sobra de um mutante anterior): não se muta em cima
+  if ! git -C "$basewt" diff --quiet HEAD -- "$prod" 2>/dev/null; then printf 'unknown:target-not-pristine'; return 0; fi
+  # vazio/falhou → sem contagem: unknown; 0 ou 2+ ocorrências de old → defeito da declaração
+  cnt=$(GATE_MUT_OLD="$old" awk 'BEGIN { o = ENVIRON["GATE_MUT_OLD"] } { s = $0; while ((i = index(s, o)) > 0) { n++; s = substr(s, i + length(o)) } } END { print n + 0 }' "$basewt/$prod" 2>/dev/null) || cnt=""
+  case "$cnt" in
+    (1) ;;
+    ('') printf 'unknown:count'; return 0 ;;
+    (*) printf 'defective:old-found-%s-times' "$cnt"; return 0 ;;
+  esac
+  cat "$basewt/$prod" > "$wd/orig" 2>/dev/null || { printf 'unknown:read-target'; return 0; }
+  GATE_MUT_OLD="$old" GATE_MUT_NEW="$new" awk 'BEGIN { o = ENVIRON["GATE_MUT_OLD"]; w = ENVIRON["GATE_MUT_NEW"] } !d && (i = index($0, o)) > 0 { $0 = substr($0, 1, i - 1) w substr($0, i + length(o)); d = 1 } { print }' "$wd/orig" > "$wd/mutant" 2>/dev/null || { printf 'unknown:build-mutant'; return 0; }
+  if cmp -s "$wd/orig" "$wd/mutant"; then printf 'defective:mutant-changes-nothing'; return 0; fi
+  # rc 1 = SyntaxError (the declaration); anything else that is not 0 = the interpreter did not answer
+  "$interp" -I -c 'import ast, sys; ast.parse(open(sys.argv[1], "rb").read())' "$wd/mutant" >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    (0) ;;
+    (1) printf 'defective:mutant-is-not-valid-python'; return 0 ;;
+    (*) printf 'unknown:ast-rc%s' "$rc"; return 0 ;;
+  esac
+  if ! cat "$wd/mutant" > "$basewt/$prod" 2>/dev/null; then
+    ans="unknown:write-mutant"
+  else
+    r1=$(_gate_base_test_pymut_run "$relf" "$pass")
+    case "$r1" in
+      (green)  ans="green" ;;
+      (broken) ans="defective:mutant-breaks-collection" ;;
+      (red*)
+        if _gate_base_test_over_budget; then ans="unknown:budget"; else
+          r2=$(_gate_base_test_pymut_run "$relf" "$pass")
+          i1=$(printf '%s\n' "$r1" | sed 1d); i2=$(printf '%s\n' "$r2" | sed 1d)
+          if [ -z "$(_gate_base_test_pymut_common "$i1" "$i2")" ]; then ans="unknown:red-did-not-repeat"; fi
+        fi ;;
+      (*) ans="unknown:run-$r1" ;;
+    esac
+  fi
+  if ! _gate_base_test_pymut_put "$basewt" "$prod" "$wd/orig"; then : > "$scratch/.mut-poisoned" 2>/dev/null; printf 'unknown:not-restored'; return 0; fi
+  if [ -n "$ans" ]; then printf '%s' "$ans"; return 0; fi
+  # GREEN again with the file put back, in the same scratch: only that tells "the mutant did it" from "what the earlier runs left behind"
+  if _gate_base_test_over_budget; then printf 'unknown:budget'; return 0; fi
+  r3=$(_gate_base_test_pymut_run "$relf" "$pass")
+  if [ "$r3" != "green" ]; then printf 'unknown:not-green-after-restore'; return 0; fi
+  # base's own copy of the test, same mutant: this change must have caught what the base did not
+  if _gate_base_test_over_budget; then printf 'unknown:budget'; return 0; fi
+  # a failed extraction leaves the test file truncated by the redirect, so even then the code below puts the branch's copy back
+  if ! { _gate_base_test_write_stays_inside "$basewt" "$full" && git -C "$rig" show "${base}:${full}" > "$basewt/$full"; } 2>/dev/null; then
+    ans="unknown:old-copy"
+  elif cat "$wd/mutant" > "$basewt/$prod" 2>/dev/null; then
+    # vazio/falhou → sem tabela: old_form_state diz unknown
+    O=$(gate_base_test_run_table py "$rig" "$basedir" "$scratch" "$relf" "" "$failfast") || O=""
+    ans=$(gate_base_test_old_form_state "$O")
+  else
+    ans="unknown"
+  fi
+  if ! _gate_base_test_pymut_put "$basewt" "$prod" "$wd/orig"; then : > "$scratch/.mut-poisoned" 2>/dev/null; printf 'unknown:not-restored'; return 0; fi
+  if ! { _gate_base_test_write_stays_inside "$basewt" "$full" && git -C "$rig" show "${tip}:${full}" > "$basewt/$full"; } 2>/dev/null; then : > "$scratch/.mut-poisoned" 2>/dev/null; printf 'unknown:not-restored'; return 0; fi
+  case "$ans" in
+    (old-passes)  printf 'killed' ;;
+    (old-fails)   printf 'basecaught' ;;
+    (unknown:*)   printf '%s' "$ans" ;;
+    (*)           printf 'unknown:old-copy-run' ;;
+  esac
+  return 0
+}
+
+# _gate_base_test_pymut_state <relfile> <full> <control-table>
+#   For a MODIFIED pytest file that passes on base in both forms: did the branch HARDEN it? Prints one word, ALWAYS returns 0, and says why on stderr:
+#     -         the branch declares no mutant for this file: it keeps the answer it always had, refusable.
+#     killed    a declared mutant was caught by the new form and not by base's copy (_gate_base_test_pymut_one). Never refused.
+#     survived  every declared mutant was measured and proved nothing new, or cannot be a mutant, or the diff holds a file that is not test-side (the exit is for
+#               test-only slices: a fix that ships a test which passes without it IS the case the check exists for). The declaration is what is wrong: stays refusable.
+#     unknown   the guard could not settle it (history, file list or interpreter unreadable, a run, the budget): never refusable.
+#   Reads its caller's locals (dynamic scope): rig base tip basewt basedir scratch t0 budget failfast.
+_gate_base_test_pymut_state() {
+  local relf="$1" full="$2" ctl="$3" dec="" rows="" row="" rest="" prod="" old="" new="" changed="" p="" pass="" wd="" interp="" r="" ans="" why="" uwhy="" dwhy=""
+  local tried=0 killed=0 green=0 basecaught=0 defect=0 unk=0 declared=0 cnt=""
+  # vazio → nada declarado para este teste ("-"); falhou (git não respondeu) → unknown, nunca "-"
+  if ! dec=$(gate_base_test_pymut_decls "$rig" "$base" "$tip" "$full"); then _gate_base_test_pymut_say "$full" unknown "declared=?" "history-unreadable"; return 0; fi
+  rows=$(printf '%s\n' "$dec" | sed 1d | grep . || true)
+  if [ -z "$rows" ]; then printf -- '-'; return 0; fi
+  declared=$(printf '%s\n' "$rows" | grep -c .) || declared=0
+  cnt="declared=$declared"
+  # vazio/falhou → sem lista de arquivos mudados: unknown, nunca "só teste"
+  if ! changed=$(git -C "$rig" -c core.quotePath=false diff --name-only --no-renames "$base" "$tip" 2>/dev/null) || [ -z "$changed" ]; then
+    _gate_base_test_pymut_say "$full" unknown "$cnt" "changed-files-unreadable"; return 0
+  fi
+  while IFS= read -r p; do
+    [ -z "$p" ] && continue
+    if [ "$(gate_base_test_is_support "$p")" != "yes" ]; then _gate_base_test_pymut_say "$full" survived "$cnt" "not-test-only:$p"; return 0; fi
+  done <<GATE_ABT_PYMUT_CHG_EOF
+$changed
+GATE_ABT_PYMUT_CHG_EOF
+  interp=$(gate_base_test_py_interp "$rig") || { _gate_base_test_pymut_say "$full" unknown "$cnt" "no-interpreter"; return 0; }
+  pass=$(printf '%s\n' "$ctl" | awk -F'\t' 'NR > 1 && $2 == "pass" { print $1 }')
+  if [ -z "$pass" ]; then _gate_base_test_pymut_say "$full" unknown "$cnt" "control-has-no-passing-test"; return 0; fi
+  wd=$(mktemp -d "${TMPDIR:-/tmp}/gate-xz8lshy-mut.XXXXXX" 2>/dev/null) || wd=""
+  if [ -z "$wd" ]; then _gate_base_test_pymut_say "$full" unknown "$cnt" "no-temp-dir"; return 0; fi
+  while IFS= read -r row; do
+    [ -z "$row" ] && continue
+    if _gate_base_test_over_budget; then unk=$((unk + 1)); uwhy="${uwhy:-budget}"; break; fi
+    tried=$((tried + 1))
+    prod=$(_gate_base_test_untsv "${row%%$'\t'*}"); rest="${row#*$'\t'}"
+    old=$(_gate_base_test_untsv "${rest%%$'\t'*}"); new=$(_gate_base_test_untsv "${rest#*$'\t'}")
+    r=$(_gate_base_test_pymut_one "$relf" "$full" "$pass" "$wd" "$prod" "$old" "$new")
+    case "$r" in
+      (killed)      killed=1; break ;;
+      (green)       green=$((green + 1)) ;;
+      (basecaught)  basecaught=$((basecaught + 1)) ;;
+      (defective:*) defect=$((defect + 1)); dwhy="${dwhy:-${r#defective:}}" ;;
+      (*)           unk=$((unk + 1)); uwhy="${uwhy:-${r#unknown:}}" ;;
+    esac
+  done <<GATE_ABT_PYMUT_ROW_EOF
+$rows
+GATE_ABT_PYMUT_ROW_EOF
+  rm -rf "$wd" 2>/dev/null || true
+  # the reason shown is the one that belongs to the answer: a kill has none, unknown says what could not be settled, survived says what was wrong with the declaration
+  if [ "$killed" -eq 1 ]; then ans="killed"; why=""; elif [ "$unk" -gt 0 ]; then ans="unknown"; why="$uwhy"; else ans="survived"; why="$dwhy"; fi
+  _gate_base_test_pymut_say "$full" "$ans" "$cnt tried=$tried green=$green basecaught=$basecaught defective=$defect unknown=$unk" "$why"
+  return 0
+}
+
 # _gate_base_test_measure_one <kind> <relfile> <fullpath>  (ga-kisvqp)
-#   One test file's verdict. Prints "<state> <why> <old>" (three words, "-" when not applicable):
+#   One test file's verdict. Prints "<state> <why> <old> [<mut>]" (three words, "-" when not applicable; a fourth only for passes-on-base):
 #     state  fails-on-base | passes-on-base | no-tests | unmeasured   (gate_base_test_file_state)
 #     why    "-" for a measured state, else the reason it is unmeasured
 #     old    added | old-passes | old-fails | unknown, only for passes-on-base (ga-yl1k3w repair test)
+#     mut    - | killed | survived[:why] | unknown[:why], the pytest hardening proof (ga-xz8lshy), asked only of a py file whose old form passed too
 #   Reads its caller's locals (dynamic scope): rig basewt tipwt basedir tipdir scratch base tip t0
 #   budget alone_max failfast supcode — it only exists as gate_base_test_pyjs_measure's body, split out for size.
 #   Order — BASE first (with the test-side overlay), stopping after GATE_ABT_FAILFAST failures:
@@ -4818,7 +5038,7 @@ _gate_base_test_first_confirmed() {
 #         GATE_ABT_ALONE_PASS_MAX to check alone -> unmeasured, never a refusal.
 _gate_base_test_measure_one() {
   local kind="$1" relf="$2" full="$3"
-  local T="" B="" B2="" D="" D2="" AT="" AB="" st="" old="-" ids="" n=0 O="" ex="" rc=0 lvl="" F=""
+  local T="" B="" B2="" D="" D2="" AT="" AB="" st="" old="-" ids="" n=0 O="" ex="" rc=0 lvl="" F="" mut="-"
   # BASE first, stopping after a few failures: when the new tests do fail on base (the case the check hopes
   # for) that is seconds, however big the file is — the old order ran the WHOLE file at tip before looking at
   # base, which a 170-test file could not finish inside the budget (measured on real WA history, wa-qtfcv).
@@ -4907,7 +5127,11 @@ _gate_base_test_measure_one() {
       else
         old="unknown"
       fi
-      echo "passes-on-base - $old" ;;
+      # ga-xz8lshy: green in BOTH forms is not yet "proves nothing" for a MODIFIED py file: it may have HARDENED a vacuous test. Ask whether a mutant the branch
+      # declares tells the two forms apart. An ADDED file has no old form to compare, and js is not covered: both keep "-" (refusable).
+      mut="-"
+      if [ "$old" = "old-passes" ] && [ "$kind" = "py" ]; then mut=$(_gate_base_test_pymut_state "$relf" "$full" "$B"); fi
+      echo "passes-on-base - $old $mut" ;;
     (*) echo "unmeasured not-conclusive -" ;;
   esac
   return 0
@@ -4940,14 +5164,14 @@ gate_base_test_pyjs_measure() {
   local rig="${1-}" base="${2-}" tip="${3-}" files="${4-}"
   local max="${GATE_ABT_PYJS_MAX:-8}" budget="${GATE_ABT_PYJS_BUDGET:-240}" alone_max="${GATE_ABT_ALONE_PASS_MAX:-8}" failfast="${GATE_ABT_FAILFAST:-3}"
   local t0=$SECONDS f="" kind="" relf="" list="" prefix="" scratch="" real="" basewt="" tipwt="" basedir="" tipdir=""
-  local n=0 counted=0 copy_ok=0 ran=0 failed=0 repaired=0 unclass=0 npy=0 njs=0
-  local fail_why="" res="" st="" why="" old="" rest="" sup="" lst="" had_f=1 mat=0 supcode=0
+  local n=0 counted=0 copy_ok=0 ran=0 failed=0 repaired=0 unclass=0 npy=0 njs=0 killed=0
+  local fail_why="" res="" st="" why="" old="" rest="" sup="" lst="" had_f=1 mat=0 supcode=0 mut="-"
 
   list=$(printf '%s\n' "$files" | grep -v '^$' || true)
   n=$(printf '%s\n' "$list" | grep -c . || true)
 
   if [ "$n" -eq 0 ]; then
-    echo "TOTALS files=0 counted=0 copy_ok=0 ran=0 failed=0 repaired=0 unclassified=0 py=0 js=0"
+    echo "TOTALS files=0 counted=0 copy_ok=0 ran=0 failed=0 repaired=0 unclassified=0 py=0 js=0 killed=0"
     return 0
   fi
 
@@ -5026,7 +5250,7 @@ gate_base_test_pyjs_measure() {
       (py) npy=$((npy + 1)) ;;
       (js) njs=$((njs + 1)) ;;
     esac
-    st="unmeasured"; why="$fail_why"; old="-"; mat=0
+    st="unmeasured"; why="$fail_why"; old="-"; mat=0; mut="-"
     if [ -z "$fail_why" ]; then
       case "$kind" in
         (py|js)
@@ -5039,9 +5263,12 @@ gate_base_test_pyjs_measure() {
             mat=1
             if [ $((SECONDS - t0)) -ge "$budget" ]; then
               why="budget"
+            elif [ -e "$scratch/.mut-poisoned" ]; then
+              why="mutant-not-restored"   # ga-xz8lshy: a production file a mutant touched could not be put back: nothing else is measured on this tree
             else
               res=$(_gate_base_test_measure_one "$kind" "$relf" "$f")
               st="${res%% *}"; rest="${res#* }"; why="${rest%% *}"; old="${rest#* }"
+              case "$old" in (*" "*) mut="${old#* }"; old="${old%% *}" ;; esac   # ga-xz8lshy: the fourth word, only passes-on-base has one
             fi
           fi ;;
         (*) why="not-a-test" ;;
@@ -5059,11 +5286,19 @@ gate_base_test_pyjs_measure() {
         ran=$((ran + 1))
         case "$old" in
           (old-fails) repaired=$((repaired + 1)) ;;
-          (added|old-passes) ;;
+          (added) ;;
+          (old-passes)
+            # ga-xz8lshy: killed = a mutant the branch declared told the two forms apart; unknown = the guard could not settle it (never refusable);
+            # - and survived stay refusable, as they always were
+            case "$mut" in
+              (killed) killed=$((killed + 1)) ;;
+              (unknown*) unclass=$((unclass + 1)) ;;
+            esac ;;
           (*) unclass=$((unclass + 1)) ;;
         esac ;;
     esac
-    echo "FILE $f kind=$kind state=$st why=${why:--} old=${old:--}"
+    # the mut= field only appears when a mutant was asked about, so every other FILE line keeps its exact old shape
+    echo "FILE $f kind=$kind state=$st why=${why:--} old=${old:--}$([ "$mut" = "-" ] || printf ' mut=%s' "$mut")"
   done
   IFS="$oldifs2"
   if [ "$had_f" -eq 1 ]; then set +f; fi
@@ -5073,7 +5308,7 @@ gate_base_test_pyjs_measure() {
   if [ -n "$tipwt" ]; then git -C "$rig" worktree remove --force "$tipwt" >/dev/null 2>&1 || true; fi
   if [ -n "$basewt" ]; then git -C "$rig" worktree prune >/dev/null 2>&1 || true; fi
   if [ -n "$scratch" ] && [ -d "$scratch" ]; then rm -rf "$scratch" 2>/dev/null || true; fi
-  echo "TOTALS files=$n counted=$counted copy_ok=$copy_ok ran=$ran failed=$failed repaired=$repaired unclassified=$unclass py=$npy js=$njs"
+  echo "TOTALS files=$n counted=$counted copy_ok=$copy_ok ran=$ran failed=$failed repaired=$repaired unclassified=$unclass py=$npy js=$njs killed=$killed"
   return 0
 }
 
@@ -5091,6 +5326,16 @@ gate_base_test_totals_field() {
   esac
   printf '%s' "$v"
   return 0
+}
+
+# _gate_base_test_totals_killed <scan-output>  (ga-xz8lshy)
+#   The killed= field of the TOTALS line: files whose declared mutant told the new test from base's copy. A TOTALS line from a producer that has no such field
+#   (older than ga-xz8lshy) counts 0: it could not have counted a kill. A field that IS there and cannot be read is status 1, like every other TOTALS field.
+_gate_base_test_totals_killed() {
+  case "${1-}" in
+    (*" killed="*) gate_base_test_totals_field "${1-}" killed ;;
+    (*) printf '0' ;;
+  esac
 }
 
 # gate_base_test_pyjs_scan <rig> <base-sha> <tip-sha>  (ga-kisvqp)
@@ -9522,6 +9767,12 @@ fi
 # nao-consegui-medir (the reason is on the AB-BASE-TEST-MUTANTS line): never a silent
 # passou-na-base and never matou-mutantes. No label -> exactly the answer it always was.
 #
+# Pytest hardening (ga-xz8lshy, released to the pool by the Mayor 2026-12-07): the same proof for a MODIFIED pytest file, with a mutant the builder brings IN THE BRANCH
+# (a commit-message line  Gate-Mutant: {"test","file","old","new"}, see gate_base_test_pymut_decls) instead of a label and the lastro's list, so a remote dog needs no one to
+# label for it. Only for a submission whose every changed file is test-side. RED with the mutant (twice, GREEN again once the file is back) while base's own copy of the test
+# stays GREEN -> killed -> matou-mutantes (the selftest path's word: never blocks, counted apart). A wrong declaration stays passou-na-base; what the guard cannot settle is
+# nao-consegui-medir. Like every path above it is never keyed on the bead id.
+#
 # Known blind spot, counted not closed (ga-x4mkk2, Mayor decision 2026-09-25): the
 # detection below only sees selftests inside the RIG_PATH directory, which for the
 # gascity rig is a subdirectory of the repo. A changed selftest elsewhere in the repo is
@@ -9553,7 +9804,7 @@ if [ -n "$RIG_PATH" ] && [ -n "$BEAD_ID" ] && [ -n "$BRANCH" ]; then
     # taken (sh-cap, no base, an unreadable scan) must not print as the zero of "I looked and there were none".
     _ABT_SH_N=0; _ABT_NPY=unknown; _ABT_NJS=unknown; _ABT_PYJS_OUT=""; _ABT_PYJS_FILE_LIST=""
     _ABT_PYJS_STATE="none"                 # none | measured | unread | skipped-sh-cap (never a bare 0 for "could not look")
-    _ABT_PYJS_DET=0; _ABT_PYJS_COPY=0; _ABT_PYJS_RAN=0; _ABT_PYJS_FAILED=0; _ABT_PYJS_REP=0; _ABT_PYJS_UNC=0
+    _ABT_PYJS_DET=0; _ABT_PYJS_COPY=0; _ABT_PYJS_RAN=0; _ABT_PYJS_FAILED=0; _ABT_PYJS_REP=0; _ABT_PYJS_UNC=0; _ABT_PYJS_KILL=0   # ga-xz8lshy: KILL = pytest files a declared mutant told apart
 
     git -C "$RIG_PATH" fetch origin main "$BRANCH" --quiet 2>/dev/null || true
     _ABT_MAIN_SHA=$(git -C "$RIG_PATH" rev-parse "origin/main" 2>/dev/null || echo "")
@@ -9582,11 +9833,12 @@ if [ -n "$RIG_PATH" ] && [ -n "$BEAD_ID" ] && [ -n "$BRANCH" ]; then
           && _abt_f=$(gate_base_test_totals_field "$_ABT_PYJS_OUT" failed) \
           && _abt_p=$(gate_base_test_totals_field "$_ABT_PYJS_OUT" repaired) \
           && _abt_u=$(gate_base_test_totals_field "$_ABT_PYJS_OUT" unclassified) \
+          && _abt_k=$(_gate_base_test_totals_killed "$_ABT_PYJS_OUT") \
           && _ABT_NPY=$(gate_base_test_totals_field "$_ABT_PYJS_OUT" py) \
           && _ABT_NJS=$(gate_base_test_totals_field "$_ABT_PYJS_OUT" js); then
           _ABT_PYJS_STATE="measured"
           _ABT_PYJS_DET=$_abt_n; _ABT_PYJS_COPY=$_abt_c; _ABT_PYJS_RAN=$_abt_r
-          _ABT_PYJS_FAILED=$_abt_f; _ABT_PYJS_REP=$_abt_p; _ABT_PYJS_UNC=$_abt_u
+          _ABT_PYJS_FAILED=$_abt_f; _ABT_PYJS_REP=$_abt_p; _ABT_PYJS_UNC=$_abt_u; _ABT_PYJS_KILL=$_abt_k
         else
           _ABT_PYJS_STATE="unread"; _ABT_NPY=unknown; _ABT_NJS=unknown   # a TOTALS line we cannot read is not a zero
         fi
@@ -9681,7 +9933,7 @@ ABT_TEST_FILES_EOF
         # applied to every test file in the submission.
         _ABT_DETECTED=$((_ABT_DETECTED + _ABT_PYJS_DET)); _ABT_COPY_OK=$((_ABT_COPY_OK + _ABT_PYJS_COPY))
         _ABT_RAN=$((_ABT_RAN + _ABT_PYJS_RAN)); _ABT_FAILED=$((_ABT_FAILED + _ABT_PYJS_FAILED))
-        _ABT_REPAIRED=$((_ABT_REPAIRED + _ABT_PYJS_REP)); _ABT_UNCLASSIFIED=$((_ABT_UNCLASSIFIED + _ABT_PYJS_UNC))
+        _ABT_REPAIRED=$((_ABT_REPAIRED + _ABT_PYJS_REP)); _ABT_UNCLASSIFIED=$((_ABT_UNCLASSIFIED + _ABT_PYJS_UNC)); _ABT_KILLED=$((_ABT_KILLED + _ABT_PYJS_KILL))
         _ABT_VERDICT=$(gate_base_test_verdict "$_ABT_DETECTED" "$_ABT_COPY_OK" "$_ABT_RAN" "$_ABT_FAILED" "$_ABT_REPAIRED" "$_ABT_UNCLASSIFIED" "$_ABT_PORTABLE" "$_ABT_KILLED")
       fi
     fi
@@ -9715,9 +9967,15 @@ Your bead also carries teste:endurece-mutantes. That path measures MODIFIED self
         _ABT_PORT_NOTE="$_ABT_PORT_NOTE
 If this change only HARDENS a selftest against the hq-mutants lastro (production code unchanged, so the test passes on base by construction), declare it on the source bead and push again:  bd label add $BEAD_ID teste:endurece-mutantes   The guard then applies the mutants the bead lists for that test to a copy of base and accepts the change if your test is GREEN without them and RED with at least one. A test that kills none stays refused."
       fi
+      # ga-xz8lshy: teste:endurece-mutantes above is for *.selftest.sh only. A pytest slice that only HARDENS a vacuous test brings its own mutant, in the branch.
+      _ABT_MUT_SEEN=$(printf '%s\n' "$_ABT_PYJS_OUT" | sed -n 's/^FILE \(.*\) kind=py state=passes-on-base why=- old=old-passes mut=\(.*\)$/\1 -> \2/p' | paste -sd ';' -)
+      if [ "$(printf '%s\n' "$_ABT_PYJS_FILE_LIST" | grep -c '\.py$')" -gt 0 ]; then
+        _ABT_PORT_NOTE="$_ABT_PORT_NOTE
+If a PYTEST file above is a test you only HARDENED (a vacuous test made real: every file in the diff is test-side, no production file changes), bring a mutant of the production code in a commit-message line:  Gate-Mutant: {\"test\":\"<test path>\",\"file\":\"<production .py>\",\"old\":\"<text, exactly once in that file>\",\"new\":\"<broken text>\"}  (jq -nc --arg test … --arg file … --arg old … --arg new … '\$ARGS.named' writes it; at most 3 per test, one line, 400 characters each). The guard applies it to a copy of base and accepts the change if your test is GREEN without it and RED with it while base's own copy of the test stays GREEN. A mutant your test does not catch, that base's test catches too, or that only breaks the import stays refused, and so does a brand-new test file (it has no old form to compare)."
+      fi
       bd -C "$GC_CITY" comment "$MARKER_ID" "Gate guard rejected marker: base-commit test check (ga-rstae, A/B experiment arm B).
 $_ABT_DETECTED new/changed test file(s) on $BRANCH pass UNCHANGED when run against the pre-fix base commit ($_ABT_BASE) — meaning they don't actually exercise the bug/regression this branch claims to fix (test-driven-development's own Iron Law: a test that passes before your fix exists proves nothing).
-Files: $(printf '%s\n%s\n' "$_ABT_TEST_FILES" "$_ABT_PYJS_FILE_LIST" | grep -v '^$' | paste -sd ' ' -)
+Files: $(printf '%s\n%s\n' "$_ABT_TEST_FILES" "$_ABT_PYJS_FILE_LIST" | grep -v '^$' | paste -sd ' ' -)${_ABT_MUT_SEEN:+  |  declared mutants, as the guard measured them: $_ABT_MUT_SEEN}
 (For a test file you MODIFIED, this also means base's own copy of that file PASSED on base — a repair of a test that was red on base is accepted, not refused: ga-yl1k3w.)
 $_ABT_PORT_NOTE (ga-hlcfzx9)
 Fix (this is the point of the check, not busywork): strengthen the test so it FAILS against base — i.e. it actually depends on your fix — then push again:
