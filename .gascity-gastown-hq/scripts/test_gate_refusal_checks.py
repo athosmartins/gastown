@@ -207,6 +207,17 @@ class Registry(T):
         self.assertEqual(rows["error-vs-empty"]["status"], "ativa")
         self.assertTrue(os.path.isfile(os.path.join(HERE, "..", "packs", "town-deltas", "assets", "third-state-reads-check.py")), "the seed row points at a check that must exist")
 
+    def test_the_versioned_registry_decides_instance_not_class_without_a_check_so_the_refusals_that_opened_ga_w5crcag_open_nothing(self):
+        # ga-w5crcag: instance-not-class was measured (18 refusals in 16 beads, read one by one; no static rule: the mechanism with the most beads needs the test RUN and the rest has no textual signature shared by two beads) and the registry decides it; without its row these 6 refusals open a bead again
+        # vazio → o registro real sem a linha da classe: o ciclo abre a bead e o teste cai; falhou/ilegível → copyfile levanta e o teste cai
+        shutil.copyfile(os.path.join(HERE, "gate-refusal-checks.registry.tsv"), self.reg)
+        self.refuse("instance-not-class", 6)
+        rc, j = self.js("--apply")
+        self.assertEqual((rc, self.verds(j)["instance-not-class"], self.bd.created), (0, "coberta", []))
+        # vazio → sem a linha da classe: KeyError e o teste cai; falhou/ilegível → state != "ok" e rows vazio: o mesmo. A linha tem de ser `desligada`: `ativa` afirmaria uma checagem que não existe e `em-teste` sem caminho de script faria a catraca sair 2 (fora-do-contrato) todo dia
+        st, rows, problems = P.read_registry(self.reg)
+        self.assertEqual((st, problems, rows["instance-not-class"]["status"], rows["instance-not-class"]["bead"]), ("ok", [], "desligada", "ga-w5crcag"))
+
     def test_the_versioned_registry_covers_wrong_scope_so_the_refusals_that_opened_ga_11sga1n_open_nothing(self):
         # ga-11sga1n: wrong-scope was measured (28 refusals, four mechanisms, no static rule without false refusals) and the registry decides it; without its row these 6 refusals open a bead again
         # vazio → o registro real sem a linha da classe: o ciclo abre a bead e o teste cai; falhou/ilegível → copyfile levanta e o teste cai
