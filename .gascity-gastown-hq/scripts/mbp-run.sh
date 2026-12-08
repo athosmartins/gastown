@@ -83,7 +83,8 @@
 #   O preflight lê, NO MBP e na mesma chamada ssh, se o Athos está lá (scripts/mbp-presence.sh: tela bloqueada, ou sem teclado/mouse
 #   há >= 10 min e nenhum app segurando a tela acesa). Só evidência positiva de "fora" libera carga alta; leitura que falha = em uso.
 #   LIVRE  teto de slots = o MENOR entre os núcleos do MBP (MBP_MAX_SLOTS troca esse número; núcleos ilegíveis = 3) e o que a RAM de
-#          agora sustenta (1 + (RAM disponível - 3 GB) / MBP_SLOT_MEM_MB, 768 MB); `nice -n 10`.
+#          agora sustenta (1 + (RAM disponível - 3 GB) / MBP_SLOT_MEM_MB, 768 MB); `nice -n 10`. O preflight aceita o MBP livre com RAM a partir de
+#          MBP_MIN_AVAIL_MB_LIVRE (2048 MB; nunca acima de MBP_MIN_AVAIL_MB): admite 1 execução, não multiplica (a conta de slots segue pelos 3 GB).
 #   EM USO só roda se o MBP estiver saudável pelos critérios abaixo, com 1 slot NO TOTAL (MBP_USE_SLOTS; um slot livre não basta se
 #          outros números estão ocupados por uma rodada de quando ele estava fora), e tudo nosso em prioridade de fundo
 #          (`taskpolicy -b` + `nice -n 19`: no Apple Silicon isso empurra o processo para os núcleos de eficiência).
@@ -122,6 +123,9 @@ SWAP_SAMPLE_S=${MBP_SWAP_SAMPLE_S:-2}
 MAX_PRESSURE=${MBP_MAX_PRESSURE_LEVEL:-1}          # nível do kernel: 1 normal, 2 aviso, 4 crítico; acima disto recusa
 MIN_BATT=${MBP_MIN_BATT:-40}
 num_or() { case "$1" in ''|*[!0-9]*) echo "$2" ;; *) echo "$1" ;; esac; }   # inteiro sem sinal, ou o padrão
+# Piso de RAM com o MBP LIVRE (ga-o01cub8; 07/12: tela bloqueada e 2921 MB disponíveis num MBP de 16 GB com os apps do Athos abertos recusavam com 3072, e o Pilot não levava nem 1 bead). O preflight só o usa no MBP em modo livre (o nó Linux não) e se for MENOR que o MIN_AVAIL_MB.
+# vazio → 2048 (o padrão); ilegível (não é inteiro sem sinal) → o MIN_AVAIL_MB: sem piso menor, a recusa mais estrita, nunca um piso inventado
+MIN_AVAIL_MB_LIVRE=$(num_or "${MBP_MIN_AVAIL_MB_LIVRE:-2048}" "$MIN_AVAIL_MB")
 MAX_SLOTS=$(num_or "${MBP_MAX_SLOTS:-}" "")        # teto em modo LIVRE; vazio = núcleos do MBP (3 se não der para ler)
 [ -z "$MAX_SLOTS" ] || [ "$MAX_SLOTS" -ge 1 ] || MAX_SLOTS=""
 FALLBACK_SLOTS=3
@@ -414,7 +418,7 @@ EOF
 }
 
 preflight() {
-  local out rc avail swap delta pressure power batt disk tswap
+  local out rc avail swap delta pressure power batt disk tswap tmin
   REFUSAL=""; REFUSAL_RC=98
   # Script remoto: toda leitura que vazia, falha ou vem em formato inesperado deixa o campo VAZIO (nunca 0, nunca "normal");
   # o lado local lê campo vazio como "não consegui saber" e recusa (estado inerte). $1 = janela da amostra de swap, em segundos.
@@ -435,7 +439,11 @@ preflight() {
   avail=$(pf_get avail_mb); swap=$(pf_get swap_mb); delta=$(pf_get swap_delta_mb); pressure=$(pf_get pressure)
   power=$(pf_get power); batt=$(pf_get batt)
   isnum "$avail" || { refuse ilegivel:avail "RAM disponível do $HNAME ilegível"; return 98; }    # gate:ilegivel-avail
-  [ "$avail" -ge "$MIN_AVAIL_MB" ] || { refuse ram "$HNAME sem RAM livre ($avail MB < $MIN_AVAIL_MB)"; return 98; }    # gate:ram
+  # Piso da RAM: no MBP LIVRE (o Athos não está usando; pressão normal e swap parado são conferidos nas linhas seguintes) vale o MIN_AVAIL_MB_LIVRE, se for MENOR que o de sempre; em uso, presença ilegível (PRES=uso) ou no nó Linux, vale o MIN_AVAIL_MB.
+  # O piso menor só ADMITE o MBP: o slot_cap segue pelo MIN_AVAIL_MB (não multiplica execuções sobre uma RAM que já estava abaixo do piso antigo).
+  # MIN_AVAIL_MB ilegível: o -lt falha, vale ele mesmo, e o -ge abaixo falha também e recusa (como já era)
+  tmin=$MIN_AVAIL_MB; if [ "$HOSTKIND" = mac ] && [ "$PRES" = livre ] && [ "$MIN_AVAIL_MB_LIVRE" -lt "$MIN_AVAIL_MB" ]; then tmin=$MIN_AVAIL_MB_LIVRE; fi
+  [ "$avail" -ge "$tmin" ] || { refuse ram "$HNAME sem RAM livre ($avail MB < $tmin)"; return 98; }    # gate:ram
   case "$pressure" in 1|2|4) ;; *) refuse ilegivel:pressure "pressão de memória do $HNAME ilegível (nível '${pressure:-}')"; return 98 ;; esac    # gate:ilegivel-pressao
   [ "$pressure" -le "$MAX_PRESSURE" ] || { refuse pressao "$HNAME sob pressão de memória (nível $pressure > $MAX_PRESSURE; 1=normal 2=aviso 4=crítico)"; return 98; }    # gate:pressao
   isint "$delta" || { refuse ilegivel:swap_delta "crescimento do swap do $HNAME ilegível"; return 98; }    # gate:ilegivel-delta
@@ -465,7 +473,8 @@ preflight() {
 #             1 + (RAM disponível - mínimo) / SLOT_MEM_MB. Medido ocioso em 12/10: ~4,3 GB disponíveis num MBP de 16 GB, então "um slot
 #             por núcleo" sozinho deixaria 12 execuções passarem juntas pela checagem de RAM (cada uma lê o mesmo número antes de
 #             alguma ocupar memória) e levaria o notebook ao swap justo quando o Athos voltasse. A RAM disponível já desconta as
-#             execuções em curso, então o teto encolhe sozinho conforme a carga cresce.
+#             execuções em curso, então o teto encolhe sozinho conforme a carga cresce. O "mínimo" aqui é o MIN_AVAIL_MB de sempre, não o
+#             MIN_AVAIL_MB_LIVRE do preflight (ga-o01cub8): com RAM entre os dois pisos o preflight admite o MBP e o teto é 1.
 #   EM USO  = USE_SLOTS (1).
 slot_cap() {
   local cpu mem avail

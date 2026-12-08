@@ -371,7 +371,7 @@ mkdir -p "$T/home/gt-remote/venv-wa/lib/python3.14/site-packages/pytest_xdist-3.
 : > "$T/mac-only.txt"
 REAL_RSYNC=$(PATH=/usr/bin:/bin:/opt/homebrew/bin command -v rsync)
 export REAL_RSYNC HETZNER_MAC_ONLY_LIST="$T/mac-only.txt" HETZNER_SHADOW_PCT=0 STUB_PROCDIR="$T/proc"
-unset MBP_MAX_SWAP_MB MBP_MAX_SWAP_MB_LIVRE MBP_MAX_SWAP_GROWTH_MB MBP_SWAP_SAMPLE_S MBP_MAX_PRESSURE_LEVEL MBP_MIN_AVAIL_MB MBP_MIN_BATT MBP_MAX_SLOTS MBP_SLOT_MAX_AGE_S MBP_RUN_TIMEOUT_S MBP_HOST
+unset MBP_MAX_SWAP_MB MBP_MAX_SWAP_MB_LIVRE MBP_MAX_SWAP_GROWTH_MB MBP_SWAP_SAMPLE_S MBP_MAX_PRESSURE_LEVEL MBP_MIN_AVAIL_MB MBP_MIN_AVAIL_MB_LIVRE MBP_MIN_BATT MBP_MAX_SLOTS MBP_SLOT_MAX_AGE_S MBP_RUN_TIMEOUT_S MBP_HOST
 export PATH="$T/bin:$PATH" MBP_CITY="$T/city" MBP_SSH="$T/bin/ssh" MBP_RSYNC="$T/bin/rsync"
 # ga-bmmxka: sem MBP_HOST o mbp-run.sh sonda a porta 22 do MBP; aqui a sonda é um stub (HOSTPROBE_UP = hosts que "respondem"; por padrão só o
 # Tailscale), então nenhum caso depende de DNS, de nc nem do MBP de verdade.
@@ -955,6 +955,7 @@ eq "pressão ilegível recusa com motivo próprio" "98:ilegivel:pressure" "$(STU
 eq "MemAvailable ausente → vazio, recusa 'ilegivel:avail'" "98:ilegivel:avail" "$(STUB_N_MEMINFO_RAW='MemTotal:       32000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB' outcome_n)"
 eq "MemAvailable em unidade que não é kB → ilegível" "98:ilegivel:avail" "$(STUB_N_MEMINFO_RAW='MemAvailable: 24000 MB\nSwapTotal: 0 kB\nSwapFree: 0 kB' outcome_n)"
 eq "RAM baixa recusa" "98:ram" "$(STUB_N_AVAIL_MB=2000 outcome_n)"
+eq "RAM entre o piso livre (2048) e o de sempre recusa no nó: o piso menor é do MBP (ga-o01cub8)" "98:ram" "$(STUB_N_AVAIL_MB=2500 outcome_n)"
 eq "sem as linhas de swap → delta ilegível (não 0)" "98:ilegivel:swap_delta" "$(STUB_N_MEMINFO_RAW='MemAvailable: 24576000 kB' outcome_n)"
 eq "SwapFree maior que SwapTotal → ilegível" "98:ilegivel:swap_delta" "$(STUB_N_MEMINFO_RAW='MemAvailable: 24576000 kB\nSwapTotal: 1000 kB\nSwapFree: 2000 kB' outcome_n)"
 eq "swap CRESCENDO 500 MB entre as leituras recusa" "98:swap_cresce" "$(STUB_N_SWAPTOTAL_MB=8000 STUB_N_SWAPFREE_MB=7000 STUB_N_SWAPFREE2_MB=6500 outcome_n)"
@@ -2098,6 +2099,19 @@ reset; eq "livre: swap 9000 MB parado PASSA" "0:-" "$(STUB_LOCKED=1 STUB_SWAP_MB
 reset; eq "livre: swap 17000 MB (acima do teto livre) recusa" "98:swap_teto" "$(STUB_LOCKED=1 STUB_SWAP_MB=17000 outcome "$RUN")"
 reset; eq "livre: teto livre é configurável (MBP_MAX_SWAP_MB_LIVRE=10000)" "98:swap_teto" "$(STUB_LOCKED=1 MBP_MAX_SWAP_MB_LIVRE=10000 STUB_SWAP_MB=12000 outcome "$RUN")"
 reset; eq "livre mas swap CRESCENDO ainda recusa" "98:swap_cresce" "$(STUB_LOCKED=1 STUB_SWAP_MB=9000 STUB_SWAP2_MB=9400 outcome "$RUN")"
+# 18c LIVRE: piso de RAM menor (ga-o01cub8; a trava está em mbp-run-ram-livre.selftest.sh). Em uso, presença forçada ou ilegível e no nó Linux vale o de sempre; o piso livre nunca fica acima do de sempre
+reset; eq "livre: 2921 MB passa (piso livre 2048)" "0:-" "$(STUB_LOCKED=1 STUB_AVAIL_MB=2921 outcome "$RUN")"
+reset; rc=$(STUB_LOCKED=1 STUB_AVAIL_MB=2047 run -- tests/test_x.py); expect "livre: 2047 MB recusa" 98 "$rc"; has "msg traz o piso livre" "$T/err" '2047 MB < 2048\)'
+reset; rc=$(STUB_LOCKED=0 STUB_IDLE_S=30 STUB_AVAIL_MB=2921 run -- tests/test_x.py); expect "em uso: 2921 MB recusa" 98 "$rc"; has "msg traz o piso de sempre" "$T/err" '2921 MB < 3072\)'
+reset; eq "livre: MBP_MIN_AVAIL_MB_LIVRE=2500, 2499 recusa" "98:ram" "$(STUB_LOCKED=1 MBP_MIN_AVAIL_MB_LIVRE=2500 STUB_AVAIL_MB=2499 outcome "$RUN")"
+reset; eq "livre: MBP_MIN_AVAIL_MB_LIVRE=2500, 2500 passa" "0:-" "$(STUB_LOCKED=1 MBP_MIN_AVAIL_MB_LIVRE=2500 STUB_AVAIL_MB=2500 outcome "$RUN")"
+reset; eq "livre: piso ilegível (abc) vale o de sempre, 2921 recusa" "98:ram" "$(STUB_LOCKED=1 MBP_MIN_AVAIL_MB_LIVRE=abc STUB_AVAIL_MB=2921 outcome "$RUN")"
+reset; eq "livre: piso negativo (-5) vale o de sempre, 2921 recusa" "98:ram" "$(STUB_LOCKED=1 MBP_MIN_AVAIL_MB_LIVRE=-5 STUB_AVAIL_MB=2921 outcome "$RUN")"
+reset; eq "livre: piso vazio vale o padrão (2048), 2921 passa" "0:-" "$(STUB_LOCKED=1 MBP_MIN_AVAIL_MB_LIVRE= STUB_AVAIL_MB=2921 outcome "$RUN")"
+reset; eq "livre: piso livre acima do de sempre (4000) não vale, 3500 passa" "0:-" "$(STUB_LOCKED=1 MBP_MIN_AVAIL_MB_LIVRE=4000 STUB_AVAIL_MB=3500 outcome "$RUN")"
+reset; eq "livre nunca é mais estrito que em uso (MBP_MIN_AVAIL_MB=1500), 1600 passa" "0:-" "$(STUB_LOCKED=1 MBP_MIN_AVAIL_MB=1500 STUB_AVAIL_MB=1600 outcome "$RUN")"
+reset; eq "MBP_FORCE_PRESENCE=uso vence a tela bloqueada, 2921 recusa" "98:ram" "$(STUB_LOCKED=1 MBP_FORCE_PRESENCE=uso STUB_AVAIL_MB=2921 outcome "$RUN")"
+reset; eq "presença ilegível vale em uso, 2921 recusa" "98:ram" "$(STUB_LOCKED=fail STUB_IDLE_S=fail STUB_AVAIL_MB=2921 outcome "$RUN")"
 # 19 swap CRESCENDO recusa (o MBP está trocando memória agora); fronteira 128 passa, 129 recusa; encolher passa
 reset; eq "swap 5000→5400 recusa" "98:swap_cresce" "$(STUB_SWAP_MB=5000 STUB_SWAP2_MB=5400 outcome "$RUN")"
 has "crescimento no log" "$J" '"swap_delta_mb":400'
