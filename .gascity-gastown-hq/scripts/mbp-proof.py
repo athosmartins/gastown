@@ -250,17 +250,21 @@ def host_block() -> dict:
 # A identidade que o wrapper do mini aceita para o MBP (ga-gkm3hbn): a sessão de TESTE da prova (`remote-test-remote-mbp-<1-3 dígitos>`) e a sessão REAL do pool, o template
 # `wa-worker-remote-mbp` (e `wa-worker-remote-mbp-<1-3 dígitos | 3-12 alnum>`) — a mesma forma do IDENTITY_PATTERN do Hetzner (gc-session-ssh.md), com o papel e o sufixo -mbp do MBP.
 # O wrapper confere GC_ALIAS, GC_AGENT, GC_SESSION_NAME e GC_TEMPLATE contra ele (remote-shim-wrapper.py decide()): confere cada um que vier no ambiente e exige GC_ALIAS ou GC_AGENT;
-# um que não vier não é conferido (o selftest manda os quatro, cada um casando). Fora o Hetzner, esta forma NÃO tem a alternativa adhoc-<10> nem remote-e2e-1: sessão avulsa não vai ao MBP. Nada de dog/gate-reviewer/ps-worker aqui: o
-# MBP só recebe wa-worker (escopo do ga-gkm3hbn, decisão do Mayor em 23/11); outro papel que venha a ir para o MBP é decisão e bead próprias.
-MBP_IDENTITY_PATTERN = "^(remote-test-remote-mbp-[0-9]{1,3}|wa-worker-remote-mbp(-([0-9]{1,3}|[A-Za-z0-9]{3,12}))?)$"
+# um que não vier não é conferido (o selftest manda os quatro, cada um casando). Fora o Hetzner, esta forma NÃO tem a alternativa adhoc-<10> nem remote-e2e-1 para o wa-worker: sessão avulsa de construtor não vai ao MBP. Nada de dog/ps-worker aqui: o
+# MBP recebia só wa-worker (escopo do ga-gkm3hbn, decisão do Mayor em 23/11) e outro papel é decisão e bead próprias. ga-2wsr0pn (pedido do Athos, 07/12) é essa bead para o REVISOR do gate: o template `gate-reviewer-remote-mbp` e a sessão de pool
+# `gate-reviewer-remote-mbp-adhoc-<10>` (assim o motor nomeia o pool de mais de 1, alias = nome: medido no revisor do Hetzner em 06/12, ga-m7swpln; NÃO visto no MBP); nenhuma outra cauda (numerada, gawisp) e nenhum outro host.
+_REVIEWER_ALT = "|gate-reviewer-remote-mbp(-adhoc-[A-Za-z0-9]{10})?"
+MBP_IDENTITY_PATTERN = "^(remote-test-remote-mbp-[0-9]{1,3}" + _REVIEWER_ALT + "|wa-worker-remote-mbp(-([0-9]{1,3}|[A-Za-z0-9]{3,12}))?)$"
 
 
 def previous_wrapper_configs() -> list:
     """As configs do wrapper que ESTA ferramenta já gravou antes (ga-gkm3hbn, gate round 1): o install só troca o arquivo vivo quando ele é, byte a byte, uma delas — a única forma de
     o `install --apply` do passo C do ga-w7qwl1.2.5 subir o padrão novo no mini sem edição à mão. Qualquer outro conteúdo (de outra ferramenta, editado à mão) continua recusado.
-    Hoje: a de antes do ga-gkm3hbn, só com a sessão de teste da prova (`^remote-test-remote-mbp-[0-9]{1,3}$`)."""
-    return [{"city": CITY, "identity_pattern": "^remote-test-remote-mbp-[0-9]{1,3}$", "nudge_pattern": "gastown\\.(mayor|deacon)", "gate_done_bin": None,
-             "log": os.path.join(MINI_HOME, ".gastown", "logs", "remote-shim-mbp.log")}]
+    Hoje: a de antes do ga-gkm3hbn, só com a sessão de teste da prova (`^remote-test-remote-mbp-[0-9]{1,3}$`), e a de antes do ga-2wsr0pn, a de agora SEM o trecho do revisor do gate (a sessão de teste e o wa-worker): é a que o `install --apply` anterior a este corte gravava,
+    derivada do padrão atual para o texto do trecho novo viver num lugar só."""
+    return [{"city": CITY, "identity_pattern": pat, "nudge_pattern": "gastown\\.(mayor|deacon)", "gate_done_bin": None,
+             "log": os.path.join(MINI_HOME, ".gastown", "logs", "remote-shim-mbp.log")}
+            for pat in ("^remote-test-remote-mbp-[0-9]{1,3}$", MBP_IDENTITY_PATTERN.replace(_REVIEWER_ALT, ""))]
 
 
 def wrapper_config_text(cfg: dict) -> str:
@@ -268,7 +272,7 @@ def wrapper_config_text(cfg: dict) -> str:
 
 
 def wrapper_config() -> dict:
-    """A config do wrapper no MINI para o MBP: a sessão de teste da prova e a sessão real do wa-worker (MBP_IDENTITY_PATTERN). `gate_done_bin` continua NULO (ga-gkm3hbn, opção b1 do
+    """A config do wrapper no MINI para o MBP: a sessão de teste da prova, a sessão real do wa-worker e a do revisor do gate (MBP_IDENTITY_PATTERN). `gate_done_bin` continua NULO (ga-gkm3hbn, opção b1 do
     Mayor): o gate-done-remote.py lê o ref do ESPELHO do Hetzner e o MBP empurra direto ao origin, então o wrapper recusa o gate-done do MBP e quem entrega a bead ao gate é o Mayor,
     à mão, com o ref+sha que o worker comenta (b2, ensinar o gate-done-remote a ler o origin, é bead à parte depois do canário)."""
     return {"city": CITY, "identity_pattern": MBP_IDENTITY_PATTERN, "nudge_pattern": "gastown\\.(mayor|deacon)", "gate_done_bin": None,
