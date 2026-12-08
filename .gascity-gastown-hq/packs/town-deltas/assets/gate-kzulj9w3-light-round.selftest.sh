@@ -4,13 +4,19 @@
 # Complementa gate-kzulj9w3-light-round-repro.selftest.sh (o teste TRAVADO que reproduz o defeito). Aqui, sem Dolt/gc/launchd vivos:
 #   1. gate_light_round_decision (pura): só "yes" com o recurso ligado, uma pré-admissão cheia recente e COMPLETA, nenhum veredito fechado
 #      sem coleta, sequência abaixo do teto e leituras numéricas; toda dúvida ("" / não-número / futuro / velho / dica ≠ none) é "no".
+#   1b. gate_light_full_complete (pura): a rodada cheia só carimba com PROVA de que olhou todas as runs em voo (lista lida como array, cada run da
+#      lista com as suas leituras respondidas, nenhuma deixada para a próxima); lista ilegível NÃO é «nada em voo».
 #   2. gate_light_round_hint: lê o log de eventos de verdade (arquivo de rascunho) — none / pending / blind, sem confundir "não li" com "nada fechou".
 #   3. gate_light_events_off_carried e gate_light_round_prepare: o que a rodada que termina deixa no ambiente (e que um "no" limpa tudo).
+#   3b. GATE_LIGHT_ROUNDS: só o valor exato 1 liga (sem definir = ligado); 0 / off / false / vazio desligam.
 #   4. o dispatcher REAL como processo real (cidade de rascunho, bd/gc falsos), uma rodada de continuação: a marca é recusada com a marca
-#      velha, a sequência no teto, o recurso desligado, número ruim, e fora de uma continuação (rodada 0 / lock que não é do processo).
-#      Uma rodada cheia diz se carimbou a pré-admissão; uma que deixou run para a próxima NÃO carimba.
+#      velha, a sequência no teto, o recurso desligado, número ruim, o offset do log de eventos que não serve mais (log rotacionado) e fora de uma
+#      continuação (rodada 0 / lock que não é do processo). 4b: a rodada cheia diz se carimbou a pré-admissão e por quê: lista ilegível (bd rc 1,
+#      objeto de erro), run pulada antes das suas leituras e run deixada para a próxima NÃO carimbam; lista lida e vazia, ou toda run lida, carimbam.
+#      Cada rodada começa com o cache de leitura vazio (o shim serve a última lista boa quando o bd falha).
 #   5. fiação: a rajada decide antes do `exec`; o re-exec do "skip" apaga a marca; a Phase C e o Step 0a só rodam fora da rodada leve.
-#   6. dentes: um mutante por guarda fica vermelho.
+#   6. dentes: um mutante por guarda fica vermelho; a RAZÃO é comparada, não só o veredito (no bash 3.2 um $((10#)) vazio vale 0 e outra guarda
+#      também diz "no": o mutante só morria no 5.2).
 #
 # Exit 0 iff tudo vale. Test seam: QG_KZULJ9W3_DISPATCHER aponta o teste para outro arquivo do dispatcher.
 set -uo pipefail
@@ -32,7 +38,7 @@ mkdir -p "$TMPDIR"
 
 GATE_DISPATCHER_LIB_ONLY=1 source "$DISPATCHER" >/dev/null 2>&1 || { echo "FATAL: could not source dispatcher in lib-only mode"; exit 1; }
 set +e
-for _fn in gate_light_round_decision gate_light_round_hint gate_light_round_prepare gate_light_events_off_carried; do
+for _fn in gate_light_round_decision gate_light_full_complete gate_light_round_hint gate_light_round_prepare gate_light_events_off_carried; do
   type "$_fn" >/dev/null 2>&1 || { echo "FATAL: $_fn not defined by the dispatcher (ga-kzulj9w.3 missing?)"; exit 1; }
 done
 warn() { printf 'WARN %s\n' "$*"; }
@@ -51,6 +57,7 @@ eq "the full pre-admission is as old as the limit (600 s) → no" "$(dec 1 0 3 $
 eq "…one second younger → yes" "$(dec 1 0 3 $((NOW-599)) $NOW 600 none 4 1)" "yes"
 eq "the stamp is in the FUTURE → no (a clock that cannot be trusted)" "$(dec 1 0 3 $((NOW+5)) $NOW 600 none 4 1)" "no"
 eq "no stamp (\"\": the last full round left runs unchecked, or Phase C is off) → no" "$(dec 1 0 3 '' $NOW 600 none 4 1)" "no"
+case "$(gate_light_round_decision 1 0 3 '' $NOW 600 none 4 1)" in "no no full pre-admission is on record"*) ok "…and for THAT reason (an empty stamp is refused before it is read as a number: bash 3.2 reads \$((10#)) as 0 and the age guard would say no for the wrong one; bash 5 aborts)" ;; *) bad "empty stamp refused for the wrong reason: $(gate_light_round_decision 1 0 3 '' $NOW 600 none 4 1)" ;; esac
 eq "stamp is not a number → no" "$(dec 1 0 3 abc $NOW 600 none 4 1)" "no"
 eq "hint pending (a verdict closed that nobody collected) → no" "$(dec 1 0 3 $((NOW-60)) $NOW 600 pending 4 1)" "no"
 eq "hint blind (the event log could not be read) → no" "$(dec 1 0 3 $((NOW-60)) $NOW 600 blind 4 1)" "no"
@@ -63,7 +70,24 @@ eq "per-run 0 → no" "$(dec 1 0 3 $((NOW-60)) $NOW 600 none 4 0)" "no"
 eq "streak not a number → no" "$(dec 1 '' 3 $((NOW-60)) $NOW 600 none 4 1)" "no"
 eq "now empty → no" "$(dec 1 0 3 $((NOW-60)) '' 600 none 4 1)" "no"
 eq "leading zeros are numbers, not octal (08 live, 09 stamp offset)" "$(dec 1 0 3 $((NOW-60)) $NOW 600 none 08 01)" "yes"
-case "$(gate_light_round_decision 1 0 3 $((NOW-60)) $NOW 600 none 4 1)" in "yes light round 1/3: the last full pre-admission ended 60s ago (limit 600s), no verdict closed since, live reviewers carried 4 + 1") ok "the yes names its reasons" ;; *) bad "the yes line: $(gate_light_round_decision 1 0 3 $((NOW-60)) $NOW 600 none 4 1)" ;; esac
+case "$(gate_light_round_decision 1 0 3 $((NOW-60)) $NOW 600 none 4 1)" in "yes light round 1/3: the last full pre-admission began 60s ago (limit 600s), no verdict closed since, live reviewers carried 4 + 1") ok "the yes names its reasons" ;; *) bad "the yes line: $(gate_light_round_decision 1 0 3 $((NOW-60)) $NOW 600 none 4 1)" ;; esac
+
+# ── 1b. what a full round may stamp ───────────────────────────────────────────
+echo "── 1b. gate_light_full_complete ──"
+fcr() { gate_light_full_complete "$@"; }
+#   phase_c_enabled list_read listed read left
+eq "list read, 2 listed, 2 read, none left → yes" "$(fcr 1 1 2 2 '')" "yes"
+eq "list read and EMPTY (nothing in flight, 0 of 0) → yes" "$(fcr 1 1 0 0 '')" "yes"
+eq "leading zeros are numbers (02 listed, 02 read) → yes" "$(fcr 1 1 02 02 '')" "yes"
+eq "Phase C off → no" "$(fcr 0 1 2 2 '')" "no Phase C is off"
+eq "the list could not be read (a failed read falls back to [], count 0) → no" "$(fcr 1 0 0 0 '')" "no the list of in-flight runs could not be read, so none was looked at"
+eq "…an empty flag is not 'read' either" "$(fcr 1 '' 0 0 '')" "no the list of in-flight runs could not be read, so none was looked at"
+eq "1 of 2 runs read (one skipped on its own failed read) → no, counted" "$(fcr 1 1 2 1 '')" "no 1 of 2 in-flight run(s) read — a run skipped on a failed read has its own warn line"
+eq "runs left for the next round → no, named" "$(fcr 1 1 2 2 'r2 r3')" "no run(s) left for the next round: r2 r3"
+eq "the number listed is not a number → no" "$(fcr 1 1 x 0 '')" "no the number of in-flight runs is not a number"
+eq "the number listed is empty → no" "$(fcr 1 1 '' 0 '')" "no the number of in-flight runs is not a number"
+eq "the number read is empty → no" "$(fcr 1 1 2 '' '')" "no the number of runs read is not a number"
+eq "more read than listed (a counter that cannot be right) → no" "$(fcr 1 1 2 3 '')" "no 3 of 2 in-flight run(s) read — a run skipped on a failed read has its own warn line"
 
 # ── 2. the hint, from a real events file ──────────────────────────────────────
 echo "── 2. gate_light_round_hint ──"
@@ -133,6 +157,13 @@ case "$OUT" in *"ROUND=0"*) ok "an unreadable LIVE_REVIEWERS → FULL" ;; *) bad
 OUT="$(prep 'GATE_LIGHT_ROUNDS=0')"
 case "$OUT" in *"GATE_LIGHT_ROUNDS is off"*"ROUND=0"*) ok "GATE_LIGHT_ROUNDS=0 → FULL, said" ;; *) bad "prepare (off): $OUT" ;; esac
 
+# ── 3b. the kill switch: only an exact 1 is on (unset = the default, on) ──────
+echo "── 3b. GATE_LIGHT_ROUNDS ──"
+sw() { ( if [ "$1" = UNSET ]; then unset GATE_LIGHT_ROUNDS; else GATE_LIGHT_ROUNDS="$1"; fi; GATE_DISPATCHER_LIB_ONLY=1 source "${2:-$DISPATCHER}" >/dev/null 2>&1; printf '%s' "${GATE_LIGHT_ROUNDS-UNSET}" ); }
+eq "unset → on (the default)" "$(sw UNSET)" "1"
+eq "1 → on" "$(sw 1)" "1"
+for _v in 0 off false yes 2 ''; do eq "GATE_LIGHT_ROUNDS='$_v' → off (a misspelt switch falls toward the old behaviour, empty included)" "$(sw "$_v")" "0"; done
+
 # ── 4. the REAL dispatcher as a real process: the marks are refused ──────────
 echo "── 4. a continuation round, as a real process ──"
 CITY2="$ROOT/city2"; A2="$CITY2/packs/town-deltas/assets"
@@ -155,6 +186,11 @@ cat > "$ROOT/fakebin/bd" <<'FAKEBD'
 #!/bin/bash
 case "$*" in
   *gate-status:running*)
+    case "${FAKE_RUNNING:-}" in
+      fail)   exit 1 ;;                                              # bd/Dolt down: nothing printed, rc 1
+      object) echo '{"error":"database unavailable"}'; exit 0 ;;     # an error envelope with rc 0
+      none)   echo '[]'; exit 0 ;;                                   # read fine: nothing is in flight
+    esac
     for i in $(seq 1 "${FAKE_RUNS:-2}"); do
       d="source_bead: b$i\nauthor: x\nrig: norig\nbranch: br$i\ntier: code\nrequired_reviewers: 1\nbranch_sha: abc\nmarker_id: m$i\nstarted_at: 2026-10-29T00:00:00Z\nverdict_timeout_minutes: 22"
       s="${s:+$s,}{\"id\":\"r$i\",\"title\":\"gate-run: br$i (b$i)\",\"description\":\"$d\"}"
@@ -168,7 +204,10 @@ exit 0
 FAKEBD
 cat > "$ROOT/fakebin/gc" <<'FAKEGC'
 #!/bin/bash
-case "$*" in *"rig list"*) echo '{"rigs":[]}' ;; *"session list"*) echo '[]' ;; esac
+case "$*" in
+  *"rig list"*) if [ -n "${FAKE_RIGDIR:-}" ]; then echo '{"rigs":[{"name":"norig","prefix":"nr","path":"'"$FAKE_RIGDIR"'"}]}'; else echo '{"rigs":[]}'; fi ;;
+  *"session list"*) echo '[]' ;;
+esac
 exit 0
 FAKEGC
 chmod +x "$ROOT/fakebin/bd" "$ROOT/fakebin/gc"
@@ -178,7 +217,7 @@ DEFERRED2="$CITY2/.gc/gate-phase-c-deferred"
 LOCKDIR="$ROOT/tmp5/quality-gate-dispatcher$(printf '%s' "$CITY2" | tr '/ ' '__').lock.d"
 # rounds [--token-mismatch] <script> VAR=value … → one round as a real process. By default it is a continuation under a lock it owns.
 rounds() {
-  : > "$LOG2"; rm -rf "$LOCKDIR" "$DEFERRED2"
+  : > "$LOG2"; rm -rf "$LOCKDIR" "$DEFERRED2" "$ROOT/cache5"   # an EMPTY read cache per round: bd-list-cached serves the last good list when bd fails, so a round must not be answered by the one before it
   local _mode=own _script p n=0
   [ "${1:-}" = "--token-mismatch" ] && { _mode=other; shift; }
   [ "${1:-}" = "--no-lock" ] && { _mode=none; shift; }
@@ -204,6 +243,9 @@ rounds "$STAGED" "${GOOD[@]}" GATE_LIGHT_FULL_AT=$((NOWP-30)) GATE_LIGHT_STREAK=
 eq "a streak past the cap (4 > 3) → FULL" "$(is_light)/$(reached)" "full/r1 r2"
 rounds "$STAGED" "${GOOD[@]}" GATE_LIGHT_FULL_AT=$((NOWP-30)) GATE_LIGHT_ROUNDS=0
 eq "GATE_LIGHT_ROUNDS=0 → FULL" "$(is_light)/$(reached)" "full/r1 r2"
+rounds "$STAGED" "${GOOD[@]}" GATE_LIGHT_FULL_AT=$((NOWP-30)) GATE_LIGHT_EVENTS_OFF=999999
+eq "the event-log offset the round before left is BEYOND the log (rotated) → FULL, both runs checked" "$(is_light)/$(reached)" "full/r1 r2"
+case "$(cat "$LOG2")" in *"Light round refused — the event-log offset the round before left is not usable"*) ok "…and the log says why" ;; *) bad "no 'Light round refused — the event-log offset…': $(grep -i 'refused' "$LOG2" | cut -c1-200)" ;; esac
 rounds "$STAGED" "${GOOD[@]}" GATE_LIGHT_FULL_AT=$((NOWP-30)) GATE_LIGHT_LIVE_REVIEWERS=x
 eq "a carried LIVE_REVIEWERS that is not a number → FULL" "$(is_light)/$(reached)" "full/r1 r2"
 rounds "$STAGED" "${GOOD[@]}" GATE_LIGHT_FULL_AT=
@@ -215,13 +257,28 @@ eq "a lock that is not this process's → never light" "$(is_light)" "full"
 rounds "$STAGED" "${GOOD[@]}" GATE_LIGHT_FULL_AT=$((NOWP-700)) GATE_LIGHT_OK=1
 eq "GATE_LIGHT_OK=1 in the environment is NOT trusted (stale marks + OK=1 → still FULL)" "$(is_light)/$(reached)" "full/r1 r2"
 
-echo "── 4b. a full round says whether it stamped the pre-admission ──"
-rounds "$STAGED" GATE_ADMIT_ROUND=1 GATE_ADMITS_DONE=1
-case "$(cat "$LOG2")" in *"Full pre-admission done: every in-flight run was reached"*"(ga-kzulj9w.3)"*) ok "a full round that reached every run stamps (and says the next round may be light)" ;; *) bad "no 'Full pre-admission done' line: $(grep -i 'pre-admission' "$LOG2" | cut -c1-200)" ;; esac
+echo "── 4b. a full round stamps the pre-admission only with PROOF that it looked at every in-flight run ──"
+mkdir -p "$ROOT/rigdir"
+FULL1=( GATE_ADMIT_ROUND=1 GATE_ADMITS_DONE=1 )
+stamp() { case "$(cat "$LOG2")" in *"Full pre-admission done: every in-flight run was "*"(ga-kzulj9w.3)"*) echo stamped ;; *"Full pre-admission NOT stamped — "*"the next round is full too (ga-kzulj9w.3)"*) echo withheld ;; *) echo silent ;; esac; }
+why()   { grep -o 'Full pre-admission NOT stamped — .* — the next round is full too' "$LOG2" | head -1 | cut -c1-200; }
+rounds "$STAGED" "${FULL1[@]}" FAKE_RIGDIR="$ROOT/rigdir"
+eq "control: 2 runs in flight, the rig resolves, every read answers → stamped" "$(stamp)" "stamped"
+rounds "$STAGED" "${FULL1[@]}" FAKE_RUNNING=none
+eq "the list was READ and is empty (nothing in flight) → stamped" "$(stamp)" "stamped"
+for _m in fail object; do
+  rounds "$STAGED" "${FULL1[@]}" FAKE_RUNNING=$_m
+  eq "the list could NOT be read (bd said: $_m) → withheld, never 'every run was reached'" "$(stamp)" "withheld"
+  case "$(why)" in *"the list of in-flight runs could not be read"*) ok "…and the reason names the unreadable list" ;; *) bad "bd said $_m: wrong/missing reason: [$(why)]" ;; esac
+done
+rounds "$STAGED" "${FULL1[@]}"
+eq "2 runs listed but the rig does not resolve (each skipped before its own reads) → withheld" "$(stamp)" "withheld"
+case "$(why)" in *"0 of 2 in-flight run(s) read"*) ok "…and the reason counts them (0 of 2)" ;; *) bad "wrong/missing reason: [$(why)]" ;; esac
 rm -f "$LASTFULL2"; printf '%s\n' "$((NOWP-60))" > "$LASTFULL2"
-rounds "$STAGED" GATE_ADMIT_ROUND=1 GATE_ADMITS_DONE=1 GATE_ADMIT_FIRST=1 FAKE_QUEUED=1
-case "$(cat "$LOG2")" in *"Full pre-admission left run(s) for the next round"*"the next round is full too (ga-kzulj9w.3)"*) ok "a round that LEFT runs for the next one (admit-first) does NOT stamp — the rotation is never starved" ;; *) bad "no 'left run(s)' line: $(grep -i 'pre-admission\|admit-first' "$LOG2" | cut -c1-200)" ;; esac
-rounds "$STAGED" GATE_ADMIT_ROUND=1 GATE_ADMITS_DONE=1 GATE_LIGHT_ROUNDS=0
+rounds "$STAGED" "${FULL1[@]}" GATE_ADMIT_FIRST=1 FAKE_QUEUED=1
+eq "a round that LEFT runs for the next one (admit-first) → withheld, the rotation is never starved" "$(stamp)" "withheld"
+case "$(why)" in *"run(s) left for the next round"*) ok "…and the reason names the runs left" ;; *) bad "wrong/missing reason: [$(why)]" ;; esac
+rounds "$STAGED" "${FULL1[@]}" GATE_LIGHT_ROUNDS=0
 eq "GATE_LIGHT_ROUNDS=0 → the full round stays silent about it" "$(grep -c 'Full pre-admission' "$LOG2")" "0"
 
 # ── 5. wiring ─────────────────────────────────────────────────────────────────
@@ -253,7 +310,7 @@ fn_green() {   # fn_green <mutant file> → "green" iff the pure-function table 
     [ "$(gate_light_round_decision 1 0 3 $((N-600)) $N 600 none 4 1 | awk '{print $1}')" = no ]     || f=1
     [ "$(gate_light_round_decision 1 0 3 $((N-60)) $N 600 pending 4 1 | awk '{print $1}')" = no ]   || f=1
     [ "$(gate_light_round_decision 1 0 3 $((N-60)) $N 600 blind 4 1 | awk '{print $1}')" = no ]     || f=1
-    [ "$(gate_light_round_decision 1 0 3 '' $N 600 none 4 1 | awk '{print $1}')" = no ]             || f=1
+    case "$(gate_light_round_decision 1 0 3 '' $N 600 none 4 1)" in "no no full pre-admission is on record"*) ;; *) f=1 ;; esac   # the REASON, not only "no": bash 3.2 reads an empty $((10#)) as 0 and the age guard says no too
     [ "$(gate_light_round_decision 1 0 3 $((N+9)) $N 600 none 4 1 | awk '{print $1}')" = no ]       || f=1
     [ "$(gate_light_round_decision 0 0 3 $((N-60)) $N 600 none 4 1 | awk '{print $1}')" = no ]      || f=1
     [ "$(gate_light_round_decision 1 0 3 $((N-60)) $N 600 none '' 1 | awk '{print $1}')" = no ]     || f=1
@@ -269,6 +326,29 @@ mut m_blind '    *) echo "no the event log could not be read, so a closed verdic
 eq "mutant: an unreadable hint taken as 'none' → red" "$(fn_green "$ROOT/mut-m_blind.sh")" "red"
 mut m_stamp 'case "$_full" in '"''"'|*[!0-9]*) echo "no no full pre-admission is on record'  'case "$_full" in zz) echo "no no full pre-admission is on record'
 eq "mutant: a missing stamp accepted → red" "$(fn_green "$ROOT/mut-m_stamp.sh")" "red"
+fc_green() {   # fc_green <mutant file> → "green" iff the stamp table still passes on it (each row names its reason)
+  ( GATE_DISPATCHER_LIB_ONLY=1 source "$1" >/dev/null 2>&1 || exit 2
+    set +e; f=0
+    chk() { local want="$1"; shift; case "$(gate_light_full_complete "$@")" in "$want"*) ;; *) f=1 ;; esac; }
+    chk "yes" 1 1 2 2 ''
+    chk "yes" 1 1 0 0 ''
+    chk "no Phase C is off" 0 1 2 2 ''
+    chk "no the list of in-flight runs could not be read" 1 0 0 0 ''
+    chk "no 1 of 2 in-flight run(s) read" 1 1 2 1 ''
+    chk "no run(s) left for the next round" 1 1 2 2 'r2'
+    chk "no the number of in-flight runs is not a number" 1 1 x 0 ''
+    exit $f ) >/dev/null 2>&1 && echo green || echo red
+}
+mut m_fc_en   '[ "$_en" = "1" ] ||'    'true ||'
+eq "mutant: the stamp ignores Phase C being off → red" "$(fc_green "$ROOT/mut-m_fc_en.sh")" "red"
+mut m_fc_read '[ "$_read" = "1" ] ||'  'true ||'
+eq "mutant: the stamp ignores an unread list → red" "$(fc_green "$ROOT/mut-m_fc_read.sh")" "red"
+mut m_fc_cnt  '[ "$_rd" -eq "$_n" ] ||' 'true ||'
+eq "mutant: the stamp ignores runs that were not read → red" "$(fc_green "$ROOT/mut-m_fc_cnt.sh")" "red"
+mut m_fc_def  '[ -z "$_def" ] ||'      'true ||'
+eq "mutant: the stamp ignores runs left for the next round → red" "$(fc_green "$ROOT/mut-m_fc_def.sh")" "red"
+mut m_fc_num  'case "$_n" in '"''"'|*[!0-9]*) echo "no the number of in-flight runs'  'case "$_n" in zz) echo "no the number of in-flight runs'
+eq "mutant: a count that is not a number accepted → red" "$(fc_green "$ROOT/mut-m_fc_num.sh")" "red"
 mut m_p1 'if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ] && [ "${GATE_LIGHT_OK:-0}" != "1" ]; then'  'if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ]; then'
 STAGED_M="$(stage "$ROOT/mut-m_p1.sh" quality-gate-dispatcher.mut1.sh)"
 rounds "$STAGED_M" "${GOOD[@]}" GATE_LIGHT_FULL_AT=$((NOWP-30))
@@ -277,6 +357,19 @@ mut m_trust $'        GATE_LIGHT_OK=1\n      else'  $'        GATE_LIGHT_OK=0\n 
 STAGED_M2="$(stage "$ROOT/mut-m_trust.sh" quality-gate-dispatcher.mut2.sh)"
 rounds "$STAGED_M2" "${GOOD[@]}" GATE_LIGHT_FULL_AT=$((NOWP-30))
 eq "mutant: the marks never trusted → no light round (red)" "$(is_light)" "full"
+mut m_wread 'PC_LIST_READ=0; PC_RUNS_READ_N=0;'  'PC_LIST_READ=1; PC_RUNS_READ_N=0;'
+rounds "$(stage "$ROOT/mut-m_wread.sh" quality-gate-dispatcher.mut3.sh)" "${FULL1[@]}" FAKE_RUNNING=fail
+eq "mutant: the list-read flag starts as 1 → a list that could not be read is stamped again (red)" "$(stamp)" "stamped"
+mut m_wcnt 'PC_RUNS_READ_N=$(( ${PC_RUNS_READ_N:-0} + 1 ))'  ': no run is counted'
+rounds "$(stage "$ROOT/mut-m_wcnt.sh" quality-gate-dispatcher.mut4.sh)" "${FULL1[@]}" FAKE_RIGDIR="$ROOT/rigdir"
+eq "mutant: no run is ever counted as read → nothing is ever stamped, the feature is dead (red)" "$(stamp)" "withheld"
+mut m_wsw 'case "$GATE_LIGHT_ROUNDS" in 1) ;; *) GATE_LIGHT_ROUNDS=0 ;; esac'  'case "$GATE_LIGHT_ROUNDS" in 0|1) ;; *) GATE_LIGHT_ROUNDS=1 ;; esac'
+eq "mutant: a misspelt kill switch read as on again (off → 1) → the table is red" "$(sw off "$ROOT/mut-m_wsw.sh")" "1"
+mut m_wsw2 'GATE_LIGHT_ROUNDS="${GATE_LIGHT_ROUNDS-1}"'  'GATE_LIGHT_ROUNDS="${GATE_LIGHT_ROUNDS:-1}"'
+eq "mutant: set-but-empty read as the default (:- instead of -) → the table is red" "$(sw '' "$ROOT/mut-m_wsw2.sh")" "1"
+mut m_wrot $'    GATE_LIGHT_OK=0\n    log "Light round refused'  $'    :\n    log "Light round refused'
+rounds "$(stage "$ROOT/mut-m_wrot.sh" quality-gate-dispatcher.mut6.sh)" "${GOOD[@]}" GATE_LIGHT_FULL_AT=$((NOWP-30)) GATE_LIGHT_EVENTS_OFF=999999
+eq "mutant: a rotated event log no longer revokes the light round (red)" "$(is_light)" "light"
 
 echo
 echo "gate-kzulj9w3-light-round: PASS=$PASS FAIL=$FAIL"
