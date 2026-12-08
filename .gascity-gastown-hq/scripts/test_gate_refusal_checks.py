@@ -215,6 +215,17 @@ class Registry(T):
         rc, j = self.js("--apply")
         self.assertEqual((rc, self.verds(j)["wrong-scope"], self.bd.created), (0, "coberta", []))
 
+    def test_the_versioned_registry_decides_stale_state_without_a_check_so_the_refusals_that_opened_ga_zy164lm_open_nothing(self):
+        # ga-zy164lm: stale-state was measured (27 refusals read one by one; only 4 leave a hint in the diff, in 3 beads, too few for the A/B ratchet to decide) and the registry decides it; without its row these 6 refusals open a bead again
+        # vazio → o registro real sem a linha da classe: o ciclo abre a bead e o teste cai; falhou/ilegível → copyfile levanta e o teste cai
+        shutil.copyfile(os.path.join(HERE, "gate-refusal-checks.registry.tsv"), self.reg)
+        self.refuse("stale-state", 6)
+        rc, j = self.js("--apply")
+        self.assertEqual((rc, self.verds(j)["stale-state"], self.bd.created), (0, "coberta", []))
+        # vazio → sem a linha da classe: KeyError e o teste cai; falhou/ilegível → state != "ok" e rows vazio: o mesmo. A linha tem de ser `desligada`: `ativa` afirmaria uma checagem que não existe e `em-teste` sem caminho de script faria a catraca sair 2 (fora-do-contrato) todo dia
+        st, rows, problems = P.read_registry(self.reg)
+        self.assertEqual((st, problems, rows["stale-state"]["status"], rows["stale-state"]["bead"]), ("ok", [], "desligada", "ga-zy164lm"))
+
 
 class MeterInput(T):
     def test_unusable_meter_json_is_nao_sei_and_nothing_is_asked(self):
