@@ -8230,11 +8230,11 @@ gate_dead_author_conflict_handoff() {
     bd -C "$_city" label remove "$_bead" "$_c" -q 2>/dev/null || true
   done
   # "handed off" means the Pilot CAN take the bead, judged by the SAME predicate the failed-gate path uses (gate_fail_pool_read_facts: route, unassigned, status open, no gate:queued/gate:reviewing, no other pool veto) plus gate:needs-fix, on ONE read taken after the writes above, never their intent (the status write is `|| true`, so only this read shows whether it landed).
-  # vazio/falhou/ilegível (bd show failed, printed nothing, not JSON, not a bead, or the veto lists did not load → facts "unread") → inert:readback-unreadable: nothing confirms the bead is dispatchable (the hand-off itself landed, the OBS says so); read but a fact does not hold → inert:not-dispatchable(<those facts>)
+  # vazio/falhou/ilegível (bd show failed, printed nothing, not JSON, not a bead, or the veto lists did not load → facts "unread"; a predicate that printed nothing is the same unread, never "ok") → inert:readback-unreadable: nothing confirms the bead is dispatchable (the hand-off itself landed, the OBS says so); read but a fact does not hold → inert:not-dispatchable(<those facts>)
   _json=$(bd -C "$_city" show "$_bead" --json 2>/dev/null) || _json=""
   _facts=$(gate_fail_pool_read_facts "$_json" "$_route")
   _row=$(printf '%s' "$_json" | jq -r 'if type=="array" then .[0] else . end | (.labels // []) as $L | (.assignee // "") as $a | (.metadata["gc.routed_to"] // "") as $r | (if ($L | index("gate:needs-fix")) != null then "yes" else "no" end) + "|status=" + (.status // "none") + "; gc.routed_to=" + (if $r == "" then "none" else $r end) + "; assignee=" + (if $a == "" then "none" else $a end) + "; " + ([("gate:needs-fix","gate:needs-rebase","gate:queued","gate:reviewing") | . as $x | $x + (if ($L | index($x)) != null then "=present" else "=absent" end)] | join("; "))' 2>/dev/null) || _row=""
-  if [ -z "$_row" ] || [ "$_facts" = "unread" ]; then GATE_DEAD_HANDOFF_RESULT="inert:readback-unreadable"; GATE_DEAD_HANDOFF_OBS="gate:needs-fix and the GATE-FEEDBACK comment were written, but the bead could not be read back (the Pilot may already have it)"; return 0; fi
+  if [ -z "$_row" ] || [ -z "$_facts" ] || [ "$_facts" = "unread" ]; then GATE_DEAD_HANDOFF_RESULT="inert:readback-unreadable"; GATE_DEAD_HANDOFF_OBS="gate:needs-fix and the GATE-FEEDBACK comment were written, but the bead could not be read back (the Pilot may already have it)"; return 0; fi
   GATE_DEAD_HANDOFF_OBS="${_row#*|}"
   _bad=""
   if [ "$_facts" != "ok" ]; then _bad="$_facts"; fi

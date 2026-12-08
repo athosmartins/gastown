@@ -163,6 +163,11 @@ pool_veto_cfg() { return 1; }
 reset; call
 [ "$(R)" = "inert:readback-unreadable" ] && ok "the pool-veto lists did not load (facts 'unread') → inert:readback-unreadable, never 'handed off' on a list nobody read" || bad "veto lists unreadable: [$(R)]"
 pool_veto_cfg() { _pvc_orig "$@"; }
+eval "_gprf_orig() $(declare -f gate_fail_pool_read_facts | sed '1d')"
+gate_fail_pool_read_facts() { :; }
+reset; call
+[ "$(R)" = "inert:readback-unreadable" ] && ok "a pool predicate that printed NOTHING is unread, not ok → inert:readback-unreadable" || bad "empty predicate answer: [$(R)]"
+gate_fail_pool_read_facts() { _gprf_orig "$@"; }
 reset; call; [ "$(R)" = handed-off ] && ok "(control) with the veto lists back the same bead is handed off" || bad "control after the veto-list probe: [$(R)]"
 seteu() {
   set -eu; local s
@@ -227,6 +232,7 @@ probe_pfacts() { reset; STATUS_FAIL=1; call; [ "$(R)" = "inert:not-dispatchable(
 probe_vetoed() { reset; printf '%s\n' gate:queued gate:reviewing gate:needs-rebase pilot:no-auto-dispatch > "$W/s.labels"; call; [ "$(R)" = "inert:not-dispatchable(vetoed)" ]; }
 probe_nofix()  { reset; DROP_FIX_ON_RM=gate:reviewing; call; [ "$(R)" = "inert:not-dispatchable(needs-fix)" ]; }
 probe_runres() { reset; RIG_LIST_JSON=""; call; [ "$(R)" = inert:route-unresolved ] && [ "$(writes)" = 0 ]; }
+probe_emptyp() { reset; gate_fail_pool_read_facts() { :; }; call; local r="$(R)"; gate_fail_pool_read_facts() { _gprf_orig "$@"; }; [ "$r" = inert:readback-unreadable ]; }
 probe_unread() { reset; pool_veto_cfg() { return 1; }; call; local r="$(R)"; pool_veto_cfg() { _pvc_orig "$@"; }; [ "$r" = inert:readback-unreadable ]; }
 mutant() { # mutant <name> <probe> <sed expression over the helper source>; killed = the probe fails while the helper still ends in a defined result
   local name="$1" probe="$2" expr="$3" mut ctl
@@ -253,6 +259,7 @@ mutant "pool facts not enforced (status)"     probe_pfacts  's/if \[ "\$_facts" 
 mutant "other pool vetoes not enforced"       probe_vetoed  's/if \[ "\$_facts" != "ok" ]; then _bad="\$_facts"; fi/:/'
 mutant "gate:needs-fix not required"          probe_nofix   's/"\${_row%%|\*}" != "yes"/"${_row%%|*}" = "zzz"/'
 mutant "guessed route accepted"               probe_runres  's/case "\$_route" in ""|UNKNOWN) GATE_DEAD_HANDOFF_RESULT="inert:route-unresolved"; return 0 ;; esac/if [ "$_route" = "UNKNOWN" ]; then _route="gastown.dog"; fi/'
+mutant "empty predicate answer treated as ok"  probe_emptyp  's/ || \[ -z "\$_facts" \] || \[ "\$_facts" = "unread" \]; then/ || [ "$_facts" = "unread" ]; then/'
 mutant "unread facts treated as ok"           probe_unread  's/ || \[ "\$_facts" = "unread" ]; then GATE_DEAD_HANDOFF_RESULT="inert:readback-unreadable"/; then GATE_DEAD_HANDOFF_RESULT="inert:readback-unreadable"/'
 reset; call; [ "$(R)" = handed-off ] && ok "the real helper is restored after the mutants" || bad "helper not restored: [$(R)]"
 
