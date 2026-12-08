@@ -4568,12 +4568,15 @@ rebase_author_is_pool() {
 # Never touches gate:fix-attempt:* — the code was not rejected, so this is NOT a fix attempt.
 # Result is the global GATE_HANDOFF_OBS (one line for the caller's verified-write
 # comment), not stdout: do not call this inside $(...), the bd writes would land in a
-# subshell. Always returns 0, so it is safe under the dispatcher's `set -e`.
+# subshell. GATE_HANDOFF_APPLIED is 1 iff the GATE-FEEDBACK comment AND gate:needs-fix
+# both landed (their writes returned 0; ga-luuhwcj) — the caller decides on that, never
+# on the wording of the OBS. Always returns 0, so it is safe under the dispatcher's `set -e`.
 gate_pool_return_rebase_handoff() {
   local _city="${1:-}" _bead="${2:-}" _branch="${3:-}" _dbranch="${4:-main}" _main_sha="${5:-}" _files="${6:-}"
   local _files_txt _main_txt _rc=0 _json="" _read_ok=1
   local _fb_n _fix_present _rebase_present _fb_obs _fix_obs _rebase_obs
   GATE_HANDOFF_OBS=""
+  GATE_HANDOFF_APPLIED=0
   case "$_files" in
     ""|"merge conflict (files unavailable)")
       _files_txt="The gate captured no conflicting-file list, so rebase and see what conflicts." ;;
@@ -4594,6 +4597,7 @@ gate_pool_return_rebase_handoff() {
     GATE_HANDOFF_OBS="rebase hand-off PARTIAL (GATE-FEEDBACK comment written, adding gate:needs-fix failed, rc=$_rc) — gate:needs-rebase left as it was, so the Pilot will not re-dispatch this bead (needs investigation)"
     return 0
   fi
+  GATE_HANDOFF_APPLIED=1
   bd -C "$_city" label remove "$_bead" "gate:needs-rebase" -q 2>/dev/null || true
 
   # vazio → _json="" so _read_ok=0 and the hand-off is reported UNVERIFIED (labels stay as written, no claim either way); falhou (bd error) → the same UNVERIFIED, never "swap failed" and never "swap done"; ilegível (non-JSON output) → passes this guard and is caught by the jq reads below, also UNVERIFIED.
@@ -8155,6 +8159,79 @@ ESCALAR — conflito de lógica sem resolução segura, teste quebrado depois do
   esac
   GATE_CONFLICT_REPAIR_BEAD="$_new"
   GATE_CONFLICT_REPAIR_RESULT="opened"
+  return 0
+}
+
+# gate_dead_author_conflict_handoff <city> <bead> <branch> <default_branch> <main_sha> <files> <merge_in_range_0_1> <author> [<agent> <crew candidate>]   (ga-luuhwcj)
+# A genuine merge conflict with NO live author used to park the marker at needs-rebase and leave gate:needs-rebase on the SOURCE bead. The Pilot's
+# _filter_built reads that label as "already built" (only gate:needs-fix re-dispatches), and the repair bead above is capped (MAX_OPEN), waited hours
+# in the dog pool or came back escalated: nobody rebased, and on 08/12 the Mayor converted five by hand (marker closed, source -> gate:needs-fix +
+# GATE-FEEDBACK). This is that conversion: gate_pool_return_rebase_handoff first (GATE-FEEDBACK + gate:needs-fix, never a fix attempt: gate:fix-attempt:*
+# is not touched), then the pool-visibility writes, then a read-back that has to show the bead dispatchable. It reports through two globals and ALWAYS
+# returns 0 (the caller runs under `set -e`):
+#   GATE_DEAD_HANDOFF_RESULT  handed-off | inert:<why>
+#   GATE_DEAD_HANDOFF_OBS     the source bead as read back after the writes (the caller quotes it in the marker comment); on inert:handoff-not-applied
+#                             the hand-off helper's own account
+#     handed-off  the source bead was read back unassigned, routed, with gate:needs-fix on and no gate:queued / gate:reviewing: the Pilot can take it.
+#                 The caller closes the marker and opens no repair bead
+#     inert       nothing was handed off and the caller keeps today's path (repair bead, then the Mayor's mail). Every state this function cannot
+#                 confirm lands here, never in "handed off": no source bead; an author nobody resolved (not "dead", rebase_author_is_pool's rule);
+#                 a session list that failed to read (ga-07509: a failed read is not "dead"); a candidate or the bead's assignee that is alive; a branch
+#                 with a merge commit in range (the fix is 'git merge', ga-kyxih); a bead that is unreadable or no longer open; GATE_DEAD_HANDOFF_MAX
+#                 hand-offs already spent on it (the bound the repair beads' attempt cap used to give); an assignee that would not clear; a hand-off
+#                 write that failed (the bead is then exactly as it was); a bead read back unreadable or not dispatchable. That last pair is the one
+#                 inert that is not clean: gate:needs-fix has landed, so the repair bead that follows may duplicate a builder (its force-with-lease push
+#                 fails safe). The author is re-read HERE, at the irreversible step, with the same 5-field match author_is_alive uses.
+GATE_DEAD_HANDOFF_ENABLED="${GATE_DEAD_HANDOFF_ENABLED:-1}"
+GATE_DEAD_HANDOFF_MAX="${GATE_DEAD_HANDOFF_MAX:-3}"
+GATE_DEAD_HANDOFF_RESULT=""
+GATE_DEAD_HANDOFF_OBS=""
+gate_dead_author_conflict_handoff() {
+  local _city="${1:-}" _bead="${2:-}" _branch="${3:-}" _dbranch="${4:-main}" _sha="${5:-}" _files="${6:-}" _mir="${7:-0}"
+  local _c _sj _src _row _st _asg _prior _route _rc=0
+  if [ "$#" -gt 7 ]; then shift 7; else set --; fi
+  GATE_DEAD_HANDOFF_RESULT=""; GATE_DEAD_HANDOFF_OBS=""
+  if [ "$GATE_DEAD_HANDOFF_ENABLED" = "0" ]; then GATE_DEAD_HANDOFF_RESULT="inert:disabled"; return 0; fi
+  if [ -z "$_city" ] || [ -z "$_bead" ] || [ -z "$_branch" ]; then GATE_DEAD_HANDOFF_RESULT="inert:no-source-bead"; return 0; fi
+  if [ "$_mir" = "1" ]; then GATE_DEAD_HANDOFF_RESULT="inert:merge-commit-in-range"; return 0; fi
+  case "$GATE_DEAD_HANDOFF_MAX" in ""|*[!0-9]*) GATE_DEAD_HANDOFF_RESULT="inert:bad-cap-setting"; return 0 ;; esac
+  if [ -z "${1:-}" ]; then GATE_DEAD_HANDOFF_RESULT="inert:author-unresolved"; return 0; fi
+  # vazio ({"sessions":[]}, nobody is alive) → every candidate is dead and the hand-off goes on; falhou/ilegível (gc failed, printed nothing, not JSON, ok:false) → inert:author-read-failed, a failed read is never "dead"
+  if ! _sj=$(gc_json_or_unknown gc --city "$GC_CITY" session list --json); then GATE_DEAD_HANDOFF_RESULT="inert:author-read-failed"; return 0; fi
+  for _c in "$@"; do
+    if [ "$(session_matches_author "$_c" "$_sj")" = "1" ]; then GATE_DEAD_HANDOFF_RESULT="inert:author-alive"; return 0; fi
+  done
+  # vazio/falhou/ilegível (bd failed, printed nothing, not JSON, or an error envelope that is not THIS bead) → _row stays empty → inert:bead-unreadable, nothing is written to a bead that cannot be read; no comments key (bd omits it when there is none) → 0 hand-offs spent; comments_omitted:true (the flag was not honoured) → "?" → inert:handoff-count-unreadable, an uncountable bound is no bound
+  _src=$(bd -C "$_city" show "$_bead" --json --include-comments 2>/dev/null) || _src=""
+  _row=$(printf '%s' "$_src" | jq -r --arg id "$_bead" 'if type=="array" then .[0] else . end | select(.id == $id) | [(.status // ""), (.assignee // ""), (if (.comments_omitted // false) == true then "?" else ([(.comments // [])[]? | (.text // .body // "") | select(test("^GATE-FEEDBACK \\(rebase-handoff"))] | length | tostring) end)] | join("|")' 2>/dev/null) || _row=""
+  if [ -z "$_row" ]; then GATE_DEAD_HANDOFF_RESULT="inert:bead-unreadable"; return 0; fi
+  _st="${_row%%|*}"; _row="${_row#*|}"; _asg="${_row%%|*}"; _prior="${_row#*|}"
+  case "$_st" in open|in_progress) ;; *) GATE_DEAD_HANDOFF_RESULT="inert:source-status-${_st:-none}"; return 0 ;; esac
+  case "$_prior" in ""|*[!0-9]*) GATE_DEAD_HANDOFF_RESULT="inert:handoff-count-unreadable"; return 0 ;; esac
+  if [ "$_prior" -ge "$GATE_DEAD_HANDOFF_MAX" ]; then GATE_DEAD_HANDOFF_RESULT="inert:handoff-cap($_prior of $GATE_DEAD_HANDOFF_MAX)"; return 0; fi
+  if [ -n "$_asg" ] && [ "$(session_matches_author "$_asg" "$_sj")" = "1" ]; then GATE_DEAD_HANDOFF_RESULT="inert:assignee-alive"; return 0; fi
+  if [ -n "$_asg" ]; then
+    gate_clear_assignee_if_holder "$_bead" "$_city" || _rc=$?
+    if [ "$_rc" != "0" ]; then GATE_DEAD_HANDOFF_RESULT="inert:assignee-not-cleared(rc=$_rc)"; return 0; fi
+  fi
+  # the hand-off goes FIRST: a failed one leaves the bead exactly as it was (still vetoed by gate:queued/gate:reviewing, still un-routed), because nothing else has been written yet
+  gate_pool_return_rebase_handoff "$_city" "$_bead" "$_branch" "$_dbranch" "$_sha" "$_files"
+  if [ "${GATE_HANDOFF_APPLIED:-0}" != "1" ]; then GATE_DEAD_HANDOFF_RESULT="inert:handoff-not-applied"; GATE_DEAD_HANDOFF_OBS="${GATE_HANDOFF_OBS:-}"; return 0; fi
+  # then the pool-visibility writes: the Pilot and the pool probes can see the bead only when the LAST one (lifting gate:queued / gate:reviewing, their vetoes) lands
+  _route=$(gate_fail_restore_route "$_city" "${RIG_LIST_JSON:-}")
+  if [ "$_route" = "UNKNOWN" ]; then _route="gastown.dog"; fi
+  bd -C "$_city" update "$_bead" --status open -q 2>/dev/null || true
+  bd -C "$_city" update "$_bead" --set-metadata "gc.routed_to=$_route" -q 2>/dev/null || true
+  for _c in story:in-flight pilot:dispatched pilot:dispatching gate:queued gate:reviewing; do
+    bd -C "$_city" label remove "$_bead" "$_c" -q 2>/dev/null || true
+  done
+  # "handed off" means the Pilot CAN take the bead (unassigned, routed, gate:needs-fix on, no veto label), read back, never the intent of the writes above.
+  # vazio/falhou/ilegível (the read-back) → _row stays empty → inert:readback-unreadable: nothing confirms the bead is dispatchable (the hand-off itself landed, the OBS says so); read but not dispatchable → inert:not-dispatchable
+  _row=$(bd -C "$_city" show "$_bead" --json 2>/dev/null | jq -r --arg want "$_route" 'if type=="array" then .[0] else . end | (.labels // []) as $L | (.assignee // "") as $a | (.metadata["gc.routed_to"] // "") as $r | ((($a == "") and ($r == $want) and (($L | index("gate:needs-fix")) != null) and (($L | index("gate:queued")) == null) and (($L | index("gate:reviewing")) == null)) | if . then "yes" else "no" end) + "|gc.routed_to=" + (if $r == "" then "none" else $r end) + "; assignee=" + (if $a == "" then "none" else $a end) + "; " + ([("gate:needs-fix","gate:needs-rebase","gate:queued","gate:reviewing") | . as $x | $x + (if ($L | index($x)) != null then "=present" else "=absent" end)] | join("; "))' 2>/dev/null) || _row=""
+  if [ -z "$_row" ]; then GATE_DEAD_HANDOFF_RESULT="inert:readback-unreadable"; GATE_DEAD_HANDOFF_OBS="gate:needs-fix and the GATE-FEEDBACK comment were written, but the bead could not be read back (the Pilot may already have it)"; return 0; fi
+  GATE_DEAD_HANDOFF_OBS="${_row#*|}"
+  if [ "${_row%%|*}" != "yes" ]; then GATE_DEAD_HANDOFF_RESULT="inert:not-dispatchable"; return 0; fi
+  GATE_DEAD_HANDOFF_RESULT="handed-off"
   return 0
 }
 
@@ -19651,7 +19728,26 @@ Action required: ${_REBASE_ACTION_ADVICE}." 2>/dev/null || true
       # ga-8dehbc: compare-before-write — see gate_requeue_respecting_external / gate_park_note_skipped.
       _RQ_RC=0
       gate_requeue_respecting_external "$MARKER_ID" "needs-rebase" "dispatching" || _RQ_RC=$?  # ga-8dehbc park
+      # ga-luuhwcj: nobody is left to wait for, and the Pilot reads gate:needs-rebase as "already built" — hand the source bead to its fix-loop
+      # (gate:needs-fix + GATE-FEEDBACK, never a fix attempt) and close this marker: the conversion the Mayor made by hand five times on 08/12.
+      # What the helper cannot confirm is inert:<why> and today's path below (repair bead, then the Mayor's mail) runs unchanged, the reason in the log.
+      GATE_DEAD_HANDOFF_RESULT=""
       if [ "$_RQ_RC" = "0" ]; then
+        gate_dead_author_conflict_handoff "${BEAD_CITY:-}" "${BEAD_ID:-}" "$BRANCH" "${DEFAULT_BRANCH:-main}" "${MAIN_HEAD_SHA:-}" "${CONFLICT_FILES:-}" "${BRANCH_HAS_MERGE_IN_RANGE:-0}" "${REBASE_AUTHOR:-}" "${AUTHOR_AGENT:-}" "${_REBASE_CREW_CANDIDATE:-}"
+        if [ "$GATE_DEAD_HANDOFF_RESULT" != "handed-off" ]; then
+          warn "ga-luuhwcj: dead-author conflict hand-off NOT applied on $BRANCH ($GATE_DEAD_HANDOFF_RESULT)${GATE_DEAD_HANDOFF_OBS:+ — $GATE_DEAD_HANDOFF_OBS} — keeping today's path (repair bead, then the Mayor)."
+        fi
+      fi
+      if [ "$_RQ_RC" = "0" ] && [ "$GATE_DEAD_HANDOFF_RESULT" = "handed-off" ]; then
+        bd -C "$GC_CITY" comment "$MARKER_ID" "Gate HANDED OFF (ga-luuhwcj): branch $BRANCH has a genuine, deterministic merge conflict (${CONFLICT_FILES:-unknown}) vs main ($MAIN_HEAD_SHA) and no live author session exists (ga-it1of liveness check: ${REBASE_LIVENESS_TRACE:-none}). A server-side rebase retry would fail identically, and parked at needs-rebase the Pilot reads the source bead as already built, so nobody would pick it up. Source bead $BEAD_ID was returned to the Pilot's fix-loop instead (gate:needs-fix + GATE-FEEDBACK, NOT a gate:fix-attempt) and this marker is closed: the rebased branch comes back as a fresh marker. The Mayor is NOT mailed and no repair bead is opened. Verified post-write on the source bead: $GATE_DEAD_HANDOFF_OBS. ${GATE_HANDOFF_OBS:-}" 2>/dev/null || true
+        _CLOSE_RC=0
+        bd -C "$GC_CITY" close "$MARKER_ID" -r "Gate marker terminal: NEEDS-REBASE handed off to the Pilot — genuine conflict vs ${DEFAULT_BRANCH:-main}, author dead; source $BEAD_ID returned as gate:needs-fix (ga-luuhwcj)." 2>/dev/null || _CLOSE_RC=$?
+        if [ "$_CLOSE_RC" != "0" ]; then
+          warn "ga-luuhwcj: marker $MARKER_ID could not be closed after the hand-off (rc=$_CLOSE_RC) — it stays parked at needs-rebase; source bead $BEAD_ID is already with the Pilot."
+        fi
+        REBASE_EVENT="dispatcher_needs_rebase_dead_handoff"
+        REBASE_VERDICT="NEEDS_REBASE (genuine conflict, dead author — source bead handed to the Pilot, marker closed; ga-luuhwcj)"
+      elif [ "$_RQ_RC" = "0" ]; then
         # ga-kyxih (AC2): name the has-merge-in-range cause distinctly when it
         # applies (see branch_has_merge_in_range() above; ga-sg1axd). No live
         # author to notify here (AC4 targets the live-author paths above) —
