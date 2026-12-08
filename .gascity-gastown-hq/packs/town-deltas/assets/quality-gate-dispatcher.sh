@@ -15009,9 +15009,13 @@ if [ "${GATE_PM_LIB_OK:-0}" = "1" ] && [ "$GATE_ROLE_EFF" != "admit" ]; then gat
 # queue or is still undelivered after GATE_RCPT_PENDING_MAX_S. One directory test when nothing is recorded. Not in a Phase-C-only child pass (it borrows the
 # parent's lock and touches only the runs it was handed). A lib that did not load is said out loud, once per sweep: a safety net that is absent must not
 # look like one that found nothing.
-if [ "${GATE_PHASE_C_ONLY:-0}" != "1" ] && [ "$GATE_ROLE_EFF" != "admit" ]; then
+# ga-kzulj9w.5 (gate-fix 2): the receipts sweep is FINALIZING too, so the admit role skips it. The block inside stays byte-for-byte as it is on main: gate-nudge-receipt.selftest.sh anchors two of
+# its mutants (d06, d07) on these exact lines, so the role test is an outer `if`, not a second condition inside the block (a changed anchor aborts that selftest's whole mutant stage).
+if [ "$GATE_ROLE_EFF" != "admit" ]; then
+if [ "${GATE_PHASE_C_ONLY:-0}" != "1" ]; then
   if [ "${GATE_RCPT_LIB_OK:-0}" = "1" ]; then gate_rcpt_sweep || true
   else warn "ga-5aovajz: gate-nudge-receipt.lib.sh did not load ($_GATE_RCPT_LIB) — queued author nudges are NOT being verified this sweep"; fi
+fi
 fi
 
 # ── ga-bgvc0: ambient Dolt-CPU snapshot (BEFORE the janitors) ─────────────────
