@@ -2603,6 +2603,30 @@ gate_headroom_node_admit() {
   return 0
 }
 
+# ── ga-kzulj9w.5: dois processos, dois locks — a admissão abre revisores, a finalização (Phase C) fecha runs ──────────────────────────
+# Medido 08/12 11:37-11:44: a varredura levou 431 s até admitir porque a Phase C de UMA run FAIL (forensics, nudge de autor, needs-fix,
+# daemon-refresh) roda no MESMO processo e sob o MESMO lock que abre o revisor: enquanto uma run fecha, nenhuma é admitida. GATE_ROLE:
+#   (vazio) / combined — o de sempre: a varredura finaliza e depois admite, num lock só. É o padrão, e o que roda se o valor for outro.
+#   admit    — só admite: nunca roda a Phase C (nem a coleta no meio da varredura, nem o reconciliar das main dos rigs: isso é do finalizador).
+#   finalize — só finaliza: Phase C de TODA run em voo, sem orçamento, sob o lock PRÓPRIO (os merges seguem seriais entre si); não admite.
+# Cada papel é um job do launchd (o finalizador: scripts/com.gascity.quality-gate-finalizer.plist). A ordem da troca está em
+# docs/runbooks/gate-reviewer-remote.md, "Admissão e finalização separadas". Desliga voltando GATE_ROLE para vazio.
+# vazio (GATE_ROLE não definido ou vazio) → combined; falhou/ilegível (um valor que não é um dos três, ex.: erro de digitação) → combined também:
+# um papel errado nunca para a finalização nem a admissão.
+# SELFTEST-EXTRACT gate-role-resolve-fn: BEGIN
+gate_role_resolve() {
+  case "${1-}" in
+    admit|finalize|combined) echo "$1" ;;
+    *) echo "combined" ;;
+  esac
+}
+# SELFTEST-EXTRACT gate-role-resolve-fn: END
+GATE_ROLE_EFF=$(gate_role_resolve "${GATE_ROLE-}")
+case "$GATE_ROLE_EFF" in
+  admit)    GATE_PHASE_C_ENABLED=0 ;;
+  finalize) GATE_PREADMIT_BUDGET_SECS=0; GATE_ADMIT_FIRST=0; GATE_MIDSWEEP_ENABLED=0 ;;   # sem admissão para proteger, sem orçamento nem coleta no meio
+esac
+
 # ── Single-instance lock (ported VERBATIM from pilot-dispatcher.sh, ga-7s0or) ──
 # launchd fires this dispatcher every ~2 min, but a gate sweep can run up to the
 # verdict timeout (~22 min). With no guard, 2-3 sweeps overlap and EACH runs the
@@ -2634,6 +2658,11 @@ gate_headroom_node_admit() {
 # Kill-switch: GATE_LOCK_ENABLED=0 → legacy (unlocked) behaviour, no redeploy.
 GATE_LOCK_ENABLED="${GATE_LOCK_ENABLED:-1}"
 GATE_LOCK_DIR="${TMPDIR:-/tmp}/quality-gate-dispatcher$(printf '%s' "$GC_CITY" | tr '/ ' '__').lock.d"
+# ga-kzulj9w.5: o finalizador tem o lock PRÓPRIO — nada abaixo muda: para ele, GATE_LOCK_DIR É este diretório (mesmo mkdir, mesmo heartbeat,
+# mesmo recuperar-lock-velho). O da admissão não é tocado por ele, nem este pela admissão.
+GATE_ADM_LOCK_DIR="$GATE_LOCK_DIR"
+GATE_FIN_LOCK_DIR="${TMPDIR:-/tmp}/quality-gate-finalizer$(printf '%s' "$GC_CITY" | tr '/ ' '__').lock.d"
+[ "$GATE_ROLE_EFF" != "finalize" ] || GATE_LOCK_DIR="$GATE_FIN_LOCK_DIR"
 GATE_LOCK_HB="$GATE_LOCK_DIR/heartbeat"
 # A real gate sweep can legitimately run to the verdict timeout (~22m); 1800s
 # (30 min) is a margin past that which still reclaims a wedged holder within a
@@ -2957,6 +2986,107 @@ _acquire_gate_lock() {
   return 0
 }
 
+# ── ga-kzulj9w.5: as guardas entre os dois processos (a finalização nunca roda 2x sobre a mesma run) ──────────────────────────────────
+# O que impede a dupla finalização é cada papel ter UM lock e a Phase C só rodar em quem a tem de direito: o finalizador (lock próprio) e a
+# varredura `combined` de sempre (lock da admissão). Duas coisas fecham o caso de os dois existirem ao mesmo tempo:
+#   · a varredura combined e o finalizador se veem: ela pula a Phase C enquanto o lock do finalizador está vivo; ele não roda enquanto o lock da
+#     admissão está vivo E diz `combined` (o papel vai num arquivo dentro do lock, gravado a cada rodada por quem o segura);
+#   · uma run que a admissão ainda está montando não é do finalizador: ele só olha a run depois de GATE_FIN_YOUNG_RUN_SECS (a admissão leva ~75 s
+#     da run criada até "admitted"; um revisor sem sessão ainda é lido como morto pela Phase C, e re-enfileirar o marker no meio da admissão a quebra).
+# A ordem de ligar/desligar (o que cobre um lock vivo sem arquivo de papel, que é uma varredura de ANTES desta mudança) está no runbook.
+GATE_FIN_YOUNG_RUN_SECS="${GATE_FIN_YOUNG_RUN_SECS:-300}"
+case "$GATE_FIN_YOUNG_RUN_SECS" in ''|*[!0-9]*) GATE_FIN_YOUNG_RUN_SECS=300 ;; esac
+GATE_FIN_YOUNG_RUN_SECS=$(printf '%s' "$GATE_FIN_YOUNG_RUN_SECS" | sed 's/^0*\([0-9]\)/\1/')
+
+# rc 0 = o lock em $1 é de uma varredura VIVA agora (heartbeat fresco e pid vivo, as duas metades que _acquire_gate_lock exige para recuar);
+# rc 1 = livre, ou de um dono que já se foi (heartbeat velho, pid morto). vazio (sem diretório) → 1; falhou/ilegível (diretório sem heartbeat: o
+# dono está entre o mkdir e a escrita; pid que não é número) → 0, "vivo": na dúvida, quem pergunta recua.
+gate_lock_live() {
+  local _d="${1:-}" _hb _pid
+  [ -n "$_d" ] && [ -d "$_d" ] || return 1
+  _hb="$_d/heartbeat"
+  [ -s "$_hb" ] || return 0
+  [ "$(_gate_lock_path_age "$_hb")" -lt "$GATE_LOCK_MAX_AGE" ] || return 1
+  _pid=$(head -n1 "$_hb" 2>/dev/null | cut -d: -f1 || true)
+  case "$_pid" in ''|*[!0-9]*) return 0 ;; esac
+  kill -0 "$_pid" 2>/dev/null
+}
+
+# Pure. $1 = "live" | "free" (o lock da admissão), $2 = o papel gravado nele: "" (sem arquivo), admit, combined, "?" (existe e não se lê).
+# Echoes "yes <why>" | "no <why>"; rc 0. Só `live` com um papel que não é `admit` nem "" recusa: vazio (sem arquivo) → yes — é a varredura de antes desta
+# mudança ou um lock feito à mão, e o que a cobre é a ordem do runbook; falhou/ilegível ($1 que não é live/free, "?", um papel desconhecido) → no.
+# SELFTEST-EXTRACT gate-finalize-may-run-fn: BEGIN
+gate_finalize_may_run() {
+  case "${1:-}" in
+    free) echo "yes the admission lock is free"; return 0 ;;
+    live) ;;
+    *)    echo "no the state of the admission lock is not known"; return 0 ;;
+  esac
+  case "${2-}" in
+    admit) echo "yes the admission sweep that holds its lock is in the admit role" ;;
+    '')    echo "yes a live admission lock without a role file (a sweep from before this change?) — the switch-over order in the runbook covers it" ;;
+    *)     echo "no the admission lock is held by a sweep whose role is '${2}', which finalizes inside its own sweep" ;;
+  esac
+  return 0
+}
+# SELFTEST-EXTRACT gate-finalize-may-run-fn: END
+
+# Pure. $1 = epoch the run was created, $2 = now, $3 = GATE_FIN_YOUNG_RUN_SECS. Echoes "young <age>s" | "ok <why>"; rc 0.
+# vazio / falhou/ilegível (a start that is not a number, or in the future; a grace of 0 = off) → "ok": the run is looked at as it always was; the guard only
+# ever DEFERS a run it can prove is young, and a run whose age cannot be read is not held back forever for it.
+# SELFTEST-EXTRACT gate-fin-young-run-fn: BEGIN
+gate_fin_young_run() {
+  local _s="${1:-}" _n="${2:-}" _g="${3:-}" _a
+  for _a in "$_s" "$_n" "$_g"; do case "$_a" in ''|*[!0-9]*) echo "ok a time is missing or not a number"; return 0 ;; esac; done
+  _s=$((10#$_s)); _n=$((10#$_n)); _g=$((10#$_g))
+  [ "$_g" -gt 0 ] || { echo "ok the guard is off"; return 0; }
+  [ "$_n" -ge "$_s" ] || { echo "ok the run starts in the future"; return 0; }
+  if [ $((_n - _s)) -lt "$_g" ]; then echo "young $((_n - _s))s"; else echo "ok old enough"; fi
+  return 0
+}
+# SELFTEST-EXTRACT gate-fin-young-run-fn: END
+
+# O reconciliar das main dos rigs de contêiner (o Step 0a-3, que a admissão deixa de fazer) vive no finalizador: ele move a main do espelho com update-ref, e a
+# finalização move a MESMA ref ao fundir (a durable landing de do_merge_ff). No mesmo processo e sob um lock só elas nunca se cruzavam; em dois, uma admissão
+# com fetch velho poderia recuar a main que o merge acabou de avançar, e a run seria reprovada por failed_durable_not_ff. Aqui as duas são seriais.
+# vazio (nenhum rig com .repo.git) → nada a fazer; falhou/ilegível (gc rig list) → dito, e a próxima passada cura (o passo é barato e idempotente).
+gate_fin_reconcile_mains() {
+  local _json _n _i _path _br _name _out _rc
+  _json=$(gc_json_or_unknown gc --city "$GC_CITY" rig list --json) || true
+  if [ -z "$_json" ]; then warn "Finalizer pass: gc rig list unreadable — the bare mains were NOT reconciled this pass; the next pass does it (ga-kzulj9w.5)."; return 0; fi
+  _n=$(printf '%s' "$_json" | jq '.rigs | length' 2>/dev/null || echo "0")
+  case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+  [ "$_n" -gt 0 ] || return 0
+  for _i in $(seq 0 $((_n - 1))); do
+    _path=$(printf '%s' "$_json" | jq -r ".rigs[$_i].path // \"\"" 2>/dev/null || echo "")
+    _br=$(printf '%s' "$_json" | jq -r ".rigs[$_i].default_branch // \"main\"" 2>/dev/null || echo "main")
+    _name=$(printf '%s' "$_json" | jq -r ".rigs[$_i].name // \"?\"" 2>/dev/null || echo "?")
+    [ -n "$_path" ] && [ -d "$_path/.repo.git" ] || continue      # só rig de contêiner tem espelho bare que desvia
+    _rc=0; _out=$(reconcile_bare_main_to_origin "$_path/.repo.git" "$_br") || _rc=$?
+    if [ "$_rc" != "0" ]; then warn "Finalizer pass: rig $_name bare $_br reconcile FAILED ($_out) — continuing"
+    else case "$_out" in noop:*) : ;; *) log "Finalizer pass: rig $_name bare $_br → origin ($_out)" ;; esac; fi
+    # ga-7wtwvx: o checkout que tem a main fica no índice velho depois de um update-ref — o mesmo sync do Step 0a-3 (0/1/2 = ok, qualquer outro rc = não conferido)
+    _rc=0; _out=$(bash "$GC_CITY/packs/town-deltas/assets/main-checkout-sync.sh" "$_path/.repo.git" "$_br" 2>&1) || _rc=$?
+    [ -z "$_out" ] || log "Main-checkout sync: rig $_name: $(printf '%s' "$_out" | tr '\n' ' ')"
+    case "$_rc" in 0|1|2) : ;; *) warn "Main-checkout sync: rig $_name: script exited rc=$_rc — checkout drift NOT checked this pass (ga-7wtwvx)" ;; esac
+  done
+  return 0
+}
+
+# A cada rodada, logo depois de provar o lock (o banner), a varredura grava o papel dela DENTRO do lock da admissão: é o que o finalizador lê.
+# vazio / falhou (a escrita não deu) → fica sem arquivo, que o finalizador lê como "varredura de antes desta mudança" (e deixa passar): dito, nunca calado.
+gate_role_mark_write() {
+  printf '%s\n' "$GATE_ROLE_EFF" > "$GATE_LOCK_DIR/role" 2>/dev/null \
+    || warn "the role file of the admission lock could not be written — a finalizer cannot tell this sweep's role (ga-kzulj9w.5)."
+  return 0
+}
+gate_role_mark_read() {
+  local _f="${1:-}/role" _r
+  [ -e "$_f" ] || return 0                       # vazio (sem arquivo) → "" ; existe mas não se lê, ou está vazio (escrita em curso) → "?"
+  _r=$(head -n1 "$_f" 2>/dev/null) || _r=""
+  if [ -n "$_r" ]; then echo "$_r"; else echo "?"; fi
+}
+
 # ── ga-bk5j8u.1: collect a verdict when it lands, not when the next sweep starts ──
 # Phase C used to run ONLY at the top of a sweep, and a sweep that admits a
 # marker holds the process (and the lock) for a median ~9 min of slow bd/gc
@@ -3248,6 +3378,8 @@ gate_light_full_complete() {
 gate_light_round_hint() {
   local _cand _id _skip
   GATE_LIGHT_HINT="blind"
+  # ga-kzulj9w.5: a verdict that closed is a finalize waiting — and the admit role does not finalize (the finalizer job does), so it never makes this round full.
+  if [ "$GATE_ROLE_EFF" = "admit" ]; then GATE_LIGHT_HINT="none"; return 0; fi
   [ "${GATE_MIDSWEEP_ENABLED:-1}" = "1" ] || return 0
   [ -n "${GATE_MIDSWEEP_OFF:-}" ] || return 0
   gate_midsweep_new_runs
@@ -8474,6 +8606,9 @@ exec >> "$LOG" 2>&1
 # gate-status:running (commonly tens of minutes), which is WORSE than the
 # pre-fix baseline. Revert both together, never just this one.
 _GATE_HB_FILE="$LOG_DIR/quality-gate-dispatcher.heartbeat"
+# ga-kzulj9w.5: o finalizador bate no heartbeat DELE. Cada log() dele tocaria o da admissão e a admissão pendurada pareceria viva ao
+# daemon-presence-watchdog, que só lê a mtime deste arquivo.
+[ "$GATE_ROLE_EFF" != "finalize" ] || _GATE_HB_FILE="$LOG_DIR/quality-gate-finalizer.heartbeat"
 : > "$_GATE_HB_FILE" 2>/dev/null || true
 
 log()  { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [quality-gate-dispatcher] $*"; : > "$_GATE_HB_FILE" 2>/dev/null || true; }
@@ -14832,26 +14967,42 @@ if [ "$GATE_LOCK_ENABLED" = "1" ]; then
   fi
 fi
 
+# ga-kzulj9w.5: the finalizer runs only under its own lock (two of them would finalize the same run twice) and not while the admission lock is held by a
+# sweep that finalizes by itself (the `combined` role). Both end the pass with exit 0 and the lock released by the EXIT trap above.
+if [ "$GATE_ROLE_EFF" = "finalize" ]; then
+  if [ "$GATE_LOCK_ENABLED" != "1" ]; then err "Finalizer pass: GATE_LOCK_ENABLED=${GATE_LOCK_ENABLED} — it never runs without its lock (ga-kzulj9w.5)."; exit 0; fi
+  if gate_lock_live "$GATE_ADM_LOCK_DIR"; then _gf_st=live; else _gf_st=free; fi
+  _gf_dec=$(gate_finalize_may_run "$_gf_st" "$(gate_role_mark_read "$GATE_ADM_LOCK_DIR")") || _gf_dec="no the decision could not be computed"
+  if [ "${_gf_dec%% *}" != "yes" ]; then log "Finalizer pass: not finalizing now — ${_gf_dec#no } (ga-kzulj9w.5)."; exit 0; fi
+fi
+
 echo ""
 if [ "${GATE_PHASE_C_ONLY:-0}" = "1" ]; then
   # Not a sweep start: watchdogs and the throughput reports count the banner below.
   log "--- Phase-C-only pass (mid-sweep, borrowed lock) for run(s): ${GATE_PHASE_C_ONLY_RUNS:-none} (ga-bk5j8u.1) ---"
+elif [ "$GATE_ROLE_EFF" = "finalize" ]; then
+  # ga-kzulj9w.5: NOT the sweep banner either — the watchdogs and the throughput reports count "Dispatcher sweep start" as an ADMISSION sweep.
+  log "=== Finalizer pass start (DRY_RUN=${DRY_RUN}) — runs in flight are finalized here, nothing is admitted (ga-kzulj9w.5) ==="
 else
   log "=== Dispatcher sweep start (DRY_RUN=${DRY_RUN}) ==="
   # ga-yjrg7n6: the clock of the pre-admission budget (gate_preadmit_budget_spent). A multi-admit round is a fresh process (exec),
   # so every round gets its own budget.
   GATE_ROUND_T0=$(date +%s)
+  # ga-kzulj9w.5: the lock is ours (proved above, round 0 or continuation): say which role holds it, for the finalizer to read.
+  if [ "$GATE_LOCK_ENABLED" = "1" ]; then gate_role_mark_write; fi
+  if [ "$GATE_ROLE_EFF" = "admit" ]; then log "Role: admit — Phase C (finalizing runs) belongs to the finalizer job; this sweep only admits (ga-kzulj9w.5)."; fi
 fi
 
 # ga-qmymjm: post-merge tails forked by an EARLIER sweep that never reported back (killed hard, machine restarted): said out loud, once each
 # (label + comment on the source bead, event, nudge). Detection only — see gate-postmerge.lib.sh. One local directory listing when all is well.
-if [ "${GATE_PM_LIB_OK:-0}" = "1" ]; then gate_pm_sweep || true; fi
+# ga-kzulj9w.5: both this and the receipts sweep below belong to FINALIZING (post-merge tails, the FAIL nudge): the admit role leaves them to the finalizer job.
+if [ "${GATE_PM_LIB_OK:-0}" = "1" ] && [ "$GATE_ROLE_EFF" != "admit" ]; then gate_pm_sweep || true; fi
 
 # ga-5aovajz: author nudges that were only QUEUED and have not landed (gate-nudge-receipt.lib.sh): look each one up and mail the author when it died in the
 # queue or is still undelivered after GATE_RCPT_PENDING_MAX_S. One directory test when nothing is recorded. Not in a Phase-C-only child pass (it borrows the
 # parent's lock and touches only the runs it was handed). A lib that did not load is said out loud, once per sweep: a safety net that is absent must not
 # look like one that found nothing.
-if [ "${GATE_PHASE_C_ONLY:-0}" != "1" ]; then
+if [ "${GATE_PHASE_C_ONLY:-0}" != "1" ] && [ "$GATE_ROLE_EFF" != "admit" ]; then
   if [ "${GATE_RCPT_LIB_OK:-0}" = "1" ]; then gate_rcpt_sweep || true
   else warn "ga-5aovajz: gate-nudge-receipt.lib.sh did not load ($_GATE_RCPT_LIB) — queued author nudges are NOT being verified this sweep"; fi
 fi
@@ -15104,6 +15255,12 @@ fi
 PC_LIST_READ=0; PC_RUNS_READ_N=0; PC_LOOK_T0=$(date +%s) || PC_LOOK_T0=""
 # ga-kzulj9w.3: a light round (proved where the lock is verified) does not run Phase C: the full round before it proved it looked at every run and no
 # verdict has closed since.
+# ga-kzulj9w.5: a `combined` sweep never runs Phase C while a finalizer pass is alive (it would finalize the runs that pass is finalizing): it admits, as the
+# admit role does, and says so. vazio (no finalizer lock) → Phase C as always; falhou/ilegível (a lock with no heartbeat yet, a pid that is not a number) → "alive".
+if [ "$GATE_ROLE_EFF" = "combined" ] && [ "${GATE_PHASE_C_ONLY:-0}" != "1" ] && [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ] && gate_lock_live "$GATE_FIN_LOCK_DIR"; then
+  log "Phase C skipped: a finalizer pass holds its lock — it finalizes the runs in flight; this sweep only admits (ga-kzulj9w.5)."
+  GATE_PHASE_C_ENABLED=0
+fi
 if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ] && [ "${GATE_LIGHT_OK:-0}" != "1" ]; then
   # ga-h199q: routed through the read-cache shim (see live_sibling_run_for_branch's
   # header comment — identical query, same-sweep dedup across 4 call sites).
@@ -15191,6 +15348,17 @@ if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ] && [ "${GATE_LIGHT_OK:-0}" != "1" ]; t
       # freshness half and gets reclaimed anyway). No-op when the lock is
       # disabled or its dir is absent (token-guarded write, 2>/dev/null).
       if [ "$GATE_LOCK_ENABLED" = "1" ]; then _gate_lock_write_hb; fi
+      # ga-kzulj9w.5 (finalize role): before EACH run, the question asked at the start of the pass is asked again — a sweep that began as `combined`
+      # may have taken the admission lock since, and it finalizes the runs itself. A "no" ends the pass here (the runs left are checked by the next one).
+      if [ "$GATE_ROLE_EFF" = "finalize" ]; then
+        if gate_lock_live "$GATE_ADM_LOCK_DIR"; then _gf_st=live; else _gf_st=free; fi
+        _gf_dec=$(gate_finalize_may_run "$_gf_st" "$(gate_role_mark_read "$GATE_ADM_LOCK_DIR")") || _gf_dec="no the decision could not be computed"
+        if [ "${_gf_dec%% *}" != "yes" ]; then
+          log "Finalizer pass: stopping before gate-run #${PC_I} of ${PHASE_C_COUNT} — ${_gf_dec#no } (ga-kzulj9w.5)."
+          GATE_FIN_STOPPED=1
+          break
+        fi
+      fi
       # ga-yjrg7n6: budget spent → leave the runs from here on to the next round. At least one run is always started (the budget
       # can be spent before Phase C even begins), so a round never makes zero progress. vazio (no id in the rest) → nothing is
       # deferred and the loop goes on; falhou (jq cannot list the rest) → said, once, and the loop goes on for the rest of the round
@@ -15294,6 +15462,17 @@ if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ] && [ "${GATE_LIGHT_OK:-0}" != "1" ]; t
       # SELFTEST-EXTRACT phase-c-lane-restore: END
       case "$REQUIRED_REVIEWERS" in ''|*[!0-9]*) REQUIRED_REVIEWERS=1 ;; esac
       case "$PC_TIMEOUT_MIN" in ''|*[!0-9]*) PC_TIMEOUT_MIN="$VERDICT_TIMEOUT_MINUTES" ;; esac
+
+      # ga-kzulj9w.5 (finalize role): the admission runs in ANOTHER process now, so a run it is still building can be on this list: its verdict bead
+      # exists but its reviewer session does not yet, which the dead-reviewer classifier below reads as "dead" and re-queues the marker underneath the
+      # admission. A run younger than GATE_FIN_YOUNG_RUN_SECS is left alone (a review takes 17-30 min); one whose age cannot be read is looked at, as always.
+      if [ "$GATE_ROLE_EFF" = "finalize" ]; then
+        _gf_young=$(gate_fin_young_run "$(_ts_to_epoch "$PC_STARTED_AT")" "$(date +%s)" "$GATE_FIN_YOUNG_RUN_SECS") || _gf_young="ok the guard could not be computed"
+        if [ "${_gf_young%% *}" = "young" ]; then
+          log "Phase C: gate-run $GATE_RUN_ID was created ${_gf_young#young } ago — the admission may still be spawning its reviewers; left for the next pass (ga-kzulj9w.5)."
+          continue
+        fi
+      fi
 
       if [ -z "$BEAD_ID" ] || [ -z "$BRANCH" ] || [ -z "$RIG" ] || [ -z "$MARKER_ID" ]; then
         warn "Phase C: gate-run $GATE_RUN_ID missing a required field (source_bead/branch/rig/marker_id) in its description — skipping this sweep, will retry next sweep."
@@ -15721,6 +15900,14 @@ if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ] && [ "${GATE_LIGHT_OK:-0}" != "1" ]; t
   fi
 fi
 
+# ga-kzulj9w.5: a finalizer pass ends here — admission (Step 0a onward) is the other job's. A pass that was stopped (the admission lock came to be held by a
+# `combined` sweep) reconciles nothing: that sweep does its own. The EXIT trap releases the finalizer lock.
+if [ "$GATE_ROLE_EFF" = "finalize" ]; then
+  if [ "${GATE_FIN_STOPPED:-0}" != "1" ]; then gate_fin_reconcile_mains || true; fi
+  log "=== Finalizer pass done: ${PHASE_C_COUNT:-0} run(s) were in flight$([ "${GATE_FIN_STOPPED:-0}" != "1" ] || echo ", the pass was stopped early") (ga-kzulj9w.5) ==="
+  exit 0
+fi
+
 # ga-bk5j8u.1: a Phase-C-only child ends here — admission (Step 0a onward) is the
 # parent's, which is waiting for this process. Exit WITHOUT touching the lock.
 if [ "${GATE_PHASE_C_ONLY:-0}" = "1" ]; then
@@ -16084,9 +16271,14 @@ gate_midsweep_collect "step-0a-3" || true   # ga-bk5j8u.1
 # though, a FAILURE re-exposes the ga-rstw5 false-FAIL risk this whole step
 # exists to prevent, so — unlike the no-op case, which stays silent on
 # purpose — a failed fetch must be logged.
-RECON_RIG_JSON=$(gc_json_or_unknown gc --city "$GC_CITY" rig list --json) || true
-if [ -z "$RECON_RIG_JSON" ]; then
-  warn "  gc rig list unreadable this sweep — skipping bare-main reconciliation (ga-rstw5 defense) this sweep only (ga-07509, self-heals next sweep)."
+# ga-kzulj9w.5: the admit role does not reconcile — the finalizer pass does (gate_fin_reconcile_mains: the reason is written there). With "" here the count
+# below reads 0 and the loop does not run, as it does for a city with no rig.
+RECON_RIG_JSON=""
+if [ "$GATE_ROLE_EFF" != "admit" ]; then
+  RECON_RIG_JSON=$(gc_json_or_unknown gc --city "$GC_CITY" rig list --json) || true
+  if [ -z "$RECON_RIG_JSON" ]; then
+    warn "  gc rig list unreadable this sweep — skipping bare-main reconciliation (ga-rstw5 defense) this sweep only (ga-07509, self-heals next sweep)."
+  fi
 fi
 RECON_RIG_COUNT=$(echo "$RECON_RIG_JSON" | jq '.rigs | length' 2>/dev/null || echo "0")
 case "$RECON_RIG_COUNT" in ''|*[!0-9]*) RECON_RIG_COUNT=0 ;; esac
@@ -16300,9 +16492,16 @@ fi   # ga-kzulj9w.3: end of the full-round-only block that opens before Step 0a
 if [ "${GATE_LIGHT_OK:-0}" != "1" ]; then
   _gl_full=$(gate_light_full_complete "${GATE_PHASE_C_ENABLED:-1}" "${PC_LIST_READ:-0}" "${PHASE_C_COUNT:-}" "${PC_RUNS_READ_N:-}" "${PC_DEFERRED_IDS:-}" 2>/dev/null) \
     || _gl_full="no the stamp decision could not be computed"
+  # ga-kzulj9w.5: the admit role never runs Phase C, so "it looked at every run" is not its proof to give — the finalizer job owns that. What the stamp then
+  # vouches for is the janitors it just ran (Step 0a), which is all a light round skips here.
+  if [ "$GATE_ROLE_EFF" = "admit" ]; then _gl_full="yes"; fi
   if [ "${_gl_full%% *}" = "yes" ]; then
     GATE_LIGHT_FULL_AT="${PC_LOOK_T0:-}"
-    [ "${GATE_LIGHT_ROUNDS:-1}" != "1" ] || log "Full pre-admission done: every in-flight run was read (${PC_RUNS_READ_N:-0} of ${PHASE_C_COUNT:-0}), so the next round of this burst may be light for up to ${GATE_LIGHT_MAX_AGE_SECS}s (ga-kzulj9w.3)."
+    if [ "$GATE_ROLE_EFF" = "admit" ]; then
+      [ "${GATE_LIGHT_ROUNDS:-1}" != "1" ] || log "Full pre-admission done (admit role: the janitors ran; Phase C is the finalizer's), so the next round of this burst may be light for up to ${GATE_LIGHT_MAX_AGE_SECS}s (ga-kzulj9w.5)."
+    else
+      [ "${GATE_LIGHT_ROUNDS:-1}" != "1" ] || log "Full pre-admission done: every in-flight run was read (${PC_RUNS_READ_N:-0} of ${PHASE_C_COUNT:-0}), so the next round of this burst may be light for up to ${GATE_LIGHT_MAX_AGE_SECS}s (ga-kzulj9w.3)."
+    fi
   else
     GATE_LIGHT_FULL_AT=""
     [ "${GATE_LIGHT_ROUNDS:-1}" != "1" ] || log "Full pre-admission NOT stamped — ${_gl_full#no } — the next round is full too (ga-kzulj9w.3)."
