@@ -163,7 +163,7 @@ min_active_sessions = 0
 # Mayor 2026-12-05 09:2x (Athos, multipla escolha: «4 -> 8, com freio»): 4 -> 8. 85 aprovadas paradas e gate ocioso
 #   (2 revisoes/h); RAM 79% livre, swap 0, CPU 47% ociosa, Dolt 51% de 1 nucleo. Freios: pool-ceiling-engine (swap > 6 GB
 #   ou disco < 6 GB) e PILOT_DOLT_CPU_MAX do Pilot (banco sobrecarregado segura o despacho).
-max_active_sessions = 6  # Mayor 07/12 22:4x: 12->6 enquanto o modo foco do gate está ligado (26 na fila, 1 revisor ativo) — Athos: «focar na revisão e não em executar»; volta a 12 quando o foco desligar
+max_active_sessions = 12  # Mayor 08/12 03:4x: 6->12 de volta — modo foco desligou (fila do gate 6). Foco liga de novo >20 e o Pilot ja trava o wa-worker sozinho.
 idle_timeout = "30m"  # Mayor 07/12: 2h->30m — sessão adormecida segurava vaga do pool por horas (2 com bead já fechada às 13:4x, pool 10/10 com 20 candidatas)
 wake_mode = "fresh"
 model = "sonnet"
