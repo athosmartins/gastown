@@ -67,6 +67,7 @@
 #   abort (ga-0k82lw) — o start que o mini ABANDONOU (prazo do provider estourado; provider morto com kill -9 na parte lenta) não deixa tmux no host, com o ssh falso dos dois jeitos: plain (fecha o canal ao matar o provider) e orphan (deixa o
 #   script do host gravável, como o sshd com ControlMaster); o stop que chega na parte lenta do start com o provider vivo faz o start desistir dizendo que foi abandonado; controles: start lento dentro do prazo abre, stop e depois start novo do mesmo nome abre.
 #   exit (ga-3y30i7y) — o stop LÊ o <nome>.exit (a única prova de por que a sessão morreu) ANTES de apagá-lo e o diz no session-ssh.log e no evento `stopped` (campo `exit`): sessão que abre, vive 1 s e sai com 3 → «saiu com 3»; quatro estados que nunca viram um ao outro (o texto · arquivo vazio · sem arquivo · ilegível: não é arquivo comum, o head não lê, run/ que não dá para olhar, resposta sem a linha); texto de 2 linhas e 600 bytes vira UMA linha de até 300 (nenhuma linha forjada no log); stop de sessão que vivia não acusa o rc do próprio stop; --dry-run não lê nem grava.
+#   exit-tail (ga-fyl5khc) — `saiu com 1` não diz POR QUÊ: o lançador, quando o comando sai com rc != 0, lê o FIM do pane (`tmux capture-pane`, depois da saída: o comando segue com tty) para <nome>.tail (0600; chave/Bearer/TOKEN= cobertos; falha da captura vira o motivo no próprio arquivo) e o stop o lê antes de apagá-lo: campo `exit_tail` do evento + linha `exit-tail:` do log (últimos 400 bytes, uma linha; vazio · ilegível · sem .tail = sem campo, nunca um virando o outro); o `exit` não muda.
 #   term (ga-azo0gm3) — a rodada que morre por TERM do `timeout` do lastro não deixa o MUNDO dela (servidor tmux, agente setsid do launchd falso, vigia, pasta): o bloco TERMSAFE deste arquivo é EXTRAÍDO e dirigido numa instância sintética com mundo de
 #   verdade, na estrutura da campanha de mutantes (raiz → `$(bash instância | tail -1)` → aninhada): (a) o leitor do pipe morre ANTES do TERM e a aninhada ainda limpa, com o controle do harness (o cleanup ANTIGO deixa o mundo) · (b) a raiz só sai depois da
 #   aninhada que limpa devagar e ignora o TERM repetido · (c) TERM em dobro numa raiz sem filhas, 8 vezes. Só no Linux (a corrida foi medida no nó: bash 5.2, timeout 9.4).
@@ -1828,6 +1829,43 @@ g_exit() {  # ga-3y30i7y: duas sessões do MBP abriram, a tmux sumiu 7 s e 14 s 
   { printf 'saiu com 9\nFORJADA 2026-12-08T00:00:00Z linha de log falsa\n'; head -c 600 /dev/zero | tr '\0' x; } > "$RR/run/ex-big.exit"
   pv stop ex-big </dev/null; x=$(exv ex-big)
   [ $RC = 0 ] && [ "${#x}" = 300 ] && [ "${x#saiu com 9 FORJADA}" != "$x" ] && [ "$(grep -c FORJADA "$lg")" = 1 ] && ! grep -q '^FORJADA' "$lg"; ok $? "exit: arquivo de 2 linhas e 600 bytes → o host lê SÓ 300 bytes e as 2 linhas viram UMA no evento e no log (a 2ª não vira linha forjada do log) (rc=$RC len=${#x})"
+  # ga-fyl5khc: `saiu com 1` não diz POR QUÊ. O lançador guarda o fim do pane (capture-pane, DEPOIS que o comando saiu: o claude segue com tty) em <nome>.tail e o stop o lê antes de apagá-lo: campo `exit_tail` do evento + linha `exit-tail:` do log
+  etv() { jq -r -s --arg s "$1" 'map(select(.session==$s and .event=="stopped")) | last | .exit_tail' "$ev" 2>/dev/null; }  # etv SESSÃO: o `exit_tail` do último 'stopped' dela (null = sem evento ou sem o campo)
+  fresh; pv start ex-boom < <(req "sh -c 'sleep 2; echo boom >&2; exit 1'"); ok $RC "exit-tail: (controle) a sessão que vai escrever 'boom' e sair com 1 abre (rc=$RC $(head -c 160 "$T/err"))"
+  gone; pv stop ex-boom </dev/null; x=$(etv ex-boom)
+  [ $RC = 0 ] && [ "$(exv ex-boom)" = "saiu com 1" ] && [ "${x#*boom}" != "$x" ]; ok $? "exit-tail: o stopped traz exit='saiu com 1' (inalterado) E exit_tail com o 'boom' do stderr (rc=$RC exit=$(exv ex-boom) tail=$x)"
+  has "$lg" "stop ex-boom exit-tail: " && grep -F "stop ex-boom exit-tail: " "$lg" | grep -qF boom; ok $? "exit-tail: ...e o session-ssh.log traz a linha 'exit-tail:' com o 'boom'"
+  [ ! -e "$RR/run/ex-boom.tail" ] && [ ! -e "$RR/run/ex-boom.exit" ]; ok $? "exit-tail: ...e o .tail (como o .exit) é apagado depois de lido"
+  # o tty do claude fica intacto: o comando continua vendo um terminal (a captura é DEPOIS da saída, nunca um pipe no comando)
+  pv start ex-tty < <(req "sh -c 'sleep 2; [ -t 1 ] && [ -t 2 ] && echo tem-tty >&2 || echo sem-tty >&2; exit 1'"); gone; pv stop ex-tty </dev/null; x=$(etv ex-tty)
+  [ "${x#*tem-tty}" != "$x" ]; ok $? "exit-tail: o comando segue com tty (stdout e stderr são terminal) (tail=$x)"
+  # o que importa é o FIM da saída (o erro vem por último), numa linha só, e a chave da conta nunca vai para o log
+  pv start ex-end < <(req "sh -c 'sleep 2; seq 1 100 >&2; echo FORJADA 2026-12-08T00:00:00Z linha de log falsa >&2; echo ultima-linha-xyz >&2; exit 1'"); gone; pv stop ex-end </dev/null; x=$(etv ex-end)
+  [ "${x%ultima-linha-xyz}" != "$x" ] && [ "${x#1 2 3 }" = "$x" ] && [ "${#x}" -le 400 ] && [ "$(grep -c '^FORJADA' "$lg")" = 0 ] && [ "$(grep -c 'stop ex-end exit-tail: ' "$lg")" = 1 ]; ok $? "exit-tail: 100 linhas de saída → vale o FIM (termina em 'ultima-linha-xyz', não começa em '1 2 3'), <= 400 bytes, e as linhas viram UMA no log (a forjada não vira linha do log) (len=${#x})"
+  pv start ex-sec < <(req "sh -c 'sleep 2; echo segredo sk-ant-oat01-AAAA1111zzz Bearer eyJ.abc-DEF CLAUDE_CODE_OAUTH_TOKEN=lixo9999 fim >&2; exit 1'"); gone; pv stop ex-sec </dev/null; x=$(etv ex-sec)
+  [ "${x#*segredo}" != "$x" ] && [ "${x#*fim}" != "$x" ] && ! grep -qE 'AAAA1111|eyJ\.abc|lixo9999' "$ev" "$lg"; ok $? "exit-tail: chave/token que apareça na saída é coberto antes de ir ao evento e ao log (o resto da linha fica) (tail=$x)"
+  # a captura falha (dublê do tmux no PATH do host, só para o capture-pane): o MOTIVO vai no .tail, nunca um arquivo vazio que o stop leria como "pane em branco"
+  printf '#!/bin/sh\ncase "$1" in capture-pane) echo "no pane" >&2; exit 1;; esac\nexec %s "$@"\n' "$(command -v tmux)" > "$bin/tmux"; chmod +x "$bin/tmux"
+  pv start ex-capf < <(req "sh -c 'sleep 2; echo boom >&2; exit 1'"); gone; pv stop ex-capf </dev/null; x=$(etv ex-capf); rm -f "$bin/tmux"
+  [ "$(exv ex-capf)" = "saiu com 1" ] && [ "${x#captura falhou: no pane}" != "$x" ]; ok $? "exit-tail: capture-pane que falha → o .tail diz 'captura falhou: no pane' (nunca vazio, nunca 'boom' inventado) e o exit segue 'saiu com 1' (exit=$(exv ex-capf) tail=$x)"
+  # sessão que vivia (stop do motor) e sessão que saiu com 0: sem .tail, sem campo (nunca um 'vazio' inventado)
+  pv start ex-live < <(req cat); pv stop ex-live </dev/null; [ $RC = 0 ] && [ "$(etv ex-live)" = null ] && ! has "$lg" "stop ex-live exit-tail"; ok $? "exit-tail: stop de sessão que vivia → sem exit_tail e sem linha no log (rc=$RC tail=$(etv ex-live))"
+  pv start ex-zero < <(req "sh -c 'sleep 2; echo adeus >&2; exit 0'"); gone; pv stop ex-zero </dev/null; [ $RC = 0 ] && [ "$(etv ex-zero)" = null ]; ok $? "exit-tail: comando que sai 0 não deixa .tail (nada a explicar) (tail=$(etv ex-zero))"
+  # a leitura do .tail no stop: quatro estados, nenhum vira outro (arquivo que o lançador deixou; aqui à mão)
+  { head -c 600 /dev/zero | tr '\0' x; printf 'FIM-DO-ARQUIVO\n'; } > "$RR/run/ex-tbig.tail"; pv stop ex-tbig </dev/null; x=$(etv ex-tbig)
+  [ $RC = 0 ] && [ "${#x}" = 399 ] && [ "${x%FIM-DO-ARQUIVO}" != "$x" ]; ok $? "exit-tail: arquivo de 615 bytes → o host lê os ÚLTIMOS 400 bytes (399 caracteres: a quebra final é tirada pela leitura) e termina em 'FIM-DO-ARQUIVO' (rc=$RC len=${#x})"
+  printf 'a\033[31mb\r\nc\td\n' > "$RR/run/ex-tctl.tail"; pv stop ex-tctl </dev/null; x=$(etv ex-tctl)
+  [ "$x" = "a [31mb  c d" ] || [ "$x" = "a [31mb  c d " ]; ok $? "exit-tail: controle (ESC, CR, LF, TAB) vira espaço: uma linha, sem terminal sequestrado (tail=$(printf %s "$x" | od -c | head -2 | tr -s ' ' | tr '\n' '|'))"
+  : > "$RR/run/ex-tempty.tail"; pv stop ex-tempty </dev/null; [ $RC = 0 ] && [ "$(etv ex-tempty)" = "arquivo .tail vazio" ]; ok $? "exit-tail: .tail VAZIO → 'arquivo .tail vazio' (o pane estava em branco; não 'ilegível', não sumiço do campo) (tail=$(etv ex-tempty))"
+  printf '  \n \n' > "$RR/run/ex-tblank.tail"; pv stop ex-tblank </dev/null; [ $RC = 0 ] && [ "$(etv ex-tblank)" = "arquivo .tail vazio" ]; ok $? "exit-tail: .tail só com espaços → 'arquivo .tail vazio', não texto em branco (tail=$(etv ex-tblank))"
+  mkdir "$RR/run/ex-tdir.tail"; printf '#!/bin/sh\nexit 0\n' > "$bin/tail"; chmod +x "$bin/tail"
+  pv stop ex-tdir </dev/null; [ $RC = 0 ] && [ "$(etv ex-tdir)" = "ilegível" ]; ok $? "exit-tail: .tail que é pasta → 'ilegível' mesmo com um tail que sai 0 sem ler (nunca 'arquivo .tail vazio') (tail=$(etv ex-tdir))"; rm -f "$bin/tail"; rmdir "$RR/run/ex-tdir.tail" 2>/dev/null
+  printf 'boom\n' > "$RR/run/ex-ttail.tail"; printf '#!/bin/sh\nexit 1\n' > "$bin/tail"; chmod +x "$bin/tail"; pv stop ex-ttail </dev/null; x=$(etv ex-ttail); rm -f "$bin/tail"
+  [ $RC = 0 ] && [ "$x" = "ilegível" ]; ok $? "exit-tail: tail que falha → 'ilegível' (o arquivo existe e tem texto: nem sumiço, nem 'vazio') (rc=$RC tail=$x)"
+  printf 'boom\n' > "$RR/run/ex-ttr.tail"; printf '#!/bin/sh\nexit 1\n' > "$bin/tr"; chmod +x "$bin/tr"; pv stop ex-ttr </dev/null; x=$(etv ex-ttr); rm -f "$bin/tr"
+  [ $RC = 0 ] && [ -n "$x" ] && [ "${x#ilegível}" != "$x" ]; ok $? "exit-tail: resposta do host sem texto → 'ilegível ...', nunca o texto vazio (tail=$x)"
+  # um .tail velho do mesmo nome não vaza para a sessão nova: o start o apaga junto com o .exit
+  printf 'velho\n' > "$RR/run/ex-stale.tail"; pv start ex-stale < <(req cat); [ ! -e "$RR/run/ex-stale.tail" ]; ok $? "exit-tail: o start apaga um .tail velho do mesmo nome (rc=$RC)"; pv stop ex-stale </dev/null
   fresh; pv --dry-run stop ex-dry </dev/null; [ $RC = 0 ] && [ "$(exv ex-dry)" = null ] && ! has "$lg" "stop ex-dry exit"; ok $? "exit: --dry-run não lê nem grava nada (rc=$RC)"
   nossh; ok $? "exit: ...e não conecta"
 }
@@ -2269,6 +2307,26 @@ case "$shn" in [1-9]*) ;; *) shard_bad;; esac
   mutant exit "o evento stopped não traz o exit" 's/cfg.event("stopped", name, exit=exit_txt, /cfg.event("stopped", name, /'
   mutant exit "o session-ssh.log não traz o exit" '/^        cfg.log(f"stop {name} exit: {exit_txt}")$/d'
   mutant exit,wt "o filtro da linha EXIT aceita qualquer linha (a do worktree entra no lugar)" 's/if ln.startswith("EXIT ")\]/if True]/'
+  # ga-fyl5khc: o fim da saída do comando (o lançador guarda o fim do pane em <nome>.tail; o stop o lê). Um mutante por decisão: a captura, o FIM (não o começo), a cobertura de segredo, o motivo da falha, cada estado da leitura, o achatamento, o corte, a limpeza, o evento e o log
+  mutant exit "o pane capturado é descartado (o .tail sai vazio)" 's/capture-pane -p -J -S -60 -t "\$TMUX_PANE" 2>&1); then :/capture-pane -p -J -S -60 -t "$TMUX_PANE" 2>\&1); then tl=""/'
+  mutant exit "a captura que falha vira arquivo vazio (o motivo se perde)" 's/else tl="captura falhou: \$tl"; fi/else tl=""; fi/'
+  mutant exit "o lançador guarda o COMEÇO do pane, não o fim" 's/ | tail -n 40 | tail -c 4096 | sed -E / | head -n 40 | head -c 4096 | sed -E /'
+  mutant exit "a chave sk-ant-... na saída não é coberta" 's/s#sk-ant-\[A-Za-z0-9_-\]+#sk-ant-\*\*\*#g; //'
+  mutant exit "o Bearer na saída não é coberto" 's/ s#\[Bb\]earer\[\[:space:\]\]+\[A-Za-z0-9._~+\/=-\]+#Bearer \*\*\*#g;//'
+  mutant exit "TOKEN=... na saída não é coberto" 's/; s#(TOKEN|KEY|SECRET|PASSWORD|token|key|secret|password)=\[^\[:space:\]\]+#\\1=\*\*\*#g"/"/'
+  mutant exit "o stop não lê o .tail" 's/^if \[ -e "\$tf" \]; then$/if false; then/'
+  mutant exit "o stop lê o COMEÇO do .tail" 's/tv=\$(tail -c 400 /tv=$(head -c 400 /'
+  mutant exit "o host lê o .tail inteiro (sem o corte de 400 bytes)" 's/tv=\$(tail -c 400 /tv=$(tail -c 100000 /'
+  mutant exit "controles do .tail não viram espaço" "s/ | tr '\\\\000-\\\\037\\\\177' ' ')\";;/)\";;/"
+  mutant exit ".tail em branco vira sem linha (o campo some)" 's/\*) echo "TAIL arquivo .tail vazio";; esac/*) :;; esac/'
+  mutant exit ".tail que não dá para ler vira 'arquivo .tail vazio'" 's/^  else echo "TAIL ilegível"; fi$/  else echo "TAIL arquivo .tail vazio"; fi/'
+  mutant exit "pasta no lugar do .tail é lida (um tail que sai 0 a leria como vazio)" 's/^  if \[ -f "\$tf" \] && tv=/  if tv=/'
+  mutant exit "resposta TAIL sem texto é gravada vazia" 's/(tail_txt\[-1\] or "ilegível (o host não devolveu a leitura)")/tail_txt[-1]/'
+  mutant exit "sem linha TAIL vira 'ilegível' no evento" 's/ if tail_txt else None$/ if tail_txt else "ilegível"/'
+  mutant exit "o stop não apaga o .tail" 's/@RUN@\/@NAME@.exit @RUN@\/@NAME@.tail$/@RUN@\/@NAME@.exit/'
+  mutant exit "o start não apaga o .tail velho" 's/rm -f @EXITF@ @TAILF@;/rm -f @EXITF@;/'
+  mutant exit "o evento stopped não traz o exit_tail" 's/\*\*({"exit_tail": tail_txt} if tail_txt is not None else {}), //'
+  mutant exit "o session-ssh.log não traz o exit-tail" 's/cfg.log(f"stop {name} exit-tail: {tail_txt}")/pass/'
   smutant() {  # smutant GRUPO DESCRIÇÃO SED-EXPR…  (mesma contagem de ordem/fatia do `mutant`)
     mn=$((mn+1)); [ $((mn % ${GCSSH_SHARD#*/})) = "${GCSSH_SHARD%/*}" ] || return
     [ -z "${GCSSH_MUTANTS_ONLY:-}" ] || case ",$1," in *",$GCSSH_MUTANTS_ONLY,"*) ;; *) return;; esac

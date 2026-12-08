@@ -280,6 +280,14 @@ elif [ ! -e "$xf" ]; then echo "EXIT sem arquivo .exit"
 elif [ -f "$xf" ] && xv=$(head -c 300 "$xf" 2>/dev/null); then
   case "$xv" in *[![:space:]]*) printf 'EXIT %s\n' "$(printf %s "$xv" | tr '\n\r' '  ')";; *) echo "EXIT arquivo .exit vazio";; esac
 else echo "EXIT ilegível"; fi
+# ga-fyl5khc: o fim da saída do comando, que o lançador guardou em <nome>.tail quando ele saiu com rc != 0 (o `saiu com N` não diz POR QUÊ). Imprime UMA linha `TAIL <texto>`: os ÚLTIMOS 400 bytes (o erro vem por último), controles viram espaço (uma linha só, sem sequência de terminal) ·
+# `arquivo .tail vazio` (o pane estava em branco) · `ilegível` (existe e não deu para ler: pasta, tail que falhou). Sem .tail → SEM linha: o lançador só o grava quando o comando rodou e saiu com rc != 0, então "não há" não é "vazio" nem "ilegível". tf/tv: ver xf/xv acima.
+tf=@RUN@/@NAME@.tail
+if [ -e "$tf" ]; then
+  if [ -f "$tf" ] && tv=$(tail -c 400 "$tf" 2>/dev/null); then
+    case "$tv" in *[![:space:]]*) printf 'TAIL %s\n' "$(printf %s "$tv" | tr '\000-\037\177' ' ')";; *) echo "TAIL arquivo .tail vazio";; esac
+  else echo "TAIL ilegível"; fi
+fi
 """
 # ---------- o tmux do MBP nasce no domínio gráfico (ga-w7qwl1.1.8, decisão do Mayor 19/10) ----------
 # O login do claude está no Keychain da sessão gráfica do Athos: pelo ssh `claude auth status` dá loggedIn false, e dentro do launchd gui/<uid> dá true (medido 19/10 na ga-w7qwl1.1, opção A).
@@ -825,9 +833,33 @@ def login_mode(cfg: Cfg, p: dict, secrets: dict | None) -> str:
     return "agente" if runs_claude(p["command"]) else "dispensado"
 
 
+# ga-fyl5khc: chave/token que o claude escreva na saída é coberto ANTES de o fim do pane ser guardado (a chave da conta mora só na env do claude, mas um erro pode ecoá-la). Roda no host, com o sed dele: -E e `#` como separador valem no BSD e no GNU.
+TAIL_SED = r"s#sk-ant-[A-Za-z0-9_-]+#sk-ant-***#g; s#[Bb]earer[[:space:]]+[A-Za-z0-9._~+/=-]+#Bearer ***#g; s#(TOKEN|KEY|SECRET|PASSWORD|token|key|secret|password)=[^[:space:]]+#\1=***#g"
+
+
+def exit_sh(exitf: str, tailf: str) -> str:
+    """O que o lançador faz quando o comando sai com rc != 0 (ga-fyl5khc): grava o `saiu com N` e, ao lado, o FIM do pane em <nome>.tail (o stop lê os dois e os apaga).
+    O pane é lido com `tmux capture-pane` DEPOIS da saída do comando: o claude continua com tty (um pipe no comando mudaria o comportamento interativo) e o pane ainda existe, porque este lançador é o processo dele.
+    Três estados, nenhum vira outro: texto · `captura indisponível/falhou: …` (o motivo vai no PRÓPRIO .tail, nunca um arquivo vazio) · pane em branco (arquivo vazio, que o stop diz). O .tail só existe para quem saiu com rc != 0: sem .tail o stop não diz nada. O rc do lançador nunca muda.
+    O arquivo nasce 0600 (pode ter texto de bead), fica só no host e o stop o apaga depois de ler; o que vai ao log é cortado em 400 bytes numa linha.
+    Limite conhecido: o `sh` do host não tem `pipefail`, então só a falha do ÚLTIMO estágio (o sed) e a da escrita viram `captura falhou: escrita do .tail`; um estágio do MEIO (awk, tail) que morra deixa o .tail vazio e o stop o lê como pane em branco. Os dois são utilitários do sistema, e a leitura do pane (o estágio que falha na prática) fica fora do pipe, com o motivo gravado."""
+    return "\n".join([
+        'if [ "$rc" -ne 0 ]; then',
+        f'  echo "saiu com $rc" >{q(exitf)}',
+        '  ( umask 077',
+        '    if [ -z "$tmx_bin" ] || [ -z "$TMUX_PANE" ]; then tl="captura indisponível: sem tmux ou sem painel"',
+        '    elif tl=$("$tmx_bin" capture-pane -p -J -S -60 -t "$TMUX_PANE" 2>&1); then :',
+        '    else tl="captura falhou: $tl"; fi',
+        "    printf '%s\\n' \"$tl\" | awk 'NF{l=NR} {a[NR]=$0} END{for(i=1;i<=l;i++)print a[i]}' | tail -n 40 | tail -c 4096 | sed -E " + q(TAIL_SED) + f" >{q(tailf)} \\",
+        f'      || echo "captura falhou: escrita do .tail" >{q(tailf)}',
+        '  ) 2>/dev/null',
+        'fi',
+    ])
+
+
 def launcher(cfg: Cfg, name: str, p: dict, secrets: dict | None = None) -> str:
     """`secrets` (a chave da conta do pool) entra SÓ aqui: nunca em p["env"], que o dry-run, o log e os eventos imprimem."""
-    exitf = f"{cfg.root}/run/{name}.exit"
+    exitf, tailf = f"{cfg.root}/run/{name}.exit", f"{cfg.root}/run/{name}.tail"
     try:
         first = (shlex.split(p["command"]) or [""])[0]
     except ValueError:  # aspas que não fecham: o sh do host é quem vai dizer; só não há o que conferir antes
@@ -835,7 +867,7 @@ def launcher(cfg: Cfg, name: str, p: dict, secrets: dict | None = None) -> str:
     out = ["#!/bin/sh"]
     if auth_check(cfg, secrets):  # ga-w7qwl1.2.4.3: o agente do domínio gráfico confere o login AQUI, com a chave na env só do `claude auth status` (prefixo, nunca argv nem export), antes do rm: a sessão ainda vai rodar este arquivo
         out.append(f'if [ "$1" = --auth-check ]; then {OAUTH_ENV}={q(secrets[OAUTH_ENV])} {q(cfg.claude_bin)} auth status; exit $?; fi')
-    out += ['rm -f -- "$0"', f"cd {q(p['work_dir'])} || exit 1"]
+    out += ['rm -f -- "$0"', "tmx_bin=$(command -v tmux 2>/dev/null)  # ga-fyl5khc: o tmux do host, resolvido ANTES de o PATH virar o da sessão; é ele que lê o fim do pane depois que o comando sai", f"cd {q(p['work_dir'])} || exit 1"]
     out += [f"unset {k}" if v == "" else f"export {k}={q(v)}" for k, v in p["env"].items()]
     if cfg.spath:  # o zdot do bundle tem que ser o desta config (mesmo PATH): senão o claude abriria com o shell do usuário, em silêncio
         want = "export PATH='" + cfg.spath + "'"  # a linha que o remote-bundle-build.py --session-path grava nos 4 arquivos
@@ -850,7 +882,7 @@ def launcher(cfg: Cfg, name: str, p: dict, secrets: dict | None = None) -> str:
         out += [f"export ZDOTDIR={q(cfg.zdot)}", f"export CLAUDE_ENV_FILE={q(cfg.zdot + '/env.sh')}", f"export PATH={q(cfg.spath)}"]
     assign = "".join(f"{k}={q(v)} " for k, v in (secrets or {}).items())  # prefixo do comando final, não `export`: só o claude herda a chave (nem o vigia nem o resto do lançador a têm), e ela nunca vai para argv
     run_cmd = f"{assign}{'nice -n 10 ' if cfg.gate else ''}sh -c {q(p['command'])}"  # notebook do Athos: começa em nice 10 (mbp-run.sh, modo livre)
-    return "\n".join(out + [run_cmd, "rc=$?", f'[ "$rc" -eq 0 ] || echo "saiu com $rc" >{q(exitf)}', 'exit "$rc"']) + "\n"
+    return "\n".join(out + [run_cmd, "rc=$?", exit_sh(exitf, tailf), 'exit "$rc"']) + "\n"
 
 
 def runs_claude(command: str) -> bool:
@@ -1184,7 +1216,7 @@ def op_start(cfg: Cfg, name: str, args: list, dry: bool) -> int:
             except Fail:
                 cfg.event("refused", name, reason=f"chave da conta Claude {email} indisponível")
                 raise
-    run_dir, exitf = f"{cfg.root}/run", f"{cfg.root}/run/{name}.exit"
+    run_dir, exitf, tailf = f"{cfg.root}/run", f"{cfg.root}/run/{name}.exit", f"{cfg.root}/run/{name}.tail"
     lpath = f"{run_dir}/{name}.sh"
     lmode = login_mode(cfg, p, secrets)  # só vale num host com gui_agent
     if dry:
@@ -1212,7 +1244,7 @@ s=$(sessions) || exit 1
 n=$(printf '%s\\n' "$s" | grep -c .)
 [ "$n" -lt @CAP@ ] || { echo "host @HOST@ está no teto: $n de @CAP@ sessões" >&2; exit 10; }
 @AGENT0@@WTADD@@GATE1@@PREP@@PLIBCHECK@mkdir -p @RUN@ @WORKDIR@ && chmod 700 @RUN@ || exit 1
-rm -f @EXITF@; printf %s @B64@ | base64 -d >@LAUNCH@ || exit 1"""
+rm -f @EXITF@ @TAILF@; printf %s @B64@ | base64 -d >@LAUNCH@ || exit 1"""
     open_body = """@WTTRAP@@AGENT1@[ -r @LAUNCH@ ] || { echo "start de @NAME@ abandonado: o lançador do preparo não está mais lá" >&2; exit 14; }
 [ ! -e @STOPF@ ] || { echo "start de @NAME@ abandonado: o stop chegou durante o preparo" >&2; rm -f @LAUNCH@; exit 14; }
 @NEWSESS@
@@ -1230,7 +1262,7 @@ T has-session -t @TGT@ 2>/dev/null || { echo "sessão @NAME@ terminou logo após
     open_body = open_body.replace("@AGENT1@", agent1).replace("@NEWSESS@", newsess).replace("@ADOWN@", adown)
     open_body = open_body.replace("@WTTRAP@", wtclean_sh(wt, name) + "trap '[ \"$?\" -eq 0 ] || wtclean >&2' EXIT\n" if wt else "")  # a 2ª chamada que falha recolhe o worktree que a 1ª criou (wtclean mantém o que tiver trabalho)
     for k, v in {"@NAME@": q(name), "@CAP@": str(cap), "@HOST@": q(cfg.host), "@RUN@": q(run_dir), "@WORKDIR@": q(p["work_dir"]),
-                 "@EXITF@": q(exitf), "@LAUNCH@": q(lpath), "@TGT@": tgt(name), "@STOPF@": q(f"{run_dir}/{name}.stop"),
+                 "@EXITF@": q(exitf), "@TAILF@": q(tailf), "@LAUNCH@": q(lpath), "@TGT@": tgt(name), "@STOPF@": q(f"{run_dir}/{name}.stop"),
                  "@B64@": q(base64.b64encode(launcher(cfg, name, p, secrets).encode()).decode())}.items():
         prep_body, open_body = prep_body.replace(k, v), open_body.replace(k, v)
     prep_body = prep_body.replace("@GATE0@", "" if wt else gate).replace("@GATE1@", gate if wt else "")  # sessão com worktree do provider: o guarda de clone vem DEPOIS do wt-add
@@ -1291,7 +1323,7 @@ pp=$(T list-panes -t @PTGT@ -F '#{pane_pid}' 2>/dev/null | head -1); pids=
 [ -z "$pp" ] || pids=$(tree "$pp")
 T kill-session -t @TGT@ 2>/dev/null
 if [ -n "$pids" ]; then kill -TERM $pids 2>/dev/null; sleep 1; kill -KILL $pids 2>/dev/null; fi
-@EXITSH@rm -f @RUN@/@NAME@.sh @RUN@/@NAME@.exit
+@EXITSH@rm -f @RUN@/@NAME@.sh @RUN@/@NAME@.exit @RUN@/@NAME@.tail
 has @NAME@; [ $? -eq 1 ] || { echo "sessão @NAME@ continua aberta depois do stop" >&2; exit 1; }""".replace("@EXITSH@", EXIT_SH).replace("@TGT@", tgt(name)).replace("@PTGT@", ptgt(name)).replace("@RUN@", q(cfg.root + "/run")).replace("@NAME@", name)
     if cfg.gui:  # a sessão já saiu (a conferência acima sai 1 se não): agora o agente — bootout, apaga e PROVA; sem prova o stop falha (o registro da sessão fica), nunca "limpo"
         body += "\n" + subst(GUI_FN, gui_vals(cfg)) + "agent_down " + q(gui_files(cfg, name)["label"]) + " || exit 1"
@@ -1312,8 +1344,14 @@ has @NAME@; [ $? -eq 1 ] || { echo "sessão @NAME@ continua aberta depois do sto
         verdict = ([ln[3:] for ln in out.splitlines() if ln.startswith("WT ")] or ["sem resposta do recolhimento"])[-1] if wt else ""  # vazio (sem WT) → "sem resposta", nunca "removed"
         # vazio (nenhuma linha EXIT, ou a linha sem texto) → "ilegível (o host não devolveu a leitura)"; falhou/ilegível (o host leu e disse "ilegível") → o texto dele, nunca "sem arquivo .exit"; é UMA linha (splitlines): o texto de outra máquina não forja linha do log
         exit_txt = ([ln[5:] for ln in out.splitlines() if ln.startswith("EXIT ")] or [""])[-1] or "ilegível (o host não devolveu a leitura)"
-        cfg.event("stopped", name, exit=exit_txt, **({"worktree": verdict} if wt else {}))
+        # ga-fyl5khc: o fim da saída do comando (linha TAIL do host). vazio (nenhuma linha TAIL) → SEM campo e sem linha de log: o lançador não guardou nada (sessão que vivia, saiu 0 ou morreu antes de gravar), e isso não é "vazio" nem "ilegível";
+        # linha TAIL sem texto (tr/tail que falharam no host) → "ilegível (o host não devolveu a leitura)", nunca o texto vazio; é UMA linha (splitlines) e o host já a cortou em 400 bytes
+        tail_txt = [ln[5:] for ln in out.splitlines() if ln.startswith("TAIL ")]
+        tail_txt = (tail_txt[-1] or "ilegível (o host não devolveu a leitura)") if tail_txt else None
+        cfg.event("stopped", name, exit=exit_txt, **({"exit_tail": tail_txt} if tail_txt is not None else {}), **({"worktree": verdict} if wt else {}))
         cfg.log(f"stop {name} exit: {exit_txt}")
+        if tail_txt is not None:
+            cfg.log(f"stop {name} exit-tail: {tail_txt}")
         if wt:
             cfg.log(f"stop {name} worktree: {verdict}")
         cfg.mark(name, False)
