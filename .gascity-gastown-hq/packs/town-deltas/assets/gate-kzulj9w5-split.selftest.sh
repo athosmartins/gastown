@@ -104,11 +104,15 @@ cat > "$ROOT/fakebin/bd" <<'FAKEBD'
 #!/bin/bash
 case "$*" in
   *gate-status:running*)
+    [ -z "${FAKE_BD_FAIL_RUNNING:-}" ] || exit 1          # gate-fix 1: the read of the in-flight runs FAILS (rc 1, nothing printed)
+    [ -z "${FAKE_BD_RUNNING_JUNK:-}" ] || { echo '{"error":"boom"}'; exit 0; }   # …or answers with something that is not a JSON array
+    [ -z "${FAKE_BD_RUNNING_EMPTY:-}" ] || { echo "[]"; exit 0; }                # …or answers, and nothing is in flight
     for i in 1 2 3 4; do
       d="source_bead: b$i\nauthor: x\nrig: norig\nbranch: br$i\ntier: code\nrequired_reviewers: 1\nbranch_sha: abc\nmarker_id: m$i\nstarted_at: ${FAKE_STARTED:-2026-10-29T00:00:00Z}\nverdict_timeout_minutes: 22"
       s="${s:+$s,}{\"id\":\"r$i\",\"title\":\"gate-run: br$i (b$i)\",\"description\":\"$d\"}"
     done
     echo "[$s]" ;;
+  *gate-status:dispatching*) [ -z "${FAKE_BD_FAIL_DISPATCHING:-}" ] || exit 1; echo "[]" ;;
   *gate-status:queued*) echo '[{"id":"m9","title":"gate-marker: br9 (b9)","labels":["type:quality-gate-marker","gate-status:queued"],"description":"source_bead: b9\nbranch: br9\nauthor: x\nrig: norig","created_at":"2026-10-29T00:00:00Z","priority":2,"metadata":{}}]' ;;
   *"--json"*) echo "[]" ;;
 esac
@@ -120,7 +124,7 @@ case "$*" in
   *"rig list"*)
     if [ -n "${FLIP_DIR:-}" ] && [ ! -e "$FLIP_DIR.done" ]; then mkdir -p "$FLIP_DIR"; echo "$FLIP_PID:flip" > "$FLIP_DIR/heartbeat"; echo combined > "$FLIP_DIR/role"; : > "$FLIP_DIR.done"; fi
     echo '{"rigs":[]}' ;;
-  *"session list"*) [ -z "${ROLE_SNAP:-}" ] || cp "$ADM_LOCK/role" "$ROLE_SNAP" 2>/dev/null; echo '[]' ;;
+  *"session list"*) [ -z "${FAKE_GC_SESSION_FAIL:-}" ] || exit 1; [ -z "${ROLE_SNAP:-}" ] || cp "$ADM_LOCK/role" "$ROLE_SNAP" 2>/dev/null; echo '[]' ;;
 esac
 exit 0
 FAKEGC
@@ -170,6 +174,25 @@ clean; : > "$HB_ADM"; old_mtime "$HB_ADM"; M0="$(mt "$HB_ADM")"; rm -f "$HB_FIN"
 sweep GATE_ROLE=finalize; M1="$(mt "$HB_ADM")"
 eq "finalizer logs touch ITS heartbeat, never the admission's (the watchdog would read a wedged admission as alive)" "$([ -e "$HB_FIN" ] && echo fin)/$([ "$M0" = "$M1" ] && echo intacto)" "fin/intacto"
 
+# gate-fix 1 (ga-zhde6w2): a finalizer that could not READ the in-flight runs must not look like one that found none (the same "0 run(s)" line and a fresh heartbeat).
+clean; sweep GATE_ROLE=finalize FAKE_BD_FAIL_RUNNING=1; rc=$?
+eq "finalizer, the in-flight read FAILS: rc 0, no run touched" "$rc/$(reached)" "0/"
+eq "…and it WARNs that the list is unreadable" "$(saw 'WARN.*in-flight run list unreadable')" "1"
+eq "…and the done line does NOT claim '0 run(s) were in flight'" "$(saw 'Finalizer pass done: 0 run(s)')/$(saw 'Finalizer pass done: in-flight run list unreadable')" "0/1"
+clean; sweep GATE_ROLE=finalize FAKE_BD_RUNNING_JUNK=1
+eq "finalizer, the read answers with something that is not an array: the same WARN, the same done line" "$(saw 'WARN.*in-flight run list unreadable')/$(saw 'Finalizer pass done: in-flight run list unreadable')" "1/1"
+clean; sweep GATE_ROLE=finalize FAKE_BD_RUNNING_EMPTY=1
+eq "finalizer, the read answers [] (nothing in flight): says '0 run(s) were in flight', and does NOT warn about the list" "$(saw 'Finalizer pass done: 0 run(s) were in flight')/$(saw 'in-flight run list unreadable')" "1/0"
+clean; sweep GATE_ROLE=finalize GATE_PHASE_C_ENABLED=0
+eq "finalizer with Phase C switched off: WARNs that, claims neither '0 run(s)' nor 'unreadable'" "$(saw 'Phase C is off for this job')/$(saw 'Finalizer pass done: 0 run(s)')/$(saw 'in-flight run list unreadable')" "1/0/0"
+# gate-fix 1, non-blocking 1: the admit role's stamp is proof of the janitors only if every janitor read answered.
+clean; sweep GATE_ROLE=admit FAKE_GC_SESSION_FAIL=1
+eq "admit sweep, gc session list unreadable: the light-round stamp is withheld, said in the log" "$(saw 'Full pre-admission done (admit role')/$(saw 'Full pre-admission NOT stamped')" "0/1"
+clean; sweep GATE_ROLE=admit FAKE_BD_FAIL_DISPATCHING=1
+eq "admit sweep, TTL janitor's dispatching-marker read fails: the stamp is withheld" "$(saw 'Full pre-admission done (admit role')/$(saw 'Full pre-admission NOT stamped')" "0/1"
+clean; sweep GATE_ROLE=admit FAKE_BD_FAIL_RUNNING=1
+eq "admit sweep, TTL janitor's live-run read fails: the stamp is withheld" "$(saw 'Full pre-admission done (admit role')/$(saw 'Full pre-admission NOT stamped')" "0/1"
+
 echo "── 4. mutants: each guard has teeth ──"
 # mut <old> <new>: stages a copy of the dispatcher where the ONE occurrence of <old> is replaced by <new> (a mutant that changes nothing is a test bug, said as FAIL).
 mut() {
@@ -189,6 +212,8 @@ mut '&& gate_lock_live "$GATE_FIN_LOCK_DIR"; then' '&& false; then' && { clean; 
 mut '[ "$GATE_ROLE_EFF" != "finalize" ] || _GATE_HB_FILE=' '[ 1 = 1 ] || _GATE_HB_FILE=' && { clean; : > "$HB_ADM"; old_mtime "$HB_ADM"; M0="$(mt "$HB_ADM")"; sweep GATE_ROLE=finalize; eq "mutant: the finalizer shares the admission heartbeat → red" "$([ "$M0" = "$(mt "$HB_ADM")" ] && echo intacto || echo tocado)" "tocado"; }
 mut '  admit)    GATE_PHASE_C_ENABLED=0 ;;' '  admit)    GATE_PHASE_C_ENABLED=1 ;;' && { clean; sweep GATE_ROLE=admit; eq "mutant: the admit role still runs Phase C → red" "$(reached)" "r1 r2 r3 r4"; }
 mut '[ "$GATE_ROLE_EFF" != "finalize" ] || GATE_LOCK_DIR="$GATE_FIN_LOCK_DIR"' ':' && { clean; held "$ADM_LOCK" admit; sweep GATE_ROLE=finalize; eq "mutant: the finalizer shares the admission lock → it yields to a live admission (red)" "$(reached)" ""; }
+mut 'elif [ "${PC_LIST_READ:-0}" != "1" ]; then' 'elif false; then' && { clean; sweep GATE_ROLE=finalize FAKE_BD_FAIL_RUNNING=1; eq "mutant: the finalizer does not tell an unreadable list from an empty one → it claims '0 run(s)' (red)" "$(saw 'Finalizer pass done: 0 run(s)')" "1"; }
+mut 'if [ "${GATE_JANITORS_READ_OK:-0}" = "1" ]; then _gl_full="yes"' 'if true; then _gl_full="yes"' && { clean; sweep GATE_ROLE=admit FAKE_GC_SESSION_FAIL=1; eq "mutant: the admit stamp ignores the janitors' reads → it stamps over a skipped janitor (red)" "$(saw 'Full pre-admission done (admit role')" "1"; }
 cp "$ROOT/orig.sh" "$STAGED"
 # pure-function mutants: the same table against a copy of the function with one guard removed
 fnmut() { # fnmut <marker> <old> <new> <the answer of the REAL guard> <label> <function and arguments...>: the mutant must answer something else
