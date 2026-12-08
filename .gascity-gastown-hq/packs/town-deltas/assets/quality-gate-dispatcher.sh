@@ -501,8 +501,8 @@ gate_deliver_review_task() {
   fi
   _ptr="${REVIEWER_POINTER_OK[$_slot]:-0}"
   # ga-2hd02v.1.9: o atalho do nó não devolve corpo de comentário, então um ponteiro deixaria o revisor do nó sem tarefa: slot
-  # remoto (do nó Hetzner ou do mini 16, ga-o3jae1a) leva sempre a tarefa inteira. Template vazio (slot que ninguém preencheu) = local, como antes.
-  if [ "$_ptr" = "1" ] && { [ "${REVIEWER_TEMPLATE[$_slot]:-}" = "${GATE_REMOTE_TEMPLATE:-gate-reviewer-remote}" ] || [ "${REVIEWER_TEMPLATE[$_slot]:-}" = "${GATE_REMOTE_MINI16_TEMPLATE:-gate-reviewer-remote-mini16}" ]; }; then
+  # remoto (do nó Hetzner, do mini 16, ga-o3jae1a, ou do MBP, ga-2wsr0pn) leva sempre a tarefa inteira. Template vazio (slot que ninguém preencheu) = local, como antes.
+  if [ "$_ptr" = "1" ] && { [ "${REVIEWER_TEMPLATE[$_slot]:-}" = "${GATE_REMOTE_TEMPLATE:-gate-reviewer-remote}" ] || [ "${REVIEWER_TEMPLATE[$_slot]:-}" = "${GATE_REMOTE_MINI16_TEMPLATE:-gate-reviewer-remote-mini16}" ] || [ "${REVIEWER_TEMPLATE[$_slot]:-}" = "${GATE_REMOTE_MBP_TEMPLATE:-gate-reviewer-remote-mbp}" ]; }; then
     _ptr=0
   fi
   # vazio → n/a (a função devolve sempre texto); falhou → a tarefa inteira, nunca uma mensagem vazia
@@ -1376,7 +1376,7 @@ respawn_reviewer_slot() {
   # ga-2hd02v.1.9: a slot whose reviewer died on the node is replaced LOCALLY (what killed it is the likeliest reason the verdict
   # is late); a local slot is offered to the node like a fresh spawn. One node attempt; any failure falls to the unchanged local spawn.
   if [ "${GATE_REMOTE_LIB_OK:-0}" = "1" ]; then
-    if [ "${REVIEWER_TEMPLATE[$_idx]:-}" = "${GATE_REMOTE_TEMPLATE:-gate-reviewer-remote}" ] || [ "${REVIEWER_TEMPLATE[$_idx]:-}" = "${GATE_REMOTE_MINI16_TEMPLATE:-gate-reviewer-remote-mini16}" ]; then
+    if [ "${REVIEWER_TEMPLATE[$_idx]:-}" = "${GATE_REMOTE_TEMPLATE:-gate-reviewer-remote}" ] || [ "${REVIEWER_TEMPLATE[$_idx]:-}" = "${GATE_REMOTE_MINI16_TEMPLATE:-gate-reviewer-remote-mini16}" ] || [ "${REVIEWER_TEMPLATE[$_idx]:-}" = "${GATE_REMOTE_MBP_TEMPLATE:-gate-reviewer-remote-mbp}" ]; then
       log "  Re-convene: slot ${_idx} ran on the node and died - replacement goes to the local reviewer (ga-2hd02v.1.9)."
     else
       gate_remote_pick_template || true

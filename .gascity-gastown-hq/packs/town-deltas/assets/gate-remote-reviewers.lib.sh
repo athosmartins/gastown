@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # gate-remote-reviewers.lib.sh — qual revisor o gate abre: o do nó Hetzner primeiro, o local só se o nó não puder (ga-2hd02v.1.9)
 #
-# Contents: O que é · A flag · O nó · O mini 16 · O disjuntor do 16 · gate_remote_flag_state · gate_remote_node_state · _gate_remote_admission_state · gate_remote_mini16_note · gate_remote_pick_template
+# Contents: O que é · A flag · O nó · O mini 16 · O MBP · O disjuntor do 16 · gate_remote_flag_state · gate_remote_node_state · _gate_remote_admission_state · _gate_remote_presence_state · gate_remote_mini16_note · gate_remote_pick_template
 #
 # O QUE É. Escolhe, a cada revisor que o quality-gate-dispatcher vai abrir, entre `gate-reviewer` (mini) e `gate-reviewer-remote` (a
 # sessão tem `-remote-` no nome; o provider híbrido a manda ao nó). A TAREFA é a mesma: esta lib decide ONDE o Claude roda, nunca O QUE
@@ -10,6 +10,9 @@
 # O MINI 16 (ga-o3jae1a): um degrau ANTES do nó, com bandeira própria $GC_CITY/.gc/gate-remote-mini16.on (ausente = nada é perguntado a ele), host `mini16` e
 # template gate-reviewer-remote-mini16 (teto 1). É a MESMA pergunta do nó, feita a ele; no lugar do login do Hetzner entra o freio do provider
 # (`gc-session-ssh gate mini16`) e só um `ok` que diz ter AVALIADO o freio vale `room`. A cadeia por revisor: 16 → nó Hetzner → mini. Runbook: docs/runbooks/gate-reviewer-remote.md.
+# O MBP (ga-2wsr0pn): um degrau ENTRE o 16 e o nó Hetzner, com bandeira própria $GC_CITY/.gc/gate-remote-mbp.on (ausente = nada é perguntado a ele), host `mbp` e template gate-reviewer-remote-mbp (teto 4). É a MESMA pergunta do nó, feita a ele;
+# no lugar do login do Hetzner entra a regra de PRESENÇA do provider (`gc-session-ssh gate mbp`: o Athos fora E o MBP saudável, a regra do mbp-run.sh --check) e só um `ok` com `slot_cap` numérico vale `room` (host sem a regra libera com slot_cap nulo).
+# O `slot_cap` de RAM vale como o `cap` do host: as sessões vivas do host (todas as funções dele) não passam dele. A cadeia por revisor: 16 → MBP → nó Hetzner → mini. Sem disjuntor próprio (o do 16 conta só o 16). Runbook: docs/runbooks/gate-reviewer-remote.md, «O MBP».
 # O DISJUNTOR DO 16 (ga-cglcrnw): a escolha acima só olha VAGA, e um 16 com vaga que nunca entrega veredito era escolhido de novo a cada revisão (medido 06/12: TIMEOUT 24+24, o 2º despacho 2 min depois do 1º).
 # O dispatcher conta o desfecho de cada revisor do 16 (`gate_remote_mini16_note`: TIMEOUT, verdict:identity-unlinked ou entregue); N=2 ruins SEGUIDOS gravam .gc/gate-remote-mini16.cooldown e o 16 fica fora por 2 h
 # (a escolha nem pergunta a ele), com o motivo na linha de log. Depois do prazo o 16 é perguntado de novo e UM desfecho ruim o tira outra vez; um bom fecha o disjuntor. Runbook, "Disjuntor".
@@ -31,6 +34,8 @@ GATE_REMOTE_TEMPLATE="${GATE_REMOTE_TEMPLATE:-gate-reviewer-remote}"
 GATE_REMOTE_LOCAL_TEMPLATE="${GATE_REMOTE_LOCAL_TEMPLATE:-gate-reviewer}"
 GATE_REMOTE_MINI16_TEMPLATE="${GATE_REMOTE_MINI16_TEMPLATE:-gate-reviewer-remote-mini16}"
 GATE_REMOTE_MINI16_HOST="${GATE_REMOTE_MINI16_HOST:-mini16}"
+GATE_REMOTE_MBP_TEMPLATE="${GATE_REMOTE_MBP_TEMPLATE:-gate-reviewer-remote-mbp}"
+GATE_REMOTE_MBP_HOST="${GATE_REMOTE_MBP_HOST:-mbp}"
 # Disjuntor do 16: quantos desfechos ruins SEGUIDOS o abrem e por quantos segundos o 16 fica fora. Só inteiro >= 1; vazio, texto ou 0 (também 00) voltam ao padrão (2 e 2 h). Zero à esquerda vale decimal (08 = 8): o bash leria 08 como octal e abortaria quem chama.
 GATE_REMOTE_MINI16_BREAKER_N="${GATE_REMOTE_MINI16_BREAKER_N:-2}"
 GATE_REMOTE_MINI16_COOLDOWN_SECS="${GATE_REMOTE_MINI16_COOLDOWN_SECS:-7200}"
@@ -182,6 +187,8 @@ EOF
 
   # ga-o3jae1a: o 16 não tem o login do Hetzner a conferir; a última pergunta dele é o freio do provider
   if [ -n "${GATE_REMOTE_ADMISSION:-}" ]; then _gate_remote_admission_state "$ssh_bin" "$tbin" "$secs" "$host"; return 0; fi
+  # ga-2wsr0pn: o MBP não tem o login do Hetzner nem o freio do 16: a última pergunta dele é a regra de presença do provider (e o slot_cap de RAM, contra as sessões vivas do host)
+  if [ -n "${GATE_REMOTE_PRESENCE:-}" ]; then _gate_remote_presence_state "$ssh_bin" "$tbin" "$secs" "$host" "$total"; return 0; fi
   # Vaga não basta: o Claude do nó tem que estar logado e com cota. Por último, para só pagar o ssh quando a resposta pode mudar a escolha.
   cg="$(_gate_remote_claude_state)" || cg="unknown:Claude gate call failed"
   case "$cg" in
@@ -217,6 +224,38 @@ _gate_remote_admission_state() {
 # _gate_remote_mini16_state — a MESMA pergunta de gate_remote_node_state, feita ao host e ao template do 16, com o freio do provider no lugar do login do Hetzner (as atribuições valem só durante a chamada)
 _gate_remote_mini16_state() {
   GATE_REMOTE_TEMPLATE="$GATE_REMOTE_MINI16_TEMPLATE" GATE_REMOTE_AGENT_TOML="" GC_SSH_HOST="$GATE_REMOTE_MINI16_HOST" GATE_REMOTE_ADMISSION=1 gate_remote_node_state
+}
+
+# _gate_remote_presence_state <provider> <timeout> <segundos> <host> <vivas> — a última pergunta do MBP: o `gate <host>` do provider (a regra do Athos: ele fora E o MBP saudável, a mesma do mbp-run.sh --check). Uma linha: "room", "full:<porquê>", "unready:<porquê>" ou "unknown:<porquê>".
+#   Só um `ok` POSITIVO vale room: rc 0, JSON DO host perguntado (`host`), com ok true E `slot_cap` número >= 1 que se lê só em dígitos (fração, notação científica e texto viram unknown; o oráculo dos construtores confere o mesmo). Só a regra de presença devolve slot_cap numérico: um host sem ela (ou com o freio do 16) libera com slot_cap nulo, e regra ausente NÃO é presença que passou.
+#   O slot_cap (a RAM do MBP) é um teto como o `cap`: com tantas sessões vivas no host quanto ele, está cheio. A recusa (rc 1, ok false) traz o motivo do provider («Athos esta no MBP …»).
+#   vazio (nada impresso, rc 0) → unknown; falhou/ilegível (rc fora de 0/1, estouro, JSON que não é, jq ausente, slot_cap que não é inteiro >= 1) → unknown também.
+_gate_remote_presence_state() {
+  local ssh_bin="$1" tbin="$2" secs="$3" host="$4" live="$5" raw="" rc=0 ok="" why="" slots=""
+  command -v jq >/dev/null 2>&1 || { printf 'unknown:no jq to read the MBP gate'; return 0; }
+  raw="$(GC_SSH_HOST="$host" "$tbin" -k 5 "$secs" "$ssh_bin" gate "$host" 2>/dev/null)" && rc=0 || rc=$?
+  case "$rc" in
+    0|1) : ;;
+    124|137) printf 'unknown:the MBP gate timed out after %ss' "$secs"; return 0 ;;
+    *) printf 'unknown:the MBP gate said rc=%s' "$rc"; return 0 ;;
+  esac
+  ok="$(printf '%s' "$raw" | jq -r --arg h "$host" 'if ((.ok|type) == "boolean") and (.host == $h) then "\(.ok)/\(if ((.slot_cap|type) == "number") and (.slot_cap >= 1) then .slot_cap else "none" end)" else "unread" end' 2>/dev/null)" || ok="unread"
+  why="$(printf '%s' "$raw" | jq -r '(.reason // "no reason given") | tostring' 2>/dev/null | head -n 1 | cut -c1-140)" || why=""
+  case "$rc:$ok" in
+    0:true/*)
+      slots="${ok#true/}"
+      case "$slots" in ''|*[!0-9]*) printf 'unknown:the MBP gate said ok with no numeric slot_cap (only the presence rule gives one)'; return 0 ;; esac
+      if [ "$live" -ge "$slots" ]; then printf 'full:node has %s sessions and the RAM slot cap is %s' "$live" "$slots"; return 0; fi
+      printf 'room' ;;
+    1:false/*) printf 'unready:%s' "${why:-the MBP gave no reason}" ;;
+    *) printf 'unknown:the MBP gate answer was not understood (rc=%s)' "$rc" ;;
+  esac
+  return 0
+}
+
+# _gate_remote_mbp_state — a MESMA pergunta de gate_remote_node_state, feita ao host e ao template do MBP, com a regra de presença do provider no lugar do login do Hetzner (as atribuições valem só durante a chamada; o freio do 16 fica desligado de propósito)
+_gate_remote_mbp_state() {
+  GATE_REMOTE_TEMPLATE="$GATE_REMOTE_MBP_TEMPLATE" GATE_REMOTE_AGENT_TOML="" GC_SSH_HOST="$GATE_REMOTE_MBP_HOST" GATE_REMOTE_ADMISSION="" GATE_REMOTE_PRESENCE=1 gate_remote_node_state
 }
 
 # _gate_remote_mini16_say <linha> — a linha de log do disjuntor: o `warn` do dispatcher quando existe (é o log do gate), senão o stderr
@@ -362,6 +401,7 @@ _gate_remote_pick_node() {
 # gate_remote_pick_template — decide o template do PRÓXIMO revisor: o mini 16 primeiro (só com a bandeira própria), depois o nó Hetzner, depois o mini. Seta as três globais; devolve sempre 0.
 gate_remote_pick_template() {
   local m16f="" m16s="" m16why="" m16c=""
+  local mbpf="" mbps="" mbpwhy=""
   # vazio (bandeira ausente) → off: ninguém ligou o 16, nada é perguntado a ele; falhou/ilegível → unreadable: o 16 fica fora, o Hetzner segue e o log DIZ que a bandeira não se leu
   m16f="$(gate_remote_flag_state "${GATE_REMOTE_MINI16_FLAG_FILE:-}" gate-remote-mini16.on)" || m16f="unreadable"
   case "$m16f" in
@@ -384,6 +424,25 @@ gate_remote_pick_template() {
       esac ;;
     *) m16why="mini16 flag UNREADABLE; " ;;
   esac
+  # ga-2wsr0pn: o MBP, depois do 16 e antes do Hetzner, com a bandeira PRÓPRIA; a regra de presença do Athos é do provider (`gate mbp`).
+  # vazio (bandeira ausente) → off: nada é perguntado ao MBP; falhou/ilegível → unreadable: o MBP fica fora, o Hetzner segue e o log DIZ que a bandeira não se leu
+  mbpf="$(gate_remote_flag_state "${GATE_REMOTE_MBP_FLAG_FILE:-}" gate-remote-mbp.on)" || mbpf="unreadable"
+  case "$mbpf" in
+    off) ;;
+    on)
+      mbps="$(_gate_remote_mbp_state)" || mbps="unknown:mbp state call failed"
+      case "$mbps" in
+        room)
+          GATE_REMOTE_PICK_TEMPLATE="$GATE_REMOTE_MBP_TEMPLATE"; GATE_REMOTE_PICK_KIND="node"
+          GATE_REMOTE_PICK_WHY="${m16why}mbp has room - remote reviewer first"
+          return 0 ;;
+        full:*|unready:*|unknown:*) mbpwhy="mbp ${mbps%%:*} (${mbps#*:}); " ;;
+        *) mbpwhy="mbp state not understood; " ;;
+      esac ;;
+    *) mbpwhy="mbp flag UNREADABLE; " ;;
+  esac
+  # a razão do MBP viaja com a do 16 (a ordem do log é a da cadeia: 16, MBP, Hetzner): o bloco abaixo, o do 16, a põe na frente da linha do degrau que enfim serve o revisor
+  m16why="${m16why}${mbpwhy}"
   _gate_remote_pick_node
   # o 16 foi tentado e não serviu: a razão dele vai na frente, e `inert` vira `fallback` (inert é silêncio no log do dispatcher, e aqui houve uma tentativa)
   if [ -n "$m16why" ]; then

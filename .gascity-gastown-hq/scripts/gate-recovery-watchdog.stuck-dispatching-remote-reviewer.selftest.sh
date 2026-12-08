@@ -195,6 +195,19 @@ if r9b is True:
 else:
     bad("a non-active 16 reviewer suppressed a real alarm: %r" % (r9b,))
 
+# ── Scenario 10: the MBP's reviewer template counts too (ga-2wsr0pn) ─────────────────────
+# Same reason as the 16's: by TEMPLATE alone, a bare roster row has no usable name, and without it a run served by the MBP would read as abandoned.
+r10 = run(LINE, [{"template": "gate-reviewer-remote-mbp", "state": "active"}])
+if r10 is False:
+    ok("an ACTIVE gate-reviewer-remote-mbp session (template only) — correctly NOT stuck")
+else:
+    bad("the MBP's reviewer template does not count as a live reviewer: %r" % (r10,))
+r10b = run(LINE, [{"template": "gate-reviewer-remote-mbp", "state": "start-pending"}])
+if r10b is True:
+    ok("…and a start-pending one still does not (state AND template are required)")
+else:
+    bad("a non-active MBP reviewer suppressed a real alarm: %r" % (r10b,))
+
 print("")
 print("RESULT: %d passed, %d failed" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)

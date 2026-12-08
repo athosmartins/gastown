@@ -113,7 +113,7 @@ Casa com alias `dog-remote-1`, template `dog-remote`, sessão `dog-remote-gapxi4
 
 Selftest: grupo `wt` e os mutantes dele em `gc-session-ssh.selftest.sh`.
 
-**Revisor do gate no nó (ga-2hd02v.1.9).** O padrão acima já cobre `gate-reviewer-remote-adhoc-<10>` (a sessão do template `gate-reviewer-remote`). Para o `start` abrir esse papel o host precisa de `"gate-reviewer": "gascity"` em `worktree_rigs` (sem isso o start sai 13, e o dispatcher cai no local); o dispatcher só escolhe o nó com a flag `.gc/gate-remote-reviewers.on`. Passo a passo e prova: `gate-reviewer-remote.md`.
+**Revisor do gate no nó (ga-2hd02v.1.9).** O padrão acima já cobre `gate-reviewer-remote-adhoc-<10>` (a sessão do template `gate-reviewer-remote`). Para o `start` abrir esse papel o host precisa de `"gate-reviewer": "gascity"` em `worktree_rigs` (sem isso o start sai 13, e o dispatcher cai no local); o dispatcher só escolhe o nó com a flag `.gc/gate-remote-reviewers.on`. Passo a passo e prova: `gate-reviewer-remote.md`. **No MBP (ga-2wsr0pn)** o mesmo papel precisa de `"gate-reviewer": "gascity"` em `worktree_rigs` do bloco `mbp` (junto de `wa-worker`), do clone do rig no MBP (`mbp-worktree-install.py apply`) e, no wrapper do mini, do trecho do revisor no `identity_pattern` (`mbp-proof.py install --apply`); a flag é outra, `.gc/gate-remote-mbp.on`, e a regra de presença do `gate mbp` vale para o revisor como para o construtor (`gate-reviewer-remote.md`, «O MBP»).
 
 ### Sessão remota que sobe no mini: o lançador recusa (ga-pshalqe)
 
