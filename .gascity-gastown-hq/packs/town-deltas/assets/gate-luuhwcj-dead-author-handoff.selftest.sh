@@ -41,7 +41,8 @@ bd() { # bd -C <city> <sub> <id> ...
     label)
       [ "${5:-}" = "$BEAD_ID" ] || return 0
       if [ "$id" = add ]; then [ "$ADD_FAIL" = "${6:-}" ] && return 1; grep -qxF "${6:-}" "$W/s.labels" || echo "${6:-}" >> "$W/s.labels"
-      else [ "$RM_FAIL" = "${6:-}" ] && return 1; grep -vxF "${6:-}" "$W/s.labels" > "$W/s.l2"; mv "$W/s.l2" "$W/s.labels"; fi ;;
+      else [ "$RM_FAIL" = "${6:-}" ] && return 1; grep -vxF "${6:-}" "$W/s.labels" > "$W/s.l2"; mv "$W/s.l2" "$W/s.labels"
+        [ "$DROP_FIX_ON_RM" = "${6:-}" ] && { grep -vxF "gate:needs-fix" "$W/s.labels" > "$W/s.l2"; mv "$W/s.l2" "$W/s.labels"; }; fi ;;
     update)
       shift 4
       case " $* " in *" --if-assignee "*) [ "$CAS_RC" != 0 ] && return "$CAS_RC" ;; esac
@@ -49,7 +50,7 @@ bd() { # bd -C <city> <sub> <id> ...
         case "$prev" in
           --set-metadata) case "$a" in gc.routed_to=*) [ "$ROUTE_FAIL" = 1 ] || printf '%s' "${a#gc.routed_to=}" > "$W/s.route" ;; esac ;;
           -a|--assignee) printf '%s' "$a" > "$W/s.assignee" ;;
-          --status) printf '%s' "$a" > "$W/s.status" ;;
+          --status) [ "$STATUS_FAIL" = 1 ] || printf '%s' "$a" > "$W/s.status" ;;
         esac
         prev="$a"
       done ;;
@@ -79,7 +80,7 @@ gate:needs-rebase
 gate:fix-attempt:1
 ctx:ready}" > "$W/s.labels"
   printf 'type:quality-gate-marker\ngate-status:dispatching\n' > "$W/m.labels"; sess "oracle-wa-gawispi9dp0g"
-  SHOW_MODE=ok; SHOW_FAIL_FROM=0; SHOW_OMIT=0; SESS_MODE=ok; ADD_FAIL=""; RM_FAIL=""; ROUTE_FAIL=0; CAS_RC=0; COMMENT_FAIL=0; CLOSE_RC=0
+  SHOW_MODE=ok; SHOW_FAIL_FROM=0; SHOW_OMIT=0; SESS_MODE=ok; ADD_FAIL=""; RM_FAIL=""; DROP_FIX_ON_RM=""; ROUTE_FAIL=0; STATUS_FAIL=0; CAS_RC=0; COMMENT_FAIL=0; CLOSE_RC=0
   GATE_DEAD_HANDOFF_ENABLED=1; GATE_DEAD_HANDOFF_MAX=3; RIG_LIST_JSON='{"rigs":[{"name":"whatsapp_automation","path":"wa-city"}]}'
 }
 call() { gate_dead_author_conflict_handoff "$BEAD_CITY" "${1-$BEAD_ID}" "$BRANCH" main abc1234 "daemons/x.py" "${2:-0}" "${3-athosmartins}" "${4-}" "${5-wa-worker-wa}"; }
@@ -103,7 +104,12 @@ eq "ONE GATE-FEEDBACK (rebase-handoff) comment, naming the files" "$(grep -c 'GA
 if has "$GATE_DEAD_HANDOFF_OBS" "gate:needs-fix=present" && has "$GATE_DEAD_HANDOFF_OBS" "gate:needs-rebase=absent" && has "$GATE_DEAD_HANDOFF_OBS" "gc.routed_to=wa-worker"; then ok "the OBS is the bead read back, not intent: [$GATE_DEAD_HANDOFF_OBS]"; else bad "OBS: [$GATE_DEAD_HANDOFF_OBS]"; fi
 N_FIX=$(lno "label add $BEAD_ID gate:needs-fix"); N_RT=$(lno "gc.routed_to="); N_Q=$(lno "label remove $BEAD_ID gate:queued"); N_RV=$(lno "label remove $BEAD_ID gate:reviewing")
 if [ -n "$N_FIX" ] && [ -n "$N_RT" ] && [ -n "$N_Q" ] && [ -n "$N_RV" ] && [ "$N_FIX" -lt "$N_RT" ] && [ "$N_RT" -lt "$N_Q" ] && [ "$N_RT" -lt "$N_RV" ]; then ok "ORDER: hand-off first, then the route, and the queued/reviewing vetoes are lifted LAST (the bead turns visible with the final write)"; else bad "write order: fix@$N_FIX route@$N_RT queued@$N_Q reviewing@$N_RV"; fi
-reset; RIG_LIST_JSON=""; call; eq "rig not resolvable → the safe default pool, never a guess" "$(cat "$W/s.route")" "gastown.dog"
+for rj in "" "not json" '{"rigs":[{"name":"other","path":"/elsewhere"}]}' '{"rigs":[]}'; do
+  reset; RIG_LIST_JSON="$rj"; call; inert route-unresolved "rig list [${rj:-empty}]: no pool to return the bead to is never a guessed pool (ga-u679x2)"
+  [ -z "$(cat "$W/s.route")" ] && [ -z "$(cat "$W/s.comments")" ] && ok "  … and no route, no GATE-FEEDBACK and no label was written (the bead is untouched)" || bad "route-unresolved wrote: route=[$(cat "$W/s.route")]"
+done
+reset; RIG_LIST_JSON='{"rigs":[{"name":"whatsapp_automation","path":"wa-city"}]}'; printf 'wa-worker-old' > "$W/s.assignee"; RIG_LIST_JSON=""; call
+[ "$(R)" = inert:route-unresolved ] && [ "$(cat "$W/s.assignee")" = wa-worker-old ] && ok "an unresolved route is judged BEFORE the dead assignee is cleared: the assignee is still there" || bad "assignee cleared before the route check: result=[$(R)] assignee=[$(cat "$W/s.assignee")]"
 reset; printf 'wa-worker-old' > "$W/s.assignee"; call
 if [ "$(R)" = handed-off ] && [ -z "$(cat "$W/s.assignee")" ]; then ok "a DEAD assignee is cleared (compare-and-swap) and the hand-off goes on"; else bad "dead assignee: result=[$(R)] assignee=[$(cat "$W/s.assignee")]"; fi
 reset; SHOW_FAIL_FROM=3; call
@@ -138,9 +144,26 @@ if [ "$(R)" = "inert:handoff-not-applied" ] && [ "$(labels)" = "$INIT_LABELS" ] 
 reset; ADD_FAIL="gate:needs-fix"; call
 if [ "$(R)" = "inert:handoff-not-applied" ] && has "$GATE_DEAD_HANDOFF_OBS" "PARTIAL" && [ "$(labels)" = "$INIT_LABELS" ] && [ -z "$(cat "$W/s.route")" ]; then ok "gate:needs-fix fails to add → inert, the bead as it was, and the OBS carries the helper's PARTIAL text"; else bad "needs-fix fail: [$(R)] obs=[$GATE_DEAD_HANDOFF_OBS] labels=[$(labels)]"; fi
 reset; RM_FAIL="gate:queued"; call
-if [ "$(R)" = "inert:not-dispatchable" ] && has "$GATE_DEAD_HANDOFF_OBS" "gate:queued=present"; then ok "lifting gate:queued did not land → inert:not-dispatchable, named in the OBS: the Pilot cannot see this bead, so the marker is not closed on its account"; else bad "veto not lifted: [$(R)] obs=[$GATE_DEAD_HANDOFF_OBS]"; fi
+if [ "$(R)" = "inert:not-dispatchable(queued)" ] && has "$GATE_DEAD_HANDOFF_OBS" "gate:queued=present" && has "$GATE_DEAD_HANDOFF_OBS" "NOT dispatchable: queued"; then ok "lifting gate:queued did not land → inert:not-dispatchable(queued), named in the OBS: the Pilot cannot see this bead, so the marker is not closed on its account"; else bad "veto not lifted: [$(R)] obs=[$GATE_DEAD_HANDOFF_OBS]"; fi
 reset; ROUTE_FAIL=1; call
-if [ "$(R)" = "inert:not-dispatchable" ] && has "$GATE_DEAD_HANDOFF_OBS" "gc.routed_to=none"; then ok "the route did not land → inert:not-dispatchable (a bead with no route is invisible to the Pilot)"; else bad "route not set: [$(R)] obs=[$GATE_DEAD_HANDOFF_OBS]"; fi
+if [ "$(R)" = "inert:not-dispatchable(route)" ] && has "$GATE_DEAD_HANDOFF_OBS" "gc.routed_to=none"; then ok "the route did not land → inert:not-dispatchable(route) (a bead with no route is invisible to the Pilot)"; else bad "route not set: [$(R)] obs=[$GATE_DEAD_HANDOFF_OBS]"; fi
+# gate-fix 1 (the reviewer's P1-P5): the read-back is the pool probe's own predicate, so a fact the writes did not deliver, or a veto the bead already wore, is NOT "handed off"
+reset; STATUS_FAIL=1; call
+if [ "$(R)" = "inert:not-dispatchable(status)" ] && has "$GATE_DEAD_HANDOFF_OBS" "status=in_progress"; then ok "P1 the --status open write did not land (it is '|| true') → inert:not-dispatchable(status): a bead that is still in_progress is not in 'bd ready'"; else bad "P1 status not reopened: [$(R)] obs=[$GATE_DEAD_HANDOFF_OBS]"; fi
+for veto in pilot:no-auto-dispatch gate:needs-human next-action:mayor pool:refused:x; do
+  reset; printf '%s\n' gate:queued gate:reviewing story:in-flight gate:needs-rebase "$veto" > "$W/s.labels"; call
+  if [ "$(R)" = "inert:not-dispatchable(vetoed)" ] && has "$GATE_DEAD_HANDOFF_OBS" "vetoed by"; then ok "P2-4 a source bead wearing $veto → inert:not-dispatchable(vetoed), the veto named in the OBS: the pool probe refuses it, so no marker close and no silence"; else bad "veto $veto: [$(R)] obs=[$GATE_DEAD_HANDOFF_OBS]"; fi
+done
+reset; DROP_FIX_ON_RM=gate:reviewing; call
+if [ "$(R)" = "inert:not-dispatchable(needs-fix)" ]; then ok "gate:needs-fix gone by the read-back (another actor took it off) → inert:not-dispatchable(needs-fix): without it the Pilot reads the bead as already built"; else bad "needs-fix dropped: [$(R)] obs=[$GATE_DEAD_HANDOFF_OBS]"; fi
+reset; STATUS_FAIL=1; ROUTE_FAIL=1; call
+[ "$(R)" = "inert:not-dispatchable(route,status)" ] && ok "two facts that do not hold are both named, in the probe's order" || bad "two facts: [$(R)]"
+eval "_pvc_orig() $(declare -f pool_veto_cfg | sed '1d')"
+pool_veto_cfg() { return 1; }
+reset; call
+[ "$(R)" = "inert:readback-unreadable" ] && ok "the pool-veto lists did not load (facts 'unread') → inert:readback-unreadable, never 'handed off' on a list nobody read" || bad "veto lists unreadable: [$(R)]"
+pool_veto_cfg() { _pvc_orig "$@"; }
+reset; call; [ "$(R)" = handed-off ] && ok "(control) with the veto lists back the same bead is handed off" || bad "control after the veto-list probe: [$(R)]"
 seteu() {
   set -eu; local s
   for s in ok sessfail nobead noargs; do
@@ -199,7 +222,12 @@ probe_applied(){ reset; COMMENT_FAIL=1; call; [ "$(R)" = "inert:handoff-not-appl
 probe_labels() { reset; call; L="$(labels)"; ! has " $L " " gate:queued " && ! has " $L " " gate:reviewing " && ! has " $L " " story:in-flight "; }
 probe_route()  { reset; call; [ "$(cat "$W/s.route")" = "wa-worker" ]; }
 probe_open()   { reset; call; [ "$(cat "$W/s.status")" = open ]; }
-probe_visible(){ reset; RM_FAIL=gate:queued; call; [ "$(R)" = "inert:not-dispatchable" ]; }
+probe_visible(){ reset; RM_FAIL=gate:queued; call; [ "$(R)" = "inert:not-dispatchable(queued)" ]; }
+probe_pfacts() { reset; STATUS_FAIL=1; call; [ "$(R)" = "inert:not-dispatchable(status)" ]; }
+probe_vetoed() { reset; printf '%s\n' gate:queued gate:reviewing gate:needs-rebase pilot:no-auto-dispatch > "$W/s.labels"; call; [ "$(R)" = "inert:not-dispatchable(vetoed)" ]; }
+probe_nofix()  { reset; DROP_FIX_ON_RM=gate:reviewing; call; [ "$(R)" = "inert:not-dispatchable(needs-fix)" ]; }
+probe_runres() { reset; RIG_LIST_JSON=""; call; [ "$(R)" = inert:route-unresolved ] && [ "$(writes)" = 0 ]; }
+probe_unread() { reset; pool_veto_cfg() { return 1; }; call; local r="$(R)"; pool_veto_cfg() { _pvc_orig "$@"; }; [ "$r" = inert:readback-unreadable ]; }
 mutant() { # mutant <name> <probe> <sed expression over the helper source>; killed = the probe fails while the helper still ends in a defined result
   local name="$1" probe="$2" expr="$3" mut ctl
   mut="$(printf '%s\n' "$HSRC" | sed "$expr")"
@@ -220,7 +248,12 @@ mutant "write failure still called handed-off" probe_applied 's/"\${GATE_HANDOFF
 mutant "pool-visibility labels left on"       probe_labels  's/for _c in story:in-flight pilot:dispatched pilot:dispatching gate:queued gate:reviewing; do/for _c in; do/'
 mutant "route not restored"                   probe_route   's/gc.routed_to=\$_route/gc.routedx=$_route/'
 mutant "bead not reopened"                    probe_open    's/--status open/--status xopen/'
-mutant "dispatchability not verified"         probe_visible 's/"\${_row%%|\*}" != "yes"/"${_row%%|*}" = "zzz"/'
+mutant "pool facts not enforced"              probe_visible 's/if \[ "\$_facts" != "ok" ]; then _bad="\$_facts"; fi/:/'
+mutant "pool facts not enforced (status)"     probe_pfacts  's/if \[ "\$_facts" != "ok" ]; then _bad="\$_facts"; fi/:/'
+mutant "other pool vetoes not enforced"       probe_vetoed  's/if \[ "\$_facts" != "ok" ]; then _bad="\$_facts"; fi/:/'
+mutant "gate:needs-fix not required"          probe_nofix   's/"\${_row%%|\*}" != "yes"/"${_row%%|*}" = "zzz"/'
+mutant "guessed route accepted"               probe_runres  's/case "\$_route" in ""|UNKNOWN) GATE_DEAD_HANDOFF_RESULT="inert:route-unresolved"; return 0 ;; esac/if [ "$_route" = "UNKNOWN" ]; then _route="gastown.dog"; fi/'
+mutant "unread facts treated as ok"           probe_unread  's/ || \[ "\$_facts" = "unread" ]; then GATE_DEAD_HANDOFF_RESULT="inert:readback-unreadable"/; then GATE_DEAD_HANDOFF_RESULT="inert:readback-unreadable"/'
 reset; call; [ "$(R)" = handed-off ] && ok "the real helper is restored after the mutants" || bad "helper not restored: [$(R)]"
 
 echo
