@@ -2,7 +2,7 @@ idle_timeout = "1h"
 # Mayor 2026-12-05 10:5x: 3 -> 6 (= GATE_MAX_REVIEWERS do dispatcher). Com o wa-worker 4 -> 8 (Athos, 05/12) os envios ao portao
 #   subiram para 6/h e 3 revisores (~27 min cada) seguram ~6/h; meta do Athos >= 8 revisadas/h (14/11). Mini 64: 81% RAM livre,
 #   swap 0, CPU 41% ociosa, Dolt 32%, bd 0,6 s. Freio: pool-ceiling-engine baixa sozinho sob swap/disco.
-max_active_sessions = 6
+max_active_sessions = 8  # Mayor 07/12 23:5x: 6->8 no modo foco (wa-worker 12->6 liberou a maquina; load CPU ~48%). Volta a 6 quando o foco desligar.
 min_active_sessions = 0
 model = "sonnet"
 provider = "claude-headless"
