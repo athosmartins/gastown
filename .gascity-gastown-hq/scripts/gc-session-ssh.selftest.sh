@@ -1951,6 +1951,79 @@ EOF
   [ "$bad" = 0 ]; ok $? "term: (c) TERM em dobro numa raiz sem filhas, 8 vezes: o mundo sai em todas (falhas: $bad)"
 }
 
+# --- trust (ga-oonv3sa): host SEM preparo (o MBP) + sessão claude de worktree gerenciado. O claude abre a pasta sem confiança gravada no diálogo «Quick safety check» com «No, exit» PRÉ-SELECIONADO e o Enter do motor a mata com rc 1;
+#   a trava de teste do bug (o claude falso com a regra MEDIDA) é gc-session-ssh.claude-trust.selftest.sh. Aqui o resto: a chave claude_trust, o dry-run, as formas de «sem confiança», os erros de leitura e o que o seed grava e preserva ---
+g_trust() {
+  local base='{"worktree_rigs":{"dog":"gascity"}}' eng="$CITY/.gc/agents/dogs/dog-remote-1" cj="$RH/.claude.json" cmd='claude --dangerously-skip-permissions' ev="$T/state/a/events.jsonl" bef="$T/cj.before" nm=dog-remote-t1 v w
+  cfgx() { cfg 3 25 "$(jq -nc --argjson b "$base" --argjson x "$1" '$b + $x')"; }  # cfgx EXTRA → o host a (sem preparo, como o MBP) com o mapa de worktrees mais o extra
+  tpv() { PATH="$T/xbin:$PATH" pv "$@"; }  # um `claude` no PATH do «host», de pé até o stop
+  rs() { tmux -L "$SOCK" kill-server 2>/dev/null; wtmirror; }  # clone, ~/.claude.json e nenhuma sessão: de volta ao começo
+  cjput() { printf '%s' "$1" > "$cj"; chmod 600 "$cj"; }  # cjput JSON → o ~/.claude.json do host
+  refused() {  # refused NOME DESCRIÇÃO [FRAGMENTO] — start recusado: rc 1 com claude_trust e o motivo, nada aberto, nenhum worktree (o wt-add nem rodou), ~/.claude.json byte a byte como estava, evento 'refused'
+    local s=$1 d=$2 f=${3:-claude_trust}
+    if [ -e "$cj" ]; then cp "$cj" "$bef"; else rm -f "$bef"; fi; : > "$T/rg.log"; fresh
+    tpv start "$s" < <(req "$cmd" "$eng"); [ $RC = 1 ] && has "$T/err" claude_trust && has "$T/err" "$f"; ok $? "trust: $d → start recusado dizendo claude_trust e o motivo (rc=$RC: $(head -c 150 "$T/err"))"
+    sess_zero "$s" && [ ! -d "$(WTD "$s")" ] && ! has "$T/rg.log" wt-add; ok $? "trust: ...nada aberto, nenhum worktree, e o wt-add nem rodou (recusar não custa um pull do espelho)"
+    if [ -e "$bef" ]; then cmp -s "$bef" "$cj"; else [ ! -e "$cj" ]; fi; ok $? "trust: ...e o ~/.claude.json do host ficou byte a byte como estava"
+    jq -e -s --arg s "$s" 'map(select(.session==$s and .event=="refused")) | length > 0' "$ev" >/dev/null 2>&1; ok $? "trust: ...e o evento 'refused' diz por quê (o placar o lê)"
+  }
+  opened() {  # opened NOME DESCRIÇÃO — o start abre e a sessão está de pé
+    tpv start "$1" < <(req "$cmd" "$eng"); ok $RC "trust: $2 → o start abre (rc=$RC: $(head -c 150 "$T/err"))"
+    pv is-running "$1" </dev/null; [ "$(cat "$T/out")" = true ]; ok $? "trust: ...e a sessão está de pé"
+  }
+  mkdir -p "$T/xbin"; printf '#!/bin/sh\nexec sleep 600\n' > "$T/xbin/claude"; chmod +x "$T/xbin/claude"
+  cfgx '{}'; install_host; rs
+  # --- dry-run: o que o start faria, e quando não há nada a conferir ---
+  fresh; pv --dry-run start $nm < <(req "$cmd" "$eng"); [ $RC = 0 ] && jq -e --arg f "$cj" --arg k "$RGREPO" '.claude_trust == {"mode":"check","file":$f,"key":$k}' "$T/out" >/dev/null; ok $? "trust: dry-run de sessão claude de worktree gerenciado num host SEM preparo e sem a chave → modo check (o padrão), o ~/.claude.json do host e a chave do CLONE"
+  nossh; ok $? "trust: ...sem conectar"
+  cfgx '{"claude_trust":"seed"}'; fresh; pv --dry-run start $nm < <(req "$cmd" "$eng"); [ $RC = 0 ] && [ "$(jq -r .claude_trust.mode "$T/out")" = seed ]; ok $? "trust: ...claude_trust=seed no host vira modo seed"
+  for v in '{"claude_trust":"off"}' '{"worktree_prepare":true}'; do
+    cfgx "$v"; fresh; pv --dry-run start $nm < <(req "$cmd" "$eng"); [ $RC = 0 ] && jq -e '.claude_trust == null' "$T/out" >/dev/null; ok $? "trust: dry-run com $v → nada a conferir (com preparo o servidor já grava a confiança do worktree)"
+  done
+  cfgx '{}'; fresh; pv --dry-run start $nm < <(req cat "$eng"); [ $RC = 0 ] && jq -e '.claude_trust == null' "$T/out" >/dev/null; ok $? "trust: dry-run de comando que NÃO é o claude → nada a conferir (só o claude abre o diálogo)"
+  fresh; pv --dry-run start wa-worker-remote-t9 < <(req "$cmd" "$eng"); [ $RC = 0 ] && jq -e '.claude_trust == null' "$T/out" >/dev/null; ok $? "trust: dry-run de papel SEM worktree do provider → nada a conferir"
+  setup_mbp; cfgm '{"worktree_rigs":{"dog":"gascity"}}'; fresh; GC_SSH_HOST=m pv --dry-run start $nm < <(req "$cmd" "$eng"); [ $RC = 0 ] && [ "$(jq -r .host "$T/out")" = m ] && [ "$(jq -r .claude_trust.mode "$T/out")" = check ]; ok $? "trust: dry-run no host de presença (o notebook): sem preparo por padrão, então modo check"
+  for v in '"x"' 'true' '1' 'null' '[]' '"Check"'; do
+    cfgx '{}'; jq ".hosts.a.claude_trust=$v" "$T/cfg.json" > "$T/cfg2.json" && mv "$T/cfg2.json" "$T/cfg.json"; fresh; pv start $nm < <(req "$cmd" "$eng"); [ $RC = 1 ] && has "$T/err" "'claude_trust'" && nossh; ok $? "trust: claude_trust=$v não é check/seed/off → config recusada dizendo a chave, sem ssh (rc=$RC)"
+  done
+  for v in check seed; do
+    cfgx "{\"worktree_prepare\":true,\"claude_trust\":\"$v\"}"; fresh; pv start $nm < <(req "$cmd" "$eng"); [ $RC = 1 ] && has "$T/err" "'claude_trust'" && has "$T/err" 'um dos dois seria ignorado em silêncio' && nossh; ok $? "trust: worktree_prepare=true junto de claude_trust=$v é contraditório (o preparo já grava a confiança do worktree) → config recusada, sem ssh (rc=$RC)"
+  done
+  cfgx '{"worktree_prepare":true,"claude_trust":"off"}'; fresh; pv --dry-run start $nm < <(req "$cmd" "$eng"); [ $RC = 0 ] && jq -e '.claude_trust == null and .prepare != null' "$T/out" >/dev/null; ok $? "trust: ...mas claude_trust=off explícito junto do preparo vale (nada a conferir; o preparo segue)"
+  # --- check (o padrão): a sessão que morreria não abre; só um objeto com hasTrustDialogAccepted true (booleano) conta ---
+  cfgx '{}'; rs; refused dog-remote-c1 "clone sem NENHUMA marca de confiança" 'No, exit'
+  for v in '{"hasTrustDialogAccepted":false}' '{"hasTrustDialogAccepted":"true"}' '{"hasTrustDialogAccepted":1}' '{"hasTrustDialogAccepted":null}' '{"keep":1}' 'null' '"x"'; do
+    rs; cjput "$(jq -nc --arg k "$RGREPO" --argjson e "$v" '{userID:"u-123",projects:{($k):$e}}')"; refused dog-remote-c2 "entrada do clone $v"
+  done
+  rs; cjput "$(jq -nc --arg k "$RGREPO" '{userID:"u-123",projects:{($k):{hasTrustDialogAccepted:true}}}')"; cp "$cj" "$bef"
+  opened dog-remote-o1 "clone confiado (a chave do common dir)"; cmp -s "$bef" "$cj"; ok $? "trust: ...e o ~/.claude.json não foi regravado (check só lê)"; pv stop dog-remote-o1 </dev/null
+  rs; cjput "$(jq -nc --arg k "$(WTD dog-remote-o2)" '{userID:"u-123",projects:{($k):{hasTrustDialogAccepted:true}}}')"
+  opened dog-remote-o2 "worktree confiado pelo próprio caminho (como o preparo do servidor grava)"; pv stop dog-remote-o2 </dev/null
+  rs; rm -f "$cj"; refused dog-remote-r1 "~/.claude.json AUSENTE (nunca vira um arquivo novo no lugar do login do claude)" FileNotFoundError
+  rs; printf '{ isto não é json' > "$cj"; refused dog-remote-r2 "~/.claude.json ILEGÍVEL" JSONDecodeError
+  rs; cjput '{"projects":["x"]}'; refused dog-remote-r3 "projects que não é um objeto" 'projects não é um objeto'
+  rs; cjput '[]'; refused dog-remote-r4 "arquivo que não é um objeto JSON"
+  cfgx '{"worktree_rigs":{"dog":"nope"}}'; rs; refused dog-remote-r5 "clone que não existe no host" 'não existe no host'
+  # --- off e sessão que não é claude: como antes ---
+  cfgx '{"claude_trust":"off"}'; rs; opened dog-remote-z1 "claude_trust=off numa pasta sem confiança (o de antes)"; pv stop dog-remote-z1 </dev/null
+  cfgx '{}'; rs; fresh; tpv start dog-remote-z2 < <(req cat "$eng"); ok $RC "trust: comando que não é o claude passa pelo padrão check sem conferência (rc=$RC)"; pv stop dog-remote-z2 </dev/null
+  # --- seed: UMA chave por clone, sem perder nada do resto ---
+  cfgx '{"claude_trust":"seed"}'; rs; chmod 640 "$cj"
+  opened dog-remote-s1 "seed num clone sem confiança"
+  jq -e --arg k "$RGREPO" '.projects[$k] == {"hasTrustDialogAccepted":true,"allowedTools":[]} and .userID == "u-123" and .projects["/alheio"] == {"hasTrustDialogAccepted":false,"keep":1} and (.projects | length) == 2' "$cj" >/dev/null; ok $? "trust: ...grava só a chave do common dir do clone e preserva o resto (conta, projeto alheio com a confiança dele)"
+  [ "$(python3 -c 'import os,sys;print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$cj")" = 0o640 ]; ok $? "trust: ...o modo do arquivo (640) se mantém (a troca atômica não o muda)"
+  has "$T/state/a/session-ssh.log" "claude_trust: gravou $RGREPO"; ok $? "trust: ...e o session-ssh.log diz que gravou, e qual chave"
+  cp "$cj" "$bef"; pv stop dog-remote-s1 </dev/null; opened dog-remote-s2 "2ª sessão do mesmo clone"; cmp -s "$bef" "$cj"; ok $? "trust: ...não regrava o arquivo (já confiado) nem ganha chave nova"; pv stop dog-remote-s2 </dev/null
+  rs; cjput "$(jq -nc --arg k "$RGREPO" '{userID:"u-123",projects:{($k):{hasTrustDialogAccepted:false,keep:7}}}')"
+  opened dog-remote-s3 "seed com a entrada do clone já existente e sem confiança"; jq -e --arg k "$RGREPO" '.projects[$k] == {"hasTrustDialogAccepted":true,"keep":7,"allowedTools":[]}' "$cj" >/dev/null; ok $? "trust: ...a entrada existente é MESCLADA (o campo alheio fica, a confiança liga)"; pv stop dog-remote-s3 </dev/null
+  rs; mkdir -p "$T/dots"; mv "$cj" "$T/dots/claude.json"; ln -s "$T/dots/claude.json" "$cj"
+  opened dog-remote-s4 "seed com ~/.claude.json que é um LINK (arquivo de dotfiles)"; [ -L "$cj" ] && jq -e --arg k "$RGREPO" '.projects[$k].hasTrustDialogAccepted == true' "$T/dots/claude.json" >/dev/null; ok $? "trust: ...a gravação segue o link (o link continua link e o arquivo de verdade ganha a chave)"; pv stop dog-remote-s4 </dev/null
+  rm -f "$cj"; find "$T/dots" -mindepth 1 -delete 2>/dev/null
+  rs; printf '{ isto não é json' > "$cj"; refused dog-remote-f1 "seed com ~/.claude.json ILEGÍVEL: não grava nada" JSONDecodeError
+  rs; cjput "$(jq -nc --arg k "$RGREPO" '{projects:{($k):"x"}}')"; refused dog-remote-f2 "seed com a entrada do clone que não é objeto" 'não é um objeto'
+  cfg 3; install_host
+}
+
 g_shard() {  # o filtro do PRÓPRIO selftest (GCSSH_SHARD, GCSSH_ONLY, GCSSH_MUTANTS_ONLY): fatia inválida, ou filtro que não pega nada, não pode sair verde (gate de 23/10 da ga-w7qwl1.1.8: GCSSH_SHARD=10/10 rodava zero e saía 0)
   # cada filho é ESTE arquivo com um filtro; os de recusa levam GCSSH_NO_MUTANTS=1: se a validação voltar a deixar passar, o filho roda "zero casos" e não a campanha de mutantes
   local s oo rr
@@ -1975,7 +2048,7 @@ g_shard() {  # o filtro do PRÓPRIO selftest (GCSSH_SHARD, GCSSH_ONLY, GCSSH_MUT
   [ $rr = 0 ] && [ "$(printf '%s\n' "$oo" | grep -c '^ok   mutante .* pego')" = 1 ] && printf '%s\n' "$oo" | grep -q '^== final: 1/1 ok ==$' && ! printf '%s\n' "$oo" | grep -q 'NADA RODOU'; ok $? "shard: (controle) GCSSH_SHARD=1/9999 roda exatamente 1 mutante, pego, e sai 0 (rc=$rr: $(printf '%s' "$oo" | tail -c 110))"
 }
 
-all() { group proto && g_proto; group dry && g_dry; group live && g_live; group cap && g_cap; group down && g_down; group meta && g_meta; group ident && g_ident; group conf && g_conf; group guard && g_guard; group terr && g_terr; group gate && g_gate; group lay && g_lay; group prep && g_prep; group wt && g_wt; group mbp && g_mbp; group memgate && g_memgate; group adm && g_adm; group gui && g_gui; group diag && g_diag; group acct && g_acct; group gacct && g_gacct; group prof && g_prof; group lr && g_lr; group lrd && g_lrd; group snap && g_snap; group abort && g_abort; group exit && g_exit; group term && g_term; group shard && g_shard; return 0; }
+all() { group proto && g_proto; group dry && g_dry; group live && g_live; group cap && g_cap; group down && g_down; group meta && g_meta; group ident && g_ident; group conf && g_conf; group guard && g_guard; group terr && g_terr; group gate && g_gate; group lay && g_lay; group prep && g_prep; group wt && g_wt; group mbp && g_mbp; group memgate && g_memgate; group adm && g_adm; group gui && g_gui; group diag && g_diag; group acct && g_acct; group gacct && g_gacct; group prof && g_prof; group lr && g_lr; group lrd && g_lrd; group snap && g_snap; group abort && g_abort; group exit && g_exit; group trust && g_trust; group term && g_term; group shard && g_shard; return 0; }
 
 if [ -n "${GCSSH_MUTANT:-}" ]; then all; echo "RESULT $fails/$n"; exit $((fails > 0)); fi
 # GCSSH_SHARD=K/N: dois decimais canônicos (sem sinal, sem espaço, sem zero à esquerda: `[ 3 = 03 ]` é falso e $((mn % 010)) é octal, então a fatia ficaria vazia ou trocada sem aviso), N de 1 a 9999 e K de 0 a N-1
@@ -2327,6 +2400,29 @@ case "$shn" in [1-9]*) ;; *) shard_bad;; esac
   mutant exit "o start não apaga o .tail velho" 's/rm -f @EXITF@ @TAILF@;/rm -f @EXITF@;/'
   mutant exit "o evento stopped não traz o exit_tail" 's/\*\*({"exit_tail": tail_txt} if tail_txt is not None else {}), //'
   mutant exit "o session-ssh.log não traz o exit-tail" 's/cfg.log(f"stop {name} exit-tail: {tail_txt}")/pass/'
+  # ga-oonv3sa: a confiança do claude no clone (um mutante por decisão: o modo, cada chave que vale, o valor que vale, quando entra, a ordem, o padrão, a validação, a gravação)
+  mutant trust "check não recusa (o que seria recusa vira seed)" 's/^    if mode != "seed":$/    if False:/'
+  mutant trust "o seed não liga a confiança" 's/^    e.update(hasTrustDialogAccepted=True)$/    e.update()/'
+  mutant trust "a chave do clone não conta como confiança" 's/^    if trusted(pr, w) or trusted(pr, c):$/    if trusted(pr, w):/'
+  mutant trust "a chave do worktree não conta como confiança" 's/^    if trusted(pr, w) or trusted(pr, c):$/    if trusted(pr, c):/'
+  mutant trust "qualquer valor verdadeiro vale como confiança (só o booleano true vale)" 's/e.get("hasTrustDialogAccepted") is True/e.get("hasTrustDialogAccepted")/'
+  mutant trust "check/seed junto do preparo aceito (um dos dois seria ignorado em silêncio)" 's/^        if ct != "off" and self.prepare:$/        if False:/'
+  mutant trust "comando que não é o claude também confere" 's/ or not runs_claude(command):$/:/'
+  mutant trust "sessão sem worktree do provider também confere" 's/ or not wt or not runs_claude/ or not runs_claude/'
+  mutant trust "claude_trust=off não desliga" 's/    if cfg.claude_trust == "off" or not wt/    if not wt/'
+  mutant trust "a conferência roda DEPOIS do wt-add (recusar custa um pull do espelho)" 's/@AGENT0@@TRUST@@WTADD@/@AGENT0@@WTADD@@TRUST@/'
+  mutant trust "o padrão de host sem preparo é off" 's/h.get("claude_trust", "off" if self.prepare else "check")/h.get("claude_trust", "off")/'
+  mutant trust "claude_trust fora de check/seed/off aceito" 's/^        if ct not in ("check", "seed", "off"):$/        if False:/'
+  mutant trust "a gravação não segue o link do ~/.claude.json" 's/os.path.realpath(sys.argv\[1\])/sys.argv[1]/'
+  mutant trust "o log não repete a linha «gravou»" 's/("gui_agent: varreu", "claude_trust: gravou")/("gui_agent: varreu",)/'
+  mutant trust "o seed não diz que gravou" 's/^    print(f"claude_trust: gravou {c}", file=sys.stderr)$/    pass/'
+  mutant trust "o dry-run não mostra claude_trust" '/^ *claude_trust=({"mode": cfg.claude_trust/d'
+  mutant trust "o modo do arquivo não é mantido" 's/^    os.chmod(t, os.stat(p).st_mode & 0o777)$/    pass/'
+  mutant trust "clone que não existe segue como se existisse" 's/^C=$(cd "$R" && pwd -P) || tfail "o clone $R não existe no host"$/C="$R"/'
+  mutant trust "projects que não é objeto não é visto" 's/^    assert isinstance(pr, dict), "projects não é um objeto"$/    pass/'
+  mutant trust "entrada do clone que não é objeto não é vista" 's/^    assert isinstance(e, dict), "a entrada do clone não é um objeto"$/    pass/'
+  mutant trust "o seed não põe allowedTools" 's/^    e.setdefault("allowedTools", \[\])$/    pass/'
+  mutant trust "o seed substitui a entrada do clone em vez de mesclar" 's/^    e = pr.setdefault(c, {})$/    e = pr[c] = {}/'
   smutant() {  # smutant GRUPO DESCRIÇÃO SED-EXPR…  (mesma contagem de ordem/fatia do `mutant`)
     mn=$((mn+1)); [ $((mn % ${GCSSH_SHARD#*/})) = "${GCSSH_SHARD%/*}" ] || return
     [ -z "${GCSSH_MUTANTS_ONLY:-}" ] || case ",$1," in *",$GCSSH_MUTANTS_ONLY,"*) ;; *) return;; esac

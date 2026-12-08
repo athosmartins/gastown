@@ -151,7 +151,7 @@ O que muda no `gate` e no `status` de um host que segue:
 **NÃO TESTADO**
 * Hooks do bundle rodando de verdade no Linux além do `SessionStart` (que rodou e deu `gc: not found`, esperado): os demais `keep` nunca foram exercitados lá.
 * `ask` × `deny` com `--dangerously-skip-permissions` (fora do aceite desta fatia; segue pendente para o provider).
-* Que o diálogo de confiança de pasta volte para cada pasta nova (inferido do texto da tela; medido só em uma pasta).
+* Que o diálogo de confiança de pasta volte para cada pasta nova: MEDIDO em 08/12 (ga-oonv3sa, `claude` 2.1.302): volta, com «No, exit» pré-selecionado, MENOS num worktree git linkado, que herda a confiança da chave do common dir do clone (`projects[<repo.git>]`, a que o próprio `claude` grava ao aceitar o diálogo); marca na pasta do rig ou acima não vale. Ver `gate-reviewer-remote.md`, «O MBP».
 * O texto real de erro de cota e de login expirado (os casos do selftest são sintéticos; só o de "deslogado" foi medido em 14/10).
 * Hooks `gc ...` do bundle no servidor: o atalho `gc` é da fatia .1.2; até lá cada `gc prime`/`gc nudge drain`/`gc mail check` dá "gc: não encontrado" (não derruba o prompt de teste, mas é ruído).
 

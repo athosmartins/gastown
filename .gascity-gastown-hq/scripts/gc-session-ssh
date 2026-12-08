@@ -33,6 +33,9 @@ O QUE FAZ
   {remote_home}/.claude.json (hasTrustDialogAccepted + hasCompletedProjectOnboarding do work_dir, troca atômica, modo mantido, lido de volta; arquivo ausente ou ilegível = nada é gravado).
   A pasta tem que EXISTIR e ser um worktree git (o start não a cria: quem cria é o wt-add — chamado pelo PRÓPRIO provider nos papéis de `worktree_rigs`, parágrafo seguinte). Qualquer falha = exit 13 do script, start falha dizendo o motivo, nada abre e nenhum lançador
   fica — a sessão nunca abre "meio pronta". Liga por padrão; o notebook do Athos (presence_gate) tem a identidade e a confiança DELE e fica de fora (padrão desligado).
+  CONFIANÇA DO CLONE (ga-oonv3sa): host SEM preparo (o MBP) + sessão de worktree gerenciado cujo comando é o claude: o claude abriria a pasta nova no diálogo «Quick safety check» com «No, exit» PRÉ-SELECIONADO e o Enter do motor o
+  mataria (rc 1, 1-14 s depois do start; medido). `claude_trust` "check" (padrão) recusa o start ANTES do wt-add (exit 13, evento `refused`) se nem o worktree nem o clone (<worktree_git>/<rig>/repo.git, o common dir que o worktree linkado
+  herda) têm hasTrustDialogAccepted true em {remote_home}/.claude.json; "seed" grava essa chave do clone (uma por clone; troca atômica, modo e resto mantidos, link seguido; linha `claude_trust: gravou` no log); "off" é o de antes.
   WORKTREE DO PROVIDER (ga-2hd02v.1.7, decisão do Mayor 18/10): sessão `<papel>-remote-…` com o papel em `worktree_rigs` (papel → rig) abre num worktree que o PRÓPRIO start cria, `<remote_home>/gt-remote/git/<rig>/wt/<sessão>`
   (o work_dir do template é ignorado): depois do teto e da existência roda o `hetzner-remote-git.sh wt-add` e SÓ ENTÃO o guarda de clone (que olha o checkout) e o preparo; start que falha depois do wt-add recolhe o que criou.
   O stop derruba a sessão e recolhe o worktree (wt-rm) SÓ se estiver limpo e com todo commit já no origin/main do espelho ou na ref da sessão; qualquer dúvida mantém, e o resultado (removed | kept <motivo> | none)
@@ -100,7 +103,7 @@ CONFIGURAÇÃO  $GC_SSH_CONFIG ou <cidade>/.gc/session-ssh.json (cidade = pasta 
   obrigatórios: ssh (alias/destino), cap (teto de sessões deste host, contado SÓ no socket do provider, separado do teto do mini),
   remote_root (= --remote-root do remote-bundle-build.py), remote_home. opcionais: socket (gc-remote), connect_timeout (10),
   timeout (25) e start_timeout (60) em segundos, list_cache_s (10; inteiro de 0 a 120, 0 desliga o cache do list-running INTEIRO; qualquer outra coisa recusa a config), list_down_cache_s (30; inteiro de 0 a 60, 0 desliga só o cache do host fora; qualquer outra coisa recusa a config), ssh_opts [], env_allow [], mini_home, real_sessions_released_by (ver acima), worktree_prepare (true/false; padrão true, e false num host
-  com presence_gate: preparo do worktree no start, ver acima; texto no lugar de true/false é erro de configuração), worktree_rigs ({"dog": "gascity"}: papel → rig dos worktrees que o provider cria e recolhe; ausente = nenhum), worktree_bin e worktree_git (ga-dzexg3i: caminho ABSOLUTO do helper do wt-add/wt-rm no host e da raiz dos clones dele, GT_REMOTE_GIT; ausentes = o layout do Hetzner, <remote_home>/gt-remote/bin/hetzner-remote-git.sh e <remote_home>/gt-remote/git; o MBP, que não tem esse helper, aponta o próprio; texto fora do formato de caminho recusa a config nomeando a chave). Só para o notebook (MBP): path_extra [] (dirs
+  com presence_gate: preparo do worktree no start, ver acima; texto no lugar de true/false é erro de configuração), claude_trust ("check" | "seed" | "off"; padrão "off" onde há preparo e "check" onde não há; a confiança do claude no CLONE, ver abaixo), worktree_rigs ({"dog": "gascity"}: papel → rig dos worktrees que o provider cria e recolhe; ausente = nenhum), worktree_bin e worktree_git (ga-dzexg3i: caminho ABSOLUTO do helper do wt-add/wt-rm no host e da raiz dos clones dele, GT_REMOTE_GIT; ausentes = o layout do Hetzner, <remote_home>/gt-remote/bin/hetzner-remote-git.sh e <remote_home>/gt-remote/git; o MBP, que não tem esse helper, aponta o próprio; texto fora do formato de caminho recusa a config nomeando a chave). Só para o notebook (MBP): path_extra [] (dirs
   absolutos à frente do PATH do ssh sem login: /opt/homebrew/bin), presence_gate (true), gate_cmd ([lista]), presence_lib (padrão
   <remote_home>/gt-remote/bin/mbp-presence.sh), watch_s (5), sleeps (true), session_env ({"path": [pastas], "claude": "/abs/claude"}; OBRIGATÓRIO em
   host que dorme, ga-w7qwl1.1.5: o claude da sessão roda com ZDOTDIR=<remote_root>/zdot e CLAUDE_ENV_FILE=<remote_root>/zdot/env.sh do bundle
@@ -217,6 +220,46 @@ try:
     assert back["hasTrustDialogAccepted"] is True and back["hasCompletedProjectOnboarding"] is True
 except Exception as e:
     print(f"{p}: {type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(1)
+PY
+"""
+# Confiança do claude no CLONE, para o host SEM preparo (ga-oonv3sa). Roda no mesmo script do start, ANTES do wt-add (como o teto e o «já existe»: recusar não cria worktree, e o wt-add puxa o espelho) e só em sessão cujo comando é o claude.
+# O worktree LINKADO herda a confiança da chave do common dir do clone (MEDIDO com o claude real: marca só no worktree OU só no common dir não abre o diálogo; marca na pasta do rig ou acima abre), e é essa a chave que o claude
+# grava quando alguém aceita o diálogo: UMA por clone, nunca uma por sessão (o preparo do servidor grava uma por worktree: 3,9 mil no ~/.claude.json do nó). O clone é estático (<worktree_git>/<rig>/repo.git), o worktree ainda não existe.
+# @NAME@ e @WORKDIR@ = a sessão e a pasta que o wt-add vai criar, @REPO@ = o clone, @TRUSTFILE@ = o ~/.claude.json do host.
+TRUST_SH = r"""W=@WORKDIR@; N=@NAME@; R=@REPO@; TF=@TRUSTFILE@; MODE=@MODE@
+tfail() { echo "claude_trust: sessão $N recusada: $1" >&2; exit @EXPREP@; }
+# vazio ou falhou (o clone não existe ou não abre) → recusa: sem a chave do clone não há como dizer que o diálogo não abre; o caminho físico é o que o claude consulta
+C=$(cd "$R" && pwd -P) || tfail "o clone $R não existe no host"
+# python3 ausente → o shell diz «not found» e o `||` recusa (exit @EXPREP@): a falha é fechada sem checagem à parte
+python3 -I - "$TF" "$W" "$C" "$MODE" "$N" <<'PY' || exit @EXPREP@
+import json, os, sys, tempfile
+p, w, c, mode, n = os.path.realpath(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+def trusted(pr, k):  # entrada ausente ou que não é objeto → False: só um objeto com hasTrustDialogAccepted true vale
+    e = pr.get(k)
+    return isinstance(e, dict) and e.get("hasTrustDialogAccepted") is True
+try:
+    d = json.load(open(p))  # ausente/ilegível/forma estranha → o erro cai no except: nada é gravado e o start falha, nunca um arquivo novo no lugar do login do claude
+    pr = d.setdefault("projects", {})
+    assert isinstance(pr, dict), "projects não é um objeto"
+    if trusted(pr, w) or trusted(pr, c):
+        sys.exit(0)
+    if mode != "seed":
+        print(f'claude_trust=check: sessão {n}: nem o worktree nem o clone {c} têm hasTrustDialogAccepted em {p}; o claude abriria no diálogo "Quick safety check" com "No, exit" pré-selecionado e a sessão sairia com 1 logo depois do start; ligue "claude_trust":"seed" no host (grava só a chave de {c}) ou aceite o diálogo uma vez nesse clone', file=sys.stderr)
+        sys.exit(1)
+    e = pr.setdefault(c, {})
+    assert isinstance(e, dict), "a entrada do clone não é um objeto"
+    e.update(hasTrustDialogAccepted=True)
+    e.setdefault("allowedTools", [])
+    fd, t = tempfile.mkstemp(dir=os.path.dirname(p))
+    with os.fdopen(fd, "w") as f:
+        json.dump(d, f)
+    os.chmod(t, os.stat(p).st_mode & 0o777)
+    os.replace(t, p)
+    assert trusted(json.load(open(p))["projects"], c), "a chave não ficou no arquivo"  # lê de volta: o claude também regrava este arquivo, e gravação perdida não pode passar por feita
+    print(f"claude_trust: gravou {c}", file=sys.stderr)
+except Exception as ex:
+    print(f"claude_trust: não consegui ler ou gravar {p}: {type(ex).__name__}: {ex}", file=sys.stderr)
     sys.exit(1)
 PY
 """
@@ -554,6 +597,14 @@ class Cfg:
         if "worktree_prepare" in h and not isinstance(h["worktree_prepare"], bool):
             raise Fail(f"host {self.host}: 'worktree_prepare' tem que ser true ou false ({h['worktree_prepare']!r})")
         self.prepare = h.get("worktree_prepare", not self.gate)
+        # ga-oonv3sa: o `claude` abre pasta SEM confiança gravada no diálogo «Quick safety check» com «No, exit» PRÉ-SELECIONADO, e o motor confirma o que está selecionado (gascity #5796): a sessão sai com 1 logo depois do start
+        # (MEDIDO, claude 2.1.302). Host COM preparo já grava a confiança do worktree; host SEM preparo (o MBP) escolhe aqui: "check" (padrão) recusa o start que morreria, dizendo o porquê; "seed" grava UMA chave por clone; "off" é o de antes.
+        ct = h.get("claude_trust", "off" if self.prepare else "check")
+        if ct not in ("check", "seed", "off"):
+            raise Fail(f"host {self.host}: 'claude_trust' tem que ser \"check\", \"seed\" ou \"off\" ({ct!r})")
+        if ct != "off" and self.prepare:
+            raise Fail(f"host {self.host}: 'claude_trust' {ct!r} não vale num host com preparo ('worktree_prepare' já grava a confiança do worktree; um dos dois seria ignorado em silêncio): use \"off\" ou desligue o preparo")
+        self.claude_trust = ct
         # papel → rig dos worktrees que o PROVIDER cria no start e recolhe no stop (ga-2hd02v.1.7). Um papel tem UM rig:
         # GA e WA usam papéis distintos, pois o stop não recebe o id da bead e a cauda gawisp… não identifica a loja. Forma errada → recusa, nunca "ausente".
         wr = h.get("worktree_rigs", {})
@@ -1146,6 +1197,13 @@ def prepare_script(cfg: Cfg) -> str:
     return PREPARE_SH.replace("@TRUSTFILE@", q(f"{cfg.home}/.claude.json")).replace("@EXPREP@", str(EX_PREP))
 
 
+def trust_script(cfg: Cfg, wt: dict, command: str) -> str:
+    """'' = nada a conferir: `claude_trust` "off" (o padrão do host COM preparo, que já grava a confiança do worktree), sessão sem worktree do provider ou cujo comando não é o claude (só ele abre o diálogo); senão o trecho de sh do TRUST_SH."""
+    if cfg.claude_trust == "off" or not wt or not runs_claude(command):
+        return ""
+    return TRUST_SH.replace("@TRUSTFILE@", q(f"{cfg.home}/.claude.json")).replace("@REPO@", q(wt["repo"])).replace("@MODE@", q(cfg.claude_trust)).replace("@EXPREP@", str(EX_PREP))
+
+
 def managed_worktree(cfg: Cfg, name: str) -> dict:
     """{} = sem `-remote-` no nome ou papel fora de `worktree_rigs`; senão o único rig do papel, usado igualmente pelo start e pelo stop."""
     m = re.match(r"(.+?)-remote-", name)
@@ -1250,6 +1308,7 @@ def op_start(cfg: Cfg, name: str, args: list, dry: bool) -> int:
         wtd = {"worktree": {"rig": wt["rig"], "path": wt["path"], "add": f"{wt['bin']} wt-add {wt['rig']} {name}", "rm": f"{wt['bin']} wt-rm {wt['rig']} {name}", "start_timeout": start_timeout}} if wt else {}
         print(json.dumps(dict(p, **wtd, host=cfg.host, session=name, session_kind="teste" if TEST_RE.fullmatch(name) else "real", would_refuse=would_refuse, health_veto=None if TEST_RE.fullmatch(name) else health_veto(cfg) or None, claude_account=acct_view, model_profile=prof_view, launcher=launcher(cfg, name, p, secrets).split("\n"),
                               prepare=({"git_user": name, "git_email": f"{name}@gastown.invalid", "trust_file": f"{cfg.home}/.claude.json", "work_dir": p["work_dir"]} if cfg.prepare else None),
+                              claude_trust=({"mode": cfg.claude_trust, "file": f"{cfg.home}/.claude.json", "key": wt["repo"]} if trust_script(cfg, wt, p["command"]) else None),
                               gate=cfg.gate_cmd if cfg.gate else None, path_extra=cfg.path_extra,
                               **({"guard": {"layer": "session", "file": f"{cfg.root}/guard/{GUARD}", "settings": f"{cfg.root}/city/settings.json"}} if cfg.guard_layer == "session" else {}),
                               session_env={"path": cfg.spath, "claude": cfg.claude_bin, "zdot": cfg.zdot} if cfg.spath else None,
@@ -1270,7 +1329,7 @@ s=$(sessions) || exit 1
 @GATE0@printf '%s\\n' "$s" | grep -qxF -- @NAME@ && { echo "session @NAME@ already exists" >&2; exit 11; }
 n=$(printf '%s\\n' "$s" | grep -c .)
 [ "$n" -lt @CAP@ ] || { echo "host @HOST@ está no teto: $n de @CAP@ sessões" >&2; exit 10; }
-@AGENT0@@WTADD@@GATE1@@PREP@@PLIBCHECK@mkdir -p @RUN@ @WORKDIR@ && chmod 700 @RUN@ || exit 1
+@AGENT0@@TRUST@@WTADD@@GATE1@@PREP@@PLIBCHECK@mkdir -p @RUN@ @WORKDIR@ && chmod 700 @RUN@ || exit 1
 rm -f @EXITF@ @TAILF@; printf %s @B64@ | base64 -d >@LAUNCH@ || exit 1"""
     open_body = """@WTTRAP@@AGENT1@[ -r @LAUNCH@ ] || { echo "start de @NAME@ abandonado: o lançador do preparo não está mais lá" >&2; exit 14; }
 [ ! -e @STOPF@ ] || { echo "start de @NAME@ abandonado: o stop chegou durante o preparo" >&2; rm -f @LAUNCH@; exit 14; }
@@ -1285,7 +1344,7 @@ T has-session -t @TGT@ 2>/dev/null || { echo "sessão @NAME@ terminou logo após
     agent0, agent1, newsess, adown = ((subst(GUI_FN + GUI_SWEEP, gv), subst(GUI_FN, gv), subst(GUI_START, gv), subst(" agent_down @LABEL@;", gv)) if cfg.gui else
                                       ("", "", 'T new-session -d -s @NAME@ -c @WORKDIR@ "sh @LAUNCH@" || { rm -f @LAUNCH@; exit 1; }', ""))
     plib = f'[ -r {q(cfg.plib)} ] || {{ echo "host @HOST@: sem a biblioteca de presença ({cfg.plib}); rode mbp-offload.sh install-mbp" >&2; exit 12; }}\n' if cfg.gate else ""
-    prep_body = prep_body.replace("@AGENT0@", agent0).replace("@PLIBCHECK@", plib).replace("@PREP@", prepare_script(cfg)).replace("@WTADD@", wtadd_sh(wt, name) if wt else "")
+    prep_body = prep_body.replace("@AGENT0@", agent0).replace("@PLIBCHECK@", plib).replace("@PREP@", prepare_script(cfg)).replace("@TRUST@", trust_script(cfg, wt, p["command"])).replace("@WTADD@", wtadd_sh(wt, name) if wt else "")
     open_body = open_body.replace("@AGENT1@", agent1).replace("@NEWSESS@", newsess).replace("@ADOWN@", adown)
     open_body = open_body.replace("@WTTRAP@", wtclean_sh(wt, name) + "trap '[ \"$?\" -eq 0 ] || wtclean >&2' EXIT\n" if wt else "")  # a 2ª chamada que falha recolhe o worktree que a 1ª criou (wtclean mantém o que tiver trabalho)
     for k, v in {"@NAME@": q(name), "@CAP@": str(cap), "@HOST@": q(cfg.host), "@RUN@": q(run_dir), "@WORKDIR@": q(p["work_dir"]),
@@ -1314,8 +1373,8 @@ T has-session -t @TGT@ 2>/dev/null || { echo "sessão @NAME@ terminou logo após
         if rc not in (0, EX_EXISTS):
             cfg.mark(name, False)
             meta_unstamp(cfg, name, stamped)  # recusa clara: não há runtime a que essa identidade pertença (start ambíguo levanta Fail antes daqui e a deixa, como deixa o registro)
-    for ln in swept.splitlines():  # agente órfão que este start varreu antes de criar o dele: fica no log, mesmo que o start seja recusado logo depois
-        if ln.startswith("gui_agent: varreu"):
+    for ln in swept.splitlines():  # agente órfão que este start varreu antes de criar o dele (e a chave de confiança que ele gravou no ~/.claude.json do host): fica no log, mesmo que o start seja recusado logo depois
+        if ln.startswith(("gui_agent: varreu", "claude_trust: gravou")):
             cfg.log(f"start {name}: {ln}")
     if rc in (EX_CAP, EX_EXISTS, EX_POLICY, EX_PREP, EX_GUI):
         if rc == EX_CAP:
