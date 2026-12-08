@@ -67,7 +67,7 @@
 		<!-- Mayor 2026-12-02 (ga-ke5w2ie.7): 3 -> 4, igual ao max_active_sessions do agents/wa-worker/agent.toml -->
 		<!-- Mayor 2026-12-05 (Athos «4 -> 8, com freio»): PILOT_WA_WORKER_MAX 4 -> 8 -->
 		<key>PILOT_WA_WORKER_MAX</key>
-		<string>12</string>
+		<string>6</string>
 		<key>BEADS_DOLT_AUTO_START</key>
 		<string>0</string>
 	</dict>

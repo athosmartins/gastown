@@ -854,6 +854,6 @@ patrol_interval = "120s"
 # Does NOT fix: true per-spawn stagger within a tick (Go engine change,
 # refused by dog doctrine — pool:refused:engine-rebuild-required). Follow-up
 # tracked for that half of the fix.
-max_wakes_per_tick = 6
+max_wakes_per_tick = 10  # Mayor 07/12 22:4x: 6->10 — modo foco, 26 na fila do gate, revisores esperando largada (deferred_by_wake_budget)
 nudge_dispatcher = "legacy"
 
