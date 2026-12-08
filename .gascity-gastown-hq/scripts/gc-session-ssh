@@ -270,6 +270,17 @@ WTUNDO_SH = r"""wtundo() {
   return 0
 }
 """
+# O que o lançador deixou em <run>/<nome>.exit (`saiu com N`, `comando não encontrado: …`, `zdot ausente …`: a única prova de POR QUE a sessão morreu), lido pelo stop ANTES de apagá-lo (ga-3y30i7y: ele o apagava sem ler, e a tmux do MBP que
+# sumiu 7 s depois do start não deixou causa nenhuma). Imprime UMA linha `EXIT <texto>`: o texto (até 300 bytes, numa linha) · `arquivo .exit vazio` · `sem arquivo .exit` · `ilegível`. Quatro estados, nenhum vira outro, e a leitura nunca muda o rc do stop.
+# xf/xv: nomes que o resto do corpo do stop (pp, pids) e o PRELUDE (s, o, r) não usam: o sh não tem escopo e este bloco roda no meio do corpo. @RUN@ e @NAME@ são os do corpo do stop.
+EXIT_SH = r"""xf=@RUN@/@NAME@.exit
+# vazio (sem arquivo, arquivo vazio ou só com espaços) → o texto diz qual; falhou/ilegível (run/ que não dá para olhar: sem busca ou nem é pasta; .exit que não é arquivo comum; head que não leu) → "ilegível", nunca o texto de "sem arquivo"; só arquivo comum é lido: o head de cada sistema trata pasta de um jeito
+if [ ! -x @RUN@ ]; then echo "EXIT ilegível"
+elif [ ! -e "$xf" ]; then echo "EXIT sem arquivo .exit"
+elif [ -f "$xf" ] && xv=$(head -c 300 "$xf" 2>/dev/null); then
+  case "$xv" in *[![:space:]]*) printf 'EXIT %s\n' "$(printf %s "$xv" | tr '\n\r' '  ')";; *) echo "EXIT arquivo .exit vazio";; esac
+else echo "EXIT ilegível"; fi
+"""
 # ---------- o tmux do MBP nasce no domínio gráfico (ga-w7qwl1.1.8, decisão do Mayor 19/10) ----------
 # O login do claude está no Keychain da sessão gráfica do Athos: pelo ssh `claude auth status` dá loggedIn false, e dentro do launchd gui/<uid> dá true (medido 19/10 na ga-w7qwl1.1, opção A).
 # Então, num host com `gui_agent`, quem abre a sessão é um LaunchAgent POR SESSÃO: o start grava o plist em <remote_root>/run/ (NUNCA em ~/Library/LaunchAgents: não sobrevive a logout nem a reboot),
@@ -1280,8 +1291,8 @@ pp=$(T list-panes -t @PTGT@ -F '#{pane_pid}' 2>/dev/null | head -1); pids=
 [ -z "$pp" ] || pids=$(tree "$pp")
 T kill-session -t @TGT@ 2>/dev/null
 if [ -n "$pids" ]; then kill -TERM $pids 2>/dev/null; sleep 1; kill -KILL $pids 2>/dev/null; fi
-rm -f @RUN@/@NAME@.sh @RUN@/@NAME@.exit
-has @NAME@; [ $? -eq 1 ] || { echo "sessão @NAME@ continua aberta depois do stop" >&2; exit 1; }""".replace("@TGT@", tgt(name)).replace("@PTGT@", ptgt(name)).replace("@RUN@", q(cfg.root + "/run")).replace("@NAME@", name)
+@EXITSH@rm -f @RUN@/@NAME@.sh @RUN@/@NAME@.exit
+has @NAME@; [ $? -eq 1 ] || { echo "sessão @NAME@ continua aberta depois do stop" >&2; exit 1; }""".replace("@EXITSH@", EXIT_SH).replace("@TGT@", tgt(name)).replace("@PTGT@", ptgt(name)).replace("@RUN@", q(cfg.root + "/run")).replace("@NAME@", name)
     if cfg.gui:  # a sessão já saiu (a conferência acima sai 1 se não): agora o agente — bootout, apaga e PROVA; sem prova o stop falha (o registro da sessão fica), nunca "limpo"
         body += "\n" + subst(GUI_FN, gui_vals(cfg)) + "agent_down " + q(gui_files(cfg, name)["label"]) + " || exit 1"
     try:
@@ -1299,7 +1310,10 @@ has @NAME@; [ $? -eq 1 ] || { echo "sessão @NAME@ continua aberta depois do sto
     if not dry:
         meta_clear(cfg, name)
         verdict = ([ln[3:] for ln in out.splitlines() if ln.startswith("WT ")] or ["sem resposta do recolhimento"])[-1] if wt else ""  # vazio (sem WT) → "sem resposta", nunca "removed"
-        cfg.event("stopped", name, **({"worktree": verdict} if wt else {}))
+        # vazio (nenhuma linha EXIT, ou a linha sem texto) → "ilegível (o host não devolveu a leitura)"; falhou/ilegível (o host leu e disse "ilegível") → o texto dele, nunca "sem arquivo .exit"; é UMA linha (splitlines): o texto de outra máquina não forja linha do log
+        exit_txt = ([ln[5:] for ln in out.splitlines() if ln.startswith("EXIT ")] or [""])[-1] or "ilegível (o host não devolveu a leitura)"
+        cfg.event("stopped", name, exit=exit_txt, **({"worktree": verdict} if wt else {}))
+        cfg.log(f"stop {name} exit: {exit_txt}")
         if wt:
             cfg.log(f"stop {name} worktree: {verdict}")
         cfg.mark(name, False)

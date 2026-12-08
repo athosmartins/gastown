@@ -66,6 +66,7 @@
 #   fato; arquivo torto/ilegível/vazio/de outra geração/do futuro = pergunta ao host (nunca um "fora" inventado); dry-run não usa; list_down_cache_s validada (o resto recusa a config).
 #   abort (ga-0k82lw) — o start que o mini ABANDONOU (prazo do provider estourado; provider morto com kill -9 na parte lenta) não deixa tmux no host, com o ssh falso dos dois jeitos: plain (fecha o canal ao matar o provider) e orphan (deixa o
 #   script do host gravável, como o sshd com ControlMaster); o stop que chega na parte lenta do start com o provider vivo faz o start desistir dizendo que foi abandonado; controles: start lento dentro do prazo abre, stop e depois start novo do mesmo nome abre.
+#   exit (ga-3y30i7y) — o stop LÊ o <nome>.exit (a única prova de por que a sessão morreu) ANTES de apagá-lo e o diz no session-ssh.log e no evento `stopped` (campo `exit`): sessão que abre, vive 1 s e sai com 3 → «saiu com 3»; quatro estados que nunca viram um ao outro (o texto · arquivo vazio · sem arquivo · ilegível: não é arquivo comum, o head não lê, run/ que não dá para olhar, resposta sem a linha); texto de 2 linhas e 600 bytes vira UMA linha de até 300 (nenhuma linha forjada no log); stop de sessão que vivia não acusa o rc do próprio stop; --dry-run não lê nem grava.
 #   term (ga-azo0gm3) — a rodada que morre por TERM do `timeout` do lastro não deixa o MUNDO dela (servidor tmux, agente setsid do launchd falso, vigia, pasta): o bloco TERMSAFE deste arquivo é EXTRAÍDO e dirigido numa instância sintética com mundo de
 #   verdade, na estrutura da campanha de mutantes (raiz → `$(bash instância | tail -1)` → aninhada): (a) o leitor do pipe morre ANTES do TERM e a aninhada ainda limpa, com o controle do harness (o cleanup ANTIGO deixa o mundo) · (b) a raiz só sai depois da
 #   aninhada que limpa devagar e ignora o TERM repetido · (c) TERM em dobro numa raiz sem filhas, 8 vezes. Só no Linux (a corrida foi medida no nó: bash 5.2, timeout 9.4).
@@ -1232,8 +1233,10 @@ g_wt() {
   : > "$T/rg.log"; fresh; pv start $n1 < <(req cat "$eng"); [ $RC = 1 ] && has "$T/err" 'already exists' && [ -d "$w" ] && [ ! -s "$T/rg.log" ]; ok $? "wt: start de sessão que já existe é recusado SEM chamar o wt-add nem o wt-rm: o worktree dela fica (rc=$RC)"
   # --- stop: limpo e sem nada a publicar → recolhe ---
   v=$(git -C "$RGREPO" rev-parse -q --verify "refs/heads/worker/$n1" 2>/dev/null); [ -n "$v" ]; ok $? "wt: (antes do stop o branch worker/<sessão> existe)"
+  mkdir -p "$RR/run"; printf 'saiu com 5\n' > "$RR/run/$n1.exit"  # ga-3y30i7y: a resposta do stop leva a linha EXIT (a causa) e a linha WT (o worktree); cada leitor pega a SUA
   : > "$T/rg.log"; pv stop $n1 </dev/null; [ $RC = 0 ] && [ "$(count)" = 0 ] && [ -d "$RH/gt-remote/git/gascity/wt" ] && [ ! -e "$w" ]; ok $? "wt: stop com o worktree limpo e sem nada a publicar derruba a sessão e recolhe o worktree (rc=$RC)"
   has "$T/rg.log" "wt-rm gascity $n1" && evwt $n1 removed; ok $? "wt: ...pelo wt-rm, e o evento 'stopped' diz worktree=removed"
+  jq -e -s --arg s "$n1" 'map(select(.session==$s and .event=="stopped")) | last | .worktree == "removed" and .exit == "saiu com 5"' "$ev" >/dev/null 2>&1; ok $? "wt: ...e o MESMO evento traz o .exit lido ('saiu com 5'): a linha EXIT e a linha WT da mesma resposta não se confundem"
   [ -z "$(git -C "$RGREPO" rev-parse -q --verify "refs/heads/worker/$n1" 2>/dev/null)" ]; ok $? "wt: ...e o branch worker/<sessão> (nada nele que o origin não tenha) sai junto"
   # --- stop: onde há risco de perder trabalho, MANTÉM ---
   pv start $n2 < <(req cat "$eng"); ok $RC "wt: (segunda sessão, nome adhoc do engine) abre (rc=$RC $(head -c 200 "$T/err"))"; w=$(WTD $n2); echo x > "$w/novo.txt"
@@ -1794,6 +1797,41 @@ g_abort() {  # ga-0k82lw: o start que o mini ABANDONOU (prazo do provider estour
   pv stop abort-3 </dev/null; rm -f "$bin/sha256sum" "$T/state/a/running/"* 2>/dev/null; cfg 3
 }
 
+g_exit() {  # ga-3y30i7y: duas sessões do MBP abriram, a tmux sumiu 7 s e 14 s depois e o stop do motor apagou o <nome>.exit (o lançador o grava quando o claude sai com rc != 0) SEM LER: a causa se perdeu
+  local ev="$T/state/a/events.jsonl" lg="$T/state/a/session-ssh.log" bin="$T/home/.local/bin" x r1
+  exv() { jq -r -s --arg s "$1" 'map(select(.session==$s and .event=="stopped")) | last | .exit' "$ev" 2>/dev/null; }  # exv SESSÃO: o `exit` do último 'stopped' dela (null = sem evento ou sem o campo)
+  gone() { local i=0; while [ "$(count)" != 0 ] && [ "$i" -lt 150 ]; do sleep 0.1; i=$((i+1)); done; [ "$(count)" = 0 ]; }  # espera a sessão morrer sozinha (até 15 s)
+  tmux -L "$SOCK" kill-server 2>/dev/null; cfg 3; mkdir -p "$RH" "$RR/run" "$bin"; fresh
+  # o caso do motor: a sessão abre (a conferência de 1 s do start passa), o comando sai com 3 depois, e SÓ ENTÃO vem o stop
+  pv start ex-late < <(req "sh -c 'sleep 5; exit 3'"); ok $RC "exit: (controle) a sessão abre: ainda vive 1 s depois do new-session (rc=$RC $(head -c 160 "$T/err"))"
+  gone; ok $? "exit: ...e morre sozinha logo depois (o motor só enxerga 'no server running'; o rc 3 é lido pelo stop, no caso seguinte)"
+  pv stop ex-late </dev/null; [ $RC = 0 ] && [ "$(exv ex-late)" = "saiu com 3" ]; ok $? "exit: o stop depois da morte põe 'saiu com 3' no evento stopped (rc=$RC exit=$(exv ex-late))"
+  has "$lg" "stop ex-late exit: saiu com 3"; ok $? "exit: ...e no session-ssh.log"
+  [ ! -e "$RR/run/ex-late.exit" ]; ok $? "exit: ...e o .exit continua sendo apagado depois de lido (não sobra em run/)"
+  pv start ex-ok < <(req cat); pv stop ex-ok </dev/null; [ $RC = 0 ] && [ "$(exv ex-ok)" = "sem arquivo .exit" ] && has "$lg" "stop ex-ok exit: sem arquivo .exit"; ok $? "exit: stop de sessão que vivia → 'sem arquivo .exit' (nunca o 'saiu com' do próprio stop) no evento e no log (rc=$RC exit=$(exv ex-ok))"
+  : > "$RR/run/ex-empty.exit"; pv stop ex-empty </dev/null; [ $RC = 0 ] && [ "$(exv ex-empty)" = "arquivo .exit vazio" ]; ok $? "exit: arquivo .exit VAZIO → 'arquivo .exit vazio' (não 'sem arquivo', não 'ilegível') (rc=$RC exit=$(exv ex-empty))"
+  printf '  \n \n' > "$RR/run/ex-blank.exit"; pv stop ex-blank </dev/null; [ $RC = 0 ] && [ "$(exv ex-blank)" = "arquivo .exit vazio" ]; ok $? "exit: arquivo só com espaços e quebras não tem o que dizer → 'arquivo .exit vazio', não um texto em branco (rc=$RC exit=$(exv ex-blank))"
+  # pasta no lugar do arquivo, com um head que NÃO reclama dela (o de outro sistema pode ler 0 bytes e sair 0): só arquivo comum é lido, e pasta é «não consegui ler», nunca «arquivo vazio»
+  mkdir "$RR/run/ex-dir.exit"; printf '#!/bin/sh\ncase "$*" in *.exit*) exit 0;; esac\nexec %s "$@"\n' "$(command -v head)" > "$bin/head"; chmod +x "$bin/head"
+  pv stop ex-dir </dev/null; [ $RC = 0 ] && [ "$(exv ex-dir)" = "ilegível" ]; ok $? "exit: .exit que é uma pasta → 'ilegível' mesmo com um head que sai 0 sem ler (não 'arquivo .exit vazio') (rc=$RC exit=$(exv ex-dir))"; rm -f "$bin/head"; rmdir "$RR/run/ex-dir.exit"
+  # o head que falha (dublê no PATH do "host", só para o .exit): o arquivo existe e tem texto, e mesmo assim o stop não pode dizer «sem arquivo» nem inventar um texto
+  printf 'saiu com 3\n' > "$RR/run/ex-head.exit"; printf '#!/bin/sh\ncase "$*" in *.exit*) echo "head: leitura negada" >&2; exit 1;; esac\nexec %s "$@"\n' "$(command -v head)" > "$bin/head"; chmod +x "$bin/head"
+  pv stop ex-head </dev/null; [ $RC = 0 ] && [ "$(exv ex-head)" = "ilegível" ]; ok $? "exit: arquivo que o head não consegue ler → 'ilegível' (nem o texto, nem 'sem arquivo'), e o stop segue (rc=$RC exit=$(exv ex-head))"; rm -f "$bin/head"
+  # run/ que não é pasta (o mkdir do stop falha e o arquivo não dá para olhar): «não consegui olhar» nunca vira «não existe»
+  printf 'saiu com 3\n' > "$RR/run/ex-rundir.exit"; mv "$RR/run" "$RR/run.keep"; : > "$RR/run"
+  pv stop ex-rundir </dev/null; r1=$RC; x=$(exv ex-rundir); rm -f "$RR/run"; mv "$RR/run.keep" "$RR/run"
+  [ $r1 = 0 ] && [ "$x" = "ilegível" ]; ok $? "exit: run/ que não dá para olhar → 'ilegível', nunca 'sem arquivo' (rc=$r1 exit=$x)"
+  # o tr que não devolve nada: a linha EXIT chega sem texto, e o texto vazio não pode ser gravado como se fosse um estado
+  printf 'saiu com 3\n' > "$RR/run/ex-tr.exit"; printf '#!/bin/sh\nexit 1\n' > "$bin/tr"; chmod +x "$bin/tr"
+  pv stop ex-tr </dev/null; r1=$RC; x=$(exv ex-tr); rm -f "$bin/tr"
+  [ $r1 = 0 ] && [ -n "$x" ] && [ "${x#ilegível}" != "$x" ]; ok $? "exit: resposta do host sem texto → 'ilegível ...', nunca o texto vazio (rc=$r1 exit=$x)"
+  { printf 'saiu com 9\nFORJADA 2026-12-08T00:00:00Z linha de log falsa\n'; head -c 600 /dev/zero | tr '\0' x; } > "$RR/run/ex-big.exit"
+  pv stop ex-big </dev/null; x=$(exv ex-big)
+  [ $RC = 0 ] && [ "${#x}" = 300 ] && [ "${x#saiu com 9 FORJADA}" != "$x" ] && [ "$(grep -c FORJADA "$lg")" = 1 ] && ! grep -q '^FORJADA' "$lg"; ok $? "exit: arquivo de 2 linhas e 600 bytes → o host lê SÓ 300 bytes e as 2 linhas viram UMA no evento e no log (a 2ª não vira linha forjada do log) (rc=$RC len=${#x})"
+  fresh; pv --dry-run stop ex-dry </dev/null; [ $RC = 0 ] && [ "$(exv ex-dry)" = null ] && ! has "$lg" "stop ex-dry exit"; ok $? "exit: --dry-run não lê nem grava nada (rc=$RC)"
+  nossh; ok $? "exit: ...e não conecta"
+}
+
 g_term() {  # ga-azo0gm3: a rodada que morre por TERM do `timeout` não deixa o MUNDO dela (servidor tmux, agente setsid, pasta). O bloco TERMSAFE deste arquivo é EXTRAÍDO e dirigido numa instância sintética com um mundo de verdade, na MESMA
   # estrutura da campanha de mutantes (raiz → `$(bash instância | tail -1)` → aninhada). (a) o leitor do pipe morre ANTES do TERM: o "Terminated" do filho morto não pode cortar o cleanup (com o cleanup ANTIGO e lento o mundo sobra 24 de 24, medido com a máquina cheia);
   # (b) a aninhada limpa devagar (tmux de brinquedo, 1 s por kill-server) e a raiz, que recebe o TERM em dobro e um terceiro no meio da espera, só pode sair DEPOIS dela; (c) TERM em dobro numa raiz sem filhas, 8 vezes (como o
@@ -1899,7 +1937,7 @@ g_shard() {  # o filtro do PRÓPRIO selftest (GCSSH_SHARD, GCSSH_ONLY, GCSSH_MUT
   [ $rr = 0 ] && [ "$(printf '%s\n' "$oo" | grep -c '^ok   mutante .* pego')" = 1 ] && printf '%s\n' "$oo" | grep -q '^== final: 1/1 ok ==$' && ! printf '%s\n' "$oo" | grep -q 'NADA RODOU'; ok $? "shard: (controle) GCSSH_SHARD=1/9999 roda exatamente 1 mutante, pego, e sai 0 (rc=$rr: $(printf '%s' "$oo" | tail -c 110))"
 }
 
-all() { group proto && g_proto; group dry && g_dry; group live && g_live; group cap && g_cap; group down && g_down; group meta && g_meta; group ident && g_ident; group conf && g_conf; group guard && g_guard; group terr && g_terr; group gate && g_gate; group lay && g_lay; group prep && g_prep; group wt && g_wt; group mbp && g_mbp; group memgate && g_memgate; group adm && g_adm; group gui && g_gui; group diag && g_diag; group acct && g_acct; group gacct && g_gacct; group prof && g_prof; group lr && g_lr; group lrd && g_lrd; group snap && g_snap; group abort && g_abort; group term && g_term; group shard && g_shard; return 0; }
+all() { group proto && g_proto; group dry && g_dry; group live && g_live; group cap && g_cap; group down && g_down; group meta && g_meta; group ident && g_ident; group conf && g_conf; group guard && g_guard; group terr && g_terr; group gate && g_gate; group lay && g_lay; group prep && g_prep; group wt && g_wt; group mbp && g_mbp; group memgate && g_memgate; group adm && g_adm; group gui && g_gui; group diag && g_diag; group acct && g_acct; group gacct && g_gacct; group prof && g_prof; group lr && g_lr; group lrd && g_lrd; group snap && g_snap; group abort && g_abort; group exit && g_exit; group term && g_term; group shard && g_shard; return 0; }
 
 if [ -n "${GCSSH_MUTANT:-}" ]; then all; echo "RESULT $fails/$n"; exit $((fails > 0)); fi
 # GCSSH_SHARD=K/N: dois decimais canônicos (sem sinal, sem espaço, sem zero à esquerda: `[ 3 = 03 ]` é falso e $((mn % 010)) é octal, então a fatia ficaria vazia ou trocada sem aviso), N de 1 a 9999 e K de 0 a N-1
@@ -2215,6 +2253,22 @@ case "$shn" in [1-9]*) ;; *) shard_bad;; esac
   mutant adm "a sessão de teste também freia" 's/ and not TEST_RE.fullmatch(name):  # freio do host/:  # freio do host/'
   mutant adm "o dry-run do gate mede o host" 's/^    if cfg.admission is not None and dry:  #/    if False:  #/'
   mutant adm "admission junto de presence_gate aceito" 's/if self.admission is not None and self.gate:/if False:/'
+  # ga-3y30i7y: o stop lê o <nome>.exit antes de apagá-lo (um mutante por decisão: a leitura, a ordem, cada estado, o achatamento, o corte, o rótulo de quem não respondeu, o evento, o log, o filtro da linha EXIT)
+  mutant exit "o stop não lê o .exit (a causa some, como antes)" 's/\.replace("@EXITSH@", EXIT_SH)/.replace("@EXITSH@", "")/'
+  mutant exit "o .exit é apagado ANTES da leitura" 's/^\(if \[ -n "\$pids" \]; then kill -TERM \$pids 2>\/dev\/null; sleep 1; kill -KILL \$pids 2>\/dev\/null; fi\)$/\1; rm -f @RUN@\/@NAME@.exit/'
+  mutant exit "run/ que não dá para olhar vira 'sem arquivo'" 's/^if \[ ! -x @RUN@ \]; then echo "EXIT ilegível"$/if false; then echo "EXIT ilegível"/'
+  mutant exit "arquivo ausente vira 'ilegível' (o head tenta e falha)" 's/^elif \[ ! -e "\$xf" \]; then echo "EXIT sem arquivo .exit"$/elif false; then echo "EXIT sem arquivo .exit"/'
+  mutant exit "pasta no lugar do arquivo é lida pelo head (um head que sai 0 a leria como arquivo vazio)" 's/^elif \[ -f "\$xf" \] && xv=/elif xv=/'
+  mutant exit "o head que não lê vira 'sem arquivo'" 's/^else echo "EXIT ilegível"; fi$/else echo "EXIT sem arquivo .exit"; fi/'
+  mutant exit "arquivo vazio vira 'sem arquivo'" 's/\*) echo "EXIT arquivo .exit vazio";; esac/*) echo "EXIT sem arquivo .exit";; esac/'
+  mutant exit "arquivo só com espaços vai para o ramo do texto (vira texto em branco; o vazio de verdade continua vazio)" 's/case "\$xv" in \*\[!\[:space:\]\]\*) printf/case "$xv" in *?*) printf/'
+  mutant exit "o texto lido não é achatado em uma linha (a 2ª linha do arquivo se perde)" 's/ | tr .\\n\\r. .  .)"/)"/'
+  mutant exit "o host lê o arquivo inteiro (sem o corte de 300 bytes)" 's/head -c 300/head -c 100000/'
+  mutant exit "resposta sem a linha EXIT diz 'sem arquivo .exit'" 's/ or "ilegível (o host não devolveu a leitura)"/ or "sem arquivo .exit"/'
+  mutant exit "linha EXIT sem texto é gravada vazia" 's/ or "ilegível (o host não devolveu a leitura)"//'
+  mutant exit "o evento stopped não traz o exit" 's/cfg.event("stopped", name, exit=exit_txt, /cfg.event("stopped", name, /'
+  mutant exit "o session-ssh.log não traz o exit" '/^        cfg.log(f"stop {name} exit: {exit_txt}")$/d'
+  mutant exit,wt "o filtro da linha EXIT aceita qualquer linha (a do worktree entra no lugar)" 's/if ln.startswith("EXIT ")\]/if True]/'
   smutant() {  # smutant GRUPO DESCRIÇÃO SED-EXPR…  (mesma contagem de ordem/fatia do `mutant`)
     mn=$((mn+1)); [ $((mn % ${GCSSH_SHARD#*/})) = "${GCSSH_SHARD%/*}" ] || return
     [ -z "${GCSSH_MUTANTS_ONLY:-}" ] || case ",$1," in *",$GCSSH_MUTANTS_ONLY,"*) ;; *) return;; esac
