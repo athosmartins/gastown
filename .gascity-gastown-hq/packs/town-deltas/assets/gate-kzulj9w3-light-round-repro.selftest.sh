@@ -10,9 +10,10 @@
 # O que este teste prova (o dispatcher REAL como processo real, numa cidade de rascunho com bd/gc falsos; sem Dolt/gc/launchd vivos):
 #   A. uma rodada de continuação (GATE_ADMIT_ROUND>0, sob o lock que o próprio processo detém) que recebe da rodada anterior a marca de
 #      "rodada leve" (a pré-admissão completa foi há 30 s, nenhum veredito novo, vaga de revisor sobrando) NÃO confere nenhuma das 4 runs
-#      em voo e NÃO roda o zelador de sessões (`gc session list`), mas chega a "Found 1 queued marker(s)" e usa o LIVE_REVIEWERS que veio.
-#   B. o controle: a MESMA rodada sem a marca (a rodada cheia de hoje) confere as 4 runs e roda o zelador — prova que a sonda enxerga
-#      o que a rodada leve pula.
+#      em voo e NÃO roda o zelador de sessões do Step 0a-2 (sobra 1 `gc session list`: a leitura do teto GLOBAL de sessões do headroom,
+#      que falha fechado e é mantida a cada admissão), mas chega a "Found 1 queued marker(s)" e usa o LIVE_REVIEWERS que veio.
+#   B. o controle: a MESMA rodada sem a marca (a rodada cheia de hoje) confere as 4 runs e roda o zelador (2 `gc session list`) — prova
+#      que a sonda enxerga o que a rodada leve pula.
 # O contrato de ambiente que a rodada anterior deixa (e que este teste fixa): GATE_LIGHT_ROUND=1, GATE_LIGHT_STREAK, GATE_LIGHT_FULL_AT
 # (epoch da última pré-admissão completa), GATE_LIGHT_LIVE_REVIEWERS, GATE_LIGHT_EVENTS_OFF (byte do log de eventos até onde já se olhou).
 #
@@ -105,7 +106,7 @@ echo "── A. rodada de continuação COM a marca de rodada leve: nada a refaz
 cont_sweep GATE_LIGHT_ROUND=1 GATE_LIGHT_STREAK=1 GATE_LIGHT_FULL_AT="$((NOW - 30))" GATE_LIGHT_LIVE_REVIEWERS=4 GATE_LIGHT_EVENTS_OFF=0; _rc=$?
 eq "A: a rodada termina normalmente" "$_rc" "0"
 eq "A: NENHUMA das 4 runs em voo foi conferida (a pré-admissão completa foi há 30 s, nenhum veredito novo)" "$(reached)" ""
-eq "A: o zelador de sessões (gc session list) não rodou" "$(session_list_calls)" "0"
+eq "A: o zelador de sessões não rodou: sobra só a leitura do teto global do headroom (1 gc session list; a cheia faz 2)" "$(session_list_calls)" "1"
 case "$(cat "$LOG2")" in *"Found 1 queued marker(s)"*) ok "A: chega a 'Found 1 queued marker(s)' (a admissão acontece)" ;; *) bad "A: nunca chegou a 'Found 1 queued marker(s)': $(tail -n 5 "$LOG2" | cut -c1-160 | tr '\n' '|')" ;; esac
 case "$(cat "$LOG2")" in *"LIVE_REVIEWERS=4"*"(ga-kzulj9w.3)"*) ok "A: o log diz que a rodada é leve e qual LIVE_REVIEWERS veio da rodada anterior" ;; *) bad "A: nenhuma linha 'LIVE_REVIEWERS=4 … (ga-kzulj9w.3)' no log: $(grep -ci 'light\|leve' "$LOG2") linha(s) com light/leve" ;; esac
 
@@ -113,7 +114,7 @@ echo "── B. controle: a MESMA rodada sem a marca (a rodada cheia de hoje) co
 cont_sweep; _rc=$?
 eq "B: a rodada termina normalmente" "$_rc" "0"
 eq "B: as 4 runs em voo são conferidas" "$(reached)" "r1 r2 r3 r4"
-[ "$(session_list_calls)" -ge 1 ] 2>/dev/null && ok "B: o zelador de sessões roda (a sonda enxerga o que a rodada leve pula)" || bad "B: nenhum gc session list na rodada cheia — a sonda do teste não enxerga o zelador; chamadas gc: $(grep '^gc ' "$CALLS" | sort | uniq -c | tr '\n' '|')"
+eq "B: o zelador roda (2 gc session list: zelador + teto global do headroom — a sonda enxerga o que a rodada leve pula)" "$(session_list_calls)" "2"
 
 echo
 echo "gate-kzulj9w3-light-round-repro: PASS=$PASS FAIL=$FAIL"
