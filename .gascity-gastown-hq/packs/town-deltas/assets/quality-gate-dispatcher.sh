@@ -15904,7 +15904,20 @@ fi
 # `combined` sweep) reconciles nothing: that sweep does its own. The EXIT trap releases the finalizer lock.
 if [ "$GATE_ROLE_EFF" = "finalize" ]; then
   if [ "${GATE_FIN_STOPPED:-0}" != "1" ]; then gate_fin_reconcile_mains || true; fi
-  log "=== Finalizer pass done: ${PHASE_C_COUNT:-0} run(s) were in flight$([ "${GATE_FIN_STOPPED:-0}" != "1" ] || echo ", the pass was stopped early") (ga-kzulj9w.5) ==="
+  # ga-kzulj9w.5 (gate-fix 1): the finalizer's ONLY job is the read of the in-flight runs, so a pass that could not make it must not look like a pass that found
+  # nothing — both used to log "0 run(s) were in flight" and touch the heartbeat. vazio (the list was read and is []) → "0 run(s) were in flight"; falhou/ilegível
+  # (PC_LIST_READ != 1: bd or the shim exited != 0, junk, an error object) → a WARN and "list unreadable" in the done line, never a count. The pass still exits 0
+  # (nothing was finalized, nothing was broken: the next pass reads again); the WARN is what an operator greps for.
+  if [ "${GATE_PHASE_C_ENABLED:-1}" != "1" ]; then
+    # Phase C switched off by hand in the finalizer's env (GATE_PHASE_C_ENABLED=0): it did not look at all — not "unreadable", and not "0 in flight".
+    warn "Finalizer pass: GATE_PHASE_C_ENABLED=${GATE_PHASE_C_ENABLED:-} — Phase C is off for this job, so no in-flight run was looked at and nothing was finalized (ga-kzulj9w.5)."
+    log "=== Finalizer pass done: Phase C is off — no run was looked at, nothing was finalized (ga-kzulj9w.5) ==="
+  elif [ "${PC_LIST_READ:-0}" != "1" ]; then
+    warn "Finalizer pass: the list of in-flight gate-runs (type:quality-gate-run, gate-status:running) could not be read — in-flight run list unreadable, nothing was finalized this pass; the next pass reads again (root-class:error-vs-empty, ga-kzulj9w.5)."
+    log "=== Finalizer pass done: in-flight run list unreadable — nothing was finalized$([ "${GATE_FIN_STOPPED:-0}" != "1" ] || echo ", the pass was stopped early") (ga-kzulj9w.5) ==="
+  else
+    log "=== Finalizer pass done: ${PHASE_C_COUNT:-0} run(s) were in flight$([ "${GATE_FIN_STOPPED:-0}" != "1" ] || echo ", the pass was stopped early") (ga-kzulj9w.5) ==="
+  fi
   exit 0
 fi
 
@@ -15923,6 +15936,9 @@ if [ "${GATE_LIGHT_OK:-0}" = "1" ]; then
   LIVE_REVIEWERS="$GATE_LIGHT_LIVE_REVIEWERS"
   log "Light round ${GATE_ADMIT_ROUND}: Phase C and the Step 0a janitors are skipped — the last full pre-admission began $(( $(date +%s) - GATE_LIGHT_FULL_AT ))s ago, no verdict closed since, light round ${GATE_LIGHT_STREAK}/${GATE_LIGHT_MAX_STREAK}; LIVE_REVIEWERS=${LIVE_REVIEWERS} is the round before's reading plus its own spawn, not a fresh count (ga-kzulj9w.3)."
 else
+# ga-kzulj9w.5 (gate-fix 1): did EVERY janitor read of this full round answer? Each janitor that skips on an unreadable read sets this to 0 (next to its
+# own warn); the admit role's stamp wants it at 1, because that stamp is the only proof it has (Phase C is the finalizer's).
+GATE_JANITORS_READ_OK=1
 # ── Step 0a: TTL recovery — re-queue zombie dispatching markers ───────────────
 # If a marker has been in gate-status:dispatching for > DISPATCHING_TTL_MINUTES,
 # the dispatcher process was killed mid-run (after claiming but before completing).
@@ -15972,7 +15988,7 @@ if ! LIVE_RUN_MARKER_IDS_JSON=$(bash "$GC_CITY/scripts/bd-list-cached.sh" -C "$G
   -l gate-status:running \
   2>/dev/null) || ! jq -e 'type == "array"' <<<"$LIVE_RUN_MARKER_IDS_JSON" >/dev/null 2>&1; then
   LIVE_RUN_MARKER_IDS_JSON="[]"
-  LIVE_RUN_READ_OK=0
+  LIVE_RUN_READ_OK=0; GATE_JANITORS_READ_OK=0
   warn "TTL recovery SKIPPED this sweep: the live gate-run list (type:quality-gate-run, gate-status:running) could not be read — an unreadable list is not \"no live run\": a marker whose Phase B is still running must not be re-queued as a zombie (root-class:error-vs-empty, ga-g8dmmyf)."
 fi
 
@@ -15986,7 +16002,7 @@ if ! DISPATCHING_JSON=$(bash "$GC_CITY/scripts/bd-list-cached.sh" -C "$GC_CITY" 
   -l type:quality-gate-marker \
   -l gate-status:dispatching \
   2>/dev/null) || ! jq -e 'type == "array"' <<<"$DISPATCHING_JSON" >/dev/null 2>&1; then
-  DISPATCHING_JSON="[]"
+  DISPATCHING_JSON="[]"; GATE_JANITORS_READ_OK=0
   warn "TTL recovery SKIPPED this sweep: the dispatching-marker list (type:quality-gate-marker, gate-status:dispatching) could not be read — an unreadable list is not \"nothing is dispatching\" (root-class:error-vs-empty, ga-g8dmmyf)."
 fi
 DISPATCHING_COUNT=$(printf '%s\n' "$DISPATCHING_JSON" | jq 'length' 2>/dev/null || echo "0")
@@ -16108,6 +16124,7 @@ reviewer_session_should_reap() {
 # SELFTEST-EXTRACT reviewer-janitor-0a2: BEGIN
 REVIEWER_SESSIONS_RAW=$(gc_json_or_unknown gc --city "$GC_CITY" session list --json) || true
 if [ -z "$REVIEWER_SESSIONS_RAW" ]; then
+  GATE_JANITORS_READ_OK=0
   warn "  gc session list unreadable this sweep — skipping gate-reviewer orphan-reap (ga-zl277) and reading REVIEWER_SESSION_COUNT=0 for headroom this sweep only (ga-07509, self-heals next sweep)."
 fi
 REVIEWER_SESSIONS_JSON=$(echo "$REVIEWER_SESSIONS_RAW" \
@@ -16196,6 +16213,7 @@ if [ "$REVIEWER_SESSION_COUNT" -gt 0 ]; then
           REVIEWER_VB_READ=1
           REVIEWER_VB_JSON=$(reviewer_verdict_beads_recent) || REVIEWER_VB_JSON=""
           if [ -z "$REVIEWER_VB_JSON" ]; then
+            GATE_JANITORS_READ_OK=0
             warn "  verdict beads unreadable this sweep — no artifact-based finished-reviewer exclusion (peek path only; ga-rze6ge, self-heals next sweep)."
           fi
         fi
@@ -16411,6 +16429,7 @@ if [ "$NEEDS_REBASE_COUNT" -gt 0 ]; then
       case "$NR_BD_STATUS" in
         closed) : ;;  # already terminal — the common case: the work shipped some other way.
         __UNKNOWN__)
+          GATE_JANITORS_READ_OK=0
           log "  Step 0a-4: source bead $BEAD_ID status unreadable this sweep — leaving it untouched (marker already reaped; will retry bead cleanup next sweep if still open)."
           ;;
         *)
@@ -16493,8 +16512,13 @@ if [ "${GATE_LIGHT_OK:-0}" != "1" ]; then
   _gl_full=$(gate_light_full_complete "${GATE_PHASE_C_ENABLED:-1}" "${PC_LIST_READ:-0}" "${PHASE_C_COUNT:-}" "${PC_RUNS_READ_N:-}" "${PC_DEFERRED_IDS:-}" 2>/dev/null) \
     || _gl_full="no the stamp decision could not be computed"
   # ga-kzulj9w.5: the admit role never runs Phase C, so "it looked at every run" is not its proof to give — the finalizer job owns that. What the stamp then
-  # vouches for is the janitors it just ran (Step 0a), which is all a light round skips here.
-  if [ "$GATE_ROLE_EFF" = "admit" ]; then _gl_full="yes"; fi
+  # vouches for is the janitors it just ran (Step 0a), which is all a light round skips here — and only if every one of their reads answered
+  # (GATE_JANITORS_READ_OK, cleared next to each janitor's own "unreadable" line). vazio (no janitor had anything to do, every read answered) → yes;
+  # falhou/ilegível (a janitor skipped on a read that did not answer, or the flag is not a 1) → no stamp, said in the log: the next round is full too.
+  if [ "$GATE_ROLE_EFF" = "admit" ]; then
+    if [ "${GATE_JANITORS_READ_OK:-0}" = "1" ]; then _gl_full="yes"
+    else _gl_full="no a Step 0a janitor skipped on a read that could not be read (its own warn line is above), so the janitors did not run in full"; fi
+  fi
   if [ "${_gl_full%% *}" = "yes" ]; then
     GATE_LIGHT_FULL_AT="${PC_LOOK_T0:-}"
     if [ "$GATE_ROLE_EFF" = "admit" ]; then
