@@ -2814,6 +2814,9 @@ gate_continue_or_exit() {
     # `exec bash "$0" "$@"` would re-exec the daemon as `bash <script> live-sibling`,
     # mutating its argv (visible to ps/pgrep -f matchers) and propagating that
     # bogus arg through every later round. The script takes no arguments.
+    # ga-kzulj9w.3: this round admitted nothing, so no light-round mark (what the round before it left, or this one proved) is carried on:
+    # the next round is full, as it always was after a skip.
+    export GATE_LIGHT_ROUND=0
     exec bash "$0"
   fi
   log "Skip-ineligible ($_why): round budget exhausted (${GATE_ADMIT_ROUND}/${GATE_MAX_ROUNDS_PER_SWEEP}) — ending sweep; the next launchd fire continues (ga-991au)."
@@ -3150,6 +3153,124 @@ gate_phase_c_last_full_write() {
   rm -f "$_tmp" 2>/dev/null || true
   warn "Phase C: could not record the time of this full Phase C in $_f — admit-first ends sooner, never later (ga-kzulj9w)." >&2
   return 0
+}
+
+# ── ga-kzulj9w.3: the burst's continuation rounds do not redo what the round before them just did ──────────────────────────────────
+# MEASURED 08/12 00:16-02:53 on the live log (~9 admissions/h, queue 10-20, 3-5 live reviewers of a ceiling of 8): a round took 330-550 s,
+# and ~155-185 s of it came BEFORE "Found N queued marker(s)" — a Phase C conference per in-flight run (10-20 s each, usually ending in "still
+# in flight") plus the Step 0a janitors (zombie markers, `gc session list`, container-rig mains, stale needs-rebase markers). A continuation
+# round is `exec bash "$0"` seconds after the round before it did all of that, so nearly all of it states "nothing changed". The admit-first of
+# ga-kzulj9w.1 did not cut it (it asks for a FULL Phase C within 300 s, and a round lasts longer: 31 of its 37 refusals said exactly that).
+# A LIGHT round skips Phase C and Step 0a. It exists only when ALL of this holds, said by the round that ends and re-proved by the one that starts:
+#   · the lock is the same one (the continuation guard that was always there), and this is not a Phase-C-only child;
+#   · the last FULL pre-admission of this sweep ended at most GATE_LIGHT_MAX_AGE_SECS ago, and it reached EVERY in-flight run (a Phase C that
+#     left runs for the next round writes no time: the next round is full, so the rotation is never starved);
+#   · the event log was READ and no verdict closed that nobody collected (a verdict that closed is a finalize waiting: the next round is FULL and
+#     its Phase C — which puts the ready runs first — takes it, as before; an unreadable log is "cannot know" = full);
+#   · fewer than GATE_LIGHT_MAX_STREAK light rounds in a row (a full round, with the janitors, is always due again).
+# What the light round still does: the queue read, the headroom probe (a fresh Dolt/load reading on EVERY admission), the claim, the review,
+# the spawn. Its LIVE_REVIEWERS is the previous round's reading PLUS the reviewers that round spawned, never a fresh `gc session list`: a
+# finished reviewer is not subtracted, so the count can only be HIGHER than the truth — the headroom decision is monotonic in it, and a higher
+# number only defers earlier (the same direction ga-309v3 chose on purpose).
+# GATE_LIGHT_ROUNDS=0 is the old behaviour (every round full).
+GATE_LIGHT_ROUNDS="${GATE_LIGHT_ROUNDS:-1}"
+case "$GATE_LIGHT_ROUNDS" in 0|1) ;; *) GATE_LIGHT_ROUNDS=1 ;; esac       # a typo is the default (on), not an invented third state
+GATE_LIGHT_MAX_STREAK="${GATE_LIGHT_MAX_STREAK:-3}"
+case "$GATE_LIGHT_MAX_STREAK" in ''|*[!0-9]*) GATE_LIGHT_MAX_STREAK=3 ;; esac
+GATE_LIGHT_MAX_STREAK=$(printf '%s' "$GATE_LIGHT_MAX_STREAK" | sed 's/^0*\([0-9]\)/\1/')
+GATE_LIGHT_MAX_AGE_SECS="${GATE_LIGHT_MAX_AGE_SECS:-600}"
+case "$GATE_LIGHT_MAX_AGE_SECS" in ''|*[!0-9]*) GATE_LIGHT_MAX_AGE_SECS=600 ;; esac
+GATE_LIGHT_MAX_AGE_SECS=$(printf '%s' "$GATE_LIGHT_MAX_AGE_SECS" | sed 's/^0*\([0-9]\)/\1/')
+GATE_LIGHT_OK=0              # 1 only in a continuation round that PROVED the marks the round before it left (set where the lock is verified)
+GATE_LIGHT_FULL_AT="${GATE_LIGHT_FULL_AT:-}"   # epoch of the last full pre-admission of this sweep ("" = none, or it left runs unchecked); carried through the exec, trusted only where GATE_LIGHT_OK is proved
+GATE_LIGHT_HINT="blind"
+
+# Pure; no I/O. Echoes "yes <why>" or "no <why>"; rc 0 always (the caller reads the word, never the rc).
+#   $1 GATE_LIGHT_ROUNDS   $2 light rounds in a row BEFORE the round being decided   $3 GATE_LIGHT_MAX_STREAK
+#   $4 epoch of the last full pre-admission ("" = none)   $5 now   $6 GATE_LIGHT_MAX_AGE_SECS
+#   $7 the verdict hint: "none" (the event log was read, nothing closed that nobody collected) | "pending" | anything else = cannot know
+#   $8 live reviewers (the reading that is carried)   $9 reviewers per run
+# vazio ("" = no full pre-admission on record, an empty hint, a missing reading) → "no": the full round, which is today's behaviour;
+# falhou/ilegível (a number that is not one, a time in the future or older than the limit, a hint that is not "none") → "no" too, never a guess.
+# SELFTEST-EXTRACT gate-light-round-decision-fn: BEGIN
+gate_light_round_decision() {
+  local _on="${1:-}" _streak="${2:-}" _max="${3:-}" _full="${4:-}" _now="${5:-}" _age="${6:-}" _hint="${7:-}" _live="${8:-}" _per="${9:-}" _v
+  [ "$_on" = "1" ] || { echo "no GATE_LIGHT_ROUNDS is off"; return 0; }
+  for _v in "$_streak" "$_max" "$_age" "$_live" "$_per" "$_now"; do
+    case "$_v" in ''|*[!0-9]*) echo "no a reading is missing or not a number (streak/max/age/live/per-run/now)"; return 0 ;; esac
+  done
+  case "$_full" in ''|*[!0-9]*) echo "no no full pre-admission is on record for this sweep (the last one left runs unchecked, or Phase C is off)"; return 0 ;; esac
+  _streak=$((10#$_streak)); _max=$((10#$_max)); _age=$((10#$_age)); _live=$((10#$_live)); _per=$((10#$_per)); _now=$((10#$_now)); _full=$((10#$_full))
+  if [ "$_per" -lt 1 ]; then echo "no reviewers per run is 0"; return 0; fi
+  if [ "$_streak" -ge "$_max" ]; then echo "no ${_streak} light round(s) in a row (limit ${_max}) — a full round is due"; return 0; fi
+  if [ "$_now" -lt "$_full" ] || [ $(( _now - _full )) -ge "$_age" ]; then
+    echo "no the last full pre-admission is $(( _now - _full ))s old (limit ${_age}s)"; return 0
+  fi
+  case "$_hint" in
+    none) ;;
+    pending) echo "no a verdict closed since the last full Phase C — its finalize goes first (a full round)"; return 0 ;;
+    *) echo "no the event log could not be read, so a closed verdict cannot be ruled out"; return 0 ;;
+  esac
+  echo "yes light round $((_streak + 1))/${_max}: the last full pre-admission ended $(( _now - _full ))s ago (limit ${_age}s), no verdict closed since, live reviewers carried ${_live} + ${_per}"
+  return 0
+}
+# SELFTEST-EXTRACT gate-light-round-decision-fn: END
+
+# Reads the event log (main shell ONLY: it advances GATE_MIDSWEEP_OFF) and leaves GATE_LIGHT_HINT = none | pending | blind.
+# "pending" = a verdict bead of a run that nobody finalized or admitted this round closed since the offset (or an earlier look left it pending).
+# vazio (nothing appended, nothing pending) → "none"; falhou/ilegível (mid-sweep off, no offset, the log could not be sized or read, a gap too
+# big to be a sweep) → "blind", which the decision turns into the full round.
+gate_light_round_hint() {
+  local _cand _id _skip
+  GATE_LIGHT_HINT="blind"
+  [ "${GATE_MIDSWEEP_ENABLED:-1}" = "1" ] || return 0
+  [ -n "${GATE_MIDSWEEP_OFF:-}" ] || return 0
+  gate_midsweep_new_runs
+  [ "${GATE_MIDSWEEP_BLIND_LOGGED:-0}" != "1" ] || return 0
+  _cand="${GATE_MIDSWEEP_PENDING:-} ${GATE_MIDSWEEP_NEW:-}"
+  _skip=" ${GATE_ADMITTING_RUN:-} ${GATE_MIDSWEEP_DONE:-} "
+  for _id in $_cand; do
+    case "$_skip" in *" $_id "*) ;; *) GATE_LIGHT_HINT="pending"; return 0 ;; esac
+  done
+  GATE_LIGHT_HINT="none"
+  return 0
+}
+
+# The round that ends decides about the next one (called right before the burst's `exec`, in the main shell). A "yes" leaves the marks the
+# next process re-proves; anything else clears them, so a stale mark can never outlive the round that wrote it.
+gate_light_round_prepare() {
+  local _dec _streak="${GATE_LIGHT_STREAK:-0}"
+  case "$_streak" in ''|*[!0-9]*) _streak=0 ;; esac
+  [ "${GATE_LIGHT_OK:-0}" = "1" ] || _streak=0          # a full round starts the count again
+  gate_light_round_hint
+  _dec=$(gate_light_round_decision "${GATE_LIGHT_ROUNDS:-1}" "$_streak" "${GATE_LIGHT_MAX_STREAK:-3}" "${GATE_LIGHT_FULL_AT:-}" "$(date +%s)" \
+           "${GATE_LIGHT_MAX_AGE_SECS:-600}" "${GATE_LIGHT_HINT:-blind}" "${LIVE_REVIEWERS:-}" "${GATE_REVIEWERS_PER_RUN:-}" 2>/dev/null) \
+    || _dec="no the light-round decision could not be computed"
+  if [ "${_dec%% *}" = "yes" ]; then
+    export GATE_LIGHT_ROUND=1
+    export GATE_LIGHT_STREAK="$((_streak + 1))"
+    export GATE_LIGHT_FULL_AT
+    export GATE_LIGHT_LIVE_REVIEWERS="$(( 10#$LIVE_REVIEWERS + 10#$GATE_REVIEWERS_PER_RUN ))"   # both are numbers here: the decision said yes only for numbers
+    export GATE_LIGHT_EVENTS_OFF="${GATE_MIDSWEEP_OFF:-}"
+    log "Multi-admit: the next round is LIGHT — ${_dec#yes } (ga-kzulj9w.3)."
+  else
+    export GATE_LIGHT_ROUND=0
+    export GATE_LIGHT_STREAK=0
+    unset GATE_LIGHT_LIVE_REVIEWERS GATE_LIGHT_EVENTS_OFF
+    export GATE_LIGHT_FULL_AT
+    log "Multi-admit: the next round is FULL — ${_dec#no } (ga-kzulj9w.3)."
+  fi
+  return 0
+}
+
+# Pure-ish. The byte of the event log the PREVIOUS round had read up to, when the light round can use it: a number not beyond the log's current
+# size. vazio / falhou (absent, not a number, beyond the size = the log was rotated) → "" and the round's own arming (the current size) stands.
+gate_light_events_off_carried() {
+  local _o="${GATE_LIGHT_EVENTS_OFF:-}" _s="${1:-}"
+  case "$_o" in ''|*[!0-9]*) return 0 ;; esac
+  case "$_s" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$((10#$_o))" -le "$((10#$_s))" ] || return 0
+  printf '%s' "$((10#$_o))"
 }
 
 # Pure. $1 = JSON array of running gate-runs, $2 = ids the previous round left unchecked (blank-separated). Prints the array with
@@ -14553,6 +14674,22 @@ if [ "$GATE_LOCK_ENABLED" = "1" ]; then
     _gate_lock_write_hb
     trap '_release_gate_lock' EXIT
     log "Multi-admit round ${GATE_ADMIT_ROUND}/${GATE_MAX_ADMITS_PER_SWEEP} — continuing under the round-0 lock, ownership verified (ga-309v3)."
+    # ga-kzulj9w.3: the marks of a light round (GATE_LIGHT_*) are trusted ONLY here — after the guard above proved this process is the lock
+    # holder's own (heartbeat token, pid half == $$) — and only after the same decision is re-run on them with what this process can see:
+    # a number that is not one, a mark older than the limit or a streak past the cap runs the FULL round, never a guess. The streak in the
+    # environment counts THIS round, the decision wants the rounds before it. (GATE_LIGHT_OK is plain-assigned above: never read from outside.)
+    if [ "${GATE_LIGHT_ROUND:-0}" = "1" ]; then
+      _gl_prev="${GATE_LIGHT_STREAK:-}"
+      case "$_gl_prev" in ''|*[!0-9]*|0) _gl_prev="" ;; *) _gl_prev=$((10#$_gl_prev - 1)) ;; esac
+      _gl_dec=$(gate_light_round_decision "${GATE_LIGHT_ROUNDS:-1}" "$_gl_prev" "${GATE_LIGHT_MAX_STREAK:-3}" "${GATE_LIGHT_FULL_AT:-}" "$(date +%s)" \
+                  "${GATE_LIGHT_MAX_AGE_SECS:-600}" none "${GATE_LIGHT_LIVE_REVIEWERS:-}" "${GATE_REVIEWERS_PER_RUN:-}" 2>/dev/null) \
+        || _gl_dec="no the light-round decision could not be computed"
+      if [ "${_gl_dec%% *}" = "yes" ]; then
+        GATE_LIGHT_OK=1
+      else
+        log "Light round refused — ${_gl_dec#no }; running the FULL round (ga-kzulj9w.3)."
+      fi
+    fi
   elif _acquire_gate_lock; then
     trap '_release_gate_lock' EXIT
   else
@@ -14829,7 +14966,15 @@ EOF
 # that lands while Phase C itself runs is not missed (a child never arms: it
 # neither looks nor starts children). See gate_midsweep_collect.
 if [ "${GATE_PHASE_C_ONLY:-0}" != "1" ]; then gate_midsweep_arm; fi
-if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ]; then
+# ga-kzulj9w.3: a light round looks at the event log from where the round before stopped (not from the size it has now: a verdict that closed in
+# between must not be lost). vazio / falhou (no offset, not a number, beyond the size = the log was rotated) → the offset the arming just took.
+if [ "${GATE_LIGHT_OK:-0}" = "1" ] && [ -n "${GATE_MIDSWEEP_OFF:-}" ]; then
+  _gl_off=$(gate_light_events_off_carried "$({ wc -c < "$GATE_EVENTS_FILE"; } 2>/dev/null | tr -d ' ' || true)")
+  [ -z "$_gl_off" ] || GATE_MIDSWEEP_OFF="$_gl_off"
+fi
+# ga-kzulj9w.3: a light round (proved where the lock is verified) does not run Phase C: the full round before it reached every run and no
+# verdict has closed since.
+if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ] && [ "${GATE_LIGHT_OK:-0}" != "1" ]; then
   # ga-h199q: routed through the read-cache shim (see live_sibling_run_for_branch's
   # header comment — identical query, same-sweep dedup across 4 call sites).
   # ga-jnajhn: --limit 0 — Phase C finalizes/times out EVERY in-flight run; a
@@ -15441,6 +15586,13 @@ if [ "${GATE_PHASE_C_ONLY:-0}" = "1" ]; then
   exit 0
 fi
 
+# ── ga-kzulj9w.3: the janitors (Step 0a .. 0a-4) and the live-reviewer reading, FULL rounds only ──
+# A light round (see gate_light_round_decision) took its reviewer count from the round before; everything between here and the `fi` that
+# follows the LIVE_REVIEWERS reading below is the old code, unchanged, and still runs in every full round — the first of every sweep.
+if [ "${GATE_LIGHT_OK:-0}" = "1" ]; then
+  LIVE_REVIEWERS="$GATE_LIGHT_LIVE_REVIEWERS"
+  log "Light round ${GATE_ADMIT_ROUND}: Phase C and the Step 0a janitors are skipped — the last full pre-admission ended $(( $(date +%s) - GATE_LIGHT_FULL_AT ))s ago, no verdict closed since, light round ${GATE_LIGHT_STREAK}/${GATE_LIGHT_MAX_STREAK}; LIVE_REVIEWERS=${LIVE_REVIEWERS} is the round before's reading plus its own spawn, not a fresh count (ga-kzulj9w.3)."
+else
 # ── Step 0a: TTL recovery — re-queue zombie dispatching markers ───────────────
 # If a marker has been in gate-status:dispatching for > DISPATCHING_TTL_MINUTES,
 # the dispatcher process was killed mid-run (after claiming but before completing).
@@ -15994,6 +16146,20 @@ fi
 # catch when `gc session peek` hangs on them instead of answering "not found".
 # Like the other two it is set only inside the janitor's >0 branch (default 0).
 LIVE_REVIEWERS=$(headroom_live_reviewers "${REVIEWER_SESSION_COUNT:-0}" "${REAPED_REVIEWERS:-0}" "${DRAINED_REVIEWERS:-0}" "${FINISHED_REVIEWERS:-0}")
+fi   # ga-kzulj9w.3: end of the full-round-only block that opens before Step 0a
+
+# ga-kzulj9w.3: the time a LIGHT round may lean on. A full round that reached EVERY in-flight run stamps it; one that left runs for the next
+# round (PC_DEFERRED_IDS), or ran with Phase C off, stamps "" and the next round is full. A light round keeps the stamp it was given.
+# vazio (PC_DEFERRED_IDS unset: no run was in flight, nothing was deferred) → complete; falhou/ilegível (Phase C off) → "" = no stamp.
+if [ "${GATE_LIGHT_OK:-0}" != "1" ]; then
+  if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ] && [ -z "${PC_DEFERRED_IDS:-}" ]; then
+    GATE_LIGHT_FULL_AT="$(date +%s)"
+    [ "${GATE_LIGHT_ROUNDS:-1}" != "1" ] || log "Full pre-admission done: every in-flight run was reached, so the next round of this burst may be light for up to ${GATE_LIGHT_MAX_AGE_SECS}s (ga-kzulj9w.3)."
+  else
+    GATE_LIGHT_FULL_AT=""
+    [ "${GATE_LIGHT_ROUNDS:-1}" != "1" ] || log "Full pre-admission left run(s) for the next round (${PC_DEFERRED_IDS:-Phase C is off}) — the next round is full too (ga-kzulj9w.3)."
+  fi
+fi
 
 # ── ga-309v3/ga-pqbn0: burst-aware correction — RETIRED (superseded by ga-wcd86) ──
 # HISTORY: Step 0a-2's drained-exclusion used to call session_peek_reports_dead
@@ -21139,6 +21305,8 @@ else
     export GATE_ADMITS_DONE="$((GATE_ADMITS_DONE + 1))"
     export GATE_MAX_ADMITS_PER_SWEEP
     export GATE_MAX_ROUNDS_PER_SWEEP
+    # ga-kzulj9w.3: may the next round skip Phase C and the janitors? (reads the event log, so it runs in this shell, not in a subshell)
+    gate_light_round_prepare || true
     # No "$@" — the script takes no arguments, and forwarding a stale positional
     # would mutate the daemon's argv for every later round (ps / pgrep -f).
     exec bash "$0"
