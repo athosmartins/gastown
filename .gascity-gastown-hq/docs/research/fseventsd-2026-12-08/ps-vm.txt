@@ -1,0 +1,38 @@
+Tue Dec  8 19:47:40 -03 2026
+  PID     ELAPSED  %CPU    RSS      VSZ COMMAND
+  101 06-08:16:58 103.6 2050880 527708864 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                     7698.
+Pages active:                                 881784.
+Pages inactive:                               870954.
+Pages speculative:                              8638.
+Pages throttled:                                   0.
+Pages wired down:                             342558.
+Pages purgeable:                                 103.
+"Translation faults":                   184724876404.
+Pages copy-on-write:                     38972440232.
+Pages zero filled:                       37050749394.
+Pages reactivated:                         659568984.
+Pages purged:                               79908629.
+File-backed pages:                            563945.
+Anonymous pages:                             1197431.
+Pages stored in compressor:                  2510203.
+Pages occupied by compressor:                2032850.
+Decompressions:                            265878207.
+Compressions:                              266962929.
+Pageins:                                  5162220833.
+Pageouts:                                      17809.
+Swapins:                                        2321.
+Swapouts:                                     279684.
+Pages tagged:                                 196862.
+Pages tagged resident:                        170526.
+Pages tagged compressed:                       26336.
+Pages tag-storage:                            131072.
+Pages tag-storage holding tags:                12059.
+Pages tag-storage free:                           41.
+Pages tag-storage non-tag pageable:           118915.
+Pages tag-storage non-tag wired:                   9.
+Bytes of compressed tags:                    4017152.
+Tagged compressions:                         4699608.
+Tagged decompressions:                       4513753.
+vm.swapusage: total = 5120.00M  used = 4346.06M  free = 773.94M  (encrypted)
