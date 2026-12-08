@@ -9,7 +9,9 @@
 	     "Admissão e finalização separadas". Carregado com o dispatcher ainda no papel combined, ele cede (não finaliza enquanto o lock da admissão está
 	     vivo e diz combined) — mas um lock vivo de uma varredura de ANTES desta mudança não diz papel nenhum, e só a ordem do runbook cobre esse caso.
 	     StartInterval 60: um lock vivo faz o disparo ceder em silêncio; acabada a passada, a próxima começa em até 60 s. Heartbeat próprio
-	     (.gc/logs/quality-gate-finalizer.heartbeat): o do dispatcher só anda com a admissão. -->
+	     (.gc/logs/quality-gate-finalizer.heartbeat): o do dispatcher só anda com a admissão.
+	     Fora de propósito: as variáveis de afinação da ADMISSÃO do plist do dispatcher (GATE_MAX_REVIEWERS, GATE_SESSION_LIST_TIMEOUT_SECS, GC_VARIABLE_SESSION_MAX). Quem as lê é a
+	     admissão (o teto global de sessões e a lista de sessões) e o orçamento admit-first de uma varredura `combined`, que o papel finalize desliga. Se a Phase C passar a ler alguma, ponha-a aqui. -->
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>BEADS_DOLT_AUTO_START</key>

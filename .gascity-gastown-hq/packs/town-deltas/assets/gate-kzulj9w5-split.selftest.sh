@@ -5,8 +5,10 @@
 #   1. as funções puras: gate_role_resolve, gate_finalize_may_run, gate_fin_young_run, gate_lock_live, gate_role_mark_read, gate_light_round_hint (admit);
 #   2. gate_fin_reconcile_mains: reconcilia só rig de contêiner; gc rig list ilegível não derruba a passada;
 #   3. o dispatcher REAL como processo real (cidade de rascunho, bd/gc falsos): o papel que a admissão grava no lock; o finalizador cede a um lock
-#      `combined` vivo e roda com o `admit`; para no meio da passada se um `combined` aparece; deixa a run jovem em paz; recusa-se sem lock; um
-#      segundo finalizador cede; heartbeat próprio; a varredura `combined` pula a Phase C com o finalizador vivo; papel desconhecido = combined;
+#      `combined` vivo e roda com o `admit`; ANTES de cada run reconfere se um `combined` apareceu (o reconciliar das main, no fim, não reconfere: janela
+#      de transição, passo idempotente); deixa a run jovem em paz (e avisa quando não lê a idade); recusa-se sem lock; um segundo finalizador cede;
+#      heartbeat próprio; a varredura `combined` pula a Phase C com o finalizador vivo; papel desconhecido = combined; o carimbo da rodada leve do
+#      `admit` só sai se TODO olhar dos zeladores do Step 0a respondeu (cada lista lida e cada registro examinado: um caso + um mutante por olhar);
 #   4. dentes: cada guarda tem um mutante que fica vermelho.
 # Exit 0 iff tudo vale. Test seam: QG_KZULJ9W5_DISPATCHER aponta o teste para outro arquivo do dispatcher.
 set -uo pipefail
@@ -60,6 +62,10 @@ eq "start not a number → ok" "$(yng abc 1100 300)" "ok"
 eq "start in the future → ok" "$(yng 2000 1100 300)" "ok"
 eq "grace 0 → ok (guard off)" "$(yng 1000 1100 0)" "ok"
 eq "grace empty → ok" "$(yng 1000 1100 '')" "ok"
+# gate-fix 2: an "ok" for a run whose age could not be read is no longer silent — its reason starts with "unreadable" so the caller can warn; the other "ok"s never do.
+unr() { gate_fin_young_run "$@" | awk '{print $2}'; }
+eq "age unreadable (start '' / abc / in the future / grace '') → the reason says 'unreadable'" "$(unr '' 1100 300)/$(unr abc 1100 300)/$(unr 2000 1100 300)/$(unr 1000 1100 '')" "unreadable:/unreadable:/unreadable:/unreadable:"
+eq "an old run and a guard that is off are NOT 'unreadable' (nothing to warn about)" "$(unr 1000 1300 300)/$(unr 1000 1100 0)" "old/the"
 eq "leading zeros are decimal, not octal (08 s of age)" "$(yng 0992 1000 0300)" "young"
 LK="$ROOT/lk"; GATE_LOCK_MAX_AGE=1800; live_pid
 eq "lock_live: no directory → free" "$(gate_lock_live "$LK/none" && echo live || echo free)" "free"
@@ -76,15 +82,19 @@ GATE_ROLE_EFF=combined; gate_light_round_hint; eq "light hint, combined role wit
 
 echo "── 2. gate_fin_reconcile_mains ──"
 CITY="$ROOT/rcity"; mkdir -p "$CITY/packs/town-deltas/assets" "$ROOT/rig1/.repo.git" "$ROOT/rig2"
-printf '#!/bin/bash\necho "in sync $2"\nexit 0\n' > "$CITY/packs/town-deltas/assets/main-checkout-sync.sh"
+printf '#!/bin/bash\n[ "$2" = needs-eyes ] && { echo "attention:main checkout has local edits"; exit 2; }\necho "in sync $2"\nexit 0\n' > "$CITY/packs/town-deltas/assets/main-checkout-sync.sh"
 GC_CITY="$CITY"; CALLS="$ROOT/rc.calls"; : > "$CALLS"
-reconcile_bare_main_to_origin() { echo "$1 $2" >> "$CALLS"; echo "ff:a->b"; }
+reconcile_bare_main_to_origin() { echo "$1 $2" >> "$CALLS"; if [ "$2" = needs-eyes ]; then echo "noop:in-sync"; else echo "ff:a->b"; fi; }
 RIGS='{"rigs":[{"name":"r1","path":"'"$ROOT"'/rig1","default_branch":"trunk"},{"name":"r2","path":"'"$ROOT"'/rig2"}]}'
 gc_json_or_unknown() { printf '%s' "$RIGS"; }
 OUT="$(gate_fin_reconcile_mains)"
 eq "only the container rig is reconciled, with its own default branch" "$(cat "$CALLS")" "$ROOT/rig1/.repo.git trunk"
 case "$OUT" in *"Main-checkout sync: rig r1: in sync trunk"*) ok "the checkout sync runs for it" ;; *) bad "no checkout sync line: $OUT" ;; esac
 : > "$CALLS"; RIGS='{"rigs":[]}'; gate_fin_reconcile_mains >/dev/null; eq "no rig → nothing reconciled" "$(wc -c < "$CALLS" | tr -d ' ')" "0"
+# gate-fix 2: an attention:* line of the checkout sync means "a human must look at this checkout": a WARN, as in the Step 0a-3 loop this pass replaced (the rest is a log line).
+mkdir -p "$ROOT/rig3/.repo.git"; RIGS='{"rigs":[{"name":"r3","path":"'"$ROOT"'/rig3","default_branch":"needs-eyes"}]}'
+case "$(gate_fin_reconcile_mains)" in *"WARN Main-checkout sync: rig r3: attention:main checkout has local edits"*) ok "an attention:* line of the checkout sync is a WARN" ;; *) bad "attention line was not a WARN: $(gate_fin_reconcile_mains)" ;; esac
+: > "$CALLS"
 gc_json_or_unknown() { return 1; }
 OUT="$(gate_fin_reconcile_mains)"; _rc=$?
 eq "gc rig list unreadable → rc 0, nothing reconciled" "$_rc:$(wc -c < "$CALLS" | tr -d ' ')" "0:0"
@@ -112,7 +122,26 @@ case "$*" in
       s="${s:+$s,}{\"id\":\"r$i\",\"title\":\"gate-run: br$i (b$i)\",\"description\":\"$d\"}"
     done
     echo "[$s]" ;;
-  *gate-status:dispatching*) [ -z "${FAKE_BD_FAIL_DISPATCHING:-}" ] || exit 1; echo "[]" ;;
+  *gate-status:dispatching*)
+    [ -z "${FAKE_BD_FAIL_DISPATCHING:-}" ] || exit 1
+    [ -z "${FAKE_BD_DISPATCHING_NOTIME:-}" ] || { echo '[{"id":"d1","labels":["type:quality-gate-marker","gate-status:dispatching"],"description":"source_bead: b8\nbranch: br8\nrig: norig"}]'; exit 0; }   # gate-fix 2: no updated_at, no created_at
+    echo "[]" ;;
+  *gate-status:needs-rebase*)       # gate-fix 2: the Step 0a-4 read of the parked markers
+    [ -z "${FAKE_BD_FAIL_NEEDS_REBASE:-}" ] || exit 1                                 # …FAILS (rc 1, nothing printed)
+    case "${FAKE_BD_NEEDS_REBASE_JUNK:-}" in                                          # …or exits 0 and answers something that is not a JSON array:
+      '') ;;
+      text)   echo 'Error: the database is down'; exit 0 ;;                           #    plain text
+      silent) exit 0 ;;                                                               #    nothing at all
+      *)      echo '{"error":"boom"}'; exit 0 ;;                                      #    an error object
+    esac
+    case "${FAKE_BD_NEEDS_REBASE_MARKER:-}" in
+      '')       echo "[]" ;;                                                                                    # nothing parked
+      nobranch) echo '[{"id":"nr1","description":"source_bead: b7\nauthor: x\nrig: norig"}]' ;;                 # parked, the record has no branch: line
+      nodesc)   echo '[{"id":"nr1"}]' ;;                                                                        # …no description at all
+      noid)     echo '[{"description":"source_bead: b7\nbranch: br7\nrig: norig"}]' ;;                          # …no id
+      *)        echo '[{"id":"nr1","description":"source_bead: b7\nbranch: br7\nauthor: x\nrig: norig"}]' ;;   # parked and whole, rig norig (not in the rig list)
+    esac ;;
+  *type:quality-gate-verdict*) [ -z "${FAKE_BD_FAIL_VERDICTS:-}" ] || exit 1; echo "[]" ;;                       # gate-fix 2: the Step 0a-2 artifact check's bulk read
   *gate-status:queued*) echo '[{"id":"m9","title":"gate-marker: br9 (b9)","labels":["type:quality-gate-marker","gate-status:queued"],"description":"source_bead: b9\nbranch: br9\nauthor: x\nrig: norig","created_at":"2026-10-29T00:00:00Z","priority":2,"metadata":{}}]' ;;
   *"--json"*) echo "[]" ;;
 esac
@@ -124,7 +153,7 @@ case "$*" in
   *"rig list"*)
     if [ -n "${FLIP_DIR:-}" ] && [ ! -e "$FLIP_DIR.done" ]; then mkdir -p "$FLIP_DIR"; echo "$FLIP_PID:flip" > "$FLIP_DIR/heartbeat"; echo combined > "$FLIP_DIR/role"; : > "$FLIP_DIR.done"; fi
     echo '{"rigs":[]}' ;;
-  *"session list"*) [ -z "${FAKE_GC_SESSION_FAIL:-}" ] || exit 1; [ -z "${ROLE_SNAP:-}" ] || cp "$ADM_LOCK/role" "$ROLE_SNAP" 2>/dev/null; echo '[]' ;;
+  *"session list"*) [ -z "${FAKE_GC_SESSION_FAIL:-}" ] || exit 1; [ -z "${ROLE_SNAP:-}" ] || cp "$ADM_LOCK/role" "$ROLE_SNAP" 2>/dev/null; [ -z "${FAKE_GC_SESSIONS:-}" ] || { echo "$FAKE_GC_SESSIONS"; exit 0; }; echo '[]' ;;
 esac
 exit 0
 FAKEGC
@@ -193,6 +222,45 @@ eq "admit sweep, TTL janitor's dispatching-marker read fails: the stamp is withh
 clean; sweep GATE_ROLE=admit FAKE_BD_FAIL_RUNNING=1
 eq "admit sweep, TTL janitor's live-run read fails: the stamp is withheld" "$(saw 'Full pre-admission done (admit role')/$(saw 'Full pre-admission NOT stamped')" "0/1"
 
+# gate-fix 2 (ga-csctyww): the stamp vouches for the janitors only if EVERY look of theirs answered — the list of parked needs-rebase markers and each parked record included —
+# and each look says so with ITS OWN WARN (the cases assert the label too: the second layer — an unusable record — would otherwise hide a first layer that is gone).
+stamped() { echo "$(saw 'Full pre-admission done (admit role')/$(saw 'Full pre-admission NOT stamped')"; }
+NRW='WARN.*Step 0a-4.*parked needs-rebase markers.*could not be read'
+clean; sweep GATE_ROLE=admit FAKE_BD_FAIL_NEEDS_REBASE=1
+eq "admit sweep, Step 0a-4's read of the parked markers FAILS: the stamp is withheld and the WARN says the list was not read" "$(stamped)/$(saw "$NRW")" "0/1/1"
+for _j in 1 text silent; do
+  clean; sweep GATE_ROLE=admit FAKE_BD_NEEDS_REBASE_JUNK=$_j
+  eq "…it exits 0 with junk (variant '$_j': an error object / plain text / nothing at all): the same" "$(stamped)/$(saw "$NRW")" "0/1/1"
+done
+clean; sweep GATE_ROLE=admit
+eq "…it answers [] (nothing parked): the stamp IS given and Step 0a-4 does not warn (an empty list is an answer)" "$(stamped)/$(saw 'WARN.*Step 0a-4')" "1/0/0"
+clean; sweep GATE_ROLE=admit FAKE_BD_NEEDS_REBASE_MARKER=whole
+eq "admit sweep, a parked marker whose rig cannot be resolved: the stamp is withheld and a WARN names the marker" "$(stamped)/$(saw 'WARN.*Step 0a-4: cannot resolve rig context for marker nr1')" "0/1/1"
+for _m in nobranch nodesc noid; do
+  clean; sweep GATE_ROLE=admit FAKE_BD_NEEDS_REBASE_MARKER=$_m
+  eq "admit sweep, a parked record with the '$_m' defect: the stamp is withheld and a WARN says it could not be examined" "$(stamped)/$(saw 'WARN.*Step 0a-4: .*could not be examined')" "0/1/1"
+done
+clean; sweep GATE_ROLE=admit FAKE_BD_DISPATCHING_NOTIME=1
+eq "admit sweep, a dispatching marker with no timestamp: the stamp is withheld and a WARN says it could not be aged" "$(stamped)/$(saw 'WARN.*Step 0a: .*could not be aged')" "0/1/1"
+SESS='{"sessions":[{"id":"s1","template":"gate-reviewer","state":"asleep","attached":false,"session_name":"gate-reviewer-adhoc-x1","created_at":"'"$(date -u -v-5M +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '-5 minutes' +%Y-%m-%dT%H:%M:%SZ)"'"}]}'
+clean; sweep GATE_ROLE=admit FAKE_GC_SESSIONS="$SESS" FAKE_BD_FAIL_VERDICTS=1
+eq "admit sweep, a kept reviewer session and the verdict-bead read FAILS: the stamp is withheld and the WARN says so" "$(stamped)/$(saw 'WARN.*verdict beads unreadable')" "0/1/1"
+clean; sweep GATE_ROLE=admit FAKE_GC_SESSIONS="$SESS"
+eq "…the same session with the read answering []: the stamp is given (control: the case above is the read's doing)" "$(stamped)/$(saw 'WARN.*verdict beads unreadable')" "1/0/0"
+clean; sweep GATE_ROLE=admit FAKE_GC_SESSIONS='{"sessions":[{"id":"s2","template":"gate-reviewer","state":"creating"}]}'
+eq "admit sweep, a listed reviewer session that cannot be aged (no created_at): kept and counted, the stamp is NOT withheld — not an unreadable read, by decision" "$(stamped)" "1/0"
+# the source-bead read of Step 0a-4 only runs for a parked marker whose branch is already merged (a real git repo): the block is cut out and run with a failing / answering bd
+SRCBLK="$(sed -n '/SELFTEST-EXTRACT needs-rebase-reap-source-bead-fn: BEGIN/,/SELFTEST-EXTRACT needs-rebase-reap-source-bead-fn: END/p' "$DISPATCHER")"
+srcbead() { ( GATE_JANITORS_READ_OK=1; BEAD_ID=b1; BEAD_CITY="$ROOT"; case "${2:-fail}" in fail) bd() { return 1; } ;; *) bd() { echo '[{"status":"closed"}]'; } ;; esac; eval "${1:-$SRCBLK}"; echo "FLAG=$GATE_JANITORS_READ_OK" ); }
+OUT="$(srcbead '' fail)"
+eq "Step 0a-4, the source bead's status cannot be read: the flag is cleared and a WARN says it" "$(printf '%s\n' "$OUT" | grep -c '^FLAG=0')/$(printf '%s\n' "$OUT" | grep -c '^WARN .*source bead b1 status unreadable')" "1/1"
+eq "…the same block with the bead closed: the flag stays 1 (control)" "$(srcbead '' closed | grep -c '^FLAG=1')" "1"
+# the finalizer's young-run guard fails OPEN for a run whose started_at cannot be read — and says so
+clean; sweep GATE_ROLE=finalize FAKE_STARTED=garbage
+eq "finalizer, a run whose started_at cannot be read: finalized as always, and a WARN says its age was not read (once per run)" "$(reached)/$(saw 'WARN.*age of the run could not be read')" "r1 r2 r3 r4/4"
+clean; sweep GATE_ROLE=finalize
+eq "…runs with a readable age draw no such WARN" "$(saw 'age of the run could not be read')" "0"
+
 echo "── 4. mutants: each guard has teeth ──"
 # mut <old> <new>: stages a copy of the dispatcher where the ONE occurrence of <old> is replaced by <new> (a mutant that changes nothing is a test bug, said as FAIL).
 mut() {
@@ -214,6 +282,36 @@ mut '  admit)    GATE_PHASE_C_ENABLED=0 ;;' '  admit)    GATE_PHASE_C_ENABLED=1 
 mut '[ "$GATE_ROLE_EFF" != "finalize" ] || GATE_LOCK_DIR="$GATE_FIN_LOCK_DIR"' ':' && { clean; held "$ADM_LOCK" admit; sweep GATE_ROLE=finalize; eq "mutant: the finalizer shares the admission lock → it yields to a live admission (red)" "$(reached)" ""; }
 mut 'elif [ "${PC_LIST_READ:-0}" != "1" ]; then' 'elif false; then' && { clean; sweep GATE_ROLE=finalize FAKE_BD_FAIL_RUNNING=1; eq "mutant: the finalizer does not tell an unreadable list from an empty one → it claims '0 run(s)' (red)" "$(saw 'Finalizer pass done: 0 run(s)')" "1"; }
 mut 'if [ "${GATE_JANITORS_READ_OK:-0}" = "1" ]; then _gl_full="yes"' 'if true; then _gl_full="yes"' && { clean; sweep GATE_ROLE=admit FAKE_GC_SESSION_FAIL=1; eq "mutant: the admit stamp ignores the janitors' reads → it stamps over a skipped janitor (red)" "$(saw 'Full pre-admission done (admit role')" "1"; }
+# gate-fix 2: one mutant per look of the janitors — the three gate-fix 1 flagged with only the consumer's mutant, and the ones it missed or did not test
+mut 'LIVE_RUN_READ_OK=0; GATE_JANITORS_READ_OK=0' 'LIVE_RUN_READ_OK=0' && { clean; sweep GATE_ROLE=admit FAKE_BD_FAIL_RUNNING=1; eq "mutant: the live-run read failure does not clear the flag → stamped over a TTL recovery that did not run (red)" "$(stamped)" "1/0"; }
+mut 'DISPATCHING_JSON="[]"; GATE_JANITORS_READ_OK=0' 'DISPATCHING_JSON="[]"' && { clean; sweep GATE_ROLE=admit FAKE_BD_FAIL_DISPATCHING=1; eq "mutant: the dispatching-list failure does not clear the flag (red)" "$(stamped)" "1/0"; }
+mut 'if [ -z "$REVIEWER_SESSIONS_RAW" ]; then
+  GATE_JANITORS_READ_OK=0' 'if [ -z "$REVIEWER_SESSIONS_RAW" ]; then
+  :' && { clean; sweep GATE_ROLE=admit FAKE_GC_SESSION_FAIL=1; eq "mutant: the session-list failure does not clear the flag (red)" "$(stamped)" "1/0"; }
+mut 'if [ -z "$REVIEWER_VB_JSON" ]; then
+            GATE_JANITORS_READ_OK=0' 'if [ -z "$REVIEWER_VB_JSON" ]; then
+            :' && { clean; sweep GATE_ROLE=admit FAKE_GC_SESSIONS="$SESS" FAKE_BD_FAIL_VERDICTS=1; eq "mutant: the verdict-bead failure does not clear the flag (red)" "$(stamped)" "1/0"; }
+mut 'NEEDS_REBASE_JSON="[]"; GATE_JANITORS_READ_OK=0' 'NEEDS_REBASE_JSON="[]"' && { clean; sweep GATE_ROLE=admit FAKE_BD_FAIL_NEEDS_REBASE=1; eq "mutant: an unreadable parked-marker list does not clear the flag → the stamp is given over a janitor that did not look (red)" "$(stamped)" "1/0"; }
+mut "|| ! jq -e 'type == \"array\"' <<<\"\$NEEDS_REBASE_JSON\" >/dev/null 2>&1; then" '; then' && { clean; sweep GATE_ROLE=admit FAKE_BD_NEEDS_REBASE_JUNK=1; eq "mutant: the parked-marker list is not checked to be an array → an error object reads as a list, without its own WARN (red)" "$(saw "$NRW")" "0"; }
+mut 'if ! gate_resolve_rig_context; then
+      GATE_JANITORS_READ_OK=0' 'if ! gate_resolve_rig_context; then
+      :' && { clean; sweep GATE_ROLE=admit FAKE_BD_NEEDS_REBASE_MARKER=whole; eq "mutant: the rig-context failure does not clear the flag (red)" "$(stamped)" "1/0"; }
+mut 'if [ -z "$NR_MARKER_ID" ] || [ -z "$DESC" ]; then
+      GATE_JANITORS_READ_OK=0' 'if [ -z "$NR_MARKER_ID" ] || [ -z "$DESC" ]; then
+      :' && { clean; sweep GATE_ROLE=admit FAKE_BD_NEEDS_REBASE_MARKER=nodesc; eq "mutant: a parked record without id/description is skipped without clearing the flag (red)" "$(stamped)" "1/0"; }
+mut 'if [ -z "$NR_BRANCH" ]; then
+      GATE_JANITORS_READ_OK=0' 'if [ -z "$NR_BRANCH" ]; then
+      :' && { clean; sweep GATE_ROLE=admit FAKE_BD_NEEDS_REBASE_MARKER=nobranch; eq "mutant: a parked marker without a branch is skipped without clearing the flag (red)" "$(stamped)" "1/0"; }
+mut 'if [ -z "$D_UPDATED" ]; then
+      GATE_JANITORS_READ_OK=0' 'if [ -z "$D_UPDATED" ]; then
+      :' && { clean; sweep GATE_ROLE=admit FAKE_BD_DISPATCHING_NOTIME=1; eq "mutant: a dispatching marker with no timestamp is skipped without clearing the flag (red)" "$(stamped)" "1/0"; }
+mut '[ -z "$R_CREATED" ] && continue' '[ -z "$R_CREATED" ] && { GATE_JANITORS_READ_OK=0; continue; }' && { clean; sweep GATE_ROLE=admit FAKE_GC_SESSIONS='{"sessions":[{"id":"s2","template":"gate-reviewer","state":"creating"}]}'; eq "mutant: a session that cannot be aged withholds the stamp (the decision reversed) → the case that records it notices (red)" "$(stamped)" "0/1"; }
+mut '"ok unreadable"*) warn "Phase C: gate-run' '"ok never"*) warn "Phase C: gate-run' && { clean; sweep GATE_ROLE=finalize FAKE_STARTED=garbage; eq "mutant: the young-run guard fails open without a WARN again (red)" "$(saw 'WARN.*age of the run could not be read')" "0"; }
+blkmut() { # blkmut <marker> <old> <new> <label>: the block with ONE replacement must NOT leave the flag at 0 where the real block does
+  local _b; _b="$(sed -n "/SELFTEST-EXTRACT $1: BEGIN/,/SELFTEST-EXTRACT $1: END/p" "$DISPATCHER" | python3 -c 'import sys; s=sys.stdin.read(); assert s.count(sys.argv[1])==1; print(s.replace(sys.argv[1],sys.argv[2]),end="")' "$2" "$3")" || { bad "$4: mutant did not apply"; return; }
+  if [ "$(srcbead "$_b" fail | grep -c '^FLAG=0')" = "0" ]; then ok "$4 (the mutant leaves the flag at 1)"; else bad "$4: the mutant SURVIVED"; fi
+}
+blkmut needs-rebase-reap-source-bead-fn 'GATE_JANITORS_READ_OK=0' ':' "mutant: an unreadable source-bead status does not clear the flag (red)"
 cp "$ROOT/orig.sh" "$STAGED"
 # pure-function mutants: the same table against a copy of the function with one guard removed
 fnmut() { # fnmut <marker> <old> <new> <the answer of the REAL guard> <label> <function and arguments...>: the mutant must answer something else
@@ -225,6 +323,8 @@ fnmut() { # fnmut <marker> <old> <new> <the answer of the REAL guard> <label> <f
 }
 fnmut gate-finalize-may-run-fn '*)     echo "no the admission lock is held' '*)     echo "yes the admission lock is held' no "mutant: a combined lock no longer refuses the finalizer (red)" gate_finalize_may_run live combined
 fnmut gate-fin-young-run-fn '-lt "$_g" ]' '-le 0 ]' young "mutant: a run is never young (red)" gate_fin_young_run 1000 1100 300
+attn_word() { gc_json_or_unknown() { printf '%s' '{"rigs":[{"name":"r3","path":"'"$ROOT"'/rig3","default_branch":"needs-eyes"}]}'; }; gate_fin_reconcile_mains | grep -m1 attention | awk '{print $1}'; }
+fnmut gate-fin-reconcile-mains-fn 'attention:*) warn "Main-checkout sync: rig $_name: $_l" ;;' 'attention:*) log "Main-checkout sync: rig $_name: $_l" ;;' WARN "mutant: an attention:* line of the checkout sync is only logged (red)" attn_word
 
 echo
 echo "gate-kzulj9w5-split: PASS=$PASS FAIL=$FAIL"

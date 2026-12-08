@@ -3032,15 +3032,16 @@ gate_finalize_may_run() {
 # SELFTEST-EXTRACT gate-finalize-may-run-fn: END
 
 # Pure. $1 = epoch the run was created, $2 = now, $3 = GATE_FIN_YOUNG_RUN_SECS. Echoes "young <age>s" | "ok <why>"; rc 0.
-# vazio / falhou/ilegível (a start that is not a number, or in the future; a grace of 0 = off) → "ok": the run is looked at as it always was; the guard only
-# ever DEFERS a run it can prove is young, and a run whose age cannot be read is not held back forever for it.
+# vazio / falhou/ilegível (a start that is not a number, or in the future) → "ok unreadable: <why>": the run is looked at as it always was — the guard only ever DEFERS a run
+# it can prove is young, and a run whose age cannot be read is not held back forever for it — but the caller says so in a WARN (gate-fix 2: it used to be silent). A grace of
+# 0 = the guard is off → "ok the guard is off", no WARN: that is a setting, not a read that failed.
 # SELFTEST-EXTRACT gate-fin-young-run-fn: BEGIN
 gate_fin_young_run() {
   local _s="${1:-}" _n="${2:-}" _g="${3:-}" _a
-  for _a in "$_s" "$_n" "$_g"; do case "$_a" in ''|*[!0-9]*) echo "ok a time is missing or not a number"; return 0 ;; esac; done
+  for _a in "$_s" "$_n" "$_g"; do case "$_a" in ''|*[!0-9]*) echo "ok unreadable: a time is missing or not a number"; return 0 ;; esac; done
   _s=$((10#$_s)); _n=$((10#$_n)); _g=$((10#$_g))
   [ "$_g" -gt 0 ] || { echo "ok the guard is off"; return 0; }
-  [ "$_n" -ge "$_s" ] || { echo "ok the run starts in the future"; return 0; }
+  [ "$_n" -ge "$_s" ] || { echo "ok unreadable: the run starts in the future"; return 0; }
   if [ $((_n - _s)) -lt "$_g" ]; then echo "young $((_n - _s))s"; else echo "ok old enough"; fi
   return 0
 }
@@ -3050,8 +3051,9 @@ gate_fin_young_run() {
 # finalização move a MESMA ref ao fundir (a durable landing de do_merge_ff). No mesmo processo e sob um lock só elas nunca se cruzavam; em dois, uma admissão
 # com fetch velho poderia recuar a main que o merge acabou de avançar, e a run seria reprovada por failed_durable_not_ff. Aqui as duas são seriais.
 # vazio (nenhum rig com .repo.git) → nada a fazer; falhou/ilegível (gc rig list) → dito, e a próxima passada cura (o passo é barato e idempotente).
+# SELFTEST-EXTRACT gate-fin-reconcile-mains-fn: BEGIN
 gate_fin_reconcile_mains() {
-  local _json _n _i _path _br _name _out _rc
+  local _json _n _i _path _br _name _out _rc _l
   _json=$(gc_json_or_unknown gc --city "$GC_CITY" rig list --json) || true
   if [ -z "$_json" ]; then warn "Finalizer pass: gc rig list unreadable — the bare mains were NOT reconciled this pass; the next pass does it (ga-kzulj9w.5)."; return 0; fi
   _n=$(printf '%s' "$_json" | jq '.rigs | length' 2>/dev/null || echo "0")
@@ -3067,11 +3069,16 @@ gate_fin_reconcile_mains() {
     else case "$_out" in noop:*) : ;; *) log "Finalizer pass: rig $_name bare $_br → origin ($_out)" ;; esac; fi
     # ga-7wtwvx: o checkout que tem a main fica no índice velho depois de um update-ref — o mesmo sync do Step 0a-3 (0/1/2 = ok, qualquer outro rc = não conferido)
     _rc=0; _out=$(bash "$GC_CITY/packs/town-deltas/assets/main-checkout-sync.sh" "$_path/.repo.git" "$_br" 2>&1) || _rc=$?
-    [ -z "$_out" ] || log "Main-checkout sync: rig $_name: $(printf '%s' "$_out" | tr '\n' ' ')"
+    # attention:* = "a human must look at this checkout": a WARN, as in the Step 0a-3 loop this pass replaced; the other lines are information (a log line)
+    while IFS= read -r _l; do
+      [ -n "$_l" ] || continue
+      case "$_l" in attention:*) warn "Main-checkout sync: rig $_name: $_l" ;; *) log "Main-checkout sync: rig $_name: $_l" ;; esac
+    done <<< "$_out"
     case "$_rc" in 0|1|2) : ;; *) warn "Main-checkout sync: rig $_name: script exited rc=$_rc — checkout drift NOT checked this pass (ga-7wtwvx)" ;; esac
   done
   return 0
 }
+# SELFTEST-EXTRACT gate-fin-reconcile-mains-fn: END
 
 # A cada rodada, logo depois de provar o lock (o banner), a varredura grava o papel dela DENTRO do lock da admissão: é o que o finalizador lê.
 # vazio / falhou (a escrita não deu) → fica sem arquivo, que o finalizador lê como "varredura de antes desta mudança" (e deixa passar): dito, nunca calado.
@@ -15465,13 +15472,14 @@ if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ] && [ "${GATE_LIGHT_OK:-0}" != "1" ]; t
 
       # ga-kzulj9w.5 (finalize role): the admission runs in ANOTHER process now, so a run it is still building can be on this list: its verdict bead
       # exists but its reviewer session does not yet, which the dead-reviewer classifier below reads as "dead" and re-queues the marker underneath the
-      # admission. A run younger than GATE_FIN_YOUNG_RUN_SECS is left alone (a review takes 17-30 min); one whose age cannot be read is looked at, as always.
+      # admission. A run younger than GATE_FIN_YOUNG_RUN_SECS is left alone (a review takes 17-30 min); one whose age cannot be read is looked at, as always — and a WARN says its age was not read (gate-fix 2).
       if [ "$GATE_ROLE_EFF" = "finalize" ]; then
-        _gf_young=$(gate_fin_young_run "$(_ts_to_epoch "$PC_STARTED_AT")" "$(date +%s)" "$GATE_FIN_YOUNG_RUN_SECS") || _gf_young="ok the guard could not be computed"
+        _gf_young=$(gate_fin_young_run "$(_ts_to_epoch "$PC_STARTED_AT")" "$(date +%s)" "$GATE_FIN_YOUNG_RUN_SECS") || _gf_young="ok unreadable: the guard could not be computed"
         if [ "${_gf_young%% *}" = "young" ]; then
           log "Phase C: gate-run $GATE_RUN_ID was created ${_gf_young#young } ago — the admission may still be spawning its reviewers; left for the next pass (ga-kzulj9w.5)."
           continue
         fi
+        case "$_gf_young" in "ok unreadable"*) warn "Phase C: gate-run $GATE_RUN_ID — the age of the run could not be read (${_gf_young#ok unreadable: }), so the young-run guard did not look at it: finalizing it now, as before the guard existed (ga-kzulj9w.5)." ;; esac
       fi
 
       if [ -z "$BEAD_ID" ] || [ -z "$BRANCH" ] || [ -z "$RIG" ] || [ -z "$MARKER_ID" ]; then
@@ -15936,8 +15944,10 @@ if [ "${GATE_LIGHT_OK:-0}" = "1" ]; then
   LIVE_REVIEWERS="$GATE_LIGHT_LIVE_REVIEWERS"
   log "Light round ${GATE_ADMIT_ROUND}: Phase C and the Step 0a janitors are skipped — the last full pre-admission began $(( $(date +%s) - GATE_LIGHT_FULL_AT ))s ago, no verdict closed since, light round ${GATE_LIGHT_STREAK}/${GATE_LIGHT_MAX_STREAK}; LIVE_REVIEWERS=${LIVE_REVIEWERS} is the round before's reading plus its own spawn, not a fresh count (ga-kzulj9w.3)."
 else
-# ga-kzulj9w.5 (gate-fix 1): did EVERY janitor read of this full round answer? Each janitor that skips on an unreadable read sets this to 0 (next to its
-# own warn); the admit role's stamp wants it at 1, because that stamp is the only proof it has (Phase C is the finalizer's).
+# ga-kzulj9w.5 (gate-fix 1+2): did EVERY look of the janitors answer in this full round? A janitor that could not READ a list (the live runs, the dispatching markers, `gc session list`,
+# the verdict beads, the parked needs-rebase markers, a source bead's status) or could not EXAMINE a record it was handed (a dispatching marker with no time, a parked marker with no id,
+# description or branch, a parked marker whose rig does not resolve) sets this to 0 next to its own WARN; the admit role's stamp wants it at 1, because that stamp is the only proof it has
+# (Phase C is the finalizer's). NOT counted, by decision: a listed reviewer session Step 0a-2 cannot age (see there) and a write that fails (a close, a label) — neither is a look that did not answer.
 GATE_JANITORS_READ_OK=1
 # ── Step 0a: TTL recovery — re-queue zombie dispatching markers ───────────────
 # If a marker has been in gate-status:dispatching for > DISPATCHING_TTL_MINUTES,
@@ -16016,7 +16026,12 @@ if [ "$DISPATCHING_COUNT" -gt 0 ]; then
     D_MARKER=$(printf '%s\n' "$DISPATCHING_JSON" | jq ".[$di]")
     D_ID=$(printf '%s\n' "$D_MARKER" | jq -r '.id')
     D_UPDATED=$(printf '%s\n' "$D_MARKER" | jq -r '.updated_at // .created_at // ""')
-    if [ -z "$D_UPDATED" ]; then continue; fi
+    # vazio (a timestamp is there) → aged below; falhou/ilegível (neither field: the marker cannot be aged) → skipped, said, and the admit stamp withheld — "could not look" is not "looked, not a zombie" (ga-kzulj9w.5, gate-fix 2)
+    if [ -z "$D_UPDATED" ]; then
+      GATE_JANITORS_READ_OK=0
+      warn "  Step 0a: dispatching marker $D_ID has neither updated_at nor created_at — it could not be aged this sweep, so the TTL recovery did not look at it (root-class:error-vs-empty, ga-kzulj9w.5)."
+      continue
+    fi
     # updated_at/created_at is UTC ("...Z"). Parse the BSD branch with -u so the
     # epoch is absolute and matches `date +%s`; without -u, macOS `date -j -f`
     # reads the naive timestamp as LOCAL time and ages come out skewed by the UTC
@@ -16149,6 +16164,9 @@ if [ "$REVIEWER_SESSION_COUNT" -gt 0 ]; then
     R_STATE=$(echo "$R_SESSION" | jq -r '.state // ""' 2>/dev/null || echo "")
     R_ATTACHED=$(echo "$R_SESSION" | jq -r '.attached // false' 2>/dev/null || echo "false")
     R_CREATED=$(echo "$R_SESSION" | jq -r '.created_at // ""' 2>/dev/null || echo "")
+    # A listed session this loop cannot age (no id, no created_at, one that does not parse — below) is neither reaped nor excluded from the headroom count: it STAYS in REVIEWER_SESSION_COUNT,
+    # kept and counted (the inert side), and its next look gives the same answer. By decision that does NOT clear GATE_JANITORS_READ_OK (ga-kzulj9w.5): it is a record without a field, not a read
+    # that failed, and clearing it would turn the light round off for as long as such a session is listed.
     [ -z "$R_ID" ] && continue
     [ -z "$R_CREATED" ] && continue
     # created_at is UTC ("...Z"). Parse the BSD branch with -u so the epoch is
@@ -16371,10 +16389,16 @@ gate_midsweep_collect "step-0a-4" || true   # ga-bk5j8u.1
 # this fix (AC4 non-regression).
 # ga-jnajhn: --limit 0 — this is the periodic re-check of EVERY parked marker;
 # markers stranded longest are the oldest, which a default-50 cut drops first.
-NEEDS_REBASE_JSON=$(bd -C "$GC_CITY" list --json --all --include-infra --status open --limit 0 \
+# ga-kzulj9w.5 (gate-fix 2): this read used to end in `|| echo "[]"`, so a read that FAILED looked like "nothing is parked" — nothing was reaped, nothing said, and the admit role's stamp
+# vouched for a janitor that never looked. vazio ([] read fine) → nothing is parked, nothing to reap; falhou/ilegível (the read exits != 0, prints nothing, junk, an error object) →
+# NEEDS_REBASE_JSON stays [] (nothing to reap is the inert side), the stamp is withheld and a WARN says the reap did not run.
+if ! NEEDS_REBASE_JSON=$(bd -C "$GC_CITY" list --json --all --include-infra --status open --limit 0 \
   -l type:quality-gate-marker \
   -l gate-status:needs-rebase \
-  2>/dev/null || echo "[]")
+  2>/dev/null) || ! jq -e 'type == "array"' <<<"$NEEDS_REBASE_JSON" >/dev/null 2>&1; then
+  NEEDS_REBASE_JSON="[]"; GATE_JANITORS_READ_OK=0
+  warn "Step 0a-4 SKIPPED this sweep: the list of parked needs-rebase markers (type:quality-gate-marker, gate-status:needs-rebase) could not be read — an unreadable list is not \"nothing is parked\": the stranded markers of already-merged branches were not reaped (root-class:error-vs-empty, ga-kzulj9w.5)."
+fi
 NEEDS_REBASE_COUNT=$(printf '%s\n' "$NEEDS_REBASE_JSON" | jq 'length' 2>/dev/null || echo "0")
 case "$NEEDS_REBASE_COUNT" in ''|*[!0-9]*) NEEDS_REBASE_COUNT=0 ;; esac
 
@@ -16384,8 +16408,13 @@ if [ "$NEEDS_REBASE_COUNT" -gt 0 ]; then
     NR_MARKER=$(printf '%s\n' "$NEEDS_REBASE_JSON" | jq -c ".[$nri]" 2>/dev/null || echo "{}")
     NR_MARKER_ID=$(printf '%s' "$NR_MARKER" | jq -r '.id // empty' 2>/dev/null || echo "")
     DESC=$(printf '%s' "$NR_MARKER" | jq -r '.description // ""' 2>/dev/null || echo "")
-    [ -z "$NR_MARKER_ID" ] && continue
-    [ -z "$DESC" ] && continue
+    # A parked record this loop cannot make sense of is one it did NOT examine: said, and the admit stamp is withheld — never the same "nothing to do" as a marker it did examine
+    # (ga-kzulj9w.5, gate-fix 2; the same rule for the branch line and the rig context below).
+    if [ -z "$NR_MARKER_ID" ] || [ -z "$DESC" ]; then
+      GATE_JANITORS_READ_OK=0
+      warn "  Step 0a-4: parked needs-rebase record #$nri (id=${NR_MARKER_ID:-none}) has no id or no description — it could not be examined this sweep (root-class:error-vs-empty, ga-kzulj9w.5)."
+      continue
+    fi
 
     NR_BRANCH=$(extract "branch")
     NR_BEAD_ID=$(extract "bead_id")
@@ -16394,7 +16423,11 @@ if [ "$NEEDS_REBASE_COUNT" -gt 0 ]; then
     # ga-buac0o: the delta the VM check reads is base_commit..origin/<branch> (self-declared, so
     # untrusted — see gate_merged_path_vm_gate).
     NR_BASE_COMMIT=$(extract "base_commit")
-    [ -z "$NR_BRANCH" ] && continue
+    if [ -z "$NR_BRANCH" ]; then
+      GATE_JANITORS_READ_OK=0
+      warn "  Step 0a-4: parked marker $NR_MARKER_ID has no branch: line — it could not be examined this sweep (root-class:error-vs-empty, ga-kzulj9w.5)."
+      continue
+    fi
 
     # Resolve THIS candidate's rig context fresh — gate_resolve_rig_context
     # reads/writes $RIG/$BEAD_ID/$BEAD_RIG/$RIG_PATH/$GIT_DIR_PATH/
@@ -16408,7 +16441,8 @@ if [ "$NEEDS_REBASE_COUNT" -gt 0 ]; then
     BEAD_ID="$NR_BEAD_ID"
     BEAD_RIG="$NR_BEAD_RIG"
     if ! gate_resolve_rig_context; then
-      log "  Step 0a-4: cannot resolve rig context for marker $NR_MARKER_ID (rig=$NR_RIG) — skipping this sweep."
+      GATE_JANITORS_READ_OK=0
+      warn "  Step 0a-4: cannot resolve rig context for marker $NR_MARKER_ID (rig=$NR_RIG) — skipping this marker this sweep; it was not examined, so the light-round stamp is withheld (root-class:error-vs-empty, ga-kzulj9w.5)."
       continue
     fi
 
@@ -16430,7 +16464,7 @@ if [ "$NEEDS_REBASE_COUNT" -gt 0 ]; then
         closed) : ;;  # already terminal — the common case: the work shipped some other way.
         __UNKNOWN__)
           GATE_JANITORS_READ_OK=0
-          log "  Step 0a-4: source bead $BEAD_ID status unreadable this sweep — leaving it untouched (marker already reaped; will retry bead cleanup next sweep if still open)."
+          warn "  Step 0a-4: source bead $BEAD_ID status unreadable this sweep — leaving it untouched (marker already reaped; will retry bead cleanup next sweep if still open)."
           ;;
         *)
           NR_SRC_LABELS=$(printf '%s' "$NR_BD_JSON" | jq -r 'if type=="array" then .[0] else . end | (.labels // []) | join(" ")' 2>/dev/null || echo "")
@@ -16512,12 +16546,12 @@ if [ "${GATE_LIGHT_OK:-0}" != "1" ]; then
   _gl_full=$(gate_light_full_complete "${GATE_PHASE_C_ENABLED:-1}" "${PC_LIST_READ:-0}" "${PHASE_C_COUNT:-}" "${PC_RUNS_READ_N:-}" "${PC_DEFERRED_IDS:-}" 2>/dev/null) \
     || _gl_full="no the stamp decision could not be computed"
   # ga-kzulj9w.5: the admit role never runs Phase C, so "it looked at every run" is not its proof to give — the finalizer job owns that. What the stamp then
-  # vouches for is the janitors it just ran (Step 0a), which is all a light round skips here — and only if every one of their reads answered
-  # (GATE_JANITORS_READ_OK, cleared next to each janitor's own "unreadable" line). vazio (no janitor had anything to do, every read answered) → yes;
-  # falhou/ilegível (a janitor skipped on a read that did not answer, or the flag is not a 1) → no stamp, said in the log: the next round is full too.
+  # vouches for is the janitors it just ran (Step 0a), which is all a light round skips here — and only if every look of theirs answered
+  # (GATE_JANITORS_READ_OK, cleared next to each janitor's own WARN line: a list it could not read, a record it could not examine). vazio (no janitor had anything to do, every look
+  # answered) → yes; falhou/ilegível (a janitor skipped on a look that did not answer, or the flag is not a 1) → no stamp, said in the log: the next round is full too.
   if [ "$GATE_ROLE_EFF" = "admit" ]; then
     if [ "${GATE_JANITORS_READ_OK:-0}" = "1" ]; then _gl_full="yes"
-    else _gl_full="no a Step 0a janitor skipped on a read that could not be read (its own warn line is above), so the janitors did not run in full"; fi
+    else _gl_full="no a Step 0a janitor could not read or examine something it was handed (its own WARN line is above), so the janitors did not run in full"; fi
   fi
   if [ "${_gl_full%% *}" = "yes" ]; then
     GATE_LIGHT_FULL_AT="${PC_LOOK_T0:-}"
