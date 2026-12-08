@@ -14251,19 +14251,32 @@ gate_phase_c_all_pending_closed() {
 # (o runtime acorda uma sessão ociosa; um nudge `queue` não acordaria, e é ele que já se perdeu). Falhou ≠ vazio: qualquer leitura ilegível (roster, bead, metadado,
 # fila) pula o slot com aviso, nunca adivinha. Desliga com GATE_REMOTE_REDELIVER=0 ou o arquivo $GC_CITY/.gc/gate-remote-redeliver.off. Sempre rc 0; o chamador usa `|| true`.
 # O caso «tarefa ainda PENDENTE numa sessão ociosa» (hook que falhou com rc 75 antes de o pump estar vivo) NÃO é tratado aqui: a fila esvazia no próximo prompt/acordar.
+# gate_redeliver_iso_epoch <rfc3339> → epoch (UTC) | 0 = ilegível. O gc emite DOIS formatos: «...Z» (metadata last_woke_at/last_nudge_delivered_at) e «...-03:00» (last_active
+# no roster, fuso local da máquina). O fuso entra na conta: descartá-lo (o que esta função fazia) lê «22:52-03:00» como 22:52 UTC, 10800 s adiantado, e a guarda de
+# «ociosa há ≥ 90 s» nunca segura (ga-ns4nq8a, gate 02:01). Aceita Z, ±HH:MM e ±HHMM; fração descartada; SEM fuso, ou qualquer outro formato → 0 (um carimbo sem fuso é
+# ambíguo: não vira epoch plausível-mas-errado). Não chama _ts_to_epoch (o selftest extrai o bloco sozinho, sem ele por perto): usa só regex do bash 3.2 + `date` BSD/GNU.
 gate_redeliver_iso_epoch() {
-  local _x="${1:-}" _t _e
+  local _x="${1:-}" _re _b _z _sg _e _off=0
   case "$_x" in ''|0001-*) echo 0; return 0 ;; esac
-  _t="${_x%%Z*}"; _t="${_t%%.*}"   # só UTC com Z (o formato do gc); fração descartada; qualquer outro formato → 0 = ilegível
-  _e=$(date -j -u -f "%Y-%m-%dT%H:%M:%S" "$_t" "+%s" 2>/dev/null || date -u -d "$_x" +%s 2>/dev/null || echo 0)
-  case "$_e" in ''|*[!0-9]*) _e=0 ;; esac
+  _re='^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?(Z|([+-])([0-9]{2}):?([0-9]{2}))$'
+  if ! [[ "$_x" =~ $_re ]]; then echo 0; return 0; fi
+  _b="${BASH_REMATCH[1]}"; _z="${BASH_REMATCH[3]}"
+  if [ "$_z" != "Z" ]; then
+    _sg="${BASH_REMATCH[4]}"
+    _off=$(( 10#${BASH_REMATCH[5]} * 3600 + 10#${BASH_REMATCH[6]} * 60 ))
+    [ "$_sg" = "-" ] && _off=$(( 0 - _off ))
+  fi
+  _e=$(date -j -u -f "%Y-%m-%dT%H:%M:%S" "$_b" "+%s" 2>/dev/null || date -u -d "$_b" +%s 2>/dev/null || echo 0)
+  case "$_e" in ''|*[!0-9]*) echo 0; return 0 ;; esac
+  _e=$(( _e - _off ))   # relógio local = UTC + offset  →  UTC = local − offset
+  [ "$_e" -gt 0 ] || _e=0
   echo "$_e"
 }
 
 gate_phase_c_redeliver_task() {
   local _rd_idle="${GATE_REDELIVER_IDLE_SECS:-90}" _rd_max="${GATE_REDELIVER_MAX:-3}" _rd_now _rd_run="${GATE_RUN_ID:-?}"
   local _rd_roster="" _rd_roster_done=0 _rd_j _rd_vb _rd_sid _rd_vbj _rd_st _rd_labels _rd_nlab _rd_row _rd_sbid _rd_state _rd_closed _rd_la _rd_la_e _rd_idle_for
-  local _rd_meta _rd_woke _rd_deliv _rd_woke_e _rd_deliv_e _rd_nq _rd_pc _rd_task _rd_last _rd_chars _rd_cj
+  local _rd_meta _rd_woke _rd_deliv _rd_woke_e _rd_deliv_e _rd_nq _rd_pc _rd_task _rd_last _rd_chars _rd_cj _rd_src
   case "${GATE_REMOTE_REDELIVER:-}" in 0) return 0 ;; esac
   [ -e "${GC_CITY:-}/.gc/gate-remote-redeliver.off" ] && return 0
   case "$_rd_idle" in ''|*[!0-9]*) warn "  Phase C: GATE_REDELIVER_IDLE_SECS='$_rd_idle' não é inteiro — usando 90"; _rd_idle=90 ;; esac
@@ -14387,7 +14400,11 @@ gate_phase_c_redeliver_task() {
       warn "  Phase C: gate-run $_rd_run: re-entrega: comentários de $_rd_vb ilegíveis (bd comments falhou) — sem tarefa para re-entregar; slot pulado."
       continue
     fi
-    _rd_task=$(printf '%s' "$_rd_cj" | jq -r '[ .[]? | (.text // .body // "") | select(startswith("QUALITY GATE REVIEW — You are reviewer ")) ] | first // ""' 2>/dev/null) || _rd_task=""
+    # vazio → «sem tarefa embutida» (aviso abaixo); falhou/ilegível (jq) → aviso próprio, nunca a mesma frase de «vazio»
+    if ! _rd_task=$(printf '%s' "$_rd_cj" | jq -r '[ .[]? | (.text // .body // "") | select(startswith("QUALITY GATE REVIEW — You are reviewer ")) ] | first // ""' 2>/dev/null); then
+      warn "  Phase C: gate-run $_rd_run: re-entrega: comentários de $_rd_vb vieram em formato ilegível (jq falhou) — não sei se há tarefa; slot pulado."
+      continue
+    fi
     if [ -z "$_rd_task" ]; then
       warn "  Phase C: gate-run $_rd_run: re-entrega: $_rd_vb não tem a tarefa embutida (nenhum comentário abre com «QUALITY GATE REVIEW — You are reviewer ») — não há o que re-entregar a $_rd_sid."
       continue
@@ -14409,8 +14426,14 @@ gate_phase_c_redeliver_task() {
       warn "  Phase C: gate-run $_rd_run: re-entrega: não consegui gravar task-redelivered:$_rd_woke_e em $_rd_vb — não envia (sem a trava, cada varredura mandaria outra cópia)."
       continue
     fi
-    if ${GATE_NUDGE_TIMEOUT:-} gc --city "$GC_CITY" session submit "$_rd_sid" "$_rd_task" >/dev/null 2>&1; then
+    _rd_src=0
+    ${GATE_NUDGE_TIMEOUT:-} gc --city "$GC_CITY" session submit "$_rd_sid" "$_rd_task" >/dev/null 2>&1 || _rd_src=$?
+    if [ "$_rd_src" = "0" ]; then
       log "  Phase C: gate-run $_rd_run: re-entrega: tarefa de $_rd_vb ($_rd_chars chars) enviada a $_rd_sid — a encarnação acordou $_rd_woke e o último nudge entregue é ${_rd_deliv:-nenhum}; fila sem a tarefa; ociosa há ${_rd_idle_for}s (ga-ns4nq8a)."
+    elif [ "$_rd_src" = "124" ] || [ "$_rd_src" = "137" ]; then
+      # estourou o tempo (timeout rc 124, ou 137 do -k): o envio PODE ter valido. Desfazer o rótulo reenviaria a tarefa inteira a uma sessão que talvez já a tenha (e baixaria o
+      # contador do teto). Sob dúvida fica o estado inerte: o rótulo permanece e esta encarnação não é atendida de novo; se a tarefa se perdeu, a rodada fecha por timeout/re-fila.
+      warn "  Phase C: gate-run $_rd_run: re-entrega: 'gc session submit $_rd_sid' estourou o tempo (rc $_rd_src) — pode ter sido entregue; MANTIVE task-redelivered:$_rd_woke_e (não repito esta encarnação)."
     else
       bd -C "$GC_CITY" label remove "$_rd_vb" "task-redelivered:$_rd_woke_e" -q >/dev/null 2>&1 || true
       warn "  Phase C: gate-run $_rd_run: re-entrega: 'gc session submit $_rd_sid' falhou — desfiz task-redelivered:$_rd_woke_e; a próxima varredura tenta de novo."
