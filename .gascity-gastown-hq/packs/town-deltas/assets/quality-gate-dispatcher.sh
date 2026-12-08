@@ -1394,6 +1394,8 @@ respawn_reviewer_slot() {
   if [ "${GATE_REMOTE_LIB_OK:-0}" = "1" ]; then
     if [ "${REVIEWER_TEMPLATE[$_idx]:-}" = "${GATE_REMOTE_TEMPLATE:-gate-reviewer-remote}" ] || [ "${REVIEWER_TEMPLATE[$_idx]:-}" = "${GATE_REMOTE_MINI16_TEMPLATE:-gate-reviewer-remote-mini16}" ] || [ "${REVIEWER_TEMPLATE[$_idx]:-}" = "${GATE_REMOTE_MBP_TEMPLATE:-gate-reviewer-remote-mbp}" ]; then
       log "  Re-convene: slot ${_idx} ran on the node and died - replacement goes to the local reviewer (ga-2hd02v.1.9)."
+      # ga-oonv3sa: o revisor do MBP que morreu antes de entregar é desfecho ruim do degrau dele (a sessão que nasce morta só viraria TIMEOUT em 24+ min); o TEMPLATE do slot diz de quem era (o id da sessão não carrega o nome)
+      if declare -F gate_remote_mbp_note >/dev/null 2>&1; then gate_remote_mbp_note dead "${VERDICT_BEAD_IDS[$_idx]:-}" "${REVIEWER_TEMPLATE[$_idx]:-}" || true; fi
     else
       gate_remote_pick_template || true
       if [ "${GATE_REMOTE_PICK_KIND:-}" = "node" ]; then

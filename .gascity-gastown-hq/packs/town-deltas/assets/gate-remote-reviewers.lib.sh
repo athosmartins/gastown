@@ -39,6 +39,9 @@ GATE_REMOTE_MBP_HOST="${GATE_REMOTE_MBP_HOST:-mbp}"
 # Disjuntor do 16: quantos desfechos ruins SEGUIDOS o abrem e por quantos segundos o 16 fica fora. Só inteiro >= 1; vazio, texto ou 0 (também 00) voltam ao padrão (2 e 2 h). Zero à esquerda vale decimal (08 = 8): o bash leria 08 como octal e abortaria quem chama.
 GATE_REMOTE_MINI16_BREAKER_N="${GATE_REMOTE_MINI16_BREAKER_N:-2}"
 GATE_REMOTE_MINI16_COOLDOWN_SECS="${GATE_REMOTE_MINI16_COOLDOWN_SECS:-7200}"
+# ga-oonv3sa: o disjuntor PRÓPRIO do MBP (o gêmeo do do 16): 3 desfechos ruins seguidos (revisor morto antes de entregar, TIMEOUT, identity-unlinked) tiram o MBP do gate por 2 h
+GATE_REMOTE_MBP_BREAKER_N="${GATE_REMOTE_MBP_BREAKER_N:-3}"
+GATE_REMOTE_MBP_COOLDOWN_SECS="${GATE_REMOTE_MBP_COOLDOWN_SECS:-7200}"
 # Segundos que o `list-running` pode levar. Só inteiro >= 1; vazio, texto ou 0 voltam ao padrão (`timeout 0` = sem limite).
 GATE_REMOTE_PROBE_SECS="${GATE_REMOTE_PROBE_SECS:-30}"
 # Segundos que o `hetzner-claude.py gate` pode levar (com o cache vencido custa 1 ssh e, de hora em hora, uma chamada de modelo). Mesma regra: inteiro >= 1, senão o padrão.
@@ -319,6 +322,7 @@ _gate_remote_mini16_cooldown() {
 #   desfechos ruins SEGUIDOS (nenhum `ok` no meio) gravam o .cooldown por GATE_REMOTE_MINI16_COOLDOWN_SECS. Os desfechos ficam: vencido o prazo o 16 é perguntado de novo e UM ruim o tira outra vez.
 #   Devolve sempre 0. O que não deu para registrar ou aplicar (sem caminho, arquivo ilegível, escrita ou remoção que falhou) sai como aviso e o 16 segue como estava: nenhum cooldown novo, nenhum fechado.
 gate_remote_mini16_note() {
+  declare -F gate_remote_mbp_note >/dev/null 2>&1 && { gate_remote_mbp_note "$@" || true; }   # ga-oonv3sa: o mesmo ponto de chamada do dispatcher alimenta o disjuntor do MBP (nome que não é do MBP passa sem rastro lá; identidade ilegível não é contada lá e quem avisa é ESTA função, com os mesmos argumentos)
   local what="${1:-}" vb="${2:-}" n="" hit=0 known=0 ir=0 of="" cf="" now="" rc=0 lines="" streak="" lim="$GATE_REMOTE_MINI16_BREAKER_N" secs="$GATE_REMOTE_MINI16_COOLDOWN_SECS"
   case "$what" in ok|timeout|unlinked|startfail) : ;; *) return 0 ;; esac
   case "$vb" in ''|*[!A-Za-z0-9_.-]*) return 0 ;; esac
@@ -396,6 +400,109 @@ gate_remote_mini16_note_start_failure() {
   return 0
 }
 
+# ga-oonv3sa: o disjuntor do MBP — o gêmeo do do 16 (acima), com o desfecho a mais que o modo de falha de 08/12 pede: `dead` = o revisor do MBP morreu antes de entregar (a sessão que nasce morta não vira TIMEOUT por 24+ min:
+#   com o MBP ligado como revisor e o 16 em cooldown o gate ficou 6 min com 0 revisões). Os corpos do 16 ficam como estão (têm bateria de mutantes própria; só o gancho dele ganha UMA linha, a que repassa ao do MBP); a cópia é de propósito e a unificação é de outra fatia.
+# _gate_remote_is_mbp <nome> — as mesmas TRÊS respostas de _gate_remote_is_mini16: 0 = é o template do MBP (ou template-<sufixo>); 1 = nome legível que não é; 2 = NÃO SEI (vazio, ou com caractere fora de [A-Za-z0-9_.-])
+_gate_remote_is_mbp() {
+  case "${1:-}" in
+    ''|*[!A-Za-z0-9_.-]*) return 2 ;;
+    "$GATE_REMOTE_MBP_TEMPLATE"|"$GATE_REMOTE_MBP_TEMPLATE"-*) return 0 ;;
+  esac
+  return 1
+}
+
+# _gate_remote_mbp_file <cooldown|outcomes> — o arquivo do disjuntor (o override do teste, senão $GC_CITY/.gc/gate-remote-mbp.<tipo>), ou NADA quando não há de onde derivá-lo (GC_CITY vazio)
+_gate_remote_mbp_file() {
+  local o="" b=""
+  case "${1:-}" in
+    cooldown) o="${GATE_REMOTE_MBP_COOLDOWN_FILE:-}"; b="gate-remote-mbp.cooldown" ;;
+    *)        o="${GATE_REMOTE_MBP_OUTCOMES_FILE:-}"; b="gate-remote-mbp.outcomes" ;;
+  esac
+  if [ -n "$o" ]; then printf '%s' "$o"; elif [ -n "${GC_CITY:-}" ]; then printf '%s/.gc/%s' "$GC_CITY" "$b"; fi
+  return 0
+}
+
+# _gate_remote_mbp_cooldown — "" (o MBP pode ser perguntado), "cooldown:<min> min left: <motivo>" (fora por mais um tempo) ou "unknown:<porquê>" (há arquivo e não deu para ler o prazo). O arquivo é UMA linha, "<instante-limite em segundos> <motivo>".
+#   vazio (sem arquivo, ou prazo já vencido) → "": o MBP volta a ser perguntado e o próximo desfecho dele decide
+#   falhou/ilegível (sem caminho, não é arquivo comum que se lê, linha vazia, 1ª palavra que não é um instante, relógio mudo) → unknown: o MBP FICA FORA e o log diz; sem saber se o prazo vale, o degrau que sempre serviu é o seguro
+_gate_remote_mbp_cooldown() {
+  local f="" line="" dl="" dn="" now="" why=""
+  f="$(_gate_remote_mbp_file cooldown)"
+  [ -n "$f" ] || { printf 'unknown:no path for the cooldown file (GC_CITY empty)'; return 0; }
+  if [ ! -e "$f" ]; then
+    if [ -L "$f" ]; then printf 'unknown:cooldown file is a broken link'; fi
+    return 0
+  fi
+  { [ -f "$f" ] && [ -r "$f" ]; } || { printf 'unknown:cooldown file is not a readable file'; return 0; }
+  IFS= read -r line < "$f" || true
+  dl="${line%% *}"
+  case "$dl" in ''|*[!0-9]*) printf 'unknown:the MBP cooldown file has no deadline'; return 0 ;; esac
+  [ "${#dl}" -le 12 ] || { printf 'unknown:cooldown deadline is not a plausible time'; return 0; }
+  dn=$(( 10#$dl ))   # o instante em decimal (zero à esquerda, num arquivo escrito à mão: dentro de $(( )) o bash leria octal e, com 8 ou 9 no número, abortaria)
+  now="$(date +%s 2>/dev/null)" || now=""
+  case "$now" in ''|*[!0-9]*) printf 'unknown:the clock did not answer'; return 0 ;; esac
+  [ "$dn" -gt "$now" ] || return 0
+  why="$(printf '%s' "${line#"$dl"}" | tr -cd '[:print:]' | cut -c1-160)" || why=""
+  printf 'cooldown:%s min left:%s' "$(( (dn - now + 59) / 60 ))" "${why:- no reason recorded}"
+  return 0
+}
+
+# gate_remote_mbp_note <ok|timeout|unlinked|dead> <bead-de-veredito> <nome>... — o desfecho de um revisor, para o disjuntor do degrau do MBP. O dispatcher a chama onde decide cada desfecho (os três do 16 chegam por gate_remote_mini16_note, que a repassa;
+#   `dead` vem do re-spawn do slot que rodou no MBP e morreu). Vale só se ALGUM dos nomes é do MBP; nome que NÃO se lê não é contado, e o aviso disso é do gancho do 16 (mesmos argumentos), não daqui.
+#   Grava "<instante> <bead> <desfecho>" em .gc/gate-remote-mbp.outcomes (uma vez por bead). `ok` fecha o disjuntor (apaga o .cooldown); GATE_REMOTE_MBP_BREAKER_N desfechos ruins SEGUIDOS gravam o .cooldown por GATE_REMOTE_MBP_COOLDOWN_SECS.
+#   Devolve sempre 0. O que não deu para registrar ou aplicar sai como aviso e o MBP segue como estava: nenhum cooldown novo, nenhum fechado.
+gate_remote_mbp_note() {
+  local what="${1:-}" vb="${2:-}" n="" hit=0 ir=0 of="" cf="" now="" rc=0 lines="" streak="" lim="$GATE_REMOTE_MBP_BREAKER_N" secs="$GATE_REMOTE_MBP_COOLDOWN_SECS"
+  case "$what" in ok|timeout|unlinked|dead) : ;; *) return 0 ;; esac
+  case "$vb" in ''|*[!A-Za-z0-9_.-]*) return 0 ;; esac
+  [ "$#" -ge 3 ] || return 0
+  shift 2
+  # só a resposta 0 (nome legível do MBP) conta. Nome legível de outro revisor passa sem rastro; nome que NÃO se lê (2) também NÃO é contado, e quem DIZ isso é o gancho do 16, que recebe os MESMOS argumentos (os três desfechos do 16 chegam por ele):
+  # calar aqui evita a mesma linha em dobro no log; o `dead` leva o template do slot, que sempre se lê
+  for n in "$@"; do
+    ir=0; _gate_remote_is_mbp "$n" || ir=$?
+    case "$ir" in 0) hit=1 ;; esac
+  done
+  [ "$hit" = 1 ] || return 0
+  of="$(_gate_remote_mbp_file outcomes)"; cf="$(_gate_remote_mbp_file cooldown)"
+  if [ -z "$of" ] || [ -z "$cf" ]; then _gate_remote_mini16_say "mbp breaker: no path for its state files (GC_CITY empty) - $what of $vb NOT recorded"; return 0; fi
+  # vazio/falhou/ilegível (o relógio não respondeu um número) → nada é gravado e o aviso diz: o MBP segue como estava
+  now="$(date +%s 2>/dev/null)" || now=""
+  case "$now" in ''|*[!0-9]*) _gate_remote_mini16_say "mbp breaker: the clock did not answer - $what of $vb NOT recorded"; return 0 ;; esac
+  # vazio (sem arquivo) → nenhum desfecho antes, segue; a bead já está lá → o desfecho dela já contou, nada a fazer; falhou/ilegível (grep rc >= 2) → não dá para deduplicar nem contar: nada é gravado
+  if [ -e "$of" ]; then
+    grep -q -F -e " $vb " "$of" 2>/dev/null && rc=0 || rc=$?
+    case "$rc" in
+      0) return 0 ;;
+      1) : ;;
+      *) _gate_remote_mini16_say "mbp breaker: $of is unreadable - $what of $vb NOT recorded"; return 0 ;;
+    esac
+  fi
+  { printf '%s %s %s\n' "$now" "$vb" "$what" >> "$of"; } 2>/dev/null || { _gate_remote_mini16_say "mbp breaker: cannot write $of - $what of $vb NOT recorded"; return 0; }
+  # o mais velho sai quando passa de 60 linhas (ficam as 30 últimas); falhou → o arquivo só fica maior, sem perda
+  lines="$(wc -l < "$of" 2>/dev/null | tr -d ' ')" || lines=0
+  case "$lines" in ''|*[!0-9]*) lines=0 ;; esac
+  if [ "$lines" -gt 60 ]; then { tail -n 30 "$of" > "$of.tmp.$$"; } 2>/dev/null && mv -f "$of.tmp.$$" "$of" 2>/dev/null || rm -f "$of.tmp.$$" 2>/dev/null || true; fi
+  if [ "$what" = ok ]; then
+    # vazio (sem .cooldown) → nada a apagar; falhou (rm) → o aviso diz e o prazo segue valendo até vencer
+    if [ -e "$cf" ] || [ -L "$cf" ]; then
+      if rm -f "$cf" 2>/dev/null; then _gate_remote_mini16_say "mbp breaker CLOSED: an MBP reviewer delivered ($vb) - $cf removed"; else _gate_remote_mini16_say "mbp breaker: an MBP reviewer delivered ($vb) but $cf could not be removed"; fi
+    fi
+    return 0
+  fi
+  # vazio (nenhum ruim no fim do arquivo) → 0, nada a fazer; falhou/ilegível (awk não rodou, saída que não é número) → nada decidido e o aviso diz
+  streak="$(awk '$3 == "ok" { n = 0; next } $3 == "timeout" || $3 == "unlinked" || $3 == "dead" { n++ } END { print n + 0 }' "$of" 2>/dev/null)" || streak=""
+  case "$streak" in ''|*[!0-9]*) _gate_remote_mini16_say "mbp breaker: could not count the outcomes in $of - no cooldown decided"; return 0 ;; esac
+  # zero à esquerda vale decimal e 0 em qualquer grafia (0, 00) volta ao padrão: dentro de $(( )) o bash leria 08 como octal e abortaria o chamador (o `[ ]` lê decimal, por isso o N não precisa do 10#)
+  case "$lim" in ''|*[!0-9]*) lim=3 ;; *) [ "$lim" -gt 0 ] || lim=3 ;; esac
+  case "$secs" in ''|*[!0-9]*) secs=7200 ;; *) secs=$(( 10#$secs )); [ "$secs" -gt 0 ] || secs=7200 ;; esac
+  [ "$lim" -le "$streak" ] || return 0
+  { printf '%s %s in a row, last %s on %s at %s\n' "$((now + secs))" "$streak" "$what" "$vb" "$(date -u '+%Y-%m-%dT%H:%MZ')" > "$cf.tmp.$$"; } 2>/dev/null && mv -f "$cf.tmp.$$" "$cf" 2>/dev/null \
+    || { rm -f "$cf.tmp.$$" 2>/dev/null || true; _gate_remote_mini16_say "mbp breaker: $streak bad outcomes in a row but $cf could not be written - the MBP stays in the step"; return 0; }
+  _gate_remote_mini16_say "mbp breaker TRIPPED: $streak bad outcomes in a row (last $what on $vb) - the MBP is out of the reviewer step for ${secs}s (cooldown file $cf)"
+  return 0
+}
+
 # _gate_remote_pick_node — a escolha de antes do 16: o nó Hetzner primeiro, o mini se o nó não puder. Seta as três globais; devolve sempre 0.
 _gate_remote_pick_node() {
   local fs="" ns=""
@@ -424,7 +531,7 @@ _gate_remote_pick_node() {
 # gate_remote_pick_template — decide o template do PRÓXIMO revisor: o mini 16 primeiro (só com a bandeira própria), depois o nó Hetzner, depois o mini. Seta as três globais; devolve sempre 0.
 gate_remote_pick_template() {
   local m16f="" m16s="" m16why="" m16c=""
-  local mbpf="" mbps="" mbpwhy=""
+  local mbpf="" mbps="" mbpwhy="" mbpc=""
   # vazio (bandeira ausente) → off: ninguém ligou o 16, nada é perguntado a ele; falhou/ilegível → unreadable: o 16 fica fora, o Hetzner segue e o log DIZ que a bandeira não se leu
   m16f="$(gate_remote_flag_state "${GATE_REMOTE_MINI16_FLAG_FILE:-}" gate-remote-mini16.on)" || m16f="unreadable"
   case "$m16f" in
@@ -453,13 +560,15 @@ gate_remote_pick_template() {
   case "$mbpf" in
     off) ;;
     on)
-      mbps="$(_gate_remote_mbp_state)" || mbps="unknown:mbp state call failed"
+      # ga-oonv3sa: vazio (sem cooldown, ou prazo vencido) → o MBP é perguntado como antes; cooldown ou falhou/ilegível (unknown) → o MBP fica fora SEM pergunta (nem ssh a um notebook que falha) e o motivo abre a linha de log
+      mbpc="$(_gate_remote_mbp_cooldown)" || mbpc="unknown:cooldown state call failed"
+      if [ -n "$mbpc" ]; then mbps="$mbpc"; else mbps="$(_gate_remote_mbp_state)" || mbps="unknown:mbp state call failed"; fi
       case "$mbps" in
         room)
           GATE_REMOTE_PICK_TEMPLATE="$GATE_REMOTE_MBP_TEMPLATE"; GATE_REMOTE_PICK_KIND="node"
           GATE_REMOTE_PICK_WHY="${m16why}mbp has room - remote reviewer first"
           return 0 ;;
-        full:*|unready:*|unknown:*) mbpwhy="mbp ${mbps%%:*} (${mbps#*:}); " ;;
+        full:*|unready:*|unknown:*|cooldown:*) mbpwhy="mbp ${mbps%%:*} (${mbps#*:}); " ;;
         *) mbpwhy="mbp state not understood; " ;;
       esac ;;
     *) mbpwhy="mbp flag UNREADABLE; " ;;
