@@ -38,7 +38,13 @@ if [ -z "$ARM_SRC" ]; then
 fi
 eval "$ARM_SRC"
 
-python3 - "$LOG" "$SINCE" <<'PYEOF' > /tmp/gate-ab-pairs.txt
+# Temporarios num diretorio PROPRIO sob $TMPDIR (nao nomes fixos em /tmp): duas apuracoes ao mesmo tempo nao se pisam, e uma jaula que so deixa escrever no slot (hq-mutate) roda a apuracao inteira.
+# criar falhou → FATAL com rc 2 (nunca apurar sobre arquivo de outro run); criou → apagado na saida.
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/gate-ab-apuracao.XXXXXX") || { echo "FATAL: nao consigo criar o diretorio de trabalho em ${TMPDIR:-/tmp}" >&2; exit 2; }
+trap 'rm -rf "$WORK"' EXIT
+PAIRS="$WORK/pairs.txt"; FIRST="$WORK/first.txt"
+
+python3 - "$LOG" "$SINCE" <<'PYEOF' > "$PAIRS"
 import re, sys
 log_path, since = sys.argv[1], sys.argv[2]
 txt = open(log_path, errors='replace').read()
@@ -59,7 +65,7 @@ PYEOF
 # um script de apuracao que so roda no shell de quem escreveu nao serve pra ninguem.
 # Dedup da primeira tentativa por branch feito com arquivo ordenado + awk, portavel.
 A_tot=0; A_pass1=0; B_tot=0; B_pass1=0
-awk -F'\t' '!seen[$2]++' /tmp/gate-ab-pairs.txt > /tmp/gate-ab-first.txt
+awk -F'\t' '!seen[$2]++' "$PAIRS" > "$FIRST"
 while IFS=$'\t' read -r bead branch verdict; do
   [ -z "${branch:-}" ] && continue
   arm=$(gate_ab_arm_for_bead "$bead")
@@ -68,7 +74,7 @@ while IFS=$'\t' read -r bead branch verdict; do
   else
     B_tot=$((B_tot+1)); [ "$verdict" = "PASS" ] && B_pass1=$((B_pass1+1))
   fi
-done < /tmp/gate-ab-first.txt
+done < "$FIRST"
 
 pct() { [ "$2" -eq 0 ] && { echo "n/a"; return; }; echo "$((100*$1/$2))%"; }
 
