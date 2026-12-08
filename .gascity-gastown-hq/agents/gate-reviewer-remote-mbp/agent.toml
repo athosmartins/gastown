@@ -1,0 +1,20 @@
+# gate-reviewer-remote-mbp — o revisor do gate que roda no MacBook Pro do Athos, SÓ enquanto ele está fora (ga-2wsr0pn, pedido dele em 07/12: «por que o MBP ainda não está ajudando revisando nada?»)
+#
+# Irmão do gate-reviewer-remote (Hetzner) e do gate-reviewer-remote-mini16: mesma tarefa, mesmo veredito por `bd comment` + `bd close`. Muda o host: o provider o tira do NOME da sessão
+# (`gate-reviewer-remote-mbp-adhoc-<10>` casa `-remote-mbp-`), por isso há um template por host. INERTE: sem a bandeira $GC_CITY/.gc/gate-remote-mbp.on ninguém abre este template.
+# Quem escolhe é o dispatcher (gate-remote-reviewers.lib.sh): o 16 primeiro, o MBP depois, o Hetzner depois, o mini por último. A regra de PRESENÇA é do provider (`gc-session-ssh gate mbp`, a mesma do
+# mbp-run.sh --check dos construtores): com o Athos no MBP, em pausa ou com o MBP sem saúde o gate recusa e o revisor cai no degrau seguinte. Sessão já aberta NÃO é morta: se ele voltar, o vigia
+# do host a põe em prioridade de fundo (a revisão fica lenta e o prazo do veredito segue correndo).
+# max_active_sessions = 4: o pedido («até 4 revisões no MBP, o cap do host»). É pool (mais de 1): pelo que se mediu no Hetzner (06/12, ga-m7swpln) o motor nomeia a sessão `-adhoc-<10>` e o alias é o nome, então a trava de dono
+# do atalho não teria o problema do 16 (alias = template); NÃO visto no MBP. Nunca 1: o crew-session-dedup leria teto 1 como singleton. O teto EFETIVO é o menor entre este, o `cap` do host `mbp` em .gc/session-ssh.json (conta TODAS
+# as funções dele: o wa-worker-remote-mbp também; precisa ser >= 4) e o `slot_cap` de RAM que o gate devolve: a lib confere os três antes de abrir; no start o provider confere de novo o `cap` e o `slot_cap`, e o motor o teto do template.
+# min_active_sessions = 0 e nada de `gc hook`: a sessão só existe porque o dispatcher a abriu para uma verdict bead; idle_timeout curto devolve a vaga do MBP.
+# work_dir, overlay_dir e env NÃO viajam (o provider os ignora; o worktree vem de `worktree_rigs["gate-reviewer"]` do host). Runbook: docs/runbooks/gate-reviewer-remote.md, «O MBP».
+idle_timeout = "10m"
+max_active_sessions = 4
+min_active_sessions = 0
+model = "sonnet"
+provider = "claude-headless"
+work_dir = ".gc/agents/gate-reviewer-remote-mbp"
+scope = "city"
+wake_mode = "fresh"

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # gate-remote-reviewers.selftest.sh (ga-2hd02v.1.9) — o gate abre o revisor no nó Hetzner primeiro e no mini só se o nó não puder
 #
-# Contents: 0 compile-guard · 1 flag (3 estados) · 2 nó (room/full/unready/unknown) · 3 Bash 3.2 · 4 dispatcher (carga, spawn node-first,
-# re-convocação, ponteiro desligado no slot remoto) · 5 template/prompt/nomes · 5b o `decide()` do atalho · 6 mutantes
+# Contents: 0 compile-guard · 1 flag (3 estados) · 2 nó (room/full/unready/unknown) · 2f o MBP entre o 16 e o Hetzner (ga-2wsr0pn) · 3 Bash 3.2 · 4 dispatcher (carga, spawn node-first,
+# re-convocação, ponteiro desligado no slot remoto) · 5 template/prompt/nomes · 5d o template do MBP · 5b o `decide()` do atalho · 6 mutantes
 #
 # Prova a ESCOLHA e a COSTURA, com `gc`, `bd` e o `gc-session-ssh` de mentira: nada abre sessão, nada fala com o nó. NÃO prova que um
 # revisor do nó termina uma revisão nem que o veredito bate com o do local: isso só se mede com o nó ligado (runbook, "Provar").
@@ -20,6 +20,9 @@ REMOTE_TOML="$CITY_SRC/agents/gate-reviewer-remote/agent.toml"
 M16T=gate-reviewer-remote-mini16
 MINI16_TOML="$CITY_SRC/agents/$M16T/agent.toml"
 MINI16_PROMPT="$CITY_SRC/agents/$M16T/prompt.template.md"
+MBPT=gate-reviewer-remote-mbp
+MBP_TOML="$CITY_SRC/agents/$MBPT/agent.toml"
+MBP_PROMPT="$CITY_SRC/agents/$MBPT/prompt.template.md"
 
 PASS=0
 FAIL=0
@@ -50,6 +53,27 @@ JSON
   cat > "$c/scripts/gc-session-ssh" <<'SH'
 #!/bin/sh
 echo "$*" >> "${FAKE_SSH_LOG:-/dev/null}"
+if [ "$1" = gate ] && [ "${2:-}" = mbp ]; then  # `gate mbp`: a regra de presenca do MBP (ga-2wsr0pn); FAKE_MBP_GATE_MODE escolhe a resposta. So a regra de presenca devolve slot_cap numerico (o freio do 16 e o host sem regra devolvem null)
+  case "${FAKE_MBP_GATE_MODE:-ok}" in
+    ok)        echo '{"cap":4,"host":"mbp","mem_free_pct":60,"ok":true,"reason":"Athos fora e MBP saudavel","slot_cap":4}' ;;
+    slot1)     echo '{"cap":4,"host":"mbp","mem_free_pct":60,"ok":true,"reason":"Athos fora e MBP saudavel","slot_cap":1}' ;;
+    slot2)     echo '{"cap":4,"host":"mbp","mem_free_pct":60,"ok":true,"reason":"Athos fora e MBP saudavel","slot_cap":2}' ;;
+    slot9)     echo '{"cap":4,"host":"mbp","mem_free_pct":60,"ok":true,"reason":"Athos fora e MBP saudavel","slot_cap":9}' ;;
+    athos)     echo '{"cap":4,"host":"mbp","ok":false,"reason":"Athos esta no MBP (presenca=em_uso, motivo=teclado)","slot_cap":null}'; exit 1 ;;
+    norule)    echo '{"cap":4,"host":"mbp","ok":true,"reason":"este host nao tem regra de presenca","slot_cap":null}' ;;
+    slot0)     echo '{"cap":4,"host":"mbp","ok":true,"reason":"Athos fora e MBP saudavel","slot_cap":0}' ;;
+    slotfrac)  echo '{"cap":4,"host":"mbp","ok":true,"reason":"Athos fora e MBP saudavel","slot_cap":1.5}' ;;
+    slottext)  echo '{"cap":4,"host":"mbp","ok":true,"reason":"Athos fora e MBP saudavel","slot_cap":"4"}' ;;
+    otherhost) echo '{"cap":4,"host":"hetzner","mem_free_pct":60,"ok":true,"reason":"Athos fora e MBP saudavel","slot_cap":4}' ;;
+    okrc1)     echo '{"cap":4,"host":"mbp","ok":true,"reason":"Athos fora e MBP saudavel","slot_cap":4}'; exit 1 ;;   # tudo certo MENOS o rc: so o codigo de saida o distingue de `ok`
+    falserc0)  echo '{"cap":4,"host":"mbp","ok":false,"reason":"x","slot_cap":null}' ;;
+    rc2)       echo '{"ok":null,"reason":"dry-run: nao consultei a presenca","slot_cap":null}'; exit 2 ;;
+    garbage)   echo "Welcome to macOS" ;;
+    empty)     : ;;
+    hang)      exec sleep 8 ;;
+  esac
+  exit 0
+fi
 if [ "$1" = gate ]; then  # `gate <host>`: o freio do mini 16 (ga-o3jae1a); FAKE_GATE_MODE escolhe a resposta
   case "${FAKE_GATE_MODE:-ok}" in
     ok)      echo '{"admission":true,"cap":3,"host":"mini16","ok":true,"reason":"host com folga","slot_cap":null}' ;;
@@ -71,7 +95,8 @@ case "${FAKE_SSH_MODE:-room}" in
   byhost)  # the real provider: GC_SSH_HOST names ONE host (a host that is not in the config is refused); without it EVERY host of the config answers
     case "${GC_SSH_HOST:-}" in
       hetzner) printf 'dog-remote-adhoc-1\n' ;;
-      mbp)     printf 'wa-worker-remote-mbp-1\nwa-worker-remote-mbp-2\n' ;;
+      mbp)     [ -z "${FAKE_MBP_DOWN:-}" ] || { echo "ssh: connect to host athoss-macbook-pro: Operation timed out" >&2; exit 1; }
+               if [ -n "${FAKE_MBP_LIST+x}" ]; then printf '%b' "$FAKE_MBP_LIST"; else printf 'wa-worker-remote-mbp-1\nwa-worker-remote-mbp-2\n'; fi ;;
       mini16)  [ -z "${FAKE_M16_DOWN:-}" ] || { echo "ssh: connect to host mini-16: Operation timed out" >&2; exit 1; }; printf '%b' "${FAKE_M16_LIST:-}" ;;
       '')      printf 'dog-remote-adhoc-1\nwa-worker-remote-mbp-1\nwa-worker-remote-mbp-2\n' ;;
       *)       echo "host '$GC_SSH_HOST' is not in the config" >&2; exit 1 ;;
@@ -117,6 +142,11 @@ flag16()   { : > "$1/.gc/gate-remote-mini16.on"; }
 # add_mini16 <city>: o bloco `mini16` como o instalador o grava (ga-svly3kb.2.2.1 + o freio) e o agent.toml do template do 16; a bandeira NÃO entra (flag16)
 add_mini16() { cfg_edit "$1" "d['hosts']['mini16']={'ssh':'athos@mini-16','cap':3,'remote_root':'/Users/athos/gt-remote/bundle','remote_home':'/Users/athos','real_sessions_released_by':'mayor test','worktree_rigs':{'gate-reviewer':'gascity'},'admission':{'brake_mem_free_pct':20,'disk_min_gb':15,'browser_procs':['x.js']}}"
   mkdir -p "$1/agents/$M16T"; cp "$MINI16_TOML" "$1/agents/$M16T/agent.toml"; }
+flagmbp()  { : > "$1/.gc/gate-remote-mbp.on"; }
+# add_mbp_rev <city>: the `mbp` block as the live config will hold it for the reviewer (ga-2wsr0pn): a laptop with the presence rule, cap 4, `gate-reviewer` in worktree_rigs (the role the start needs) and the release stamp;
+# plus the agent.toml of the MBP template. The flag does NOT come with it (flagmbp). Unlike add_mbp (below: a block with no rigs and no stamp), this one is READY.
+add_mbp_rev() { cfg_edit "$1" "d['hosts']['mbp']={'ssh':'athos@athoss-macbook-pro','cap':4,'remote_root':'/Users/athos/gt-remote/bundle','remote_home':'/Users/athos','mini_home':'/Users/athos','path_extra':['/opt/homebrew/bin'],'session_env':{'path':['/usr/bin','/bin'],'claude':'/Users/athos/.local/bin/claude'},'presence_gate':True,'sleeps':True,'guard_layer':'session','real_sessions_released_by':'mayor test','worktree_rigs':{'gate-reviewer':'gascity','wa-worker':'whatsapp_automation'}}"
+  mkdir -p "$1/agents/$MBPT"; cp "$MBP_TOML" "$1/agents/$MBPT/agent.toml" 2>/dev/null || bad "add_mbp_rev: the MBP template $MBP_TOML cannot be copied (the dispatcher's set -e would abort the whole suite here)"; }
 # add_mbp <city>: the `mbp` block in the shape docs/runbooks/gc-session-ssh.md gives it (the one that entered the live config on 8/11 22:53 BRT): a laptop that
 # sleeps, with NO worktree_rigs and NO real_sessions_released_by, so any fact read from it instead of from the default host says `unready`.
 add_mbp() { cfg_edit "$1" "d['hosts']['mbp']={'ssh':'athos@athoss-macbook-pro','cap':2,'remote_root':'/Users/athos/gt-remote/bundle','remote_home':'/Users/athos','mini_home':'/Users/athos','path_extra':['/opt/homebrew/bin'],'session_env':{'path':['/usr/bin','/bin'],'claude':'/Users/athos/.local/bin/claude'},'presence_gate':True,'sleeps':True,'gui_agent':True}"; }
@@ -403,6 +433,64 @@ eq "…and when the metadata has no session name at all" "$(told tmo '{"status":
 eq "…both empty: the breaker is STILL told, with an empty name (the lib is what says the identity is unreadable: no silent skip at the hook)" "$(told tmo '{"status":"open","assignee":"","metadata":{}}' x)" "NOTE timeout vb-t "
 eq "…a verdict bead that is already closed is no TIMEOUT: nobody is told" "$(told tmo '{"status":"closed","assignee":"S1"}' x)" ""
 
+echo "── 2f. the MBP between the 16 and the Hetzner node, behind its OWN flag and the provider's presence rule (ga-2wsr0pn) ──"
+# The MBP (host `mbp`, template gate-reviewer-remote-mbp) is tried AFTER the 16 and BEFORE the Hetzner node, only with .gc/gate-remote-mbp.on. What decides is the PROVIDER's `gate mbp`: the Athos's rule (he is away AND the MBP is healthy, the one
+# mbp-run.sh --check applies to the builders). It must answer ok WITH a numeric slot_cap (only the presence rule returns one; a host without the rule, or with the 16's brake, says ok with a null), or the MBP is not room and the next step takes the reviewer.
+MBPCAP="$(sed -n 's/^max_active_sessions *= *\([0-9][0-9]*\).*/\1/p' "$MBP_TOML" 2>/dev/null | head -n 1)"; eq "the MBP template's cap is FOUR reviewers at a time (the bead: up to 4, the host cap)" "$MBPCAP" "4"
+M1="$TMP/w1"; mkcity "$M1"; flag_on "$M1"; add_mbp_rev "$M1"; : > "$SSHLOG"
+R="$(pick "$LIB" "$M1" FAKE_SSH_LOG="$SSHLOG" FAKE_SSH_MODE=byhost FAKE_MBP_LIST=)"; eq "the MBP is in the config but its flag is ABSENT → the Hetzner node, as before" "$(tpl "$R")/$(kind "$R")" "gate-reviewer-remote/node"
+eq "…and the MBP is never even asked (inert stays inert: one question, the Hetzner list)" "$(cat "$SSHLOG")" "list-running"
+flagmbp "$M1"; : > "$SSHLOG"; : > "$CLOG"
+R="$(pick "$LIB" "$M1" FAKE_SSH_LOG="$SSHLOG" FAKE_SSH_MODE=byhost FAKE_MBP_LIST= FAKE_CLAUDE_LOG="$CLOG")"; eq "flag on + room + the Athos away → the MBP template, kind=node" "$(tpl "$R")/$(kind "$R")" "$MBPT/node"
+has "…the log line names the MBP" "$R" "mbp has room"
+has "…it asked the MBP's gate (the presence rule)" "$(cat "$SSHLOG")" "gate mbp"
+eq "…and the Hetzner Claude login gate was NOT asked (the presence rule takes its place)" "$(wc -c < "$CLOG" | tr -d ' ')" "0"
+for _m in athos norule slot0 slotfrac slottext otherhost okrc1 falserc0 rc2 garbage empty; do
+  R="$(pick "$LIB" "$M1" FAKE_SSH_MODE=byhost FAKE_MBP_LIST= FAKE_MBP_GATE_MODE=$_m)"; eq "the MBP's gate says [$_m] → NOT room: the Hetzner node takes the reviewer" "$(tpl "$R")/$(kind "$R")" "gate-reviewer-remote/node"
+done
+R="$(pick "$LIB" "$M1" FAKE_SSH_MODE=byhost FAKE_MBP_LIST= FAKE_MBP_GATE_MODE=otherhost)"; has "…an ok that is about ANOTHER host (the answer to a question nobody asked) is not understood: unknown" "$R" "mbp unknown"
+R="$(pick "$LIB" "$M1" FAKE_SSH_MODE=byhost FAKE_MBP_LIST= FAKE_MBP_GATE_MODE=athos)"; has "…the Athos's presence reaches the log (that is how the Mayor sees why the MBP sat idle)" "$R" "Athos esta no MBP"
+R="$(pick "$LIB" "$M1" FAKE_SSH_MODE=byhost FAKE_MBP_LIST= FAKE_MBP_GATE_MODE=norule)"; has "…an ok that carries no slot_cap (a host without the presence rule) is UNKNOWN, not room" "$R" "unknown"
+T0=$(date +%s); R="$(pick "$LIB" "$M1" FAKE_SSH_MODE=byhost FAKE_MBP_LIST= FAKE_MBP_GATE_MODE=hang GATE_REMOTE_PROBE_SECS=1)"; T1=$(date +%s)
+eq "a presence gate that hangs → Hetzner" "$(tpl "$R")" "gate-reviewer-remote"; has "…says it timed out" "$R" "timed out"; [ $((T1 - T0)) -le 5 ] && ok "…and the dispatcher waited $((T1 - T0))s, not the 8s the gate wanted" || bad "the MBP's gate was not bounded: $((T1 - T0))s"
+R="$(pick "$LIB" "$M1" FAKE_SSH_MODE=byhost FAKE_MBP_LIST='gate-reviewer-remote-mbp-adhoc-aaaaaaaaaa\ngate-reviewer-remote-mbp-adhoc-bbbbbbbbbb\ngate-reviewer-remote-mbp-adhoc-cccccccccc\n')"
+eq "3 of 4 reviewers on the MBP (host cap 4: 3 < 4) → still room → the MBP" "$(tpl "$R")" "$MBPT"
+mkcity "$TMP/w2"; flag_on "$TMP/w2"; add_mbp_rev "$TMP/w2"; flagmbp "$TMP/w2"; cfg_edit "$TMP/w2" "d['hosts']['mbp']['cap']=24"
+R="$(pick "$LIB" "$TMP/w2" FAKE_SSH_MODE=byhost FAKE_MBP_GATE_MODE=slot9 FAKE_MBP_LIST='gate-reviewer-remote-mbp-adhoc-aaaaaaaaaa\ngate-reviewer-remote-mbp-adhoc-bbbbbbbbbb\ngate-reviewer-remote-mbp-adhoc-cccccccccc\ngate-reviewer-remote-mbp-adhoc-dddddddddd\n')"
+eq "4 of 4 reviewers on the MBP (host cap and RAM cap far above: only the TEMPLATE cap can say full) → Hetzner" "$(tpl "$R")/$(kind "$R")" "gate-reviewer-remote/node"; has "…and says which cap" "$R" "node has 4 of 4 gate-reviewer-remote-mbp sessions"
+R="$(pick "$LIB" "$M1" FAKE_SSH_MODE=byhost FAKE_MBP_LIST='wa-worker-remote-mbp-1\nwa-worker-remote-mbp-2\nwa-worker-remote-mbp-3\nwa-worker-remote-mbp-4\n')"
+eq "4 builders on the MBP (the HOST cap 4: other roles count) → Hetzner" "$(tpl "$R")" "gate-reviewer-remote"; has "…and says full" "$R" "full"
+R="$(pick "$LIB" "$M1" FAKE_SSH_MODE=byhost FAKE_MBP_LIST='wa-worker-remote-mbp-1\n')"; eq "1 builder on the MBP does not use the reviewer's slot → the MBP" "$(tpl "$R")" "$MBPT"
+R="$(pick "$LIB" "$M1" FAKE_SSH_MODE=byhost FAKE_MBP_GATE_MODE=slot2 FAKE_MBP_LIST='wa-worker-remote-mbp-1\nwa-worker-remote-mbp-2\n')"
+eq "2 live sessions against a RAM slot cap of 2 (host cap 4 and template cap 4 far from it) → Hetzner" "$(tpl "$R")/$(kind "$R")" "gate-reviewer-remote/node"; has "…and says it is the RAM cap" "$R" "RAM slot cap"
+R="$(pick "$LIB" "$M1" FAKE_SSH_MODE=byhost FAKE_MBP_GATE_MODE=slot2 FAKE_MBP_LIST='wa-worker-remote-mbp-1\n')"; eq "1 live session against a RAM slot cap of 2 → the MBP" "$(tpl "$R")" "$MBPT"
+R="$(pick "$LIB" "$M1" FAKE_SSH_MODE=byhost FAKE_MBP_GATE_MODE=slot9 FAKE_MBP_LIST='wa-worker-remote-mbp-1\nwa-worker-remote-mbp-2\nwa-worker-remote-mbp-3\nwa-worker-remote-mbp-4\n')"; eq "a RAM slot cap above the host cap never raises it (4 live of cap 4) → Hetzner" "$(tpl "$R")" "gate-reviewer-remote"
+R="$(pick "$LIB" "$M1" FAKE_SSH_MODE=byhost FAKE_MBP_DOWN=1)"; eq "the MBP does not answer (rc 1) → Hetzner: unknown is never room" "$(tpl "$R")/$(kind "$R")" "gate-reviewer-remote/node"; has "…says unknown" "$R" "unknown"
+mkcity "$TMP/w3"; add_mbp_rev "$TMP/w3"; flagmbp "$TMP/w3"
+R="$(pick "$LIB" "$TMP/w3" FAKE_SSH_MODE=byhost FAKE_MBP_LIST=)"; eq "ONLY the MBP's flag on (the flags are independent) → the MBP" "$(tpl "$R")/$(kind "$R")" "$MBPT/node"
+R="$(pick "$LIB" "$TMP/w3" FAKE_SSH_MODE=byhost FAKE_MBP_LIST= FAKE_MBP_GATE_MODE=athos)"; eq "only the MBP's flag on and the Athos is there → local, kind=fallback (the log must say the MBP was tried)" "$(tpl "$R")/$(kind "$R")" "gate-reviewer/fallback"; has "…and why" "$R" "Athos esta no MBP"
+mkcity "$TMP/w4"; flag_on "$TMP/w4"; add_mbp_rev "$TMP/w4"; ln -s "$TMP/nowhere" "$TMP/w4/.gc/gate-remote-mbp.on"
+R="$(pick "$LIB" "$TMP/w4" FAKE_SSH_MODE=byhost FAKE_MBP_LIST=)"; eq "the MBP's flag is a broken link (cannot tell) → Hetzner" "$(tpl "$R")/$(kind "$R")" "gate-reviewer-remote/node"; has "…and the log says that flag is UNREADABLE" "$R" "mbp flag UNREADABLE"
+mkcity "$TMP/w5"; flag_on "$TMP/w5"; add_mbp_rev "$TMP/w5"; : > "$SSHLOG"
+R="$(pick "$LIB" "$TMP/w5" GATE_REMOTE_FLAG_FILE="$TMP/w5/.gc/gate-remote-reviewers.on" FAKE_SSH_LOG="$SSHLOG" FAKE_SSH_MODE=byhost FAKE_MBP_LIST=)"; eq "the Hetzner flag override file never turns the MBP on (the MBP has its own file)" "$(tpl "$R")" "gate-reviewer-remote"
+eq "…and the MBP was never asked" "$(grep -c "^gate" "$SSHLOG" | tr -d " ")" "0"
+mkcity "$TMP/w6"; flag_on "$TMP/w6"; flagmbp "$TMP/w6"
+R="$(pick "$LIB" "$TMP/w6" FAKE_SSH_MODE=byhost)"; eq "flag on but the MBP is not in the config (and has no template file) → Hetzner" "$(tpl "$R")/$(kind "$R")" "gate-reviewer-remote/node"
+mkcity "$TMP/w7"; flag_on "$TMP/w7"; add_mbp_rev "$TMP/w7"; flagmbp "$TMP/w7"; cfg_edit "$TMP/w7" "d['hosts']['mbp'].pop('real_sessions_released_by')"
+R="$(pick "$LIB" "$TMP/w7" FAKE_SSH_MODE=byhost FAKE_MBP_LIST=)"; eq "the MBP without real_sessions_released_by (the start would be refused) → Hetzner" "$(tpl "$R")/$(kind "$R")" "gate-reviewer-remote/node"; has "…says unready" "$R" "mbp unready"
+mkcity "$TMP/w8"; flag_on "$TMP/w8"; add_mbp_rev "$TMP/w8"; flagmbp "$TMP/w8"; cfg_edit "$TMP/w8" "d['hosts']['mbp']['worktree_rigs'].pop('gate-reviewer')"
+R="$(pick "$LIB" "$TMP/w8" FAKE_SSH_MODE=byhost FAKE_MBP_LIST=)"; eq "the MBP whose worktree_rigs has no gate-reviewer (the start would exit 13) → Hetzner" "$(tpl "$R")/$(kind "$R")" "gate-reviewer-remote/node"; has "…says unready" "$R" "mbp unready"
+mkcity "$TMP/w9"; flag_on "$TMP/w9"; add_mbp_rev "$TMP/w9"; flagmbp "$TMP/w9"; rm -f "$TMP/w9/agents/$MBPT/agent.toml"
+R="$(pick "$LIB" "$TMP/w9" FAKE_SSH_MODE=byhost FAKE_MBP_LIST=)"; eq "the MBP's template agent.toml missing (cap not read) → Hetzner" "$(tpl "$R")/$(kind "$R")" "gate-reviewer-remote/node"; has "…says unknown" "$R" "mbp unknown"
+mkcity "$TMP/w10"; flag_on "$TMP/w10"; add_mini16 "$TMP/w10"; flag16 "$TMP/w10"; add_mbp_rev "$TMP/w10"; flagmbp "$TMP/w10"
+R="$(pick "$LIB" "$TMP/w10" FAKE_SSH_MODE=byhost FAKE_MBP_LIST=)"; eq "the 16 and the MBP both on, both with room → the 16 FIRST (the chain is 16 → MBP → Hetzner → local)" "$(tpl "$R")" "$M16T"
+R="$(pick "$LIB" "$TMP/w10" FAKE_SSH_MODE=byhost FAKE_MBP_LIST= FAKE_M16_LIST='gate-reviewer-remote-mini16-adhoc-aaaaaaaaaa\n')"; eq "the 16 is full → the MBP takes the reviewer, before the Hetzner node" "$(tpl "$R")/$(kind "$R")" "$MBPT/node"
+case "$R" in *"mini16 full ("*"mbp has room"*) ok "…and the log line carries the 16's reason first, then the MBP's choice" ;; *) bad "the log line lost the 16's reason or its order: $R" ;; esac
+R="$(pick "$LIB" "$TMP/w10" FAKE_SSH_MODE=byhost FAKE_MBP_LIST= FAKE_GATE_MODE=brake FAKE_MBP_GATE_MODE=athos)"; eq "the 16's brake holds and the Athos is on the MBP → the Hetzner node" "$(tpl "$R")/$(kind "$R")" "gate-reviewer-remote/node"
+case "$R" in *"mini16 unready"*"mbp unready (Athos esta no MBP"*"node has room"*) ok "…and the line carries the 16's reason, the MBP's, then the node's, in that order" ;; *) bad "the three reasons are not all there, in order: $R" ;; esac
+R="$(env GC_CITY="$M1" FAKE_SSH_MODE=byhost FAKE_MBP_LIST= /bin/bash -c 'set -euo pipefail; source "$0"; gate_remote_pick_template; printf "%s" "$GATE_REMOTE_PICK_TEMPLATE"' "$LIB" 2>&1)"
+eq "/bin/bash (3.2) under set -euo pipefail: the MBP is picked" "$R" "$MBPT"
+
 echo "── 3. Bash 3.2 under the dispatcher's own strict mode ──"
 mkcity "$TMP/c4"; flag_on "$TMP/c4"
 R="$(env GC_CITY="$TMP/c4" /bin/bash -c 'set -euo pipefail; source "$0"; gate_remote_pick_template; printf "%s" "$GATE_REMOTE_PICK_TEMPLATE"' "$LIB" 2>&1)"
@@ -447,7 +535,7 @@ gc() {
       local _tpl="${3:-}"
       printf '%s\n' "$_tpl" >> "$SPAWNLOG"
       case "$_tpl" in
-        gate-reviewer-remote|gate-reviewer-remote-mini16)
+        gate-reviewer-remote|gate-reviewer-remote-mini16|gate-reviewer-remote-mbp)
           case "$MOCK_NODE" in
             ok)      echo '{"session_id":"ga-NODE","session_name":"gate-reviewer-remote-adhoc-0123456789"}'; return 0 ;;
             fail)    echo "gc session new: host hetzner is at its cap" >&2; return 1 ;;
@@ -500,6 +588,9 @@ cmp -s "$NUDGED/sidR" <(printf '%s' "$TASK") && ok "…and the ACK-retry path to
 rm -f "$NUDGED"/*; REVIEWER_POINTER_OK=(1); REVIEWER_NUDGE_SENT=(0); REVIEWER_TEMPLATE=("$M16T")
 gate_deliver_review_task 0 sidR "$TASK" 1 vb0 send
 cmp -s "$NUDGED/sidR" <(printf '%s' "$TASK") && ok "a slot on the 16 is sent the FULL task too (it reads no bead comment: same shim, no pointer)" || bad "a slot on the 16 got a pointer: $(head -c 80 "$NUDGED/sidR")"
+rm -f "$NUDGED"/*; REVIEWER_POINTER_OK=(1); REVIEWER_NUDGE_SENT=(0); REVIEWER_TEMPLATE=("$MBPT")
+gate_deliver_review_task 0 sidR "$TASK" 1 vb0 send
+cmp -s "$NUDGED/sidR" <(printf '%s' "$TASK") && ok "a slot on the MBP is sent the FULL task too (the same shim: it reads no bead comment, so a pointer would leave it with no task to review)" || bad "a slot on the MBP got a pointer: $(head -c 80 "$NUDGED/sidR")"
 
 echo "  · 4b. Step 7 spawn: the real block, extracted"
 SPAWNBLK="$(sed -n '/# SELFTEST-EXTRACT reviewer-spawn-node-first: BEGIN/,/# SELFTEST-EXTRACT reviewer-spawn-node-first: END/p' "$DISPATCHER")"
@@ -557,6 +648,11 @@ R="$(FAKE_SSH_MODE=byhost run_spawn "$SC16")"; eq "the 16's flag on + room: ONE 
 MOCK_NODE=fail
 R="$(FAKE_SSH_MODE=byhost run_spawn "$SC16")"; eq "the 16's spawn FAILS: falls back to local in the same step (never a run without a reviewer)" "$R" "ga-LOCAL||calls=$M16T,gate-reviewer,|rc=0"
 MOCK_NODE=ok
+SCM="$TMP/scm"; mkcity "$SCM"; add_mbp_rev "$SCM"; flagmbp "$SCM"
+R="$(FAKE_SSH_MODE=byhost FAKE_MBP_LIST= run_spawn "$SCM")"; eq "the MBP's flag on + room: ONE spawn, of the MBP's template, and the slot remembers it" "$R" "ga-NODE|$MBPT|calls=$MBPT,|rc=0"
+MOCK_NODE=fail
+R="$(FAKE_SSH_MODE=byhost FAKE_MBP_LIST= run_spawn "$SCM")"; eq "the MBP's spawn FAILS: falls back to local in the same step (never a run without a reviewer)" "$R" "ga-LOCAL||calls=$MBPT,gate-reviewer,|rc=0"
+MOCK_NODE=ok
 unset FAKE_SSH_MODE
 
 echo "  · 4c. re-convene (respawn_reviewer_slot, the real function)"
@@ -582,6 +678,9 @@ has "…and says why" "$(cat "$LOGF")" "ran on the node and died"
 R="$(run_respawn "$M16T")";                has "slot was on the 16 and died: the replacement is LOCAL even with room on the node" "$R" "ga-LOCAL|gate-reviewer|calls=gate-reviewer,|"
 GC_CITY="$SC16"; R="$(FAKE_SSH_MODE=byhost run_respawn "")"; GC_CITY="$RC_"
 has "slot was local and the 16 has room: the replacement goes to the 16, with the FULL task" "$R" "ga-NODE|$M16T|calls=$M16T,"; has "…whole task, no pointer" "$R" "nudge=$TASKLEN|"
+R="$(run_respawn "$MBPT")";                has "slot was on the MBP and died: the replacement is LOCAL even with room on the node" "$R" "ga-LOCAL|gate-reviewer|calls=gate-reviewer,|"
+GC_CITY="$SCM"; R="$(FAKE_SSH_MODE=byhost FAKE_MBP_LIST= run_respawn "")"; GC_CITY="$RC_"
+has "slot was local and the MBP has room: the replacement goes to the MBP, with the FULL task" "$R" "ga-NODE|$MBPT|calls=$MBPT,"; has "…whole task, no pointer" "$R" "nudge=$TASKLEN|"
 MOCK_NODE=fail
 R="$(run_respawn "")";            has "node spawn fails on re-convene: falls back to local" "$R" "ga-LOCAL|gate-reviewer|calls=gate-reviewer-remote,gate-reviewer,"
 MOCK_NODE=ok; MOCK_LOCAL=fail; GATE_REMOTE_LIB_OK=1
@@ -659,6 +758,34 @@ has "…and knows the pull codes (a repeated comment duplicates the verdict)" "$
 has "…and forbids git push on this host (it would go out with the owner's credential)" "$PT16" "git push"
 for _bad in 'drain-ack && exit' 'sleep 15' '{{'; do case "$PT16" in *"$_bad"*) bad "the 16's prompt contains [$_bad]" ;; *) ok "the 16's prompt has no [$_bad]" ;; esac; done
 case " $(sed -n 's/^POOL_TEMPLATES=.*:-\(.*\)}"$/\1/p' "$SELF_DIR/pool-prompt-skill-mention.selftest.sh") " in *" $M16T "*) ok "the skill-mention scan lists the 16's template (strict rule for a pool agent nobody watches)" ;; *) bad "the 16's template is not in the skill-mention strict list" ;; esac
+
+echo "── 5d. the MBP's template: agent.toml, prompt, names, the shim's identity (ga-2wsr0pn) ──"
+gmb() { sed -n "s/^$1 *= *\"\{0,1\}\([^\"]*\)\"\{0,1\} *\$/\1/p" "$MBP_TOML" 2>/dev/null | head -n1; }
+eq "min_active_sessions = 0 (no standing session: the MBP's slot is released when the review is done)" "$(gmb min_active_sessions)" "0"
+eq "provider = claude-headless" "$(gmb provider)" "claude-headless"
+eq "wake_mode = fresh" "$(gmb wake_mode)" "fresh"
+eq "idle_timeout = 10m (returns the MBP's slot)" "$(gmb idle_timeout)" "10m"
+eq "max_active_sessions = 4 (up to four reviews at once, the host cap; never 1: crew-session-dedup would read 1 as a singleton)" "$(gmb max_active_sessions)" "4"
+case "gate-reviewer-remote-mbp-adhoc-0123456789" in *"$RM"*) [ -n "$RM" ] && ok "the engine's name for the MBP's template carries remote_match, so the hybrid provider sends it to a remote host" ;; *) bad "the MBP's session name would NOT be routed remotely" ;; esac
+python3 -I - "$CITY_SRC/scripts/mbp-proof.py" <<'PYMBP' && ok "the MBP shim's identity_pattern accepts the MBP reviewer (adhoc-<10> and the template) and still the wa-worker, and refuses every other host's reviewer, the local one and a dog" || bad "the MBP's identity_pattern does not fit its reviewer's name (or opened too wide)"
+import importlib.util, re, sys
+sp = importlib.util.spec_from_file_location("mbp_proof", sys.argv[1]); M = importlib.util.module_from_spec(sp); sp.loader.exec_module(M)   # o padrão é montado em pedaços: lê o que o install GRAVA, não o texto da fonte
+rx = re.compile(M.wrapper_config()["identity_pattern"])
+good = ("gate-reviewer-remote-mbp-adhoc-0123456789", "gate-reviewer-remote-mbp", "wa-worker-remote-mbp-1", "remote-test-remote-mbp-1")
+bad = ("gate-reviewer-remote-adhoc-0123456789", "gate-reviewer-remote-mini16-adhoc-0123456789", "gate-reviewer-adhoc-0123456789", "dog-remote-mbp-adhoc-0123456789", "gate-reviewer-remote-mbp-adhoc-012345678",
+       "gate-reviewer-remote-mbp-adhoc-01234567890", "gate-reviewer-remote-mbp-adhoc-0123456789x", "gate-reviewer-remote-mbp-1", "wa-worker-remote-mbp-adhoc-0123456789")
+sys.exit(0 if all(rx.fullmatch(g) for g in good) and not any(rx.fullmatch(b) for b in bad) else 1)
+PYMBP
+eq "the MBP's prompt THIRD STATE block is the local one, byte for byte (edit all four or none)" "$(blk "$MBP_PROMPT" 2>/dev/null | shasum | cut -d' ' -f1)" "$LB"
+PTM="$(cat "$MBP_PROMPT" 2>/dev/null || true)"   # a missing prompt must show up as failed assertions below, not abort the suite (the dispatcher's set -e)
+has "the MBP's prompt tells the reviewer to deliver by bd comment" "$PTM" "bd -C"; has "…knows label commands come back rc 77" "$PTM" "rc 77"
+has "…and knows the pull codes (a repeated comment duplicates the verdict)" "$PTM" "125 = o mini 64 pegou o pedido"
+has "…and says whose machine this is (the Athos's own notebook: nothing outside the worktree is the reviewer's)" "$PTM" "notebook do Athos"
+has "…and that the session drops to background priority when he comes back (the review gets slow, it is not stuck)" "$PTM" "prioridade de fundo"
+has "…and forbids git push on this host (it would go out with the owner's credential)" "$PTM" "git push"
+for _bad in 'drain-ack && exit' 'sleep 15' '{{'; do case "$PTM" in *"$_bad"*) bad "the MBP's prompt contains [$_bad]" ;; *) ok "the MBP's prompt has no [$_bad]" ;; esac; done
+case " $(sed -n 's/^POOL_TEMPLATES=.*:-\(.*\)}"$/\1/p' "$SELF_DIR/pool-prompt-skill-mention.selftest.sh") " in *" $MBPT "*) ok "the skill-mention scan lists the MBP's template (strict rule for a pool agent nobody watches)" ;; *) bad "the MBP's template is not in the skill-mention strict list" ;; esac
+eq "the work-order registry has the MBP prompt's reviewed line (the lint would flag its bd list otherwise)" "$(grep -c "^reviewed.*agents/$MBPT/prompt.template.md" "$SELF_DIR/scripts/work-order.registry.tsv" | tr -d ' ')" "1"
 
 echo "── 5b. the node shim lets the verdict through (the REAL task text, run through the shim's own decide()) ──"
 # Policy only (nothing runs): the commands the dispatcher really renders, through the shim's own decide(), as a node reviewer.
@@ -840,6 +967,59 @@ MLIB="$(mutate_lib m16-flag 'm16f="$(gate_remote_flag_state "${GATE_REMOTE_MINI1
 if [ -n "$MLIB" ]; then mkcity "$MC"; flag_on "$MC"; add_mini16 "$MC"; killed "the 16 is asked even though its flag is absent" "$MLIB" "$(tpl "$(pick "$MLIB" "$MC" FAKE_SSH_MODE=byhost)")" "gate-reviewer-remote"; else killed "the 16 is asked even though its flag is absent" "" "" ""; fi
 MLIB="$(mutate_lib m16-fallback '[ "$GATE_REMOTE_PICK_KIND" != "inert" ] || GATE_REMOTE_PICK_KIND="fallback"' ': ')"
 if [ -n "$MLIB" ]; then mkcity "$MC"; add_mini16 "$MC"; flag16 "$MC"; killed "a tried-and-failed 16 stays inert (the log says nothing about it)" "$MLIB" "$(kind "$(pick "$MLIB" "$MC" FAKE_SSH_MODE=byhost FAKE_GATE_MODE=brake)")" "fallback"; else killed "a tried-and-failed 16 stays inert (the log says nothing about it)" "" "" ""; fi
+
+# o degrau do MBP (ga-2wsr0pn): cada regra reprova quando some. `killedm` compara a resposta INTEIRA (template|kind|porquê) sob o mutante com a da lib boa no mesmo cenário, e confere que sob o mutante a cidade boa ainda escolhe o MBP (senão o kill não prova nada).
+mmbw() { # <lib> [KEY=VAL ...] → "template|kind|porquê" escolhido pela lib dada numa cidade com a bandeira do Hetzner e a do MBP ligadas (o 16 não está na config)
+  local lib="$1"; shift; mkcity "$MC"; flag_on "$MC"; add_mbp_rev "$MC"; flagmbp "$MC"
+  [ -z "${MMB_CAP:-}" ] || cfg_edit "$MC" "d['hosts']['mbp']['cap']=$MMB_CAP"   # MMB_CAP: o cap do host acima do teto do template, para só o TETO DO TEMPLATE poder dizer cheio
+  pick "$lib" "$MC" FAKE_SSH_MODE=byhost FAKE_MBP_LIST= "$@"
+}
+killedm() { # <rótulo> <lib mutada> [KEY=VAL ...]
+  local label="$1" lib="$2"; shift 2
+  if [ -n "$lib" ] && [ "$(tpl "$(mmbw "$lib")")" != "$MBPT" ]; then bad "mutant '$label' is dead on arrival (the good city no longer picks the MBP under it): its kill proves nothing"; return; fi
+  killed "$label" "$lib" "$([ -z "$lib" ] || mmbw "$lib" "$@")" "$(mmbw "$LIB" "$@")"
+}
+MBP4='gate-reviewer-remote-mbp-adhoc-aaaaaaaaaa\ngate-reviewer-remote-mbp-adhoc-bbbbbbbbbb\ngate-reviewer-remote-mbp-adhoc-cccccccccc\ngate-reviewer-remote-mbp-adhoc-dddddddddd\n'; MBP2='wa-worker-remote-mbp-1\nwa-worker-remote-mbp-2\n'
+MLIB="$(mutate_lib mb-noslot "printf 'unknown:the MBP gate said ok with no numeric slot_cap (only the presence rule gives one)'; return 0 ;; esac" 'slots=999 ;; esac')"
+killedm "an ok with no numeric slot_cap (a host without the presence rule) counts as room" "$MLIB" FAKE_MBP_GATE_MODE=norule
+killedm "a slot_cap of 0 counts as room" "$MLIB" FAKE_MBP_GATE_MODE=slot0
+killedm "a slot_cap that is text counts as room" "$MLIB" FAKE_MBP_GATE_MODE=slottext
+killedm "a fractional slot_cap (1.5) counts as room (the digit check is what refuses it)" "$MLIB" FAKE_MBP_GATE_MODE=slotfrac
+MLIB="$(mutate_lib mb-host ' and (.host == $h)' '')"
+killedm "an ok that is about another host counts as room (the host of the answer is never checked)" "$MLIB" FAKE_MBP_GATE_MODE=otherhost
+MLIB="$(mutate_lib mb-rc '    0:true/*)' '    *:true/*)')"
+killedm "the gate's exit code is ignored (ok true with rc 1)" "$MLIB" FAKE_MBP_GATE_MODE=okrc1
+MLIB="$(mutate_lib mb-unknown "    *) printf 'unknown:the MBP gate answer was not understood (rc=%s)' \"\$rc\" ;;" "    *) printf 'room' ;;")"
+killedm "an answer nobody understood (banner on stdout) counts as room" "$MLIB" FAKE_MBP_GATE_MODE=garbage
+killedm "an empty answer (rc 0, nothing printed) counts as room" "$MLIB" FAKE_MBP_GATE_MODE=empty
+killedm "ok false with rc 0 (a contradiction) counts as room" "$MLIB" FAKE_MBP_GATE_MODE=falserc0
+MLIB="$(mutate_lib mb-athos "    1:false/*) printf 'unready:%s' \"\${why:-the MBP gave no reason}\" ;;" "    1:false/*) printf 'room' ;;")"
+killedm "the refusal (the Athos is on the MBP) counts as room" "$MLIB" FAKE_MBP_GATE_MODE=athos
+MLIB="$(mutate_lib mb-nogate 'if [ -n "${GATE_REMOTE_PRESENCE:-}" ]; then' 'if false; then')"
+killedm "the MBP is not asked for presence (the Hetzner Claude login stands in)" "$MLIB" FAKE_MBP_GATE_MODE=athos
+MLIB="$(mutate_lib mb-slotcap 'if [ "$live" -ge "$slots" ]; then printf '"'"'full:node has %s sessions and the RAM slot cap is %s'"'"' "$live" "$slots"; return 0; fi' ': ')"
+killedm "the RAM slot cap is ignored (only the host cap limits the MBP)" "$MLIB" FAKE_MBP_GATE_MODE=slot2 FAKE_MBP_LIST="$MBP2"
+MLIB="$(mutate_lib mb-live 'if [ "$live" -ge "$slots" ]; then' 'if [ "$live" -gt "$slots" ]; then')"
+killedm "the RAM slot cap lets one session too many in (> instead of >=)" "$MLIB" FAKE_MBP_GATE_MODE=slot2 FAKE_MBP_LIST="$MBP2"
+MLIB="$(mutate_lib mb-tcap 'if [ "$rem" -ge "$tcap" ]; then' 'if false; then')"
+MMB_CAP=24 killedm "the MBP template's own cap is ignored (only the host cap limits it)" "$MLIB" FAKE_MBP_GATE_MODE=slot9 FAKE_MBP_LIST="$MBP4"
+MLIB="$(mutate_lib mb-tpl 'GATE_REMOTE_TEMPLATE="$GATE_REMOTE_MBP_TEMPLATE" GATE_REMOTE_AGENT_TOML="" GC_SSH_HOST=' 'GATE_REMOTE_AGENT_TOML="" GC_SSH_HOST=')"
+MMB_CAP=24 killedm "the MBP is judged by the Hetzner template's cap and name (reviewers already there still read as room)" "$MLIB" FAKE_MBP_GATE_MODE=slot9 FAKE_MBP_LIST="$MBP4"
+MLIB="$(mutate_lib mb-reason '  m16why="${m16why}${mbpwhy}"' '  : ')"
+killedm "the MBP's reason is lost when the Hetzner node serves (the log stops saying why the MBP sat idle)" "$MLIB" FAKE_MBP_GATE_MODE=athos
+MLIB="$(mutate_lib mb-admission 'GATE_REMOTE_ADMISSION="" GATE_REMOTE_PRESENCE=1' 'GATE_REMOTE_PRESENCE=1')"
+killedm "an inherited GATE_REMOTE_ADMISSION (the 16's brake) takes the MBP's question (its ok has no admission key: unknown instead of room)" "$MLIB" GATE_REMOTE_ADMISSION=1 FAKE_MBP_GATE_MODE=ok
+MLIB="$(mutate_lib mb-flag 'mbpf="$(gate_remote_flag_state "${GATE_REMOTE_MBP_FLAG_FILE:-}" gate-remote-mbp.on)" || mbpf="unreadable"' 'mbpf=on')"
+if [ -n "$MLIB" ]; then mkcity "$MC"; flag_on "$MC"; add_mbp_rev "$MC"; killed "the MBP is asked even though its flag is absent" "$MLIB" "$(tpl "$(pick "$MLIB" "$MC" FAKE_SSH_MODE=byhost FAKE_MBP_LIST=)")" "gate-reviewer-remote"; else killed "the MBP is asked even though its flag is absent" "" "" ""; fi
+MLIB="$(mutate_lib mb-flagunread '    *) mbpwhy="mbp flag UNREADABLE; " ;;' '    *) GATE_REMOTE_PICK_TEMPLATE="$GATE_REMOTE_MBP_TEMPLATE"; GATE_REMOTE_PICK_KIND="node"; GATE_REMOTE_PICK_WHY="x"; return 0 ;;')"
+if [ -n "$MLIB" ]; then mkcity "$MC"; flag_on "$MC"; add_mbp_rev "$MC"; rm -f "$MC/.gc/gate-remote-mbp.on"; ln -s "$TMP/nowhere" "$MC/.gc/gate-remote-mbp.on"
+  killed "an unreadable MBP flag is read as on" "$MLIB" "$(tpl "$(pick "$MLIB" "$MC" FAKE_SSH_MODE=byhost FAKE_MBP_LIST=)")" "gate-reviewer-remote"; else killed "an unreadable MBP flag is read as on" "" "" ""; fi
+# a cadeia: o MBP vem DEPOIS do 16 e ANTES do Hetzner, e a razão do 16 viaja com a escolha do MBP
+mmb16() { # <lib> [KEY=VAL ...] → o 16 (cheio) e o MBP (com vaga) ligados: "template|kind|porquê"
+  local lib="$1"; shift; mkcity "$MC"; flag_on "$MC"; add_mini16 "$MC"; flag16 "$MC"; add_mbp_rev "$MC"; flagmbp "$MC"; pick "$lib" "$MC" FAKE_SSH_MODE=byhost FAKE_MBP_LIST= FAKE_M16_LIST='gate-reviewer-remote-mini16-adhoc-aaaaaaaaaa\n' "$@"
+}
+MLIB="$(mutate_lib mb-16why '          GATE_REMOTE_PICK_WHY="${m16why}mbp has room - remote reviewer first"' '          GATE_REMOTE_PICK_WHY="mbp has room - remote reviewer first"')"
+if [ -n "$MLIB" ]; then killed "the 16's reason is lost when the MBP serves the reviewer" "$MLIB" "$(mmb16 "$MLIB")" "$(mmb16 "$LIB")"; else killed "the 16's reason is lost when the MBP serves the reviewer" "" "" ""; fi
 
 # o disjuntor do 16 (ga-cglcrnw): cada regra reprova quando some. `kept`/`out` = o 16 continua no degrau ou saiu depois do cenário; o 4º argumento de `killed` é a resposta de quem SOBREVIVEU (= a da lib boa).
 bscen() { # <lib> <cenário> → kept | out, a escolha da lib dada numa cidade NOVA (mktemp: roda em $(...), um contador se perderia) depois do cenário
