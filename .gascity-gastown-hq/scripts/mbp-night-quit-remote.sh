@@ -77,12 +77,18 @@ nq_wait_gone() { # bundle -> 0 saiu · 1 ficou · 2 não sei
   done
 }
 # roda um comando com prazo; rc 124 = prazo. O vigia larga stdout/stderr (um filho dele segurando o canal do ssh o prenderia até o fim do prazo).
+# «O prazo estourou» é decidido pelo MARCADOR que o vigia grava ANTES do kill, nunca por o vigia estar vivo: depois do kill ele ainda vive um instante,
+# e olhar o estado de um processo que está saindo dava rc143 no log em vez de timeout (gate ga-niwhqu6: 11 de 40 em bash 5.3, 3 de 40 em 3.2).
+# O marcador só reescreve o rc quando o comando morreu de TERM (143): comando que terminou sozinho um instante antes do kill mantém o rc dele. Se o
+# marcador não puder ser gravado, o kill sai igual e o log diz osascript_rc143: o app fica aberto de qualquer jeito (só o rótulo perde precisão).
 nq_run() { # segundos comando... ; a 1ª linha da saída fica em NQ_OUT
   local s=$1 pid wd rc; shift
+  rm -f "$NQ_TMP.deadline"
   "$@" >"$NQ_TMP" 2>&1 </dev/null & pid=$!
-  ( sleep "$s"; kill "$pid" ) >/dev/null 2>&1 & wd=$!
+  ( sleep "$s"; : > "$NQ_TMP.deadline"; kill "$pid" ) >/dev/null 2>&1 & wd=$!
   wait "$pid" 2>/dev/null; rc=$?
-  if kill -0 "$wd" 2>/dev/null; then kill "$wd" 2>/dev/null; wait "$wd" 2>/dev/null; else [ "$rc" -ne 143 ] || rc=124; fi
+  if [ -e "$NQ_TMP.deadline" ]; then [ "$rc" -ne 143 ] || rc=124; fi
+  kill "$wd" 2>/dev/null; wait "$wd" 2>/dev/null
   NQ_OUT=$(head -n 1 "$NQ_TMP" | nq_clean)
   return "$rc"
 }
@@ -96,17 +102,21 @@ nq_why() { # rc do osascript -> «código: texto»
     *) case "$NQ_OUT" in *1743*) echo "negado: $NQ_OUT" ;; *) echo "osascript_rc$1: $NQ_OUT" ;; esac ;;
   esac
 }
-nq_halt() { # imprime o motivo de parar, ou nada
-  [ $((SECONDS - NQ_T0)) -lt "$NQ_TOTAL_S" ] || { echo tempo; return; }
+# decide se para ANTES do próximo app. Roda no shell que age, nunca em $(...): o presence_eval grava PR_MODE/PR_WHY, e num subshell o porquê que a
+# linha `stop` imprimia era o do começo da rodada, não o que causou a parada. Grava NQ_HALT (o código; vazio = segue) e NQ_HALT_WHY (o porquê do MESMO instante).
+nq_halt() {
+  NQ_HALT=""; NQ_HALT_WHY=""
+  if [ $((SECONDS - NQ_T0)) -ge "$NQ_TOTAL_S" ]; then NQ_HALT=tempo; NQ_HALT_WHY="prazo total de ${NQ_TOTAL_S}s"; return 0; fi
   [ "$NQ_DRY" != 1 ] || return 0   # ensaio: não olha presença
   presence_eval   # a lib: leitura ilegível já é «uso»; função ausente deixa PR_MODE vazio, que também não é «livre»
-  if [ "${PR_PAUSED:-0}" = 1 ]; then echo pausado; elif [ "${PR_MODE:-}" != livre ]; then echo presence_uso; fi
+  if [ "${PR_PAUSED:-0}" = 1 ]; then NQ_HALT=pausado; NQ_HALT_WHY="pausa gravada no MBP"
+  elif [ "${PR_MODE:-}" != livre ]; then NQ_HALT=presence_uso; NQ_HALT_WHY="${PR_WHY:-sem_porque}"; fi
 }
 
 nq_main() {
-  local list rss b auto name bid mb lname lbid halt r w keepall skipall
+  local list rss b auto name bid mb lname lbid r w keepall skipall
   NQ_T0=$SECONDS; NQ_TMP=$(mktemp "${TMPDIR:-/tmp}/nq.XXXXXX") || { nq_emit "fail|mktemp"; return 3; }
-  trap 'rm -f "$NQ_TMP"' EXIT
+  trap 'rm -f "$NQ_TMP" "$NQ_TMP.deadline"' EXIT
   # falhou (tr) → nada é tocado; vazio → só vale a lista embutida
   keepall=$(printf '%s|%s' "$NQ_BUILTIN_KEEP" "$NQ_KEEP" | tr 'A-Z' 'a-z') && skipall=$(printf '%s' "$NQ_SKIP" | tr 'A-Z' 'a-z') || { nq_emit "fail|normalizar as listas (tr)"; return 3; }
   presence_eval; nq_emit "start|presence=${PR_MODE:-}|why=${PR_WHY:-}|dry=$NQ_DRY"
@@ -128,8 +138,8 @@ nq_main() {
     nq_agent "$b"; r=$?
     if [ "$r" -eq 0 ]; then nq_app kept "$bid" "$name" "$mb" "agente: barra de menu"; continue; fi
     if [ "$r" -ne 1 ]; then nq_app kept "$bid" "$name" "$mb" "ilegivel: não consegui ler se é agente (o Info.plist parou de abrir)"; continue; fi
-    halt=$(nq_halt)
-    if [ -n "$halt" ]; then nq_emit "stop|$halt|${PR_WHY:-}"; break; fi
+    nq_halt
+    if [ -n "$NQ_HALT" ]; then nq_emit "stop|$NQ_HALT|$(printf '%s' "$NQ_HALT_WHY" | nq_clean)"; break; fi
     if [ "$NQ_DRY" = 1 ]; then
       if nq_osa "$bid" probe; then nq_app would_close "$bid" "$name" "$mb" "ensaio: evento inofensivo aceito"; else r=$?; nq_app refused "$bid" "$name" "$mb" "$(nq_why "$r")"; fi
       continue

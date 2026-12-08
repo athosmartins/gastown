@@ -97,13 +97,21 @@ if [ "$DRY" = 0 ]; then
     [ -d "$LOCK" ] || finish FALHOU "lock_nao_criado ($LOCK)"
     # vazio/ilegível → sem pid (nunca «vivo»); falhou → idem
     o=$(cat "$LOCK/pid" 2>/dev/null); case "$o" in ''|*[!0-9]*) o="" ;; esac
-    [ -z "$o" ] || ! kill -0 "$o" 2>/dev/null || [ -n "$(find "$LOCK" -maxdepth 0 -mmin +15 2>/dev/null)" ] || finish PULADO "outro_em_andamento (pid $o)"
-    [ -n "$o" ] || [ -z "$(find "$LOCK" -maxdepth 0 -mmin -1 2>/dev/null)" ] || finish PULADO outro_comecando
-    rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null
+    # find que falha nunca é o MOTIVO de tomar o lock (dono morto toma de qualquer jeito, e é o pid que diz isso): «velho» (+15) vazio ou falho = não é velho,
+    # o dono vivo fica com ele; «novo» (-1) falho = não sei se alguém acabou de criá-lo, então PULADO. Os dois ficam do lado inerte.
+    old=$(find "$LOCK" -maxdepth 0 -mmin +15 2>/dev/null)
+    new=$(find "$LOCK" -maxdepth 0 -mmin -1 2>/dev/null) || finish PULADO "lock_ilegivel (find -1)"
+    [ -z "$o" ] || ! kill -0 "$o" 2>/dev/null || [ -n "$old" ] || finish PULADO "outro_em_andamento (pid $o)"
+    [ -n "$o" ] || [ -z "$new" ] || finish PULADO outro_comecando
+    # a tomada é um RENAME (atômico): de dois que julgaram o lock velho ao mesmo tempo só um consegue mover; o outro vê o lock sumido e para
+    stale="$LOCK.velho.$$"
+    mv "$LOCK" "$stale" 2>/dev/null || finish PULADO outro_tomando_o_lock
+    rm -f "$stale/pid"; rmdir "$stale" 2>/dev/null
     mkdir "$LOCK" 2>/dev/null || finish FALHOU "lock_nao_tomado ($LOCK)"
   fi
   echo $$ > "$LOCK/pid" || { rmdir "$LOCK" 2>/dev/null; finish FALHOU "lock_sem_pid ($LOCK)"; }
-  trap 'rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null' EXIT
+  # só solta o lock se o pid gravado nele ainda é o MEU: um dono velho que acorda depois de o lock ter sido tomado não pode apagar o do novo dono
+  trap '[ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && { rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null; }' EXIT
 fi
 
 # ---- o MBP: host resolvido UMA vez (o mbp-run --check herda e não sonda de novo) e o preflight de antes ------------------------------------

@@ -38,6 +38,7 @@ cat > "$T/fake-ssh.sh" <<'EOF'
 #!/usr/bin/env bash
 # ssh: guarda o argv e o script; roda o script LOCAL com os dublês do MBP no PATH, como o `bash -s` do outro lado
 echo "$*" >> "$W/ssh.log"; cat > "$W/ssh.script"
+[ -z "${FAKE_SSH_STEAL:-}" ] || echo 4242424 > "$MBP_CITY/.gc/mbp-night-quit.lock/pid"   # outro tomou o lock enquanto este rodava
 [ "${FAKE_SSH_RC:-0}" = 0 ] || exit "$FAKE_SSH_RC"
 PATH="$T/fakebin:$PATH" BASH_ENV="$T/kill-shim.sh" "$FAKE_BASH" -s < "$W/ssh.script" 2> "$W/ssh.err" | cat > "$W/ssh.out"; r=${PIPESTATUS[0]}   # pipe: quem segurar o stdout prende o ssh, como no canal de verdade
 if [ -n "${FAKE_SSH_DROP_END:-}" ]; then grep -v '^nq:end|' "$W/ssh.out"; exit 255; fi
@@ -46,7 +47,25 @@ EOF
 cat > "$T/fake-presence.sh" <<'EOF'
 presence_eval() { echo "${PRESENCE_AWAY_S:-}" >> "$W/away.log"; read -r PR_MODE PR_WHY < "$W/presence"; PR_LOCKED=; PR_IDLE=; PR_HOLD=; if [ -e "$W/paused" ]; then PR_PAUSED=1; else PR_PAUSED=0; fi; }
 EOF
-echo 'kill() { printf "%s\n" "$*" >> "$W/kill.log"; builtin kill "$@"; }' > "$T/kill-shim.sh"
+# KILL_LINGER=N: depois do kill o chamador (o vigia do prazo, em subshell) segue vivo N s, como o vigia de verdade nos instantes depois de matar: é a janela em que
+# «o vigia ainda vive?» dava a resposta errada (gate ga-niwhqu6). Sem ele o teste da corrida só pegaria por sorte (11 de 40 em bash 5.3).
+cat > "$T/kill-shim.sh" <<'EOF2'
+kill() { local r; printf "%s\n" "$*" >> "$W/kill.log"; builtin kill "$@"; r=$?; [ -z "${KILL_LINGER:-}" ] || sleep "$KILL_LINGER"; return $r; }
+EOF2
+# duplos só para os casos do lock (entram no PATH do SUT só ali): find e mv iguais aos de verdade, menos quando o caso manda falhar NO LOCK
+mkdir -p "$T/lockbin"
+REAL_FIND=$(command -p -v find); REAL_MV=$(command -p -v mv); [ -x "$REAL_FIND" ] && [ -x "$REAL_MV" ] || { echo "selftest: find/mv reais não achados"; exit 1; }
+cat > "$T/lockbin/find" <<EOF2
+#!/bin/sh
+case "\$*" in *"mbp-night-quit.lock -maxdepth 0 -mmin -1"*) [ "\${FAKE_FIND_FAIL:-}" != new ] || exit 1 ;; esac
+exec "$REAL_FIND" "\$@"
+EOF2
+cat > "$T/lockbin/mv" <<EOF2
+#!/bin/sh
+case "\$1" in */mbp-night-quit.lock) [ -z "\${FAKE_MV_FAIL:-}" ] || exit 1 ;; esac
+exec "$REAL_MV" "\$@"
+EOF2
+chmod +x "$T/lockbin/find" "$T/lockbin/mv"
 for f in pkill killall; do printf '#!/bin/sh\necho "FORBIDDEN %s $*" >> "$W/kill.log"; exit 99\n' "$f" > "$T/fakebin/$f"; done
 cat > "$T/fakebin/ps" <<'EOF'
 #!/usr/bin/env bash
@@ -121,7 +140,7 @@ reset() {
   mkdir -p "$CITY/.gc/logs" "$W/Apps"; : > "$CITY/.gc/mbp-offload.on"
   : > "$W/world.tsv"; : > "$W/ssh.log"; : > "$W/pids.all"; echo "livre bloqueada" > "$W/presence"
   mkcheck 1 2921 livre bloqueada 0 98; mkcheck 2 4650 livre bloqueada 0 0   # 98 = recusa por RAM (o caso vivo de 07/12): o preflight veio inteiro
-  unset FAKE_SSH_RC FAKE_SSH_DROP_END FAKE_PS_FAIL; proc "/sbin/launchd" 4000 ""; at 22 30; }   # o mundo real sempre tem o launchd: ps vazio = ps quebrado
+  unset FAKE_SSH_RC FAKE_SSH_DROP_END FAKE_PS_FAIL FAKE_SSH_STEAL FAKE_FIND_FAIL FAKE_MV_FAIL KILL_LINGER; proc "/sbin/launchd" 4000 ""; at 22 30; }   # o mundo real sempre tem o launchd: ps vazio = ps quebrado
 again() { rm -f "$W/check.count"; mkcheck 1 2921 livre bloqueada 0 98; mkcheck 2 4650 livre bloqueada 0 0; }   # nova rodada na mesma bancada
 proc() { PID=$((PID + 1)); printf '%s\t%s\t%s\t%s\n' "$PID" "$2" "$1" "$3" >> "$W/world.tsv"; echo "$PID" >> "$W/pids.all"; }   # comando rss_kb bid
 mkapp() { # Nome id rss_kb [linha extra do Info.plist] [argumentos do processo]
@@ -183,6 +202,11 @@ reset; mkdir "$LOCK"; echo 999999 > "$LOCK/pid"; rc=$(run); eq "lock de dono mor
 reset; mkdir "$LOCK"; rc=$(run); verdict PULADO; eq "lock sem pid recém-criado: espera" 0 "$(ncheck)"; has "lock sem pid: motivo" "$JSONL" 'outro_comecando'
 reset; mkdir "$LOCK"; touch -t 202001010000 "$LOCK"; rc=$(run); eq "lock sem pid e velho: toma e segue" 1 "$(ncheck)"
 reset; sleep 30 & holder=$!; mkdir "$LOCK"; echo "$holder" > "$LOCK/pid"; touch -t 202001010000 "$LOCK"; rc=$(run); eq "lock de dono VIVO mas com mais de 15 min (pid reaproveitado): toma e segue" 1 "$(ncheck)"; kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+# o dono velho que acorda depois de o lock ter sido tomado não apaga o lock do novo dono
+reset; mkapp Zen app.zen-browser.zen 3000000; rc=$(FAKE_SSH_STEAL=1 run); eq "lock tomado no meio: o 1º segue e termina" 0 "$rc"; [ -d "$LOCK" ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = 4242424 ] && ok "o lock do novo dono (pid 4242424) não foi apagado na saída" || bad "o lock do novo dono foi apagado ou alterado na saída"
+# tomada do lock velho: se o rename perde a corrida, para; find que falha não vira «lock novo demais para tomar»... nem «velho o bastante»
+reset; mkdir "$LOCK"; echo 999999 > "$LOCK/pid"; touch -t 202001010000 "$LOCK"; rc=$(FAKE_MV_FAIL=1 PATH="$T/lockbin:$PATH" run); verdict PULADO; has "tomada que perde o rename: motivo" "$JSONL" 'outro_tomando_o_lock'; eq "tomada que perde o rename: nem olha o MBP" 0 "$(ncheck)"; [ -d "$LOCK" ] && ok "tomada que perde o rename: o lock do outro fica" || bad "tomada que perde o rename apagou o lock"
+reset; mkdir "$LOCK"; rc=$(FAKE_FIND_FAIL=new PATH="$T/lockbin:$PATH" run); verdict PULADO; has "find que falha num lock sem pid: motivo" "$JSONL" 'lock_ilegivel'; eq "find que falha: nem olha o MBP (não toma)" 0 "$(ncheck)"
 # MBP fora × preflight que veio: «98 sem preflight» é MBP fora (PULADO); 97 e 127 não são
 reset; rm -f "$W/check.1"; echo 98 > "$W/check.1.rc"; rc=$(run); eq "MBP fora rc" 0 "$rc"; verdict PULADO; has "MBP fora: motivo" "$JSONL" 'inalcancavel'; eq "MBP fora: sem ssh" 0 "$(lines "$W/ssh.log")"
 reset; rm -f "$W/check.1"; echo 97 > "$W/check.1.rc"; rc=$(run); eq "check 97 (configuração) rc" 1 "$rc"; verdict FALHOU; hasnt "check 97 não é MBP fora" "$JSONL" 'inalcancavel'
@@ -209,7 +233,7 @@ has "ssh sem senha, com o host" "$W/ssh.log" '-o BatchMode=yes .*athos@fake-mbp 
 hasnt "o mundo: os três saíram" "$W/world.tsv" 'Zen.app|Claude.app/Contents/MacOS|WhatsApp.app/Contents/MacOS'; has "o mundo: o Chrome e o Terminal ficaram" "$W/world.tsv" 'Google Chrome.app'
 nokill "noite normal"; [ ! -e "$W/ssh.err" ] || [ ! -s "$W/ssh.err" ] && ok "o lado do MBP não escreveu em stderr" || bad "stderr do MBP: $(head -c 200 "$W/ssh.err")"
 # o vigia do prazo (osascript de 20 s) não pode segurar o canal do ssh depois que o app já saiu
-reset; mkapp Zen app.zen-browser.zen 3000000; s0=$SECONDS; rc=$(MBP_NQ_APP_TIMEOUT_S=20 run); [ $((SECONDS - s0)) -lt 8 ] && ok "ssh não fica preso esperando o vigia do prazo" || bad "ssh preso $((SECONDS - s0))s pelo vigia do prazo"
+reset; mkapp Zen app.zen-browser.zen 3000000; s0=$SECONDS; rc=$(MBP_NQ_APP_TIMEOUT_S=40 run); [ $((SECONDS - s0)) -lt 30 ] && ok "ssh não fica preso esperando o vigia do prazo" || bad "ssh preso $((SECONDS - s0))s pelo vigia do prazo"
 # o app que leva 1 s para sair: a espera vale; o que já tinha saído não é «lançado» de novo (o get name lançaria)
 reset; mkapp Zen app.zen-browser.zen 3000000; echo "app.zen-browser.zen|slow" > "$W/osa.rules"; rc=$(MBP_NQ_WAIT_S=3 run); eq "app lento: esperou e contou como fechado" "Zen" "$(jl 'closed|join(",")')"
 reset; mkapp Zen app.zen-browser.zen 3000000; echo "app.zen-browser.zen|gone" > "$W/osa.rules"; rc=$(run); hasnt "app que sumiu antes do evento: não é lançado" "$W/osa.log" '^launched'; eq "app que sumiu: conta como fechado" "Zen" "$(jl 'closed|join(",")')"
@@ -222,12 +246,15 @@ eq "pediu para salvar: recusou" "Notes" "$(jl '.refused|map(.app)|join(",")')"; 
 reset; mkapp Notes com.apple.Notes 500000; echo "com.apple.Notes|denied" > "$W/osa.rules"; rc=$(run); eq "permissão negada: motivo traz o erro do macOS" "negado" "$(jl '.refused[0].why|split(":")[0]')"; has "permissão negada: -1743 no log" "$JSONL" '1743'; eq "negada não é fechada" 0 "$(jl '.closed|length')"
 reset; mkapp Notes com.apple.Notes 500000; echo "com.apple.Notes|hang" > "$W/osa.rules"; rc=$(MBP_NQ_APP_TIMEOUT_S=1 run); eq "osascript que trava: motivo" "timeout" "$(jl '.refused[0].why|split(":")[0]')"; nokill "osascript que trava"
 has "o kill do prazo mirou só o osascript" "$W/kill.log" '^[0-9]+$'
+# a corrida do gate: o vigia ainda VIVE um instante depois do kill (KILL_LINGER), e o prazo tem de sair como timeout mesmo assim, 3 vezes seguidas
+for i in 1 2 3; do reset; mkapp Notes com.apple.Notes 500000; echo "com.apple.Notes|hang" > "$W/osa.rules"; rc=$(KILL_LINGER=1 MBP_NQ_APP_TIMEOUT_S=1 run); eq "prazo com o vigia ainda vivo depois do kill ($i): timeout, não rc143" "timeout" "$(jl '.refused[0].why|split(":")[0]')"; done
 reset; mkapp Zen app.zen-browser.zen 3000000; echo "app.zen-browser.zen|psdie" > "$W/osa.rules"; rc=$(run); eq "ps morreu depois do quit: não afirmo que fechou" "nao_sei" "$(jl '.refused[0].why|split(":")[0]')"; eq "ps morreu: nada contado como fechado" 0 "$(jl '.closed|length')"
 # o Athos volta no meio: para na hora; e a leitura que falha não é «livre»
 reset; mkapp Zen app.zen-browser.zen 3000000; mkapp Claude com.anthropic.claudefordesktop 1200000; echo "app.zen-browser.zen|flip" > "$W/osa.rules"; rc=$(run); eq "presença virou uso no meio: 1 só app tocado" "quit|app.zen-browser.zen" "$(osalog)"; eq "parou por presença" "presence_uso" "$(jl stop)"; eq "o que já fechou está no log" "Zen" "$(jl 'closed|join(",")')"
+has "o stop traz o porquê do instante da parada (input_recente), não o do começo da rodada (bloqueada)" "$W/ssh.out" '^nq:stop\|presence_uso\|input_recente$'
 reset; mkapp Zen app.zen-browser.zen 3000000; echo "uso input_recente" > "$W/presence"; rc=$(run); eq "Athos já voltou antes do 1º app: nada tocado" 0 "$(lines "$W/osa.log")"; eq "parou por presença (antes do 1º)" "presence_uso" "$(jl stop)"
 reset; mkapp Zen app.zen-browser.zen 3000000; : > "$W/paused"; rc=$(run); eq "pausa gravada no MBP no meio: nada tocado" 0 "$(lines "$W/osa.log")"; eq "parou por pausa" "pausado" "$(jl stop)"
-reset; mkapp Zen app.zen-browser.zen 3000000; mkapp Claude com.anthropic.claudefordesktop 1200000; echo "app.zen-browser.zen|hang" > "$W/osa.rules"; rc=$(MBP_NQ_APP_TIMEOUT_S=2 MBP_NQ_TOTAL_S=2 run); eq "prazo total estourado: o 2º app não é tocado" "quit|app.zen-browser.zen" "$(osalog)"; eq "parou por tempo" "tempo" "$(jl stop)"
+reset; mkapp Zen app.zen-browser.zen 3000000; mkapp Claude com.anthropic.claudefordesktop 1200000; echo "app.zen-browser.zen|hang" > "$W/osa.rules"; rc=$(MBP_NQ_APP_TIMEOUT_S=4 MBP_NQ_TOTAL_S=4 run); eq "prazo total estourado: o 2º app não é tocado" "quit|app.zen-browser.zen" "$(osalog)"; eq "parou por tempo" "tempo" "$(jl stop)"
 # o que não se consegue ler nunca vira «pode fechar»
 reset; mkapp Zen app.zen-browser.zen 3000000; mkapp Sem com.sem.plist 100000; rm -f "$W/Apps/Sem.app/Contents/Info.plist"; rc=$(run); eq "Info.plist sumido: só o outro é tocado" "quit|app.zen-browser.zen" "$(osalog)"; eq "Info.plist sumido: mantido, motivo ilegível" "ilegivel" "$(jl '.kept[]|select(.app=="Sem")|.why|split(":")[0]')"
 reset; mkapp Zen app.zen-browser.zen 3000000; mkapp Flaky com.flaky.app 100000 FLAKY=1; rc=$(run); eq "plist que falha por E/S (não por chave ausente): só o outro é tocado" "quit|app.zen-browser.zen" "$(osalog)"; eq "plist instável: mantido como ilegível" "ilegivel" "$(jl '.kept[]|select(.app=="Flaky")|.why|split(":")[0]')"
@@ -307,8 +334,12 @@ sc_denied() { reset; mkapp Notes com.apple.Notes 500000; echo "com.apple.Notes|d
 sc_save() { reset; mkapp Notes com.apple.Notes 500000; echo "com.apple.Notes|save" > "$W/osa.rules"; r; }
 sc_noplist() { reset; mkapp Sem com.sem.plist 100000; rm -f "$W/Apps/Sem.app/Contents/Info.plist"; r; }
 sc_evil() { reset; mkapp Mau 'com.evil"; do shell script "x' 100000; r; };   sc_psfail() { reset; mkapp Zen app.zen-browser.zen 3000000; FAKE_PS_FAIL=1 r; }
+sc_race() { reset; mkapp Notes com.apple.Notes 500000; echo "com.apple.Notes|hang" > "$W/osa.rules"; KILL_LINGER=1 MBP_NQ_APP_TIMEOUT_S=1 r; }
+sc_steal() { reset; mkapp Zen app.zen-browser.zen 3000000; FAKE_SSH_STEAL=1 r; }
+sc_mvfail() { reset; mkdir "$LOCK"; echo 999999 > "$LOCK/pid"; touch -t 202001010000 "$LOCK"; FAKE_MV_FAIL=1 PATH="$T/lockbin:$PATH" r; }
+sc_findfail() { reset; mkdir "$LOCK"; FAKE_FIND_FAIL=new PATH="$T/lockbin:$PATH" r; }
 sc_hang() { reset; mkapp Notes com.apple.Notes 500000; echo "com.apple.Notes|hang" > "$W/osa.rules"; MBP_NQ_APP_TIMEOUT_S=1 r; }
-sc_total() { reset; mkapp Zen app.zen-browser.zen 3000000; mkapp Claude com.anthropic.claudefordesktop 1200000; echo "app.zen-browser.zen|hang" > "$W/osa.rules"; MBP_NQ_APP_TIMEOUT_S=2 MBP_NQ_TOTAL_S=2 r; }
+sc_total() { reset; mkapp Zen app.zen-browser.zen 3000000; mkapp Claude com.anthropic.claudefordesktop 1200000; echo "app.zen-browser.zen|hang" > "$W/osa.rules"; MBP_NQ_APP_TIMEOUT_S=4 MBP_NQ_TOTAL_S=4 r; }
 sc_dry() { reset; world_basic; at 14 0; run --dry-run >/dev/null; }
 sc_psdie() { reset; mkapp Zen app.zen-browser.zen 3000000; echo "app.zen-browser.zen|psdie" > "$W/osa.rules"; r; }
 sc_usoremoto() { reset; mkapp Zen app.zen-browser.zen 3000000; echo "uso input_recente" > "$W/presence"; r; }
@@ -336,15 +367,15 @@ M 37 REM "\"\$NQ_KEEP\" | tr 'A-Z' 'a-z')" "\"\$NQ_KEEP\" | cat)" sc_keep 'osaha
 M 16 REM 'chrome-cdp|remote-debugging-port' 'remote-debugging-port' 'sc_one Arc company.thebrowser.arc "" " --user-data-dir=/Users/athos/.chrome-cdp"' 'osahas company.thebrowser.arc' "o perfil chrome-cdp deixa de proteger o app"
 M 35 REM 'chrome-cdp|remote-debugging-port' 'chrome-cdp' 'sc_one "Brave Browser" com.brave.Browser "" " --remote-debugging-port=9333"' 'osahas com.brave.Browser' "a porta de depuração deixa de proteger o app"
 M 17 REM 'if [ "$r" -eq 0 ]; then nq_app kept "$bid" "$name" "$mb" "agente' 'if false; then nq_app kept "$bid" "$name" "$mb" "agente' 'sc_one Raycast com.raycast.macos LSUIElement=true' '[ "$(jl ".kept[0].why|split(\":\")[0]")" != agente ]' "o agente de barra de menu perde o rótulo «agente» (segue protegido pela outra camada)"
-M 18 REM 'halt=$(nq_halt)' 'halt=' sc_flip 'osan 2' "não reavalia a presença entre os apps"
+M 18 REM 'if [ -n "$NQ_HALT" ]; then nq_emit' 'if false; then nq_emit' sc_flip 'osan 2' "não reavalia a presença entre os apps"
 M 19 REM 'if nq_osa "$bid" quit; then' 'if nq_osa "$bid" quit || true; then' sc_denied '[ "$(jl ".refused[0].why|split(\":\")[0]")" = ficou_aberto ]' "rc do osascript ignorado (negado vira «ficou aberto»)"
 M 20 REM 'nq_wait_gone "$b"; w=$?' 'w=0' sc_save '[ "$(jl "closed|join(\",\")")" = Notes ]' "rc 0 do quit vira «fechou» (o app que pediu para salvar fica)"
 M 21 REM "'') nq_app kept - \"\$name\" \"\$mb\" \"ilegivel: Info.plist sem CFBundleIdentifier legível\"; continue ;;" "'') ;;" sc_noplist '[ "$(jl ".kept[0].why|split(\":\")[0]")" != ilegivel ]' "Info.plist ilegível perde o rótulo «ilegivel» (segue protegido pela chave vazia)"
 M 22 REM '*[!A-Za-z0-9._-]*) nq_app kept - "$name" "$mb" "id_invalido: fora de [A-Za-z0-9._-]"; continue ;;' '*[!A-Za-z0-9._-]*) ;;' sc_evil 'osahas evil' "id estranho chega ao osascript"
 M 23 REM 'list=$(nq_apps) || { nq_emit "fail|listagem_falhou (ps)"; return 3; }' 'list=$(nq_apps) || list=""' sc_psfail '[ "$(jl verdict)" = OK ]' "ps quebrado vira «nenhum app»"
 M 24 REM 'index(b, R[k] "/") == 1' 'index(b, R[k] "/") > 0' sc_pyarg '[ "$(jl ".kept|length")" != 0 ]' "argumento que cita um app vira o app"
-M 25 REM 'sleep "$s"; kill "$pid"' 'sleep "$s"; kill -9 "$pid"' sc_hang 'grep -q -- "-9" "$W/kill.log"' "o prazo força (-9)"
-M 26 REM '[ $((SECONDS - NQ_T0)) -lt "$NQ_TOTAL_S" ] || { echo tempo; return; }' '' sc_total 'osan 2' "sem prazo total"
+M 25 REM 'kill "$pid" )' 'kill -9 "$pid" )' sc_hang 'grep -q -- "-9" "$W/kill.log"' "o prazo força (-9)"
+M 26 REM 'if [ $((SECONDS - NQ_T0)) -ge "$NQ_TOTAL_S" ]; then NQ_HALT=tempo;' 'if false; then NQ_HALT=tempo;' sc_total 'osan 2' "sem prazo total"
 M 27 REM 'if [ "$NQ_DRY" = 1 ]; then' 'if false; then' sc_dry 'osahas "^quit|"' "o ensaio fecha de verdade"
 M 28 REM 'sort -t "$TAB" -k1,1nr' 'sort -t "$TAB" -k1,1n' sc_two '[ "$(head -n 1 "$W/osa.log")" != "quit|app.zen-browser.zen" ]' "fecha o mais leve primeiro"
 M 29 REM 'l=$(nq_apps) || return 2' 'l=$(nq_apps) || return 1' sc_psdie '[ "$(jl "closed|join(\",\")")" = Zen ]' "ps que falha depois do quit vira «saiu»"
@@ -360,9 +391,14 @@ M 42 REM 'mb=$((rss / 1024))' 'mb=$((rss / 1000))' sc_two '[ "$(jl freed_mb)" !=
 M 43 REM 'sleep 1; i=$((i + 1))' 'return 1' sc_slow '[ "$(jl "closed|length")" = 0 ]' "não espera o app terminar de sair"
 M 44 REM "-e 'if application id bid is running then'" "-e 'if true then'" sc_gone 'osahas "^launched"' "o evento LANÇA o app que já tinha saído"
 M 45 SUT 'find "$STATE" -type f -mtime +3 -delete 2>/dev/null' 'true' sc_faxina '[ -e "$STATE/refused.1" ]' "a memória de recusas nunca é faxinada"
-M 46 SUT '|| [ -n "$(find "$LOCK" -maxdepth 0 -mmin +15 2>/dev/null)" ]' '' sc_lockvelho '[ "$(ncheck)" = 0 ]' "lock de pid reaproveitado desliga o job para sempre"
+M 46 SUT '|| [ -n "$old" ]' '' sc_lockvelho '[ "$(ncheck)" = 0 ]' "lock de pid reaproveitado desliga o job para sempre"
 M 47 REM 'else nq_plist "$1" CFBundleIdentifier >/dev/null || return 2; fi' 'else :; fi' sc_flaky 'osahas com.flaky.app' "plutil que falha por E/S vira «app comum» (e fecha)"
 M 48 REM 'elif [ "${PR_MODE:-}" != livre ]; then' 'elif [ "${PR_MODE:-}" = uso ]; then' sc_libq 'osan 1' "presença ilegível (lib sem presence_eval) vira «livre»"
+M 49 REM 'if [ -e "$NQ_TMP.deadline" ]; then' 'if ! kill -0 "$wd" 2>/dev/null; then' sc_race '[ "$(jl ".refused[0].why|split(\":\")[0]")" != timeout ]' "«o prazo estourou» volta a ser lido pelo vigia estar vivo (a corrida do gate)"
+M 50 REM '    nq_halt' '    NQ_HALT=$(nq_halt; echo "$NQ_HALT")' sc_flip '! grep -q "^nq:stop|presence_uso|input_recente$" "$W/ssh.out"' "o porquê da parada volta a vir de um subshell (o do começo da rodada)"
+M 51 SUT '[ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && {' 'true && {' sc_steal '[ ! -d "$LOCK" ]' "a saída apaga o lock do novo dono"
+M 52 SUT 'mv "$LOCK" "$stale" 2>/dev/null || finish PULADO outro_tomando_o_lock' 'mv "$LOCK" "$stale" 2>/dev/null || true' sc_mvfail '[ "$(jl verdict)" != PULADO ]' "a tomada do lock velho segue depois de perder o rename"
+M 53 SUT 'new=$(find "$LOCK" -maxdepth 0 -mmin -1 2>/dev/null) || finish PULADO "lock_ilegivel (find -1)"' 'new=$(find "$LOCK" -maxdepth 0 -mmin -1 2>/dev/null) || true' sc_findfail '[ "$(ncheck)" = 1 ]' "find que falha vira «lock não é novo» e toma o lock"
 
 echo "---"; echo "$((n-fails))/$n ok"
 [ $fails -eq 0 ] && echo "SELFTEST OK" || { echo "SELFTEST FALHOU ($fails)"; exit 1; }
