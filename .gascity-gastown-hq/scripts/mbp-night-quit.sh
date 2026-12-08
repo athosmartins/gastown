@@ -18,7 +18,7 @@
 #      INTEIRO fica), nem agente de barra de menu (LSUIElement). Mais nomes/ids em .gc/mbp-night-quit.keep (um por linha, # comenta; linha fora
 #      de [A-Za-z0-9 ._+()-] recusa a lista INTEIRA e nada é tocado).
 #   4  .gc/logs/mbp-night-quit.jsonl: o que fechou, recusou e manteve (com o porquê), avail_mb antes/depois (mbp-run.sh --check: o número do Pilot;
-#      o «depois» só é lido se algo fechou, senão é null).
+#      o «depois» só é lido se algo fechou OU recusou (um quit enviado pode ter liberado memória mesmo sem sair a tempo), senão é null).
 #   5  o corpo remoto reavalia a presença antes de CADA app e para antes do PRÓXIMO se o Athos voltou (ou pausou); o app em curso termina em até
 #      MBP_NQ_APP_TIMEOUT_S + MBP_NQ_WAIT_S. Prazo total MBP_NQ_TOTAL_S.
 #
@@ -103,7 +103,9 @@ if [ "$DRY" = 0 ]; then
     new=$(find "$LOCK" -maxdepth 0 -mmin -1 2>/dev/null) || finish PULADO "lock_ilegivel (find -1)"
     [ -z "$o" ] || ! kill -0 "$o" 2>/dev/null || [ -n "$old" ] || finish PULADO "outro_em_andamento (pid $o)"
     [ -n "$o" ] || [ -z "$new" ] || finish PULADO outro_comecando
-    # a tomada é um RENAME (atômico): de dois que julgaram o lock velho ao mesmo tempo só um consegue mover; o outro vê o lock sumido e para
+    # a tomada é um RENAME (atômico), o que cobre quase tudo: de dois que julgaram o MESMO lock velho ao mesmo tempo só um consegue mover; o outro vê o lock sumido e para.
+    # NÃO cobre o B que chega ao mv depois de o A já ter recriado o lock: o mv do B leva o lock NOVO do A e os dois rodam (janela estreita; o cron de 10 em 10 min não
+    # dispara duas vezes, só rodada manual simultânea). A trap de saída confere o pid, então quem sai não apaga o lock do outro: o estrago é uma rodada dupla, não um lock sem dono.
     stale="$LOCK.velho.$$"
     mv "$LOCK" "$stale" 2>/dev/null || finish PULADO outro_tomando_o_lock
     rm -f "$stale/pid"; rmdir "$stale" 2>/dev/null
@@ -164,7 +166,8 @@ if [ "$DRY" = 0 ]; then
   ids=$(printf '%s\n' "$OUT" | awk -F'|' '$1 == "nq:app" && $2 == "refused" { print $3 }')
   if [ -n "$ids" ]; then mkdir -p "$STATE" 2>/dev/null; printf '%s\n' "$ids" >> "$SKIPF" 2>/dev/null || say "WARN: não gravei a memória de recusas $SKIPF"; fi
   find "$STATE" -type f -mtime +3 -delete 2>/dev/null
-  if [ "$NCLOSED" -gt 0 ]; then   # a memória demora a voltar: espera um pouco e lê pelo mesmo caminho do Pilot
+  # vazio → nada foi enviado, não se mede à toa (avail_after = null); falhou/ilegível (o --check) → null também, nunca 0
+  if [ "$NCLOSED" -gt 0 ] || [ "$(count refused)" -gt 0 ]; then   # a memória demora a voltar: espera um pouco e lê pelo mesmo caminho do Pilot
     sleep "$SETTLE_S"; AVAIL_A=$("$RUN" --check 2>/dev/null | sed -n 's/^avail_mb=//p' | head -n 1)
   fi
 fi

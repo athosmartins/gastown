@@ -10,7 +10,9 @@
 #      preflight ≠ 97/127), presença uso / ilegível / pausa no MBP
 #   B  o que fecha, mantém e recusa, e por quê: a lista do Athos, o Chrome de automação (o MESMO .app do pessoal), agentes, id e Info.plist
 #      ilegíveis, app que pede para salvar, permissão negada, osascript que trava, o Athos voltando no meio, prazo, ps que falha ≠ nenhum app,
-#      lista de manter corrompida (nada é tocado), recusa lembrada na noite, ensaio (--dry-run), raízes padrão
+#      lista de manter corrompida (nada é tocado), recusa lembrada na noite, ensaio (--dry-run), raízes padrão; bundle que só tem processo de extensão
+#      (.appex/.xpc: o Weather, o Home e o Stocks do ps de verdade) não é app em execução; o macOS dizendo «não está em execução» (nq_idle) ≠ evento
+#      aceito ≠ resposta que não conheço (vazia inclusive); automação por porta, por perfil E por pipe
 #   C  o log: antes/depois, nulo quando ilegível; ssh que cai; saída truncada; host resolvido uma vez só
 # CONTROLES NEGATIVOS: mutantes do script que os casos têm de reprovar (M1..): cada um tira UMA guarda.
 set -u
@@ -91,20 +93,26 @@ EOF
 cat > "$T/fakebin/osascript" <<'EOF'
 #!/usr/bin/env bash
 # o comportamento vem de $W/osa.rules (linhas `id|modo`): ok (padrão) · save (o evento volta 0 e o app FICA) · denied (-1743) · hang · flip (sai e o Athos volta) · psdie (volta 0 e o ps passa a falhar) · slow (sai 1 s depois) · gone (já tinha saído)
+# · idle (o macOS diz que NÃO está em execução, embora o ps ainda liste um processo dele) · silent (rc 0 sem resposta nenhuma) · garbled (rc 0 e uma resposta que o script não conhece)
+# O AppleScript de verdade responde nq_ran (evento entregue) ou nq_idle (não estava em execução): o dublê imita as duas respostas.
 all="$*"; bid=${!#}
 case "$all" in *"to quit"*) verb=quit ;; *"to get name"*) verb=probe ;; *) echo "dublê osascript: script inesperado: $all" >&2; exit 64 ;; esac
 echo "$verb|$bid" >> "$W/osa.log"
 mode=$(sed -n "s/^$bid|//p" "$W/osa.rules" 2>/dev/null | head -n 1); mode=${mode:-ok}
 [ "$mode" != gone ] || { awk -F'\t' -v b="$bid" '$4 != b' "$W/world.tsv" > "$W/world.new"; mv "$W/world.new" "$W/world.tsv"; }   # o app saiu um instante antes de o evento chegar
 if ! awk -F'\t' -v b="$bid" '$4 == b { f = 1 } END { exit !f }' "$W/world.tsv"; then   # não está em execução
-  case "$all" in *"is running"*) exit 0 ;; esac                                        # com a guarda do script nada acontece
+  case "$all" in *"is running"*) echo nq_idle; exit 0 ;; esac                           # com a guarda do script nada acontece e ele responde nq_idle
   echo "launched|$bid" >> "$W/osa.log"; exit 0                                          # sem ela o AppleScript LANÇARIA o app só para lhe dar o evento
 fi
 case "$mode" in
   denied) echo "execution error: Not authorized to send Apple events to $bid. (-1743)" >&2; exit 1 ;;
   hang) exec sleep 30 ;;
+  idle) echo nq_idle; exit 0 ;;
+  silent) exit 0 ;;
+  garbled) echo "banana"; exit 0 ;;
 esac
-[ "$verb" = probe ] && { echo "$bid"; exit 0; }
+echo nq_ran                                                                             # o evento foi entregue
+[ "$verb" = probe ] && exit 0
 [ "$mode" = save ] && exit 0
 [ "$mode" = slow ] && { echo "$bid $(( $(date +%s) + 2 ))" >> "$W/vanish"; exit 0; }   # sai em ~2 s: o ps dublê o tira da lista quando a hora passa (sem processo de fundo para vazar)
 [ "$mode" = psdie ] && { touch "$W/ps.fail"; exit 0; }
@@ -146,6 +154,9 @@ proc() { PID=$((PID + 1)); printf '%s\t%s\t%s\t%s\n' "$PID" "$2" "$1" "$3" >> "$
 mkapp() { # Nome id rss_kb [linha extra do Info.plist] [argumentos do processo]
   local d="$W/Apps/$1.app/Contents"; mkdir -p "$d/MacOS"; { echo "CFBundleIdentifier=$2"; [ -z "${4:-}" ] || echo "$4"; } > "$d/Info.plist"
   proc "$d/MacOS/$1${5:-}" "$3" "$2"; }
+mkappex() { # Nome id rss_kb: bundle cujos ÚNICOS processos são extensões (widget .appex, serviço .xpc), como o Weather/Home/Stocks no ps de um Mac de verdade
+  local d="$W/Apps/$1.app/Contents"; mkdir -p "$d/MacOS"; echo "CFBundleIdentifier=$2" > "$d/Info.plist"
+  proc "$d/PlugIns/$1Widget.appex/Contents/MacOS/$1Widget" "$3" "$2"; proc "$d/XPCServices/$1Svc.xpc/Contents/MacOS/$1Svc" "$3" "$2"; }
 world_basic() {
   mkapp Zen app.zen-browser.zen 1800000
   proc "$W/Apps/Zen.app/Contents/Frameworks/Zen Helper.app/Contents/MacOS/Zen Helper --type=renderer" 900000 app.zen-browser.zen
@@ -156,9 +167,10 @@ world_basic() {
   mkapp "Google Chrome" com.google.Chrome 700000 "" " --remote-debugging-port=9222 --user-data-dir=/Users/athos/.chrome-cdp --no-first-run"
   proc "$W/Apps/Google Chrome.app/Contents/MacOS/Google Chrome" 900000 com.google.Chrome        # o Chrome pessoal: o MESMO .app
   mkapp "Brave Browser" com.brave.Browser 100000 "" " --remote-debugging-port=9333"; mkapp Arc company.thebrowser.arc 100000 "" " --user-data-dir=/Users/athos/.chrome-cdp"   # só a porta / só o perfil
+  mkapp "Microsoft Edge" com.microsoft.edgemac 100000 "" " --remote-debugging-pipe"; mkappex Weather com.apple.weather 50000                    # automação por pipe / só extensão (não é app em execução)
   mkapp Shell com.googlecode.iterm2 50000; mkapp Ghostty com.example.ghostty-fork 50000                                              # na lista embutida só pelo id / só pelo nome
   proc "/usr/sbin/sshd -i" 5000 ""; proc "/Users/athos/Downloads/Foo.app/Contents/MacOS/Foo" 400000 ""   # fora de qualquer app / app fora das raízes
-  proc "/usr/bin/python3 $W/Apps/WhatsApp.app/Contents/Resources/x.py" 700000 ""                # argumento que cita um app não é o app
+  proc "/usr/bin/python3 $W/Apps/WhatsApp.app/Contents/MacOS/x.py" 700000 ""                # argumento que cita um app não é o app (nem com o caminho do executável: a exigência de `Contents/MacOS/` sozinha não o barra, a de COMEÇAR numa raiz sim)
 }
 # nenhum kill mirou processo de app, nenhum foi forçado, nenhum pkill/killall (o shim do kill e os dois externos gravam em kill.log)
 nokill() { local bad=0 p; grep -qE 'FORBIDDEN| -9|-KILL|-SIGKILL|-s KILL' "$W/kill.log" 2>/dev/null && bad=1
@@ -223,26 +235,40 @@ reset; rc=$(run); eq "recusa por RAM (rc 98 COM preflight) não é MBP fora: che
 reset; world_basic; rc=$(run); eq "noite normal rc" 0 "$rc"; verdict OK
 eq "osascript só nos três, do mais pesado ao mais leve" "$(printf 'quit|app.zen-browser.zen\nquit|com.anthropic.claudefordesktop\nquit|net.whatsapp.WhatsApp')" "$(osalog)"
 eq "fechou" "Zen,Claude,WhatsApp" "$(jl 'closed|join(",")')"
-eq "manteve (agente, lista por nome e por id, automação por porta e por perfil)" "Arc,Brave Browser,Ghostty,Google Chrome,Raycast,Shell,Tailscale,Terminal" "$(jl '.kept|map(.app)|sort|join(",")')"
+eq "manteve (agente, lista por nome e por id, automação por porta, por perfil e por pipe)" "Arc,Brave Browser,Ghostty,Google Chrome,Microsoft Edge,Raycast,Shell,Tailscale,Terminal" "$(jl '.kept|map(.app)|sort|join(",")')"
+eq "bundle só com extensão (.appex/.xpc) não é app: nem mantido, nem recusado, nem fechado" 0 "$(jl '.|[.kept[].app,.refused[].app,.closed[]]|map(select(.=="Weather"))|length')"
 eq "liberou (soma do RSS dos fechados, MB: 3320 + 1171 + 585)" 5076 "$(jl freed_mb)"
 eq "o Chrome é mantido POR CAUSA da instância de automação" "automacao" "$(jl '.kept[]|select(.app=="Google Chrome")|.why|split(":")[0]')"
 eq "nada recusado" 0 "$(jl '.refused|length')"
 eq "memória antes (a do preflight 1)" 2921 "$(jl avail_before)"; eq "memória depois (a do preflight 2)" 4650 "$(jl avail_after)"
 eq "o MBP_HOST resolvido segue para as duas chamadas do --check" "$(printf 'MBP_HOST=athos@fake-mbp\nMBP_HOST=athos@fake-mbp')" "$(cat "$W/run.log" 2>/dev/null)"
 has "ssh sem senha, com o host" "$W/ssh.log" '-o BatchMode=yes .*athos@fake-mbp bash -s$'; eq "um ssh só" 1 "$(lines "$W/ssh.log")"
-hasnt "o mundo: os três saíram" "$W/world.tsv" 'Zen.app|Claude.app/Contents/MacOS|WhatsApp.app/Contents/MacOS'; has "o mundo: o Chrome e o Terminal ficaram" "$W/world.tsv" 'Google Chrome.app'
+hasnt "o mundo: os três saíram" "$W/world.tsv" '(Zen|Claude|WhatsApp)\.app/Contents/MacOS/(Zen|Claude|WhatsApp)'; has "o mundo: o Chrome e o Terminal ficaram" "$W/world.tsv" 'Google Chrome.app'
 nokill "noite normal"; [ ! -e "$W/ssh.err" ] || [ ! -s "$W/ssh.err" ] && ok "o lado do MBP não escreveu em stderr" || bad "stderr do MBP: $(head -c 200 "$W/ssh.err")"
 # o vigia do prazo (osascript de 20 s) não pode segurar o canal do ssh depois que o app já saiu
 reset; mkapp Zen app.zen-browser.zen 3000000; s0=$SECONDS; rc=$(MBP_NQ_APP_TIMEOUT_S=40 run); [ $((SECONDS - s0)) -lt 30 ] && ok "ssh não fica preso esperando o vigia do prazo" || bad "ssh preso $((SECONDS - s0))s pelo vigia do prazo"
 # o app que leva 1 s para sair: a espera vale; o que já tinha saído não é «lançado» de novo (o get name lançaria)
 reset; mkapp Zen app.zen-browser.zen 3000000; echo "app.zen-browser.zen|slow" > "$W/osa.rules"; rc=$(MBP_NQ_WAIT_S=3 run); eq "app lento: esperou e contou como fechado" "Zen" "$(jl 'closed|join(",")')"
-reset; mkapp Zen app.zen-browser.zen 3000000; echo "app.zen-browser.zen|gone" > "$W/osa.rules"; rc=$(run); hasnt "app que sumiu antes do evento: não é lançado" "$W/osa.log" '^launched'; eq "app que sumiu: conta como fechado" "Zen" "$(jl 'closed|join(",")')"
+reset; mkapp Zen app.zen-browser.zen 3000000; echo "app.zen-browser.zen|gone" > "$W/osa.rules"; rc=$(run); hasnt "app que sumiu antes do evento: não é lançado" "$W/osa.log" '^launched'; eq "app que sumiu entre o ps e o quit: NÃO conta como fechado (não fui eu)" 0 "$(jl '.closed|length')"; eq "app que sumiu: mantido, motivo nao_rodando" "nao_rodando" "$(jl '.kept[0].why|split(":")[0]')"; eq "app que sumiu: não é recusa" 0 "$(jl '.refused|length')"; eq "app que sumiu: liberou 0 MB" 0 "$(jl freed_mb)"
 reset; mkapp Zen app.zen-browser.zen 3000000; echo "app.zen-browser.zen|gone" > "$W/osa.rules"; rc=$(run --dry-run); hasnt "ensaio: o get name não lança o app que sumiu" "$W/osa.log" '^launched'
+# o gate ga-niwhqu6: bundle cujos únicos processos são extensões (.appex/.xpc) NÃO é app em execução: nem quit, nem espera, nem log, nem memória de depois
+reset; mkappex Weather com.apple.weather 50000; s0=$SECONDS; rc=$(MBP_NQ_WAIT_S=20 run); eq "só extensão: rc" 0 "$rc"; verdict OK
+eq "só extensão: nenhum evento chega ao osascript" 0 "$(lines "$W/osa.log")"; eq "só extensão: nada fechado, recusado nem mantido" 0 "$(jl '.|(.closed|length) + (.refused|length) + (.kept|length)')"
+[ $((SECONDS - s0)) -lt 10 ] && ok "só extensão: nada foi esperado (WAIT_S=20)" || bad "só extensão: esperou $((SECONDS - s0))s"; eq "só extensão: sem memória de depois" null "$(jl avail_after)"
+# o macOS diz «não está em execução» embora o ps ainda liste um processo dele: mantido, sem espera, sem memória de recusa, sem MB liberado
+reset; mkapp Zen app.zen-browser.zen 3000000; echo "app.zen-browser.zen|idle" > "$W/osa.rules"; s0=$SECONDS; rc=$(MBP_NQ_WAIT_S=20 run); verdict OK
+eq "nq_idle: mantido com motivo nao_rodando" "nao_rodando" "$(jl '.kept[0].why|split(":")[0]')"; eq "nq_idle: não é fechado" 0 "$(jl '.closed|length')"; eq "nq_idle: não é recusa" 0 "$(jl '.refused|length')"; eq "nq_idle: liberou 0 MB" 0 "$(jl freed_mb)"
+[ $((SECONDS - s0)) -lt 10 ] && ok "nq_idle: sem espera (WAIT_S=20)" || bad "nq_idle: esperou $((SECONDS - s0))s"; [ -z "$(ls "$STATE" 2>/dev/null)" ] && ok "nq_idle: não entra na memória de recusas" || bad "nq_idle gravou a memória de recusas"
+reset; mkapp Zen app.zen-browser.zen 3000000; echo "app.zen-browser.zen|idle" > "$W/osa.rules"; at 14 0; rc=$(run --dry-run); eq "ensaio com nq_idle: nao_rodando, nada em would_close" "nao_rodando|0" "$(jl '.kept[0].why|split(":")[0]'  )|$(jl '.would_close|length')"
+# rc 0 com uma resposta que o script não conhece (ou sem resposta): não sei o que houve, então o app FICA, é recusa e não se espera
+for m in garbled silent; do reset; mkapp Notes com.apple.Notes 500000; echo "com.apple.Notes|$m" > "$W/osa.rules"; s0=$SECONDS; rc=$(MBP_NQ_WAIT_S=20 run); verdict OK
+  eq "resposta $m: recusa resposta_inesperada" "resposta_inesperada" "$(jl '.refused[0].why|split(":")[0]')"; eq "resposta $m: não é fechado nem mantido" 0 "$(jl '.|(.closed|length) + (.kept|length)')"
+  [ $((SECONDS - s0)) -lt 10 ] && ok "resposta $m: sem espera (WAIT_S=20)" || bad "resposta $m: esperou $((SECONDS - s0))s"; nokill "resposta $m"; done
 # a faxina da memória de recusas: some a velha, fica a de hoje
 reset; mkdir -p "$STATE"; echo velho > "$STATE/refused.1"; touch -t 202001010000 "$STATE/refused.1"; echo novo > "$STATE/refused.recente"; rc=$(run); [ ! -e "$STATE/refused.1" ] && [ -e "$STATE/refused.recente" ] && ok "faxina: some a memória velha, fica a recente" || bad "faxina da memória de recusas"
 # app que pede para salvar: o evento volta 0 e o app FICA; nunca matar
 reset; mkapp Notes com.apple.Notes 500000; echo "com.apple.Notes|save" > "$W/osa.rules"; rc=$(run); verdict OK
-eq "pediu para salvar: recusou" "Notes" "$(jl '.refused|map(.app)|join(",")')"; eq "pediu para salvar: motivo" "ficou_aberto" "$(jl '.refused[0].why|split(":")[0]')"; eq "não contou como fechado" 0 "$(jl '.closed|length')"; has "o app continua no mundo" "$W/world.tsv" 'Notes.app'; nokill "pediu para salvar"
+eq "pediu para salvar: recusou" "Notes" "$(jl '.refused|map(.app)|join(",")')"; eq "pediu para salvar: motivo" "ficou_aberto" "$(jl '.refused[0].why|split(":")[0]')"; eq "não contou como fechado" 0 "$(jl '.closed|length')"; has "o app continua no mundo" "$W/world.tsv" 'Notes.app'; nokill "pediu para salvar"; eq "quit enviado e recusado: a memória de depois É medida (pode ter liberado)" 4650 "$(jl avail_after)"
 reset; mkapp Notes com.apple.Notes 500000; echo "com.apple.Notes|denied" > "$W/osa.rules"; rc=$(run); eq "permissão negada: motivo traz o erro do macOS" "negado" "$(jl '.refused[0].why|split(":")[0]')"; has "permissão negada: -1743 no log" "$JSONL" '1743'; eq "negada não é fechada" 0 "$(jl '.closed|length')"
 reset; mkapp Notes com.apple.Notes 500000; echo "com.apple.Notes|hang" > "$W/osa.rules"; rc=$(MBP_NQ_APP_TIMEOUT_S=1 run); eq "osascript que trava: motivo" "timeout" "$(jl '.refused[0].why|split(":")[0]')"; nokill "osascript que trava"
 has "o kill do prazo mirou só o osascript" "$W/kill.log" '^[0-9]+$'
@@ -319,7 +345,7 @@ sc_noite() { reset; mkapp Notes com.apple.Notes 500000; echo "com.apple.Notes|sa
 sc_basic() { reset; world_basic; r; }
 sc_one() { reset; mkapp "$1" "$2" 100000 "${3:-}" "${4:-}"; r; }   # um app só: nome, id, linha extra do Info.plist, argumentos do processo
 sc_two() { reset; mkapp Zen app.zen-browser.zen 3000000; mkapp Claude com.anthropic.claudefordesktop 1200000; r; }
-sc_pyarg() { reset; mkapp WhatsApp net.whatsapp.WhatsApp 600000; proc "/usr/bin/python3 $W/Apps/WhatsApp.app/Contents/Resources/x.py" 700000 ""; r; }
+sc_pyarg() { reset; mkapp WhatsApp net.whatsapp.WhatsApp 600000; proc "/usr/bin/python3 $W/Apps/WhatsApp.app/Contents/MacOS/x.py" 700000 ""; r; }
 sc_keep() { reset; mkapp WhatsApp net.whatsapp.WhatsApp 600000; mkapp Claude com.anthropic.claudefordesktop 1200000; printf 'WhatsApp\ncom.anthropic.claudefordesktop\n' > "$CITY/.gc/mbp-night-quit.keep"; r; }
 sc_lockvelho() { reset; sleep 30 & local h=$!; mkdir "$LOCK"; echo "$h" > "$LOCK/pid"; touch -t 202001010000 "$LOCK"; r; kill "$h" 2>/dev/null; wait "$h" 2>/dev/null; }
 sc_flaky() { reset; mkapp Flaky com.flaky.app 100000 FLAKY=1; r; }
@@ -341,6 +367,10 @@ sc_findfail() { reset; mkdir "$LOCK"; FAKE_FIND_FAIL=new PATH="$T/lockbin:$PATH"
 sc_hang() { reset; mkapp Notes com.apple.Notes 500000; echo "com.apple.Notes|hang" > "$W/osa.rules"; MBP_NQ_APP_TIMEOUT_S=1 r; }
 sc_total() { reset; mkapp Zen app.zen-browser.zen 3000000; mkapp Claude com.anthropic.claudefordesktop 1200000; echo "app.zen-browser.zen|hang" > "$W/osa.rules"; MBP_NQ_APP_TIMEOUT_S=4 MBP_NQ_TOTAL_S=4 r; }
 sc_dry() { reset; world_basic; at 14 0; run --dry-run >/dev/null; }
+sc_appex() { reset; mkappex Weather com.apple.weather 50000; r; }
+sc_idle() { reset; mkapp Zen app.zen-browser.zen 3000000; echo "app.zen-browser.zen|idle" > "$W/osa.rules"; r; }
+sc_garbled() { reset; mkapp Notes com.apple.Notes 500000; echo "com.apple.Notes|garbled" > "$W/osa.rules"; r; }
+sc_silent() { reset; mkapp Notes com.apple.Notes 500000; echo "com.apple.Notes|silent" > "$W/osa.rules"; r; }
 sc_psdie() { reset; mkapp Zen app.zen-browser.zen 3000000; echo "app.zen-browser.zen|psdie" > "$W/osa.rules"; r; }
 sc_usoremoto() { reset; mkapp Zen app.zen-browser.zen 3000000; echo "uso input_recente" > "$W/presence"; r; }
 sc_pausaremota() { reset; mkapp Zen app.zen-browser.zen 3000000; : > "$W/paused"; r; }
@@ -368,7 +398,7 @@ M 16 REM 'chrome-cdp|remote-debugging-port' 'remote-debugging-port' 'sc_one Arc 
 M 35 REM 'chrome-cdp|remote-debugging-port' 'chrome-cdp' 'sc_one "Brave Browser" com.brave.Browser "" " --remote-debugging-port=9333"' 'osahas com.brave.Browser' "a porta de depuração deixa de proteger o app"
 M 17 REM 'if [ "$r" -eq 0 ]; then nq_app kept "$bid" "$name" "$mb" "agente' 'if false; then nq_app kept "$bid" "$name" "$mb" "agente' 'sc_one Raycast com.raycast.macos LSUIElement=true' '[ "$(jl ".kept[0].why|split(\":\")[0]")" != agente ]' "o agente de barra de menu perde o rótulo «agente» (segue protegido pela outra camada)"
 M 18 REM 'if [ -n "$NQ_HALT" ]; then nq_emit' 'if false; then nq_emit' sc_flip 'osan 2' "não reavalia a presença entre os apps"
-M 19 REM 'if nq_osa "$bid" quit; then' 'if nq_osa "$bid" quit || true; then' sc_denied '[ "$(jl ".refused[0].why|split(\":\")[0]")" = ficou_aberto ]' "rc do osascript ignorado (negado vira «ficou aberto»)"
+M 19 REM '2) nq_app refused "$bid" "$name" "$mb" "$(nq_why "$NQ_RC")"; continue ;;' '2) ;;' sc_denied '[ "$(jl ".refused[0].why|split(\":\")[0]")" = ficou_aberto ]' "rc do osascript ignorado (negado vira «ficou aberto»)"
 M 20 REM 'nq_wait_gone "$b"; w=$?' 'w=0' sc_save '[ "$(jl "closed|join(\",\")")" = Notes ]' "rc 0 do quit vira «fechou» (o app que pediu para salvar fica)"
 M 21 REM "'') nq_app kept - \"\$name\" \"\$mb\" \"ilegivel: Info.plist sem CFBundleIdentifier legível\"; continue ;;" "'') ;;" sc_noplist '[ "$(jl ".kept[0].why|split(\":\")[0]")" != ilegivel ]' "Info.plist ilegível perde o rótulo «ilegivel» (segue protegido pela chave vazia)"
 M 22 REM '*[!A-Za-z0-9._-]*) nq_app kept - "$name" "$mb" "id_invalido: fora de [A-Za-z0-9._-]"; continue ;;' '*[!A-Za-z0-9._-]*) ;;' sc_evil 'osahas evil' "id estranho chega ao osascript"
@@ -376,7 +406,7 @@ M 23 REM 'list=$(nq_apps) || { nq_emit "fail|listagem_falhou (ps)"; return 3; }'
 M 24 REM 'index(b, R[k] "/") == 1' 'index(b, R[k] "/") > 0' sc_pyarg '[ "$(jl ".kept|length")" != 0 ]' "argumento que cita um app vira o app"
 M 25 REM 'kill "$pid" )' 'kill -9 "$pid" )' sc_hang 'grep -q -- "-9" "$W/kill.log"' "o prazo força (-9)"
 M 26 REM 'if [ $((SECONDS - NQ_T0)) -ge "$NQ_TOTAL_S" ]; then NQ_HALT=tempo;' 'if false; then NQ_HALT=tempo;' sc_total 'osan 2' "sem prazo total"
-M 27 REM 'if [ "$NQ_DRY" = 1 ]; then' 'if false; then' sc_dry 'osahas "^quit|"' "o ensaio fecha de verdade"
+M 27 REM '[ "$NQ_DRY" != 1 ] || v=probe' 'true' sc_dry 'osahas "^quit|"' "o ensaio fecha de verdade"
 M 28 REM 'sort -t "$TAB" -k1,1nr' 'sort -t "$TAB" -k1,1n' sc_two '[ "$(head -n 1 "$W/osa.log")" != "quit|app.zen-browser.zen" ]' "fecha o mais leve primeiro"
 M 29 REM 'l=$(nq_apps) || return 2' 'l=$(nq_apps) || return 1' sc_psdie '[ "$(jl "closed|join(\",\")")" = Zen ]' "ps que falha depois do quit vira «saiu»"
 M 30 REM 'if nq_in_list "$skipall" "$lbid"; then' 'if false; then' sc_twice 'osan 2' "reergunta quem recusou (o lado do MBP)"
@@ -399,6 +429,13 @@ M 50 REM '    nq_halt' '    NQ_HALT=$(nq_halt; echo "$NQ_HALT")' sc_flip '! grep
 M 51 SUT '[ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && {' 'true && {' sc_steal '[ ! -d "$LOCK" ]' "a saída apaga o lock do novo dono"
 M 52 SUT 'mv "$LOCK" "$stale" 2>/dev/null || finish PULADO outro_tomando_o_lock' 'mv "$LOCK" "$stale" 2>/dev/null || true' sc_mvfail '[ "$(jl verdict)" != PULADO ]' "a tomada do lock velho segue depois de perder o rename"
 M 53 SUT 'new=$(find "$LOCK" -maxdepth 0 -mmin -1 2>/dev/null) || finish PULADO "lock_ilegivel (find -1)"' 'new=$(find "$LOCK" -maxdepth 0 -mmin -1 2>/dev/null) || true' sc_findfail '[ "$(ncheck)" = 1 ]' "find que falha vira «lock não é novo» e toma o lock"
+M 54 REM '|remote-debugging-pipe' '' 'sc_one "Microsoft Edge" com.microsoft.edgemac "" " --remote-debugging-pipe"' 'osahas com.microsoft.edgemac' "a automação por pipe (Playwright channel=chrome) deixa de proteger o app"
+M 55 REM 'nq_idle) return 1 ;;' 'nq_idle) return 0 ;;' sc_idle '[ "$(jl ".refused|length")" != 0 ]' "«o macOS diz que não está em execução» vira evento entregue (espera e recusa um app que nunca recebeu o quit)"
+M 56 REM 'nq_idle) return 1 ;; esac' 'nq_idle) return 1 ;; *) return 0 ;; esac' sc_garbled '[ "$(jl ".refused[0].why|split(\":\")[0]")" != resposta_inesperada ]' "resposta desconhecida vira evento entregue"
+M 57 REM 'nq_ran) return 0 ;;' 'nq_ran|"") return 0 ;;' sc_silent '[ "$(jl ".refused[0].why|split(\":\")[0]")" != resposta_inesperada ]' "resposta vazia (rc 0 sem saída) vira evento entregue"
+M 58 REM 'if (index(cmd, b "/Contents/MacOS/") == 1) exe[b] = 1' 'exe[b] = 1' sc_appex 'osahas com.apple.weather' "um bundle só com processo de extensão (.appex/.xpc) volta a ser app em execução (o gate ga-niwhqu6)"
+M 59 SUT ' || [ "$(count refused)" -gt 0 ]' '' sc_save '[ "$(jl avail_after)" = null ]' "a memória de depois só é lida se algo fechou (um quit recusado pode ter liberado)"
+M 60 REM '(nada enviado)"; continue ;;' '(nada enviado)" ;;' sc_idle '[ "$(jl ".refused|length")" != 0 ]' "nao_rodando segue para a espera (sem o continue)"
 
 echo "---"; echo "$((n-fails))/$n ok"
 [ $fails -eq 0 ] && echo "SELFTEST OK" || { echo "SELFTEST FALHOU ($fails)"; exit 1; }

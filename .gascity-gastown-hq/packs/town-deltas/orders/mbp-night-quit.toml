@@ -6,8 +6,8 @@
 # que o Athos reabre ou o que ficou para trás (app que pediu para salvar não é reperguntado na mesma noite) é pego na rodada seguinte.
 # Inerte sem .gc/mbp-offload.on; desligar SEM deploy: criar $GC_CITY_PATH/.gc/mbp-night-quit.off. Regras, o que nunca fecha e a 1ª noite: docs/runbooks/mbp-noite-fechar-apps.md
 #
-# timeout 300s: o corpo no MBP para sozinho em 150 s (MBP_NQ_TOTAL_S), mais ~20 s de espera pela memória e as duas leituras do mbp-run.sh --check; um 2º disparo nunca empilha
-# (o script tem lock de instância única).
+# timeout 360s: o corpo no MBP para de começar app novo em 200 s (MBP_NQ_TOTAL_S) e o app em curso termina em até 15 + 30 s (MBP_NQ_APP_TIMEOUT_S + MBP_NQ_WAIT_S), mais ~15 s de
+# espera pela memória e as duas leituras do mbp-run.sh --check (~265 s no pior caso); um 2º disparo nunca empilha (o script tem lock de instância única).
 #
 # Conferir depois de um reload:  gc order show mbp-night-quit   -> Source: .../packs/town-deltas/orders/...
 #                                tail -n 3 $GC_CITY_PATH/.gc/logs/mbp-night-quit.jsonl
@@ -15,5 +15,5 @@
 description = "À noite (22:00-07:00), com o MBP livre: fecha os apps abertos do Athos (quit normal, nunca kill) para liberar memória à produção; log do que fechou, recusou e manteve (ga-niwhqu6)"
 trigger = "cron"
 schedule = "*/10 1-9 * * *"
-timeout = "300s"
+timeout = "360s"
 exec = "bash $PACK_DIR/../../scripts/mbp-night-quit.sh"
