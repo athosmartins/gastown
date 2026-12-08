@@ -647,6 +647,13 @@ PILOT_OWNERSHIP_GUARD="${PILOT_OWNERSHIP_GUARD:-1}"
 # only a branch OLDER than this threshold is even eligible to be an orphan.
 PILOT_ORPHAN_BRANCH_STALE_HOURS="${PILOT_ORPHAN_BRANCH_STALE_HOURS:-48}"
 
+# ga-ngcvtac: the earlier, mechanical step before that 48 h "abandoned" verdict. A reclaimed bead (open, no owner, no gate marker, no gate:*
+# label) whose builder left commits on its branch and never ran gate-done sat vetoed until the tip was 48 h old (12 beads, 08/12): once the tip
+# has been idle for MORE than this many hours the bead stops being vetoed and its next dispatch names the branch, to be resumed (class `resume`
+# of _beadid_branch_signal). Short enough that nobody waits two days, long enough to outlast the push-then-metadata-lag race (ga-6jqr/ga-htjni).
+# 0, or anything that is not a number, turns the class off: such a branch stays vetoed until PILOT_ORPHAN_BRANCH_STALE_HOURS, as before.
+PILOT_BRANCH_RESUME_AFTER_HOURS="${PILOT_BRANCH_RESUME_AFTER_HOURS:-2}"
+
 # ── ctx:ready auto-dispatch — chore/task/debt with a trusted context check ─────
 # Final phase of the auto-dispatch architecture. A LIVE, LABEL-ONLY context-check
 # daemon now annotates bug/chore/task/debt beads with ctx:ready (context-complete,
@@ -978,6 +985,9 @@ resume_directive_for() {
       printf 'The Pilot could not check whether a builder that died earlier left an uncommitted worktree for %s. Before you create one, run git worktree list in the rig repo: if a worktree or branch for this bead already exists, cd into it and resume; never remove a worktree that has uncommitted changes.\n' "$_bid"
       ;;
   esac
+  # ga-ngcvtac: the other thing a dead builder leaves is COMMITS on its branch, never taken to the gate. vazio (nenhuma classe `resume`) → nada se acrescenta, o prompt fica igual; falhou/ilegível → idem
+  _out=$(_resume_branch_line "$_bid" "${2:-}" 2>/dev/null) || _out=""
+  [ -z "$_out" ] || printf '\n## ⚠️ Resume the branch an earlier builder left (ga-ngcvtac)\n%s\n' "$_out"
   return 0
 }
 
@@ -5933,7 +5943,7 @@ _filter_built() {
   local _bf_json _bf_signal _bf_rc _bf_id_unk _bf_found _bf_unverified=0
   local _fb_named _fb_open_tried="" _fb_open_ok=0 _fb_open_src="" _fb_arts _fb_nl=$'\n'
   local _bf_tab=$'\t' _bf_pre_on=0 _bf_pref="" _bf_ids="" _bf_refs _bf_hits _bf_idsp
-  local _bf_mem _bf_x _bf_lines
+  local _bf_mem _bf_x _bf_lines _rb_repo _rb_ref _rb_age _rb_ahead
   arr=$(cat)
 
   # ── (wa-8y45 leak) GATE-MARKER + GATE-LABEL consultation ─────────────────────
@@ -6165,9 +6175,18 @@ _filter_built() {
               # delivery. Kept like an empty branch: a gate marker or gate:* label (ingate_ids, computed at the top) still drops it in the combine step, and dispatch_one()'s ownership guard still judges it. Whoever takes the bead
               # next may resume the leftover worktree, or origin's salvage/<bead>-<owner> copy. Not a "built" reason, so the EXCLUÍDO trace below never names this branch.
               log "[pilot] _filter_built: $id has branch $_matched_ref still at the commit the in-flight reclaim guard saved (pilot.salvage_sha): its builder died and nobody committed since — not counted as built (ga-vpan6h8)" >&2
+            elif [ "${_bf_signal%%$'\t'*}" = "resume" ]; then
+              # ga-ngcvtac: unmerged work a builder left and never took to the gate, idle past PILOT_BRANCH_RESUME_AFTER_HOURS (the signal's detail: repo, ref, hours idle, commits not in origin/main). Kept like an empty/salvage
+              # branch: a gate marker or gate:* label (ingate_ids, computed at the top) still drops it in the combine step and dispatch_one()'s ownership guard still judges it; the dispatch tells the next builder to resume the
+              # branch (_resume_branch_line). Not a "built" reason, so the EXCLUÍDO trace below never names this branch.
+              IFS=$'\t' read -r _rb_repo _rb_ref _rb_age _rb_ahead <<< "${_bf_signal#*$'\t'}"
+              log "[pilot] _filter_built: $id has branch $_matched_ref with ${_rb_ahead:-?} commit(s) not in origin/main, idle ~${_rb_age:-?}h, no owner — not counted as built: the next builder resumes it (ga-ngcvtac)" >&2
             else
               built_ids="${built_ids:+$built_ids }$id"
               built_reasons="${built_reasons}${id}"$'\t'"branch $_matched_ref exists"$'\n'
+              # ga-ngcvtac: a merged branch vetoes an OPEN bead for good and, until now, without a word that told it from an in-flight one. Said once per call, on its own line (the EXCLUÍDO reason above is
+              # parsed by other tools). Not freed on purpose: deleting the branch or releasing the bead would let a second builder redo what main already holds; the bead needs CLOSING.
+              [ "${_bf_signal%%$'\t'*}" != "merged" ] || log "[pilot] _filter_built: $id has branch $_matched_ref merged into origin/main (a commit there names the bead, or git could not say) but the bead is still open — kept out as delivered, not rebuilt: close it, or say what is left (ga-ngcvtac)" >&2
             fi
             _bf_found=1
             break
@@ -8409,6 +8428,14 @@ _beadid_matched_crew_branch_ref() {
 #                                           builder's last commit. Anything this cannot
 #                                           read — metadata, ref — falls through to the
 #                                           age rule below, exactly as before.
+#   resume \t <repo>\t<ref>\t<age_h>\t<n> — ga-ngcvtac: unmerged, no owner, not salvage, the tip idle for MORE than
+#                                           PILOT_BRANCH_RESUME_AFTER_HOURS (but not yet PILOT_ORPHAN_BRANCH_STALE_HOURS)
+#                                           AND <n> >= 1 of its commits is not in origin/main by patch (`git cherry`): a
+#                                           builder left real work and never ran gate-done. Not in flight and not built:
+#                                           the bead is dispatched again and the next builder resumes the branch. A
+#                                           branch whose commits all shipped under rewritten shas (the gate rebases),
+#                                           and any git answer this cannot read, stay `block`: only a POSITIVE proof of
+#                                           unshipped work frees the veto.
 # Test seams (space-lists of bead ids, hermetic — consulted only when the
 # underlying branch match already succeeded via PILOT_TEST_CREW_BRANCH_BEADS):
 #   PILOT_TEST_BRANCH_MERGED_BEADS  — force the "merged" classification.
@@ -8481,7 +8508,7 @@ _beadid_branch_signal() {
       *) printf 'block\t%s' "$_ref"; return 0 ;;
     esac
   fi
-  local _age_secs _commit_epoch _now
+  local _age_secs _commit_epoch _now _rh _rb_cherry _rb_ahead
   _commit_epoch=$(git -C "$_repo" log -1 --format=%ct "$_ref" 2>/dev/null || echo "")
   if [ -z "$_commit_epoch" ]; then
     printf 'block\t%s' "$_ref"   # unresolvable → fail toward pre-fix behaviour
@@ -8491,9 +8518,21 @@ _beadid_branch_signal() {
   _age_secs=$(( _now - _commit_epoch ))
   if [ "$_age_secs" -gt "$(( PILOT_ORPHAN_BRANCH_STALE_HOURS * 3600 ))" ]; then
     printf 'orphan\t%s\t%s\t%s' "$_repo" "$_ref" "$(( _age_secs / 86400 ))"
-  else
-    printf 'block\t%s' "$_ref"
+    return 0
   fi
+  # ga-ngcvtac: idle past the resume mark AND at least one commit of the branch is not in origin/main. unset/0/not a number → class off (block, as before);
+  # vazio (git cherry answers and no `+` line: everything shipped under other shas, or nothing is ahead) → block; falhou/ilegível (git cherry ≠ 0) → block
+  _rh="${PILOT_BRANCH_RESUME_AFTER_HOURS:-0}"
+  case "$_rh" in ''|*[!0-9]*) _rh=0 ;; esac
+  if [ "$((10#$_rh))" -gt 0 ] && [ "$_age_secs" -gt "$(( 10#$_rh * 3600 ))" ] \
+     && _rb_cherry=$(git -C "$_repo" cherry origin/main "$_ref" 2>/dev/null </dev/null); then
+    _rb_ahead=$(printf '%s\n' "$_rb_cherry" | grep -c '^+' || true)
+    if [ "${_rb_ahead:-0}" -gt 0 ]; then
+      printf 'resume\t%s\t%s\t%s\t%s' "$_repo" "$_ref" "$(( _age_secs / 3600 ))" "$_rb_ahead"
+      return 0
+    fi
+  fi
+  printf 'block\t%s' "$_ref"
   return 0
 }
 
@@ -8694,6 +8733,22 @@ _ownership_guard_flag_orphan_branch() {
   bd -C "$_city" label add "$_bid" "pilot:orphan-branch" -q >/dev/null 2>&1 || true
   bd -C "$_city" comment "$_bid" "ga-8jxe1: ownership-guard found an unmerged branch ('$_ref', repo $(basename "$_repo" 2>/dev/null || printf '%s' "$_repo")) idle ~${_age}d with no live owner — treating as an abandoned build, no longer auto-vetoing dispatch on it. Branch left untouched (never auto-deleted). Needs a triage judgment call: re-arm the gate off this branch if the work looks complete, or delete the branch and remove this label to free the bead for a fresh build. Queryable via: bd list -l pilot:orphan-branch" >/dev/null 2>&1 || true
   return 0
+}
+
+# _resume_branch_line <bead_id> [bead_json] — ga-ngcvtac: ONE line (or nothing) telling the next builder that the bead's branch holds unmerged work to RESUME, i.e. the bead is class
+# `resume` of _beadid_branch_signal. The dispatch comment AND the prompt carry it: the prompt reaches only some builders (a pool worker on a rig-native bead never sees it), every
+# builder reads the bead. Read-only. Nothing, never a guess, for any other class and when the signal cannot be read.
+_resume_branch_line() {
+  local _bid="${1:-}" _bj="${2:-}" _bs _rb_repo _rb_ref _rb_age _rb_ahead
+  [ -n "$_bid" ] || return 0
+  [ -n "$_bj" ] || _bj='{}'
+  # vazio (sem ramo, ou outra classe) → nada; falhou/ilegível (o sinal sai ≠ 0, ou vem sem o ramo) → nada
+  _bs="$(_beadid_branch_signal "$_bid" "$_bj" 2>/dev/null)" || return 0
+  case "$_bs" in resume$'\t'*) ;; *) return 0 ;; esac
+  IFS=$'\t' read -r _ _rb_repo _rb_ref _rb_age _rb_ahead <<< "$_bs"
+  [ -n "$_rb_ref" ] || return 0
+  printf 'Resume, do not restart (ga-ngcvtac): branch %s (repo %s) already holds %s commit(s) not in origin/main from an earlier builder; its last commit is ~%sh old and no gate marker or gate:* label holds the bead. Check it out (git worktree add <path> <branch>, no -b), rebase it onto origin/main, finish, push, run gate-done from it. If you judge it unusable, say why in a bd comment first. If that branch is not on your machine you cannot resume it: say so in a bd comment and build from scratch.' \
+    "$_rb_ref" "$(basename "$_rb_repo")" "${_rb_ahead:-?}" "${_rb_age:-?}"
 }
 
 # _beadid_has_active_gate_artifact <bead_id> — ga-wisp gate-handoff signal (d).
@@ -9021,6 +9076,10 @@ _ownership_guard_should_refuse() {
           salvage)
             : # ga-vpan6h8 — the branch is still at the commit the reclaim guard saved when it took the bead from a dead builder: nothing in flight,
               # nothing shipped. Not a refusal, same as `empty`; the other signals below (owner, external claim, gate artifact, attached session) still are.
+            ;;
+          resume)
+            : # ga-ngcvtac — unmerged work a builder left and never took to the gate, idle past PILOT_BRANCH_RESUME_AFTER_HOURS: nothing in flight. Not a refusal (the dispatch tells the next builder to resume the branch,
+              # _resume_branch_line); the other signals below (owner, external claim, gate artifact, attached session) still are.
             ;;
           orphan)
             # AC1b/AC3 — unmerged but abandoned (stale + unassigned): surface
@@ -19484,6 +19543,15 @@ No-diff deliverable (mockup, report, data-op, verified-live/no-changes finding)?
     if [ "${_PNF_RESULT:-}" = "node" ]; then
       DISPATCH_COMMENT="$DISPATCH_COMMENT
 Nó Hetzner (PILOT_NODE_FIRST=on, ga-2hd02v.1.14): a bead está atribuída ao alias $_PNF_ALIAS e a sessão foi avisada — é ele quem a constrói; o mini não a pega."
+    fi
+
+    # ga-ngcvtac: an unmerged branch an earlier builder left is for THIS builder to resume — said where every builder reads (the prompt only reaches some).
+    # vazio (a bead não é da classe `resume`) → o comentário fica igual; falhou/ilegível (a função falhou ou nem existe, ex.: uma harness que extraiu só esta função) → idem
+    local _rb_note
+    _rb_note="$(_resume_branch_line "$STORY_ID" "${STORY:-}" 2>/dev/null || true)"
+    if [ -n "$_rb_note" ]; then
+      DISPATCH_COMMENT="$DISPATCH_COMMENT
+$_rb_note"
     fi
 
     # ga-798p6w (E9): empty unless the planner experiment is on AND this bead is in the plan arm — the comment is then unchanged.
