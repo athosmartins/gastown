@@ -148,6 +148,7 @@ eq "segurando há 5000 s → 0 (solta)" "$(calc 1 5 4 6 $((NOW-5000)) $NOW 1200)
 eq "relógio de volta (desde no futuro) → 0" "$(calc 1 5 4 6 $((NOW+50)) $NOW 1200)" "0"
 eq "'desde' com lixo → 0" "$(calc 1 5 4 6 'x' $NOW 1200)" "0"
 eq "máximo 0 com uma segurada em curso → 0 (nunca segura)" "$(calc 1 5 4 6 $((NOW-1)) $NOW 0)" "0"
+eq "máximo 0 SEM segurada em curso → 0 também (zero segundo de segurada é nenhuma: não é uma varredura de reserva)" "$(calc 1 5 4 6 '' $NOW 0)" "0"
 eq "rc é sempre 0" "$(_pilot_review_first_calc >/dev/null; echo $?)" "0"
 
 # ── 2. _pilot_review_first_blocks ──────────────────────────────────────────────
@@ -240,9 +241,22 @@ eq "…a seguinte segura (R=5)" "$(sweep)" "R=5"
 reset; roster gate-reviewer:active; queue 5; mkdir "$STATE"
 eq "um DIRETÓRIO no lugar do relógio → R=0 (inerte: o lado seguro)" "$(sweep)" "R=0"
 rmdir "$STATE" 2>/dev/null || rm -rf "$STATE"
+# O relógio é o que SOLTA a segurada no limite: se não grava, cada varredura recomeçaria do zero e a reserva nunca expiraria (gate 1 de ga-kzulj9w.2). Falhou ao gravar → R=0 DITO, sempre.
 reset; roster gate-reviewer:active; queue 5; mkdir -p "$WORK/city/.gc"; chmod 555 "$WORK/city/.gc"
-eq "relógio que não dá para gravar → ainda segura nesta varredura (R=5) e DIZ que não gravou" "$(sweep)|$(nlogged 'could not record the start of the hold')" "R=5|1"
+eq "relógio que não dá para gravar → R=0 (não segura o que ninguém sabe soltar) e DIZ que não gravou" "$(sweep)|$(nlogged 'could not record the start of the hold')" "R=0|1"
+logged "no slot reserved this sweep (the Pilot as before): a hold that cannot be timed would never be released" && ok "…a linha diz que nenhuma vaga foi reservada, e por quê" || bad "a linha do relógio que não grava não diz que não reservou: $(grep -F 'could not record' "$WORK/lines.txt" | cut -c1-240)"
+eq "…nem o log de 'kept for reviewers' (nada foi reservado)" "$(nlogged 'kept for reviewers')" "0"
+S2="$(sweep)"; S3="$(RF_HOLD=1 sweep)"; S4="$(sweep)"
+eq "…e as varreduras SEGUINTES (inclusive com o limite de 1 s, bem passado) seguem em R=0: a válvula não depende de um arquivo que não existe" "$S2|$S3|$S4" "R=0|R=0|R=0"
+[ ! -e "$STATE" ] && ok "…e nenhum relógio apareceu" || bad "um relógio apareceu num diretório que não grava"
 chmod 755 "$WORK/city/.gc"
+eq "controle: o mesmo cenário com o diretório gravável → R=5 (a reserva existe; o defeito era só o relógio)" "$(sweep)" "R=5"
+reset; roster gate-reviewer:active; queue 5; rm -rf "$WORK/city/.gc"
+eq "o diretório .gc ausente (GC_CITY sem .gc) → R=0, dito" "$(sweep)|$(nlogged 'could not record the start of the hold')" "R=0|1"
+mkdir -p "$WORK/city/.gc"
+reset; roster gate-reviewer:active; queue 5
+eq "PILOT_REVIEW_FIRST_MAX_HOLD_SECS=0 → R=0 na PRIMEIRA varredura (desligado; antes era uma varredura de reserva)" "$(RF_HOLD=0 sweep)" "R=0"
+[ ! -e "$STATE" ] && ok "…e nenhum relógio é gravado" || bad "MAX_HOLD_SECS=0 gravou um relógio"
 # 3.12 sob `set -e` (a varredura real roda com -e): nenhuma saída intermediária pode abortar
 reset; roster gate-reviewer:active gate-reviewer:active gate-reviewer:active gate-reviewer:active gate-reviewer:active gate-reviewer:active gate-reviewer:active; queue 3
 eq "mais revisores vivos que o teto (7 de 6) sob set -e → R=0 sem abortar" "$(sweep)" "R=0"
@@ -341,7 +355,10 @@ if [ -z "${RF_NO_MUTANTS:-}" ]; then
     [ "${n:-0}" -ge 1 ] && ok "mutante: $4 → $n asserção(ões) ficam vermelhas" || bad "mutante: $4 NÃO deixou nada vermelho"
   }
   red nomin '_r=$_q; [ "$_free" -lt "$_r" ] && _r=$_free; [ "$_max" -lt "$_r" ] && _r=$_max' '_r=$_q' "R sem o limite das vagas livres e do teto"
-  red nostale 'if [ "$_hold" -lt 1 ] || [ $(( _now - _since )) -ge "$_hold" ]; then' 'if false; then' "a segurada nunca solta (sem o limite de tempo)"
+  red nostale 'if [ $(( _now - _since )) -ge "$_hold" ]; then' 'if false; then' "a segurada nunca solta (sem o limite de tempo)"
+  red nozero 'if [ "$_hold" -lt 1 ]; then echo "0 PILOT_REVIEW_FIRST_MAX_HOLD_SECS is 0' 'if false; then echo "0 PILOT_REVIEW_FIRST_MAX_HOLD_SECS is 0' "MAX_HOLD_SECS=0 não desliga a reserva"
+  red nowritefail 'PILOT_REVIEW_RESERVE=0; log "  ga-kzulj9w: review-first — could not record' 'log "  ga-kzulj9w: review-first — could not record' "um relógio que não grava mantém a reserva (a válvula nunca dispara)"
+  red nowritefaillog 'no slot reserved this sweep (the Pilot as before): a hold that cannot be timed would never be released.' 'ok.' "um relógio que não grava reserva calado (a linha não diz que não reservou)"
   red noclock 'if [ "$_now" -lt "$_since" ]; then echo' 'if false; then echo' "o relógio de volta não solta"
   red noblock '[ "$((10#$_c))" -ge "$(( GC_VARIABLE_SESSION_MAX - 10#$PILOT_REVIEW_RESERVE ))" ]' 'true' "a reserva barra qualquer contagem"
   red nocap '[ "$((10#$_c))" -lt "$GC_VARIABLE_SESSION_MAX" ] || return 1' 'true' "a reserva invade o ramo do teto comum"

@@ -2760,6 +2760,8 @@ _pilot_variable_session_count() {
 # enquanto a contagem global for menor que (teto - R). Não derruba construtor que já roda. R=0 em qualquer dúvida (o Pilot de antes).
 # PILOT_REVIEW_FIRST=0 desliga (a regra de antes). PILOT_REVIEW_FIRST_MAX_HOLD_SECS (1200): uma reserva que o gate não consumiu em tanto tempo (headroom, cota, rebase: coisa
 # fora das vagas) é solta — o Pilot não fica parado atrás de um gate que não admite; o relógio recomeça quando a condição cai (fila vazia ou sem vaga de revisor).
+# Detalhes do botão: MAX_HOLD_SECS=0 desliga a reserva (não é "uma varredura de reserva"). Solta no limite, o relógio FICA e a reserva continua desligada até a fila chegar a 0 ou as vagas de revisor
+# a 0 — um marker que o gate mantém em gate-status:queued para sempre (limpo, mas sem admitir) desliga o review-first até o gate saturar. Relógio que não grava (disco, fs, .gc) = sem reserva.
 PILOT_REVIEW_FIRST="${PILOT_REVIEW_FIRST:-1}"
 case "$PILOT_REVIEW_FIRST" in 0|1) ;; *) PILOT_REVIEW_FIRST=1 ;; esac              # erro de digitação = o padrão (ligado), não um terceiro estado
 PILOT_REVIEW_FIRST_MAX_HOLD_SECS="${PILOT_REVIEW_FIRST_MAX_HOLD_SECS:-1200}"
@@ -2771,7 +2773,7 @@ PILOT_REVIEW_RESERVE=0      # vagas do teto global guardadas aos revisores NESTA
 # PURA, sem I/O. Imprime "<R> <motivo>"; rc 0 sempre.
 # vazio (nenhum marker na fila, ou nenhuma vaga de revisor livre) → "0": nada a guardar. falhou/ilegível (qualquer leitura que não é número: fila, vagas, teto, relógio) → "0":
 # o Pilot de antes, nunca um construtor segurado por um palpite. "desde quando" vazio é uma segurada que começa agora (R>0); um relógio de volta (agora < desde) ou uma segurada
-# mais velha que o máximo → "0" (solta).
+# mais velha que o máximo → "0" (solta); máximo 0 → "0" sempre (zero segundo de segurada é nenhuma).
 # SELFTEST-EXTRACT pilot-review-first-calc-fn: BEGIN
 _pilot_review_first_calc() {
   local _on="${1:-}" _q="${2:-}" _free="${3:-}" _max="${4:-}" _since="${5:-}" _now="${6:-}" _hold="${7:-}" _v _r
@@ -2784,11 +2786,12 @@ _pilot_review_first_calc() {
   if [ "$_free" -lt 1 ]; then echo "0 no reviewer slot is free"; return 0; fi
   _r=$_q; [ "$_free" -lt "$_r" ] && _r=$_free; [ "$_max" -lt "$_r" ] && _r=$_max
   if [ "$_r" -lt 1 ]; then echo "0 the global ceiling is 0"; return 0; fi
+  if [ "$_hold" -lt 1 ]; then echo "0 PILOT_REVIEW_FIRST_MAX_HOLD_SECS is 0 — a hold of zero seconds is no hold"; return 0; fi
   if [ -n "$_since" ]; then
     case "$_since" in *[!0-9]*) echo "0 the start of the hold cannot be read as a number"; return 0 ;; esac
     _since=$((10#$_since))
     if [ "$_now" -lt "$_since" ]; then echo "0 the clock went back (hold since $_since, now $_now)"; return 0; fi
-    if [ "$_hold" -lt 1 ] || [ $(( _now - _since )) -ge "$_hold" ]; then
+    if [ $(( _now - _since )) -ge "$_hold" ]; then
       echo "0 the reserve has stood $(( _now - _since ))s without the gate taking it (limit ${_hold}s) — released"; return 0
     fi
   fi
@@ -2824,7 +2827,7 @@ _pilot_review_first_hold_story() {
 # global: fail-closed) → a fila de markers (a consulta que o próprio gate faz; --include-infra, --limit 0) → o relógio da segurada.
 # vazio (fila [] ou sem vaga livre) → R=0 e o relógio da segurada é apagado; falhou/ilegível (a contagem, a consulta, o arquivo do relógio) → R=0 DITO no log: o Pilot de antes.
 _pilot_review_first_sweep() {
-  local _rf_free="" _rf_q="" _rf_since="" _rf_state_ok=1 _rf_json _rf_now _rf_out
+  local _rf_free="" _rf_q="" _rf_since="" _rf_state_ok=1 _rf_json _rf_now _rf_out _rf_tmp
   PILOT_REVIEW_RESERVE=0
   [ "${PILOT_REVIEW_FIRST:-1}" = "1" ] || return 0
   if _pilot_live_session_count gate-reviewer; then
@@ -2853,10 +2856,15 @@ _pilot_review_first_sweep() {
   PILOT_REVIEW_RESERVE="${_rf_out%% *}"
   case "$PILOT_REVIEW_RESERVE" in ''|*[!0-9]*) PILOT_REVIEW_RESERVE=0 ;; esac
   if [ "$PILOT_REVIEW_RESERVE" -ge 1 ]; then
-    # a segurada começa agora (ou continua do relógio que já existe); gravar falhando só solta mais cedo na próxima: o relógio fica sem arquivo = começa de novo
+    # a segurada começa agora (sem relógio) ou continua do relógio que já existe. O relógio é o que a solta no limite: sem arquivo, cada varredura recomeça do zero e a reserva
+    # NUNCA expira (a válvula não dispara). Por isso gravou → segura; falhou (disco cheio, fs só de leitura, .gc ausente) → R=0 DITO, o Pilot de antes (ga-kzulj9w.2, gate 1).
     if [ -z "$_rf_since" ]; then
-      { printf '%s\n' "$_rf_now" > "$PILOT_REVIEW_FIRST_STATE_FILE.tmp.$$" && mv -f "$PILOT_REVIEW_FIRST_STATE_FILE.tmp.$$" "$PILOT_REVIEW_FIRST_STATE_FILE"; } 2>/dev/null \
-        || { rm -f "$PILOT_REVIEW_FIRST_STATE_FILE.tmp.$$" 2>/dev/null || true; log "  ga-kzulj9w: review-first — could not record the start of the hold in $PILOT_REVIEW_FIRST_STATE_FILE (the reserve still applies this sweep; it is released at the limit only if the file can be written)."; }
+      _rf_tmp="$PILOT_REVIEW_FIRST_STATE_FILE.tmp.$$"
+      if ! { printf '%s\n' "$_rf_now" > "$_rf_tmp" && mv -f "$_rf_tmp" "$PILOT_REVIEW_FIRST_STATE_FILE"; } 2>/dev/null; then
+        rm -f "$_rf_tmp" 2>/dev/null || true
+        PILOT_REVIEW_RESERVE=0; log "  ga-kzulj9w: review-first — could not record the start of the hold in $PILOT_REVIEW_FIRST_STATE_FILE — no slot reserved this sweep (the Pilot as before): a hold that cannot be timed would never be released."
+        return 0
+      fi
     fi
     log "  ga-kzulj9w: review-first — ${_rf_out#* } (new builders open only while the global session count is below $((GC_VARIABLE_SESSION_MAX - PILOT_REVIEW_RESERVE)) of ${GC_VARIABLE_SESSION_MAX}; running builders are left alone)."
   else
