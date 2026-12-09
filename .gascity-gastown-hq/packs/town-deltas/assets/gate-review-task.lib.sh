@@ -305,6 +305,17 @@ too, always: a log, status or return value that reports success when the
 operation failed; a silent fallback or swallowed error that hides a failure; a
 read that could not be made ("unknown") turned into a yes or a no; a test that
 passes without exercising the path it claims to test.
+EXCEPTION, RARE TODAY (decision of the owner, 2026-12-09): a third-state or
+error-handling defect whose trigger cannot happen in normal operation TODAY - it
+needs a malformed or drifted answer from an external API, a full disk or an
+unwritable file, a hand-edited or non-UTF8 file, two failures at once, or you would
+write "does not fire today" - does NOT block. Report it under "Non-blocking
+findings" as one line starting with "RARO:" followed by the concrete trigger and the
+fix; the gate opens a fix bead for every RARO line. The exception NEVER applies when
+the path touches money or billing (charges, paid lookups, balances, spend
+decisions), messages sent to clients or leads, personal data of leads or owners, or
+secrets and credentials: there such a defect BLOCKS as above. A defect reachable in
+normal operation BLOCKS as above, however small.
 WHAT DOES NOT BLOCK (report it under "Non-blocking findings", at its real
 severity — never drop it): a comment or docstring that misdescribes code which
 itself behaves correctly; a log line whose wording is wrong but that does NOT
@@ -396,6 +407,11 @@ output or state, a failing test that this diff made fail, data loss, a crash, a 
 family BLOCKS too, always: a log, status or return value that reports success when the operation failed; a
 silent fallback or swallowed error that hides a failure; a read that could not be made (unknown) turned into
 a yes or a no; a test that passes without exercising the path it claims to test.
+EXCEPTION, RARE TODAY (owner, 2026-12-09): a third-state or error-handling defect whose trigger cannot happen in
+normal operation today (malformed external API answer, full disk, unwritable or hand-edited file, two failures
+at once, "does not fire today") does NOT block: one "Non-blocking findings" line starting "RARO:" with the
+trigger and the fix; the gate opens a fix bead for it. NEVER for money or billing, messages to clients or
+leads, personal data of leads or owners, or secrets: there it BLOCKS. Reachable in normal operation BLOCKS.
 WHAT DOES NOT BLOCK (report it under "Non-blocking findings" at its real severity, never drop it): a comment
 or docstring that misdescribes code which itself behaves correctly; a log line whose wording is wrong but that
 does NOT report success on a failure; style or naming.
