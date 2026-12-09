@@ -829,7 +829,8 @@ PT16="$(cat "$MINI16_PROMPT")"
 has "the 16's prompt tells the reviewer to deliver by bd comment" "$PT16" "bd -C"; has "…knows label commands come back rc 77" "$PT16" "rc 77"
 has "…and knows the pull codes (a repeated comment duplicates the verdict)" "$PT16" "125 = o mini 64 pegou o pedido"
 has "…and forbids git push on this host (it would go out with the owner's credential)" "$PT16" "git push"
-for _bad in 'drain-ack && exit' 'sleep 15' '{{'; do case "$PT16" in *"$_bad"*) bad "the 16's prompt contains [$_bad]" ;; *) ok "the 16's prompt has no [$_bad]" ;; esac; done
+# ga-zg3mcvv: o 16 e o MBP ESPERAM (a «passada», limitada a 8 vezes: gate-remote-reviewer-poll.selftest.sh); o que não pode vazar para eles é o laço SEM limite do revisor local (drain-ack, que o atalho recusa)
+for _bad in 'drain-ack && exit' '{{'; do case "$PT16" in *"$_bad"*) bad "the 16's prompt contains [$_bad]" ;; *) ok "the 16's prompt has no [$_bad]" ;; esac; done
 case " $(sed -n 's/^POOL_TEMPLATES=.*:-\(.*\)}"$/\1/p' "$SELF_DIR/pool-prompt-skill-mention.selftest.sh") " in *" $M16T "*) ok "the skill-mention scan lists the 16's template (strict rule for a pool agent nobody watches)" ;; *) bad "the 16's template is not in the skill-mention strict list" ;; esac
 
 echo "── 5d. the MBP's template: agent.toml, prompt, names, the shim's identity (ga-2wsr0pn) ──"
@@ -856,7 +857,7 @@ has "…and knows the pull codes (a repeated comment duplicates the verdict)" "$
 has "…and says whose machine this is (the Athos's own notebook: nothing outside the worktree is the reviewer's)" "$PTM" "notebook do Athos"
 has "…and that the session drops to background priority when he comes back (the review gets slow, it is not stuck)" "$PTM" "prioridade de fundo"
 has "…and forbids git push on this host (it would go out with the owner's credential)" "$PTM" "git push"
-for _bad in 'drain-ack && exit' 'sleep 15' '{{'; do case "$PTM" in *"$_bad"*) bad "the MBP's prompt contains [$_bad]" ;; *) ok "the MBP's prompt has no [$_bad]" ;; esac; done
+for _bad in 'drain-ack && exit' '{{'; do case "$PTM" in *"$_bad"*) bad "the MBP's prompt contains [$_bad]" ;; *) ok "the MBP's prompt has no [$_bad]" ;; esac; done
 case " $(sed -n 's/^POOL_TEMPLATES=.*:-\(.*\)}"$/\1/p' "$SELF_DIR/pool-prompt-skill-mention.selftest.sh") " in *" $MBPT "*) ok "the skill-mention scan lists the MBP's template (strict rule for a pool agent nobody watches)" ;; *) bad "the MBP's template is not in the skill-mention strict list" ;; esac
 eq "the work-order registry has the MBP prompt's reviewed line (the lint would flag its bd list otherwise)" "$(grep -c "^reviewed.*agents/$MBPT/prompt.template.md" "$SELF_DIR/scripts/work-order.registry.tsv" | tr -d ' ')" "1"
 

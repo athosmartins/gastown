@@ -23,6 +23,8 @@
 #        (GATE_REMOTE_REDELIVER=0 ou o arquivo $GC_CITY/.gc/gate-remote-redeliver.off).
 #   rc   sempre 0 (a Fase C chama com `|| true`); o que fez e por que não fez vai no log.
 #
+# ga-zg3mcvv: este teste roda com GATE_REMOTE_POKE=0 (o resgate do 16/MBP desligado = a função como era): ele continua a prova da re-entrega de ga-ns4nq8a, e os casos «já recebeu» e «pendente»
+# valem ali para o Hetzner e para a chave desligada. O resgate novo (cutucada da tarefa pendente; carimbo que não prova leitura) é o de gate-remote-redeliver-idle.selftest.sh, com mutantes em gate-remote-redeliver-idle-mutants.selftest.sh.
 # Rode contra outro dispatcher com GATE_REMOTE_REDELIVER_SELFTEST_DISPATCHER=<arquivo> (o de antes do conserto TEM que dar vermelho). Exit 0 sse tudo passar.
 
 set -Eeuo pipefail
@@ -85,7 +87,7 @@ case "$*" in
   *"nudge status"*)
     [ "${FAKE_NUDGE_RC:-0}" = "0" ] || { echo "gc nudge status: boom" >&2; exit 1; }
     printf '%s\n' "$FAKE_NUDGE_JSON" ;;
-  *"session submit"*) [ "${FAKE_SUBMIT_RC:-0}" = "0" ] || exit 1; echo "submitted" ;;
+  *"session submit"*) [ "${FAKE_SUBMIT_RC:-0}" = "0" ] || exit "$FAKE_SUBMIT_RC"; echo "submitted" ;;
   *"session nudge"*)  echo "queued" ;;
   *"session list"*)   printf '%s\n' "$FAKE_ROSTER" ;;
 esac
@@ -133,7 +135,7 @@ NQ_EMPTY='{"ok":true,"counts":{"pending":0,"in_flight":0,"dead":0},"pending":[],
 run_case() {
   local name="$1"; shift
   : > "$FAKE_LOG"
-  ( export PATH="$FAKEBIN:$PATH" GC_CITY="$CITY" GATE_RUN_ID="ga-run1" GATE_REDELIVER_NOW="$NOW" \
+  ( export PATH="$FAKEBIN:$PATH" GC_CITY="$CITY" GATE_RUN_ID="ga-run1" GATE_REDELIVER_NOW="$NOW" GATE_REMOTE_POKE=0 \
       FAKE_ROSTER="$(mk_roster active "$ACTIVE_IDLE")" FAKE_SESS_JSON="$(mk_sess "$WOKE" "$DELIV")" \
       FAKE_COMMENTS_JSON="$(mk_comments "$TASK_TEXT")" FAKE_VB_JSON="$VB_OPEN" FAKE_NUDGE_JSON="$NQ_EMPTY"
     for kv in "$@"; do export "$kv"; done
@@ -294,6 +296,45 @@ PY
   run_case mut-sem-desfazer "FAKE_SUBMIT_RC=1"
   if ! grep -q '^bd .*label remove ga-vb1 task-redelivered:' "$FAKE_LOG"; then ok "mutante sem-desfazer morto: sem o rollback o rótulo fica (o teste 3 o denuncia)"; else bad "mutante sem-desfazer SOBREVIVEU"; fi
   FNX=""
+  # ga-zg3mcvv: guardas do resgate do 16/MBP. O run_case acima roda com GATE_REMOTE_POKE=0 (`GATE_REMOTE_POKE=` o religa por caso); os cenários estão em gate-remote-redeliver-idle.selftest.sh e aqui cada guarda
+  # tem que ser a que segura o seu cenário (apagou a guarda → o cenário passa a ENVIAR).
+  HZ=gate-reviewer-remote-gawisp2cm48z; POKE_ON="GATE_REMOTE_POKE="
+  HZR() { mk_roster "$@" | sed 's/gate-reviewer-remote-mini16-gawisp2cm48z/gate-reviewer-remote-gawisp2cm48z/;s/gate-reviewer-remote-mini16/gate-reviewer-remote/'; }
+  NQP='{"ok":true,"counts":{"pending":1},"pending":[{"message":"QUALITY GATE REVIEW — x"}],"in_flight":[]}'
+  NQPF='{"ok":true,"counts":{"pending":1,"in_flight":1},"pending":[{"message":"QUALITY GATE REVIEW — x"}],"in_flight":[{"message":"QUALITY GATE REVIEW — x"}]}'
+  STAMPED="FAKE_SESS_JSON=$(mk_sess "$WOKE" "$((WOKE + 40))")"; RECENT="FAKE_ROSTER=$(mk_roster active "$((NOW - 120))")"
+  vbl() { printf '[{"id":"ga-vb1","status":"open","labels":[%s]}]' "$1"; }
+  run_case pend-in-flight "$POKE_ON" "FAKE_NUDGE_JSON=$NQPF"
+  expect_noop "tarefa pendente E em voo (16): não cutuca, espera a confirmação"
+  mutant poke-so-16-mbp '"${GATE_REMOTE_MINI16_TEMPLATE:-gate-reviewer-remote-mini16}"-*|"${GATE_REMOTE_MBP_TEMPLATE:-gate-reviewer-remote-mbp}"-*) _rd_spool=1 ;;' '*) _rd_spool=1 ;;' "$POKE_ON" "SLOT_SID=$HZ" "FAKE_ROSTER=$(HZR active "$ACTIVE_IDLE")" "FAKE_NUDGE_JSON=$NQP"
+  mutant poke-chave-env 'case "${GATE_REMOTE_POKE:-}" in 0) _rd_poke_on=0 ;; esac' ':' "FAKE_NUDGE_JSON=$NQP"
+  touch "$CITY/.gc/gate-remote-poke.off"
+  mutant poke-chave-arquivo '[ -e "${GC_CITY:-}/.gc/gate-remote-poke.off" ] && _rd_poke_on=0' ':' "$POKE_ON" "FAKE_NUDGE_JSON=$NQP"
+  rm -f "$CITY/.gc/gate-remote-poke.off"
+  mutant carimbo-ocioso-150s 'if [ "$_rd_spool" != "1" ] || [ "$_rd_idle_for" -lt "$_rd_served" ]; then' 'if [ "$_rd_spool" != "1" ]; then' "$POKE_ON" "$STAMPED" "$RECENT"
+  mutant carimbo-so-16-mbp 'if [ "$_rd_spool" != "1" ] || [ "$_rd_idle_for" -lt "$_rd_served" ]; then' 'if [ "$_rd_idle_for" -lt "$_rd_served" ]; then' "$POKE_ON" "$STAMPED" "SLOT_SID=$HZ" "FAKE_ROSTER=$(HZR active "$ACTIVE_IDLE")"
+  mutant pendente-so-16-mbp 'if [ "$_rd_spool" = "1" ] && [ "${_rd_pc##* }" = "0" ]; then' 'if [ "${_rd_pc##* }" = "0" ]; then' "$POKE_ON" "SLOT_SID=$HZ" "FAKE_ROSTER=$(HZR active "$ACTIVE_IDLE")" "FAKE_NUDGE_JSON=$NQP"
+  mutant pendente-nao-em-voo 'if [ "$_rd_spool" = "1" ] && [ "${_rd_pc##* }" = "0" ]; then' 'if [ "$_rd_spool" = "1" ]; then' "$POKE_ON" "FAKE_NUDGE_JSON=$NQPF"
+  mutant poke-rotulo-da-encarnacao '*$'"'"'\n'"'"'"task-poked:$_pk_woke"$'"'"'\n'"'"'*)' '*$'"'"'\n'"'"'"NUNCA"$'"'"'\n'"'"'*)' "$POKE_ON" "FAKE_NUDGE_JSON=$NQP" "FAKE_VB_JSON=$(vbl "\"task-poked:$WOKE\"")"
+  mutant poke-teto 'if [ "$_pk_n" -ge "$_pk_max" ]; then' 'if false; then' "$POKE_ON" "FAKE_NUDGE_JSON=$NQP" "FAKE_VB_JSON=$(vbl '"task-poked:1","task-poked:2","task-poked:3"')"
+  mutant poke-rotulo-falha 'if ! bd -C "$GC_CITY" label add "$_pk_vb" "task-poked:$_pk_woke" -q >/dev/null 2>&1; then' 'bd -C "$GC_CITY" label add "$_pk_vb" "task-poked:$_pk_woke" -q >/dev/null 2>&1 || true; if false; then' "$POKE_ON" "FAKE_NUDGE_JSON=$NQP" FAKE_LABEL_ADD_RC=1
+  # desfazer o rótulo quando o envio é recusado, e MANTÊ-LO quando estoura o tempo: dois mutantes que se denunciam pela presença/ausência do `label remove`
+  rm_mutant() { # <nome> <trecho> <troca> <rc do envio> <1 = o remove tem que SUMIR, 0 = tem que APARECER>
+    local name="$1" old="$2" new="$3" src="$4" want="$5"; FNX="$SB/fn.$name.txt"
+    if ! python3 -I - "$FN" "$FNX" "$old" "$new" <<'PY'
+import sys
+src, out, old, new = sys.argv[1:5]
+t = open(src, encoding='utf-8').read()
+sys.exit(3) if t.count(old) != 1 else open(out, 'w', encoding='utf-8').write(t.replace(old, new, 1))
+PY
+    then bad "mutante $name: o trecho a trocar não aparece exatamente uma vez (o teste ficou desatualizado)"; FNX=""; return 0; fi
+    run_case "mut-$name" "$POKE_ON" "FAKE_NUDGE_JSON=$NQP" "FAKE_SUBMIT_RC=$src"
+    local n; n=$(grep -c '^bd .*label remove ga-vb1 task-poked:' "$FAKE_LOG" || true)
+    if { [ "$want" = "1" ] && [ "$n" = "0" ]; } || { [ "$want" = "0" ] && [ "$n" != "0" ]; }; then ok "mutante $name morto"; else bad "mutante $name SOBREVIVEU (label remove=$n)"; fi
+    FNX=""
+  }
+  rm_mutant poke-sem-desfazer 'bd -C "$GC_CITY" label remove "$_pk_vb" "task-poked:$_pk_woke" -q >/dev/null 2>&1 || true' ':' 1 1
+  rm_mutant poke-timeout-mantem 'elif [ "$_pk_rc" = "124" ] || [ "$_pk_rc" = "137" ]; then' 'elif false; then' 137 0
 fi
 
 trap - ERR

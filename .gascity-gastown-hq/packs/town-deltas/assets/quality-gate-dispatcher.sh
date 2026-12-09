@@ -14649,13 +14649,17 @@ gate_phase_c_all_pending_closed() {
 # gate_phase_c_redeliver_task — por slot PENDENTE de revisor remoto, re-entrega a tarefa INTEIRA (lida da verdict bead) quando TODAS valem:
 #   · o slot é primário (não e5-extra), a verdict bead está aberta, a sessão é gate-reviewer-remote* e está no roster, `active`, não closed, ociosa há ≥ GATE_REDELIVER_IDLE_SECS (90)
 #   · a ENCARNAÇÃO viva acordou DEPOIS do último nudge entregue (metadata last_woke_at > last_nudge_delivered_at; nunca entregou = 0): esta incarnação nunca recebeu nada
-#   · a fila de nudges não tem a tarefa pendente nem em voo (o próximo prompt a esvazia; enviar empilharia uma cópia)
+#     (16/MBP, ga-zg3mcvv: ociosa há ≥ GATE_REDELIVER_SERVED_IDLE_SECS (150) o carimbo não vale: ele só diz que um nudge foi ACEITO, não que o revisor leu a tarefa)
+#   · a fila de nudges não tem a tarefa pendente nem em voo (o próximo prompt a esvazia; enviar empilharia uma cópia; 16/MBP: a pendente leva uma cutucada curta, gate_redeliver_poke)
 #   · esta encarnação ainda não foi atendida: rótulo task-redelivered:<epoch do last_woke_at> na verdict bead, e há menos de GATE_REDELIVER_MAX (3) desses rótulos
 #   · a bead tem a tarefa embutida e COMPLETA (abre com o cabeçalho e termina com a última linha que o builder escreve)
 # O rótulo é gravado ANTES do envio (sem como gravar = não envia; envio recusado = desfaz o rótulo e a próxima varredura tenta). O envio é `gc session submit`
 # (o runtime acorda uma sessão ociosa; um nudge `queue` não acordaria, e é ele que já se perdeu). Falhou ≠ vazio: qualquer leitura ilegível (roster, bead, metadado,
 # fila) pula o slot com aviso, nunca adivinha. Desliga com GATE_REMOTE_REDELIVER=0 ou o arquivo $GC_CITY/.gc/gate-remote-redeliver.off. Sempre rc 0; o chamador usa `|| true`.
-# O caso «tarefa ainda PENDENTE numa sessão ociosa» (hook que falhou com rc 75 antes de o pump estar vivo) NÃO é tratado aqui: a fila esvazia no próximo prompt/acordar.
+# ga-zg3mcvv (só o 16 e o MBP, atalho por puxada; o Hetzner segue como acima: o prompt dele depende de a fila chegar à sessão ociosa e não há falha medida lá): no 16 a fila já ficou parada numa sessão OCIOSA (que não tem
+# «próximo prompt»), e o drain grava o carimbo ao ESCREVER na saída, então um 137/125 do atalho (o pedido PODE ter rodado) consome a tarefa sem o revisor a ter lido. Os dois estados que a função recusava passam a ter resgate: tarefa PENDENTE na fila → UMA cutucada curta por encarnação
+# (gate_redeliver_poke: o hook do prompt esvazia a fila); carimbo ≥ last_woke_at com a sessão ociosa há ≥ GATE_REDELIVER_SERVED_IDLE_SECS (150) e sem veredito → a mesma re-entrega da tarefa inteira.
+# Desliga SÓ isto (a re-entrega de antes segue) com GATE_REMOTE_POKE=0 ou o arquivo $GC_CITY/.gc/gate-remote-poke.off.
 # gate_redeliver_iso_epoch <rfc3339> → epoch (UTC) | 0 = ilegível. O gc emite DOIS formatos: «...Z» (metadata last_woke_at/last_nudge_delivered_at) e «...-03:00» (last_active
 # no roster, fuso local da máquina). O fuso entra na conta: descartá-lo (o que esta função fazia) lê «22:52-03:00» como 22:52 UTC, 10800 s adiantado, e a guarda de
 # «ociosa há ≥ 90 s» nunca segura (ga-ns4nq8a, gate 02:01). Aceita Z, ±HH:MM e ±HHMM; fração descartada; SEM fuso, ou qualquer outro formato → 0 (um carimbo sem fuso é
@@ -14678,20 +14682,70 @@ gate_redeliver_iso_epoch() {
   echo "$_e"
 }
 
+# gate_redeliver_poke <verdict bead> <sessão> <epoch do last_woke_at> <rótulos da verdict bead (1ª linha «L»)> — ga-zg3mcvv: a tarefa está PENDENTE na fila de um revisor do 16/MBP que ficou ocioso. No 16 a fila já ficou
+# parada numa sessão ociosa até alguém mandar um prompt (ga-691y4hb), então um lembrete CURTO (`gc session submit`) o acorda e o hook do prompt (`gc nudge drain --inject`) entrega a tarefa que JÁ está na fila. Não reenvia a tarefa (empilharia uma 2ª cópia de até
+# centenas de KB no contexto do revisor). Uma por encarnação (rótulo task-poked:<woke>, gravado ANTES: sem como gravar = não envia), no máximo GATE_REDELIVER_MAX por bead; envio recusado desfaz o rótulo, envio
+# que estourou o tempo (124/137) PODE ter entrado e o mantém. Sempre rc 0; o chamador usa `|| true`.
+gate_redeliver_poke() {
+  local _pk_vb="${1:-}" _pk_sid="${2:-}" _pk_woke="${3:-0}" _pk_labels="${4:-}" _pk_run="${GATE_RUN_ID:-?}" _pk_max="${GATE_REDELIVER_MAX:-3}" _pk_n _pk_msg _pk_rc=0
+  case "$_pk_max" in ''|*[!0-9]*) _pk_max=3 ;; esac
+  case $'\n'"$_pk_labels"$'\n' in
+    *$'\n'"task-poked:$_pk_woke"$'\n'*)
+      log "  Phase C: gate-run $_pk_run: cutucada: $_pk_sid (verdict bead $_pk_vb) já foi cutucada nesta encarnação (task-poked:$_pk_woke) — não repete."
+      return 0 ;;
+  esac
+  # sem nenhuma cutucada anterior → o grep sai 1 e vale 0 (a lista veio de uma leitura que já deu certo); contagem ilegível → 0 também, e o rótulo da encarnação acima é o que segura a repetição
+  _pk_n=$(printf '%s\n' "$_pk_labels" | grep -c '^task-poked:' || true)
+  case "$_pk_n" in ''|*[!0-9]*) _pk_n=0 ;; esac
+  if [ "$_pk_n" -ge "$_pk_max" ]; then
+    log "  Phase C: gate-run $_pk_run: cutucada: $_pk_vb já teve $_pk_n cutucadas (teto GATE_REDELIVER_MAX=$_pk_max) — não cutuca mais; a rodada segue para o timeout/re-fila."
+    return 0
+  fi
+  if ! bd -C "$GC_CITY" label add "$_pk_vb" "task-poked:$_pk_woke" -q >/dev/null 2>&1; then
+    warn "  Phase C: gate-run $_pk_run: cutucada: não consegui gravar task-poked:$_pk_woke em $_pk_vb — não cutuca (sem a trava, cada varredura mandaria outra)."
+    return 0
+  fi
+  _pk_msg="GATE: lembrete do dispatcher. A sua tarefa de revisão (bead de veredito $_pk_vb) está na fila de nudges e ainda não foi lida. Rode gc nudge drain --inject agora e siga o passo 1 de «Como pegar a tarefa» do seu prompt."
+  ${GATE_NUDGE_TIMEOUT:-} gc --city "$GC_CITY" session submit "$_pk_sid" "$_pk_msg" >/dev/null 2>&1 || _pk_rc=$?
+  if [ "$_pk_rc" = "0" ]; then
+    log "  Phase C: gate-run $_pk_run: cutucada: lembrete enviado a $_pk_sid (verdict bead $_pk_vb): a tarefa está PENDENTE na fila da sessão ociosa e nada a esvazia sem um prompt (ga-zg3mcvv)."
+  elif [ "$_pk_rc" = "124" ] || [ "$_pk_rc" = "137" ]; then
+    # estourou o tempo: o lembrete PODE ter entrado. Desfazer o rótulo cutucaria de novo uma sessão que talvez já o tenha; sob dúvida fica o estado inerte (a rodada segue para o timeout/re-fila se a tarefa se perdeu)
+    warn "  Phase C: gate-run $_pk_run: cutucada: 'gc session submit $_pk_sid' estourou o tempo (rc $_pk_rc) — pode ter sido entregue; MANTIVE task-poked:$_pk_woke (não repito esta encarnação)."
+  else
+    bd -C "$GC_CITY" label remove "$_pk_vb" "task-poked:$_pk_woke" -q >/dev/null 2>&1 || true
+    warn "  Phase C: gate-run $_pk_run: cutucada: 'gc session submit $_pk_sid' falhou (rc $_pk_rc) — desfiz task-poked:$_pk_woke; a próxima varredura tenta de novo."
+  fi
+  return 0
+}
+
 gate_phase_c_redeliver_task() {
   local _rd_idle="${GATE_REDELIVER_IDLE_SECS:-90}" _rd_max="${GATE_REDELIVER_MAX:-3}" _rd_now _rd_run="${GATE_RUN_ID:-?}"
   local _rd_roster="" _rd_roster_done=0 _rd_j _rd_vb _rd_sid _rd_vbj _rd_st _rd_labels _rd_nlab _rd_row _rd_sbid _rd_state _rd_closed _rd_la _rd_la_e _rd_idle_for
   local _rd_meta _rd_woke _rd_deliv _rd_woke_e _rd_deliv_e _rd_nq _rd_pc _rd_task _rd_last _rd_chars _rd_cj _rd_src
+  local _rd_served="${GATE_REDELIVER_SERVED_IDLE_SECS:-150}" _rd_poke_on=1 _rd_spool=0
   case "${GATE_REMOTE_REDELIVER:-}" in 0) return 0 ;; esac
   [ -e "${GC_CITY:-}/.gc/gate-remote-redeliver.off" ] && return 0
+  # chave própria do resgate do 16/MBP (ga-zg3mcvv): desligada, o resto da função é exatamente o de antes
+  case "${GATE_REMOTE_POKE:-}" in 0) _rd_poke_on=0 ;; esac
+  [ -e "${GC_CITY:-}/.gc/gate-remote-poke.off" ] && _rd_poke_on=0
   case "$_rd_idle" in ''|*[!0-9]*) warn "  Phase C: GATE_REDELIVER_IDLE_SECS='$_rd_idle' não é inteiro — usando 90"; _rd_idle=90 ;; esac
   case "$_rd_max" in ''|*[!0-9]*) warn "  Phase C: GATE_REDELIVER_MAX='$_rd_max' não é inteiro — usando 3"; _rd_max=3 ;; esac
+  case "$_rd_served" in ''|*[!0-9]*) warn "  Phase C: GATE_REDELIVER_SERVED_IDLE_SECS='$_rd_served' não é inteiro — usando 150"; _rd_served=150 ;; esac
   [ "${#VERDICT_BEAD_IDS[@]}" -gt 0 ] 2>/dev/null || return 0
   _rd_now="${GATE_REDELIVER_NOW:-$(date +%s)}"
   for _rd_j in "${!VERDICT_BEAD_IDS[@]}"; do
     _rd_vb="${VERDICT_BEAD_IDS[$_rd_j]}"
     _rd_sid="${SESSION_IDS[$_rd_j]:-}"
     case "$_rd_sid" in gate-reviewer-remote-*) ;; *) continue ;; esac   # revisor local lê a tarefa da bead sozinho; '' e __UNKNOWN__ não nomeiam ninguém
+    # ga-zg3mcvv: o resgate abaixo vale só para o 16 e o MBP (atalho por puxada: o drain pode falhar 75/125/137 e a fila já ficou parada numa sessão ociosa); o Hetzner segue como antes.
+    # Nome que não casa com os dois modelos (ou chave desligada) → 0: o comportamento de antes, nunca o resgate por palpite.
+    _rd_spool=0
+    if [ "$_rd_poke_on" = "1" ]; then
+      case "$_rd_sid" in
+        "${GATE_REMOTE_MINI16_TEMPLATE:-gate-reviewer-remote-mini16}"-*|"${GATE_REMOTE_MBP_TEMPLATE:-gate-reviewer-remote-mbp}"-*) _rd_spool=1 ;;
+      esac
+    fi
     # a verdict bead: aberta, primária, e os rótulos que contam re-entregas — falhou/ilegível ≠ vazio
     if ! _rd_vbj=$(bd -C "$GC_CITY" show "$_rd_vb" --json 2>/dev/null); then
       warn "  Phase C: gate-run $_rd_run: re-entrega (ga-ns4nq8a): verdict bead $_rd_vb ilegível nesta varredura (bd show falhou) — slot pulado."
@@ -14774,8 +14828,13 @@ gate_phase_c_redeliver_task() {
       continue
     fi
     if [ "$_rd_deliv_e" -ge "$_rd_woke_e" ]; then
-      log "  Phase C: gate-run $_rd_run: re-entrega: a encarnação de $_rd_sid (acordou $_rd_woke) já recebeu um nudge ($_rd_deliv) — a tarefa chegou; nada a re-entregar."
-      continue
+      # ga-zg3mcvv: o carimbo diz que um nudge foi ACEITO (o drain o grava ao escrever na saída), não que o revisor o leu: no 16/MBP o atalho pode devolver 137/125 (o pedido PODE ter rodado) depois de a fila ser esvaziada.
+      # Ociosa há ≥ _rd_served s, com a bead aberta e sem veredito, a encarnação não está lendo nada: segue para a re-entrega (uma por encarnação, pelo rótulo abaixo). Hetzner: como antes.
+      if [ "$_rd_spool" != "1" ] || [ "$_rd_idle_for" -lt "$_rd_served" ]; then
+        log "  Phase C: gate-run $_rd_run: re-entrega: a encarnação de $_rd_sid (acordou $_rd_woke) já recebeu um nudge ($_rd_deliv) — a tarefa chegou; nada a re-entregar."
+        continue
+      fi
+      log "  Phase C: gate-run $_rd_run: re-entrega: o carimbo de $_rd_sid ($_rd_deliv) não prova leitura: ociosa há ${_rd_idle_for}s (≥ ${_rd_served}s) sem veredito em $_rd_vb — segue para a re-entrega (ga-zg3mcvv)."
     fi
     case $'\n'"$_rd_labels"$'\n' in
       *$'\n'"task-redelivered:$_rd_woke_e"$'\n'*)
@@ -14793,6 +14852,11 @@ gate_phase_c_redeliver_task() {
       *) warn "  Phase C: gate-run $_rd_run: re-entrega: a fila de nudges de $_rd_sid veio em formato ilegível — slot pulado."; continue ;;
     esac
     if [ "${_rd_pc%% *}" != "0" ]; then
+      # ga-zg3mcvv: no 16/MBP a sessão OCIOSA não tem próximo prompt e a tarefa já ficou pendente até o TIMEOUT: cutuca (o hook do prompt a esvazia). Com outra em voo espera a confirmação (abaixo). Hetzner: como antes.
+      if [ "$_rd_spool" = "1" ] && [ "${_rd_pc##* }" = "0" ]; then
+        gate_redeliver_poke "$_rd_vb" "$_rd_sid" "$_rd_woke_e" "$_rd_labels"
+        continue
+      fi
       log "  Phase C: gate-run $_rd_run: re-entrega: a tarefa de $_rd_vb está pendente na fila de $_rd_sid (${_rd_pc%% *}) — o próximo prompt a esvazia; não empilha outra cópia."
       continue
     fi

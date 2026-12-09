@@ -14,6 +14,7 @@
 #   D. bd comments com JSON ilegível ≠ «a bead não tem a tarefa»: o log distingue os dois.
 #   E. mutantes: sem o sinal do fuso, sem subtrair o fuso, sem a guarda de ociosidade, sem o ramo do timeout, e a frase do jq — todos têm que morrer.
 #
+# ga-zg3mcvv: roda com GATE_REMOTE_POKE=0 (o resgate do 16/MBP desligado = a função de antes): aqui o que se mede é o parse de fuso, e com o fuso errado o resgate novo atenderia a sessão e mascararia o mutante.
 # Rode contra outro dispatcher com GATE_REMOTE_REDELIVER_TZ_SELFTEST_DISPATCHER=<arquivo> (o de antes do conserto TEM que dar vermelho). Exit 0 sse tudo passar.
 
 set -Eeuo pipefail
@@ -138,7 +139,7 @@ NQ_EMPTY='{"ok":true,"counts":{"pending":0,"in_flight":0,"dead":0},"pending":[],
 run_case() { # <nome> [VAR=valor ...]
   shift
   : > "$FAKE_LOG"
-  ( export PATH="$FAKEBIN:$PATH" GC_CITY="$CITY" GATE_RUN_ID="ga-run1" GATE_REDELIVER_NOW="$NOW" \
+  ( export PATH="$FAKEBIN:$PATH" GC_CITY="$CITY" GATE_RUN_ID="ga-run1" GATE_REDELIVER_NOW="$NOW" GATE_REMOTE_POKE=0 \
       FAKE_ROSTER="$(mk_roster "$(iso3 "$ACTIVE_IDLE")")" FAKE_SESS_JSON="$(mk_sess "$(iso "$WOKE")" "$(iso "$DELIV")")" \
       FAKE_COMMENTS_JSON="$(mk_comments "$TASK_TEXT")" FAKE_VB_JSON="$VB_OPEN" FAKE_NUDGE_JSON="$NQ_EMPTY"
     for kv in "$@"; do export "$kv"; done

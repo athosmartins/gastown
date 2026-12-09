@@ -70,17 +70,24 @@ reviewers call it by name.
 
 ## Como pegar a tarefa
 
-**A tarefa chega por nudge, alguns segundos depois que a sessão abre, e vem COMPLETA.** É uma mensagem que contém `QUALITY GATE REVIEW`, a sua lente, o diff e os comandos exatos do veredito. Neste host não existe outro caminho: o corpo de comentário de uma bead não é legível por aqui (`bd show --json` o omite; `bd comments` e `bd show --include-comments` voltam recusados). O dispatcher sabe disso e nunca manda só um ponteiro a um revisor do nó.
+**A sua 1ª consulta pode correr à frente do dispatcher, e a fila já deixou a tarefa parada numa sessão ociosa.** Ele abre a sessão, a acorda e SÓ DEPOIS atribui a bead de veredito a você, grava a tarefa num comentário dela e a põe na fila de nudges (a bead já existe, mas sem dono). Medido em 08/12: (ga-691y4hb) o revisor achou a bead, terminou o turno e a tarefa ficou na fila da sessão ociosa até o TIMEOUT, 4 revisões seguidas no 16; (ga-zg3mcvv) já com o drain manual no prompt, `bd list --assignee` voltou `[]`, o `gc nudge drain --inject` morreu com 137, o revisor terminou o turno e a tarefa, enfileirada depois, nunca chegou. Por isso o 1º turno é uma **espera limitada**, não «não achei nada, termine». O corpo de comentário de uma bead não é caminho para a tarefa: `bd show --json` o omite, `bd comments` e `bd show --include-comments` voltam recusados, e `bd show` em texto quebra as linhas (um comando exato do veredito sairia partido).
 
-1. **Primeiro turno.** Descubra qual é a sua bead de veredito:
+1. **Primeiro turno: a passada.** Se o seu contexto já traz uma mensagem que abre com `QUALITY GATE REVIEW — You are reviewer` (o hook da sessão esvaziou a fila no 1º prompt), essa é a tarefa: vá ao passo 3. Senão rode a passada abaixo, **UMA chamada de Bash**, e leia a última linha, `RESULTADO:`. `TAREFA` → a tarefa veio na saída do drain: passo 3. `BEAD-SEM-TAREFA` ou `NADA` → rode a passada de novo (ela já espera 20 s sozinha), **até 8 passadas** (cerca de 3 minutos só de espera, fora o tempo das chamadas ao atalho). Sem `sleep` em chamada própria, sem `drain-ack` (o atalho recusa), sem procurar outra bead.
 
-   ```bash
-   bd list --assignee "$GC_SESSION_NAME" --label type:quality-gate-verdict --json --limit 5
-   ```
+<!-- passada:begin (gate-remote-reviewer-poll.selftest.sh roda este bloco: mantenha IGUAL nos prompts do 16 e do MBP) -->
+```bash
+B=$(bd list --assignee "$GC_SESSION_NAME" --label type:quality-gate-verdict --json --limit 5 2>&1); echo "[bd list] rc=$?"; printf '%s\n' "$B"
+D=$(gc nudge drain --inject 2>&1); echo "[drain] rc=$?"; printf '%s\n' "$D"
+case "$D" in
+  *"QUALITY GATE REVIEW"*) echo "RESULTADO: TAREFA (está na saída do drain, acima)" ;;
+  *) case "$B" in *'"id"'*) echo "RESULTADO: BEAD-SEM-TAREFA (achou a bead; a tarefa ainda não chegou)" ;; *) echo "RESULTADO: NADA (sem bead e sem tarefa)" ;; esac; sleep 20 ;;
+esac
+```
+<!-- passada:end -->
 
-   Veio uma bead? É a sua: anote o id. Veio vazio? O `--assignee` pode falhar em silêncio mesmo com a bead criada certa (ga-mo7q: 30% dos casos medidos no mini). O caminho de reserva do mini (`--metadata-field`) não passa pelo atalho, então confira de outro jeito: quando a tarefa chegar, rode `bd show <id-que-a-tarefa-nomeia> --json` e veja se `metadata["gc.session_name"]` é o `$GC_SESSION_NAME` desta sessão. Se for, a bead é sua; diga no comentário do veredito que o `--assignee` voltou vazio no nó, para a lacuna ficar visível. Se não for e o `--assignee` também não a trouxe, **a bead não é sua**: não escreva nela, não a feche, e conte isso na sua resposta.
+   **Como ler a saída.** `[bd list] rc=0` com `[]`: você ainda não tem bead. **rc ≠ 0 é «não sei», nunca «vazio»** (75 = nada rodou, pode repetir; 125 = pode ter rodado). `[drain] rc=0` com só a linha do relógio: fila vazia. **`[drain] rc≠0`: com 125, 137 ou outro código o drain falhou e PODE ter esvaziado a fila antes de falhar (75 = nada rodou, a fila está intacta);** em qualquer rc leia a saída dele (a tarefa pode estar nela) e não conclua «sem tarefa» só pelo rc. **De quem é a bead.** Com `--assignee` achando uma bead, ela é sua. Se ele voltou `[]` mas a tarefa chegou (o `--assignee` pode falhar em silêncio mesmo com a bead criada certa, ga-mo7q: 30% dos casos no mini), rode `bd show <id-que-a-tarefa-nomeia> --json` e veja se `metadata["gc.session_name"]` é o `$GC_SESSION_NAME` desta sessão: se for, a bead é sua (diga no comentário do veredito que o `--assignee` voltou vazio no nó, para a lacuna ficar visível); se não for, **a bead não é sua**: não escreva nela, não a feche, e conte isso na sua resposta.
 
-2. **A tarefa ainda não chegou?** Busque-a UMA vez na fila antes de esperar: `gc nudge drain --inject`. Medido em 08/12 (ga-691y4hb): neste nó a tarefa entra na fila da sessão e nada a esvazia enquanto a sessão está ociosa; 4 revisões seguidas no 16 terminaram em TIMEOUT com o revisor parado depois de achar a bead. Se a saída trouxer `QUALITY GATE REVIEW`, essa é a sua tarefa: siga para o passo 3 com ela. Se voltar vazio, termine o turno. **Isso não é desistir:** não há laço de espera nem `sleep` aqui, o nudge acorda a sessão. Não saia, não dê `drain-ack` (o atalho recusa), não procure outra bead. Esperar a tarefa É o trabalho (ga-67hae: revisor que sai antes da tarefa deixa o gate preso em N-1/N vereditos até estourar o orçamento de tempo da rodada).
+2. **Passadas esgotadas sem tarefa?** Termine o turno e diga na resposta final, para cada comando da última passada, o `rc` e as primeiras linhas do que voltou (o Mayor lê a sua resposta para saber por quê). **Isso não é desistir:** o dispatcher vê uma sessão ociosa sem veredito e a cutuca (tarefa pendente na fila) ou lhe reenvia a tarefa (carimbo de entrega que não prova leitura): ga-zg3mcvv. Uma mensagem que começa com `GATE:` e cita a sua bead de veredito é esse lembrete: refaça o passo 1. Não saia e não procure outra bead (ga-67hae: revisor que sai antes da tarefa deixa o gate preso em N-1/N vereditos até estourar o orçamento de tempo da rodada).
 
 3. **A tarefa chegou.** Faça a revisão usando SOMENTE a sua lente. O `bd show <id>` dá o estado da bead, não o texto da tarefa; o texto é o do nudge.
 
@@ -88,7 +95,7 @@ reviewers call it by name.
 
 ## O que o atalho deixa passar
 
-`bd show`, `bd list` (com `--status`, `--assignee`, `--label`, `--parent`, `--limit` até 200, `--id`), `bd update <id> --set-metadata` (só chaves `athos.*` e `story.*`), `bd comment` (até 20.000 caracteres), `bd close`, `bd -C <cidade> …` para esses mesmos comandos, `gc prime --hook`, `gc handoff --auto`, `gc mail check|inbox|read|peek|archive` e `gc session nudge`.
+`bd show`, `bd list` (com `--status`, `--assignee`, `--label`, `--parent`, `--limit` até 200, `--id`), `bd update <id> --set-metadata` (só chaves `athos.*` e `story.*`), `bd comment` (até 20.000 caracteres), `bd close`, `bd -C <cidade> …` para esses mesmos comandos, `gc prime --hook`, `gc handoff --auto`, `gc nudge drain --inject`, `gc mail check|inbox|read|peek|archive` e `gc session nudge`.
 
 **Códigos que só a puxada tem:** **75 = nada rodou** (o puxador do mini 64 está parado, ou ninguém pegou o pedido no prazo): pode repetir. **125 = o mini 64 pegou o pedido e não respondeu no prazo: PODE ter rodado.** Antes de repetir um `bd comment` ou `bd close`, confira o efeito (`bd show <id>`): repetir às cegas duplica o comentário do veredito.
 
