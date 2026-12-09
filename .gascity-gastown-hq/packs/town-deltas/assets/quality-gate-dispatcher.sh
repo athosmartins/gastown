@@ -2690,10 +2690,10 @@ GATE_FIN_LOCK_DIR="${TMPDIR:-/tmp}/quality-gate-finalizer$(printf '%s' "$GC_CITY
 GATE_LOCK_HB="$GATE_LOCK_DIR/heartbeat"
 # SELFTEST-EXTRACT claim-latch-fns: BEGIN
 # ga-kzulj9w.4: trinco de RESERVA por marker, compartilhado pelas admissões paralelas (o lock de cada uma é próprio). mkdir é atômico no
-# mesmo disco; o trinco só vale entre escolher o marker e gravar gate-status:dispatching (segundos) e é solto logo depois. Trinco mais
+# mesmo disco (pasta da cidade, não /tmp); o trinco só vale entre escolher o marker e gravar gate-status:dispatching (segundos) e é solto logo depois. Trinco mais
 # velho que GATE_CLAIM_LATCH_TTL (180 s) = de uma admissão que morreu no meio: é retomado.
 # gate_claim_latch_take <id> → 0 tomou · 1 outra admissão segura (vivo) · 2 não consegui criar/ler a pasta (nunca vira "tomou")
-GATE_CLAIM_LATCH_DIR="${GATE_CLAIM_LATCH_DIR:-${TMPDIR:-/tmp}/quality-gate-claim$(printf '%s' "$GC_CITY" | tr '/ ' '__').d}"
+GATE_CLAIM_LATCH_DIR="${GATE_CLAIM_LATCH_DIR:-$GC_CITY/.gc/runtime/gate-claim-latch}"   # dentro da cidade, nunca /tmp compartilhado (revisão de segurança 09/12)
 GATE_CLAIM_LATCH_TTL="${GATE_CLAIM_LATCH_TTL:-180}"
 gate_claim_latch_take() {
   local id="$1" d mt now
