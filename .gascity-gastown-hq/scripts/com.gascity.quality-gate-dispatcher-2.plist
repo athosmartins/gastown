@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>BEADS_DOLT_AUTO_START</key>
+		<string>0</string>
+		<key>GATE_ADMIT_FIRST_MAX_STALE_SECS</key>
+		<string>300</string>
+		<key>GATE_ADMIT_INSTANCE</key>
+		<string>2</string>
+		<key>GATE_CODE_REVIEWERS</key>
+		<string>1</string>
+		<key>GATE_DOLT_CPU_HOT</key>
+		<string>300</string>
+		<key>GATE_DOLT_CPU_WARM</key>
+		<string>280</string>
+		<key>GATE_FULL_SUITE_ADVISORY_RIGS</key>
+		<string>whatsapp_automation</string>
+		<key>GATE_MAX_ADMITS_PER_SWEEP</key>
+		<string>6</string>
+		<key>GATE_MAX_REVIEWERS</key>
+		<string>8</string>
+		<key>GATE_PREADMIT_BUDGET_SECS</key>
+		<string>120</string>
+		<key>GATE_ROLE</key>
+		<string>admit</string>
+		<key>GATE_SESSION_LIST_TIMEOUT_SECS</key>
+		<string>75</string>
+		<key>GC_CITY_PATH</key>
+		<string>/Users/athos/gt/.gascity-gastown-hq</string>
+		<key>GC_VARIABLE_SESSION_MAX</key>
+		<string>19</string>
+		<key>HOME</key>
+		<string>/Users/athos</string>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/athos/go/bin:/Users/athos/.local/bin</string>
+	</dict>
+	<key>Label</key>
+	<string>com.gascity.quality-gate-dispatcher-2</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/bash</string>
+		<string>/Users/athos/gt/.gascity-gastown-hq/packs/town-deltas/assets/quality-gate-dispatcher.sh</string>
+	</array>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>StandardErrorPath</key>
+	<string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/quality-gate-dispatcher-2-launchd.err</string>
+	<key>StandardOutPath</key>
+	<string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/quality-gate-dispatcher-2-launchd.out</string>
+	<key>StartInterval</key>
+	<integer>60</integer>
+</dict>
+</plist>

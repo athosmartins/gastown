@@ -2676,10 +2676,42 @@ GATE_LOCK_ENABLED="${GATE_LOCK_ENABLED:-1}"
 GATE_LOCK_DIR="${TMPDIR:-/tmp}/quality-gate-dispatcher$(printf '%s' "$GC_CITY" | tr '/ ' '__').lock.d"
 # ga-kzulj9w.5: o finalizador tem o lock PRÓPRIO — nada abaixo muda: para ele, GATE_LOCK_DIR É este diretório (mesmo mkdir, mesmo heartbeat,
 # mesmo recuperar-lock-velho). O da admissão não é tocado por ele, nem este pela admissão.
+# ga-kzulj9w.4: uma 2ª admissão em paralelo (job com GATE_ADMIT_INSTANCE=2..9, SÓ no papel admit) tem o lock PRÓPRIO; as duas nunca
+# pegam o mesmo marker porque a reserva passa pelo trinco atômico (gate_claim_latch_take, abaixo). Vazio/1 = o lock de sempre; valor
+# que não é 2-9, ou papel que não é admit = o lock de sempre também (um erro de digitação só faz a 2ª esperar a 1ª, nunca as duas soltas).
+# SELFTEST-EXTRACT admit-instance-lock: BEGIN
+GATE_ADMIT_INSTANCE_EFF=""
+case "${GATE_ADMIT_INSTANCE:-}" in [2-9]) [ "$GATE_ROLE_EFF" = "admit" ] && GATE_ADMIT_INSTANCE_EFF="$GATE_ADMIT_INSTANCE" ;; esac
+[ -z "$GATE_ADMIT_INSTANCE_EFF" ] || GATE_LOCK_DIR="${GATE_LOCK_DIR%.lock.d}-adm${GATE_ADMIT_INSTANCE_EFF}.lock.d"
+# SELFTEST-EXTRACT admit-instance-lock: END
 GATE_ADM_LOCK_DIR="$GATE_LOCK_DIR"
 GATE_FIN_LOCK_DIR="${TMPDIR:-/tmp}/quality-gate-finalizer$(printf '%s' "$GC_CITY" | tr '/ ' '__').lock.d"
 [ "$GATE_ROLE_EFF" != "finalize" ] || GATE_LOCK_DIR="$GATE_FIN_LOCK_DIR"
 GATE_LOCK_HB="$GATE_LOCK_DIR/heartbeat"
+# SELFTEST-EXTRACT claim-latch-fns: BEGIN
+# ga-kzulj9w.4: trinco de RESERVA por marker, compartilhado pelas admissões paralelas (o lock de cada uma é próprio). mkdir é atômico no
+# mesmo disco; o trinco só vale entre escolher o marker e gravar gate-status:dispatching (segundos) e é solto logo depois. Trinco mais
+# velho que GATE_CLAIM_LATCH_TTL (180 s) = de uma admissão que morreu no meio: é retomado.
+# gate_claim_latch_take <id> → 0 tomou · 1 outra admissão segura (vivo) · 2 não consegui criar/ler a pasta (nunca vira "tomou")
+GATE_CLAIM_LATCH_DIR="${GATE_CLAIM_LATCH_DIR:-${TMPDIR:-/tmp}/quality-gate-claim$(printf '%s' "$GC_CITY" | tr '/ ' '__').d}"
+GATE_CLAIM_LATCH_TTL="${GATE_CLAIM_LATCH_TTL:-180}"
+gate_claim_latch_take() {
+  local id="$1" d mt now
+  case "$id" in ''|*[!A-Za-z0-9._-]*) return 2 ;; esac
+  d="$GATE_CLAIM_LATCH_DIR/$id"
+  mkdir -p "$GATE_CLAIM_LATCH_DIR" 2>/dev/null || return 2
+  if mkdir "$d" 2>/dev/null; then return 0; fi
+  [ -d "$d" ] || return 2
+  mt=$(stat -f %m "$d" 2>/dev/null || stat -c %Y "$d" 2>/dev/null) || return 2
+  case "$mt" in ''|*[!0-9]*) return 2 ;; esac
+  now=$(date +%s)
+  [ $((now - mt)) -gt "$GATE_CLAIM_LATCH_TTL" ] || return 1
+  rmdir "$d" 2>/dev/null || return 1
+  mkdir "$d" 2>/dev/null && return 0
+  return 1
+}
+gate_claim_latch_drop() { rmdir "$GATE_CLAIM_LATCH_DIR/$1" 2>/dev/null || true; }
+# SELFTEST-EXTRACT claim-latch-fns: END
 # A real gate sweep can legitimately run to the verdict timeout (~22m); 1800s
 # (30 min) is a margin past that which still reclaims a wedged holder within a
 # few launchd intervals.
@@ -17412,6 +17444,37 @@ if [ -z "$MARKER_ID" ]; then
   exit 0
 fi
 # SELFTEST-EXTRACT marker-select: END
+# SELFTEST-EXTRACT claim-latch-select: BEGIN
+# ga-kzulj9w.4: a 1ª da ordem cujo TRINCO DE RESERVA esta admissão consegue (mkdir atômico, uma pasta por marker). Outra admissão
+# segurando o trinco = pula para a próxima da ordem (a ordem de prioridade continua valendo); trinco que não se lê = esta rodada não
+# reserva nada (inerte; a próxima lê de novo), nunca "reserva sem trinco".
+MARKER=""; MARKER_CLASS=""; GATE_CLAIM_LATCH_HELD=""; _gcl_skipped=""; _gcl_i=0
+_gcl_n=$(printf '%s\n' "$MARKER_ORDER_JSON" | jq 'length' 2>/dev/null) || _gcl_n=0
+case "$_gcl_n" in ''|*[!0-9]*) _gcl_n=0 ;; esac
+while [ "$_gcl_i" -lt "$_gcl_n" ]; do
+  _gcl_id=$(printf '%s\n' "$MARKER_ORDER_JSON" | jq -r ".[$_gcl_i].id // empty" 2>/dev/null)
+  if [ -n "$_gcl_id" ]; then
+    gate_claim_latch_take "$_gcl_id"; _gcl_rc=$?
+    if [ "$_gcl_rc" = 0 ]; then
+      MARKER=$(printf '%s\n' "$MARKER_ORDER_JSON" | jq ".[$_gcl_i]")
+      MARKER_CLASS=$(printf '%s\n' "$MARKER_ORDER_JSON" | jq -r ".[$_gcl_i].gate_order_class // empty")
+      GATE_CLAIM_LATCH_HELD="$_gcl_id"
+      MARKER_ID="$_gcl_id"
+      break
+    elif [ "$_gcl_rc" = 2 ]; then
+      warn "ga-kzulj9w.4: o trinco de reserva de $_gcl_id não pôde ser criado nem lido ($GATE_CLAIM_LATCH_DIR) — NÃO reservo nada nesta rodada (inerte); a próxima tenta de novo."
+      exit 0
+    fi
+    _gcl_skipped="$_gcl_skipped $_gcl_id"
+  fi
+  _gcl_i=$((_gcl_i + 1))
+done
+[ -z "$_gcl_skipped" ] || log "ga-kzulj9w.4: pulei marker(s) que outra admissão está reservando agora:$_gcl_skipped"
+if [ -z "$MARKER" ] && [ "$_gcl_n" -gt 0 ]; then
+  log "ga-kzulj9w.4: os $_gcl_n marker(s) da fila estão com o trinco de outra admissão — nada a reservar nesta rodada."
+  exit 0
+fi
+# SELFTEST-EXTRACT claim-latch-select: END
 # ga-q8tj7p: say WHY this marker, in the terms the order is defined in. The class is
 # priority/feature (or exile-overdue, unreadable, rebase-fail); the list is the head
 # of the order, so the choice can be checked by hand against the live queue. This is
@@ -17499,6 +17562,7 @@ bd -C "$GC_CITY" label add "$MARKER_ID" "gate-status:dispatching" -q 2>/dev/null
 bd -C "$GC_CITY" label remove "$MARKER_ID" "gate-status:queued" -q 2>/dev/null || true
 
 log "Marker $MARKER_ID claimed for dispatching."
+[ -z "${GATE_CLAIM_LATCH_HELD:-}" ] || gate_claim_latch_drop "$GATE_CLAIM_LATCH_HELD"   # ga-kzulj9w.4: o rótulo dispatching já protege daqui em diante
 
 # ── Step 2: Extract fields from marker description ────────────────────────────
 
