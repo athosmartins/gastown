@@ -78,19 +78,22 @@ def read_state():
 
 
 def write_state(st):
-    # escrita, não leitura: falhou → WARN e segue; o alarme pode repetir na rodada seguinte, nunca fica calado
+    # escrita, não leitura: True = gravou; falhou → WARN e False (o guarda segue). Sem state gravado o ALERT repete a cada rodada (alert_ts não ficou) e quem depende de uma conta
+    # que só vive no state (as rodadas cegas) tem de olhar este retorno: a conta lida de volta é sempre "1ª rodada", e um push que espera a conta chegar a N nunca sai.
     try:
         os.makedirs(os.path.dirname(STATE) or ".", exist_ok=True)
         with open(STATE + ".tmp", "w") as f:
             json.dump(st, f)
         os.replace(STATE + ".tmp", STATE)
     except OSError as e:
-        log("WARN", "state NÃO gravado (%s): o alarme pode repetir" % e)
+        log("WARN", "state NÃO gravado (%s): o ALERT repete a cada rodada e a conta de rodadas cegas não vale" % e)
+        return False
+    return True
 
 
 def send(title, text, prio):
     # escrita: só rc em NOTIFY_OK_RC (com o strict exit) = entregue; qualquer outro rc (digest/teto/autodispatch/dropado, erro), binário ausente ou timeout = NÃO entregue:
-    # quem chama não registra o alarme como enviado e a rodada seguinte tenta de novo
+    # quem chama não registra o alarme como enviado e a rodada seguinte tenta de novo (timeout com o push já feito = aviso em dobro 10 min depois: o lado seguro)
     try:
         rc = subprocess.run([NOTIFY, "-t", title, "-p", str(prio), text], capture_output=True, timeout=15, env=dict(os.environ, **NOTIFY_ENV)).returncode
         if rc in NOTIFY_OK_RC:
@@ -139,9 +142,13 @@ def count_blind(st, why, now, blind_runs, cooldown):
     # uma rodada que não mediu: não julga, não apaga o alarme anterior; BLIND_RUNS seguidas = push "guarda cego" (1 por cooldown)
     st["unknown_runs"] = n = int(num(st, "unknown_runs")) + 1
     log("UNKNOWN", "%s (rodada cega %d/%d): nada julgado, alarme anterior intocado" % (why, n, blind_runs))
-    if n >= blind_runs:
+    # a conta só vale se sobrevive à rodada: state que não grava (08/12: swap enchendo o volume → ENOSPC, e o load 199 deixa o top lento → UNKNOWN: as duas falhas andam juntas) lê "1ª rodada cega"
+    # para sempre. Não gravou = não sabe contar = trata como atingido e alarma já; sem marca gravada o cooldown também não existe, então repete a cada rodada (o lado seguro, como o ALERT)
+    kept = write_state(st)
+    if n >= blind_runs or not kept:
+        how = ("não mede há %d rodadas" % n) if kept else "não mede e não consegue gravar o state (a conta de rodadas cegas não se sustenta)"
         notify_once(st, "blind_ts", now, cooldown, "fseventsd: guarda cego",
-                    "o guarda do fseventsd não mede há %d rodadas (%s): a pegada NÃO está sendo vigiada. %s" % (n, why, RUNBOOK), 3)
+                    "o guarda do fseventsd %s (%s): a pegada NÃO está sendo vigiada. %s" % (how, why, RUNBOOK), 3)
 
 
 def blind_round(why):
@@ -184,10 +191,12 @@ def take_lock():
             os.mkdir(LOCK)
             return True
         except FileExistsError:
-            try:  # vazio → n/a; falhou/ilegível (stat/rmdir) → trata como lock vivo: pula esta rodada
+            try:  # vazio (o lock sumiu entre o mkdir que falhou e o stat/rmdir: a outra rodada soltou) → tenta o mkdir de novo; falhou/ilegível (stat/rmdir) → None: não consigo lê-lo nem soltá-lo
                 if time.time() - os.stat(LOCK).st_mtime < LOCK_STALE_S:
                     return False
                 os.rmdir(LOCK)
+            except FileNotFoundError:
+                continue
             except OSError:
                 return None
         except OSError as e:

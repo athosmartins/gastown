@@ -101,6 +101,21 @@ eq "leitura boa apaga o blind_ts do episódio cego anterior" "$(grep -c blind_ts
 rm -f "$TMP/bc/top.txt"; T=7200 g bc FSG_BLIND_RUNS=2; T=7200 g bc FSG_BLIND_RUNS=2
 eq "2º episódio cego (dentro do cooldown do 1º) alarma de novo" "$(calls bc)" 2
 
+# state que não grava (08/12: swap enchendo o volume → ENOSPC, e o load 199 deixa o top lento → UNKNOWN: as duas falhas andam juntas): a conta de rodadas cegas não sobrevive à rodada
+# (read_state devolve {} e unknown_runs seria "1" para sempre), então o guarda cego nunca chegaria a BLIND_RUNS e ficaria calado. Não gravou = não sabe contar = alarma já; repetir é o lado seguro.
+fx bw 100M; rm -f "$TMP/bw/top.txt"; g bw FSG_BLIND_RUNS=3 FSG_STATE=/dev/null/state
+eq "UNKNOWN com o state que não grava (BLIND_RUNS=3, 1ª rodada): o aviso de guarda cego sai já" "$(calls bw)" 1
+has "…o log diz que o state NÃO gravou" "$(logg bw)" "WARN state NÃO gravado"
+has "…e o aviso diz que a pegada NÃO está sendo vigiada" "$(cat "$TMP/bw/calls")" "NÃO está sendo vigiada"
+has "…e que o state não grava (a conta de rodadas não vale)" "$(cat "$TMP/bw/calls")" "não consegue gravar o state"
+has "…com o push forçado" "$(cat "$TMP/bw/calls.env")" "^FP=1 SE=1$"
+T=600 g bw FSG_BLIND_RUNS=3 FSG_STATE=/dev/null/state; T=1200 g bw FSG_BLIND_RUNS=3 FSG_STATE=/dev/null/state
+eq "…e repete a cada rodada enquanto o state não grava (3 rodadas = 3 avisos: sem marca gravada o cooldown não existe)" "$(calls bw)" 3
+fx bwo 100M; rm -f "$TMP/bwo/top.txt"; g bwo FSG_BLIND_RUNS=3
+eq "controle: o mesmo UNKNOWN com o state gravável (1ª de 3 rodadas) segue sem aviso" "$(calls bwo)" 0
+fx bwk 100M; rm -f "$TMP/bwk/top.txt"; STUB_RC=12 g bwk FSG_BLIND_RUNS=3 FSG_STATE=/dev/null/state; T=600 STUB_RC=12 g bwk FSG_BLIND_RUNS=3 FSG_STATE=/dev/null/state
+eq "state que não grava + notify rc 12 (digest): tenta a cada rodada (2 chamadas), nunca dá por entregue" "$(calls bwk)" 2
+
 echo "── guarda morto não é guarda calado: crash e lock velho que não solta contam como rodada cega ──"
 # plant <fonte> <destino> <trecho único> <troca>: copia a fonte trocando o trecho (falha se o trecho não existe ou repete)
 plant() {
@@ -120,6 +135,21 @@ g lb FSG_BLIND_RUNS=2; eq "lock velho que não solta (rmdir falha): 1ª rodada s
 has "…o log diz que o lock não solta" "$(logg lb)" "WARN lock .* velho e não solta"
 g lb FSG_BLIND_RUNS=2; eq "…2ª rodada: 1 alarme de guarda cego (não fica morto calado)" "$(calls lb)" 1
 has "…que cita o lock" "$(cat "$TMP/lb/calls")" "não solta"
+
+echo "── lock que some entre o mkdir que falhou e o stat (a outra rodada soltou): tenta o mkdir de novo, não é lock velho que não solta ──"
+# o stat é trocado por um que apaga o lock e levanta FileNotFoundError (a corrida real); take_lock tem de devolver True (lock meu), não None
+mkdir -p "$TMP/lv"; rm -rf "$TMP/lv/lock"; mkdir "$TMP/lv/lock"
+LV=$(FSG_LOCK="$TMP/lv/lock" FSG_LOG="$TMP/lv/log" python3 -I -c 'import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("g", sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+real = os.stat
+def racing(path, *a, **k):
+    if os.fspath(path) == g.LOCK:
+        os.rmdir(g.LOCK)
+    return real(path, *a, **k)
+os.stat = racing
+print(g.take_lock())' "$GUARD" 2>&1)
+eq "lock que sumiu entre o mkdir e o stat: take_lock devolve True (pegou o lock) e não None" "$LV" "True"
+fx lv2 8G 4G; g lv2; eq "controle: a rodada normal sem corrida alarma" "$(calls lv2)" 1
 
 echo "── quem é o fseventsd: 1º token do ps; vários = o pior; faltar no top com outro já acima do limite ainda alarma ──"
 fx dc 100M
@@ -205,7 +235,7 @@ if [ "${1:-}" != "--no-mutants" ] && [ -z "${FSG_UNDER_TEST:-}" ]; then
     write_state'
   mut sempre-limpa 'elif info["mem_mb"] * 100 < limit * CLEAR_PCT:' 'else:'
   mut unknown-apaga 'st["unknown_runs"] = n = int(num(st, "unknown_runs")) + 1' 'st["unknown_runs"] = n = int(num(st, "unknown_runs")) + 1; st.pop("alert_ts", None)'
-  mut cego-nunca   'if n >= blind_runs:' 'if False:'
+  mut cego-nunca   'if n >= blind_runs or not kept:' 'if False:'
   mut cego-sem-zerar 'st["unknown_runs"] = 0' 'pass'
   mut lock-eterno  'LOCK_STALE_S = 1800' 'LOCK_STALE_S = 10**12'
   mut erro-vira-ok 'verdict, why, info = "UNKNOWN", "erro ao medir' 'verdict, why, info = "OK", "erro ao medir'
@@ -219,6 +249,11 @@ if [ "${1:-}" != "--no-mutants" ] && [ -z "${FSG_UNDER_TEST:-}" ]; then
   mut blind-ts-fica 'st.pop("blind_ts", None)' 'pass'
   mut crash-nao-conta 'blind_round("crash %s" % type(e).__name__)' 'pass'
   mut lock-preso-nao-conta 'blind_round("lock %s não solta" % LOCK)' 'pass'
+  mut cego-state-calado 'if n >= blind_runs or not kept:' 'if n >= blind_runs:'
+  mut cego-state-ignora 'kept = write_state(st)' 'kept = write_state(st) or True'
+  mut lock-sumiu-vira-cego 'except FileNotFoundError:
+                continue' 'except FileNotFoundError:
+                return None'
   mut_collect
 fi
 
