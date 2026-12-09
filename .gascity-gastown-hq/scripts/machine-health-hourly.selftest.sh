@@ -7,6 +7,7 @@
 # CASOS: host saudável sem alarme · login expirado / cota / conta sem chave / cofre fechado · versão fora e dentro da tolerância, linha que não é versão (tripla no caminho do erro, aviso do node) · última tentativa de sessão (morreu na largada, recusa de preparo, recusa de política, janela, falha já tratada, arquivo ilegível ou só com lixo, .exit ilegível/vazio/limpo) ·
 #   host que dorme com o gate recusando (nem ssh; o contador de recusa seguida) · host mudo (unknown; 3 rodadas avisam; também com o provider sem veredito) · notify que falha e comentário de recuperação recusado (pendentes, repetidos) · hetzner doente (bead, notify e veto) · bead (1 por host, dedupe, lista que falha não cria, bd fora → pendente → repete) · veto (grava, continua sem medida, apaga ao curar, estado perdido) ·
 #   provider (gate e start recusam `saúde:`; vencido, ilegível e futuro; sessão de teste passa; o dry-run diz o veto à parte) · a chave só vai pela entrada padrão · rodada cega avisa 1× · defeito do job vira rodada cega · state.json torto · --dry-run não escreve · instância única.
+# LIMITES E CORTES (ga-bdha3f3): janela de largada (mínimo de 60 s) · prazo de 30 s do notify · padrão do vcheck · comentário na bead cortado em 600 · aviso da rodada cega aos 21601 s · events.jsonl 1 byte acima e no tamanho exato da janela de 256 KiB · largada aos 0 s, 300 s e 301 s · motivo do .exit cortado em 60, erro do ssh em 100, aviso do notify em 220 · versão de outra série ("muito atrás") · assinatura da doença (mudou o quadro, a bead é comentada de novo) · state.json com as chaves em ordem
 # CONTROLE NEGATIVO: cada mutante troca UMA linha do checador ou do provider numa cópia (que tem de compilar) e o caso designado tem de reprovar; mutante vivo reprova esta bateria. Dois CONTROLES (mutação só de comentário) têm de SOBREVIVER: provam que a cópia funciona.
 # COMO RODAR: bash scripts/machine-health-hourly.selftest.sh   (bash 3.2 e 5, medido no nó Linux; precisa de python3 e perl; não toca rede, home nem o claude de verdade)
 set -u
@@ -26,7 +27,7 @@ stub ssh <<'EOF'
 #!/bin/bash
 args=("$@"); n=${#args[@]}; dest=${args[$((n-2))]}; cmd=${args[$((n-1))]}
 printf '%s\n' "$*" >> "$T/ssh.argv"; echo "$dest" >> "$T/ssh.calls"
-[ "$(cat "$T/$dest.down" 2>/dev/null)" = 1 ] && { echo "ssh: connect to host $dest port 22: Connection refused" >&2; exit 255; }
+[ "$(cat "$T/$dest.down" 2>/dev/null)" = 1 ] && { echo "ssh: connect to host $dest port 22: Connection refused$(cat "$T/$dest.downpad" 2>/dev/null)" >&2; exit 255; }
 PATH="$T/$dest/bin:$PATH"; export PATH
 eval "$cmd"
 EOF
@@ -80,7 +81,7 @@ EOF
 
 reset() {
   find "$T/health" "$T/state" -mindepth 1 -delete 2>/dev/null; mkdir -p "$T/health" "$T/state/hetzner" "$T/state/mbp" "$T/state/mini16"
-  rm -f "$T"/bd.log "$T"/notify.log "$T"/notify.failed "$T"/ssh.argv "$T"/ssh.calls "$T"/mbp.gatecalls "$T"/*.down
+  rm -f "$T"/bd.log "$T"/notify.log "$T"/notify.failed "$T"/ssh.argv "$T"/ssh.calls "$T"/mbp.gatecalls "$T"/*.down "$T"/*.downpad
   echo ok > "$T/secret.mode"; echo free > "$T/mbp.mode"; echo '[]' > "$T/bd.list"; echo 0 > "$T/bd.down"; echo 0 > "$T/bd.listdown"; echo 0 > "$T/bd.commentdown"; echo 0 > "$T/notify.fail"
   for d in hetz mbp m16 mini; do printf '2.1.339 (Claude Code)\n' > "$T/$d/version"; echo "$OKR" > "$T/$d/reply"; echo 0 > "$T/$d/rc"; : > "$T/$d/calls"; : > "$T/$d/argv"; done
   printf '{"current":"a@b.co"}\n' > "$T/pool.json"
@@ -99,6 +100,21 @@ cnt() { if [ -f "$T/$1" ]; then grep -c -- "$2" "$T/$1"; else echo 0; fi; }   # 
 vj() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$T/health/veto-$1.json" "$2" 2>/dev/null; }   # vj <host> <campo>: um campo do veto
 ago() { python3 -c "import time,sys;print(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time()-int(sys.argv[1]))))" "$1"; }
 ev() { printf '{"ts":"%s","host":"%s","session":"%s","event":"%s"%s}\n' "$(ago "$2")" "$1" "$3" "$4" "${5:+,$5}" >> "$T/state/$1/events.jsonl"; }   # ev <host> <seg atrás> <sessão> <evento> [json extra]
+evpair() { python3 -c 'import json,sys,time
+p,h,s,a,d,x=sys.argv[1:7]; now=int(time.time()); fm=lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+with open(p,"a") as o:
+    o.write(json.dumps({"ts":fm(now-int(a)),"host":h,"session":s,"event":"started"})+"\n")
+    o.write(json.dumps({"ts":fm(now-int(a)+int(d)),"host":h,"session":s,"event":"stopped","exit":x})+"\n")' "$T/state/$1/events.jsonl" "$1" "$2" "$3" "$4" "$5"; }   # evpair <host> <sessão> <seg atrás do started> <seg entre started e stopped> <exit>: o par sai de UM só relógio (dois ev() seguidos podem cair em segundos vizinhos e mexer num limite)
+evbig() { python3 -c 'import json,os,sys,time
+p,size,pre=sys.argv[1],int(sys.argv[2]),sys.argv[3]; now=int(time.time()); fm=lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+l0=pre+json.dumps({"ts":fm(now-1800),"host":"mbp","session":"a","event":"started"})+"\n"
+o={"ts":fm(now-1780),"host":"mbp","session":"a","event":"stopped","exit":"saiu com 1","pad":""}
+o["pad"]="p"*(size-len(l0)-len(json.dumps(o))-1)
+open(p,"w").write(l0+json.dumps(o)+"\n"); assert os.path.getsize(p)==size, os.path.getsize(p)' "$T/state/mbp/events.jsonl" "$1" "$2"; }   # evbig <bytes> <prefixo>: events.jsonl do mbp com EXATAMENTE <bytes> bytes: [prefixo]started(a, há 30 min) e stopped(a, «saiu com 1», 20 s depois), o enchimento no stopped
+unit() { local code=$1; shift; UOUT=$(env HOME="$T/home" GC_HEALTH_DIR="$T/health" GC_CITY_PATH="$T/city" MHH_BD="$T/bin/bd" MHH_NOTIFY="$T/bin/notify" "$@" python3 -I -c 'import importlib.machinery as m, importlib.util as u, sys
+l = m.SourceFileLoader("mhh", sys.argv[1]); mod = u.module_from_spec(u.spec_from_loader("mhh", l)); l.exec_module(mod)
+exec(sys.argv[2])' "$SUT" "$code" 2>"$T/uerr"); }   # unit '<python>' [VAR=valor…]: carrega o módulo (sem rodar main) e executa o trecho; o que ele imprimir fica em $UOUT
+nch() { python3 -c 'import re,sys;m=re.search(sys.argv[2], open(sys.argv[1], encoding="utf-8").read(), re.M);print(len(m.group(1)) if m else -1)' "$T/$1" "$2"; }   # nch <arquivo> <regex com 1 grupo>: quantos CARACTERES o grupo pegou (-1 = não casou); grep conta bytes no locale C, e o texto tem acento
 fail=""; f() { fail="$fail | $*"; }
 t() { fail=""; "$2"; if [ -z "$fail" ]; then ok "$1"; else bad "$1 ::$fail"; fi; }
 want() { [ "$2" = "$3" ] || f "$1: veio '$2', esperado '$3'"; }   # want <rótulo> <veio> <esperado>
@@ -153,7 +169,7 @@ c_sticky() { reset; reply mbp "$EXPIRED" 1; go; U1=$(vj mbp until); echo busy > 
 c_down() { reset; echo 1 > "$T/mbp.down"; go; want "host mudo: unknown, sem veto, sem bead" "$(st mbp)$(cnt bd.log .)" unknown0; go; want "2ª rodada: ainda sem aviso" "$(cnt notify.log .)" 0; go; want "3ª rodada: avisa que está cego" "$(cnt notify.log 'sem leitura há 3 h')" 1; }
 c_hetz() { reset; printf '2.1.100 (Claude Code)\n' > "$T/hetz/version"; go; want hetzner "$(st hetzner)" sick; want "bead e notify" "$(cnt bd.log ' create ')$(cnt notify.log 'hetzner:')" 11; want "veto no hetzner também (o hetzner-claude.py o lê)" "$(vj hetzner reason | grep -c '2.1.100')" 1; }
 c_bead() { reset; reply mbp "$EXPIRED" 1; go; go; want "2ª rodada igual: nada novo (a 1ª fez list+create e 1 notify)" "$(cnt bd.log .)$(cnt notify.log .)" 21
-  reset; reply mbp "$EXPIRED" 1; echo '[{"id":"ga-old9"}]' > "$T/bd.list"; go; want "bead já aberta do host: comenta, não cria" "$(cnt bd.log ' comment ga-old9 ')$(cnt bd.log ' create ')" 10
+  reset; reply mbp "$EXPIRED" 1; echo '[{"id":"ga-old9"}]' > "$T/bd.list"; go; want "bead já aberta do host: comenta, não cria" "$(cnt bd.log ' comment ga-old9 ')$(cnt bd.log ' create ')" 10 ; want "...e a bead segue ligada ao host, sem pendência (comentário que o bd aceitou)" "$(st mbp bead)$(st mbp bead_pending)" ga-old9
   reset; reply mbp "$EXPIRED" 1; echo 1 > "$T/bd.listdown"; go; want "lista que falhou = não sei: NÃO cria" "$(cnt bd.log ' create ')" 0; want "fica pendente e o job avisa" "$(st mbp bead_pending)$(cnt notify.log 'bd não deixou')" 11
   echo 0 > "$T/bd.listdown"; go; want "bd de volta: cria" "$(cnt bd.log ' create ')" 1; want "pendência limpa" "$(st mbp bead_pending)" ""
   reset; reply mbp "$EXPIRED" 1; echo 1 > "$T/bd.down"; go; want "bd fora: a rodada termina (rc 0), veto e notify valem" "$RC$(vj mbp reason | grep -c login)$(cnt notify.log ' -p 4 ')" 011; }
@@ -207,6 +223,52 @@ t "instância única: a 2ª rodada sai sem medir" c_lock
 t "provider sem veredito do gate (producing=None): 3 rodadas sem leitura avisam, não calam" c_noverdict
 t "notify que falha não some: o aviso fica pendente e sai na rodada seguinte; a rodada cega tenta de novo" c_notifyfail
 t "comentário de recuperação que o bd recusou fica pendente e repete" c_recover
+c_unit() { reset
+  unit 'print(mod.WINDOW_S)' MHH_STARTS_WINDOW_S=60; want "janela de largada: 60 s é o mínimo e vale" "$UOUT" 60
+  unit 'print(mod.WINDOW_S)' MHH_STARTS_WINDOW_S=59; want "...59 s cai no padrão de 2 h" "$UOUT" 7200
+  unit 'rec = []
+mod.sh = lambda argv, timeout=90, data=None: (rec.append(timeout), (0, "", ""))[1]
+mod.notify("t", "b"); print(rec[0])'; want "o notify roda com prazo de 30 s" "$UOUT" 30
+  unit 'print(mod.vcheck("lixo", None)[0])'; want "vcheck sem o 3º argumento: linha que não é versão é falha (ran padrão = falso)" "$UOUT" fail
+  unit 'rec = []
+mod.bead_find = lambda h: "ga-x"
+mod.sh = lambda argv, timeout=90, data=None: (rec.append(argv[-1]), (0, "", ""))[1]
+mod.bead_raise("mbp", "y" * 700); print(len(rec[0]) - len("machine-health-hourly: "))'; want "comentário na bead: o motivo vai cortado em 600" "$UOUT" 600
+  unit 'rec = []
+mod.notify = lambda t, b: (rec.append(1), False)[1]
+mod.blind("x", {}, 21601, False); mod.blind("x", {"blind_at": 1}, 21601, False); print(len(rec))'; want "rodada cega: sem aviso anterior (blind_at ausente = 0) avisa aos 21601 s; com blind_at=1 a conta dá 21600 e cala" "$UOUT" 1; }
+c_tail() { reset; evbig 262145 X; go; want "events.jsonl 1 byte acima da janela de 256 KiB: a 1ª linha (cortada pelo tail) não conta" "$(st mbp)" healthy
+  reset; evbig 262144 ""; go; want "events.jsonl do tamanho exato da janela: nada foi cortado, a 1ª linha conta" "$(st mbp)" sick; }
+c_early() { reset; evpair mbp a 1800 300 "saiu com 1"; go; want "parou aos 300 s exatos: ainda é largada" "$(st mbp)" sick
+  reset; evpair mbp a 1800 0 "saiu com 1"; go; want "parou no mesmo segundo em que abriu: é largada" "$(st mbp)" sick
+  reset; evpair mbp a 1800 301 "saiu com 1"; go; want "parou aos 301 s: já não é largada" "$(st mbp)" healthy
+  reset; evpair mbp a 1800 20 "saiu com 1$(printf 'x%.0s' $(seq 100))"; go; want "o texto do .exit entra no motivo cortado em 60 caracteres" "$(st mbp reason | grep -c -E 'morreu na largada \(saiu com 1x{50}\)')" 1; }
+c_downlong() { reset; echo 1 > "$T/mbp.down"; python3 -c 'print("Z" * 300)' > "$T/mbp.downpad"; go
+  want "host mudo: o texto do erro do ssh entra no motivo cortado em 100 caracteres" "$(st mbp reason | python3 -c 'import re,sys;m=re.search(r"sem resposta do host \((.*?)\)", sys.stdin.read());print(len(m.group(1)) if m else -1)')" 100; }
+c_far() { reset; printf '1.9.9 (Claude Code)\n' > "$T/mbp/version"; go
+  want "outra série (major.minor) = «muito atrás»: doente, e o motivo diz isso" "$(st mbp)$(st mbp reason | grep -c 'está muito atrás')" sick1; }
+c_sig() { reset; reply mbp "$EXPIRED" 1; go; want "assinatura da doença = o estado de cada checagem que falhou, não o texto" "$(st mbp sig)" login:fail
+  echo '[{"id":"ga-new1"}]' > "$T/bd.list"; printf '2.1.100 (Claude Code)\n' > "$T/mbp/version"; go
+  want "o quadro mudou (login:fail → login:fail,version:fail): comenta na bead aberta" "$(st mbp sig)$(cnt bd.log ' comment ga-new1 ')" login:fail,version:fail1
+  go; want "...e só uma vez por mudança" "$(cnt bd.log ' comment ga-new1 ')" 1; }
+c_longmsg() { reset; LONGW=$(python3 -c 'print("w" * 400)'); reply mbp '{"type":"result","subtype":"success","is_error":true,"result":"Invalid API key · Please run /login '"$LONGW"'"}' 1
+  printf '2.1.100 (Claude Code)\n' > "$T/mbp/version"; evpair mbp a 1800 20 "saiu com 1"; go
+  want "o aviso do notify leva o motivo cortado em 220 caracteres" "$(nch notify.log 'mbp: (.*)$')" 220; }
+c_sorted() { reset; reply mbp "$EXPIRED" 1; go
+  want "state.json sai com as chaves em ordem (diff estável entre rodadas), em todos os níveis" "$(python3 -c 'import json,sys
+def srt(o):
+    if isinstance(o, list): return all(srt(x) for x in o)
+    if isinstance(o, dict): return list(o) == sorted(o) and all(srt(v) for v in o.values())
+    return True
+print(srt(json.load(open(sys.argv[1]))))' "$T/health/state.json")" True; }
+t "unidades: janela de largada, prazo do notify, padrão do vcheck, corte do comentário na bead, 21600 s da rodada cega" c_unit
+t "events.jsonl: a 1ª linha só é descartada quando o tail a cortou (1 byte acima da janela), nunca no tamanho exato" c_tail
+t "largada: 300 s e 0 s são limites que valem; o texto do .exit entra no motivo cortado em 60" c_early
+t "host mudo: o texto do erro do ssh entra no motivo cortado em 100" c_downlong
+t "versão de outra série é «muito atrás»" c_far
+t "assinatura da doença: mudou o quadro, a bead é comentada de novo, uma vez" c_sig
+t "o aviso do notify leva o motivo cortado em 220" c_longmsg
+t "state.json sai com as chaves ordenadas" c_sorted
 
 
 # ---- controle negativo: um mutante = UMA linha trocada numa cópia; o caso designado tem de reprovar
@@ -254,5 +316,22 @@ mut "rodada cega dá o aviso por enviado mesmo com o notify falho" checador 's/"
 mut "comentário de recuperação recusado não repete" checador 's/e\["recover_pending"\] = "" if cok else "1"/e["recover_pending"] = ""/' c_recover
 mut "dry-run não diz o veto" provider 's/health_veto=None if TEST_RE.fullmatch(name) else health_veto(cfg) or None,/health_veto=None,/' c_start
 mut "dry-run diz o veto até na sessão de teste" provider 's/health_veto=None if TEST_RE.fullmatch(name) else health_veto(cfg) or None,/health_veto=health_veto(cfg) or None,/' c_start
+mut "janela de largada: o mínimo de 60 s sobe para 61" checador 's/env_int("MHH_STARTS_WINDOW_S", 7200, 60)/env_int("MHH_STARTS_WINDOW_S", 7200, 61)/' c_unit
+mut "prazo do notify 30 -> 31 s" checador 's/"-p", "4", body\], 30)/"-p", "4", body], 31)/' c_unit
+mut "vcheck: ran padrão vira verdadeiro" checador 's/def vcheck(ver, ref, ran=False):/def vcheck(ver, ref, ran=True):/' c_unit
+mut "comentário na bead cortado em 601" checador 's/one(reason, 600)/one(reason, 601)/' c_unit
+mut "rodada cega: sem blind_at conta desde 1" checador 's/prev.get("blind_at", 0) > 21600/prev.get("blind_at", 1) > 21600/' c_unit
+mut "events.jsonl: a janela do tail sobe 1 byte no descarte da 1ª linha" checador 's/size > 262144/size > 262145/' c_tail
+mut "events.jsonl: a 1ª linha nunca é descartada" checador 's/\[1 if size > 262144 else 0:\]/[0 if size > 262144 else 0:]/' c_tail
+mut "largada: 0 s deixa de valer" checador 's/0 <= sp\[0\] - ts <= EARLY_S/0 < sp[0] - ts <= EARLY_S/' c_early
+mut "largada: 300 s deixa de valer" checador 's/0 <= sp\[0\] - ts <= EARLY_S/0 <= sp[0] - ts < EARLY_S/' c_early
+mut "motivo do .exit cortado em 61" checador 's/morreu na largada ({one(sp\[1\], 60)})/morreu na largada ({one(sp[1], 61)})/' c_early
+mut "erro do ssh cortado em 101" checador 's/sem resposta do host ({one(err, 100)})/sem resposta do host ({one(err, 101)})/' c_downlong
+mut "outra série vale 1000 em vez de 999" checador 's/ else 999 if v\[:2\] != ref\[:2\]/ else 1000 if v[:2] != ref[:2]/' c_far
+mut "comentário aceito pelo bd conta como recusado (== 1)" checador 's/one(reason, 600)\])\[0\] == 0 else None/one(reason, 600)])[0] == 1 else None/' c_bead
+mut "assinatura leva o texto da checagem, não o estado" checador 's/f"{k}:{ck\[k\]\[0\]}" for k in/f"{k}:{ck[k][1]}" for k in/' c_sig
+mut "assinatura só junta checagem com texto igual a fail/quota" checador 's/if ck\[k\]\[0\] in ("fail", "quota"))  # a assinatura/if ck[k][1] in ("fail", "quota"))  # a assinatura/' c_sig
+mut "motivo do notify cortado em 221" checador "s/one(r\['reason'\], 220)/one(r['reason'], 221)/" c_longmsg
+mut "state.json sem chaves ordenadas" checador 's/json.dump(state, f, sort_keys=True)/json.dump(state, f, sort_keys=False)/' c_sorted
 
 echo; echo "$n casos, $fails falhas"; [ "$fails" = 0 ]
