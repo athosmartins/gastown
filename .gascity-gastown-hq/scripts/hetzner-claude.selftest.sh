@@ -214,6 +214,9 @@ cfgprov ",\"claude_account\":{\"current_file\":\"$T/pool.json\",\"secret\":\"$T/
 seen() { sort -u "$FAKE/env.seen" 2>/dev/null | tr '\n' ' '; }
 nocalls() { eq "$1" "$(calls auth)$(calls probe)" 00; }
 export GC_SSH_CONFIG=$T/session-ssh.json
+reset; setpool alfa@example.test; mkdir -p "$T/health"; printf '{"until":%s,"reason":"login expirado no 143"}' "$(( $(date +%s) + 600 ))" >"$T/health/veto-a.json"
+GC_HEALTH_DIR=$T/health g "veto da saúde horária vivo: bloqueia (unknown)" 1 unknown; has "...com o motivo do veto" "$GOUT" "login expirado no 143"; nocalls "...sem falar com o claude do nó"
+printf '{"until":%s,"reason":"velho"}' "$(( $(date +%s) - 5 ))" >"$T/health/veto-a.json"; GC_HEALTH_DIR=$T/health g "veto vencido: o gate mede e libera" 0 ok; rm -f "$T/health/veto-a.json"
 reset; setpool alfa@example.test; : >"$T/secret.log"; : >"$FAKE/ssh.argv.on"
 g "host que segue o pool: ok com a chave da conta atual" 0 ok
 eq "o claude do nó recebeu a chave de alfa (login e chamada de modelo)" "$(seen)" "auth:$KA probe:$KA "

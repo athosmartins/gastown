@@ -12,7 +12,7 @@ USO
   gc-session-ssh --dry-run start <sessão> < start.json     (ou GC_SSH_DRYRUN=1) imprime o que rodaria no host e NÃO conecta
                                                            (`would_refuse`: a recusa LOCAL de política — sessão real sem liberação… — que o start de verdade daria; null = nenhuma recusa
                                                            local, NÃO "o start vai ser aceito": o sha e o --selfcheck do guarda só rodam no host, no start de verdade)
-  gc-session-ssh gate <host>      (não é do protocolo do engine) o veredito de um start AGORA nesse host, sem abrir nada: JSON, exit 0/1 (com `ok`: cap, slot_cap e, no host com presença, mem_free_pct: a memória livre %, 0..100, ou null; host com worktree_rigs: recusa (exit 1) se o helper do wt-add não está executável no host, que é onde o start morreria — ga-dzexg3i)
+  gc-session-ssh gate <host>      (não é do protocolo do engine) o veredito de um start AGORA nesse host, sem abrir nada: JSON, exit 0/1 (veto de saúde do machine-health-hourly.py = recusa `saúde: …`, sem ssh; o start recusa igual, menos a sessão de teste) (com `ok`: cap, slot_cap e, no host com presença, mem_free_pct: a memória livre %, 0..100, ou null; host com worktree_rigs: recusa (exit 1) se o helper do wt-add não está executável no host, que é onde o start morreria — ga-dzexg3i)
 
 O QUE FAZ
   Cada operação é UM ssh (ControlMaster em ~/.ssh/cm, o mesmo do mbp-run.sh) que leva um script sh pela entrada padrão (o start são
@@ -985,6 +985,23 @@ def gate_check(cfg: Cfg) -> dict:
     return {"host": cfg.host, "ok": True, "reason": "Athos fora e MBP saudável", "slot_cap": int(cap), "mem_free_pct": mem}
 
 
+def health_veto(cfg: Cfg) -> str:
+    """O veto de saúde do host (machine-health-hourly.py, ga-3gh8dx7.3): "" = sem veto; texto = o motivo, e `gate` e `start` recusam. O arquivo é <GC_HEALTH_DIR ou cidade/.gc/machine-health>/veto-<host>.json {until, reason}: a mesma pasta e o mesmo nome que o job grava."""
+    p = os.path.join(os.environ.get("GC_HEALTH_DIR") or os.path.join(cfg.city_guess, ".gc", "machine-health"), "veto-" + re.sub(r"[^A-Za-z0-9_.-]", "_", str(cfg.host)) + ".json")
+    # vazio (sem arquivo: ninguém vetou) → ""; vencido (until no passado: o job parou de renovar, e um veto órfão não segura o host para sempre) → ""; falhou/ilegível (não abre, JSON torto, sem until numérico, motivo que não é texto, until a mais de 24 h) → VETO, o lado inerte
+    try:
+        with open(p, "rb") as f:
+            v = json.loads(f.read(8192))
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+    except (OSError, ValueError):
+        return f"veto de saúde ilegível ({p}); se o host está bom, apague o arquivo"
+    until, why = (v.get("until"), v.get("reason")) if isinstance(v, dict) else (None, None)
+    if not isinstance(until, (int, float)) or isinstance(until, bool) or not isinstance(why, str) or until > time.time() + 86400:
+        return f"veto de saúde com forma inesperada ({p}); se o host está bom, apague o arquivo"
+    return (" ".join(why.split())[:200] or "sem motivo") if until > time.time() else ""
+
+
 ADM_PROC_RE = re.compile(r"[A-Za-z0-9_./-]{3,80}")  # nome de job = pedaço FIXO da linha de comando (não é regex); o alfabeto não tem espaço, aspa, `$`, crase nem quebra de linha, então o shlex.quote o deixa como está e o sh do host nunca o lê como código
 
 
@@ -1052,6 +1069,10 @@ def op_gate(cfg: Cfg, name: str, args: list, dry: bool) -> int:
     if cfg.admission is not None and dry:  # o freio também mede o host: o dry-run não o consulta (exit 2), e um GC_SSH_DRYRUN vazado não vira «sempre libera»
         print(json.dumps({"host": cfg.host, "ok": None, "slot_cap": None, "cap": cfg.cap, "reason": "dry-run: não consultei o freio do host"}, ensure_ascii=False, sort_keys=True))
         return 2
+    why = health_veto(cfg)  # a saúde horária deu o host por doente (ga-3gh8dx7.3): recusa sem ssh, e quem lê este veredito (oráculos do Pilot, lib de revisores do gate) cai no degrau seguinte
+    if why:
+        print(json.dumps({"host": cfg.host, "ok": False, "reason": "saúde: " + why, "slot_cap": None, "cap": cfg.cap}, ensure_ascii=False, sort_keys=True))
+        return 1
     v = gate_check(cfg) if cfg.gate else admission_check(cfg) if cfg.admission is not None else {"host": cfg.host, "ok": True, "slot_cap": None, "reason": "este host não tem regra de presença"}
     if v["ok"]:
         why = wt_helper_gap(cfg)
@@ -1178,6 +1199,11 @@ def op_start(cfg: Cfg, name: str, args: list, dry: bool) -> int:
             would_refuse = str(e)
     else:
         gate = real_gate(cfg, name, p["work_dir"], p["command"])  # política local primeiro: sessão real sem liberação nem chega a consultar a presença
+    if not dry and not TEST_RE.fullmatch(name):  # veto de saúde (ga-3gh8dx7.3): host que a medida horária deu por doente não abre sessão REAL nova; a de teste (a prova do instalador) passa, como no freio, para o host poder provar que voltou
+        why = health_veto(cfg)
+        if why:
+            cfg.event("refused", name, reason="saúde: " + why)
+            raise Fail(f"host {cfg.host}: não abro sessão nova — saúde: {why}")
     if cfg.gate and not dry:  # regra de presença: a cada start, na hora (é o que faz "o Athos voltou → nada novo" valer já na próxima tentativa)
         g = gate_check(cfg)
         if not g["ok"]:

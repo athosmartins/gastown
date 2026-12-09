@@ -41,7 +41,7 @@ ESTADO E GUARDA
   cada PROBE_RETRY (15 min) enquanto expired/quota. Aviso visível: linha no log a cada mudança; `notify` só quando o último estado medido era ok e
   agora é logged-out ou expired (nunca por cota: a regra da cidade é não mandar aviso de crédito/cota ao celular do Athos), e só DEPOIS de o estado
   novo estar gravado: gravação que falha bloqueia o gate e não avisa. Quem esperou a trava herda a medida de quem a tinha, em vez de repetir o ssh.
-  Bandeira manual: <estado>/hetzner-claude.off (existir = bloqueado), para o Mayor segurar o servidor na hora.
+  Bandeira manual: <estado>/hetzner-claude.off (existir = bloqueado), para o Mayor segurar o servidor na hora. Veto da saúde horária (veto-<host>.json, machine-health-hourly.py): bloqueia igual (`unknown`) enquanto vale.
 
 SEGUIR O POOL DO MINI (ga-2hd02v.7.1, decisão do Athos 20/10: "o hetzner sempre acompanhar a conta do Mini")
   Num host cujo bloco da config do provider (gc-session-ssh: $GC_SSH_CONFIG ou <cidade>/.gc/session-ssh.json, o host com `ssh` == HETZNER_SSH_HOST) tem `claude_account`,
@@ -468,6 +468,11 @@ def current(fresh_only: bool = False, force_probe: bool = False):
     if os.path.exists(OFF_FILE):
         return {"state": "unknown", "reason": f"bandeira manual {OFF_FILE} existe (servidor seguro à mão)", "checked_at": time.time()}
     fw = follow()  # a conta que as sessões usam AGORA; o cache e a herança sob trava só valem para ela (o pool do mini pode ter trocado)
+    # veto da saúde horária (machine-health-hourly.py, ga-3gh8dx7.3): o MESMO arquivo que o provider lê no `gate <host>` e no start, aqui para quem só pergunta ao hetzner-claude (hetzner-capacity.py, lib de revisores do gate)
+    # vazio (host que não segue o pool: sem provider carregado; ou sem veto) → "" e a medida segue; falhou/ilegível (arquivo torto) → o provider devolve VETO (o lado inerte); vencido → ""
+    why = fw.mod.health_veto(fw.cfg) if fw.on and fw.cfg is not None else ""
+    if why:
+        return {"state": "unknown", "reason": f"saúde horária vetou o host: {why}", "checked_at": time.time()}
     if fw.on and fw.email is None:  # segue o pool e não sabe qual é a conta: nenhum cache responde por ela, e o claude do nó nem é chamado
         return {"state": fw.err[0], "reason": fw.err[1], "checked_at": time.time()}
     acct = fw.email if fw.on else None
