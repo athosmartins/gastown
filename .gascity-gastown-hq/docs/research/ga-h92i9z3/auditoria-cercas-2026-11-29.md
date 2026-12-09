@@ -1,15 +1,13 @@
 # Fence audit (bead ga-h92i9z3.1) — read-only, measured 2026-11-29 23:00-23:20 local (2026-11-30 02:15Z)
 
 ## Contents
-- Headline
-- Method and sources
-- Fence 1: gate guard / dispatcher refusals (30d)
-- Fence 2: parking labels on open beads (HQ + WA)
-- Fence 3: story:approved with no activity > 3 days
-- Where the 334 open beads really are
-- Top 5 levers
-- Re-medição 2026-12-09 (janela 09/11-09/12)
-- UNMEASURED
+
+• Headline · Method and sources · Fence 1: gate guard / dispatcher refusals (30d unless noted)
+• Fence 2: parking labels on currently-open beads (HQ + WA, non-closed; ages in days; bead-days = sum of age since created)
+• Fence 3: story:approved with no activity > 3 days
+• Where the 334 open beads really are (non-closed, classified once, in priority order)
+• Top 5 levers (most flow into the gate) · Re-medição 2026-12-09 (janela 09/11-09/12, ga-dw96dvn)
+• UNMEASURED (reason)
 
 ## Headline
 - The fences are NOT what keeps the gate queue empty. Every guard/dispatcher refusal and every hold label measured costs hours to a few days per bead, not weeks.
