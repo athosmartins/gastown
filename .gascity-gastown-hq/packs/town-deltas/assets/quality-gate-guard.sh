@@ -6428,6 +6428,50 @@ validate_rig() {
   echo "$known_rigs" | grep -x "$val" >/dev/null
 }
 
+# ── Ready-marker read (ga-78zeb8u, Mayor 09/12) ──────────────────────────────
+# gate_fetch_ready_markers — prints the JSON list of the gate-status:ready markers, rc 0; rc 1 when the read FAILED
+# (bd rc != 0, nothing printed, or an answer that is not a list) on every one of GATE_GUARD_READ_TRIES tries (default 2),
+# GATE_GUARD_READ_RETRY_WAIT_SECONDS (default 5) apart. A readable empty list is rc 0 and prints "[]": "could not read" and
+# "none are ready" stay two different answers (root-class:error-vs-empty, ga-4ol04j7).
+#
+# Only the OPEN and IN_PROGRESS markers are read, not `--all`: --all also walks every CLOSED marker the city ever made.
+# Measured 09/12 11:4x on the same 16 ready markers: --all 12.3 s, --status open,in_progress 3-5 s. Under the Dolt load of
+# 07h-11h that slow read hit the timeout, and 26 of 30 sweeps ended in "Ready-marker list could not be read" with 16 markers
+# waiting — each one after ~5 min of janitors. A ready marker is always open (the label is dropped on the claim), so the
+# smaller read loses nothing. --include-infra and --limit 0 stay, for the reasons spelled out at Step 1 below.
+gate_fetch_ready_markers() {
+  local _json _try=0 _tries _wait
+  _tries=${GATE_GUARD_READ_TRIES:-2};              case "$_tries" in ''|*[!0-9]*|0) _tries=2 ;; esac
+  _wait=${GATE_GUARD_READ_RETRY_WAIT_SECONDS:-5};  case "$_wait"  in ''|*[!0-9]*|0) _wait=5 ;; esac
+  while :; do
+    _try=$((_try + 1))
+    if _json=$(bd -C "$GC_CITY" list --json --status open,in_progress --limit 0 --include-infra \
+        -l type:quality-gate-marker \
+        -l gate-status:ready \
+        2>/dev/null) && jq -e 'type == "array"' <<<"$_json" >/dev/null 2>&1; then
+      printf '%s\n' "$_json"
+      return 0
+    fi
+    [ "$_try" -lt "$_tries" ] || return 1
+    sleep "$_wait"
+  done
+}
+
+# Read the queue BEFORE the janitors (Step 0/0b/0c/0d cost ~5 min under load): if the read at Step 1 fails after them, a
+# sweep that already paid that cost still has a list to work from instead of ending empty-handed. Only a NON-EMPTY list is
+# kept as the fallback (see Step 1): "empty at the start" says nothing about what is ready ~5 min later.
+GATE_PREFETCH_JSON=""
+GATE_PREFETCH_COUNT=0
+if GATE_PREFETCH_JSON=$(gate_fetch_ready_markers); then
+  GATE_PREFETCH_COUNT=$(printf '%s\n' "$GATE_PREFETCH_JSON" | jq 'length' 2>/dev/null || echo "0")
+  case "$GATE_PREFETCH_COUNT" in ''|*[!0-9]*) GATE_PREFETCH_COUNT=0 ;; esac
+  log "Ready queue read at sweep start: $GATE_PREFETCH_COUNT marker(s) (kept as the fallback if the read after the janitors fails; ga-78zeb8u)."
+else
+  GATE_PREFETCH_JSON=""
+  GATE_PREFETCH_COUNT=0
+  log "Ready queue could not be read at sweep start — Step 1 reads it again after the janitors (ga-78zeb8u)."
+fi
+
 # ── Shared prelude: currently-running gate-runs (ga-cgynn) ───────────────────
 # Fetched ONCE here — reused unchanged by Vector B below (was previously a
 # second, separate bd round-trip in Step 0b) AND by Vector A's companion-
@@ -8624,10 +8668,16 @@ fi
 # então nada mais é pulado); a próxima varredura (~2 min) lê de novo, como as outras leituras que falham
 # neste guard. O marker-fetch do despachante tem esta forma desde o ga-g8dmmyf.
 # vazio ([] lido) → segue: "Found 0" / "No work. Exiting." são verdade; falhou/ilegível (bd list rc != 0, nada impresso, lixo, envelope de erro, não é lista) → WARN "could not be read ... NOT 'no work'", exit 0, nada reclamado
-if ! MARKERS_JSON=$(bd -C "$GC_CITY" list --json --all --limit 0 --include-infra \
-  -l type:quality-gate-marker \
-  -l gate-status:ready \
-  2>/dev/null) || ! jq -e 'type == "array"' <<<"$MARKERS_JSON" >/dev/null 2>&1; then
+# ga-78zeb8u (Mayor 09/12): the read is gate_fetch_ready_markers (open+in_progress only, one retry after a short wait — see
+# its header). If it STILL fails here and the read taken at the start of this sweep found markers, that list is the one
+# worked from, said out loud: Step 2 re-verifies every marker before claiming it, so an entry gone stale meanwhile is
+# skipped, never taken twice. A start-of-sweep list that was EMPTY or unread is not a fallback — the sweep ends inert, as before.
+if MARKERS_JSON=$(gate_fetch_ready_markers); then
+  :
+elif [ "${GATE_PREFETCH_COUNT:-0}" -gt 0 ]; then
+  warn "Ready-marker list could not be read after the janitors — working from the ${GATE_PREFETCH_COUNT} marker(s) read at the start of this sweep; Step 2 re-verifies each one before claiming (ga-78zeb8u)."
+  MARKERS_JSON="${GATE_PREFETCH_JSON:-[]}"
+else
   warn "Ready-marker list could not be read this sweep (the read failed, or its answer is not a list) — NOT 'no work': markers may be waiting; claiming nothing, the next sweep reads it again (root-class:error-vs-empty, ga-4ol04j7)."
   exit 0
 fi
@@ -10737,13 +10787,9 @@ log "=== Guard sweep complete ==="
 #   * GATE_GUARD_MAX_MARKERS_PER_SWEEP=1 is the old behaviour, in-process and byte for byte (the way back).
 # vazio → a lista de prontos voltou vazia: a fila esvaziou, o sweep termina; falhou/ilegível → o sweep PARA sem reclamar mais nada (estado inerte, a próxima varredura lê de novo) e diz isso no log — nunca o mesmo resultado de "fila vazia"
 gate_read_ready_markers() {
-  # same query as Step 1 (--include-infra and --limit 0 for the same reasons spelled out there)
+  # same read as Step 1 (gate_fetch_ready_markers: open+in_progress only, one retry)
   local _json
-  _json=$(bd -C "$GC_CITY" list --json --all --limit 0 --include-infra \
-    -l type:quality-gate-marker \
-    -l gate-status:ready \
-    2>/dev/null) || return 1
-  jq -e 'type == "array"' <<<"$_json" >/dev/null 2>&1 || return 1
+  _json=$(gate_fetch_ready_markers) || return 1
   MARKERS_JSON="$_json"
 }
 
