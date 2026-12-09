@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # nightly-update.selftest.sh — hermético: a bateria Python (test_nightly_update.py) com stubs de brew, e depois os mutantes, que a bateria TEM que reprovar.
-# Nada toca o brew real da máquina (ga-3gh8dx7.1, fatia 1).
+# Nada toca o brew real da máquina (ga-3gh8dx7.1, fatias 1 e 2).
 #
 # Contents
 #   Etapas · Saída
 #
-# ETAPAS  1) a bateria (34 casos, ~2 min no mini sob carga)  2) 26 mutantes em paralelo, cada um roda só o teste que o deve matar.
+# ETAPAS  1) a bateria (42 casos, ~2 min no mini sob carga)  2) 38 mutantes em paralelo, cada um roda só o teste que o deve matar.
 # SAÍDA   rc 0 só se a bateria passou E todos os mutantes morreram.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"

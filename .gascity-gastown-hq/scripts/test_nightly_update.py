@@ -1,11 +1,12 @@
 #!/usr/bin/env -S python3 -I
-"""test_nightly_update.py — hermético: o brew e o resto são stubs; nada toca o brew real da máquina (ga-3gh8dx7.1, fatia 1).
+"""test_nightly_update.py — hermético: o brew e o resto são stubs; nada toca o brew real da máquina (ga-3gh8dx7.1, fatias 1 e 2).
 
 Contents
   Casos · Mutantes · Como roda
 
 CASOS  brew: atualiza · volta atrás (e retém a versão ruim na noite seguinte) · volta que NÃO volta (rollback_failed; link que mente) · já quebrava antes · pinned/ausente/atual · comando de atualizar falha · índice ilegível = error, nunca atual · worker que morre = incomplete (e diz o item em curso)
   tabela de decisão (`decide()`, todas as 108 combinações): só `updated` com comando 0 + versão lida e diferente + fumaça ok · comando 0 e versão igual com fumaça quebrada volta atrás · versão depois ilegível nunca é updated/current e não solta a retenção · fumaça sem resposta = kept_unknown, e a volta com fumaça sem resposta diz «NÃO conferida» · linha da manhã conta `deadline` e máquina incompleta · estouro de prazo mata os netos que saíram do grupo
+  alarme (fatia 2): rolled_back/update_failed = bead P1, rollback_failed = P0 + notify P4, máquina incompleta = bead `_machine` · UMA bead por rótulo (já há → comenta) · `bd list` que falha NÃO cria e a bead fica pendente para a noite seguinte · `create` sem id não conta · pendente torto no state.json é descartado e os holds são gravados antes do `bd` · notify que falha diz no stderr · rodada cega faz notify P4 (o --dry-run não)
   janela e prazo: fora de 00-06h · depois das 04:30 · --force-window · --dry-run não muda nada · disco baixo · lock · manifest com NEVER (dolt, bd, tmux..., inclusive com prefixo de tap) recusado · manifest sem lista `brew` / ilegível / NU_NOW ou NU_LAST_START tortos = rodada cega · estado ilegível guardado
 MUTANTES  `--mutants` aplica trocas no nightly-update.py (cópia) e exige que o teste escolhido REPROVE com cada uma: um teste que só passa não prova nada.
 Como roda: `python3 -I scripts/test_nightly_update.py [Classe.teste ...]` (NU_SCRIPT troca o alvo) · `... --mutants`.
@@ -67,6 +68,17 @@ SMOKEBREW = r'''#!/bin/sh
 '''
 
 
+BD = r'''#!/bin/sh
+echo "$*" >> "$ST_ROOT/bd.log"
+case "$3" in
+  list) { [ -e "$ST_ROOT/bd_fail" ] || [ -e "$ST_ROOT/bd_list_fail" ]; } && exit 1; cat "$ST_ROOT/bd_list_out" 2>/dev/null || echo "[]";;
+  create) [ -e "$ST_ROOT/bd_fail" ] && exit 1; [ -e "$ST_ROOT/bd_kill" ] && kill -9 $PPID; [ -e "$ST_ROOT/bd_noid" ] && exit 0; echo "nu-bead-1";;
+  comment) [ -e "$ST_ROOT/bd_fail" ] && exit 1; exit 0;;
+esac
+'''
+NOTIFY = '#!/bin/sh\necho "$*" >> "$ST_ROOT/notify.log"\n[ -e "$ST_ROOT/notify_fail" ] && exit 1\nexit 0\n'
+
+
 def put(path: str, text: str, mode: int = 0o755) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
@@ -88,6 +100,8 @@ class Base(unittest.TestCase):
         self.root, self.out, self.bin = (os.path.join(self.T, d) for d in ("st", "out", "bin"))
         put(os.path.join(self.bin, "brew"), BREW)
         put(os.path.join(self.bin, "smokebrew"), SMOKEBREW)
+        put(os.path.join(self.bin, "bd"), BD)
+        put(os.path.join(self.bin, "notify"), NOTIFY)
         for d in ("cellar", "linked", "avail", "pinned", "bad", "upgrade_fail", "h"):
             os.makedirs(os.path.join(self.st(), d), exist_ok=True)
         self.manifest = {"brew": [{"name": "gh", "smoke": [["smokebrew", "gh"]]}, {"name": "jq", "smoke": [["smokebrew", "jq"]]}]}
@@ -111,7 +125,8 @@ class Base(unittest.TestCase):
         put(os.path.join(self.st(), name), text + "\n", 0o644)
 
     def run_nu(self, *args: str, now: str = NIGHT, extra: dict = None, input_: bytes = None) -> subprocess.CompletedProcess:
-        env = {"PATH": self.bin + ":/usr/bin:/bin", "HOME": os.path.join(self.st(), "h"), "ST": self.st(), "NU_OUT": self.out, "GC_CITY_PATH": self.T,
+        env = {"PATH": self.bin + ":/usr/bin:/bin", "HOME": os.path.join(self.st(), "h"), "ST": self.st(), "ST_ROOT": self.root, "NU_OUT": self.out,
+               "NU_BD": os.path.join(self.bin, "bd"), "NU_NOTIFY": os.path.join(self.bin, "notify"), "GC_CITY_PATH": self.T,
                "NU_MANIFEST": os.path.join(self.T, "manifest.json"), "NU_NOW": now, "NU_MIN_FREE_GB": "0.001", "NU_MACHINE_TIMEOUT_S": "120"}
         env.update(extra or {})
         return subprocess.run([sys.executable, "-I", SCRIPT, *args], capture_output=True, text=True, env=env, timeout=240, input=input_ and input_.decode())
@@ -140,6 +155,14 @@ class Base(unittest.TestCase):
         except OSError:
             return ""
 
+    def log(self, name: str) -> str:
+        """bd.log / notify.log: o que os stubs de bd e notify receberam (raiz ST_ROOT, uma por teste)."""
+        try:
+            with open(os.path.join(self.root, name)) as f:
+                return f.read()
+        except OSError:
+            return ""
+
     def state(self) -> dict:
         try:
             with open(os.path.join(self.out, "state.json")) as f:
@@ -161,6 +184,8 @@ class BrewCases(Base):
         self.assertEqual(self.linked("gh"), "2.106")
         self.assertIn("gh", open(os.path.join(self.out, "morning-line.txt")).read())
         self.assertEqual(self.state().get("holds"), {})
+        self.assertEqual(self.log("bd.log"), "", "noite boa não toca no bd")
+        self.assertEqual(self.log("notify.log"), "", "noite boa não notifica")
 
     def test_rollback_and_hold_next_night(self):
         self.brew("gh", "2.100", "2.106", bad="2.106")
@@ -171,10 +196,15 @@ class BrewCases(Base):
         self.assertEqual(sorted(os.listdir(os.path.join(self.st(), "cellar", "gh"))), ["2.100"], "o keg novo sai do caminho")
         self.assertTrue(any(n.startswith("gh-2.106-") for n in os.listdir(os.path.join(self.st(), "cellar", ".nu-quarantine"))))
         self.assertEqual(self.state()["holds"], {"mini64:gh": "2.106"})
+        self.assertIn("create", self.log("bd.log"))
+        self.assertIn("nightly-update:mini64:gh", self.log("bd.log"))
+        self.assertIn("--priority 1", self.log("bd.log"))
+        self.assertIn("-p 3", self.log("notify.log"))
         upgrades = self.read("brew.log").count("upgrade")
         put(os.path.join(self.st(), "avail", "gh"), "2.106\n", 0o644)  # o brew oferece a MESMA versão ruim de novo
         r = self.run_nu()
         self.assertEqual(self.status("gh"), "held")
+        self.assertEqual(self.log("bd.log").count(" create "), 1, "a retida na noite seguinte não abre outra bead")
         self.assertEqual(self.read("brew.log").count("upgrade"), upgrades, "versão retida NÃO é reinstalada")
         put(os.path.join(self.st(), "avail", "gh"), "2.107\n", 0o644)  # uma versão DIFERENTE sai da retenção
         self.run_nu()
@@ -186,6 +216,8 @@ class BrewCases(Base):
         self.flag("link_fail")
         r = self.run_nu()
         self.assertEqual(self.status("gh"), "rollback_failed")
+        self.assertIn("--priority 0", self.log("bd.log"))
+        self.assertIn("-p 4", self.log("notify.log"))
         self.assertEqual(r.returncode, 0)
 
     def test_rollback_command_ok_but_state_wrong_is_caught(self):
@@ -201,6 +233,8 @@ class BrewCases(Base):
         self.run_nu()
         self.assertEqual(self.status("gh"), "broken_before")
         self.assertEqual(self.linked("gh"), "2.106")
+        self.assertNotIn("create", self.log("bd.log"), "já quebrada antes não é defeito da atualização: só a linha da manhã")
+        self.assertEqual(self.log("notify.log"), "")
 
     def test_pinned_absent_current(self):
         self.brew("gh", "2.100", "2.106", pinned=True)
@@ -215,6 +249,8 @@ class BrewCases(Base):
         self.flag("upgrade_fail/gh")
         self.run_nu()
         self.assertEqual(self.status("gh"), "update_failed")
+        self.assertIn("--priority 1", self.log("bd.log"))
+        self.assertIn("-p 3", self.log("notify.log"))
 
     def test_unreadable_index_is_error_not_current(self):
         self.brew("gh", "2.100", "2.106")
@@ -377,6 +413,8 @@ class BrewCases(Base):
         self.assertIn("NÃO TERMINOU", r.stdout)
         self.assertNotIn("NÃO atualizadas: mini64", r.stdout, "incompleta não é «não atualizou nada»: o que rodou antes conta")
         self.assertEqual(r.returncode, 0)
+        self.assertIn("nightly-update:mini64:_machine", self.log("bd.log"), "máquina que caiu no meio abre bead de máquina")
+        self.assertIn("-p 3", self.log("notify.log"))
 
 
 class WindowCases(Base):
@@ -418,6 +456,7 @@ class WindowCases(Base):
         self.assertNotIn("upgrade", self.read("brew.log"))
         self.assertFalse(os.path.exists(os.path.join(self.out, "nightly-update.jsonl")))
         self.assertIn("would_update", r.stdout)
+        self.assertEqual(self.log("bd.log") + self.log("notify.log"), "", "o ensaio não cria bead nem notifica")
 
     def test_low_disk_skips_machine(self):
         self.brew("gh", "2.100", "2.106")
@@ -443,6 +482,7 @@ class ManifestCases(Base):
             r = self.run_nu()
             self.assertEqual(r.returncode, 1, name)
             self.assertIn("RODADA CEGA", r.stderr, name)
+            self.assertIn("-p 4", self.log("notify.log"), f"{name}: rodada cega avisa")
             self.assertEqual(self.read("brew.log"), "", f"{name}: o brew nem pode ter sido chamado")  # o stub só grava brew.log quando é chamado: se a recusa falhasse, haveria `update`/`list`
 
     def test_default_manifest_has_nothing_from_never(self):
@@ -481,6 +521,75 @@ class ManifestCases(Base):
     def test_unreadable_manifest_is_blind(self):
         r = self.run_nu(extra={"NU_MANIFEST": os.path.join(self.T, "nao-existe.json")})
         self.assertEqual(r.returncode, 1)
+        self.assertIn("-p 4", self.log("notify.log"))
+
+    def test_blind_dry_run_does_not_notify(self):
+        r = self.run_nu("--dry-run", extra={"NU_MANIFEST": os.path.join(self.T, "nao-existe.json")})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("RODADA CEGA", r.stderr)
+        self.assertEqual(self.log("notify.log"), "")
+
+    def test_notify_that_fails_is_said_on_stderr(self):
+        put(os.path.join(self.root, "notify_fail"), "1\n", 0o644)
+        r = self.run_nu(extra={"NU_MANIFEST": os.path.join(self.T, "nao-existe.json")})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("notify FALHOU", r.stderr)
+
+
+class BeadCases(Base):
+    def test_existing_bead_is_commented_not_duplicated(self):
+        self.brew("gh", "2.100", "2.106", bad="2.106")
+        put(os.path.join(self.root, "bd_list_out"), '[{"id":"ga-old1"}]', 0o644)
+        self.run_nu()
+        log = self.log("bd.log")
+        self.assertIn("comment ga-old1", log)
+        self.assertNotIn(" create ", log)
+        self.assertEqual(self.state()["pending_beads"], [])
+
+    def test_bd_down_keeps_it_pending_and_next_night_retries(self):
+        self.brew("gh", "2.100", "2.106", bad="2.106")
+        put(os.path.join(self.root, "bd_fail"), "1\n", 0o644)
+        r = self.run_nu()
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(len(self.state()["pending_beads"]), 1)
+        self.assertIn("pendente", r.stderr)
+        os.unlink(os.path.join(self.root, "bd_fail"))
+        self.run_nu(now="2026-12-10 01:30")
+        self.assertEqual(self.state()["pending_beads"], [])
+        self.assertEqual(self.log("bd.log").count(" create "), 1)
+
+    def test_bd_list_unreadable_never_creates_a_duplicate(self):
+        self.brew("gh", "2.100", "2.106", bad="2.106")
+        put(os.path.join(self.root, "bd_list_fail"), "1\n", 0o644)  # só o list falha: o create funcionaria, e duplicaria uma bead que talvez exista
+        self.run_nu()
+        self.assertNotIn(" create ", self.log("bd.log"))
+        self.assertEqual(len(self.state()["pending_beads"]), 1)
+
+    def test_create_that_prints_no_id_stays_pending(self):
+        self.brew("gh", "2.100", "2.106", bad="2.106")
+        put(os.path.join(self.root, "bd_noid"), "1\n", 0o644)  # sai 0 e não imprime id: não prova que a bead existe
+        self.run_nu()
+        self.assertEqual(len(self.state()["pending_beads"]), 1)
+
+    def test_malformed_pending_beads_are_dropped_and_holds_survive(self):
+        self.brew("gh", "2.100", "2.106")
+        os.makedirs(self.out, exist_ok=True)
+        put(os.path.join(self.out, "state.json"), json.dumps({"holds": {"mini64:jq": "1.9"}, "pending_beads": ["lixo", {"label": "x"}, 7]}), 0o644)
+        r = self.run_nu()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.status("gh"), "updated")
+        self.assertEqual(self.state()["pending_beads"], [])
+        self.assertEqual(self.state()["holds"], {"mini64:jq": "1.9"})
+        self.assertIn("ilegível", r.stderr)
+        self.assertEqual(self.log("bd.log"), "")
+
+    def test_holds_are_on_disk_before_bd_runs(self):
+        self.brew("gh", "2.100", "2.106", bad="2.106")
+        put(os.path.join(self.root, "bd_kill"), "1\n", 0o644)  # o bd mata o orquestrador no meio do create
+        r = self.run_nu()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.state()["holds"], {"mini64:gh": "2.106"}, "a retenção da versão ruim não pode morrer com o orquestrador")
+        self.assertEqual(len(self.state()["pending_beads"]), 1, "a bead que ia sair tem que estar na fila")
 
 
 class StateCases(Base):
@@ -527,6 +636,19 @@ MUTANTS = [  # (nome, trecho exato do nightly-update.py, troca, teste que TEM qu
     ("M25 estouro de prazo mata só o grupo do filho", "kill_tree(p.pid)\n        try:", "os.killpg(p.pid, signal.SIGKILL)\n        try:", "BrewCases.test_timeout_kills_children_that_left_the_process_group"),
     ("M26 worker caído não diz o item em curso", '(f"; item em curso: {cur[-1]}" if cur else "")', '""', "BrewCases.test_worker_that_dies_midway_is_incomplete"),
     ("M27 retém a versão instalada em vez da candidata", 'bad = after if after and after != before else cand', 'bad = after or cand', "BrewCases.test_upgrade_ok_same_version_smoke_breaks_is_rolled_back_not_current"),
+    # fatia 2: alarme
+    ("M29 `bd list` que falha lido como «não há bead» cria duplicata", "    if bid is None:\n        return False", "    if False:\n        return False", "BeadCases.test_bd_list_unreadable_never_creates_a_duplicate"),
+    ("M30 rodada cega sem notify", "    if not dry:  # o ensaio não acorda ninguém", "    if False:  # o ensaio não acorda ninguém", "ManifestCases.test_unreadable_manifest_is_blind"),
+    ("M31 rollback_failed vira P1", 'prio = 0 if r["status"] == "rollback_failed" else 1', "prio = 1", "BrewCases.test_rollback_that_does_not_roll_back"),
+    ("M32 notify de rollback_failed com prioridade comum", 'worst = 4 if any(r["status"] == "rollback_failed" for r in alarms) else 3', "worst = 3", "BrewCases.test_rollback_that_does_not_roll_back"),
+    ("M33 bead que já existe é duplicada em vez de comentada", "    if bid:\n        return sh(", "    if False:\n        return sh(", "BeadCases.test_existing_bead_is_commented_not_duplicated"),
+    ("M34 bead que o bd não aceitou some em vez de ficar pendente", "            if not raised:\n                pending.append(p)", "            if not raised:\n                pass", "BeadCases.test_bd_down_keeps_it_pending_and_next_night_retries"),
+    ("M35 `create` sem id conta como bead criada", 'return bool(re.fullmatch(r"[A-Za-z0-9._-]+", new))', "return True", "BeadCases.test_create_that_prints_no_id_stays_pending"),
+    ("M36 máquina incompleta sem bead", 'if m["state"] in ("incomplete", "error"):\n            out.append', 'if False:\n            out.append', "BrewCases.test_worker_that_dies_midway_is_incomplete"),
+    ("M37 pendente torto no state.json entra na fila", "queue = [p for p in prior if bead_ok(p)] + todo", "queue = prior + todo", "BeadCases.test_malformed_pending_beads_are_dropped_and_holds_survive"),
+    ("M38 notify que falha fica calado", "if r.rc != 0:  # notify que falha", "if False:  # notify que falha", "ManifestCases.test_notify_that_fails_is_said_on_stderr"),
+    ("M39 holds só gravados depois do bd", 'write_json(os.path.join(OUT, "state.json"), {"holds": holds, "pending_beads": queue[:50]', 'pass  # ({"holds": holds, "pending_beads": queue[:50]', "BeadCases.test_holds_are_on_disk_before_bd_runs"),
+    ("M40 ensaio notifica a rodada cega", "    if not dry:  # o ensaio não acorda ninguém", "    if True:  # o ensaio não acorda ninguém", "ManifestCases.test_blind_dry_run_does_not_notify"),
     ("M28 fumaça sem resposta depois do upgrade vira updated", 'return ("kept_unknown", "comando 0 e fumaça depois sem resposta") if ok else ("rollback", "")', 'return ("updated", "") if ok else ("rollback", "")', "BrewCases.test_smoke_with_no_answer_after_upgrade_is_kept_unknown"),
 ]
 

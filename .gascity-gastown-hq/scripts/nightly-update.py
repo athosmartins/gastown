@@ -2,7 +2,7 @@
 """nightly-update.py — atualização noturna (00-06h) do brew no mini64, com teste de fumaça e volta atrás (ga-3gh8dx7.1, fatia 1; épico ga-3gh8dx7). Python 3.9+, só biblioteca padrão.
 
 Contents
-  Por quê · O que atualiza · Como decide · Estados · Saída · Segurança · Fatias seguintes · Env · Códigos
+  Por quê · O que atualiza · Como decide · Estados · Saída · Alarme · Segurança · Fatias seguintes · Env · Códigos
 
 POR QUÊ  08/12: o MBP passou o dia parado com o Claude Code 2.1.143 e o mini estava na 2.1.339: nada mantinha as máquinas em dia. Esta fatia entrega o miolo, no mini64, para o brew (gh, git, python, bitwarden-cli, cloudflared, tailscale, jq, uv); o resto vem nas fatias seguintes.
 O QUE ATUALIZA  a lista é o MANIFEST deste arquivo (ou NU_MANIFEST, um json). FORA, de propósito, e o job RECUSA o manifest que os traga (NEVER): beads/bd, dolt, gascity/gc, gastown (camada 2: o vigia semanal abre bead, a troca é decisão) e tmux (só com a cidade
@@ -18,11 +18,13 @@ ESTADOS (por fórmula)  updated · current (já era a mais nova) · held · abse
   ou saiu 0 sem a versão mudar, ou a versão depois é ilegível; a ferramenta serve, mas a atualização não está provada: conta como falha) ·
   rolled_back · rollback_failed · deadline (passou das 04:30: não começa item novo, o rebuild do engine é 04:45; a linha da manhã lista quem ficou sem rodar) · error (defeito do job nesse item: nunca vira ok). Por máquina: ok · skipped_disk (< NU_MIN_FREE_GB livres) · outside_window ·
   deadline (NENHUMA ferramenta rodou: já passava das 04:30 no 1º item) · incomplete (o worker morreu ou estourou o prazo da máquina no meio: sem a linha final; o item em curso fica dito) · error. Três estados em toda leitura: não consegui saber nunca vira «ok» nem «falhou» sem dizer qual.
-SAÍDA  stdout (uma linha por ferramenta que mudou ou falhou + a linha da manhã), .gc/logs/nightly-update.jsonl (uma linha por ferramenta e uma de resumo), .gc/nightly-update/morning-line.txt e state.json (holds). Rodada cega (manifest recusado ou sem lista `brew`, relógio ou horário ilegível, defeito do job) = rc 1 e a mensagem no stderr.
-SEGURANÇA  o worker se recusa fora de 00:00-06:00 do relógio DA MÁQUINA (só o --force-window do operador passa). --dry-run não instala nada, não grava log, estado nem resumo; mexe só no índice do `brew update` e no arquivo de lock.
-FATIAS SEGUINTES (ga-3gh8dx7.1): alarme por bead P1/P0 e notify · Claude Code na mesma versão · MCP e browsers do Playwright · mini16 e MBP por ssh (com presença), --report, plist e runbook. A implementação completa e testada está em origin/wip/ga-3gh8dx7.1-completo.
-Env: GC_CITY_PATH · NU_OUT (estado) · NU_MANIFEST · NU_MIN_FREE_GB (10) · NU_LAST_START (04:30) · NU_MACHINE_TIMEOUT_S (5400) · NU_SMOKE_TIMEOUT_S (90) · de teste: NU_NOW ("AAAA-MM-DD HH:MM").
-CÓDIGOS  0 rodou (ferramenta que voltou atrás NÃO muda o código) · 1 rodada cega · 2 uso.
+SAÍDA  stdout (uma linha por ferramenta que mudou ou falhou + a linha da manhã), .gc/logs/nightly-update.jsonl (uma linha por ferramenta e uma de resumo), .gc/nightly-update/morning-line.txt e state.json (holds). Rodada cega (manifest recusado ou sem lista `brew`, relógio ou horário ilegível, defeito do job) = notify P4, rc 1 e a mensagem no stderr.
+ALARME  rolled_back/update_failed → bead P1; rollback_failed → bead P0; máquina `incomplete`/`error` → bead P1. UMA bead por rótulo nightly-update:<máquina>:<ferramenta> (a máquina inteira usa `_machine`): se já há uma não fechada, comenta nela; a bead NÃO fecha sozinha, quem a fecha é gente.
+  `bd list` que falha NÃO cria (duplicata é pior que esperar a noite): a bead fica em `pending_beads` do state.json e a rodada seguinte repete. Notify P3 (P4 se houve rollback_failed) com a linha da manhã. broken_before, kept_unknown, held e deadline vão só para a linha da manhã, sem bead.
+SEGURANÇA  o worker se recusa fora de 00:00-06:00 do relógio DA MÁQUINA (só o --force-window do operador passa). --dry-run não instala nada, não grava log, estado nem resumo, não cria bead nem notify; mexe só no índice do `brew update` e no arquivo de lock.
+FATIAS SEGUINTES (ga-3gh8dx7.1): Claude Code na mesma versão · MCP e browsers do Playwright · mini16 e MBP por ssh (com presença), --report, plist e runbook. A implementação completa e testada está em origin/wip/ga-3gh8dx7.1-completo.
+Env: GC_CITY_PATH · NU_OUT (estado) · NU_MANIFEST · NU_BD · NU_NOTIFY · NU_MIN_FREE_GB (10) · NU_LAST_START (04:30) · NU_MACHINE_TIMEOUT_S (5400) · NU_SMOKE_TIMEOUT_S (90) · de teste: NU_NOW ("AAAA-MM-DD HH:MM").
+CÓDIGOS  0 rodou (ferramenta que voltou atrás NÃO muda o código: o alarme é a bead e o notify) · 1 rodada cega · 2 uso.
 """
 from __future__ import annotations
 
@@ -46,7 +48,8 @@ OUT = os.environ.get("NU_OUT") or os.path.join(CITY, ".gc", "nightly-update")
 LOG = os.path.join(OUT, "nightly-update.jsonl") if os.environ.get("NU_OUT") else os.path.join(CITY, ".gc", "logs", "nightly-update.jsonl")
 MARK, KEY_RE, VER_RE = "@@NU@@ ", re.compile(r"sk-ant-[A-Za-z0-9_-]+"), re.compile(r"\d+\.\d+(?:\.\d+)*")
 NEVER = frozenset({"beads", "bd", "dolt", "gascity", "gc", "gastown", "tmux"})  # camada 2 (vigia semanal) e tmux (só com cidade drenada)
-FAIL_STATUS = ("rolled_back", "rollback_failed", "update_failed")  # o que o resumo conta como falha
+BD, NOTIFY = os.environ.get("NU_BD", "bd"), os.environ.get("NU_NOTIFY", "notify")
+FAIL_STATUS = ("rolled_back", "rollback_failed", "update_failed")  # o que vira bead e o que o resumo conta como falha
 WINDOW = (0, 6)  # hora local da máquina: [0, 6)
 SMOKE_TIMEOUT_S = int(os.environ.get("NU_SMOKE_TIMEOUT_S", "90"))  # por passo de fumaça; estouro = unknown
 BREW_ENV = {"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1", "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_ENV_HINTS": "1"}
@@ -517,6 +520,54 @@ def run_machine(label: str, base: dict) -> dict:
     return res
 
 
+def bead_find(label: str):
+    """id da bead NÃO fechada do rótulo; "" = não há (lista lida e vazia); None = não sei (bd falhou ou resposta torta): então NÃO se cria, duplicata é pior que esperar a noite."""
+    # vazio → "" (cria); falhou/ilegível → None (não cria, fica pendente)
+    r = sh([BD, "-C", CITY, "list", "--label", label, "--limit", "5", "--json"], timeout=90)
+    try:
+        rows = json.loads(r.out) if r.rc == 0 else None
+    except ValueError:
+        rows = None
+    if not isinstance(rows, list):
+        return None
+    ids = [x["id"] for x in rows if isinstance(x, dict) and isinstance(x.get("id"), str)]
+    return ids[0] if ids else ("" if not rows else None)
+
+
+def bead_ok(p) -> bool:
+    return isinstance(p, dict) and isinstance(p.get("label"), str) and isinstance(p.get("title"), str) and isinstance(p.get("desc"), str) and p.get("prio") in (0, 1, 2, 3, 4)
+
+
+def bead_raise(p: dict) -> bool:
+    """True = a bead existe (criada ou comentada); False = não deu: o chamador a guarda em pending_beads."""
+    bid = bead_find(p["label"])
+    if bid is None:
+        return False
+    if bid:
+        return sh([BD, "-C", CITY, "comment", bid, "nightly-update: " + p["desc"][:900]], timeout=90).rc == 0
+    r = sh([BD, "-C", CITY, "create", "--title", p["title"][:200], "--type", "bug", "--priority", str(p["prio"]), "--silent", "--actor", "nightly-update", "--description", p["desc"],
+            "--labels", f"{p['label']},origem:nightly-update,next-action:mayor"], timeout=90)
+    new = r.out.strip().splitlines()[-1] if r.rc == 0 and r.out.strip() else ""
+    return bool(re.fullmatch(r"[A-Za-z0-9._-]+", new))  # `create` que sai 0 sem imprimir um id não prova bead
+
+
+def beads_for(results: list) -> list:
+    """Uma entrada por (máquina, ferramenta) que precisa de gente: só o que a atualização FEZ ou deixou de fazer. broken_before, kept_unknown, held e deadline vão só para a linha da manhã."""
+    out = []
+    for m in results:
+        h = m["host"]
+        if m["state"] in ("incomplete", "error"):
+            out.append({"label": f"nightly-update:{h}:_machine", "prio": 1, "title": f"Atualização noturna não rodou em {h}: {m['state']}", "desc": f"{h}: {m['state']} — {one(m['detail'], 500)}"})
+        for r in m["rows"]:
+            if r.get("status") in FAIL_STATUS:
+                prio = 0 if r["status"] == "rollback_failed" else 1
+                what = {"rolled_back": "revertida", "rollback_failed": "NÃO revertida", "update_failed": "comando de atualizar falhou"}[r["status"]]
+                out.append({"label": f"nightly-update:{h}:{r['tool']}", "prio": prio, "title": f"Atualização noturna: {r['tool']} em {h} {what} ({r.get('before', '')} → {r.get('candidate') or r.get('after', '')})",
+                            "desc": f"{h}/{r['tool']}: {r['status']}. antes {r.get('before')} · depois {r.get('after')} · candidata {r.get('candidate')}. {one(r.get('detail', ''), 700)}\n\n"
+                                    "Medido pelo nightly-update.py (docs/runbooks/nightly-update.md). A versão que reprovou fica retida (state.json, holds) até sair outra; para forçar de novo, apague a chave do hold."})
+    return out
+
+
 def morning_line(results: list, night: str) -> str:
     parts = []
     cnt: dict = {}
@@ -566,8 +617,16 @@ def read_state() -> dict:
         return {}
 
 
+def notify(title: str, msg: str, prio: int) -> None:
+    r = sh([NOTIFY, "-t", title, "-p", str(prio), msg[:900]], timeout=60)
+    if r.rc != 0:  # notify que falha não pode virar silêncio: o stderr do launchd é o único rastro
+        print(f"nightly-update: notify FALHOU (rc {r.rc}{', prazo' if r.why == 'timeout' else ''}): {tail(r.err, 160)}", file=sys.stderr)
+
+
 def blind(why: str, dry: bool) -> int:
-    print(f"nightly-update: RODADA CEGA: {why}", file=sys.stderr)  # sem alarme ativo nesta fatia: o stderr do launchd e o rc 1 são o aviso
+    print(f"nightly-update: RODADA CEGA: {why}", file=sys.stderr)
+    if not dry:  # o ensaio não acorda ninguém
+        notify("Atualização noturna: rodada cega", why, 4)
     return 1
 
 
@@ -630,7 +689,32 @@ def main() -> int:
                     holds[k] = r["bad_version"]
                 elif r.get("status") == "updated":
                     holds.pop(k, None)
-        write_json(os.path.join(OUT, "state.json"), {"holds": holds, "last_night": night})
+        # beads: as pendentes das noites anteriores primeiro, depois as de hoje. Item torto no state.json (legível, forma errada) é descartado com aviso, nunca derruba a rodada antes de gravar os holds.
+        prior = state.get("pending_beads")
+        prior = prior if isinstance(prior, list) else []
+        dropped = [p for p in prior if not bead_ok(p)]
+        todo, pending = beads_for(results), []
+        queue = [p for p in prior if bead_ok(p)] + todo
+        write_json(os.path.join(OUT, "state.json"), {"holds": holds, "pending_beads": queue[:50], "last_night": night})  # holds e fila já no disco: um kill no meio do `bd` não perde nenhum
+        for p in queue:
+            try:
+                raised = bead_raise(p)
+            except Exception:  # noqa: BLE001 — bead que não saiu fica pendente para a noite seguinte (a fila e os holds já estão no disco); uma exceção aqui não vira rodada cega
+                raised = False
+            if not raised:
+                pending.append(p)
+        write_json(os.path.join(OUT, "state.json"), {"holds": holds, "pending_beads": pending[:50], "last_night": night})
+        alarms = [r for m in results for r in m["rows"] if r.get("status") in FAIL_STATUS]
+        sick = [m for m in results if m["state"] in ("incomplete", "error")]
+        if alarms or sick:
+            worst = 4 if any(r["status"] == "rollback_failed" for r in alarms) else 3
+            notify(f"Atualização noturna: {len(alarms)} ferramenta(s), {len(sick)} máquina(s) com problema", line, worst)
+        if dropped:
+            print(f"nightly-update: {len(dropped)} bead(s) pendente(s) com forma ilegível no state.json: descartada(s)", file=sys.stderr)
+        if pending:
+            print(f"nightly-update: {len(pending)} bead(s) pendente(s) (bd falhou): a próxima rodada repete", file=sys.stderr)
+        if len(pending) > 50:
+            print(f"nightly-update: {len(pending) - 50} bead(s) pendente(s) além do limite de 50 NÃO guardada(s)", file=sys.stderr)
         return 0
     except Exception as e:  # noqa: BLE001 — defeito do job: rodada cega, não traceback calado no .err
         return blind(f"defeito do job: {e.__class__.__name__}: {one(e, 200)}", a.dry_run)
