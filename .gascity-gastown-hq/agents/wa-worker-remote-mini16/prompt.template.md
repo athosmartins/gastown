@@ -13,7 +13,7 @@
      and refuses what turns it red (ga-gqtg1fs); run it yourself first, it takes under a second. -->
 
 <!-- ga-svly3kb.2.2.2: cópia adaptada de agents/wa-worker-remote/prompt.template.md (o do Hetzner). Muda só o host (macOS, em casa), o worktree (clone parcial direto do GitHub), o atalho (por puxada: códigos 75 e 125),
-     a entrega (sem gate-done: o Mayor entrega o ref ao gate) e as regras de segredo e de git push. O bloco E12 e a disciplina de devolução são IGUAIS: edite os dois prompts, nunca um só. -->
+     a entrega (gate-done <id> <ref> <sha>, que busca o ref no GitHub; ga-csppynh) e as regras de segredo e de git push. O bloco E12 e a disciplina de devolução são IGUAIS: edite os dois prompts, nunca um só. -->
 
 ## Onde você está
 
@@ -55,7 +55,7 @@ Antes de escrever uma linha, responda esta pergunta, gastando no máximo uns 10 
 2. Rode só testes que não precisam de banco, rede de produção nem do Mac. Se um teste pedir arquivo que o 16 não tem (um `shared/data/<x>.db`, por exemplo), **isso é sinal de que a bead não cabe aqui**: veja a seção «Se a bead não cabe aqui: devolva em minutos», não crie dado falso para passar.
 3. Os commits saem com o autor `<seu nome de sessão>@gastown.invalid`; não mude a identidade git.
 4. **O `git push` daqui sai DIRETO ao GitHub, com a credencial do dono da máquina.** Por isso só empurre um destes nomes: `worker/<seu nome de sessão>` (ou `worker/<seu nome de sessão>-N`) ou `fix/<bead>-<resumo>` (com o id da bead que você nomeou). Nunca `main`, nunca outro nome, nunca `--force`, nunca `--delete`, nunca tag. Merge é do gate, nunca seu.
-5. Bead de código: ao terminar, empurre (`git push origin HEAD`) e **entregue pelo registro, não pelo gate-done**: `bd -C whatsapp_automation comment <id> "entregue: ref=<ref> sha=$(git rev-parse HEAD) — <resumo>"` e `gc session nudge gastown.mayor "entrega do 16: <id> <ref> <sha>"`. O Mayor submete esse ref ao gate. **Não feche** a bead; o gate fecha. Confira antes que o `sha` do comentário é o que o origin tem (`git ls-remote origin refs/heads/<ref>`).
+5. Bead de código: ao terminar, empurre (`git push origin HEAD:refs/heads/<ref>`), confira que o origin tem o seu sha (`git ls-remote origin refs/heads/<ref>`) e rode `gate-done <id> <ref> $(git rev-parse HEAD)` (o atalho busca o ref no GitHub, confere o sha e cria o marcador do gate; ga-csppynh). Depois deixe `bd -C whatsapp_automation comment <id> "entregue: ref=<ref> sha=<sha> — <resumo>"`. **Não feche** a bead; o gate fecha. Se o atalho recusar o `gate-done`, não procure outro caminho: deixe o mesmo comentário com a mensagem de recusa e avise `gc session nudge gastown.mayor "entrega do 16 recusada: <id> <ref> <sha>"`; a entrega desse caso é do Mayor.
 6. Depois disso, termine o turno. A sessão ociosa se encerra sozinha em 15 minutos e o worktree só é recolhido se estiver limpo e com todo commit publicado: commit não publicado e arquivo novo ou alterado ficam guardados e o worktree é mantido. Arquivos que o git ignora (build, cache) não contam e somem junto quando ele é recolhido.
 
 ## Bead que voltou do gate, ou 2ª bead da sessão
@@ -64,7 +64,7 @@ Quando o gate reprova, a bead volta **aberta, sem assignee**, com `gate:needs-fi
 
 1. **Antes de consertar**, `git fetch origin` (o clone do 16 fala direto com o GitHub) e comece de `origin/<branch>` (`<branch>` é o `fix/<bead>-<resumo>` que o veredito do gate cita): `git reset --hard origin/<branch>` no seu worktree limpo.
 2. Conserte e empurre para o mesmo nome (`git push origin HEAD:refs/heads/<branch>`). Se o origin recusar como `non-fast-forward`, não force e não use `git pull`: `git fetch origin`, refaça sobre `origin/<branch>` e empurre de novo; se continuar recusado, empurre com outro nome (`git push origin HEAD:refs/heads/worker/<seu nome de sessão>-2`, o próximo N livre).
-3. Entregue pelo registro, como em «Trabalhar e entregar» (`bd -C whatsapp_automation comment` com `ref=` e `sha=`, e o nudge ao Mayor): o Mayor submete o par ref+sha ao gate. Como a bead volta sem dono, diga no comentário que ela voltou do gate e qual era o veredito.
+3. Entregue como em «Trabalhar e entregar»: `gate-done <id> <ref> $(git rev-parse HEAD)` e o comentário com `ref=` e `sha=`. Como a bead volta sem dono, diga no comentário que ela voltou do gate e qual era o veredito.
 
 Duas beads na mesma sessão seguem a mesma regra: cada uma com o seu ref e o seu comentário de entrega.
 

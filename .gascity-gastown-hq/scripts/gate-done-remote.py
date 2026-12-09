@@ -86,7 +86,7 @@ ROUTES = ("gastown.dog", "dog-remote")  # (rig gascity; os outros: RIGS) gc.rout
 KIMI_ROLE = "kimi-worker-remote"  # faixa Kimi no HQ; o papel WA é separado para herdar um único rig da tabela (ga-do1ixn.6.1)
 KIMI_WA_ROLE = "kimi-worker-wa-remote"
 KIMI_ROUTE = "kimi-lane"  # gc.routed_to da bead lane:kimi, na espera e na volta do gate (ga-do1ixn.3: o gate devolve a bead lane:kimi para cá, não para gastown.dog). NÃO é pool: nenhuma sonda de pool a pega, só o Pilot a leva ao papel Kimi do rig
-BARE_ROLE_RE = re.compile(r"(?:dog|gate-reviewer|wa-worker|ps-worker|kimi-worker-wa|kimi-worker)-remote(?:-adhoc)?")  # nome de sessão SEM cauda: pelo IDENTITY_PATTERN (gc-session-ssh.md) `<papel>-remote-<1-3 dígitos | 3-12 alnum>` TAMBÉM é nome válido de sessão, e `<papel>-remote-adhoc-<10 alnum>` idem (ga-2hd02v.3.13)
+BARE_ROLE_RE = re.compile(r"(?:dog|gate-reviewer|wa-worker|ps-worker|kimi-worker-wa|kimi-worker)-remote(?:-(?:mini16|mbp))?(?:-adhoc)?")  # nome de sessão SEM cauda: pelo IDENTITY_PATTERN (gc-session-ssh.md) `<papel>-remote-<1-3 dígitos | 3-12 alnum>` TAMBÉM é nome válido de sessão, e `<papel>-remote-adhoc-<10 alnum>` idem (ga-2hd02v.3.13)
 SUFFIX_RE = r"-[A-Za-z0-9][A-Za-z0-9._-]{0,40}"  # a cauda de worker/<sessão>-<cauda>: o `-v2`, o `-<bead>`, o `-a2lb9b` que os dogs usam quando worker/<sessão> está preso em outra entrega (ga-2hd02v.3.13)
 MIRROR_MAIN = "refs/remotes/origin/main"  # no espelho de produção o main mora SÓ aqui (o hetzner-mirror.sh o sincroniza); não há refs/heads/main
 MAX_CANDS = 40  # worker/<sessão>-… acima disso não se confere um a um: recusa e manda usar a forma com argumentos
@@ -260,6 +260,26 @@ def my_ref(name: str, sess: str) -> bool:
 def cites(bid: str, text: str) -> bool:
     """O texto cita a bead? Ancorado como o guarda (ga-pj5va): `ga-t5` casa `ga-t5` e `ga-t5.2`, mas não `ga-t50` nem `xga-t5`."""
     return re.search(rf"(?<![A-Za-z0-9]){re.escape(bid)}(?![A-Za-z0-9])", text) is not None
+
+
+# ga-csppynh: as sessões do mini 16 e do MBP (`<papel>-remote-mini16-…`, `<papel>-remote-mbp-…`) empurram DIRETO ao GitHub, não ao espelho do Hetzner.
+# Antes de ler o espelho, os refs DESTA sessão (e o fix/<bead> pedido) e o main vêm do origin para o espelho; o resto da submissão é a mesma.
+NODE_RE = re.compile(r"-remote-(?:mini16|mbp)(?:-|$)")
+
+
+def node_fetch(mirror: str, sess: str, src: str = "") -> None:
+    """Sessão do Hetzner → nada (o push dela já está no espelho). Sessão do 16/MBP → busca no origin, para o espelho: main, worker/<sessão>*, e `src` quando o dog
+    nomeou um ref. Falhou (rede, ref pedido ausente no origin, espelho ausente) → Stop: sem o que o nó empurrou não há o que submeter, e nada foi escrito."""
+    if not NODE_RE.search(sess):
+        return
+    if not os.path.isdir(mirror):
+        raise Stop(f"espelho {mirror} não existe neste mini")
+    specs = ["+refs/heads/main:" + MIRROR_MAIN, f"+refs/heads/worker/{sess}*:refs/heads/worker/{sess}*"]
+    if src and not src.startswith(f"worker/{sess}"):
+        specs.append(f"+refs/heads/{src}:refs/heads/{src}")
+    r = run(["git", f"--git-dir={mirror}", "fetch", "--no-tags", "--quiet", "--no-write-fetch-head", "origin"] + specs)
+    if r.returncode != 0:
+        raise Stop(f"não consegui buscar no origin o que a sessão {sess} empurrou (git fetch rc={r.returncode}: {r.stderr.strip()[:160]}): nada foi submetido")
 
 
 def mirror_main(mirror: str) -> str:
@@ -677,6 +697,7 @@ def main() -> int:
     bid = bead["id"]
     if bid.split("-", 1)[0] != ctx.rig.prefix:  # a lista da loja do rig só devolve bead dele; se não for, algo está errado e eu não submeto
         raise Stop(f"a bead {bid} não é do rig {ctx.rig.name} (prefixo {ctx.rig.prefix}): não submeto")
+    node_fetch(ctx.mirror, sess, "" if want is None else src)  # ga-csppynh: 16/MBP empurram ao GitHub; Hetzner → nada muda
     if want is None:  # sem argumento: o ref é o que tem commit PRÓPRIO que cita a bead (worker/<sessão> fica preso na entrega anterior; ga-2hd02v.3.13)
         src, sha = pick_ref(ctx.mirror, sess, bid, ctx.rig.name)
     else:

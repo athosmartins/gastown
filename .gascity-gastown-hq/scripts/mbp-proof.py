@@ -272,10 +272,9 @@ def wrapper_config_text(cfg: dict) -> str:
 
 
 def wrapper_config() -> dict:
-    """A config do wrapper no MINI para o MBP: a sessão de teste da prova, a sessão real do wa-worker e a do revisor do gate (MBP_IDENTITY_PATTERN). `gate_done_bin` continua NULO (ga-gkm3hbn, opção b1 do
-    Mayor): o gate-done-remote.py lê o ref do ESPELHO do Hetzner e o MBP empurra direto ao origin, então o wrapper recusa o gate-done do MBP e quem entrega a bead ao gate é o Mayor,
-    à mão, com o ref+sha que o worker comenta (b2, ensinar o gate-done-remote a ler o origin, é bead à parte depois do canário)."""
-    return {"city": CITY, "identity_pattern": MBP_IDENTITY_PATTERN, "nudge_pattern": "gastown\\.(mayor|deacon)", "gate_done_bin": None,
+    """A config do wrapper no MINI para o MBP: a sessão de teste da prova, a sessão real do wa-worker e a do revisor do gate (MBP_IDENTITY_PATTERN). `gate_done_bin` é o gate-done-remote.py (ga-csppynh,
+    a opção b2 da ga-gkm3hbn): o MBP empurra direto ao origin e o gate-done-remote busca no origin, para o espelho, os refs da sessão -remote-mbp- antes de ler."""
+    return {"city": CITY, "identity_pattern": MBP_IDENTITY_PATTERN, "nudge_pattern": "gastown\\.(mayor|deacon)", "gate_done_bin": os.path.join(CITY, "scripts", "gate-done-remote.py"),
             "log": os.path.join(MINI_HOME, ".gastown", "logs", "remote-shim-mbp.log")}
 
 

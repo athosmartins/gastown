@@ -63,8 +63,8 @@ def host_block() -> dict:
 
 
 def wrapper_config() -> dict:
-    """gate_done_bin NULO como no MBP: o gate-done-remote.py lê o ref do ESPELHO do Hetzner e o 16 empurra direto ao origin; quem entrega a bead ao gate é o Mayor, com o ref+sha que o worker comenta."""
-    return {"city": CITY, "identity_pattern": IDENTITY_PATTERN, "nudge_pattern": "gastown\\.(mayor|deacon)", "gate_done_bin": None,
+    """gate_done_bin = o gate-done-remote.py (ga-csppynh): o 16 empurra direto ao origin e ele busca no origin, para o espelho, os refs da sessão -remote-mini16- antes de ler."""
+    return {"city": CITY, "identity_pattern": IDENTITY_PATTERN, "nudge_pattern": "gastown\\.(mayor|deacon)", "gate_done_bin": os.path.join(CITY, "scripts", "gate-done-remote.py"),
             "log": os.path.join(MINI_HOME, ".gastown", "logs", "remote-shim-mini16.log")}
 
 
