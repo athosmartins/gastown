@@ -5746,7 +5746,8 @@ gate_clear_assignee_if_holder() {
 # function (ga-c2bk55) purely so the FIFO fix below is unit-testable via
 # GATE_GUARD_LIB_ONLY sourcing, same as this file's other pure decision
 # functions above — the logic itself is a one-line jq sort, unchanged by
-# the extraction.
+# the extraction. ga-96kuvs9: this is no longer the guard's order (that is gate_pick_next_marker below): it
+# picks from a list of ONE, and is the oldest-first fallback when the order cannot be worked out.
 gate_pick_oldest_marker() {
   printf '%s\n' "${1:-[]}" | jq 'sort_by(.created_at) | .[0]' 2>/dev/null
 }
@@ -5764,6 +5765,7 @@ gate_cfg_int() {
 # markers (FIFO by created_at, the same order gate_pick_oldest_marker uses) whose id is not in the excluded list, as a
 # compact JSON array ([] when none is left). Non-zero exit when <markers_json> is not a readable list: "could not read"
 # is a third state, never the same answer as "nothing left" (root-class:error-vs-empty) — the caller stops the sweep.
+# ga-96kuvs9: the sweep takes the gate's order (gate_pick_next_markers below); this one stays as its eligible set and its oldest-first fallback.
 gate_pick_oldest_markers() {
   local _k="${2:-1}"
   case "$_k" in ''|*[!0-9]*) _k=1 ;; esac
@@ -5772,6 +5774,182 @@ gate_pick_oldest_markers() {
     | ($ex | split(" ") | map(select(length > 0))) as $x
     | map(select(type == "object" and ((.id // "") != "") and ((.id as $i | $x | index($i)) == null)))
     | sort_by(.created_at) | .[0:$k]' 2>/dev/null
+}
+
+# ── ga-96kuvs9: the ready queue is taken in the GATE'S order, not oldest first ──────────────────────────────────────────
+# The dispatcher orders what is queued by the rule Athos decided on 06/10 — priority of the SOURCE bead > feature > age, a P0 bug with
+# impacto:dano-ao-vivo first, a P1-P4 marker that waited more than 6 h right after P0 (ga-q8tj7p, ga-emgkvn, ga-i0uiv0). The guard, one
+# stage earlier, took the ready markers FIFO (ga-c2bk55): 09/12, two P0s behind P2s with 20 ready. The ORDER is not written again here: it is
+# work_order_sort (scripts/work-order.sh, the one library every stage orders with) over the source bead's priority, type and labels and the
+# marker's created_at as the age (--age field --overdue-after: the gate's wait ceiling). Only the READ of the source bead is new — the
+# dispatcher's reader is inline in a script that cannot be sourced — and gate-guard-ga-96kuvs9-priority-order.selftest.sh runs both on one
+# queue and fails if the orders differ. An order that cannot be worked out (library, reads, sort) is "cannot tell", never "nothing to take":
+# the ready markers go oldest first, as before this change, and the log says so.
+GATE_ORD_LIB="${GATE_WORK_ORDER_LIB:-$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)/scripts/work-order.sh}"
+
+# gate_overdue_after_seconds — the wait ceiling in seconds: the dispatcher's own knob and rule (GATE_OVERDUE_AFTER_SECONDS, default 21600 =
+# 6 h). 0 switches the tier off ON PURPOSE; unset, empty, a typo or 10+ digits keeps the 6 h — a typo must never read as "off".
+gate_overdue_after_seconds() {
+  case "${GATE_OVERDUE_AFTER_SECONDS-}" in ??????????*) printf '%s\n' 21600; return 0 ;; esac
+  gate_cfg_int "${GATE_OVERDUE_AFTER_SECONDS-}" 21600 0
+}
+
+# _gate_ord_say <log|warn> <text> — log()/warn() exist only below the lib-only cutoff: used when defined, plain stderr when not (a test, or
+# the dispatcher sourcing this file). Always stderr: stdout of the callers below is the JSON they hand back.
+_gate_ord_say() {
+  if type "$1" >/dev/null 2>&1; then "$1" "$2" >&2; else printf '[%s] %s\n' "$1" "$2" >&2; fi
+}
+
+# Which source bead a marker is for: the description line first, then the label (the dispatcher's own src_bead / src_rig, so the guard
+# vets what it will review). The id goes onto a command line and a marker's text is worker-written, so it is VALIDATED here: "--all" is no bead.
+_GATE_ORD_JQ_DEFS='
+  def desc_field($k): ((.description // "") | [scan("(?:^|\n)" + $k + ":[ ]*([^\n]*)")] | (.[0] // []) | (.[0] // "") | gsub("^[ \t\r]+|[ \t\r]+$"; ""));
+  def src_bead: (desc_field("bead_id")) as $d
+    | (if $d != "" then $d else ([(.labels // [])[] | select(type == "string" and startswith("source-bead:")) | sub("^source-bead:"; "")] | (.[0] // "")) end)
+    | if test("^[A-Za-z0-9][A-Za-z0-9._-]*$") then . else "" end;
+  def src_rig: (desc_field("bead_rig")) as $d
+    | if ($d != "" and $d != "unknown") then $d else ([(.labels // [])[] | select(type == "string" and startswith("bead-rig:")) | sub("^bead-rig:"; "")] | (.[0] // "")) end;
+'
+
+# gate_ord_show_store <shim> <ttl> <store> <bead-id>... — stdout: a JSON array of {id, priority, type[, labels]} for the requested ids that came back
+# as records ("labels" only when the record has the key: bd omits it for a bead with none, which work_order_sort reads as "no label"). A non-zero rc
+# and nothing on stdout when the READ failed, came back empty or is not a list of records (shim missing, store down, error object, junk). An id merely
+# absent from a good answer is not an error: bd answers a partial miss with rc 0 and only the ids it found, and the caller tries that bead's next store.
+gate_ord_show_store() {
+  local shim="$1" ttl="$2" store="$3" out want
+  shift 3
+  # vazio → the jq below fails (no input is not a list: -e makes it exit 4); falhou/ilegível → non-zero rc here or there. Never an empty list: "could not read" is not "no beads"
+  out=$(BD_CACHE_TTL="$ttl" bash "$shim" -C "$store" show "$@" --json 2>/dev/null) || return 1
+  want=$(printf '%s\n' "$@" | jq -R . | jq -sc .) || return 1
+  printf '%s' "$out" | jq -ce --argjson want "$want" '
+    if type == "array" then
+      [ .[] | select(type == "object" and (.id | type == "string") and (.id as $i | ($want | index($i)) != null))
+            | {id: .id, priority: (.priority? // null), type: (.issue_type? // null)} + (if has("labels") then {labels: .labels} else {} end) ]
+    else error("not a list of records") end' 2>/dev/null
+}
+
+# gate_ord_read_sources <markers_json> — stdout: ONE JSON object {<source bead id>: {priority, type[, labels]}} with only the beads that were READ. A
+# bead that is not in it is UNREADABLE (no source named, not in any candidate store, store down, junk): never "no priority", never P0 — it goes after
+# every readable class. Asked in ONE batched `show` per store (a live `bd show` costs 1-7 s under load) through the city's read cache
+# (GATE_SRC_SHOW_SCRIPT, GATE_SRC_CLASS_TTL — the dispatcher's knobs, 60 s: a priority edited mid-queue reaches the order in a sweep or two). A
+# bead's stores, in order: its marker's bead_rig, the rig of its id prefix, HQ (the HQ store does not route a wa-* id). Always rc 0; {} when nothing could be read.
+gate_ord_read_sources() {
+  local markers="${1:-[]}" shim ttl rigs plan pending records="{}" pass=0 stores store ids found next nreads=0 nfail=0 unread
+  shim="${GATE_SRC_SHOW_SCRIPT:-${GC_CITY:-}/scripts/bd-list-cached.sh}"
+  ttl="${GATE_SRC_CLASS_TTL:-60}"; case "$ttl" in ''|*[!0-9]*) ttl=60 ;; esac
+  # vazio/falhou (gc down, not JSON) → "null": HQ is the only candidate store, and a rig-native bead then reads as unreadable (counted and said below)
+  rigs=$(gc_json_or_unknown gc --city "$GC_CITY" rig list --json) || rigs=""
+  [ -n "$rigs" ] || rigs="null"
+  # vazio (no marker names a source bead) → []; falhou/ilegível (markers or rigs not JSON) → plan="" → {} and said
+  plan=$(printf '%s' "$markers" | jq -c --argjson rigs "$rigs" --arg city "$GC_CITY" "$_GATE_ORD_JQ_DEFS"'
+    def rig_path($n): if ($n == "" or $rigs == null) then empty else ([$rigs.rigs[]? | select(.name == $n or .prefix == $n) | .path] | (.[0] // empty)) end;
+    def uniq_keep: reduce .[] as $x ([]; if (map(. == $x) | any) then . else . + [$x] end);
+    [ .[] | src_bead as $b | select($b != "") | {bead: $b, rig: src_rig} ]
+    | group_by(.bead)
+    | map( .[0].bead as $b
+         | ([.[].rig | select(. != "")] | (.[0] // "")) as $r
+         | {bead: $b, cands: ([rig_path($r), rig_path($b | split("-")[0]), $city] | uniq_keep)} )' 2>/dev/null) || plan=""
+  if [ -z "$plan" ]; then
+    _gate_ord_say warn "ready-queue order: could not work out which source bead each marker is for — every marker reads as unreadable (ga-96kuvs9)"
+    printf '{}'; return 0
+  fi
+  pending="$plan"
+  while [ "$pass" -lt 3 ]; do
+    stores=$(printf '%s' "$pending" | jq -r --argjson p "$pass" '[.[] | .cands[$p] // empty] | unique | .[]' 2>/dev/null) || stores=""
+    [ -n "$stores" ] || break
+    while IFS= read -r store; do
+      [ -n "$store" ] || continue
+      ids=$(printf '%s' "$pending" | jq -r --argjson p "$pass" --arg s "$store" '.[] | select(.cands[$p] == $s) | .bead' 2>/dev/null) || ids=""
+      [ -n "$ids" ] || continue
+      nreads=$((nreads + 1))
+      # $ids is deliberately unquoted: one validated bead id per word (no spaces, no glob characters)
+      if found=$(gate_ord_show_store "$shim" "$ttl" "$store" $ids); then
+        if next=$(printf '%s' "$records" | jq -c --argjson f "$found" '. + ($f | map({(.id): del(.id)}) | add // {})' 2>/dev/null); then
+          records="$next"
+          if next=$(printf '%s' "$pending" | jq -c --argjson f "$found" '($f | map(.id)) as $got | map(select(.bead as $b | ($got | index($b)) == null))' 2>/dev/null); then pending="$next"; fi
+        else
+          _gate_ord_say warn "ready-queue order: could not merge the records read from $store — those source beads stay unreadable this round (ga-96kuvs9)"
+        fi
+      else
+        nfail=$((nfail + 1))
+      fi
+    done <<EOF
+$stores
+EOF
+    pass=$((pass + 1))
+  done
+  unread=$(printf '%s' "$plan" | jq -r --argjson rec "$records" '[.[] | .bead | select(. as $b | $rec[$b] == null)] | join(",")' 2>/dev/null) || unread="?"
+  [ -z "$unread" ] || _gate_ord_say warn "ready-queue order: source bead UNREADABLE for: $unread — those markers go after every readable class, oldest first, never as P0 ($nreads store read(s), $nfail failed; ga-96kuvs9)"
+  printf '%s' "$records"
+  return 0
+}
+
+# gate_order_markers <markers_json> <sources_json> — stdout: the markers in the gate's order, each one UNCHANGED. <sources_json> is what
+# gate_ord_read_sources printed. rc 0 (and `[]`) for an empty list; rc 2 with NOTHING on stdout when it cannot tell (the library is missing or has a
+# syntax error, an input is not what it should be, work_order_sort fails): the caller keeps the oldest-first order and says so — "cannot tell" is never an empty queue.
+# What work_order_sort is fed per marker: the SOURCE bead's priority, type and labels, and the marker's created_at as its age. A bead that was READ with no
+# usable priority is P2 (bd's own default, as in the dispatcher); one that was NOT read has no priority and no type, which the library places after P4, oldest first.
+gate_order_markers() {
+  local _in="${1:-}" _src="${2:-}" _od _now _proj _sorted
+  # vazio/falhou → work_order_sort stays undefined → rc 2 below. `bash -n` first: a SYNTAX error in a sourced file kills a `set -e` daemon even behind `|| true`.
+  if ! type work_order_sort >/dev/null 2>&1; then
+    if [ -r "$GATE_ORD_LIB" ] && "${BASH:-/bin/bash}" -n "$GATE_ORD_LIB" 2>/dev/null; then
+      # shellcheck source=scripts/work-order.sh
+      { source "$GATE_ORD_LIB" 2>/dev/null; } || true
+    fi
+    type work_order_sort >/dev/null 2>&1 || { _gate_ord_say warn "ready-queue order: work-order.sh is missing, unreadable or broken ($GATE_ORD_LIB) — cannot order by priority (ga-96kuvs9)"; return 2; }
+  fi
+  printf '%s' "$_src" | jq -e 'type == "object"' >/dev/null 2>&1 || { _gate_ord_say warn "ready-queue order: the source-bead records are not a JSON object — cannot order by priority (ga-96kuvs9)"; return 2; }
+  _od=$(gate_overdue_after_seconds)
+  _now="${GATE_MARKER_NOW_OVERRIDE_EPOCH:-}"; case "$_now" in ''|*[!0-9]*) _now=$(date -u +%s) ;; esac
+  # falhou/ilegível (not a list of objects) → rc 2, nothing printed
+  _proj=$(printf '%s\n' "$_in" | jq -ce --argjson rec "$_src" "$_GATE_ORD_JQ_DEFS"'
+      def prio_ok: type == "number" and . >= 0 and . <= 4 and . == floor;
+      if (type != "array") or (all(type == "object") | not) then error("not a list of markers") else . end
+      | map( . as $m | src_bead as $b | ($rec[$b] // null) as $r
+          | {id: $m.id, _wo_age: $m.created_at, _m: $m}
+            + (if $r == null then {}
+               else {priority: ($r.priority | if prio_ok then . else 2 end), issue_type: $r.type} + (if $r | has("labels") then {labels: $r.labels} else {} end) end) )' 2>/dev/null) \
+    || { _gate_ord_say warn "ready-queue order: the markers are not a list of objects — cannot order by priority (ga-96kuvs9)"; return 2; }
+  # work_order_sort keeps its WARN lines on stderr (the only signal of an unreadable field): never `2>/dev/null` here. falhou/vazio → rc 2
+  _sorted=$(printf '%s\n' "$_proj" | work_order_sort --age field --overdue-after "$_od" --now "$_now") || _sorted=""
+  [ -n "$_sorted" ] || { _gate_ord_say warn "ready-queue order: work_order_sort could not order the markers — cannot order by priority (ga-96kuvs9)"; return 2; }
+  # an order must never lose (or invent) a marker: an answer that is not a list of the SAME length as the input is not used — the line the dispatcher's Phase C holds too
+  printf '%s\n' "$_sorted" | jq -ce --argjson n "$(printf '%s\n' "$_in" | jq 'length')" 'if length == $n then map(._m) else error("length changed") end' 2>/dev/null \
+    || { _gate_ord_say warn "ready-queue order: the order came back with a different number of markers — cannot order by priority (ga-96kuvs9)"; return 2; }
+}
+
+# gate_pick_next_markers <markers_json> <k> [<excluded ids, space separated>] — the <k> markers to take next, in the gate's order, as a compact JSON
+# array ([] when none is left). The contract of gate_pick_oldest_markers, which it uses for the eligible set and as its fallback: rc != 0 only when
+# <markers_json> is not a readable list. With at most one eligible marker there is nothing to order and nothing is read.
+gate_pick_next_markers() {
+  local _k="${2:-1}" _all _n _src _ord _head _od _ceil
+  case "$_k" in ''|*[!0-9]*) _k=1 ;; esac
+  _all=$(gate_pick_oldest_markers "${1:-}" 1000000 "${3:-}") || return 1
+  _n=$(printf '%s\n' "$_all" | jq 'length' 2>/dev/null) || return 1
+  if [ "$_n" -gt 1 ]; then
+    if _src=$(gate_ord_read_sources "$_all") && _ord=$(gate_order_markers "$_all" "$_src") && [ -n "$_ord" ]; then
+      _all="$_ord"
+      _head=$(printf '%s\n' "$_all" | jq -r --argjson rec "$_src" "$_GATE_ORD_JQ_DEFS"'[.[0:8][] | src_bead as $b | "\(.id)[\(if $rec[$b] == null then "unreadable" else "P" + (($rec[$b].priority // "?") | tostring) end)]"] | join(" ")' 2>/dev/null) || _head=""
+      _od=$(gate_overdue_after_seconds)
+      if [ "$_od" -gt 0 ]; then _ceil="P1-P4 waiting > ${_od}s right after P0"; else _ceil="wait-ceiling tier OFF: GATE_OVERDUE_AFTER_SECONDS=0"; fi
+      _gate_ord_say log "ready queue of $_n ordered by priority > feature > age, P0 bug with impacto:dano-ao-vivo first, $_ceil: ${_head:-?} (ga-96kuvs9)"
+    else
+      _gate_ord_say warn "ready-queue order: could not order the $_n ready markers by priority — taking them oldest first this round (ga-96kuvs9)"
+    fi
+  fi
+  printf '%s\n' "$_all" | jq -c --argjson k "$_k" '.[0:$k]'
+}
+
+# gate_pick_next_marker <markers_json> — the ONE marker Step 2 claims: the head of the gate's order for a list of several (the single-marker
+# sweep); for the one-marker list the multi-marker driver hands each child it is that marker, with nothing to order and nothing to read. "null"
+# for an empty list, like gate_pick_oldest_marker; rc != 0 when the list is unreadable.
+gate_pick_next_marker() {
+  local _n _w
+  _n=$(printf '%s\n' "${1:-[]}" | jq 'if type == "array" then length else error("not a list") end' 2>/dev/null) || return 1
+  if [ "$_n" -le 1 ]; then gate_pick_oldest_marker "${1:-[]}"; return; fi
+  _w=$(gate_pick_next_markers "$1" 1 "") || return 1
+  printf '%s\n' "$_w" | jq -c '.[0]'
 }
 
 # ── close_gate_verdict / close_open_run_verdicts (ga-9ophv2) ───────────────
@@ -8733,26 +8911,19 @@ fi
 # (race), the remove will report nothing changed and the re-fetch below will
 # confirm the claim is ours or not.
 
-# ga-c2bk55: pick the OLDEST marker (FIFO), not whatever order `bd list`
-# happened to return. Measured live 2026-09-16: a marker created 18:01:59Z
-# (ga-4q5m49) ran ahead of four markers created 16:21-16:38Z, one of which
-# (ps-70jq, P1, a 10-day production outage fix) sat starved 1h23min behind
-# newer submissions with no signal anything was wrong. Without an explicit
-# order, FIFO isn't just unfair — nothing bounds how long an older marker can
-# be passed over, so a steady stream of newer submissions can starve it
-# indefinitely. Markers don't inherit the source bead's priority today
-# (commands/gate-done.md's `bd create` for the marker passes none), so
-# sorting by the marker's own .priority would not actually reflect P0/P1
-# urgency; FIFO is the fix that matches what's really in the data, and it's
-# what the bug report itself confirmed resolves the starvation (a
-# priority+age scheme would need priority propagated at marker-creation time
-# first — separate, larger change, not this lane:small fix).
+# ga-c2bk55 took the OLDEST marker (FIFO), not whatever order `bd list` returned: measured 2026-09-16, ps-70jq (P1, a 10-day production
+# outage fix) sat starved 1h23min behind newer submissions, and nothing bounded how long an older marker could be passed over. Markers carry
+# no priority of their own (commands/gate-done.md's `bd create` passes none), so FIFO was all the data allowed. ga-96kuvs9 replaces it with
+# the gate's own order, read from the SOURCE bead: priority > feature > age, a P0 bug with impacto:dano-ao-vivo first — and the 6 h wait
+# ceiling (GATE_OVERDUE_AFTER_SECONDS) that bounds the starvation FIFO was there for: a P1-P4 marker that waited more than 6 h goes right
+# after P0 (one whose source bead could not be READ has no priority to be ahead of: it waits after every readable class, as in the
+# dispatcher). FIFO is left only as the fallback when the order cannot be worked out (gate_pick_next_markers says so in the log).
 # ga-78zeb8u: Steps 2-8 are ONE marker's journey. They used to run top-level, and every path ends in `exit`, so a
 # sweep took exactly one marker (26 ready at 02:45 on 09/12, ~12-16/h) while Steps 0/0b/0d above cost ~2 min per
 # sweep. They are now a function: the driver at the end of this file calls it once (legacy, in-process) or runs
 # it per marker in a subshell, where `exit` ends only that marker's journey. The body is unchanged, line for line.
 gate_process_one_marker() {
-MARKER=$(gate_pick_oldest_marker "$MARKERS_JSON")
+MARKER=$(gate_pick_next_marker "$MARKERS_JSON")
 MARKER_ID=$(printf '%s\n' "$MARKER" | jq -r '.id')
 
 log "Attempting to claim marker $MARKER_ID ..."
@@ -10813,7 +10984,8 @@ log "=== Guard sweep complete ==="
 # ── Sweep driver (ga-78zeb8u): more than one marker per sweep ─────────────────
 # Measured 09/12 02:40-02:45: a sweep spent ~2 min in Steps 0/0b/0d, took ONLY the oldest ready marker, ran ~3 min of
 # hard checks and left — 26 markers ready, ~12-16 queued per hour. Now one sweep pays that overhead once and then works
-# through the queue, oldest first, in waves of up to GATE_GUARD_PARALLEL markers side by side, until it has taken
+# through the queue in the gate's order (priority of the source bead > feature > age, ga-96kuvs9; gate_pick_next_markers), in waves of
+# up to GATE_GUARD_PARALLEL markers side by side, until it has taken
 # GATE_GUARD_MAX_MARKERS_PER_SWEEP markers or GATE_GUARD_SWEEP_BUDGET_SECONDS have passed (no new wave starts past the
 # budget; a wave in flight finishes). launchd runs one instance of this job at a time, so a longer sweep never overlaps
 # itself.
@@ -10822,7 +10994,8 @@ log "=== Guard sweep complete ==="
 #     again), so two children never contend for one marker.
 #   * Each marker runs in its own subshell: its `exit` ends ITS journey only. A marker that exits non-zero (bad fields,
 #     failed claim) does not stop the others — head-of-line blocking is what the Step 2 comments call out.
-#   * GATE_GUARD_MAX_MARKERS_PER_SWEEP=1 is the old behaviour, in-process and byte for byte (the way back).
+#   * GATE_GUARD_MAX_MARKERS_PER_SWEEP=1 is the old one-marker-per-sweep behaviour, in-process (the way back); the marker it takes is the head
+#     of the gate's order too (ga-96kuvs9), not the oldest.
 # vazio → a lista de prontos voltou vazia: a fila esvaziou, o sweep termina; falhou/ilegível → o sweep PARA sem reclamar mais nada (estado inerte, a próxima varredura lê de novo) e diz isso no log — nunca o mesmo resultado de "fila vazia"
 gate_read_ready_markers() {
   # same read as Step 1 (gate_fetch_ready_markers: open+in_progress only, one retry)
@@ -10881,7 +11054,7 @@ gate_run_sweep() {
       fi
     fi
     _k=$((_max - _done)); [ "$_k" -gt "$_par" ] && _k=$_par
-    if ! _wave=$(gate_pick_oldest_markers "$MARKERS_JSON" "$_k" "$_attempted"); then
+    if ! _wave=$(gate_pick_next_markers "$MARKERS_JSON" "$_k" "$_attempted"); then
       warn "Sweep: could not select the next markers from the list — taking no more this sweep (root-class:error-vs-empty, ga-78zeb8u)."
       break
     fi
@@ -10913,7 +11086,7 @@ gate_run_sweep() {
       GATE_SWEEP_PIDS="$GATE_SWEEP_PIDS $_cpid"
       _ids="$_ids $_id"
       # Serial phase: the next marker of the wave starts only after this one has claimed and validated (the hand-off
-      # file) or ended, so claims go out one at a time in FIFO order; only the slow hard checks overlap. Bounded wait:
+      # file) or ended, so claims go out one at a time in the wave's order; only the slow hard checks overlap. Bounded wait:
       # a journey stuck in its serial phase must not freeze the sweep.
       _w=0
       while [ ! -e "$_ho" ] && kill -0 "$_cpid" 2>/dev/null && [ "$_w" -lt "$_hwait" ]; do
