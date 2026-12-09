@@ -305,6 +305,122 @@ ar_expect_reprova "ask-athos-relay: kill-switch test moved above the start log" 
 awk '/log\("start dry_run=/{print "    fcntl.flock(None, 0)"} {print}' "$AR_SCRIPT" > "$W/ar-lock-first.py"
 ar_expect_reprova "ask-athos-relay: flock moved above the start log" "$W/ar-lock-first.py" "AFTER the lock"
 
+# ga-xows6b7: display-watch (ga-8esv8zx.1), the monitor-drop watch of the mini 64. It was merged on 02/12 and only loaded in launchd around 04/12, with no DPW entry: nothing said it was dormant, and if it
+# dies nothing says that either. Its heartbeat is NOT the plist's .out (empty: only .err is set) and NOT its event log (.gc/logs/display-watch.log grows only when a monitor is lost/returns or a freeze report shows
+# up, so an old log is the NORMAL state of a healthy job). It is the STATE file .gc/display-watch/displays, which display-watch.sh rewrites (tmp + mv, new mtime) on EVERY run that read ioreg, changed or not.
+# `wiring` models the .out and the exporter's log, not this, hence a dedicated function. Besides the string half (entry, DPW_CRITICAL, limit > 2x StartInterval) it RUNS the real script against a fake ioreg
+# and requires (a) the state file the watchdog reads to be written, (b) its mtime to advance on an UNCHANGED reading, (c) NOT to advance when ioreg fails (a watch that cannot see must read stale, not alive).
+# prints "OK ..."/"BAD ..."; rc 1 on BAD. unreadable → BAD; read ok but absent → BAD "not found"; present → compared. Never OK on a blank.
+dw_wiring() {
+  local s="$1" p="$2" dws="$3" lbl="com.gascity.display-watch" rc=0 line="" file="" max="" int="" lre="" hb="" sdtail="" pname="" t="" sd="" ref="" adv=0
+  if [ ! -r "$s" ]; then echo "BAD watchdog script unreadable or missing ($s)"; return 1; fi
+  if [ ! -r "$p" ]; then echo "BAD plist unreadable or missing ($p)"; return 1; fi
+  if [ ! -r "$dws" ]; then echo "BAD display-watch.sh unreadable or missing ($dws)"; return 1; fi
+  # vazio (sem a linha) → line vazia → BAD "no heartbeat entry"; falhou (grep rc != 0) → mesma saída vazia → BAD, nunca OK
+  line="$(grep -E "^$lbl[|][^|]+[|][0-9]+" "$s" 2>/dev/null | head -1)"
+  file="$(printf '%s' "$line" | awk -F'|' '{print $2}')"
+  max="$(printf '%s' "$line" | awk -F'|' '{print $3}' | tr -cd '0-9')"
+  hb="${file##*/}"
+  if [ -n "$line" ]; then echo "OK heartbeat entry present ($line)"; else echo "BAD no heartbeat entry for $lbl in $s"; rc=1; fi
+  lre="$(printf '%s' "$lbl" | sed 's/\./\\./g')"
+  if grep -Eq "^DPW_CRITICAL=\"\\\$\{DPW_CRITICAL:-([^}]* )?${lre}[ }]" "$s" 2>/dev/null; then
+    echo "OK $lbl is in the DPW_CRITICAL default (the heartbeat entry is reachable)"
+  else
+    echo "BAD $lbl is NOT in the DPW_CRITICAL default (a heartbeat entry for it would be dead config)"; rc=1
+  fi
+  # vazio → int vazio → BAD "not found"; falhou (awk rc != 0) → mesma saída vazia → BAD, nunca OK
+  # StartInterval: o <integer> vem na linha da chave ou na seguinte (o plist do display-watch é indentado com tabs: chave e valor em linhas separadas)
+  int="$(awk '/<key>StartInterval<\/key>/{ if ($0 !~ /<integer>/) getline; gsub(/.*<integer>|<\/integer>.*/,""); print; exit }' "$p" 2>/dev/null)"
+  case "$int" in
+    ''|*[!0-9]*) echo "BAD StartInterval not found in $p ([$int]) — cannot prove the threshold"; rc=1 ;;
+    *)
+      case "$max" in
+        ''|*[!0-9]*) echo "BAD heartbeat threshold is not a number ([$max])"; rc=1 ;;
+        *)
+          if [ "$max" -gt $(( int * 2 )) ] && [ "$max" -le 3000 ]; then
+            echo "OK threshold ${max}s is > 2x StartInterval (${int}s) and <= 3000 s"
+          else
+            echo "BAD threshold ${max}s is not in (2x StartInterval ${int}s, 3000 s]"; rc=1
+          fi ;;
+      esac ;;
+  esac
+  # static: the state dir and file name display-watch.sh DEFAULTS to must be where the heartbeat entry points. vazio (linha não achada) → BAD; falhou (sed rc != 0) → vazio → BAD, nunca OK
+  sdtail="$(sed -n 's|^STATE_DIR="${DISPLAY_WATCH_STATE_DIR:-$CITY\(/[^}]*\)}"$|\1|p' "$dws" 2>/dev/null | head -1)"
+  pname="$(sed -n 's|^[[:space:]]*PREV_F="$STATE_DIR/\([^"]*\)"$|\1|p' "$dws" 2>/dev/null | head -1)"
+  if [ -z "$sdtail" ] || [ -z "$pname" ]; then
+    echo "BAD display-watch.sh state dir / state file default not found (dir=[$sdtail] file=[$pname]) — cannot prove which file it rewrites"; rc=1
+  elif [ -n "$file" ] && [ "$file" != "${file%"$sdtail/$pname"}" ]; then
+    echo "OK heartbeat file ($sdtail/$pname) is the state file display-watch.sh defaults to and rewrites each run (not the event log)"
+  else
+    echo "BAD heartbeat file ([$file]) is not the state file display-watch.sh rewrites ($sdtail/$pname) — the event log .gc/logs/display-watch.log only grows on an event, so a healthy job would read as WEDGED"; rc=1
+  fi
+  # behavioural: RUN the script against a fake ioreg. Needs the heartbeat name (the entry may be gone: BAD already said so).
+  if [ -z "$hb" ]; then echo "BAD no heartbeat file name to look for after a run"; return 1; fi
+  t="$(mktemp -d "$W/dw-run.XXXXXX")" || { echo "BAD no scratch dir for the run"; return 1; }
+  sd="$t/state"; mkdir -p "$t/diag/Retired" "$sd"
+  ref="$t/ref"; touch -t 202601020000 "$ref"
+  printf '%s' '"ProductName"="DELL U3818DW"' > "$t/ioreg.out"
+  _dwrun() { DISPLAY_WATCH_STATE_DIR="$sd" DISPLAY_WATCH_LOG="$t/w.log" DIAG_DIR="$t/diag" IOREG_CMD="$1" DISPLAY_WATCH_NOW=t bash "$dws" >/dev/null 2>&1; }
+  _dwrun "cat '$t/ioreg.out'"
+  if [ ! -f "$sd/$hb" ]; then
+    echo "BAD a run of display-watch.sh did not write $hb in its state dir — the watchdog would read a file the script never touches"; rc=1
+  else
+    # vazio (find sem saída) → "não avançou"; falhou (find rc != 0) → também vazio: por isso o teste do "avançou" vem primeiro e só ele libera o do "não avançou" (find que não funciona não prova nada)
+    touch -t 202601010000 "$sd/$hb"; _dwrun "cat '$t/ioreg.out'"
+    if [ -n "$(find "$sd/$hb" -newer "$ref" 2>/dev/null)" ]; then
+      adv=1; echo "OK $hb mtime advances on a run whose reading did NOT change (the heartbeat moves every good run, not only on an event)"
+    else
+      echo "BAD $hb mtime did not advance on an UNCHANGED reading — a healthy watch would read as WEDGED (kickstart -k every sweep)"; rc=1
+    fi
+    if [ "$adv" = "1" ]; then
+      touch -t 202601010000 "$sd/$hb"; _dwrun "false"
+      if [ -z "$(find "$sd/$hb" -newer "$ref" 2>/dev/null)" ]; then
+        echo "OK $hb mtime does NOT advance when ioreg fails (a watch that cannot see reads stale: the alarm is wanted)"
+      else
+        echo "BAD $hb mtime advanced on a FAILED ioreg read — a watch that cannot see would still look alive"; rc=1
+      fi
+    fi
+  fi
+  return $rc
+}
+echo "== display-watch: in the DPW default, its heartbeat is the state file the script rewrites every run =="
+DW_LBL="com.gascity.display-watch"
+DW_PLIST="${DISPLAY_WATCH_PLIST_PATH:-$HERE/$DW_LBL.plist}"
+DW_SCRIPT="${DISPLAY_WATCH_SCRIPT_PATH:-$HERE/display-watch.sh}"
+if o="$(dw_wiring "$DPW" "$DW_PLIST" "$DW_SCRIPT" 2>&1)"; then ok "display-watch: real default wiring proven"; else nope "display-watch: real default wiring NOT proven"; fi
+printf '%s\n' "$o" | sed 's/^/        | /'
+dw_expect_reprova() {  # <name> <watchdog-script> <plist> <display-watch.sh> <needle>
+  local o2
+  o2="$(dw_wiring "$2" "$3" "$4" 2>&1)"
+  if [ $? -eq 0 ]; then nope "$1 — passed (rc 0); a broken wiring must reprove"; return; fi
+  if ! printf '%s\n' "$o2" | grep -q "$5"; then nope "$1 — reproved, but not for the expected reason ($5): $(printf '%s' "$o2" | grep '^BAD' | head -2 | tr '\n' ' ')"; return; fi
+  ok "$1 → rc != 0 ($5)"
+}
+# Each mutation edits a COPY and must reprove FOR ITS OWN REASON (the needle). A sed/awk that matches nothing leaves the copy intact, the wiring passes, and the case fails as "passed (rc 0)".
+dw_expect_reprova "display-watch: plist missing" "$DPW" "$W/nonexistent-dw.plist" "$DW_SCRIPT" "plist unreadable or missing"
+dw_expect_reprova "display-watch: watchdog script missing" "$W/nonexistent-dw-dpw.sh" "$DW_PLIST" "$DW_SCRIPT" "watchdog script unreadable or missing"
+dw_expect_reprova "display-watch: display-watch.sh missing" "$DPW" "$DW_PLIST" "$W/nonexistent-dw.sh" "display-watch.sh unreadable or missing"
+: > "$W/dw-empty.plist"
+dw_expect_reprova "display-watch: plist empty (read ok, key absent)" "$DPW" "$W/dw-empty.plist" "$DW_SCRIPT" "StartInterval not found"
+grep -v "^$DW_LBL|" "$DPW" > "$W/dw-no-entry.sh"
+dw_expect_reprova "display-watch: heartbeat entry removed" "$W/dw-no-entry.sh" "$DW_PLIST" "$DW_SCRIPT" "no heartbeat entry"
+sed "/^$DW_LBL|/s#/\.gc/display-watch/displays#/.gc/logs/display-watch.log#" "$DPW" > "$W/dw-log-file.sh"
+dw_expect_reprova "display-watch: heartbeat on the event log (.log), not the state file" "$W/dw-log-file.sh" "$DW_PLIST" "$DW_SCRIPT" "not the state file"
+sed "/^$DW_LBL|/s/|360/|200/" "$DPW" > "$W/dw-low.sh"
+dw_expect_reprova "display-watch: threshold 200 s (< 2x StartInterval 120)" "$W/dw-low.sh" "$DW_PLIST" "$DW_SCRIPT" "threshold"
+sed "/^$DW_LBL|/s/|360/|3600/" "$DPW" > "$W/dw-high.sh"
+dw_expect_reprova "display-watch: threshold 3600 s (> 3000 s)" "$W/dw-high.sh" "$DW_PLIST" "$DW_SCRIPT" "threshold"
+sed '/^DPW_CRITICAL=/s/ com\.gascity\.display-watch\([ }]\)/\1/' "$DPW" > "$W/dw-no-critical.sh"
+dw_expect_reprova "display-watch: label removed from DPW_CRITICAL" "$W/dw-no-critical.sh" "$DW_PLIST" "$DW_SCRIPT" "NOT in the DPW_CRITICAL"
+# mutations of display-watch.sh itself: the heartbeat has to be what the script really does
+sed 's|^\([[:space:]]*PREV_F="$STATE_DIR/displays\)"$|\1.cur"|' "$DW_SCRIPT" > "$W/dw-other-name.sh"
+dw_expect_reprova "display-watch: script writes its state to another file name" "$DPW" "$DW_PLIST" "$W/dw-other-name.sh" "did not write"
+# only the SECOND put (the one that runs when the stored state was readable and non-empty) is turned into "write on change only": an unchanged monitor would no longer touch the file
+awk '/put "\$PREV_F" "\$CUR"/ {n++; if (n==2) sub(/put /, "[ \"$PREV\" != \"$CUR\" ] \\&\\& put ")} {print}' "$DW_SCRIPT" > "$W/dw-write-on-change.sh"
+dw_expect_reprova "display-watch: script writes the state only on a change" "$DPW" "$DW_PLIST" "$W/dw-write-on-change.sh" "UNCHANGED reading"
+sed 's|log "monitores: nao-sei (ioreg saiu $RC)"|& ; touch "$STATE_DIR/displays"|' "$DW_SCRIPT" > "$W/dw-touch-on-fail.sh"
+dw_expect_reprova "display-watch: a failed ioreg read still touches the state" "$DPW" "$DW_PLIST" "$W/dw-touch-on-fail.sh" "FAILED ioreg read"
+
 echo
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

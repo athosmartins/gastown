@@ -98,7 +98,7 @@ _deliberately_disabled() {
 # system sleep, NOT to a hung daemon); 0 = legacy behaviour (flag regardless).
 DPW_WAKE_GRACE="${DPW_WAKE_GRACE:-1}"
 
-DPW_CRITICAL="${DPW_CRITICAL:-com.gascity.pilot com.gascity.context-check-dispatcher com.gascity.quality-gate-dispatcher com.gascity.auto-refino-dispatcher com.gascity.refino-gate-dispatcher com.gascity.story-delivery com.gascity.supervisor com.gascity.supervisor-config-guard com.gascity.inflight-reclaim-guard com.gascity.gate-recovery-watchdog com.gascity.dolt-hang-watchdog com.gascity.production-stall-watchdog com.gascity.crew-hang-detector com.gascity.lifecycle-coherence-janitor com.gascity.crew-autopin-guard com.gascity.lifecycle-correctness-auditor com.gascity.throughput-stall-watchdog com.gascity.gate-throughput-stall-watchdog com.gascity.git-lock-hygiene com.gascity.crew-liveness-probe com.gascity.agent-stuck-escalation com.gascity.quorum-convergence-watchdog com.gascity.approved-state-reconciler com.gascity.auto-rehome-janitor com.gascity.sling-task-janitor com.gascity.gate-marker-rehome-janitor com.gascity.silent-ignorance-watch com.gascity.child-priority-janitor com.gascity.hetzner-occupancy-watch com.gascity.jsonl-hourly-offsite-age com.gascity.jsonl-export com.gascity.jsonl-hourly-offsite com.gascity.node-ghost-release com.gascity.ask-athos-relay}"
+DPW_CRITICAL="${DPW_CRITICAL:-com.gascity.pilot com.gascity.context-check-dispatcher com.gascity.quality-gate-dispatcher com.gascity.auto-refino-dispatcher com.gascity.refino-gate-dispatcher com.gascity.story-delivery com.gascity.supervisor com.gascity.supervisor-config-guard com.gascity.inflight-reclaim-guard com.gascity.gate-recovery-watchdog com.gascity.dolt-hang-watchdog com.gascity.production-stall-watchdog com.gascity.crew-hang-detector com.gascity.lifecycle-coherence-janitor com.gascity.crew-autopin-guard com.gascity.lifecycle-correctness-auditor com.gascity.throughput-stall-watchdog com.gascity.gate-throughput-stall-watchdog com.gascity.git-lock-hygiene com.gascity.crew-liveness-probe com.gascity.agent-stuck-escalation com.gascity.quorum-convergence-watchdog com.gascity.approved-state-reconciler com.gascity.auto-rehome-janitor com.gascity.sling-task-janitor com.gascity.gate-marker-rehome-janitor com.gascity.silent-ignorance-watch com.gascity.child-priority-janitor com.gascity.hetzner-occupancy-watch com.gascity.jsonl-hourly-offsite-age com.gascity.jsonl-export com.gascity.jsonl-hourly-offsite com.gascity.node-ghost-release com.gascity.ask-athos-relay com.gascity.display-watch}"
 
 HQ="${DPW_HQ:-/Users/athos/gt/.gascity-gastown-hq}"
 
@@ -165,7 +165,16 @@ com.gascity.jsonl-hourly-offsite-age|$HQ/.gc/logs/jsonl-hourly-offsite-age.out|1
 com.gascity.jsonl-export|$HQ/.gc/logs/jsonl-export.log|2700
 com.gascity.jsonl-hourly-offsite|$HQ/.gc/logs/jsonl-hourly-offsite-launchd.out|5400
 com.gascity.node-ghost-release|$HQ/.gc/logs/node-ghost-release.out|900
-com.gascity.ask-athos-relay|$HQ/.gc/logs/ask-athos-relay.out|540}"
+com.gascity.ask-athos-relay|$HQ/.gc/logs/ask-athos-relay.out|540
+com.gascity.display-watch|$HQ/.gc/display-watch/displays|360}"
+#
+# ga-xows6b7 — display-watch (ga-8esv8zx.1): a vigia do monitor do mini 64 (perde/volta + travamento do WindowServer) é o ÚNICO instrumento que vai correlacionar a próxima queda de tela; antes desta linha nada alarmava se ela morresse
+# (mergeada em 02/12, só carregada no launchd em ~04/12, sem que nada dissesse que estava dormente). 360 s = 3 ciclos do StartInterval de 120 s (> 2x = 240, sob o teto de 3000 s).
+# O heartbeat NÃO é o log (.gc/logs/display-watch.log): ele só cresce em EVENTO (monitor perdeu/voltou, trava), então um log velho é o estado NORMAL de um job saudável e daria WEDGE + kickstart -k a cada sweep.
+# É o arquivo de estado .gc/display-watch/displays, que display-watch.sh reescreve (put = tmp + mv, mtime novo) em TODA rodada com leitura boa do ioreg, mudando ou não o monitor. Então displays parado por 3 ciclos =
+# o launchd não disparou (DAS "pended nondemand spawn"), OU o ioreg falha de forma persistente (a leitura que falha NÃO grava o estado, de propósito), OU um lock morto cega a vigia (mkdir lock; é retomado depois de 10 min, e um lock
+# VIVO dura ~0,3 s, nunca chega perto de 360 s) — nos três a vigia está cega, e é isso que o alarme diz. Arquivo ausente = sem veredito (`_log_age`), como nos outros. O rótulo também está no DPW_CRITICAL (acima): sem isso esta linha seria código morto.
+# A metade que lê o plist e RODA o script (limite > 2x o StartInterval; o arquivo é o que display-watch.sh grava a cada rodada) mora em daemon-presence-watchdog.selftest.sh; a cadeia até o kickstart é o cenário 22h daqui.
 #
 # ga-77f9q9h — ask-athos-relay (ga-ij162cl, camadas 2 e 3): a varredura que leva ao Mayor a pergunta que um worker de pool tem para o Athos. 540 s = 3 ciclos do StartInterval de 180 s
 # (> 2x = 360 s, sob o teto de 3000 s). Heartbeat = o .out do plist (StandardOutPath): ask-athos-relay.py main() imprime `start` ANTES do kill-switch e do lock (só um argumento inválido sai antes), então
@@ -1838,6 +1847,51 @@ GCSTUB20
   [ -z "$(_exit_streak com.gascity.pilot)" ] && ok "default DPW_EXIT_STREAK leaves other labels on the default 2" || bad "default DPW_EXIT_STREAK touches another label"
   DPW_CRITICAL="$_ex_sv_crit"; DPW_HEARTBEAT="$_ex_sv_hb"; DPW_TEST_LOADED="$ALL"; DPW_TEST_EXIT=""
   unset -f _ex_fresh; unset _ex_sv_streak _ex_sv_crit _ex_sv_hb _e _ex_rc _bad
+
+  echo "Scenario 22h (ga-xows6b7): real default covers display-watch (heartbeat entry on its state file + DPW_CRITICAL + 3-cycle limit), a STALE state file is a WEDGE, and an unloaded job is flagged"
+  # Mesma classe da 22f. A metade que LÊ o plist e RODA display-watch.sh (limite > 2x o StartInterval 120; o arquivo do heartbeat é o que o script reescreve a cada rodada) mora em
+  # daemon-presence-watchdog.selftest.sh. Aqui: a entrada REAL (rótulo e limite lidos do default, só o caminho trocado pelo do mktemp) tem de produzir WEDGE + kickstart com o
+  # estado velho, nada com o estado novo, e o job descarregado tem de ser acusado e religado — o aceite do bead, não só a linha de configuração.
+  _dw_lbl="com.gascity.display-watch"
+  # vazio (sem entrada) → _dw_line/_dw_path/_dw_max vazios → os ramos "MISSING"/"is []"/"not numeric" abaixo reprovam; falhou (awk rc != 0) → mesma saída vazia → reprova, nunca passa
+  _dw_line="$(printf '%s\n' "$_REAL_DEFAULT_HEARTBEAT" | awk -F'|' -v l="$_dw_lbl" '$1==l{print; exit}')"
+  _dw_path="$(printf '%s' "$_dw_line" | awk -F'|' '{print $2}')"
+  _dw_max="$(printf '%s' "$_dw_line" | awk -F'|' '{print $3}')"
+  if [ -n "$_dw_line" ]; then ok "DPW_HEARTBEAT default covers $_dw_lbl ($_dw_line)"; else bad "DPW_HEARTBEAT default MISSING an entry for $_dw_lbl"; fi
+  # o arquivo é o de ESTADO (reescrito a cada rodada boa), nunca o log de eventos (só cresce quando algo acontece: um log velho é o normal e daria WEDGE num job saudável)
+  case "$_dw_path" in
+    */.gc/display-watch/displays) ok "$_dw_lbl heartbeat file is .gc/display-watch/displays (the state file display-watch.sh rewrites every good run)" ;;
+    *) bad "$_dw_lbl heartbeat file is [$_dw_path], expected .../.gc/display-watch/displays (NOT the event log display-watch.log)" ;;
+  esac
+  case "$_dw_max" in ''|*[!0-9]*) bad "$_dw_lbl heartbeat threshold is not numeric ([$_dw_max])" ;; *) ok "$_dw_lbl heartbeat threshold is numeric ($_dw_max s)" ;; esac
+  case " $_REAL_DEFAULT_CRITICAL " in
+    *" $_dw_lbl "*) ok "$_dw_lbl is also in DPW_CRITICAL (heartbeat entry is reachable)" ;;
+    *) bad "$_dw_lbl has a heartbeat entry but is NOT in DPW_CRITICAL (dead config)" ;;
+  esac
+  if [ "${_dw_max:-0}" -gt 240 ] 2>/dev/null && [ "${_dw_max:-0}" -le 3000 ] 2>/dev/null; then ok "$_dw_lbl threshold ${_dw_max}s is > 2x the 120 s cycle and <= 3000 s"; else bad "$_dw_lbl threshold [${_dw_max}] is not a number in (240, 3000] s"; fi
+  # fim da cadeia: o sweep com ESTA entrada. Sem entrada ou limite ilegível não há o que simular: pula, e os "bad" acima já reprovaram a suite.
+  if [ -n "$_dw_line" ] && [ -n "$_dw_max" ]; then
+    _dw_sv_crit="$DPW_CRITICAL"; _dw_sv_hb="$DPW_HEARTBEAT"; _dw_sv_reload="$DPW_RELOAD"
+    _dw_hb="$TMP/display-watch-displays"
+    sed "s|<string>com.gascity.beta</string>|<string>$_dw_lbl</string>|" "$LAUNCH_DIR/com.gascity.beta.plist" > "$LAUNCH_DIR/$_dw_lbl.plist"
+    DPW_CRITICAL="$_dw_lbl"; DPW_TEST_LOADED="$_dw_lbl"; DPW_TEST_EXIT=""; DPW_TEST_AVAIL_AGE=99999; DPW_RELOAD=1
+    DPW_HEARTBEAT="$_dw_lbl|$_dw_hb|$_dw_max"
+    : > "$STATE"; rm -rf "${STATE}.fail-counts"; : > "$DPW_TEST_KICKSTARTS"
+    touch -t "$(date -v-1H +%Y%m%d%H%M 2>/dev/null || echo 202601010000)" "$_dw_hb"   # estado parado há ~1 h (> 360 s)
+    run_sweep >/dev/null 2>&1 && bad "$_dw_lbl with a stale state file should alert (return 1)" || ok "$_dw_lbl with a stale state file → WEDGE alert (return 1)"
+    grep -q "$_dw_lbl" "$DPW_TEST_KICKSTARTS" && ok "$_dw_lbl wedged → kickstarted" || bad "$_dw_lbl wedged but NOT kickstarted"
+    : > "$STATE"; rm -rf "${STATE}.fail-counts"; : > "$DPW_TEST_KICKSTARTS"; touch "$_dw_hb"   # estado novo
+    run_sweep >/dev/null 2>&1 && ok "$_dw_lbl with a fresh state file → no wedge (return 0)" || bad "$_dw_lbl with a fresh state file falsely wedged"
+    [ ! -s "$DPW_TEST_KICKSTARTS" ] && ok "$_dw_lbl fresh state file → no kickstart" || bad "$_dw_lbl kickstarted despite a fresh state file"
+    # job descarregado (bootout) com o plist ainda no disco: acusa (alert) e religa (bootstrap)
+    : > "$STATE"; rm -rf "${STATE}.fail-counts"; : > "$DPW_TEST_KICKSTARTS"; : > "$DPW_TEST_BOOTSTRAPS"; DPW_TEST_LOADED=""
+    run_sweep >/dev/null 2>&1 && bad "$_dw_lbl unloaded should alert (return 1)" || ok "$_dw_lbl unloaded (bootout) → alert (return 1)"
+    grep -q "$_dw_lbl" "$DPW_TEST_BOOTSTRAPS" && ok "$_dw_lbl unloaded → reloaded (bootstrap)" || bad "$_dw_lbl unloaded but NOT reloaded"
+    DPW_CRITICAL="$_dw_sv_crit"; DPW_HEARTBEAT="$_dw_sv_hb"; DPW_RELOAD="$_dw_sv_reload"; DPW_TEST_LOADED="$ALL"; unset DPW_TEST_AVAIL_AGE
+    : > "$DPW_TEST_BOOTSTRAPS"
+    unset _dw_sv_crit _dw_sv_hb _dw_sv_reload _dw_hb
+  fi
+  unset _dw_lbl _dw_line _dw_path _dw_max
 
   echo "Scenario 23 (ga-g92h): _exit_class distinguishes OOM-killed (137) from a real failure"
   # Provenance checks off (matches the imp17 block's own convention above) --

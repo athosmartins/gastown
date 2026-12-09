@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- ga-8esv8zx.1: vigia do monitor do mini 64 (perde/volta + travamento do WindowServer). Só detecção. 1 run ~0,3 s; a cada 30 s. -->
+<!-- ga-8esv8zx.1: vigia do monitor do mini 64 (perde/volta + travamento do WindowServer). Só detecção. 1 run ~0,3 s; a cada 120 s (StartInterval). -->
 <plist version="1.0">
 <dict>
 	<key>Label</key>
