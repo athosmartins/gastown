@@ -9,16 +9,19 @@ O QUE ATUALIZA  a lista é o MANIFEST deste arquivo (ou NU_MANIFEST, um json). F
   drenada). Fórmula não instalada é `absent`; fórmula com `brew pin` é `pinned` (o `beads` está pinado de propósito).
 COMO DECIDE  o orquestrador roda um worker (este mesmo arquivo, `--worker`; as fatias seguintes o mandam também por ssh) que, por fórmula: versão antes → candidata (igual = `current`; igual à que já reprovou = `held`) → fumaça ANTES → `brew upgrade` → versão depois →
   fumaça DEPOIS. Fumaça = comandos simples que provam que a ferramenta serve (gh auth status, bw status, python importando ssl/sqlite3...); cada passo dá ok / fail / unknown (OSError e rc≠0 = fail; estouro de prazo = unknown). VOLTA ATRÁS só quando a fumaça DEPOIS falha
-  e a de ANTES não tinha falhado: se já falhava antes o defeito não é da atualização (`broken_before`, nada é desfeito). A volta é VERIFICADA (versão == a de antes E fumaça de novo); não bateu = `rollback_failed`, o estado mais grave. Brew: `brew unlink` + o keg
+  e a de ANTES não tinha falhado (ou quando o comando falhou, a versão mudou e a fumaça não deu para julgar: ferramenta pela metade): se já falhava antes o defeito não é da atualização (`broken_before`, nada é desfeito). A volta é VERIFICADA (versão == a de antes E fumaça
+  de novo; fumaça sem resposta depois da volta fica gravada como «não conferida»); não bateu = `rollback_failed`, o estado mais grave. Só vira `updated` o que reúne as QUATRO provas: comando rc 0, versão depois LIDA e diferente, fumaça depois ok. Versão depois ilegível, ou rc 0 sem a
+  versão ligada mudar, nunca vira bom: `kept_unknown` (comando ok, fumaça ok, versão ilegível) ou `update_failed`. `decide()` é a tabela, varrida por todas as combinações no teste. Brew: `brew unlink` + o keg
   novo vai para <Cellar>/.nu-quarantine + `brew link --overwrite` (o `brew link` liga o keg MAIS NOVO, por isso o novo sai do caminho; HOMEBREW_NO_INSTALL_CLEANUP=1 mantém o antigo). A versão reprovada vai para `holds` (state.json): a noite seguinte NÃO a reinstala
   (`held`) até sair uma versão diferente.
-ESTADOS (por fórmula)  updated · current · held · absent · pinned · would_update (--dry-run) · kept_unknown (atualizou, a fumaça DEPOIS não deu para julgar: fica, e aparece com «?») · broken_before · update_failed (o comando de atualizar falhou e a ferramenta segue boa) ·
-  rolled_back · rollback_failed · deadline (passou das 04:30: não começa item novo, o rebuild do engine é 04:45) · error (defeito do job nesse item: nunca vira ok). Por máquina: ok · skipped_disk (< NU_MIN_FREE_GB livres) · outside_window · incomplete (o worker morreu
-  no meio: sem a linha final) · error. Três estados em toda leitura: não consegui saber nunca vira «ok» nem «falhou» sem dizer qual.
-SAÍDA  stdout (uma linha por ferramenta que mudou ou falhou + a linha da manhã), .gc/logs/nightly-update.jsonl (uma linha por ferramenta e uma de resumo), .gc/nightly-update/morning-line.txt e state.json (holds). Rodada cega (manifest recusado, defeito do job) = rc 1 e a mensagem no stderr.
+ESTADOS (por fórmula)  updated · current (já era a mais nova) · held · absent · pinned · would_update (--dry-run) · kept_unknown (ficou, sem prova inteira: fumaça DEPOIS sem resposta, versão depois ilegível, ou o comando saiu com erro mas a versão mudou e a fumaça passa; aparece com «?») · broken_before · update_failed (o comando falhou,
+  ou saiu 0 sem a versão mudar, ou a versão depois é ilegível; a ferramenta serve, mas a atualização não está provada: conta como falha) ·
+  rolled_back · rollback_failed · deadline (passou das 04:30: não começa item novo, o rebuild do engine é 04:45; a linha da manhã lista quem ficou sem rodar) · error (defeito do job nesse item: nunca vira ok). Por máquina: ok · skipped_disk (< NU_MIN_FREE_GB livres) · outside_window ·
+  deadline (NENHUMA ferramenta rodou: já passava das 04:30 no 1º item) · incomplete (o worker morreu ou estourou o prazo da máquina no meio: sem a linha final; o item em curso fica dito) · error. Três estados em toda leitura: não consegui saber nunca vira «ok» nem «falhou» sem dizer qual.
+SAÍDA  stdout (uma linha por ferramenta que mudou ou falhou + a linha da manhã), .gc/logs/nightly-update.jsonl (uma linha por ferramenta e uma de resumo), .gc/nightly-update/morning-line.txt e state.json (holds). Rodada cega (manifest recusado ou sem lista `brew`, relógio ou horário ilegível, defeito do job) = rc 1 e a mensagem no stderr.
 SEGURANÇA  o worker se recusa fora de 00:00-06:00 do relógio DA MÁQUINA (só o --force-window do operador passa). --dry-run não instala nada, não grava log, estado nem resumo; mexe só no índice do `brew update` e no arquivo de lock.
 FATIAS SEGUINTES (ga-3gh8dx7.1): alarme por bead P1/P0 e notify · Claude Code na mesma versão · MCP e browsers do Playwright · mini16 e MBP por ssh (com presença), --report, plist e runbook. A implementação completa e testada está em origin/wip/ga-3gh8dx7.1-completo.
-Env: GC_CITY_PATH · NU_OUT (estado) · NU_MANIFEST · NU_MIN_FREE_GB (10) · NU_LAST_START (04:30) · NU_MACHINE_TIMEOUT_S (5400) · de teste: NU_NOW ("AAAA-MM-DD HH:MM").
+Env: GC_CITY_PATH · NU_OUT (estado) · NU_MANIFEST · NU_MIN_FREE_GB (10) · NU_LAST_START (04:30) · NU_MACHINE_TIMEOUT_S (5400) · NU_SMOKE_TIMEOUT_S (90) · de teste: NU_NOW ("AAAA-MM-DD HH:MM").
 CÓDIGOS  0 rodou (ferramenta que voltou atrás NÃO muda o código) · 1 rodada cega · 2 uso.
 """
 from __future__ import annotations
@@ -45,6 +48,7 @@ MARK, KEY_RE, VER_RE = "@@NU@@ ", re.compile(r"sk-ant-[A-Za-z0-9_-]+"), re.compi
 NEVER = frozenset({"beads", "bd", "dolt", "gascity", "gc", "gastown", "tmux"})  # camada 2 (vigia semanal) e tmux (só com cidade drenada)
 FAIL_STATUS = ("rolled_back", "rollback_failed", "update_failed")  # o que o resumo conta como falha
 WINDOW = (0, 6)  # hora local da máquina: [0, 6)
+SMOKE_TIMEOUT_S = int(os.environ.get("NU_SMOKE_TIMEOUT_S", "90"))  # por passo de fumaça; estouro = unknown
 BREW_ENV = {"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1", "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_ENV_HINTS": "1"}
 
 SMOKE_PY = "import ssl, sqlite3, json, urllib.request"
@@ -90,6 +94,39 @@ class R:
         return (self.out + "\n" + self.err).strip()
 
 
+def descendants(pid: int) -> list:
+    """pids de todos os descendentes de `pid` (`ps` lê a tabela inteira): quem se desligou do grupo (setsid) ainda aparece pelo pai. `ps` que falha = lista vazia."""
+    try:
+        t = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    kids: dict = {}
+    for ln in t.splitlines():
+        f = ln.split()
+        if len(f) == 2 and f[0].isdigit() and f[1].isdigit():
+            kids.setdefault(int(f[1]), []).append(int(f[0]))
+    out, todo = [], [pid]
+    while todo:
+        for k in kids.get(todo.pop(), []):
+            out.append(k)
+            todo.append(k)
+    return out
+
+
+def kill_tree(pid: int) -> None:
+    """SIGKILL no filho, em todos os descendentes (lidos ANTES de matar o pai: depois eles viram órfãos do launchd) e no grupo dele."""
+    victims = descendants(pid)
+    for v in victims + [pid]:
+        try:
+            os.kill(v, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
 def sh(argv: list, timeout: int = 120, data: bytes = None, cwd: str = None, env: dict = None) -> R:
     try:
         p = subprocess.Popen(argv, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -99,11 +136,14 @@ def sh(argv: list, timeout: int = 120, data: bytes = None, cwd: str = None, env:
     try:
         o, e = p.communicate(data, timeout=timeout)
     except subprocess.TimeoutExpired:
+        kill_tree(p.pid)
         try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        o, e = p.communicate()
+            o, e = p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:  # um descendente escapou da árvore e segura o cano: não espero por ele (o estouro de prazo já é o resultado)
+            o, e = b"", b""
+            for f in (p.stdout, p.stderr):
+                if f:
+                    f.close()
         return R(None, o.decode("utf-8", "replace"), e.decode("utf-8", "replace"), "timeout")
     return R(p.returncode, o.decode("utf-8", "replace"), e.decode("utf-8", "replace"))
 
@@ -130,8 +170,13 @@ def load_manifest(path: str = "") -> dict:
         man = DEFAULT_MANIFEST
     if not isinstance(man, dict):
         raise ValueError("manifest não é um objeto")
-    for it in man.get("brew") or []:
-        base = str(it.get("name", "")).split("@")[0].lower()
+    brews = man.get("brew")
+    if not isinstance(brews, list) or not brews:
+        raise ValueError("manifest sem lista `brew` (chave errada, vazia ou torta): não é «nada a fazer», é manifest errado")
+    for it in brews:
+        if not isinstance(it, dict):
+            raise ValueError(f"item de brew recusado: {it!r} (não é um objeto)")
+        base = str(it.get("name", "")).split("/")[-1].split("@")[0].lower()  # `homebrew/core/tmux@3` → `tmux`
         if not isinstance(it.get("smoke"), list) or not it.get("name") or base in NEVER:
             raise ValueError(f"item de brew recusado: {it.get('name')!r} (sem smoke, sem nome ou em NEVER)")
     return man
@@ -224,7 +269,7 @@ class BrewTool(Tool):
         return r.rc == 0, tail(r.text)
 
     def smoke(self) -> tuple:
-        return judge([run_step(s, timeout=90) for s in self.smoke_steps])
+        return judge([run_step(s, timeout=SMOKE_TIMEOUT_S) for s in self.smoke_steps])
 
     def rollback(self, before: str, after: str) -> str:
         cellar = self.ctx.get("cellar")
@@ -246,8 +291,29 @@ class BrewTool(Tool):
 
 
 # ---------------------------------------------------------------- um item: antes → atualiza → depois → decide
+def decide(ok: bool, before: str, after: str, cand: str, sb: str, sa: str) -> tuple:
+    """(ação, motivo) depois de um `upgrade`. ok = o comando saiu 0 · after "" = versão depois ILEGÍVEL · cand "?" = a candidata só se descobre instalando · sb/sa = fumaça antes/depois (ok·fail·unknown).
+    ação ∈ updated · current · update_failed · kept_unknown · broken_before · rollback. Só `updated` reúne as quatro provas (comando 0, versão lida E diferente, fumaça depois ok); tabela completa varrida no teste."""
+    changed = bool(after) and after != before
+    if sa == "fail":  # fumaça quebrada: a versão ter mudado ou não, e o comando ter saído 0 ou não, não absolve
+        return ("broken_before", "") if sb == "fail" else ("rollback", "")
+    if not after:  # versão depois ilegível: não sei o que está instalado, então nunca `updated` nem `current`
+        return ("kept_unknown", "versão depois do comando ilegível; fumaça " + sa) if ok else ("update_failed", "o comando falhou e a versão depois está ilegível; fumaça " + sa)
+    if not changed:
+        if not ok:
+            return "update_failed", "o comando de atualizar falhou; a ferramenta segue como estava"
+        if sa != "ok":
+            return "kept_unknown", "comando 0, versão igual e fumaça sem resposta"
+        if cand == "?":
+            return "current", ""  # o atualizador (claude) não achou nada mais novo
+        return "update_failed", f"o comando saiu 0 mas a versão não mudou (a candidata era {cand})"
+    if sa == "ok":
+        return ("updated", "") if ok else ("kept_unknown", "o comando saiu com erro, a versão mudou e a fumaça passa: ficou, sem prova de instalação inteira")
+    return ("kept_unknown", "comando 0 e fumaça depois sem resposta") if ok else ("rollback", "")  # sa == unknown: comando com erro + sem como julgar = ferramenta pela metade
+
+
 def process(tool: Tool, host: str, holds: dict, dry: bool) -> dict:
-    row = {"tool": tool.name, "kind": tool.kind, "status": "", "before": "", "after": "", "candidate": "", "smoke_before": "", "smoke_after": "", "detail": "", "bad_version": ""}
+    row = {"tool": tool.name, "kind": tool.kind, "status": "", "before": "", "after": "", "candidate": "", "smoke_before": "", "smoke_after": "", "smoke_back": "", "detail": "", "bad_version": ""}
     try:
         if not tool.present():
             row["status"] = "absent"
@@ -275,22 +341,9 @@ def process(tool: Tool, host: str, holds: dict, dry: bool) -> dict:
             row["after"], after = "", ""
         sa, why_a = tool.smoke()
         row["smoke_after"] = sa
-        changed = after != before
-        if ok and not changed:
-            row["status"] = "current"  # o atualizador (claude) não achou nada mais novo
-            row["detail"] = "" if sa == "ok" else f"fumaça: {sa} ({one(why_a, 120)})"
-            return row
-        if not ok and not changed and sa != "fail":
-            row["status"], row["detail"] = "update_failed", "o comando de atualizar falhou; a ferramenta segue como estava: " + out
-        elif sa == "ok":
-            row["status"] = "updated"
-            row["detail"] = ("" if sb == "ok" else f"fumaça de antes: {sb} ({one(why_b, 120)}) · ") + ("" if ok else "o comando saiu com erro mas a ferramenta serve: " + out)
-        elif sa == "unknown" and ok:
-            row["status"], row["detail"] = "kept_unknown", one(why_a, 200)
-        elif sa == "fail" and sb == "fail":
-            row["status"], row["detail"] = "broken_before", f"já falhava antes da atualização ({one(why_b, 100)}): não é dela, nada foi desfeito"
-        else:  # a nova versão não serve (ou o comando de atualizar deixou a ferramenta pela metade) e a anterior servia ou não se sabia: volta atrás e CONFERE
-            bad = after or cand
+        act, why = decide(ok, before, after, cand, sb, sa)
+        if act == "rollback":  # a nova versão não serve (ou o comando deixou a ferramenta pela metade) e a anterior servia ou não se sabia: volta atrás e CONFERE
+            bad = after if after and after != before else cand  # versão igual à de antes: o que reprovou é a candidata (e o que ela puxou), não a instalada
             row["bad_version"] = bad if bad != "?" else ""
             why_fail = one(why_a if sa != "ok" else out, 300)
             err = tool.rollback(before, after)
@@ -304,9 +357,20 @@ def process(tool: Tool, host: str, holds: dict, dry: bool) -> dict:
                     sback, why_back = tool.smoke()
                     if back != before or sback == "fail":
                         err = f"depois da volta: versão {back} (esperava {before}), fumaça {sback} {one(why_back, 100)}"
-            row["after"] = back or row["after"]
+            row["after"], row["smoke_back"] = back or row["after"], sback
             row["status"] = "rollback_failed" if err else "rolled_back"
-            row["detail"] = f"{why_fail}" + (f" · NÃO VOLTOU: {err}" if err else f" · voltou para {before}")
+            row["detail"] = f"{why_fail}" + (f" · NÃO VOLTOU: {err}" if err else f" · voltou para {before}" + (" (fumaça depois da volta sem resposta: NÃO conferida)" if sback == "unknown" else ""))
+            return row
+        row["status"] = act
+        parts = []
+        if sb != "ok" and act != "broken_before":
+            parts.append(f"fumaça de antes: {sb} ({one(why_b, 120)})")
+        parts.append(f"já falhava antes da atualização ({one(why_b, 100)}): não é dela, nada foi desfeito" if act == "broken_before" else why)
+        if act == "kept_unknown" and sa != "ok":
+            parts.append(f"fumaça depois: {sa} ({one(why_a, 120)})")
+        if act in ("update_failed", "kept_unknown") and not ok and out:
+            parts.append(out)
+        row["detail"] = " · ".join(x for x in parts if x)
     except Skip as s:
         row["status"] = str(s)
     except Unreadable as e:
@@ -322,16 +386,22 @@ def emit(o: dict) -> None:
 
 
 def clock(cfg: dict):
+    """Agora (ou o NU_NOW de teste). NU_NOW torto = ValueError: cair no relógio de verdade esconderia o teste/ensaio errado e rodaria na hora errada."""
     raw = cfg.get("now") or ""
-    try:
-        return datetime.datetime.strptime(raw, "%Y-%m-%d %H:%M") if raw else datetime.datetime.now()
-    except ValueError:
+    if not raw:
         return datetime.datetime.now()
+    try:
+        return datetime.datetime.strptime(raw, "%Y-%m-%d %H:%M")
+    except ValueError:
+        raise ValueError(f"NU_NOW ilegível: {raw!r} (esperava AAAA-MM-DD HH:MM)")
 
 
-def hm(s: str, default: int) -> int:
+def hm(s: str) -> int:
+    """«HH:MM» em minutos. Torto = ValueError: um NU_LAST_START errado que virasse 04:30 em silêncio mudaria o prazo sem avisar."""
     m = re.fullmatch(r"(\d{1,2}):(\d{2})", s or "")
-    return int(m.group(1)) * 60 + int(m.group(2)) if m else default
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        raise ValueError(f"horário ilegível: {s!r} (esperava HH:MM)")
+    return int(m.group(1)) * 60 + int(m.group(2))
 
 
 def worker() -> int:
@@ -344,7 +414,11 @@ def worker() -> int:
     host, dry = cfg.get("host", "?"), bool(cfg.get("dry"))
     cur = os.environ.get("PATH", "/usr/bin:/bin").split(":")  # o PATH herdado primeiro (o plist põe o /opt/homebrew/bin na frente), os padrões que faltam no fim
     os.environ["PATH"] = ":".join(cur + [d for d in ("/opt/homebrew/bin", "/usr/local/bin") if d not in cur])
-    now = clock(cfg)
+    try:
+        now, last = clock(cfg), hm(cfg.get("last_start") or "04:30")
+    except ValueError as e:
+        emit({"machine": True, "status": "error", "detail": one(e, 200)})
+        return 1
     mins = now.hour * 60 + now.minute
     free_gb = shutil.disk_usage("/").free / 1e9
     emit({"machine": True, "status": "start", "free_gb": round(free_gb, 1), "clock": now.strftime("%H:%M")})
@@ -356,7 +430,6 @@ def worker() -> int:
         emit({"machine": True, "status": "skipped_disk", "detail": f"{free_gb:.1f} GB livres (< {cfg.get('min_free_gb', 10)})"})
         emit({"machine": True, "status": "end"})
         return 0
-    last = hm(cfg.get("last_start", "04:30"), 270)
     try:
         man = load_manifest(cfg.get("manifest_path", ""))
     except ValueError as e:
@@ -365,7 +438,7 @@ def worker() -> int:
     ctx: dict = {}
     holds = cfg.get("holds") or {}
     tools: list = []
-    brews = man.get("brew") or []
+    brews = man["brew"]  # load_manifest garante a lista não vazia
     if brews:
         # vazio → nenhuma fórmula; falhou/ilegível → ctx[...] fica None e cada item vira `error`, nunca «atual»
         u = sh(["brew", "update", "--quiet"], timeout=900, env=dict(os.environ, HOMEBREW_NO_ANALYTICS="1", HOMEBREW_NO_ENV_HINTS="1"))
@@ -386,6 +459,7 @@ def worker() -> int:
         if not cfg.get("force_window") and now.hour * 60 + now.minute >= last:
             emit({"tool": t.name, "kind": t.kind, "status": "deadline", "detail": f"passou das {cfg.get('last_start', '04:30')}: não começa item novo"})
             continue
+        emit({"machine": True, "status": "item", "tool": t.name})  # se o worker morrer ou estourar o prazo aqui, a linha da manhã diz QUAL item estava em curso
         row = process(t, host, holds, dry)
         row["detail"] = one(row["detail"], 600)
         emit(row)
@@ -415,7 +489,7 @@ def read_rows(out: str) -> tuple:
 
 
 def run_machine(label: str, base: dict) -> dict:
-    """{"host","state","detail","rows","machine"}; state ∈ ok·skipped_disk·outside_window·incomplete·error."""
+    """{"host","state","detail","rows","machine"}; state ∈ ok·skipped_disk·outside_window·deadline·incomplete·error."""
     res = {"host": label, "state": "", "detail": "", "rows": [], "machine": []}
     payload = ("\n" + json.dumps(dict(base, host=label)) + "\n").encode()  # 1ª linha reservada à chave do pool
     r = sh([sys.executable, "-I", SELF, "--worker"], timeout=int(os.environ.get("NU_MACHINE_TIMEOUT_S", "5400")), data=payload)
@@ -430,7 +504,12 @@ def run_machine(label: str, base: dict) -> dict:
         res.update(state="error", detail=st["error"].get("detail", ""))
         return res
     if not ended:
-        res.update(state="incomplete", detail=f"o worker acabou sem a linha final (rc {r.rc}{', prazo' if r.why == 'timeout' else ''}): {tail(r.err, 160)}")
+        done = {x.get("tool") for x in rows}
+        cur = [m.get("tool") for m in mach if m.get("status") == "item" and m.get("tool") not in done]
+        res.update(state="incomplete", detail=f"o worker acabou sem a linha final (rc {r.rc}{', prazo' if r.why == 'timeout' else ''})" + (f"; item em curso: {cur[-1]}" if cur else "") + f": {tail(r.err, 160)}")
+        return res
+    if rows and all(x.get("status") == "deadline" for x in rows):  # já passava do prazo no 1º item: a máquina não atualizou NADA
+        res.update(state="deadline", detail=one(rows[0].get("detail", ""), 200))
         return res
     res["state"] = "ok"
     if "brew_update_failed" in st:
@@ -447,15 +526,18 @@ def morning_line(results: list, night: str) -> str:
     parts.append("atualizados: " + (", ".join(cnt.get("updated", [])) or "nenhum"))
     bad = [f"{x}({s})" for s in FAIL_STATUS for x in cnt.get(s, [])]
     parts.append("falhas: " + (", ".join(bad) or "0"))
-    for s, label in (("kept_unknown", "sem como julgar (?)"), ("broken_before", "já quebradas antes"), ("held", "retidas"), ("error", "defeito")):
+    for s, label in (("kept_unknown", "sem como julgar (?)"), ("broken_before", "já quebradas antes"), ("held", "retidas"), ("deadline", "SEM RODAR (passou do prazo)"), ("error", "defeito")):
         if cnt.get(s):
             parts.append(f"{label}: {', '.join(cnt[s])}")
     for m in results:
         if m["state"] == "ok" and m["detail"]:
             parts.append(f"aviso {m['host']}: {one(m['detail'], 120)}")
-    off = [f"{m['host']} ({m['state']})" for m in results if m["state"] != "ok"]
+    off = [f"{m['host']} ({m['state']})" for m in results if m["state"] not in ("ok", "incomplete")]
     if off:
         parts.append("NÃO atualizadas: " + ", ".join(off))
+    inc = [f"{m['host']} ({one(m['detail'], 120)})" for m in results if m["state"] == "incomplete"]
+    if inc:  # o worker caiu no meio: o que rodou antes está contado acima, o resto NÃO rodou
+        parts.append("NÃO TERMINOU (o que rodou antes está acima, o resto não rodou): " + ", ".join(inc))
     return f"Atualização noturna {night}: " + " · ".join(parts)
 
 
@@ -497,7 +579,12 @@ def main() -> int:
     a = ap.parse_args()
     if a.worker:
         return worker()
-    now = clock({"now": os.environ.get("NU_NOW", "")})
+    try:
+        now = clock({"now": os.environ.get("NU_NOW", "")})
+        hm(os.environ.get("NU_LAST_START", "04:30"))
+        float(os.environ.get("NU_MIN_FREE_GB", "10"))
+    except ValueError as e:
+        return blind(f"configuração ilegível: {one(e, 200)}", a.dry_run)
     night = now.strftime("%Y-%m-%d")
     if not a.force_window and not (WINDOW[0] <= now.hour < WINDOW[1]):
         print(f"nightly-update: PULADO: {now.strftime('%H:%M')} fora de {WINDOW[0]:02d}-{WINDOW[1]:02d}h (use --force-window para ensaiar)")

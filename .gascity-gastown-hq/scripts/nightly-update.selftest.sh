@@ -5,7 +5,7 @@
 # Contents
 #   Etapas · Saída
 #
-# ETAPAS  1) a bateria (20 casos, ~1,5 min no mini sob carga)  2) 11 mutantes em paralelo, cada um roda só o teste que o deve matar.
+# ETAPAS  1) a bateria (34 casos, ~2 min no mini sob carga)  2) 26 mutantes em paralelo, cada um roda só o teste que o deve matar.
 # SAÍDA   rc 0 só se a bateria passou E todos os mutantes morreram.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"

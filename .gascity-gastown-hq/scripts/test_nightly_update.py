@@ -4,8 +4,9 @@
 Contents
   Casos · Mutantes · Como roda
 
-CASOS  brew: atualiza · volta atrás (e retém a versão ruim na noite seguinte) · volta que NÃO volta (rollback_failed; link que mente) · já quebrava antes · pinned/ausente/atual · comando de atualizar falha · índice ilegível = error, nunca atual · worker que morre = incomplete
-  janela e prazo: fora de 00-06h · depois das 04:30 · --force-window · --dry-run não muda nada · disco baixo · lock · manifest com NEVER (dolt, bd, tmux...) recusado · manifest ilegível = rodada cega · estado ilegível guardado
+CASOS  brew: atualiza · volta atrás (e retém a versão ruim na noite seguinte) · volta que NÃO volta (rollback_failed; link que mente) · já quebrava antes · pinned/ausente/atual · comando de atualizar falha · índice ilegível = error, nunca atual · worker que morre = incomplete (e diz o item em curso)
+  tabela de decisão (`decide()`, todas as 108 combinações): só `updated` com comando 0 + versão lida e diferente + fumaça ok · comando 0 e versão igual com fumaça quebrada volta atrás · versão depois ilegível nunca é updated/current e não solta a retenção · fumaça sem resposta = kept_unknown, e a volta com fumaça sem resposta diz «NÃO conferida» · linha da manhã conta `deadline` e máquina incompleta · estouro de prazo mata os netos que saíram do grupo
+  janela e prazo: fora de 00-06h · depois das 04:30 · --force-window · --dry-run não muda nada · disco baixo · lock · manifest com NEVER (dolt, bd, tmux..., inclusive com prefixo de tap) recusado · manifest sem lista `brew` / ilegível / NU_NOW ou NU_LAST_START tortos = rodada cega · estado ilegível guardado
 MUTANTES  `--mutants` aplica trocas no nightly-update.py (cópia) e exige que o teste escolhido REPROVE com cada uma: um teste que só passa não prova nada.
 Como roda: `python3 -I scripts/test_nightly_update.py [Classe.teste ...]` (NU_SCRIPT troca o alvo) · `... --mutants`.
 """
@@ -18,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -39,21 +41,30 @@ case "$1" in
       printf '%s{"name":"%s","installed_versions":["%s"],"current_version":"%s","pinned":%s}' "$sep" "$f" "$(cat "$ST/linked/$f")" "$(cat "$ST/avail/$f")" "$pin"; sep=","
     done; printf '],"casks":[]}\n';;
   info)
-    f="$3"; lk=null; [ -s "$ST/linked/$f" ] && lk="\"$(cat "$ST/linked/$f")\""
+    f="$3"; [ -e "$ST/info_garbage_after_upgrade" ] && [ -e "$ST/upgraded/$f" ] && { echo "isto nao e json"; exit 0; }
+    lk=null; [ -s "$ST/linked/$f" ] && lk="\"$(cat "$ST/linked/$f")\""
     inst=""; sep=""; for v in $(ls "$C/$f" 2>/dev/null | sort -V); do inst="$inst$sep{\"version\":\"$v\"}"; sep=","; done
     printf '{"formulae":[{"name":"%s","linked_keg":%s,"installed":[%s]}]}\n' "$f" "$lk" "$inst";;
   upgrade)
-    f="$3"; [ -e "$ST/upgrade_fail/$f" ] && { echo "upgrade boom" >&2; exit 1; }
+    f="$3"; mkdir -p "$ST/upgraded"; : > "$ST/upgraded/$f"
+    [ -e "$ST/upgrade_fail/$f" ] && { echo "upgrade boom" >&2; exit 1; }
+    [ -e "$ST/upgrade_noop/$f" ] && exit 0  # rc 0 e a versão ligada não anda
     new=$(cat "$ST/avail/$f"); mkdir -p "$C/$f/$new"; echo "$new" > "$ST/linked/$f"; rm -f "$ST/avail/$f";;
   unlink) rm -f "$ST/linked/$2";;
   link)
-    f="$3"; [ -e "$ST/link_fail" ] && { echo "link boom" >&2; exit 1; }
+    f="$3"; mkdir -p "$ST/relinked"; : > "$ST/relinked/$f"; [ -e "$ST/link_heals" ] && rm -f "$ST/upgraded/$f"
+    [ -e "$ST/link_fail" ] && { echo "link boom" >&2; exit 1; }
     [ -e "$ST/link_wrong" ] && { echo bogus > "$ST/linked/$f"; exit 0; }
     ls "$C/$f" | sort -V | tail -1 > "$ST/linked/$f";;
   *) exit 0;;
 esac
 '''
-SMOKEBREW = '#!/bin/sh\n! grep -qxF "$(cat "$ST/linked/$1" 2>/dev/null)" "$ST/bad/$1" 2>/dev/null\n'
+SMOKEBREW = r'''#!/bin/sh
+[ -e "$ST/break_after_upgrade/$1" ] && [ -e "$ST/upgraded/$1" ] && exit 1  # quebra DEPOIS do upgrade com a MESMA versão ligada (dependência puxada)
+[ -e "$ST/hang_after_upgrade/$1" ] && [ -e "$ST/upgraded/$1" ] && [ ! -e "$ST/relinked/$1" ] && sleep 30
+[ -e "$ST/hang_after_link/$1" ] && [ -e "$ST/relinked/$1" ] && sleep 30
+! grep -qxF "$(cat "$ST/linked/$1" 2>/dev/null)" "$ST/bad/$1" 2>/dev/null
+'''
 
 
 def put(path: str, text: str, mode: int = 0o755) -> None:
@@ -61,6 +72,13 @@ def put(path: str, text: str, mode: int = 0o755) -> None:
     with open(path, "w") as f:
         f.write(text)
     os.chmod(path, mode)
+
+
+def load_module() -> dict:
+    """o nightly-update.py (ou o NU_SCRIPT) carregado como módulo, para as funções puras: o worker de verdade só roda por subprocesso."""
+    ns: dict = {"__name__": "nu", "__file__": SCRIPT}
+    exec(compile(open(SCRIPT).read(), SCRIPT, "exec"), ns)
+    return ns
 
 
 class Base(unittest.TestCase):
@@ -154,7 +172,6 @@ class BrewCases(Base):
         self.assertTrue(any(n.startswith("gh-2.106-") for n in os.listdir(os.path.join(self.st(), "cellar", ".nu-quarantine"))))
         self.assertEqual(self.state()["holds"], {"mini64:gh": "2.106"})
         upgrades = self.read("brew.log").count("upgrade")
-        self.flag("avail_again", text="x")
         put(os.path.join(self.st(), "avail", "gh"), "2.106\n", 0o644)  # o brew oferece a MESMA versão ruim de novo
         r = self.run_nu()
         self.assertEqual(self.status("gh"), "held")
@@ -206,11 +223,159 @@ class BrewCases(Base):
         self.assertEqual(self.status("gh"), "error")
         self.assertNotIn("upgrade", self.read("brew.log"))
 
+    # ---- gate ga-3gh8dx7.1 tentativa 1: combinações que chegavam a um estado bom SEM prova
+    def test_upgrade_ok_same_version_smoke_breaks_is_rolled_back_not_current(self):
+        self.brew("gh", "2.100", "2.106")
+        self.flag("upgrade_noop/gh")  # rc 0, a versão ligada NÃO anda
+        self.flag("break_after_upgrade/gh")  # mas a fumaça depois do comando falha (dependência puxada)
+        self.flag("link_heals")  # e religar desfaz o estrago
+        r = self.run_nu()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        row = self.rows()["gh"]
+        self.assertEqual((row["smoke_before"], row["smoke_after"]), ("ok", "fail"))
+        self.assertEqual(row["status"], "rolled_back", "fumaça quebrou depois do upgrade: não pode ficar `current`")
+        self.assertEqual(self.linked("gh"), "2.100")
+        self.assertEqual(self.state()["holds"], {"mini64:gh": "2.106"}, "reprovou a candidata (e o que ela puxou), não a versão instalada")
+        self.assertIn("gh(rolled_back)", open(os.path.join(self.out, "morning-line.txt")).read())
+
+    def test_upgrade_ok_same_version_smoke_breaks_and_rollback_cannot_heal_is_loud(self):
+        self.brew("gh", "2.100", "2.106")
+        self.flag("upgrade_noop/gh")
+        self.flag("break_after_upgrade/gh")  # sem `link_heals`: a volta não conserta
+        self.run_nu()
+        self.assertEqual(self.status("gh"), "rollback_failed")
+        self.assertIn("gh(rollback_failed)", open(os.path.join(self.out, "morning-line.txt")).read())
+
+    def test_upgrade_ok_same_version_and_smoke_ok_with_a_known_candidate_is_not_current(self):
+        self.brew("gh", "2.100", "2.106")
+        self.flag("upgrade_noop/gh")  # o brew prometeu 2.106, o comando saiu 0 e nada mudou
+        self.run_nu()
+        self.assertEqual(self.status("gh"), "update_failed")
+        self.assertIn("2.106", self.rows()["gh"]["detail"])
+
+    def test_unreadable_version_after_upgrade_is_never_updated_and_keeps_holds(self):
+        self.brew("gh", "2.100", "2.106")
+        self.flag("info_garbage_after_upgrade")  # o upgrade anda, a leitura da versão depois não responde
+        os.makedirs(self.out, exist_ok=True)
+        put(os.path.join(self.out, "state.json"), json.dumps({"holds": {"mini64:gh": "2.099"}}), 0o644)
+        r = self.run_nu()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        row = self.rows()["gh"]
+        self.assertEqual(row["status"], "kept_unknown", "versão depois ilegível: nunca `updated`")
+        self.assertEqual(row["after"], "")
+        self.assertIn("ilegível", row["detail"])
+        self.assertEqual(self.state()["holds"], {"mini64:gh": "2.099"}, "só `updated` solta a retenção")
+        self.assertIn("sem como julgar (?): mini64/gh", open(os.path.join(self.out, "morning-line.txt")).read())
+
+    def test_upgrade_command_fails_and_version_unreadable_is_a_failure_not_updated(self):
+        self.brew("gh", "2.100", "2.106")
+        self.flag("upgrade_fail/gh")
+        self.flag("info_garbage_after_upgrade")
+        self.run_nu()
+        self.assertEqual(self.status("gh"), "update_failed")
+        self.assertIn("gh(update_failed)", open(os.path.join(self.out, "morning-line.txt")).read())
+
+    def test_unreadable_version_and_broken_smoke_is_loud(self):
+        self.brew("gh", "2.100", "2.106", bad="2.106")  # a fumaça depois falha E não dá para ler qual keg é o novo
+        self.flag("info_garbage_after_upgrade")
+        self.run_nu()
+        self.assertEqual(self.status("gh"), "rollback_failed", "não sei o que está instalado e quebrou: o estado mais grave, nunca `rolled_back`/`current`")
+
+    def test_smoke_with_no_answer_after_upgrade_is_kept_unknown(self):
+        self.brew("gh", "2.100", "2.106")
+        self.flag("hang_after_upgrade/gh")
+        r = self.run_nu(extra={"NU_SMOKE_TIMEOUT_S": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        row = self.rows()["gh"]
+        self.assertEqual((row["status"], row["smoke_after"]), ("kept_unknown", "unknown"))
+        self.assertEqual(self.linked("gh"), "2.106", "sem prova de que quebrou, não desfaz")
+
+    def test_rollback_whose_smoke_gets_no_answer_says_not_verified(self):
+        self.brew("gh", "2.100", "2.106", bad="2.106")
+        self.flag("hang_after_link/gh")  # a fumaça DEPOIS da volta estoura o prazo
+        self.run_nu(extra={"NU_SMOKE_TIMEOUT_S": "1"})
+        row = self.rows()["gh"]
+        self.assertEqual(row["status"], "rolled_back")  # a versão voltou (conferida)
+        self.assertEqual(row["smoke_back"], "unknown")
+        self.assertIn("NÃO conferida", row["detail"])
+
+    def test_decide_table_every_combination(self):
+        ns = load_module()
+        decide = ns["decide"]
+        valid = {"updated", "current", "update_failed", "kept_unknown", "broken_before", "rollback"}
+        n = 0
+        for ok in (True, False):
+            for after in ("", "1.0", "2.0"):  # "" = ilegível · "1.0" = igual à de antes · "2.0" = mudou
+                for cand in ("?", "2.0"):
+                    for sb in ("ok", "fail", "unknown"):
+                        for sa in ("ok", "fail", "unknown"):
+                            act, why = decide(ok, "1.0", after, cand, sb, sa)
+                            key = (ok, after, cand, sb, sa)
+                            n += 1
+                            self.assertIn(act, valid, key)
+                            if act == "updated":
+                                self.assertTrue(ok and after not in ("", "1.0") and sa == "ok", key)
+                            if act == "current":
+                                self.assertTrue(ok and after == "1.0" and sa == "ok" and cand == "?", key)
+                            if after == "":
+                                self.assertNotIn(act, ("updated", "current"), key)
+                            if sa == "fail":
+                                self.assertEqual(act, "broken_before" if sb == "fail" else "rollback", key)
+                            else:
+                                self.assertNotEqual(act, "broken_before", key)
+                                if act == "rollback":  # fumaça sem resposta + comando com erro + versão mudou: ferramenta pela metade
+                                    self.assertTrue(sa == "unknown" and not ok and after not in ("", "1.0"), key)
+                            if act != "updated" and act != "current" and act != "rollback":
+                                self.assertTrue(why or act == "broken_before", key)
+        self.assertEqual(n, 2 * 3 * 2 * 3 * 3)
+
+    def test_morning_line_counts_deadline_and_incomplete(self):
+        ns = load_module()
+        res = [{"host": "mini64", "state": "ok", "detail": "", "rows": [{"tool": "gh", "status": "updated"}, {"tool": "jq", "status": "deadline"}, {"tool": "git", "status": "update_failed"}], "machine": []},
+               {"host": "mini16", "state": "incomplete", "detail": "o worker acabou sem a linha final (rc -9); item em curso: uv", "rows": [], "machine": []}]
+        line = ns["morning_line"](res, "2026-12-09")
+        self.assertIn("SEM RODAR (passou do prazo): mini64/jq", line)
+        self.assertIn("update_failed", line)
+        self.assertIn("NÃO TERMINOU", line)
+        self.assertIn("item em curso: uv", line)
+
+    def test_timeout_kills_children_that_left_the_process_group(self):
+        ns = load_module()
+        pidfile = os.path.join(self.T, "grandchild.pid")
+        child = f"import os,time; os.setsid(); open({pidfile!r}, 'w').write(str(os.getpid())); time.sleep(20)"  # como um filho do brew que faz setsid
+        t0 = time.time()
+        r = ns["sh"](["sh", "-c", f'{sys.executable} -c "{child}" & wait'], timeout=3)
+        self.assertEqual(r.why, "timeout")
+        self.assertLess(time.time() - t0, 8, "o neto em outra sessão segurou o cano aberto: o `communicate` esperou por ele depois do estouro")
+        try:
+            pid = int(open(pidfile).read())
+        except (OSError, ValueError):
+            self.fail("o neto nunca escreveu o pid: teste sem efeito")
+        alive = True
+        try:
+            for _ in range(30):
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    alive = False
+                    break
+                time.sleep(0.1)
+        finally:
+            if alive:
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
+        self.assertFalse(alive, "o neto em outra sessão sobreviveu ao estouro do prazo")
+
     def test_worker_that_dies_midway_is_incomplete(self):
         self.brew("gh", "2.100", "2.106")
         put(os.path.join(self.bin, "smokebrew"), '#!/bin/sh\nkill -9 $PPID\n')  # a fumaça mata o worker no meio da noite
         r = self.run_nu()
         self.assertIn("mini64: incomplete", r.stdout)
+        self.assertIn("item em curso: gh", r.stdout)
+        self.assertIn("NÃO TERMINOU", r.stdout)
+        self.assertNotIn("NÃO atualizadas: mini64", r.stdout, "incompleta não é «não atualizou nada»: o que rodou antes conta")
         self.assertEqual(r.returncode, 0)
 
 
@@ -237,9 +402,13 @@ class WindowCases(Base):
 
     def test_deadline_stops_new_items(self):
         self.brew("gh", "2.100", "2.106")
-        self.run_nu(now="2026-12-09 04:45")
+        r = self.run_nu(now="2026-12-09 04:45")
         self.assertEqual(self.status("gh"), "deadline")
         self.assertNotIn("upgrade", self.read("brew.log"))
+        line = open(os.path.join(self.out, "morning-line.txt")).read()
+        self.assertIn("SEM RODAR", line, "a linha da manhã tem que dizer o que NÃO rodou")
+        self.assertIn("mini64/gh", line)
+        self.assertIn("mini64: deadline", r.stdout)
 
     def test_dry_run_changes_nothing(self):
         self.brew("gh", "2.100", "2.106")
@@ -273,16 +442,41 @@ class ManifestCases(Base):
             put(os.path.join(self.T, "manifest.json"), json.dumps(self.manifest), 0o644)
             r = self.run_nu()
             self.assertEqual(r.returncode, 1, name)
-        self.assertNotIn("upgrade", self.read("brew.log"))
+            self.assertIn("RODADA CEGA", r.stderr, name)
+            self.assertEqual(self.read("brew.log"), "", f"{name}: o brew nem pode ter sido chamado")  # o stub só grava brew.log quando é chamado: se a recusa falhasse, haveria `update`/`list`
 
     def test_default_manifest_has_nothing_from_never(self):
-        src = open(SCRIPT).read()
-        ns: dict = {"__name__": "nu"}
-        exec(compile(src, SCRIPT, "exec"), ns)
+        ns = load_module()
         man = ns["load_manifest"]("")
         names = [i["name"].split("@")[0].lower() for i in man["brew"]]
         self.assertTrue(set(names).isdisjoint(ns["NEVER"]), names)
         self.assertTrue(len(man["brew"]) >= 8)
+
+    def test_never_list_is_refused_with_a_tap_prefix(self):
+        for name in ("homebrew/core/tmux", "homebrew/core/dolt@1", "someorg/tap/bd"):
+            put(os.path.join(self.T, "manifest.json"), json.dumps({"brew": [{"name": name, "smoke": [["true"]]}]}), 0o644)
+            r = self.run_nu()
+            self.assertEqual(r.returncode, 1, name)
+            self.assertEqual(self.read("brew.log"), "", name)
+
+    def test_manifest_without_a_brew_list_is_blind_not_nothing_to_do(self):
+        item = [{"name": "gh", "smoke": [["true"]]}]
+        for man in ({"brews": item}, {"brew": []}, {"brew": "gh"}, {"cask": item}, {"brew": ["gh"]}):
+            put(os.path.join(self.T, "manifest.json"), json.dumps(man), 0o644)
+            r = self.run_nu()
+            self.assertEqual(r.returncode, 1, man)
+            self.assertIn("RODADA CEGA", r.stderr, man)
+
+    def test_unparseable_now_or_last_start_is_blind_not_a_silent_fallback(self):
+        self.brew("gh", "2.100", "2.106")
+        r = self.run_nu(now="ontem de manhã")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("NU_NOW ilegível", r.stderr)
+        r = self.run_nu(extra={"NU_LAST_START": "4h30"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("horário ilegível", r.stderr)
+        self.assertEqual(self.read("brew.log"), "")
+        self.assertEqual(self.linked("gh"), "2.100")
 
     def test_unreadable_manifest_is_blind(self):
         r = self.run_nu(extra={"NU_MANIFEST": os.path.join(self.T, "nao-existe.json")})
@@ -309,7 +503,7 @@ def run_suite() -> int:
 MUTANTS = [  # (nome, trecho exato do nightly-update.py, troca, teste que TEM que reprovar): cada mutante roda só o seu teste
     ("M1 rollback_failed escondido como rolled_back", 'row["status"] = "rollback_failed" if err else "rolled_back"', 'row["status"] = "rolled_back"', "BrewCases.test_rollback_that_does_not_roll_back"),
     ("M2 sem conferir a volta", 'if back != before or sback == "fail":', "if False:", "BrewCases.test_rollback_command_ok_but_state_wrong_is_caught"),
-    ("M3 volta atrás mesmo quando já falhava antes", 'elif sa == "fail" and sb == "fail":', 'elif False:', "BrewCases.test_broken_before_is_not_rolled_back"),
+    ("M3 volta atrás mesmo quando já falhava antes", 'return ("broken_before", "") if sb == "fail" else ("rollback", "")', 'return ("rollback", "")', "BrewCases.test_broken_before_is_not_rolled_back"),
     ("M4 retenção ignorada", 'if cand != "?" and holds.get(f"{host}:{tool.name}") == cand:', "if False:", "BrewCases.test_rollback_and_hold_next_night"),
     ("M5 NEVER aceita dolt", 'base in NEVER', "False", "ManifestCases.test_never_list_is_refused"),
     ("M6 janela ignorada no orquestrador", "if not a.force_window and not (WINDOW[0] <= now.hour < WINDOW[1]):", "if False:", "WindowCases.test_outside_window_does_nothing"),
@@ -318,6 +512,22 @@ MUTANTS = [  # (nome, trecho exato do nightly-update.py, troca, teste que TEM qu
     ("M11 índice ilegível vira «nada a atualizar»", 'ctx["brew_outdated"] = {x["name"]: x for x in json.loads(o.out)["formulae"]} if o.rc == 0 else None', 'ctx["brew_outdated"] = {}', "BrewCases.test_unreadable_index_is_error_not_current"),
     ("M12 dry-run instala", 'if dry:\n            row["status"] = "would_update"', 'if False:\n            row["status"] = "would_update"', "WindowCases.test_dry_run_changes_nothing"),
     ("M13 prazo das 04:30 ignorado", 'if not cfg.get("force_window") and now.hour * 60 + now.minute >= last:', "if False:", "WindowCases.test_deadline_stops_new_items"),
+    # gate ga-3gh8dx7.1 tentativa 1
+    ("M14 fumaça quebrada com comando 0 e versão igual deixa de voltar atrás", 'if sa == "fail":  # fumaça quebrada', 'if sa == "fail" and not (ok and after == before):  # fumaça quebrada', "BrewCases.test_upgrade_ok_same_version_smoke_breaks_is_rolled_back_not_current"),
+    ("M15 versão ilegível depois do upgrade deixa de ser tratada à parte", 'if not after:  # versão depois ilegível', 'if False:  # versão depois ilegível', "BrewCases.test_unreadable_version_after_upgrade_is_never_updated_and_keeps_holds"),
+    ("M16 comando com erro + versão mudou + fumaça ok vira updated", '("updated", "") if ok else ("kept_unknown", "o comando saiu com erro', '("updated", "") if True else ("kept_unknown", "o comando saiu com erro', "BrewCases.test_decide_table_every_combination"),
+    ("M17 candidata conhecida que não entrou vira current", 'if cand == "?":\n            return "current", ""', 'if True:\n            return "current", ""', "BrewCases.test_upgrade_ok_same_version_and_smoke_ok_with_a_known_candidate_is_not_current"),
+    ("M18 deadline fora da linha da manhã", '("deadline", "SEM RODAR (passou do prazo)"), ', "", "WindowCases.test_deadline_stops_new_items"),
+    ("M19 máquina que não rodou nada por prazo aparece como ok", 'if rows and all(x.get("status") == "deadline" for x in rows):', "if False:", "WindowCases.test_deadline_stops_new_items"),
+    ("M20 fumaça sem resposta depois da volta conta como conferida", '(" (fumaça depois da volta sem resposta: NÃO conferida)" if sback == "unknown" else "")', '""', "BrewCases.test_rollback_whose_smoke_gets_no_answer_says_not_verified"),
+    ("M21 NEVER com prefixo de tap passa", '.split("/")[-1].split("@")[0].lower()', '.split("@")[0].lower()', "ManifestCases.test_never_list_is_refused_with_a_tap_prefix"),
+    ("M22 manifest sem lista brew vira «nada a fazer»", 'if not isinstance(brews, list) or not brews:', "if False:", "ManifestCases.test_manifest_without_a_brew_list_is_blind_not_nothing_to_do"),
+    ("M23 NU_NOW torto cai no relógio de verdade", 'raise ValueError(f"NU_NOW ilegível: {raw!r} (esperava AAAA-MM-DD HH:MM)")', "return datetime.datetime.now()", "ManifestCases.test_unparseable_now_or_last_start_is_blind_not_a_silent_fallback"),
+    ("M24 NU_LAST_START torto cai no padrão", 'raise ValueError(f"horário ilegível: {s!r} (esperava HH:MM)")', "return 270", "ManifestCases.test_unparseable_now_or_last_start_is_blind_not_a_silent_fallback"),
+    ("M25 estouro de prazo mata só o grupo do filho", "kill_tree(p.pid)\n        try:", "os.killpg(p.pid, signal.SIGKILL)\n        try:", "BrewCases.test_timeout_kills_children_that_left_the_process_group"),
+    ("M26 worker caído não diz o item em curso", '(f"; item em curso: {cur[-1]}" if cur else "")', '""', "BrewCases.test_worker_that_dies_midway_is_incomplete"),
+    ("M27 retém a versão instalada em vez da candidata", 'bad = after if after and after != before else cand', 'bad = after or cand', "BrewCases.test_upgrade_ok_same_version_smoke_breaks_is_rolled_back_not_current"),
+    ("M28 fumaça sem resposta depois do upgrade vira updated", 'return ("kept_unknown", "comando 0 e fumaça depois sem resposta") if ok else ("rollback", "")', 'return ("updated", "") if ok else ("rollback", "")', "BrewCases.test_smoke_with_no_answer_after_upgrade_is_kept_unknown"),
 ]
 
 
