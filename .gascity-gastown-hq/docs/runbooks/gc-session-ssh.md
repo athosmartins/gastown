@@ -245,6 +245,8 @@ Custo aceito: o host que volta continua “fora” por até `list_down_cache_s` 
 
 O teto é **por host e contado à parte do teto do mini**: a contagem é `tmux -L <socket> list-sessions` do próprio host, no mesmo script que cria a sessão, sob `flock`. O teto N aceita N sessões e recusa a N+1 com `host H está no teto: N de N sessões` (exit 1); “já existe” sai como `session X already exists`, que o engine converte em `ErrSessionExists`. O teto do mini não muda.
 
+**Veto de saúde (ga-3gh8dx7.3).** Host que a saúde horária (`scripts/machine-health-hourly.py`, `docs/runbooks/machine-health-hourly.md`) mediu doente ganha `veto-<host>.json` (3 h, renovado): o `gate <host>` recusa com `saúde: <motivo>`, sem ssh, e o `start` de sessão real também (a `remote-test-*`/`remote-e2e-*` passa). Arquivo ilegível recusa; vencido libera; apagar o arquivo à mão libera na hora.
+
 **Teto por medição (ga-2hd02v.1.11).** O `cap` é o limite DURO e fixo. Quantas sessões o nó aguenta *agora* (degraus 1→3→6→10, medidos) e se uma bead de dog vai ao nó ou fica no mini é de `scripts/hetzner-capacity.py`; o veredito usa o MENOR entre o degrau e este `cap`. Ver `hetzner-capacity.md`.
 
 ## O MBP como host (ga-w7qwl1)
