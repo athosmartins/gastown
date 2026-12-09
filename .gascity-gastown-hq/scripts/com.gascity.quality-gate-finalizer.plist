@@ -2,26 +2,26 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- Finalizador do gate (ga-kzulj9w.5). O MESMO script do dispatcher, no papel `finalize`: roda a Phase C de TODA run em voo (veredito, merge, FAIL,
-	     post-merge, reconciliar das main dos rigs) sob o lock PRÓPRIO, em paralelo à admissão, e não admite. Sem isto, cada finalização trava a abertura
-	     de revisões por 3-4 min (medido 08/12: 431 s até admitir).
-	     NÃO carregue este job sozinho nem antes da hora: a ordem de ligar e de desligar está em docs/runbooks/gate-reviewer-remote.md,
-	     "Admissão e finalização separadas". Carregado com o dispatcher ainda no papel combined, ele cede (não finaliza enquanto o lock da admissão está
-	     vivo e diz combined) — mas um lock vivo de uma varredura de ANTES desta mudança não diz papel nenhum, e só a ordem do runbook cobre esse caso.
-	     StartInterval 60: um lock vivo faz o disparo ceder em silêncio; acabada a passada, a próxima começa em até 60 s. Heartbeat próprio
-	     (.gc/logs/quality-gate-finalizer.heartbeat): o do dispatcher só anda com a admissão.
-	     Fora de propósito: as variáveis de afinação da ADMISSÃO do plist do dispatcher (GATE_MAX_REVIEWERS, GATE_SESSION_LIST_TIMEOUT_SECS, GC_VARIABLE_SESSION_MAX). Quem as lê é a
-	     admissão (o teto global de sessões e a lista de sessões) e o orçamento admit-first de uma varredura `combined`, que o papel finalize desliga. Se a Phase C passar a ler alguma, ponha-a aqui. -->
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>BEADS_DOLT_AUTO_START</key>
 		<string>0</string>
+		<key>GATE_CODE_REVIEWERS</key>
+		<string>1</string>
+		<key>GATE_DOLT_CPU_HOT</key>
+		<string>300</string>
+		<key>GATE_DOLT_CPU_WARM</key>
+		<string>280</string>
 		<key>GATE_FULL_SUITE_ADVISORY_RIGS</key>
 		<string>whatsapp_automation</string>
 		<key>GATE_ROLE</key>
 		<string>finalize</string>
+		<key>GATE_SESSION_LIST_TIMEOUT_SECS</key>
+		<string>75</string>
 		<key>GC_CITY_PATH</key>
 		<string>/Users/athos/gt/.gascity-gastown-hq</string>
+		<key>GC_VARIABLE_SESSION_MAX</key>
+		<string>19</string>
 		<key>HOME</key>
 		<string>/Users/athos</string>
 		<key>PATH</key>

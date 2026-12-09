@@ -22,6 +22,8 @@
 		<string>8</string>
 		<key>GATE_PREADMIT_BUDGET_SECS</key>
 		<string>120</string>
+		<key>GATE_ROLE</key>
+		<string>admit</string>
 		<key>GATE_SESSION_LIST_TIMEOUT_SECS</key>
 		<string>75</string>
 		<key>GC_CITY_PATH</key>
