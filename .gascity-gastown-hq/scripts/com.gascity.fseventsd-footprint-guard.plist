@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- ga-ind9svg: detection only guard (fseventsd-footprint-guard.py). Alarms when the footprint of fseventsd (top MEM, compressed
+     memory included) reaches 4096 MB; the ps RSS would not have, it read 2 GB while the footprint was 27 GB on 08/12.
+     600 s: one run is one ps and one top, and with every call at its timeout it is 20 + 20 + 15 s; the guard keeps its own mkdir lock (ga-y0g5x).
+     Loaded by the Mayor, nothing loads it by itself: docs/runbooks/fseventsd-footprint-guard.md has the commands. -->
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.gascity.fseventsd-footprint-guard</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/athos/gt/.gascity-gastown-hq/scripts/fseventsd-footprint-guard.py</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/athos/gt/.gascity-gastown-hq</string>
+  <key>StartInterval</key><integer>600</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/fseventsd-footprint-guard-launchd.out</string>
+  <key>StandardErrorPath</key><string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/fseventsd-footprint-guard-launchd.err</string>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/athos/go/bin:/Users/athos/.local/bin</string>
+    <key>HOME</key><string>/Users/athos</string>
+    <key>GC_CITY_PATH</key><string>/Users/athos/gt/.gascity-gastown-hq</string>
+    <key>BEADS_DOLT_AUTO_START</key><string>0</string>
+  </dict>
+</dict></plist>
