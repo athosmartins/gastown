@@ -5,7 +5,7 @@ Dry-run by default (prints the report, writes nothing); --apply opens/updates th
 
 LIMITS   a component is over when ANY holds: more than 1 minor of release lag · behind for more than 60 days · a release newer than ours whose notes hint at a security fix or data loss (a KEYWORD hint: the bead says so and asks for a human read).
 MEASURE  ours = the artifact on disk: `gc version --long` (commit) and `bd version --json` (version + build) are the CLIs on the PATH (the label says so: a supervisor / daemon not restarted after an upgrade still runs the previous one), the live dolt server's own binary (`dolt version` of the process behind dolt_server_pid; the PATH `dolt` only when no server is found, said in the report),
-         the published main of the gastown fork. Behind = GitHub compare API ours...upstream main: the commits upstream has and ours lacks, and the date of the OLDEST of them = "since when". Dolt has no commit anchor: since = the first release newer than ours.
+         the published main of the gastown fork. Behind = GitHub compare API ours...upstream main: the commits upstream has and ours lacks, and the date of the OLDEST of them = "since when". A component with no commit anchor (Dolt always; bd when its `build` is not a commit: a local build prints "dev", and its `commit` is the HEAD of the repo bd ran in, so neither is ever a compare ref) is measured by releases only: since = the first release newer than ours, and the report says «sem âncora de commit».
          gc and gastown carry no release number of their own: the base release is DERIVED (the newest stable release published on or before the oldest commit we lack) and the report says "derivado".
 THREE STATES  each component is measured / parcial (a piece unreadable: said, never a zero) / NÃO MEDIDO (nothing readable). A component that fails does not stop the others. `complete` is false and the exit is 2 whenever something was not measured; an unread piece NEVER opens a bead (inert).
 BEADS    one per component, found by the label upstream-drift:<id> across ALL statuses: open -> a comment when the picture changed (commits/release/trigger kinds), nothing when it did not · closed less than 28 days ago -> wait (a bead the Mayor closed as «nada a puxar» is not reopened
@@ -35,6 +35,7 @@ TITLE, PRIO = "Upstreams: distância do núcleo", "3"
 USAGE = "uso: upstream-drift-watch.py [--apply] [--json] [--now AAAA-MM-DDTHH:MM:SSZ] [--city DIR] [--gh BIN] [--bd BIN] [--gc BIN] [--dolt BIN] [--notify BIN] [--mayor ENDEREÇO]"
 RISK = re.compile(r"\bCVE-\d{4}-\d{4,}\b|\bsecurity\b|vulnerab|data[- ]?loss|(?:lose|lost|losing) (?:data|writes)|corrupt", re.I)
 STABLE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+COMMIT = re.compile(r"[0-9a-f]{7,40}")  # what a git ref we may send to the compare API looks like: a placeholder such as bd's "dev" is not one
 SEMVER = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 COMPONENTS = [("gc", "gc (gascity)", "gastownhall/gascity"), ("bd", "bd (beads)", "gastownhall/beads"), ("dolt", "Dolt", "dolthub/dolt"), ("gastown", "gastown", "gastownhall/gastown")]
 
@@ -81,7 +82,7 @@ def local(t, fmt):
 
 
 def semver(s):
-    m = SEMVER.search(s or "")
+    m = SEMVER.search(s) if isinstance(s, str) else None
     return tuple(int(x) for x in m.groups()) if m else None
 
 
@@ -138,17 +139,25 @@ def read_ours(args, cid):
     """-> (label, git ref or None, version tuple or None, note) or (None, ..., why). What runs NOW, from the artifact itself."""
     if cid == "gc":
         rc, out = run([args.gc, "version", "--long"])
-        m = re.search(r"commit:\s*([0-9a-f]{7,40})", out)
+        m = re.search(r"commit:\s*([0-9a-f]{7,40})(-dirty)?", out)
         tok = out.split()[0] if out.split() else "?"
-        return ((tok + " @ " + m.group(1)[:10] + " (CLI do PATH)", m.group(1), None, "") if rc == 0 and m else (None, None, None, "`gc version --long` sem commit legível (rc=%s)" % rc))
+        if rc != 0 or not m:
+            return None, None, None, "`gc version --long` sem commit legível (rc=%s)" % rc
+        # a build with local changes ("-dirty") is measured from its base commit: the report says the build is not the clean upstream one
+        return tok + " @ " + m.group(1)[:10] + ("-dirty" if m.group(2) else "") + " (CLI do PATH)", m.group(1), None, "build com alterações locais (-dirty): a distância é medida do commit base" if m.group(2) else ""
     if cid == "bd":
         rc, out = run([args.bd, "version", "--json"], cwd=args.city)
+        # vazio → n/a (a JSON with no version is "sem versão", not "version 0"); falhou/ilegível → not measured. `build` is a commit only when it looks like one: a local build prints "dev", and `commit` is the HEAD of the repo bd was RUN in (cwd), never bd's own source: neither is ever a compare ref
         try:
             j = json.loads(out)
-            v, ref = semver(j.get("version")), j.get("build") or j.get("commit")
+            v, build = semver(j.get("version")), j.get("build")
         except (ValueError, AttributeError):
-            v, ref = None, None
-        return (("bd %s @ %s (CLI do PATH)" % (j["version"], str(ref)[:9]), ref, v, "") if rc == 0 and v and ref else (None, None, None, "`bd version --json` sem versão/build legíveis (rc=%s)" % rc))
+            v, build = None, None
+        if rc != 0 or not v:
+            return None, None, None, "`bd version --json` sem versão legível (rc=%s)" % rc
+        if isinstance(build, str) and COMMIT.fullmatch(build):
+            return "bd %d.%d.%d @ %s (CLI do PATH)" % (v + (build[:9],)), build, v, ""
+        return "bd %d.%d.%d (CLI do PATH)" % v, None, v, "sem âncora de commit (build=%s não é um commit): a distância e o «desde quando» vêm das releases, não de commits" % json.dumps(build, ensure_ascii=False)[:30]
     if cid == "gastown":
         return "main do fork athosmartins/gastown", "main", None, ""
     return dolt_ours(args)
@@ -227,7 +236,7 @@ def measure(args, now, cid, name, repo):
             m["minor_lag"] = rels[0]["ver"][1] - ours[1]
         else:
             m["minor_lag"] = 0
-        if cid == "dolt" and newer:  # no commit anchor: since = the oldest release newer than ours
+        if not ref and newer:  # no commit anchor (Dolt always; bd when its build is not a commit): since = the oldest release newer than ours
             dated = [r["at"] for r in newer if r["at"]]
             m["since"] = min(dated) if dated else None
             if not dated:
@@ -245,6 +254,16 @@ def measure(args, now, cid, name, repo):
         m["state"] = "parcial"
     m["triggers"] = triggers(m)
     return m
+
+
+def measure_safe(args, now, cid, name, repo):
+    """measure() with a net under it: a component whose reading raises (an answer of a shape nobody planned) is NÃO MEDIDO with the exception in `notes`, and the other three are still measured (never an exit 70 for the whole run)."""
+    # vazio → n/a; falhou → state nao-medido, nothing counted, no bead (a component with no reading triggers nothing)
+    try:
+        return measure(args, now, cid, name, repo)
+    except Exception as e:  # noqa: BLE001 - one component's surprise must not take the others down
+        return {"id": cid, "name": name, "repo": repo, "state": "nao-medido", "ours": None, "base_release": None, "derived": False, "lack": None, "ours_only": None, "since": None, "days": None, "latest": None, "latest_at": None,
+                "minor_lag": None, "major_behind": False, "behind_releases": None, "risk": [], "notes": ["leitura abortou: %s: %s" % (type(e).__name__, str(e)[:120])], "info": [], "triggers": []}
 
 
 def triggers(m):
@@ -272,6 +291,8 @@ def detail(m):
         bits.append("atrás desde %s (%d d)" % (m["since"].strftime("%d/%m"), m["days"]))
     if m["latest"]:
         bits.append("%s → %s%s" % (m["base_release"] or m["ours"], m["latest"], " (derivado)" if m["derived"] else "") + (" · %d minors" % m["minor_lag"] if m["minor_lag"] else " · MAJOR" if m["major_behind"] else ""))
+    if m["info"]:
+        bits.append("obs: " + "; ".join(m["info"]))
     if m["state"] == "parcial":
         bits.append("PARCIAL: " + "; ".join(m["notes"]))
     return "%s%s" % (" · ".join(bits) or "sem número legível", " ⚠ ACIMA DO LIMITE" if m["triggers"] else "")
@@ -425,7 +446,7 @@ def main(argv=None):
 
 def cycle(args, now):
     """One run: measure the four, (--apply) open/update the beads and write the state, compose the line, (--apply, outside the silence window) send it. -> the exit code."""
-    results = [measure(args, now, *c) for c in COMPONENTS]
+    results = [measure_safe(args, now, *c) for c in COMPONENTS]
     state, state_why = read_state(args)
     actions, beads, failed = {}, {}, []
     for m in results:
@@ -445,7 +466,7 @@ def cycle(args, now):
     if args.json:
         sys.stdout.write(json.dumps(rep, ensure_ascii=False, sort_keys=True, indent=1) + "\n")
     else:
-        sys.stdout.write("%s\n%s\n" % (TITLE, "\n".join(lines)) + "".join("  [%s] %s\n" % (k, v) for k, v in sorted(actions.items())) + (
+        sys.stdout.write("%s\n%s\n" % (TITLE, "\n".join(lines)) + "".join("  [%s] %s\n" % (k, v) for k, v in sorted(actions.items())) + ("aviso: %s (pode repetir um comentário; nenhuma bead deixa de abrir por isso)\n" % state_why if state_why else "") + (
             "dry-run: nada foi aberto nem enviado; --apply abre/atualiza as beads e manda notify + mail ao Mayor\n" if not args.apply else
             "adiado: não consegui ler a janela de silêncio; a linha NÃO foi enviada\n" if held is None else "adiado: dentro da janela de silêncio; a linha NÃO foi enviada\n" if held else
             "notify %s · mail %s\n" % (delivery["notify"], delivery["mail"])))

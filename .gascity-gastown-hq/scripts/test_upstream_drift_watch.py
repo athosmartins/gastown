@@ -42,8 +42,9 @@ class World:
             "gastown/releases": (0, [rel("v1.2.1", "2026-11-15"), rel("v1.1.0", "2026-04-01")]),
         }
         self.fail, self.beads, self.created, self.comments, self.sent = set(), {}, [], [], []
-        self.gc_out = (0, "gc v1.2.1-dev\ncommit: aaaabbbbccccdddd1111\n")
-        self.bd_ver = (0, json.dumps({"version": "1.1.0", "build": "861fd98b9deadbeef"}))
+        # what the tools REALLY print on this machine (run 2026-12-09): gc's locally patched build says "-dirty"; bd's local build says "build": "dev" and its "commit" is the HEAD of the repo bd was run in (the city), not bd's source
+        self.gc_out = (0, "engwin-20261209 (commit: 4478bd96ec-dirty, built: 2026-12-09T12:46:56Z)\n")
+        self.bd_ver = (0, json.dumps({"branch": "main", "build": "dev", "commit": "ba0fb4195ad4a3eee23874ed2ee7219fcc7f244d", "schema_version": 1, "version": "1.1.0"}))
         # what macOS really prints: `ps -o comm=` is the bare name (no path), so the server's binary comes from `lsof -p <pid> -a -d txt -Fn` (the first `n` line named dolt)
         self.dolt_pid, self.dolt_comm = (0, "4242\n"), (0, "dolt\n")
         self.dolt_lsof = (0, "p4242\nftxt\nn/opt/dolt/bin/dolt\nn/usr/lib/dyld\n")
@@ -141,7 +142,7 @@ class Measure(Base):
         gc, bd, dolt, gt = (self.comp(rep, c) for c in ("gc", "bd", "dolt", "gastown"))
         self.assertEqual((gc["lack"], gc["since"], gc["days"]), (4209, "2026-06-02T10:00:00Z", 195))
         self.assertEqual((gc["base_release"], gc["derived"], gc["latest"], gc["minor_lag"]), ("v1.2.1", True, "v1.5.1", 3))  # the rc is not "latest"
-        self.assertEqual((bd["lack"], bd["latest"], bd["minor_lag"], bd["derived"]), (1099, "v1.3.4", 2, False))
+        self.assertEqual((bd["lack"], bd["since"], bd["days"], bd["latest"], bd["minor_lag"], bd["derived"]), (None, "2026-09-30T12:00:00Z", 74, "v1.3.4", 2, False))  # bd's real build is "dev": no commit anchor, since = the first release newer than ours
         self.assertEqual((dolt["lack"], dolt["since"], dolt["latest"], dolt["minor_lag"], dolt["behind_releases"]), (None, "2026-09-02T12:00:00Z", "v2.8.0", 5, 3))
         self.assertEqual((gt["lack"], gt["days"], gt["base_release"], gt["minor_lag"]), (323, 219, "v1.1.0", 1))
         self.assertIn("servidor vivo", dolt["ours"])
@@ -149,7 +150,7 @@ class Measure(Base):
     def test_gc_is_measured_at_the_commit_it_runs(self):
         self.go()
         paths = [c[2] for c in self.w.calls if c[0] == "gh" and "gascity/compare" in c[2]]
-        self.assertEqual(paths, ["repos/gastownhall/gascity/compare/aaaabbbbccccdddd1111...main?per_page=1&page=1"])
+        self.assertEqual(paths, ["repos/gastownhall/gascity/compare/4478bd96ec...main?per_page=1&page=1"])  # the real output says "4478bd96ec-dirty": the ref sent is the hex only
         paths = [c[2] for c in self.w.calls if c[0] == "gh" and "gastown/compare" in c[2]]
         self.assertEqual(paths, ["repos/athosmartins/gastown/compare/main...gastownhall:main?per_page=1&page=1"])
 
@@ -204,6 +205,79 @@ class Measure(Base):
         for cid in ("gc", "bd"):
             self.assertIn("CLI do PATH", self.comp(rep, cid)["ours"])
 
+    # --- bd: the real `bd version --json` prints "build": "dev" (gate 2, ga-3gh8dx7.2) ---
+    def bd_compare_calls(self):
+        return [c[2] for c in self.w.calls if c[0] == "gh" and "beads/compare" in c[2]]
+
+    def test_bd_with_a_dev_build_is_measured_by_releases_and_never_compared_to_a_ref(self):
+        rc, rep = self.go()  # the default World prints what the real bd prints
+        bd = self.comp(rep, "bd")
+        self.assertEqual(self.bd_compare_calls(), [])  # no compare/dev...main, and none against the city repo's HEAD either
+        self.assertFalse([c for c in self.w.calls if c[0] == "gh" and ("dev" in c[2].split("/compare/")[-1] or "ba0fb4195" in c[2])])
+        self.assertEqual((bd["state"], bd["notes"], bd["lack"]), ("ok", [], None))  # not partial: nothing failed, there was just no anchor
+        self.assertEqual((bd["since"], bd["days"]), ("2026-09-30T12:00:00Z", 74))  # the first stable release newer than 1.1.0
+        self.assertEqual(rc, 0)
+        self.assertTrue(rep["complete"])  # the run is complete: "something was not measured" keeps its meaning
+        self.assertTrue(any("sem âncora de commit" in n for n in bd["info"]))
+        self.assertIn("sem âncora de commit", rep["message"])  # and the weekly line says so
+
+    def test_bd_with_a_dev_build_reaches_the_days_trigger(self):
+        _, rep = self.go()
+        self.assertEqual([t["kind"] for t in self.comp(rep, "bd")["triggers"]], ["dias", "minors"])
+
+    def test_bd_build_that_is_not_a_commit_is_never_a_compare_ref(self):
+        for build in ("dev", "", "HEAD", "main", "v1.1.0", "861fd98 b9", "XYZ12345", 861, None, ["861fd98b9"]):
+            with self.subTest(build=build):
+                self.w.calls.clear()
+                self.w.bd_ver = (0, json.dumps({"version": "1.1.0", "build": build, "commit": "ba0fb4195ad4a3eee23874ed2ee7219fcc7f244d"}))
+                _, rep = self.go()
+                self.assertEqual(self.bd_compare_calls(), [])
+                self.assertEqual(self.comp(rep, "bd")["state"], "ok")
+        self.w.calls.clear()
+        self.w.bd_ver = (0, json.dumps({"version": "1.1.0", "commit": "ba0fb4195ad4a3eee23874ed2ee7219fcc7f244d"}))  # no build key at all
+        self.go()
+        self.assertEqual(self.bd_compare_calls(), [])
+
+    def test_bd_with_a_commit_build_is_still_measured_by_the_compare(self):
+        self.w.bd_ver = (0, json.dumps({"version": "1.1.0", "build": "861fd98b9deadbeef", "commit": "ba0fb4195ad4a3eee23874ed2ee7219fcc7f244d"}))
+        _, rep = self.go()
+        bd = self.comp(rep, "bd")
+        self.assertEqual(self.bd_compare_calls(), ["repos/gastownhall/beads/compare/861fd98b9deadbeef...main?per_page=1&page=1"])
+        self.assertEqual((bd["lack"], bd["since"], bd["info"]), (1099, "2026-08-09T10:00:00Z", []))
+        self.assertIn("@ 861fd98b9", bd["ours"])
+
+    def test_bd_dev_build_without_a_release_list_is_not_measured_and_opens_nothing(self):
+        self.w.fail = {"beads/releases"}  # no anchor and no releases: nothing to measure from, said and never a zero
+        rc, rep = self.go("--apply")
+        bd = self.comp(rep, "bd")
+        self.assertEqual((bd["state"], bd["triggers"], bd["minor_lag"]), ("nao-medido", [], None))
+        self.assertFalse([c for c in self.w.created if "upstream-drift:bd" in c["labels"]])
+        self.assertEqual(rc, 2)
+
+    def test_gc_dirty_build_is_said_and_measured_from_its_base_commit(self):
+        _, rep = self.go()
+        gc = self.comp(rep, "gc")
+        self.assertIn("4478bd96ec-dirty", gc["ours"])
+        self.assertTrue(any("-dirty" in n for n in gc["info"]))
+        self.w.gc_out = (0, "engwin-20261209 (commit: 4478bd96ec, built: 2026-12-09T12:46:56Z)\n")  # a clean build says nothing extra
+        _, rep = self.go()
+        self.assertEqual((self.comp(rep, "gc")["info"], "dirty" in self.comp(rep, "gc")["ours"]), ([], False))
+
+    def test_a_component_whose_reading_raises_is_not_measured_and_the_others_run(self):
+        orig = W.measure
+
+        def boom(args, now, cid, name, repo):
+            if cid == "dolt":
+                raise TypeError("release sem tag")
+            return orig(args, now, cid, name, repo)
+        with mock.patch.object(W, "measure", boom):
+            rc, rep = self.go("--apply")
+        self.assertEqual(rc, 2)  # not 70: the run finished
+        self.assertEqual({c["id"]: c["state"] for c in rep["components"]}, {"gc": "ok", "bd": "ok", "dolt": "nao-medido", "gastown": "ok"})
+        self.assertTrue(any("TypeError" in n for n in self.comp(rep, "dolt")["notes"]))
+        self.assertFalse([c for c in self.w.created if "upstream-drift:dolt" in c["labels"]])  # an unread component opens nothing
+        self.assertEqual(len(self.w.created), 3)  # the other three still did
+
     def test_unreadable_lack_is_not_a_zero_and_opens_nothing(self):
         self.w.fail = {"gascity/compare"}
         rc, rep = self.go("--apply")
@@ -219,6 +293,7 @@ class Measure(Base):
 
     def test_release_list_unreadable_is_partial_not_zero_minors(self):
         self.w.fail = {"beads/releases"}
+        self.w.bd_ver = (0, json.dumps({"version": "1.1.0", "build": "861fd98b9deadbeef"}))  # a bd whose build IS a commit: the compare is the part that was read
         rc, rep = self.go()
         bd = self.comp(rep, "bd")
         self.assertEqual((bd["state"], bd["lack"]), ("parcial", 1099))  # the commit distance WAS read and stays
@@ -248,6 +323,9 @@ class Measure(Base):
         self.w.bd_ver = (0, "[1, 2]")  # valid JSON of the wrong shape
         _, rep = self.go()
         self.assertEqual(self.comp(rep, "bd")["state"], "nao-medido")
+        self.w.bd_ver = (0, json.dumps({"version": 110, "build": "dev"}))  # a version that is not a string: not read, and not a crash
+        rc, rep = self.go()
+        self.assertEqual((rc, self.comp(rep, "bd")["state"]), (2, "nao-medido"))
 
     def test_since_without_a_date_keeps_the_count_and_says_so(self):
         self.w.gh["gascity/compare"] = (0, {"ahead_by": 50, "behind_by": 0, "commits": [{"commit": {}}]})
@@ -439,6 +517,15 @@ class Beads(Base):
         self.assertIn("ilegível", rep["state_note"])
         self.assertEqual(rc, 0)
 
+    def test_unreadable_state_is_said_in_the_text_output_too(self):
+        os.makedirs(os.path.dirname(self.state_file()))
+        with open(self.state_file(), "w") as f:
+            f.write("{ not json")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            W.entry(["--city", self.city, "--now", NOW] + ARGS)  # the text mode the order prints, not --json
+        self.assertIn("estado ilegível", buf.getvalue())
+
     def test_state_file_with_non_dict_components_is_read_as_unreadable_not_a_crash(self):
         self.over("gc")
         self.go("--apply")
@@ -524,7 +611,7 @@ class Edges(Base):
 
     def test_an_unplanned_exception_is_exit_70_with_the_traceback(self):
         err = io.StringIO()
-        with mock.patch.object(W, "measure", side_effect=RuntimeError("boom")), contextlib.redirect_stderr(err):
+        with mock.patch.object(W, "compose", side_effect=RuntimeError("boom")), contextlib.redirect_stderr(err):
             self.assertEqual(W.entry(["--city", self.city, "--now", NOW] + ARGS), 70)
         self.assertIn("boom", err.getvalue())
         self.assertIn("ERRO INESPERADO", err.getvalue())
