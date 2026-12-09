@@ -4,9 +4,9 @@
 # Contents
 #   Casos · Controle negativo · Como rodar
 #
-# CASOS: host saudável sem alarme · login expirado / cota / conta sem chave / cofre fechado · versão fora e dentro da tolerância · última tentativa de sessão (morreu na largada, recusa de preparo, recusa de política, janela, falha já tratada, arquivo ilegível ou só com lixo) ·
-#   host que dorme com o gate recusando (nem ssh) · host mudo (unknown; 3 rodadas avisam) · hetzner doente (bead, notify e veto) · bead (1 por host, dedupe, lista que falha não cria, bd fora → pendente → repete) · veto (grava, continua sem medida, apaga ao curar, estado perdido) ·
-#   provider (gate e start recusam `saúde:`; vencido, ilegível e futuro; sessão de teste passa) · a chave só vai pela entrada padrão · rodada cega avisa 1× · defeito do job vira rodada cega · state.json torto · --dry-run não escreve · instância única.
+# CASOS: host saudável sem alarme · login expirado / cota / conta sem chave / cofre fechado · versão fora e dentro da tolerância, linha que não é versão (tripla no caminho do erro, aviso do node) · última tentativa de sessão (morreu na largada, recusa de preparo, recusa de política, janela, falha já tratada, arquivo ilegível ou só com lixo, .exit ilegível/vazio/limpo) ·
+#   host que dorme com o gate recusando (nem ssh; o contador de recusa seguida) · host mudo (unknown; 3 rodadas avisam; também com o provider sem veredito) · notify que falha e comentário de recuperação recusado (pendentes, repetidos) · hetzner doente (bead, notify e veto) · bead (1 por host, dedupe, lista que falha não cria, bd fora → pendente → repete) · veto (grava, continua sem medida, apaga ao curar, estado perdido) ·
+#   provider (gate e start recusam `saúde:`; vencido, ilegível e futuro; sessão de teste passa; o dry-run diz o veto à parte) · a chave só vai pela entrada padrão · rodada cega avisa 1× · defeito do job vira rodada cega · state.json torto · --dry-run não escreve · instância única.
 # CONTROLE NEGATIVO: cada mutante troca UMA linha do checador ou do provider numa cópia (que tem de compilar) e o caso designado tem de reprovar; mutante vivo reprova esta bateria. Dois CONTROLES (mutação só de comentário) têm de SOBREVIVER: provam que a cópia funciona.
 # COMO RODAR: bash scripts/machine-health-hourly.selftest.sh   (bash 3.2 e 5, medido no nó Linux; precisa de python3 e perl; não toca rede, home nem o claude de verdade)
 set -u
@@ -43,12 +43,14 @@ case "$(cat "$T/secret.mode")" in ok) cat "$T/key";; notfound) echo "Not found" 
 EOF
 stub bd <<'EOF'
 #!/bin/sh
+[ "$3" = comment ] && [ "$(cat "$T/bd.commentdown")" = 1 ] && { echo "Error: x" >&2; exit 1; }   # comentário que falha NÃO entra no log: o log só conta o que valeu
 { echo "$*" | tr '\n' ' '; echo; } >> "$T/bd.log"
 [ "$(cat "$T/bd.down")" = 1 ] && { echo "Error: invalid connection" >&2; exit 1; }
 case "$3" in list) [ "$(cat "$T/bd.listdown")" = 1 ] && { echo "Error: timeout" >&2; exit 1; }; cat "$T/bd.list";; create) echo ga-new1;; esac
 EOF
 stub notify <<'EOF'
 #!/bin/sh
+[ "$(cat "$T/notify.fail")" = 1 ] && { echo "$*" >> "$T/notify.failed"; exit 1; }   # notify que falha vai para outro arquivo: notify.log só conta o que saiu
 echo "$*" >> "$T/notify.log"
 EOF
 stub mbp-gate <<'EOF'
@@ -78,14 +80,20 @@ EOF
 
 reset() {
   find "$T/health" "$T/state" -mindepth 1 -delete 2>/dev/null; mkdir -p "$T/health" "$T/state/hetzner" "$T/state/mbp" "$T/state/mini16"
-  rm -f "$T"/bd.log "$T"/notify.log "$T"/ssh.argv "$T"/ssh.calls "$T"/mbp.gatecalls "$T"/*.down
-  echo ok > "$T/secret.mode"; echo free > "$T/mbp.mode"; echo '[]' > "$T/bd.list"; echo 0 > "$T/bd.down"; echo 0 > "$T/bd.listdown"
+  rm -f "$T"/bd.log "$T"/notify.log "$T"/notify.failed "$T"/ssh.argv "$T"/ssh.calls "$T"/mbp.gatecalls "$T"/*.down
+  echo ok > "$T/secret.mode"; echo free > "$T/mbp.mode"; echo '[]' > "$T/bd.list"; echo 0 > "$T/bd.down"; echo 0 > "$T/bd.listdown"; echo 0 > "$T/bd.commentdown"; echo 0 > "$T/notify.fail"
   for d in hetz mbp m16 mini; do printf '2.1.339 (Claude Code)\n' > "$T/$d/version"; echo "$OKR" > "$T/$d/reply"; echo 0 > "$T/$d/rc"; : > "$T/$d/calls"; : > "$T/$d/argv"; done
   printf '{"current":"a@b.co"}\n' > "$T/pool.json"
 }
 reply() { echo "$2" > "$T/$1/reply"; echo "${3:-0}" > "$T/$1/rc"; }   # reply <máquina> <json> [rc]
 go() { OUT=$(env HOME="$T/home" MHH_CLAUDE="$T/mini/bin/claude" GC_HEALTH_DIR="$T/health" GC_SSH_CONFIG="$T/cfg.json" GC_SSH_BIN="$T/bin/ssh" GC_EXEC_STATE_DIR="$T/state" GC_CITY_PATH="$T/city" MHH_BD="$T/bin/bd" MHH_NOTIFY="$T/bin/notify" PATH="$T/mini/bin:$PATH" python3 -I "$SUT" "$@" 2>"$T/err"); RC=$?; }
 prov() { env HOME="$T/home" GC_HEALTH_DIR="$T/health" GC_SSH_CONFIG="$T/cfg.json" GC_SSH_BIN="$T/bin/ssh" GC_EXEC_STATE_DIR="$T/state" python3 -I "$PROV" "$@" 2>"$T/perr"; }
+gopatch() { OUT=$(env HOME="$T/home" MHH_CLAUDE="$T/mini/bin/claude" GC_HEALTH_DIR="$T/health" GC_SSH_CONFIG="$T/cfg.json" GC_SSH_BIN="$T/bin/ssh" GC_EXEC_STATE_DIR="$T/state" GC_CITY_PATH="$T/city" MHH_BD="$T/bin/bd" MHH_NOTIFY="$T/bin/notify" PATH="$T/mini/bin:$PATH" python3 -I -c '
+import importlib.machinery as m, importlib.util as u, sys
+l = m.SourceFileLoader("mhh", sys.argv[1]); mod = u.module_from_spec(u.spec_from_loader("mhh", l)); l.exec_module(mod)
+exec(sys.argv[2])
+sys.exit(mod.main([]))' "$SUT" "$1" 2>"$T/err"); RC=$?; }   # gopatch '<python>': como go, depois de aplicar o trecho ao módulo (`mod`): defeito injetado numa função do checador
+goblind() { OUT=$(env HOME="$T/home" GC_HEALTH_DIR="$T/health" GC_SSH_CONFIG=/nao/existe MHH_NOTIFY="$T/bin/notify" python3 -I "$SUT" 2>"$T/err"); RC=$?; }   # config do provider que não existe: rodada cega
 st() { python3 -c 'import json,sys;d=json.load(open(sys.argv[1]))["hosts"][sys.argv[2]];print(d[sys.argv[3] if len(sys.argv)>3 else "state"])' "$T/health/state.json" "$1" ${2:-} 2>/dev/null; }
 cnt() { if [ -f "$T/$1" ]; then grep -c -- "$2" "$T/$1"; else echo 0; fi; }   # cnt <arquivo> <padrão>: linhas que casam (arquivo ausente = 0)
 vj() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$T/health/veto-$1.json" "$2" 2>/dev/null; }   # vj <host> <campo>: um campo do veto
@@ -110,7 +118,12 @@ c_nokey() { reset; echo notfound > "$T/secret.mode"; go; want mbp "$(st mbp)" si
   reset; echo boom > "$T/secret.mode"; go; want "cofre fechado = não sei, não doente" "$(st mbp)$(st mini)" unknownunknown; want "sem bead" "$(cnt bd.log .)" 0; }
 c_version() { reset; printf '2.1.143 (Claude Code)\n' > "$T/mbp/version"; go; want mbp "$(st mbp)" sick; want "versão" "$(printf '%s' "$OUT" | grep -c '2.1.143 está 196 atrás')" 1; want "veto com o motivo" "$(vj mbp reason | grep -c '2.1.143 está 196 atrás')" 1
   reset; printf '2.1.330 (Claude Code)\n' > "$T/hetz/version"; go; want "dentro da tolerância: saudável, com aviso" "$(st hetzner)" healthy; want aviso "$(printf '%s' "$OUT" | grep -c 'version=warn')" 1
-  reset; printf 'sh: 1: claude: not found\n' > "$T/m16/version"; go; want "claude que não roda" "$(st mini16)" sick; }
+  reset; printf 'sh: 1: claude: not found\n' > "$T/m16/version"; reply m16 "sh: 1: claude: not found" 127; go; want "claude que não roda (nem a versão nem a chamada de modelo)" "$(st mini16)" sick
+  reset; printf '/Users/athos/.nvm/versions/node/v20.11.0/bin/claude: bad interpreter\n' > "$T/mbp/version"; reply mbp "bad interpreter" 126; go   # a repro do gate: a tripla do CAMINHO virava «a maior versão vista»
+  want "tripla no meio do erro não é versão: só o MBP doente, os outros medem entre si" "$(st mbp)$(st mini)$(st hetzner)$(st mini16)" sickhealthyhealthyhealthy
+  want "...motivo = claude que não roda; veto só no MBP" "$(vj mbp reason | grep -c 'claude não roda no host')$(ls "$T"/health/veto-* 2>/dev/null | wc -l | tr -d ' ')" 11
+  reset; printf 'Warning: node 20.11.0 está obsoleto\n' > "$T/mbp/version"; go   # a chamada de modelo RESPONDEU: o claude roda, só a versão não se leu
+  want "1ª linha que não é versão com o claude respondendo = não sei: sem veto, sem bead, os outros saudáveis" "$(st mbp)$(st mini)$(st hetzner)$(ls "$T"/health/veto-* 2>/dev/null | wc -l | tr -d ' ')$(cnt bd.log .)" unknownhealthyhealthy00; }
 
 t "host saudável não alarma, não veta, e a chave chega ao claude pelo ambiente" c_healthy
 t "login expirado no MBP: doente, veto, 1 bead P0, 1 notify P4; o provider recusa o gate sem rodar a checagem" c_expired
@@ -127,9 +140,14 @@ c_starts() { reset; ev mbp 1800 dog-remote-mbp-1 started; ev mbp 1780 dog-remote
   reset; ev mbp 9000 a started; ev mbp 8990 a stopped '"exit":"saiu com 1"'; go; want "fora da janela de 2 h" "$(st mbp)" healthy
   reset; ev mbp 1800 a started; ev mbp 1000 a stopped '"exit":"saiu com 1"'; go; want "morreu depois de 5 min: não é largada" "$(st mbp)" healthy
   reset; mkdir "$T/state/mbp/events.jsonl"; go; want "events.jsonl ilegível = não sei" "$(st mbp)" unknown
-  reset; printf 'lixo\n{"ts":"x"}\n' > "$T/state/mbp/events.jsonl"; go; want "arquivo só com linhas ilegíveis = não sei, nunca «sem tentativa»" "$(st mbp)" unknown; }
+  reset; printf 'lixo\n{"ts":"x"}\n' > "$T/state/mbp/events.jsonl"; go; want "arquivo só com linhas ilegíveis = não sei, nunca «sem tentativa»" "$(st mbp)" unknown
+  reset; ev mbp 1800 a started; ev mbp 1780 a stopped '"exit":"ilegível (o host não devolveu a leitura)"'; go; want "parou em 5 min e o .exit não foi lido = não sei, nunca «ficou de pé»" "$(st mbp)" unknown
+  reset; ev mbp 1800 a started; ev mbp 1780 a stopped '"exit":"arquivo .exit vazio"'; go; want ".exit vazio (o lançador nunca grava vazio) = não sei" "$(st mbp)" unknown
+  reset; ev mbp 1800 a started; ev mbp 1780 a stopped '"exit":"sem arquivo .exit"'; go; want "sem .exit = nenhuma falha registrada: saudável" "$(st mbp)" healthy; }
 c_idle() { reset; echo busy > "$T/mbp.mode"; go; want "Athos no MBP: idle" "$(st mbp)" idle; want "nem ssh nem alarme" "$(cnt ssh.calls '^mbp$')$(cnt notify.log .)" 00
-  echo paused > "$T/mbp.mode"; go; want "pausa do Athos: idle" "$(st mbp)" idle; echo broken > "$T/mbp.mode"; go; want "gate com rc 3 (MBP sem saúde ou fora do ar) é recusa do provider: idle, nem ssh" "$(st mbp)$(cnt ssh.calls '^mbp$')$(printf '%s' "$OUT" | grep -c 'sem saúde ou fora do ar')" idle01; }
+  echo paused > "$T/mbp.mode"; go; want "pausa do Athos: idle" "$(st mbp)" idle; echo broken > "$T/mbp.mode"; go; want "gate com rc 3 (MBP sem saúde ou fora do ar) é recusa do provider: idle, nem ssh" "$(st mbp)$(cnt ssh.calls '^mbp$')$(printf '%s' "$OUT" | grep -c 'sem saúde ou fora do ar')" idle01
+  want "recusado 3 rodadas seguidas (inclusive «fora do ar»): o contador aparece no estado e na linha da rodada" "$(st mbp idle_streak)$(printf '%s' "$OUT" | grep -c 'idle há 3 rodadas')" 31
+  echo free > "$T/mbp.mode"; go; want "voltou a medir: o contador zera" "$(st mbp)$(st mbp idle_streak)" healthy0; }
 c_sticky() { reset; reply mbp "$EXPIRED" 1; go; U1=$(vj mbp until); echo busy > "$T/mbp.mode"; sleep 1; go; want "sem medida nova o MBP segue doente" "$(st mbp)" sick; [ "$(vj mbp until)" -gt "$U1" ] || f "o veto não renovou"
   echo free > "$T/mbp.mode"; reply mbp "$OKR" 0; go; want "medida saudável cura" "$(st mbp)" healthy; want "veto some" "$(ls "$T"/health/veto-mbp.json 2>/dev/null | wc -l | tr -d ' ')" 0; want "comentário de recuperação, bead segue aberta" "$(cnt bd.log ' comment ga-new1 .*voltou')$(cnt bd.log ' close ')" 10; }
 c_down() { reset; echo 1 > "$T/mbp.down"; go; want "host mudo: unknown, sem veto, sem bead" "$(st mbp)$(cnt bd.log .)" unknown0; go; want "2ª rodada: ainda sem aviso" "$(cnt notify.log .)" 0; go; want "3ª rodada: avisa que está cego" "$(cnt notify.log 'sem leitura há 3 h')" 1; }
@@ -148,22 +166,32 @@ c_provider() { reset; printf '{"until":%s,"reason":"login expirado"}' "$(( $(dat
 c_start() { reset; printf '{"until":%s,"reason":"login expirado"}' "$(( $(date +%s) + 600 ))" > "$T/health/veto-hetzner.json"
   printf '{"command":"claude --version"}' | prov start dog-remote-hetzner-1 >/dev/null; want "start de sessão real vetado: rc 1" "$?" 1; want "...diz saúde" "$(grep -c 'saúde: login expirado' "$T/perr")" 1
   want "...sem ssh" "$(cnt ssh.calls .)" 0; want "...e registra a recusa" "$(cnt state/hetzner/events.jsonl '"event": "refused".*saúde')" 1
+  D=$(printf '{"command":"claude --version"}' | prov --dry-run start dog-remote-hetzner-1); want "dry-run de sessão real: o veto vivo vai num campo à parte, would_refuse segue só da política (o instalador não trava)" "$(printf '%s' "$D" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["health_veto"],d["would_refuse"])' 2>/dev/null)" "login expirado None"
+  D=$(printf '{"command":"claude --version"}' | prov --dry-run start remote-test-1); want "dry-run de sessão de teste: o veto não vale" "$(printf '%s' "$D" | python3 -c 'import json,sys;print(json.load(sys.stdin)["health_veto"])' 2>/dev/null)" None
   echo 1 > "$T/hetz.down"; printf '{"command":"claude --version"}' | prov start remote-test-1 >/dev/null; want "sessão de teste passa pelo veto (chega ao ssh)" "$(cnt ssh.calls '^hetz$')" 1; }
 c_blind() { reset; go --dry-run; want "dry-run: nada escrito (só o lock e a pasta da sonda)" "$(ls "$T/health" | grep -Evc '^(lock|probe)$')$(cnt notify.log .)" 00
-  OUT=$(env HOME="$T/home" GC_HEALTH_DIR="$T/health" GC_SSH_CONFIG=/nao/existe MHH_NOTIFY="$T/bin/notify" python3 -I "$SUT" 2>"$T/err"); RC=$?
-  want "config ilegível: rodada cega (rc 1)" "$RC" 1; want "avisa" "$(cnt notify.log 'CEGA')" 1
-  env HOME="$T/home" GC_HEALTH_DIR="$T/health" GC_SSH_CONFIG=/nao/existe MHH_NOTIFY="$T/bin/notify" python3 -I "$SUT" 2>/dev/null; want "2ª rodada cega em 6 h: calada" "$(cnt notify.log 'CEGA')" 1; }
+  goblind; want "config ilegível: rodada cega (rc 1)" "$RC" 1; want "avisa" "$(cnt notify.log 'CEGA')" 1
+  goblind; want "2ª rodada cega em 6 h: calada" "$(cnt notify.log 'CEGA')" 1; }
 c_crash() { reset; reply mbp "$EXPIRED" 1; go; echo busy > "$T/mbp.mode"; go; echo free > "$T/mbp.mode"; ls "$T"/health/veto-mbp.json >/dev/null 2>&1 || f "sem veto de partida"; reply mbp "$OKR" 0; rm -f "$T/health/state.json"; go
   want "estado perdido + host medido saudável: o veto some" "$(st mbp)$(ls "$T"/health/veto-mbp.json 2>/dev/null | wc -l | tr -d ' ')" healthy0
   reset; printf 'não é json' > "$T/health/state.json"; go; want "state.json ilegível: diz e recomeça" "$RC$(grep -c 'state.json ilegível' "$T/err")" 01
   reset; printf '[1,2]' > "$T/health/state.json"; go; want "state.json de forma errada: também diz" "$RC$(grep -c 'state.json ilegível' "$T/err")" 01
   reset; python3 -c 'import json;json.dump({"hosts":{"mbp":{"state":"sick","reason":"x","sig":"login:fail","since":1,"bead":"ga-old1"}}},open("'"$T"'/health/state.json","w"))'; go; want "mbp estava doente no estado e mediu saudável" "$(st mbp)" healthy; want "recuperação comenta a bead" "$(cnt bd.log ' comment ga-old1 .*voltou')" 1
-  reset; OUT=$(env HOME="$T/home" GC_HEALTH_DIR="$T/health" GC_SSH_CONFIG="$T/cfg.json" GC_SSH_BIN="$T/bin/ssh" GC_EXEC_STATE_DIR="$T/state" GC_CITY_PATH="$T/city" MHH_BD="$T/bin/bd" MHH_NOTIFY="$T/bin/notify" MHH_CLAUDE="$T/mini/bin/claude" PATH="$T/mini/bin:$PATH" python3 -I -c '
-import importlib.machinery as m, importlib.util as u, sys
-l = m.SourceFileLoader("mhh", sys.argv[1]); mod = u.module_from_spec(u.spec_from_loader("mhh", l)); l.exec_module(mod)
-mod.probe_host = lambda *a: 1 / 0
-sys.exit(mod.main([]))' "$SUT" 2>"$T/err"); RC=$?; want "defeito do job: rodada cega (rc 1), avisa" "$RC$(cnt notify.log 'CEGA')$(grep -c 'defeito do job' "$T/err")" 111; }
+  reset; gopatch 'mod.probe_host = lambda *a: 1 / 0'; want "defeito do job: rodada cega (rc 1), avisa" "$RC$(cnt notify.log 'CEGA')$(grep -c 'defeito do job' "$T/err")" 111; }
 c_lock() { reset; python3 -c 'import fcntl,sys,time;f=open(sys.argv[1],"a");fcntl.flock(f,fcntl.LOCK_EX);time.sleep(6)' "$T/health/lock" & P=$!; sleep 1; go; want "outra rodada em andamento: sai 0 sem medir" "$RC$(printf '%s' "$OUT" | grep -c 'outra rodada')$(cnt ssh.calls .)" 010; wait $P; }
+c_noverdict() { reset; for i in 1 2 3; do gopatch 'mod.gate_verdict = lambda *a: (None, "o provider não respondeu o gate (stub)")'; done
+  want "provider sem veredito: o MBP (que dorme) não é sondado, fica unknown" "$(st mbp)$(cnt ssh.calls '^mbp$')" unknown0
+  want "3 rodadas sem leitura num host que talvez devesse produzir (producing=None): avisa, não cala" "$(cnt notify.log 'mbp: sem leitura há 3 h')" 1; }
+c_notifyfail() { reset; echo 1 > "$T/notify.fail"; reply mbp "$EXPIRED" 1; go
+  want "notify que falhou: diz no stderr e guarda o aviso (nenhum saiu)" "$(grep -c 'notify falhou' "$T/err")$(cnt notify.log .)$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["notify_pending"]))' "$T/health/state.json" 2>/dev/null)" 101
+  echo 0 > "$T/notify.fail"; go; want "próxima rodada reenvia o aviso que ficou" "$(cnt notify.log 'mbp:')" 1
+  go; want "...e só uma vez" "$(cnt notify.log 'mbp:')" 1
+  reset; echo 1 > "$T/notify.fail"; goblind; goblind; want "rodada cega com notify que falha: tenta de novo na hora seguinte (não grava blind_at)" "$(cnt notify.failed 'CEGA')" 2
+  echo 0 > "$T/notify.fail"; goblind; goblind; want "...e depois de enviado, cala por 6 h" "$(cnt notify.log 'CEGA')" 1; }
+c_recover() { reset; python3 -c 'import json;json.dump({"hosts":{"mbp":{"state":"sick","reason":"x","sig":"login:fail","since":1,"bead":"ga-old1"}}},open("'"$T"'/health/state.json","w"))'; echo 1 > "$T/bd.commentdown"; go
+  want "curou, mas o bd não deixou comentar: diz e guarda a pendência" "$(st mbp)$(st mbp recover_pending)$(grep -c 'comentar a recuperação' "$T/err")" healthy11
+  echo 0 > "$T/bd.commentdown"; go; want "bd de volta: o comentário de recuperação sai e a pendência some" "$(cnt bd.log ' comment ga-old1 .*voltou')$(st mbp recover_pending)" 1
+  go; want "...uma vez só" "$(cnt bd.log ' comment ga-old1 .*voltou')" 1; }
 
 t "última tentativa de sessão: morreu na largada vale falha UMA vez (ack); recusa de preparo é falha, de política não; janela de 2 h; arquivo ilegível = não sei" c_starts
 t "host que dorme com o gate recusando (Athos, pausa) ou mudo não é sondado; gate sem resposta = não sei" c_idle
@@ -176,6 +204,9 @@ t "provider: start vetado recusa sem ssh e registra; a sessão de teste passa" c
 t "rodada cega avisa uma vez; --dry-run não escreve nada" c_blind
 t "estado perdido não deixa host saudável vetado; state.json ilegível ou torto diz e recomeça; defeito do job vira rodada cega com aviso" c_crash
 t "instância única: a 2ª rodada sai sem medir" c_lock
+t "provider sem veredito do gate (producing=None): 3 rodadas sem leitura avisam, não calam" c_noverdict
+t "notify que falha não some: o aviso fica pendente e sai na rodada seguinte; a rodada cega tenta de novo" c_notifyfail
+t "comentário de recuperação que o bd recusou fica pendente e repete" c_recover
 
 
 # ---- controle negativo: um mutante = UMA linha trocada numa cópia; o caso designado tem de reprovar
@@ -210,5 +241,18 @@ mut "veto vencido ainda recusa" provider 's/if until > time.time() else ""/if Tr
 mut "veto ilegível libera" provider 's/        return f"veto de saúde ilegível/        return ""; f"veto de saúde ilegível/' c_provider
 mut "start de teste também é vetado" provider 's/if not dry and not TEST_RE.fullmatch(name):  # veto de saúde/if not dry:  # veto de saúde/' c_start
 mut "veto não vale no gate" provider 's/^    if why:$/    if False:/' c_expired
+mut "versão garimpada do meio do texto" checador 's/VER_RE.fullmatch(/VER_RE.search(/' c_version
+mut "texto que não é versão vira ok" checador 's/ else ("fail", f"claude n/ else ("ok", f"claude n/' c_version
+mut "versão ilegível com o claude respondendo vira falha" checador 's/ck\["login"\]\[0\] in ("ok", "quota")/False/' c_version
+mut ".exit ilegível ou vazio vira «ficou de pé»" checador 's/        elif early and sp\[1\].startswith(/        elif False and sp[1].startswith(/' c_starts
+mut ".exit vazio vira «ficou de pé»" checador 's/startswith(("ilegível", "arquivo .exit vazio"))/startswith(("ilegível",))/' c_starts
+mut "recusa seguida não é contada" checador 's/"idle_streak": p.get("idle_streak", 0) + 1 if st == "idle" else 0/"idle_streak": 0/' c_idle
+mut "host sem veredito do provider nunca avisa" checador 's/e\["unknown_streak"\] == 3 and r\["producing"\] is not False:/e["unknown_streak"] == 3 and r["producing"] is True:/' c_noverdict
+mut "notify que falhou é esquecido" checador 's/state\["notify_pending"\] = \[\] if sent else msgs\[-10:\]/state["notify_pending"] = []/' c_notifyfail
+mut "notify entregue é reenviado para sempre" checador 's/state\["notify_pending"\] = \[\] if sent else msgs\[-10:\]/state["notify_pending"] = msgs[-10:]/' c_notifyfail
+mut "rodada cega dá o aviso por enviado mesmo com o notify falho" checador 's/"):  # o prazo de 6 h/") or True:  # o prazo de 6 h/' c_notifyfail
+mut "comentário de recuperação recusado não repete" checador 's/e\["recover_pending"\] = "" if cok else "1"/e["recover_pending"] = ""/' c_recover
+mut "dry-run não diz o veto" provider 's/health_veto=None if TEST_RE.fullmatch(name) else health_veto(cfg) or None,/health_veto=None,/' c_start
+mut "dry-run diz o veto até na sessão de teste" provider 's/health_veto=None if TEST_RE.fullmatch(name) else health_veto(cfg) or None,/health_veto=health_veto(cfg) or None,/' c_start
 
 echo; echo "$n casos, $fails falhas"; [ "$fails" = 0 ]

@@ -12,6 +12,7 @@ USO
   gc-session-ssh --dry-run start <sessão> < start.json     (ou GC_SSH_DRYRUN=1) imprime o que rodaria no host e NÃO conecta
                                                            (`would_refuse`: a recusa LOCAL de política — sessão real sem liberação… — que o start de verdade daria; null = nenhuma recusa
                                                            local, NÃO "o start vai ser aceito": o sha e o --selfcheck do guarda só rodam no host, no start de verdade)
+                                                           (`health_veto`: o veto de saúde vivo (machine-health-hourly.py) que o start de verdade recusaria; null = sem veto, ou sessão de teste. À parte de `would_refuse`: é estado, não política, e o instalador conta `would_refuse` como problema)
   gc-session-ssh gate <host>      (não é do protocolo do engine) o veredito de um start AGORA nesse host, sem abrir nada: JSON, exit 0/1 (veto de saúde do machine-health-hourly.py = recusa `saúde: …`, sem ssh; o start recusa igual, menos a sessão de teste) (com `ok`: cap, slot_cap e, no host com presença, mem_free_pct: a memória livre %, 0..100, ou null; host com worktree_rigs: recusa (exit 1) se o helper do wt-add não está executável no host, que é onde o start morreria — ga-dzexg3i)
 
 O QUE FAZ
@@ -1247,7 +1248,7 @@ def op_start(cfg: Cfg, name: str, args: list, dry: bool) -> int:
     lmode = login_mode(cfg, p, secrets)  # só vale num host com gui_agent
     if dry:
         wtd = {"worktree": {"rig": wt["rig"], "path": wt["path"], "add": f"{wt['bin']} wt-add {wt['rig']} {name}", "rm": f"{wt['bin']} wt-rm {wt['rig']} {name}", "start_timeout": start_timeout}} if wt else {}
-        print(json.dumps(dict(p, **wtd, host=cfg.host, session=name, session_kind="teste" if TEST_RE.fullmatch(name) else "real", would_refuse=would_refuse, claude_account=acct_view, model_profile=prof_view, launcher=launcher(cfg, name, p, secrets).split("\n"),
+        print(json.dumps(dict(p, **wtd, host=cfg.host, session=name, session_kind="teste" if TEST_RE.fullmatch(name) else "real", would_refuse=would_refuse, health_veto=None if TEST_RE.fullmatch(name) else health_veto(cfg) or None, claude_account=acct_view, model_profile=prof_view, launcher=launcher(cfg, name, p, secrets).split("\n"),
                               prepare=({"git_user": name, "git_email": f"{name}@gastown.invalid", "trust_file": f"{cfg.home}/.claude.json", "work_dir": p["work_dir"]} if cfg.prepare else None),
                               gate=cfg.gate_cmd if cfg.gate else None, path_extra=cfg.path_extra,
                               **({"guard": {"layer": "session", "file": f"{cfg.root}/guard/{GUARD}", "settings": f"{cfg.root}/city/settings.json"}} if cfg.guard_layer == "session" else {}),

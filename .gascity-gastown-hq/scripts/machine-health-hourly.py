@@ -5,16 +5,16 @@ Contents
   Por quê · O que mede · Estados e alarme · Veto · Segurança · Env · Códigos
 
 POR QUÊ  08/12: o MBP passou o dia com 0 sessões (claude 2.1.143, login expirado, sessões morrendo ao iniciar) e ninguém soube até o Athos perguntar às 18:5x. Este job mede de hora em hora o que a sessão precisa.
-O QUE MEDE  o mini (local) e cada host de .gc/session-ssh.json (mbp, mini16, hetzner...). (1) LOGIN: UMA chamada de modelo real (`claude -p`, haiku) com a chave da conta 'current' do pool, a MESMA que a sessão leva (acct_email/acct_key do
-  provider); a resposta é classificada pelo classify_probe do hetzner-claude.py (ok · quota · expired · unknown). (2) VERSÃO do `claude --version` contra a MAIOR vista entre as máquinas: igual = ok, até MHH_VERSION_LAG_MAX (30) atrás = aviso,
+O QUE MEDE  o mini (local) e cada host de .gc/session-ssh.json (mbp, mini16, hetzner...). (1) LOGIN: UMA chamada de modelo real (`claude -p`, haiku) com a chave da conta 'current' do pool (a que a sessão leva no host com claude_account; o host sem o bloco recebe a mesma chave e a medida vale para a conta do pool, não para o login local dele; acct_email/acct_key do
+  provider); a resposta é classificada pelo classify_probe do hetzner-claude.py (ok · quota · expired · unknown). (2) VERSÃO do `claude --version` contra a MAIOR vista entre as máquinas (só a linha INTEIRA de versão conta; outro texto nunca entra na comparação: «claude não roda» = falha, ou não sei se a chamada de modelo respondeu): igual = ok, até MHH_VERSION_LAG_MAX (30) atrás = aviso,
   mais que isso = falha (o 2.1.143 do MBP contra o 2.1.339 do mini cai aqui). (3) ÚLTIMA TENTATIVA de sessão do host nas últimas 2 h (<estado>/<host>/events.jsonl): `started` que morreu em 5 min com saída de falha, ou recusa de preparo/login,
-  = falha; sem tentativa = nada a julgar; uma falha já tratada (starts_ack no estado) não pesa duas vezes, senão o veto nunca deixaria o host provar que voltou. (4) PRESENÇA/TETO: o veredito do provider (gate_check/admission_check, SEM o veto
-  daqui, para o host poder voltar) diz se o host DEVERIA estar produzindo; host que dorme (o MBP) que o gate recusa (Athos nele, pausa, bandeira) não é sondado: `idle`.
+  = falha; parou em 5 min com o .exit ilegível ou vazio = não sei; sem tentativa = nada a julgar; uma falha já tratada (starts_ack no estado) não pesa duas vezes, senão o veto nunca deixaria o host provar que voltou. (4) PRESENÇA/TETO: o veredito do provider (gate_check/admission_check, SEM o veto
+  daqui, para o host poder voltar) diz se o host DEVERIA estar produzindo; host que dorme (o MBP) que o gate recusa não é sondado: `idle`. Vale QUALQUER ok:false do gate, não só a política (Athos nele, pausa, bandeira): «MBP fora do ar», o prazo de 60 s e a checagem que não rodou também (notebook fechado não alarma); idle_streak conta as rodadas seguidas.
 ESTADOS E ALARME  healthy · sick (algum item falhou, ou cota) · unknown (sem falha medida, mas algo não se leu) · idle. Três estados por leitura: não lido NUNCA vira ok nem falha. sick novo: bead P0 (1 por host, rótulo machine-health:<host>,
-  dedupe pelo rótulo, sem exec:auto: quem decide é o Mayor) e UM notify P4 por rodada, só para host que DEVERIA produzir e nunca por cota (regra da cidade). unknown 3 rodadas seguidas num host que deveria produzir: notify (cego há 3 h).
-  Rodada cega (config ou provider ilegível, ou defeito do job): notify (1 a cada 6 h) e exit 1. Recuperou: comentário na bead (quem a fecha é gente: fechar sozinho faria a bead pular em host que oscila). bd que falha: bead_pending, repete na rodada seguinte.
-VETO  sick em host do provider (o oráculo do Pilot e a lib de revisores leem `gc-session-ssh gate <host>` no mbp e no mini16, e `hetzner-claude.py gate` no hetzner; os dois leem o veto) grava <GC_HEALTH_DIR ou cidade/.gc/machine-health>/veto-<host>.json {until, reason}; o provider
-  lê (health_veto) e recusa gate e start; o hetzner-claude.py o lê em current(). Vale 3 h e a cada rodada o prazo de um veto de host doente renova, até quando ele não se mediu de novo (idle/unknown); healthy o apaga.
+  dedupe pelo rótulo, sem exec:auto: quem decide é o Mayor) e UM notify P4 por rodada, só para host que DEVERIA produzir e nunca por cota (regra da cidade). unknown 3 rodadas seguidas num host que deveria produzir (ou cujo veredito de presença não se leu): notify (cego há 3 h).
+  Rodada cega (config ou provider ilegível, ou defeito do job): notify (1 a cada 6 h, contado só se o notify saiu) e exit 1. Recuperou: comentário na bead (quem a fecha é gente: fechar sozinho faria a bead pular em host que oscila). bd que falha: bead_pending, repete na rodada seguinte; comentário de recuperação recusado: recover_pending, idem. Notify que falha: notify_pending, sai na rodada seguinte.
+VETO  sick em host do provider (o oráculo do Pilot e a lib de revisores leem `gc-session-ssh gate <host>` no mbp e no mini16, e `hetzner-claude.py gate` no hetzner com claude_account; os dois leem o veto) grava <GC_HEALTH_DIR ou cidade/.gc/machine-health>/veto-<host>.json {until, reason}; o provider
+  lê (health_veto) e recusa gate e start; o hetzner-claude.py o lê em current() (host com claude_account). Vale 3 h e a cada rodada o prazo de um veto de host doente renova, até quando ele não se mediu de novo (idle/unknown); healthy o apaga.
 SEGURANÇA  a chave vai pela ENTRADA PADRÃO do ssh (`read` no host), nunca argv, arquivo, estado, log, bead ou notify; todo texto de saída passa por KEY_RE. Só o `claude -p` (centavos) e leituras: nada é escrito no host além da pasta da sonda.
 Env: GC_HEALTH_DIR (estado e vetos) · GC_SSH_CONFIG (config do provider) · GC_CITY_PATH · MHH_VERSION_LAG_MAX · MHH_PROBE_S · MHH_STARTS_WINDOW_S · de teste: MHH_BD · MHH_NOTIFY · MHH_CLAUDE (o claude do mini).
 CÓDIGOS  0 rodou (host doente NÃO muda o código: o alarme é o notify e a bead) · 1 rodada cega · 2 uso.
@@ -39,7 +39,8 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 CITY = os.environ.get("GC_CITY_PATH") or os.path.dirname(HERE)
 OUT = os.environ.get("GC_HEALTH_DIR") or os.path.join(CITY, ".gc", "machine-health")  # pasta e nome do arquivo (veto-<host>.json) são os que o gc-session-ssh lê em health_veto: GC_HEALTH_DIR, senão <cidade>/.gc/machine-health
 BD, NOTIFY = os.environ.get("MHH_BD", "bd"), os.environ.get("MHH_NOTIFY", "notify")
-MARK, KEY_RE, VER_RE = "@@MHH@@ ", re.compile(r"sk-ant-[A-Za-z0-9_-]+"), re.compile(r"\d+\.\d+\.\d+")
+MARK, KEY_RE = "@@MHH@@ ", re.compile(r"sk-ant-[A-Za-z0-9_-]+")
+VER_RE = re.compile(r"([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})(?: \(Claude Code\))?")  # a linha INTEIRA do `claude --version` ("2.1.302 (Claude Code)"), só ASCII e sem número gigante: uma tripla no MEIO de um erro (caminho .../v20.11.0/bin/claude) não é versão
 FAIL_EXIT = re.compile(r"(saiu com [1-9]|comando não encontrado|zdot ausente)")  # o .exit da sessão que morreu: o texto que o launcher do provider grava
 FAIL_REFUSAL = ("preparo do worktree", "gui_agent:")  # recusas que são FALHA do host; as de política (Athos no MBP, pausa, teto, saúde) não são
 VETO_TTL, EARLY_S, MINI, HC = 10800, 300, "mini", None
@@ -71,6 +72,14 @@ def sh(argv: list, timeout: int = 90, data: bytes = None):
     except (subprocess.TimeoutExpired, OSError) as e:
         return None, "", f"{e.__class__.__name__}: {one(e, 80)}"
     return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+
+
+def notify(title: str, body: str) -> bool:
+    """True = o notify saiu (rc 0). Qualquer outro rc (ou prazo, ou binário ausente) diz no stderr e devolve False: quem chama decide repetir, nunca dar o aviso por enviado."""
+    rc = sh([NOTIFY, "-t", title, "-p", "4", body], 30)[0]
+    if rc != 0:
+        print(f"machine-health: o notify falhou (rc {rc}): {one(title + ': ' + body, 140)}", file=sys.stderr)
+    return rc == 0
 
 
 # ---------------------------------------------------------------- a sonda: UMA chamada ao host (ssh) ou ao mini (sh), a chave pela entrada padrão
@@ -148,17 +157,24 @@ def last_attempt(state_dir: str, now: float, ack: float):
         elif kind == "started":
             starts[name] = ts
         elif kind == "refused" and str(o.get("reason", "")).startswith(FAIL_REFUSAL):
-            tries.append((ts, "recusa: " + one(o.get("reason"), 100)))
+            tries.append((ts, "recusa: " + one(o.get("reason"), 100), "fail"))
     for name, ts in starts.items():
         sp = stops.get(name)
-        dead = sp is not None and 0 <= sp[0] - ts <= EARLY_S and FAIL_EXIT.match(sp[1])
-        tries.append((ts, f"{name} morreu na largada ({one(sp[1], 60)})" if dead else ""))
+        early = sp is not None and 0 <= sp[0] - ts <= EARLY_S
+        # vazio («sem arquivo .exit»: o lançador só grava o .exit quando registra uma falha; a ausência é «nenhuma falha registrada», que também é o que deixa uma sessão morta à força, e esta sonda não as distingue) → ok; falhou/ilegível (o provider disse «ilegível…» ou achou o .exit vazio, que o lançador nunca grava) → unknown: não se leu por que a sessão parou cedo
+        if early and FAIL_EXIT.match(sp[1]):
+            tries.append((ts, f"{name} morreu na largada ({one(sp[1], 60)})", "fail"))
+        elif early and sp[1].startswith(("ilegível", "arquivo .exit vazio")):
+            tries.append((ts, f"{name} parou em até {EARLY_S // 60} min e o .exit não disse por quê ({one(sp[1], 60)})", "unknown"))
+        else:
+            tries.append((ts, "", "ok"))
     if lines and not good:  # arquivo com conteúdo e NENHUMA linha legível não é «sem tentativa»: não sei
         return "unknown", "events.jsonl sem nenhuma linha legível", 0
     if not tries:
         return "none", "sem tentativa na janela", 0
-    ts, why = max(tries)
-    return ("fail", f"a última tentativa ({int((now - ts) // 60)} min atrás) falhou: {why}", ts) if why else ("ok", "a última tentativa abriu e ficou de pé", 0)
+    ts, why, kind = max(tries)
+    when = f"a última tentativa ({int((now - ts) // 60)} min atrás)"
+    return ("fail", f"{when} falhou: {why}", ts) if kind == "fail" else ("unknown", f"{when}: {why}", 0) if kind == "unknown" else ("ok", "a última tentativa abriu e ficou de pé", 0)
 
 
 # ---------------------------------------------------------------- uma máquina
@@ -195,7 +211,7 @@ def probe_host(mod, name: str, cfg, err, key, pool_err, ack: float, now: float) 
         ck["login"] = ck["version"] = ck["starts"] = ck["gate"] = ("fail", f"config do host recusada pelo provider: {one(err)}")
         return r
     ok, why = gate_verdict(mod, cfg)
-    r["producing"], r["veto_ok"] = ok, True  # todo host do provider tem consumidor do veto: o provider (gate e start) e, no hetzner, o hetzner-claude.py gate
+    r["producing"], r["veto_ok"] = ok, True  # todo host do provider tem consumidor do veto: o provider (gate e start) e, no hetzner com claude_account, o hetzner-claude.py gate
     ck["gate"] = ("ok" if ok else "unknown" if ok is None else "refuse", why)
     if cfg.sleeps and ok is not True:  # notebook: só se sonda com evidência POSITIVA de que o Athos saiu; sem ela nem ssh
         r["skip"] = "idle" if ok is False else "unknown"
@@ -218,16 +234,17 @@ def probe_mini(key, pool_err) -> dict:
 
 
 def vtuple(s):
-    m = VER_RE.search(s or "")
-    return tuple(int(x) for x in m.group(0).split(".")) if m else None
+    # vazio (None ou texto vazio: o marcador ver não veio, ou o claude não escreveu nada) → None; falhou/ilegível (qualquer linha que não seja a versão INTEIRA: erro de shell, caminho com versão no nome, aviso do node) → None também, nunca uma tripla garimpada do meio do texto: o chamador não a põe no max() nem a compara
+    m = VER_RE.fullmatch((s or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else None
 
 
-def vcheck(ver, ref):
+def vcheck(ver, ref, ran=False):
     if ver is None:
         return "unknown", "versão não lida"
     v = vtuple(ver)
-    if v is None:
-        return "fail", f"claude não roda no host: {one(ver, 80)}"
+    if v is None:  # a linha não é uma versão. `ran` (a chamada de modelo respondeu): o claude RODA e só a versão não se leu = não sei, nunca veto na frota por um aviso ou um formato novo; sem ela o texto é o erro do host = falha
+        return ("unknown", f"versão ilegível, mas o claude respondeu à chamada de modelo: {one(ver, 80)}") if ran else ("fail", f"claude não roda no host: {one(ver, 80) or 'sem saída'}")
     behind = 0 if ref is None or v >= ref else 999 if v[:2] != ref[:2] else ref[2] - v[2]  # outra série (major.minor) conta como «muito atrás»
     if behind == 0:
         return "ok", ".".join(map(str, v))
@@ -243,7 +260,7 @@ def finalize(rows: list) -> None:
             r["state"], r["reason"] = r["skip"], ck["gate"][1]
             ck.update({k: ("skip", "") for k in ("login", "version", "starts")})
             continue
-        ck.setdefault("version", vcheck(r["ver"], ref))
+        ck.setdefault("version", vcheck(r["ver"], ref, ck["login"][0] in ("ok", "quota")))  # só ok e quota valem como prova de que o claude rodou (a API respondeu); fail não serve, porque tanto vem de login expirado quanto da conta sem chave no cofre, onde o claude nem foi chamado
         ck.setdefault("starts", ("none", ""))
         st = [ck[k][0] for k in ("login", "version", "starts")]
         r["state"] = "sick" if "fail" in st or "quota" in st else "unknown" if "unknown" in st else "healthy"
@@ -312,7 +329,8 @@ def apply(rows: list, prev: dict, now: float, dry: bool) -> tuple:
         was_sick = p.get("state") == "sick"
         sig = ",".join(f"{k}:{ck[k][0]}" for k in ("login", "version", "starts") if ck[k][0] in ("fail", "quota"))  # a assinatura da doença: o texto muda a cada hora ("N min atrás"), ela não
         e = {"state": st, "reason": r["reason"], "sig": sig, "since": p.get("since", now) if p.get("state") == st else now, "bead": p.get("bead"), "bead_pending": "" if st == "healthy" else p.get("bead_pending", ""),
-             "unknown_streak": p.get("unknown_streak", 0) + 1 if st == "unknown" else 0, "starts_ack": max(p.get("starts_ack", 0), r["bad_ts"])}
+             "unknown_streak": p.get("unknown_streak", 0) + 1 if st == "unknown" else 0, "starts_ack": max(p.get("starts_ack", 0), r["bad_ts"]),
+             "idle_streak": p.get("idle_streak", 0) + 1 if st == "idle" else 0, "recover_pending": p.get("recover_pending", "") if st == "healthy" else ""}
         if st in ("idle", "unknown") and was_sick:  # sem medida nova: o estado doente e o veto continuam (um host que dorme não se cura sozinho)
             e.update(state="sick", reason=p.get("reason", ""), sig=p.get("sig", ""), since=p.get("since", now))
             if r["veto_ok"] and not dry and not veto_set(h, e["reason"], now):
@@ -331,9 +349,12 @@ def apply(rows: list, prev: dict, now: float, dry: bool) -> tuple:
         elif st == "healthy" and not dry:
             if r["veto_ok"] and not veto_clear(h):  # sempre, não só quando o estado dizia doente: estado perdido não pode deixar um host medido saudável vetado até o prazo
                 errs.append(f"{h}: não consegui apagar o veto (vence sozinho em {VETO_TTL // 3600} h)")
-            if was_sick and e["bead"]:
-                sh([BD, "-C", CITY, "comment", e["bead"], "machine-health-hourly: voltou a medir saudável; a bead segue aberta para quem a fecha."])
-        if st == "unknown" and e["unknown_streak"] == 3 and r["producing"] is True:
+            if (was_sick or e["recover_pending"]) and e["bead"]:  # o comentário que o bd recusou fica pendente: o estado já é saudável e sem isso ninguém o repetiria
+                cok = sh([BD, "-C", CITY, "comment", e["bead"], "machine-health-hourly: voltou a medir saudável; a bead segue aberta para quem a fecha."])[0] == 0
+                e["recover_pending"] = "" if cok else "1"
+                if not cok:
+                    errs.append(f"{h}: o bd não deixou comentar a recuperação (repito na próxima rodada)")
+        if st == "unknown" and e["unknown_streak"] == 3 and r["producing"] is not False:  # None (o provider não disse se o host deve produzir) conta como «talvez deva»: calar 3 h de cegueira aí é o silêncio que esta bead existe para acabar
             msgs.append(f"{h}: sem leitura há 3 h ({one(r['reason'], 150)})")
         hosts[h] = e
     return {"hosts": hosts, "run_at": int(now)}, msgs, errs
@@ -342,8 +363,8 @@ def apply(rows: list, prev: dict, now: float, dry: bool) -> tuple:
 def render(rows: list, state: dict) -> str:
     out = []
     for r in rows:
-        ck = r["checks"]
-        out.append(f"{r['host']:<8} {r['state']:<8} " + " ".join(f"{k}={ck[k][0]}" for k in ("login", "version", "starts", "gate")) + f" produzir={r['producing']} bead={state['hosts'][r['host']]['bead'] or '-'}")
+        ck, h = r["checks"], state["hosts"][r["host"]]
+        out.append(f"{r['host']:<8} {r['state']:<8} " + " ".join(f"{k}={ck[k][0]}" for k in ("login", "version", "starts", "gate")) + f" produzir={r['producing']} bead={h['bead'] or '-'}" + (f" idle há {h['idle_streak']} rodadas" if h["idle_streak"] > 1 else ""))
         if r["reason"]:
             out.append(f"         {r['reason']}")
     return "\n".join(out)
@@ -352,12 +373,12 @@ def render(rows: list, state: dict) -> str:
 def blind(reason: str, prev: dict, now: float, dry: bool) -> int:
     print(f"machine-health: RODADA CEGA: {one(reason, 300)}", file=sys.stderr)
     if not dry and now - prev.get("blind_at", 0) > 21600:  # um aviso a cada 6 h: cego é alarme, mas não metralhadora
-        sh([NOTIFY, "-t", "Saúde das máquinas CEGA", "-p", "4", f"A saúde horária não conseguiu ler o provider: {one(reason, 250)}. Silêncio aqui NÃO é saúde."], 30)
-        try:
-            with open(os.path.join(OUT, "state.json"), "w") as f:
-                json.dump(dict(prev, blind_at=int(now)), f)
-        except OSError:
-            pass
+        if notify("Saúde das máquinas CEGA", f"A saúde horária não conseguiu ler o provider: {one(reason, 250)}. Silêncio aqui NÃO é saúde."):  # o prazo de 6 h só começa se o aviso saiu: notify que falhou repete na hora seguinte
+            try:
+                with open(os.path.join(OUT, "state.json"), "w") as f:
+                    json.dump(dict(prev, blind_at=int(now)), f)
+            except OSError:
+                pass
     return 1
 
 
@@ -424,8 +445,11 @@ def run(a, now: float, prev: dict, mod, raw: dict) -> int:
     finalize(rows)
     state, msgs, errs = apply(rows, prev, now, a.dry_run)
     if not a.dry_run:
-        if msgs or errs:
-            sh([NOTIFY, "-t", "Saúde das máquinas: " + ("host doente" if msgs else "falha do job"), "-p", "4", one("; ".join(msgs + errs), 480)], 30)
+        # vazio ([] ou ausente) → nada a repetir; falhou/ilegível (não é lista, ou item que não é texto) → o item é descartado: pode perder um aviso velho, nunca derruba a rodada
+        pend = prev.get("notify_pending")
+        msgs = list(dict.fromkeys([x for x in pend if isinstance(x, str)] + msgs)) if isinstance(pend, list) else msgs  # o que não saiu na rodada anterior vai junto, sem repetir
+        sent = notify("Saúde das máquinas: " + ("host doente" if msgs else "falha do job"), one("; ".join(msgs + errs), 480)) if msgs or errs else True
+        state["notify_pending"] = [] if sent else msgs[-10:]  # notify que falhou: os avisos de host esperam a próxima rodada (os de erro do job voltam sozinhos enquanto durarem)
         tmp = os.path.join(OUT, f"state.json.{os.getpid()}.tmp")
         with open(tmp, "w") as f:
             json.dump(state, f, sort_keys=True)

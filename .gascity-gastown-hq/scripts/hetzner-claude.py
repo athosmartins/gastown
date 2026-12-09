@@ -41,7 +41,7 @@ ESTADO E GUARDA
   cada PROBE_RETRY (15 min) enquanto expired/quota. Aviso visível: linha no log a cada mudança; `notify` só quando o último estado medido era ok e
   agora é logged-out ou expired (nunca por cota: a regra da cidade é não mandar aviso de crédito/cota ao celular do Athos), e só DEPOIS de o estado
   novo estar gravado: gravação que falha bloqueia o gate e não avisa. Quem esperou a trava herda a medida de quem a tinha, em vez de repetir o ssh.
-  Bandeira manual: <estado>/hetzner-claude.off (existir = bloqueado), para o Mayor segurar o servidor na hora. Veto da saúde horária (veto-<host>.json, machine-health-hourly.py): bloqueia igual (`unknown`) enquanto vale.
+  Bandeira manual: <estado>/hetzner-claude.off (existir = bloqueado), para o Mayor segurar o servidor na hora. Veto da saúde horária (veto-<host>.json, machine-health-hourly.py): bloqueia igual (`unknown`) enquanto vale, no host que segue o pool (`claude_account`: é por esse bloco que o gate acha o provider); sem o bloco, só o provider (`gate <host>` e start) lê o veto.
 
 SEGUIR O POOL DO MINI (ga-2hd02v.7.1, decisão do Athos 20/10: "o hetzner sempre acompanhar a conta do Mini")
   Num host cujo bloco da config do provider (gc-session-ssh: $GC_SSH_CONFIG ou <cidade>/.gc/session-ssh.json, o host com `ssh` == HETZNER_SSH_HOST) tem `claude_account`,
