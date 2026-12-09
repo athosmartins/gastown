@@ -5713,6 +5713,29 @@ gate_pick_oldest_marker() {
   printf '%s\n' "${1:-[]}" | jq 'sort_by(.created_at) | .[0]' 2>/dev/null
 }
 
+# gate_cfg_int <raw> <default> <min> — pure: a positive-integer knob. An unset, empty, non-numeric or below-<min> value
+# falls back to <default> (never to 0 or to a surprise): the sweep-width knobs below must not be switched off by a typo.
+gate_cfg_int() {
+  case "${1:-}" in
+    ''|*[!0-9]*) printf '%s\n' "$2" ;;
+    *) if [ "$1" -ge "$3" ]; then printf '%s\n' "$((10#$1))"; else printf '%s\n' "$2"; fi ;;
+  esac
+}
+
+# gate_pick_oldest_markers <markers_json> <k> [<excluded ids, space separated>] — pure (ga-78zeb8u): the <k> oldest
+# markers (FIFO by created_at, the same order gate_pick_oldest_marker uses) whose id is not in the excluded list, as a
+# compact JSON array ([] when none is left). Non-zero exit when <markers_json> is not a readable list: "could not read"
+# is a third state, never the same answer as "nothing left" (root-class:error-vs-empty) — the caller stops the sweep.
+gate_pick_oldest_markers() {
+  local _k="${2:-1}"
+  case "$_k" in ''|*[!0-9]*) _k=1 ;; esac
+  printf '%s\n' "${1:-}" | jq -ce --argjson k "$_k" --arg ex "${3:-}" '
+    if type != "array" then error("not a list") else . end
+    | ($ex | split(" ") | map(select(length > 0))) as $x
+    | map(select(type == "object" and ((.id // "") != "") and ((.id as $i | $x | index($i)) == null)))
+    | sort_by(.created_at) | .[0:$k]' 2>/dev/null
+}
+
 # ── close_gate_verdict / close_open_run_verdicts (ga-9ophv2) ───────────────
 # WHY THESE EXIST. A verdict bead (type:quality-gate-verdict) gets an ASSIGNEE the
 # moment the dispatcher hands it to a reviewer session (durable pull, ga-67hae).
@@ -6349,9 +6372,11 @@ fi
 mkdir -p "$LOG_DIR"
 exec >> "$LOG" 2>&1
 
-log()  { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [quality-gate-guard] $*"; }
-err()  { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [quality-gate-guard] ERROR: $*"; }
-warn() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [quality-gate-guard] WARN: $*"; }
+# ga-78zeb8u: GATE_LOG_TAG is set only inside a per-marker child of a multi-marker sweep, so interleaved lines of
+# markers running side by side say whose they are; the "[quality-gate-guard]" token itself is unchanged.
+log()  { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [quality-gate-guard] ${GATE_LOG_TAG:+[$GATE_LOG_TAG] }$*"; }
+err()  { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [quality-gate-guard] ${GATE_LOG_TAG:+[$GATE_LOG_TAG] }ERROR: $*"; }
+warn() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [quality-gate-guard] ${GATE_LOG_TAG:+[$GATE_LOG_TAG] }WARN: $*"; }
 
 echo ""
 log "=== Guard sweep start ==="
@@ -8634,6 +8659,11 @@ fi
 # what the bug report itself confirmed resolves the starvation (a
 # priority+age scheme would need priority propagated at marker-creation time
 # first — separate, larger change, not this lane:small fix).
+# ga-78zeb8u: Steps 2-8 are ONE marker's journey. They used to run top-level, and every path ends in `exit`, so a
+# sweep took exactly one marker (26 ready at 02:45 on 09/12, ~12-16/h) while Steps 0/0b/0d above cost ~2 min per
+# sweep. They are now a function: the driver at the end of this file calls it once (legacy, in-process) or runs
+# it per marker in a subshell, where `exit` ends only that marker's journey. The body is unchanged, line for line.
+gate_process_one_marker() {
 MARKER=$(gate_pick_oldest_marker "$MARKERS_JSON")
 MARKER_ID=$(printf '%s\n' "$MARKER" | jq -r '.id')
 
@@ -8905,6 +8935,13 @@ else
     log "Step 4b: no pre-existing open marker for branch $BRANCH — nothing to supersede."
   fi
 fi
+
+# ga-78zeb8u: end of the serial phase. Claim, field checks, validation and the 4b supersede of a marker are done; from
+# here on come the slow, per-marker hard checks, which may overlap with the next marker's. In a multi-marker sweep the
+# driver starts the next marker only when this file appears (or this journey ends first — the EXIT trap in the driver
+# touches it too, so no exit path can leave the driver waiting). Outside a multi-marker sweep GATE_SWEEP_HANDOFF is
+# unset and this is a no-op.
+[ -z "${GATE_SWEEP_HANDOFF:-}" ] || : > "$GATE_SWEEP_HANDOFF" 2>/dev/null || true
 
 # ── Step 5: Derive author from the authoritative bead record ─────────────────
 # SECURITY: Do NOT use MARKER_AUTHOR (self-declared by worker) for exclusion.
@@ -10683,3 +10720,138 @@ jq -c -n \
   >> "$QG_LOG" 2>/dev/null || true
 
 log "=== Guard sweep complete ==="
+}
+
+# ── Sweep driver (ga-78zeb8u): more than one marker per sweep ─────────────────
+# Measured 09/12 02:40-02:45: a sweep spent ~2 min in Steps 0/0b/0d, took ONLY the oldest ready marker, ran ~3 min of
+# hard checks and left — 26 markers ready, ~12-16 queued per hour. Now one sweep pays that overhead once and then works
+# through the queue, oldest first, in waves of up to GATE_GUARD_PARALLEL markers side by side, until it has taken
+# GATE_GUARD_MAX_MARKERS_PER_SWEEP markers or GATE_GUARD_SWEEP_BUDGET_SECONDS have passed (no new wave starts past the
+# budget; a wave in flight finishes). launchd runs one instance of this job at a time, so a longer sweep never overlaps
+# itself.
+#   * The claim stays atomic per marker: every marker still goes through Step 2's own verify-then-claim, and the driver
+#     hands each marker to exactly one child (distinct ids per wave, an id attempted this sweep is never handed out
+#     again), so two children never contend for one marker.
+#   * Each marker runs in its own subshell: its `exit` ends ITS journey only. A marker that exits non-zero (bad fields,
+#     failed claim) does not stop the others — head-of-line blocking is what the Step 2 comments call out.
+#   * GATE_GUARD_MAX_MARKERS_PER_SWEEP=1 is the old behaviour, in-process and byte for byte (the way back).
+# vazio → a lista de prontos voltou vazia: a fila esvaziou, o sweep termina; falhou/ilegível → o sweep PARA sem reclamar mais nada (estado inerte, a próxima varredura lê de novo) e diz isso no log — nunca o mesmo resultado de "fila vazia"
+gate_read_ready_markers() {
+  # same query as Step 1 (--include-infra and --limit 0 for the same reasons spelled out there)
+  local _json
+  _json=$(bd -C "$GC_CITY" list --json --all --limit 0 --include-infra \
+    -l type:quality-gate-marker \
+    -l gate-status:ready \
+    2>/dev/null) || return 1
+  jq -e 'type == "array"' <<<"$_json" >/dev/null 2>&1 || return 1
+  MARKERS_JSON="$_json"
+}
+
+GATE_SWEEP_PIDS=""
+GATE_SWEEP_DIR=""
+# TERM/INT during a multi-marker sweep: stop the children in flight, drop the hand-off files and END the sweep (a
+# trapped signal alone would only interrupt `wait` and the loop would go on to the next wave). Markers a child had
+# already claimed are the stale-claim reaper's to recover (Vector A, Step 0), same as when launchd kills a
+# single-marker sweep.
+gate_sweep_on_signal() {
+  local _p
+  for _p in $GATE_SWEEP_PIDS; do kill "$_p" 2>/dev/null || true; done
+  [ -z "$GATE_SWEEP_DIR" ] || { rm -f "${GATE_SWEEP_DIR:?}"/handoff.* 2>/dev/null; rmdir "$GATE_SWEEP_DIR" 2>/dev/null || true; }
+  warn "Sweep: interrupted by a signal — children stopped, sweep ended (ga-78zeb8u)."
+  exit 143
+}
+
+gate_run_sweep() {
+  local _max _par _budget _t0 _now _done=0 _attempted="" _wave _n _i _k _mj _id _ids _p _rc _worst=0 _sweepdir _ho _cpid _w _hwait
+  _max=$(gate_cfg_int "${GATE_GUARD_MAX_MARKERS_PER_SWEEP:-}" 9 1)
+  _par=$(gate_cfg_int "${GATE_GUARD_PARALLEL:-}" 3 1)
+  _budget=$(gate_cfg_int "${GATE_GUARD_SWEEP_BUDGET_SECONDS:-}" 900 1)
+
+  if [ "$_max" -le 1 ]; then
+    gate_process_one_marker
+    return $?
+  fi
+
+  _hwait=$(gate_cfg_int "${GATE_GUARD_HANDOFF_WAIT_SECONDS:-}" 180 1)
+  # A scratch dir for the hand-off files only (empty files, nothing else). Without one the sweep falls back to the
+  # legacy single-marker path: no parallelism is worth running blind.
+  if ! _sweepdir=$(mktemp -d "${TMPDIR:-/tmp}/gate-guard-sweep.XXXXXX" 2>/dev/null); then
+    warn "Sweep: no scratch dir for the hand-off files — taking ONE marker this sweep (legacy path, ga-78zeb8u)."
+    gate_process_one_marker
+    return $?
+  fi
+  GATE_SWEEP_DIR="$_sweepdir"
+  _t0=$(date +%s)
+  log "Sweep: up to $_max marker(s), $_par at a time, budget ${_budget}s (ga-78zeb8u)."
+  trap 'gate_sweep_on_signal' TERM INT
+  while [ "$_done" -lt "$_max" ]; do
+    if [ "$_done" -gt 0 ]; then
+      _now=$(date +%s)
+      if [ $((_now - _t0)) -ge "$_budget" ]; then
+        log "Sweep: budget of ${_budget}s reached after $_done marker(s); the rest waits for the next sweep."
+        break
+      fi
+      if ! gate_read_ready_markers; then
+        warn "Sweep: the ready-marker list could not be read after $_done marker(s) (the read failed, or its answer is not a list) — NOT 'queue empty': taking no more this sweep, the next sweep reads it again (root-class:error-vs-empty, ga-78zeb8u)."
+        break
+      fi
+    fi
+    _k=$((_max - _done)); [ "$_k" -gt "$_par" ] && _k=$_par
+    if ! _wave=$(gate_pick_oldest_markers "$MARKERS_JSON" "$_k" "$_attempted"); then
+      warn "Sweep: could not select the next markers from the list — taking no more this sweep (root-class:error-vs-empty, ga-78zeb8u)."
+      break
+    fi
+    _n=$(printf '%s\n' "$_wave" | jq 'length' 2>/dev/null) || _n=""
+    case "$_n" in
+      ''|*[!0-9]*) warn "Sweep: the selection of the next markers is not a list — taking no more this sweep (ga-78zeb8u)."; break ;;
+    esac
+    if [ "$_n" -eq 0 ]; then
+      log "Sweep: no ready marker left that this sweep has not already attempted."
+      break
+    fi
+
+    GATE_SWEEP_PIDS=""; _ids=""
+    _i=0
+    while [ "$_i" -lt "$_n" ]; do
+      _mj=$(printf '%s\n' "$_wave" | jq -c ".[$_i]")
+      _id=$(printf '%s\n' "$_mj" | jq -r '.id')
+      _ho="$_sweepdir/handoff.$_done.$_i"
+      log "Sweep: marker $_id starts (wave of $_n; $_done done before it)."
+      (
+        GATE_LOG_TAG="$_id"
+        GATE_SWEEP_HANDOFF="$_ho"
+        trap ': > "$GATE_SWEEP_HANDOFF" 2>/dev/null || true' EXIT
+        MARKERS_JSON="[$_mj]"
+        set -e
+        gate_process_one_marker
+      ) &
+      _cpid=$!
+      GATE_SWEEP_PIDS="$GATE_SWEEP_PIDS $_cpid"
+      _ids="$_ids $_id"
+      # Serial phase: the next marker of the wave starts only after this one has claimed and validated (the hand-off
+      # file) or ended, so claims go out one at a time in FIFO order; only the slow hard checks overlap. Bounded wait:
+      # a journey stuck in its serial phase must not freeze the sweep.
+      _w=0
+      while [ ! -e "$_ho" ] && kill -0 "$_cpid" 2>/dev/null && [ "$_w" -lt "$_hwait" ]; do
+        sleep 1; _w=$((_w + 1))
+      done
+      [ -e "$_ho" ] || warn "Sweep: marker $_id did not finish its claim/validation phase within ${_hwait}s — starting the next one anyway (ga-78zeb8u)."
+      _i=$((_i + 1))
+    done
+    for _p in $GATE_SWEEP_PIDS; do
+      _rc=0
+      wait "$_p" || _rc=$?
+      if [ "$_rc" -gt "$_worst" ]; then _worst=$_rc; fi
+    done
+    GATE_SWEEP_PIDS=""
+    _attempted="$_attempted$_ids"
+    _done=$((_done + _n))
+  done
+  trap - TERM INT
+  rm -f "${_sweepdir:?}"/handoff.* 2>/dev/null; rmdir "$_sweepdir" 2>/dev/null || true
+  log "Sweep: $_done marker(s) taken in $(( $(date +%s) - _t0 ))s (worst child exit code $_worst)."
+  return "$_worst"
+}
+
+gate_run_sweep
+exit $?
