@@ -227,6 +227,28 @@ SESS_JSON="{\"sessions\":[{\"session_name\":\"$PRI\",\"closed\":false,\"state\":
 if [ "$RC" -eq 0 ] && reached && ! finalized; then ok "a dead E5 EXTRA on the MBP beside a live primary: the run is not re-queued (the E5 hook retires an extra)"; else bad "a dead extra re-queued the run (rc=$RC): $(dump)"; fi
 if untouched "$C"; then ok "…and it is not recorded against the MBP either"; else bad "a dead extra was recorded: $(ls "$C/.gc")"; fi
 
+echo "── 4b. a cooldown file the breaker CANNOT READ keeps the MBP out: not knowing the deadline is not 'no cooldown' (gate-remote-reviewers.lib.sh reads it with the pick) ──"
+# O disjuntor do MBP lê a 1ª linha do .cooldown ("<instante-limite> <motivo>"). Ilegível (diretório, link quebrado, sem permissão de leitura, linha vazia, sem número, número implausível) NÃO pode virar «sem cooldown» e devolver o MBP que falhava:
+# o MBP FICA FORA, sem pergunta de ssh, e o log diz «unknown». Cada caso falha a leitura de um jeito e nenhum cai no degrau do MBP.
+unreadable_stays_out() { # <rótulo> <cidade> <trecho do motivo esperado no log>
+  local R; R="$(pick "$2")"
+  if [ "$(tpl "$R")" = "$MBPT" ]; then bad "$1: the pick took the MBP with a cooldown file it could not read: $R"; else ok "$1: the pick leaves the MBP (took $(tpl "$R"))"; fi
+  has "…and the log says unknown, with the reason" "$R" "mbp unknown ($3"
+}
+for spec in "empty:|the MBP cooldown file has no deadline" "garbage:no deadline here|the MBP cooldown file has no deadline" "negative:-5 x|the MBP cooldown file has no deadline" "huge:99999999999999999999 x|cooldown deadline is not a plausible time"; do
+  C="$T/u-${spec%%:*}"; mkcity "$C"; body="${spec#*:}"; printf '%s' "${body%%|*}" > "$C/.gc/gate-remote-mbp.cooldown"
+  unreadable_stays_out "a cooldown file with content that cannot be read [${spec%%:*}]" "$C" "${body#*|}"
+done
+C="$T/u-dir"; mkcity "$C"; mkdir "$C/.gc/gate-remote-mbp.cooldown"; unreadable_stays_out "the cooldown path is a directory" "$C" "cooldown file is not a readable file"
+C="$T/u-link"; mkcity "$C"; ln -s "$T/nowhere" "$C/.gc/gate-remote-mbp.cooldown"; unreadable_stays_out "the cooldown path is a broken link" "$C" "cooldown file is a broken link"
+if [ "$(id -u)" != "0" ]; then
+  C="$T/u-perm"; mkcity "$C"; printf '%s 3 in a row' "$(( $(date +%s) + 600 ))" > "$C/.gc/gate-remote-mbp.cooldown"; chmod 000 "$C/.gc/gate-remote-mbp.cooldown"
+  unreadable_stays_out "a cooldown file that exists but cannot be opened (chmod 000)" "$C" "cooldown file is not a readable file"
+  chmod 644 "$C/.gc/gate-remote-mbp.cooldown"
+else ok "(running as root: the chmod 000 case is not meaningful, skipped)"; fi
+C="$T/u-ok"; mkcity "$C"; printf '%s' "$(( $(date +%s) - 5 ))  expired" > "$C/.gc/gate-remote-mbp.cooldown"; R="$(pick "$C")"
+eq "control: a cooldown file that READS and whose deadline passed gives the MBP back (half-open)" "$(tpl "$R")" "$MBPT"
+
 echo "── 5. mutants: each rule fails when it is removed ──"
 mutate_disp() { # <nome> <old> <new> [<old> <new>]... → o caminho do dispatcher mutado, ou NADA quando algum <old> já não está nele (a âncora mudou)
   local name="$1"; shift
