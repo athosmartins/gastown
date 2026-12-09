@@ -307,6 +307,14 @@ JEX_POST_RESERVE_SECONDS=$(env_whole_number "${GC_JSONL_POST_RESERVE_SECONDS:-20
 # cut at ~40 s), so BUDGET is the ceiling of the READS too. The table that is cut keeps its previous version like any table the budget has no time for (` partial=` names it, issues still commit).
 JEX_PAGE_STOP_MARGIN_SECONDS=$(env_whole_number "${GC_JSONL_PAGE_STOP_MARGIN_SECONDS:-50}" 50 0)
 JEX_TABLE_LOG_MIN_SECONDS=$(env_whole_number "${GC_JSONL_TABLE_LOG_MIN_SECONDS:-10}" 10 0)   # a supplemental table that took this long (or came out short/failed) gets a `TABLE` line in the log
+# ga-nvd46nx: the HEAVY tables are read at most once per JEX_HEAVY_MIN_INTERVAL_S, not on every run. Measured 09/12 in this log: hq.comments (71k rows, 122-194 s) + hq.labels (234k, 72-105 s) + whatsapp_automation.comments
+# (80k, 24-47 s) = 230-340 s of a ~400 s run, and a run starts every ~21 min: the exporter kept Dolt (one serialized engine, 0.87 of 18 cores busy) under keyed `SELECT *` pages ~30% of the clock, and the gate's
+# `bd list -l` timed out behind them. A table spaced out keeps its previous version exactly like one the budget had no time for (keep_previous_table), but it is NOT a failure: no `partial=`, no `failed:`.
+# The list is "db.table" entries separated by spaces (GC_JSONL_HEAVY_TABLES, empty = none); GC_JSONL_HEAVY_MIN_INTERVAL_S=0 turns the spacing off. 1800 s keeps the oldest table in the archive under ~50 min
+# (the run spacing ~21 min on top), inside the table-age alarm of jsonl-hourly-offsite.sh --table-age (120 min) and the 1 h it is meant to tighten to. RPO of those tables in the JSONL: 15 min -> ~30-45 min
+# (the Dolt backup and the hourly offsite are untouched). The stamp of the last read is JEX_NOW, in the state (.table_reads["db.table"]), written only when the database got staged.
+JEX_HEAVY_TABLES="${GC_JSONL_HEAVY_TABLES-hq.comments hq.labels whatsapp_automation.comments}"
+JEX_HEAVY_MIN_INTERVAL_S=$(env_whole_number "${GC_JSONL_HEAVY_MIN_INTERVAL_S:-1800}" 1800 0)
 # The archive lives under packs/maintenance whichever pack's copy of this script
 # runs (ga-7sxdmb). gc sets GC_PACK_STATE_DIR to the state dir of the pack that
 # OWNS the order, so for this vendored copy PACK_STATE_DIR is packs/town-deltas;
@@ -1364,6 +1372,7 @@ JEX_DB_STAGED0=0   # ... and how many paths were staged by then, to tell whether
 DEFERRED_DBS=""    # the databases the budget left for the next run, one per line, like FAILED_DBS
 DEFERRED_DB_COUNT=0
 JEX_TABLES_CUT=0   # supplemental tables the cutoff kept at their previous version
+JEX_HEAVY_READ=""  # ga-nvd46nx: the heavy tables the OPEN database read whole this run, one "db.table" per line: stamped in the state when the database gets staged (jex_db_end)
 
 # jex_elapsed — seconds this run has been going. $SECONDS is bash's own clock, the one the "end ... after Ns" line of jex_run_end reads. JEX_CLOCK_FILE is the selftest's seam: a file holding the elapsed
 # seconds, advanced by the stub Dolt, so a test sleeps no second and does not depend on the load. vazio/ilegível (not a plain number) → $SECONDS.
@@ -1445,6 +1454,7 @@ jex_db_begin() {
     JEX_DB_OPEN="$1"
     JEX_DB_T0="$(jex_elapsed)"
     JEX_DB_STAGED0="${#STAGE_PATHS[@]}"
+    JEX_HEAVY_READ=""
     jex_state_set '.jex_seq = $seq | .db_runs = (runs | .[$db] = ((.[$db] | if type == "object" then . else {} end) + {tried: $tried}))' "$1" "$((JEX_SEQ * 1000 + JEX_DB_STARTED))" \
         || echo "jsonl-export: could not record the start of $1 in the state; the next run's order may repeat this one's" >&2
 }
@@ -1459,7 +1469,20 @@ jex_db_end() {
         [ "$cost" -ge 0 ] || cost=0
         jex_state_set '.db_runs = (runs | .[$db] = ((.[$db] | if type == "object" then . else {} end) + {cost_s: $cost}))' "$JEX_DB_OPEN" 0 "$cost" \
             || echo "jsonl-export: could not record the cost of $JEX_DB_OPEN in the state; the old one stays" >&2
+        # ga-nvd46nx: the heavy tables this database read whole are stamped only now that it is staged: a database discarded after its tables were read keeps no stamp, so the next run reads them again.
+        # No clock reading (JEX_NOW empty) → no stamp → never spaced. falhou → warn: without the stamp the table is simply read again next run.
+        if [ -n "$JEX_HEAVY_READ" ] && [ -n "${JEX_NOW:-}" ]; then
+            local hk
+            while IFS= read -r hk; do
+                [ -n "$hk" ] || continue
+                jex_state_set '.table_reads = (((.table_reads // {}) | if type == "object" then . else {} end) + {($db): $tried})' "$hk" "$JEX_NOW" \
+                    || echo "jsonl-export: could not stamp the read of $hk in the state; it will be read again next run" >&2
+            done <<EOF
+$JEX_HEAVY_READ
+EOF
+        fi
     fi
+    JEX_HEAVY_READ=""
     JEX_DB_OPEN=""
 }
 
@@ -1471,6 +1494,51 @@ jex_table_cutoff_passed() {
 # jex_page_deadline_passed — rc 0 once the run is past BUDGET - JEX_PAGE_STOP_MARGIN_SECONDS: no further PAGE of a supplemental table is read (ga-w1sot98), whatever table it belongs to.
 jex_page_deadline_passed() {
     [ "$(jex_elapsed)" -ge $(( JEX_BUDGET_SECONDS - JEX_PAGE_STOP_MARGIN_SECONDS )) ]
+}
+
+# ── ga-nvd46nx: the heavy tables are read once per JEX_HEAVY_MIN_INTERVAL_S (the rule and the numbers are at JEX_HEAVY_TABLES) ──
+# jex_heavy_table <db> <table> — rc 0 when db.table is on the heavy list.
+jex_heavy_table() {
+    case " $JEX_HEAVY_TABLES " in *" $1.$2 "*) return 0 ;; esac
+    return 1
+}
+
+# jex_heavy_verdict <last_read_epoch> <now_epoch> — pure: prints one line and returns 0.
+#   read|<why>     read the table. why: off · clock-unreadable · no-stamp · stamp-unreadable · stamp-in-the-future · due
+#   space|<detail> leave the previous version; detail is the text for the log
+# Every doubt is "read": the spacing is only ever a saving, never a reason for a table to go stale on a guess (an unreadable clock or stamp, a stamp from the future after a clock that went back).
+jex_heavy_verdict() {
+    local last="${1:-}" now="${2:-}" age
+    [ "$JEX_HEAVY_MIN_INTERVAL_S" -gt 0 ] || { echo "read|off"; return 0; }
+    case "$now" in ''|*[!0-9]*) echo "read|clock-unreadable"; return 0 ;; esac
+    [ "${#now}" -le 12 ] || { echo "read|clock-unreadable"; return 0; }
+    case "$last" in
+        '') echo "read|no-stamp"; return 0 ;;
+        *[!0-9]*) echo "read|stamp-unreadable"; return 0 ;;
+    esac
+    [ "${#last}" -le 12 ] || { echo "read|stamp-unreadable"; return 0; }
+    age=$(( 10#$now - 10#$last ))
+    if [ "$age" -lt 0 ]; then echo "read|stamp-in-the-future"; return 0; fi
+    if [ "$age" -ge "$JEX_HEAVY_MIN_INTERVAL_S" ]; then echo "read|due"; return 0; fi
+    echo "space|last read ${age}s ago, interval ${JEX_HEAVY_MIN_INTERVAL_S}s, next read in $(( JEX_HEAVY_MIN_INTERVAL_S - age ))s"
+    return 0
+}
+
+# jex_heavy_last_read <db> <table> — the epoch of the last read of db.table from the state, "" when there is none (or the state cannot say: the verdict reads on "").
+jex_heavy_last_read() {
+    read_state_json | jq -r --arg k "$1.$2" '(.table_reads | if type == "object" then .[$k] else null end) | if type == "number" then (floor | tostring) else "" end' 2>/dev/null || true
+}
+
+# jex_head_has_table <db> <table> — rc 0 only when HEAD of the archive HAS a previous version of the table (the document or the day pieces). rc 1: it has none (HEAD not born, or the table is not in it); rc 2: git cannot say.
+# A table with no previous version is never spaced: keep_previous_table would leave the snapshot with no file for it.
+jex_head_has_table() {
+    local p listed
+    git -C "$ARCHIVE_REPO" rev-parse --verify --quiet HEAD >/dev/null 2>&1 || return 1
+    for p in "$1/$2.jsonl" "$1/$2"; do
+        listed=$(git -C "$ARCHIVE_REPO" ls-tree --name-only HEAD -- "$p" 2>/dev/null) || return 2
+        [ -z "$listed" ] || return 0
+    done
+    return 1
 }
 
 is_user_database() {
@@ -2240,6 +2308,21 @@ while IFS= read -r DB; do
     SUPP_UNRESTORABLE=0
     COMMENTS_ROWS=""
     for TABLE in $SUPP_TABLES; do
+        # ga-nvd46nx: a heavy table read less than JEX_HEAVY_MIN_INTERVAL_S ago is not read: the previous version stays (keep_previous_table), and that is NOT a failure — it does not join DB_SHORT_TABLES, so no
+        # `partial=` and no `failed:`. Only when HEAD HAS a previous version to keep, and only on a clean "space" verdict: any doubt (no stamp, a stamp or clock that cannot be read, git that cannot say) reads the table.
+        if jex_heavy_table "$DB" "$TABLE"; then
+            HEAVY_VERDICT="$(jex_heavy_verdict "$(jex_heavy_last_read "$DB" "$TABLE")" "${JEX_NOW:-}")"
+            if [ "${HEAVY_VERDICT%%|*}" = "space" ] && jex_head_has_table "$DB" "$TABLE"; then
+                jex_log "TABLE $DB.$TABLE spaced (heavy: ${HEAVY_VERDICT#*|})"
+                echo "jsonl-export: $DB.$TABLE not read this run: heavy table, ${HEAVY_VERDICT#*|} — the previous version stays" >&2
+                # falhou (the previous version cannot be put back) → the database is discarded, like the cutoff below
+                if ! keep_previous_table "$DB" "$TABLE"; then
+                    SUPP_UNRESTORABLE=1
+                    break
+                fi
+                continue
+            fi
+        fi
         # ga-fegzc8h: past the table cutoff of the budget the table is not read — the previous version stays, like a table Dolt cut short (rc 1 below: named in partial=, issues still commit). The scrub/validate
         # of this database and the commit still have to fit under the order's timeout. falhou (the previous version cannot be put back) → the database is discarded, like rc 2 of export_supplemental_table.
         if jex_table_cutoff_passed; then
@@ -2265,8 +2348,11 @@ while IFS= read -r DB; do
         if [ "$TABLE" = comments ] && { [ "$SUPP_RC" = 0 ] || [ "$SUPP_RC" = 3 ]; }; then COMMENTS_ROWS="$SUPP_RAW_ROWS"; fi
         case "$SUPP_RC" in
             0)
+                if jex_heavy_table "$DB" "$TABLE"; then JEX_HEAVY_READ="${JEX_HEAVY_READ}$DB.$TABLE
+"; fi
                 ;;
             3)
+                # written but unverified (its source could not be read back): NOT stamped, so the next run reads it again
                 DB_UNVERIFIED=1
                 ;;
             1)
