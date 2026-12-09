@@ -1038,6 +1038,20 @@ has "$T/err" "force-with-lease"; ok $? "S10 WA: avisa do --force-with-lease"; wa
 git -C "$WAW" push -q -f "$WAORIGIN" "$WAM0:refs/heads/main"; git --git-dir="$WAMIRROR" update-ref "$MR" "$WAM0"; G -C "$WAW" reset -q --hard "$WAM0"; git --git-dir="$WAORIGIN" update-ref -d "refs/heads/$WABR"
 wipe12 "$B1" "$B2" "$B3" "$B5"; reset_db
 
+# ── 13. ga-csppynh: sessão do mini 16 / MBP empurra DIRETO ao origin (GitHub), não ao espelho. O atalho busca no origin, para o espelho, antes de ler ─────────
+NSESS=dog-remote-mini16-1
+git -C "$OUTER" push -q origin "$SHA:refs/heads/worker/$NSESS" 2>/dev/null
+node_db() { reset_db; python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d["beads"]["ga-t1"]["assignee"]=sys.argv[2]; json.dump(d,open(sys.argv[1],"w"))' "$DB" "$NSESS"; }
+run_node() { run_exe BEADS_ACTOR="$NSESS" GC_ALIAS="$NSESS" GC_SESSION_NAME="$NSESS" GC_TEMPLATE=dog-remote-mini16 "$@"; }
+! git --git-dir="$MIRROR" rev-parse --verify -q "refs/heads/worker/$NSESS" >/dev/null; ok $? "16: antes, o espelho NÃO tem worker/$NSESS (o push foi ao origin)"
+node_db; run_node GATE_DONE_REMOTE_DRY_RUN=1; ok $((RC != 0)) "16: o ref empurrado ao origin é achado (ensaio sai 0)"
+has "$T/out" "bead=ga-t1 worker/$NSESS@${SHA:0:12}"; ok $? "16: submete o sha que o origin tem"
+[ "$(mut_count)" = 0 ]; ok $? "16: ensaio não escreve no banco"
+git --git-dir="$MIRROR" update-ref -d "refs/heads/worker/$NSESS"; node_db; run_node GATE_DONE_REMOTE_DRY_RUN=1 FAKE_GIT_FAIL=fetch; ok $((RC != 1)) "16: busca no origin que FALHA: recusa 1"
+has "$T/err" "não consegui buscar no origin"; ok $? "16: fetch falhou: diz o motivo, não 'o espelho não tem'"; [ "$(mut_count)" = 0 ]; ok $? "16: fetch falhou: nada escrito"
+node_db; run_node GATE_DONE_REMOTE_DRY_RUN=1 GC_SESSION_NAME=dog-remote-mini16-9 BEADS_ACTOR=dog-remote-mini16-9; ok $((RC != 1)) "16: sessão sem ref no origin: recusa 1 (nunca submete o de outra sessão)"
+case_node_origin() { git --git-dir="$MIRROR" update-ref -d "refs/heads/worker/$NSESS" 2>/dev/null; node_db; run_node GATE_DONE_REMOTE_DRY_RUN=1; [ "$RC" = 0 ]; }
+
 # ── 8. mutantes: cada guarda apagada tem de reprovar o caso que a prova ───────────────────────────────────────────────────────────────────────────
 mutant() {  # mutant NOME 'trecho' 'troca' CASO ['trecho2' 'troca2'] — CASO é uma função que devolve 0 se o comportamento BOM aparece
   # CASO tem de estar definido ANTES da chamada: função indefinida sai 127 e o harness leria "morto" sem o caso ter rodado (ga-2hd02v.4.7, gate 1)
@@ -1062,6 +1076,8 @@ open(p, "w").write(s[:j] + "```text" + s[j + 7:k] + "```" + s[k + 3:])' "$CITY/c
 case_list_fail() { run_exe FAKE_GIT_FAIL_SUB="--format=%(refname)"; [ "$RC" = 1 ] && ! origin_has "$BR" >/dev/null; }
 case_leftover_branch() { G -C "$OUTER" branch "$BR" "$MAINSHA"; run_exe; k=0; has "$T/err" "resto de uma submissão anterior" && k=1; git -C "$OUTER" branch -q -D "$BR" 2>/dev/null; [ "$k" = 1 ]; }
 case_cas() { run_exe FAKE_BD_STEAL=1; [ "$(dbq '.beads["ga-t1"].assignee // ""')" = "outro-dono" ]; }
+mutant no-16-sem-busca-no-origin 'node_fetch(ctx.mirror, sess, "" if want is None else src)' 'pass' case_node_origin
+mutant no-16-nao-reconhece-o-host 'NODE_RE = re.compile(r"-remote-(?:mini16|mbp)(?:-|$)")' 'NODE_RE = re.compile(r"-remote-hetzner-nunca")' case_node_origin
 mutant sem-checar-submitted_by 'if not who:' 'if False:' case_release_without_who
 mutant fetch-escreve-FETCH_HEAD '"--no-write-fetch-head", mirror, ' 'mirror, ' case_fetch_head
 mutant md-sem-checar-forma 'if cur is not None or sorted(blocks) != [1, 2, 3, 4] or any(len(v) != 1 for v in blocks.values()):' 'if False:' case_md_shape
