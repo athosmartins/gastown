@@ -70,6 +70,7 @@ com.gascity.login-rc-restore	1	crews
 com.gascity.machine-utilization-sampler	1	amostrador local
 com.gascity.merged-bead-janitor	1	faxina de beads
 com.gascity.nightly-	1	checagens noturnas locais
+com.gascity.nightly-update	5	atualização noturna das 3 máquinas (brew, claude, MCP): mexe em ferramentas que o motor usa, então só carrega depois de tudo o mais
 com.gascity.node-ghost-release	1	guarda do motor
 com.gascity.order-exec-failure-watchdog	1	guarda do motor
 com.gascity.pilot	1	pilot
