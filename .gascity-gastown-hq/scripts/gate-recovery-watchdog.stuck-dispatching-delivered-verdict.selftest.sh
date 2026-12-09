@@ -103,11 +103,12 @@ def run(lines, mtime_age_s=5, active_reviewers=0, verdict_rows=None, bd_list_fai
         m.DISPATCH_LOG = path
 
         def fake_sh(args, timeout=20, stdin=None):
-            is_bd_list = bool(args) and "list" in args and any("gate-run:" in a for a in args if isinstance(a, str))
+            # ga-nvd46nx.1: the verdict read is `bd sql` (label index) now, not `bd list`; rows need id + status (the real reader refuses rows without them)
+            is_bd_list = bool(args) and ("list" in args or "sql" in args) and any("gate-run:" in a for a in args if isinstance(a, str))
             if is_bd_list:
                 if bd_list_fails:
                     return None
-                return FakeCompleted(json.dumps(verdict_rows if verdict_rows is not None else []))
+                return FakeCompleted(json.dumps([dict({"id": "vb-%d" % i, "status": "open"}, **r) for i, r in enumerate(verdict_rows or [])]))
             # the `gc session list --json` call
             sessions = [{"template": "gate-reviewer", "state": "active"}] * active_reviewers
             return FakeCompleted(json.dumps({"sessions": sessions}))

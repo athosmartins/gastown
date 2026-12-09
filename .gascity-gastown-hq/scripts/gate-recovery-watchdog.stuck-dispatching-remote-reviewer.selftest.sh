@@ -79,9 +79,10 @@ def run(lines, sessions, verdict_rows=None):
         m.DISPATCH_LOG = path
 
         def fake_sh(args, timeout=20, stdin=None):
-            is_bd_list = bool(args) and "list" in args and any("gate-run:" in a for a in args if isinstance(a, str))
+            # ga-nvd46nx.1: the verdict read is `bd sql` (label index) now, not `bd list`; rows need id + status (the real reader refuses rows without them)
+            is_bd_list = bool(args) and ("list" in args or "sql" in args) and any("gate-run:" in a for a in args if isinstance(a, str))
             if is_bd_list:
-                return FakeCompleted(json.dumps(verdict_rows if verdict_rows is not None else []))
+                return FakeCompleted(json.dumps([dict({"id": "vb-%d" % i, "status": "open"}, **r) for i, r in enumerate(verdict_rows or [])]))
             return FakeCompleted(json.dumps({"sessions": sessions}))
         m.sh = fake_sh
 

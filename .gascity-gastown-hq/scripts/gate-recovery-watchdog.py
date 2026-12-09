@@ -2712,6 +2712,43 @@ def _any_reviewer_active(sessions, names):
     return False
 
 
+def _gate_run_rows(run_id):
+    """Every bead labelled gate-run:<run_id> (the run's verdict beads), as [{id, status, assignee, updated_at}] — or None when the read
+    did NOT answer. [] is a real answer ("no verdict bead"); None is "could not read" and every caller must treat it as unknown, never
+    as []. (ga-nvd46nx.1)
+
+    Straight from the label index (`bd sql`), not `bd list -l gate-run:<id>`: bd answers that with one hydrate query that LEFT JOINs
+    `leases` and GROUP BYs the WHOLE labels / dependencies / comments tables before the label filter reaches them (hq: 59,670 issues,
+    233,612 labels). Measured 09/12: 8-10 s per call on a quiet server and past the 30 s read_timeout under 9 wa-workers — and this
+    reader runs once per in-flight run per cycle. Same visibility as the `--all --include-infra --limit 0` it replaces: every status, and
+    the ephemeral pair (`wisps` / `wisp_labels`) too. Same shape as gate-verdict-query.lib.sh (the dispatcher's twin of this read).
+
+    The run id is spliced into SQL text, so only a plain bead id may get there (else None, nothing sent). `bd sql --json` prints its
+    ERROR ENVELOPE on stdout, so the answer is trusted only after rc 0 AND the row shape (id + status are strings) are checked."""
+    rid = run_id if isinstance(run_id, str) else ""
+    if not rid or not all(c.isalnum() or c in "._-" for c in rid) or not rid.isascii():
+        return None
+    q = ("SELECT l.issue_id AS id, i.status AS status, i.assignee AS assignee, i.updated_at AS updated_at "
+         "FROM labels l JOIN issues i ON i.id = l.issue_id WHERE l.label = 'gate-run:%s' "
+         "UNION ALL "
+         "SELECT l.issue_id AS id, i.status AS status, i.assignee AS assignee, i.updated_at AS updated_at "
+         "FROM wisp_labels l JOIN wisps i ON i.id = l.issue_id WHERE l.label = 'gate-run:%s' "
+         "ORDER BY id" % (rid, rid))
+    r = sh(["bd", "-C", CITY, "sql", "--json", q], timeout=40)
+    if not r or r.returncode != 0:
+        return None
+    try:
+        rows = json.loads(r.stdout)
+    except Exception:
+        return None
+    if not isinstance(rows, list):
+        return None
+    for row in rows:
+        if not (isinstance(row, dict) and isinstance(row.get("id"), str) and isinstance(row.get("status"), str)):
+            return None
+    return rows
+
+
 def _run_verdicts(run_id):
     """(reviewer_names:set, delivered:int, total:int, last_delivered_epoch:float|None)
     for a gate-run's verdict beads (label gate-run:<id>). delivered = CLOSED verdict
@@ -2721,16 +2758,10 @@ def _run_verdicts(run_id):
     FIX5's stranded-run check needs; ga-5t5w), or None if nothing has been
     delivered yet or no closed row parsed. Returns (set(), -1, -1, None) on query
     failure so the caller fail-safe skips."""
-    # --include-infra/--limit 0 (Mayor, 07/08): beads de verdict e de run podiam nascer
-    # ephemeral = INFRA, e INFRA some de `bd list` por padrão. Sem isto, um run com
-    # veredito entregue parecia SEM veredito, e o chamador concluía "revisor sumiu".
-    r = sh(["bash", BD_LIST_CACHED, "-C", CITY, "list", "--all", "--limit", "0", "--include-infra",
-            "-l", "gate-run:%s" % run_id, "--json"])  # ga-h199q
-    if not r or r.returncode != 0:
-        return (set(), -1, -1, None)
-    try:
-        rows = json.loads(r.stdout) or []
-    except Exception:
+    # Every status and the ephemeral beads too (Mayor, 07/08: a run with a delivered verdict looked like it had none when INFRA beads
+    # were hidden, and the caller concluded "the reviewer vanished") — _gate_run_rows reads both, from the label index (ga-nvd46nx.1).
+    rows = _gate_run_rows(run_id)
+    if rows is None:
         return (set(), -1, -1, None)
     names, delivered = set(), 0
     last_delivered = None
@@ -2752,16 +2783,9 @@ def _run_pending_reviewers(run_id):
     delivered yet. Used by FIX 3's post-kill recovery (ga-pp5vh) to tell whether a
     just-killed reviewer was the run's SOLE pending one. None on query failure
     (fail-safe: caller never supersedes on unreadable state)."""
-    # --include-infra/--limit 0 (Mayor, 07/08): beads de verdict e de run podiam nascer
-    # ephemeral = INFRA, e INFRA some de `bd list` por padrão. Sem isto, um run com
-    # veredito entregue parecia SEM veredito, e o chamador concluía "revisor sumiu".
-    r = sh(["bash", BD_LIST_CACHED, "-C", CITY, "list", "--all", "--limit", "0", "--include-infra",
-            "-l", "gate-run:%s" % run_id, "--json"])  # ga-h199q
-    if not r or r.returncode != 0:
-        return None
-    try:
-        rows = json.loads(r.stdout) or []
-    except Exception:
+    # Same read as _run_verdicts (every status, ephemeral beads included): the label index, not `bd list` (ga-nvd46nx.1).
+    rows = _gate_run_rows(run_id)
+    if rows is None:
         return None
     pending = set()
     for row in rows:
@@ -2819,9 +2843,8 @@ def _close_pending_verdicts_for_run(rid, reason, context):
         return closed
     if not rid:
         return closed
-    r = sh(["bash", BD_LIST_CACHED, "-C", CITY, "list", "--all", "--limit", "0", "--include-infra",
-            "-l", "gate-run:%s" % rid, "--json"])  # ga-h199q — same query shape as _run_pending_reviewers
-    if not r or r.returncode != 0:
+    rows = _gate_run_rows(rid)  # ga-nvd46nx.1 — same read as _run_pending_reviewers
+    if rows is None:
         # ga-9as9h self-audit: a query FAILURE and "queried fine, nothing open"
         # both return [] below — that collapse is safe (both mean "close
         # nothing"), but silent for the failure case would hide it from
@@ -2830,12 +2853,6 @@ def _close_pending_verdicts_for_run(rid, reason, context):
         # every other fail-safe query skip (e.g. reap_hung_runs' "gate-run
         # query unavailable — fail-safe skip").
         print("[watchdog] %s: gate-run:%s verdict query failed — fail-safe skip (no blind close)"
-              % (context, rid), flush=True)
-        return closed
-    try:
-        rows = json.loads(r.stdout) or []
-    except Exception:
-        print("[watchdog] %s: gate-run:%s verdict query returned unparseable JSON — fail-safe skip"
               % (context, rid), flush=True)
         return closed
     for row in rows:

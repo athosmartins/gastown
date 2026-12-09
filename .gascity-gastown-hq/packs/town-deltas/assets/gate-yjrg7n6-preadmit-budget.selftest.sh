@@ -204,7 +204,7 @@ probe_midsweep() {
       F="$ROOT/probe-$SC"; rm -rf "$F"; mkdir -p "$F"; : > "$F/reads"; : > "$F/log"
       log()  { printf '%s\n' "$*" >> "$F/log"; }
       warn() { printf 'WARN %s\n' "$*" >> "$F/log"; }
-      bd() { echo x >> "$F/reads"; case "$*" in *gate-status:running*) echo '[{"id":"r1"}]' ;; *) echo '[]' ;; esac; }
+      bd() { echo x >> "$F/reads"; case "$*" in *" sql "*gate-status:running*) echo '[{"issue_id":"r1","label":"gate-status:running","status":"open"}]' ;; *gate-status:running*) echo '[{"id":"r1"}]' ;; *) echo '[]' ;; esac; }   # ga-nvd46nx.1: the confirm reads are `bd sql` rows now
       CHILD_N=0
       _gate_run_phase_c_child() { CHILD_N=$((CHILD_N+1)); return 0; }
       GATE_EVENTS_FILE="$F/events.jsonl"; : > "$GATE_EVENTS_FILE"

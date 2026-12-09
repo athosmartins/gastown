@@ -55,6 +55,9 @@ fi
 GATE_DISPATCHER_LIB_ONLY=1 source "$DISPATCHER" \
   || { echo "FATAL: could not source dispatcher in lib-only mode" >&2; exit 2; }
 set +e
+# ga-nvd46nx.1: THIS tree's label-index lib, so the helper's read goes the way it does in production once the lib is live (the dispatcher
+# sources the one under the live city path, which has the function only after the merge). The bd-list fallback is the source drift-guard below.
+source "$SELF_DIR/gate-verdict-query.lib.sh" || { echo "FATAL: could not source gate-verdict-query.lib.sh" >&2; exit 2; }
 
 declare -F gate_open_conflict_repair_bead >/dev/null 2>&1 \
   || { echo "FATAL: gate_open_conflict_repair_bead is not defined (ga-buqnjc missing?)" >&2; exit 2; }
@@ -98,6 +101,25 @@ bd() {
             | [ .[] | select($all == 1 or .status != "closed")
                     | select(. as $r | all($f[]; . as $x | (($r.labels // []) | index($x)) != null)) ]
             | if $limit == 0 then . else .[0:$limit] end' "$ROWS"
+          return 0 ;;
+      esac ;;
+    sql)
+      # ga-nvd46nx.1: with the label-index lib loaded the helper reads `bd sql` (one row per bead+label, with the bead's status), not
+      # `bd list`. Same world, same modes; the SQL text carries the labels (`label = 'x'`) and the status condition, no row limit.
+      case "$LIST_MODE" in
+        fail)     return 1 ;;
+        garbage)  echo "bd: something broke"; return 0 ;;
+        envelope) echo '{"error":"database is locked"}'; return 0 ;;
+        empty)    return 0 ;;
+        *)
+          local _q="${5:-}" _sf _ss=any
+          _sf=$(printf '%s' "$_q" | grep -o "label = '[^']*'" | sed "s/label = '//; s/'\$//" | sort -u | tr '\n' ' ')
+          case "$_q" in *"i.status <> 'closed'"*) _ss=open ;; *"i.status = 'closed'"*) _ss=closed ;; esac
+          jq -c --arg st "$_ss" --arg filters "$_sf" '
+            ($filters | split(" ") | map(select(length > 0))) as $f
+            | [ .[] | select($st == "any" or ($st == "open" and .status != "closed") or ($st == "closed" and .status == "closed"))
+                    | select(. as $r | all($f[]; . as $x | (($r.labels // []) | index($x)) != null))
+                    | {id, status: (.status // null)} as $b | (.labels // [])[] | {issue_id: $b.id, label: ., status: $b.status} ]' "$ROWS"
           return 0 ;;
       esac ;;
     create)
@@ -303,6 +325,12 @@ if has "$LIST_LINE" "--json" && has "$LIST_LINE" "--all" && has "$LIST_LINE" "--
   ok "source drift-guard: the helper's bd list call still carries --json --all --limit 0 -l \$GATE_CONFLICT_REPAIR_LABEL"
 else
   bad "the helper's bd list call lost a flag it depends on: [$LIST_LINE]"
+fi
+# ga-nvd46nx.1: the same dependency on the label-index path: every status (--all) and no row limit (the function has none).
+if has "$HELPER_SRC" 'gate_labeled_beads_json any "" "$GATE_CONFLICT_REPAIR_LABEL"'; then
+  ok "source drift-guard (label index): the helper asks gate_labeled_beads_json for state any (every status), one label: \$GATE_CONFLICT_REPAIR_LABEL"
+else
+  bad "the helper no longer reads the repair beads through gate_labeled_beads_json any (all statuses)"
 fi
 
 # a row WITHOUT a status is neither open nor closed: "not closed" must not be read as "a dog may be on it"

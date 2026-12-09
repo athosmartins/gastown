@@ -3806,14 +3806,47 @@ gate_midsweep_new_runs() {
   return 0
 }
 
-# One LIVE `bd list` for the confirm step — never through bd-list-cached.sh. The
+# One LIVE read for the confirm step — never through bd-list-cached.sh. The
 # shim serves its last-good cache (and exits 0) when the live read fails, so a bd
 # outage looked like fresh data; and with no cache file a bd that exits 0 with no
 # output comes back as an empty answer with rc 0. This step decides whether a
 # child finalizes a run, so it must either see the world now or say it could not.
 # rc 0 only for a JSON array on stdout; anything else -> rc 1 and nothing printed.
+# ga-nvd46nx.1: the flags this step uses (-l <label>..., --status closed, --closed-after <ts>) are answered from the label index by
+# gate_labeled_beads_json (gate-verdict-query.lib.sh) instead of `bd list`, whose hydrate query took 8-10 s on a quiet server and timed
+# out under 9 wa-workers (ga-mvarrlj). The rows are {id, status, labels}: the three readers of these lists (gate_verdict_ready_runs,
+# gate_phase_c_order_ready_first, the running-run ids) read nothing else. A flag this translation does not know, or a lib that did not
+# load, takes the old `bd list` path (slow, correct; said once) — a flag is never dropped silently. A read that FAILS on the new path is
+# rc 1 and nothing on stdout, as before: it is NOT retried through `bd list` (that is the call that times out when Dolt is loaded).
 _gate_midsweep_read() {
-  local _out
+  local _out _a _want="" _state="open" _after="" _labs="" _ok=1
+  for _a in "$@"; do
+    case "$_want" in
+      label)  case "$_a" in ''|*[!A-Za-z0-9._:-]*) _ok=0 ;; *) _labs="$_labs $_a" ;; esac; _want=""; continue ;;
+      status) [ "$_a" = "closed" ] && _state="closed" || _ok=0; _want=""; continue ;;
+      after)  _after="$_a"; _want=""; continue ;;
+    esac
+    case "$_a" in
+      -l) _want=label ;;
+      --status) _want=status ;;
+      --closed-after) _want=after ;;
+      *) _ok=0 ;;
+    esac
+  done
+  [ -z "$_want" ] || _ok=0
+  [ -n "$_labs" ] || _ok=0
+  if [ "$_ok" = "1" ] && declare -F gate_labeled_beads_json >/dev/null 2>&1; then
+    # $_labs holds only plain labels (checked above), so the word split is safe.
+    # shellcheck disable=SC2086
+    _out=$(gate_labeled_beads_json "$_state" "$_after" $_labs) || return 1
+    printf '%s' "$_out" | jq -e 'type == "array"' >/dev/null 2>&1 || return 1
+    printf '%s\n' "$_out"
+    return 0
+  fi
+  if [ "${GATE_LABEL_READS_FALLBACK_SAID:-0}" != "1" ]; then
+    GATE_LABEL_READS_FALLBACK_SAID=1
+    warn "mid-sweep read: asking the slow \`bd list\` (ga-nvd46nx.1) — $([ "$_ok" = "1" ] && echo "gate_labeled_beads_json is not loaded (gate-verdict-query.lib.sh missing or older)" || echo "flags this step does not translate: $*")." >&2
+  fi
   _out=$(bd -C "$GC_CITY" list --json --include-infra --limit 0 "$@" 2>/dev/null) || return 1
   printf '%s' "$_out" | jq -e 'type == "array"' >/dev/null 2>&1 || return 1
   printf '%s\n' "$_out"
@@ -8259,7 +8292,13 @@ gate_open_conflict_repair_bead() {
   fi
   case "$GATE_CONFLICT_REPAIR_MAX_ATTEMPTS" in ""|*[!0-9]*) GATE_CONFLICT_REPAIR_RESULT="fallback:bad-cap-setting"; return 0 ;; esac
   case "$GATE_CONFLICT_REPAIR_MAX_OPEN" in ""|*[!0-9]*) GATE_CONFLICT_REPAIR_RESULT="fallback:bad-cap-setting"; return 0 ;; esac
-  _json=$(bd -C "$GC_CITY" list --json --all --include-infra --limit 0 -l "$GATE_CONFLICT_REPAIR_LABEL" 2>/dev/null) || _json=""
+  # ga-nvd46nx.1: from the label index when the lib is loaded ({id,status,labels} is all this function reads); else the old `bd list`.
+  # vazio → [] is a real "no repair bead yet"; falhou → "" and the check below sends it to fallback:repair-beads-unreadable (the mail).
+  if declare -F gate_labeled_beads_json >/dev/null 2>&1; then
+    _json=$(gate_labeled_beads_json any "" "$GATE_CONFLICT_REPAIR_LABEL" 2>/dev/null) || _json=""
+  else
+    _json=$(bd -C "$GC_CITY" list --json --all --include-infra --limit 0 -l "$GATE_CONFLICT_REPAIR_LABEL" 2>/dev/null) || _json=""
+  fi
   # A row with no readable status is neither open nor closed: the counts below treat "not closed" as "a dog may be on it",
   # so such a row is unreadable input, not an open bead (a missing status must not read as "open").
   if ! printf '%s' "$_json" | jq -e 'type == "array" and all(.[]; ((.status? // null) | type) == "string")' >/dev/null 2>&1; then

@@ -1064,7 +1064,7 @@ print("Scenario RECLAIM-1: close succeeds only once --force is sent (reproduces 
 _calls_r1 = []
 def _fake_sh_reclaim1(args, timeout=20, stdin=None):
     _calls_r1.append(list(args))
-    if args and args[0] == "bash":
+    if args and (args[0] == "bash" or "sql" in args):   # ga-nvd46nx.1: the verdict read is `bd sql` (label index) now; it used to be the bd-list-cached shim ("bash")
         return _FakeResult(0, m.json.dumps([_mk_pending_verdict_row(FIXTURE_VID)]))
     if "close" in args:
         if "--force" in args:
@@ -1119,7 +1119,7 @@ print("Scenario RECLAIM-2: close fails even WITH --force (e.g. unrelated Dolt hi
 _calls_r2 = []
 def _fake_sh_reclaim2(args, timeout=20, stdin=None):
     _calls_r2.append(list(args))
-    if args and args[0] == "bash":
+    if args and (args[0] == "bash" or "sql" in args):   # ga-nvd46nx.1: the verdict read is `bd sql` (label index) now; it used to be the bd-list-cached shim ("bash")
         return _FakeResult(0, m.json.dumps([_mk_pending_verdict_row(FIXTURE_VID)]))
     if "close" in args:
         return _FakeResult(1, "", "dolt: connection refused")

@@ -191,10 +191,18 @@ bd() {
     garbage) echo "Error: database is locked"; return 0 ;;
     object) echo '{}'; return 0 ;;
   esac
+  # ga-nvd46nx.1: the confirm reads are `bd sql` (label index) now, not `bd list`. The same fixtures answer both: for `sql` the list-shaped
+  # answer is turned into what the label index returns, one row per (bead, label) with the bead's status (a bead with no labels in the
+  # fixture still has the label it was selected by).
+  local _ans
   case "$*" in
-    *gate-status:running*) cat "$FAKE_STATE/running.json" ;;
-    *type:quality-gate-verdict*) cat "$FAKE_STATE/open.json" ;;
-    *) echo "[]" ;;
+    *gate-status:running*) _ans=$(cat "$FAKE_STATE/running.json") ;;
+    *type:quality-gate-verdict*) _ans=$(cat "$FAKE_STATE/open.json") ;;
+    *) _ans="[]" ;;
+  esac
+  case " $* " in
+    *" sql "*) printf '%s' "$_ans" | jq -c '[.[] | {id, status: (.status // "open")} as $b | ((.labels // ["x:1"])[]) as $l | {issue_id: $b.id, label: $l, status: $b.status}]' ;;
+    *) printf '%s\n' "$_ans" ;;
   esac
 }
 set_running() { local j="[" r; for r in "$@"; do j="$j{\"id\":\"$r\"},"; done; printf '%s\n' "${j%,}]" > "$FAKE_STATE/running.json"; }
@@ -413,10 +421,13 @@ mutant_sub() {   # mutant_sub <name> <from> <to> → path of a copy with exactly
 # probe_stale_confirm <dispatcher> → "children|pending|control": the gate's blocking issue 2 (attempt 1). The REAL read-cache shim
 # holds a warm "r7 is running, no verdict open" answer from an earlier sweep, and bd is now DOWN. The shim, asked again, serves that
 # last-good copy and exits 0 (that is its fail-open design, shown by the control). The confirm step must not take it for fresh data.
+# $2 = "nolib": the label-index function is unloaded, so the confirm reads take the old `bd list` path (ga-nvd46nx.1) — that path is where the shim
+# mutant below lives; the label-index path asks `bd sql`, which the shim never caches (it passes everything but list/show/query straight through).
 probe_stale_confirm() {
   ( export TMPDIR="$ROOT/pst.$RANDOM"; mkdir -p "$TMPDIR"
     GATE_DISPATCHER_LIB_ONLY=1 source "$1" >/dev/null 2>&1 || { echo srcfail; exit 0; }
     set +e
+    [ "${2:-}" = "nolib" ] && unset -f gate_labeled_beads_json
     log() { :; }; warn() { :; }
     GC_CITY="$TMPDIR/city"; mkdir -p "$GC_CITY/scripts" "$GATE_LOCK_DIR"
     cp "$REPO_ROOT/scripts/bd-list-cached.sh" "$GC_CITY/scripts/"          # the REAL shim, not a fake of it
@@ -445,7 +456,9 @@ GOOD
 eq "bd down + a warm read-cache shim holding an old 'ready' answer → no child, the candidate is kept (and the shim DOES serve the stale copy with rc 0: the control)" \
   "$(probe_stale_confirm "$DISPATCHER")" "0|r7|stale-served-rc0"
 M="$(mutant_sub stale '_out=$(bd -C "$GC_CITY" list --json --include-infra --limit 0 "$@"' '_out=$(bash "$GC_CITY/scripts/bd-list-cached.sh" -C "$GC_CITY" list --json --include-infra --limit 0 "$@"')"
-eq "mutant (confirm reads go through the shim again, the previous code): the stale answer starts a child — the check goes red" "$(probe_stale_confirm "$M")" "1||stale-served-rc0"
+eq "…and the same on the old bd-list path (label-index function not loaded): the live read fails → no child, candidate kept (ga-nvd46nx.1)" \
+  "$(probe_stale_confirm "$DISPATCHER" nolib)" "0|r7|stale-served-rc0"
+eq "mutant (confirm reads go through the shim again, the previous code): the stale answer starts a child — the check goes red" "$(probe_stale_confirm "$M" nolib)" "1||stale-served-rc0"
 
 # the array requirement is what stops an EMPTY / null / {} open list, whatever the caller did to produce it
 M="$(mutant open-array '  printf '"'"'%s'"'"' "${2-}" | jq -e '"'"'type == "array"'"'"' >/dev/null 2>&1 || return 0')"

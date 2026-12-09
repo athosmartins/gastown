@@ -38,3 +38,50 @@ gate_verdict_beads_json() {
   printf '%s' "$rows" | jq -e 'type == "array" and all(.[]; (.issue_id | type == "string") and (.label | type == "string"))' >/dev/null 2>&1 || return 1
   printf '%s' "$rows" | jq -c 'group_by(.issue_id) | map({id: .[0].issue_id, labels: map(.label)})' 2>/dev/null || return 1
 }
+
+# gate_labeled_beads_json <state> <closed_after> <label>...   (ga-nvd46nx.1, 2026-12-09)
+# The same label-index read as above, for the gate's other `bd list -l A -l B` reads (the dispatcher's mid-sweep confirm reads and
+# conflict-repair listing; see _gate_midsweep_read). Each of those asked `bd list`, i.e. the hydrate query described at the top of this
+# file: 8-10 s per call on a quiet server, once per verdict that closes and twice per Phase C, past the 30 s read_timeout under load.
+#   <state>        open | closed | any   - what `bd list` shows by default is `open` (every status but closed); `--status closed` is
+#                                          `closed`; `--all` is `any`.
+#   <closed_after> "" or YYYY-MM-DDTHH:MM:SSZ - only beads whose closed_at is on/after it (`bd list --closed-after`; `>=` keeps a bead closed
+#                                          in that very second). Only meaningful with `closed`; anything else is refused.
+#   <label>...     one or more plain labels, AND-ed. A label with any other character is refused (it is spliced into SQL text).
+# Same visibility as `bd list --include-infra --limit 0`: ephemeral beads (the `wisps` / `wisp_labels` pair) are read too, no row limit.
+# stdout / rc: exactly the contract of gate_verdict_beads_json - `[{"id": ..., "status": ..., "labels": [...]}, ...]` with rc 0 (`[]` is a
+# REAL answer), or rc != 0 with EMPTY stdout when the read did not answer or the arguments are not plain (rc 2 = refused before any query).
+# The caller must read rc != 0 as "unknown, retry", never as `[]` (root-class:error-vs-empty).
+gate_labeled_beads_json() {
+  local state="${1:-}" after="${2:-}" lab q cond="" rows sub_a sub_b
+  shift 2 2>/dev/null || return 2
+  [ "$#" -ge 1 ] || return 2
+  case "$state" in
+    open)   cond="AND i.status <> 'closed'" ;;
+    closed) cond="AND i.status = 'closed'" ;;
+    any)    cond="" ;;
+    *)      return 2 ;;
+  esac
+  if [ -n "$after" ]; then
+    [ "$state" = "closed" ] || return 2
+    case "$after" in
+      [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) ;;
+      *) return 2 ;;
+    esac
+    # Dolt's DATETIME and the ISO text bd prints are both compared as 'YYYY-MM-DD HH:MM:SS'.
+    cond="$cond AND REPLACE(REPLACE(CAST(i.closed_at AS CHAR), 'T', ' '), 'Z', '') >= '$(printf '%s' "${after%Z}" | tr 'T' ' ')'"
+  fi
+  sub_a=""; sub_b=""
+  for lab in "$@"; do
+    case "$lab" in
+      ''|*[!A-Za-z0-9._:-]*) return 2 ;;
+    esac
+    sub_a="$sub_a AND l.issue_id IN (SELECT issue_id FROM labels WHERE label = '$lab')"
+    sub_b="$sub_b AND l.issue_id IN (SELECT issue_id FROM wisp_labels WHERE label = '$lab')"
+  done
+  q="SELECT l.issue_id AS issue_id, l.label AS label, i.status AS status FROM labels l JOIN issues i ON i.id = l.issue_id WHERE 1 = 1${sub_a} ${cond} UNION ALL SELECT l.issue_id AS issue_id, l.label AS label, i.status AS status FROM wisp_labels l JOIN wisps i ON i.id = l.issue_id WHERE 1 = 1${sub_b} ${cond} ORDER BY issue_id, label, status"
+  rows=$(bd -C "${GC_CITY}" sql --json "$q" 2>/dev/null) || return 1
+  # rc 0 is not enough: an envelope / warning / schema drift must not read as "no beads".
+  printf '%s' "$rows" | jq -e 'type == "array" and all(.[]; (.issue_id | type == "string") and (.label | type == "string") and (.status | type == "string"))' >/dev/null 2>&1 || return 1
+  printf '%s' "$rows" | jq -c 'group_by(.issue_id) | map({id: .[0].issue_id, status: .[0].status, labels: map(.label)})' 2>/dev/null || return 1
+}

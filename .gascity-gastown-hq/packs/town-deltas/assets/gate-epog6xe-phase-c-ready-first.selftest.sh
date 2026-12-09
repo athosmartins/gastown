@@ -212,6 +212,12 @@ cat > "$ROOT/fakebin/bd" <<'FAKEBD'
 #!/bin/bash
 printf '%s\n' "$*" >> "${FAKE_BD_LOG:-/dev/null}"
 case "$*" in
+  # ga-nvd46nx.1: the two verdict reads are `bd sql` (label index) now, not `bd list`; rows are one per (bead, label): issue_id, label, status
+  *" sql "*"label = 'type:quality-gate-verdict'"*"i.status = 'closed'"*)
+    [ -n "${FAKE_CLOSED_FAILS:-}" ] && { echo "boom" >&2; exit 1; }
+    echo '[{"issue_id":"v3","label":"gate-run:r3","status":"closed"},{"issue_id":"v3","label":"type:quality-gate-verdict","status":"closed"},{"issue_id":"v3","label":"verdict:PASS","status":"closed"},{"issue_id":"v4","label":"gate-run:r4","status":"closed"},{"issue_id":"v4","label":"type:quality-gate-verdict","status":"closed"},{"issue_id":"v4","label":"verdict:PASS","status":"closed"}]' ;;
+  *" sql "*"label = 'type:quality-gate-verdict'"*"i.status <> 'closed'"*)
+    echo '[{"issue_id":"v1","label":"gate-run:r1","status":"in_progress"},{"issue_id":"v1","label":"type:quality-gate-verdict","status":"in_progress"},{"issue_id":"v1","label":"verdict:pending","status":"in_progress"},{"issue_id":"v2","label":"gate-run:r2","status":"open"},{"issue_id":"v2","label":"type:quality-gate-verdict","status":"open"},{"issue_id":"v2","label":"verdict:pending","status":"open"}]' ;;
   *gate-status:running*)
     for i in 1 2 3 4; do
       d="source_bead: b$i\nauthor: x\nrig: norig\nbranch: br$i\ntier: code\nrequired_reviewers: 1\nbranch_sha: abc\nmarker_id: m$i\nstarted_at: 2026-10-29T00:00:00Z\nverdict_timeout_minutes: 22"
