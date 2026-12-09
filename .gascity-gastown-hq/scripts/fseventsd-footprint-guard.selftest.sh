@@ -15,6 +15,7 @@ FSD=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEv
 cat > "$TMP/notify" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$FSG_CALLS"
+printf 'FP=%s SE=%s\n' "${NOTIFY_FORCE_PUSH:-}" "${NOTIFY_STRICT_EXIT:-}" >> "$FSG_CALLS.env"
 exit "${STUB_RC:-0}"
 EOF
 chmod +x "$TMP/notify"
@@ -22,13 +23,13 @@ chmod +x "$TMP/notify"
 # setmem <caso> <mem> [<cmprs>]: só o top.txt (o state do caso fica); fx <caso> <mem> [<cmprs> [<rss_kb>]]: caso novo, fseventsd = pid 101
 setmem() { printf 'Processes: 3 total\n\nPID    MEM    CMPRS\n1      7M     0B\n101    %s     %s\n' "$2" "${3:-0B}" > "$TMP/$1/top.txt"; }
 fx() {
-  mkdir -p "$TMP/$1"; rm -rf "$TMP/$1/state" "$TMP/$1/log" "$TMP/$1/calls" "$TMP/$1/lock"
+  mkdir -p "$TMP/$1"; rm -rf "$TMP/$1/state" "$TMP/$1/log" "$TMP/$1/calls" "$TMP/$1/calls.env" "$TMP/$1/lock"
   printf '1 0 7000 /sbin/launchd /sbin/launchd\n101 1 %s /System/Library/ %s\n' "${4:-2000}" "$FSD" > "$TMP/$1/ps.txt"; setmem "$1" "$2" "${3:-0B}"
 }
 # g <caso> [VAR=val ...]: uma rodada; o relógio é NOW + $T; GX troca o script; o guarda tem de sair 0 sempre
 g() {
   local d="$TMP/$1" rc; shift
-  env FSG_PS_FIXTURE="$d/ps.txt" FSG_TOP_FIXTURE="$d/top.txt" FSG_NOTIFY="$TMP/notify" FSG_CALLS="$d/calls" FSG_STATE="$d/state" FSG_LOG="$d/log" \
+  env -u NOTIFY_FORCE_PUSH -u NOTIFY_STRICT_EXIT FSG_PS_FIXTURE="$d/ps.txt" FSG_TOP_FIXTURE="$d/top.txt" FSG_NOTIFY="$TMP/notify" FSG_CALLS="$d/calls" FSG_STATE="$d/state" FSG_LOG="$d/log" \
     FSG_LOCK="$d/lock" FSG_NOW_EPOCH=$((NOW + ${T:-0})) "$@" python3 "${GX:-$GUARD}" >"$d/out" 2>&1; rc=$?
   [ "$rc" -eq 0 ] || bad "$d: o guarda saiu $rc, devia sair sempre 0: $(tail -2 "$d/out")"
 }
@@ -38,6 +39,8 @@ logg() { cat "$TMP/$1/log" 2>/dev/null; }
 echo "── limite: >= alarma; o comprimido já está dentro da pegada; RSS grande com pegada pequena não é alarme ──"
 fx lim-eq 4096M;           g lim-eq; eq "pegada == limite (4096 MB) alarma" "$(calls lim-eq)" 1
 has "o alarme sai pelo notify -t fseventsd -p 4" "$(cat "$TMP/lim-eq/calls")" "^-t fseventsd -p 4 "
+has "…com NOTIFY_FORCE_PUSH=1 e NOTIFY_STRICT_EXIT=1 (sem eles o notify manda p4 para o digest mudo e sai 0)" "$(cat "$TMP/lim-eq/calls.env")" "^FP=1 SE=1$"
+has "…e pede a PRÓXIMA janela 00-06 (o notify segura o push da noite até as 07:00)" "$(cat "$TMP/lim-eq/calls")" "próxima janela 00-06"
 fx lim-lo 4095M 100M;      g lim-lo; eq "pegada 4095 MB (100 MB comprimidos dentro dela, nunca somados) não alarma" "$(calls lim-lo)" 0
 has "o log OK traz os MB lidos" "$(logg lim-lo)" "OK pid=101 pegada=4095MB comprimido=100MB limite=4096MB"
 fx rss-big 100M 0B 9000000; g rss-big; eq "RSS do ps de 8,6 GB com pegada de 100 MB não alarma" "$(calls rss-big)" 0
@@ -46,9 +49,23 @@ echo "── dedupe: 1 alarme por cooldown (6 h); entrega que falha não grava o
 fx dd 8G 4G; g dd; g dd; T=21599 g dd; eq "3 rodadas dentro do cooldown = 1 alarme" "$(calls dd)" 1
 T=21600 g dd; eq "no fim do cooldown alarma de novo" "$(calls dd)" 2
 fx nf 8G 4G; STUB_RC=1 g nf
-has "notify rc 1: o log diz NOTIFY FAILED" "$(logg nf)" "NOTIFY FAILED rc=1"
+has "notify rc 1: o log diz NOTIFY NOT PUSHED" "$(logg nf)" "NOTIFY NOT PUSHED rc=1"
 eq "notify rc 1: o alarme NÃO fica gravado como enviado" "$(grep -c alert_ts "$TMP/nf/state")" 0
 T=600 g nf; T=1200 g nf; eq "a rodada seguinte entrega (2 tentativas no total) e a outra já cala" "$(calls nf)" 2
+
+echo "── entrega: com o strict exit só rc 0/10/11 do notify são entregue; 12 digest, 13 autodispatch, 14 dropado e o resto NÃO gravam o alarme ──"
+for r in 0 10 11; do
+  fx "dl-$r" 8G 4G; STUB_RC=$r g "dl-$r"; T=600 STUB_RC=$r g "dl-$r"
+  eq "notify rc $r = entregue: a rodada seguinte cala (1 chamada)" "$(calls dl-$r)" 1
+done
+for r in 12 13 14 1 124; do
+  fx "nd-$r" 8G 4G; STUB_RC=$r g "nd-$r"
+  has "notify rc $r: o log diz NOTIFY NOT PUSHED" "$(logg nd-$r)" "NOTIFY NOT PUSHED rc=$r"
+  eq "notify rc $r: o alarme NÃO fica gravado como enviado" "$(grep -c alert_ts "$TMP/nd-$r/state")" 0
+  T=600 g "nd-$r"; eq "notify rc $r: a rodada seguinte tenta de novo (2 chamadas)" "$(calls nd-$r)" 2
+done
+fx fu 8G 4G; echo '{"alert_ts": 1790999999}' > "$TMP/fu/state"; g fu
+eq "alert_ts do FUTURO (relógio voltou, state editado) não cala o alarme" "$(calls fu)" 1
 
 echo "── recuperação: abaixo de 80% do limite apaga o alarme; de 80% a 100% segue calado ──"
 fx rc 8G 4G; g rc; setmem rc 3900M; T=60 g rc; setmem rc 4200M; T=120 g rc
@@ -75,6 +92,34 @@ g bl FSG_BLIND_RUNS=3; g bl FSG_BLIND_RUNS=3; eq "3ª rodada cega: 1 alarme (a 4
 has "o alarme diz que a pegada NÃO está sendo vigiada" "$(cat "$TMP/bl/calls")" "NÃO está sendo vigiada"
 fx bl2 100M; rm -f "$TMP/bl2/top.txt"; g bl2 FSG_BLIND_RUNS=3; g bl2 FSG_BLIND_RUNS=3; setmem bl2 100M; g bl2 FSG_BLIND_RUNS=3
 rm -f "$TMP/bl2/top.txt"; g bl2 FSG_BLIND_RUNS=3; g bl2 FSG_BLIND_RUNS=3; eq "2 cegas + 1 boa + 2 cegas: a leitura boa zerou a conta" "$(calls bl2)" 0
+
+fx bn 100M; rm -f "$TMP/bn/top.txt"; STUB_RC=12 g bn FSG_BLIND_RUNS=2; STUB_RC=12 g bn FSG_BLIND_RUNS=2
+eq "guarda cego com notify rc 12 (digest): o aviso NÃO fica gravado como enviado" "$(grep -c blind_ts "$TMP/bn/state")" 0
+has "…e o aviso do guarda cego também sai com o push forçado" "$(cat "$TMP/bn/calls.env")" "^FP=1 SE=1$"
+fx bc 100M; rm -f "$TMP/bc/top.txt"; g bc FSG_BLIND_RUNS=2; g bc FSG_BLIND_RUNS=2; setmem bc 100M; T=60 g bc
+eq "leitura boa apaga o blind_ts do episódio cego anterior" "$(grep -c blind_ts "$TMP/bc/state")" 0
+rm -f "$TMP/bc/top.txt"; T=7200 g bc FSG_BLIND_RUNS=2; T=7200 g bc FSG_BLIND_RUNS=2
+eq "2º episódio cego (dentro do cooldown do 1º) alarma de novo" "$(calls bc)" 2
+
+echo "── guarda morto não é guarda calado: crash e lock velho que não solta contam como rodada cega ──"
+# plant <fonte> <destino> <trecho único> <troca>: copia a fonte trocando o trecho (falha se o trecho não existe ou repete)
+plant() {
+  python3 -I -c 'import sys
+src, dst, old, new = sys.argv[1:5]
+s = open(src).read()
+sys.exit(0 if s.count(old) == 1 and open(dst, "w").write(s.replace(old, new)) else 1)' "$1" "$2" "$3" "$4"
+}
+mkdir -p "$TMP/cc"; cp "$(dirname "$GUARD")/ram_owner_lib.py" "$TMP/cc/"
+plant "$GUARD" "$TMP/cc/guard.py" '    now, st = clock(), read_state()' '    now, st = clock(), read_state(); raise RuntimeError("boom")' || bad "âncora do crash não existe no guarda"
+fx cc 100M; GX="$TMP/cc/guard.py" g cc FSG_BLIND_RUNS=2; eq "1 crash: ainda sem alarme" "$(calls cc)" 0
+GX="$TMP/cc/guard.py" g cc FSG_BLIND_RUNS=2; eq "2 crashes seguidos (FSG_BLIND_RUNS=2): 1 alarme de guarda cego" "$(calls cc)" 1
+has "…o log diz CRASH" "$(logg cc)" " CRASH RuntimeError: boom"
+has "…e o alarme diz que a pegada NÃO está sendo vigiada" "$(cat "$TMP/cc/calls")" "crash RuntimeError"
+fx lb 100M; mkdir "$TMP/lb/lock"; : > "$TMP/lb/lock/preso"; python3 -c 'import os,sys; os.utime(sys.argv[1], (1, 1))' "$TMP/lb/lock"
+g lb FSG_BLIND_RUNS=2; eq "lock velho que não solta (rmdir falha): 1ª rodada sem alarme" "$(calls lb)" 0
+has "…o log diz que o lock não solta" "$(logg lb)" "WARN lock .* velho e não solta"
+g lb FSG_BLIND_RUNS=2; eq "…2ª rodada: 1 alarme de guarda cego (não fica morto calado)" "$(calls lb)" 1
+has "…que cita o lock" "$(cat "$TMP/lb/calls")" "não solta"
 
 echo "── quem é o fseventsd: 1º token do ps; vários = o pior; faltar no top com outro já acima do limite ainda alarma ──"
 fx dc 100M
@@ -119,15 +164,31 @@ has "…e o log diz UNKNOWN erro ao medir (RuntimeError)" "$(logg cr)" " UNKNOWN
 
 if [ "${1:-}" != "--no-mutants" ] && [ -z "${FSG_UNDER_TEST:-}" ]; then
   echo "── bancada de mutantes: cada defeito plantado tem de derrubar a suíte ──"
-  # mut <nome> <trecho do guarda, único> <troca>: copia guarda + lib, troca o trecho e roda a suíte inteira sobre a cópia
+  # mut <nome> <trecho do guarda, único> <troca>: copia guarda + lib, troca o trecho e roda a suíte inteira sobre a cópia. Em lotes de FSG_MUT_JOBS (6) em paralelo: serial,
+  # 25 suítes passam do teto de execução de um revisor (o gate parou no 4º mutante). Cada suíte tem o próprio mktemp; o veredito de cada uma vem do rc gravado em $d/rc.
+  MUT_NAMES=(); MUT_JOBS="${FSG_MUT_JOBS:-6}"
+  mut_collect() {
+    wait
+    local n rc
+    for n in "${MUT_NAMES[@]+"${MUT_NAMES[@]}"}"; do
+      # vazio (sem arquivo rc) / ilegível → NÃO é "morto": suíte que não terminou conta como falha da bancada
+      rc=$(cat "$TMP/mut-$n/rc" 2>/dev/null)
+      case "$rc" in
+        0) bad "mutante $n SOBREVIVEU" ;;
+        [1-9]*) ok "mutante $n morto" ;;
+        *) bad "mutante $n: a suíte não terminou (sem rc)" ;;
+      esac
+    done
+    MUT_NAMES=()
+  }
   mut() {
     local d="$TMP/mut-$1"; mkdir -p "$d"; cp "$SELF_DIR/ram_owner_lib.py" "$d/"
-    python3 -I -c 'import sys
-src, dst, old, new = sys.argv[1:5]
-s = open(src).read()
-sys.exit(0 if s.count(old) == 1 and open(dst, "w").write(s.replace(old, new)) else 1)' "$SELF_DIR/fseventsd-footprint-guard.py" "$d/fseventsd-footprint-guard.py" "$2" "$3" \
+    plant "$SELF_DIR/fseventsd-footprint-guard.py" "$d/fseventsd-footprint-guard.py" "$2" "$3" \
       || { bad "mutante $1: o trecho âncora não existe (ou repete) no guarda"; return; }
-    if FSG_UNDER_TEST="$d/fseventsd-footprint-guard.py" bash "${BASH_SOURCE[0]}" --no-mutants >"$d/out" 2>&1; then bad "mutante $1 SOBREVIVEU"; else ok "mutante $1 morto"; fi
+    ( FSG_UNDER_TEST="$d/fseventsd-footprint-guard.py" bash "${BASH_SOURCE[0]}" --no-mutants >"$d/out" 2>&1; echo $? > "$d/rc" ) &
+    MUT_NAMES+=("$1")
+    [ "${#MUT_NAMES[@]}" -ge "$MUT_JOBS" ] && mut_collect
+    return 0
   }
   mut rss          'top[p][0], top[p][1], p' 'tbl[p]["rss_kb"], top[p][1], p'
   mut comprimido   'top[p][0], top[p][1], p' 'top[p][0] + top[p][1], top[p][1], p'
@@ -135,7 +196,7 @@ sys.exit(0 if s.count(old) == 1 and open(dst, "w").write(s.replace(old, new)) el
   mut primeiro     'max(got) if got else' 'got[0] if got else'
   mut substring    'os.path.basename((n["args_head"].split() or [""])[0]) == "fseventsd"' '"fseventsd" in n["args_head"]'
   mut falta-vira-ok 'return "UNKNOWN", "pid %s fora do top' 'return "OK", "pid %s fora do top'
-  mut sem-cooldown 'if last and now - last < cooldown:' 'if False:'
+  mut sem-cooldown 'if last and 0 <= now - last < cooldown:' 'if False:'
   mut grava-antes  '    if send(title, text, prio):
         st[key] = now' '    send(title, text, prio)
     st[key] = now'
@@ -149,6 +210,16 @@ sys.exit(0 if s.count(old) == 1 and open(dst, "w").write(s.replace(old, new)) el
   mut lock-eterno  'LOCK_STALE_S = 1800' 'LOCK_STALE_S = 10**12'
   mut erro-vira-ok 'verdict, why, info = "UNKNOWN", "erro ao medir' 'verdict, why, info = "OK", "erro ao medir'
   mut state-so-json 'except (OSError, ValueError) as e:' 'except ValueError as e:'
+  mut sem-force-push 'NOTIFY_ENV = {"NOTIFY_STRICT_EXIT": "1", "NOTIFY_FORCE_PUSH": "1"}' 'NOTIFY_ENV = {"NOTIFY_STRICT_EXIT": "1"}'
+  mut sem-strict-exit 'NOTIFY_ENV = {"NOTIFY_STRICT_EXIT": "1", "NOTIFY_FORCE_PUSH": "1"}' 'NOTIFY_ENV = {"NOTIFY_FORCE_PUSH": "1"}'
+  mut digest-entregue 'NOTIFY_OK_RC = (0, 10, 11)' 'NOTIFY_OK_RC = (0, 10, 11, 12)'
+  mut segurado-nao-entregue 'NOTIFY_OK_RC = (0, 10, 11)' 'NOTIFY_OK_RC = (0, 11)'
+  mut qualquer-rc 'if rc in NOTIFY_OK_RC:' 'if True:'
+  mut marca-do-futuro 'if last and 0 <= now - last < cooldown:' 'if last and now - last < cooldown:'
+  mut blind-ts-fica 'st.pop("blind_ts", None)' 'pass'
+  mut crash-nao-conta 'blind_round("crash %s" % type(e).__name__)' 'pass'
+  mut lock-preso-nao-conta 'blind_round("lock %s não solta" % LOCK)' 'pass'
+  mut_collect
 fi
 
 echo "fseventsd-footprint-guard selftest: $PASS ok, $FAIL falhas"

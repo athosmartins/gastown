@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """fseventsd-footprint-guard.py (ga-ind9svg) — SÓ DETECTA: alarma quando a pegada do fseventsd chega a FSG_LIMIT_MB (4096 MB).
 Pegada = MEM do `top` (já inclui o comprimido), nunca o RSS do `ps`: em 08/12 o fseventsd tinha 27648 MB de pegada e 2003 MB de RSS.
-Três respostas: OK, ALERT, UNKNOWN (leitura que falhou: não julga e não apaga o alarme anterior; rodadas cegas seguidas também alarmam).
+Três respostas: OK, ALERT, UNKNOWN (leitura que falhou: não julga e não apaga o alarme anterior; rodadas cegas seguidas também alarmam, e o guarda quebrado — crash, lock velho que não solta — conta como rodada cega).
+O alarme só conta como entregue quando o notify (push forçado, strict exit) sai com rc 0/10/11: digest, teto e dropado saem 0 por padrão e NÃO avisam ninguém.
 Contrato, ativação e o que não está provado: docs/runbooks/fseventsd-footprint-guard.md. Sai 0 em toda rodada (só um import quebrado sai != 0)."""
 import json
 import os
@@ -22,6 +23,11 @@ TOP_FIXTURE = os.environ.get("FSG_TOP_FIXTURE")
 CLEAR_PCT = 80       # só "recuperou" abaixo de 80% do limite: 4,05 GB ↔ 3,95 GB não repete o alarme a cada rodada
 LOCK_STALE_S = 1800  # uma rodada dura segundos; lock mais velho que isso é de uma rodada morta
 RUNBOOK = "docs/runbooks/fseventsd-footprint-guard.md"
+# O notify, sem isto, manda p4 para o digest (tópico INFRA mudo: o celular não vibra) e sai 0 em todo caminho que NÃO empurrou (segurado, dedup, digest, teto, autodispatch, dropado).
+# NOTIFY_FORCE_PUSH=1 força o push; NOTIFY_STRICT_EXIT=1 dá um rc por desfecho: 0 empurrou (2xx), 10 segurado até as 07:00 (o flush entrega), 11 já tinha saído; 12/13/14 e o resto NÃO saíram
+# (mesmo contrato do hetzner-occupancy-watch.py:send_notify e do login-rc-restore.py:ring).
+NOTIFY_ENV = {"NOTIFY_STRICT_EXIT": "1", "NOTIFY_FORCE_PUSH": "1"}
+NOTIFY_OK_RC = (0, 10, 11)
 
 
 def clock():
@@ -83,20 +89,22 @@ def write_state(st):
 
 
 def send(title, text, prio):
-    # escrita: rc 0 = entregue; rc != 0, binário ausente ou timeout = NÃO entregue (quem chama não registra o alarme como enviado e a rodada seguinte tenta de novo)
+    # escrita: só rc em NOTIFY_OK_RC (com o strict exit) = entregue; qualquer outro rc (digest/teto/autodispatch/dropado, erro), binário ausente ou timeout = NÃO entregue:
+    # quem chama não registra o alarme como enviado e a rodada seguinte tenta de novo
     try:
-        rc = subprocess.run([NOTIFY, "-t", title, "-p", str(prio), text], capture_output=True, timeout=15).returncode
-        if rc == 0:
+        rc = subprocess.run([NOTIFY, "-t", title, "-p", str(prio), text], capture_output=True, timeout=15, env=dict(os.environ, **NOTIFY_ENV)).returncode
+        if rc in NOTIFY_OK_RC:
             return True
-        log("WARN", "NOTIFY FAILED rc=%d: tenta de novo na próxima rodada" % rc)
+        log("WARN", "NOTIFY NOT PUSHED rc=%d: tenta de novo na próxima rodada" % rc)
     except (OSError, subprocess.SubprocessError) as e:
-        log("WARN", "NOTIFY FAILED (%s): tenta de novo na próxima rodada" % type(e).__name__)
+        log("WARN", "NOTIFY NOT PUSHED (%s): tenta de novo na próxima rodada" % type(e).__name__)
     return False
 
 
 def notify_once(st, key, now, cooldown, title, text, prio):
+    # vazio (sem marca) → manda; ilegível/do futuro (relógio voltou, state editado à mão: delta negativo) → manda: repetir é o lado seguro, uma marca que cala não é
     last = num(st, key)
-    if last and now - last < cooldown:
+    if last and 0 <= now - last < cooldown:
         return
     if send(title, text, prio):
         st[key] = now
@@ -127,6 +135,26 @@ def judge(limit_mb):
     return "OK", "", info
 
 
+def count_blind(st, why, now, blind_runs, cooldown):
+    # uma rodada que não mediu: não julga, não apaga o alarme anterior; BLIND_RUNS seguidas = push "guarda cego" (1 por cooldown)
+    st["unknown_runs"] = n = int(num(st, "unknown_runs")) + 1
+    log("UNKNOWN", "%s (rodada cega %d/%d): nada julgado, alarme anterior intocado" % (why, n, blind_runs))
+    if n >= blind_runs:
+        notify_once(st, "blind_ts", now, cooldown, "fseventsd: guarda cego",
+                    "o guarda do fseventsd não mede há %d rodadas (%s): a pegada NÃO está sendo vigiada. %s" % (n, why, RUNBOOK), 3)
+
+
+def blind_round(why):
+    # rodada que nem chegou a medir por culpa do PRÓPRIO guarda (crash, lock velho que não solta): conta como cega, senão guarda morto e "tudo OK" têm a mesma cara (só linha de log)
+    # vazio → n/a; falhou (qualquer erro aqui) → só o log: não há como piorar o que já falhou
+    try:
+        st = read_state()
+        count_blind(st, why, clock(), env_int("FSG_BLIND_RUNS", 6), env_int("FSG_COOLDOWN_S", 21600))
+        write_state(st)
+    except Exception as e:
+        log("CRASH", "blind_round: %s: %s" % (type(e).__name__, e))
+
+
 def run():
     limit, cooldown, blind_runs = env_int("FSG_LIMIT_MB", 4096), env_int("FSG_COOLDOWN_S", 21600), env_int("FSG_BLIND_RUNS", 6)
     now, st = clock(), read_state()
@@ -135,17 +163,14 @@ def run():
     except Exception as e:  # falhou ao medir é "não sei", nunca "ok"
         verdict, why, info = "UNKNOWN", "erro ao medir (%s: %s)" % (type(e).__name__, e), {}
     if verdict == "UNKNOWN":
-        st["unknown_runs"] = n = int(num(st, "unknown_runs")) + 1
-        log("UNKNOWN", "%s (rodada cega %d/%d): nada julgado, alarme anterior intocado" % (why, n, blind_runs))
-        if n >= blind_runs:
-            notify_once(st, "blind_ts", now, cooldown, "fseventsd: guarda cego",
-                        "o guarda do fseventsd não mede há %d rodadas (%s): a pegada NÃO está sendo vigiada. %s" % (n, why, RUNBOOK), 3)
+        count_blind(st, why, now, blind_runs, cooldown)
     else:
         st["unknown_runs"] = 0
+        st.pop("blind_ts", None)  # leitura boa encerra o episódio cego: o próximo episódio alarma de novo em vez de esperar o cooldown do anterior
         log(verdict, "pid=%d pegada=%dMB comprimido=%dMB limite=%dMB" % (info["pid"], info["mem_mb"], info["cmprs_mb"], limit))
         if verdict == "ALERT":
             notify_once(st, "alert_ts", now, cooldown, "fseventsd",
-                        "fseventsd com %d MB de pegada (%d MB comprimidos; limite %d MB; pid %d): se continuar, o mini entra no swap. O Mayor precisa agendar um reboot na janela 00-06. %s"
+                        "fseventsd com %d MB de pegada (%d MB comprimidos; limite %d MB; pid %d): se continuar, o mini entra no swap. O Mayor precisa agendar um reboot na próxima janela 00-06 (o notify segura o push das 22h às 07h: alarme da noite chega às 07:00). %s"
                         % (info["mem_mb"], info["cmprs_mb"], limit, info["pid"], RUNBOOK), 4)
         elif info["mem_mb"] * 100 < limit * CLEAR_PCT:
             st.pop("alert_ts", None)
@@ -153,6 +178,7 @@ def run():
 
 
 def take_lock():
+    """True = lock meu (ou sigo sem lock); False = outra rodada viva o tem; None = lock que não consigo ler nem soltar (rodada morta que nunca mais roda)."""
     for _ in range(2):
         try:
             os.mkdir(LOCK)
@@ -163,7 +189,7 @@ def take_lock():
                     return False
                 os.rmdir(LOCK)
             except OSError:
-                return False
+                return None
         except OSError as e:
             log("WARN", "lock indisponível (%s): seguindo sem lock" % e)
             return True
@@ -171,13 +197,19 @@ def take_lock():
 
 
 def main():
-    if not take_lock():
+    got = take_lock()
+    if got is None:
+        log("WARN", "lock %s velho e não solta: rodada sem medir" % LOCK)
+        blind_round("lock %s não solta" % LOCK)
+        return 0
+    if not got:
         log("SKIP", "outra rodada tem o lock (%s)" % LOCK)
         return 0
     try:
         run()
     except Exception as e:  # último recurso: o job nunca falha o launchd
         log("CRASH", "%s: %s" % (type(e).__name__, e))
+        blind_round("crash %s" % type(e).__name__)
     finally:
         try:
             os.rmdir(LOCK)
