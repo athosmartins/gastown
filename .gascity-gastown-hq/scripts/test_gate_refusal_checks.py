@@ -248,6 +248,17 @@ class Registry(T):
         st, rows, problems = P.read_registry(self.reg)
         self.assertEqual((st, problems, rows["incomplete-error-handling"]["status"], rows["incomplete-error-handling"]["bead"]), ("ok", [], "desligada", "ga-w7y5dbf"))
 
+    def test_the_versioned_registry_decides_outra_without_a_check_so_the_refusals_that_opened_ga_yses2vw_open_nothing(self):
+        # ga-yses2vw: outra was measured (19 refusals in 18 beads, read one by one: 11 semantic, 4 in 3 beads that only running the existing test shows, 2 lane-routing beads whose fix is the lane risk list, 2 new tests that break outside the author's environment; the 5 hints in the diff are 5 different signatures, none shared by two beads, below the A/B ratchet floor) and the registry decides it; without its row these 6 refusals open a bead again
+        # vazio → o registro real sem a linha da classe: o ciclo abre a bead e o teste cai; falhou/ilegível → copyfile levanta e o teste cai
+        shutil.copyfile(os.path.join(HERE, "gate-refusal-checks.registry.tsv"), self.reg)
+        self.refuse("outra", 6)
+        rc, j = self.js("--apply")
+        self.assertEqual((rc, self.verds(j)["outra"], self.bd.created), (0, "coberta", []))
+        # vazio → sem a linha da classe: KeyError e o teste cai; falhou/ilegível → state != "ok" e rows vazio: o mesmo. A linha tem de ser `desligada`: `ativa` afirmaria uma checagem que não existe e `em-teste` sem caminho de script faria a catraca sair 2 (fora-do-contrato) todo dia
+        st, rows, problems = P.read_registry(self.reg)
+        self.assertEqual((st, problems, rows["outra"]["status"], rows["outra"]["bead"]), ("ok", [], "desligada", "ga-yses2vw"))
+
 
 class MeterInput(T):
     def test_unusable_meter_json_is_nao_sei_and_nothing_is_asked(self):
