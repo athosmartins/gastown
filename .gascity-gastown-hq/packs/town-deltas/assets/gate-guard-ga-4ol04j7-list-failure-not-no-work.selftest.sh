@@ -14,7 +14,8 @@
 #   2. unreadable: bd rc != 0 (nothing printed, a valid empty list, or valid markers: the rc wins), rc 0 with nothing printed,
 #      rc 0 with text that is not JSON, an error envelope (JSON but not a list) and `null` -> a WARN, NO "Found", NO "No work",
 #      exit 0, and nothing past Step 1 (nothing claimed): the next sweep reads again.
-#   3. the query keeps its flags (--all --limit 0 --include-infra and the two labels: ga-21kmp, the ephemeral-marker fix).
+#   3. the query keeps its flags (--limit 0 --include-infra and the two labels: ga-21kmp, the ephemeral-marker fix); since
+#      ga-78zeb8u it reads --status open,in_progress, not --all (the closed markers made it 4x slower and it timed out).
 #   4. control: the LEGACY Step 1 (verbatim copy of the pre-fix text) reproduces the bug under the same matrix, so a green
 #      run says something. (No `git show HEAD` self-certification: at any committed state HEAD is the fix.)
 #
@@ -44,6 +45,9 @@ trap finish EXIT
 # The live Step 1: the lines BETWEEN the two section headers (both dropped).
 sed -n '/Step 1: Find unclaimed ready-for-gate markers/,/Step 2: Claim the first marker/p' "$GUARD" | sed '1d;$d' > "$TMP/step1.sh"
 [ -s "$TMP/step1.sh" ] || { echo "FATAL: the guard's Step 1 section was not found" >&2; exit 2; }
+# ga-78zeb8u: Step 1 reads through gate_fetch_ready_markers — the guard's REAL function, extracted by name.
+sed -n '/^gate_fetch_ready_markers() {/,/^}/p' "$GUARD" > "$TMP/fetch.sh"
+[ -s "$TMP/fetch.sh" ] || { echo "FATAL: gate_fetch_ready_markers was not found in the guard" >&2; exit 2; }
 
 # The LEGACY Step 1, verbatim from before the fix (control).
 cat > "$TMP/legacy.sh" <<'LEGACY'
@@ -87,9 +91,11 @@ run_step1() {
     GC_CITY=/fake/city
     log()  { echo "LOG: $*"; }
     warn() { echo "WARN: $*"; }
+    GATE_GUARD_READ_RETRY_WAIT_SECONDS=1
+    . "$2"
     . "$1"
     echo "AFTER-STEP1 count=$COUNT"
-  ' _ "$1" 2>&1); RC=$?
+  ' _ "$1" "$TMP/fetch.sh" 2>&1); RC=$?
 }
 
 # ══ 1. healthy reads still behave ════════════════════════════════════════════════════════════════════
@@ -116,8 +122,8 @@ done
 echo "── 3. the marker query keeps its flags ──"
 run_step1 "$TMP/step1.sh" ok2
 ARGV="$(cat "$TMP/bd.log")"
-if has "$ARGV" "-C /fake/city list --json --all --limit 0 --include-infra" && has "$ARGV" "-l type:quality-gate-marker" && has "$ARGV" "-l gate-status:ready"; then
-  ok "bd -C <city> list --json --all --limit 0 --include-infra -l type:quality-gate-marker -l gate-status:ready"
+if has "$ARGV" "-C /fake/city list --json --status open,in_progress --limit 0 --include-infra" && has "$ARGV" "-l type:quality-gate-marker" && has "$ARGV" "-l gate-status:ready" && ! has "$ARGV" "--all"; then
+  ok "bd -C <city> list --json --status open,in_progress --limit 0 --include-infra -l type:quality-gate-marker -l gate-status:ready (no --all)"
 else bad "the Step 1 query changed shape: [$(flat "$ARGV")]"; fi
 
 # ══ 4. control: the legacy text collapses the failure under the same matrix ══════════════════════════

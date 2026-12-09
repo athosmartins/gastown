@@ -75,6 +75,8 @@ mkdir -p "$T/bin"
 # fake bd. State per scenario lives under $FAKE_DIR/m (one labels/desc/created file per marker).
 #   FAKE_STALE=<id>          show answers that marker as already claimed by someone else (the list still says ready)
 #   FAKE_LIST_FAIL_AFTER=<n> the ready-marker query answers rc=1 from its n+1-th call on
+#   FAKE_LIST_FAIL_ON="1 3"  the ready-marker query answers rc=1 on exactly those call numbers (1 = the start-of-sweep read,
+#                            then Step 1's read, each retried once; the driver's re-read after a wave comes after)
 #   FAKE_SHOW_SLEEP=<s>      every show sleeps s seconds (makes time pass for the budget scenario)
 cat > "$T/bin/bd" <<'BD'
 #!/usr/bin/env bash
@@ -97,6 +99,7 @@ case "$cmd" in
       *type:quality-gate-marker*gate-status:ready*)
         n=$(cat "$FAKE_DIR/listcalls" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$FAKE_DIR/listcalls"
         if [ -n "${FAKE_LIST_FAIL_AFTER:-}" ] && [ "$n" -gt "$FAKE_LIST_FAIL_AFTER" ]; then exit 1; fi
+        case " ${FAKE_LIST_FAIL_ON:-} " in *" $n "*) exit 1 ;; esac
         for f in $(ls -r "$M"/*.labels 2>/dev/null); do
           id=$(basename "$f" .labels)
           grep -qx 'gate-status:ready' "$f" && ! grep -qx '__closed' "$f" && marker_json "$id"
@@ -139,7 +142,7 @@ run_scenario() {
   done
   sed "s|^GC_CITY=.*|GC_CITY=\"$d/city\"|" "$guard" > "$d/guard.sh"
   grep -q "^GC_CITY=\"$d/city\"" "$d/guard.sh" || { echo "FATAL: could not repoint GC_CITY"; exit 1; }
-  env "$@" FAKE_DIR="$d" PATH="$T/bin:$PATH" /bin/bash "$d/guard.sh" > "$d/out.txt" 2>&1
+  env GATE_GUARD_READ_RETRY_WAIT_SECONDS=1 "$@" FAKE_DIR="$d" PATH="$T/bin:$PATH" /bin/bash "$d/guard.sh" > "$d/out.txt" 2>&1
   SC_RC=$?
   # the guard sends its stdout/stderr to its own log file (exec >> $LOG); out.txt = that log + whatever escaped it
   cat "$d/city/.gc/logs/quality-gate-guard.log" >> "$d/out.txt" 2>/dev/null || true
@@ -170,11 +173,49 @@ if [ "$BN" -ge 1 ] && [ "$BN" -lt 8 ]; then ok "stopped early: $BN of 8 taken"; 
 if has "$(cat "$T/budget/out.txt")" "budget of 1s reached"; then ok "the budget stop is logged"; else bad "no 'budget ... reached' line"; fi
 
 echo "5. unreadable ready-marker list mid-sweep"
-run_scenario unreadable "$GUARD" 6 GATE_GUARD_PARALLEL=1 GATE_GUARD_SWEEP_BUDGET_SECONDS=600 FAKE_LIST_FAIL_AFTER=1
+run_scenario unreadable "$GUARD" 6 GATE_GUARD_PARALLEL=1 GATE_GUARD_SWEEP_BUDGET_SECONDS=600 FAKE_LIST_FAIL_AFTER=2
 eq "only what was in hand is taken (1)" "$(closed_count unreadable)" "1"
 UOUT=$(cat "$T/unreadable/out.txt")
 if has "$UOUT" "NOT 'queue empty'"; then ok "the failed read is said out loud, not reported as an empty queue"; else bad "no 'NOT queue empty' warning"; fi
 if has "$UOUT" "no ready marker left"; then bad "a failed read was reported as 'no ready marker left'"; else ok "never reported as 'no ready marker left'"; fi
+
+# ── the read itself (Mayor 09/12): only open markers, retried, read before the janitors, with a fallback ──
+ready_queries()     { grep 'list ' "$T/$1/calls.txt" | grep 'gate-status:ready' || true; }
+ready_query_ok()    { # 0 iff every ready-marker query of scenario $1 reads open+in_progress and none uses --all
+  local q; q=$(ready_queries "$1"); [ -n "$q" ] || return 1
+  case "$q" in *--all*) return 1 ;; esac
+  [ "$(printf '%s\n' "$q" | grep -c -- '--status open,in_progress --limit 0 --include-infra')" = "$(printf '%s\n' "$q" | wc -l | tr -d ' ')" ]
+}
+
+echo "5a. the ready queue is read BEFORE the janitors, open markers only (no --all)"
+if ready_query_ok defaults; then ok "every ready-marker query is --status open,in_progress --limit 0 --include-infra, never --all"; else bad "the ready-marker query changed shape: [$(ready_queries defaults | head -2 | tr '\n' '|')]"; fi
+FIRST_LIST=$(grep -n 'list ' "$T/defaults/calls.txt" | head -1 | cut -d: -f1); FIRST_ZEL=$(grep -n 'list ' "$T/defaults/calls.txt" | grep -v 'gate-status:ready' | head -1 | cut -d: -f1)
+if [ -n "$FIRST_LIST" ] && { [ -z "$FIRST_ZEL" ] || [ "$FIRST_LIST" -lt "$FIRST_ZEL" ]; } && has "$(sed -n "${FIRST_LIST}p" "$T/defaults/calls.txt")" "gate-status:ready"; then
+  ok "the very first bd list of the sweep is the ready queue (before the janitors' reads)"
+else bad "the ready queue is not the first read of the sweep: first list = line $FIRST_LIST: [$(sed -n "${FIRST_LIST}p" "$T/defaults/calls.txt")]"; fi
+
+echo "5b. one failed read is absorbed by the retry"
+run_scenario retry "$GUARD" 6 GATE_GUARD_PARALLEL=3 GATE_GUARD_SWEEP_BUDGET_SECONDS=600 FAKE_LIST_FAIL_ON="2"
+ROUT=$(cat "$T/retry/out.txt")
+if has "$ROUT" "could not be read"; then bad "a single failed read (retried OK) still raised a warning"; else ok "the first try at Step 1 fails, the retry reads it: no warning, no fallback"; fi
+eq "all 6 taken" "$(closed_count retry)" "6"
+
+echo "5c. Step 1 unreadable after the janitors, the start-of-sweep read had markers: the sweep still works"
+run_scenario fallback "$GUARD" 6 GATE_GUARD_PARALLEL=3 GATE_GUARD_SWEEP_BUDGET_SECONDS=600 FAKE_LIST_FAIL_ON="2 3"
+FOUT=$(cat "$T/fallback/out.txt")
+eq "the 6 markers of the start-of-sweep read are taken" "$(closed_count fallback)" "6"
+if has "$FOUT" "working from the 6 marker(s) read at the start of this sweep"; then ok "the fallback is said out loud"; else bad "no fallback warning in the log"; fi
+
+echo "5d. both reads fail: nothing claimed, said so, never 'No work'"
+run_scenario blind "$GUARD" 6 GATE_GUARD_SWEEP_BUDGET_SECONDS=600 FAKE_LIST_FAIL_ON="1 2 3 4"
+BOUT=$(cat "$T/blind/out.txt")
+eq "nothing taken" "$(closed_count blind)" "0"
+if has "$BOUT" "NOT 'no work'" && ! has "$BOUT" "No work. Exiting."; then ok "the blind sweep says it could not read, not 'No work'"; else bad "blind sweep misreported: [$(printf '%s' "$BOUT" | tr '\n' '|' | cut -c1-300)]"; fi
+
+echo "5e. an EMPTY start-of-sweep list is no fallback (it says nothing about ~5 min later)"
+run_scenario emptyfirst "$GUARD" 0 GATE_GUARD_SWEEP_BUDGET_SECONDS=600 FAKE_LIST_FAIL_ON="2 3"
+EOUT=$(cat "$T/emptyfirst/out.txt")
+if has "$EOUT" "NOT 'no work'" && ! has "$EOUT" "No work. Exiting."; then ok "empty at the start + unreadable at Step 1 -> 'could not be read', not 'No work'"; else bad "empty-then-unreadable was reported as empty: [$(printf '%s' "$EOUT" | tr '\n' '|' | cut -c1-300)]"; fi
 
 echo "6. a marker another guard claimed first"
 run_scenario stale "$GUARD" 4 GATE_GUARD_PARALLEL=1 GATE_GUARD_SWEEP_BUDGET_SECONDS=600 FAKE_STALE=ga-m01
@@ -223,6 +264,32 @@ if cmp -s "$GUARD" "$T/mutant-no-attempted.sh"; then bad "mutant 7b is identical
   run_scenario mut2 "$T/mutant-no-attempted.sh" 4 GATE_GUARD_PARALLEL=1 GATE_GUARD_SWEEP_BUDGET_SECONDS=600 FAKE_STALE=ga-m01
   M2=$(attempts_of mut2 ga-m01)
   if [ "$M2" -gt 1 ]; then ok "mutant 'no attempted-set' is caught: the stale marker was attempted $M2 times"; else bad "mutant 'no attempted-set' survived ($M2 attempt)"; fi
+fi
+
+# 7c: back to --all.
+sed 's|--status open,in_progress --limit 0 --include-infra|--all --limit 0 --include-infra|' "$GUARD" > "$T/mutant-all.sh"
+if cmp -s "$GUARD" "$T/mutant-all.sh"; then bad "mutant 7c is identical to the guard (mutation did not apply)"; else
+  run_scenario mut3 "$T/mutant-all.sh" 3 GATE_GUARD_SWEEP_BUDGET_SECONDS=600
+  if ready_query_ok mut3; then bad "mutant '--all' survived: the query shape check passed"; else ok "mutant '--all' is caught by the query shape check"; fi
+fi
+# 7d: no retry (one try).
+sed 's|GATE_GUARD_READ_TRIES:-2|GATE_GUARD_READ_TRIES:-1|' "$GUARD" > "$T/mutant-noretry.sh"
+if cmp -s "$GUARD" "$T/mutant-noretry.sh"; then bad "mutant 7d is identical to the guard (mutation did not apply)"; else
+  run_scenario mut4 "$T/mutant-noretry.sh" 6 GATE_GUARD_PARALLEL=3 GATE_GUARD_SWEEP_BUDGET_SECONDS=600 FAKE_LIST_FAIL_ON="2"
+  if has "$(cat "$T/mut4/out.txt")" "could not be read"; then ok "mutant 'no retry' is caught: the single failed read raised the warning"; else bad "mutant 'no retry' survived"; fi
+fi
+# 7e: no fallback to the start-of-sweep read.
+sed 's|elif \[ "${GATE_PREFETCH_COUNT:-0}" -gt 0 \]; then|elif false; then|' "$GUARD" > "$T/mutant-nofallback.sh"
+if cmp -s "$GUARD" "$T/mutant-nofallback.sh"; then bad "mutant 7e is identical to the guard (mutation did not apply)"; else
+  run_scenario mut5 "$T/mutant-nofallback.sh" 6 GATE_GUARD_PARALLEL=3 GATE_GUARD_SWEEP_BUDGET_SECONDS=600 FAKE_LIST_FAIL_ON="2 3"
+  M5=$(closed_count mut5)
+  if [ "$M5" -eq 0 ]; then ok "mutant 'no fallback' is caught: the sweep that paid for the janitors took nothing"; else bad "mutant 'no fallback' survived ($M5 taken)"; fi
+fi
+# 7f: fall back even on an EMPTY start-of-sweep list (empty-vs-unreadable collapse).
+sed 's|elif \[ "${GATE_PREFETCH_COUNT:-0}" -gt 0 \]; then|elif [ "${GATE_PREFETCH_COUNT:-0}" -ge 0 ]; then|' "$GUARD" > "$T/mutant-emptyfallback.sh"
+if cmp -s "$GUARD" "$T/mutant-emptyfallback.sh"; then bad "mutant 7f is identical to the guard (mutation did not apply)"; else
+  run_scenario mut6 "$T/mutant-emptyfallback.sh" 0 GATE_GUARD_SWEEP_BUDGET_SECONDS=600 FAKE_LIST_FAIL_ON="2 3"
+  if has "$(cat "$T/mut6/out.txt")" "No work. Exiting."; then ok "mutant 'fallback on empty' is caught: an unreadable queue was reported as 'No work'"; else bad "mutant 'fallback on empty' survived"; fi
 fi
 
 echo "pass=$PASS fail=$FAIL"
