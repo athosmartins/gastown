@@ -2720,9 +2720,47 @@ $one"
   done
   if [ -n "$_GATE_NBF_BLOCK" ] && [ -n "${BEAD_ID:-}" ]; then
     bd -C "${BEAD_CITY:-$GC_CITY}" label add "$BEAD_ID" gate:nonblocking-findings 2>/dev/null || true
+    # ga-5taq701 (Athos 09/12): achado raro/inerte hoje não barra; cada PASS com linha RARO abre UMA bead de conserto.
+    gate_rare_fix_bead "$BEAD_ID" "${BEAD_CITY:-$GC_CITY}" "${GATE_RUN_ID:-}" "$_GATE_NBF_BLOCK" || true
   fi
   return 0
 }
+
+# SELFTEST-EXTRACT gate-rare-fix-bead-fn: BEGIN
+# gate_rare_fix_bead <source-bead> <store> <gate-run> <non-blocking block> — ga-5taq701 (Athos 09/12): as linhas "RARO:" do
+# PASS (defeito real cujo gatilho não acontece em operação normal hoje) viram UMA bead bug P2 de conserto no rig da bead-fonte,
+# pronta para despacho. Uma por run: o rótulo gate:raro-fix-run:<run> na bead-fonte marca que já foi aberta.
+# Sem linha RARO → nada (0). Bead-fonte ilegível → NÃO cria (não sei se já existe; criar duas é pior que não criar: o achado segue
+# no comentário do PASS) e diz isso (1). Criação que falha → diz e devolve 1. Nunca bloqueia o PASS (quem chama ignora o rc).
+gate_rare_fix_bead() {
+  local src="$1" store="$2" run="$3" block="$4" raro show labels title desc new
+  raro=$(printf '%s\n' "$block" | grep -E 'RARO:' | sed -E 's/^[-*[:space:]]+//' || true)
+  [ -n "$raro" ] || return 0
+  if [ -z "$src" ] || [ -z "$store" ]; then log "RARO: achado raro sem bead-fonte/loja — não abri bead de conserto (o achado segue no PASS)"; return 1; fi
+  if ! show=$(bd -C "$store" show "$src" --json 2>/dev/null) \
+     || ! labels=$(printf '%s' "$show" | jq -er 'if type=="array" then .[0] else . end | select((.id // "") != "") | (.labels // []) | join(",")' 2>/dev/null); then
+    log "RARO: bead-fonte $src ilegível — NÃO abri a bead de conserto (não sei se já existe); o achado segue no comentário do PASS"
+    return 1
+  fi
+  if [ -n "$run" ] && printf ',%s,' "$labels" | grep -qF ",gate:raro-fix-run:$run,"; then
+    log "RARO: a bead de conserto do run $run para $src já foi aberta — nada a fazer"
+    return 0
+  fi
+  title="Conserto de achado raro do gate em $src: $(printf '%s\n' "$raro" | head -1 | sed -E 's/^.*RARO:[[:space:]]*//' | cut -c1-90)"
+  desc="Aberta pelo gate (ga-5taq701, decisão do Athos 09/12): o revisor aprovou $src com defeito(s) real(is) cujo gatilho não acontece em operação normal hoje. Consertar no próximo change desses arquivos.
+Run do gate: ${run:-?}
+Achados RARO:
+$raro"
+  if ! new=$(bd -C "$store" create -t bug -p 2 --title "$title" --description "$desc" --json 2>/dev/null | jq -er '.id // empty' 2>/dev/null); then
+    log "RARO: não consegui criar a bead de conserto para $src (bd create falhou) — o achado segue no comentário do PASS"
+    return 1
+  fi
+  bd -C "$store" update "$new" --add-label exec:auto --add-label story:approved --add-label "gate:raro-de:$src" >/dev/null 2>&1 || log "RARO: $new criada mas sem os rótulos de despacho — confira à mão"
+  [ -z "$run" ] || bd -C "$store" label add "$src" "gate:raro-fix-run:$run" >/dev/null 2>&1 || true
+  log "RARO: bead de conserto $new aberta para $src ($(printf '%s\n' "$raro" | wc -l | tr -d ' ') achado(s))"
+  return 0
+}
+# SELFTEST-EXTRACT gate-rare-fix-bead-fn: END
 
 # bead_owner_session_state <bead_show_json> <sessions_json>
 # Pure, THREE-state read of "does this bead's assignee still own it through a
