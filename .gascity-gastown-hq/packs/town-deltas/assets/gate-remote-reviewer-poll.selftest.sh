@@ -2,7 +2,7 @@
 # gate-remote-reviewer-poll.selftest.sh — ga-zg3mcvv: o revisor remoto do mini 16 e do MBP ESPERA (limitado) pela bead e pela tarefa em vez de terminar o turno no 1º `[]`.
 #
 # O BUG (08/12): o dispatcher acorda a sessão ANTES de atribuir a bead de veredito, gravar a tarefa e enfileirá-la; o prompt mandava «termine o turno, o nudge acorda a sessão», o `drain` morreu com 137
-# e a fila não acorda sessão ociosa. O conserto no prompt é uma PASSADA de comandos (bloco entre <!-- passada:begin --> e <!-- passada:end -->) que o revisor repete até 8 vezes: este teste a EXTRAI do
+# e a fila já deixou a tarefa parada numa sessão ociosa. O conserto no prompt é uma PASSADA de comandos (bloco entre <!-- passada:begin --> e <!-- passada:end -->) que o revisor repete até 8 vezes: este teste a EXTRAI do
 # prompt e a roda de verdade (bash 3.2/5, dash) com bd/gc/sleep falsos, e confere o contrato do texto (as duas cópias iguais, os comandos dentro da lista permitida do atalho, nenhuma promessa falsa).
 # O que NÃO prova: que o modelo siga a instrução (só o mini 64 / o 16 provam, com 3 revisões inteiras). Exit 0 sse tudo passar.
 set -Eeuo pipefail
@@ -24,7 +24,7 @@ echo "-- 1. o contrato do texto, nos dois prompts"
 for pair in "mini16:$P16" "mbp:$PMBP"; do
   n="${pair%%:*}"; f="${pair#*:}"
   [ "$(grep -c '<!-- passada:begin' "$f")" = "1" ] && [ "$(grep -c '<!-- passada:end' "$f")" = "1" ] && ok "$n: UM bloco «passada» entre as marcas" || bad "$n: sem o bloco «passada» (marcas passada:begin/end) — o revisor ainda termina o turno no 1º []"
-  grep -q 'o nudge acorda a sessão\|não há laço de espera' "$f" && bad "$n: ainda promete «o nudge acorda a sessão» / «não há laço de espera» (falso: a fila não acorda sessão ociosa, ga-zg3mcvv)" || ok "$n: sem a promessa falsa de que o nudge acorda a sessão"
+  grep -q 'o nudge acorda a sessão\|não há laço de espera' "$f" && bad "$n: ainda promete «o nudge acorda a sessão» / «não há laço de espera» (falso: no 16 a fila já deixou a tarefa parada numa sessão ociosa, ga-zg3mcvv)" || ok "$n: sem a promessa falsa de que o nudge acorda a sessão"
   grep -q 'até 8 passadas' "$f" && ok "$n: a espera é LIMITADA (até 8 passadas)" || bad "$n: não diz o limite da espera (até 8 passadas)"
   grep -q 'PODE ter esvaziado a fila' "$f" && ok "$n: rc≠0 do drain = «pode ter esvaziado a fila» (não é «vazio»)" || bad "$n: não separa o drain que falhou do drain vazio (falhou ≠ vazio)"
   grep -q '`GATE:`' "$f" && ok "$n: explica o lembrete «GATE:» do dispatcher" || bad "$n: não explica o lembrete GATE: que o dispatcher manda a um revisor ocioso"
