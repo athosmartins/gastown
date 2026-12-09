@@ -1394,8 +1394,6 @@ respawn_reviewer_slot() {
   if [ "${GATE_REMOTE_LIB_OK:-0}" = "1" ]; then
     if [ "${REVIEWER_TEMPLATE[$_idx]:-}" = "${GATE_REMOTE_TEMPLATE:-gate-reviewer-remote}" ] || [ "${REVIEWER_TEMPLATE[$_idx]:-}" = "${GATE_REMOTE_MINI16_TEMPLATE:-gate-reviewer-remote-mini16}" ] || [ "${REVIEWER_TEMPLATE[$_idx]:-}" = "${GATE_REMOTE_MBP_TEMPLATE:-gate-reviewer-remote-mbp}" ]; then
       log "  Re-convene: slot ${_idx} ran on the node and died - replacement goes to the local reviewer (ga-2hd02v.1.9)."
-      # ga-oonv3sa: o revisor do MBP que morreu antes de entregar é desfecho ruim do degrau dele (a sessão que nasce morta só viraria TIMEOUT em 24+ min); o TEMPLATE do slot diz de quem era (o id da sessão não carrega o nome)
-      if declare -F gate_remote_mbp_note >/dev/null 2>&1; then gate_remote_mbp_note dead "${VERDICT_BEAD_IDS[$_idx]:-}" "${REVIEWER_TEMPLATE[$_idx]:-}" || true; fi
     else
       gate_remote_pick_template || true
       if [ "${GATE_REMOTE_PICK_KIND:-}" = "node" ]; then
@@ -14616,6 +14614,9 @@ gate_phase_c_all_pending_closed() {
     fi
     if [ -n "$_pcc_how" ]; then
       warn "  Phase C: gate-run ${GATE_RUN_ID:-?}: PRIMARY verdict bead $_pcc_vb's reviewer $_pcc_sid $_pcc_how — confirmed closed, it can never deliver, so the run cannot reach ${REQUIRED_REVIEWERS:-?} verdicts whatever its other slots do (ga-peb71d)."
+      # ga-oonv3sa: um revisor do MBP confirmado fechado sem ter entregado é desfecho ruim do degrau dele (a sessão que nasce morta só viraria TIMEOUT em 24+ min). O nome é o da bead de veredito (SESSION_IDS): o template do slot não existe de uma varredura para a outra.
+      # nome vazio ou __UNKNOWN__ nunca chega aqui (o slot foi pulado acima); a lib só conta nome do MBP e grava uma vez por bead; sem a lib (declare -F) nada é contado e a re-fila segue igual
+      if declare -F gate_remote_mbp_note >/dev/null 2>&1; then gate_remote_mbp_note dead "$_pcc_vb" "$_pcc_sid" || true; fi
       return 0
     fi
   done
@@ -15830,6 +15831,9 @@ if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ] && [ "${GATE_LIGHT_OK:-0}" != "1" ]; t
             PC_ALL_PENDING_DEAD=0
             continue
           fi
+          # ga-oonv3sa: chegou aqui = nomeado, nem ocupado nem vivo (ausente do roster, ou em estado morto) e sem veredito: se for do MBP é desfecho ruim do degrau dele, mesmo que um irmão vivo impeça a re-fila desta rodada
+          # só entra aqui quem a leitura acima NOMEOU (nome vazio ou __UNKNOWN__ já saiu do laço); a lib só conta nome do MBP e grava uma vez por bead; sem a lib (declare -F) nada é contado e a classificação segue igual
+          if declare -F gate_remote_mbp_note >/dev/null 2>&1; then gate_remote_mbp_note dead "$PC_VB" "$PC_SID" || true; fi
         done
         # SELFTEST-EXTRACT phase-c-dead-reviewer-classify-fn: END
         if [ "$PC_ANY_PENDING" = "1" ] && [ "$PC_ALL_PENDING_DEAD" = "1" ]; then

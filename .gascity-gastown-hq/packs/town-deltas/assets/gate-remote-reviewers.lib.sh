@@ -448,22 +448,27 @@ _gate_remote_mbp_cooldown() {
 }
 
 # gate_remote_mbp_note <ok|timeout|unlinked|dead> <bead-de-veredito> <nome>... — o desfecho de um revisor, para o disjuntor do degrau do MBP. O dispatcher a chama onde decide cada desfecho (os três do 16 chegam por gate_remote_mini16_note, que a repassa;
-#   `dead` vem do re-spawn do slot que rodou no MBP e morreu). Vale só se ALGUM dos nomes é do MBP; nome que NÃO se lê não é contado, e o aviso disso é do gancho do 16 (mesmos argumentos), não daqui.
+#   `dead` vem direto da Fase C, nos dois pontos em que ela julga um revisor morto sem veredito: o primário confirmado fechado (na hora) e, com o prazo estourado, cada pendente que o classificador acha ausente do roster ou em estado morto, mesmo com um irmão vivo;
+#   o nome é o da sessão lido da bead de veredito). Vale só se ALGUM dos nomes é do MBP; nome que NÃO se lê não é contado, e quem DIZ isso é o gancho do 16 (mesmos argumentos; o `ok` fica calado lá) para timeout/unlinked, e DESTA função para `dead`, que não passa por ele.
 #   Grava "<instante> <bead> <desfecho>" em .gc/gate-remote-mbp.outcomes (uma vez por bead). `ok` fecha o disjuntor (apaga o .cooldown); GATE_REMOTE_MBP_BREAKER_N desfechos ruins SEGUIDOS gravam o .cooldown por GATE_REMOTE_MBP_COOLDOWN_SECS.
 #   Devolve sempre 0. O que não deu para registrar ou aplicar sai como aviso e o MBP segue como estava: nenhum cooldown novo, nenhum fechado.
 gate_remote_mbp_note() {
-  local what="${1:-}" vb="${2:-}" n="" hit=0 ir=0 of="" cf="" now="" rc=0 lines="" streak="" lim="$GATE_REMOTE_MBP_BREAKER_N" secs="$GATE_REMOTE_MBP_COOLDOWN_SECS"
+  local what="${1:-}" vb="${2:-}" n="" hit=0 known=0 ir=0 of="" cf="" now="" rc=0 lines="" streak="" lim="$GATE_REMOTE_MBP_BREAKER_N" secs="$GATE_REMOTE_MBP_COOLDOWN_SECS"
   case "$what" in ok|timeout|unlinked|dead) : ;; *) return 0 ;; esac
   case "$vb" in ''|*[!A-Za-z0-9_.-]*) return 0 ;; esac
   [ "$#" -ge 3 ] || return 0
   shift 2
-  # só a resposta 0 (nome legível do MBP) conta. Nome legível de outro revisor passa sem rastro; nome que NÃO se lê (2) também NÃO é contado, e quem DIZ isso é o gancho do 16, que recebe os MESMOS argumentos (os três desfechos do 16 chegam por ele):
-  # calar aqui evita a mesma linha em dobro no log; o `dead` leva o template do slot, que sempre se lê
+  # só a resposta 0 (nome legível do MBP) conta. Nome legível de outro revisor (1) passa sem rastro; nome que NÃO se lê (2) NÃO é contado e NÃO é «não é do MBP»: o aviso, quando há, é do gancho do 16, que recebe os MESMOS argumentos
+  # (timeout/unlinked chegam por ele e o `ok` fica calado lá; calar aqui evita a mesma linha em dobro), e DESTA função só para o `dead`, que vem direto da Fase C e não passa por ele
   for n in "$@"; do
     ir=0; _gate_remote_is_mbp "$n" || ir=$?
-    case "$ir" in 0) hit=1 ;; esac
+    case "$ir" in 0) hit=1 ;; 1) known=1 ;; esac
   done
-  [ "$hit" = 1 ] || return 0
+  if [ "$hit" != 1 ]; then
+    # vazio (há um nome legível e nenhum é do MBP) → não é do MBP, passa sem rastro; falhou/ilegível (nenhum nome legível) → NÃO SEI se era o MBP: nada é contado e, no `dead`, o log diz
+    if [ "$known" = 0 ] && [ "$what" = dead ]; then _gate_remote_mini16_say "mbp breaker: dead of $vb - the reviewer identity is unreadable (empty, or characters outside [A-Za-z0-9_.-]), so it cannot be told whether it was the MBP - NOT counted"; fi
+    return 0
+  fi
   of="$(_gate_remote_mbp_file outcomes)"; cf="$(_gate_remote_mbp_file cooldown)"
   if [ -z "$of" ] || [ -z "$cf" ]; then _gate_remote_mini16_say "mbp breaker: no path for its state files (GC_CITY empty) - $what of $vb NOT recorded"; return 0; fi
   # vazio/falhou/ilegível (o relógio não respondeu um número) → nada é gravado e o aviso diz: o MBP segue como estava

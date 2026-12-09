@@ -493,7 +493,7 @@ eq "/bin/bash (3.2) under set -euo pipefail: the MBP is picked" "$R" "$MBPT"
 
 echo "── 2g. the MBP's circuit breaker: 3 bad outcomes in a row (a reviewer that DIED, a TIMEOUT, an identity-unlinked) take it out of the step for 2 h (ga-oonv3sa) ──"
 # O gêmeo do 2e, com o desfecho a mais que o modo de falha de 08/12 pede: `dead` = o revisor do MBP que morreu antes de entregar (a sessão que nasce morta não vira TIMEOUT por 24+ min: com o MBP ligado e o 16 em cooldown o gate ficou 6 min com 0 revisões).
-# Os 3 desfechos do 16 chegam pelo MESMO gancho do dispatcher (gate_remote_mini16_note repassa ao do MBP); `dead` vem do re-spawn do slot (testado abaixo com o bloco REAL). O fim-a-fim de verdade (o MBP falhando ao vivo) é do mini 64.
+# Os 3 desfechos do 16 chegam pelo MESMO gancho do dispatcher (gate_remote_mini16_note repassa ao do MBP); `dead` chega por dois pontos da Fase C, provados no bloco REAL da decisão em gate-mbp-dead-breaker.selftest.sh. O fim-a-fim de verdade (o MBP falhando ao vivo) é do mini 64.
 BM1="$MBPT-adhoc-Aa11Bb22Cc"; BM2="$MBPT-adhoc-Dd33Ee44Ff"; BMENV=""
 bmc() { mkcity "$TMP/$1"; flag_on "$TMP/$1"; add_mbp_rev "$TMP/$1"; flagmbp "$TMP/$1"; printf '%s' "$TMP/$1"; }   # a fresh city, the MBP on and with room
 bmn() { local lib="$1" city="$2"; shift 2; env GC_CITY="$city" ${BMENV:-} bash -c 'set -euo pipefail; source "$0"; gate_remote_mbp_note "$@"; echo END' "$lib" "$@" 2>&1; }
@@ -518,10 +518,13 @@ C="$(bmc g3)"; for i in 1 2 3; do bmn "$LIB" "$C" dead vb-1 "$BM1" >/dev/null; d
 C="$(bmc g4)"; i=0; for nm in gate-reviewer-remote-adhoc-0123456789 gate-reviewer-adhoc-0123456789 "${MBPT}x" "$M16T-adhoc-Aa11Bb22Cc" dog-remote-mbp-1; do
   i=$((i + 1)); bmn "$LIB" "$C" timeout "vb-n$i" "$nm" >/dev/null; bmn "$LIB" "$C" timeout "vb-m$i" "$nm" >/dev/null; bmn "$LIB" "$C" dead "vb-d$i" "$nm" >/dev/null; done
 { [ ! -e "$(bld "$C")" ] && [ ! -e "$(bcf "$C")" ]; } && ok "reviewers that are not the MBP's (Hetzner, local, lookalike, the 16's, another role on the MBP) leave NO ledger line and no cooldown" || bad "a non-MBP name left a trace: $(ls "$C/.gc")"
-C="$(bmc g5)"; for nm in "" "$BM1;x" "$MBPT x"; do for w in timeout unlinked dead; do
-  eq "a name that cannot be read [${nm:-empty}], $w: not counted, and silent here (the 16's hook, called with the same arguments, is the one that says so)" "$(bmn "$LIB" "$C" "$w" vb-u "$nm")" "END"; done; done
+C="$(bmc g5)"; for nm in "" "$BM1;x" "$MBPT x"; do for w in timeout unlinked; do
+  eq "a name that cannot be read [${nm:-empty}], $w: not counted, and silent here (the 16's hook, called with the same arguments, is the one that says so)" "$(bmn "$LIB" "$C" "$w" vb-u "$nm")" "END"; done
+  R="$(bmn "$LIB" "$C" dead vb-u "$nm")"; has "a name that cannot be read [${nm:-empty}], dead: not counted, but SAID here (a death comes from Phase C and never passes through the 16's hook)" "$R" "mbp breaker: dead of vb-u - the reviewer identity is unreadable"; has "…and the call ended well under set -e" "$R" "END"; done
 [ ! -e "$(bld "$C")" ] && ok "…and none of those wrote a ledger line" || bad "an unreadable name was recorded"
 eq "an unreadable name next to the MBP's own: counted, nothing to say" "$(bmn "$LIB" "$C" timeout vb-w "$BM1;x" "$BM2")" "END"; eq "…and it is in the ledger" "$(grep -c ' vb-w timeout' "$(bld "$C")")" "1"
+eq "…the same for a death: an unreadable name next to the MBP's own is counted, nothing to say" "$(bmn "$LIB" "$C" dead vb-x "$BM1;x" "$BM2")" "END"; eq "…and the death is in the ledger" "$(grep -c ' vb-x dead' "$(bld "$C")")" "1"
+eq "a death of a READABLE reviewer that is not the MBP's (the local one): nothing to say" "$(bmn "$LIB" "$C" dead vb-y gate-reviewer-adhoc-0123456789)" "END"
 C="$(bmc g6)"; bmn "$LIB" "$C" explode vb-1 "$BM1" >/dev/null; bmn "$LIB" "$C" timeout "vb 1" "$BM1" >/dev/null; bmn "$LIB" "$C" timeout vb-1 >/dev/null; bmn "$LIB" "$C" >/dev/null
 [ ! -e "$(bld "$C")" ] && ok "an unknown outcome word, a bead id with a space, too few arguments, none: nothing is written" || bad "bad arguments wrote the ledger"
 C="$(bmc g7)"; BMENV="GATE_REMOTE_MBP_BREAKER_N=2 GATE_REMOTE_MBP_COOLDOWN_SECS=60"; bmn "$LIB" "$C" dead vb-1 "$BM1" >/dev/null; bmn "$LIB" "$C" dead vb-2 "$BM2" >/dev/null; BMENV=""
@@ -559,32 +562,7 @@ C="$(bmc g21)"; for i in 1 2 3; do b16 "$LIB" "$C" timeout "vb-$i" "$N1" >/dev/n
 { [ ! -e "$(bld "$C")" ] && [ ! -e "$(bcf "$C")" ] && [ -e "$(cdf "$C")" ]; } && ok "reviewers of the 16 trip the 16's breaker and leave the MBP's files alone" || bad "a 16 outcome touched the MBP's breaker: $(ls "$C/.gc")"
 C="$(bmc g22)"; add_mini16 "$C"; flag16 "$C"; b16 "$LIB" "$C" timeout vb-1 "$N1" >/dev/null; b16 "$LIB" "$C" timeout vb-2 "$N2" >/dev/null
 R="$(mpick "$LIB" "$C")"; eq "the 16 in cooldown, the MBP healthy: the MBP serves" "$(tpl "$R")/$(kind "$R")" "$MBPT/node"; has "…and the 16's reason travels first" "$R" "mini16 cooldown ("
-# o gancho `dead` do re-spawn do slot, rodado a partir do respawn_reviewer_slot REAL (extraído pelo texto) com o disjuntor falso: que template avisa o quê
-sed -n '/^respawn_reviewer_slot() {$/,/^}$/p' "$DISPATCHER" > "$TMP/rsp.fn"
-cat > "$TMP/rsp.sh" <<'SH'
-set -uo pipefail
-GC_CITY=/x; BRANCH=b; GATE_REMOTE_LIB_OK=1; VERDICT_BEAD_IDS=(vb-t); SESSION_IDS=(S1); REVIEWER_TEMPLATE=("$1")
-log() { :; }; warn() { :; }; gate_bounded_spawn() { echo '{}'; }; gate_remote_pick_template() { GATE_REMOTE_PICK_KIND=inert; }
-gate_remote_mbp_note() { echo "NOTE $*" >> "$NOTELOG"; }
-[ "$2" = 1 ] || unset -f gate_remote_mbp_note
-source "$3"; respawn_reviewer_slot 0 >/dev/null 2>&1 || true
-SH
-rdead() { : > "$TMP/note.log"; env NOTELOG="$TMP/note.log" bash "$TMP/rsp.sh" "$1" "${2:-1}" "$TMP/rsp.fn" >/dev/null 2>&1; cat "$TMP/note.log"; }
-eq "a slot that ran on the MBP and died: the breaker is told dead, with the verdict bead and the TEMPLATE (the session id carries no name)" "$(rdead "$MBPT")" "NOTE dead vb-t $MBPT"
-eq "…a slot that ran on the 16: the hook fires with ITS template (the note itself ignores what is not the MBP's)" "$(rdead "$M16T")" "NOTE dead vb-t $M16T"
-eq "…a LOCAL slot that died: nobody is told" "$(rdead gate-reviewer)" ""
-eq "…without the breaker loaded (the declare -F guard) the re-convene still goes on and nothing is told" "$(rdead "$MBPT" 0)" ""
-cat > "$TMP/rsp2.sh" <<'SH'
-set -uo pipefail
-GC_CITY="$1"; BRANCH=b; GATE_REMOTE_LIB_OK=1; SESSION_IDS=(S1); REVIEWER_TEMPLATE=("$2")
-log() { :; }; warn() { :; }; gate_bounded_spawn() { echo '{}'; }
-source "$3"; source "$4"
-for i in 1 2 3; do VERDICT_BEAD_IDS=("vb-$i"); respawn_reviewer_slot 0 >/dev/null 2>&1 || true; done
-SH
-C="$(bmc g23)"; bash "$TMP/rsp2.sh" "$C" "$MBPT" "$LIB" "$TMP/rsp.fn" >/dev/null 2>&1
-[ -e "$(bcf "$C")" ] && ok "end to end: three MBP slots that died (the REAL re-convene feeding the REAL breaker) take the MBP out" || bad "three dead MBP slots did not trip the breaker: $(ls "$C/.gc")"
-C="$(bmc g24)"; bash "$TMP/rsp2.sh" "$C" gate-reviewer "$LIB" "$TMP/rsp.fn" >/dev/null 2>&1
-[ ! -e "$(bld "$C")" ] && ok "…three LOCAL slots that died leave the MBP's ledger alone" || bad "a local slot's death was recorded against the MBP"
+# o gancho `dead` chega ao disjuntor pela Fase C do dispatcher (não pelo re-spawn do slot, que nada chama em produção desde o ga-eqjo): a prova, no bloco REAL da decisão, está em gate-mbp-dead-breaker.selftest.sh
 
 echo "── 3. Bash 3.2 under the dispatcher's own strict mode ──"
 mkcity "$TMP/c4"; flag_on "$TMP/c4"
@@ -1205,8 +1183,8 @@ killedbm() { # <label> <lib> <cenário> <resposta da lib boa>: a lib mutada que 
 MLIB="$(mutate_lib m-thr '[ "$lim" -le "$streak" ] || return 0' '[ "$lim" -lt "$streak" ] || return 0')"; killedbm "the MBP breaker needs N+1 bad outcomes, not N" "$MLIB" three out
 MLIB="$(mutate_lib m-reset '$3 == "ok" { n = 0; next } $3 == "timeout" || $3 == "unlinked" || $3 == "dead" { n++ }' '$3 == "ok" { next } $3 == "timeout" || $3 == "unlinked" || $3 == "dead" { n++ }')"; killedbm "an ok in the middle does not reset the MBP's count" "$MLIB" reset kept
 MLIB="$(mutate_lib m-name '"$GATE_REMOTE_MBP_TEMPLATE"|"$GATE_REMOTE_MBP_TEMPLATE"-*) return 0 ;;' '*) return 0 ;;')"; killedbm "any reviewer counts against the MBP" "$MLIB" other kept
-MLIB="$(mutate_lib m-hit '  [ "$hit" = 1 ] || return 0' '  : ')"; killedbm "an outcome with no MBP name in it counts anyway" "$MLIB" other kept
-MLIB="$(mutate_lib m-unread 'case "$ir" in 0) hit=1 ;; esac' 'case "$ir" in 0|2) hit=1 ;; esac')"; killedbm "a name that cannot be read counts as the MBP's" "$MLIB" unread kept
+MLIB="$(mutate_lib m-hit $'if [ "$hit" != 1 ]; then\n    # vazio (há um nome legível e nenhum é do MBP)' $'if false; then\n    # vazio (há um nome legível e nenhum é do MBP)')"; killedbm "an outcome with no MBP name in it counts anyway" "$MLIB" other kept
+MLIB="$(mutate_lib m-unread $'_gate_remote_is_mbp "$n" || ir=$?\n    case "$ir" in 0) hit=1 ;; 1) known=1 ;; esac' $'_gate_remote_is_mbp "$n" || ir=$?\n    case "$ir" in 0|2) hit=1 ;; 1) known=1 ;; esac')"; killedbm "a name that cannot be read counts as the MBP's" "$MLIB" unread kept
 MLIB="$(mutate_lib m-dup $'      0) return 0 ;;\n      1) : ;;\n      *) _gate_remote_mini16_say "mbp breaker: $of is unreadable' $'      0) : ;;\n      1) : ;;\n      *) _gate_remote_mini16_say "mbp breaker: $of is unreadable')"; killedbm "the same verdict bead counts every sweep" "$MLIB" dup kept
 MLIB="$(mutate_lib m-expiry '[ "$dn" -gt "$now" ] || return 0' '[ "$dn" -gt "$now" ] || true')"; killedbm "an expired cooldown still holds the MBP out" "$MLIB" expired kept
 MLIB="$(mutate_lib m-unknown "printf 'unknown:the MBP cooldown file has no deadline'; return 0 ;; esac" 'return 0 ;; esac')"; killedbm "a cooldown file with no readable deadline reads as no cooldown" "$MLIB" garbage out
@@ -1224,25 +1202,19 @@ MLIB="$(mutate_lib m-hook16 'declare -F gate_remote_mbp_note >/dev/null 2>&1 && 
 MLIB="$(mutate_lib m-cdw 'full:*|unready:*|unknown:*|cooldown:*) mbpwhy=' 'full:*|unready:*|unknown:*) mbpwhy=')"
 if [ -n "$MLIB" ]; then C="$(bmc gmc)"; for i in 1 2 3; do bmn "$MLIB" "$C" dead "vb-$i" "$BM1" >/dev/null; done
   case "$(mpick "$MLIB" "$C")" in *"mbp cooldown ("*) _r=said ;; *) _r=silent ;; esac; killed "the log stops saying the MBP sat out for a cooldown" "$MLIB" "$_r" said; else killed "the log stops saying the MBP sat out for a cooldown" "" "" ""; fi
-# o gancho `dead` do dispatcher (o re-spawn do slot que rodou no MBP e morreu): cada regra reprova quando some
-mutate_disp() { # $1=name $2=old $3=new → path of the mutated dispatcher, or empty when 'old' is not in it
-  python3 -I - "$DISPATCHER" "$TMP/mut-$1.disp.sh" "$2" "$3" <<'PY' || return 1
-import sys
-src, dst, old, new = sys.argv[1:5]
-s = open(src, encoding="utf-8").read()
-if old not in s: sys.exit(f"mutation target not found: {old!r}")
-open(dst, "w", encoding="utf-8").write(s.replace(old, new, 1))
-PY
-  printf '%s' "$TMP/mut-$1.disp.sh"
+# uma morte (`dead`) cuja identidade NÃO se lê é dita em voz alta (ela vem da Fase C e não passa pelo gancho do 16, que é quem diz nos outros desfechos): `loud`/`quiet` = o log do disjuntor do MBP disse, ou não, que não a lê
+msay() { # <lib> <desfecho> <nome>... → loud | quiet
+  local lib="$1" c; c="$(mktemp -d "$TMP/ms.XXXXXX")"; mkdir -p "$c/.gc"; shift
+  case "$(bmn "$lib" "$c" "$1" vb-m "${@:2}")" in *"reviewer identity is unreadable"*) echo loud ;; *) echo quiet ;; esac
 }
-dscen() { # <dispatcher> → tripped | clean: três slots do MBP que morreram, com o re-spawn deste dispatcher e a lib boa
-  local c; c="$(bmc "gd$RANDOM")"; sed -n '/^respawn_reviewer_slot() {$/,/^}$/p' "$1" > "$TMP/rsp.mut.fn"; bash "$TMP/rsp2.sh" "$c" "$MBPT" "$LIB" "$TMP/rsp.mut.fn" >/dev/null 2>&1
-  if [ -e "$(bcf "$c")" ]; then echo tripped; else echo clean; fi
+killedum() { # <rótulo> <lib> <desfecho> <nome> <resposta da lib boa>: a lib mutada que já não serve a cidade sem desfechos não prova nada
+  if [ -n "$2" ] && [ "$(bscenm "$2" none)" != kept ]; then bad "mutant '$1' is dead on arrival (the good city no longer picks the MBP under it): its kill proves nothing"; return; fi
+  killed "$1" "$2" "$([ -z "$2" ] || msay "$2" "$3" "$4")" "$5"
 }
-MD="$(mutate_disp d-dead 'gate_remote_mbp_note dead "${VERDICT_BEAD_IDS[$_idx]:-}" "${REVIEWER_TEMPLATE[$_idx]:-}" || true' ': ')"; killed "the re-convene of a dead MBP slot never tells the breaker" "$MD" "$([ -z "$MD" ] || dscen "$MD")" tripped
-MD="$(mutate_disp d-id '"${VERDICT_BEAD_IDS[$_idx]:-}" "${REVIEWER_TEMPLATE[$_idx]:-}" || true' '"${VERDICT_BEAD_IDS[$_idx]:-}" "${SESSION_IDS[$_idx]:-}" || true')"; killed "the dead slot is named by its session id, which carries no template" "$MD" "$([ -z "$MD" ] || dscen "$MD")" tripped
-MD="$(mutate_disp d-bead 'gate_remote_mbp_note dead "${VERDICT_BEAD_IDS[$_idx]:-}"' 'gate_remote_mbp_note dead ""')"; killed "the dead slot is recorded with no verdict bead (every death would be the same bead)" "$MD" "$([ -z "$MD" ] || dscen "$MD")" tripped
-dispatcher_ok="$(dscen "$DISPATCHER")"; eq "the real dispatcher's re-convene trips the MBP breaker (control for the three mutants above)" "$dispatcher_ok" "tripped"
+MLIB="$(mutate_lib m-unk-say 'if [ "$known" = 0 ] && [ "$what" = dead ]; then' 'if false; then')"; killedum "a death whose reviewer identity cannot be read is not said out loud" "$MLIB" dead "" loud
+MLIB="$(mutate_lib m-unk-ok 'if [ "$known" = 0 ] && [ "$what" = dead ]; then' 'if [ "$known" = 0 ]; then')"; killedum "an ok whose name cannot be read is said out loud on every sweep (only the death speaks here)" "$MLIB" ok "" quiet
+MLIB="$(mutate_lib m-unk-known $'_gate_remote_is_mbp "$n" || ir=$?\n    case "$ir" in 0) hit=1 ;; 1) known=1 ;; esac' $'_gate_remote_is_mbp "$n" || ir=$?\n    case "$ir" in 0) hit=1 ;; esac')"; killedum "a death of a readable reviewer that is not the MBP's (the local one) is said out loud as unreadable" "$MLIB" dead gate-reviewer-adhoc-0123456789 quiet
+# o gancho `dead` do dispatcher (Fase C: primário confirmado fechado, e prazo estourado com todos os pendentes mortos) tem o selftest e os mutantes dele em gate-mbp-dead-breaker.selftest.sh, que roda o bloco REAL da decisão
 
 echo
 echo "gate-remote-reviewers selftest: $PASS passed, $FAIL failed"
