@@ -139,6 +139,22 @@ fi
 unset _GATE_REMOTE_LIB
 # SELFTEST-EXTRACT remote-lib-load: END
 
+# ga-mvarrlj: Phase C's per-run verdict read goes through gate_verdict_beads_json (label index) instead of
+# `bd list`, whose hydrate query took 34.8 s on the 233k-label hq and timed out. Same idiom as the libs above.
+# A lib that did not load is NOT silent: the read falls back to the old `bd list` (slow, but correct) and the
+# log says so once, so a missing file cannot pass for the fix being live.
+# SELFTEST-EXTRACT verdict-query-lib-load: BEGIN
+GATE_VQ_LIB_OK=0
+_GATE_VQ_LIB="${GC_CITY}/packs/town-deltas/assets/gate-verdict-query.lib.sh"
+if [ -r "$_GATE_VQ_LIB" ]; then
+  { source "$_GATE_VQ_LIB" 2>/dev/null && GATE_VQ_LIB_OK=1; } || true
+fi
+if [ "$GATE_VQ_LIB_OK" != "1" ]; then
+  printf '%s\n' "WARN: gate-verdict-query.lib.sh did not load ($_GATE_VQ_LIB): Phase C reads verdict beads with the slow \`bd list\` (ga-mvarrlj)" >&2
+fi
+unset _GATE_VQ_LIB
+# SELFTEST-EXTRACT verdict-query-lib-load: END
+
 # ga-0bjqix: canonical Dolt-server PID resolution (dolt.pid + basename+LISTEN
 # verification, never a bare process-table sort) for the ambient-CPU headroom
 # check below. Same source-fail-soft convention as the sibling libs above —
@@ -15540,7 +15556,20 @@ if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ] && [ "${GATE_LIGHT_OK:-0}" != "1" ]; t
       VB_SENTINEL="__VB_QUERY_FAILED__"
       # ga-jnajhn: --limit 0 — a label filter, not a single-id lookup; the count
       # below decides "died before Step 7", so it must never be a truncated one.
-      VB_JSON=$(bd -C "$GC_CITY" list --json --all --include-infra --limit 0 -l type:quality-gate-verdict -l "gate-run:$GATE_RUN_ID" 2>/dev/null || echo "$VB_SENTINEL")
+      # ga-mvarrlj: `bd list -l A -l B` is NOT a label lookup - bd hydrates the whole labels/deps/comments tables
+      # first (34.8 s on hq with 9 wa-workers, past the 30 s read_timeout). gate_verdict_beads_json
+      # (gate-verdict-query.lib.sh) reads the same beads straight off the label index, same visibility (every status,
+      # no limit) and the same JSON shape; any failure -> rc!=0 -> the sentinel. Lib absent -> the old query below.
+      if declare -F gate_verdict_beads_json >/dev/null 2>&1; then
+        VB_JSON=$(gate_verdict_beads_json "$GATE_RUN_ID" 2>/dev/null || echo "$VB_SENTINEL")
+      else
+        VB_JSON=$(bd -C "$GC_CITY" list --json --all --include-infra --limit 0 -l type:quality-gate-verdict -l "gate-run:$GATE_RUN_ID" 2>/dev/null || echo "$VB_SENTINEL")
+      fi
+      # root-class:error-vs-empty: an answer that is not a JSON array (an error envelope, a warning line) is a FAILED
+      # read, not "no verdict beads" - the emptiness guard below would call the run dead.
+      if [ "$VB_JSON" != "${VB_SENTINEL:-}" ] && ! printf '%s' "$VB_JSON" | jq -e 'type == "array"' >/dev/null 2>&1; then
+        VB_JSON="$VB_SENTINEL"
+      fi
       if [ "$VB_JSON" = "$VB_SENTINEL" ]; then
         log "  Phase C: verdict-bead query for gate-run $GATE_RUN_ID failed this sweep (transient Dolt hiccup?) — skipping, will retry next sweep (root-class:error-vs-empty). NOT treating as died-before-Step-7."
         continue
