@@ -14586,6 +14586,13 @@ gate_phase_c_all_pending_closed() {
           '[(if type=="array" then . else (.sessions // []) end)[]
             | select((.session_name==$a) or (.name==$a) or (.alias==$a) or (.id==$a) or (.agent_name==$a))
             | (if (.state // "") == "" then "none" else .state end)] | join(",")' 2>/dev/null || true)
+        # ga-grgi631: um revisor do 16 que MORREU AO SUBIR (state failed-create) segue no roster e esta varredura só o chama de «não confirmado morto»; o run espera o TIMEOUT (48 min). Conta já no disjuntor do 16
+        # (o template vem da linha do roster, não do nome: o do incidente era s-ga-wisp-…). Uma vez por bead; roster que não se lê → a lib avisa e NÃO conta. Não classifica o revisor como morto: isso segue no TIMEOUT.
+        # SELFTEST-EXTRACT phase-c-startfail-note: BEGIN
+        case ",${_pcc_lstate:-}," in
+          *,failed-create,*) if declare -F gate_remote_mini16_note_start_failure >/dev/null 2>&1; then gate_remote_mini16_note_start_failure "$_pcc_vb" "$_pcc_sid" "$_pcc_sess_json" || true; fi ;;
+        esac
+        # SELFTEST-EXTRACT phase-c-startfail-note: END
         log "  Phase C: gate-run ${GATE_RUN_ID:-?}: verdict bead $_pcc_vb's reviewer $_pcc_sid is in 'gc session list' with state '${_pcc_lstate:-unreadable}' and is not confirmed dead by this check (it reads .closed only; a listed session in a dead state is classified at the run timeout) — run keeps waiting (ga-uk0km5)."
       fi
     fi

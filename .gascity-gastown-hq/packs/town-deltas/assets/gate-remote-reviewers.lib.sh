@@ -14,7 +14,7 @@
 # no lugar do login do Hetzner entra a regra de PRESENÇA do provider (`gc-session-ssh gate mbp`: o Athos fora E o MBP saudável, a regra do mbp-run.sh --check) e só um `ok` com `slot_cap` numérico vale `room` (host sem a regra libera com slot_cap nulo).
 # O `slot_cap` de RAM vale como o `cap` do host: as sessões vivas do host (todas as funções dele) não passam dele. A cadeia por revisor: 16 → MBP → nó Hetzner → mini. Sem disjuntor próprio (o do 16 conta só o 16). Runbook: docs/runbooks/gate-reviewer-remote.md, «O MBP».
 # O DISJUNTOR DO 16 (ga-cglcrnw): a escolha acima só olha VAGA, e um 16 com vaga que nunca entrega veredito era escolhido de novo a cada revisão (medido 06/12: TIMEOUT 24+24, o 2º despacho 2 min depois do 1º).
-# O dispatcher conta o desfecho de cada revisor do 16 (`gate_remote_mini16_note`: TIMEOUT, verdict:identity-unlinked ou entregue); N=2 ruins SEGUIDOS gravam .gc/gate-remote-mini16.cooldown e o 16 fica fora por 2 h
+# O dispatcher conta o desfecho de cada revisor do 16 (`gate_remote_mini16_note`: TIMEOUT, verdict:identity-unlinked, morreu ao subir (failed-create, ga-grgi631) ou entregue); N=2 ruins SEGUIDOS gravam .gc/gate-remote-mini16.cooldown e o 16 fica fora por 2 h
 # (a escolha nem pergunta a ele), com o motivo na linha de log. Depois do prazo o 16 é perguntado de novo e UM desfecho ruim o tira outra vez; um bom fecha o disjuntor. Runbook, "Disjuntor".
 # Identidade que não se lê (vazia, ou com caractere fora de [A-Za-z0-9_.-]) não vira «não é do 16»: um ruim assim NÃO é contado e o log diz. Os desfechos não envelhecem: um ruim antigo é o 1º dos «2 seguidos» até um revisor do 16 terminar depois dele.
 # O dispatcher a carrega à prova de falha (lib ausente ou quebrada = tudo local) e chama `gate_remote_pick_template` SEM `$(...)` (o
@@ -311,8 +311,8 @@ _gate_remote_mini16_cooldown() {
   return 0
 }
 
-# gate_remote_mini16_note <ok|timeout|unlinked> <bead-de-veredito> <nome>... — o desfecho de um revisor, para o disjuntor do degrau do 16 (ga-cglcrnw). O dispatcher a chama onde decide cada desfecho: `timeout` no ramo de
-#   TIMEOUT da Fase C, `unlinked` no veredito que chegou com identidade que não bate (verdict:identity-unlinked) e `ok` no que chegou com o vínculo conferido. Vale só se ALGUM dos nomes é do 16: um nome legível que não é do 16 passa sem rastro.
+# gate_remote_mini16_note <ok|timeout|unlinked|startfail> <bead-de-veredito> <nome>... — o desfecho de um revisor, para o disjuntor do degrau do 16 (ga-cglcrnw). O dispatcher a chama onde decide cada desfecho: `timeout` no ramo de
+#   TIMEOUT da Fase C, `unlinked` no veredito que chegou com identidade que não bate (verdict:identity-unlinked), `startfail` na sessão do 16 que morreu ao SUBIR (gate_remote_mini16_note_start_failure, ga-grgi631) e `ok` no que chegou com o vínculo conferido. Vale só se ALGUM dos nomes é do 16: um nome legível que não é do 16 passa sem rastro.
 #   Identidade que NÃO se lê (nenhum nome legível: vazio, ou com caractere fora de [A-Za-z0-9_.-], como no verdict:assignee-degraded) não é «não é do 16»: um `timeout` ou `unlinked` assim NÃO é contado (sob dúvida o 16 não sai do degrau por palpite)
 #   e o log diz, para o disjuntor não ficar cego E mudo diante de um 16 que perdeu a identidade; um `ok` assim fica calado (roda a cada varredura de todo veredito, e só deixa de fechar o disjuntor, que o prazo fecha).
 #   Grava "<instante> <bead> <desfecho>" em .gc/gate-remote-mini16.outcomes (uma vez por bead: a coleta relê a mesma bead a cada varredura). `ok` fecha o disjuntor (apaga o .cooldown); GATE_REMOTE_MINI16_BREAKER_N
@@ -320,7 +320,7 @@ _gate_remote_mini16_cooldown() {
 #   Devolve sempre 0. O que não deu para registrar ou aplicar (sem caminho, arquivo ilegível, escrita ou remoção que falhou) sai como aviso e o 16 segue como estava: nenhum cooldown novo, nenhum fechado.
 gate_remote_mini16_note() {
   local what="${1:-}" vb="${2:-}" n="" hit=0 known=0 ir=0 of="" cf="" now="" rc=0 lines="" streak="" lim="$GATE_REMOTE_MINI16_BREAKER_N" secs="$GATE_REMOTE_MINI16_COOLDOWN_SECS"
-  case "$what" in ok|timeout|unlinked) : ;; *) return 0 ;; esac
+  case "$what" in ok|timeout|unlinked|startfail) : ;; *) return 0 ;; esac
   case "$vb" in ''|*[!A-Za-z0-9_.-]*) return 0 ;; esac
   [ "$#" -ge 3 ] || return 0
   shift 2
@@ -361,7 +361,7 @@ gate_remote_mini16_note() {
     return 0
   fi
   # vazio (nenhum ruim no fim do arquivo) → 0, nada a fazer; falhou/ilegível (awk não rodou, saída que não é número) → nada decidido e o aviso diz
-  streak="$(awk '$3 == "ok" { n = 0; next } $3 == "timeout" || $3 == "unlinked" { n++ } END { print n + 0 }' "$of" 2>/dev/null)" || streak=""
+  streak="$(awk '$3 == "ok" { n = 0; next } $3 == "timeout" || $3 == "unlinked" || $3 == "startfail" { n++ } END { print n + 0 }' "$of" 2>/dev/null)" || streak=""
   case "$streak" in ''|*[!0-9]*) _gate_remote_mini16_say "mini16 breaker: could not count the outcomes in $of - no cooldown decided"; return 0 ;; esac
   # zero à esquerda vale decimal e 0 em qualquer grafia (0, 00) volta ao padrão: dentro de $(( )) o bash leria 08 como octal e abortaria o chamador, e 0600 viraria 384 (o `[ ]` lê decimal, por isso o N não precisa do 10#)
   case "$lim" in ''|*[!0-9]*) lim=2 ;; *) [ "$lim" -ge 1 ] || lim=2 ;; esac
@@ -370,6 +370,29 @@ gate_remote_mini16_note() {
   { printf '%s %s in a row, last %s on %s at %s\n' "$((now + secs))" "$streak" "$what" "$vb" "$(date -u '+%Y-%m-%dT%H:%MZ')" > "$cf.tmp.$$"; } 2>/dev/null && mv -f "$cf.tmp.$$" "$cf" 2>/dev/null \
     || { rm -f "$cf.tmp.$$" 2>/dev/null || true; _gate_remote_mini16_say "mini16 breaker: $streak bad outcomes in a row but $cf could not be written - the 16 stays in the step"; return 0; }
   _gate_remote_mini16_say "mini16 breaker TRIPPED: $streak bad outcomes in a row (last $what on $vb) - the 16 is out of the reviewer step for ${secs}s (cooldown file $cf)"
+  return 0
+}
+
+# gate_remote_mini16_note_start_failure <bead-de-veredito> <sessão> <roster-json> — ga-grgi631: o revisor do 16 que MORREU AO SUBIR conta no disjuntor na hora, sem esperar o TIMEOUT.
+#   Medido 08/12 (pós-reboot 20:21): toda abertura de gate-reviewer-remote-mini16 acabava em `failed-create`; a sessão seguia no roster e a Fase C a trata como «listada = não confirmada morta»,
+#   então só o TIMEOUT (48 min por vez) a classificava e o disjuntor, que só contava TIMEOUT e unlinked, deixava o 16 no degrau: LIVE_REVIEWERS=0 por ~1 h, 7 runs presas em dispatching.
+#   A identidade vem do TEMPLATE da linha do roster (ou do agent_name), NUNCA do nome da sessão: o nome do incidente era s-ga-wisp-0jusjb, sem o template dentro, e `_gate_remote_is_mini16` o leria como «não é do 16».
+#   Conta só se a linha da sessão existe, é do template do 16 e está em `failed-create`. Linha ausente, outro template, outro estado (active, asleep, start-pending...) → nada, em silêncio (o revisor pode estar vivo).
+#   Roster que não se lê (jq falhou, saída que não é número) → NÃO contado e o log diz: não é «a sessão não falhou». Uma vez por bead (a Fase C relê a mesma bead a cada varredura; o `note` deduplica). Devolve sempre 0.
+gate_remote_mini16_note_start_failure() {
+  local vb="${1:-}" sess="${2:-}" roster="${3:-}" hit=""
+  [ "$#" -ge 3 ] || return 0
+  case "$sess" in ''|*[!A-Za-z0-9_.-]*) return 0 ;; esac
+  # vazio (nenhuma linha do 16 em failed-create para esta sessão) → 0, nada a contar; falhou/ilegível (jq rc != 0, ou saída que não é número) → hit="" e o aviso diz
+  hit="$(printf '%s' "$roster" | jq -r --arg a "$sess" --arg t "$GATE_REMOTE_MINI16_TEMPLATE" \
+    '[(if type=="array" then . else (.sessions // []) end)[]
+      | select((.session_name==$a) or (.name==$a) or (.alias==$a) or (.id==$a) or (.agent_name==$a))
+      | select((.template==$t or .agent_name==$t) and .state=="failed-create")] | length' 2>/dev/null)" || hit=""
+  case "$hit" in
+    ''|*[!0-9]*) _gate_remote_mini16_say "mini16 breaker: the session roster could not be read for $sess ($vb) - a failed start of the 16 reviewer NOT counted"; return 0 ;;
+    0) return 0 ;;
+  esac
+  gate_remote_mini16_note startfail "$vb" "$GATE_REMOTE_MINI16_TEMPLATE" || true
   return 0
 }
 

@@ -44,7 +44,10 @@ chmod +x "$C/scripts/gc-session-ssh"
 : > "$C/.gc/gate-remote-mini16.on"
 
 # O roster que `gc session list --json` devolve (uma linha por sessão): o nome do incidente NÃO tem o template dentro.
-roster() { printf '[{"id":"ga-wisp-0jusjb","session_name":"s-ga-wisp-0jusjb","name":"s-ga-wisp-0jusjb","template":"%s","state":"%s","closed":false}]' "$1" "$2"; }
+roster() { # <template> <state> [nome da sessão; padrão s-ga-wisp-0jusjb]
+  local n="${3:-s-ga-wisp-0jusjb}"
+  printf '[{"id":"%s","session_name":"%s","name":"%s","template":"%s","state":"%s","closed":false}]' "${n#s-}" "$n" "$n" "$1" "$2"
+}
 
 # O contador: outro processo, a lib real, o mesmo `set -euo pipefail` do dispatcher. Imprime só o rc; o aviso da lib vai para o arquivo do 3º argumento.
 count() { # <bead-de-veredito> <sessão> <roster-json>
@@ -66,7 +69,7 @@ R="$(pick)"
 case "$R" in "$M16T|"*) ok "1 failed start: the 16 still serves (N is 2, not 1)" ;; *) bad "1 failed start already took the 16 out — got [$R]" ;; esac
 
 echo "── 3. the 2nd failed start in a row takes the 16 out, and the log says why ──"
-RC="$(count vb-run2 s-ga-wisp-tb0ota "$(roster $M16T failed-create)")"
+RC="$(count vb-run2 s-ga-wisp-tb0ota "$(roster $M16T failed-create s-ga-wisp-tb0ota)")"
 [ "$RC" = 0 ] && ok "the 2nd failed-create row returns 0" || bad "the 2nd call did not return 0 (rc=[$RC])"
 R="$(pick)"
 case "$R" in "$M16T|"*) bad "2 failed starts in a row: the 16 is out of the step — got [$R]" ;; *) ok "2 failed starts in a row: the 16 is out of the step (picked ${R%%|*})" ;; esac
@@ -93,8 +96,29 @@ count vb-dup s-ga-wisp-0jusjb "$(roster $M16T failed-create)" >/dev/null; count 
 N="$(outcomes | grep -c 'vb-dup startfail' || true)"
 [ "$N" = 1 ] && ok "the same verdict bead re-read on every sweep counts once" || bad "vb-dup was recorded $N times"
 
-echo "── 5. the dispatcher's Phase C calls it where a listed session is in a dead state ──"
-grep -q "$FN" "$DISPATCHER" && ok "quality-gate-dispatcher.sh calls $FN" || bad "quality-gate-dispatcher.sh never calls $FN: a failed-create 16 reviewer still waits for the TIMEOUT"
+echo "── 5. the dispatcher's Phase C counts a listed failed-create session ──"
+# O bloco REAL da Fase C (a ramificação «listada»), num processo próprio com a lib carregada como no dispatcher. vazio (bloco não achado) → o arquivo fica vazio e a asserção «o ramo rodou» reprova.
+extract_block() { sed -n "/# SELFTEST-EXTRACT $2: BEGIN/,/# SELFTEST-EXTRACT $2: END/p" "$1" | sed '1d;$d'; }
+extract_block "$DISPATCHER" phase-c-startfail-note > "$T/phase-c-block.sh"
+[ -s "$T/phase-c-block.sh" ] && ok "the Phase C block is in the dispatcher (extract marker found)" || bad "no phase-c-startfail-note block in $DISPATCHER"
+cat > "$T/phase-c-run.sh" <<'SH'
+set -euo pipefail
+GC_CITY="$1"; source "$2"; _pcc_vb="$3"; _pcc_sid="$4"; _pcc_lstate="$5"; _pcc_sess_json="$6"
+log() { :; }; warn() { :; }
+source "$T_BLOCK"
+SH
+phase_c() { env T_BLOCK="$T/phase-c-block.sh" bash "$T/phase-c-run.sh" "$C" "$LIB" "$1" "$2" "$3" "$4" >> "$T/phase-c.out" 2>&1; }
+rm -f "$C/.gc/gate-remote-mini16.outcomes" "$C/.gc/gate-remote-mini16.cooldown"
+phase_c vb-pc1 s-ga-wisp-0jusjb failed-create "$(roster $M16T failed-create)"; RC=$?
+if [ "$RC" -eq 0 ]; then ok "the Phase C block ran (rc 0) for a listed failed-create 16 reviewer"; else bad "the Phase C block failed (rc=$RC): $(tail -n 3 "$T/phase-c.out" | tr '\n' ' ')"; fi
+case "$(outcomes)" in *"vb-pc1 startfail"*) ok "Phase C recorded startfail for vb-pc1" ;; *) bad "Phase C did not record startfail for vb-pc1 — outcomes [$(outcomes | tr '\n' '|')]" ;; esac
+phase_c vb-pc2 s-ga-wisp-tb0ota failed-create "$(roster $M16T failed-create s-ga-wisp-tb0ota)" || true
+R="$(pick)"
+case "$R" in "$M16T|"*) bad "2 failed-create 16 reviewers seen by Phase C: the 16 is still in the step — got [$R]" ;; *) ok "2 failed-create 16 reviewers seen by Phase C: the 16 is out of the step (picked ${R%%|*})" ;; esac
+rm -f "$C/.gc/gate-remote-mini16.outcomes" "$C/.gc/gate-remote-mini16.cooldown"
+phase_c vb-pc3 s-ga-wisp-0jusjb active "$(roster $M16T active)" || true
+phase_c vb-pc4 s-ga-wisp-0jusjb "active,failed-create" "$(roster $M16T active)" || true
+case "$(outcomes)" in *vb-pc3*|*vb-pc4*) bad "Phase C counted a session that is not failed-create" ;; *) ok "Phase C: a session that is not failed-create is not counted" ;; esac
 
 echo "passed $PASS, failed $FAIL"
 [ "$FAIL" -eq 0 ]
