@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """test_upstream_drift_watch.py (ga-3gh8dx7.2): hermetic suite for scripts/upstream-drift-watch.py. The city, the state file and the silence window (the REAL quiet_hours.py, TZ=BRT3) are real; only the processes are fake: `World` answers gh api / gc / bd / dolt / ps / notify with canned data and
-records every call the script makes, so a test can say "no bead was created" by looking at the calls. `python3 -I scripts/test_upstream_drift_watch.py` (3.9+); UDW_UNDER_TEST=<copy that sits beside the real siblings> runs it against a mutant."""
+records every call the script makes, so a test can say "no bead was created" by looking at the calls. `python3 -I scripts/test_upstream_drift_watch.py` (3.11+: tomllib); UDW_UNDER_TEST=<copy that sits beside the real siblings> runs it against a mutant."""
 import contextlib, datetime, importlib.util, io, json, os, shutil, sys, tempfile, time, tomllib, unittest  # noqa: E401
 from unittest import mock
 
@@ -44,7 +44,9 @@ class World:
         self.fail, self.beads, self.created, self.comments, self.sent = set(), {}, [], [], []
         self.gc_out = (0, "gc v1.2.1-dev\ncommit: aaaabbbbccccdddd1111\n")
         self.bd_ver = (0, json.dumps({"version": "1.1.0", "build": "861fd98b9deadbeef"}))
-        self.dolt_pid, self.dolt_comm = (0, "4242\n"), (0, "/opt/dolt/bin/dolt\n")
+        # what macOS really prints: `ps -o comm=` is the bare name (no path), so the server's binary comes from `lsof -p <pid> -a -d txt -Fn` (the first `n` line named dolt)
+        self.dolt_pid, self.dolt_comm = (0, "4242\n"), (0, "dolt\n")
+        self.dolt_lsof = (0, "p4242\nftxt\nn/opt/dolt/bin/dolt\nn/usr/lib/dyld\n")
         self.dolt_server_v, self.dolt_path_v = (0, "dolt version 2.3.1\n"), (0, "dolt version 2.0.0\n")
         self.rc = {}  # notify / mail / create / comment / list -> (rc, out) override
         self.create_invisible = False
@@ -64,7 +66,7 @@ class World:
             k = "notify" if h == "notify" else "mail"
             self.sent.append((k, argv))
             return self.rc.get(k, (0, ""))
-        fixed = {"gc": self.gc_out, "bash": self.dolt_pid, "ps": self.dolt_comm, "/opt/dolt/bin/dolt": self.dolt_server_v, "dolt": self.dolt_path_v}
+        fixed = {"gc": self.gc_out, "bash": self.dolt_pid, "ps": self.dolt_comm, "lsof": self.dolt_lsof, "/opt/dolt/bin/dolt": self.dolt_server_v, "dolt": self.dolt_path_v}
         if h == "bd":
             return self.bd(argv)
         if h in fixed:
@@ -151,15 +153,56 @@ class Measure(Base):
         paths = [c[2] for c in self.w.calls if c[0] == "gh" and "gastown/compare" in c[2]]
         self.assertEqual(paths, ["repos/athosmartins/gastown/compare/main...gastownhall:main?per_page=1&page=1"])
 
+    def dolt_calls(self):
+        return [c for c in self.w.calls if c[0] in ("dolt", "/opt/dolt/bin/dolt") and c[1:] == ["version"]]
+
     def test_dolt_uses_the_server_binary_not_the_path_cli(self):
+        # ps prints the bare name "dolt" (as on macOS): running that would be a PATH lookup. The server's binary comes from lsof, and the PATH `dolt` (2.0.0) is never run.
         _, rep = self.go()
-        self.assertEqual(self.comp(rep, "dolt")["minor_lag"], 5)  # 2.3.1 (server), not 2.0.0 (PATH)
+        d = self.comp(rep, "dolt")
+        self.assertEqual(d["minor_lag"], 5)  # 2.3.1 (server), not 2.0.0 (PATH)
+        self.assertIn("servidor vivo", d["ours"])
+        self.assertEqual([c[0] for c in self.dolt_calls()], ["/opt/dolt/bin/dolt"])
+
+    def test_dolt_without_a_server_falls_back_to_the_path_cli_and_says_so(self):
         self.w.dolt_pid = (1, "")
         rc, rep = self.go()
         d = self.comp(rep, "dolt")
         self.assertIn("CLI do PATH", d["ours"])
+        self.assertNotIn("servidor vivo", d["ours"])
         self.assertTrue(any("pode não ser o que roda" in n for n in d["info"]))
         self.assertEqual(d["state"], "ok")  # said, but a fallback is not an unread piece
+
+    def test_dolt_server_binary_unreadable_is_the_fallback_never_servidor_vivo(self):
+        # the pid is found but the binary is not: bare `ps` name + lsof failing / empty / naming no dolt. That third state must not read as "servidor vivo 2.0.0" (the PATH version under the server's label).
+        for lsof in ((1, ""), (0, ""), (None, ""), (0, "p4242\nftxt\nn/usr/lib/dyld\n")):
+            with self.subTest(lsof=lsof):
+                self.w.dolt_lsof = lsof
+                _, rep = self.go()
+                d = self.comp(rep, "dolt")
+                self.assertIn("CLI do PATH", d["ours"])
+                self.assertNotIn("servidor vivo", d["ours"])
+                self.assertEqual(d["minor_lag"], 8)  # 2.0.0 (PATH) -> 2.8.0, and the report says which one it measured
+                self.assertTrue(any("pid 4242" in n and "pode não ser o que roda" in n for n in d["info"]))
+
+    def test_dolt_server_binary_that_will_not_run_is_the_fallback(self):
+        self.w.dolt_server_v = (126, "")  # lsof named a path that is gone (upgraded under a running server) or not executable
+        _, rep = self.go()
+        d = self.comp(rep, "dolt")
+        self.assertIn("CLI do PATH", d["ours"])
+        self.assertTrue(any("pid 4242" in n for n in d["info"]))
+
+    def test_dolt_ps_with_an_absolute_path_is_used_when_lsof_cannot_say(self):
+        self.w.dolt_lsof, self.w.dolt_comm = (None, ""), (0, "/opt/dolt/bin/dolt\n")  # Linux prints the path in comm
+        _, rep = self.go()
+        d = self.comp(rep, "dolt")
+        self.assertIn("servidor vivo", d["ours"])
+        self.assertEqual(d["minor_lag"], 5)
+
+    def test_gc_and_bd_are_labelled_as_the_cli_on_the_path(self):
+        _, rep = self.go()
+        for cid in ("gc", "bd"):
+            self.assertIn("CLI do PATH", self.comp(rep, cid)["ours"])
 
     def test_unreadable_lack_is_not_a_zero_and_opens_nothing(self):
         self.w.fail = {"gascity/compare"}
@@ -395,6 +438,35 @@ class Beads(Base):
         self.assertEqual(len(self.w.created), 1)
         self.assertIn("ilegível", rep["state_note"])
         self.assertEqual(rc, 0)
+
+    def test_state_file_with_non_dict_components_is_read_as_unreadable_not_a_crash(self):
+        self.over("gc")
+        self.go("--apply")
+        with open(self.state_file(), "w") as f:
+            json.dump({"schema": 1, "components": {"gc": "not-a-dict"}}, f)
+        rc, rep = self.go("--apply")
+        self.assertNotEqual(rc, 70)
+        self.assertIn("components", rep["state_note"])
+        self.assertEqual(len(self.w.created), 1)  # still deduped by label
+
+    def test_listed_bead_without_an_id_is_not_sure_nothing_is_a_crash(self):
+        self.over("gc")
+        self.w.beads["upstream-drift:gc"] = [{"status": "open"}]  # bd listed it but gave no id
+        rc, rep = self.go("--apply")
+        self.assertNotEqual(rc, 70)
+        self.assertEqual(self.w.created, [])  # a lookup we cannot trust is "não sei": nothing is created
+        self.assertFalse([c for c in self.w.calls if c[0] == "bd" and c[1] == "comment"])
+        self.assertEqual(rc, 1)
+
+    def test_create_that_timed_out_does_not_claim_the_bead_was_not_created(self):
+        self.over("gc")
+        self.w.rc["create"] = (None, "")  # timed out / could not run: bd may have created it
+        rc, rep = self.go("--apply")
+        self.assertEqual(rc, 1)
+        self.assertIn("pode ter sido criada", rep["actions"]["gc"])
+        self.w.rc["create"] = (1, "")  # a plain failure still says it failed
+        _, rep = self.go("--apply")
+        self.assertNotIn("pode ter sido criada", rep["actions"]["gc"])
 
 
 class Message(Base):

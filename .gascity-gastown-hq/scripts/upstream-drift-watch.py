@@ -4,7 +4,7 @@
 Dry-run by default (prints the report, writes nothing); --apply opens/updates the beads, writes the state file and sends the weekly line (notify + mail to the Mayor). Runbook: docs/runbooks/upstream-drift-watch.md.
 
 LIMITS   a component is over when ANY holds: more than 1 minor of release lag · behind for more than 60 days · a release newer than ours whose notes hint at a security fix or data loss (a KEYWORD hint: the bead says so and asks for a human read).
-MEASURE  ours = what runs NOW, read from the artifact: `gc version --long` (commit), `bd version --json` (version + build), the live dolt server's own binary (`dolt version` of the process behind dolt_server_pid; the PATH `dolt` only when no server is found, said in the report),
+MEASURE  ours = the artifact on disk: `gc version --long` (commit) and `bd version --json` (version + build) are the CLIs on the PATH (the label says so: a supervisor / daemon not restarted after an upgrade still runs the previous one), the live dolt server's own binary (`dolt version` of the process behind dolt_server_pid; the PATH `dolt` only when no server is found, said in the report),
          the published main of the gastown fork. Behind = GitHub compare API ours...upstream main: the commits upstream has and ours lacks, and the date of the OLDEST of them = "since when". Dolt has no commit anchor: since = the first release newer than ours.
          gc and gastown carry no release number of their own: the base release is DERIVED (the newest stable release published on or before the oldest commit we lack) and the report says "derivado".
 THREE STATES  each component is measured / parcial (a piece unreadable: said, never a zero) / NÃO MEDIDO (nothing readable). A component that fails does not stop the others. `complete` is false and the exit is 2 whenever something was not measured; an unread piece NEVER opens a bead (inert).
@@ -140,7 +140,7 @@ def read_ours(args, cid):
         rc, out = run([args.gc, "version", "--long"])
         m = re.search(r"commit:\s*([0-9a-f]{7,40})", out)
         tok = out.split()[0] if out.split() else "?"
-        return ((tok + " @ " + m.group(1)[:10], m.group(1), None, "") if rc == 0 and m else (None, None, None, "`gc version --long` sem commit legível (rc=%s)" % rc))
+        return ((tok + " @ " + m.group(1)[:10] + " (CLI do PATH)", m.group(1), None, "") if rc == 0 and m else (None, None, None, "`gc version --long` sem commit legível (rc=%s)" % rc))
     if cid == "bd":
         rc, out = run([args.bd, "version", "--json"], cwd=args.city)
         try:
@@ -148,26 +148,38 @@ def read_ours(args, cid):
             v, ref = semver(j.get("version")), j.get("build") or j.get("commit")
         except (ValueError, AttributeError):
             v, ref = None, None
-        return (("bd %s @ %s" % (j["version"], str(ref)[:9]), ref, v, "") if rc == 0 and v and ref else (None, None, None, "`bd version --json` sem versão/build legíveis (rc=%s)" % rc))
+        return (("bd %s @ %s (CLI do PATH)" % (j["version"], str(ref)[:9]), ref, v, "") if rc == 0 and v and ref else (None, None, None, "`bd version --json` sem versão/build legíveis (rc=%s)" % rc))
     if cid == "gastown":
         return "main do fork athosmartins/gastown", "main", None, ""
     return dolt_ours(args)
 
 
+def server_binary(pid):
+    """-> the absolute path of the binary process `pid` runs, or None (the caller falls back and SAYS so). Two sources, never a PATH lookup: `lsof -p <pid> -a -d txt -Fn` (the `n` line whose basename is `dolt`: on macOS `ps -o comm=` prints only the bare name) and, when lsof says nothing, `ps -o comm=` only if it is an absolute path (Linux)."""
+    # vazio → lsof with no dolt line is "não sei" (None), not "there is no binary"; falhou/ilegível → the same None, and the output of an lsof that exited non-zero is still read (it exits 1 for any unreadable fd, with the txt line printed): a path we got is a fact, a path we did not get is never guessed
+    rc, out = run(["lsof", "-p", pid, "-a", "-d", "txt", "-Fn"], 10)
+    for ln in (out if rc is not None else "").splitlines():
+        if ln.startswith("n/") and os.path.basename(ln[1:]) == "dolt":
+            return ln[1:]
+    rc, comm = run(["ps", "-o", "comm=", "-p", pid], 10)
+    comm = comm.strip() if rc == 0 else ""
+    return comm if comm.startswith("/") else None
+
+
 def dolt_ours(args):
-    """The version of the dolt SERVER running now (its own binary), else the PATH CLI with the fallback said. -> same shape as read_ours."""
-    # vazio → no server pid: fall back to the PATH `dolt` and SAY so; falhou/ilegível → a pid whose binary version cannot be read is also a fallback with the reason in the note, never a silent switch
+    """The version of the dolt SERVER running now (its own binary, by absolute path), else the PATH CLI with the fallback said. -> same shape as read_ours."""
+    # vazio → no server pid: fall back to the PATH `dolt` and SAY so; falhou/ilegível → a pid whose binary path or version cannot be read is also a fallback with the reason in the note ("servidor vivo" is only ever shown for a binary we really ran), never a silent switch
     note, binary = "", args.dolt
     rc, pid = run(["bash", "-c", 'source "$1/scripts/dolt-pid-lib.sh" 2>/dev/null && dolt_server_pid', "_", args.city], 15)
     pid = pid.strip().split("\n")[0] if rc == 0 else ""
     if pid.isdigit():
-        rc2, comm = run(["ps", "-o", "comm=", "-p", pid], 10)
-        if rc2 == 0 and comm.strip():
-            r3, out3 = run([comm.strip(), "version"], 15)
+        path = server_binary(pid)
+        if path:
+            r3, out3 = run([path, "version"], 15)
             v = semver(out3.split("\n")[0]) if r3 == 0 else None
             if v:
                 return "Dolt %d.%d.%d (servidor vivo)" % v, None, v, ""
-        note = "servidor Dolt achado (pid %s) mas a versão do binário dele não pôde ser lida: usei o `dolt` do PATH" % pid
+        note = "servidor Dolt achado (pid %s) mas %s: usei o `dolt` do PATH (pode não ser o que roda)" % (pid, "o binário dele não pôde ser executado para ler a versão" if path else "o caminho do binário dele não pôde ser lido (lsof/ps)")
     else:
         note = "nenhum servidor Dolt achado: usei o `dolt` do PATH (pode não ser o que roda)"
     rc, out = run([binary, "version"], 15)
@@ -291,7 +303,7 @@ def bead_lookup(args, cid):
         d = json.loads(out) if rc == 0 else None
     except ValueError:
         d = None
-    return (d, "") if isinstance(d, list) and all(isinstance(b, dict) for b in d) else (None, "`bd list` do rótulo upstream-drift:%s falhou ou veio ilegível (rc=%s)" % (cid, rc))
+    return (d, "") if isinstance(d, list) and all(isinstance(b, dict) and isinstance(b.get("id"), str) and b["id"] for b in d) else (None, "`bd list` do rótulo upstream-drift:%s falhou, veio ilegível ou trouxe uma bead sem id (rc=%s)" % (cid, rc))
 
 
 def act(args, now, m, state):
@@ -318,6 +330,8 @@ def act(args, now, m, state):
     rc, out = run([args.bd, "create", "--title", title, "-t", "task", "-p", "1", "-l", labels, "-d", bead_text(m), "--silent"], cwd=args.city)
     bid = out.strip().split("\n")[-1].strip() if rc == 0 else ""
     if not re.match(r"^[a-z][a-z0-9]*-[a-z0-9.]+$", bid):
+        if rc is None:  # timed out / could not run: bd may have gone through, so the report does not say it did not
+            return "bd create não respondeu a tempo (rc=None): a bead pode ter sido criada; a próxima rodada a acha pelo rótulo upstream-drift:%s" % cid, None, False
         return "bd create falhou ou não devolveu um id (rc=%s)" % rc, None, False
     chk, _ = bead_lookup(args, cid)  # the effect, not the return: the label must find the bead we just made
     if not chk or bid not in [b.get("id") for b in chk]:
@@ -338,7 +352,7 @@ def read_state(args):
     try:
         with open(p) as f:
             d = json.load(f)
-        return (d["components"], "") if isinstance(d.get("components"), dict) else ({}, "estado sem a chave components")
+        return (d["components"], "") if isinstance(d.get("components"), dict) and all(isinstance(v, dict) for v in d["components"].values()) else ({}, "estado sem a chave components (ou com um componente que não é objeto)")
     except (OSError, ValueError, KeyError, AttributeError):
         return {}, "estado ilegível (%s)" % p
 

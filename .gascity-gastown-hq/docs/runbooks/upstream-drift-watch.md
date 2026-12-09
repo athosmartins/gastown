@@ -10,7 +10,7 @@ Camada 2 do épico «Infra sempre atualizada» (ga-3gh8dx7, pedido do Athos em 0
 Order `upstream-drift-watch` (`packs/town-deltas/orders/`, cron `5 11 * * 1` em UTC = 08:05 local, cinco minutos depois do resumo da auto-melhoria) → `scripts/upstream-drift-watch.py --apply`. Testes: `python3 -I scripts/test_upstream_drift_watch.py`.
 
 ## Como mede
-- **O nosso** vem do artefato que roda agora, não de um clone velho: `gc version --long` (commit), `bd version --json` (versão + build), o binário do **servidor Dolt vivo** (o processo do `dolt_server_pid`; só cai no `dolt` do PATH quando não acha servidor, e o relatório diz «CLI do PATH»), e a `main` publicada do fork `athosmartins/gastown`.
+- **O nosso** vem do artefato, não de um clone velho: `gc version --long` (commit) e `bd version --json` (versão + build) são o **CLI do PATH**, em disco (o rótulo diz «CLI do PATH»: um supervisor ou daemon que não reiniciou depois de um upgrade ainda roda o anterior); o Dolt é o binário do **servidor vivo** (o caminho do processo do `dolt_server_pid`, lido por `lsof`, porque no macOS o `ps` só dá o nome «dolt» e rodá-lo seria uma busca no PATH). Quando não acha servidor, ou acha o servidor mas não consegue ler/rodar o binário dele, cai no `dolt` do PATH e o relatório diz «CLI do PATH» e por quê (nunca «servidor vivo» para um binário que não foi o dele). A quarta parte é a `main` publicada do fork `athosmartins/gastown`.
 - **Quanto atrás**: API de compare do GitHub, nosso commit ... `main` do upstream. `ahead_by` = commits que o upstream tem e nós não; a data do mais antigo deles = **desde quando**. O Dolt não tem âncora de commit: «desde» = a primeira release estável mais nova que a nossa.
 - **Releases**: só estáveis (sem `-rc`, sem draft). Atraso em minors = minor da última estável − minor da nossa; major diferente conta como acima do limite.
 - **gc e gastown não têm número de release próprio**: a release-base é **derivada** (a estável mais nova publicada até a data do commit mais antigo que nos falta) e o relatório escreve «derivado». É uma estimativa para dar ordem de grandeza, não um fato do binário.
@@ -20,7 +20,7 @@ Um componente passa do limite quando vale **qualquer um**: mais de **1 minor** d
 
 ## Beads
 Uma por componente, achada pelo rótulo `upstream-drift:<id>` (`gc`, `bd`, `dolt`, `gastown`) em **todos** os status.
-- **Aberta/em andamento** → comentário só quando a foto mudou (commits, release, tipos de gatilho); a contagem de dias sozinha não comenta, senão toda segunda teria um.
+- **Aberta/em andamento** → comentário só quando a foto mudou (commits, release, tipos de gatilho); a contagem de dias sozinha não comenta, mas o número de commits à frente entra na foto: num repositório ativo ele cresce, então a bead aberta ganha um comentário novo quase toda segunda enquanto o componente segue acima do limite.
 - **Fechada há menos de 28 dias** (ou sem data legível) → não reabre. O Mayor que fechar como «nada a puxar» não vê a bead voltar na segunda seguinte.
 - **Nenhuma** → cria. Nasce parada: `pilot:no-auto-dispatch` + `next-action:mayor`, **sem** `gc.routed_to`; prioridade 1.
 - Se a consulta por rótulo falha, o vigia **não sabe** se já existe: não cria nada, sai com código 1 e a mensagem diz qual bead ficou sem abrir. Depois de criar, confere que o rótulo a encontra.
