@@ -221,9 +221,9 @@ def measure(args, now, cid, name, repo):
             if not dated:
                 m["notes"].append("releases mais novas que a nossa vieram sem data")
         for r in newer:
-            hit = next((ln.strip() for ln in r["body"].splitlines() if RISK.search(ln)), None)
+            hit = RISK.search(r["body"])  # only the matched keyword and a link leave this function: release notes are untrusted text and are NEVER copied into a bead an agent reads
             if hit:
-                m["risk"].append({"tag": r["tag"], "line": hit[:140]})
+                m["risk"].append({"tag": r["tag"], "kw": hit.group(0).lower()[:40], "url": "https://github.com/%s/releases/tag/%s" % (repo, r["tag"])})
     if m["since"]:
         m["days"] = max(0, (now - m["since"]).days)
     if m["lack"] is None and (ours is None or not rels):
@@ -276,11 +276,11 @@ def signature(m):
 
 def bead_text(m):
     why = "\n".join("- " + t["text"] for t in m["triggers"])
-    risk = "\n".join("- %s: %s" % (r["tag"], r["line"]) for r in m["risk"][:5])
+    risk = "\n".join("- %s: palavra-chave «%s» · %s" % (r["tag"], r["kw"], r["url"]) for r in m["risk"][:5])
     d = "Aberta pelo vigia semanal upstream-drift-watch (ga-3gh8dx7.2). Ele só mede e abre bead: NUNCA atualiza sozinho.\n\nO que roda aqui: %s\nUpstream: %s (última estável %s)\nDistância: %s\n\nPor que passou do limite (>%d minor, >%d dias, ou release de segurança/perda de dado):\n%s\n" % (
         m["ours"], m["repo"], m["latest"] or "?", detail(m), LIMIT_MINORS, LIMIT_DAYS, why)
     if risk:
-        d += "\nTrechos das notas que bateram na palavra-chave (pista, não veredito; confirme lendo a release):\n" + risk + "\n"
+        d += "\nReleases cujas notas bateram numa palavra-chave (pista, não veredito; o texto das notas NÃO é copiado para cá: leia pelo link):\n" + risk + "\n"
     return d + "\nO que fazer (Mayor): atualizar NUMA CIDADE DE TESTE, com backup e rodando o conjunto de testes contra o novo; só depois decidir a janela para a produção. Ordem e riscos já levantados: docs/research/upstream-drift-2026-12-08.md. Se a análise concluir «nada a puxar», feche com o motivo: o vigia espera 28 dias antes de reabrir."
 
 
