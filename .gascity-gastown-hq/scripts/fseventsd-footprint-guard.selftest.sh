@@ -193,6 +193,7 @@ fx cr 8G 4G; GX="$TMP/cr/guard.py" g cr; eq "a leitura estoura: sem alarme" "$(c
 has "…e o log diz UNKNOWN erro ao medir (RuntimeError)" "$(logg cr)" " UNKNOWN erro ao medir (RuntimeError: boom)"
 
 echo "── bordas que os mutantes do lastro (ga-o1239um) mostraram sem teste: cada número do guarda é preso pelo valor, no degrau exato ──"
+# EQUIVALENT 8e2d058515 94f7521090: judge `max(got) if got else (0, 0, 0)` -> `(1, 0, 0)` / `(0, 1, 0)`: o 1º e o 2º zero são KB e só entram em `// 1024`, e 1 KB é 0 MB do mesmo jeito; o fallback só vale com `got` vazio, onde o veredito é UNKNOWN e `info` nem é lido por run() (o 3º zero, o pid, tem caso próprio: "UNKNOWN 0 0 0" acima)
 # EQUIVALENT 6d4cca3356: `sys.path.insert(0, <pasta do script>)` -> `insert(1, ...)`: rodando como script o sys.path[0] já é a pasta do script, então a pasta entra na busca de qualquer jeito e ram_owner_lib vem do mesmo lugar
 # CLEAR_PCT = 80: 3277 MB é 80,0005% de 4096 (não apaga), 3276 MB é 79,98% (apaga); com 81 o degrau de cima apagaria
 fx rb 8G 4G; g rb; setmem rb 3277M; T=60 g rb; setmem rb 4200M; T=120 g rb
@@ -228,8 +229,8 @@ class R: returncode = 0
 def fake(cmd, **kw):
     seen.update(kw); return R()
 subprocess.run = fake
-print(g.send("t", "x", 3), seen.get("timeout"))' "$GUARD" 2>&1)
-eq "send(): notify com timeout=15 s e entrega (rc 0)" "$TO" "True 15"
+print(g.send("t", "x", 3), seen.get("timeout"), seen.get("capture_output"))' "$GUARD" 2>&1)
+eq "send(): notify com timeout=15 s, saída capturada (não vaza no log do launchd) e entrega (rc 0)" "$TO" "True 15 True"
 # judge() sem linha do fseventsd no top: UNKNOWN com o pid 0 (nunca um pid inventado)
 mkdir -p "$TMP/jd"; printf '1 0 7000 /sbin/launchd /sbin/launchd\n101 1 2000 /System/Library/ %s\n' "$FSD" > "$TMP/jd/ps.txt"
 printf 'Processes: 2 total\n\nPID    MEM    CMPRS\n1      7M     0B\n' > "$TMP/jd/top.txt"
@@ -264,6 +265,17 @@ def st(p, *a, **k): raise FileNotFoundError(p)
 os.mkdir, os.stat = mk, st
 print(g.take_lock())' "$GUARD" 2>&1)
 eq "o lock some entre o mkdir e o stat nas duas tentativas: take_lock desiste com False (nunca True)" "$TS" "False"
+# …e o teto é EXATAMENTE duas tentativas: um mkdir que só cederia na 3ª (o lock some entre o mkdir e o stat nas duas primeiras) já é "outra rodada tem o lock" (False), nunca um laço que insiste
+T3=$(FSG_LOCK="$TMP/lx/some3" FSG_LOG="$TMP/lx/log4" python3 -I -c 'import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("g", sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+calls = []
+def mk(p):
+    calls.append(p)
+    if len(calls) < 3: raise FileExistsError(p)
+def st(p, *a, **k): raise FileNotFoundError(p)
+os.mkdir, os.stat = mk, st
+print(g.take_lock(), len(calls))' "$GUARD" 2>&1)
+eq "o mkdir só cederia na 3ª tentativa: take_lock para na 2ª (False, 2 mkdirs) e não insiste" "$T3" "False 2"
 
 if [ "${1:-}" != "--no-mutants" ] && [ -z "${FSG_UNDER_TEST:-}" ]; then
   echo "── bancada de mutantes: cada defeito plantado tem de derrubar a suíte ──"
@@ -324,6 +336,8 @@ if [ "${1:-}" != "--no-mutants" ] && [ -z "${FSG_UNDER_TEST:-}" ]; then
   mut lock-preso-nao-conta 'blind_round("lock %s não solta" % LOCK)' 'pass'
   mut cego-state-calado 'if n >= blind_runs or not kept:' 'if n >= blind_runs:'
   mut cego-state-ignora 'kept = write_state(st)' 'kept = write_state(st) or True'
+  mut notify-sem-captura 'capture_output=True' 'capture_output=False'
+  mut lock-3-tentativas 'for _ in range(2):' 'for _ in range(3):'
   mut lock-sumiu-vira-cego 'except FileNotFoundError:
                 continue' 'except FileNotFoundError:
                 return None'

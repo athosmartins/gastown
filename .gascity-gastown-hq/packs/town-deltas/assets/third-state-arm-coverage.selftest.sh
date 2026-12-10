@@ -333,7 +333,7 @@ echo "== D2. what the CLI prints and the defaults (ga-0qhveri) =="
 # looks at __name__ except for its own __main__ guard).
 # Two that an earlier round declared equivalent were NOT (REVALIDAR, ga-0co26ac), and have a case below each: flag_age `max(0, ...)` -> `max(1, ...)` (51079d669b) shows in --json, which prints the age of every flag in
 # seconds (not only through `// 3600`); `datetime.now(UTC).replace(microsecond=0)` -> `microsecond=1` (a0f591ad45) moves the window start `now - 24h` off a whole second, so a verdict exactly at the start drops out.
-# EQUIVALENT 7e974aa472: load_sibling `fname[:-3]` -> `fname[:-4]`: the module name is never read (neither sibling looks at __name__ except for its own __main__ guard)
+# EQUIVALENT b279c32ab7: load_sibling `fname[:-3]` -> `fname[:-4]`: the module name is never read (neither sibling looks at __name__ except for its own __main__ guard)
 case_flag_age_json() { newcity fj; conf mode=enforce
   : > "$C/.gc/third-state-reads-check.off"; TZ=UTC touch -t 202610311330 "$C/.gc/third-state-reads-check.off"   # 1h30 before $NOW
   : > "$C/.gc/gate-hardchecks.off"; TZ=UTC touch -t 202610311700 "$C/.gc/gate-hardchecks.off"   # 2h AFTER $NOW: a flag from a clock that ran ahead

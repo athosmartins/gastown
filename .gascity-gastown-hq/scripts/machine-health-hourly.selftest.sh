@@ -340,6 +340,116 @@ def srt(o):
 print(srt(d), all("bad_ts" not in r and "host" in r for r in d["rows"]), len(d["rows"]))')" "True True 4"; }
 t "--json: ensure_ascii desligado, chaves ordenadas e sem bad_ts" c_lastro_json
 
+# ---- mutantes do lastro do nó, 2ª leva (ga-o0osa0q): cada caso abaixo prende um número, um corte ou uma troca que a bateria ainda deixava passar
+# EQUIVALENT ae10c8a5cb: vcheck `v >= ref` -> `v > ref`: com v == ref o `>` cai no ramo do `else`, onde v[:2] == ref[:2] e a conta dá ref[2] - v[2] = 0, o mesmo 0 do ramo de cima (v mais novo que ref não chega aqui: ref é o max das versões vistas)
+# EQUIVALENT 814a91f650: run `... if msgs or errs else True` com `True` -> `False`: o `else` só vale com msgs e errs vazios, e aí `notify_pending` é `[] if sent else msgs[-10:]`, que dá [] dos dois jeitos
+c_lastro2_const() { reset
+  unit 'print(mod.CITY)' GC_CITY_PATH=/x/cidade; want "CITY: GC_CITY_PATH vale quando existe" "$UOUT" /x/cidade
+  unit 'import os; print(mod.CITY == os.path.dirname(mod.HERE))' GC_CITY_PATH=; want "CITY: GC_CITY_PATH vazio cai na pasta-mãe do script" "$UOUT" True
+  unit 'print(mod.LAG_MAX, mod.PROBE_S)' MHH_VERSION_LAG_MAX=0 MHH_PROBE_S=5; want "env_int: 0 é um LAG_MAX válido e 5 s é o mínimo do prazo da sonda (valem os dois)" "$UOUT" "0 5"
+  unit 'print(mod.LAG_MAX, mod.PROBE_S)' MHH_PROBE_S=4; want "env_int: 4 s fica abaixo do mínimo e cai no padrão de 150 s; LAG_MAX de fábrica é 30" "$UOUT" "30 150"
+  unit 'import subprocess
+seen = {}
+class R: returncode = 0; stdout = b""; stderr = b""
+def fake(argv, **kw): seen.update(kw); return R()
+subprocess.run = fake
+mod.sh(["x"]); print(seen["timeout"])'; want "sh(): o prazo de fábrica é 90 s" "$UOUT" 90
+  unit 'import json; mod.veto_set("h", "r" * 500, 1000.0); v = json.load(open(mod.veto_path("h"))); print(v["until"], len(v["reason"]))'; want "veto_set: o veto vale 3 h (10800 s) e o motivo vai cortado em 200" "$UOUT" "11800 200"
+  unit 'import os; os.makedirs(mod.veto_path("pasta")); print(mod.veto_clear("zz"), mod.veto_clear("pasta"))'; want "veto_clear: arquivo ausente é True; o que não se apaga (OSError que não é «não existe») é False" "$UOUT" "True False"; }
+c_lastro2_probe() { reset
+  unit 'import types
+mod.HC = None
+a = mod.judge_login({"rc": "0", "out": "x"})[0]
+mod.HC = types.SimpleNamespace(classify_probe=lambda rc, out: ("ok", ""))
+b = mod.judge_login({"rc": "abc", "out": "x"})[0]
+print(a, b, mod.judge_login({"rc": "-1", "out": "x"})[0])'; want "judge_login: sem classificador OU com rc que não é inteiro = unknown (nunca ok); rc negativo é inteiro" "$UOUT" "unknown unknown ok"
+  unit 'import types
+class NoKey(Exception): pass
+class Fail(Exception): pass
+m = types.SimpleNamespace(NoKey=NoKey, Fail=Fail, acct_email=lambda c: "mail-" + c.acct, acct_key=lambda c, e: "key-" + e)
+print(mod.pool_key(m, [None, types.SimpleNamespace(acct=None), types.SimpleNamespace(acct="A"), types.SimpleNamespace(acct="B")]))'; want "pool_key: pula host ausente e host sem claude_account; usa o 1º que segue o pool" "$UOUT" "('key-mail-A', None)"
+  unit 'import types
+cmds = []
+mod.sh = lambda argv, timeout=90, data=None: (cmds.append(argv[-1]), (0, "", ""))[1]
+pm = types.SimpleNamespace(ssh_argv=lambda cfg: ["ssh", "h"])
+mod.last_attempt = lambda *a: ("none", "", 0)
+mod.gate_verdict = lambda m, c: (True, "")
+cfg = lambda b: types.SimpleNamespace(sleeps=False, path_extra=[], claude_bin=b, home="/home/h", state="/nao/existe")
+mod.probe_host(pm, "h", cfg("/opt/x/claude"), None, "k", None, 0, 0)
+mod.probe_host(pm, "h", cfg(None), None, "k", None, 0, 0)
+print("C=/opt/x/claude;" in cmds[0], "C=claude;" in cmds[1])'; want "probe_host: o claude do host é o claude_bin da config; sem ele, «claude»" "$UOUT" "True True"
+  unit 'import os
+cmds = []
+mod.sh = lambda argv, timeout=90, data=None: (cmds.append(argv[-1]), (255, "@@MHH@@ ver=2.1.339 (Claude Code)\n@@MHH@@ rc=0\n@@MHH@@ out=x\n", ""))[1]
+os.environ["MHH_CLAUDE"] = "/opt/m/claude"
+r = mod.probe_mini("k", None)
+os.environ["MHH_CLAUDE"] = ""
+mod.probe_mini("k", None)
+print("C=/opt/m/claude;" in cmds[0], "C=claude;" in cmds[1], r["ver"], r["checks"]["login"][1][:5])'; want "probe_mini: MHH_CLAUDE vale quando existe, vazio cai em «claude»; rc 255 no mini é rc do claude (não é «o ssh caiu»): a leitura vale" "$UOUT" "True True 2.1.339 (Claude Code) resul"
+  unit 'print(mod.vcheck("2.1.339 (Claude Code)", None)[0], mod.vcheck("2.1.340 (Claude Code)", (2, 1, 339))[0])'; want "vcheck: sem referência (ref None) e versão mais nova que a referência são ok" "$UOUT" "ok ok"
+  unit 'import json, os
+d = os.environ["GC_HEALTH_DIR"] + "/st"; os.makedirs(d + "/dir/events.jsonl"); os.makedirs(d + "/lixo")
+open(d + "/lixo/events.jsonl", "w").write("lixo\n" + json.dumps({"ts": "x"}) + "\n")
+r1 = mod.last_attempt(d + "/dir", 1000.0, 0); r2 = mod.last_attempt(d + "/lixo", 1000.0, 0)
+print(r1[0], r1[2], r2[0], r2[2])'; want "last_attempt: arquivo que não abre e arquivo só de lixo são «não sei» e NÃO deixam ack (o ts devolvido é 0)" "$UOUT" "unknown 0 unknown 0"
+  unit 'import calendar, json, os, time
+d = os.environ["GC_HEALTH_DIR"] + "/st/borda"; os.makedirs(d)
+base = calendar.timegm((2026, 12, 10, 10, 0, 0))
+open(d + "/events.jsonl", "w").write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(base)), "host": "h", "session": "a", "event": "refused", "reason": "preparo do worktree: " + "x" * 300}) + "\n")
+r1 = mod.last_attempt(d, base + mod.WINDOW_S, 0); r2 = mod.last_attempt(d, base + mod.WINDOW_S + 1, 0)
+print(r1[0], len(r1[1].split("recusa: ", 1)[1]), r2[0])'; want "last_attempt: a recusa no instante exato now - janela ainda conta (o texto vai cortado em 100); 1 s depois já saiu da janela" "$UOUT" "fail 100 none"; }
+c_lastro2_bead() { reset
+  unit 'mod.sh = lambda argv, timeout=90, data=None: (0, "[3, {\"id\": 5}, {\"id\": \"ga-ok\"}]", "")
+a = mod.bead_find("h")
+mod.sh = lambda argv, timeout=90, data=None: (0, "[{\"id\": 5}]", "")
+print(a, mod.bead_find("h"))'; want "bead_find: só conta item objeto com id TEXTO; lista que só tem item torto = não sei (None), não «sem bead»" "$UOUT" "ga-ok None"
+  unit 'rec = []
+mod.bead_find = lambda h: ""
+mod.sh = lambda argv, timeout=90, data=None: (rec.append(argv), (0, "aviso: algo\nga-novo9\n", ""))[1]
+r = mod.bead_raise("mbp", "ç" * 500); t = rec[0][rec[0].index("--title") + 1]
+print(r, len(t) - len("Máquina mbp doente: "))'; want "bead nova: o id é a ÚLTIMA linha da saída do create, e o título leva o motivo cortado em 90" "$UOUT" "ga-novo9 90"; }
+c_lastro2_apply() { reset
+  unit 'row = lambda st, reason="r": {"host": "h", "state": st, "reason": reason, "bad_ts": 0, "veto_ok": True, "producing": True, "checks": {"login": ("ok", ""), "version": ("ok", ""), "starts": ("ok", "")}}
+prev = lambda **kw: {"hosts": {"h": dict(kw)}}
+mod.veto_set = lambda h, r, n: True
+e1 = mod.apply([row("unknown")], prev(state="sick", reason="x"), 1000.0, False)[2]
+mod.veto_set = lambda h, r, n: False
+e2 = mod.apply([row("unknown")], prev(state="sick", reason="x"), 1000.0, False)[2]
+print(e1, len(e2), "renovar o veto" in e2[0])'; want "apply: veto renovado sem erro; veto que não grava na renovação conta 1 erro" "$UOUT" "[] 1 True"
+  unit 'row = lambda st, reason="r": {"host": "h", "state": st, "reason": reason, "bad_ts": 0, "veto_ok": True, "producing": True, "checks": {"login": ("ok", ""), "version": ("ok", ""), "starts": ("ok", "")}}
+mod.veto_clear = lambda h: False
+print(mod.apply([row("healthy")], {}, 1000.0, False)[2])'; want "apply: veto que não apaga avisa o prazo certo (10800 s = 3 h)" "$UOUT" "['h: não consegui apagar o veto (vence sozinho em 3 h)']"
+  unit 'row = lambda st, reason="r": {"host": "h", "state": st, "reason": reason, "bad_ts": 0, "veto_ok": True, "producing": True, "checks": {"login": ("ok", ""), "version": ("ok", ""), "starts": ("ok", "")}}
+m = mod.apply([row("unknown", "q" * 400)], {"hosts": {"h": {"state": "unknown", "unknown_streak": 2}}}, 1000.0, False)[1]
+print(len(m[0]) - len("h: sem leitura há 3 h ()"))'; want "apply: o aviso de 3 rodadas sem leitura leva o motivo cortado em 150" "$UOUT" 150
+  unit 'row = {"host": "h", "state": "sick", "reason": "", "producing": True, "checks": {"login": ("fail", ""), "version": ("ok", ""), "starts": ("ok", ""), "gate": ("ok", "")}}
+a = mod.render([row], {"hosts": {"h": {"bead": "ga-x9", "idle_streak": 0}}})
+b = mod.render([row], {"hosts": {"h": {"bead": None, "idle_streak": 0}}})
+print(a.split("bead=")[1], b.split("bead=")[1])'; want "render: bead=<id> quando há, «-» quando não há" "$UOUT" "ga-x9 -"; }
+c_lastro2_run() { reset
+  unit 'import io, contextlib
+rec = []
+mod.notify = lambda t, b: (rec.append(b), False)[1]
+err = io.StringIO()
+with contextlib.redirect_stderr(err):
+    mod.blind("x" * 500, {}, 21601, False)
+print(len(err.getvalue().split("RODADA CEGA: ", 1)[1].strip()), rec[0].count("x"))'; want "rodada cega: a linha no stderr leva o motivo cortado em 300 e o aviso do notify em 250" "$UOUT" "300 250"
+  : > "$T/afile"; unit 'print(mod.main([]))' GC_HEALTH_DIR="$T/afile/sub"; want "main: sem pasta de estado = rc 1 (nunca 0)" "$UOUT" 1
+  gopatch 'mod.probe_host = lambda *a: (_ for _ in ()).throw(RuntimeError("x" * 500))'; want "defeito do job: o texto do erro vai cortado em 200 caracteres" "$(nch err 'defeito do job: RuntimeError: (x+)')" 200
+  unit 'import argparse, io, contextlib
+rec = []
+mod.sh = lambda argv, timeout=90, data=None: (None, "", "stub")
+mod.notify = lambda t, b: (rec.append(b), True)[1]
+mod.apply = lambda rows, prev, now, dry: ({"hosts": {"mini": {"bead": None, "idle_streak": 0}}}, ["m" * 700], [])
+with contextlib.redirect_stdout(io.StringIO()):
+    rc = mod.run(argparse.Namespace(json=False, dry_run=False), 1000.0, {}, None, {"hosts": {}})
+print(rc, len(rec[0]))'; want "run: config sem nenhum host mede só o mini (rc 0), e o notify do job leva os avisos cortados em 480" "$UOUT" "0 480"; }
+t "lastro 2ª leva: CITY, env_int, prazo do sh, tempo e motivo do veto, veto_clear" c_lastro2_const
+t "lastro 2ª leva: judge_login, pool_key, claude do host e do mini, vcheck sem referência, last_attempt (ack e borda da janela)" c_lastro2_probe
+t "lastro 2ª leva: bead_find só com id texto; bead nova leva o id da última linha e o título cortado em 90" c_lastro2_bead
+t "lastro 2ª leva: apply (renovar veto, prazo do veto, aviso das 3 rodadas) e render (bead)" c_lastro2_apply
+t "lastro 2ª leva: rodada cega (300 e 250), pasta de estado ilegível, defeito do job (200), run sem hosts e o aviso do job (480)" c_lastro2_run
+
 
 # ---- controle negativo: um mutante = UMA linha trocada numa cópia; o caso designado tem de reprovar
 mut() {   # mut <nome> <checador|provider> <expressão sed> <caso>
