@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # nightly-update.selftest.sh — hermético: a bateria Python (test_nightly_update.py) com stubs de brew, e depois os mutantes, que a bateria TEM que reprovar.
-# Nada toca o brew real da máquina (ga-3gh8dx7.1, fatias 1 e 2).
+# Nada toca o brew real da máquina (ga-3gh8dx7.1, fatias 1 a 3).
 #
 # Contents
 #   Etapas · Saída
 #
-# ETAPAS  1) a bateria (44 casos, ~2 min no mini sob carga)  2) os 7 casos da fila pending_beads (ga-5353jch, test_nightly_update_pending_beads.py, travado)  3) os 6 casos do `holds` torto (ga-3d3a09i, test_nightly_update_holds.py, travado)  4) os 9 casos dos achados RARO do gate (ga-a32iyof, test_nightly_update_raro.py, travado)  5) 61 mutantes em paralelo, cada um roda só o teste que o deve matar.
+# ETAPAS  1) a bateria (68 casos, ~3 min no mini sob carga)  2) os 7 casos da fila pending_beads (ga-5353jch, test_nightly_update_pending_beads.py, travado)  3) os 6 casos do `holds` torto (ga-3d3a09i, test_nightly_update_holds.py, travado)  4) os 9 casos dos achados RARO do gate (ga-a32iyof, test_nightly_update_raro.py, travado)  5) 85 mutantes em paralelo, cada um roda só o teste que o deve matar.
 # SAÍDA   rc 0 só se as quatro baterias passaram E todos os mutantes morreram.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
