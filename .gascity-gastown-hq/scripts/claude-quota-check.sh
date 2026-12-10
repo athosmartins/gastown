@@ -131,6 +131,27 @@
 #                                 the very quota that is scarce, whereas staying suppressed
 #                                 a little longer just delays a real-stall alert. Set to 0
 #                                 to disable (legacy: weekly.active never self-clears).
+#   CLAUDE_QUOTA_SCAN_MINUTES  ga-u8mwppv: only open transcripts modified within this many
+#                                 minutes (the exhaustion scan; the token window keeps its
+#                                 own 320 min). Default: the freshness horizon — the larger of
+#                                 CLAUDE_QUOTA_FRESHNESS_SECS / CLAUDE_QUOTA_WEEKLY_FRESHNESS_SECS
+#                                 / CLAUDE_QUOTA_BURST_WINDOW_SECS plus 30 min of slack (60 min
+#                                 with the defaults). Why that is enough: a limit that is still
+#                                 in force is re-logged by every session the dispatchers spawn
+#                                 (~every 2 min), so its transcript is always fresh; an event
+#                                 older than the freshness guard is cleared as stale anyway.
+#                                 The default falls back to the old 360 min whenever a guard is
+#                                 disabled (=0) or CLAUDE_QUOTA_WEEKLY_HARD=1 (then there is no
+#                                 horizon to lean on). Measured 10/12 at load 110+: the 360 min
+#                                 scan read ~410 files / 826 MB in ~140 s, over the gate's 15 s
+#                                 `timeout` on 482 of 482 reads.
+#   CLAUDE_QUOTA_TAIL_BYTES    ga-u8mwppv: read only the last N bytes of each transcript
+#                                 (default 131072 = 128 KB). An exhaustion event is the line a
+#                                 session writes when it stops, so it sits at the end; a file
+#                                 that kept growing by more than N bytes after it was not
+#                                 limited at that point. Measured 10/12 at load ~100 over the 51
+#                                 files of the 60 min horizon: 512 KB = 25 MB / 9 s, 128 KB =
+#                                 6.6 MB / 2 s. 0 = read whole files (forensics; slow).
 #   CLAUDE_QUOTA_SKIP_WINDOW   1 = skip the token-window scan (window_5h.*) even in
 #                                 --json/--human mode, forcing WANT_WINDOW=0. The window
 #                                 scan is the slow part (reads every transcript touched in
@@ -153,6 +174,28 @@ WEEKLY_FRESHNESS_MAX_SECS="${CLAUDE_QUOTA_WEEKLY_FRESHNESS_SECS:-1800}"  # ga-sd
 BURST_MIN_COUNT="${CLAUDE_QUOTA_BURST_MIN_COUNT:-2}"       # ga-burst: min events in window to be LIMITED
 BURST_WINDOW_SECS="${CLAUDE_QUOTA_BURST_WINDOW_SECS:-300}" # ga-burst: 5 min recent window for burst test
 WINDOW_SEC=18000   # 5h rolling session window
+
+# ga-u8mwppv: bound the exhaustion scan (files opened + bytes read per file).
+# Lido/ilegível: a value that is not a plain number ("abc", "-5", "") falls back
+# to the default of that setting — for the horizon that is the widest one (360
+# min) — never to a narrower reading: a typo in an env var must cost time, not
+# hide a limit.
+_is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+TAIL_BYTES="${CLAUDE_QUOTA_TAIL_BYTES:-131072}"
+_is_uint "$TAIL_BYTES" || TAIL_BYTES=131072
+SCAN_MINUTES="${CLAUDE_QUOTA_SCAN_MINUTES:-}"
+if ! _is_uint "$SCAN_MINUTES" || [ "$SCAN_MINUTES" -lt 1 ]; then
+  SCAN_MINUTES=360
+  if _is_uint "$FRESHNESS_MAX_SECS" && _is_uint "$WEEKLY_FRESHNESS_MAX_SECS" && _is_uint "$BURST_WINDOW_SECS" \
+     && [ "$FRESHNESS_MAX_SECS" -gt 0 ] && [ "$WEEKLY_FRESHNESS_MAX_SECS" -gt 0 ] \
+     && [ "$WEEKLY_HARD" != "1" ]; then
+    _horizon_secs=$FRESHNESS_MAX_SECS
+    [ "$WEEKLY_FRESHNESS_MAX_SECS" -gt "$_horizon_secs" ] && _horizon_secs=$WEEKLY_FRESHNESS_MAX_SECS
+    [ "$BURST_WINDOW_SECS" -gt "$_horizon_secs" ] && _horizon_secs=$BURST_WINDOW_SECS
+    SCAN_MINUTES=$(( (_horizon_secs + 1800 + 59) / 60 ))
+    [ "$SCAN_MINUTES" -gt 360 ] && SCAN_MINUTES=360
+  fi
+fi
 
 MODE="human"
 for arg in "$@"; do
@@ -232,8 +275,28 @@ exhaust_files() {
   elif [ "${CLAUDE_QUOTA_DEEP:-0}" = "1" ]; then
     find "$PROJ" -type f -name '*.jsonl' -mtime -8 2>/dev/null
   else
-    find "$PROJ" -type f -name '*.jsonl' -mmin -360 2>/dev/null
+    find "$PROJ" -type f -name '*.jsonl' -mmin -"$SCAN_MINUTES" 2>/dev/null
   fi
+}
+
+# stdout: the transcript lines that can carry an exhaustion event, from the files
+# listed in $1 (newline-separated). ONE tail|grep pipeline over every file — a
+# fork per file cost ~0.25 s each at load 110+ (ga-u8mwppv). With TAIL_BYTES > 0
+# only the last TAIL_BYTES of each file are read; `tail` prints a "==> file <=="
+# header (preceded by a newline) between files, so a file that does not end in a
+# newline cannot glue its last line to the next file's first (cut) line. The
+# first line of each tail is usually a fragment: the caller parses with
+# `fromjson?`, which drops it instead of aborting the stream.
+# vazio → sem linhas, ou seja, "sem evento"; falhou/ilegível (tail ou grep com
+# erro, arquivo que sumiu no meio) → o stderr é descartado e o resultado é o MESMO
+# "sem evento" do vazio. Isso é fail-open e já era assim antes (find/grep/jq com
+# 2>/dev/null); este script não sinaliza leitura falha, só o exit 1 do jq ausente.
+exhaust_lines() {
+  if [ "$TAIL_BYTES" -gt 0 ]; then
+    printf '%s\n' "$1" | tr '\n' '\0' | xargs -0 tail -c "$TAIL_BYTES" 2>/dev/null
+  else
+    printf '%s\n' "$1" | tr '\n' '\0' | xargs -0 grep -h -F "hit your" 2>/dev/null
+  fi | grep -F "hit your" 2>/dev/null | grep -F "isApiErrorMessage" 2>/dev/null
 }
 window_files() {
   if [ "${CLAUDE_QUOTA_SCAN_ALL:-0}" = "1" ]; then
@@ -267,67 +330,65 @@ WEEKLY_LAST_EVENT_EPOCH=0   # ga-z0n9f: most-recent weekly exhaustion event time
 WEEKLY_STALE=0              # ga-sdkqs: 1 = freshness guard cleared the weekly latch
 
 scan_exhaustion() {
-  local f scope text reset ev_iso ev_epoch reset_epoch matches files
+  local scope text reset ev_iso ev_epoch reset_epoch files
+  # vazio → nenhum transcrito no horizonte: nada a varrer, sem evento (return 0);
+  # falhou → o find descarta o stderr e devolve o mesmo vazio (fail-open histórico).
   files=$(exhaust_files)
-  # guard: empty list would make `xargs grep` read stdin and hang interactively
+  # guard: empty list would make `xargs` read stdin and hang interactively
   [ -n "$files" ] || return 0
-  # single grep pass to find the (rare) files that contain an exhaustion line,
-  # so jq is only invoked on those — not on every transcript.
-  matches=$(printf '%s\n' "$files" | tr '\n' '\0' | xargs -0 grep -l "hit your" 2>/dev/null)
-  [ -n "$matches" ] || return 0
-  while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    while IFS=$'\t' read -r scope text ev_iso; do
-      [ -n "$scope" ] || continue
-      # event epoch from ISO timestamp (UTC). Strip fractional + Z.
-      ev_epoch=$(iso_to_epoch "$ev_iso")
-      [ -n "$ev_epoch" ] || ev_epoch="$NOW"
-      # ga-z0n9f: track most-recent event epoch per scope for the freshness guard.
-      # Updated for ALL events (not just active) so the guard can detect when the
-      # re-log signal has gone quiet (no sessions hitting the limit = limit cleared).
-      if [ "$scope" = "session" ]; then
-        [ "$ev_epoch" -gt "$SESSION_LAST_EVENT_EPOCH" ] 2>/dev/null \
-          && SESSION_LAST_EVENT_EPOCH="$ev_epoch"
-        # ga-burst: count events within the burst window for the burst-rate test.
-        if [ "$((NOW - ev_epoch))" -le "$BURST_WINDOW_SECS" ] 2>/dev/null; then
-          SESSION_BURST_COUNT=$((SESSION_BURST_COUNT + 1))
+  # ga-u8mwppv: ONE tail|grep|jq pipeline over all files (see exhaust_lines)
+  # instead of grep -l over every transcript plus a grep|jq per matching file.
+  while IFS=$'\t' read -r scope text ev_iso; do
+    [ -n "$scope" ] || continue
+    # event epoch from ISO timestamp (UTC). Strip fractional + Z.
+    ev_epoch=$(iso_to_epoch "$ev_iso")
+    [ -n "$ev_epoch" ] || ev_epoch="$NOW"
+    # ga-z0n9f: track most-recent event epoch per scope for the freshness guard.
+    # Updated for ALL events (not just active) so the guard can detect when the
+    # re-log signal has gone quiet (no sessions hitting the limit = limit cleared).
+    if [ "$scope" = "session" ]; then
+      [ "$ev_epoch" -gt "$SESSION_LAST_EVENT_EPOCH" ] 2>/dev/null \
+        && SESSION_LAST_EVENT_EPOCH="$ev_epoch"
+      # ga-burst: count events within the burst window for the burst-rate test.
+      if [ "$((NOW - ev_epoch))" -le "$BURST_WINDOW_SECS" ] 2>/dev/null; then
+        SESSION_BURST_COUNT=$((SESSION_BURST_COUNT + 1))
+      fi
+    else
+      [ "$ev_epoch" -gt "$WEEKLY_LAST_EVENT_EPOCH" ] 2>/dev/null \
+        && WEEKLY_LAST_EVENT_EPOCH="$ev_epoch"
+    fi
+    reset=$(printf '%s' "$text" | sed -E 's/.*resets +//; s/ *\(.*\)$//')
+    if [ "$scope" = "session" ]; then
+      reset_epoch=$(clock_to_epoch "$ev_epoch" "$reset" 2>/dev/null) || reset_epoch=""
+    else
+      reset_epoch=$(date_to_epoch "$ev_epoch" "$reset" 2>/dev/null) || reset_epoch=""
+    fi
+    [ -n "$reset_epoch" ] || continue
+    # active iff reset is still in the future relative to NOW. Record the
+    # latest-resetting active event PER SCOPE (independent tracks).
+    if [ "$reset_epoch" -gt "$NOW" ]; then
+      if [ "$scope" = "weekly" ]; then
+        WEEKLY_ACTIVE=1
+        if [ "$reset_epoch" -gt "$WEEKLY_RESET_EPOCH" ]; then
+          WEEKLY_RESET_TEXT="$reset"
+          WEEKLY_RESET_EPOCH="$reset_epoch"
         fi
       else
-        [ "$ev_epoch" -gt "$WEEKLY_LAST_EVENT_EPOCH" ] 2>/dev/null \
-          && WEEKLY_LAST_EVENT_EPOCH="$ev_epoch"
-      fi
-      reset=$(printf '%s' "$text" | sed -E 's/.*resets +//; s/ *\(.*\)$//')
-      if [ "$scope" = "session" ]; then
-        reset_epoch=$(clock_to_epoch "$ev_epoch" "$reset" 2>/dev/null) || reset_epoch=""
-      else
-        reset_epoch=$(date_to_epoch "$ev_epoch" "$reset" 2>/dev/null) || reset_epoch=""
-      fi
-      [ -n "$reset_epoch" ] || continue
-      # active iff reset is still in the future relative to NOW. Record the
-      # latest-resetting active event PER SCOPE (independent tracks).
-      if [ "$reset_epoch" -gt "$NOW" ]; then
-        if [ "$scope" = "weekly" ]; then
-          WEEKLY_ACTIVE=1
-          if [ "$reset_epoch" -gt "$WEEKLY_RESET_EPOCH" ]; then
-            WEEKLY_RESET_TEXT="$reset"
-            WEEKLY_RESET_EPOCH="$reset_epoch"
-          fi
-        else
-          SESSION_ACTIVE=1
-          if [ "$reset_epoch" -gt "$SESSION_RESET_EPOCH" ]; then
-            SESSION_RESET_TEXT="$reset"
-            SESSION_RESET_EPOCH="$reset_epoch"
-          fi
+        SESSION_ACTIVE=1
+        if [ "$reset_epoch" -gt "$SESSION_RESET_EPOCH" ]; then
+          SESSION_RESET_TEXT="$reset"
+          SESSION_RESET_EPOCH="$reset_epoch"
         fi
       fi
-    done < <(grep -h "hit your" "$f" 2>/dev/null \
-      | jq -r 'select(.isApiErrorMessage == true)
+    fi
+  done < <(exhaust_lines "$files" \
+    | jq -R -r 'fromjson?
+               | select(.isApiErrorMessage == true)
                | (.message.content[0].text // .message.content // "") as $t
                | select($t | type == "string")
                | select($t | test("hit your (session|weekly) limit"))
                | ((if ($t | test("weekly")) then "weekly" else "session" end))
                  + "\t" + $t + "\t" + (.timestamp // "")' 2>/dev/null)
-  done < <(printf '%s\n' "$matches")
 }
 
 iso_to_epoch() {

@@ -398,6 +398,93 @@ else
 fi
 rm -f "$FIX/proj-b/mixed.jsonl"
 
+# ---------------------------------------------------------------------------
+# CASES 10* (ga-u8mwppv): the DEFAULT scan (no CLAUDE_QUOTA_SCAN_ALL) must stay
+#   cheap. Measured 10/12 at load 110+: ~140 s (find -mmin -360 + grep -l over
+#   ~410 files / 826 MB) → rc=124 under the gate's `timeout 15`, 482/482 reads
+#   unreadable. The default now (a) only opens files touched within the
+#   freshness horizon (an active limit is re-logged continuously, so its file
+#   is always fresh) and (b) reads only the last CLAUDE_QUOTA_TAIL_BYTES of each.
+#   Real file mtimes decide the horizon, so these cases use `touch -t`; the
+#   event timestamps stay pinned to NOW as above.
+# ---------------------------------------------------------------------------
+FIX2="$(mktemp -d /tmp/quota-selftest-scan.XXXXXX)"
+trap 'rm -rf "$FIX" "$FIX2"' EXIT
+mkdir -p "$FIX2/p"
+OLD_TS=$(date -v-3H +%Y%m%d%H%M)          # real mtime 3 h ago: outside the default horizon
+run2() { # extra-env... -- args : like run(), but WITHOUT CLAUDE_QUOTA_SCAN_ALL
+  OUT=$(env CLAUDE_PROJECTS_DIR="$FIX2" CLAUDE_QUOTA_NOW="$NOW" CLAUDE_QUOTA_TZ="$TZ_RESET" "$@" 2>/dev/null)
+  RC=$?
+}
+burst_events() { # file : two session-limit events inside the 300 s burst window
+  exhaust_line -240 "You've hit your session limit · resets 1:00pm (America/Sao_Paulo)" >> "$1"
+  exhaust_line -60  "You've hit your session limit · resets 1:00pm (America/Sao_Paulo)" >> "$1"
+}
+
+# 10a: burst in a RECENT file, default scan → LIMITED (the live path still works).
+: > "$FIX2/p/recent.jsonl"; burst_events "$FIX2/p/recent.jsonl"
+run2 bash "$SUT" --quiet
+if [ "$RC" = "2" ]; then ok "default scan: burst in a recent file → LIMITED (exit 2) (ga-u8mwppv)"
+else bad "default scan must still find a recent burst" "rc=$RC (want 2)"; fi
+
+# 10b: the same burst in a file untouched for 3 h → outside the horizon, NOT read.
+rm -f "$FIX2/p/recent.jsonl"
+: > "$FIX2/p/old.jsonl"; burst_events "$FIX2/p/old.jsonl"; touch -t "$OLD_TS" "$FIX2/p/old.jsonl"
+run2 bash "$SUT" --quiet
+if [ "$RC" = "0" ]; then ok "default scan: file untouched for 3 h is not opened (exit 0) (ga-u8mwppv)"
+else bad "default scan must skip files older than the freshness horizon" "rc=$RC (want 0; it read the 3 h old file)"; fi
+# 10b2: CLAUDE_QUOTA_SCAN_MINUTES widens the horizon on demand.
+run2 CLAUDE_QUOTA_SCAN_MINUTES=360 bash "$SUT" --quiet
+if [ "$RC" = "2" ]; then ok "CLAUDE_QUOTA_SCAN_MINUTES=360 → the 3 h old file is read again (exit 2) (ga-u8mwppv)"
+else bad "CLAUDE_QUOTA_SCAN_MINUTES must widen the horizon" "rc=$RC (want 2)"; fi
+# 10b3: a disabled freshness guard has no horizon to lean on → legacy 360 min.
+run2 CLAUDE_QUOTA_FRESHNESS_SECS=0 bash "$SUT" --quiet
+if [ "$RC" = "2" ]; then ok "FRESHNESS_SECS=0 → horizon falls back to 360 min (exit 2) (ga-u8mwppv)"
+else bad "freshness disabled must keep the 360 min horizon" "rc=$RC (want 2)"; fi
+rm -f "$FIX2/p/old.jsonl"
+
+# 10c: the event sits BEFORE the last TAIL_BYTES of a recent file → not read;
+#      TAIL_BYTES=0 reads the whole file and finds it.
+: > "$FIX2/p/big.jsonl"; burst_events "$FIX2/p/big.jsonl"
+for i in $(seq 1 120); do usage_line -30 1 1 1 1 >> "$FIX2/p/big.jsonl"; done   # ~19 KB of later lines
+run2 CLAUDE_QUOTA_TAIL_BYTES=4096 bash "$SUT" --quiet
+if [ "$RC" = "0" ]; then ok "TAIL_BYTES=4096: event before the tail is not read (exit 0) (ga-u8mwppv)"
+else bad "tail cap must bound the bytes read per file" "rc=$RC (want 0; it read the whole file)"; fi
+run2 CLAUDE_QUOTA_TAIL_BYTES=0 bash "$SUT" --quiet
+if [ "$RC" = "2" ]; then ok "TAIL_BYTES=0 → whole file read, event found (exit 2) (ga-u8mwppv)"
+else bad "TAIL_BYTES=0 must read the whole file" "rc=$RC (want 2)"; fi
+rm -f "$FIX2/p/big.jsonl"
+
+# 10d: the tail cut lands INSIDE a line that mentions "hit your" and
+#      isApiErrorMessage → that fragment is not JSON; it must be skipped, not
+#      abort the parse of the real events after it. 2000 x's on each side keeps
+#      "hit your" in the part that survives a 4096-byte cut.
+X2000=$(printf 'x%.0s' $(seq 1 2000))
+printf '{"type":"user","note":"%s isApiErrorMessage hit your session limit %s"}\n' "$X2000" "$X2000" > "$FIX2/p/cut.jsonl"
+burst_events "$FIX2/p/cut.jsonl"
+run2 CLAUDE_QUOTA_TAIL_BYTES=4096 bash "$SUT" --quiet
+if [ "$RC" = "2" ]; then ok "tail cut mid-line (fragment mentions 'hit your') → fragment skipped, events after it still found (exit 2) (ga-u8mwppv)"
+else bad "a cut fragment must not break the scan" "rc=$RC (want 2)"; fi
+rm -f "$FIX2/p/cut.jsonl"
+
+# 10f: two files, the FIRST ends WITHOUT a trailing newline (a session killed
+#      mid-write) and holds the burst's last event → tail's "==> file <==" header
+#      must keep that line apart from the next file's first line, so it is found.
+: > "$FIX2/p/a-unterminated.jsonl"
+exhaust_line -240 "You've hit your session limit · resets 1:00pm (America/Sao_Paulo)" >> "$FIX2/p/a-unterminated.jsonl"
+printf '%s' "$(exhaust_line -60 "You've hit your session limit · resets 1:00pm (America/Sao_Paulo)")" >> "$FIX2/p/a-unterminated.jsonl"   # $(...) drops the trailing newline
+usage_line -30 1 1 1 1 > "$FIX2/p/b-next.jsonl"
+run2 bash "$SUT" --quiet
+if [ "$RC" = "2" ]; then ok "file without trailing newline does not swallow the next file's first line (exit 2) (ga-u8mwppv)"
+else bad "unterminated last line must not glue to the next file" "rc=$RC (want 2)"; fi
+rm -f "$FIX2/p/a-unterminated.jsonl" "$FIX2/p/b-next.jsonl"
+
+# 10e: no file in the horizon at all → clean answer (exit 0), not an error.
+run2 bash "$SUT" --json
+if [ "$RC" = "0" ] && [ "$(printf '%s' "$OUT" | jq -r '.limited' 2>/dev/null)" = "false" ]; then
+  ok "empty projects dir → not limited, valid JSON (exit 0) (ga-u8mwppv)"
+else bad "empty projects dir" "rc=$RC out=$OUT"; fi
+
 echo
 echo "RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
