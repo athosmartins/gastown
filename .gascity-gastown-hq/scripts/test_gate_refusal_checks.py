@@ -259,6 +259,17 @@ class Registry(T):
         st, rows, problems = P.read_registry(self.reg)
         self.assertEqual((st, problems, rows["outra"]["status"], rows["outra"]["bead"]), ("ok", [], "desligada", "ga-yses2vw"))
 
+    def test_the_versioned_registry_decides_comment_lies_without_a_check_so_the_refusals_that_opened_ga_38utcnm_open_nothing(self):
+        # ga-38utcnm: comment-lies was measured (18 refusals in 17 beads, read one by one: 15 are semantic, the comment is false only given what the code does elsewhere or when it runs; 14 of the 18 carry another class in the same verdict (10 of them error-vs-empty or test-misses-bug, which already have a check) and in 5 the reviewer ties the comment to another blocking issue's defect; the 3 hints in the diff are 3 different signatures, 1 bead each, below the A/B ratchet floor; the only generic rule, an absolute word in a new comment, fires on at least 42% of the WA commits and 62% of the hq commits merged in the same 14 days) and the registry decides it; without its row these 6 refusals open a bead again
+        # vazio → o registro real sem a linha da classe: o ciclo abre a bead e o teste cai; falhou/ilegível → copyfile levanta e o teste cai
+        shutil.copyfile(os.path.join(HERE, "gate-refusal-checks.registry.tsv"), self.reg)
+        self.refuse("comment-lies", 6)
+        rc, j = self.js("--apply")
+        self.assertEqual((rc, self.verds(j)["comment-lies"], self.bd.created), (0, "coberta", []))
+        # vazio → sem a linha da classe: KeyError e o teste cai; falhou/ilegível → state != "ok" e rows vazio: o mesmo. A linha tem de ser `desligada`: `ativa` afirmaria uma checagem que não existe e `em-teste` sem caminho de script faria a catraca sair 2 (fora-do-contrato) todo dia
+        st, rows, problems = P.read_registry(self.reg)
+        self.assertEqual((st, problems, rows["comment-lies"]["status"], rows["comment-lies"]["bead"]), ("ok", [], "desligada", "ga-38utcnm"))
+
 
 class MeterInput(T):
     def test_unusable_meter_json_is_nao_sei_and_nothing_is_asked(self):
