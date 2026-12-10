@@ -9,13 +9,17 @@ CASOS  brew: atualiza · volta atrás (e retém a versão ruim na noite seguinte
   alarme (fatia 2): rolled_back/update_failed = bead P1, rollback_failed = P0 + notify P4, máquina incompleta = bead `_machine` · UMA bead por rótulo (já há → comenta) · `bd list` que falha NÃO cria e a bead fica pendente para a noite seguinte · `create` sem id não conta · pendente torto no state.json é descartado e os holds são gravados antes do `bd` · notify que falha diz no stderr · rodada cega faz notify P4 (o --dry-run não)
   janela e prazo: fora de 00-06h · depois das 04:30 · --force-window · --dry-run não muda nada · disco baixo · lock · manifest com NEVER (dolt, bd, tmux..., inclusive com prefixo de tap) recusado · manifest sem lista `brew` / ilegível / NU_NOW ou NU_LAST_START tortos = rodada cega · estado ilegível guardado
 claude (fatia 3): atualiza com chamada real e a chave nunca vaza (log, estado, bead, notify, argv) · fumaça ruim volta o symlink e mascara a chave no erro · sem chave = kept_unknown (não ok, não volta atrás) · cota da conta = kept_unknown, sem bead · nada mais novo = current · chave pelo provider de verdade · item `claude` torto no manifest = rodada cega
-  gate da fatia 3: erro de API/rede/chave (503, «Connection error», 401) = kept_unknown, nunca volta atrás nem P0, com a versão igual ou mudada · só prova de defeito do binário é `fail` (sinal de falha, saiu 0 com lixo; SIGKILL e prazo não) · versão igual com a fumaça falhando = kept_unknown · a versão retida volta na hora (`held`), sem chamada de modelo nem bead, e uma versão diferente sai da retenção · symlink quebrado = error, não «ausente» · «mesma versão» só com 2+ máquinas
+  gate da fatia 3: erro de API/rede/chave (503, «Connection error», 401) = kept_unknown, nunca volta atrás nem P0, com a versão igual ou mudada · só prova de defeito do binário é `fail` (sinal de falha, saiu 0 com lixo; SIGKILL e prazo não) · versão igual com a fumaça falhando = kept_unknown · a versão retida volta na hora (`held`), sem chamada de modelo NELA e sem bead, e uma versão diferente sai da retenção · symlink quebrado = error, não «ausente» · «mesma versão» só com 2+ máquinas
+  gate 2 da fatia 3: a chave cortada ao meio pela janela do tail() continua mascarada (chave de 108 caracteres, todo corte varrido, nenhum trecho de 12+ caracteres em nada que o job grava) · `fail` só com ENOENT/EACCES/ENOEXEC no spawn ou sinal de falha (EAGAIN/ENOMEM, SIGKILL no --version e UMA amostra sem texto são `unknown`) · chave que o provider aceita e o worker recusaria aparece na linha da manhã · config de host torta é dita, não «nenhum host segue o pool»
 MUTANTES  `--mutants` aplica trocas no nightly-update.py (cópia) e exige que o teste escolhido REPROVE com cada uma: um teste que só passa não prova nada.
 Como roda: `python3 -I scripts/test_nightly_update.py [Classe.teste ...]` (NU_SCRIPT troca o alvo) · `... --mutants`.
 """
 from __future__ import annotations
 
+import base64
+import errno
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -27,7 +31,8 @@ import unittest
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 SCRIPT = os.environ.get("NU_SCRIPT") or os.path.join(HERE, "nightly-update.py")
-KEY = "sk-ant-oat01-TESTKEYSECRET0123456789abcdef"
+# o tamanho de uma sk-ant-oat01 de verdade (108 caracteres; o corpo é base64 de sha256, sem trecho repetido): com uma chave curta a janela do tail() a engolia inteira e o corte no meio nunca acontecia
+KEY = "sk-ant-oat01-" + base64.urlsafe_b64encode(b"".join(hashlib.sha256(b"nu-key-%d" % i).digest() for i in range(3))).decode().rstrip("=")[:95]
 NIGHT = "2026-12-09 01:30"
 
 BREW = r'''#!/bin/sh
@@ -92,15 +97,16 @@ case "$1" in
     sed "s/^V=.*/V=$L/" "$0" > "$VD/$L"; chmod +x "$VD/$L"; ln -sfn "$VD/$L" "$BIN"; echo updated;;
   install) [ -e "$ST/claude_install_fail" ] && exit 1; [ -e "$VD/$2" ] || { sed "s/^V=.*/V=$2/" "$0" > "$VD/$2"; chmod +x "$VD/$2"; }; ln -sfn "$VD/$2" "$BIN";;
   -p)
+    echo "$*" >> "$ST/claude_argv"  # o argv da chamada real: all_text() o varre, então «a chave nunca vai por argv» é provado, não só dito
     [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] && { echo '{"is_error":true,"result":"not logged in"}'; exit 1; }
     echo "$CLAUDE_CODE_OAUTH_TOKEN" | cut -c1-7 > "$ST/token_prefix_seen"; echo "$V" >> "$ST/p_calls"
-    [ -e "$ST/claude_quota" ] && { echo '{"is_error":true,"result":"Claude usage limit reached"}'; exit 1; }
+    [ -e "$ST/claude_quota" ] && { echo "{\"is_error\":true,\"result\":\"Claude usage limit reached for token=$CLAUDE_CODE_OAUTH_TOKEN; it resets at 5pm, so wait and try again later\"}"; exit 1; }  # a chave ecoada NO MEIO do texto da cota, com 40+ caracteres depois
     case "$(cat "$ST/claude_api" 2>/dev/null)" in  # a API/rede/chave com problema: NÃO é defeito da versão, seja qual for a versão
       503) echo '{"is_error":true,"result":"API Error: 503 upstream unavailable"}'; exit 1;;
       conn) echo "Connection error." >&2; exit 1;;
       auth) echo '{"is_error":true,"result":"Invalid API key - Please run /login"}'; exit 1;;
     esac
-    [ "$V" = "$(cat "$ST/claude_bad" 2>/dev/null)" ] && { echo "boom token=$CLAUDE_CODE_OAUTH_TOKEN" >&2; echo "garbled output, not json"; exit 0; }  # versão ruim de verdade: sai 0 e devolve lixo
+    [ "$V" = "$(cat "$ST/claude_bad" 2>/dev/null)" ] && { echo "boom token=$CLAUDE_CODE_OAUTH_TOKEN while talking to the api, retrying later, please wait and then try again" >&2; echo "garbled output, not json"; exit 0; }  # versão ruim de verdade: sai 0 e devolve lixo; a chave ecoada NO MEIO do erro, com 60+ caracteres depois dela
     echo '{"type":"result","is_error":false,"result":"OK","duration_ms":429}';;
 esac
 '''
@@ -114,6 +120,12 @@ def put(path: str, text: str, mode: int = 0o755) -> None:
     with open(path, "w") as f:
         f.write(text)
     os.chmod(path, mode)
+
+
+def key_fragments(text: str, k: int = 12) -> list:
+    """os trechos de k caracteres do CORPO da chave que aparecem em `text`. Procurar só o prefixo ou um marcador deixa passar a chave cortada ao meio: sem o sk-ant- o que sobra já não casa com a máscara."""
+    body = KEY[len("sk-ant-oat01-"):]
+    return [body[i:i + k] for i in range(len(body) - k + 1) if body[i:i + k] in text]
 
 
 def load_module() -> dict:
@@ -185,6 +197,17 @@ class Base(unittest.TestCase):
                     except OSError:
                         pass
         return "\n".join(chunks)
+
+    def assertNoKey(self, text: str, where: str = "") -> None:
+        found = key_fragments(text)
+        self.assertEqual(found[:2], [], f"{len(found)} trecho(s) de 12 caracteres da chave vazaram {where}")
+
+    def pool_provider(self, host: dict = None) -> dict:
+        """a config do provider de verdade (gc-session-ssh) com a conta do pool: o `extra` do run_nu que o faz achar a chave. `host` troca a entrada do host."""
+        put(os.path.join(self.T, "acct.json"), json.dumps({"current": "pool@example.com"}), 0o644)
+        ent = host or {"ssh": "hetznert", "cap": 1, "remote_root": "/x/bundle", "remote_home": "/x", "claude_account": {"current_file": os.path.join(self.T, "acct.json"), "secret": os.path.join(self.bin, "secret")}}
+        put(os.path.join(self.T, "ssh.json"), json.dumps({"hosts": {"hetzner": ent}}), 0o644)
+        return {"NU_KEY_CMD": "", "GC_SSH_CONFIG": os.path.join(self.T, "ssh.json")}
 
     def run_nu(self, *args: str, now: str = NIGHT, key: bool = True, extra: dict = None, input_: bytes = None) -> subprocess.CompletedProcess:
         env = {"PATH": self.bin + ":/usr/bin:/bin", "HOME": os.path.join(self.st(), "h"), "ST": self.st(), "ST_ROOT": self.root, "NU_OUT": self.out,
@@ -487,7 +510,8 @@ class ClaudeCases(Base):
         self.assertEqual(self.status("claude"), "updated", r.stdout + r.stderr)
         self.assertEqual(self.linked_claude(), "2.1.341")
         self.assertEqual(self.read("token_prefix_seen"), "sk-ant-", "a chamada real tem que levar a chave")
-        self.assertNotIn("TESTKEYSECRET", self.all_text() + r.stdout + r.stderr)
+        self.assertIn("--output-format json", self.read("claude_argv"), "o argv da chamada real tem que estar no que all_text() varre")
+        self.assertNoKey(self.all_text() + r.stdout + r.stderr, "no caminho feliz (log, estado, bead, notify e argv da chamada)")
         line = open(os.path.join(self.out, "morning-line.txt")).read()
         self.assertIn("claude mini64 2.1.341", line)
         self.assertNotIn("mesma versão", line, "uma máquina só não prova «mesma versão» (vale vazio)")
@@ -498,7 +522,7 @@ class ClaudeCases(Base):
         self.assertEqual(self.status("claude"), "rolled_back", r.stdout + r.stderr)
         self.assertEqual(self.linked_claude(), "2.1.340")
         self.assertIn("nightly-update:mini64:claude", self.log("bd.log"))
-        self.assertNotIn("TESTKEYSECRET", self.all_text() + r.stdout + r.stderr, "o stub imprime a chave no erro: o job tem que mascarar")
+        self.assertNoKey(self.all_text() + r.stdout + r.stderr, "em log, estado, bead, notify ou saída: o stub imprime a chave NO MEIO do erro, com 60+ caracteres depois, e a janela do tail() a corta ao meio")
         self.assertIn("sk-ant-***", self.rows()["claude"]["detail"])
         self.assertEqual(self.state()["holds"], {"mini64:claude": "2.1.341"})
 
@@ -512,10 +536,11 @@ class ClaudeCases(Base):
     def test_quota_is_unknown_not_a_failure(self):
         self.claude("2.1.340", latest="2.1.341")
         self.flag("claude_quota")
-        self.run_nu()
+        r = self.run_nu()
         self.assertEqual(self.status("claude"), "kept_unknown")
         self.assertIn("cota", self.rows()["claude"]["detail"], "a linha tem que dizer que é a conta, não a versão")
         self.assertNotIn("create", self.log("bd.log"))
+        self.assertNoKey(self.all_text() + r.stdout + r.stderr, "no texto da cota (o stub ecoa a chave nele)")
 
     def test_api_trouble_after_the_update_is_not_a_bad_version(self):
         """API 5xx, «Connection error», 401: o claude não sabe nada sobre a versão. Nunca volta atrás, nunca bead, nunca notify P4 (era rollback_failed + P0 com a versão igual)."""
@@ -539,7 +564,7 @@ class ClaudeCases(Base):
         self.assertNotIn("create", self.log("bd.log"))
         self.assertNotIn("-p 4", self.log("notify.log"))
 
-    def test_held_version_is_rolled_back_at_once_without_a_model_call_or_a_bead(self):
+    def test_held_version_is_rolled_back_at_once_with_no_model_call_on_it_and_no_bead(self):
         self.claude("2.1.340", latest="2.1.341", bad="2.1.341")
         self.run_nu()
         self.assertEqual(self.status("claude"), "rolled_back")
@@ -548,7 +573,7 @@ class ClaudeCases(Base):
         self.run_nu()  # a noite seguinte: o `claude update` traz de novo a versão que já reprovou
         self.assertEqual(self.status("claude"), "held", self.rows()["claude"]["detail"])
         self.assertEqual(self.linked_claude(), "2.1.340", "a retida não pode ficar ligada")
-        self.assertEqual(self.read("p_calls").count("2.1.341"), calls, "versão retida não ganha outra chamada de modelo")
+        self.assertEqual(self.read("p_calls").count("2.1.341"), calls, "a versão retida não ganha chamada de modelo (a fumaça de antes e a da volta ainda chamam, na versão de antes)")
         self.assertEqual(self.log("bd.log").count(" create "), beads, "a retida não abre outra bead")
         self.assertEqual(self.log("notify.log"), notes)
         self.assertEqual(self.state()["holds"], {"mini64:claude": "2.1.341"})
@@ -573,8 +598,17 @@ class ClaudeCases(Base):
         R = ns["R"]
         tool = ns["ClaudeTool"]({"manifest": {"claude": {"bin": "/x/claude", "versions": "/x/v"}}, "key": KEY})
 
-        def smoke(rc, out="", err="", why=""):
-            ns["sh"] = lambda argv, **kw: R(0, "2.1.340 (Claude Code)") if "--version" in argv else R(rc, out, err, why)
+        def spawn(eno):  # um spawn que falhou com esse errno
+            r = R(None, "", "OSError: x", "oserror")
+            r.eno = eno
+            return r
+
+        def smoke(rc, out="", err="", why="", call=None):  # a `--version` passa; a chamada de modelo dá R(rc, out, err, why), ou `call`
+            ns["sh"] = lambda argv, **kw: R(0, "2.1.340 (Claude Code)") if "--version" in argv else (call or R(rc, out, err, why))
+            return tool.smoke()[0]
+
+        def version(r):  # a `claude --version` dá `r`; a chamada de modelo, se chegar lá, é um sucesso
+            ns["sh"] = lambda argv, **kw: r if "--version" in argv else R(0, ok)
             return tool.smoke()[0]
         ok = '{"is_error":false,"result":"OK","duration_ms":429}'
         self.assertEqual(smoke(0, ok), "ok", "429 num campo numérico não é cota")
@@ -582,15 +616,59 @@ class ClaudeCases(Base):
         self.assertEqual(smoke(-6), "fail", "morreu por SIGABRT: defeito do binário")
         self.assertEqual(smoke(-9), "unknown", "SIGKILL pode ser o sistema sem memória: não prova nada")
         self.assertEqual(smoke(0, "lixo"), "fail", "saiu 0 mas a saída não é o que o claude devolve")
-        self.assertEqual(smoke(0, '{"is_error":false,"result":""}'), "fail", "a API respondeu e o claude não entregou texto")
+        self.assertEqual(smoke(0, '{"is_error":false,"result":""}'), "unknown", "UMA amostra sem texto (recusa, completion vazia do haiku) não prova defeito do binário: voltar atrás e reter uma versão boa custa mais que esperar a noite")
         self.assertEqual(smoke(1, '{"is_error":true,"result":"API Error: 503"}'), "unknown")
         self.assertEqual(smoke(0, '{"is_error":true,"result":"Invalid API key"}'), "unknown")
         self.assertEqual(smoke(1, "", "Connection error."), "unknown")
         self.assertEqual(smoke(1, "lixo sem json"), "unknown", "rc≠0 sem JSON: pode ser rede, chave ou proxy; não é prova da versão")
-        self.assertEqual(smoke(None, "", "x", "oserror"), "fail")
+        for eno in (errno.ENOENT, errno.EACCES, errno.ENOEXEC):
+            self.assertEqual(smoke(0, call=spawn(eno)), "fail", f"o spawn falhou com errno {eno}: o binário não está lá, não executa ou não tem formato")
+        for eno in (errno.EAGAIN, errno.ENOMEM, errno.EMFILE, 0):
+            self.assertEqual(smoke(0, call=spawn(eno)), "unknown", f"errno {eno}: falta de processo, memória ou descritor (o mini a load 56-64) é a máquina, não o binário")
+        self.assertEqual(version(R(-9)), "unknown", "SIGKILL no `--version` também pode ser o sistema: a chamada de modelo já tratava assim")
+        self.assertEqual(version(R(-11)), "fail", "morreu por SIGSEGV no `--version`: defeito do binário")
+        self.assertEqual(version(R(1, "", "boom")), "fail", "rc≠0 num comando que só imprime a versão")
+        self.assertEqual(version(R(0, "sem numero de versao")), "fail")
+        self.assertEqual(version(spawn(errno.ENOENT)), "fail", "o update deixou o symlink apontando para o nada")
+        self.assertEqual(version(spawn(errno.EAGAIN)), "unknown", "fork sem processo livre no `--version`: a máquina, não o binário")
         self.assertEqual(smoke(None, "", "", "timeout"), "unknown")
         ns["sh"] = lambda argv, **kw: R(None, "", "", "timeout")  # `claude --version` que estoura o prazo (máquina a load 100): não é «binário quebrado»
         self.assertEqual(tool.smoke()[0], "unknown")
+
+    def test_the_key_is_masked_before_any_cut_so_a_cut_in_the_middle_cannot_leak_it(self):
+        ns = load_module()
+        self.assertIsNone(ns["QUOTA_RE"].search(KEY), "a chave de teste não pode parecer cota")
+        for fn in ("tail", "one"):
+            self.assertIn("sk-ant-***", ns[fn](f"token={KEY} ok", 120), f"{fn}: a chave inteira dentro da janela vira a máscara, não some")
+        leaks = []
+        for fn in ("tail", "one"):
+            for n in (60, 100, 120, 160, 300, 600):
+                for before in ("", "boom token=", "x" * 150):
+                    for after in list(range(260)) + list(range(260, 760, 11)):  # todo alinhamento do corte contra a chave: antes dela, no meio, depois, fora da janela
+                        if key_fragments(ns[fn](before + KEY + " " + "y" * after, n)):
+                            leaks.append((fn, n, len(before), after))
+        self.assertEqual(leaks[:5], [], f"{len(leaks)} corte(s) deixaram trecho da chave: cortada ao meio ela perde o sk-ant- e não casa mais com a máscara; mascare o texto INTEIRO e só então corte")
+
+    def test_no_failure_text_of_the_model_call_carries_the_key(self):
+        """os 4 pontos do smoke() que citam o texto do processo que segura a chave (sinal de falha, saiu 0 sem JSON, cota, erro de modelo), com a chave NO MEIO do texto e 60+ caracteres depois dela."""
+        ns = load_module()
+        R = ns["R"]
+        tool = ns["ClaudeTool"]({"manifest": {"claude": {"bin": "/x/claude", "versions": "/x/v"}}, "key": KEY})
+        echo = f"boom token={KEY} while talking to the api, retrying later, please wait and then try again"
+        quota = json.dumps({"is_error": True, "result": f"Claude usage limit reached for token={KEY}; it resets at 5pm, so wait and try again later"})
+        for name, res in {"sinal de falha": R(-11, "", echo), "saiu 0 sem JSON": R(0, "garbled output, not json", echo), "cota": R(1, quota), "erro de modelo": R(1, "", echo)}.items():
+            ns["sh"] = lambda argv, res=res, **kw: R(0, "2.1.340 (Claude Code)") if "--version" in argv else res
+            state, why = tool.smoke()
+            self.assertEqual(key_fragments(why), [], f"{name} ({state}): {why}")
+            self.assertIn("sk-ant-***", why, f"{name}: a máscara tem que aparecer onde a chave estava")
+
+    def test_sh_says_why_a_spawn_failed_by_errno(self):
+        ns = load_module()
+        plain, junk = os.path.join(self.T, "plain"), os.path.join(self.T, "junk")
+        put(plain, "isto nao executa\n", 0o644)  # sem permissão de execução
+        put(junk, "\x00\x01\x02 sem shebang e sem formato\n", 0o755)  # executável, mas nem script nem binário
+        got = {k: ns["sh"]([p]).eno for k, p in (("ENOENT", os.path.join(self.T, "nao-existe")), ("EACCES", plain), ("ENOEXEC", junk))}
+        self.assertEqual(got, {"ENOENT": errno.ENOENT, "EACCES": errno.EACCES, "ENOEXEC": errno.ENOEXEC})
 
     def test_dangling_symlink_is_error_not_absent(self):
         self.claude("2.1.340", latest="2.1.341")
@@ -621,11 +699,25 @@ class ClaudeCases(Base):
 
     def test_key_from_the_real_provider(self):
         self.claude("2.1.340", latest="2.1.341")
-        put(os.path.join(self.T, "acct.json"), json.dumps({"current": "pool@example.com"}), 0o644)
-        put(os.path.join(self.T, "ssh.json"), json.dumps({"hosts": {"hetzner": {"ssh": "hetznert", "cap": 1, "remote_root": "/x/bundle", "remote_home": "/x", "claude_account": {"current_file": os.path.join(self.T, "acct.json"), "secret": os.path.join(self.bin, "secret")}}}}), 0o644)
-        r = self.run_nu(extra={"NU_KEY_CMD": "", "GC_SSH_CONFIG": os.path.join(self.T, "ssh.json")})
+        r = self.run_nu(extra=self.pool_provider())
         self.assertEqual(self.status("claude"), "updated", r.stdout + r.stderr)
         self.assertEqual(self.read("token_prefix_seen"), "sk-ant-")
+
+    def test_a_provider_key_the_worker_would_drop_is_said_in_the_morning_line(self):
+        self.claude("2.1.340", latest="2.1.341")
+        put(os.path.join(self.bin, "secret"), '#!/bin/sh\necho "sk-ant-oat01-abc.def=ghi0123456789"\n')  # o provider aceita (ASCII imprimível); o worker e a máscara só cobrem [A-Za-z0-9_-]
+        r = self.run_nu(extra=self.pool_provider())
+        self.assertEqual(self.status("claude"), "kept_unknown", r.stdout + r.stderr)
+        self.assertEqual(self.read("token_prefix_seen"), "", "nenhuma chamada real com uma chave que a máscara não cobre inteira")
+        self.assertIn("sem chamada real", open(os.path.join(self.out, "morning-line.txt")).read(), "o orquestrador e o worker têm que concordar no que é uma chave: senão a linha da manhã cala")
+
+    def test_a_malformed_host_config_is_said_not_hidden_as_no_pool_host(self):
+        self.claude("2.1.340", latest="2.1.341")
+        r = self.run_nu(extra=self.pool_provider({"ssh": "hetznert", "remote_root": "/x/bundle", "remote_home": "/x", "claude_account": {"current_file": "x", "secret": "x"}}))  # sem `cap`: o provider recusa o host inteiro
+        self.assertEqual(self.status("claude"), "kept_unknown", r.stdout + r.stderr)
+        line = open(os.path.join(self.out, "morning-line.txt")).read()
+        self.assertIn("'cap'", line, "a causa (config do host torta) tem que aparecer na linha da manhã")
+        self.assertNotIn("nenhum host da config segue o pool", line, "host que não deu para ler não é «nenhum host segue o pool»")
 
     def test_no_claude_in_the_manifest_never_touches_the_vault(self):
         self.brew("gh", "2.100", "2.106")
@@ -842,7 +934,7 @@ MUTANTS = [  # (nome, trecho exato do nightly-update.py, troca, teste que TEM qu
     ("M5 NEVER aceita dolt", 'base in NEVER', "False", "ManifestCases.test_never_list_is_refused"),
     ("M6 janela ignorada no orquestrador", "if not a.force_window and not (WINDOW[0] <= now.hour < WINDOW[1]):", "if False:", "WindowCases.test_outside_window_does_nothing"),
     ("M7 janela ignorada no worker", 'if not cfg.get("force_window") and not (WINDOW[0] * 60 <= mins < WINDOW[1] * 60):', "if False:", "WindowCases.test_worker_refuses_outside_window_even_if_called_directly"),
-    ("M9 máscara da chave removida", 'return KEY_RE.sub("sk-ant-***", " ".join(str(s).split()))[:n]', 'return " ".join(str(s).split())[:n]', "ClaudeCases.test_rollback_relinks_and_key_is_masked_in_failure_text"),
+    ("M9 máscara da chave removida", 'return KEY_RE.sub("sk-ant-***", " ".join(str(s).split()))', 'return " ".join(str(s).split())', "ClaudeCases.test_rollback_relinks_and_key_is_masked_in_failure_text"),
     ("M10 worker sem linha final conta como ok", "if not ended:", "if False:", "BrewCases.test_worker_that_dies_midway_is_incomplete"),
     ("M11 índice ilegível vira «nada a atualizar»", 'ctx["brew_outdated"] = {x["name"]: x for x in json.loads(o.out)["formulae"]} if o.rc == 0 else None', 'ctx["brew_outdated"] = {}', "BrewCases.test_unreadable_index_is_error_not_current"),
     ("M12 dry-run instala", 'if dry:\n            row["status"] = "would_update"', 'if False:\n            row["status"] = "would_update"', "WindowCases.test_dry_run_changes_nothing"),
@@ -881,12 +973,22 @@ MUTANTS = [  # (nome, trecho exato do nightly-update.py, troca, teste que TEM qu
     # gate ga-3gh8dx7.1.2 tentativa 1: erro de API não é versão ruim; a retenção do claude existe de verdade
     ("M43 erro de API/rede/chave lido como versão ruim", 'return "unknown", f"a chamada de modelo não completou', 'return "fail", f"a chamada de modelo não completou', "ClaudeCases.test_api_trouble_after_the_update_is_not_a_bad_version"),
     ("M44 versão igual com fumaça quebrada volta atrás (rollback_failed + P0)", 'if cand == "?" and after == before:  # claude:', "if False:  # claude:", "ClaudeCases.test_smoke_fail_on_the_same_version_is_not_a_rollback"),
-    ("M45 retenção do claude ignorada depois do update", 'held = cand == "?" and bool(after) and after != before and holds.get(f"{host}:{tool.name}") == after', "held = False", "ClaudeCases.test_held_version_is_rolled_back_at_once_without_a_model_call_or_a_bead"),
+    ("M45 retenção do claude ignorada depois do update", 'held = cand == "?" and bool(after) and after != before and holds.get(f"{host}:{tool.name}") == after', "held = False", "ClaudeCases.test_held_version_is_rolled_back_at_once_with_no_model_call_on_it_and_no_bead"),
     ("M46 qualquer sinal conta como defeito do binário", "if -r.rc in CRASH_SIGNALS:", "if True:", "ClaudeCases.test_smoke_classification_by_evidence_about_the_binary"),
     ("M47 sucesso lido como erro de modelo", 'if r.rc == 0 and not j.get("is_error"):', 'if False and not j.get("is_error"):', "ClaudeCases.test_smoke_classification_by_evidence_about_the_binary"),
     ("M48 symlink quebrado vira «ausente»", "return os.path.lexists(self.bin)", "return os.path.exists(self.bin)", "ClaudeCases.test_dangling_symlink_is_error_not_absent"),
     ("M49 «mesma versão» com uma máquina só", "same = len(cl) >= 2 and len(vers) == 1", "same = len(vers) == 1", "ClaudeCases.test_morning_line_says_same_version_only_with_two_machines"),
-    ("M50 `claude --version` que estoura o prazo vira binário quebrado", 'if r.why == "timeout":\n            return "unknown", "claude --version sem resposta em 60s"', 'if False:\n            return "unknown", "claude --version sem resposta em 60s"', "ClaudeCases.test_smoke_classification_by_evidence_about_the_binary"),
+    ("M50 `claude --version` que estoura o prazo vira binário quebrado", 'if r.why == "timeout":\n            return "unknown", f"{what} sem resposta em {secs}s"', 'if False:\n            return "unknown", f"{what} sem resposta em {secs}s"', "ClaudeCases.test_smoke_classification_by_evidence_about_the_binary"),
+    # gate ga-3gh8dx7.1.2 tentativa 2: a chave cortada ao meio pela janela do tail() continua mascarada; só prova do binário é `fail`
+    ("M51 tail() corta antes de mascarar (a chave cortada ao meio perde o prefixo e passa)", "return mask(s)[-n:]", "return mask(str(s)[-n:])", "ClaudeCases.test_the_key_is_masked_before_any_cut_so_a_cut_in_the_middle_cannot_leak_it"),
+    ("M52 qualquer erro de spawn vira defeito do binário (EAGAIN, ENOMEM)", '("fail" if r.eno in BROKEN_SPAWN else "unknown")', '"fail"', "ClaudeCases.test_smoke_classification_by_evidence_about_the_binary"),
+    ("M53 UMA amostra sem texto vira defeito do binário", '("unknown", "a API respondeu e o claude não devolveu texto', '("fail", "a API respondeu e o claude não devolveu texto', "ClaudeCases.test_smoke_classification_by_evidence_about_the_binary"),
+    ("M54 `claude --version` ignora quem não rodou (SIGKILL e falta de recurso viram fail)", 'died = self._ran(r, "claude --version", 60)\n        if died:', 'died = None\n        if died:', "ClaudeCases.test_smoke_classification_by_evidence_about_the_binary"),
+    ("M55 chave do provider que a máscara não cobre inteira passa como «chave boa»", 'return (k, "") if KEY_RE.fullmatch(k) else ("", "chave do pool fora do formato', 'return (k, "") if True else ("", "chave do pool fora do formato', "ClaudeCases.test_a_provider_key_the_worker_would_drop_is_said_in_the_morning_line"),
+    ("M56 config de host torta some atrás de «nenhum host segue o pool»", 'bad.append(f"{h}: {one(e, 100)}")', "pass", "ClaudeCases.test_a_malformed_host_config_is_said_not_hidden_as_no_pool_host"),
+    ("M57 errno do spawn perdido no sh()", '"oserror", e.errno or 0)', '"oserror", 0)', "ClaudeCases.test_sh_says_why_a_spawn_failed_by_errno"),
+    ("M58 texto da cota cortado sem mascarar", '"cota/limite da conta (não é da versão): " + tail(why, 100)', '"cota/limite da conta (não é da versão): " + str(why)[-100:]', "ClaudeCases.test_no_failure_text_of_the_model_call_carries_the_key"),
+    ("M59 texto do sinal de falha cortado sem mascarar", 'morreu pelo sinal {-r.rc}: {tail(r.text, 120)}', 'morreu pelo sinal {-r.rc}: {r.text[-120:]}', "ClaudeCases.test_no_failure_text_of_the_model_call_carries_the_key"),
     ("M28 fumaça sem resposta depois do upgrade vira updated", 'return ("kept_unknown", "comando 0 e fumaça depois sem resposta") if ok else ("rollback", "")', 'return ("updated", "") if ok else ("rollback", "")', "BrewCases.test_smoke_with_no_answer_after_upgrade_is_kept_unknown"),
 ]
 
@@ -895,21 +997,29 @@ def run_mutants() -> int:
     from concurrent.futures import ThreadPoolExecutor
     src = open(SCRIPT).read()
 
-    def one(m: tuple) -> tuple:
-        name, old, new, test = m
-        if src.count(old) < 1:
-            return name, "INAPLICÁVEL (trecho não encontrado: ajuste o mutante)"
+    def passes(test: str, text: str) -> bool:
+        """roda só `test` contra `text` como nightly-update.py numa pasta temporária (com o provider da chave ao lado, onde o script o procura): True = o teste passou."""
         d = tempfile.mkdtemp(prefix="nu-mut-")
         try:
             p = os.path.join(d, "nightly-update.py")
             with open(p, "w") as f:
-                f.write(src.replace(old, new, 1))
-            r = subprocess.run([sys.executable, "-I", os.path.realpath(__file__), test], env=dict(os.environ, NU_SCRIPT=p), capture_output=True, text=True, timeout=600)
-            return name, "MORTO" if r.returncode != 0 else "SOBREVIVEU"
+                f.write(text)
+            os.symlink(os.path.join(HERE, "gc-session-ssh"), os.path.join(d, "gc-session-ssh"))
+            return subprocess.run([sys.executable, "-I", os.path.realpath(__file__), test], env=dict(os.environ, NU_SCRIPT=p), capture_output=True, text=True, timeout=600).returncode == 0
         finally:
             shutil.rmtree(d, True)
 
+    def one(m: tuple) -> tuple:
+        name, old, new, test = m
+        if src.count(old) < 1:
+            return name, "INAPLICÁVEL (trecho não encontrado: ajuste o mutante)"
+        if not control[test]:
+            return name, "CONTROLE REPROVOU (o teste não passa nem sem o mutante nesta pasta: «morto» seria só o ambiente quebrado)"
+        return name, "SOBREVIVEU" if passes(test, src.replace(old, new, 1)) else "MORTO"
+
     with ThreadPoolExecutor(max_workers=4) as ex:
+        tests = sorted({m[3] for m in MUTANTS})
+        control = dict(zip(tests, ex.map(lambda t: passes(t, src), tests)))  # sem mutante o teste TEM que passar: senão «MORTO» não prova nada (foi assim que o M56 «morria» sem o provider ao lado)
         res = list(ex.map(one, MUTANTS))
     for name, v in res:
         print(f"{name}: {v}", file=sys.stderr)

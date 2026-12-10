@@ -15,10 +15,10 @@ COMO DECIDE  o orquestrador roda um worker (este mesmo arquivo, `--worker`; as f
   novo vai para <Cellar>/.nu-quarantine + `brew link --overwrite` (o `brew link` liga o keg MAIS NOVO, por isso o novo sai do caminho; HOMEBREW_NO_INSTALL_CLEANUP=1 mantém o antigo). A versão reprovada vai para `holds` (state.json): a noite seguinte NÃO a reinstala
   (`held`) até sair uma versão diferente.
   CLAUDE CODE (fatia 3): `claude update` é o comando; a candidata é `?` (só se sabe instalando: versão igual depois com fumaça ok = `current`). Fumaça = `claude --version` + UMA chamada real `claude -p` (haiku) com a chave da conta `current` do pool (gc-session-ssh, ou NU_KEY_CMD),
-  entregue SÓ pela entrada padrão do worker e pela env CLAUDE_CODE_OAUTH_TOKEN da chamada: nunca argv, arquivo, log, bead ou notify (`one()` mascara sk-ant-… em todo texto gravado). Sem chave ou cota/limite da conta (QUOTA_RE) = `unknown` → `kept_unknown`, nunca ok e nunca volta atrás.
+  entregue SÓ pela entrada padrão do worker e pela env CLAUDE_CODE_OAUTH_TOKEN da chamada: nunca argv, arquivo, log, bead ou notify (`mask()` mascara sk-ant-… no texto INTEIRO, antes de qualquer corte, em todo texto gravado; só entra chave que casa KEY_RE inteira, a mesma regra do orquestrador e do worker). Sem chave ou cota/limite da conta (QUOTA_RE) = `unknown` → `kept_unknown`, nunca ok e nunca volta atrás.
   A volta religa o symlink para <versions>/<antes> (troca atômica; sem o arquivo, `claude install <antes>`). A linha da manhã diz a versão do claude por máquina e se são iguais (só com 2 ou mais máquinas).
-  A fumaça é `fail` SÓ com prova de defeito do binário (não roda, morreu por sinal de falha, saiu 0 sem entregar o JSON/texto); erro de API/rede/chave/cota, ou rc≠0 sem prova, é `unknown`. Versão igual depois do update com a fumaça falhando não tem o que desfazer: kept_unknown, sem volta atrás.
-  RETENÇÃO: a candidata só se descobre instalando, então a noite seguinte reinstala a versão retida, vê que a versão depois É a retida e volta atrás na hora (`held`: sem chamada de modelo, sem bead; se a volta falhar, rollback_failed/P0).
+  A fumaça é `fail` SÓ com prova de defeito do binário (não roda: ENOENT/EACCES/ENOEXEC; morreu por sinal de falha; `--version` com rc≠0 ou sem versão; saiu 0 sem o JSON do claude); erro de API/rede/chave/cota, falta de recurso no spawn (EAGAIN, ENOMEM), SIGKILL, rc≠0 sem prova e UMA amostra sem texto são `unknown`. Versão igual depois do update com a fumaça falhando não tem o que desfazer: kept_unknown, sem volta atrás.
+  RETENÇÃO: a candidata só se descobre instalando, então a noite seguinte reinstala a versão retida, vê que a versão depois É a retida e volta atrás na hora (`held`: sem chamada de modelo NELA e sem bead; a fumaça de antes e a da volta ainda chamam o modelo, na versão de antes; se a volta falhar, rollback_failed/P0).
 ESTADOS (por fórmula)  updated · current (já era a mais nova) · held · absent · pinned · would_update (--dry-run) · kept_unknown (ficou, sem prova inteira: fumaça DEPOIS sem resposta, versão depois ilegível, ou o comando saiu com erro mas a versão mudou e a fumaça passa; aparece com «?») · broken_before · update_failed (o comando falhou,
   ou saiu 0 sem a versão mudar, ou a versão depois é ilegível; a ferramenta serve, mas a atualização não está provada: conta como falha) ·
   rolled_back · rollback_failed · deadline (passou das 04:30: não começa item novo, o rebuild do engine é 04:45; a linha da manhã lista quem ficou sem rodar) · error (defeito do job nesse item: nunca vira ok). Por máquina: ok · skipped_disk (< NU_MIN_FREE_GB livres) · outside_window ·
@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import errno
 import fcntl
 import importlib.machinery
 import importlib.util
@@ -57,6 +58,7 @@ LOG = os.path.join(OUT, "nightly-update.jsonl") if os.environ.get("NU_OUT") else
 MARK, KEY_RE, VER_RE = "@@NU@@ ", re.compile(r"sk-ant-[A-Za-z0-9_-]+"), re.compile(r"\d+\.\d+(?:\.\d+)*")
 QUOTA_RE = re.compile(r"usage limit|rate.?limit|quota|credit balance|overloaded|\b429\b|\b529\b", re.I)  # limite da CONTA, não defeito da versão: a fumaça fica `unknown`
 CRASH_SIGNALS = frozenset(int(x) for x in (signal.SIGILL, signal.SIGABRT, signal.SIGBUS, signal.SIGFPE, signal.SIGSEGV))  # o binário morreu por defeito dele; SIGKILL/SIGTERM podem ser o sistema (sem memória, prazo)
+BROKEN_SPAWN = frozenset({errno.ENOENT, errno.EACCES, errno.ENOEXEC})  # o spawn que prova o BINÁRIO: não está lá, não executa, não tem formato; EAGAIN/ENOMEM/EMFILE (o mini a load 56-64) são a máquina
 NEVER = frozenset({"beads", "bd", "dolt", "gascity", "gc", "gastown", "tmux"})  # camada 2 (vigia semanal) e tmux (só com cidade drenada)
 BD, NOTIFY = os.environ.get("NU_BD", "bd"), os.environ.get("NU_NOTIFY", "notify")
 FAIL_STATUS = ("rolled_back", "rollback_failed", "update_failed")  # o que vira bead e o que o resumo conta como falha
@@ -89,19 +91,24 @@ class Unreadable(Exception):
     """não consegui saber (versão, candidata, lista): vira `error`, nunca «atual» nem «ok»."""
 
 
+def mask(s) -> str:
+    """O texto numa linha, com a chave sk-ant-… mascarada. É a ÚNICA máscara e roda no texto INTEIRO, antes de qualquer corte: uma chave cortada ao meio perde o prefixo e o que sobra não casa mais com KEY_RE."""
+    return KEY_RE.sub("sk-ant-***", " ".join(str(s).split()))
+
+
 def one(s, n: int = 400) -> str:
-    return KEY_RE.sub("sk-ant-***", " ".join(str(s).split()))[:n]
+    return mask(s)[:n]
 
 
 def tail(s: str, n: int = 600) -> str:
-    return one(" ".join(str(s).split())[-n:], n)
+    return mask(s)[-n:]
 
 
 class R:
-    """resultado de um comando: rc None = nem rodou ou estourou o prazo (nunca um rc inventado); why = "" | "timeout" | "oserror"."""
+    """resultado de um comando: rc None = nem rodou ou estourou o prazo (nunca um rc inventado); why = "" | "timeout" | "oserror"; eno = o errno do spawn que falhou (0 = não há)."""
 
-    def __init__(self, rc=None, out="", err="", why=""):
-        self.rc, self.out, self.err, self.why = rc, out, err, why
+    def __init__(self, rc=None, out="", err="", why="", eno=0):
+        self.rc, self.out, self.err, self.why, self.eno = rc, out, err, why, eno
 
     @property
     def text(self) -> str:
@@ -146,7 +153,7 @@ def sh(argv: list, timeout: int = 120, data: bytes = None, cwd: str = None, env:
         p = subprocess.Popen(argv, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              cwd=cwd, env=env, start_new_session=True)
     except OSError as e:
-        return R(None, "", f"{e.__class__.__name__}: {one(e, 100)}", "oserror")
+        return R(None, "", f"{e.__class__.__name__}: {one(e, 100)}", "oserror", e.errno or 0)
     try:
         o, e = p.communicate(data, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -261,11 +268,24 @@ class ClaudeTool(Tool):
         r = sh([self.bin, "update"], timeout=900)
         return r.rc == 0, tail(r.text)
 
-    def smoke(self) -> tuple:
-        """ok · fail · unknown. `fail` SÓ com prova de defeito do BINÁRIO (não roda, morreu por sinal de falha, saiu 0 sem entregar o que entrega). Erro de modelo (API 5xx, rede, chave, cota, proxy) não diz nada da versão: unknown, nunca fail."""
-        r = sh([self.bin, "--version"], timeout=60)
+    def _ran(self, r: R, what: str, secs: int):
+        """None = o processo rodou até o fim (quem chamou lê rc e saída). Senão (estado, motivo) de quem NÃO rodou: só ENOENT/EACCES/ENOEXEC no spawn e sinal de falha (CRASH_SIGNALS) provam defeito do BINÁRIO (`fail`); prazo, falta de recurso no spawn (EAGAIN, ENOMEM, EMFILE) e SIGKILL/SIGTERM podem ser a máquina (`unknown`)."""
         if r.why == "timeout":
-            return "unknown", "claude --version sem resposta em 60s"
+            return "unknown", f"{what} sem resposta em {secs}s"
+        if r.why == "oserror":
+            return ("fail" if r.eno in BROKEN_SPAWN else "unknown"), f"{what} não rodou ({tail(r.err, 120)})"
+        if r.rc is not None and r.rc < 0:
+            if -r.rc in CRASH_SIGNALS:
+                return "fail", f"{what} morreu pelo sinal {-r.rc}: {tail(r.text, 120)}"
+            return "unknown", f"{what} foi morto pelo sinal {-r.rc} (pode ser o sistema, não a versão)"
+        return None
+
+    def smoke(self) -> tuple:
+        """ok · fail · unknown. `fail` SÓ com prova de defeito do BINÁRIO: não roda (ENOENT/EACCES/ENOEXEC), morre por sinal de falha, `--version` com rc≠0 ou sem versão, saiu 0 sem o JSON do claude. Todo o resto é `unknown`: prazo, falta de recurso no spawn, SIGKILL/SIGTERM, erro de modelo (API 5xx, rede, chave, cota, proxy) e UMA amostra sem texto (o haiku pode devolver vazio ou recusar) não dizem nada da versão."""
+        r = sh([self.bin, "--version"], timeout=60)
+        died = self._ran(r, "claude --version", 60)
+        if died:
+            return died
         if r.rc != 0 or ver_of(r.out) is None:
             return "fail", f"claude --version: rc {r.rc} {tail(r.text, 120)}"
         key = self.ctx.get("key")
@@ -275,14 +295,9 @@ class ClaudeTool(Tool):
             env = dict(os.environ, CLAUDE_CODE_OAUTH_TOKEN=key)
             r = sh([self.bin, "-p", "Responda apenas: OK", "--model", "haiku", "--output-format", "json", "--no-session-persistence", "--setting-sources", "local"],
                    timeout=150, cwd=d, env=env)
-        if r.why == "timeout":
-            return "unknown", "chamada de modelo sem resposta em 150s"
-        if r.why == "oserror":
-            return "fail", "claude não roda"
-        if r.rc is not None and r.rc < 0:
-            if -r.rc in CRASH_SIGNALS:
-                return "fail", f"claude morreu pelo sinal {-r.rc}: {tail(r.text, 120)}"
-            return "unknown", f"claude foi morto pelo sinal {-r.rc} (pode ser o sistema, não a versão)"
+        died = self._ran(r, "a chamada de modelo", 150)
+        if died:
+            return died
         try:
             j = json.loads(r.out)
         except ValueError:
@@ -290,7 +305,7 @@ class ClaudeTool(Tool):
         if r.rc == 0 and not isinstance(j, dict):
             return "fail", f"saiu 0 mas a saída não é o JSON do claude: {tail(r.text, 120)}"
         if r.rc == 0 and not j.get("is_error"):
-            return ("ok", "") if str(j.get("result", "")).strip() else ("fail", "a API respondeu e o claude não devolveu texto")
+            return ("ok", "") if str(j.get("result", "")).strip() else ("unknown", "a API respondeu e o claude não devolveu texto (uma amostra sem texto não prova defeito: recusa ou completion vazia)")
         why = str(j.get("result", "")) if isinstance(j, dict) and j.get("is_error") else r.text  # a cota só se procura no texto do ERRO, nunca num sucesso (429 num campo numérico)
         if QUOTA_RE.search(why):
             return "unknown", "cota/limite da conta (não é da versão): " + tail(why, 100)
@@ -439,7 +454,7 @@ def process(tool: Tool, host: str, holds: dict, dry: bool) -> dict:
             row["after"] = after = tool.version()
         except Unreadable:
             row["after"], after = "", ""
-        held = cand == "?" and bool(after) and after != before and holds.get(f"{host}:{tool.name}") == after  # claude: a candidata só se descobre instalando; se é a que já reprovou, volta atrás na hora (sem chamada de modelo e sem bead, salvo se a volta falhar: aí é rollback_failed)
+        held = cand == "?" and bool(after) and after != before and holds.get(f"{host}:{tool.name}") == after  # claude: a candidata só se descobre instalando; se é a que já reprovou, volta atrás na hora (sem chamada de modelo nela e sem bead, salvo se a volta falhar: aí é rollback_failed)
         sa, why_a = ("", "") if held else tool.smoke()
         row["smoke_after"] = sa
         act, why = ("rollback", "") if held else decide(ok, before, after, cand, sb, sa)
@@ -577,7 +592,7 @@ def load_mod(path: str, name: str):
 
 
 def pool_key():
-    """(chave, motivo). vazio (nenhum host com claude_account) → sem chave, a fumaça do claude fica `unknown`; falhou/ilegível (cofre fechado, conta sem item) → o mesmo, NUNCA «chave boa». O texto do provider não traz a chave."""
+    """(chave, motivo). vazio (nenhum host com claude_account) → sem chave, a fumaça do claude fica `unknown`; falhou/ilegível (cofre fechado, conta sem item, config de host recusada, chave fora de KEY_RE) → o mesmo, NUNCA «chave boa». O texto do provider não traz a chave."""
     cmd = os.environ.get("NU_KEY_CMD")
     if cmd:
         r = sh(shlex.split(cmd), timeout=30)
@@ -586,14 +601,18 @@ def pool_key():
     try:
         mod = load_mod(os.path.join(HERE, "gc-session-ssh"), "gc_session_ssh")
         raw = mod.load_config()[2]
+        bad = []  # hosts cuja config o provider recusou: nenhum → «nenhum host segue o pool» é fato; algum → não sei se o que falhou era o do pool
         for h in sorted(raw.get("hosts") or {}):
             try:
                 cfg = mod.Cfg(h)
-            except mod.Fail:
+            except mod.Fail as e:
+                bad.append(f"{h}: {one(e, 100)}")
                 continue
             if cfg.acct:
-                return mod.acct_key(cfg, mod.acct_email(cfg)), ""
-        return "", "nenhum host da config segue o pool (claude_account)"
+                k = mod.acct_key(cfg, mod.acct_email(cfg))
+                # vazio/ilegível → o provider levanta e o `except` de fora vira «sem chave»; fora do formato → sem chave e o motivo: o worker e a máscara só cobrem KEY_RE inteira, e uma chave que eles recusariam não pode parecer «chave boa» aqui (a linha da manhã calaria)
+                return (k, "") if KEY_RE.fullmatch(k) else ("", "chave do pool fora do formato sk-ant-[A-Za-z0-9_-]+ (a máscara não a cobriria inteira)")
+        return "", ("não sei se algum host segue o pool: o provider recusou a config de " + "; ".join(bad) if bad else "nenhum host da config segue o pool (claude_account)")
     except (Exception, SystemExit) as e:  # noqa: BLE001 — Fail, NoKey, SystemExit do provider: tudo é «sem chave» (SystemExit não é Exception: sem o par, um sys.exit do provider derrubaria o orquestrador)
         return "", f"chave do pool ilegível: {e.__class__.__name__}: {one(e, 140)}"
 
