@@ -5,7 +5,7 @@ Contents
   Uso · Os 8 indicadores · Três estados · Saída
 
 USO  production-funnel.py [--city DIR] [--agora ISO|epoch] [--dias N=7] [--horas N=24] [--json]
-  Sem --json imprime UMA linha (o placar); com --json, o relatório (contrato do cartão do painel). Só lê: não grava nada seu (o provider das vagas guarda o próprio cache de 10 s), não escreve em bead, não manda aviso.
+  Sem --json imprime UMA linha (o placar); com --json, o relatório (contrato do cartão do painel). Só lê: não grava nada seu (o provider das vagas guarda o próprio cache de 10 s), não escreve em bead, não manda aviso. As vagas leem o provider em modo leitura: `list-running` e, só no host com 0 sessões, `gate <host>` (o veredito do freio de admissão, wa-6dc94z).
   Dia e hora são os LOCAIS da máquina (os logs de texto carimbam hora local; os JSONL, UTC).
 
 OS 8 INDICADORES  mergeadas 160/dia · despachadas 200 · enviadas ao gate 200 · revisadas 200 · aprovação na 1ª tentativa 80% · mergeadas no ar em ≤ 2 h 95% · fila despachável ≥ 20 · vagas ocupadas ≥ 80% por máquina.
@@ -211,8 +211,21 @@ def noite(agora):
     return h >= NOITE[0] or h < NOITE[1]
 
 
+def ler_freio(city, h):
+    """O veredito de abrir sessão NOVA no host (`gc-session-ssh gate <host>`: só lê, JSON; exit 0 libera, 1 recusa, 2 não consultou) -> (True|False|None, motivo). Só com 0 sessões vivas: é ele que diz se «0 de N» é ociosidade ou host fechado (wa-6dc94z)."""
+    # vazio → saída em branco = veredito não lido (None), nunca «aberto»; falhou/ilegível (não rodou, prazo, exit fora de 0/1, não é um objeto JSON, `ok` que não é booleano, exit que contradiz o `ok`) → (None, motivo): o inerte é não decidir
+    rc, out = run([os.path.join(city, "scripts", "gc-session-ssh"), "gate", h], 60, dict(os.environ, GC_SSH_HOST=h))
+    try:
+        v = json.loads(out)
+    except ValueError:
+        v = None
+    if rc not in (0, 1) or not isinstance(v, dict) or not isinstance(v.get("ok"), bool) or v["ok"] != (rc == 0):
+        return None, "gate sem veredito legível (rc %s)" % rc
+    return v["ok"], " ".join(str(v.get("reason") or "sem motivo").split())[:160]
+
+
 def ler_vagas(city, agora):
-    """{host: {vivas, cap, pct, estado}} do INSTANTE da execução (o `--agora` só decide a janela da noite): sessões vivas (`gc-session-ssh list-running`, uma por linha) ÷ `cap` do host. Notebook (`sleeps`) com lista vazia = nao_medido."""
+    """{host: {vivas, cap, pct, estado}} do INSTANTE da execução (o `--agora` só decide a janela da noite): sessões vivas (`gc-session-ssh list-running`, uma por linha) ÷ `cap` do host. Notebook (`sleeps`) com lista vazia = nao_medido. Host com 0 sessões só vale «0%» se o freio de admissão (`gate`) o diz ABERTO: fechado = `fechada`, veredito não lido = nao_medido (wa-6dc94z)."""
     cfg = os.environ.get("GC_SSH_CONFIG") or os.path.join(city, ".gc", "session-ssh.json")
     # vazio → config sem a chave `hosts` = {} (nada a medir); falhou/ilegível (não abre, não é JSON, `hosts` não é objeto) → nao_medido com o motivo, nunca 0 vagas ocupadas
     try:
@@ -237,6 +250,15 @@ def ler_vagas(city, agora):
                 out[h] = {"estado": "nao_medido", "cap": cap, "nota": "list-running falhou (rc %s)" % rc}
             elif not vivas and c.get("sleeps"):
                 out[h] = {"estado": "nao_medido", "cap": cap, "nota": "notebook: lista vazia não distingue «ligado sem sessão» de «fora do ar» (o provider cala o que não responde)"}
+            elif not vivas:
+                # 0 sessões num host que respondeu e não dorme: ocioso OU fechado pelo freio (disco, memória, saúde, presença), e os dois saem iguais no `list-running` (mini16, 10/12: 0 de 3 vermelho com o disco abaixo do piso)
+                aberto, motivo = ler_freio(city, h)
+                if aberto is None:
+                    out[h] = {"estado": "nao_medido", "cap": cap, "nota": "0 sessões, mas não li o veredito de abertura do host (%s): não sei se está ocioso ou fechado" % motivo}
+                elif not aberto:
+                    out[h] = {"estado": "fechada", "cap": cap, "nota": "0 sessões e fechado para sessão nova (%s): o 0 de %d não é ocupação" % (motivo, cap)}
+                else:
+                    out[h] = {"estado": "ok", "vivas": 0, "cap": cap, "pct": 0.0}
             else:
                 out[h] = {"estado": "ok", "vivas": vivas, "cap": cap, "pct": round(100.0 * vivas / cap, 1)}
     return out

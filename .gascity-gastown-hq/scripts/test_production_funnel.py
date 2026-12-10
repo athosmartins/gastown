@@ -361,13 +361,54 @@ class TestVagas(Mundo):
 
     def test_so_o_host_que_dorme_tem_lista_vazia_ambigua_e_o_notebook_com_sessao_e_medido(self):
         W(self.city + "/.gc/session-ssh.json", json.dumps({"hosts": {"mbp": {"cap": 4, "presence_gate": True, "sleeps": True}, "so_gate": {"cap": 4, "presence_gate": True}, "srv": {"cap": 4}}}))
-        self.prov("printf '\\n  \\n'\n")   # os três respondem 0 e só linhas em branco: nenhuma sessão
+        self.prov("case \"$1\" in gate) printf '{\"ok\": true, \"reason\": \"host com folga\"}\\n';; *) printf '\\n  \\n';; esac\n")   # os três respondem 0 e só linhas em branco: nenhuma sessão; o freio dos que não dormem diz «livre» (wa-6dc94z)
         v = M.ler_vagas(self.city, NOITE_T)
         self.assertEqual(v["mbp"]["estado"], "nao_medido")
-        # sem `sleeps` o provider dá erro (≠ 0) no host que não responde: vazio com rc 0 é host que respondeu e não tem sessão, 0 medido
+        # sem `sleeps` o provider dá erro (≠ 0) no host que não responde: vazio com rc 0 é host que respondeu, o freio o diz aberto e ele não tem sessão: 0 medido
         self.assertEqual((v["so_gate"], v["srv"]), ({"estado": "ok", "vivas": 0, "cap": 4, "pct": 0.0},) * 2)
         self.prov("printf 'a\\n\\n  \\nb\\n'\n")   # o mesmo notebook com 2 sessões (e linhas em branco no meio): respondeu
         self.assertEqual(M.ler_vagas(self.city, NOITE_T)["mbp"], {"estado": "ok", "vivas": 2, "cap": 4, "pct": 50.0})
+
+    def cfg_hosts(self, hosts):
+        W(self.city + "/.gc/session-ssh.json", json.dumps({"hosts": hosts}))
+
+    def test_host_fechado_pelo_freio_e_fechada_com_o_motivo_e_fica_fora_das_medidas(self):
+        # wa-6dc94z: o mini16 do 10/12 (0 de 3 vermelho com o disco abaixo do piso); o host com sessão viva é medido sem perguntar ao freio (o gate o recusaria)
+        self.cfg_hosts({"srv": {"cap": 4}, "fechado": {"cap": 3}})
+        self.prov("case \"$1\" in list-running) case \"$GC_SSH_HOST\" in srv) printf 'a\\nb\\n';; esac;; gate) printf '{\"ok\": false, \"reason\": \"disco livre 13 GB\\\\n   abaixo do piso de 15 GB\"}\\n'; exit 1;; esac\n")
+        v = M.ler_vagas(self.city, T)
+        self.assertEqual(v["srv"], {"estado": "ok", "vivas": 2, "cap": 4, "pct": 50.0})
+        self.assertEqual((v["fechado"]["estado"], v["fechado"]["cap"]), ("fechada", 3))
+        self.assertNotIn("pct", v["fechado"])
+        self.assertEqual(v["fechado"]["nota"], "0 sessões e fechado para sessão nova (disco livre 13 GB abaixo do piso de 15 GB): o 0 de 3 não é ocupação")   # motivo numa linha só
+        rel = M.montar(self.city, T, 1, 1)
+        a = rel["agora"]
+        self.assertEqual((a["vagas_pior_pct"], a["vagas_status"], a["vagas_medidas"], a["vagas_total"]), (50.0, "vermelho", 1, 3))   # o fechado conta no total e não nas medidas: a linha diz «1 de 3»
+        self.assertIn("vagas 50%/80% 🔴 (1 de 3 máquinas)", M.linha_placar(rel))
+
+    def test_motivo_do_freio_vai_cortado_a_160_caracteres(self):
+        self.cfg_hosts({"fechado": {"cap": 3}})
+        self.prov("case \"$1\" in gate) printf '{\"ok\": false, \"reason\": \"%s\"}\\n' \"$(printf 'x%.0s' $(seq 1 400))\"; exit 1;; esac\n")
+        self.assertIn("(" + "x" * 160 + ")", M.ler_vagas(self.city, T)["fechado"]["nota"])
+        self.assertNotIn("x" * 161, M.ler_vagas(self.city, T)["fechado"]["nota"])
+
+    def test_veredito_do_freio_contraditorio_ou_que_nao_roda_e_nao_medido_e_o_motivo_vai_na_nota(self):
+        self.cfg_hosts({"srv": {"cap": 4}})
+        for corpo in ("printf '{\"ok\": true}\\n'; exit 1", "printf '{\"ok\": false}\\n'; exit 0", "printf '{\"ok\": \"sim\"}\\n'; exit 0", "printf '{\"ok\": 1}\\n'; exit 0", "printf '{\"ok\": 0}\\n'; exit 1",
+                      "printf '[true]\\n'; exit 0", "printf '{\"ok\": true}\\n'; exit 2", "printf '{\"ok\": false}\\n'; exit 2", "printf '{\"ok\": false}\\n'; exit 99", "exit 0"):   # exit 2 = «não consultei»: nem um `ok: false` com ele vale «fechado»
+            self.prov("case \"$1\" in gate) " + corpo + ";; esac\n")
+            v = M.ler_vagas(self.city, T)["srv"]
+            self.assertEqual((v["estado"], v["cap"]), ("nao_medido", 4), corpo)
+            self.assertNotIn("pct", v, corpo)
+            self.assertIn("não li o veredito de abertura do host (gate sem veredito legível (rc", v["nota"], corpo)
+        with mock.patch.object(M, "run", side_effect=[(0, ""), (None, "")]):   # o `gate` não rodou ou estourou o prazo
+            self.assertEqual(M.ler_vagas(self.city, T)["srv"]["estado"], "nao_medido")
+
+    def test_o_freio_so_e_perguntado_quando_nao_ha_sessao_viva(self):
+        self.cfg_hosts({"srv": {"cap": 4}})
+        with mock.patch.object(M, "run", return_value=(0, "a\n")) as r:
+            self.assertEqual(M.ler_vagas(self.city, T)["srv"]["vivas"], 1)
+        self.assertEqual([c.args[0][1] for c in r.call_args_list], ["list-running"])   # nem um `gate`: host com sessão viva tem ocupação real, aberto ou fechado
 
     def test_a_noite_vai_das_20_as_8_h_locais(self):
         # 19:59 · 20:00 · 07:59 · 08:00 locais (UTC-3)

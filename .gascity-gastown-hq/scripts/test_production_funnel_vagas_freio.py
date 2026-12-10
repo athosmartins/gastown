@@ -48,6 +48,8 @@ class TestVagasHostFechadoPeloFreio(Mundo):
         self.assertIn("disco livre 13 GB", v["nota"])   # o motivo do freio vai na nota do cartão
 
     def test_o_titulo_do_cartao_vale_a_menor_ocupacao_das_maquinas_que_se_mediu_e_nao_0_do_host_fechado(self):
+        with open(self.city + "/.gc/session-ssh.json", "w", encoding="utf-8") as f:   # só os dois do caso real: o `aberto` (ocioso de verdade) puxaria o mínimo a 0 por direito
+            json.dump({"hosts": {"hetzner": {"cap": 10}, "mini16": {"cap": 3}}}, f)
         a = M.montar(self.city, T, 1, 1)["agora"]
         self.assertEqual(a["vagas"]["hetzner"], {"estado": "ok", "vivas": 2, "cap": 10, "pct": 20.0})
         self.assertEqual(a["vagas_pior_pct"], 20.0)   # hetzner 2 de 10; o mini16 fechado não puxa o título a 0
