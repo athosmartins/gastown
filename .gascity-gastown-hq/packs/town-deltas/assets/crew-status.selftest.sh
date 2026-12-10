@@ -60,4 +60,16 @@ agecache 400; n0=$(calls); FAKE_FAIL=1 tick; sleep 1; waitlock; FAKE_FAIL=1 tick
 chk $([ "$(calls)" = $((n0 + 1)) ]; echo $?) "consulta que falha → as seguintes esperam o TTL (1 consulta, não 3)"
 rm -f "$C/mail-$AG" "$C/mail-$AG.tried"; n0=$(calls); FAKE_FAIL=1 tick; sleep 1; waitlock; FAKE_FAIL=1 tick; waitlock
 chk $([ "$(calls)" = $((n0 + 1)) ]; echo $?) "sem cache nenhum e consulta que falha → também espera o TTL"
+# cor da crew: o tema usa o nome CURTO (sem -wa/-ps); a chave do cache usa o nome inteiro. Crew com sufixo NÃO pode cair no cinza (gate ga-2isfytj)
+mkdir -p "$T/assets"; printf 'batista|x|#7a2e2e|#f0d0d0\n' > "$T/assets/crew-theme.conf"
+printf '#!/bin/sh\necho "$*" >> "%s/tmux.log"\n' "$T" > "$T/bin/tmux"; chmod +x "$T/bin/tmux"
+cat > "$T/bin/gc" <<'FAKEGC'
+#!/bin/sh
+exit 1
+FAKEGC
+chmod +x "$T/bin/gc"
+SAG="batista-wa"; rm -f "$T/tmux.log"; PATH="$T/bin:$PATH" sh "$EXE" sess "x.$SAG" "$T" >/dev/null 2>&1; sleep 1
+for _ in $(seq 1 30); do [ -d "$C/mail-$SAG.lock" ] || break; sleep 0.1; done
+rm -f "$T/tmux.log"; PATH="$T/bin:$PATH" sh "$EXE" sess "x.$SAG" "$T" >/dev/null 2>&1
+chk $(grep -q 'status-style bg=#7a2e2e,fg=#f0d0d0' "$T/tmux.log" 2>/dev/null; echo $?) "crew com sufixo (batista-wa) sem correio → barra na cor dela, não no cinza padrão"
 echo "crew-status selftest: PASS=$pass FAIL=$fail"; [ "$fail" = 0 ]

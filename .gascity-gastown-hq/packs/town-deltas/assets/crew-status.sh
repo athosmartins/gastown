@@ -50,7 +50,7 @@ maybe_refresh() {
   fresh=0
   # ga-iklv818 (10/12 13h): a TENTATIVA também conta para o TTL ($cf.tried), não só o acerto. Antes, consulta que falhava ou
   # estourava (gc mail check >60 s sob carga) não gravava nada e o tick seguinte (5 s) disparava outra: 1 consulta contínua por
-  # crew, abandonos no Dolt 306 -> 641/h das 10h às 13h. Falhou: o número antigo fica e a próxima tentativa espera o TTL.
+  # crew, abandonos no Dolt 306 -> 641/h das 10h às 13h. Falhou: o número em cache fica (sem cache, 0) e a próxima tentativa espera o TTL.
   for _f in "$cf" "$cf.tried"; do
     [ -f "$_f" ] || continue
     m=$(stat -f %m "$_f" 2>/dev/null || echo 0)
@@ -84,7 +84,8 @@ fetch_mail()  {
 
 # --- crew color (local file, no Dolt) — re-read for the alert flip ---
 CONF="$CONFIGDIR/assets/crew-theme.conf"
-cline=$(awk -F'|' -v a="$base" '/^#/{next} tolower($1)==tolower(a){print; exit}' "$CONF" 2>/dev/null)
+tbase="${base%%-*}"   # o tema (crew-theme.conf, crew-theme.sh) usa o nome CURTO: batista-wa → batista (gate ga-2isfytj); a chave do cache segue com o nome inteiro
+cline=$(awk -F'|' -v a="$tbase" '/^#/{next} tolower($1)==tolower(a){print; exit}' "$CONF" 2>/dev/null)
 bg=$(printf '%s' "$cline" | cut -d'|' -f3); fg=$(printf '%s' "$cline" | cut -d'|' -f4)
 [ -z "$bg" ] && { bg="#4a5568"; fg="#e0e0e0"; }
 
