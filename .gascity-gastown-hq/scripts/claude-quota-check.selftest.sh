@@ -549,6 +549,15 @@ else
 fi
 chmod 600 "$FIX2/p/locked.jsonl"; rm -f "$FIX2/p/locked.jsonl" "$FIX2/p/okfile.jsonl" "$ERRF"
 
+# 10k: the transcripts directory itself cannot be listed (missing) → the verdict is
+#      still "not limited" (fail-open, unchanged) but says so on stderr, instead of
+#      the same silent answer as an empty directory.
+OUT=$(env CLAUDE_PROJECTS_DIR="$FIX2/does-not-exist" CLAUDE_QUOTA_NOW="$NOW" CLAUDE_QUOTA_TZ="$TZ_RESET" bash "$SUT" --json 2>"$FIX2/stderr.txt"); RC=$?
+if [ "$RC" = "0" ] && [ "$(printf '%s' "$OUT" | jq -r '.limited' 2>/dev/null)" = "false" ] && grep -q 'WARN: listing transcripts' "$FIX2/stderr.txt"; then
+  ok "missing transcripts dir: verdict unchanged (not limited, exit 0) AND a WARN on stderr (ga-u8mwppv)"
+else bad "a transcripts dir that cannot be listed must warn on stderr" "rc=$RC out=$(printf '%s' "$OUT" | head -c 100) stderr=$(head -c 200 "$FIX2/stderr.txt")"; fi
+rm -f "$FIX2/stderr.txt"
+
 # 10e: no file in the horizon at all → clean answer (exit 0), not an error.
 run2 bash "$SUT" --json
 if [ "$RC" = "0" ] && [ "$(printf '%s' "$OUT" | jq -r '.limited' 2>/dev/null)" = "false" ]; then

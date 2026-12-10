@@ -363,10 +363,14 @@ WEEKLY_LAST_EVENT_EPOCH=0   # ga-z0n9f: most-recent weekly exhaustion event time
 WEEKLY_STALE=0              # ga-sdkqs: 1 = freshness guard cleared the weekly latch
 
 scan_exhaustion() {
-  local scope text reset ev_iso ev_epoch reset_epoch files
+  local scope text reset ev_iso ev_epoch reset_epoch files find_rc
   # vazio → nenhum transcrito no horizonte: nada a varrer, sem evento (return 0);
-  # falhou → o find descarta o stderr e devolve o mesmo vazio (fail-open histórico).
+  # falhou (pasta de transcritos ausente/ilegível, find com erro) → o veredito segue
+  # "sem evento" (fail-open histórico, o stderr do find é descartado), mas agora avisa
+  # no stderr; stdout e exit code não mudam.
   files=$(exhaust_files)
+  find_rc=$?
+  [ "$find_rc" -eq 0 ] || echo "claude-quota-check: WARN: listing transcripts under $PROJ failed (find rc=$find_rc); the verdict covers only what could be listed (fail-open)" >&2
   # guard: empty list would make `xargs` read stdin and hang interactively
   [ -n "$files" ] || return 0
   # ga-u8mwppv: ONE tail|grep|jq pipeline over all files (see exhaust_lines)
