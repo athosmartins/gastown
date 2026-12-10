@@ -17172,7 +17172,7 @@ if [ "${GATE_HEADROOM_ENABLED:-1}" = "1" ]; then
     # (the dynamic ceiling growing with Dolt down) and gate_headroom_decision as a measured "calm".
     # Blank is "?" / "unknown" / no-signal instead. Under the default fail-open that admits at the
     # same ceiling as before (only the logged reason changes, dolt-calm -> no-signal-failopen); with
-    # GATE_HEADROOM_FAILOPEN=0 it now defers, as a no-signal reading should. The pid is left as read:
+    # GATE_HEADROOM_FAILOPEN=0 it now defers, as a no-signal reading should. The pid is left as read here (only a too-old reading drops it, below: ga-xy9rwp3):
     # a live process's CPU is a real measurement and can still defer.
     HR_LAT=$(printf '%s' "$HR_H" | jq -r 'if .server.reachable == true then (.server.latency_ms // empty) else empty end' 2>/dev/null || echo "")
     HR_PID=$(printf '%s' "$HR_H" | jq -r '.server.pid // empty' 2>/dev/null || echo "")
