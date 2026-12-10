@@ -5,21 +5,24 @@
 # Contents
 #   Etapas · Saída
 #
-# ETAPAS  1) a bateria (68 casos, ~3 min no mini sob carga)  2) os 7 casos da fila pending_beads (ga-5353jch, test_nightly_update_pending_beads.py, travado)  3) os 6 casos do `holds` torto (ga-3d3a09i, test_nightly_update_holds.py, travado)  4) os 9 casos dos achados RARO do gate (ga-a32iyof, test_nightly_update_raro.py, travado)  5) 85 mutantes em paralelo, cada um roda só o teste que o deve matar.
-# SAÍDA   rc 0 só se as quatro baterias passaram E todos os mutantes morreram.
+# ETAPAS  1) a bateria (68 casos, ~3 min no mini sob carga)  2) os 7 casos da fila pending_beads (ga-5353jch, test_nightly_update_pending_beads.py, travado)  3) os 6 casos do `holds` torto (ga-3d3a09i, test_nightly_update_holds.py, travado)  4) os 8 casos do VALOR de cada entrada do `holds` (ga-752mtvw, test_nightly_update_holds_values.py, travado)  5) os 9 casos dos achados RARO do gate (ga-a32iyof, test_nightly_update_raro.py, travado)  6) 98 mutantes em paralelo, cada um roda só o teste que o deve matar.
+# SAÍDA   rc 0 só se as cinco baterias passaram E todos os mutantes morreram.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 T="$HERE/test_nightly_update.py"
 P="$HERE/test_nightly_update_pending_beads.py"
 H="$HERE/test_nightly_update_holds.py"
 R="$HERE/test_nightly_update_raro.py"
+V="$HERE/test_nightly_update_holds_values.py"
 [ -f "$T" ] || { echo "nightly-update.selftest: $T ausente" >&2; exit 2; }
 [ -f "$P" ] || { echo "nightly-update.selftest: $P ausente" >&2; exit 2; }
 [ -f "$H" ] || { echo "nightly-update.selftest: $H ausente" >&2; exit 2; }
+[ -f "$V" ] || { echo "nightly-update.selftest: $V ausente" >&2; exit 2; }
 [ -f "$R" ] || { echo "nightly-update.selftest: $R ausente" >&2; exit 2; }
 python3 -I "$T" || { echo "nightly-update.selftest: FALHOU (bateria)" >&2; exit 1; }
 python3 -I "$P" || { echo "nightly-update.selftest: FALHOU (fila pending_beads)" >&2; exit 1; }
 python3 -I "$H" || { echo "nightly-update.selftest: FALHOU (holds torto)" >&2; exit 1; }
+python3 -I "$V" || { echo "nightly-update.selftest: FALHOU (valor das entradas do holds)" >&2; exit 1; }
 python3 -I "$R" || { echo "nightly-update.selftest: FALHOU (achados RARO)" >&2; exit 1; }
 python3 -I "$T" --mutants || { echo "nightly-update.selftest: FALHOU (mutante sobreviveu)" >&2; exit 1; }
 echo "nightly-update.selftest: OK"

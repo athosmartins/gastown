@@ -13,7 +13,7 @@ COMO DECIDE  o orquestrador roda um worker (este mesmo arquivo, `--worker`; as f
   na fumaça da volta; fumaça sem resposta depois da volta fica gravada como «não conferida»); não bateu = `rollback_failed`, o estado mais grave. Só vira `updated` o que reúne as QUATRO provas: comando rc 0, versão depois LIDA e diferente, fumaça depois ok. Versão depois ilegível, ou rc 0 sem a
   versão ligada mudar, nunca vira bom: `kept_unknown` (comando ok, fumaça ok, versão ilegível) ou `update_failed`. `decide()` é a tabela, varrida por todas as combinações no teste. Brew: `brew unlink` + o keg
   novo vai para <Cellar>/.nu-quarantine + `brew link --overwrite` (o `brew link` liga o keg MAIS NOVO, por isso o novo sai do caminho; HOMEBREW_NO_INSTALL_CLEANUP=1 mantém o antigo). A versão reprovada vai para `holds` (state.json): a noite seguinte NÃO a reinstala
-  (`held`) até sair uma versão diferente. `holds` que não é um objeto é descartado inteiro, com aviso no stderr: a noite começa sem retenções.
+  (`held`) até sair uma versão diferente. `holds` que não é um objeto é descartado inteiro, com aviso no stderr: a noite começa sem retenções; a entrada cujo valor não é texto é descartada, com aviso (a versão que ela retinha pode voltar a ser instalada), e as legíveis continuam valendo.
   CLAUDE CODE (fatia 3): `claude update` é o comando; a candidata é `?` (só se sabe instalando: versão igual depois com fumaça ok = `current`). Fumaça = `claude --version` + UMA chamada real `claude -p` (haiku) com a chave da conta `current` do pool (gc-session-ssh, ou NU_KEY_CMD),
   entregue SÓ pela entrada padrão do worker e pela env CLAUDE_CODE_OAUTH_TOKEN da chamada: nunca argv, arquivo, log, bead ou notify (`mask()` mascara sk-ant-… no texto INTEIRO, antes de qualquer corte, em todo texto gravado; só entra chave que casa KEY_RE inteira, a mesma regra do orquestrador e do worker). Sem chave ou cota/limite da conta (QUOTA_RE) = `unknown` → `kept_unknown`, nunca ok, e a fumaça sem resposta sozinha não volta atrás: a única volta com ela é a de «ferramenta pela metade» descrita acima (igual à do brew): `claude update` com erro, versão mudada e fumaça sem resposta.
   A volta religa o symlink para <versions>/<antes> (troca atômica; sem o arquivo, `claude install <antes>`). A linha da manhã diz a versão do claude por máquina e se são iguais (só com 2 ou mais máquinas).
@@ -851,6 +851,12 @@ def main() -> int:
         if raw_holds is not None and not isinstance(raw_holds, dict):
             print(f"nightly-update: holds do state.json com forma ilegível (era {type(raw_holds).__name__}, não um objeto): descartados, começo sem holds", file=sys.stderr)
             state["holds"] = {}
+        # vazio (sem entradas) → nada a limpar, sem aviso; ilegível (valor que não é texto: `["2.106"]`, versão sem aspas, null) → a entrada sai do `holds` e o stderr diz: ela nunca igualaria a candidata (`holds.get(...) == cand`) e a versão retida seria reinstalada calada
+        bad_holds = {k: v for k, v in (state.get("holds") or {}).items() if not isinstance(v, str)}
+        if bad_holds:
+            names = ", ".join(f"{k} ({type(v).__name__})" for k, v in bad_holds.items())
+            print(f"nightly-update: holds do state.json com valor ilegível (não é texto) em {len(bad_holds)} entrada(s): {one(names, 300)}: descartada(s), a versão que retinham pode voltar a ser instalada", file=sys.stderr)
+            state["holds"] = {k: v for k, v in state["holds"].items() if k not in bad_holds}
         base = {"manifest_path": man_path, "holds": state.get("holds") or {}, "dry": a.dry_run, "force_window": a.force_window, "min_free_gb": float(os.environ.get("NU_MIN_FREE_GB", "10")),
                 "last_start": os.environ.get("NU_LAST_START", "04:30"), "now": os.environ.get("NU_NOW", "")}
         results = [run_machine("mini64", base, key)]
