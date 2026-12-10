@@ -51,6 +51,15 @@ suite() {
   D="$T/d6"; C="$T/c6"; mkdir -p "$D"; echo '{"old":1}' > "$D/health.json"; age 200
   for i in 1 2 3 4 5; do FAKE_SLEEP=1 run bash "$X" >/dev/null & done; wait; sleep 1.5; waitc
   chk $([ "$(calls)" = 1 ]; echo $?) "5 leitores com resultado velho → 1 teste só"
+  # 7. o chamador mata o PRÓPRIO grupo de processos ao terminar (o launchd faz isso com o job da rodada do gate): a atualização
+  #    em segundo plano tem de sobreviver e trocar o resultado (10/12: morria no meio e o resultado envelhecia 340 s)
+  D="$T/d7"; C="$T/c7"; mkdir -p "$D"; echo '{"old":1}' > "$D/health.json"; age 200
+  DOLT_HEALTH_CACHE_DIR="$D" DOLT_HEALTH_CACHE_GC="$T/gc" FAKE_CALLS="$C" GC_CITY="$T" FAKE_SLEEP=2 python3 -I -c '
+import os, signal, subprocess, sys
+os.setpgrp(); subprocess.run(["bash", sys.argv[1]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+signal.signal(signal.SIGTERM, signal.SIG_DFL); os.killpg(0, signal.SIGTERM)' "$X" >/dev/null 2>&1
+  for _ in $(seq 1 60); do jq -e '.latency_ms==42' "$D/health.json" >/dev/null 2>&1 && break; sleep 0.1; done
+  chk $(jq -e '.latency_ms==42' "$D/health.json" >/dev/null 2>&1; echo $?) "o chamador mata o próprio grupo ao sair → a atualização sobrevive e troca o resultado"
   echo $((fail - f0))
 }
 echo "== ga-2pqvaep: teste de saúde do Dolt compartilhado =="
@@ -68,7 +77,8 @@ EOF
 mut sem-trava 'if ! mkdir "$LOCK" 2>/dev/null; then' 'if false; then'
 mut lixo-vira-resultado "&& jq -e 'type == \"object\"' \"\$tmp\" >/dev/null 2>&1; then" "; then"
 mut vencido-vale '[ "$age" -lt "$MAX" ]' '[ "$age" -ge 0 ]'
-mut espera-o-teste ') </dev/null >/dev/null 2>&1 &' ') </dev/null >/dev/null 2>&1; :'
+mut espera-o-teste 'os.close(r); os.setsid(); os.close(w); os.execvp' 'os.close(r); os.setsid(); import time; time.sleep(5); os.close(w); os.execvp'
+mut mesmo-grupo 'if command -v python3 >/dev/null 2>&1; then' 'if false; then'
 # ga-6dh445f: a idade da leitura (cache_age_s), o arquivo datado do futuro e a folga de relógio são provados em dolt-health-cached-age.selftest.sh (travado); aqui só os mutantes dele,
 # e um mutante só conta como morto se a linha de falha ESPERADA do teste de idade aparecer (quebrar à toa não vale)
 AGE="$HERE/dolt-health-cached-age.selftest.sh"

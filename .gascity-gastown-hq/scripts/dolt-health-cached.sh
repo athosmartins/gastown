@@ -41,6 +41,17 @@ if [ -n "$age" ] && [ "$age" -lt 0 ]; then
   if [ "$age" -ge $((0 - SKEW)) ]; then age=0; else age=""; fi
 fi
 
+probe_once() {  # a atualização de fato: grava em temporário e só troca o resultado com JSON de objeto; sempre solta a trava
+  tmp="$DIR/health.json.tmp.$$"
+  if (cd "$CITY" && GC_CITY="$CITY" timeout "$PROBE" "$GC_BIN" dolt health --json) > "$tmp" 2>/dev/null \
+     && jq -e 'type == "object"' "$tmp" >/dev/null 2>&1; then
+    mv -f "$tmp" "$F"
+  else
+    rm -f "$tmp"
+  fi
+  rmdir "$LOCK" 2>/dev/null
+}
+
 refresh() {  # uma atualização por vez; trava velha (> PROBE+30 s) é de um processo morto
   if ! mkdir "$LOCK" 2>/dev/null; then
     lm=$(stat -f %m "$LOCK" 2>/dev/null || stat -c %Y "$LOCK" 2>/dev/null)
@@ -48,16 +59,21 @@ refresh() {  # uma atualização por vez; trava velha (> PROBE+30 s) é de um pr
     [ $((now - lm)) -gt $((PROBE + 30)) ] || return
     rmdir "$LOCK" 2>/dev/null; mkdir "$LOCK" 2>/dev/null || return
   fi
-  (
-    tmp="$DIR/health.json.tmp.$$"
-    if (cd "$CITY" && GC_CITY="$CITY" timeout "$PROBE" "$GC_BIN" dolt health --json) > "$tmp" 2>/dev/null \
-       && jq -e 'type == "object"' "$tmp" >/dev/null 2>&1; then
-      mv -f "$tmp" "$F"
-    else
-      rm -f "$tmp"
-    fi
-    rmdir "$LOCK" 2>/dev/null
-  ) </dev/null >/dev/null 2>&1 &
+  # ga-2pqvaep (10/12): a atualização roda num GRUPO DE PROCESSOS PRÓPRIO (setsid). No mesmo grupo de quem leu, o launchd matava o
+  # grupo inteiro quando o job chamador (rodada do gate) terminava: a atualização morria no meio, sobrava health.json.tmp.<pid> e
+  # o resultado envelhecia (medido: 340 s de idade, 8 temporários órfãos com JSON completo).
+  self="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")"
+  if command -v python3 >/dev/null 2>&1; then
+    # o filho faz setsid ANTES de o pai voltar (o pai espera o fim do pipe, que o filho fecha depois do setsid): quem leu só sai
+    # quando a atualização já está fora do seu grupo — sem a espera, um chamador que mata o grupo logo ao sair ainda a pegava
+    python3 -I -c 'import os,sys
+r,w=os.pipe(); pid=os.fork()
+if pid==0:
+    os.close(r); os.setsid(); os.close(w); os.execvp(sys.argv[1], sys.argv[1:])
+os.close(w); os.read(r,1)' /bin/bash "$self" --refresh-worker </dev/null >/dev/null 2>&1
+  else
+    ( probe_once ) </dev/null >/dev/null 2>&1 &
+  fi
 }
 
 serve() {  # ga-6dh445f: a leitura sai COM a idade; sem conseguir carimbar não há leitura ("não sei"), nunca uma sem idade
@@ -67,6 +83,8 @@ serve() {  # ga-6dh445f: a leitura sai COM a idade; sem conseguir carimbar não 
   [ -n "$out" ] || return 1
   printf '%s\n' "$out"
 }
+
+if [ "${1:-}" = --refresh-worker ]; then probe_once; exit 0; fi
 
 if [ -n "$age" ] && [ "$age" -lt "$FRESH" ] && serve; then
   exit 0
