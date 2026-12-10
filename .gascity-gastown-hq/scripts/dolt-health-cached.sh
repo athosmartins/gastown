@@ -2,30 +2,43 @@
 # dolt-health-cached.sh — ga-2pqvaep: UM `gc dolt health --json` por minuto para a cidade inteira, lido por todos.
 #
 # Contents
-#   Por quê · Contrato · Estados
+#   Por quê · Contrato · A idade da leitura · Estados
 #
 # POR QUÊ (medido 09/12 22:4x): ~20 `gc dolt health` por minuto (gate a cada rodada de admissão, Pilot e refino a cada varredura,
 #   vigias). Cada um testa os 8 bancos com uma GRAVAÇÃO (REPLACE INTO <db>.__gc_read_only_probe) e leva ~25 s no mini 64; quem
 #   chama corta em 12-15 s (`timeout`), e o Dolt fica executando a gravação abandonada ("client connection went away": 377-652/h).
 #   O próprio teste de saúde era uma das cargas que ele mede.
-# CONTRATO: imprime o JSON do último `gc dolt health --json` e sai 0, ou não imprime nada e sai 1 ("não sei"). NUNCA espera o teste:
+# CONTRATO: imprime o JSON do último `gc dolt health --json` mais o campo `cache_age_s` e sai 0, ou não imprime nada e sai 1 ("não sei"). NUNCA espera o teste:
 #   resultado com menos de DOLT_HEALTH_CACHE_FRESH_S (60) → devolve; mais velho → dispara UMA atualização em segundo plano (trava por
 #   mkdir; prazo DOLT_HEALTH_CACHE_PROBE_S, 90, folgado para não abandonar) e devolve o antigo se tiver menos de
 #   DOLT_HEALTH_CACHE_MAX_S (600). Mais velho que isso, ausente ou ilegível → sai 1 sem imprimir: quem chama já trata falha como "não sei".
-# ESTADOS: fresco = devolve · velho-utilizável = devolve + atualiza · velho-demais/ausente/ilegível = 1 + atualiza · atualização
-#   que falha = o arquivo NÃO é trocado (o JSON antigo segue valendo até MAX_S; nunca vira "saudável" por falta de leitura).
+# A IDADE DA LEITURA (ga-6dh445f, achado RARO do gate em ga-2pqvaep): antes a leitura saía sem marca, e quem lia a tratava como medição de agora («lat=42ms, dolt-calm») com até 10 min
+#   de idade (a atualização em segundo plano falha, ou ninguém lê por minutos). `cache_age_s` = segundos desde que o teste TERMINOU; a medição em si é mais velha em até a duração
+#   do teste (PROBE). Cada chamador aplica a tolerância do seu ritmo: o gate (lê a cada 60 s, só com fila) trata leitura acima de GATE_DOLT_HEALTH_MAX_AGE_S (180) como sem sinal; o Pilot
+#   (uma leitura por varredura: StartInterval de 120 s mais uma varredura de minutos) só a registra no log, e o refino (a cada 300 s, fail-open) não muda. O teto MAX_S NÃO baixou de
+#   propósito: com ~210 s (2×FRESH+PROBE) um leitor mais lento que isso (o Pilot e o refino) acharia o cache vencido sempre que ninguém mais tivesse lido nos últimos 3,5 min, e no Pilot
+#   «ilegível» vira «cede a vez» (ga-seethsh), com o Dolt saudável. Arquivo DATADO DO FUTURO (relógio recuado, cópia restaurada) valeria «fresco» até o relógio alcançá-lo: acima de
+#   SKEW (5 s) é «ilegível» (sai 1 e atualiza); dentro da folga (corrida com o mv de outro leitor) a idade sai 0.
+# ESTADOS: fresco = devolve · velho-utilizável = devolve + atualiza · velho-demais/ausente/ilegível/datado-do-futuro = 1 + atualiza · atualização
+#   que falha = o arquivo NÃO é trocado (o JSON antigo segue valendo até MAX_S, e `cache_age_s` diz quão velho; nunca vira "saudável" por falta de leitura).
 set -u
 CITY="${GC_CITY:-${GC_CITY_PATH:-/Users/athos/gt/.gascity-gastown-hq}}"
 DIR="${DOLT_HEALTH_CACHE_DIR:-$CITY/.gc/runtime/dolt-health-cache}"
 FRESH="${DOLT_HEALTH_CACHE_FRESH_S:-60}"; MAX="${DOLT_HEALTH_CACHE_MAX_S:-600}"; PROBE="${DOLT_HEALTH_CACHE_PROBE_S:-90}"
+SKEW=5
 GC_BIN="${DOLT_HEALTH_CACHE_GC:-gc}"
 F="$DIR/health.json"; LOCK="$DIR/refresh.lock.d"
 mkdir -p "$DIR" 2>/dev/null || exit 1
 now=$(date +%s)
 age=""
 if [ -s "$F" ]; then
+  # vazio/ilegível (stat sem número) → age="" (sem idade = sem leitura: refresca e sai 1); nunca vira "fresca" por falta de dado
   mt=$(stat -f %m "$F" 2>/dev/null || stat -c %Y "$F" 2>/dev/null)
   case "$mt" in ''|*[!0-9]*) age="" ;; *) age=$((now - mt)) ;; esac
+fi
+# ga-6dh445f: idade negativa = arquivo datado do futuro; dentro da folga é corrida de relógio (idade 0), além dela é «ilegível» (age="")
+if [ -n "$age" ] && [ "$age" -lt 0 ]; then
+  if [ "$age" -ge $((0 - SKEW)) ]; then age=0; else age=""; fi
 fi
 
 refresh() {  # uma atualização por vez; trava velha (> PROBE+30 s) é de um processo morto
@@ -47,11 +60,19 @@ refresh() {  # uma atualização por vez; trava velha (> PROBE+30 s) é de um pr
   ) </dev/null >/dev/null 2>&1 &
 }
 
-if [ -n "$age" ] && [ "$age" -lt "$FRESH" ] && jq -e 'type == "object"' "$F" >/dev/null 2>&1; then
-  cat "$F"; exit 0
+serve() {  # ga-6dh445f: a leitura sai COM a idade; sem conseguir carimbar não há leitura ("não sei"), nunca uma sem idade
+  local out
+  # vazio (arquivo que não é objeto JSON) → return 1 sem imprimir; falhou/ilegível (jq ausente, arquivo trocado por lixo) → return 1 também
+  out=$(jq -c --argjson a "$age" 'if type == "object" then . + {cache_age_s: $a} else empty end' "$F" 2>/dev/null) || return 1
+  [ -n "$out" ] || return 1
+  printf '%s\n' "$out"
+}
+
+if [ -n "$age" ] && [ "$age" -lt "$FRESH" ] && serve; then
+  exit 0
 fi
 refresh
-if [ -n "$age" ] && [ "$age" -lt "$MAX" ] && jq -e 'type == "object"' "$F" >/dev/null 2>&1; then
-  cat "$F"; exit 0
+if [ -n "$age" ] && [ "$age" -lt "$MAX" ] && serve; then
+  exit 0
 fi
 exit 1
