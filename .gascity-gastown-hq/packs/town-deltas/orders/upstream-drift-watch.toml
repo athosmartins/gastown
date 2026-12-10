@@ -1,7 +1,8 @@
 # ga-3gh8dx7.2: vigia semanal da distância dos upstreams do núcleo (gc, bd, Dolt, gastown) — épico «Infra sempre atualizada», camada 2. Mede (commits/releases atrás e desde quando), abre/atualiza UMA bead P1 «atualizar X em cidade de teste» por componente que passar do limite e manda uma linha ao Athos. NUNCA atualiza nada sozinho.
 #
 # CRON IS UTC (see engine-window-reboot-noon.toml): 11:05 UTC = 08:05 local (-03), logo DEPOIS do resumo da auto-melhoria (11:00 UTC) e depois da janela de silêncio 00h-08h; a linha chega como mensagem separada, na sequência do resumo. O próprio script recusa enviar dentro da janela (uma rodada adiada NÃO se repete: rode à mão depois das 08h).
-# Sobre o tempo: 4 componentes x algumas chamadas ao GitHub (compare + releases) + as leituras locais: ~30 s em condições normais; 600 s cobre um gh lento sem deixar a rodada pendurada.
+# Sobre o tempo: 4 componentes x algumas chamadas ao GitHub (compare + releases) + as leituras locais: ~30 s em condições normais. O próprio script se limita a 510 s de trabalho (RUN_BUDGET: cada chamada é encurtada ao que sobra) e ainda manda a linha (2 envios de até 30 s), então os 600 s abaixo são só a rede de segurança.
+# Sem esse limite, 14 chamadas ao gh a quase 90 s cada somavam 1246 s: o order era morto antes de mandar a linha (ga-s983rna). test_upstream_drift_watch_raro.py lê este valor e falha se o orçamento mais os dois envios deixarem de caber.
 #
 # Conferir depois de um reload:  gc order show upstream-drift-watch   -> Source: .../town-deltas/...
 #                                python3 -I $GC_CITY_PATH/scripts/upstream-drift-watch.py      (o relatório na tela, sem abrir bead nem enviar nada)

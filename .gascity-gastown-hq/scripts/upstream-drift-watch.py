@@ -4,10 +4,12 @@
 Dry-run by default (prints the report, writes nothing); --apply opens/updates the beads, writes the state file and sends the weekly line (notify + mail to the Mayor). Runbook: docs/runbooks/upstream-drift-watch.md.
 
 LIMITS   a component is over when ANY holds: more than 1 minor of release lag · behind for more than 60 days · a release newer than ours whose notes hint at a security fix or data loss (a KEYWORD hint: the bead says so and asks for a human read).
-MEASURE  ours = the artifact on disk: `gc version --long` (commit) and `bd version --json` (version + build) are the CLIs on the PATH (the label says so: a supervisor / daemon not restarted after an upgrade still runs the previous one), the live dolt server's own binary (`dolt version` of the process behind dolt_server_pid; the PATH `dolt` only when no server is found, said in the report),
+MEASURE  ours = the artifact on disk: `gc version --long` (commit) and `bd version --json` (version + build) are the CLIs on the PATH (the label says so: a supervisor / daemon not restarted after an upgrade still runs the previous one), the live dolt server's own binary (`dolt version` of the process behind dolt_server_pid; the PATH `dolt` only when no server is found or its pid / binary cannot be read, each with its own reason in the report),
          the published main of the gastown fork. Behind = GitHub compare API ours...upstream main: the commits upstream has and ours lacks, and the date of the OLDEST of them = "since when". A component with no commit anchor (Dolt always; bd when its `build` is not a commit: a local build prints "dev", and its `commit` is the HEAD of the repo bd ran in, so neither is ever a compare ref) is measured by releases only: since = the first release newer than ours, and the report says «sem âncora de commit».
          gc and gastown carry no release number of their own: the base release is DERIVED (the newest stable release published on or before the oldest commit we lack) and the report says "derivado".
 THREE STATES  each component is measured / parcial (a piece unreadable: said, never a zero) / NÃO MEDIDO (nothing readable). A component that fails does not stop the others. `complete` is false and the exit is 2 whenever something was not measured; an unread piece NEVER opens a bead (inert).
+BUDGET   the work (measure + beads) has RUN_BUDGET seconds in all, enforced in run(), where every external call goes through: each call is shortened to what is left and none starts once nothing is left; the order's own timeout (600 s) is only the backstop. What the budget cut stays PARCIAL / NÃO MEDIDO (never a zero)
+         and the line says «prazo da rodada esgotado»; the line itself is sent AFTER the budget, on the reserve it left (2 x SEND_TIMEOUT).
 BEADS    one per component, found by the label upstream-drift:<id> across ALL statuses: open -> a comment when the picture changed (commits/release/trigger kinds), nothing when it did not · closed less than 28 days ago -> wait (a bead the Mayor closed as «nada a puxar» is not reopened
          every Monday) · none -> create. A lookup that fails is "não sei": nothing is created. Beads are born parked (pilot:no-auto-dispatch + next-action:mayor, no gc.routed_to): swapping a shared engine is the Mayor's window, not a pool worker's.
 SILENCE  the weekly line (notify + mail) is not sent from NIGHT_START_HOUR to NIGHT_END_HOUR local (quiet_hours.py, the same window as auto-melhoria-weekly); a window that cannot be read holds it. Beads are not messages: they are opened anyway.
@@ -30,6 +32,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 UTC = datetime.timezone.utc
 SCHEMA, SLICE = 1, "ga-3gh8dx7.2"
 LIMIT_DAYS, LIMIT_MINORS, QUIET_DAYS, PAGES, CALL_TIMEOUT, SEND_TIMEOUT = 60, 1, 28, 3, 90, 30
+RUN_BUDGET = 510  # seconds for the work (measure, open beads): the order is killed at the timeout in its toml (600 s) and the line, sent last, may need 2 x SEND_TIMEOUT more, with 30 s to spare. test_upstream_drift_watch_raro.py reads the toml and fails when this stops fitting
+PID_LIB_FAILED = 3  # what PID_SNIPPET exits with when the lib cannot be sourced: bash itself exits 1 for a lib that is not there, which is also what dolt_server_pid answers for «no live server» (a syntax error in the lib exits 2, and 1 in bash 3.2)
+PID_SNIPPET = 'source "$1/scripts/dolt-pid-lib.sh" 2>/dev/null || exit %d; dolt_server_pid; exit $?' % PID_LIB_FAILED
 DEFAULT_CITY = "/Users/athos/gt/.gascity-gastown-hq"
 TITLE, PRIO = "Upstreams: distância do núcleo", "3"
 USAGE = "uso: upstream-drift-watch.py [--apply] [--json] [--now AAAA-MM-DDTHH:MM:SSZ] [--city DIR] [--gh BIN] [--bd BIN] [--gc BIN] [--dolt BIN] [--notify BIN] [--mayor ENDEREÇO]"
@@ -55,11 +60,23 @@ def load(name, path):
 Q = load("quiet_hours", os.path.join(HERE, "quiet_hours.py"))
 
 
+_RUN = {"deadline": None, "cut": 0}  # main() sets the deadline (time.monotonic) of the work; `cut` counts the calls run() refused (nothing left) or shortened to what was left and then timed out; None = no budget: a call made outside a run keeps only its own timeout
+
+
 def run(argv, timeout=CALL_TIMEOUT, cwd=None):
-    """-> (rc, stdout); (None, "") when the command could not run, timed out or cannot take that argument."""
-    # vazio → (rc, ""): it ran and printed nothing; falhou → (None, ""): not run / timed out / a NUL in an argument: every caller reads it as "could not tell", never as an empty answer
+    """-> (rc, stdout); (None, "") when the command could not run, timed out, cannot take that argument or the run's budget is spent."""
+    # vazio → (rc, ""): it ran and printed nothing; falhou → (None, ""): not run / timed out / a NUL in an argument / no time left in the run's budget (counted in _RUN["cut"] and said in the line): every caller reads it as "could not tell", never as an empty answer
+    left = None if _RUN["deadline"] is None else _RUN["deadline"] - time.monotonic()
+    if left is not None and left <= 0:
+        _RUN["cut"] += 1
+        return None, ""
+    shortened = left is not None and left < timeout  # then the budget, not the call's own timeout, is what ends it
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout, cwd=cwd)
+        p = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=left if shortened else timeout, cwd=cwd)
+    except subprocess.TimeoutExpired:
+        if shortened:
+            _RUN["cut"] += 1
+        return None, ""
     except (OSError, ValueError, subprocess.SubprocessError):
         return None, ""
     return p.returncode, p.stdout
@@ -175,13 +192,28 @@ def server_binary(pid):
     return comm if comm.startswith("/") else None
 
 
+def server_pid(args):
+    """-> (pid, "") the live server's pid · ("", "") when the lib says it found none · ("", why) when the pid could not be read."""
+    # vazio → ("", ""): rc 1 with nothing printed is dolt_server_pid's own «no live server identified»; falhou/ilegível → ("", why): the lib did not load, bash did not run, dolt_server_pid died or printed something that is not a pid: never the answer for «no server»
+    rc, out = run(["bash", "-c", PID_SNIPPET, "_", args.city], 15)
+    line = out.strip().split("\n")[0]
+    if rc == 0 and line.isdigit():
+        return line, ""
+    if rc == 1 and not out.strip():
+        return "", ""
+    if rc is None:
+        return "", "o bash não rodou ou não respondeu a tempo"
+    if rc == PID_LIB_FAILED:
+        return "", "a biblioteca dolt-pid-lib.sh não carregou"
+    return "", "dolt_server_pid saiu com rc=%s%s" % (rc, "" if rc else " sem um pid na saída")
+
+
 def dolt_ours(args):
     """The version of the dolt SERVER running now (its own binary, by absolute path), else the PATH CLI with the fallback said. -> same shape as read_ours."""
-    # vazio → no server pid: fall back to the PATH `dolt` and SAY so; falhou/ilegível → a pid whose binary path or version cannot be read is also a fallback with the reason in the note ("servidor vivo" is only ever shown for a binary we really ran), never a silent switch
+    # vazio → no server pid: fall back to the PATH `dolt` and SAY so; falhou/ilegível → a pid that could not be read (server_pid says why) and a pid whose binary path or version cannot be read are the same visible fallback, each with its OWN reason in the note ("servidor vivo" is only ever shown for a binary we really ran), never a silent switch
     note, binary = "", args.dolt
-    rc, pid = run(["bash", "-c", 'source "$1/scripts/dolt-pid-lib.sh" 2>/dev/null && dolt_server_pid', "_", args.city], 15)
-    pid = pid.strip().split("\n")[0] if rc == 0 else ""
-    if pid.isdigit():
+    pid, why = server_pid(args)
+    if pid:
         path = server_binary(pid)
         if path:
             r3, out3 = run([path, "version"], 15)
@@ -190,7 +222,7 @@ def dolt_ours(args):
                 return "Dolt %d.%d.%d (servidor vivo)" % v, None, v, ""
         note = "servidor Dolt achado (pid %s) mas %s: usei o `dolt` do PATH (pode não ser o que roda)" % (pid, "o binário dele não pôde ser executado para ler a versão" if path else "o caminho do binário dele não pôde ser lido (lsof/ps)")
     else:
-        note = "nenhum servidor Dolt achado: usei o `dolt` do PATH (pode não ser o que roda)"
+        note = ("não consegui ler o pid do servidor Dolt (%s)" % why if why else "nenhum servidor Dolt achado") + ": usei o `dolt` do PATH (pode não ser o que roda)"
     rc, out = run([binary, "version"], 15)
     v = semver(out.split("\n")[0]) if rc == 0 else None
     return (("Dolt %d.%d.%d (CLI do PATH)" % v, None, v, note) if v else (None, None, None, "`dolt version` sem versão legível (rc=%s)" % rc))
@@ -402,11 +434,12 @@ def silent(now):
         return None
 
 
-def compose(results, beads, failed):
+def compose(results, beads, failed, cut=0):
     over = [m for m in results if m["triggers"]]
     unread = [m for m in results if m["state"] != "ok"]
     head = "%d de %d acima do limite (>%d minor, >%d dias, ou release de segurança)%s" % (len(over), len(results), LIMIT_MINORS, LIMIT_DAYS, "; %d sem leitura completa" % len(unread) if unread else "")
-    return [head] + [brief(m) + (" → " + beads[m["id"]] if beads.get(m["id"]) else "") for m in results] + (["⚠ bead NÃO aberta/atualizada: %s (a próxima rodada tenta de novo)" % ", ".join(failed)] if failed else [])
+    return [head] + [brief(m) + (" → " + beads[m["id"]] if beads.get(m["id"]) else "") for m in results] + (["⚠ bead NÃO aberta/atualizada: %s (a próxima rodada tenta de novo)" % ", ".join(failed)] if failed else []) + (
+        ["⚠ prazo da rodada (%d s) esgotado: %d chamada(s) cortada(s) ou nem iniciada(s); o que ficou sem leitura está PARCIAL/NÃO MEDIDO acima e a próxima rodada tenta de novo" % (RUN_BUDGET, cut)] if cut else [])
 
 
 def deliver(args, subject, body):
@@ -441,7 +474,11 @@ def main(argv=None):
     except ValueError:
         sys.stderr.write(USAGE + "\n")
         return 64
-    return cycle(args, now)
+    _RUN.update(deadline=time.monotonic() + RUN_BUDGET, cut=0)  # the budget starts here; cycle() ends it when the work is over, so the sends keep the reserve RUN_BUDGET left them
+    try:
+        return cycle(args, now)
+    finally:
+        _RUN["deadline"] = None  # also when cycle raised: nothing after this run (a test, a REPL) inherits a spent budget
 
 
 def cycle(args, now):
@@ -455,8 +492,9 @@ def cycle(args, now):
             actions[m["id"]], beads[m["id"]] = text, bid
             if not ok:
                 failed.append(m["name"])
+    _RUN["deadline"] = None  # the work is over: the sends below keep their own SEND_TIMEOUT, which RUN_BUDGET left room for
     wrote = write_state(args, state, now) if args.apply and actions else None
-    lines = compose(results, beads, failed)
+    lines = compose(results, beads, failed, _RUN["cut"])
     held = silent(now)
     subject = "Upstreams: %s" % lines[0]
     delivery = deliver(args, subject, "\n".join(lines)) if args.apply and held is False else None
