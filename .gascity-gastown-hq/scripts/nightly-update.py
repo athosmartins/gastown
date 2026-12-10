@@ -13,7 +13,7 @@ COMO DECIDE  o orquestrador roda um worker (este mesmo arquivo, `--worker`; as f
   de novo; fumaça sem resposta depois da volta fica gravada como «não conferida»); não bateu = `rollback_failed`, o estado mais grave. Só vira `updated` o que reúne as QUATRO provas: comando rc 0, versão depois LIDA e diferente, fumaça depois ok. Versão depois ilegível, ou rc 0 sem a
   versão ligada mudar, nunca vira bom: `kept_unknown` (comando ok, fumaça ok, versão ilegível) ou `update_failed`. `decide()` é a tabela, varrida por todas as combinações no teste. Brew: `brew unlink` + o keg
   novo vai para <Cellar>/.nu-quarantine + `brew link --overwrite` (o `brew link` liga o keg MAIS NOVO, por isso o novo sai do caminho; HOMEBREW_NO_INSTALL_CLEANUP=1 mantém o antigo). A versão reprovada vai para `holds` (state.json): a noite seguinte NÃO a reinstala
-  (`held`) até sair uma versão diferente.
+  (`held`) até sair uma versão diferente. `holds` que não é um objeto é descartado inteiro, com aviso no stderr: a noite começa sem retenções.
 ESTADOS (por fórmula)  updated · current (já era a mais nova) · held · absent · pinned · would_update (--dry-run) · kept_unknown (ficou, sem prova inteira: fumaça DEPOIS sem resposta, versão depois ilegível, ou o comando saiu com erro mas a versão mudou e a fumaça passa; aparece com «?») · broken_before · update_failed (o comando falhou,
   ou saiu 0 sem a versão mudar, ou a versão depois é ilegível; a ferramenta serve, mas a atualização não está provada: conta como falha) ·
   rolled_back · rollback_failed · deadline (passou das 04:30: não começa item novo, o rebuild do engine é 04:45; a linha da manhã lista quem ficou sem rodar) · error (defeito do job nesse item: nunca vira ok). Por máquina: ok · skipped_disk (< NU_MIN_FREE_GB livres) · outside_window ·
@@ -660,6 +660,11 @@ def main() -> int:
         man_path = os.environ.get("NU_MANIFEST", "")
         load_manifest(man_path)  # manifest recusado ou ilegível levanta ValueError: rodada cega, nunca «nada a fazer»
         state = read_state()
+        # vazio (sem a chave, ou null) → sem holds e sem aviso; ilegível (não é um objeto) → sem holds e o stderr diz: o worker (`holds.get`) e a regravação (`dict(...)`) esperam um objeto
+        raw_holds = state.get("holds")
+        if raw_holds is not None and not isinstance(raw_holds, dict):
+            print(f"nightly-update: holds do state.json com forma ilegível (era {type(raw_holds).__name__}, não um objeto): descartados, começo sem holds", file=sys.stderr)
+            state["holds"] = {}
         base = {"manifest_path": man_path, "holds": state.get("holds") or {}, "dry": a.dry_run, "force_window": a.force_window, "min_free_gb": float(os.environ.get("NU_MIN_FREE_GB", "10")),
                 "last_start": os.environ.get("NU_LAST_START", "04:30"), "now": os.environ.get("NU_NOW", "")}
         results = [run_machine("mini64", base)]

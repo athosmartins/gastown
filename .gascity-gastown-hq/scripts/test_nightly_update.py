@@ -657,6 +657,14 @@ MUTANTS = [  # (nome, trecho exato do nightly-update.py, troca, teste que TEM qu
     ("M44 fila que não é lista some calada", "dropped = [] if prior is None or isinstance(prior, list) else [prior]", "dropped = []", "test_nightly_update_pending_beads/PendingBeads.test_queue_that_is_not_a_list_is_dropped_whole_and_said"),
     ("M45 valor falso que não é lista (false, 0, texto vazio) some calado", "dropped = [] if prior is None or isinstance(prior, list) else [prior]", "dropped = [prior] if prior and not isinstance(prior, list) else []", "test_nightly_update_pending_beads/PendingBeads.test_queue_that_is_not_a_list_is_dropped_whole_and_said"),
     ("M46 1ª noite (sem state.json) avisa de fila ilegível", "dropped = [] if prior is None or isinstance(prior, list) else [prior]", "dropped = [] if isinstance(prior, list) else [prior]", "test_nightly_update_pending_beads/PendingBeads.test_first_night_without_state_json_says_nothing_about_the_queue"),
+    # ga-3d3a09i: o `holds` do state.json com valor torto (os casos moram em test_nightly_update_holds.py, travado)
+    ("M47 holds que não é objeto segue para o worker (guarda desligada)", "if raw_holds is not None and not isinstance(raw_holds, dict):", "if False:", "test_nightly_update_holds/HoldsShape.test_holds_that_is_not_an_object_does_not_blind_the_night"),
+    ("M48 holds falso que não é objeto (`[]`, texto vazio, 0, false) some calado", "if raw_holds is not None and not isinstance(raw_holds, dict):", "if raw_holds and not isinstance(raw_holds, dict):", "test_nightly_update_holds/HoldsShape.test_falsy_holds_that_is_not_an_object_is_said_too"),
+    ("M49 holds sem a chave ou null avisa de forma ilegível", "if raw_holds is not None and not isinstance(raw_holds, dict):", "if not isinstance(raw_holds, dict):", "test_nightly_update_holds/HoldsShape.test_missing_null_or_empty_holds_say_nothing"),
+    ("M50 a guarda joga fora também o holds que é objeto", "if raw_holds is not None and not isinstance(raw_holds, dict):", "if True:", "test_nightly_update_holds/HoldsShape.test_holds_object_still_holds_the_bad_version_and_says_nothing"),
+    ("M51 holds torto descartado sem aviso", 'print(f"nightly-update: holds do state.json com forma ilegível (era {type(raw_holds).__name__}, não um objeto): descartados, começo sem holds", file=sys.stderr)', "pass", "test_nightly_update_holds/HoldsShape.test_holds_that_is_not_an_object_does_not_blind_the_night"),
+    ("M52 avisa mas o holds torto segue para o worker", 'state["holds"] = {}', "pass", "test_nightly_update_holds/HoldsShape.test_holds_that_is_not_an_object_does_not_blind_the_night"),
+    ("M53 o ensaio não descarta o holds torto", "if raw_holds is not None and not isinstance(raw_holds, dict):", "if raw_holds is not None and not isinstance(raw_holds, dict) and not a.dry_run:", "test_nightly_update_holds/HoldsShape.test_dry_run_with_holds_that_is_not_an_object_rehearses_and_says_so"),
 ]
 
 
