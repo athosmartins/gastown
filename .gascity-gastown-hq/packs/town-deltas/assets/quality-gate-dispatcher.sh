@@ -2330,6 +2330,20 @@ gate_effective_headroom_cpu() {
   printf '%s' "$_now"
 }
 
+# gate_dolt_reading_too_old <json do teste de saúde> [prazo em s, padrão 180] — ga-6dh445f. O teste compartilhado (scripts/dolt-health-cached.sh) devolve a leitura do cache com
+# `cache_age_s`. Imprime a idade ("412s", ou "?" quando o campo não é um inteiro ou tem 10 dígitos ou mais) e sai 0 quando a leitura é velha demais para valer como medição de agora; sai 1 sem imprimir quando o
+# JSON não traz idade (leitura ao vivo do caminho de sempre, ou nada lido) ou ela está dentro do prazo. Prazo que não é inteiro = 180. Pura (só o jq); sem mutação.
+gate_dolt_reading_too_old() {
+  local _age _max="${2:-180}"
+  case "$_max" in ''|*[!0-9]*) _max=180 ;; esac
+  # vazio (JSON sem o campo, ou vazio) → return 1: leitura ao vivo ou nenhuma, e sem leitura a latência já fica vazia; falhou/ilegível (jq ausente, JSON que não é objeto) → return 1 também, pelo mesmo motivo
+  _age=$(printf '%s' "${1:-}" | jq -r 'if type == "object" and has("cache_age_s") then (.cache_age_s | tostring) else empty end' 2>/dev/null) || return 1
+  [ -n "$_age" ] || return 1
+  case "$_age" in *[!0-9]*|??????????*) printf '?'; return 0 ;; esac
+  [ "$_age" -gt "$_max" ] || return 1
+  printf '%ss' "$_age"
+}
+
 # gate_quota_state → "ok" | "limited" | "unknown": the THREE-state read of the Claude
 # quota (ga-uywvsc). Uses the ga-wjlv9 ground-truth checker (claude-quota-check.sh
 # --quiet): exit 0 = ok, exit 2 = LIMITED, anything else — checker absent, its own
@@ -17043,7 +17057,7 @@ if [ "${GATE_HEADROOM_ENABLED:-1}" = "1" ]; then
     # shape, so the FAIL-OPEN "no-signal" branch documented above is
     # unchanged; only a failure can no longer be mistaken for a successful
     # read that merely omitted these fields.
-    # ga-2pqvaep: o teste compartilhado (um por minuto para a cidade, nunca bloqueia) quando existe; senão o de sempre
+    # ga-2pqvaep: o teste compartilhado (um por minuto para a cidade, nunca bloqueia) quando existe, e então o corte de 15 s do comando de sempre não vale (ele nunca espera); senão o de sempre
     HR_H_CMD=(timeout 15 gc dolt health --json)
     [ ! -x "$GC_CITY/scripts/dolt-health-cached.sh" ] || HR_H_CMD=("$GC_CITY/scripts/dolt-health-cached.sh")
     HR_H=$(GC_CITY="$GC_CITY" gc_json_or_unknown "${HR_H_CMD[@]}") || true
@@ -17057,6 +17071,15 @@ if [ "${GATE_HEADROOM_ENABLED:-1}" = "1" ]; then
     # a live process's CPU is a real measurement and can still defer.
     HR_LAT=$(printf '%s' "$HR_H" | jq -r 'if .server.reachable == true then (.server.latency_ms // empty) else empty end' 2>/dev/null || echo "")
     HR_PID=$(printf '%s' "$HR_H" | jq -r '.server.pid // empty' 2>/dev/null || echo "")
+    # ga-6dh445f: leitura do teste compartilhado mais velha que GATE_DOLT_HEALTH_MAX_AGE_S (180 s, 3x o prazo de 60 s do cache) não é medição de agora (o gate só lê com fila, e a atualização em
+    # segundo plano pode ter falhado): a latência sai do sinal em vez de aparecer como "lat=42ms, dolt-calm"; o pid segue (o CPU dele é lido na hora). Sem idade no JSON (gc ao vivo) a leitura vale.
+    # vazio (sem idade, ou dentro do prazo) → a leitura vale; falhou/ilegível (idade que não é número, ou acima do prazo) → latência vazia = sem sinal, e o log diz a idade
+    # SELFTEST-EXTRACT gate-dolt-reading-age: BEGIN
+    if HR_OLD=$(gate_dolt_reading_too_old "$HR_H" "${GATE_DOLT_HEALTH_MAX_AGE_S:-180}"); then
+      log "Dolt health: a leitura do teste compartilhado tem idade ${HR_OLD} (prazo ${GATE_DOLT_HEALTH_MAX_AGE_S:-180}s) — não é medição de agora: latência (${HR_LAT:-?}ms) tratada como sem sinal (ga-6dh445f)."
+      HR_LAT=""
+    fi
+    # SELFTEST-EXTRACT gate-dolt-reading-age: END
   fi
   # ga-bgvc0: judge the plane by its AMBIENT load (sampled at sweep start, before
   # our own janitors spiked it), not the self-inflated post-janitor reading. Fall
