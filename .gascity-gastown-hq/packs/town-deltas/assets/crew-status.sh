@@ -59,9 +59,17 @@ maybe_refresh() {
   fi
 }
 fetch_title() { to 10 bd show "$1" --json 2>/dev/null | jq -r '.[0].title // empty' 2>/dev/null; }
-# ga-iklv818: 60 s (cortar em 12 s deixava a consulta abandonada no Dolt); falhou ou sem número = rc 1 e o cache NÃO é trocado
-# (antes o pipe saía 0 com saída vazia e a barra passava a mostrar 0 e-mails).
-fetch_mail()  { _fm=$(to 60 gc mail check "$1" 2>/dev/null) || return 1; _fm=$(printf '%s\n' "$_fm" | awk 'NR==1{print $1; exit}'); case "$_fm" in ''|*[!0-9]*) return 1 ;; esac; printf '%s\n' "$_fm"; }
+# ga-iklv818: prazo 60 s (cortar em 12 s deixava a consulta abandonada no Dolt). `gc mail check` sai 0 com "<N> unread…" quando
+# há correio e 1 com saída VAZIA quando a caixa está vazia (o caso normal, documentado no --help) → 0. Qualquer outro desfecho
+# (rc 1 com texto, rc>1, estouro 124, primeira palavra que não é número) é falha: rc 1 e o cache NÃO é trocado.
+fetch_mail()  {
+  _fm=$(to 60 gc mail check "$1" 2>/dev/null); _rc=$?
+  if [ "$_rc" = 1 ] && [ -z "$(printf '%s' "$_fm" | tr -d '[:space:]')" ]; then echo 0; return 0; fi
+  [ "$_rc" = 0 ] || return 1
+  _fm=$(printf '%s\n' "$_fm" | awk 'NR==1{print $1; exit}')
+  case "$_fm" in ''|*[!0-9]*) return 1 ;; esac
+  printf '%s\n' "$_fm"
+}
 
 # --- crew color (local file, no Dolt) — re-read for the alert flip ---
 CONF="$CONFIGDIR/assets/crew-theme.conf"
