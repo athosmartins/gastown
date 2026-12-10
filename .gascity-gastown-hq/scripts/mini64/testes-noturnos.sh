@@ -25,7 +25,8 @@ if [ -e "$OFF" ] || [ -L "$OFF" ]; then say "PULADO: $OFF existe (chave de desli
 RUNDIR="$STATE/.gc/run"; LOGDIR="$STATE/.gc/logs/hetzner-nightly"; OUTF="$RUNDIR/ultima-noite.out"
 mkdir -p "$RUNDIR" && : > "$RUNDIR/rsync-filter.vazio" && printf 'import sys\nsys.exit(0)\n' > "$RUNDIR/pii-scan.nulo.py" || { say "FALHOU: não preparei $RUNDIR"; exit 1; }
 # ONDE o pytest dos lotes roda (ga-c5qhbcz): por padrão no mini 16 (ocioso à noite; o 64 carrega a produção e estourava 11 de 13 lotes). A chave $CITY/.gc/testes-noturnos-local.on (qualquer coisa que exista, inclusive
-# elo solto) devolve os lotes ao 64. vazio (sem chave) → 16; existe/ilegível → 64 (voltar é sempre possível; o 16 nunca é escolhido por engano de leitura)
+# elo solto) devolve os lotes ao 64. vazio (sem chave) → 16; chave existe → 64; $CITY/.gc ilegível → o [ -e ] não vê a chave e vale o padrão, 16 (não dá para separar «não existe» de «não consegui ler» num teste de existência;
+# o 16 nunca roda errado em silêncio: se ele não responde, o lote sai «não rodou», nunca verde)
 LOCALKEY="$CITY/.gc/testes-noturnos-local.on"
 if [ -e "$LOCALKEY" ] || [ -L "$LOCALKEY" ]; then NODE=mini64; RUNNER="$HERE/testes-noturnos-run.py"; else NODE=mini16; RUNNER="$HERE/testes-noturnos-run-m16.py"; fi
 say "lotes no $NODE (volta ao 64: crie $LOCALKEY)"

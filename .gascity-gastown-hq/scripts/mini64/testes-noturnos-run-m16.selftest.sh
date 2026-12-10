@@ -72,6 +72,10 @@ run T64M16_STAGE=../fora; ck "STAGE com .. recusado" rcis 97 "uso invalido: T64M
 run T64M16_STAGE=/abs; ck "STAGE absoluto recusado" rcis 97 "uso invalido: T64M16_STAGE"
 run T64M16_WA_REPO='/x y'; ck "WA_REPO com espaço recusado" rcis 97 "uso invalido: T64M16_WA_REPO"
 run T64M16_MAX_WORKERS=zero; ck "constante ilegível (MAX_WORKERS=zero)" rcis 97 "uso invalido: T64M16_MAX_WORKERS"
+run T64M16_RETRY_S=abc; ck "espera entre tentativas ilegível (RETRY_S=abc) → 97 antes da rede, não traceback" rcis 97 "uso invalido: T64M16_RETRY_S"
+run T64M16_RETRY_S=-1; ck "espera entre tentativas negativa → 97" rcis 97 "uso invalido: T64M16_RETRY_S"
+# ssh que nem existe: o Popen estoura FileNotFoundError; sem o guarda do __main__ sairia 1 («o pytest rodou») e sem GTN-ISO viraria «sem prova»
+run T64M16_SSH_BIN="$T/nao-existe-ssh"; ck "binário do ssh ausente → 98 «o lote não rodou» (não 1, não traceback)" eval '[ "$RC" = 98 ] && last "$T/out" | grep -q "^GTN-M16: erro inesperado no wrapper (FileNotFoundError" && ! has "$T/out" "Traceback"'
 
 # ---- (P) preflight
 touch "$T/ssh.down"; run T64M16_X=1; ck "ssh caído → 98, razão na última linha" rcis 98 "ssh para .* falhou \(rc=255\)"; rm -f "$T/ssh.down"
