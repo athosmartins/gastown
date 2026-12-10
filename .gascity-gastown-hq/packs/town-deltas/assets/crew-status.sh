@@ -26,7 +26,10 @@ to() {
 }
 
 base="${AGENT##*.}"; base="${base%%-*}"
-CACHE="/tmp/gc-footer-cache"; mkdir -p "$CACHE" 2>/dev/null
+# ga-iklv818: cache privado do usuário (era /tmp compartilhado: outro usuário poderia plantar link/arquivo); dono conferido.
+CACHE="${GC_FOOTER_CACHE:-${HOME:-/nonexistent}/.cache/gc-footer-cache}"
+(umask 077; mkdir -p "$CACHE") 2>/dev/null
+{ [ -d "$CACHE" ] && [ ! -L "$CACHE" ] && [ -O "$CACHE" ]; } || exit 0
 now=$(date +%s)
 # Build "…" and "—" from explicit bytes — appending a literal multibyte char
 # directly after a $var expansion is mis-parsed by /bin/sh under some locales
@@ -50,7 +53,8 @@ maybe_refresh() {
     [ $(( now - m )) -lt "$ttl" ] && fresh=1
   fi
   if [ "$fresh" -eq 0 ] && mkdir "$lock" 2>/dev/null; then
-    ( "$@" > "$cf.tmp" 2>/dev/null && mv "$cf.tmp" "$cf" 2>/dev/null
+    ( tf=$(mktemp "$CACHE/$key.XXXXXX" 2>/dev/null) || { rmdir "$lock" 2>/dev/null; exit 0; }
+      if "$@" > "$tf" 2>/dev/null; then mv -f "$tf" "$cf" 2>/dev/null; else rm -f "$tf"; fi
       rmdir "$lock" 2>/dev/null ) >/dev/null 2>&1 </dev/null &
   fi
 }

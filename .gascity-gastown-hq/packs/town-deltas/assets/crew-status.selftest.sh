@@ -6,11 +6,11 @@
 #
 # O QUE PROVA: 2 ticks seguidos → 1 `gc mail check` só · o tick volta na hora mesmo com `gc` lento (5 s) · `gc` que falha não
 #   apaga o número de e-mails já em cache e o tick sai 0 · cache mais velho que 300 s → nova consulta.
-# COMO: PATH com `gc`/`bd`/`tmux` falsos; cache isolado (CACHE é /tmp/gc-footer-cache no script: o teste usa um AGENT único).
+# COMO: PATH com `gc`/`bd`/`tmux` falsos; cache isolado via GC_FOOTER_CACHE.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"; EXE="${EXE:-$HERE/crew-status.sh}"
-T=$(mktemp -d "${TMPDIR:-/tmp}/crewst.XXXXXX"); AG="selftest$$x"; C=/tmp/gc-footer-cache
-trap 'rm -rf "$T" "$C/mail-$AG" "$C/mail-$AG.lock" "$C/mail-$AG.tmp"' EXIT
+T=$(mktemp -d "${TMPDIR:-/tmp}/crewst.XXXXXX"); AG="selftest$$x"; C="$T/cache"; export GC_FOOTER_CACHE="$C"
+trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin"
 printf '#!/bin/sh\necho x >> "%s/calls"\nsleep "${FAKE_SLEEP:-0}"\n[ "${FAKE_FAIL:-}" = 1 ] && exit 3\necho "7 unread"\n' "$T" > "$T/bin/gc"
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/bd"; printf '#!/bin/sh\nexit 0\n' > "$T/bin/tmux"; chmod +x "$T/bin/"*
