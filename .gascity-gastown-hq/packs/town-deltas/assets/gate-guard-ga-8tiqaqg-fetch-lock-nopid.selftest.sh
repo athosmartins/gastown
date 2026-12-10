@@ -83,7 +83,7 @@ export REAL_GIT
 log() { ( ulimit -S -f unlimited 2>/dev/null; echo "$*" >> "$LOGF" ); }
 fetches() { wc -l < "$SHIM_LOG" | tr -d ' '; }
 clean_lock() { rm -f "$LOCK/pid" 2>/dev/null; rmdir "$LOCK" 2>/dev/null; return 0; }
-aged() { touch -t 200001010000 "$1" 2>/dev/null; return 0; }   # an old mtime, the same on GNU and BSD touch: "the owner has been fetching for 5 s or more"
+aged() { [ -d "$1" ] && touch -t 200001010000 "$1" 2>/dev/null; return 0; }   # an old mtime, the same on GNU and BSD touch: "the owner has been fetching for 5 s or more". Only an EXISTING dir: touch would CREATE a plain file where there is no lock (the fixed code) and block the sibling's mkdir
 # wait_for <file> [ticks of 0.1 s]: the file shows up, or 15 s go by
 wait_for() { local i=0; while [ ! -e "$1" ] && [ "$i" -lt "${2:-150}" ]; do sleep 0.1; i=$((i + 1)); done; [ -e "$1" ]; }
 lock_state() { if [ -d "$LOCK" ]; then echo "kept (pid [$(cat "$LOCK/pid" 2>/dev/null)])"; else echo gone; fi; }
