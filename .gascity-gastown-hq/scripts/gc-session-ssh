@@ -63,7 +63,7 @@ CACHE DO list-running (ga-it7qiq.5)  `gc rig list --json` chama este script ~16-
   na saída (o cache guarda a lista inteira). O que NÃO é guardado COMO LISTA, nem vira outra coisa: erro, ssh fora, tempo esgotado e resposta cortada continuam erro quando o ssh é tentado (o cache de listas nunca é o plano B de um erro,
   e erro nunca vira lista vazia; dentro do prazo o ssh nem é tentado, e essa é a defasagem aceita); cache vencido, de relógio que voltou, ilegível ou de forma errada = pergunta ao host. `start` e `stop` trocam a geração (lr/gen) e apagam o cache — o start antes E depois do ssh
   —, e o guardado só vale com a geração que o chamador lê agora, então uma resposta lida antes de um start/stop que só chega depois dele não vale nem se for gravada. Geração que não dá para ler = esta
-  chamada não lê nem grava cache. O acerto do registro de sessões nossas (<estado>/<host>/running/) só acontece com resposta do host, não com lista do cache. --dry-run não usa nem mexe no cache.
+  chamada não lê nem grava cache. O acerto do registro de sessões nossas (<estado>/<host>/running/) só acontece com resposta do host, não com lista do cache. Nem toda resposta poda (ga-jfk74u7): com um start em curso (lock do start tomado) ou um start/stop que trocou a geração durante a pergunta, o registro fica como está — a lista do host não podia ver a sessão que está abrindo. --dry-run não usa nem mexe no cache.
   Custo aceito: sessão que caiu por conta própria (ou aberta por fora do provider) aparece/some da lista até `list_cache_s` s depois; o teto do `start` e a existência continuam conferidos no host, na hora.
   IS-RUNNING E GET-LAST-ACTIVITY (ga-9m8pn3b.1)  `gc session list --json` pergunta as duas de CADA sessão remota, em série (medido 02/12 no mini 64: ~8 chamadas de ~1,2 s, ~9 s dos ~21 s do comando; o painel
   cai no aviso âmbar com o comando acima do prazo dele). Com `list_cache_s` > 0 as duas respondem do snapshot do host em vez de 1 ssh por sessão: is-running = "a sessão está na lista guardada do list-running" (o mesmo
@@ -1711,6 +1711,35 @@ def host_activity(cfg: Cfg, dry: bool) -> dict:
     return act
 
 
+def prune_registry(cfg: Cfg, live: list, t0: float, gen0) -> None:
+    """Tira do registro <estado>/<host>/running/ a sessão que o host JÁ NÃO tem, com a lista `live` que ele deu agora (a pergunta começou em `t0`, com a geração do cache em `gen0`).
+    ga-jfk74u7 (medido 10/12, MBP): o start marca a sessão ANTES do ssh e a tmux só nasce no fim (~10 s depois); um list-running que pergunta nessa janela recebe uma lista SEM ela, e a guarda
+    por idade (registro mais novo que a pergunta) não a protege, porque o registro é mais VELHO que a pergunta. O registro sumiu, o puxador do repasse (remote-shim-pump) achou-o vazio, saiu em 90 s e a
+    sessão ficou sem `gate-done`. Só poda quando NENHUM start/stop pode ter corrido ao lado da pergunta; qualquer dúvida deixa o registro como está (o próximo list-running acerta; o inverso, apagar
+    sessão viva, derruba o repasse dela).
+    vazio (sem registro, sem lock ainda) → nada a podar; falhou/ilegível (geração, lock) → NÃO poda (estado inerte), nunca "ninguém está abrindo sessão"."""
+    if gen0 is None:  # geração ilegível ANTES da pergunta: não sei se um start/stop correu durante ela
+        return
+    try:
+        lf = open(os.path.join(cfg.mkstate(), "lock"), "a")
+    except OSError:
+        return  # sem o lock do start não sei se há start em curso
+    with lf:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)  # o start o segura do registro ao fim: preso = há um start em curso, e a lista que o host deu não o viu (ainda sem tmux, ou de antes dele)
+        except OSError:  # BlockingIOError (em curso) ou lock que não dá para travar: nos dois, não poda
+            return
+        if lr_gen(cfg) != gen0:  # um start ou stop correu durante a pergunta (os dois trocam a geração, o start antes e depois do ssh; o stop não segura o lock): a lista que o host deu é de antes dele
+            return
+        try:
+            run_d = os.path.join(cfg.state, "running")
+            for m in os.listdir(run_d):  # registro mais novo que a pergunta = start que começou depois dela: fica
+                if m not in live and os.stat(os.path.join(run_d, m)).st_mtime < t0:
+                    cfg.mark(m, False)
+        except OSError:
+            pass  # sem registro legível não há o que acertar; o próximo start o refaz
+
+
 def op_list_running(prefix: str, dry: bool) -> int:
     """Sessões de TODOS os hosts da config (ou só do $GC_SSH_HOST). Host que não responde = erro (o engine trata como lista parcial),
     nunca "vazio" — salvo um host `sleeps` (notebook) sem nenhuma sessão nossa registrada: ali "não responde" é só o notebook fora do ar.
@@ -1725,6 +1754,7 @@ def op_list_running(prefix: str, dry: bool) -> int:
     bad_fresh = False  # alguma falha que NÃO veio do fato guardado: vazio → só as guardadas (FailCached, sem linha de log); qualquer outra, ou não saber → Fail comum, que é registrada
     for h in hosts:
         cfg = Cfg(host=h)
+        gen0 = None if dry else lr_gen(cfg)  # a geração ANTES de perguntar ao host: se mudou até a poda, um start/stop correu ao lado da pergunta (prune_registry)
         try:
             live, t0 = host_live(cfg, dry)
         except Unreachable as e:  # só "não respondeu"; resposta truncada, tmux ilegível ou ssh que nem roda continuam erro
@@ -1742,14 +1772,8 @@ def op_list_running(prefix: str, dry: bool) -> int:
         for x in live:
             if x.startswith(prefix):
                 print(x)
-        if not dry and t0 is not None:  # o host respondeu AGORA (lista do cache = host não perguntado, o registro fica como está): o registro de sessões abertas volta a ser o que o host de fato tem
-            try:
-                run_d = os.path.join(cfg.state, "running")
-                for m in os.listdir(run_d):  # registro mais novo que a pergunta = start em curso que a lista não podia ver: fica
-                    if m not in live and os.stat(os.path.join(run_d, m)).st_mtime < t0:
-                        cfg.mark(m, False)
-            except OSError:
-                pass  # sem registro legível não há o que acertar; o próximo start o refaz
+        if not dry and t0 is not None:  # o host respondeu AGORA (lista do cache = host não perguntado, o registro fica como está): o registro de sessões abertas volta a ser o que o host de fato tem, salvo start/stop em curso
+            prune_registry(cfg, live, t0, gen0)
     if bad:
         raise (Fail if bad_fresh else FailCached)("; ".join(bad))
     return 0
