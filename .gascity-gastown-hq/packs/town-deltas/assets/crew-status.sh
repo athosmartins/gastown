@@ -58,13 +58,18 @@ maybe_refresh() {
       rmdir "$lock" 2>/dev/null ) >/dev/null 2>&1 </dev/null &
   fi
 }
-fetch_title() { to 10 bd show "$1" --json 2>/dev/null | jq -r '.[0].title // empty' 2>/dev/null; }
+# ga-iklv818 (gate ga-3lykciu): bd que falha ou estoura devolvia vazio por um pipe que saía 0 → o título bom em cache virava "".
+# Agora: bd tem de sair 0 e o título não pode ser vazio; senão rc 1 e o cache fica.
+fetch_title() { _ft=$(to 10 bd show "$1" --json 2>/dev/null) || return 1; _ft=$(printf '%s' "$_ft" | jq -r '.[0].title // empty' 2>/dev/null) || return 1; [ -n "$_ft" ] || return 1; printf '%s\n' "$_ft"; }
 # ga-iklv818: prazo 60 s (cortar em 12 s deixava a consulta abandonada no Dolt). `gc mail check` sai 0 com "<N> unread…" quando
 # há correio e 1 com saída VAZIA quando a caixa está vazia (o caso normal, documentado no --help) → 0. Qualquer outro desfecho
-# (rc 1 com texto, rc>1, estouro 124, primeira palavra que não é número) é falha: rc 1 e o cache NÃO é trocado.
+# (rc 1 com texto no stdout OU no stderr, rc>1, estouro 124, primeira palavra que não é número) é falha: rc 1 e o cache NÃO é trocado.
 fetch_mail()  {
-  _fm=$(to 60 gc mail check "$1" 2>/dev/null); _rc=$?
-  if [ "$_rc" = 1 ] && [ -z "$(printf '%s' "$_fm" | tr -d '[:space:]')" ]; then echo 0; return 0; fi
+  # gc sai 1 também em ERRO (mensagem no stderr, stdout vazio — gate ga-3lykciu): só é caixa vazia com stdout E stderr vazios
+  _fe=$(mktemp "$CACHE/mail-err.XXXXXX" 2>/dev/null) || return 1
+  _fm=$(to 60 gc mail check "$1" 2>"$_fe"); _rc=$?
+  _fes=$(tr -d '[:space:]' < "$_fe" 2>/dev/null); rm -f "$_fe"
+  if [ "$_rc" = 1 ] && [ -z "$(printf '%s' "$_fm" | tr -d '[:space:]')" ] && [ -z "$_fes" ]; then echo 0; return 0; fi
   [ "$_rc" = 0 ] || return 1
   _fm=$(printf '%s\n' "$_fm" | awk 'NR==1{print $1; exit}')
   case "$_fm" in ''|*[!0-9]*) return 1 ;; esac
