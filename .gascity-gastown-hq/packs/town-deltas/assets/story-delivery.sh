@@ -441,6 +441,159 @@ unset _STORY_DELIVERY_SELF_DIR _STORY_DELIVERY_GUARD_SIB _STORY_DELIVERY_HSG_SIB
 # output would silently start flowing into quality-gate-guard.log instead.
 LOG="$LOG_DIR/story-delivery.log"
 
+# ── ga-kqdrpdz: re-check a delivery:pending-restart hold ─────────────────────────────────
+# quality-gate-dispatcher.sh (ga-l7n3v) holds a merged bug/task bead as delivery:pending-restart
+# when a long-lived daemon may still run pre-merge code, and says so in a comment ("... but NOT
+# closing (ga-l7n3v): daemon verification <VERDICT> ..." + a "Refresh detail:" block of KEY=VALUE
+# lines straight from daemon-refresh.sh). Step 1b used to just log "NOT closing" on every sweep and
+# never look again: on 10/12 23 of 24 held WA beads had every daemon already restarted after the
+# merge (0 stale), days earlier. These helpers re-read the daemons NAMED in that comment and decide.
+# Two verdicts per daemon, fresh or hold; a hold's text says whether it was PROVED stale or could
+# not be told at all (unknown) — the two are never merged into "fresh". Only "every daemon of every
+# hold comment is fresh" releases; stale and unknown both keep the hold.
+
+# task_pending_restart_holds <comments_json>
+#   One JSON object per daemon-hold comment (stdout): {sha, rig, verdict, kv:{KEY:VALUE}}. kv is the
+#   column-0 KEY=VALUE lines of the comment (a log line that merely mentions GUARDED=x starts with
+#   "[daemon-refresh]" and is not one). No hold comment (or JSON that is not an array of comments)
+#   prints nothing; the caller reads that as "cannot tell", never as "nothing held".
+task_pending_restart_holds() {
+  printf '%s' "$1" | jq -c '
+    (if type == "array" then . else [] end)[]
+    | (.text // "")
+    | select(contains("but NOT closing (ga-l7n3v): daemon verification "))
+    | . as $t
+    | {
+        sha:     ((try ($t | capture("\\(sha=(?<s>[0-9a-f]{40})\\)").s) catch "") // ""),
+        rig:     ((try ($t | capture("merged to (?<r>[^/\\s]+)/").r) catch "") // ""),
+        verdict: ((try ($t | capture("daemon verification (?<v>[A-Z_]+)").v) catch "") // ""),
+        kv:      ([ $t | split("\n")[] | select(test("^[A-Z_]+=")) | capture("^(?<k>[A-Z_]+)=(?<v>.*)$") | {(.k): .v} ] | add // {})
+      }' 2>/dev/null || true
+}
+
+# task_pending_restart_daemon_state <runtime_dir> <merge_sha> <label> <probe_line>
+#   <probe_line> = the PROBE_LSTART= payload daemon-refresh.sh printed ("<label>=<state> ...").
+#   Prints ONE line: "fresh|<evidence>" or "hold|<why>". Always rc 0.
+#   state: <epoch> = start of the live process, pinned to the runtime checkout — fresh only when the
+#   checkout's HEAD at that second (reflog, runtime_head_at_epoch; ga-8hfols) already CONTAINS the
+#   merge; stale when it does not. NOTLOADED / SCHEDULED = nothing is serving old code: fresh.
+#   UNPINNED (a clone outside the checkout: extra_runtime_roots), no state at all, an unreadable
+#   state, a start older than the reflog remembers, a merge commit the checkout does not have: hold.
+task_pending_restart_daemon_state() {
+  local rt="$1" sha="$2" l="$3" probe="$4" tok st="" seen="" unpinned=0 h rc ep_date
+  for tok in $probe; do
+    case "$tok" in
+      "$l"=*)
+        case "${tok#*=}" in UNPINNED) unpinned=1 ;; esac
+        case " $seen " in *" ${tok#*=} "*) ;; *) seen="$seen ${tok#*=}" ;; esac
+        ;;
+    esac
+  done
+  seen="${seen# }"
+  if [ "$unpinned" = "1" ]; then echo "hold|$l: its start time is no proof — the code it runs is not positively the runtime checkout (extra_runtime_roots clone, or the plist cannot be read)"; return 0; fi
+  if [ -z "$seen" ]; then echo "hold|$l: the probe did not report it (no live pid, start time unreadable, or an answer that never came) — unknown, not fresh"; return 0; fi
+  case "$seen" in *" "*) echo "hold|$l: the probe reported conflicting states ($seen)"; return 0 ;; esac
+  st="$seen"
+  case "$st" in
+    NOTLOADED)  echo "fresh|$l: not loaded in launchd — no process serves old code"; return 0 ;;
+    SCHEDULED)  echo "fresh|$l: scheduled job with no live process — its next run loads the merged code"; return 0 ;;
+  esac
+  case "$st" in *[!0-9]*|'') echo "hold|$l: unreadable probe state '$st'"; return 0 ;; esac
+  # vazio → o reflog não tem entrada anterior ao início: hold; falhou/ilegível → hold (nunca "fresh")
+  h="$(runtime_head_at_epoch "$rt" "$st" 2>/dev/null || true)"
+  if [ -z "$h" ]; then echo "hold|$l: started at epoch $st, before anything the runtime checkout's reflog remembers (or the reflog is unreadable) — cannot prove which code it runs"; return 0; fi
+  # vazio/falhou → o commit do merge não existe neste checkout: unknown (hold), não "stale provado"
+  if ! git -C "$rt" rev-parse --verify -q "${sha}^{commit}" >/dev/null 2>&1; then
+    echo "hold|$l: the merge commit ${sha:0:9} is not in the runtime checkout — cannot compare"; return 0
+  fi
+  rc=0
+  git -C "$rt" merge-base --is-ancestor "$sha" "$h" >/dev/null 2>&1 || rc=$?
+  ep_date="$(date -r "$st" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "epoch $st")"
+  case "$rc" in
+    0) echo "fresh|$l: started $ep_date (epoch $st), checkout then at ${h:0:9} ⊇ merge ${sha:0:9}" ;;
+    1) echo "hold|$l: process started $ep_date (epoch $st) when the runtime checkout was at ${h:0:9}, which does NOT contain the merge ${sha:0:9} — still running pre-merge code" ;;
+    *) echo "hold|$l: git could not compare ${h:0:9} with the merge ${sha:0:9} (rc $rc)" ;;
+  esac
+  return 0
+}
+
+# task_pending_restart_reconfirm <store> <bead_id> <refresh_helper>
+#   Re-reads the daemons named by EVERY daemon-hold comment on the bead and asks daemon-refresh.sh
+#   (probe mode, PROBE_LSTART_LABELS) how each one runs now. Prints ONE line: "release|<evidence>"
+#   (every daemon fresh) or "hold|<why>" (anything else). Always rc 0 — an error is a hold.
+#   Which daemons: GUARDED_OWN (OWN-FILE-CHANGED) + GUARDED_SYMBOL_CONFIRMED + GUARDED_SYMBOL_NOT_COMPUTED;
+#   when the comment has none of those, the whole GUARDED list. (NOT_COMPUTED is in because "the
+#   call-graph check did not run" is not evidence the daemon is unaffected.) Only a NEEDS_GUARDED_RESTART
+#   hold is re-checkable by a process start time; DEPLOY_FAILED / JOB_NOT_INSTALLED / ... stay manual.
+task_pending_restart_reconfirm() {
+  local store="$1" bid="$2" helper="$3"
+  local cj holds rec sha rig verdict labels fallback rt extra out probe l res evid="" whys="" n=0
+  # vazio → nenhum comentário de retenção: hold; falhou → hold (o bd não respondeu)
+  cj="$(bd -C "$store" comments "$bid" --json 2>/dev/null)" || { echo "hold|the bead's comments could not be read (bd failed)"; return 0; }
+  holds="$(task_pending_restart_holds "$cj")"
+  if [ -z "$holds" ]; then echo "hold|no readable daemon-hold comment (ga-l7n3v) on the bead — cannot tell which daemons it waits for"; return 0; fi
+  if [ ! -r "$helper" ]; then echo "hold|the daemon-refresh helper is not readable ($helper)"; return 0; fi
+  while IFS= read -r rec; do
+    [ -n "$rec" ] || continue
+    n=$((n + 1))
+    verdict="$(printf '%s' "$rec" | jq -r '.verdict // ""' 2>/dev/null || true)"
+    sha="$(printf '%s' "$rec" | jq -r '.sha // ""' 2>/dev/null || true)"
+    rig="$(printf '%s' "$rec" | jq -r '.rig // ""' 2>/dev/null || true)"
+    if [ "$verdict" != "NEEDS_GUARDED_RESTART" ]; then echo "hold|hold #$n is '${verdict:-?}', not NEEDS_GUARDED_RESTART — only a daemon-restart hold can be re-checked by a process start time; the rest stays manual"; return 0; fi
+    case "$sha" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) [ "${#sha}" = "40" ] || sha="" ;; *) sha="" ;; esac
+    if [ -z "$sha" ] || [ -z "$rig" ]; then echo "hold|hold #$n names no merge sha / rig"; return 0; fi
+    # o nome do rig vai parar no get_runbook_field (um heredoc de python): só caracteres de nome de rig
+    case "$rig" in *[!A-Za-z0-9._-]*) echo "hold|hold #$n names a rig with unexpected characters"; return 0 ;; esac
+    labels="$(printf '%s' "$rec" | jq -r '[(.kv.GUARDED_OWN // ""), (.kv.GUARDED_SYMBOL_CONFIRMED // ""), (.kv.GUARDED_SYMBOL_NOT_COMPUTED // "")] | join(" ")' 2>/dev/null || true)"
+    labels="$(printf '%s\n' $labels | awk 'NF && !s[$0]++' | tr '\n' ' ')"
+    if [ -z "${labels// /}" ]; then
+      fallback="$(printf '%s' "$rec" | jq -r '.kv.GUARDED // ""' 2>/dev/null || true)"
+      labels="$(printf '%s\n' $fallback | awk 'NF && !s[$0]++' | tr '\n' ' ')"
+    fi
+    labels="${labels% }"
+    if [ -z "$labels" ]; then echo "hold|hold #$n lists no daemon (GUARDED empty) — nothing to prove it against"; return 0; fi
+    case "$labels" in *[!A-Za-z0-9._\ -]*) echo "hold|hold #$n lists a label with unexpected characters"; return 0 ;; esac
+    # vazio/falhou → sem checkout de runtime do rig: hold
+    rt="$(get_runbook_field "$rig" "runtime_dir" 2>/dev/null | head -1 || true)"
+    if [ -z "$rt" ] || [ ! -d "$rt" ] || [ "$rt" = "${GC_CITY:-}" ]; then echo "hold|rig '$rig' has no usable runtime checkout (runtime_dir='$rt')"; return 0; fi
+    extra="$(get_runbook_field "$rig" "extra_runtime_roots" 2>/dev/null | tr '\n' ' ' || true)"
+    extra="${extra%"${extra##*[![:space:]]}"}"   # rtrim: the probe reads it as a space-separated list
+    # vazio → o helper não imprimiu a linha: hold; falhou (rc≠0 / timeout) → hold
+    out="$(PROBE_LSTART_LABELS="$labels" RUNTIME_DIR="$rt" EXTRA_RUNTIME_ROOTS="$extra" timeout 90 bash "$helper" 2>/dev/null)" \
+      || { echo "hold|the daemon-refresh probe failed or timed out for rig '$rig'"; return 0; }
+    case $'\n'"$out" in
+      *$'\n'PROBE_LSTART=*) ;;
+      *) echo "hold|the daemon-refresh probe printed no PROBE_LSTART line (an older helper, or one that died) — no answer is not 'fresh'"; return 0 ;;
+    esac
+    probe="$(printf '%s\n' "$out" | sed -n 's/^PROBE_LSTART=//p' | tail -1)"
+    for l in $labels; do
+      res="$(task_pending_restart_daemon_state "$rt" "$sha" "$l" "$probe")"
+      case "$res" in
+        fresh\|*) evid="${evid}${evid:+; }${res#fresh|}" ;;
+        *)        whys="${whys}${whys:+; }${res#hold|}" ;;
+      esac
+    done
+  done <<< "$holds"
+  if [ -n "$whys" ]; then echo "hold|$whys"; return 0; fi
+  if [ -z "$evid" ]; then echo "hold|nothing was proven (no daemon evaluated)"; return 0; fi
+  echo "release|$evid"
+}
+
+# task_bead_label_state <store> <bead_id> <label>
+#   present | absent | unknown. Reads the bead back from its OWN store (the effect, not the exit code
+#   of the write): a payload that is not this bead, or no payload, is "unknown" — never "absent".
+task_bead_label_state() {
+  local store="$1" bid="$2" label="$3" js st
+  # vazio/falhou → unknown (jq sem entrada não imprime nada: isso também é "não sei", nunca "absent")
+  js="$(bd -C "$store" show "$bid" --json 2>/dev/null)" || { echo unknown; return 0; }
+  st="$(printf '%s' "$js" | jq -r --arg id "$bid" --arg l "$label" '
+    (if type == "array" then .[0] else . end) as $b
+    | if (($b // {}) | .id // "") != $id then "unknown"
+      elif (($b.labels // []) | index($l)) != null then "present"
+      else "absent" end' 2>/dev/null || true)"
+  case "$st" in present|absent) echo "$st" ;; *) echo unknown ;; esac
+}
+
 # task_reconciler_is_partial <already_partial 0|1> <scope_covered_all 0|1> <text> [title]
 #   Pure decision (ga-3k70w2 DEFEITO 4): scope_covered:all is an explicit
 #   author override and must win even over a PRIOR delivery:partial hold —
@@ -1804,6 +1957,14 @@ if [ -z "$FORCE_STORY_ID" ]; then
     # candidate forever. ga-itrqx8q: act (close, or re-arm) on up to $TASK_MAX_ACTS
     # per sweep (it was one); each candidate still passes every guard below on its own.
     TASK_ACTS=0
+    # ga-kqdrpdz: cost bound for the delivery:pending-restart re-check below. Each re-check is a
+    # bd read + a launchctl/ps/plist probe (seconds, and ~13 s with the box at load 110), and
+    # ~24 beads can be held at once. A held bead is looked at most every TASK_PR_RECHECK_SECS
+    # (stamp file per bead), and at most TASK_PR_MAX_RECHECKS beads per sweep — the stamp is what
+    # rotates the turn, so a bead that stays held never starves the ones behind it.
+    TASK_PR_RECHECK_SECS="${TASK_PR_RECHECK_SECS:-1800}"; case "$TASK_PR_RECHECK_SECS" in ''|*[!0-9]*) TASK_PR_RECHECK_SECS=1800 ;; esac
+    TASK_PR_MAX_RECHECKS="${TASK_PR_MAX_RECHECKS:-6}";   case "$TASK_PR_MAX_RECHECKS" in ''|*[!0-9]*) TASK_PR_MAX_RECHECKS=6 ;; esac
+    TASK_PR_RECHECKS=0
     TASK_FETCHED_STORES=""
     _task_idx=0
     while [ "$TASK_ACTS" -lt "$TASK_MAX_ACTS" ] && [ "$_task_idx" -lt "$TASK_COUNT" ]; do
@@ -1882,10 +2043,58 @@ if [ -z "$FORCE_STORY_ID" ]; then
       # candidate this sweep, same as the already-escalated skip above —
       # resolution is manual (human closes once confirmed live) or via
       # whatever future automation clears the label.
+      #
+      # ga-kqdrpdz — "veto-only" above left the hold with NO way out: nothing ever looked
+      # again, so a bead whose daemons restarted days ago stayed gate:passed + open forever
+      # (10/12: 23 of 24 WA beads; the Athos goal "≥95% of merged work live in ≤2h" read
+      # falsely red). The hold is now RE-CHECKED each sweep against the daemons its own
+      # comment names (task_pending_restart_reconfirm): released only when every one is
+      # PROVEN to run code at or after the merge (process start vs the runtime checkout's
+      # reflog, ga-8hfols) or to have no process at all (scheduled job / not loaded).
+      # Stale, unreadable or unpinned (extra_runtime_roots clone) all keep the hold —
+      # same silence per sweep as before (a log line, no comment: the ga-s1qb2 rule).
       TASK_PENDING_RESTART=$(echo "$TASK_BEAD" | jq -r 'if ((.labels // []) | contains(["delivery:pending-restart"])) then "1" else "0" end' 2>/dev/null || echo "0")
       if [ "$TASK_PENDING_RESTART" = "1" ]; then
-        log "Task reconciler: $TASK_BEAD_ID has delivery:pending-restart (daemon verification withheld closure, ga-l7n3v) — NOT closing; checking next candidate this sweep."
-        continue
+        TASK_PR_STAMP="${TASK_PR_STATE_DIR:-$GC_CITY/.gc/pending-restart-recheck}/$(basename "$TASK_STORE")__$TASK_BEAD_ID"
+        # vazio/falhou ao ler o carimbo → 0 = "nunca reconferida": reconfere agora (reconferir é inerte)
+        TASK_PR_LAST=$(cat "$TASK_PR_STAMP" 2>/dev/null || echo 0)
+        case "$TASK_PR_LAST" in ''|*[!0-9]*) TASK_PR_LAST=0 ;; esac
+        TASK_PR_NOW=$(date +%s)
+        if [ $((TASK_PR_NOW - TASK_PR_LAST)) -lt "$TASK_PR_RECHECK_SECS" ]; then
+          log "Task reconciler: $TASK_BEAD_ID has delivery:pending-restart — re-checked $((TASK_PR_NOW - TASK_PR_LAST))s ago and held (next re-check after ${TASK_PR_RECHECK_SECS}s, ga-kqdrpdz); NOT closing; checking next candidate this sweep."
+          continue
+        fi
+        if [ "$TASK_PR_RECHECKS" -ge "$TASK_PR_MAX_RECHECKS" ]; then
+          log "Task reconciler: $TASK_BEAD_ID has delivery:pending-restart — this sweep already re-checked $TASK_PR_RECHECKS held bead(s) (cap $TASK_PR_MAX_RECHECKS, ga-kqdrpdz); it waits for the next sweep; NOT closing."
+          continue
+        fi
+        TASK_PR_RECHECKS=$((TASK_PR_RECHECKS + 1))
+        TASK_PR_VERDICT=$(task_pending_restart_reconfirm "$TASK_STORE" "$TASK_BEAD_ID" "${REFRESH_HELPER:-$GC_CITY/packs/town-deltas/assets/daemon-refresh.sh}" || echo "hold|the re-check itself failed")
+        case "$TASK_PR_VERDICT" in
+          release\|*)
+            TASK_PR_EVIDENCE="${TASK_PR_VERDICT#release|}"
+            if [ "$DRY_RUN" = "1" ]; then
+              log "DRY_RUN=1 — WOULD: bd -C $TASK_STORE label remove $TASK_BEAD_ID delivery:pending-restart + comment the proof, then continue to the normal merge-verified close (ga-kqdrpdz): $TASK_PR_EVIDENCE"
+            else
+              bd -C "$TASK_STORE" label remove "$TASK_BEAD_ID" "delivery:pending-restart" -q 2>/dev/null || true
+              # the effect, not the exit code: a remove that did not stick must NOT go on to close
+              if [ "$(task_bead_label_state "$TASK_STORE" "$TASK_BEAD_ID" "delivery:pending-restart")" != "absent" ]; then
+                warn "Task reconciler: $TASK_BEAD_ID — released delivery:pending-restart but the label is still there (or the bead could not be re-read) — NOT closing; the next sweep retries (ga-kqdrpdz)."
+                continue
+              fi
+              bd -C "$TASK_STORE" comment "$TASK_BEAD_ID" "Delivery task reconciler (ga-kqdrpdz): delivery:pending-restart released. The quality gate held this bead because a daemon might still run pre-merge code (ga-l7n3v); every daemon its hold comment names was re-read just now and none does: $TASK_PR_EVIDENCE. Evidence is the process start time against the runtime checkout's reflog (a daemon that started while the checkout already contained the merge runs that code), or no process at all (scheduled job / label not loaded). The normal merge verification and close follow." 2>/dev/null || true
+              log "Task reconciler: $TASK_BEAD_ID — delivery:pending-restart released with proof (ga-kqdrpdz): $TASK_PR_EVIDENCE"
+            fi
+            ;;
+          *)
+            log "Task reconciler: $TASK_BEAD_ID has delivery:pending-restart (daemon verification withheld closure, ga-l7n3v) and the daemons are not proven restarted after the merge (ga-kqdrpdz): ${TASK_PR_VERDICT#hold|} — NOT closing; checking next candidate this sweep."
+            # the stamp is only a rate limit: failing to write it means the next sweep looks again (never a skipped check)
+            if [ "$DRY_RUN" != "1" ]; then
+              { mkdir -p "$(dirname "$TASK_PR_STAMP")" && printf '%s\n' "$TASK_PR_NOW" > "$TASK_PR_STAMP"; } 2>/dev/null || true
+            fi
+            continue
+            ;;
+        esac
       fi
 
       # ga-1jv274 (follow-up of ga-2kaan2): delivery:pending-vm is the dialer-VM

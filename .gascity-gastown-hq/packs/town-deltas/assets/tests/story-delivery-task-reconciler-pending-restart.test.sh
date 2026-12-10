@@ -72,6 +72,8 @@ E_ANCIENT=1795999000   # antes de tudo que o reflog lembra → não dá pra prov
 BEAD_ID="ga-test-task"
 RIG_NAME="whatsapp_automation"
 
+# CASE_GUARDED / CASE_OWN usam ${VAR-default} (sem dois-pontos): UNSET → default, vazio → lista vazia
+# (liberação da trava, ga-kqdrpdz: com ":-" um CASE_OWN='' caía no default e R7b/R7c/R8f não testavam o vazio).
 # hold_comment <merge_sha> <verdict> <guarded> <own> <confirmed> <not_computed>
 # O texto que quality-gate-dispatcher.sh grava (linha 12144+) com o "Refresh detail" que o
 # daemon-refresh.sh imprime (campos KEY=VALUE em coluna 0, no meio de linhas de log).
@@ -131,7 +133,7 @@ run_case() {
     COMMENTS_JSON='[{"author":"someone","created_at":"2026-12-08T10:00:00Z","text":"unrelated note"}]'
   else
     COMMENTS_JSON="$(jq -n --arg t "$(hold_comment "$sha_in_comment" "${CASE_VERDICT:-NEEDS_GUARDED_RESTART}" \
-        "${CASE_GUARDED:-com.test.a}" "${CASE_OWN:-com.test.a}" "${CASE_CONFIRMED:-}" "${CASE_NOTCOMP:-}")" \
+        "${CASE_GUARDED-com.test.a}" "${CASE_OWN-com.test.a}" "${CASE_CONFIRMED-}" "${CASE_NOTCOMP-}")" \
         '[{"author":"gate","created_at":"2026-12-08T10:00:00Z","text":$t}]')"
   fi
 

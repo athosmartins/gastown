@@ -76,6 +76,11 @@ evidence) is never blocked by this — it's an all-or-nothing gate over
   closes as `gate-status:passed` before that hold decision runs, so the
   open-marker guard above cannot protect it — this is a dedicated guard for
   exactly that gap (same shape as the `delivery:partial` guard, one cycle later).
+  This janitor never releases it; the way out is the Step 1b task reconciler of
+  `story-delivery.sh` (ga-kqdrpdz), which re-reads the daemons the gate's hold
+  comment names every ≥ 30 min and releases the label only when each one is
+  PROVEN to run the merged code (process start vs. the runtime checkout's
+  reflog) or has no process at all. Stale or unreadable daemons keep the hold.
 - A signal (A) commit whose **only** touched files live under
   `docs/pending-engine-window/` never closes **alone** (ga-fbycg) —
   that convention **stages** an engine-rebuild `.patch` file for a later
