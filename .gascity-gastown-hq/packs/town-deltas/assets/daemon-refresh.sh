@@ -814,25 +814,6 @@
 #      log line says why, and the usual guarded/safe restart path runs / the bounded
 #      walk hits its cap -> the oldest entry seen, which is later than the true
 #      arrival, so still the strict side.
-#  28. (ga-kqdrpdz) PROBE MODE — `PROBE_LSTART_LABELS="<label> ..."` (env). The task
-#      reconciler in story-delivery.sh holds a bead as delivery:pending-restart until the
-#      daemons its gate comment names run code at or after the merge, and used to never look
-#      again (23 of 24 held WA beads had every daemon restarted days earlier, 10/12). It now
-#      re-asks, and this mode is how: given the labels, the helper skips every other step and
-#      prints ONE line `PROBE_LSTART=<label>=<state> ...` (exit 0), then stops. Same RUNTIME_DIR
-#      / EXTRA_RUNTIME_ROOTS / LAUNCH_AGENTS_DIR / LAUNCHCTL_BIN / PS_BIN inputs as the
-#      LSTART_EPOCHS report of point 24, same pin classifier (lstart_pin_classify), same epoch.
-#      Five states, never collapsed:
-#        <epoch>     live process, positively pinned to $RUNTIME_DIR: its start time (unix)
-#        UNPINNED    live process whose code is NOT positively the runtime checkout
-#                    (an EXTRA_RUNTIME_ROOT clone, an unreadable plist): its start time is no proof
-#        NOTLOADED   launchd answers and does not have the label loaded: nothing runs the old code
-#        SCHEDULED   loaded, no live process, plist has StartInterval/StartCalendarInterval and no
-#                    KeepAlive: the next run loads whatever is on disk then
-#        (absent)    não sei — loaded but no live pid and not scheduled (a KeepAlive daemon that is
-#                    down), ps/date unreadable, launchd not answering. NEVER read as fresh.
-#      It only REPORTS; it restarts nothing and decides nothing. The consumer joins an <epoch>
-#      with the checkout's reflog (runtime_head_at_epoch) to say whether the merge was in it.
 #
 # VERDICT (last-resort gate): the caller must NOT mark a story:done unless the
 # verdict is OK/SKIPPED. A dormant or unverifiable daemon halts delivery.
@@ -1742,58 +1723,6 @@ SJ_UNATTRIBUTED_REASON=""
 # already_fresh()/AFR_TIER below). A batch summary can only be as trustworthy
 # as its weakest member.
 ALREADY_FRESH_PROOF="verified"
-
-# ── probe mode (ga-kqdrpdz, header point 26) ────────────────────────────────────────────
-# probe_is_scheduled <label>: rc 0 iff the label's plist runs on a schedule (StartInterval or
-# StartCalendarInterval) and is not kept alive. Anything it cannot read (missing/unparseable
-# plist, no python3) is rc 1 — "não sei", the caller then reports nothing for the label.
-probe_is_scheduled() {
-  python3 - "$LAUNCH_AGENTS_DIR/$1.plist" <<'PY' 2>/dev/null
-import sys, plistlib
-try:
-    with open(sys.argv[1], 'rb') as f:
-        d = plistlib.load(f)
-except Exception:
-    sys.exit(1)
-ka = d.get('KeepAlive')
-kept = bool(ka) if not isinstance(ka, dict) else True   # a KeepAlive dict means "keep alive under conditions"
-timed = ('StartInterval' in d) or ('StartCalendarInterval' in d)
-sys.exit(0 if (timed and not kept) else 1)
-PY
-}
-
-probe_lstart_main() {
-  local l pins=" " kind why cls_out out="" pid ep launchd_answers=0
-  cls_out="$(lstart_pin_classify $PROBE_LSTART_LABELS)" || cls_out=""
-  while IFS=$'\t' read -r l kind why; do
-    [ "$kind" = "pinned" ] && pins="${pins}${l} "
-  done <<< "$cls_out"
-  # a "not loaded" answer is only believable while launchd itself is answering
-  $LAUNCHCTL_BIN list >/dev/null 2>&1 && launchd_answers=1
-  for l in $PROBE_LSTART_LABELS; do
-    if ! $LAUNCHCTL_BIN list "$l" >/dev/null 2>&1; then
-      [ "$launchd_answers" = "1" ] && out="${out} ${l}=NOTLOADED"
-      continue
-    fi
-    pid="$(daemon_pid "$l")"
-    if [ -z "$pid" ]; then
-      probe_is_scheduled "$l" && out="${out} ${l}=SCHEDULED"
-      continue
-    fi
-    case "$pins" in
-      *" $l "*) ;;
-      *) out="${out} ${l}=UNPINNED"; continue ;;
-    esac
-    ep="$(pid_start_epoch "$pid")" || continue
-    case "$ep" in ''|*[!0-9]*) continue ;; esac
-    out="${out} ${l}=${ep}"
-  done
-  echo "PROBE_LSTART=${out# }"
-  exit 0
-}
-if [ -n "${PROBE_LSTART_LABELS:-}" ]; then
-  probe_lstart_main
-fi
 
 # ── preconditions ─────────────────────────────────────────────────────────────
 if [ -z "$RUNTIME_DIR" ] || ! git -C "$RUNTIME_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
