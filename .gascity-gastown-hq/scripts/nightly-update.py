@@ -16,7 +16,9 @@ COMO DECIDE  o orquestrador roda um worker (este mesmo arquivo, `--worker`; as f
   (`held`) até sair uma versão diferente.
   CLAUDE CODE (fatia 3): `claude update` é o comando; a candidata é `?` (só se sabe instalando: versão igual depois com fumaça ok = `current`). Fumaça = `claude --version` + UMA chamada real `claude -p` (haiku) com a chave da conta `current` do pool (gc-session-ssh, ou NU_KEY_CMD),
   entregue SÓ pela entrada padrão do worker e pela env CLAUDE_CODE_OAUTH_TOKEN da chamada: nunca argv, arquivo, log, bead ou notify (`one()` mascara sk-ant-… em todo texto gravado). Sem chave ou cota/limite da conta (QUOTA_RE) = `unknown` → `kept_unknown`, nunca ok e nunca volta atrás.
-  A volta religa o symlink para <versions>/<antes> (troca atômica; sem o arquivo, `claude install <antes>`). A linha da manhã diz a versão do claude por máquina e se são iguais.
+  A volta religa o symlink para <versions>/<antes> (troca atômica; sem o arquivo, `claude install <antes>`). A linha da manhã diz a versão do claude por máquina e se são iguais (só com 2 ou mais máquinas).
+  A fumaça é `fail` SÓ com prova de defeito do binário (não roda, morreu por sinal de falha, saiu 0 sem entregar o JSON/texto); erro de API/rede/chave/cota, ou rc≠0 sem prova, é `unknown`. Versão igual depois do update com a fumaça falhando não tem o que desfazer: kept_unknown, sem volta atrás.
+  RETENÇÃO: a candidata só se descobre instalando, então a noite seguinte reinstala a versão retida, vê que a versão depois É a retida e volta atrás na hora (`held`: sem chamada de modelo, sem bead; se a volta falhar, rollback_failed/P0).
 ESTADOS (por fórmula)  updated · current (já era a mais nova) · held · absent · pinned · would_update (--dry-run) · kept_unknown (ficou, sem prova inteira: fumaça DEPOIS sem resposta, versão depois ilegível, ou o comando saiu com erro mas a versão mudou e a fumaça passa; aparece com «?») · broken_before · update_failed (o comando falhou,
   ou saiu 0 sem a versão mudar, ou a versão depois é ilegível; a ferramenta serve, mas a atualização não está provada: conta como falha) ·
   rolled_back · rollback_failed · deadline (passou das 04:30: não começa item novo, o rebuild do engine é 04:45; a linha da manhã lista quem ficou sem rodar) · error (defeito do job nesse item: nunca vira ok). Por máquina: ok · skipped_disk (< NU_MIN_FREE_GB livres) · outside_window ·
@@ -54,6 +56,7 @@ OUT = os.environ.get("NU_OUT") or os.path.join(CITY, ".gc", "nightly-update")
 LOG = os.path.join(OUT, "nightly-update.jsonl") if os.environ.get("NU_OUT") else os.path.join(CITY, ".gc", "logs", "nightly-update.jsonl")
 MARK, KEY_RE, VER_RE = "@@NU@@ ", re.compile(r"sk-ant-[A-Za-z0-9_-]+"), re.compile(r"\d+\.\d+(?:\.\d+)*")
 QUOTA_RE = re.compile(r"usage limit|rate.?limit|quota|credit balance|overloaded|\b429\b|\b529\b", re.I)  # limite da CONTA, não defeito da versão: a fumaça fica `unknown`
+CRASH_SIGNALS = frozenset(int(x) for x in (signal.SIGILL, signal.SIGABRT, signal.SIGBUS, signal.SIGFPE, signal.SIGSEGV))  # o binário morreu por defeito dele; SIGKILL/SIGTERM podem ser o sistema (sem memória, prazo)
 NEVER = frozenset({"beads", "bd", "dolt", "gascity", "gc", "gastown", "tmux"})  # camada 2 (vigia semanal) e tmux (só com cidade drenada)
 BD, NOTIFY = os.environ.get("NU_BD", "bd"), os.environ.get("NU_NOTIFY", "notify")
 FAIL_STATUS = ("rolled_back", "rollback_failed", "update_failed")  # o que vira bead e o que o resumo conta como falha
@@ -241,7 +244,7 @@ class ClaudeTool(Tool):
         self.bin, self.vdir = home(spec["bin"]), home(spec["versions"])
 
     def present(self) -> bool:
-        return os.path.exists(self.bin)
+        return os.path.lexists(self.bin)  # symlink quebrado existe: vazio = «ausente»; falhou (aponta para o nada) → version() levanta Unreadable e o item vira error
 
     def version(self) -> str:
         # vazio/ilegível (sem número de versão na saída) → Unreadable, o item vira error; falhou (rc≠0, não roda) → o mesmo: nunca «atual»
@@ -259,7 +262,10 @@ class ClaudeTool(Tool):
         return r.rc == 0, tail(r.text)
 
     def smoke(self) -> tuple:
+        """ok · fail · unknown. `fail` SÓ com prova de defeito do BINÁRIO (não roda, morreu por sinal de falha, saiu 0 sem entregar o que entrega). Erro de modelo (API 5xx, rede, chave, cota, proxy) não diz nada da versão: unknown, nunca fail."""
         r = sh([self.bin, "--version"], timeout=60)
+        if r.why == "timeout":
+            return "unknown", "claude --version sem resposta em 60s"
         if r.rc != 0 or ver_of(r.out) is None:
             return "fail", f"claude --version: rc {r.rc} {tail(r.text, 120)}"
         key = self.ctx.get("key")
@@ -273,15 +279,22 @@ class ClaudeTool(Tool):
             return "unknown", "chamada de modelo sem resposta em 150s"
         if r.why == "oserror":
             return "fail", "claude não roda"
-        if QUOTA_RE.search(r.text):
-            return "unknown", "cota/limite da conta (não é da versão): " + tail(r.text, 100)
+        if r.rc is not None and r.rc < 0:
+            if -r.rc in CRASH_SIGNALS:
+                return "fail", f"claude morreu pelo sinal {-r.rc}: {tail(r.text, 120)}"
+            return "unknown", f"claude foi morto pelo sinal {-r.rc} (pode ser o sistema, não a versão)"
         try:
             j = json.loads(r.out)
         except ValueError:
-            return "fail", f"resposta ilegível (rc {r.rc}): {tail(r.text, 120)}"
-        if r.rc == 0 and isinstance(j, dict) and not j.get("is_error") and str(j.get("result", "")).strip():
-            return "ok", ""
-        return "fail", f"chamada de modelo falhou (rc {r.rc}): {tail(r.text, 160)}"
+            j = None
+        if r.rc == 0 and not isinstance(j, dict):
+            return "fail", f"saiu 0 mas a saída não é o JSON do claude: {tail(r.text, 120)}"
+        if r.rc == 0 and not j.get("is_error"):
+            return ("ok", "") if str(j.get("result", "")).strip() else ("fail", "a API respondeu e o claude não devolveu texto")
+        why = str(j.get("result", "")) if isinstance(j, dict) and j.get("is_error") else r.text  # a cota só se procura no texto do ERRO, nunca num sucesso (429 num campo numérico)
+        if QUOTA_RE.search(why):
+            return "unknown", "cota/limite da conta (não é da versão): " + tail(why, 100)
+        return "unknown", f"a chamada de modelo não completou (API, rede ou chave: não dá para culpar a versão; rc {r.rc}): {tail(r.text, 120)}"
 
     def rollback(self, before: str, after: str) -> str:
         target = os.path.join(self.vdir, before)
@@ -379,7 +392,11 @@ def decide(ok: bool, before: str, after: str, cand: str, sb: str, sa: str) -> tu
     ação ∈ updated · current · update_failed · kept_unknown · broken_before · rollback. Só `updated` reúne as quatro provas (comando 0, versão lida E diferente, fumaça depois ok); tabela completa varrida no teste."""
     changed = bool(after) and after != before
     if sa == "fail":  # fumaça quebrada: a versão ter mudado ou não, e o comando ter saído 0 ou não, não absolve
-        return ("broken_before", "") if sb == "fail" else ("rollback", "")
+        if sb == "fail":
+            return "broken_before", ""
+        if cand == "?" and after == before:  # claude: candidata «?» e versão igual = nada foi instalado, não há o que desfazer (voltar para a mesma versão só inventaria um rollback_failed)
+            return "kept_unknown", "a versão não mudou (nada foi instalado) e a fumaça passou a falhar: não é da atualização, sem volta atrás"
+        return "rollback", ""
     if not after:  # versão depois ilegível: não sei o que está instalado, então nunca `updated` nem `current`
         return ("kept_unknown", "versão depois do comando ilegível; fumaça " + sa) if ok else ("update_failed", "o comando falhou e a versão depois está ilegível; fumaça " + sa)
     if not changed:
@@ -422,13 +439,14 @@ def process(tool: Tool, host: str, holds: dict, dry: bool) -> dict:
             row["after"] = after = tool.version()
         except Unreadable:
             row["after"], after = "", ""
-        sa, why_a = tool.smoke()
+        held = cand == "?" and bool(after) and after != before and holds.get(f"{host}:{tool.name}") == after  # claude: a candidata só se descobre instalando; se é a que já reprovou, volta atrás na hora (sem chamada de modelo e sem bead, salvo se a volta falhar: aí é rollback_failed)
+        sa, why_a = ("", "") if held else tool.smoke()
         row["smoke_after"] = sa
-        act, why = decide(ok, before, after, cand, sb, sa)
+        act, why = ("rollback", "") if held else decide(ok, before, after, cand, sb, sa)
         if act == "rollback":  # a nova versão não serve (ou o comando deixou a ferramenta pela metade) e a anterior servia ou não se sabia: volta atrás e CONFERE
             bad = after if after and after != before else cand  # versão igual à de antes: o que reprovou é a candidata (e o que ela puxou), não a instalada
             row["bad_version"] = bad if bad != "?" else ""
-            why_fail = one(why_a if sa != "ok" else out, 300)
+            why_fail = f"{after} já reprovou nesta máquina (retida): volta atrás na hora" if held else one(why_a if sa != "ok" else out, 300)
             err = tool.rollback(before, after)
             back, sback, why_back = "", "", ""
             if not err:
@@ -441,7 +459,7 @@ def process(tool: Tool, host: str, holds: dict, dry: bool) -> dict:
                     if back != before or sback == "fail":
                         err = f"depois da volta: versão {back} (esperava {before}), fumaça {sback} {one(why_back, 100)}"
             row["after"], row["smoke_back"] = back or row["after"], sback
-            row["status"] = "rollback_failed" if err else "rolled_back"
+            row["status"] = "rollback_failed" if err else "held" if held else "rolled_back"
             row["detail"] = f"{why_fail}" + (f" · NÃO VOLTOU: {err}" if err else f" · voltou para {before}" + (" (fumaça depois da volta sem resposta: NÃO conferida)" if sback == "unknown" else ""))
             return row
         row["status"] = act
@@ -576,7 +594,7 @@ def pool_key():
             if cfg.acct:
                 return mod.acct_key(cfg, mod.acct_email(cfg)), ""
         return "", "nenhum host da config segue o pool (claude_account)"
-    except Exception as e:  # noqa: BLE001 — Fail, NoKey, SystemExit do provider: tudo é «sem chave»
+    except (Exception, SystemExit) as e:  # noqa: BLE001 — Fail, NoKey, SystemExit do provider: tudo é «sem chave» (SystemExit não é Exception: sem o par, um sys.exit do provider derrubaria o orquestrador)
         return "", f"chave do pool ilegível: {e.__class__.__name__}: {one(e, 140)}"
 
 
@@ -680,7 +698,7 @@ def beads_for(results: list) -> list:
 def morning_line(results: list, night: str) -> str:
     cl = {m["host"]: r.get("after") or r.get("before") or "?" for m in results for r in m["rows"] if r.get("tool") == "claude" and r.get("kind") == "claude"}
     vers = set(v for v in cl.values() if v != "?")
-    same = len(vers) == 1 and len(cl) == len(results) and "?" not in cl.values()
+    same = len(cl) >= 2 and len(vers) == 1 and len(cl) == len(results) and "?" not in cl.values()  # uma máquina só não prova «mesma versão» (vale vazio)
     parts = [f"claude {', '.join(f'{h} {v}' for h, v in cl.items()) or 'sem leitura'}" + (" (mesma versão)" if same else " (VERSÕES DIFERENTES)" if len(vers) > 1 else "")]
     cnt: dict = {}
     for m in results:
