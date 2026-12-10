@@ -45,6 +45,9 @@ SHIMPATH="$WORK/bin:$BASEPATH"
 extract() { awk -v n="$2" '$0 ~ "^"n"\\(\\) \\{" {c=1} c{print} c&&/^}$/{exit}' "$1"; }
 settle() { for _ in $(seq 1 30); do [ -z "$(find "$WORK" -name refresh.lock.d -type d 2>/dev/null)" ] && break; sleep 0.1; done; }
 logn() { grep -c -F -- "$1" "$LOGF" 2>/dev/null || true; }
+# logre: conta linhas por REGEX. A idade que o código lê é a do mtime posto pelo mkcity MAIS o tempo até o código ler (a virada do segundo dá +1; máquina carregada, mais): afirmar a idade EXATA ("idade 400s")
+# reprova ao acaso (medido pelo gate em ga-6dh445f: 6 de 10 rodadas). A idade entra no log como faixa [N, N+49]; o que a regra decide (velha ou não) não depende do segundo e segue exato nos outros checks.
+logre() { grep -c -E -- "$1" "$LOGF" 2>/dev/null || true; }
 mkcity() { # $1 nome, $2 idade do cache em s (vazio = sem cache), $3 = "nocache" tira o script de cache / "hot" põe latência de 9000 ms → imprime o caminho da cidade
   local c="$WORK/$1" body="$PAYLOAD"; mkdir -p "$c/scripts" "$c/.gc/runtime/dolt-health-cache"
   [ "${3:-}" != hot ] || body="$HOT_PAYLOAD"
@@ -78,6 +81,9 @@ while IFS='|' read -r label payload max want; do eq "$label" "$(tooold "$payload
 (a12) prazo torto (abc) = 180: 200 s é velha|{"cache_age_s":200}|abc|rc=0 out=[200s]
 (a13) prazo torto (abc) = 180: 100 s vale|{"cache_age_s":100}|abc|rc=1 out=[]
 (a14) prazo vazio = 180: 200 s é velha|{"cache_age_s":200}||rc=0 out=[200s]
+(a15) prazo de 10 dígitos = 180: 200 s é velha|{"cache_age_s":200}|9999999999|rc=0 out=[200s]
+(a16) prazo de 20 dígitos (o [ -gt ] erraria) = 180: 200 s é velha|{"cache_age_s":200}|99999999999999999999|rc=0 out=[200s]
+(a17) prazo 0 NÃO desliga: 1 s já é velha|{"cache_age_s":1}|0|rc=0 out=[1s]
 EOF
 run_gate() { # $1 = cidade, resto = VAR=valor → "LAT=[..]"; as linhas de log vão para $LOGF
   : > "$LOGF"
@@ -87,13 +93,14 @@ run_gate() { # $1 = cidade, resto = VAR=valor → "LAT=[..]"; as linhas de log v
 }
 echo "(B) bloco do gate com o script de cache de verdade e a atualização falhando"
 eq "(b1) leitura de 400 s → latência vazia (sem sinal)"                "$(run_gate "$(mkcity g400 400)")" "LAT=[]"
-eq "(b1) …e o log diz a idade (1 linha)"                               "$(logn 'idade 400s (prazo 180s)')" "1"
+eq "(b1) …e o log diz a idade (1 linha)"                               "$(logre 'idade 4[0-4][0-9]s \(prazo 180s\)')" "1"
 eq "(b2) leitura de 30 s → latência lida"                              "$(run_gate "$(mkcity g30 30)")" "LAT=[42]"
 eq "(b2) …e nada no log"                                               "$(logn 'Dolt health')" "0"
 eq "(b3) sem cache nenhum → vazio, sem linha de leitura velha"         "$(run_gate "$(mkcity gnone '')")" "LAT=[]"
 eq "(b3) …e nada no log (não havia o que envelhecer)"                  "$(logn 'Dolt health')" "0"
 eq "(b4) GATE_DOLT_HEALTH_MAX_AGE_S=500 aceita 400 s"                  "$(run_gate "$(mkcity g500 400)" GATE_DOLT_HEALTH_MAX_AGE_S=500)" "LAT=[42]"
 eq "(b5) GATE_DOLT_HEALTH_MAX_AGE_S=abc volta a 180: 400 s é velha"    "$(run_gate "$(mkcity gabc 400)" GATE_DOLT_HEALTH_MAX_AGE_S=abc)" "LAT=[]"
+eq "(b5) …e o log diz o prazo APLICADO (180s), não o texto cru da env"  "$(logre 'idade 4[0-4][0-9]s \(prazo 180s\)')" "1"
 eq "(b6) sem o script de cache (gc ao vivo, sem idade) → latência lida" "$(run_gate "$(mkcity glive '' nocache)")" "LAT=[42]"
 eq "(b6) …e nada no log"                                               "$(logn 'Dolt health')" "0"
 fi
@@ -109,9 +116,9 @@ run_pilot() { # $1 = cidade, resto = VAR=valor → "LAT=[..]"; as linhas de log 
 }
 echo "(C) _dolt_probe do Pilot — a leitura velha é registrada, a decisão não muda"
 eq "(c1) leitura de 400 s (> 300) → latência ainda lida"                "$(run_pilot "$(mkcity p400 400)")" "LAT=[42]"
-eq "(c1) …e o log diz a idade e o prazo (1 linha)"                      "$(logn 'tem 400s (> 300s)')" "1"
+eq "(c1) …e o log diz a idade e o prazo (1 linha)"                      "$(logre 'tem 4[0-4][0-9]s \(> 300s\)')" "1"
 eq "(c2) leitura de 200 s (<= 300) → latência lida, nada no log"        "$(run_pilot "$(mkcity p200 200)")|$(logn 'Dolt health')" "LAT=[42]|0"
-eq "(c3) PILOT_DOLT_HEALTH_STALE_S=100: 200 s é registrada"             "$(run_pilot "$(mkcity p100 200)" PILOT_DOLT_HEALTH_STALE_S=100)|$(logn 'tem 200s (> 100s)')" "LAT=[42]|1"
+eq "(c3) PILOT_DOLT_HEALTH_STALE_S=100: 200 s é registrada"             "$(run_pilot "$(mkcity p100 200)" PILOT_DOLT_HEALTH_STALE_S=100)|$(logre 'tem 2[0-4][0-9]s \(> 100s\)')" "LAT=[42]|1"
 eq "(c4) PILOT_DOLT_HEALTH_STALE_S=abc volta a 300: 200 s não registra" "$(run_pilot "$(mkcity pabc 200)" PILOT_DOLT_HEALTH_STALE_S=abc)|$(logn 'Dolt health')" "LAT=[42]|0"
 eq "(c5) sem o script de cache (gc ao vivo, sem idade) → nada no log"   "$(run_pilot "$(mkcity plive '' nocache)")|$(logn 'Dolt health')" "LAT=[42]|0"
 fi
@@ -154,8 +161,10 @@ mut nao-esvazia-lat     gate  '(ga-6dh445f)."
       HR_LAT=""'                                                              '(ga-6dh445f)."
       :'                                                                      '(b1) leitura de 400 s'
 mut nao-loga            gate  'log "Dolt health: a leitura do teste compartilhado tem idade'  ': "Dolt health: a leitura do teste compartilhado tem idade'  '(b1) …e o log'
-mut prazo-fixo          gate  'gate_dolt_reading_too_old "$HR_H" "${GATE_DOLT_HEALTH_MAX_AGE_S:-180}"'  'gate_dolt_reading_too_old "$HR_H" 180'  '(b4)'
-mut nunca-velho         gate  'gate_dolt_reading_too_old "$HR_H" "${GATE_DOLT_HEALTH_MAX_AGE_S:-180}"'  'gate_dolt_reading_too_old "" 180'      '(b1) leitura de 400 s'
+mut prazo-fixo          gate  'gate_dolt_reading_too_old "$HR_H" "$HR_MAX"'  'gate_dolt_reading_too_old "$HR_H" 180'  '(b4)'
+mut nunca-velho         gate  'gate_dolt_reading_too_old "$HR_H" "$HR_MAX"'  'gate_dolt_reading_too_old "" 180'      '(b1) leitura de 400 s'
+mut prazo-longo-vale    gate  "''|*[!0-9]*|??????????*) _max=180 ;; esac"     "''|*[!0-9]*) _max=180 ;; esac"            '(a16)'
+mut log-prazo-cru       gate  '(prazo ${HR_MAX}s)'                            '(prazo ${GATE_DOLT_HEALTH_MAX_AGE_S:-180}s)'  '(b5) …e o log diz o prazo APLICADO'
 mut pilot-limite-torto  pilot '[ "$_age" -le "$_stale" ] || log'              '[ "$_age" -ge "$_stale" ] || log'         '(c2)'
 mut pilot-prazo-zero    pilot '*) _stale=300 ;; esac'                         '*) _stale=0 ;; esac'                      '(c4)'
 mut pilot-nao-loga      pilot '|| log "Dolt health: a leitura do teste compartilhado tem'  '|| : "Dolt health: a leitura do teste compartilhado tem'  '(c1) …e o log'

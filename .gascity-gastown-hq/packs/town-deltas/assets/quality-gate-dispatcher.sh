@@ -2332,10 +2332,11 @@ gate_effective_headroom_cpu() {
 
 # gate_dolt_reading_too_old <json do teste de saúde> [prazo em s, padrão 180] — ga-6dh445f. O teste compartilhado (scripts/dolt-health-cached.sh) devolve a leitura do cache com
 # `cache_age_s`. Imprime a idade ("412s", ou "?" quando o campo não é um inteiro ou tem 10 dígitos ou mais) e sai 0 quando a leitura é velha demais para valer como medição de agora; sai 1 sem imprimir quando o
-# JSON não traz idade (leitura ao vivo do caminho de sempre, ou nada lido) ou ela está dentro do prazo. Prazo que não é inteiro = 180. Pura (só o jq); sem mutação.
+# JSON não traz idade (leitura ao vivo do caminho de sempre, ou nada lido) ou ela está dentro do prazo. Prazo que não é inteiro, ou tem 10 dígitos ou mais (o `[ -gt ]` erra com 20 e a regra viraria "vale" calada), = 180.
+# Prazo 0 NÃO desliga a regra (ao contrário de GATE_OVERDUE_AFTER_SECONDS): toda leitura com idade acima de 0 s é velha e a latência fica quase sempre cega (fail-open, com log). Pura (só o jq); sem mutação.
 gate_dolt_reading_too_old() {
   local _age _max="${2:-180}"
-  case "$_max" in ''|*[!0-9]*) _max=180 ;; esac
+  case "$_max" in ''|*[!0-9]*|??????????*) _max=180 ;; esac
   # vazio (JSON sem o campo, ou vazio) → return 1: leitura ao vivo ou nenhuma, e sem leitura a latência já fica vazia; falhou/ilegível (jq ausente, JSON que não é objeto) → return 1 também, pelo mesmo motivo
   _age=$(printf '%s' "${1:-}" | jq -r 'if type == "object" and has("cache_age_s") then (.cache_age_s | tostring) else empty end' 2>/dev/null) || return 1
   [ -n "$_age" ] || return 1
@@ -17151,8 +17152,9 @@ if [ "${GATE_HEADROOM_ENABLED:-1}" = "1" ]; then
     # segundo plano pode ter falhado): a latência sai do sinal em vez de aparecer como "lat=42ms, dolt-calm"; o pid segue (o CPU dele é lido na hora). Sem idade no JSON (gc ao vivo) a leitura vale.
     # vazio (sem idade, ou dentro do prazo) → a leitura vale; falhou/ilegível (idade que não é número, ou acima do prazo) → latência vazia = sem sinal, e o log diz a idade
     # SELFTEST-EXTRACT gate-dolt-reading-age: BEGIN
-    if HR_OLD=$(gate_dolt_reading_too_old "$HR_H" "${GATE_DOLT_HEALTH_MAX_AGE_S:-180}"); then
-      log "Dolt health: a leitura do teste compartilhado tem idade ${HR_OLD} (prazo ${GATE_DOLT_HEALTH_MAX_AGE_S:-180}s) — não é medição de agora: latência (${HR_LAT:-?}ms) tratada como sem sinal (ga-6dh445f)."
+    HR_MAX="${GATE_DOLT_HEALTH_MAX_AGE_S:-180}"; case "$HR_MAX" in ''|*[!0-9]*|??????????*) HR_MAX=180 ;; esac   # o prazo APLICADO (o mesmo desvio do helper): o log diz este, não o texto cru da env
+    if HR_OLD=$(gate_dolt_reading_too_old "$HR_H" "$HR_MAX"); then
+      log "Dolt health: a leitura do teste compartilhado tem idade ${HR_OLD} (prazo ${HR_MAX}s) — não é medição de agora: latência (${HR_LAT:-?}ms) tratada como sem sinal (ga-6dh445f)."
       HR_LAT=""
     fi
     # SELFTEST-EXTRACT gate-dolt-reading-age: END
