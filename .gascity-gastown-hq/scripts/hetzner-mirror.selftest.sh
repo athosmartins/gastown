@@ -39,6 +39,66 @@ O=$T/origin.git; W=$T/work; git init -q --bare "$O"; git clone -q "$O" "$W" 2>/d
   git checkout -q -b crew/local-unpublished && echo y > lib/y.py && git add -A && git commit -qm local && git checkout -q main )
 LOCAL_ONLY=$(gx "$W" rev-parse crew/local-unpublished)
 
+# ── N. ga-spqqd8j: o node_fetch do gate-done-remote.py (sessão do 16/MBP, que empurra DIRETO ao GitHub) NÃO pode mover refs/remotes/origin/* do espelho ─────────────────────────────────────────
+#    Quem as move é só o fetch do sync, que pega a trava gtm-fetch.lock e varre o conteúdo antes de carimbar a cobertura (gtmirror.scannedtips = hash das pontas de refs/remotes/origin). O node_fetch as movia FORA da trava e
+#    sem varredura, por dois caminhos: o refspec dele (+refs/heads/main:refs/remotes/origin/main) e o "fetch oportunista" do git (buscar pelo NOME do remoto atualiza refs/remotes/origin/<b> mesmo com destino privado).
+#    (1) no meio de um sync, o carimbo passava a cobrir uma ponta que a varredura NUNCA leu: o cliente Hetzner recebia um blob de 30 telefones que ela teria negado; (2) sozinho, ele derrubava o serviço (spec-out rc 75) até o próximo sync.
+#    A bateria roda sozinha com HMST_ONLY=nodefetch (segundos, sem sshd). O node_fetch aqui é o REAL, importado do gate-done-remote.py.
+NF_SESS=dog-remote-mini16-1
+nf_mk() {   # nf_mk <rig> <origin.git> <clone>: um "GitHub" com o c1 limpo e o espelho do rig já sincronizado (pronto para servir)
+  git init -q --bare "$2"; git clone -q "$2" "$3" 2>/dev/null
+  ( cd "$3" && mkdir -p lib notes && echo 'print(1)' > lib/a.py && git add -A && git commit -qm c1 && git branch -M main && git push -q origin main 2>&1 | tail -n 1 )
+  "$M" init "$1" "$2" > /dev/null && "$M" sync "$1" > /dev/null; }
+nf_push() {   # nf_push <clone> <msg> clean|leads: um commit novo no main do "GitHub"; leads = com 30 telefones em notes/leads.txt (a varredura sinaliza >= 20)
+  ( cd "$1" && echo "$2" >> lib/a.py && { [ "$3" != leads ] || phones 30 > notes/leads.txt; } && git add -A && git commit -qm "$2" && git push -q origin main 2>&1 | tail -n 1 ); }
+nf_node_fetch() {   # nf_node_fetch <espelho.git> [ref pedido]: o node_fetch REAL do atalho, importado por importlib (o mesmo código que o gate-done do 16/MBP roda)
+  python3 -B -I - "$HERE/gate-done-remote.py" "$1" "$NF_SESS" "${2:-}" <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("gdr", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+m.node_fetch(sys.argv[2], sys.argv[3], sys.argv[4])
+PYEOF
+}
+nf_tips() { gx "$1" for-each-ref --format='%(objectname:short) %(refname)' refs/remotes/origin; }   # as pontas de que a cobertura da varredura depende (tips_hash)
+cat > "$T/nf-scan-wrap.py" <<'PYEOF'
+# a varredura REAL, e depois espera o teste soltar (NF_GO): a corrida do node_fetch com a varredura ganha hora marcada, sem sleep
+import os, subprocess, sys, time
+r = subprocess.run([sys.executable, "-I", os.environ["NF_REAL_SCAN"]] + sys.argv[1:])
+open(os.environ["NF_SCANNED"], "w").close()
+t = time.time()
+while not os.path.exists(os.environ["NF_GO"]) and time.time() - t < 120: time.sleep(0.2)
+sys.exit(r.returncode)
+PYEOF
+# controle: sem node_fetch, o conteúdo novo com telefones é varrido e o caminho entra no filtro (a fixture e a régua funcionam)
+NFO1=$T/nf1-origin.git; NFW1=$T/nf1-work; NFM1=$T/mh/repos/nf1.git
+nf_mk nf1 "$NFO1" "$NFW1"; nf_push "$NFW1" c2 clean; rc_is 0 "N controle: sync com o c2 limpo" "$M" sync nf1
+nf_push "$NFW1" c3 leads; rc_is 0 "N controle: sync com o c3 (30 telefones em notes/leads.txt)" "$M" sync nf1
+[ "$(cat "$T/mh/state/nf1/deny-extra" 2>/dev/null)" = '!/notes/leads.txt' ] && ok "N controle: a varredura nega notes/leads.txt" || bad "N controle: deny-extra" "$(cat "$T/mh/state/nf1/deny-extra" 2>&1)"
+rc_is 0 "N controle: o espelho serve (spec-out rc 0)" "$M" spec-out nf1; has '!/notes/leads.txt' "N controle: o filtro servido nega o arquivo de telefones"
+# node_fetch SOZINHO (H1/classe): o origin avançou (main e a branch da sessão) e o node_fetch busca; refs/remotes/origin/* NÃO se mexe e o espelho segue servindo
+nf_push "$NFW1" c4 clean; ( cd "$NFW1" && git push -q origin "HEAD:refs/heads/worker/$NF_SESS" 2>&1 | tail -n 1 ); NFW_SHA=$(gx "$NFW1" rev-parse HEAD)
+NF_BEFORE=$(nf_tips "$NFM1"); OUT=$(nf_node_fetch "$NFM1" 2>&1); [ $? = 0 ] && ok "N node_fetch sozinho: sai 0" || bad "N node_fetch sozinho: falhou" "$OUT"
+[ "$(nf_tips "$NFM1")" = "$NF_BEFORE" ] && ok "N node_fetch sozinho: refs/remotes/origin/* ficou como o sync deixou (nem o main, nem refs/remotes/origin/worker/<sessão>)" || bad "N node_fetch sozinho: o node_fetch moveu refs/remotes/origin/*" "$(diff <(echo "$NF_BEFORE") <(nf_tips "$NFM1"))"
+rc_is 0 "N node_fetch sozinho: o espelho segue servindo (spec-out rc 0, não 75)" "$M" spec-out nf1
+gx "$NFM1" cat-file -e "$NFW_SHA^{commit}" 2>/dev/null && ok "N node_fetch sozinho: o que a sessão empurrou ao origin chegou ao espelho (o atalho continua tendo o que ler)" || bad "N node_fetch sozinho: o commit da sessão não está no espelho"
+# a corrida da auditoria: o node_fetch roda DENTRO da varredura de um sync, com um commit novo (30 telefones) que a varredura não leu
+NFO2=$T/nf2-origin.git; NFW2=$T/nf2-work; NFM2=$T/mh/repos/nf2.git; rm -f "$T/nf-scanned" "$T/nf-go" "$T/nf-sync.rc"
+nf_mk nf2 "$NFO2" "$NFW2"; nf_push "$NFW2" c2 clean
+( HETZNER_MIRROR_SCAN=$T/nf-scan-wrap.py NF_REAL_SCAN=$SC NF_SCANNED=$T/nf-scanned NF_GO=$T/nf-go "$M" sync nf2 > "$T/nf-sync.out" 2>&1; echo $? > "$T/nf-sync.rc" ) &
+wait_for 60 "[ -e '$T/nf-scanned' ]" && ok "N corrida: o sync fetchou o c2 e a varredura leu as pontas (c2); ela espera" || bad "N corrida: a varredura não chegou ao ponto de espera" "$(cat "$T/nf-sync.out")"
+nf_push "$NFW2" c3 leads; ( cd "$NFW2" && git push -q origin "HEAD:refs/heads/worker/$NF_SESS" 2>&1 | tail -n 1 )
+OUT=$(nf_node_fetch "$NFM2" 2>&1); [ $? = 0 ] && ok "N corrida: o node_fetch roda no meio da varredura e sai 0" || bad "N corrida: o node_fetch falhou" "$OUT"
+: > "$T/nf-go"; wait_for 60 "[ -e '$T/nf-sync.rc' ]"; [ "$(cat "$T/nf-sync.rc" 2>/dev/null)" = 0 ] && ok "N corrida: o sync termina rc 0" || bad "N corrida: o sync não terminou rc 0" "$(cat "$T/nf-sync.out")"
+# o invariante: "servindo" tem de significar "a varredura leu o que o cliente vai receber". O espelho serve (spec-out rc 0) com o c3 em refs/remotes/origin e o filtro SEM negar o arquivo de telefones = vazamento
+OUT=$("$M" spec-out nf2 2>&1); NF_SRC=$?; NF_TREE=$(for r in $(gx "$NFM2" for-each-ref --format='%(refname)' refs/remotes/origin); do gx "$NFM2" ls-tree -r --name-only "$r" 2>/dev/null; done | grep -cx 'notes/leads.txt')
+if [ "$NF_SRC" = 0 ] && [ "$NF_TREE" -gt 0 ] && ! printf '%s\n' "$OUT" | grep -qxF '!/notes/leads.txt'; then bad "N corrida: o espelho SERVE (rc 0) com o c3 (notes/leads.txt, 30 telefones) em refs/remotes/origin e o filtro não nega o arquivo: a varredura nunca leu o c3" "$(nf_tips "$NFM2")"
+else ok "N corrida: nenhum blob de telefones chega ao cliente sem a varredura (ou não serve, ou o filtro nega, ou o c3 nem está em refs/remotes/origin)"; fi
+[ "$(gx "$NFM2" rev-parse -q --verify refs/remotes/origin/main)" = "$(gx "$NFW2" rev-parse HEAD~1)" ] && ok "N corrida: refs/remotes/origin/main segue no c2, o que o sync fetchou e a varredura leu (o node_fetch não o moveu)" || bad "N corrida: refs/remotes/origin/main não é o c2" "$(nf_tips "$NFM2")"
+# o sistema converge: o próximo sync (que pega a trava e varre) traz o c3, nega o arquivo e serve
+rc_is 0 "N corrida: o sync seguinte" "$M" sync nf2; [ "$(cat "$T/mh/state/nf2/deny-extra" 2>/dev/null)" = '!/notes/leads.txt' ] && ok "N corrida: o sync seguinte varre o c3 e nega notes/leads.txt" || bad "N corrida: deny-extra depois do sync seguinte" "$(cat "$T/mh/state/nf2/deny-extra" 2>&1)"
+rc_is 0 "N corrida: depois do sync seguinte o espelho serve" "$M" spec-out nf2; has '!/notes/leads.txt' "N corrida: o filtro servido agora nega o arquivo de telefones"
+rm -rf "$T/mh/repos/nf1.git" "$T/mh/repos/nf2.git" "$T/mh/state/nf1" "$T/mh/state/nf2"   # os rigs da seção saem: as seções seguintes não os veem
+if [ "${HMST_ONLY:-}" = nodefetch ]; then echo; echo "selftest (só a seção N, HMST_ONLY=nodefetch): $N casos, $F falha(s)"; [ "$F" = 0 ]; exit $?; fi
+
 # ── A. o filtro de dados ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 rc_is 0 "sparse: o filtro real vira lista (/* + regras)" "$M" sparse; has '!*.csv' "sparse: a regra do csv está lá"; [ "$(printf '%s\n' "$OUT" | head -n 1)" = '/*' ] && ok "sparse: começa por /*" || bad "sparse: primeira linha"
 [ "$(printf '%s\n' "$OUT" | grep -c '^!')" -ge 50 ] && ok "sparse: ≥50 regras da Seção 1" || bad "sparse: poucas regras"
