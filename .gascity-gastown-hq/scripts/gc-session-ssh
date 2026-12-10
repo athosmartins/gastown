@@ -63,7 +63,7 @@ CACHE DO list-running (ga-it7qiq.5)  `gc rig list --json` chama este script ~16-
   na saída (o cache guarda a lista inteira). O que NÃO é guardado COMO LISTA, nem vira outra coisa: erro, ssh fora, tempo esgotado e resposta cortada continuam erro quando o ssh é tentado (o cache de listas nunca é o plano B de um erro,
   e erro nunca vira lista vazia; dentro do prazo o ssh nem é tentado, e essa é a defasagem aceita); cache vencido, de relógio que voltou, ilegível ou de forma errada = pergunta ao host. `start` e `stop` trocam a geração (lr/gen) e apagam o cache — o start antes E depois do ssh
   —, e o guardado só vale com a geração que o chamador lê agora, então uma resposta lida antes de um start/stop que só chega depois dele não vale nem se for gravada. Geração que não dá para ler = esta
-  chamada não lê nem grava cache. O acerto do registro de sessões nossas (<estado>/<host>/running/) só acontece com resposta do host, não com lista do cache. Nem toda resposta poda (ga-jfk74u7): com um start em curso (lock do start tomado) ou um start/stop que trocou a geração durante a pergunta, o registro fica como está — a lista do host não podia ver a sessão que está abrindo. --dry-run não usa nem mexe no cache.
+  chamada não lê nem grava cache. O acerto do registro de sessões nossas (<estado>/<host>/running/) só acontece com resposta do host, não com lista do cache. Nem toda resposta poda (ga-jfk74u7): com um start em curso (lock do start tomado) ou um start/stop que trocou a geração durante a pergunta, o registro fica como está — a lista do host não podia ver a sessão que está abrindo. O start também renova a idade do registro ao terminar (ga-jv069r2): a poda só apaga registro mais velho que a pergunta, então o do start que terminou DURANTE ela fica mesmo quando a geração não pôde ser trocada (lr/ sem escrita: o lr_invalidate só loga). Cada entrada do registro é podada sozinha: a que some entre a listagem e a leitura, ou cuja idade não dá para ler, não larga o laço das outras. --dry-run não usa nem mexe no cache.
   Custo aceito: sessão que caiu por conta própria (ou aberta por fora do provider) aparece/some da lista até `list_cache_s` s depois; o teto do `start` e a existência continuam conferidos no host, na hora.
   IS-RUNNING E GET-LAST-ACTIVITY (ga-9m8pn3b.1)  `gc session list --json` pergunta as duas de CADA sessão remota, em série (medido 02/12 no mini 64: ~8 chamadas de ~1,2 s, ~9 s dos ~21 s do comando; o painel
   cai no aviso âmbar com o comando acima do prazo dele). Com `list_cache_s` > 0 as duas respondem do snapshot do host em vez de 1 ssh por sessão: is-running = "a sessão está na lista guardada do list-running" (o mesmo
@@ -709,6 +709,18 @@ class Cfg:
                 os.unlink(os.path.join(self.state, "running", name))
         except OSError:
             pass
+
+    def renew(self, name: str) -> None:
+        """Renova a idade do registro de `name` quando o start TERMINA (ga-jv069r2): o `mark` grava a idade de ANTES do ssh, e o list-running só apaga registro mais VELHO que a pergunta dele.
+        Com a idade renovada, um start que terminou durante a pergunta fica protegido pela própria idade do registro, sem depender de lr/gen (o lr_invalidate, se não grava, só loga) nem do lock (o start que terminou já o soltou).
+        vazio (o registro já não existe: um stop o tirou) → nada, e NÃO o recria; falhou (utime recusado) → loga e segue: o start nunca falha por isto."""
+        try:
+            t = time.time()  # a hora do Python (a mesma do t0 do list-running), não o "agora" do kernel: medido no nó (Linux), o do kernel fica ANTES de um time.time() lido um instante antes em 3000 de 3000 vezes
+            os.utime(os.path.join(self.state, "running", name), (t, t))
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            self.log(f"start {name}: não consegui renovar a idade do registro ({e}); um list-running que perguntou durante o start pode apagá-lo")
 
     def known(self) -> bool:
         try:
@@ -1370,6 +1382,7 @@ T has-session -t @TGT@ 2>/dev/null || { echo "sessão @NAME@ terminou logo após
                 out = out if rc == 0 else out2  # ok: o que vale é o worktree que a 1ª imprimiu; falhou: o motivo da abertura
         finally:
             lr_invalidate(cfg)  # depois do ssh do start
+            cfg.renew(name)  # em TODO desfecho, inclusive o ambíguo (a exceção do ssh passa por este finally; só a recusa clara do host apaga o registro, logo abaixo): o list-running que perguntou durante o start acha o registro mais NOVO que a pergunta e não o apaga, mesmo se a linha acima não gravou a geração
         if rc not in (0, EX_EXISTS):
             cfg.mark(name, False)
             meta_unstamp(cfg, name, stamped)  # recusa clara: não há runtime a que essa identidade pertença (start ambíguo levanta Fail antes daqui e a deixa, como deixa o registro)
@@ -1717,7 +1730,10 @@ def prune_registry(cfg: Cfg, live: list, t0: float, gen0) -> None:
     por idade (registro mais novo que a pergunta) não a protege, porque o registro é mais VELHO que a pergunta. O registro sumiu, o puxador do repasse (remote-shim-pump) achou-o vazio, saiu em 90 s e a
     sessão ficou sem `gate-done`. Só poda quando NENHUM start/stop pode ter corrido ao lado da pergunta; qualquer dúvida deixa o registro como está (o próximo list-running acerta; o inverso, apagar
     sessão viva, derruba o repasse dela).
-    vazio (sem registro, sem lock ainda) → nada a podar; falhou/ilegível (geração, lock) → NÃO poda (estado inerte), nunca "ninguém está abrindo sessão"."""
+    ga-jv069r2: são TRÊS provas de que um start correu ao lado da pergunta, e nenhuma pode ser a única: o lock (start em curso), a geração (um start/stop a trocou) e a idade do registro (o start a renova ao
+    terminar, cfg.renew). A geração é auxiliar (o lr_invalidate só loga se não a grava) e o start que já terminou soltou o lock: sem a idade, ele passava por «ninguém abriu nada». Cada entrada é lida e podada
+    sozinha, e nenhuma larga o laço das outras: a que sumiu entre o listdir e o stat (um stop a tirou) já não tem o que podar, e a que o stat nunca lê (link quebrado, laço de links) FICA.
+    vazio (sem registro, sem lock ainda) → nada a podar; falhou/ilegível (geração, lock, a pasta) → NÃO poda nada (estado inerte), nunca "ninguém está abrindo sessão"; a idade de UMA entrada que não lê → só essa entrada fica."""
     if gen0 is None:  # geração ilegível ANTES da pergunta: não sei se um start/stop correu durante ela
         return
     try:
@@ -1731,13 +1747,22 @@ def prune_registry(cfg: Cfg, live: list, t0: float, gen0) -> None:
             return
         if lr_gen(cfg) != gen0:  # um start ou stop correu durante a pergunta (os dois trocam a geração, o start antes e depois do ssh; o stop não segura o lock): a lista que o host deu é de antes dele
             return
+        run_d = os.path.join(cfg.state, "running")
+        # vazio (sem a pasta: nenhum start ainda) → nada a podar; falhou/ilegível (a pasta não lista) → não poda nada: sem registro legível não há o que acertar, o próximo start o refaz
         try:
-            run_d = os.path.join(cfg.state, "running")
-            for m in os.listdir(run_d):  # registro mais novo que a pergunta = start que começou depois dela: fica
-                if m not in live and os.stat(os.path.join(run_d, m)).st_mtime < t0:
-                    cfg.mark(m, False)
+            names = os.listdir(run_d)
         except OSError:
-            pass  # sem registro legível não há o que acertar; o próximo start o refaz
+            return
+        for m in names:
+            if m in live:
+                continue
+            # vazio (a entrada sumiu entre o listdir e o stat: um stop a tirou) → nada a podar, segue; falhou/ilegível (link quebrado ou em laço, sem acesso) → a entrada FICA (sem a idade não sei se é de um start em curso) e o laço segue
+            try:
+                older = os.stat(os.path.join(run_d, m)).st_mtime < t0  # registro mais novo que a pergunta = start que começou depois dela, ou que terminou durante ela (cfg.renew): fica
+            except OSError:
+                continue
+            if older:
+                cfg.mark(m, False)
 
 
 def op_list_running(prefix: str, dry: bool) -> int:
