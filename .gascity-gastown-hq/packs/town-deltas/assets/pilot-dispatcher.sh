@@ -3085,7 +3085,7 @@ _dolt_probe() {
   # still reads empty and keeps that fail-safe.
   local _ht="${PILOT_DOLT_HEALTH_TIMEOUT_SECS:-45}"
   case "$_ht" in ''|*[!0-9]*|0) _ht=45 ;; esac
-  # ga-2pqvaep: o teste compartilhado (um por minuto para a cidade, nunca bloqueia) quando existe; senão o de sempre
+  # ga-2pqvaep: o teste compartilhado (um por minuto para a cidade, nunca bloqueia) quando existe, e então o prazo PILOT_DOLT_HEALTH_TIMEOUT_SECS acima não vale (ele nunca espera); senão o de sempre, com o prazo
   if [ -x "$GC_CITY/scripts/dolt-health-cached.sh" ]; then
     _h=$(GC_CITY="$GC_CITY" gc_json_or_unknown "$GC_CITY/scripts/dolt-health-cached.sh") || true
   else
@@ -3100,6 +3100,16 @@ _dolt_probe() {
   # "healthy" through the fallback. Both blank is the "unreadable" fail-safe below.
   DOLT_LATENCY_MS=$(printf '%s' "$_h" | jq -r 'if .server.reachable == true then (.server.latency_ms // empty) else empty end' 2>/dev/null || echo "")
   DOLT_PID=$(printf '%s' "$_h" | jq -r 'if .server.reachable == true then (.server.pid // empty) else empty end' 2>/dev/null || echo "")
+  # ga-6dh445f: o teste compartilhado traz `cache_age_s`. O Pilot lê uma vez por varredura (StartInterval de 120 s mais uma varredura de minutos), então uma leitura de minutos é o normal dele e a decisão não muda;
+  # só o log diz quando ela passou de PILOT_DOLT_HEALTH_STALE_S (300 s), para quem investigar um "Dolt health OK" com a latência velha.
+  # vazio (sem idade: gc ao vivo) → nada a registrar; falhou/ilegível (idade que não é inteiro) → nada a registrar também: a decisão usa só o que o payload deu, como antes
+  local _age _stale="${PILOT_DOLT_HEALTH_STALE_S:-300}"
+  case "$_stale" in ''|*[!0-9]*) _stale=300 ;; esac
+  _age=$(printf '%s' "$_h" | jq -r '.cache_age_s // empty' 2>/dev/null || echo "")
+  case "$_age" in
+    ''|*[!0-9]*) ;;
+    *) [ "$_age" -le "$_stale" ] || log "Dolt health: a leitura do teste compartilhado tem ${_age}s (> ${_stale}s) — a latência e o pid abaixo podem estar velhos (ga-6dh445f)." ;;
+  esac
 }
 
 # _dolt_cpu — echo integer CPU% of the live dolt-server pid (cheap). Honors seam.
