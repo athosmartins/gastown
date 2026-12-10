@@ -270,6 +270,76 @@ t "assinatura da doença: mudou o quadro, a bead é comentada de novo, uma vez" 
 t "o aviso do notify leva o motivo cortado em 220" c_longmsg
 t "state.json sai com as chaves ordenadas" c_sorted
 
+# ---- mutantes do lastro do nó (ga-o1239um): cada caso abaixo prende um número, um corte ou uma troca que a bateria deixava passar
+# EQUIVALENT 3e296ba626: `old.get(n, {}).get("starts_ack", 0)` -> `, 1)` em run(): o ack só é comparado como `ts > ack` DEPOIS de `now - WINDOW_S <= ts`, e um ts <= 1 (1970) nunca cai na janela de 2 h de um now real; sem state anterior os dois padrões leem o mesmo events.jsonl
+c_lastro_unit() { reset
+  unit 'print(mod.vcheck("2.1.309 (Claude Code)", (2, 1, 339))[0], mod.vcheck("2.1.308 (Claude Code)", (2, 1, 339))[0])'; want "versão 30 atrás é aviso e 31 atrás é falha (LAG_MAX = 30 de fábrica)" "$UOUT" "warn fail"
+  unit 'print(len(mod.one("x" * 500)))'; want "one(): o corte de fábrica é 160" "$UOUT" 160
+  unit 'r = mod.sh(["/nao/existe/" + "a" * 300]); print(len(r[2]) - len("FileNotFoundError: "), r[0])'; want "sh(): binário ausente = rc None e o erro vem cortado em 80" "$UOUT" "80 None"
+  unit 'import io, contextlib
+mod.sh = lambda argv, timeout=90, data=None: (1, "", "")
+b = io.StringIO()
+with contextlib.redirect_stderr(b):
+    mod.notify("t", "w" * 400)
+print(len(b.getvalue().split("): ", 1)[1].rstrip()))'; want "notify que falha: o aviso no stderr vem cortado em 140" "$UOUT" 140
+  unit 'e = mod.judge_login({})[1]; print(mod.judge_login({"rc": "0"})[1] == e, mod.judge_login({"out": "x"})[1] == e)'; want "judge_login: faltar só o rc OU só o out é «o host não devolveu o resultado» (nunca segue adiante)" "$UOUT" "True True"
+  unit 'print(len(mod.vcheck("A" * 300, None)[1].split(": ", 1)[1]), len(mod.vcheck("A" * 300, None, True)[1].split(": ", 1)[1]))'; want "vcheck: o texto que não é versão vai cortado em 80, com e sem a chamada de modelo" "$UOUT" "80 80"
+  unit 'print(mod.vcheck("   ", None)[1]); print(mod.vcheck("lixo qualquer", None)[1])'; want "vcheck: linha em branco = «sem saída»; linha com texto mostra o texto (nunca troca um pelo outro)" "$UOUT" $'claude não roda no host: sem saída\nclaude não roda no host: lixo qualquer'
+  unit 'mod.OUT = "/nao/existe/mhh"; print(mod.veto_set("h", "r", 0))'; want "veto_set: pasta que não grava devolve False (o chamador conta o erro)" "$UOUT" False
+  unit 'rec = []
+mod.bead_find = lambda h: ""
+mod.sh = lambda argv, timeout=90, data=None: (rec.append(argv), (0, "ga-novo\n", ""))[1]
+print(mod.bead_raise("mbp", "ç" * 1000)); d = rec[0][rec[0].index("--description") + 1]; print(d.count("ç"))'; want "bead nova: devolve o id e a descrição leva o motivo cortado em 800" "$UOUT" $'ga-novo\n800'
+  unit 'mod.bead_find = lambda h: ""
+mod.sh = lambda argv, timeout=90, data=None: (1, "ga-xyz\n", "")
+print(mod.bead_raise("mbp", "r"))'; want "bead nova: create com rc 1 não vira id, mesmo que a saída pareça um" "$UOUT" None
+  unit 'import types
+def boom(c): raise ValueError("ç" * 300)
+m = types.SimpleNamespace(gate_check=boom, admission_check=boom)
+ok, why = mod.gate_verdict(m, types.SimpleNamespace(gate=True, admission=None))
+print(ok, why.count("ç"))'; want "gate_verdict: provider que estoura = não sei (None), com o texto do erro cortado em 100" "$UOUT" "None 100"
+  unit 'row = lambda st: {"host": "h", "state": st, "reason": "r", "bad_ts": 0, "veto_ok": False, "producing": False, "checks": {"login": ("fail" if st == "sick" else "ok", "x"), "version": ("ok", ""), "starts": ("ok", "")}}
+s1 = mod.apply([row("sick")], {"hosts": {"h": {"state": "sick", "since": 100}}}, 200.0, True)[0]["hosts"]["h"]
+s2 = mod.apply([row("sick")], {"hosts": {"h": {"state": "healthy", "since": 100}}}, 200.0, True)[0]["hosts"]["h"]
+s3 = mod.apply([row("healthy")], {"hosts": {"h": {"state": "sick"}}}, 200.0, True)[0]["hosts"]["h"]
+print(s1["since"], s2["since"], s1["unknown_streak"], s3["unknown_streak"], s3["starts_ack"])'; want "apply: since fica enquanto o estado é o mesmo e vira o now quando muda; unknown_streak e starts_ack partem de 0" "$UOUT" "100 200.0 0 0 0"; }
+t "unidades: LAG_MAX, cortes de texto, judge_login, vcheck, veto_set, bead nova, gate_verdict e a conta do apply" c_lastro_unit
+
+c_lastro_state() { reset; go
+  want "mini produz (produzir=True no quadro)" "$(printf '%s\n' "$OUT" | grep -c '^mini .*produzir=True')" 1
+  want "1ª rodada saudável: starts_ack 0 no mini (nunca sondado em eventos) e no mbp, unknown_streak 0" "$(st mini starts_ack)$(st mbp starts_ack)$(st mbp unknown_streak)" 000
+  reset; reply mini "$EXPIRED" 1; go; want "mini doente: avisa e abre a bead (produz sempre), sem veto" "$(st mini)$(cnt notify.log ' -p 4 ')$(cnt bd.log ' create .*machine-health:mini')$(ls "$T"/health/veto-mini.json 2>/dev/null | wc -l | tr -d ' ')" sick110
+  reset; ev mbp 90000 a started; go; want "tentativa fora da janela: sem tentativa, starts_ack 0" "$(st mbp)$(st mbp starts_ack)" healthy0
+  reset; evpair mbp a 5000 400 "saiu com 1"; go; want "sessão que parou depois de 400 s abriu e ficou de pé: ok, starts_ack 0" "$(st mbp)$(st mbp starts_ack)" healthy0
+  reset; evpair mbp a 6000 20 "ilegível$(printf 'x%.0s' $(seq 100))"; go
+  want ".exit ilegível na largada = não sei, sem ack (starts_ack 0)" "$(st mbp)$(st mbp starts_ack)" unknown0
+  want "…o motivo diz «parou em até 5 min» (EARLY_S 300 s ÷ 60)" "$(st mbp reason | grep -c 'parou em até 5 min e o .exit não disse por quê')" 1
+  want "…o texto do .exit entra no motivo cortado em 60 caracteres" "$(st mbp reason | python3 -c 'import re,sys;m=re.search(r"não disse por quê \((.*?)\)", sys.stdin.read());print(len(m.group(1)) if m else -1)')" 60
+  want "…e «N min atrás» é a divisão por 60 (6000 s = 100 min; 101 se a rodada demorar até 1 min)" "$(st mbp reason | python3 -c 'import re,sys;m=re.search(r"\((\d+) min atrás\)", sys.stdin.read());print("ok" if m and m.group(1) in ("100", "101") else (m.group(1) if m else -1))')" ok
+  reset; go; s1=$(st mbp since); reply mbp "$EXPIRED" 1; go; s2=$(st mbp since); go; s3=$(st mbp since)
+  want "since: saudável → doente é um since NOVO; na rodada seguinte, ainda doente, o since fica" "$([ "$s2" != "$s1" ] && echo novo || echo igual)$([ "$s3" = "$s2" ] && echo fica || echo mudou)" novofica; }
+t "estado: mini produz e avisa, starts_ack e unknown_streak de partida, tentativa fora da janela, ok, unknown e since" c_lastro_state
+
+c_lastro_quotaver() { reset; reply hetz "$QUOTA" 1; printf '2.1.100 (Claude Code)\n' > "$T/hetz/version"; go
+  want "cota + versão fora da tolerância: a máquina também está doente, então avisa e abre bead" "$(st hetzner)$(cnt notify.log ' -p 4 ')$(cnt bd.log ' create ')" sick11; }
+t "cota junto de uma falha de verdade (versão) avisa e abre bead" c_lastro_quotaver
+
+c_lastro_idlefirst() { reset; echo busy > "$T/mbp.mode"; go
+  want "1ª rodada recusada: ainda sem «idle há N rodadas» (só a partir da 2ª)" "$(printf '%s' "$OUT" | grep -c 'idle há')" 0
+  go; want "2ª rodada seguida: «idle há 2 rodadas»" "$(printf '%s' "$OUT" | grep -c 'idle há 2 rodadas')" 1; }
+t "o contador de recusa só aparece no quadro a partir da 2ª rodada" c_lastro_idlefirst
+
+c_lastro_json() { reset; printf '2.1.143 (Claude Code)\n' > "$T/mbp/version"; go --json
+  want "--json: UTF-8 de verdade, sem escapes \\uXXXX (ensure_ascii=False)" "$(printf '%s' "$OUT" | grep -c 'está')$(printf '%s' "$OUT" | grep -c '\\u00')" 10
+  want "--json: chaves em ordem em todos os níveis, bad_ts fora, host dentro, 4 linhas" "$(printf '%s' "$OUT" | python3 -c 'import json,sys
+d = json.load(sys.stdin)
+def srt(o):
+    if isinstance(o, list): return all(srt(x) for x in o)
+    if isinstance(o, dict): return list(o) == sorted(o) and all(srt(v) for v in o.values())
+    return True
+print(srt(d), all("bad_ts" not in r and "host" in r for r in d["rows"]), len(d["rows"]))')" "True True 4"; }
+t "--json: ensure_ascii desligado, chaves ordenadas e sem bad_ts" c_lastro_json
+
 
 # ---- controle negativo: um mutante = UMA linha trocada numa cópia; o caso designado tem de reprovar
 mut() {   # mut <nome> <checador|provider> <expressão sed> <caso>

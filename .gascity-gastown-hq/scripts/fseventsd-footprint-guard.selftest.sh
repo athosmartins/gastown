@@ -192,6 +192,79 @@ printf 'def ps_snapshot(f=None):\n    raise RuntimeError("boom")\ndef top_mem_sn
 fx cr 8G 4G; GX="$TMP/cr/guard.py" g cr; eq "a leitura estoura: sem alarme" "$(calls cr)" 0
 has "…e o log diz UNKNOWN erro ao medir (RuntimeError)" "$(logg cr)" " UNKNOWN erro ao medir (RuntimeError: boom)"
 
+echo "── bordas que os mutantes do lastro (ga-o1239um) mostraram sem teste: cada número do guarda é preso pelo valor, no degrau exato ──"
+# EQUIVALENT 6d4cca3356: `sys.path.insert(0, <pasta do script>)` -> `insert(1, ...)`: rodando como script o sys.path[0] já é a pasta do script, então a pasta entra na busca de qualquer jeito e ram_owner_lib vem do mesmo lugar
+# CLEAR_PCT = 80: 3277 MB é 80,0005% de 4096 (não apaga), 3276 MB é 79,98% (apaga); com 81 o degrau de cima apagaria
+fx rb 8G 4G; g rb; setmem rb 3277M; T=60 g rb; setmem rb 4200M; T=120 g rb
+eq "3277 MB (logo acima de 80% do limite) não apaga o alarme: 4200 MB logo depois segue calado" "$(calls rb)" 1
+setmem rb 3276M; T=180 g rb; setmem rb 4200M; T=240 g rb
+eq "3276 MB (logo abaixo de 80%) apaga: voltar a 4200 MB alarma na hora" "$(calls rb)" 2
+# o log mora numa pasta que ainda não existe: o guarda a cria (se não criasse, o veredito de cada rodada se perdia calado)
+fx lg 100M; g lg FSG_LOG="$TMP/lg/nova-pasta/guarda.log"
+[ -s "$TMP/lg/nova-pasta/guarda.log" ] && ok "o log em pasta que não existe é criado e gravado" || bad "o log em pasta ausente não foi gravado"
+# env_int: o piso (1), o teto de dígitos (9) e o corte exato; valor torto cai no padrão (4096) e nunca desliga o alarme
+fx ev-z 100M; g ev-z FSG_LIMIT_MB=0; eq "FSG_LIMIT_MB=0 → padrão 4096: 100 MB NÃO alarma (limite 0 alarmaria tudo)" "$(calls ev-z)" 0
+has "…e o log avisa WARN do 0" "$(logg ev-z)" "WARN FSG_LIMIT_MB='0'"
+fx ev-1 100M; g ev-1 FSG_LIMIT_MB=1; eq "FSG_LIMIT_MB=1 vale (o menor aceito): 100 MB alarma" "$(calls ev-1)" 1
+fx ev-9 4200M; g ev-9 FSG_LIMIT_MB=999999999; eq "FSG_LIMIT_MB com 9 dígitos vale (o maior aceito): 4200 MB não alarma" "$(calls ev-9)" 0
+# o aviso do guarda cego sai com prioridade 3 (o alarme da pegada, 4)
+has "o aviso de guarda cego sai por notify -t 'fseventsd: guarda cego' -p 3" "$(cat "$TMP/bl/calls")" "^-t fseventsd: guarda cego -p 3 "
+# padrões sem env: a 6ª rodada cega seguida alarma (não a 5ª nem a 7ª); o cooldown de 21600 s tem o degrau exato
+fx bdef 100M; rm -f "$TMP/bdef/top.txt"
+for i in 1 2 3 4 5; do T=$((i * 60)) g bdef; done
+eq "5 rodadas cegas sem env (padrão FSG_BLIND_RUNS=6): ainda sem alarme" "$(calls bdef)" 0
+T=360 g bdef; eq "a 6ª rodada cega seguida alarma (o padrão é 6)" "$(calls bdef)" 1
+fx cdef 100M
+for i in 1 2 3 4 5; do T=$((i * 60)) GX="$TMP/cc/guard.py" g cdef; done
+eq "5 crashes sem env (padrão 6, pelo blind_round): ainda sem alarme" "$(calls cdef)" 0
+T=360 GX="$TMP/cc/guard.py" g cdef; eq "o 6º crash seguido alarma (o padrão do blind_round também é 6)" "$(calls cdef)" 1
+T=$((360 + 21599)) GX="$TMP/cc/guard.py" g cdef; eq "crash 21599 s depois: dentro do cooldown, cala" "$(calls cdef)" 1
+T=$((360 + 21600)) GX="$TMP/cc/guard.py" g cdef; eq "crash 21600 s depois: o cooldown do blind_round (21600) acabou, alarma de novo" "$(calls cdef)" 2
+# o notify é chamado com teto de 15 s (um notify pendurado não segura a rodada de 10 min); só o subprocess.run é trocado, o guarda real roda
+TO=$(FSG_LOG="$TMP/to.log" python3 -I -c 'import importlib.util, subprocess, sys
+spec = importlib.util.spec_from_file_location("g", sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+seen = {}
+class R: returncode = 0
+def fake(cmd, **kw):
+    seen.update(kw); return R()
+subprocess.run = fake
+print(g.send("t", "x", 3), seen.get("timeout"))' "$GUARD" 2>&1)
+eq "send(): notify com timeout=15 s e entrega (rc 0)" "$TO" "True 15"
+# judge() sem linha do fseventsd no top: UNKNOWN com o pid 0 (nunca um pid inventado)
+mkdir -p "$TMP/jd"; printf '1 0 7000 /sbin/launchd /sbin/launchd\n101 1 2000 /System/Library/ %s\n' "$FSD" > "$TMP/jd/ps.txt"
+printf 'Processes: 2 total\n\nPID    MEM    CMPRS\n1      7M     0B\n' > "$TMP/jd/top.txt"
+JD=$(FSG_PS_FIXTURE="$TMP/jd/ps.txt" FSG_TOP_FIXTURE="$TMP/jd/top.txt" FSG_LOG="$TMP/jd/log" python3 -I -c 'import importlib.util, sys
+spec = importlib.util.spec_from_file_location("g", sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+v, why, info = g.judge(4096)
+print(v, info["pid"], info["mem_mb"], info["cmprs_mb"])' "$GUARD" 2>&1)
+eq "judge() com o fseventsd fora do top: UNKNOWN e pegada zerada (pid 0, 0 MB, 0 MB)" "$JD" "UNKNOWN 0 0 0"
+# lock: pasta do lock que não existe (mkdir falha com outro erro que não FileExistsError) → segue SEM lock e mede; o lock com exatamente 1800 s já é velho
+fx lx 8G 4G; g lx FSG_LOCK="$TMP/lx/sem-pai/outro/lock"; eq "lock indisponível (pasta-pai ausente): segue sem lock e alarma" "$(calls lx)" 1
+has "…e o log avisa WARN lock indisponível" "$(logg lx)" "WARN lock indisponível"
+TL=$(FSG_LOCK="$TMP/lx/borda" FSG_LOG="$TMP/lx/log2" python3 -I -c 'import importlib.util, os, sys, time
+spec = importlib.util.spec_from_file_location("g", sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+class S: st_mtime = 1000.0
+real_stat, real_time = os.stat, time.time
+os.stat = lambda p, *a, **k: S() if os.fspath(p) == g.LOCK else real_stat(p, *a, **k)
+out = []
+for age in (1799, 1800):
+    os.mkdir(g.LOCK)
+    time.time = lambda age=age: 1000.0 + age
+    out.append(str(g.take_lock()))
+    try:
+        os.rmdir(g.LOCK)
+    except OSError:
+        pass
+print(" ".join(out))' "$GUARD" 2>&1)
+eq "lock com 1799 s segue vivo (False); com exatos 1800 s já é velho e é largado (True)" "$TL" "False True"
+TS=$(FSG_LOCK="$TMP/lx/some" FSG_LOG="$TMP/lx/log3" python3 -I -c 'import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("g", sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+def mk(p): raise FileExistsError(p)
+def st(p, *a, **k): raise FileNotFoundError(p)
+os.mkdir, os.stat = mk, st
+print(g.take_lock())' "$GUARD" 2>&1)
+eq "o lock some entre o mkdir e o stat nas duas tentativas: take_lock desiste com False (nunca True)" "$TS" "False"
+
 if [ "${1:-}" != "--no-mutants" ] && [ -z "${FSG_UNDER_TEST:-}" ]; then
   echo "── bancada de mutantes: cada defeito plantado tem de derrubar a suíte ──"
   # mut <nome> <trecho do guarda, único> <troca>: copia guarda + lib, troca o trecho e roda a suíte inteira sobre a cópia. Em lotes de FSG_MUT_JOBS (6) em paralelo: serial,
