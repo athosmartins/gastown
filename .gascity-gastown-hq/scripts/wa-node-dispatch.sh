@@ -26,7 +26,7 @@
 #   SESSÃO OCIOSA (ga-2hd02v.3.12): em `pilot`, uma sessão viva do template SEM bead em andamento no alias e quieta há >= WA_NODE_IDLE_SECS (padrão 300 s) é VAGA, não lugar tomado: o apply a PREFERE a abrir um alias
 #   novo (nenhuma tmux a mais no nó) e a bead vai para o alias dela. Três estados: ociosa PROVADA = vaga · bead em andamento ou quieta há pouco = ocupada · não deu para saber (last_active ausente, ilegível ou no futuro,
 #   estado que não é `active`, outro template, dois alias iguais) = OCUPADA, o inerte. Antes, toda sessão viva enchia um slot: 3 vivas (uma já sem bead) = 12 `sessao-viva` em toda varredura (27 em ~19 h).
-# Env: WA_NODE_SPAWN (pool|pilot, padrão pool; outro valor = pool), WA_NODE_SLOTS (1..9, padrão 1; vazio ou ilegível = 1), WA_NODE_ALIAS_PREFIX (wa-worker-remote-), WA_NODE_CAPACITY (hetzner-capacity.py), WA_NODE_CAPACITY_TIMEOUT (45 s), WA_NODE_IDLE_SECS (300 s: quanto tempo uma sessão sem bead fica quieta antes de valer como vaga; só modo pilot).
+# Env: WA_NODE_SPAWN (pool|pilot, padrão pool; outro valor = pool), WA_NODE_SLOTS (1..9, padrão 1; vazio ou ilegível = 1), WA_NODE_ALIAS_PREFIX (wa-worker-remote-), WA_NODE_CAPACITY (hetzner-capacity.py), WA_NODE_CAPACITY_TIMEOUT (45 s), WA_NODE_IDLE_SECS (300 s: quanto tempo uma sessão sem bead fica quieta antes de valer como vaga; só modo pilot), WA_NODE_FREE_ROUTE (ga-egqjt2x; vazio por padrão; só modo pilot: o NOME de uma rota que não ocupa a bead — o apply e o release aceitam a bead com essa rota e a deixam intacta; ex.: wa-worker no 16).
 # Env (identidade, para o wrapper de OUTRA loja — o ps-node-dispatch.sh da bead de PS): WA_NODE_SELF (nome que as mensagens e o comentário da bead usam, padrão wa-node-dispatch.sh), WA_NODE_STORY (bead que o comentário cita, padrão ga-2hd02v.1.10).
 # Env (ga-2hd02v.3.26): WA_NODE_SKIP_ALIASES (aliases separados por espaço ou vírgula que o apply NÃO escolhe nesta chamada: o gancho do Pilot achou a sessão do alias viva e ocupada entre a leitura do script e a dele e repete o apply sem ele; vazio ou só lixo = nenhum, o de sempre).
 # Env (ga-31u0zl7): WA_NODE_ACCEPT_UNKNOWN=sem-prova (check E apply): o veredito `unknown` cujo ÚNICO motivo é `sem-prova-de-codigo-e-teste` e cuja leitura não falhou (nenhum `*ilegiv*` no info) sai como `node` com base `sem-prova`. Só a passada de WA do Pilot a põe; qualquer outro valor, vazio ou ausente = desligado (o de sempre). Ver promote_sem_prova.
@@ -42,6 +42,10 @@ PREFIX="${WA_NODE_ALIAS_PREFIX:-wa-worker-remote-}"; ROUTE="${WA_NODE_ROUTE_TEMP
 SPAWN="${WA_NODE_SPAWN:-pool}"; case "$SPAWN" in pool|pilot) ;; *) SPAWN=pool ;; esac
 SLOTS="${WA_NODE_SLOTS:-1}"; case "$SLOTS" in [1-9]) ;; *) SLOTS=1 ;; esac
 [ "$SPAWN" = pilot ] || SLOTS=1
+# ga-egqjt2x: WA_NODE_FREE_ROUTE = a rota que NÃO ocupa a bead (o pool padrão, wa-worker, com que a bead aprovada já nasce). Só o modo pilot a aceita: ele escreve dono + marca e NUNCA toca em gc.routed_to, então a rota
+# fica como estava; o pool escreve (e desfaz) gc.routed_to e destruiria a rota que a bead trouxe. vazio (variável ausente ou vazia) → nenhuma rota é livre: o rigor de sempre (rota vazia ou nada);
+# ilegível (caractere fora de [A-Za-z0-9._-], ou modo pool) → vazio também. NUNCA «qualquer rota é livre» por engano de ambiente.
+FREE_ROUTE="${WA_NODE_FREE_ROUTE:-}"; case "$FREE_ROUTE" in *[!A-Za-z0-9._-]*) FREE_ROUTE="" ;; esac; [ "$SPAWN" = pilot ] || FREE_ROUTE=""
 ALIASES=""; k=1
 if [ -n "${WA_NODE_ALIAS:-}" ]; then ALIASES="$WA_NODE_ALIAS"; SLOTS=1; else while [ "$k" -le "$SLOTS" ]; do ALIASES="$ALIASES ${PREFIX}$k"; k=$((k+1)); done; ALIASES="${ALIASES# }"; fi
 ALIAS="${ALIASES%% *}"   # o 1º: o único em pool, o de mensagem quando só há um
@@ -160,7 +164,8 @@ check)
 
 apply)
   st=$(printf '%s' "$B" | jq -r '.status // ""'); as=$(printf '%s' "$B" | jq -r '.assignee // ""'); rt=$(printf '%s' "$B" | jq -r '.metadata["gc.routed_to"] // ""')
-  [ "$st" = open ] && [ -z "$as" ] && [ -z "$rt" ] || { jlog apply "$id" 12 "nao-elegivel status=$st assignee=$as rota=$rt"; die 12 "$id não está livre (status=$st assignee=${as:-—} rota=${rt:-—}) — não mexo"; }
+  # ga-egqjt2x: livre = aberta, sem dono e SEM rota — ou com a rota FREE_ROUTE (só pilot, ver acima). vazio (rt vazio) → livre, como sempre; rota diferente de FREE_ROUTE (outro pool, nome só parecido, FREE_ROUTE vazia) → não livre (12)
+  [ "$st" = open ] && [ -z "$as" ] && { [ -z "$rt" ] || { [ -n "$FREE_ROUTE" ] && [ "$rt" = "$FREE_ROUTE" ]; }; } || { jlog apply "$id" 12 "nao-elegivel status=$st assignee=$as rota=$rt"; die 12 "$id não está livre (status=$st assignee=${as:-—} rota=${rt:-—}) — não mexo"; }
   # ga-0qcsdce: a PRÓPRIA bead pode não ser despachável agora, e isso não é problema do nó: (1) rótulo de parada explícita (VETOS) e (2) dependência aberta (`bd blocked`, o conjunto que o Pilot lê em _filter_unblocked). rc 14, PRÓPRIO: o 12 é «não livre / nó cheio»
   # e a passada de WA do Pilot PARA nele como `capacity`. Nenhuma escrita. As duas leituras vêm ANTES da classificação e dos slots (o barato primeiro) e valem também no --dry-run (a sonda do disk floor não promete o que o apply recusa).
   # vazio (sem a chave labels: o bd a omite quando não há nenhum) → nenhum veto, segue; falhou/ilegível (labels que não é lista de textos) → 11 sem escrita, NUNCA «sem veto»
@@ -287,12 +292,15 @@ release)
   # pool → a rota; pilot → a marca com o próprio alias e sem rota. Dono de outra pessoa, rota de outro pool ou marca de outro alias → 12, sem escrita.
   case "$as" in "$ALIAS"|"$PREFIX"[1-9]) mine_alias=1 ;; *) mine_alias=0 ;; esac
   shape=""
-  if [ "$mine_alias" = 1 ] && [ "$rt" = "$ROUTE" ] && [ -z "$mk" ]; then shape=pool; elif [ "$mine_alias" = 1 ] && [ -z "$rt" ] && [ "$mk" = "$as" ]; then shape=pilot; fi
+  # ga-egqjt2x: a bead que o apply levou com a rota livre (FREE_ROUTE, só pilot) continua com ela depois do apply: é pilot também. Rota de OUTRO pool → nem pool nem pilot (12). FREE_ROUTE vazia → o de sempre (rota vazia)
+  if [ "$mine_alias" = 1 ] && [ "$rt" = "$ROUTE" ] && [ -z "$mk" ]; then shape=pool; elif [ "$mine_alias" = 1 ] && { [ -z "$rt" ] || { [ -n "$FREE_ROUTE" ] && [ "$rt" = "$FREE_ROUTE" ]; }; } && [ "$mk" = "$as" ]; then shape=pilot; fi
   [ -n "$shape" ] || { jlog release "$id" 12 "nao-e-do-no assignee=$as rota=$rt marca=$mk"; die 12 "$id não é de um alias do nó ($PREFIX*) com a rota $ROUTE ou a marca do Pilot (assignee=${as:-—} rota=${rt:-—} marca=${mk:-—}) — não solto"; }
   if [ "$shape" = pilot ]; then ukey="pilot.wa_node_alias"; else ukey="gc.routed_to"; fi
   T "$BD" -C "$store" update "$id" --if-assignee "$as" --assignee "" --unset-metadata "$ukey" -q >/dev/null 2>&1 || { jlog release "$id" 13 "escrita-falhou"; die 13 "bd update falhou ao soltar $id — nada garantido (um update morto por prazo pode ter gravado); confira"; }
   A=$(bead_json "$store" "$id") || A=""
-  { [ -n "$A" ] && [ -z "$(printf '%s' "$A" | jq -r '.assignee // ""')" ] && [ -z "$(printf '%s' "$A" | jq -r '.metadata["gc.routed_to"] // ""')" ] && [ -z "$(printf '%s' "$A" | jq -r '.metadata["pilot.wa_node_alias"] // ""')" ]; } || { jlog release "$id" 13 "conferencia-falhou"; die 13 "não consegui confirmar que $id foi solta — confira à mão"; }
+  # a rota que ficou na bead é a que ela tinha antes: pilot não escreve gc.routed_to (a rota livre fica; sem ela, vazia, como sempre); pool a desfaz (vazia). vazio (A vazio: releitura falhou) → conferência falha (13), nunca «soltou»
+  want_rt=""; [ "$shape" != pilot ] || want_rt="$rt"
+  { [ -n "$A" ] && [ -z "$(printf '%s' "$A" | jq -r '.assignee // ""')" ] && [ "$(printf '%s' "$A" | jq -r '.metadata["gc.routed_to"] // ""')" = "$want_rt" ] && [ -z "$(printf '%s' "$A" | jq -r '.metadata["pilot.wa_node_alias"] // ""')" ]; } || { jlog release "$id" 13 "conferencia-falhou"; die 13 "não consegui confirmar que $id foi solta — confira à mão"; }
   T "$BD" -C "$store" comment "$id" "nó ($STORY): dono $as e $([ "$shape" = pilot ] && echo "marca $ukey" || echo "rota $ROUTE") soltos após a entrega (evita sessão nova a cada 15 min até o merge)." >/dev/null 2>&1 || true
   jlog release "$id" 0 "solta"; say "$id solta"; exit 0 ;;
 

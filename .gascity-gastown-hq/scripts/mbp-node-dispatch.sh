@@ -48,6 +48,7 @@ if [ "${MBP_NODE_SLOTS+set}" = set ]; then
 fi
 
 export GC_CITY="$CITY"
+unset WA_NODE_FREE_ROUTE   # ga-egqjt2x: rota livre é do 16; uma herdada faria o MBP carimbar bead que já tem rota de pool
 unset WA_NODE_ALIAS   # alias único herdado ganharia de SLOTS e do prefixo: um alias do Hetzner mandaria a bead para o nó errado
 export WA_NODE_ALIAS_PREFIX="wa-worker-remote-mbp-"
 export WA_NODE_ROUTE_TEMPLATE="wa-worker-remote-mbp"

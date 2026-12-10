@@ -699,6 +699,29 @@ fresh; jq -c '."wa-t1" += {"description":"o teste tests/test_foo.py mede queue.d
 d apply wa-t1; expect_rc "ponta a ponta com o classificador real: .db citado SEM código -> 10 sem escrita" 10 w0
 export WA_NODE_CLASSIFY="$T/cls.py"
 
+# ---- ga-egqjt2x: WA_NODE_FREE_ROUTE = rota que NÃO ocupa a bead (só modo pilot). O 16 a fixa em wa-worker (mini16-node-dispatch.sh); aqui o despachante compartilhado, direto. Pool e rota ilegível ficam no rigor de sempre.
+fr() { WA_NODE_SPAWN=pilot WA_NODE_SLOTS=3 WA_NODE_FREE_ROUTE="$1" d "${@:2}"; }   # fr <rota livre> <comando> <bead>
+fresh '{"metadata":{"gc.routed_to":"wa-worker"}}'; fr wa-worker apply wa-t1
+expect_rc "rota livre: pilot + FREE_ROUTE=wa-worker, bead com a rota wa-worker -> 0" 0
+[ "$(who)" = wa-worker-remote-1 ] && [ "$(mark)" = wa-worker-remote-1 ] && [ "$(rota)" = wa-worker ] && ok "rota livre: dono, marca do alias e a rota wa-worker INTACTA (o apply não escreve gc.routed_to)" || bad "rota livre: dono=$(who) marca=$(mark) rota=$(rota)"
+fresh '{"metadata":{"gc.routed_to":"wa-worker"}}'; fr wa-worker apply wa-t1; fr wa-worker release wa-t1
+expect_rc "rota livre: apply -> release -> 0" 0
+[ -z "$(who)" ] && [ "$(mark)" = vazio ] && [ "$(rota)" = wa-worker ] && ok "rota livre: release solta dono e marca e a rota wa-worker segue na bead" || bad "rota livre release: dono=$(who) marca=$(mark) rota=$(rota)"
+fresh '{"metadata":{"gc.routed_to":"wa-worker"}}'; fr wa-worker apply wa-t1 --dry-run; expect_rc "rota livre: --dry-run -> 0 sem escrita" 0 w0
+fresh '{"metadata":{"gc.routed_to":"ps-worker"}}'; fr wa-worker apply wa-t1; expect_rc "rota livre wa-worker, bead com a rota ps-worker -> 12 sem escrita" 12 w0
+fresh '{"metadata":{"gc.routed_to":"wa-worker-remote"}}'; fr wa-worker apply wa-t1; expect_rc "rota livre wa-worker, bead com a rota do Hetzner (wa-worker-remote) -> 12 sem escrita (nome inteiro)" 12 w0
+fresh '{"metadata":{"gc.routed_to":"wa-worker"}}'; fr "" apply wa-t1; expect_rc "FREE_ROUTE vazia, bead com a rota wa-worker -> 12 sem escrita (o de sempre)" 12 w0
+fresh '{"metadata":{"gc.routed_to":"wa-worker;x"}}'; fr "wa-worker;x" apply wa-t1; expect_rc "FREE_ROUTE ilegível (wa-worker;x) casando a rota da bead -> 12 sem escrita (vira vazia)" 12 w0
+fresh '{"metadata":{"gc.routed_to":"wa worker"}}'; fr "wa worker" apply wa-t1; expect_rc "FREE_ROUTE ilegível (com espaço) -> 12 sem escrita" 12 w0
+fresh '{"metadata":{"gc.routed_to":"wa-worker"}}'; WA_NODE_FREE_ROUTE=wa-worker d apply wa-t1; expect_rc "modo pool + FREE_ROUTE=wa-worker -> 12 sem escrita (o pool escreve gc.routed_to e destruiria a rota)" 12 w0
+fresh '{"assignee":"batista-wa","metadata":{"gc.routed_to":"wa-worker"}}'; fr wa-worker apply wa-t1; expect_rc "rota livre mas com dono -> 12 sem escrita" 12 w0
+fresh '{"status":"in_progress","metadata":{"gc.routed_to":"wa-worker"}}'; fr wa-worker apply wa-t1; expect_rc "rota livre mas bead em andamento -> 12 sem escrita" 12 w0
+fresh '{"labels":["pilot:no-auto-dispatch"],"metadata":{"gc.routed_to":"wa-worker"}}'; fr wa-worker apply wa-t1; expect_rc "rota livre + veto pilot:no-auto-dispatch -> 14 sem escrita" 14 w0
+fresh '{"status":"in_progress","assignee":"wa-worker-remote-1","metadata":{"pilot.wa_node_alias":"wa-worker-remote-1","gc.routed_to":"wa-worker"}}'; fr "" release wa-t1; expect_rc "release: marca do alias + rota wa-worker SEM FREE_ROUTE -> 12 sem escrita" 12 w0
+fresh '{"status":"in_progress","assignee":"wa-worker-remote-1","metadata":{"pilot.wa_node_alias":"wa-worker-remote-1","gc.routed_to":"ps-worker"}}'; fr wa-worker release wa-t1; expect_rc "release: marca do alias + rota de OUTRO pool (ps-worker) -> 12 sem escrita" 12 w0
+fresh '{"status":"in_progress","assignee":"wa-worker-remote-1","metadata":{"pilot.wa_node_alias":"wa-worker-remote-1","gc.routed_to":"wa-worker"}}'; WA_NODE_FREE_ROUTE=wa-worker d release wa-t1; expect_rc "release: modo pool + FREE_ROUTE -> 12 sem escrita (a forma pilot só vale em pilot)" 12 w0
+fresh '{"status":"in_progress","assignee":"wa-worker-remote-1","metadata":{"pilot.wa_node_alias":"wa-worker-remote-1","gc.routed_to":"wa-worker"}}'; export STUB_KEEP_META=1; fr wa-worker release wa-t1; expect_rc "release: rota livre, o dono saiu mas a marca ficou -> 13" 13
+
 # ---- controle negativo
 mutant() { # mutant <nome> <trecho original> <trecho novo> <rótulo do caso designado> <comando de preparo> -- args do script
   local name="$1" old="$2" new="$3" M="$T/mut-$1.sh"
@@ -716,7 +739,7 @@ mdone() { rm -f "${MUT_M:-}"; SCRIPT="$REAL"; }
 survived() { bad "mutante $MUT_NAME SOBREVIVEU (o caso designado ainda passa)"; mdone; }
 killed()   { ok "mutante $MUT_NAME morreu (rc=$RC)"; mdone; }
 
-mutant sem-elegibilidade '[ "$st" = open ] && [ -z "$as" ] && [ -z "$rt" ] ||' 'true ||'
+mutant sem-elegibilidade '[ "$st" = open ] && [ -z "$as" ] && { [ -z "$rt" ] || { [ -n "$FREE_ROUTE" ] && [ "$rt" = "$FREE_ROUTE" ]; }; } ||' 'true ||'
 # o rc 12 sozinho não basta: sem a elegibilidade a comparação atômica ainda devolve 12 (defesa em profundidade) — o que prova a elegibilidade é NÃO ter tentado escrever
 fresh '{"assignee":"mila-wa"}'; d apply wa-t1; if [ "$RC" = 12 ] && ! wrote; then survived; else killed; fi
 mutant sem-comparacao '--if-assignee "" --if-status open ' ''
@@ -797,7 +820,7 @@ mutant release-qualquer-dono 'case "$as" in "$ALIAS"|"$PREFIX"[1-9]) mine_alias=
 fresh '{"status":"in_progress","assignee":"other-3","metadata":{"gc.routed_to":"wa-worker-remote"}}'; d release wa-t1; if [ "$RC" = 12 ]; then survived; else killed; fi
 mutant release-rota-qualquer '[ "$rt" = "$ROUTE" ] && [ -z "$mk" ]; then shape=pool' '[ -n "$rt" ] && [ -z "$mk" ]; then shape=pool'
 fresh '{"status":"in_progress","assignee":"wa-worker-remote-1","metadata":{"gc.routed_to":"wa-worker"}}'; d release wa-t1; if [ "$RC" = 12 ]; then survived; else killed; fi
-mutant release-pilot-sem-marca '[ -z "$rt" ] && [ "$mk" = "$as" ]; then shape=pilot' '[ -z "$rt" ]; then shape=pilot'
+mutant release-pilot-sem-marca '&& [ "$mk" = "$as" ]; then shape=pilot' '; then shape=pilot'
 fresh '{"status":"in_progress","assignee":"wa-worker-remote-2","metadata":{"pilot.wa_node_alias":"wa-worker-remote-3"}}'; d release wa-t1; if [ "$RC" = 12 ] && ! wrote; then survived; else killed; fi
 mutant release-marca-sobra $'&& [ -z "$(printf \'%s\' "$A" | jq -r \'.metadata["pilot.wa_node_alias"] // ""\')" ]; } ||' '; } ||'
 fresh '{"status":"in_progress","assignee":"wa-worker-remote-2","metadata":{"pilot.wa_node_alias":"wa-worker-remote-2"}}'; export STUB_KEEP_META=1; d release wa-t1; if [ "$RC" = 13 ]; then survived; else killed; fi
@@ -949,6 +972,19 @@ mutant bloqueio-loja-errada 'T "$BD" -C "$store" blocked --json' 'T "$BD" blocke
 fresh; d apply wa-t1; if grep -q -- "^-C|$STORE|blocked|--json\$" "$CALLS"; then survived; else killed; fi
 mutant bloqueio-lido-no-check $'  classify_checked\n  promote_sem_prova\n  printf' $'  T "$BD" -C "$store" blocked --json >/dev/null 2>&1 || die 11 "bd blocked falhou"\n  classify_checked\n  promote_sem_prova\n  printf'
 fresh; export STUB_FAIL_BLOCKED=1; d check wa-t1; if [ "$RC" = 0 ]; then survived; else killed; fi
+
+mutant rota-livre-qualquer-rota '[ -n "$FREE_ROUTE" ] && [ "$rt" = "$FREE_ROUTE" ]; }; } || { jlog apply' '[ -n "$rt" ]; }; } || { jlog apply'
+fresh '{"metadata":{"gc.routed_to":"ps-worker"}}'; fr wa-worker apply wa-t1; if [ "$RC" = 12 ] && ! wrote; then survived; else killed; fi
+mutant rota-livre-no-pool '[ "$SPAWN" = pilot ] || FREE_ROUTE=""' ':'
+fresh '{"metadata":{"gc.routed_to":"wa-worker"}}'; WA_NODE_FREE_ROUTE=wa-worker d apply wa-t1; if [ "$RC" = 12 ] && ! wrote; then survived; else killed; fi
+mutant rota-livre-ilegivel 'case "$FREE_ROUTE" in *[!A-Za-z0-9._-]*) FREE_ROUTE="" ;; esac;' ':;'
+fresh '{"metadata":{"gc.routed_to":"wa-worker;x"}}'; fr "wa-worker;x" apply wa-t1; if [ "$RC" = 12 ] && ! wrote; then survived; else killed; fi
+mutant release-rota-livre-nao-solta '{ [ -z "$rt" ] || { [ -n "$FREE_ROUTE" ] && [ "$rt" = "$FREE_ROUTE" ]; }; } && [ "$mk" = "$as" ]; then shape=pilot' '[ -z "$rt" ] && [ "$mk" = "$as" ]; then shape=pilot'
+fresh '{"status":"in_progress","assignee":"wa-worker-remote-1","metadata":{"pilot.wa_node_alias":"wa-worker-remote-1","gc.routed_to":"wa-worker"}}'; fr wa-worker release wa-t1; if [ "$RC" = 0 ]; then survived; else killed; fi
+mutant release-rota-livre-qualquer '[ -n "$FREE_ROUTE" ] && [ "$rt" = "$FREE_ROUTE" ]; }; } && [ "$mk" = "$as" ]' '[ -n "$rt" ]; }; } && [ "$mk" = "$as" ]'
+fresh '{"status":"in_progress","assignee":"wa-worker-remote-1","metadata":{"pilot.wa_node_alias":"wa-worker-remote-1","gc.routed_to":"ps-worker"}}'; fr wa-worker release wa-t1; if [ "$RC" = 12 ] && ! wrote; then survived; else killed; fi
+mutant release-confere-rota-vazia '= "$want_rt" ]' '= "" ]'
+fresh '{"status":"in_progress","assignee":"wa-worker-remote-1","metadata":{"pilot.wa_node_alias":"wa-worker-remote-1","gc.routed_to":"wa-worker"}}'; fr wa-worker release wa-t1; if [ "$RC" = 0 ]; then survived; else killed; fi
 
 echo "---"; echo "$((n-fails))/$n ok"
 [ $fails -eq 0 ] && echo "SELFTEST OK" || { echo "SELFTEST FALHOU ($fails)"; exit 1; }

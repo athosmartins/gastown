@@ -50,6 +50,7 @@ export WA_NODE_CLASSIFY="${PS_NODE_CLASSIFY:-$HERE/ps-node-classify.py}"
 export WA_NODE_LOG="${PS_NODE_LOG:-$CITY/.gc/ps-node-route.jsonl}"
 # modo pilot (a sessão do alias é aberta pelo Pilot); o alias único acima já faz o nó de PS ter 1 slot no apply, com o N de slots do ambiente fora da conta (o prefixo, que só o release lê, é o fixado acima)
 export WA_NODE_SPAWN="pilot"
+unset WA_NODE_FREE_ROUTE   # ga-egqjt2x: rota livre é do 16; uma herdada faria o PS carimbar bead que já tem rota de pool
 # só o TEXTO das mensagens e dos comentários da bead (o despachante do WA os lê desde o ga-2hd02v.3)
 export WA_NODE_SELF="ps-node-dispatch.sh" WA_NODE_STORY="ga-2hd02v.4"
 exec "$REAL" "$@"

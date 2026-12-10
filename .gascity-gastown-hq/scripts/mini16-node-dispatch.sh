@@ -19,6 +19,8 @@
 #   3. nada a decidir sozinha: o código do despachante real chega ao chamador; ausente ou não executável = 11. Em dúvida o código é 10-13, nunca 0;
 #   4. slots: 3 (o teto do agente e o cap do host); MINI16_NODE_SLOTS=1..3 baixa (1 = canário); qualquer outro valor definido (vazio, 0, 4, texto) vale 1: erro de digitação nunca vira mais sessões. O número é o TETO
 #      ESTÁTICO: quantas sessões cabem AGORA o oráculo decide (cap do host dividido com o revisor do gate, teto do template e o freio de disco/memória/navegador), a cada chamada.
+#   5. rota (ga-egqjt2x): a bead aprovada já nasce com gc.routed_to=wa-worker (o pool padrão); essa rota, e só ela, NÃO ocupa a bead (WA_NODE_FREE_ROUTE=wa-worker, fixo aqui): apply e release a aceitam e a deixam intacta,
+#      porque o modo pilot nunca escreve gc.routed_to. Rota de qualquer outro destino segue recusada (12), e o veto, o bloqueio, o classificador e o oráculo valem como antes.
 # SAÍDA: a do wa-node-dispatch.sh (0 feito · 10 fica no mini · 11 não consegui decidir · 12 não elegível/sem vaga · 13 escrita não confirmada · 14 bead bloqueada ou vetada (ga-0qcsdce) · 2 uso). Env de teste:
 #   MINI16_NODE_{BD,GC,PY,TIMEOUT,SESSION_TIMEOUT} (repassados como WA_NODE_*), MINI16_NODE_{CAPACITY,CLASSIFY,LOG,DISPATCH,SLOTS}.
 set -u
@@ -57,6 +59,8 @@ export WA_NODE_LOG="${MINI16_NODE_LOG:-$CITY/.gc/mini16-node-route.jsonl}"
 export WA_NODE_CAPACITY="${MINI16_NODE_CAPACITY:-$HERE/mini16-node-capacity.py}"
 # modo pilot (a sessão do alias é aberta pelo Pilot, só com o veredito do oráculo) e 1..3 slots
 export WA_NODE_SPAWN="pilot"
+# ga-egqjt2x: a rota do pool padrão (wa-worker) não ocupa a bead para o 16: o modo pilot só escreve dono + marca e deixa gc.routed_to como está. Fixo AQUI (o ambiente não muda): qualquer outra rota segue recusada
+export WA_NODE_FREE_ROUTE="wa-worker"
 export WA_NODE_SLOTS="$SLOTS"
 # só o TEXTO das mensagens e dos comentários da bead (o despachante do WA os lê desde o ga-2hd02v.3)
 export WA_NODE_SELF="mini16-node-dispatch.sh" WA_NODE_STORY="ga-svly3kb.2.2.2"
