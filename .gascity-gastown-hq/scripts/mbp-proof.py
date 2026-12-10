@@ -260,11 +260,12 @@ MBP_IDENTITY_PATTERN = "^(remote-test-remote-mbp-[0-9]{1,3}" + _REVIEWER_ALT + "
 def previous_wrapper_configs() -> list:
     """As configs do wrapper que ESTA ferramenta já gravou antes (ga-gkm3hbn, gate round 1): o install só troca o arquivo vivo quando ele é, byte a byte, uma delas — a única forma de
     o `install --apply` do passo C do ga-w7qwl1.2.5 subir o padrão novo no mini sem edição à mão. Qualquer outro conteúdo (de outra ferramenta, editado à mão) continua recusado.
-    Hoje: a de antes do ga-gkm3hbn, só com a sessão de teste da prova (`^remote-test-remote-mbp-[0-9]{1,3}$`), e a de antes do ga-2wsr0pn, a de agora SEM o trecho do revisor do gate (a sessão de teste e o wa-worker): é a que o `install --apply` anterior a este corte gravava,
-    derivada do padrão atual para o texto do trecho novo viver num lugar só."""
+    Hoje: a de antes do ga-gkm3hbn, só com a sessão de teste da prova (`^remote-test-remote-mbp-[0-9]{1,3}$`); a de antes do ga-2wsr0pn, a de agora SEM o trecho do revisor do gate (a sessão de teste e o wa-worker); e a de antes do
+    ga-csppynh, o padrão de agora com `gate_done_bin` NULO (ga-spqqd8j: sem ela o `install --apply` recusava a config viva do mini, que é exatamente esta, e o gate_done_bin só se ligava com edição à mão). As duas últimas são derivadas do
+    padrão atual, para o texto do trecho novo viver num lugar só. Todas têm `gate_done_bin` nulo: nenhuma gravou o gate-done-remote.py."""
     return [{"city": CITY, "identity_pattern": pat, "nudge_pattern": "gastown\\.(mayor|deacon)", "gate_done_bin": None,
              "log": os.path.join(MINI_HOME, ".gastown", "logs", "remote-shim-mbp.log")}
-            for pat in ("^remote-test-remote-mbp-[0-9]{1,3}$", MBP_IDENTITY_PATTERN.replace(_REVIEWER_ALT, ""))]
+            for pat in ("^remote-test-remote-mbp-[0-9]{1,3}$", MBP_IDENTITY_PATTERN.replace(_REVIEWER_ALT, ""), MBP_IDENTITY_PATTERN)]
 
 
 def wrapper_config_text(cfg: dict) -> str:

@@ -111,7 +111,11 @@ RIGS = {
     "wa": Rig("wa", "whatsapp_automation", "wa-worker-remote", ("wa-worker", "wa-worker-remote"), prepush=False, also=("kimi-worker-wa-remote",), guards=True),  # medido 22/10: ~12 dos ~15 guards do pre-push do WA rodam arquivos de $REPO_ROOT (a árvore empurrada); HQ e PS seguem com o hook (PS: só um shim do bd)
 }
 GUARDS_BIN = Path(__file__).resolve().with_name("wa-remote-guards.py")
-GUARDS_TIMEOUT = 270  # medido 23/10 com o mini a load 55: 17 s (WA main, 304 plists) a 65 s; o wrapper corta tudo em timeout_s (300 por padrão), então estourar aqui vira recusa limpa antes de qualquer escrita
+GUARDS_TIMEOUT = 270  # o teto dos guards: medido 23/10 com o mini a load 55: 17 s (WA main, 304 plists) a 65 s. Quem manda de verdade é o PRAZO DO WRAPPER (abaixo): 270 s sozinho não cabe nos 300 s dele depois do node_fetch e das leituras do bd
+WRAPPER_BUDGET_S = 300  # o timeout_s PADRÃO do remote-shim-wrapper.py, que corta a execução inteira (rc 124, sem a nossa mensagem). O executável não lê a config do wrapper e o wrapper monta o ambiente do zero sem o prazo (ga-spqqd8j): vale o padrão; config viva com mais prazo só dá folga
+GUARDS_MARGIN_S = 15  # o que fica de sobra depois dos guards, para recolher a pasta temporária e dizer a recusa antes de o wrapper cortar
+GUARDS_MIN_S = 30  # menos que isto os guards (17 a 65 s medidos) não têm como terminar: recusa antes de começar
+T0 = time.monotonic()  # o começo desta execução (o import é o começo do processo): dele sai quanto do prazo do wrapper já foi gasto
 GUARDS_PASS_RE = re.compile(r"^wa-remote-guards: RESULT=PASS sha=([0-9a-f]{40}) trusted=([0-9a-f]{40})\s*$", re.M)  # o "certificado": sem esta linha um rc 0 não vale
 GUARDS_BLOCK_RE = re.compile(r"^wa-remote-guards: RESULT=BLOCKED sha=([0-9a-f]{40}) trusted=([0-9a-f]{40})\s*$", re.M)  # idem para o rc 1: um Python que estoura também sai 1, e isso NÃO é "reprovou"
 GUARDS_WARN_RE = re.compile(r"^wa-remote-guards:\s+AVISO:\s*(.*?)\s*$", re.M)  # uma linha AVISO do exe (G12: plist ilegível / agendado sem entrypoint; G6: fragmento MDS inválido); o grupo é o texto depois de "AVISO:"
@@ -237,14 +241,15 @@ def named_bead(city: str, alias: str, bid: str, store: str = "", routes: tuple =
     return bead
 
 
-def mirror_sha(mirror: str, src: str, rig: str = "gascity") -> str:
+def mirror_sha(mirror: str, refs: "MirrorRefs", src: str, rig: str = "gascity") -> str:
     # vazio (a ref não existe, rc 1) → Stop "o push não chegou"; falhou/ilegível (espelho ausente, git que não leu) → Stop com o rc
     if not os.path.isdir(mirror):
         raise Stop(f"espelho {mirror} não existe neste mini")
-    r = run(["git", f"--git-dir={mirror}", "rev-parse", "--verify", "-q", f"refs/heads/{src}^{{commit}}"])
+    r = run(["git", f"--git-dir={mirror}", "rev-parse", "--verify", "-q", f"{refs.heads}/{src}^{{commit}}"])
     sha = r.stdout.strip()
     if r.returncode == 1 and not sha:
-        raise Stop(f"o espelho não tem {src}: o `git push origin HEAD:refs/heads/{src}` do servidor não chegou (ou a sessão é de outro rig; este espelho é o do {rig})")
+        raise Stop(f"o espelho não tem {src}: o `git push origin HEAD:refs/heads/{src}` do servidor não chegou (ou a sessão é de outro rig; este espelho é o do {rig})" if refs.heads == "refs/heads"
+                   else f"o origin não tem {src}: o `git push origin HEAD:refs/heads/{src}` do nó não chegou ao GitHub (ou a sessão é de outro rig; este espelho é o do {rig})")
     if r.returncode != 0 or not SHA_RE.fullmatch(sha):
         raise Stop(f"não consegui ler {src} no espelho (git rc={r.returncode}: {r.stderr.strip()[:120]})")
     return sha
@@ -263,33 +268,78 @@ def cites(bid: str, text: str) -> bool:
 
 
 # ga-csppynh: as sessões do mini 16 e do MBP (`<papel>-remote-mini16-…`, `<papel>-remote-mbp-…`) empurram DIRETO ao GitHub, não ao espelho do Hetzner.
-# Antes de ler o espelho, os refs DESTA sessão (e o fix/<bead> pedido) e o main vêm do origin para o espelho; o resto da submissão é a mesma.
+# Antes de ler, o main e os refs DESTA sessão (e o fix/<bead> pedido) vêm do origin para um espaço PRIVADO do espelho (ga-spqqd8j); o resto da submissão é a mesma.
 NODE_RE = re.compile(r"-remote-(?:mini16|mbp)(?:-|$)")
+NODE_NS = "refs/gt-node"  # o espaço privado de uma sessão de nó dentro do espelho: refs/gt-node/<sessão>/main e refs/gt-node/<sessão>/heads/…; vive só durante a execução (node_forget)
+
+
+class MirrorRefs(NamedTuple):
+    """Onde, no espelho, esta sessão lê o main e os branches. Sessão do Hetzner: o que o sync e o push do servidor gravam (refs/remotes/origin/main, refs/heads/…). Sessão de nó: o espaço privado do node_fetch."""
+    heads: str  # prefixo das refs de branch, sem a barra final
+    main: str   # a ref do main do origin
+
+
+def mirror_refs(sess: str) -> MirrorRefs:
+    return MirrorRefs(f"{NODE_NS}/{sess}/heads", f"{NODE_NS}/{sess}/main") if NODE_RE.search(sess) else MirrorRefs("refs/heads", MIRROR_MAIN)
 
 
 def node_fetch(mirror: str, sess: str, src: str = "") -> None:
-    """Sessão do Hetzner → nada (o push dela já está no espelho). Sessão do 16/MBP → busca no origin, para o espelho: main, worker/<sessão>*, e `src` quando o dog
-    nomeou um ref. Falhou (rede, ref pedido ausente no origin, espelho ausente) → Stop: sem o que o nó empurrou não há o que submeter, e nada foi escrito."""
+    """Sessão do Hetzner → nada (o push dela já está no espelho). Sessão do 16/MBP → busca no origin, para o ESPAÇO PRIVADO da sessão no espelho (mirror_refs): main, worker/<sessão>*, e `src` quando o dog nomeou um ref.
+    Nunca escreve em refs/remotes/origin/* nem em refs/heads/* do espelho (ga-spqqd8j): refs/remotes/origin/* só o fetch do sync move, sob a trava gtm-fetch.lock e com a varredura de conteúdo antes do carimbo
+    de cobertura (gtmirror.scannedtips); movê-las aqui fazia o carimbo cobrir uma ponta que a varredura nunca leu e derrubava o serviço (spec-out 75) até o próximo sync. A busca vai pela URL do origin, NÃO pelo nome do
+    remoto: buscar por `origin` faz o git atualizar também, "por oportunidade", refs/remotes/origin/<b> de todo ref buscado (o remote.origin.fetch do espelho os mapeia), mesmo com destino privado.
+    Falhou (rede, ref pedido ausente no origin, espelho ou URL ausente, resto que não consegui apagar) → Stop: sem o que o nó empurrou não há o que submeter, e nada foi escrito."""
     if not NODE_RE.search(sess):
         return
     if not os.path.isdir(mirror):
         raise Stop(f"espelho {mirror} não existe neste mini")
-    specs = ["+refs/heads/main:" + MIRROR_MAIN, f"+refs/heads/worker/{sess}*:refs/heads/worker/{sess}*"]
+    refs = mirror_refs(sess)
+    # vazio (rc 1 ou sem saída: o espelho não tem remote.origin.url) → Stop; falhou/ilegível (rc != 0, URL com cara de opção) → Stop: sem a URL não busco, e buscar "por nome" é o que fura a cobertura
+    u = run(["git", f"--git-dir={mirror}", "config", "--get", "remote.origin.url"])
+    url = u.stdout.strip()
+    if u.returncode != 0 or not url or url.startswith("-"):
+        raise Stop(f"não consegui ler a URL do origin do espelho (git rc={u.returncode}, url={url[:60]!r}): nada foi submetido")
+    node_forget(mirror, sess, strict=True)  # resto de uma execução morta (kill do wrapper): ref de branch que o origin já apagou viraria candidato; o espaço é só cache, recomeça vazio
+    specs = [f"+refs/heads/main:{refs.main}", f"+refs/heads/worker/{sess}*:{refs.heads}/worker/{sess}*"]
     if src and not src.startswith(f"worker/{sess}"):
-        specs.append(f"+refs/heads/{src}:refs/heads/{src}")
-    r = run(["git", f"--git-dir={mirror}", "fetch", "--no-tags", "--quiet", "--no-write-fetch-head", "origin"] + specs)
+        specs.append(f"+refs/heads/{src}:{refs.heads}/{src}")
+    r = run(["git", f"--git-dir={mirror}", "fetch", "--no-tags", "--quiet", "--no-write-fetch-head", url] + specs)
     if r.returncode != 0:
         raise Stop(f"não consegui buscar no origin o que a sessão {sess} empurrou (git fetch rc={r.returncode}: {r.stderr.strip()[:160]}): nada foi submetido")
 
 
-def mirror_main(mirror: str) -> str:
-    # vazio (rc 1, sem saída: o espelho não tem refs/remotes/origin/main) → Stop; falhou/ilegível → Stop com o rc: sem o main eu não sei o que já foi entregue, e "tudo é próprio" deixaria passar o commit alheio
-    r = run(["git", f"--git-dir={mirror}", "rev-parse", "--verify", "-q", f"{MIRROR_MAIN}^{{commit}}"])
+def node_forget(mirror: str, sess: str, strict: bool = False) -> None:
+    """Apaga o espaço privado da sessão (refs/gt-node/<sessão>/…). Só ele: nunca outra ref do espelho. strict (antes de buscar): lista ou apagamento que falha → Stop, porque ref velha viraria candidata; no fim da
+    execução (strict=False) falha é AVISO: o resultado da submissão já foi dito e a próxima busca recomeça do zero. Duas execuções ao MESMO tempo da mesma sessão não são o desenho (a trava é por bead): a segunda apagaria o espaço da
+    primeira, que então recusa por não achar o ref (Stop, nada submetido), nunca submete o que não leu."""
+    if not NODE_RE.search(sess) or not os.path.isdir(mirror):
+        return
+    ns = f"{NODE_NS}/{sess}/"
+    # vazio (nenhuma ref no espaço) → nada a apagar; falhou/ilegível (git que não listou) → strict: Stop; senão aviso
+    ls = run(["git", f"--git-dir={mirror}", "for-each-ref", "--format=%(refname)", ns])
+    if ls.returncode != 0:
+        if strict:
+            raise Stop(f"não consegui listar o espaço privado {ns} do espelho (git rc={ls.returncode}: {ls.stderr.strip()[:120]}): nada foi submetido")
+        say(f"AVISO: não recolhi o espaço privado {ns} do espelho (git rc={ls.returncode}): a próxima busca o refaz")
+        return
+    for ref in ls.stdout.split():
+        if not ref.startswith(ns):  # o git só devolve o que casa com o prefixo; conferir é o cinto: nunca apago fora do espaço
+            continue
+        d = run(["git", f"--git-dir={mirror}", "update-ref", "-d", ref])
+        if d.returncode != 0:
+            if strict:
+                raise Stop(f"não consegui apagar {ref} do espelho (git rc={d.returncode}: {d.stderr.strip()[:120]}): nada foi submetido")
+            say(f"AVISO: não recolhi {ref} do espelho (git rc={d.returncode}): a próxima busca o refaz")
+
+
+def mirror_main(mirror: str, refs: "MirrorRefs") -> str:
+    # vazio (rc 1, sem saída: o espelho não tem o main da sessão) → Stop; falhou/ilegível → Stop com o rc: sem o main eu não sei o que já foi entregue, e "tudo é próprio" deixaria passar o commit alheio
+    r = run(["git", f"--git-dir={mirror}", "rev-parse", "--verify", "-q", f"{refs.main}^{{commit}}"])
     sha = r.stdout.strip()
     if r.returncode == 1 and not sha:
-        raise Stop(f"o espelho não tem {MIRROR_MAIN} (o hetzner-mirror.sh o sincroniza): sem o main não sei quais commits são desta bead; não submeto")
+        raise Stop(f"o espelho não tem {refs.main} ({'o hetzner-mirror.sh o sincroniza' if refs.main == MIRROR_MAIN else 'o node_fetch o busca no origin'}): sem o main não sei quais commits são desta bead; não submeto")
     if r.returncode != 0 or not SHA_RE.fullmatch(sha):
-        raise Stop(f"não consegui ler {MIRROR_MAIN} no espelho (git rc={r.returncode}: {r.stderr.strip()[:120]})")
+        raise Stop(f"não consegui ler {refs.main} no espelho (git rc={r.returncode}: {r.stderr.strip()[:120]})")
     return sha
 
 
@@ -330,7 +380,7 @@ def utc(ts: int) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
 
 
-def pick_ref(mirror: str, sess: str, bid: str, rig: str) -> tuple:
+def pick_ref(mirror: str, refs: "MirrorRefs", sess: str, bid: str, rig: str) -> tuple:
     """Sem argumento: de qual worker/<sessão>[-<cauda>] do espelho sai a entrega de `bid`? Só vale o que tem commit PRÓPRIO (que o main não tem) que cita a bead; entre os
     que valem, o que contém os outros. Se nenhum contém os outros (o worker deu amend/rebase e o espelho, que só avança por FF, guardou a versão nova em OUTRO ref: é o caso
     comum), vale o de commit mais novo; empate de hora ou hora ilegível → Stop. Nenhum que sirva → Stop (nunca o ref fixo worker/<sessão> às cegas: ele fica preso na entrega
@@ -339,12 +389,12 @@ def pick_ref(mirror: str, sess: str, bid: str, rig: str) -> tuple:
         raise Stop(f"espelho {mirror} não existe neste mini")
     # for-each-ref e não `git branch --list`: o HEAD do espelho aponta para refs/remotes/origin/main (o main só vive lá), e o `branch` morre com "HEAD not found below refs/heads!"
     # vazio (nenhum worker/<sessão>…) → Stop "o espelho não tem"; falhou/ilegível → Stop: sem a lista não sei o que o servidor empurrou
-    r = run(["git", f"--git-dir={mirror}", "for-each-ref", "--format=%(objectname) %(refname)", f"refs/heads/worker/{sess}", f"refs/heads/worker/{sess}-*"])
+    r = run(["git", f"--git-dir={mirror}", "for-each-ref", "--format=%(objectname) %(refname)", f"{refs.heads}/worker/{sess}", f"{refs.heads}/worker/{sess}-*"])
     if r.returncode != 0:
         raise Stop(f"não consegui ler worker/{sess}… no espelho (git rc={r.returncode}: {r.stderr.strip()[:120]})")
     cands = []
     for ln in r.stdout.splitlines():
-        m = re.fullmatch(r"([0-9a-f]{40}) refs/heads/(\S+)", ln)
+        m = re.fullmatch(rf"([0-9a-f]{{40}}) {re.escape(refs.heads)}/(\S+)", ln)
         if not m:
             raise Stop(f"a lista de worker/{sess}… do espelho veio ilegível ({ln[:80]!r})")
         if my_ref(m.group(2), sess):
@@ -353,7 +403,7 @@ def pick_ref(mirror: str, sess: str, bid: str, rig: str) -> tuple:
         raise Stop(f"o espelho não tem worker/{sess}: o `git push origin HEAD:refs/heads/worker/{sess}` do servidor não chegou (ou a sessão é de outro rig; este espelho é o do {rig})")
     if len(cands) > MAX_CANDS:
         raise Stop(f"{len(cands)} refs worker/{sess}… no espelho (mais que {MAX_CANDS}): não confiro um a um; use `gate-done {bid} <ref> <sha>`")
-    main = mirror_main(mirror)
+    main = mirror_main(mirror, refs)
     kept, why = [], []
     for ref, sha in sorted(cands):
         verdict, n = cite_verdict(mirror, main, sha, bid)
@@ -525,10 +575,16 @@ def guards_avisos(out: str) -> str:
 def wa_guards(ctx: Ctx, sha: str, work: Path) -> str:
     """Roda G12/G6/G7/G7b sobre os OBJETOS de `sha` (wa-remote-guards.py, em subprocesso: código de confiança de origin/main do rig, dados inertes do sha). Devolve a nota do self_audit.
     Reprovou (rc 1 dele COM `RESULT=BLOCKED sha=<este sha>`) → Stop rc 1; não deu para saber (rc 2, timeout, estouro que também sai 1, saída sem o certificado, qualquer outra coisa) → Stop rc 2. Nunca chega ao marcador sem o certificado `RESULT=PASS sha=<este sha>`."""
+    # o prazo que SOBRA do wrapper (relógio local, nada a ler): menos que o mínimo → Stop rc 2 antes de começar ("não consegui verificar", nunca "passou"); senão o menor entre o teto e o que sobra
+    left = int(WRAPPER_BUDGET_S - (time.monotonic() - T0)) - GUARDS_MARGIN_S
+    if left < GUARDS_MIN_S:
+        raise Stop(f"sobraram {left}s do prazo do wrapper ({WRAPPER_BUDGET_S}s) depois do que a submissão já gastou: não rodo os guards G12/G6/G7/G7b sem tempo de terminá-los, e não submeto sem eles. "
+                   f"Nada foi escrito: repita; se repetir, avise o Mayor (o timeout_s do wrapper do nó)", 2)
+    guards_timeout = min(GUARDS_TIMEOUT, left)
     scratch = tempfile.mkdtemp(prefix="guards-", dir=work)  # falhou (disco, permissão) → OSError sobe como erro interno antes do script: nada foi escrito
     try:
         # vazio (sem saída) → sem certificado → Stop rc 2; falhou/ilegível (rc != 0, timeout 255, sem a linha RESULT, sha diferente) → Stop; nunca "passou"
-        r = run([sys.executable, "-I", "-B", str(GUARDS_BIN), "--repo", ctx.repo, "--sha", sha, "--scratch", scratch], timeout=GUARDS_TIMEOUT)
+        r = run([sys.executable, "-I", "-B", str(GUARDS_BIN), "--repo", ctx.repo, "--sha", sha, "--scratch", scratch], timeout=guards_timeout)
         for ln in r.stdout.splitlines():
             say(ln[len("wa-remote-guards: "):] if ln.startswith("wa-remote-guards: ") else ln)
         blocked = GUARDS_BLOCK_RE.findall(r.stdout)
@@ -569,7 +625,7 @@ def submit(city: str, ctx: Ctx, alias: str, sess: str, bid: str, sha: str, src: 
         if os.path.exists(wt) or refs.stdout.strip():
             raise Stop(f"resto de uma submissão anterior ({wt} ou o branch local {branch}): recolha à mão antes (git worktree remove --force; git branch -D)")
         made_ref = True  # daqui em diante a ref temporária é desta execução (antes disso ela pode ser de quem segura a trava)
-        r = run(["git", "-C", repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head", mirror, f"+refs/heads/{src}:{ref}"], timeout=240)
+        r = run(["git", "-C", repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head", mirror, f"+{mirror_refs(sess).heads}/{src}:{ref}"], timeout=240)
         if r.returncode != 0:
             raise Stop(f"não consegui buscar {src} do espelho (git rc={r.returncode}: {r.stderr.strip()[:160]})")
         guards_note = wa_guards(ctx, sha, work) if ctx.rig.guards else ""  # depois do fetch (os objetos já estão em `repo`) e ANTES de criar o worktree: reprovou → nada além da ref temporária, que o finally recolhe
@@ -680,7 +736,7 @@ def main() -> int:
         raise Stop(f"identidade mista: o alias {alias!r} é do papel {role_of(alias) or '(nenhum)'} (rig {RIGS[rig_of_session(alias)].name}) e a sessão {sess!r} é do papel {role_of(sess) or '(nenhum)'} "
                    f"(rig {RIGS[role_prefix].name}): não submeto", 2)
     args = sys.argv[1:]
-    want = None
+    want, src = None, ""  # src só existe na forma com argumentos; sem eles o ref sai do pick_ref (deliver)
     if args:  # forma com argumentos: o dog diz a bead, o ref do espelho e o sha (ga-2hd02v.1.18); nada é lido antes de a forma e o ref passarem
         if len(args) != 3 or not BEAD_RE.fullmatch(args[0]) or not SHA_RE.fullmatch(args[2]):
             raise Stop(f"forma: {USAGE} (o sha inteiro, 40 hex: `git rev-parse HEAD`)", 2)
@@ -697,14 +753,24 @@ def main() -> int:
     bid = bead["id"]
     if bid.split("-", 1)[0] != ctx.rig.prefix:  # a lista da loja do rig só devolve bead dele; se não for, algo está errado e eu não submeto
         raise Stop(f"a bead {bid} não é do rig {ctx.rig.name} (prefixo {ctx.rig.prefix}): não submeto")
-    node_fetch(ctx.mirror, sess, "" if want is None else src)  # ga-csppynh: 16/MBP empurram ao GitHub; Hetzner → nada muda
+    try:
+        node_fetch(ctx.mirror, sess, "" if want is None else src)  # ga-csppynh: 16/MBP empurram ao GitHub; Hetzner → nada muda
+        return deliver(city, ctx, alias, sess, bead, want, src)
+    finally:  # o espaço privado que o node_fetch encheu (só ele; nada do que o sync ou o servidor gravaram) sai, qualquer que seja o desfecho, inclusive busca que falhou pela metade
+        node_forget(ctx.mirror, sess)
+
+
+def deliver(city: str, ctx: Ctx, alias: str, sess: str, bead: dict, want: str | None, src: str) -> int:
+    """Do ref no espelho até o marcador: escolhe (ou confere) o ref e o sha, prova que o commit cita a bead e submete. `want` é o sha que o dog disse (forma com argumentos) ou None."""
+    bid = bead["id"]
+    refs = mirror_refs(sess)  # onde ESTA sessão lê o main e os branches no espelho: o que o sync/servidor gravam (Hetzner) ou o espaço privado do node_fetch (16/MBP)
     if want is None:  # sem argumento: o ref é o que tem commit PRÓPRIO que cita a bead (worker/<sessão> fica preso na entrega anterior; ga-2hd02v.3.13)
-        src, sha = pick_ref(ctx.mirror, sess, bid, ctx.rig.name)
+        src, sha = pick_ref(ctx.mirror, refs, sess, bid, ctx.rig.name)
     else:
-        sha = mirror_sha(ctx.mirror, src, ctx.rig.name)
+        sha = mirror_sha(ctx.mirror, refs, src, ctx.rig.name)
         if sha != want:  # antes do marcador: o gate nunca recebe um sha que o dog não disse
             raise Stop(f"o espelho tem {sha[:12]} em {src}, mas você disse {want[:12]}: o push não chegou ou veio depois; empurre de novo (git push origin HEAD:refs/heads/{src}) e repita. Nada foi submetido")
-        verdict, n = cite_verdict(ctx.mirror, mirror_main(ctx.mirror), sha, bid)  # a regra do guarda (ga-pj5va): o commit entregue cita a bead; nunca o sha de outra bead
+        verdict, n = cite_verdict(ctx.mirror, mirror_main(ctx.mirror, refs), sha, bid)  # a regra do guarda (ga-pj5va): o commit entregue cita a bead; nunca o sha de outra bead
         if verdict != "yes":
             raise Stop(f"{src}@{sha[:12]}: {why_not(verdict, n, bid)}: não submeto o commit de outra bead (ou já entregue). Empurre o commit desta bead, que cite {bid}, e repita")
     branch = src if src.startswith("fix/") else f"fix/{bid}-{slugify(bead.get('title', ''))}"  # o nome no origin SEMPRE leva o id da bead (o gate o extrai dele); worker/… não leva

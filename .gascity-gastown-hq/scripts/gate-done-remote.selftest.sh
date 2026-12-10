@@ -101,7 +101,8 @@ chmod +x "$BIN/bd" "$BIN/gc" "$BIN/git"
 # ── repositórios: origin (main), "~/gt" (outer, com a cidade dentro), espelho bare com worker/<sessão> ─────────────────────────────────────────────
 G() { git -c user.name=t -c user.email=t@t.invalid -c commit.gpgsign=false "$@"; }
 mirror_prod_shape() {  # o espelho DE VERDADE (hetzner-mirror.sh): o main do origin vive em refs/remotes/origin/main (o sync traz) e refs/heads/ só tem o que o servidor empurrou (worker/…, fix/…); main nunca é empurrado. O HEAD aponta para lá: `git branch --list` morre aqui ("HEAD not found below refs/heads!")
-  local m=$1 s; s=$(git --git-dir="$m" rev-parse refs/heads/main) && git --git-dir="$m" update-ref refs/remotes/origin/main "$s" && git --git-dir="$m" update-ref -d refs/heads/main && git --git-dir="$m" symbolic-ref HEAD refs/remotes/origin/main
+  local m=$1 s; s=$(git --git-dir="$m" rev-parse refs/heads/main) && git --git-dir="$m" update-ref refs/remotes/origin/main "$s" && git --git-dir="$m" update-ref -d refs/heads/main && git --git-dir="$m" symbolic-ref HEAD refs/remotes/origin/main \
+    && git --git-dir="$m" config --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'   # o `init` do hetzner-mirror.sh grava este refspec; é por ele que um fetch pelo NOME do remoto atualiza refs/remotes/origin/<b> de tudo que busca (ga-spqqd8j)
 }
 git init -q --bare -b main "$ORIGIN"
 git clone -q "$ORIGIN" "$OUTER" 2>/dev/null
@@ -794,9 +795,15 @@ case_wg_blocked_other_sha() { fake_case rc1-other-sha; refused2; }
 case_wg_rc1() { fake_case rc1; [ "$GR" = 1 ] && has "$T/err" "BLOQUEADO Label=com.fake" && has "$T/err" "reprovaram" && wa_nothing && wa_clean && ! guards_left; }
 case_wg_default_off() { fake_guards; reset_ps; run_ps FAKE_GUARDS_MODE=rc2; GR=$RC; k=0; [ -s "$T/guards.calls" ] && k=1; reset_db; git --git-dir="$ORIGIN" update-ref -d "refs/heads/$BR"; run_exe FAKE_GUARDS_MODE=rc2; [ -s "$T/guards.calls" ] && k=1; HQRC=$RC
   reset_wa; run_wa GATE_DONE_REMOTE_DRY_RUN=1 FAKE_GUARDS_MODE=rc2; [ -s "$T/guards.calls" ] && k=1; real_guards; [ "$GR" = 0 ] && [ "$HQRC" = 0 ] && [ "$k" = 0 ]; }
+case_wg_budget() { fake_guards; cp -p "$CITY/scripts/gate-done-remote.py" "$T/exe.keep"; python3 -I - "$CITY/scripts/gate-done-remote.py" <<'PYEOF'
+import re, sys
+p = sys.argv[1]; s = open(p).read(); s2, n = re.subn(r"(?m)^WRAPPER_BUDGET_S = [0-9]+", "WRAPPER_BUDGET_S = 20", s); assert n == 1; open(p, "w").write(s2)
+PYEOF
+  reset_wa; run_wa FAKE_GUARDS_MODE=pass; GR=$RC; k=0; [ -s "$T/guards.calls" ] && k=1; cp -p "$T/exe.keep" "$CITY/scripts/gate-done-remote.py"; real_guards
+  [ "$GR" = 2 ] && [ "$k" = 0 ] && has "$T/err" "sobraram" && has "$T/err" "do prazo do wrapper" && wa_nothing && wa_clean && ! guards_left; }
 case_wg_hang() { fake_guards; cp -p "$CITY/scripts/gate-done-remote.py" "$T/exe.keep"; python3 -I - "$CITY/scripts/gate-done-remote.py" <<'PYEOF'
 import sys
-p = sys.argv[1]; s = open(p).read(); a = "GUARDS_TIMEOUT = 180"; assert s.count(a) == 1; open(p, "w").write(s.replace(a, "GUARDS_TIMEOUT = 2"))
+import re; p = sys.argv[1]; s = open(p).read(); s2, n = re.subn(r"(?m)^GUARDS_TIMEOUT = [0-9]+", "GUARDS_TIMEOUT = 2", s); assert n == 1; open(p, "w").write(s2)   # qualquer que seja o número de hoje (180 virou 270 e o patch por texto exato deixou de achar o trecho: o caso passava a esperar 270 s)
 PYEOF
   reset_wa; t0=$SECONDS; run_wa FAKE_GUARDS_MODE=hang; GR=$RC; dt=$((SECONDS - t0)); cp -p "$T/exe.keep" "$CITY/scripts/gate-done-remote.py"; real_guards; refused2 && [ "$dt" -lt 25 ]; }
 wa_ref "$WASHA"
@@ -821,6 +828,7 @@ ck_wg wg_crash "irmão falso que estoura (Python sai 1 sem certificado) → recu
 ck_wg wg_blocked_other_sha "irmão falso rc 1 com RESULT=BLOCKED de OUTRO sha → recusa 2"
 ck_wg wg_rc1 "irmão falso rc 1 (reprovou) → recusa 1, linhas BLOQUEADO no cliente, nada escrito"
 ck_wg wg_hang "irmão falso que pendura → corta no timeout e recusa 2 (não pendura a submissão)"
+ck_wg wg_budget "WA + guards: o prazo do wrapper quase todo gasto (depois do node_fetch e das leituras) → recusa 2 ANTES de rodar os guards, dizendo quanto sobrou; nada escrito"
 ck_wg wg_default_off "HQ, PS e o ensaio do WA NÃO chamam os guards (só o rig com guards=True, na submissão de verdade)"
 wa_ref "$WASHA"
 # forma com argumentos (2ª bead da sessão) vale igual
@@ -1051,6 +1059,28 @@ git --git-dir="$MIRROR" update-ref -d "refs/heads/worker/$NSESS"; node_db; run_n
 has "$T/err" "não consegui buscar no origin"; ok $? "16: fetch falhou: diz o motivo, não 'o espelho não tem'"; [ "$(mut_count)" = 0 ]; ok $? "16: fetch falhou: nada escrito"
 node_db; run_node GATE_DONE_REMOTE_DRY_RUN=1 GC_SESSION_NAME=dog-remote-mini16-9 BEADS_ACTOR=dog-remote-mini16-9; ok $((RC != 1)) "16: sessão sem ref no origin: recusa 1 (nunca submete o de outra sessão)"
 case_node_origin() { git --git-dir="$MIRROR" update-ref -d "refs/heads/worker/$NSESS" 2>/dev/null; node_db; run_node GATE_DONE_REMOTE_DRY_RUN=1; [ "$RC" = 0 ]; }
+# ga-spqqd8j: o node_fetch só escreve no espaço PRIVADO do espelho (refs/gt-node/<sessão>/…), e o recolhe no fim. refs/remotes/origin/* só o sync move (sob trava e com varredura); refs/heads/* é do que o servidor empurra (o publish tentaria
+# empurrar ao origin o que o node_fetch pusesse ali). O espelho "atrasado" (o sync ainda não trouxe o main) é o caso comum: o main que a sessão usa vem do espaço privado, e o do sync NÃO reaparece.
+nf_state() { git --git-dir="$MIRROR" for-each-ref --format='%(objectname) %(refname)' refs/remotes refs/heads refs/gt-node refs/gt-remote; }
+case_node_untouched() { git --git-dir="$MIRROR" update-ref -d refs/remotes/origin/main; local before after rc; before=$(nf_state); node_db; run_node GATE_DONE_REMOTE_DRY_RUN=1; rc=$RC; after=$(nf_state)
+  git --git-dir="$MIRROR" update-ref refs/remotes/origin/main "$MAINSHA"; [ "$rc" = 0 ] && [ "$before" = "$after" ]; }
+nf_state0=$(nf_state); case_node_untouched; ok $? "16: o node_fetch não escreve em refs/remotes/origin/* nem em refs/heads/* do espelho, e recolhe o espaço privado (o estado das refs é o mesmo antes e depois)"
+[ "$(nf_state)" = "$nf_state0" ]; ok $? "16: o fixture voltou ao que era (o main do sync restaurado)"
+run_node_a() { run_exe_a BEADS_ACTOR="$NSESS" GC_ALIAS="$NSESS" GC_SESSION_NAME="$NSESS" GC_TEMPLATE=dog-remote-mini16 "$@"; }
+node_db; run_node_a GATE_DONE_REMOTE_DRY_RUN=1 -- ga-t1 "worker/$NSESS" "$SHA"; ok $((RC != 0)) "16 (3 args): a forma com argumentos acha worker/$NSESS no origin e confere o sha (ensaio sai 0)"; has "$T/out" "bead=ga-t1 worker/$NSESS@${SHA:0:12}"; ok $? "16 (3 args): submete o sha que o origin tem"
+git -C "$OUTER" push -q origin "$SHA:refs/heads/fix/ga-t1-node" 2>/dev/null; node_db; run_node_a GATE_DONE_REMOTE_DRY_RUN=1 -- ga-t1 "fix/ga-t1-node" "$SHA"; ok $((RC != 0)) "16 (3 args): o fix/<bead> que o nó empurrou ao origin é buscado (3º refspec) e conferido (ensaio sai 0)"
+has "$T/out" "bead=ga-t1 fix/ga-t1-node@${SHA:0:12}"; ok $? "16 (3 args): o ref pedido é o fix/ do origin"; git --git-dir="$ORIGIN" update-ref -d refs/heads/fix/ga-t1-node
+node_db; run_node_a GATE_DONE_REMOTE_DRY_RUN=1 -- ga-t1 "worker/$NSESS" "0000000000000000000000000000000000000000"; ok $((RC != 1)) "16 (3 args): sha que o dog disse diferente do que o origin tem → recusa 1"; has "$T/err" "mas você disse"; ok $? "16 (3 args): diz que o sha não bate"
+[ -z "$(git --git-dir="$MIRROR" for-each-ref refs/gt-node)" ]; ok $? "16: nenhuma ref do espaço privado sobrou depois das execuções (sucesso, fix/ e recusa)"
+# resto de uma execução morta (kill do wrapper): uma ref privada velha NÃO vira candidata. Aqui ela aponta para o main (nenhum commit próprio): se sobrasse, a execução a "ignoraria" dizendo o motivo
+case_node_stale() { git --git-dir="$MIRROR" update-ref "refs/gt-node/$NSESS/heads/worker/$NSESS-velha" "$MAINSHA"; node_db; run_node GATE_DONE_REMOTE_DRY_RUN=1; local rc=$RC; git --git-dir="$MIRROR" update-ref -d "refs/gt-node/$NSESS/heads/worker/$NSESS-velha" 2>/dev/null
+  [ "$rc" = 0 ] && ! has "$T/err" "velha" && has "$T/out" "worker/$NSESS@${SHA:0:12}"; }
+case_node_stale; ok $? "16: ref privada de uma execução morta é apagada antes de buscar (não aparece como candidata)"
+# as duas leituras novas do node_fetch (a URL do origin do espelho e a lista do espaço privado) que FALHAM: recusa 1 dizendo qual, nada escrito (nunca "sem URL" = busca por nome, nem "lista que falhou" = espaço vazio)
+case_node_url_fail() { node_db; run_node GATE_DONE_REMOTE_DRY_RUN=1 FAKE_GIT_FAIL=config; [ "$RC" = 1 ] && has "$T/err" "não consegui ler a URL do origin do espelho" && [ "$(mut_count)" = 0 ]; }
+case_node_list_fail() { node_db; run_node GATE_DONE_REMOTE_DRY_RUN=1 FAKE_GIT_FAIL=for-each-ref; [ "$RC" = 1 ] && has "$T/err" "não consegui listar o espaço privado" && [ "$(mut_count)" = 0 ]; }
+case_node_url_fail; ok $? "16: a URL do origin do espelho que não lê (git config falha) → recusa 1, diz o motivo, nada escrito"
+case_node_list_fail; ok $? "16: a lista do espaço privado que falha (for-each-ref) → recusa 1, diz o motivo, nada escrito"
 
 # ── 8. mutantes: cada guarda apagada tem de reprovar o caso que a prova ───────────────────────────────────────────────────────────────────────────
 mutant() {  # mutant NOME 'trecho' 'troca' CASO ['trecho2' 'troca2'] — CASO é uma função que devolve 0 se o comportamento BOM aparece
@@ -1078,6 +1108,18 @@ case_leftover_branch() { G -C "$OUTER" branch "$BR" "$MAINSHA"; run_exe; k=0; ha
 case_cas() { run_exe FAKE_BD_STEAL=1; [ "$(dbq '.beads["ga-t1"].assignee // ""')" = "outro-dono" ]; }
 mutant no-16-sem-busca-no-origin 'node_fetch(ctx.mirror, sess, "" if want is None else src)' 'pass' case_node_origin
 mutant no-16-nao-reconhece-o-host 'NODE_RE = re.compile(r"-remote-(?:mini16|mbp)(?:-|$)")' 'NODE_RE = re.compile(r"-remote-hetzner-nunca")' case_node_origin
+# ga-spqqd8j: cada guarda do node_fetch apagada tem de reprovar o caso que a prova (o fetch pelo NOME do remoto é o mais traiçoeiro: o git atualiza refs/remotes/origin/<b> "por oportunidade", mesmo com destino privado)
+mutant no-16-busca-pelo-nome-do-remoto '"--no-write-fetch-head", url] + specs)' '"--no-write-fetch-head", "origin"] + specs)' case_node_untouched
+mutant no-16-grava-o-main-do-sync 'specs = [f"+refs/heads/main:{refs.main}",' 'specs = ["+refs/heads/main:" + MIRROR_MAIN,' case_node_untouched
+mutant no-16-grava-os-branches-em-refs-heads 'f"+refs/heads/worker/{sess}*:{refs.heads}/worker/{sess}*"]' 'f"+refs/heads/worker/{sess}*:refs/heads/worker/{sess}*"]' case_node_untouched
+mutant no-16-nao-recolhe-o-espaco-privado '        node_forget(ctx.mirror, sess)
+' '        pass
+' case_node_untouched
+mutant no-16-url-ilegivel-segue-adiante 'if u.returncode != 0 or not url or url.startswith("-"):' 'if False:' case_node_url_fail
+mutant no-16-lista-que-falha-vira-vazia '    if ls.returncode != 0:
+        if strict:' '    if False:
+        if strict:' case_node_list_fail
+mutant no-16-nao-apaga-o-resto-de-antes 'node_forget(mirror, sess, strict=True)  # resto de uma execução morta' 'pass  # resto de uma execução morta' case_node_stale
 mutant sem-checar-submitted_by 'if not who:' 'if False:' case_release_without_who
 mutant fetch-escreve-FETCH_HEAD '"--no-write-fetch-head", mirror, ' 'mirror, ' case_fetch_head
 mutant md-sem-checar-forma 'if cur is not None or sorted(blocks) != [1, 2, 3, 4] or any(len(v) != 1 for v in blocks.values()):' 'if False:' case_md_shape
@@ -1197,6 +1239,7 @@ mutant wg-pasta-dos-guards-sobra       'shutil.rmtree(scratch, ignore_errors=Tru
 mutant wg-avisos-calados-no-marcador 'nao foram verificados; " + guards_avisos(r.stdout))' 'nao foram verificados")' case_wg_avisos
 mutant wg-ausencia-de-aviso-calada    'return "nenhum AVISO dos guards"' 'return ""' case_wg_sem_aviso
 mutant wg-texto-do-no-vai-pro-marcador 'head, sep, _ = ln.partition("): ")' 'head, sep, _ = ln, "x", ""' case_wg_avisos
+mutant wg-sem-prazo-do-wrapper          'if left < GUARDS_MIN_S:' 'if False:' case_wg_budget
 mutant wg-guards-em-todo-rig           'guards: bool = False' 'guards: bool = True' case_wg_default_off
 mutant wg-aprovacao-so-no-codigo-velho 'GUARDS_PASS_RE = re.compile(r"^wa-remote-guards: RESULT=PASS sha=([0-9a-f]{40}) trusted=([0-9a-f]{40})\s*$", re.M)' 'GUARDS_PASS_RE = re.compile(r"^wa-remote-guards: RESULT=(?:PASS|BLOCKED) sha=([0-9a-f]{40}) trusted=([0-9a-f]{40})\s*$", re.M)' case_wg_blocked_cert
 wa_ref "$WASHA"
@@ -1233,7 +1276,7 @@ case_s5_tie() { c12_start; mk_s5 2026-10-23T10:00:00Z; seed12 ga-t6 "Cena 5"; r1
 case_s5_time_fail() { c12_start; mk_s5; seed12 ga-t6 "Cena 5"; r12 FAKE_GIT_FAIL_SUB="--format=%ct"; [ "$RC" = 1 ] && has "$T/err" "não consegui ler a hora" && ! origin_has "$B5" >/dev/null; }
 case_s1l_fetch_head() { c12_start; s1l_state; seed12 ga-t3 "Cena 1"; b=$(ls -l "$OUTER/.git/FETCH_HEAD" 2>&1); r12; [ "$RC" = 0 ] && eqs "$b" "$(ls -l "$OUTER/.git/FETCH_HEAD" 2>&1)"; }
 case_s1e_ff() { c12_start; mk_s1; git -C "$OUTER" push -q -f "$ORIGIN" "$P1:refs/heads/$B1"; seed12 ga-t3 "Cena 1"; r12; [ "$RC" = 0 ] && [ "$(origin_has "$B1")" = "$F1" ] && ! has "$T/err" "force-with-lease"; }
-mutant s12-ref-fixo-worker-sessao 'src, sha = pick_ref(ctx.mirror, sess, bid, ctx.rig.name)' $'src = f"worker/{sess}"\n        sha = mirror_sha(ctx.mirror, src, ctx.rig.name)' case_s1_pick
+mutant s12-ref-fixo-worker-sessao 'src, sha = pick_ref(ctx.mirror, refs, sess, bid, ctx.rig.name)' $'src = f"worker/{sess}"\n        sha = mirror_sha(ctx.mirror, refs, src, ctx.rig.name)' case_s1_pick
 mutant s12-sem-prova-da-bead-sem-argumento 'if verdict == "yes":' 'if True:' case_s3_pick
 mutant s12-sem-prova-da-bead-com-argumentos 'if verdict != "yes":' 'if False:' case_s4_args_cite
 mutant s12-citacao-sem-ancora 'rf"(?<![A-Za-z0-9]){re.escape(bid)}(?![A-Za-z0-9])"' 'rf"{re.escape(bid)}"' case_s4b_anchor

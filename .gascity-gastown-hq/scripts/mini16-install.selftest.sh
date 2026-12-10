@@ -65,7 +65,7 @@ ok(re.search(r"ga-svly3kb\.2\.2\.1", b["real_sessions_released_by"]) and re.sear
 ad = b["admission"]
 ok(ad["brake_mem_free_pct"] == 20 and ad["disk_min_gb"] == 15 and ad["browser_procs"] == m.BROWSER_PROCS and "pbh_protocolos_feed.js" in ad["browser_procs"] and all(re.fullmatch(r"[A-Za-z0-9_./-]{3,80}", n) for n in ad["browser_procs"]), "bloco: o freio (20 % de memória, piso de 15 GB, os nomes dos jobs de navegador no formato que o provider aceita)")
 w = m.wrapper_config()
-ok(w["gate_done_bin"] is None and "mini16" in w["log"], "wrapper: gate_done_bin nulo, log próprio")
+ok(w["gate_done_bin"] == os.path.join(m.CITY, "scripts", "gate-done-remote.py") and "mini16" in w["log"], "wrapper: gate_done_bin é o gate-done-remote.py da cidade (ga-csppynh), log próprio")
 live = json.load(open(os.path.join(t, "city/.gc/session-ssh.json"))); mg = m.merged_config(live)
 ok(mg["hosts"]["hetzner"] == live["hosts"]["hetzner"] and mg["hosts"]["mbp"] == live["hosts"]["mbp"] and mg["default_host"] == "hetzner" and "mini16" in mg["hosts"], "merge: hetzner, mbp e default_host intactos; mini16 entra")
 ok("mini16" not in live["hosts"], "merge não muda o objeto de entrada")
