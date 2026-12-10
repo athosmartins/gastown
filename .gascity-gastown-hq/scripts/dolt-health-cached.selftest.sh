@@ -7,7 +7,7 @@
 # O QUE PROVA: sem resultado → sai 1 sem imprimir e dispara UMA atualização · resultado fresco → devolve e não testa de novo ·
 #   velho mas utilizável → devolve o antigo e atualiza em segundo plano · velho demais → 1 · teste que falha ou devolve lixo →
 #   o arquivo NÃO é trocado · 5 leitores ao mesmo tempo com o resultado velho → 1 teste só · nunca espera o teste (gc lento 3 s).
-# COMO: `gc` falso que conta chamadas, dorme e responde conforme variáveis.
+# COMO: `gc` falso que conta chamadas, dorme e responde conforme variáveis. A idade da leitura (ga-6dh445f) mora em dolt-health-cached-age.selftest.sh; os mutantes dela estão no fim daqui.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"; EXE="${EXE:-$HERE/dolt-health-cached.sh}"
 T=$(mktemp -d "${TMPDIR:-/tmp}/dhc.XXXXXX"); trap 'rm -rf "$T"' EXIT
@@ -54,8 +54,7 @@ suite() {
   echo $((fail - f0))
 }
 echo "== ga-2pqvaep: teste de saúde do Dolt compartilhado =="
-suite "$EXE" > "$T/main.out"; grep -vE '^[0-9]+$' "$T/main.out"
-pass=$((pass + $(grep -c '^ok ' "$T/main.out"))); fail=$((fail + $(grep -c '^FAIL ' "$T/main.out")))
+suite "$EXE" > "$T/main.out"; grep -vE '^[0-9]+$' "$T/main.out"   # suite roda no shell principal: o chk já somou (somar de novo pelo arquivo contava cada checagem em dobro)
 echo "== mutantes =="
 mut() {
   local M="$T/mut.sh"
@@ -70,5 +69,25 @@ mut sem-trava 'if ! mkdir "$LOCK" 2>/dev/null; then' 'if false; then'
 mut lixo-vira-resultado "&& jq -e 'type == \"object\"' \"\$tmp\" >/dev/null 2>&1; then" "; then"
 mut vencido-vale '[ "$age" -lt "$MAX" ]' '[ "$age" -ge 0 ]'
 mut espera-o-teste ') </dev/null >/dev/null 2>&1 &' ') </dev/null >/dev/null 2>&1; :'
+# ga-6dh445f: a idade da leitura (cache_age_s), o arquivo datado do futuro e a folga de relógio são provados em dolt-health-cached-age.selftest.sh (travado); aqui só os mutantes dele,
+# e um mutante só conta como morto se a linha de falha ESPERADA do teste de idade aparecer (quebrar à toa não vale)
+AGE="$HERE/dolt-health-cached-age.selftest.sh"
+muta() {
+  local M="$T/muta.sh" out
+  rm -f "$M"
+  python3 -I - "$EXE" "$M" "$2" "$3" <<'EOF' || { echo "FAIL mutante $1: trecho ausente"; fail=$((fail+1)); return; }
+import sys
+s=open(sys.argv[1]).read(); a,b=sys.argv[3],sys.argv[4]; assert s.count(a)==1; open(sys.argv[2],"w").write(s.replace(a,b))
+EOF
+  out=$(EXE="$M" bash "$AGE" 2>&1)
+  if printf '%s\n' "$out" | grep -qF "FAIL $4"; then pass=$((pass+1)); echo "ok   mutante $1 morto"; else fail=$((fail+1)); echo "FAIL mutante $1 SOBREVIVEU"; fi
+}
+muta sem-carimbo        'then . + {cache_age_s: $a} else' 'then . else'                 'fresca (10 s)'
+muta idade-fixa-zero    '--argjson a "$age"'              '--argjson a 0'               'velha-utilizável (200 s)'
+muta futuro-vale-fresco 'then age=0; else age=""; fi'     'then age=0; else age=0; fi'  'datado do futuro (+1 h) → «não sei»'
+muta futuro-sem-atualiza 'then age=0; else age=""; fi'    'then age=0; else exit 1; fi' 'datado do futuro → dispara UMA'
+muta folga-zero         'SKEW=5'                          'SKEW=0'                      'folga de relógio (+2 s)'
+muta sem-clamp          'then age=0; else'                'then :; else'                'folga de relógio (+2 s)'
+muta lixo-sai           'else empty end'                  'else . end'                  'controle: arquivo que não é objeto'
 echo "dolt-health-cached selftest: PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]
