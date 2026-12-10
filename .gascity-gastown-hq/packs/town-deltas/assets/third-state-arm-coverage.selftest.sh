@@ -241,6 +241,12 @@ case_real_guard_line() { newcity rg; conf mode=enforce; runs ga-real 6
   grep -q 'HARDCHECK step=2e' "$C/.gc/logs/quality-gate-guard.log" && ok "the REAL guard block (extracted, its own log()) printed its 2e line" || bad "the extracted guard block printed no 2e line"
   run; want 1 "a line made by the real guard block is parsed" "nao-consegui-medir/entrada-nao-resolvida \(o log diz arm=\?\) x1"; }
 case_real_guard_line
+# ga-ma34d8x (E3): a marker of a multi-marker sweep logs "[quality-gate-guard] [<marker id>] HARDCHECK ..." (GATE_LOG_TAG, ga-78zeb8u)
+case_real_guard_line_tagged() { newcity rt; conf mode=enforce; runs ga-real 6
+  env HC_LOG="$W/hc/log.sh" HC_BLOCK="$W/hc/block.sh" GC_CITY="$C" MARKER_ID=ga-marker BEAD_ID=ga-real3 BRANCH=fix/x RIG_PATH="" GATE_LOG_TAG=ga-m07 bash "$W/hc/driver.sh" > "$C/.gc/logs/quality-gate-guard.log" 2>/dev/null
+  grep -q '\[quality-gate-guard\] \[ga-m07\] HARDCHECK step=2e' "$C/.gc/logs/quality-gate-guard.log" && ok "the REAL guard block under GATE_LOG_TAG printed its 2e line WITH the marker tag" || bad "the tagged 2e line is not in the shape the test assumes"
+  run; want 1 "a line made by the real guard block of a parallel child (tagged) is parsed too" "nao-consegui-medir/entrada-nao-resolvida \(o log diz arm=\?\) x1"; }
+case_real_guard_line_tagged
 grep -qF 'HARDCHECK step=$_HC_STEP verdict=$_HC_V reason=${_HC_R:-<EMPTY>} bead=${BEAD_ID:-<EMPTY>} ' "$GUARD" && ok "pin: the guard still logs 'HARDCHECK step= verdict= reason= bead=' in this order" || bad "the guard's HARDCHECK log format changed: update GUARD_LINE in the detector"
 grep -qF "printf 'VERDICT=%s step=%s reason=%s rc=%s tip=%s base=%s arm=%s" "$HARDCHECKS" && ok "pin: the checker still ends its VERDICT line with arm=" || bad "gate-hard-checks.sh VERDICT format changed: update the arm= read in the detector"
 "$PY" -B -I -c '

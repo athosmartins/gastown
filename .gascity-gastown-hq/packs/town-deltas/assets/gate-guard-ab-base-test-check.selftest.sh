@@ -1342,7 +1342,8 @@ echo "$ABT_BLOCK" | grep '"\$_ABT_VERDICT" = "passou-na-base"' >/dev/null \
 # fresh grep -n on the block text itself).
 ARM_GATE_LINE=$(echo "$ABT_BLOCK" | grep -n '"\$_ABT_ARM" = "B"' | head -1 | cut -d: -f1)
 WORKTREE_LINE=$(echo "$ABT_BLOCK" | grep -n 'worktree add' | head -1 | cut -d: -f1)
-FETCH_LINE=$(echo "$ABT_BLOCK" | grep -n 'git -C "\$RIG_PATH" fetch origin main "\$BRANCH"' | head -1 | cut -d: -f1)
+# ga-ma34d8x: the block fetches through gate_fetch_origin (per-rig lock + one retry); the raw git line is still accepted
+FETCH_LINE=$(echo "$ABT_BLOCK" | grep -n -e 'git -C "\$RIG_PATH" fetch origin main "\$BRANCH"' -e 'gate_fetch_origin "\$RIG_PATH" "\$BRANCH"' | head -1 | cut -d: -f1)
 
 if [ -n "$ARM_GATE_LINE" ] && [ -n "$WORKTREE_LINE" ] && [ "$ARM_GATE_LINE" -lt "$WORKTREE_LINE" ]; then
   ok "guard.sh: arm-B gate (block-relative L$ARM_GATE_LINE) precedes worktree add (L$WORKTREE_LINE) — arm A cannot reach the worktree machinery"

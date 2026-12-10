@@ -6579,6 +6579,55 @@ validate_bead_id() {
   return 1
 }
 
+# ga-ma34d8x (audit ga-xegimg2, E1): gate_fetch_origin <rig_path> <branch> — `git fetch origin main <branch>` that survives
+# the sweep's own parallelism. Up to GATE_GUARD_PARALLEL children (ga-78zeb8u) run the hard checks side by side in the SAME
+# rig clone, and two fetches at once collide on the ref lock of refs/remotes/origin/main ("cannot lock ref", rc=1: 12 of 18
+# runs in the audit's repro). Every caller reads a failed fetch as "could not measure" (E11, B32, PSC, HC) or, worse, reads a
+# stale origin/main through `|| true` (CBC, ABT) — so a collision cost the measurement of a branch that was fine.
+# What it does: (1) one fetch at a time per clone — a mkdir lock in the clone's own git dir (macOS has no flock; mkdir is
+# atomic on bash 3.2), a lock whose owner is dead is taken over, and a wait that times out fetches anyway: the lock avoids
+# collisions, it is not needed for the fetch to be correct; (2) ONE retry after a short wait before it answers "failed".
+# rc 0 = a fetch ended successfully (origin/main and origin/<branch> are as of now); rc 1 = it did not, after the retry:
+# the caller says "could not measure", never reads a ref that may be stale.
+# vazio → rig_path ou branch vazio: rc 1, nada foi buscado (o chamador já trata rc≠0 como "não medido"); falhou → rc 1, idem
+# GATE_GUARD_FETCH_LOCK_WAIT_SECONDS (60), GATE_GUARD_FETCH_RETRY_WAIT_SECONDS (2). A retried or failed fetch leaves one
+# FETCH-RETRY / FETCH-FAILED line in the log (log() exists by the time a sweep calls this; a lib-only source has no log and no line).
+# Defined HERE, above the GATE_GUARD_LIB_ONLY cutoff, so a selftest that sources the guard in lib mode can call it; the
+# SELFTEST-EXTRACT blocks that use it carry a one-line fallback (retry only) for the case they run without this file.
+gate_fetch_origin() {
+  local _rig="${1:-}" _br="${2:-}" _gd="" _lock="" _try=1 _held=0 _w=0 _max=0 _pid="" _rc=0 _err="" _rw="${GATE_GUARD_FETCH_RETRY_WAIT_SECONDS:-2}"
+  [ -n "$_rig" ] && [ -n "$_br" ] || return 1
+  case "$_rw" in (''|*[!0-9]*) _rw=2 ;; esac
+  _max="${GATE_GUARD_FETCH_LOCK_WAIT_SECONDS:-60}"; case "$_max" in (''|*[!0-9]*) _max=60 ;; esac
+  _max=$((_max * 5))                                   # polls of 0.2 s
+  # vazio → não é um clone: sem trava (o fetch abaixo falha por si e o chamador diz "não medido"); falhou → idem
+  _gd=$(git -C "$_rig" rev-parse --absolute-git-dir 2>/dev/null || echo "")
+  [ -n "$_gd" ] && _lock="$_gd/gate-fetch.lock.d"
+  while [ "$_try" -le 2 ]; do
+    _held=0; _w=0
+    if [ -n "$_lock" ]; then
+      while :; do
+        if mkdir "$_lock" 2>/dev/null; then echo "$$" > "$_lock/pid" 2>/dev/null || true; _held=1; break; fi
+        # vazio → o dono ainda não gravou o pid (acabou de criar a trava): espera como se estivesse vivo; falhou → idem
+        _pid=$(cat "$_lock/pid" 2>/dev/null || echo "")
+        if [ -n "$_pid" ] && ! kill -0 "$_pid" 2>/dev/null; then rm -f "$_lock/pid" 2>/dev/null; rmdir "$_lock" 2>/dev/null || true; fi   # owner dead: take it over
+        [ "$_w" -ge "$_max" ] && break                  # waited long enough: fetch without the lock
+        _w=$((_w + 1)); sleep 0.2
+      done
+    fi
+    _rc=0; _err=$(git -C "$_rig" fetch origin main "$_br" --quiet 2>&1 >/dev/null) || _rc=$?
+    if [ "$_held" -eq 1 ]; then rm -f "$_lock/pid" 2>/dev/null; rmdir "$_lock" 2>/dev/null || true; fi
+    [ "$_rc" -eq 0 ] && return 0
+    if declare -F log >/dev/null 2>&1; then
+      if [ "$_try" -eq 1 ]; then log "FETCH-RETRY rig=$_rig branch=$_br rc=$_rc locked=$_held err=$(printf '%s\n' "$_err" | awk 'NR == 1 { print substr($0, 1, 160) }')"
+      else log "FETCH-FAILED rig=$_rig branch=$_br rc=$_rc locked=$_held err=$(printf '%s\n' "$_err" | awk 'NR == 1 { print substr($0, 1, 160) }')"; fi
+    fi
+    [ "$_try" -eq 1 ] && sleep "$_rw"
+    _try=$((_try + 1))
+  done
+  return 1
+}
+
 # ── Lib-only mode: source with GATE_GUARD_LIB_ONLY=1 to load pure functions ──
 # without running the live guard sweep. Used by tests and by the dispatcher.
 if [ -n "${GATE_GUARD_LIB_ONLY:-}" ]; then
@@ -9595,13 +9644,19 @@ fi
 # gate-guard-silent-skip-record.selftest.sh — keep the sentinels, and keep the
 # block self-contained (log/err/set_gate_status/bd and the variables above it).
 # SELFTEST-EXTRACT coherence-check: BEGIN
+type gate_fetch_origin >/dev/null 2>&1 || gate_fetch_origin() { git -C "$1" fetch origin main "$2" --quiet 2>/dev/null || { sleep 1; git -C "$1" fetch origin main "$2" --quiet 2>/dev/null; }; }   # ga-ma34d8x: stand-in for a block run WITHOUT the guard (selftests); in the guard the lib function (per-rig lock + one retry) is the one that runs
 _CBC_VERDICT="nao-consegui-medir"   # pessimistic default; upgraded only once
                                      # branch_bead_commit_verdict actually answers
 _CBC_COUNT=""
 if [ -n "$RIG_PATH" ] && [ -n "$BEAD_ID" ] && [ -n "$BRANCH" ]; then
-  git -C "$RIG_PATH" fetch origin main "$BRANCH" --quiet 2>/dev/null || true
-  _CBC_MAIN_SHA=$(git -C "$RIG_PATH" rev-parse "origin/main" 2>/dev/null || echo "")
-  _CBC_BRANCH_SHA=$(git -C "$RIG_PATH" rev-parse "origin/$BRANCH" 2>/dev/null || echo "")
+  # ga-ma34d8x: a fetch that failed (after gate_fetch_origin's retry) leaves origin/main of unknown age: the shas stay empty
+  # and the verdict stays nao-consegui-medir, instead of counting commits against a cached ref (this used to be `|| true`).
+  # vazio → sha não resolvido: fica nao-consegui-medir; falhou → idem
+  _CBC_MAIN_SHA=""; _CBC_BRANCH_SHA=""
+  if gate_fetch_origin "$RIG_PATH" "$BRANCH"; then
+    _CBC_MAIN_SHA=$(git -C "$RIG_PATH" rev-parse "origin/main" 2>/dev/null || echo "")
+    _CBC_BRANCH_SHA=$(git -C "$RIG_PATH" rev-parse "origin/$BRANCH" 2>/dev/null || echo "")
+  fi
   if [ -n "$_CBC_MAIN_SHA" ] && [ -n "$_CBC_BRANCH_SHA" ]; then
     _CBC_BASE=$(git -C "$RIG_PATH" merge-base "$_CBC_BRANCH_SHA" "$_CBC_MAIN_SHA" 2>/dev/null || echo "")
     if [ -n "$_CBC_BASE" ]; then
@@ -9657,6 +9712,7 @@ fi
 # The block between the SELFTEST-EXTRACT sentinels is run VERBATIM by gate-e11-diff-cap.selftest.sh — keep the
 # sentinels, and keep it self-contained (log/err/set_gate_status/bd and the variables above it).
 # SELFTEST-EXTRACT e11-diff-cap: BEGIN
+type gate_fetch_origin >/dev/null 2>&1 || gate_fetch_origin() { git -C "$1" fetch origin main "$2" --quiet 2>/dev/null || { sleep 1; git -C "$1" fetch origin main "$2" --quiet 2>/dev/null; }; }   # ga-ma34d8x: stand-in for a block run WITHOUT the guard (selftests); in the guard the lib function (per-rig lock + one retry) is the one that runs
 if [ "$(gate_e11_enabled)" = "1" ]; then
   _E11_ARM_RC=0
   _E11_ARM=$(gate_e11_arm_for_bead "$BEAD_ID") || _E11_ARM_RC=$?
@@ -9700,7 +9756,7 @@ if [ "$(gate_e11_enabled)" = "1" ]; then
       # and `main...tip` against a stale main takes in every commit main gained since — a 10-line branch reads as 1010.
       # "I could not tell what main is" is nao-medido, never a count (ga-lzidpo gate round 1, blocking issue 1).
       _E11_FETCH_RC=0
-      git -C "$RIG_PATH" fetch origin main "$BRANCH" --quiet 2>/dev/null || _E11_FETCH_RC=$?
+      gate_fetch_origin "$RIG_PATH" "$BRANCH" || _E11_FETCH_RC=$?
       _E11_MAIN=""; _E11_TIP=""
       if [ "$_E11_FETCH_RC" -eq 0 ]; then
         _E11_MAIN=$(git -C "$RIG_PATH" rev-parse --verify --quiet "origin/main^{commit}" 2>/dev/null || echo "")
@@ -10114,9 +10170,13 @@ if [ -n "$RIG_PATH" ] && [ -n "$BEAD_ID" ] && [ -n "$BRANCH" ]; then
     _ABT_PYJS_STATE="none"                 # none | measured | unread | skipped-sh-cap (never a bare 0 for "could not look")
     _ABT_PYJS_DET=0; _ABT_PYJS_COPY=0; _ABT_PYJS_RAN=0; _ABT_PYJS_FAILED=0; _ABT_PYJS_REP=0; _ABT_PYJS_UNC=0; _ABT_PYJS_KILL=0   # ga-xz8lshy: KILL = pytest files a declared mutant told apart
 
-    git -C "$RIG_PATH" fetch origin main "$BRANCH" --quiet 2>/dev/null || true
-    _ABT_MAIN_SHA=$(git -C "$RIG_PATH" rev-parse "origin/main" 2>/dev/null || echo "")
-    _ABT_BRANCH_SHA=$(git -C "$RIG_PATH" rev-parse "origin/$BRANCH" 2>/dev/null || echo "")
+    # ga-ma34d8x: a fetch that failed (after the retry) must not leave the A/B base test measuring a cached origin/main (this
+    # used to be `|| true`): empty shas → no base → the "could not measure" arm below.   vazio → idem; falhou → idem
+    _ABT_MAIN_SHA=""; _ABT_BRANCH_SHA=""
+    if gate_fetch_origin "$RIG_PATH" "$BRANCH"; then
+      _ABT_MAIN_SHA=$(git -C "$RIG_PATH" rev-parse "origin/main" 2>/dev/null || echo "")
+      _ABT_BRANCH_SHA=$(git -C "$RIG_PATH" rev-parse "origin/$BRANCH" 2>/dev/null || echo "")
+    fi
     if [ -n "$_ABT_MAIN_SHA" ] && [ -n "$_ABT_BRANCH_SHA" ]; then
       _ABT_BASE=$(git -C "$RIG_PATH" merge-base "$_ABT_BRANCH_SHA" "$_ABT_MAIN_SHA" 2>/dev/null || echo "")
     fi
@@ -10420,6 +10480,7 @@ fi
 # keep the sentinels in place, and keep the block self-contained (it may use
 # only log/err/set_gate_status/bd and the variables the selftest provides).
 # SELFTEST-EXTRACT bash32-check: BEGIN
+type gate_fetch_origin >/dev/null 2>&1 || gate_fetch_origin() { git -C "$1" fetch origin main "$2" --quiet 2>/dev/null || { sleep 1; git -C "$1" fetch origin main "$2" --quiet 2>/dev/null; }; }   # ga-ma34d8x: stand-in for a block run WITHOUT the guard (selftests); in the guard the lib function (per-rig lock + one retry) is the one that runs
 _B32_VERDICT="nao-consegui-medir"   # pessimistic default; only upgraded below
                                      # once merge-base actually resolves —
                                      # mirrors _ABT_VERDICT's own convention
@@ -10450,7 +10511,7 @@ if [ -n "$RIG_PATH" ] && [ -n "$BEAD_ID" ] && [ -n "$BRANCH" ]; then
   # A failed fetch leaves origin/main and origin/$BRANCH at whatever an earlier
   # sweep saw — measuring THAT would report on a commit that is not the one
   # being submitted. Treat it as "could not measure", not as a clean bill.
-  if ! git -C "$RIG_PATH" fetch origin main "$BRANCH" --quiet 2>/dev/null; then
+  if ! gate_fetch_origin "$RIG_PATH" "$BRANCH"; then
     _B32_UNMEASURED=1
   fi
   _B32_MAIN_SHA=$(git -C "$RIG_PATH" rev-parse "origin/main" 2>/dev/null || echo "")
@@ -10596,6 +10657,7 @@ esac
 # The block between the SELFTEST-EXTRACT sentinels is run VERBATIM by gate-guard-skillmention-check.selftest.sh,
 # which stubs only log/err/set_gate_status/bd: keep the sentinels, and keep the block self-contained.
 # SELFTEST-EXTRACT skillmention-check: BEGIN
+type gate_fetch_origin >/dev/null 2>&1 || gate_fetch_origin() { git -C "$1" fetch origin main "$2" --quiet 2>/dev/null || { sleep 1; git -C "$1" fetch origin main "$2" --quiet 2>/dev/null; }; }   # ga-ma34d8x: stand-in for a block run WITHOUT the guard (selftests); in the guard the lib function (per-rig lock + one retry) is the one that runs
 _PSC_VERDICT="nao-consegui-medir"   # pessimistic default: only a verdict the checker printed replaces it
 _PSC_REASON="entrada-nao-resolvida"
 _PSC_DETAIL=""
@@ -10609,7 +10671,7 @@ elif [ -n "$RIG_PATH" ] && [ -n "$BEAD_ID" ] && [ -n "$BRANCH" ]; then
   _PSC_REASON="fetch-falhou"
   # A failed fetch leaves origin/main and origin/$BRANCH at whatever an earlier sweep saw, and measuring THAT would
   # report on a commit that is not the one being submitted: it is "could not measure", never a clean bill.
-  if git -C "$RIG_PATH" fetch origin main "$BRANCH" --quiet 2>/dev/null; then
+  if gate_fetch_origin "$RIG_PATH" "$BRANCH"; then
     # vazio → sha não resolvido: cai em base-nao-resolvida (nao-consegui-medir), nunca em "sem prompt alterado"; falhou → idem
     _PSC_MAIN_SHA=$(git -C "$RIG_PATH" rev-parse "origin/main" 2>/dev/null || echo "")
     _PSC_BRANCH_SHA=$(git -C "$RIG_PATH" rev-parse "origin/$BRANCH" 2>/dev/null || echo "")
@@ -10684,6 +10746,7 @@ fi
 # and ONE record per step written AFTER the measurement. The block between the SELFTEST-EXTRACT sentinels is run VERBATIM by
 # gate-guard-hardchecks.selftest.sh, which stubs only log/err/set_gate_status/bd: keep the sentinels, keep the block self-contained.
 # SELFTEST-EXTRACT hardchecks: BEGIN
+type gate_fetch_origin >/dev/null 2>&1 || gate_fetch_origin() { git -C "$1" fetch origin main "$2" --quiet 2>/dev/null || { sleep 1; git -C "$1" fetch origin main "$2" --quiet 2>/dev/null; }; }   # ga-ma34d8x: stand-in for a block run WITHOUT the guard (selftests); in the guard the lib function (per-rig lock + one retry) is the one that runs
 _HC_SCRIPT="${GATE_HC_SCRIPT:-$GC_CITY/packs/town-deltas/assets/gate-hard-checks.sh}"
 _HC_MODE="enforce"
 if [ "${GATE_HARDCHECKS:-}" = "off" ] || [ -f "$GC_CITY/.gc/gate-hardchecks.off" ]; then
@@ -10696,7 +10759,7 @@ if [ "$_HC_MODE" != "off" ] && [ -n "$RIG_PATH" ] && [ -n "$BEAD_ID" ] && [ -n "
   _HC_WHY="fetch-falhou"
   # A failed fetch leaves origin/main and origin/$BRANCH at whatever an earlier sweep saw, and measuring THAT would report on
   # a commit that is not the one being submitted: it is "could not measure", never a clean bill.
-  if git -C "$RIG_PATH" fetch origin main "$BRANCH" --quiet 2>/dev/null; then
+  if gate_fetch_origin "$RIG_PATH" "$BRANCH"; then
     # vazio → sha não resolvido: cai em base-nao-resolvida (nao-consegui-medir), nunca em "nada a medir"; falhou → idem
     _HC_MAIN=$(git -C "$RIG_PATH" rev-parse "origin/main" 2>/dev/null || echo "")
     _HC_TIP=$(git -C "$RIG_PATH" rev-parse "origin/$BRANCH" 2>/dev/null || echo "")
@@ -11013,9 +11076,16 @@ GATE_SWEEP_DIR=""
 gate_sweep_on_signal() {
   local _p
   for _p in $GATE_SWEEP_PIDS; do kill "$_p" 2>/dev/null || true; done
-  [ -z "$GATE_SWEEP_DIR" ] || { rm -f "${GATE_SWEEP_DIR:?}"/handoff.* 2>/dev/null; rmdir "$GATE_SWEEP_DIR" 2>/dev/null || true; }
+  gate_sweep_cleanup
   warn "Sweep: interrupted by a signal — children stopped, sweep ended (ga-78zeb8u)."
   exit 143
+}
+
+# ga-ma34d8x (E3): the scratch dir of the hand-off files is also removed when the driver itself dies (a `set -e` on a jq
+# that failed, an `exit` in a helper) — until now only the signal handler and the normal end removed it, so such a death
+# left a gate-guard-sweep.XXXXXX dir behind per sweep. vazio → nada a limpar (single-marker path); falhou → o dir fica (só lixo, nunca estado)
+gate_sweep_cleanup() {
+  [ -z "$GATE_SWEEP_DIR" ] || { rm -f "${GATE_SWEEP_DIR:?}"/handoff.* 2>/dev/null; rmdir "$GATE_SWEEP_DIR" 2>/dev/null || true; }
 }
 
 gate_run_sweep() {
@@ -11038,6 +11108,7 @@ gate_run_sweep() {
     return $?
   fi
   GATE_SWEEP_DIR="$_sweepdir"
+  trap 'gate_sweep_cleanup' EXIT
   _t0=$(date +%s)
   log "Sweep: up to $_max marker(s), $_par at a time, budget ${_budget}s (ga-78zeb8u)."
   trap 'gate_sweep_on_signal' TERM INT

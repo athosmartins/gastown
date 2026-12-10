@@ -11,8 +11,12 @@
 #   5 a ready-marker list that cannot be read mid-sweep stops the sweep and is NOT reported as "queue empty"
 #   6 a marker another guard claimed first (list is stale) is skipped, never closed, and never attempted twice
 #   7 TERM during a sweep ends it, children stopped, no scratch left
+#   6a (ga-ma34d8x, E2) a marker with a REAL branch gets past the hand-off and its slow phase overlaps the next marker's;
+#      a child that dies before the hand-off still releases the driver without the "did not finish" warning
 #   8 MUTANTS — each reverts one rule in a copy of the guard; the matching scenario must then FAIL:
-#        1-per-sweep (the original bug) / no attempted-set (the same marker handed out twice)
+#        1-per-sweep (the original bug) / no attempted-set (the same marker handed out twice) / (ga-ma34d8x) no hand-off
+#        write / no child EXIT trap — these two survived (49/49) while every ready marker was branch=main, because a main
+#        marker is closed at Step 4, BEFORE the hand-off, so neither line ever mattered
 # Whole-guard scenarios run the REAL guard (a copy whose GC_CITY points at a scratch city) against a stateful fake `bd`;
 # the ready markers are branch=main ones, which the guard's own gate-main-close path (Step 4) closes with exit 0.
 #
@@ -78,6 +82,8 @@ mkdir -p "$T/bin"
 #   FAKE_LIST_FAIL_ON="1 3"  the ready-marker query answers rc=1 on exactly those call numbers (1 = the start-of-sweep read,
 #                            then Step 1's read, each retried once; the driver's re-read after a wave comes after)
 #   FAKE_SHOW_SLEEP=<s>      every show sleeps s seconds (makes time pass for the budget scenario)
+#   FAKE_BEAD_SLEEP=<s>      only `show ga-b*` (the bead lookup of Step 5, AFTER the hand-off) sleeps s seconds: the slow
+#                            phase of a marker whose branch is real (ga-ma34d8x)
 cat > "$T/bin/bd" <<'BD'
 #!/usr/bin/env bash
 M="$FAKE_DIR/m"; CALLS="$FAKE_DIR/calls.txt"
@@ -107,7 +113,9 @@ case "$cmd" in
       *) echo '[]' ;;
     esac ;;
   show)
-    id="${args[1]}"; [ -f "$M/$id.labels" ] || { echo '[]'; exit 1; }
+    id="${args[1]}"
+    case "$id" in ga-b*) [ -n "${FAKE_BEAD_SLEEP:-}" ] && sleep "$FAKE_BEAD_SLEEP" ;; esac
+    [ -f "$M/$id.labels" ] || { echo '[]'; exit 1; }
     [ -n "${FAKE_SHOW_SLEEP:-}" ] && sleep "$FAKE_SHOW_SLEEP"
     if [ "$id" = "${FAKE_STALE:-}" ]; then marker_json "$id" as-stale | jq -s .; else marker_json "$id" | jq -s .; fi ;;
   label)
@@ -126,17 +134,20 @@ printf '#!/bin/sh\nexit 1\n' > "$T/bin/git"
 chmod +x "$T/bin/bd" "$T/bin/gc" "$T/bin/git"
 
 # run_scenario <name> <guard file> <n markers> [ENV=VAL ...] — fresh scratch city + n ready markers (m01 oldest), runs
-# one sweep, leaves $T/<name>/calls.txt and $T/<name>/out.txt. Sets SC_RC.
+# one sweep, leaves $T/<name>/calls.txt and $T/<name>/out.txt. Sets SC_RC. Markers are branch=main (closed at Step 4)
+# unless SC_BRANCH_PFX is set: then marker NN has the branch ${SC_BRANCH_PFX}NN (a real one: it goes past Step 4 and the
+# hand-off; ONE branch each, since markers of a single branch supersede each other at Step 4b).
 run_scenario() {
   local name="$1" guard="$2" n="$3"; shift 3
-  local d="$T/$name" i id
+  local d="$T/$name" i id br
   mkdir -p "$d/m" "$d/city/.gc/logs"
   : > "$d/calls.txt"
   i=1
   while [ "$i" -le "$n" ]; do
     id=$(printf 'ga-m%02d' "$i")
     printf 'type:quality-gate-marker\ngate-status:ready\n' > "$d/m/$id.labels"
-    printf 'branch: main\nbead_id: ga-b%02d\nrig: gascity\nauthor: someone\n' "$i" > "$d/m/$id.desc"
+    br=main; [ -z "${SC_BRANCH_PFX:-}" ] || br=$(printf '%s%02d' "$SC_BRANCH_PFX" "$i")
+    printf 'branch: %s\nbead_id: ga-b%02d\nrig: gascity\nauthor: someone\n' "$br" "$i" > "$d/m/$id.desc"
     printf '2026-12-09T0%d:%02d:00Z' "$((i / 10))" "$((i % 60))" > "$d/m/$id.created"
     i=$((i+1))
   done
@@ -223,6 +234,30 @@ SCL=$(closed_ids stale)
 if has " $SCL" " ga-m01 "; then bad "marker ga-m01 (claimed by someone else) was closed by this guard"; else ok "the already-claimed marker is not touched"; fi
 eq "the rest are taken, oldest first" "$SCL" "ga-m02 ga-m03 ga-m04 "
 eq "the stale marker is attempted exactly once (the list keeps showing it)" "$(attempts_of stale ga-m01)" "1"
+# ga-ma34d8x (E2): ga-m01 ended BEFORE the hand-off (it was not ours to claim): the child's EXIT trap writes the file, so the
+# driver does not call it a stuck claim phase. Without that trap the loop still ends (the child is gone) but warns.
+SLOUT=$(cat "$T/stale/out.txt")
+if has "$SLOUT" "did not finish its claim/validation phase"; then bad "a child that ended before the hand-off made the driver warn of a stuck claim phase (the EXIT trap did not release it)"; else ok "a child that ends before the hand-off releases the driver cleanly (no 'did not finish' warning)"; fi
+
+echo "6a. (ga-ma34d8x, E2) markers with a REAL branch get past the hand-off and their slow phases overlap"
+# Three markers, three branches. After Step 4b the journey writes the hand-off, then does the slow work (here: the bead
+# lookup, FAKE_BEAD_SLEEP). The driver must start marker 2 as soon as marker 1 has handed off, i.e. WHILE marker 1 is still
+# in its slow phase: the line "Sweep: marker ga-m02 starts" comes before the last line tagged [ga-m01].
+# line_of <scenario> <fixed text>: first line number of out.txt with that text; last_tagged <scenario> <id>: last line tagged [id]
+line_of()     { grep -nF -- "$2" "$T/$1/out.txt" | head -1 | cut -d: -f1; }
+last_tagged() { grep -nF -- "[$2] " "$T/$1/out.txt" | tail -1 | cut -d: -f1; }
+overlap_ok()  { # overlap_ok <scenario>: 0 iff ga-m02 and ga-m03 START before the marker before them has ended
+  local s2 e1 s3 e2
+  s2=$(line_of "$1" "Sweep: marker ga-m02 starts"); e1=$(last_tagged "$1" ga-m01)
+  s3=$(line_of "$1" "Sweep: marker ga-m03 starts"); e2=$(last_tagged "$1" ga-m02)
+  [ -n "$s2" ] && [ -n "$e1" ] && [ -n "$s3" ] && [ -n "$e2" ] && [ "$s2" -lt "$e1" ] && [ "$s3" -lt "$e2" ]
+}
+past_handoff() { grep -cF "gc bd cross-rig lookup empty" "$T/$1/out.txt" || true; }   # Step 5, the first thing after the hand-off
+SC_BRANCH_PFX=feat/e2- run_scenario real "$GUARD" 3 GATE_GUARD_PARALLEL=3 GATE_GUARD_SWEEP_BUDGET_SECONDS=600 FAKE_BEAD_SLEEP=3 GATE_GUARD_HANDOFF_WAIT_SECONDS=30
+eq "all 3 markers with a real branch went past the hand-off (Step 5 reached)" "$(past_handoff real)" "3"
+eq "none of them was closed at Step 4 (that is what a main marker does)" "$(closed_count real)" "0"
+if overlap_ok real; then ok "marker 2 and 3 start while the one before is still in its slow phase (the hand-off released the driver)"; else bad "the markers did not overlap: m02 starts L$(line_of real 'Sweep: marker ga-m02 starts') vs last [ga-m01] L$(last_tagged real ga-m01); m03 starts L$(line_of real 'Sweep: marker ga-m03 starts') vs last [ga-m02] L$(last_tagged real ga-m02)"; fi
+if has "$(cat "$T/real/out.txt")" "did not finish its claim/validation phase"; then bad "the driver warned of a stuck claim phase on healthy markers"; else ok "no stuck-claim-phase warning on healthy markers"; fi
 
 echo "7. TERM during a sweep ends it (does not go on to the next wave)"
 d="$T/sig"; mkdir -p "$d/m" "$d/city/.gc/logs" "$d/tmp"; : > "$d/calls.txt"
@@ -290,6 +325,24 @@ sed 's|elif \[ "${GATE_PREFETCH_COUNT:-0}" -gt 0 \]; then|elif [ "${GATE_PREFETC
 if cmp -s "$GUARD" "$T/mutant-emptyfallback.sh"; then bad "mutant 7f is identical to the guard (mutation did not apply)"; else
   run_scenario mut6 "$T/mutant-emptyfallback.sh" 0 GATE_GUARD_SWEEP_BUDGET_SECONDS=600 FAKE_LIST_FAIL_ON="2 3"
   if has "$(cat "$T/mut6/out.txt")" "No work. Exiting."; then ok "mutant 'fallback on empty' is caught: an unreadable queue was reported as 'No work'"; else bad "mutant 'fallback on empty' survived"; fi
+fi
+
+# 7g (ga-ma34d8x, E2): delete the hand-off write after Step 4b. The EXIT trap still writes the file, but only when the child
+# ENDS: the next marker then starts after the previous one's slow phase, and the sweep is serial again.
+HO_LINE='[ -z "${GATE_SWEEP_HANDOFF:-}" ] || : > "$GATE_SWEEP_HANDOFF" 2>/dev/null || true'
+if [ "$(grep -cxF -- "$HO_LINE" "$GUARD")" != "1" ]; then bad "mutant 7g: the hand-off line was not found exactly once in the guard (the mutation would not apply)"; fi
+awk -v l="$HO_LINE" '$0 == l { print "true"; next } { print }' "$GUARD" > "$T/mutant-no-handoff.sh"
+if cmp -s "$GUARD" "$T/mutant-no-handoff.sh"; then bad "mutant 7g is identical to the guard (mutation did not apply)"; else
+  SC_BRANCH_PFX=feat/e2- run_scenario mut7 "$T/mutant-no-handoff.sh" 3 GATE_GUARD_PARALLEL=3 GATE_GUARD_SWEEP_BUDGET_SECONDS=600 FAKE_BEAD_SLEEP=3 GATE_GUARD_HANDOFF_WAIT_SECONDS=30
+  if overlap_ok mut7; then bad "mutant 'no hand-off write' survived: the slow phases still overlap"; else ok "mutant 'no hand-off write' is caught: the next marker waited for the previous one to END (serial sweep)"; fi
+fi
+# 7h (ga-ma34d8x, E2): delete the child's EXIT trap. A child that ends before the hand-off no longer leaves the file behind.
+TR_LINE="        trap ': > \"\$GATE_SWEEP_HANDOFF\" 2>/dev/null || true' EXIT"
+if [ "$(grep -cxF -- "$TR_LINE" "$GUARD")" != "1" ]; then bad "mutant 7h: the child EXIT trap line was not found exactly once in the guard (the mutation would not apply)"; fi
+awk -v l="$TR_LINE" '$0 == l { print "        true"; next } { print }' "$GUARD" > "$T/mutant-no-exittrap.sh"
+if cmp -s "$GUARD" "$T/mutant-no-exittrap.sh"; then bad "mutant 7h is identical to the guard (mutation did not apply)"; else
+  run_scenario mut8 "$T/mutant-no-exittrap.sh" 4 GATE_GUARD_PARALLEL=1 GATE_GUARD_SWEEP_BUDGET_SECONDS=600 FAKE_STALE=ga-m01
+  if has "$(cat "$T/mut8/out.txt")" "did not finish its claim/validation phase"; then ok "mutant 'no child EXIT trap' is caught: a child that ended before the hand-off made the driver warn of a stuck claim phase"; else bad "mutant 'no child EXIT trap' survived: no warning for a child that ended before the hand-off"; fi
 fi
 
 echo "pass=$PASS fail=$FAIL"

@@ -45,7 +45,9 @@ RC_OK, RC_FOUND, RC_UNKNOWN = 0, 1, 2
 ARM_VALUES = ("enforce", "holdout")
 TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
 # the guard's own line (quality-gate-guard.sh, Step 5b-pre5): "[<local time>] [quality-gate-guard] HARDCHECK step=2e verdict=.. reason=.. bead=<id> .. checker=[..arm=<arm>]"
-GUARD_LINE = re.compile(r"^\[[^\]]*\] \[quality-gate-guard\] HARDCHECK step=2e verdict=(\S+) reason=(\S+) bead=(\S+) ")
+# A marker of a multi-marker sweep (ga-78zeb8u) runs with GATE_LOG_TAG=<marker id>, and log() then writes "[quality-gate-guard] [<marker id>] HARDCHECK ...":
+# the optional tag below. Without it every line of a parallel child was "no 2e line in the log" (ga-ma34d8x, E3).
+GUARD_LINE = re.compile(r"^\[[^\]]*\] \[quality-gate-guard\] (?:\[[^\]]*\] )?HARDCHECK step=2e verdict=(\S+) reason=(\S+) bead=(\S+) ")
 
 
 def env_int(name, default):
