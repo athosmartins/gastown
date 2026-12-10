@@ -42,7 +42,7 @@ git init -q -b main "$RT" >/dev/null 2>&1
 ( cd "$RT" && echo a > f && git add f \
     && GIT_AUTHOR_DATE="1796000000 +0000" GIT_COMMITTER_DATE="1796000000 +0000" git commit -q -m base \
     && echo b >> f && git add f \
-    && GIT_AUTHOR_DATE="1796000100 +0000" GIT_COMMITTER_DATE="1796000100 +0000" git commit -q -m "fix(ga-r1): merge" ) >/dev/null 2>&1
+    && GIT_AUTHOR_DATE="1796000100 +0000" GIT_COMMITTER_DATE="1796000100 +0000" git commit -q -m "fix(ga-p1,ga-p2,ga-p3,ga-p4,ga-p5): merge" ) >/dev/null 2>&1
 MERGE_SHA="$(git -C "$RT" rev-parse HEAD)"
 git init -q -b main "$W/store" >/dev/null 2>&1
 ( cd "$W/store" && echo x > f && git add f && git commit -q -m "fix(ga-r1): synthetic" ) >/dev/null 2>&1

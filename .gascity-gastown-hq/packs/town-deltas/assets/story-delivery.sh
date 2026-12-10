@@ -458,15 +458,23 @@ LOG="$LOG_DIR/story-delivery.log"
 #   "[daemon-refresh]" and is not one). No hold comment (or JSON that is not an array of comments)
 #   prints nothing; the caller reads that as "cannot tell", never as "nothing held".
 task_pending_restart_holds() {
+  # A hold comment is only recognised by the dispatcher's EXACT first line (quality-gate-dispatcher.sh,
+  # the ga-l7n3v comment): "Quality gate PASSED and branch <b> merged to <rig>/<branch> (sha=<40 hex>)
+  # [(pre_merge_main=<40 hex>)] — but NOT closing (ga-l7n3v): daemon verification <VERDICT> ...".
+  # Anchored to the start of the comment and to that one line, so the same words quoted further down
+  # (or in someone's note) never supply a sha, rig or verdict. The daemon list below still comes from
+  # the same comment: this is a guard against a malformed, stale or misattributed comment, not against
+  # a hostile bead writer (who could close the bead or drop the label directly anyway).
   printf '%s' "$1" | jq -c '
     (if type == "array" then . else [] end)[]
-    | (.text // "")
-    | select(contains("but NOT closing (ga-l7n3v): daemon verification "))
-    | . as $t
+    | (.text // "") as $t
+    | ($t | split("\n")[0]) as $h
+    | ((try ($h | capture("^Quality gate PASSED and branch (?<b>\\S+) merged to (?<r>[^/\\s]+)/\\S+ \\(sha=(?<s>[0-9a-f]{40})\\)(?: \\(pre_merge_main=[0-9a-f]{40}\\))? — but NOT closing \\(ga-l7n3v\\): daemon verification (?<v>[A-Z_]+)(?: |$)")) catch null)) as $m
+    | select($m != null)
     | {
-        sha:     ((try ($t | capture("\\(sha=(?<s>[0-9a-f]{40})\\)").s) catch "") // ""),
-        rig:     ((try ($t | capture("merged to (?<r>[^/\\s]+)/").r) catch "") // ""),
-        verdict: ((try ($t | capture("daemon verification (?<v>[A-Z_]+)").v) catch "") // ""),
+        sha:     $m.s,
+        rig:     $m.r,
+        verdict: $m.v,
         kv:      ([ $t | split("\n")[] | select(test("^[A-Z_]+=")) | capture("^(?<k>[A-Z_]+)=(?<v>.*)$") | {(.k): .v} ] | add // {})
       }' 2>/dev/null || true
 }
@@ -517,6 +525,20 @@ task_pending_restart_daemon_state() {
   return 0
 }
 
+# task_commit_scoped_to_bead <runtime_dir> <sha> <bead_id>
+#   rc 0 iff the commit's subject names the bead id as a whole token ("fix(wa-x1): ..." — not the
+#   sibling "wa-x1.4", not a longer id). The hold comment's sha is free text; tying it to a commit
+#   that is THIS bead's keeps a comment that cites some other (older) commit from setting the bar the
+#   daemons are measured against. Unreadable or empty → rc 1 (not scoped = hold).
+task_commit_scoped_to_bead() {
+  local rt="$1" sha="$2" bid="$3" subj esc
+  case "$bid" in ''|*[!A-Za-z0-9.-]*) return 1 ;; esac
+  subj="$(git -C "$rt" log -1 --format=%s "$sha" 2>/dev/null)" || return 1
+  [ -n "$subj" ] || return 1
+  esc="${bid//./\\.}"
+  printf '%s\n' "$subj" | grep -Eq "(^|[^A-Za-z0-9._-])${esc}([^A-Za-z0-9_.-]|\\.?$)"
+}
+
 # task_pending_restart_reconfirm <store> <bead_id> <refresh_helper>
 #   Re-reads the daemons named by EVERY daemon-hold comment on the bead and asks daemon-refresh.sh
 #   (probe mode, PROBE_LSTART_LABELS) how each one runs now. Prints ONE line: "release|<evidence>"
@@ -556,6 +578,10 @@ task_pending_restart_reconfirm() {
     # vazio/falhou → sem checkout de runtime do rig: hold
     rt="$(get_runbook_field "$rig" "runtime_dir" 2>/dev/null | head -1 || true)"
     if [ -z "$rt" ] || [ ! -d "$rt" ] || [ "$rt" = "${GC_CITY:-}" ]; then echo "hold|rig '$rig' has no usable runtime checkout (runtime_dir='$rt')"; return 0; fi
+    # vazio/falhou ao ler o commit → não é da bead: hold (o sha do comentário é texto livre)
+    if ! task_commit_scoped_to_bead "$rt" "$sha" "$bid"; then
+      echo "hold|hold #$n cites ${sha:0:9}, which is not a commit of $bid in the runtime checkout (its subject does not name the bead, or the commit is unknown there) — the comment's sha is not trusted on its own"; return 0
+    fi
     extra="$(get_runbook_field "$rig" "extra_runtime_roots" 2>/dev/null | tr '\n' ' ' || true)"
     extra="${extra%"${extra##*[![:space:]]}"}"   # rtrim: the probe reads it as a space-separated list
     # vazio → o helper não imprimiu a linha: hold; falhou (rc≠0 / timeout) → hold

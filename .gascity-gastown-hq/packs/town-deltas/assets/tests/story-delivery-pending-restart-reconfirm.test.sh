@@ -18,6 +18,11 @@
 #       dentro de uma linha de log "[daemon-refresh] ..." não conta como campo.
 #   H8  task_bead_label_state: present / absent / unknown (payload de OUTRA bead, vazio, lixo).
 #   H9  daemon_state: dois estados contraditórios para o mesmo rótulo → retida.
+#   H10 (achado de segurança, ga-kqdrpdz) o comentário só vale pela PRIMEIRA linha exata do despachante:
+#       as mesmas palavras citadas no meio de uma nota (ou depois de um prefixo) não fornecem sha/rig/veredito.
+#   H11 o sha citado tem de ser um commit DESTA bead no checkout (assunto escopado): um sha antigo de
+#       outra bead, ou sem escopo, não serve de régua → retida.
+#   H12 task_commit_scoped_to_bead casa o id como token inteiro (ga-x ≠ ga-x.4 ≠ ga-xy).
 
 set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,9 +44,9 @@ git init -q -b main "$RT" >/dev/null 2>&1
 ( cd "$RT" && echo a > f && git add f \
     && GIT_AUTHOR_DATE="1796000000 +0000" GIT_COMMITTER_DATE="1796000000 +0000" git commit -q -m base \
     && echo b >> f && git add f \
-    && GIT_AUTHOR_DATE="1796000100 +0000" GIT_COMMITTER_DATE="1796000100 +0000" git commit -q -m "merge one" \
+    && GIT_AUTHOR_DATE="1796000100 +0000" GIT_COMMITTER_DATE="1796000100 +0000" git commit -q -m "fix(ga-x): merge one" \
     && echo c >> f && git add f \
-    && GIT_AUTHOR_DATE="1796001000 +0000" GIT_COMMITTER_DATE="1796001000 +0000" git commit -q -m "merge two" ) >/dev/null 2>&1
+    && GIT_AUTHOR_DATE="1796001000 +0000" GIT_COMMITTER_DATE="1796001000 +0000" git commit -q -m "fix(ga-x): merge two" ) >/dev/null 2>&1
 SHA2="$(git -C "$RT" rev-parse HEAD)"; SHA1="$(git -C "$RT" rev-parse HEAD~1)"
 E_AFTER_BOTH=1796002000; E_AFTER_ONE=1796000500   # E_AFTER_ONE: runs merge one, not merge two
 
@@ -156,6 +161,44 @@ r="$(task_pending_restart_daemon_state "$RT" "$SHA2" com.t.a "com.t.a=$E_AFTER_B
 case "$r" in fresh\|*) ok "H9b the same state twice is not a conflict" ;; *) nok "H9b duplicate identical state rejected" "$r" ;; esac
 r="$(task_pending_restart_daemon_state "$RT" "$SHA2" com.t.a "com.t.ab=$E_AFTER_BOTH")"
 case "$r" in hold\|*) ok "H9c a label that merely STARTS like another is not matched (com.t.a vs com.t.ab)" ;; *) nok "H9c prefix label matched" "$r" ;; esac
+
+
+# ── H10: só a primeira linha exata do despachante vale ──────────────────────────────────
+good="$(hold "$SHA2" whatsapp_automation NEEDS_GUARDED_RESTART com.t.a com.t.a '' '')"
+BD_STORE_OUT="$(comments_json "FYI, copiado do gate: $(printf '%s' "$good" | head -1)"$'\n'"$(printf '%s\n' "$good" | tail -n +2)")"
+r="$(reconfirm "com.t.a=$E_AFTER_BOTH")"
+case "$r" in hold\|*) ok "H10 the header quoted after a prefix is not a hold comment → hold" ;; *) nok "H10 prefixed header accepted" "$r" ;; esac
+BD_STORE_OUT="$(comments_json "nota qualquer"$'\n'"$good")"
+r="$(reconfirm "com.t.a=$E_AFTER_BOTH")"
+case "$r" in hold\|*) ok "H10b the header on a later line is not a hold comment → hold" ;; *) nok "H10b later-line header accepted" "$r" ;; esac
+BD_STORE_OUT="$(comments_json "$(printf '%s' "$good" | sed 's/daemon verification NEEDS_GUARDED_RESTART/daemon verification needs_guarded_restart/')")"
+r="$(reconfirm "com.t.a=$E_AFTER_BOTH")"
+case "$r" in hold\|*) ok "H10c a header the dispatcher would never write (verdict case) → hold" ;; *) nok "H10c malformed header accepted" "$r" ;; esac
+
+# ── H11: o sha tem de ser desta bead ────────────────────────────────────────────────────
+( cd "$RT" && echo d >> f && git add f \
+    && GIT_AUTHOR_DATE="1795000000 +0000" GIT_COMMITTER_DATE="1795000000 +0000" git commit -q -m "fix(ga-OTHER): somebody else's change" ) >/dev/null 2>&1
+SHAO="$(git -C "$RT" rev-parse HEAD)"
+BD_STORE_OUT="$(comments_json "$(hold "$SHAO" whatsapp_automation NEEDS_GUARDED_RESTART com.t.a com.t.a '' '')")"
+r="$(reconfirm "com.t.a=$E_AFTER_BOTH")"
+case "$r" in hold\|*not\ a\ commit\ of*) ok "H11 a sha whose commit belongs to another bead → hold" ;; *) nok "H11 foreign sha accepted" "$r" ;; esac
+BD_STORE_OUT="$(comments_json "$(hold "$(git -C "$RT" rev-parse HEAD~3)" whatsapp_automation NEEDS_GUARDED_RESTART com.t.a com.t.a '' '')")"
+r="$(reconfirm "com.t.a=$E_AFTER_BOTH")"
+case "$r" in hold\|*) ok "H11b a sha whose commit subject names no bead (the base commit) → hold" ;; *) nok "H11b unscoped sha accepted" "$r" ;; esac
+BD_STORE_OUT="$(comments_json "$(hold "$(printf '%040d' 7)" whatsapp_automation NEEDS_GUARDED_RESTART com.t.a com.t.a '' '')")"
+r="$(reconfirm "com.t.a=$E_AFTER_BOTH")"
+case "$r" in hold\|*) ok "H11c a sha the checkout does not have → hold" ;; *) nok "H11c unknown sha accepted" "$r" ;; esac
+
+# ── H12: o id entra como token inteiro ──────────────────────────────────────────────────
+mkcommit() { ( cd "$RT" && echo "$RANDOM" >> f && git add f && git commit -q -m "$1" ) >/dev/null 2>&1; git -C "$RT" rev-parse HEAD; }
+c1="$(mkcommit 'fix(ga-x): exact')";            task_commit_scoped_to_bead "$RT" "$c1" ga-x   && ok "H12 'fix(ga-x)' names ga-x" || nok "H12 exact scope not matched"
+c2="$(mkcommit 'fix(ga-x.4): a sibling slice')"; task_commit_scoped_to_bead "$RT" "$c2" ga-x   && nok "H12 ga-x.4 matched ga-x" || ok "H12 'ga-x.4' does NOT name ga-x"
+                                                 task_commit_scoped_to_bead "$RT" "$c2" ga-x.4 && ok "H12 ...but names ga-x.4" || nok "H12 ga-x.4 not matched"
+c3="$(mkcommit 'fix(ga-xy): longer id')";        task_commit_scoped_to_bead "$RT" "$c3" ga-x   && nok "H12 ga-xy matched ga-x" || ok "H12 'ga-xy' does NOT name ga-x"
+c4="$(mkcommit 'fix(ga-a,ga-x,ga-b): several')"; task_commit_scoped_to_bead "$RT" "$c4" ga-x   && ok "H12 a comma list names each id" || nok "H12 comma list not matched"
+c5="$(mkcommit 'chore: bump ga-x.')";            task_commit_scoped_to_bead "$RT" "$c5" ga-x   && ok "H12 an id ending the sentence matches" || nok "H12 trailing-dot id not matched"
+task_commit_scoped_to_bead "$RT" "$c1" 'ga-x;rm' && nok "H12 odd id accepted" || ok "H12 an id with odd characters never matches"
+task_commit_scoped_to_bead "$RT" "$(printf '%040d' 9)" ga-x && nok "H12 unknown commit matched" || ok "H12 an unknown commit never matches"
 
 rm -rf "$T"
 echo ""
