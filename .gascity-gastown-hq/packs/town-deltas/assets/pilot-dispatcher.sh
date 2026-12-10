@@ -3085,7 +3085,12 @@ _dolt_probe() {
   # still reads empty and keeps that fail-safe.
   local _ht="${PILOT_DOLT_HEALTH_TIMEOUT_SECS:-45}"
   case "$_ht" in ''|*[!0-9]*|0) _ht=45 ;; esac
-  _h=$(GC_CITY="$GC_CITY" gc_json_or_unknown timeout "$_ht" gc dolt health --json) || true
+  # ga-2pqvaep: o teste compartilhado (um por minuto para a cidade, nunca bloqueia) quando existe; senão o de sempre
+  if [ -x "$GC_CITY/scripts/dolt-health-cached.sh" ]; then
+    _h=$(GC_CITY="$GC_CITY" gc_json_or_unknown "$GC_CITY/scripts/dolt-health-cached.sh") || true
+  else
+    _h=$(GC_CITY="$GC_CITY" gc_json_or_unknown timeout "$_ht" gc dolt health --json) || true
+  fi
   # ga-epf9hn: latency and pid are only believed from a payload with server.reachable == true.
   # `gc dolt health --json` ALWAYS exits 0 and starts latency_ms at 0 / reachable at false,
   # overwriting them only after its bounded SELECT 1 answers — so a down Dolt, or one whose TCP is

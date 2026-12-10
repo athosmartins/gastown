@@ -17043,7 +17043,10 @@ if [ "${GATE_HEADROOM_ENABLED:-1}" = "1" ]; then
     # shape, so the FAIL-OPEN "no-signal" branch documented above is
     # unchanged; only a failure can no longer be mistaken for a successful
     # read that merely omitted these fields.
-    HR_H=$(GC_CITY="$GC_CITY" gc_json_or_unknown timeout 15 gc dolt health --json) || true
+    # ga-2pqvaep: o teste compartilhado (um por minuto para a cidade, nunca bloqueia) quando existe; senão o de sempre
+    HR_H_CMD=(timeout 15 gc dolt health --json)
+    [ ! -x "$GC_CITY/scripts/dolt-health-cached.sh" ] || HR_H_CMD=("$GC_CITY/scripts/dolt-health-cached.sh")
+    HR_H=$(GC_CITY="$GC_CITY" gc_json_or_unknown "${HR_H_CMD[@]}") || true
     # ga-epf9hn: latency is only believed from a payload with server.reachable == true. `gc dolt
     # health --json` starts latency_ms at 0 and overwrites it only after its SELECT 1 answers, so a
     # down/wedged Dolt prints 0 — which would log as lat=0ms, reach pool_ceiling_dolt_class as "ok"

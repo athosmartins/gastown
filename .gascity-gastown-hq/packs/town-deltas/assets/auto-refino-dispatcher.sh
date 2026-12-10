@@ -914,7 +914,12 @@ _ar_dolt_hot() {
     # ga-07509: on FAILURE _h stays "" — identical to the pre-fix empty shape,
     # so the existing fail-OPEN ("blind -> 0/not-hot") below is unchanged;
     # only a failure can no longer be mistaken for a successful-but-blank read.
-    _h=$(GC_CITY="$GC_CITY" gc_json_or_unknown timeout 15 gc dolt health --json) || true
+    # ga-2pqvaep: o teste compartilhado (um por minuto para a cidade, nunca bloqueia) quando existe; senão o de sempre
+    if [ -x "$GC_CITY/scripts/dolt-health-cached.sh" ]; then
+      _h=$(GC_CITY="$GC_CITY" gc_json_or_unknown "$GC_CITY/scripts/dolt-health-cached.sh") || true
+    else
+      _h=$(GC_CITY="$GC_CITY" gc_json_or_unknown timeout 15 gc dolt health --json) || true
+    fi
     _lat=$(printf '%s' "$_h" | jq -r '.server.latency_ms // empty' 2>/dev/null || echo "")
     _pid=$(printf '%s' "$_h" | jq -r '.server.pid // empty' 2>/dev/null || echo "")
   fi

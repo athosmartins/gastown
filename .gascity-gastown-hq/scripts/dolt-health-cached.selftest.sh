@@ -1,0 +1,74 @@
+#!/bin/bash
+# dolt-health-cached.selftest.sh — ga-2pqvaep: um teste de saúde do Dolt compartilhado, que nunca bloqueia quem lê.
+#
+# Contents
+#   O que prova · Como · Mutantes
+#
+# O QUE PROVA: sem resultado → sai 1 sem imprimir e dispara UMA atualização · resultado fresco → devolve e não testa de novo ·
+#   velho mas utilizável → devolve o antigo e atualiza em segundo plano · velho demais → 1 · teste que falha ou devolve lixo →
+#   o arquivo NÃO é trocado · 5 leitores ao mesmo tempo com o resultado velho → 1 teste só · nunca espera o teste (gc lento 3 s).
+# COMO: `gc` falso que conta chamadas, dorme e responde conforme variáveis.
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"; EXE="${EXE:-$HERE/dolt-health-cached.sh}"
+T=$(mktemp -d "${TMPDIR:-/tmp}/dhc.XXXXXX"); trap 'rm -rf "$T"' EXIT
+cat > "$T/gc" <<'EOF'
+#!/bin/bash
+echo x >> "$FAKE_CALLS"
+sleep "${FAKE_SLEEP:-0}"
+case "${FAKE_MODE:-ok}" in ok) echo '{"server":{"reachable":true},"latency_ms":42}' ;; junk) echo 'nao e json' ;; fail) exit 3 ;; esac
+EOF
+chmod +x "$T/gc"
+pass=0; fail=0
+chk() { if [ "$1" = 0 ]; then pass=$((pass+1)); [ -n "${QUIET:-}" ] || echo "ok   $2"; else fail=$((fail+1)); [ -n "${QUIET:-}" ] || echo "FAIL $2"; fi; }
+suite() {
+  local X="$1" f0=$fail D C
+  run() { DOLT_HEALTH_CACHE_DIR="$D" DOLT_HEALTH_CACHE_GC="$T/gc" FAKE_CALLS="$C" GC_CITY="$T" "$@"; }
+  waitc() { for _ in $(seq 1 50); do [ ! -d "$D/refresh.lock.d" ] && break; sleep 0.1; done; }
+  calls() { [ -f "$C" ] && wc -l < "$C" | tr -d ' ' || echo 0; }
+  age() { touch -t "$(date -r $(( $(date +%s) - $1 )) +%Y%m%d%H%M.%S)" "$D/health.json"; }
+  # 1. sem resultado
+  D="$T/d1"; C="$T/c1"; out=$(run bash "$X"); rc=$?; waitc
+  chk $([ $rc = 1 ] && [ -z "$out" ]; echo $?) "sem resultado → 1 e nada impresso"
+  chk $([ "$(calls)" = 1 ] && jq -e '.latency_ms==42' "$D/health.json" >/dev/null 2>&1; echo $?) "sem resultado → UMA atualização grava o resultado"
+  # 2. fresco
+  out=$(run bash "$X"); rc=$?; waitc
+  chk $([ $rc = 0 ] && [ "$(printf '%s' "$out" | jq -r .latency_ms)" = 42 ] && [ "$(calls)" = 1 ]; echo $?) "fresco → devolve e não testa de novo"
+  # 3. velho utilizável + nunca espera
+  age 200; s=$(date +%s); out=$(FAKE_SLEEP=3 run bash "$X"); rc=$?; e=$(date +%s)
+  chk $([ $rc = 0 ] && [ -n "$out" ] && [ $((e - s)) -le 1 ]; echo $?) "velho (200 s) → devolve o antigo na hora, sem esperar o teste de 3 s"
+  waitc; sleep 3.5; chk $([ "$(calls)" = 2 ]; echo $?) "velho → atualizou em segundo plano"
+  # 4. velho demais
+  age 700; out=$(FAKE_SLEEP=2 run bash "$X"); rc=$?
+  chk $([ $rc = 1 ] && [ -z "$out" ]; echo $?) "velho demais (700 s) → 1, não devolve dado vencido"
+  sleep 2.5; waitc
+  # 5. teste que falha / lixo não troca o arquivo
+  D="$T/d5"; C="$T/c5"; mkdir -p "$D"; echo '{"keep":1}' > "$D/health.json"; age 200
+  FAKE_MODE=fail run bash "$X" >/dev/null; sleep 0.5; waitc
+  chk $(jq -e '.keep==1' "$D/health.json" >/dev/null 2>&1; echo $?) "teste que falha → arquivo antigo intacto"
+  age 200; FAKE_MODE=junk run bash "$X" >/dev/null; sleep 0.5; waitc
+  chk $(jq -e '.keep==1' "$D/health.json" >/dev/null 2>&1; echo $?) "teste que devolve lixo → arquivo antigo intacto"
+  # 6. 5 leitores concorrentes → 1 teste
+  D="$T/d6"; C="$T/c6"; mkdir -p "$D"; echo '{"old":1}' > "$D/health.json"; age 200
+  for i in 1 2 3 4 5; do FAKE_SLEEP=1 run bash "$X" >/dev/null & done; wait; sleep 1.5; waitc
+  chk $([ "$(calls)" = 1 ]; echo $?) "5 leitores com resultado velho → 1 teste só"
+  echo $((fail - f0))
+}
+echo "== ga-2pqvaep: teste de saúde do Dolt compartilhado =="
+suite "$EXE" > "$T/main.out"; grep -vE '^[0-9]+$' "$T/main.out"
+pass=$((pass + $(grep -c '^ok ' "$T/main.out"))); fail=$((fail + $(grep -c '^FAIL ' "$T/main.out")))
+echo "== mutantes =="
+mut() {
+  local M="$T/mut.sh"
+  python3 -I - "$EXE" "$M" "$2" "$3" <<'EOF' || { echo "FAIL mutante $1: trecho ausente"; fail=$((fail+1)); return; }
+import sys
+s=open(sys.argv[1]).read(); a,b=sys.argv[3],sys.argv[4]; assert s.count(a)==1; open(sys.argv[2],"w").write(s.replace(a,b))
+EOF
+  local n; n=$(QUIET=1 suite "$M" | tail -1)
+  if [ "${n:-0}" -gt 0 ]; then pass=$((pass+1)); echo "ok   mutante $1 morto"; else fail=$((fail+1)); echo "FAIL mutante $1 SOBREVIVEU"; fi
+}
+mut sem-trava 'if ! mkdir "$LOCK" 2>/dev/null; then' 'if false; then'
+mut lixo-vira-resultado "&& jq -e 'type == \"object\"' \"\$tmp\" >/dev/null 2>&1; then" "; then"
+mut vencido-vale '[ "$age" -lt "$MAX" ]' '[ "$age" -ge 0 ]'
+mut espera-o-teste ') </dev/null >/dev/null 2>&1 &' ') </dev/null >/dev/null 2>&1; :'
+echo "dolt-health-cached selftest: PASS=$pass FAIL=$fail"
+[ "$fail" = 0 ]

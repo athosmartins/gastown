@@ -99,7 +99,7 @@ eq "(p9) a failing command stays unreadable (unchanged)"                        
 
 # ── Gate headroom: the REAL inline HR_H/HR_LAT/HR_PID read ────────────────────
 GATE_JSC="$(extract "$GATE" gc_json_or_unknown)"
-GATE_HR="$(sed -n '/^    HR_H=\$(GC_CITY=/,/^    HR_PID=/p' "$GATE")"
+GATE_HR="$(sed -n '/^    HR_H_CMD=(/,/^    HR_PID=/p' "$GATE")"   # ga-2pqvaep: o bloco começa na escolha do comando (compartilhado x de sempre)
 if [ -z "$GATE_JSC" ] || [ -z "$GATE_HR" ]; then
   echo "FATAL: could not extract gc_json_or_unknown / the HR_H..HR_PID read from $GATE"; exit 1
 fi
