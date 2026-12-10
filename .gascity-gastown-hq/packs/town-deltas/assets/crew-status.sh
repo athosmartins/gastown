@@ -68,7 +68,8 @@ fetch_mail()  {
   # gc sai 1 também em ERRO (mensagem no stderr, stdout vazio — gate ga-3lykciu): só é caixa vazia com stdout E stderr vazios
   _fe=$(mktemp "$CACHE/mail-err.XXXXXX" 2>/dev/null) || return 1
   _fm=$(to 60 gc mail check "$1" 2>"$_fe"); _rc=$?
-  _fes=$(tr -d '[:space:]' < "$_fe" 2>/dev/null); rm -f "$_fe"
+  # as linhas 'warning: …' que o gc imprime em TODA chamada (packs editados no disco) não são erro (gate ga-iklv818 tentativa 3)
+  _fes=$(grep -v '^warning:' "$_fe" 2>/dev/null | tr -d '[:space:]'); rm -f "$_fe"
   if [ "$_rc" = 1 ] && [ -z "$(printf '%s' "$_fm" | tr -d '[:space:]')" ] && [ -z "$_fes" ]; then echo 0; return 0; fi
   [ "$_rc" = 0 ] || return 1
   _fm=$(printf '%s\n' "$_fm" | awk 'NR==1{print $1; exit}')

@@ -13,7 +13,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/crewst.XXXXXX"); AG="selftest$$x"; C="$T/cache"; 
 trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin"
 # gc falso com a semântica REAL (gc mail check --help: sai 0 com "<N> unread…" se há correio, 1 com saída vazia se a caixa está vazia)
-printf '#!/bin/sh\necho x >> "%s/calls"\nsleep "${FAKE_SLEEP:-0}"\n[ "${FAKE_FAIL:-}" = 1 ] && exit 3\n[ "${FAKE_ERR:-}" = 1 ] && { echo "not a city directory" >&2; exit 1; }\n[ "${FAKE_EMPTY:-}" = 1 ] && exit 1\necho "7 unread message(s)"\n' "$T" > "$T/bin/gc"
+printf '#!/bin/sh\necho x >> "%s/calls"\nsleep "${FAKE_SLEEP:-0}"\n[ "${FAKE_FAIL:-}" = 1 ] && exit 3\n[ "${FAKE_WARN:-}" = 1 ] && echo "warning: builtin pack \"dolt\" on disk differs" >&2\n[ "${FAKE_ERR:-}" = 1 ] && { echo "not a city directory" >&2; exit 1; }\n[ "${FAKE_EMPTY:-}" = 1 ] && exit 1\necho "7 unread message(s)"\n' "$T" > "$T/bin/gc"
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/bd"; printf '#!/bin/sh\nexit 0\n' > "$T/bin/tmux"; chmod +x "$T/bin/"*
 pass=0; fail=0; chk() { if [ "$1" = 0 ]; then pass=$((pass+1)); echo "ok   $2"; else fail=$((fail+1)); echo "FAIL $2"; fi; }
 tick() { PATH="$T/bin:$PATH" sh "$EXE" sess "x.$AG" "$T" >/dev/null 2>&1; }
@@ -47,4 +47,11 @@ chmod +x "$T/bin/bd"
 o=$(ft ok); r=$?; chk $([ $r = 0 ] && [ "$o" = "GOOD TITLE" ]; echo $?) "fetch_title com bd ok → devolve o título"
 o=$(ft fail); r=$?; chk $([ $r != 0 ] && [ -z "$o" ]; echo $?) "fetch_title com bd que falha → rc≠0 (o cache não é trocado)"
 o=$(ft notitle); r=$?; chk $([ $r != 0 ] && [ -z "$o" ]; echo $?) "fetch_title sem título → rc≠0 (o cache não é trocado)"
+# o gc REAL imprime "warning: builtin pack …" no stderr em toda chamada: caixa vazia com esse aviso continua sendo 0 e o TTL vale
+echo 7 > "$C/mail-$AG"; touch -t "$(date -r $(( $(date +%s) - 400 )) +%Y%m%d%H%M.%S)" "$C/mail-$AG"; n0=$(calls); FAKE_WARN=1 FAKE_EMPTY=1 tick; sleep 1; waitlock
+chk $([ "$(cat $C/mail-$AG)" = 0 ]; echo $?) "caixa vazia com 'warning:' no stderr (o gc real) → cache 0"
+FAKE_WARN=1 FAKE_EMPTY=1 tick; waitlock; FAKE_WARN=1 FAKE_EMPTY=1 tick; waitlock
+chk $([ "$(calls)" = $((n0 + 1)) ]; echo $?) "caixa vazia com 'warning:' → o TTL vale (sem nova consulta)"
+touch -t "$(date -r $(( $(date +%s) - 400 )) +%Y%m%d%H%M.%S)" "$C/mail-$AG"; FAKE_WARN=1 tick; sleep 1; waitlock
+chk $([ "$(cat $C/mail-$AG)" = 7 ]; echo $?) "correio com 'warning:' no stderr (rc 0) → lê 7"
 echo "crew-status selftest: PASS=$pass FAIL=$fail"; [ "$fail" = 0 ]
