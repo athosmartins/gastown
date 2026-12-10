@@ -6617,6 +6617,8 @@ gate_fetch_lock_age() {
 # ga-91qjup8 (gate RARO on ga-ma34d8x): the owner is the process that RUNS this function, so its own pid goes in <lock>/pid. In a ( ... ) &
 # child of the sweep $$ is the DRIVER's pid (alive), so a child killed mid-fetch left a lock nobody retook; $BASHPID needs bash 4, but the PPID
 # of a one-shot sh is the shell running that line, on 3.2 too. A lock with no usable pid (its owner died between the mkdir and the write) is retaken once it is 5 s old.
+# ga-8tiqaqg (gate RARO on ga-91qjup8): that retake also caught a LIVE owner that could not write its pid (disk full, quota, lock dir not writable), and the end of its fetch
+# then removed the lock the retaker had taken. An owner whose pid did not land (neither the sh's PPID nor $$) releases the lock at once, fetches without it and logs FETCH-LOCK-NOPID (when a log() exists, as for FETCH-RETRY).
 # rc 0 = a fetch ended successfully (origin/main and origin/<branch> are as of now); rc 1 = it did not, after the retry:
 # the caller says "could not measure", never reads a ref that may be stale.
 # vazio → rig_path ou branch vazio: rc 1, nada foi buscado (o chamador já trata rc≠0 como "não medido"); falhou → rc 1, idem
@@ -6641,6 +6643,14 @@ gate_fetch_origin() {
           # the owner is THIS process, and inside a ( ... ) child $$ is the driver's pid, not this one's; vazio → o sh não imprimiu um número: grava o $$ (o dono vira o driver, vivo: no pior caso o irmão espera o teto); falhou/ilegível → idem
           sh -c 'echo $PPID' > "$_lock/pid" 2>/dev/null || true
           case "$(cat "$_lock/pid" 2>/dev/null)" in (''|*[!0-9]*) echo "$$" > "$_lock/pid" 2>/dev/null || true ;; esac
+          # ga-8tiqaqg: an owner that could not record ANY pid (disk full, quota, lock dir not writable) is alive but looks dead: a sibling retakes a lock with no pid after 5 s while this fetch still runs, and the release at the end of this fetch would then remove the SIBLING's lock
+          # vazio → nem o pid do sh nem o $$ ficaram gravados: solta a trava e busca sem ela, dizendo no log quando há log(); falhou/ilegível → idem (_held fica 0: nunca se trata como dono de uma trava sem dono gravado)
+          case "$(cat "$_lock/pid" 2>/dev/null)" in
+            (''|*[!0-9]*)
+              rm -f "$_lock/pid" 2>/dev/null || true; rmdir "$_lock" 2>/dev/null || true
+              if declare -F log >/dev/null 2>&1; then log "FETCH-LOCK-NOPID rig=$_rig branch=$_br lock=$_lock: the owner pid could not be written; fetching without the lock"; fi
+              break ;;                                  # _held stays 0: the end of this fetch releases nothing
+          esac
           _held=1; break
         fi
         # vazio → sem pid (o dono ainda não gravou, ou morreu entre o mkdir e a gravação): espera e só retoma a trava com 5 s de vida; falhou/ilegível (não numérico) → idem, nunca "dono morto"
