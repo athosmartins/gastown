@@ -1,3 +1,4 @@
+# ga-c5qhbcz (10/12): o ORQUESTRADOR roda no 64, mas o PYTEST de cada lote vai por padrão para o mini 16 (testes-noturnos-run-m16.py: rsync + ssh, o runner real lá); a chave $GC_CITY_PATH/.gc/testes-noturnos-local.on devolve os lotes ao 64.
 # ga-ke5w2ie.23 (02/12): ESTA ORDER RODA NO MINI 64, não mais no nó Hetzner. O exec é scripts/mini64/testes-noturnos.sh, que roda o MESMO hetzner-nightly-tests.sh trocando o que era do nó por ambiente (lote local sob o perfil
 # Seatbelt do gate, teto de memória por vigia de RSS, 1 pista, estado próprio em .gc/mini64-noturnos); runbook: docs/runbooks/mini64/09-f1-testes-noturnos.md. O texto abaixo é o desenho do nó e segue valendo para os lotes, o
 # orçamento de tempo e os vereditos (onde diz «nó», leia «o 64»; as seções de helper de root e netns não se aplicam). Desligar sem deploy: criar $GC_CITY_PATH/.gc/mini64-testes-noturnos.off.

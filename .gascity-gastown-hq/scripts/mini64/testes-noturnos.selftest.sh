@@ -206,6 +206,7 @@ rmdir "$CF"
 
 # ---- (D) o driver com o hetzner-nightly-tests.sh REAL: 3 noites, o projeto de teste é um repo git cujo origin/main avança
 PJ="$T/proj"; mkdir -p "$PJ/tests"; CITY="$T/city"; mkdir -p "$CITY/.gc/logs/hetzner-nightly"
+: > "$CITY/.gc/testes-noturnos-local.on"   # ga-c5qhbcz: o padrão do driver agora é o mini 16; esta bateria prova o runner LOCAL do 64, então liga a chave de voltar ao 64 (o caminho do 16 é do testes-noturnos-run-m16.selftest.sh)
 set_fail() { printf 'import pytest\nFAIL = {%s}\n\n\n@pytest.mark.parametrize("v", ["a", "b", "c", "d", "e"])\ndef test_x(v):\n    assert v not in FAIL\n' "$1" > "$PJ/tests/test_set.py"; }
 printf 'def test_held():\n    assert False\n' > "$PJ/tests/test_held_pii.py"
 "$P3" -I -c 'print("\n".join("X%d = \"%03d.%03d.%03d-%02d\"" % (i, i*111, i*112, i*113, i*11) for i in range(1, 4)))' >> "$PJ/tests/test_held_pii.py"   # 3 CPFs só em tempo de execução
