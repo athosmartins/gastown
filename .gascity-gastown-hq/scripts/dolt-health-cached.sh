@@ -66,14 +66,17 @@ refresh() {  # uma atualização por vez; trava velha (> PROBE+30 s) é de um pr
   if command -v python3 >/dev/null 2>&1; then
     # o filho faz setsid ANTES de o pai voltar (o pai espera o fim do pipe, que o filho fecha depois do setsid): quem leu só sai
     # quando a atualização já está fora do seu grupo — sem a espera, um chamador que mata o grupo logo ao sair ainda a pegava
+    # ga-0vlzmsn: vazio → n/a (o exit é 0 ou não); falhou/ilegível (exit ≠ 0: python3 que existe mas não roda — o shim do /usr/bin sem as ferramentas de desenvolvedor, um interpretador removido) →
+    # vale como «o worker não nasceu» e o fluxo cai na atualização de baixo; antes o exit era ignorado: a trava ficava presa até PROBE+30 s, sem worker e sem log (o stderr do python vai para /dev/null)
     python3 -I -c 'import os,sys
 r,w=os.pipe(); pid=os.fork()
 if pid==0:
     os.close(r); os.setsid(); os.close(w); os.execvp(sys.argv[1], sys.argv[1:])
-os.close(w); os.read(r,1)' /bin/bash "$self" --refresh-worker </dev/null >/dev/null 2>&1
-  else
-    ( probe_once ) </dev/null >/dev/null 2>&1 &
+os.close(w); os.read(r,1)' /bin/bash "$self" --refresh-worker </dev/null >/dev/null 2>&1 && return
   fi
+  # sem python3, ou com um que não rodou (acima): a atualização no grupo de quem leu, como antes do setsid de ga-2pqvaep — sem ele o launchd pode matá-la quando o job chamador termina,
+  # e a trava que ficar presa é recolhida pelo próximo leitor depois de PROBE+30 s. Se o python morrer DEPOIS do fork, saem duas atualizações em paralelo: sem dano ao arquivo (o mv -f é atômico)
+  ( probe_once ) </dev/null >/dev/null 2>&1 &
 }
 
 serve() {  # ga-6dh445f: a leitura sai COM a idade; sem conseguir carimbar não há leitura ("não sei"), nunca uma sem idade
