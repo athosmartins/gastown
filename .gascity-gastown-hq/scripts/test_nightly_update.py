@@ -6,9 +6,9 @@ Contents
 
 CASOS  brew: atualiza · volta atrás (e retém a versão ruim na noite seguinte) · volta que NÃO volta (rollback_failed; link que mente) · já quebrava antes · pinned/ausente/atual · comando de atualizar falha · índice ilegível = error, nunca atual · worker que morre = incomplete (e diz o item em curso)
   tabela de decisão (`decide()`, todas as 108 combinações): só `updated` com comando 0 + versão lida e diferente + fumaça ok · comando 0 e versão igual com fumaça quebrada volta atrás · versão depois ilegível nunca é updated/current e não solta a retenção · fumaça sem resposta = kept_unknown, e a volta com fumaça sem resposta diz «NÃO conferida» · linha da manhã conta `deadline` e máquina incompleta · estouro de prazo mata os netos que saíram do grupo
-  alarme (fatia 2): rolled_back/update_failed = bead P1, rollback_failed = P0 + notify P4, máquina incompleta = bead `_machine` · UMA bead por rótulo (já há → comenta) · `bd list` que falha NÃO cria e a bead fica pendente para a noite seguinte · `create` sem id não conta · pendente torto no state.json é descartado e os holds são gravados antes do `bd` · notify que falha diz no stderr · rodada cega faz notify P4 (o --dry-run não)
+  alarme (fatia 2): rolled_back/update_failed = bead P1, rollback_failed = P0 + notify P4, máquina incompleta = bead `_machine` · UMA bead por rótulo (já há → comenta) · `bd list` que falha NÃO cria e a bead fica pendente para a noite seguinte · `create` sem id não conta · pendente torto no state.json é descartado e os holds são gravados antes do `bd` (prio True/1.0 e a fila que não é lista: test_nightly_update_pending_beads.py, travado) · notify que falha diz no stderr · rodada cega faz notify P4 (o --dry-run não)
   janela e prazo: fora de 00-06h · depois das 04:30 · --force-window · --dry-run não muda nada · disco baixo · lock · manifest com NEVER (dolt, bd, tmux..., inclusive com prefixo de tap) recusado · manifest sem lista `brew` / ilegível / NU_NOW ou NU_LAST_START tortos = rodada cega · estado ilegível guardado
-MUTANTES  `--mutants` aplica trocas no nightly-update.py (cópia) e exige que o teste escolhido REPROVE com cada uma: um teste que só passa não prova nada.
+MUTANTES  `--mutants` aplica trocas no nightly-update.py (cópia) e exige que o teste escolhido REPROVE com cada uma (`arquivo/Classe.teste` roda o caso de outro arquivo de teste): um teste que só passa não prova nada.
 Como roda: `python3 -I scripts/test_nightly_update.py [Classe.teste ...]` (NU_SCRIPT troca o alvo) · `... --mutants`.
 """
 from __future__ import annotations
@@ -650,6 +650,13 @@ MUTANTS = [  # (nome, trecho exato do nightly-update.py, troca, teste que TEM qu
     ("M39 holds só gravados depois do bd", 'write_json(os.path.join(OUT, "state.json"), {"holds": holds, "pending_beads": queue[:50]', 'pass  # ({"holds": holds, "pending_beads": queue[:50]', "BeadCases.test_holds_are_on_disk_before_bd_runs"),
     ("M40 ensaio notifica a rodada cega", "    if not dry:  # o ensaio não acorda ninguém", "    if True:  # o ensaio não acorda ninguém", "ManifestCases.test_blind_dry_run_does_not_notify"),
     ("M28 fumaça sem resposta depois do upgrade vira updated", 'return ("kept_unknown", "comando 0 e fumaça depois sem resposta") if ok else ("rollback", "")', 'return ("updated", "") if ok else ("rollback", "")', "BrewCases.test_smoke_with_no_answer_after_upgrade_is_kept_unknown"),
+    # ga-5353jch: a fila pending_beads do state.json com valor torto (os casos moram em test_nightly_update_pending_beads.py, travado)
+    ("M41 prio booleana volta a passar (isinstance em vez de type)", 'type(p.get("prio")) is int and', 'isinstance(p.get("prio"), int) and', "test_nightly_update_pending_beads/PendingBeads.test_bool_prio_is_dropped_before_bd"),
+    ("M42 prio float volta a passar (só o bool é barrado)", 'type(p.get("prio")) is int and', 'not isinstance(p.get("prio"), bool) and', "test_nightly_update_pending_beads/PendingBeads.test_float_prio_is_dropped_before_bd"),
+    ("M43 faixa da prio ignorada", ' and p["prio"] in (0, 1, 2, 3, 4)', "", "test_nightly_update_pending_beads/PendingBeads.test_int_prio_out_of_range_is_still_dropped"),
+    ("M44 fila que não é lista some calada", "dropped = [] if prior is None or isinstance(prior, list) else [prior]", "dropped = []", "test_nightly_update_pending_beads/PendingBeads.test_queue_that_is_not_a_list_is_dropped_whole_and_said"),
+    ("M45 valor falso que não é lista (false, 0, texto vazio) some calado", "dropped = [] if prior is None or isinstance(prior, list) else [prior]", "dropped = [prior] if prior and not isinstance(prior, list) else []", "test_nightly_update_pending_beads/PendingBeads.test_queue_that_is_not_a_list_is_dropped_whole_and_said"),
+    ("M46 1ª noite (sem state.json) avisa de fila ilegível", "dropped = [] if prior is None or isinstance(prior, list) else [prior]", "dropped = [] if isinstance(prior, list) else [prior]", "test_nightly_update_pending_beads/PendingBeads.test_first_night_without_state_json_says_nothing_about_the_queue"),
 ]
 
 
@@ -666,7 +673,8 @@ def run_mutants() -> int:
             p = os.path.join(d, "nightly-update.py")
             with open(p, "w") as f:
                 f.write(src.replace(old, new, 1))
-            r = subprocess.run([sys.executable, "-I", os.path.realpath(__file__), test], env=dict(os.environ, NU_SCRIPT=p), capture_output=True, text=True, timeout=600)
+            tfile, _, tname = test.rpartition("/")  # «arquivo/Classe.teste»: o caso mora noutro arquivo de teste (os da ga-5353jch, travados, em test_nightly_update_pending_beads.py)
+            r = subprocess.run([sys.executable, "-I", os.path.join(HERE, tfile + ".py") if tfile else os.path.realpath(__file__), tname], env=dict(os.environ, NU_SCRIPT=p), capture_output=True, text=True, timeout=600)
             return name, "MORTO" if r.returncode != 0 else "SOBREVIVEU"
         finally:
             shutil.rmtree(d, True)

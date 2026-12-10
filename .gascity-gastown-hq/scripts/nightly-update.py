@@ -20,7 +20,7 @@ ESTADOS (por fórmula)  updated · current (já era a mais nova) · held · abse
   deadline (NENHUMA ferramenta rodou: já passava das 04:30 no 1º item) · incomplete (o worker morreu ou estourou o prazo da máquina no meio: sem a linha final; o item em curso fica dito) · error. Três estados em toda leitura: não consegui saber nunca vira «ok» nem «falhou» sem dizer qual.
 SAÍDA  stdout (uma linha por ferramenta que mudou ou falhou + a linha da manhã), .gc/logs/nightly-update.jsonl (uma linha por ferramenta e uma de resumo), .gc/nightly-update/morning-line.txt e state.json (holds). Rodada cega (manifest recusado ou sem lista `brew`, relógio ou horário ilegível, defeito do job) = notify P4, rc 1 e a mensagem no stderr.
 ALARME  rolled_back/update_failed → bead P1; rollback_failed → bead P0; máquina `incomplete`/`error` → bead P1. UMA bead por rótulo nightly-update:<máquina>:<ferramenta> (a máquina inteira usa `_machine`): se já há uma não fechada, comenta nela; a bead NÃO fecha sozinha, quem a fecha é gente.
-  `bd list` que falha NÃO cria (duplicata é pior que esperar a noite): a bead fica em `pending_beads` do state.json e a rodada seguinte repete. Notify P3 (P4 se houve rollback_failed) com a linha da manhã. broken_before, kept_unknown, held e deadline vão só para a linha da manhã, sem bead.
+  `bd list` que falha NÃO cria (duplicata é pior que esperar a noite): a bead fica em `pending_beads` do state.json e a rodada seguinte repete; pendente torta no state.json (item sem forma, prio que não é int de 0 a 4, ou `pending_beads` que não é lista) é descartada com aviso no stderr. Notify P3 (P4 se houve rollback_failed) com a linha da manhã. broken_before, kept_unknown, held e deadline vão só para a linha da manhã, sem bead.
 SEGURANÇA  o worker se recusa fora de 00:00-06:00 do relógio DA MÁQUINA (só o --force-window do operador passa). --dry-run não instala nada, não grava log, estado nem resumo, não cria bead nem notify; mexe só no índice do `brew update` e no arquivo de lock.
 FATIAS SEGUINTES (ga-3gh8dx7.1): Claude Code na mesma versão · MCP e browsers do Playwright · mini16 e MBP por ssh (com presença), --report, plist e runbook. A implementação completa e testada está em origin/wip/ga-3gh8dx7.1-completo.
 Env: GC_CITY_PATH · NU_OUT (estado) · NU_MANIFEST · NU_BD · NU_NOTIFY · NU_MIN_FREE_GB (10) · NU_LAST_START (04:30) · NU_MACHINE_TIMEOUT_S (5400) · NU_SMOKE_TIMEOUT_S (90) · de teste: NU_NOW ("AAAA-MM-DD HH:MM").
@@ -535,7 +535,8 @@ def bead_find(label: str):
 
 
 def bead_ok(p) -> bool:
-    return isinstance(p, dict) and isinstance(p.get("label"), str) and isinstance(p.get("title"), str) and isinstance(p.get("desc"), str) and p.get("prio") in (0, 1, 2, 3, 4)
+    # prio ausente ou que não é um int de verdade → False (a pendente é descartada com aviso, nunca reenviada): `in (0, 1, 2, 3, 4)` sozinho compara por igualdade, então True == 1 e 1.0 == 1 passavam e o str() ia no `bd create --priority True`
+    return isinstance(p, dict) and isinstance(p.get("label"), str) and isinstance(p.get("title"), str) and isinstance(p.get("desc"), str) and type(p.get("prio")) is int and p["prio"] in (0, 1, 2, 3, 4)
 
 
 def bead_raise(p: dict) -> bool:
@@ -691,8 +692,10 @@ def main() -> int:
                     holds.pop(k, None)
         # beads: as pendentes das noites anteriores primeiro, depois as de hoje. Item torto no state.json (legível, forma errada) é descartado com aviso, nunca derruba a rodada antes de gravar os holds.
         prior = state.get("pending_beads")
+        # vazio (sem a chave, ou null) → fila vazia, sem aviso; ilegível (não é lista) → fila vazia, o valor inteiro conta como 1 descartado e o stderr diz
+        dropped = [] if prior is None or isinstance(prior, list) else [prior]
         prior = prior if isinstance(prior, list) else []
-        dropped = [p for p in prior if not bead_ok(p)]
+        dropped += [p for p in prior if not bead_ok(p)]
         todo, pending = beads_for(results), []
         queue = [p for p in prior if bead_ok(p)] + todo
         write_json(os.path.join(OUT, "state.json"), {"holds": holds, "pending_beads": queue[:50], "last_night": night})  # holds e fila já no disco: um kill no meio do `bd` não perde nenhum
