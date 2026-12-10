@@ -25,7 +25,7 @@ to() {
   else shift; "$@"; fi
 }
 
-base="${AGENT##*.}"; base="${base%%-*}"
+base="${AGENT##*.}"   # ga-iklv818: nome inteiro (batista-ma/-wa/-ps dividiam a chave "batista" e trocavam o número entre si)
 # ga-iklv818: cache privado do usuário (era /tmp compartilhado: outro usuário poderia plantar link/arquivo); dono conferido.
 CACHE="${GC_FOOTER_CACHE:-${HOME:-/nonexistent}/.cache/gc-footer-cache}"
 (umask 077; mkdir -p "$CACHE") 2>/dev/null
@@ -48,11 +48,16 @@ maybe_refresh() {
     [ $(( now - lm )) -gt 90 ] && rmdir "$lock" 2>/dev/null
   fi
   fresh=0
-  if [ -f "$cf" ]; then
-    m=$(stat -f %m "$cf" 2>/dev/null || echo 0)
+  # ga-iklv818 (10/12 13h): a TENTATIVA também conta para o TTL ($cf.tried), não só o acerto. Antes, consulta que falhava ou
+  # estourava (gc mail check >60 s sob carga) não gravava nada e o tick seguinte (5 s) disparava outra: 1 consulta contínua por
+  # crew, abandonos no Dolt 306 -> 641/h das 10h às 13h. Falhou: o número antigo fica e a próxima tentativa espera o TTL.
+  for _f in "$cf" "$cf.tried"; do
+    [ -f "$_f" ] || continue
+    m=$(stat -f %m "$_f" 2>/dev/null || echo 0)
     [ $(( now - m )) -lt "$ttl" ] && fresh=1
-  fi
+  done
   if [ "$fresh" -eq 0 ] && mkdir "$lock" 2>/dev/null; then
+    : > "$cf.tried" 2>/dev/null
     ( tf=$(mktemp "$CACHE/$key.XXXXXX" 2>/dev/null) || { rmdir "$lock" 2>/dev/null; exit 0; }
       if "$@" > "$tf" 2>/dev/null; then mv -f "$tf" "$cf" 2>/dev/null; else rm -f "$tf"; fi
       rmdir "$lock" 2>/dev/null ) >/dev/null 2>&1 </dev/null &

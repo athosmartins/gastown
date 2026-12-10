@@ -18,23 +18,24 @@ printf '#!/bin/sh\nexit 0\n' > "$T/bin/bd"; printf '#!/bin/sh\nexit 0\n' > "$T/b
 pass=0; fail=0; chk() { if [ "$1" = 0 ]; then pass=$((pass+1)); echo "ok   $2"; else fail=$((fail+1)); echo "FAIL $2"; fi; }
 tick() { PATH="$T/bin:$PATH" sh "$EXE" sess "x.$AG" "$T" >/dev/null 2>&1; }
 waitlock() { for _ in $(seq 1 60); do [ -d "$C/mail-$AG.lock" ] || break; sleep 0.1; done; }
+agecache() { for _f in "$C/mail-$AG" "$C/mail-$AG.tried"; do [ -e "$_f" ] && touch -t "$(date -r $(( $(date +%s) - $1 )) +%Y%m%d%H%M.%S)" "$_f"; done; }
 calls() { [ -f "$T/calls" ] && wc -l < "$T/calls" | tr -d ' ' || echo 0; }
 tick; waitlock; tick; waitlock
 chk $([ "$(calls)" = 1 ] && [ "$(cat $C/mail-$AG)" = 7 ]; echo $?) "2 ticks seguidos → 1 consulta; o cache guarda 7"
-touch -t "$(date -r $(( $(date +%s) - 200 )) +%Y%m%d%H%M.%S)" "$C/mail-$AG"; tick; waitlock
+agecache 200; tick; waitlock
 chk $([ "$(calls)" = 1 ]; echo $?) "cache de 200 s ainda vale (TTL 300 s) → nenhuma consulta nova"
-touch -t "$(date -r $(( $(date +%s) - 400 )) +%Y%m%d%H%M.%S)" "$C/mail-$AG"; s=$(date +%s); FAKE_SLEEP=5 tick; e=$(date +%s)
+agecache 400; s=$(date +%s); FAKE_SLEEP=5 tick; e=$(date +%s)
 chk $([ $((e - s)) -le 2 ]; echo $?) "tick com gc lento (5 s) volta na hora"
 for _ in $(seq 1 100); do [ "$(calls)" = 2 ] && break; sleep 0.1; done; waitlock; chk $([ "$(calls)" = 2 ]; echo $?) "cache de 400 s → uma consulta nova em segundo plano"
-touch -t "$(date -r $(( $(date +%s) - 400 )) +%Y%m%d%H%M.%S)" "$C/mail-$AG"; FAKE_FAIL=1 tick; rc=$?; sleep 1; waitlock
+agecache 400; FAKE_FAIL=1 tick; rc=$?; sleep 1; waitlock
 chk $([ $rc = 0 ] && [ "$(cat $C/mail-$AG)" = 7 ]; echo $?) "gc que falha → tick sai 0 e o número em cache não é apagado"
 # caixa vazia (rc 1, saída vazia) é a resposta NORMAL: vira 0 no cache e o TTL vale (revisão do gate ga-9gry7wk)
-touch -t "$(date -r $(( $(date +%s) - 400 )) +%Y%m%d%H%M.%S)" "$C/mail-$AG"; n0=$(calls); FAKE_EMPTY=1 tick; sleep 1; waitlock
+agecache 400; n0=$(calls); FAKE_EMPTY=1 tick; sleep 1; waitlock
 chk $([ "$(cat $C/mail-$AG)" = 0 ]; echo $?) "caixa vazia (gc sai 1 sem texto) → cache 0, a barra sai do alerta"
 FAKE_EMPTY=1 tick; waitlock; FAKE_EMPTY=1 tick; waitlock
 chk $([ "$(calls)" = $((n0 + 1)) ]; echo $?) "caixa vazia → o TTL vale: 2 ticks seguidos não consultam de novo"
 # gc que sai 1 com ERRO no stderr (stdout vazio) NÃO é caixa vazia: o cache fica (gate ga-3lykciu, issue 1/2)
-echo 7 > "$C/mail-$AG"; touch -t "$(date -r $(( $(date +%s) - 400 )) +%Y%m%d%H%M.%S)" "$C/mail-$AG"; FAKE_ERR=1 tick; sleep 1; waitlock
+echo 7 > "$C/mail-$AG"; agecache 400; FAKE_ERR=1 tick; sleep 1; waitlock
 chk $([ "$(cat $C/mail-$AG)" = 7 ]; echo $?) "gc sai 1 com erro no stderr → o número em cache (7) não vira 0"
 # fetch_title: bd que falha, estoura ou devolve sem título NÃO troca o título em cache (gate ga-3lykciu, issue 3)
 FT="$T/ft.sh"; { echo 'to() { shift; "$@"; }'; sed -n '/^fetch_title()/p' "$EXE"; } > "$FT"
@@ -48,10 +49,15 @@ o=$(ft ok); r=$?; chk $([ $r = 0 ] && [ "$o" = "GOOD TITLE" ]; echo $?) "fetch_t
 o=$(ft fail); r=$?; chk $([ $r != 0 ] && [ -z "$o" ]; echo $?) "fetch_title com bd que falha → rc≠0 (o cache não é trocado)"
 o=$(ft notitle); r=$?; chk $([ $r != 0 ] && [ -z "$o" ]; echo $?) "fetch_title sem título → rc≠0 (o cache não é trocado)"
 # o gc REAL imprime "warning: builtin pack …" no stderr em toda chamada: caixa vazia com esse aviso continua sendo 0 e o TTL vale
-echo 7 > "$C/mail-$AG"; touch -t "$(date -r $(( $(date +%s) - 400 )) +%Y%m%d%H%M.%S)" "$C/mail-$AG"; n0=$(calls); FAKE_WARN=1 FAKE_EMPTY=1 tick; sleep 1; waitlock
+echo 7 > "$C/mail-$AG"; agecache 400; n0=$(calls); FAKE_WARN=1 FAKE_EMPTY=1 tick; sleep 1; waitlock
 chk $([ "$(cat $C/mail-$AG)" = 0 ]; echo $?) "caixa vazia com 'warning:' no stderr (o gc real) → cache 0"
 FAKE_WARN=1 FAKE_EMPTY=1 tick; waitlock; FAKE_WARN=1 FAKE_EMPTY=1 tick; waitlock
 chk $([ "$(calls)" = $((n0 + 1)) ]; echo $?) "caixa vazia com 'warning:' → o TTL vale (sem nova consulta)"
-touch -t "$(date -r $(( $(date +%s) - 400 )) +%Y%m%d%H%M.%S)" "$C/mail-$AG"; FAKE_WARN=1 tick; sleep 1; waitlock
+agecache 400; FAKE_WARN=1 tick; sleep 1; waitlock
 chk $([ "$(cat $C/mail-$AG)" = 7 ]; echo $?) "correio com 'warning:' no stderr (rc 0) → lê 7"
+# consulta que FALHA também espera o TTL (10/12: falha a cada tick = 1 consulta contínua por crew, abandonos 306 -> 641/h)
+agecache 400; n0=$(calls); FAKE_FAIL=1 tick; sleep 1; waitlock; FAKE_FAIL=1 tick; waitlock; FAKE_FAIL=1 tick; waitlock
+chk $([ "$(calls)" = $((n0 + 1)) ]; echo $?) "consulta que falha → as seguintes esperam o TTL (1 consulta, não 3)"
+rm -f "$C/mail-$AG" "$C/mail-$AG.tried"; n0=$(calls); FAKE_FAIL=1 tick; sleep 1; waitlock; FAKE_FAIL=1 tick; waitlock
+chk $([ "$(calls)" = $((n0 + 1)) ]; echo $?) "sem cache nenhum e consulta que falha → também espera o TTL"
 echo "crew-status selftest: PASS=$pass FAIL=$fail"; [ "$fail" = 0 ]
