@@ -15,7 +15,7 @@ COMO DECIDE  o orquestrador roda um worker (este mesmo arquivo, `--worker`; as f
   novo vai para <Cellar>/.nu-quarantine + `brew link --overwrite` (o `brew link` liga o keg MAIS NOVO, por isso o novo sai do caminho; HOMEBREW_NO_INSTALL_CLEANUP=1 mantém o antigo). A versão reprovada vai para `holds` (state.json): a noite seguinte NÃO a reinstala
   (`held`) até sair uma versão diferente.
   CLAUDE CODE (fatia 3): `claude update` é o comando; a candidata é `?` (só se sabe instalando: versão igual depois com fumaça ok = `current`). Fumaça = `claude --version` + UMA chamada real `claude -p` (haiku) com a chave da conta `current` do pool (gc-session-ssh, ou NU_KEY_CMD),
-  entregue SÓ pela entrada padrão do worker e pela env CLAUDE_CODE_OAUTH_TOKEN da chamada: nunca argv, arquivo, log, bead ou notify (`mask()` mascara sk-ant-… no texto INTEIRO, antes de qualquer corte, em todo texto gravado; só entra chave que casa KEY_RE inteira, a mesma regra do orquestrador e do worker). Sem chave ou cota/limite da conta (QUOTA_RE) = `unknown` → `kept_unknown`, nunca ok e nunca volta atrás.
+  entregue SÓ pela entrada padrão do worker e pela env CLAUDE_CODE_OAUTH_TOKEN da chamada: nunca argv, arquivo, log, bead ou notify (`mask()` mascara sk-ant-… no texto INTEIRO, antes de qualquer corte, em todo texto gravado; só entra chave que casa KEY_RE inteira, a mesma regra do orquestrador e do worker). Sem chave ou cota/limite da conta (QUOTA_RE) = `unknown` → `kept_unknown`, nunca ok, e a fumaça sem resposta sozinha não volta atrás: a única volta com ela é a de «ferramenta pela metade» descrita acima (igual à do brew): `claude update` com erro, versão mudada e fumaça sem resposta.
   A volta religa o symlink para <versions>/<antes> (troca atômica; sem o arquivo, `claude install <antes>`). A linha da manhã diz a versão do claude por máquina e se são iguais (só com 2 ou mais máquinas).
   A fumaça é `fail` SÓ com prova de defeito do binário (não roda: ENOENT/EACCES/ENOEXEC; morreu por sinal de falha; `--version` com rc≠0 ou sem versão; saiu 0 sem o JSON do claude); erro de API/rede/chave/cota, falta de recurso no spawn (EAGAIN, ENOMEM), SIGKILL, rc≠0 sem prova e UMA amostra sem texto são `unknown`. Versão igual depois do update com a fumaça falhando não tem o que desfazer: kept_unknown, sem volta atrás.
   RETENÇÃO: a candidata só se descobre instalando, então a noite seguinte reinstala a versão retida, vê que a versão depois É a retida e volta atrás na hora (`held`: sem chamada de modelo NELA e sem bead; a fumaça de antes e a da volta ainda chamam o modelo, na versão de antes; se a volta falhar, rollback_failed/P0).
@@ -305,7 +305,8 @@ class ClaudeTool(Tool):
         if r.rc == 0 and not isinstance(j, dict):
             return "fail", f"saiu 0 mas a saída não é o JSON do claude: {tail(r.text, 120)}"
         if r.rc == 0 and not j.get("is_error"):
-            return ("ok", "") if str(j.get("result", "")).strip() else ("unknown", "a API respondeu e o claude não devolveu texto (uma amostra sem texto não prova defeito: recusa ou completion vazia)")
+            res = j.get("result")  # vazio (sem o campo, "" ou null) → unknown; falhou/ilegível (não é texto: número, lista) → unknown também, nunca `ok`: str(None) é «None», que é truthy
+            return ("ok", "") if isinstance(res, str) and res.strip() else ("unknown", "a API respondeu e o claude não devolveu texto (uma amostra sem texto não prova defeito: recusa ou completion vazia)")
         why = str(j.get("result", "")) if isinstance(j, dict) and j.get("is_error") else r.text  # a cota só se procura no texto do ERRO, nunca num sucesso (429 num campo numérico)
         if QUOTA_RE.search(why):
             return "unknown", "cota/limite da conta (não é da versão): " + tail(why, 100)
@@ -597,7 +598,10 @@ def pool_key():
     if cmd:
         r = sh(shlex.split(cmd), timeout=30)
         k = r.out.strip()
-        return (k, "") if r.rc == 0 and KEY_RE.fullmatch(k) else ("", f"NU_KEY_CMD rc {r.rc}")
+        # vazio (saiu 0 sem imprimir chave) e ilegível (imprimiu algo que não é sk-ant-… inteiro) → sem chave, e o motivo diz que o comando SAIU 0 sem chave («rc 0» parece sucesso e esconde a causa); falhou (rc≠0, não rodou, prazo) → sem chave, o motivo é o rc
+        if r.rc == 0 and KEY_RE.fullmatch(k):
+            return k, ""
+        return "", (f"NU_KEY_CMD rc {r.rc}" if r.rc != 0 else "NU_KEY_CMD saiu 0 mas não imprimiu uma chave sk-ant-[A-Za-z0-9_-]+ inteira")
     try:
         mod = load_mod(os.path.join(HERE, "gc-session-ssh"), "gc_session_ssh")
         raw = mod.load_config()[2]
@@ -709,8 +713,9 @@ def beads_for(results: list) -> list:
             if r.get("status") in FAIL_STATUS:
                 prio = 0 if r["status"] == "rollback_failed" else 1
                 what = {"rolled_back": "revertida", "rollback_failed": "NÃO revertida", "update_failed": "comando de atualizar falhou"}[r["status"]]
-                out.append({"label": f"nightly-update:{h}:{r['tool']}", "prio": prio, "title": f"Atualização noturna: {r['tool']} em {h} {what} ({r.get('before', '')} → {r.get('candidate') or r.get('after', '')})",
-                            "desc": f"{h}/{r['tool']}: {r['status']}. antes {r.get('before')} · depois {r.get('after')} · candidata {r.get('candidate')}. {one(r.get('detail', ''), 700)}\n\n"
+                bad = one(r.get("bad_version") or "", 40)  # vazio (ausente ou "": update_failed, ou nem a candidata se sabe) → título e descrição como antes, pela candidata/depois; ilegível (não é texto) → o one() o torna texto. A candidata do claude é «?»: sem isto a bead não dizia qual versão reprovou (só o log e o state.json, que quem abre a bead não lê)
+                out.append({"label": f"nightly-update:{h}:{r['tool']}", "prio": prio, "title": f"Atualização noturna: {r['tool']} em {h} {what} ({r.get('before', '')} → {bad or r.get('candidate') or r.get('after', '')})",
+                            "desc": f"{h}/{r['tool']}: {r['status']}. antes {r.get('before')} · depois {r.get('after')} · candidata {r.get('candidate')}" + (f" · reprovou {bad}" if bad else "") + f". {one(r.get('detail', ''), 700)}\n\n"
                                     "Medido pelo nightly-update.py (docs/runbooks/nightly-update.md). A versão que reprovou fica retida (state.json, holds) até sair outra; para forçar de novo, apague a chave do hold."})
     return out
 
