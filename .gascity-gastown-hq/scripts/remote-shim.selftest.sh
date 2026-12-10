@@ -63,6 +63,13 @@ allowed "bd comment em fatia de 4 níveis" bd comment wa-p7ag21.14.2.2.1 feito; 
 allowed "bd update em fatia de 4 níveis" bd update wa-p7ag21.14.2.2.1 --set-metadata story.a=b
 allowed "bd close em fatia de 5 níveis" bd close wa-p7ag21.14.2.2.1.3 --reason ok
 allowed "bd list --id com fatias de 4 e 5 níveis" bd list --id wa-p7ag21.14.2.2.1,ga-k4r25iv.1.2.3.4.5
+# ga-62i7du7: LEITURA dos comentários da própria bead. `bd show --json` não os devolve (comments_omitted), então o worker do nó não lia o que Pilot, Mayor e gate escreveram nela (MBP, 10/12:
+# `bd comments wa-kj3362` recusado duas vezes). Só `bd comments <id> [--json]`: nenhuma flag, nenhum subcomando (`add`/`list` não são id) e nenhum segundo id
+allowed "bd comments <id> (leitura dos comentários)" bd comments ga-1; lastis "argv=[comments][ga-1]"; ok $? "  argv canônico"
+allowed "bd comments <id> --json" bd comments ga-1 --json; lastis "argv=[comments][ga-1][--json]"; ok $? "  argv canônico"
+allowed "bd -C <rig> comments <id>" bd -C wa_rig comments wa-kj3362; lastis "cwd=$WA" && lastis "argv=[comments][wa-kj3362]"; ok $? "  cwd=rig e o -C não vai ao bd"
+allowed "bd comments em fatia de 4 níveis" bd comments wa-p7ag21.14.2.2.1 --json
+allowed "bd comments em wisp" bd comments ga-wisp-072rx
 allowed "gc mail read com id de fatia profunda (8 níveis, o teto)" gc mail read ga-abc.1.2.3.4.5.6.7.8
 HOOKENV='{"GC_ALIAS":"gastown.dog-1","GC_AGENT":"gastown.dog-1","GC_SESSION_NAME":"dog-gavycydh","GC_MANAGED_SESSION_HOOK":"1","GC_HOOK_EVENT_NAME":"SessionStart"}'
 b=$(calls); wrap "$(rq gc "$HOOKENV" prime --hook)"; [ "$RC" = 0 ] && [ "$(calls)" = $((b+1)) ] && lastis "hook=1/SessionStart" && lastis "argv=[prime][--hook]"; ok $? "gc prime --hook (decisão do Mayor) + GC_MANAGED_SESSION_HOOK/GC_HOOK_EVENT_NAME chegam ao gc"
@@ -101,6 +108,16 @@ denied "bd update --unset-metadata" "flag fora da lista" bd update ga-1 --set-me
 denied "bd comment --file" "flag fora da lista" bd comment ga-1 --file /etc/passwd
 denied "bd comment sem texto" "faltam argumentos" bd comment ga-1
 denied "bd comment --stdin com texto" "flag fora da lista" bd comment ga-1 oi --stdin
+denied "bd comments sem id" "faltam argumentos" bd comments
+denied "bd comments com dois ids" "argumento a mais" bd comments ga-1 ga-2
+denied "bd comments add (ESCREVE: 'add' não é id)" "fora do formato" bd comments add ga-1 texto
+denied "bd comments add -f arquivo (a flag é recusada antes de ler o arquivo)" "flag fora da lista" bd comments add ga-1 -f /etc/passwd
+denied "bd comments list (o bd diz que é inválido; 'list' não é id)" "fora do formato" bd comments list ga-1
+denied "bd comments --local-time (só --json)" "flag fora da lista" bd comments ga-1 --local-time
+denied "bd comments --file" "flag fora da lista" bd comments ga-1 --file /etc/passwd
+denied "bd comments --json repetida" "flag repetida" bd comments ga-1 --json --json
+denied "bd comments com id com ';'" "fora do formato" bd comments 'ga-1;id'
+denied "bd comments com a flag ANTES do id é flag fora da lista" "flag fora da lista" bd comments --actor x ga-1
 denied "bd close --reason-file" "flag fora da lista" bd close ga-1 --reason-file /etc/passwd
 denied "bd close --force" "flag fora da lista" bd close ga-1 --force
 denied "bd close sem id" "faltam argumentos" bd close
@@ -477,6 +494,8 @@ has "$T/err" "não repita"; ok $? "  a mensagem diz que NÃO adianta repetir (a 
 STDIN_FILE="$T/stdin.txt" denied "bd comment --stdin em bead de veredito de outra sessão" "ga-v2 é bead de veredito" bd comment ga-v2 --stdin
 denied "bd close em bead de veredito de outra sessão" "ga-v2 é bead de veredito" bd close ga-v2 --reason x
 denied "bd close com a flag ANTES do id (o dono é conferido na bead certa)" "ga-v2 é bead de veredito" bd close --reason x ga-v2
+r=$(reads); allowed "bd comments em bead de veredito de OUTRA sessão (leitura: não forja veredito, não leva a trava de dono)" bd comments ga-v2
+[ "$(reads)" = "$r" ] && lastis "argv=[comments][ga-v2]"; ok $? "  e sem a leitura de estado do bd show (a trava +dono é só das 3 regras de ESCRITA)"
 bead wa-v1 "[{\"id\":\"wa-v1\",\"assignee\":\"gastown.dog-9\",$VL}]"
 denied "bd -C <rig> comment em bead de veredito de outra sessão" "wa-v1 é bead de veredito" bd -C wa_rig comment wa-v1 oi
 lastread "cwd=$WA"; ok $? "  e a leitura de estado rodou no cwd do RIG, o mesmo do comando"

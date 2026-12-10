@@ -60,6 +60,12 @@ MUTANTS = [
     # ga-6auslu: o nó NÃO grava rótulo de veredito (forjaria PASS: o bd não confere dono no `label add`). Uma regra `bd label` — o alargamento óbvio — tem que reprovar o 1º caso por chave.
     ("rotulo-do-veredito-passa", "w", '    Rule("bd", ["close"], [("id", 1, 1)], {**_J, "--reason": F("text", short="-r")}, owner_lock=True),\n',
      '    Rule("bd", ["close"], [("id", 1, 1)], {**_J, "--reason": F("text", short="-r")}, owner_lock=True),\n    Rule("bd", ["label"], [("word", 1, 1), ("id", 1, 1), ("word", 1, 1)], {}),\n', r"rótulo do veredito: bd label remove"),
+    # ga-62i7du7: `bd comments <id> [--json]` é LEITURA (um id, só --json). Cada guarda dela, apagada ou alargada, reprova o caso que a exercita.
+    ("comments-sem-regra", "w", '    Rule("bd", ["comments"], [("id", 1, 1)], _J),\n', "", r"bd comments <id> \(leitura dos comentários\)"),
+    ("comments-id-vira-word", "w", '    Rule("bd", ["comments"], [("id", 1, 1)], _J),\n', '    Rule("bd", ["comments"], [("word", 1, 1)], _J),\n', r"bd comments add \(ESCREVE"),  # o `add` deixa de ser recusado por "não é id" (a forma com 3 argumentos ainda cai em "a mais", mas com outro motivo)
+    ("comments-aceita-varios-ids", "w", '    Rule("bd", ["comments"], [("id", 1, 1)], _J),\n', '    Rule("bd", ["comments"], [("id", 1, 50)], _J),\n', r"bd comments com dois ids"),
+    ("comments-aceita-flag", "w", '    Rule("bd", ["comments"], [("id", 1, 1)], _J),\n', '    Rule("bd", ["comments"], [("id", 1, 1)], {**_J, "--local-time": F()}),\n', r"bd comments --local-time"),
+    ("comments-com-trava-de-dono", "w", '    Rule("bd", ["comments"], [("id", 1, 1)], _J),\n', '    Rule("bd", ["comments"], [("id", 1, 1)], _J, owner_lock=True),\n', r"bd comments em bead de veredito de OUTRA sessão"),  # com a trava, a leitura de bead de veredito de outro dono é recusada: é o 1º caso a reprovar (o de "sem a leitura de estado" vem depois)
     # ga-2hd02v.1.16: a trava de DONO (bd comment/close em bead de veredito só pelo assignee == alias; estado que não li = recusa). Cada guarda dela, apagada, reprova o caso que a exercita.
     ("dono-sem-checagem", "w", '            actor = owner_gate(read_bead(exe, cwd, child, bead, cfg["timeout_s"]), bead, alias, env.get("GC_SESSION_NAME", ""))',
      '            actor = alias; read_bead(exe, cwd, child, bead, cfg["timeout_s"])', r"bd comment em bead de veredito de OUTRA sessão"),

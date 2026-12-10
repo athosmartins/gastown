@@ -41,6 +41,7 @@ mini: sshd ── authorized_keys: restrict,from=…,command="python3 -I remote-
 <!-- allowlist:begin -->
 ```
 bd [-C <rig>] show <id> [--json]
+bd [-C <rig>] comments <id> [--json]
 bd [-C <rig>] list [--json] [--status|-s <status>] [--assignee|-a <word>] [--label|-l <word>]... [--parent <id>] [--limit|-n <n>] [--id <ids>]
 bd [-C <rig>] update <id> [--json] --set-metadata <key=value>...
 bd [-C .|whatsapp_automation] update <id> [--json] --if-assignee <alias> --if-status in_progress --assignee '' --status open --add-label node:never [--remove-label <pilot:dispatched|pilot:dispatching|story:in-flight>]...

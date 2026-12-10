@@ -224,6 +224,9 @@ _J = {"--json": F()}
 DISPATCH_LABELS = ("pilot:dispatched", "pilot:dispatching", "story:in-flight")  # o que o Pilot grava ao despachar a bead a um dog: devolvê-la tira estes e só estes
 RULES = [
     Rule("bd", ["show"], [("id", 1, 1)], _J),
+    # ga-62i7du7: LEITURA dos comentários da bead (`bd show --json` não os devolve: comments_omitted). Um id e só --json: sem flag de escrita e sem subcomando (`add` e `list` não têm o formato de id,
+    # então `bd comments add <id> <texto>` é recusado no argumento). Sem owner_lock: ler o que Pilot, Mayor e gate escreveram não forja veredito (a trava é só das 3 regras de ESCRITA)
+    Rule("bd", ["comments"], [("id", 1, 1)], _J),
     Rule("bd", ["list"], [], {**_J, "--status": F("status", short="-s"), "--assignee": F("word", short="-a"),
                               "--label": F("word", rep=True, short="-l"), "--parent": F("id"), "--limit": F("n", short="-n"),
                               "--id": F("ids")}),
