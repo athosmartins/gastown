@@ -255,7 +255,22 @@ fresh '{"metadata":{"gc.routed_to":"wa-worker-remote"}}'; d apply wa-t1; expect_
 fresh '{"metadata":{"gc.routed_to":"wa-worker-remote-mini16"},"assignee":"wa-worker-remote-mini16-1","status":"in_progress"}'; d apply wa-t1; expect_rc "bead que já é do 16 -> 12 sem escrita" 12 w0
 fresh '{"assignee":"wa-worker-remote-1","status":"in_progress","metadata":{"pilot.wa_node_alias":"wa-worker-remote-1"}}'; d apply wa-t1; expect_rc "bead que já é do nó do Hetzner -> 12 sem escrita" 12 w0
 fresh '{"assignee":"wa-worker-remote-mbp-1","status":"in_progress","metadata":{"pilot.wa_node_alias":"wa-worker-remote-mbp-1"}}'; d apply wa-t1; expect_rc "bead que já é do MBP -> 12 sem escrita" 12 w0
-fresh '{"metadata":{"gc.routed_to":"wa-worker"}}'; d apply wa-t1; expect_rc "bead com a rota do pool do mini 64 (wa-worker) -> 12 sem escrita" 12 w0
+# ga-egqjt2x: a rota do pool PADRÃO (wa-worker) é "livre" para o 16 — a bead aprovada já nasce com ela, e o modo pilot só escreve dono + marca, SEM tocar em gc.routed_to (medido 10/12: 20 de 63 recusas
+# `nao-elegivel status=open assignee= rota=wa-worker`). Rota de OUTRO destino, ou bead com dono, segue recusada; a rota wa-worker fica intacta depois do apply.
+fresh '{"metadata":{"gc.routed_to":"wa-worker"}}'; d apply wa-t1
+expect_rc "bead aberta, sem dono, com a rota do pool padrão (wa-worker) -> 0 (ga-egqjt2x)" 0
+[ "$(bead '."wa-t1".assignee')" = wa-worker-remote-mini16-1 ] && [ "$(bead '."wa-t1".status')" = in_progress ] && [ "$(bead '."wa-t1".metadata["pilot.wa_node_alias"]')" = wa-worker-remote-mini16-1 ] && [ "$(bead '."wa-t1".metadata["gc.routed_to"]')" = wa-worker ] \
+  && ok "rota wa-worker: dono do 16, em andamento, marca do Pilot e a rota wa-worker INTACTA (o apply não escreve gc.routed_to)" || bad "rota wa-worker: estado $(jq -c '."wa-t1"' "$STATE")"
+fresh '{"metadata":{"gc.routed_to":"wa-worker"}}'; d apply wa-t1 --dry-run
+expect_rc "rota wa-worker + --dry-run -> 0 sem escrita (a sonda do Pilot promete o mesmo que o apply)" 0 w0
+fresh '{"metadata":{"gc.routed_to":"ps-worker"}}'; d apply wa-t1; expect_rc "rota de OUTRO pool (ps-worker) -> 12 sem escrita" 12 w0
+fresh '{"metadata":{"gc.routed_to":"wa-worker-2"}}'; d apply wa-t1; expect_rc "rota que só COMEÇA como wa-worker (wa-worker-2) -> 12 sem escrita (nome inteiro, não prefixo)" 12 w0
+fresh '{"metadata":{"gc.routed_to":"wa-worker "}}'; d apply wa-t1; expect_rc "rota wa-worker com espaço no fim -> 12 sem escrita (nome exato)" 12 w0
+fresh '{"assignee":"batista-wa","metadata":{"gc.routed_to":"wa-worker"}}'; d apply wa-t1; expect_rc "rota wa-worker mas COM dono (batista-wa) -> 12 sem escrita" 12 w0
+fresh '{"status":"in_progress","assignee":"wa-worker-adhoc-d21c1a6fb9","metadata":{"gc.routed_to":"wa-worker"}}'; d apply wa-t1; expect_rc "rota wa-worker, em andamento com dono de outra sessão -> 12 sem escrita" 12 w0
+fresh '{"labels":["pilot:no-auto-dispatch"],"metadata":{"gc.routed_to":"wa-worker"}}'; d apply wa-t1; expect_rc "rota wa-worker + veto pilot:no-auto-dispatch -> 14 sem escrita (a rota livre não afrouxa o veto)" 14 w0
+fresh '{"metadata":{"gc.routed_to":"wa-worker"}}'; cap "$CAP_LOCAL" 1; d apply wa-t1; expect_rc "rota wa-worker + oráculo do 16 diz local -> 12 sem escrita (a rota livre não afrouxa o oráculo)" 12 w0
+fresh '{"metadata":{"gc.routed_to":"wa-worker"}}'; cls '{"verdict":"mini","basis":"","reasons":["x"],"paths":[],"tests":[],"info":[]}' 10; d apply wa-t1; expect_rc "rota wa-worker + classificador diz mini -> 10 sem escrita (a rota livre não afrouxa o classificador)" 10 w0
 # ---- release
 fresh '{"assignee":"wa-worker-remote-mini16-1","status":"in_progress","metadata":{"pilot.wa_node_alias":"wa-worker-remote-mini16-1"}}'; d release wa-t1
 expect_rc "release: bead do alias do 16 com a marca do Pilot (a forma que o apply escreve) -> 0" 0
@@ -269,7 +284,14 @@ expect_rc "release: bead do alias do Hetzner (wa-worker-remote-1) -> 12 sem escr
 fresh '{"assignee":"wa-worker-remote-mbp-1","status":"in_progress","metadata":{"pilot.wa_node_alias":"wa-worker-remote-mbp-1"}}'; d release wa-t1
 expect_rc "release: bead do alias do MBP -> 12 sem escrita (não é do 16)" 12 w0
 fresh '{"assignee":"wa-worker-remote-mini16-1","status":"in_progress","metadata":{"gc.routed_to":"wa-worker"}}'; d release wa-t1
-expect_rc "release: dono do 16 mas rota de outro pool -> 12 sem escrita" 12 w0
+expect_rc "release: dono do 16 mas rota de outro pool, SEM a marca do Pilot -> 12 sem escrita" 12 w0
+# ga-egqjt2x: a bead que o 16 levou COM a rota wa-worker (apply acima) tem de poder ser solta: solta dono e marca, e a rota wa-worker VOLTA a valer sozinha (é ela que devolve a bead ao pool padrão)
+fresh '{"metadata":{"gc.routed_to":"wa-worker"}}'; d apply wa-t1; d release wa-t1
+expect_rc "release: bead que o 16 levou com a rota wa-worker (apply -> release) -> 0 (ga-egqjt2x)" 0
+[ -z "$(bead '."wa-t1".assignee')" ] && [ "$(bead '."wa-t1".metadata["pilot.wa_node_alias"] // ""')" = "" ] && [ "$(bead '."wa-t1".metadata["gc.routed_to"] // ""')" = wa-worker ] \
+  && ok "release: dono e marca soltos e a rota wa-worker segue na bead (volta ao pool padrão)" || bad "release com rota wa-worker: estado $(jq -c '."wa-t1"' "$STATE")"
+fresh '{"assignee":"wa-worker-remote-mini16-1","status":"in_progress","metadata":{"pilot.wa_node_alias":"wa-worker-remote-mini16-1","gc.routed_to":"ps-worker"}}'; d release wa-t1
+expect_rc "release: marca do 16 mas rota de OUTRO pool (ps-worker) -> 12 sem escrita" 12 w0
 
 # ---- ponta a ponta com o ORÁCULO REAL (sem MINI16_NODE_CAPACITY): gate-stub + list-running-stub + os agentes copiados
 e2e() { fresh; unset MINI16_NODE_CAPACITY; export MINI16_NODE_GATE_CMD="[\"$T/gate.sh\"]" MINI16_NODE_LIST_CMD="[\"$T/list.sh\"]"; }
