@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -I
-"""test_nightly_update.py — hermético: o brew e o resto são stubs; nada toca o brew real da máquina (ga-3gh8dx7.1, fatias 1 e 2).
+"""test_nightly_update.py — hermético: o brew e o resto são stubs; nada toca o brew real da máquina (ga-3gh8dx7.1, fatias 1 a 3).
 
 Contents
   Casos · Mutantes · Como roda
@@ -8,6 +8,7 @@ CASOS  brew: atualiza · volta atrás (e retém a versão ruim na noite seguinte
   tabela de decisão (`decide()`, todas as 108 combinações): só `updated` com comando 0 + versão lida e diferente + fumaça ok · comando 0 e versão igual com fumaça quebrada volta atrás · versão depois ilegível nunca é updated/current e não solta a retenção · fumaça sem resposta = kept_unknown, e a volta com fumaça sem resposta diz «NÃO conferida» · linha da manhã conta `deadline` e máquina incompleta · estouro de prazo mata os netos que saíram do grupo
   alarme (fatia 2): rolled_back/update_failed = bead P1, rollback_failed = P0 + notify P4, máquina incompleta = bead `_machine` · UMA bead por rótulo (já há → comenta) · `bd list` que falha NÃO cria e a bead fica pendente para a noite seguinte · `create` sem id não conta · pendente torto no state.json é descartado e os holds são gravados antes do `bd` (prio True/1.0 e a fila que não é lista: test_nightly_update_pending_beads.py, travado) · notify que falha diz no stderr · rodada cega faz notify P4 (o --dry-run não)
   janela e prazo: fora de 00-06h · depois das 04:30 · --force-window · --dry-run não muda nada · disco baixo · lock · manifest com NEVER (dolt, bd, tmux..., inclusive com prefixo de tap) recusado · manifest sem lista `brew` / ilegível / NU_NOW ou NU_LAST_START tortos = rodada cega · estado ilegível guardado
+claude (fatia 3): atualiza com chamada real e a chave nunca vaza (log, estado, bead, notify, argv) · fumaça ruim volta o symlink e mascara a chave no erro · sem chave = kept_unknown (não ok, não volta atrás) · cota da conta = kept_unknown, sem bead · nada mais novo = current · chave pelo provider de verdade · item `claude` torto no manifest = rodada cega
 MUTANTES  `--mutants` aplica trocas no nightly-update.py (cópia) e exige que o teste escolhido REPROVE com cada uma (`arquivo/Classe.teste` roda o caso de outro arquivo de teste): um teste que só passa não prova nada.
 Como roda: `python3 -I scripts/test_nightly_update.py [Classe.teste ...]` (NU_SCRIPT troca o alvo) · `... --mutants`.
 """
@@ -25,6 +26,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 SCRIPT = os.environ.get("NU_SCRIPT") or os.path.join(HERE, "nightly-update.py")
+KEY = "sk-ant-oat01-TESTKEYSECRET0123456789abcdef"
 NIGHT = "2026-12-09 01:30"
 
 BREW = r'''#!/bin/sh
@@ -76,7 +78,27 @@ case "$3" in
   comment) [ -e "$ST_ROOT/bd_fail" ] && exit 1; exit 0;;
 esac
 '''
+CLAUDE = r'''#!/bin/sh
+V=__V__
+BIN="$HOME/bin/claude"; VD="$HOME/versions"
+case "$1" in
+  --version) echo "$V (Claude Code)";;
+  update)
+    [ -e "$ST/claude_update_fail" ] && { echo "update boom" >&2; exit 1; }
+    L=$(cat "$ST/claude_latest" 2>/dev/null); { [ -z "$L" ] || [ "$L" = "$V" ]; } && { echo "up to date"; exit 0; }
+    sed "s/^V=.*/V=$L/" "$0" > "$VD/$L"; chmod +x "$VD/$L"; ln -sfn "$VD/$L" "$BIN"; echo updated;;
+  install) [ -e "$VD/$2" ] || { sed "s/^V=.*/V=$2/" "$0" > "$VD/$2"; chmod +x "$VD/$2"; }; ln -sfn "$VD/$2" "$BIN";;
+  -p)
+    [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] && { echo '{"is_error":true,"result":"not logged in"}'; exit 1; }
+    echo "$CLAUDE_CODE_OAUTH_TOKEN" | cut -c1-7 > "$ST/token_prefix_seen"
+    [ -e "$ST/claude_quota" ] && { echo '{"is_error":true,"result":"Claude usage limit reached"}'; exit 1; }
+    [ "$V" = "$(cat "$ST/claude_bad" 2>/dev/null)" ] && { echo "boom token=$CLAUDE_CODE_OAUTH_TOKEN" >&2; echo '{"is_error":true,"result":"Invalid API key"}'; exit 1; }
+    echo '{"type":"result","is_error":false,"result":"OK"}';;
+esac
+'''
 NOTIFY = '#!/bin/sh\necho "$*" >> "$ST_ROOT/notify.log"\n[ -e "$ST_ROOT/notify_fail" ] && exit 1\nexit 0\n'
+
+SECRET = '#!/bin/sh\necho "%s"\n' % KEY
 
 
 def put(path: str, text: str, mode: int = 0o755) -> None:
@@ -102,7 +124,8 @@ class Base(unittest.TestCase):
         put(os.path.join(self.bin, "smokebrew"), SMOKEBREW)
         put(os.path.join(self.bin, "bd"), BD)
         put(os.path.join(self.bin, "notify"), NOTIFY)
-        for d in ("cellar", "linked", "avail", "pinned", "bad", "upgrade_fail", "h"):
+        put(os.path.join(self.bin, "secret"), SECRET)
+        for d in ("cellar", "linked", "avail", "pinned", "bad", "upgrade_fail", "h/bin", "h/versions"):
             os.makedirs(os.path.join(self.st(), d), exist_ok=True)
         self.manifest = {"brew": [{"name": "gh", "smoke": [["smokebrew", "gh"]]}, {"name": "jq", "smoke": [["smokebrew", "jq"]]}]}
         put(os.path.join(self.T, "manifest.json"), json.dumps(self.manifest), 0o644)
@@ -124,10 +147,41 @@ class Base(unittest.TestCase):
     def flag(self, name: str, text: str = "1") -> None:
         put(os.path.join(self.st(), name), text + "\n", 0o644)
 
-    def run_nu(self, *args: str, now: str = NIGHT, extra: dict = None, input_: bytes = None) -> subprocess.CompletedProcess:
+    def claude(self, ver: str, latest: str = "", bad: str = "") -> None:
+        vd = os.path.join(self.st(), "h", "versions")
+        put(os.path.join(vd, ver), CLAUDE.replace("__V__", ver))
+        link = os.path.join(self.st(), "h", "bin", "claude")
+        if os.path.lexists(link):
+            os.unlink(link)
+        os.symlink(os.path.join(vd, ver), link)
+        for name, v in (("claude_latest", latest), ("claude_bad", bad)):
+            if v:
+                self.flag(name, v)
+        self.manifest["claude"] = {"bin": "~/bin/claude", "versions": "~/versions"}
+        put(os.path.join(self.T, "manifest.json"), json.dumps(self.manifest), 0o644)
+
+    def linked_claude(self) -> str:
+        return os.path.basename(os.path.realpath(os.path.join(self.st(), "h", "bin", "claude")))
+
+    def all_text(self) -> str:
+        """tudo que o job escreveu em qualquer lugar (saída, estado, logs dos stubs): para provar que a chave não vaza."""
+        chunks = []
+        for base in (self.out, self.root):
+            for dp, _, fs in os.walk(base):
+                for fn in fs:
+                    p = os.path.join(dp, fn)
+                    if "/h/versions/" in p or "token_prefix_seen" in fn or os.path.islink(p):
+                        continue
+                    try:
+                        chunks.append(open(p, errors="replace").read())
+                    except OSError:
+                        pass
+        return "\n".join(chunks)
+
+    def run_nu(self, *args: str, now: str = NIGHT, key: bool = True, extra: dict = None, input_: bytes = None) -> subprocess.CompletedProcess:
         env = {"PATH": self.bin + ":/usr/bin:/bin", "HOME": os.path.join(self.st(), "h"), "ST": self.st(), "ST_ROOT": self.root, "NU_OUT": self.out,
                "NU_BD": os.path.join(self.bin, "bd"), "NU_NOTIFY": os.path.join(self.bin, "notify"), "GC_CITY_PATH": self.T,
-               "NU_MANIFEST": os.path.join(self.T, "manifest.json"), "NU_NOW": now, "NU_MIN_FREE_GB": "0.001", "NU_MACHINE_TIMEOUT_S": "120"}
+               "NU_MANIFEST": os.path.join(self.T, "manifest.json"), "NU_NOW": now, "NU_KEY_CMD": os.path.join(self.bin, "secret") if key else "/usr/bin/false", "NU_MIN_FREE_GB": "0.001", "NU_MACHINE_TIMEOUT_S": "120"}
         env.update(extra or {})
         return subprocess.run([sys.executable, "-I", SCRIPT, *args], capture_output=True, text=True, env=env, timeout=240, input=input_ and input_.decode())
 
@@ -417,6 +471,77 @@ class BrewCases(Base):
         self.assertIn("-p 3", self.log("notify.log"))
 
 
+class ClaudeCases(Base):
+    def test_updated_with_real_call_and_key_never_leaks(self):
+        self.claude("2.1.340", latest="2.1.341")
+        r = self.run_nu()
+        self.assertEqual(self.status("claude"), "updated", r.stdout + r.stderr)
+        self.assertEqual(self.linked_claude(), "2.1.341")
+        self.assertEqual(self.read("token_prefix_seen"), "sk-ant-", "a chamada real tem que levar a chave")
+        self.assertNotIn("TESTKEYSECRET", self.all_text() + r.stdout + r.stderr)
+        self.assertIn("claude mini64 2.1.341 (mesma versão)", open(os.path.join(self.out, "morning-line.txt")).read())
+
+    def test_rollback_relinks_and_key_is_masked_in_failure_text(self):
+        self.claude("2.1.340", latest="2.1.341", bad="2.1.341")
+        r = self.run_nu()
+        self.assertEqual(self.status("claude"), "rolled_back", r.stdout + r.stderr)
+        self.assertEqual(self.linked_claude(), "2.1.340")
+        self.assertIn("nightly-update:mini64:claude", self.log("bd.log"))
+        self.assertNotIn("TESTKEYSECRET", self.all_text() + r.stdout + r.stderr, "o stub imprime a chave no erro: o job tem que mascarar")
+        self.assertIn("sk-ant-***", self.rows()["claude"]["detail"])
+        self.assertEqual(self.state()["holds"], {"mini64:claude": "2.1.341"})
+
+    def test_no_key_is_kept_unknown_not_ok_not_rolled_back(self):
+        self.claude("2.1.340", latest="2.1.341")
+        self.run_nu(key=False)
+        self.assertEqual(self.status("claude"), "kept_unknown")
+        self.assertEqual(self.linked_claude(), "2.1.341")
+        self.assertIn("sem chamada real", open(os.path.join(self.out, "morning-line.txt")).read())
+
+    def test_quota_is_unknown_not_a_failure(self):
+        self.claude("2.1.340", latest="2.1.341")
+        self.flag("claude_quota")
+        self.run_nu()
+        self.assertEqual(self.status("claude"), "kept_unknown")
+        self.assertNotIn("create", self.log("bd.log"))
+
+    def test_nothing_newer_is_current(self):
+        self.claude("2.1.340", latest="2.1.340")
+        self.run_nu()
+        self.assertEqual(self.status("claude"), "current")
+
+    def test_rollback_without_the_old_file_uses_claude_install(self):
+        self.claude("2.1.340", latest="2.1.341", bad="2.1.341")
+        link, old = os.path.join(self.st(), "h", "bin", "claude"), os.path.join(self.st(), "h", "versions", "2.1.340")
+        os.unlink(link)
+        shutil.move(old, link)  # o claude de antes é um arquivo solto e a pasta de versões não o tem: só `claude install` traz de volta
+        self.run_nu()
+        self.assertEqual(self.status("claude"), "rolled_back", self.rows()["claude"]["detail"])
+        self.assertEqual(self.linked_claude(), "2.1.340")
+
+    def test_key_from_the_real_provider(self):
+        self.claude("2.1.340", latest="2.1.341")
+        put(os.path.join(self.T, "acct.json"), json.dumps({"current": "pool@example.com"}), 0o644)
+        put(os.path.join(self.T, "ssh.json"), json.dumps({"hosts": {"hetzner": {"ssh": "hetznert", "cap": 1, "remote_root": "/x/bundle", "remote_home": "/x", "claude_account": {"current_file": os.path.join(self.T, "acct.json"), "secret": os.path.join(self.bin, "secret")}}}}), 0o644)
+        r = self.run_nu(extra={"NU_KEY_CMD": "", "GC_SSH_CONFIG": os.path.join(self.T, "ssh.json")})
+        self.assertEqual(self.status("claude"), "updated", r.stdout + r.stderr)
+        self.assertEqual(self.read("token_prefix_seen"), "sk-ant-")
+
+    def test_no_claude_in_the_manifest_never_touches_the_vault(self):
+        self.brew("gh", "2.100", "2.106")
+        put(os.path.join(self.bin, "vault"), '#!/bin/sh\necho x >> "$ST_ROOT/vault.log"\necho "%s"\n' % KEY)
+        self.run_nu(extra={"NU_KEY_CMD": os.path.join(self.bin, "vault")})
+        self.assertEqual(self.log("vault.log"), "")
+        self.assertNotIn("claude", self.rows())
+
+    def test_malformed_claude_item_is_blind_not_a_worker_crash(self):
+        self.manifest["claude"] = {"bin": "~/bin/claude"}
+        put(os.path.join(self.T, "manifest.json"), json.dumps(self.manifest), 0o644)
+        r = self.run_nu()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("claude", r.stderr)
+
+
 class WindowCases(Base):
     def test_outside_window_does_nothing(self):
         self.brew("gh", "2.100", "2.106")
@@ -617,6 +742,7 @@ MUTANTS = [  # (nome, trecho exato do nightly-update.py, troca, teste que TEM qu
     ("M5 NEVER aceita dolt", 'base in NEVER', "False", "ManifestCases.test_never_list_is_refused"),
     ("M6 janela ignorada no orquestrador", "if not a.force_window and not (WINDOW[0] <= now.hour < WINDOW[1]):", "if False:", "WindowCases.test_outside_window_does_nothing"),
     ("M7 janela ignorada no worker", 'if not cfg.get("force_window") and not (WINDOW[0] * 60 <= mins < WINDOW[1] * 60):', "if False:", "WindowCases.test_worker_refuses_outside_window_even_if_called_directly"),
+    ("M9 máscara da chave removida", 'return KEY_RE.sub("sk-ant-***", " ".join(str(s).split()))[:n]', 'return " ".join(str(s).split())[:n]', "ClaudeCases.test_rollback_relinks_and_key_is_masked_in_failure_text"),
     ("M10 worker sem linha final conta como ok", "if not ended:", "if False:", "BrewCases.test_worker_that_dies_midway_is_incomplete"),
     ("M11 índice ilegível vira «nada a atualizar»", 'ctx["brew_outdated"] = {x["name"]: x for x in json.loads(o.out)["formulae"]} if o.rc == 0 else None', 'ctx["brew_outdated"] = {}', "BrewCases.test_unreadable_index_is_error_not_current"),
     ("M12 dry-run instala", 'if dry:\n            row["status"] = "would_update"', 'if False:\n            row["status"] = "would_update"', "WindowCases.test_dry_run_changes_nothing"),
@@ -649,6 +775,9 @@ MUTANTS = [  # (nome, trecho exato do nightly-update.py, troca, teste que TEM qu
     ("M38 notify que falha fica calado", "if r.rc != 0:  # notify que falha", "if False:  # notify que falha", "ManifestCases.test_notify_that_fails_is_said_on_stderr"),
     ("M39 holds só gravados depois do bd", 'write_json(os.path.join(OUT, "state.json"), {"holds": holds, "pending_beads": queue[:50]', 'pass  # ({"holds": holds, "pending_beads": queue[:50]', "BeadCases.test_holds_are_on_disk_before_bd_runs"),
     ("M40 ensaio notifica a rodada cega", "    if not dry:  # o ensaio não acorda ninguém", "    if True:  # o ensaio não acorda ninguém", "ManifestCases.test_blind_dry_run_does_not_notify"),
+    ("M16 cota lida como falha da versão", "if QUOTA_RE.search(r.text):", "if False:", "ClaudeCases.test_quota_is_unknown_not_a_failure"),
+    ("M41 item claude torto passa no manifest", "if cl is not None and not (", "if False and not (", "ClaudeCases.test_malformed_claude_item_is_blind_not_a_worker_crash"),
+    ("M42 cofre tocado sem claude no manifest", 'pool_key() if man.get("claude") and not a.dry_run else ("", "")', "pool_key()", "ClaudeCases.test_no_claude_in_the_manifest_never_touches_the_vault"),
     ("M28 fumaça sem resposta depois do upgrade vira updated", 'return ("kept_unknown", "comando 0 e fumaça depois sem resposta") if ok else ("rollback", "")', 'return ("updated", "") if ok else ("rollback", "")', "BrewCases.test_smoke_with_no_answer_after_upgrade_is_kept_unknown"),
     # ga-5353jch: a fila pending_beads do state.json com valor torto (os casos moram em test_nightly_update_pending_beads.py, travado)
     ("M41 prio booleana volta a passar (isinstance em vez de type)", 'type(p.get("prio")) is int and', 'isinstance(p.get("prio"), int) and', "test_nightly_update_pending_beads/PendingBeads.test_bool_prio_is_dropped_before_bd"),

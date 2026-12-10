@@ -1,10 +1,10 @@
 #!/usr/bin/env -S python3 -I
-"""nightly-update.py — atualização noturna (00-06h) do brew no mini64, com teste de fumaça e volta atrás (ga-3gh8dx7.1, fatia 1; épico ga-3gh8dx7). Python 3.9+, só biblioteca padrão.
+"""nightly-update.py — atualização noturna (00-06h) do brew no mini64, com teste de fumaça e volta atrás (ga-3gh8dx7.1, fatias 1 a 3; épico ga-3gh8dx7). Python 3.9+, só biblioteca padrão.
 
 Contents
   Por quê · O que atualiza · Como decide · Estados · Saída · Alarme · Segurança · Fatias seguintes · Env · Códigos
 
-POR QUÊ  08/12: o MBP passou o dia parado com o Claude Code 2.1.143 e o mini estava na 2.1.339: nada mantinha as máquinas em dia. Esta fatia entrega o miolo, no mini64, para o brew (gh, git, python, bitwarden-cli, cloudflared, tailscale, jq, uv); o resto vem nas fatias seguintes.
+POR QUÊ  08/12: o MBP passou o dia parado com o Claude Code 2.1.143 e o mini estava na 2.1.339: nada mantinha as máquinas em dia. Estas fatias entregam o miolo, no mini64, para o Claude Code e para o brew (gh, git, python, bitwarden-cli, cloudflared, tailscale, jq, uv); o resto vem nas fatias seguintes.
 O QUE ATUALIZA  a lista é o MANIFEST deste arquivo (ou NU_MANIFEST, um json). FORA, de propósito, e o job RECUSA o manifest que os traga (NEVER): beads/bd, dolt, gascity/gc, gastown (camada 2: o vigia semanal abre bead, a troca é decisão) e tmux (só com a cidade
   drenada). Fórmula não instalada é `absent`; fórmula com `brew pin` é `pinned` (o `beads` está pinado de propósito).
 COMO DECIDE  o orquestrador roda um worker (este mesmo arquivo, `--worker`; as fatias seguintes o mandam também por ssh) que, por fórmula: versão antes → candidata (igual = `current`; igual à que já reprovou = `held`) → fumaça ANTES → `brew upgrade` → versão depois →
@@ -14,6 +14,9 @@ COMO DECIDE  o orquestrador roda um worker (este mesmo arquivo, `--worker`; as f
   versão ligada mudar, nunca vira bom: `kept_unknown` (comando ok, fumaça ok, versão ilegível) ou `update_failed`. `decide()` é a tabela, varrida por todas as combinações no teste. Brew: `brew unlink` + o keg
   novo vai para <Cellar>/.nu-quarantine + `brew link --overwrite` (o `brew link` liga o keg MAIS NOVO, por isso o novo sai do caminho; HOMEBREW_NO_INSTALL_CLEANUP=1 mantém o antigo). A versão reprovada vai para `holds` (state.json): a noite seguinte NÃO a reinstala
   (`held`) até sair uma versão diferente.
+  CLAUDE CODE (fatia 3): `claude update` é o comando; a candidata é `?` (só se sabe instalando: versão igual depois com fumaça ok = `current`). Fumaça = `claude --version` + UMA chamada real `claude -p` (haiku) com a chave da conta `current` do pool (gc-session-ssh, ou NU_KEY_CMD),
+  entregue SÓ pela entrada padrão do worker e pela env CLAUDE_CODE_OAUTH_TOKEN da chamada: nunca argv, arquivo, log, bead ou notify (`one()` mascara sk-ant-… em todo texto gravado). Sem chave ou cota/limite da conta (QUOTA_RE) = `unknown` → `kept_unknown`, nunca ok e nunca volta atrás.
+  A volta religa o symlink para <versions>/<antes> (troca atômica; sem o arquivo, `claude install <antes>`). A linha da manhã diz a versão do claude por máquina e se são iguais.
 ESTADOS (por fórmula)  updated · current (já era a mais nova) · held · absent · pinned · would_update (--dry-run) · kept_unknown (ficou, sem prova inteira: fumaça DEPOIS sem resposta, versão depois ilegível, ou o comando saiu com erro mas a versão mudou e a fumaça passa; aparece com «?») · broken_before · update_failed (o comando falhou,
   ou saiu 0 sem a versão mudar, ou a versão depois é ilegível; a ferramenta serve, mas a atualização não está provada: conta como falha) ·
   rolled_back · rollback_failed · deadline (passou das 04:30: não começa item novo, o rebuild do engine é 04:45; a linha da manhã lista quem ficou sem rodar) · error (defeito do job nesse item: nunca vira ok). Por máquina: ok · skipped_disk (< NU_MIN_FREE_GB livres) · outside_window ·
@@ -22,8 +25,8 @@ SAÍDA  stdout (uma linha por ferramenta que mudou ou falhou + a linha da manhã
 ALARME  rolled_back/update_failed → bead P1; rollback_failed → bead P0; máquina `incomplete`/`error` → bead P1. UMA bead por rótulo nightly-update:<máquina>:<ferramenta> (a máquina inteira usa `_machine`): se já há uma não fechada, comenta nela; a bead NÃO fecha sozinha, quem a fecha é gente.
   `bd list` que falha NÃO cria (duplicata é pior que esperar a noite): a bead fica em `pending_beads` do state.json e a rodada seguinte repete; pendente torta no state.json (item sem forma, prio que não é int de 0 a 4, ou `pending_beads` que não é lista) é descartada com aviso no stderr. Notify P3 (P4 se houve rollback_failed) com a linha da manhã. broken_before, kept_unknown, held e deadline vão só para a linha da manhã, sem bead.
 SEGURANÇA  o worker se recusa fora de 00:00-06:00 do relógio DA MÁQUINA (só o --force-window do operador passa). --dry-run não instala nada, não grava log, estado nem resumo, não cria bead nem notify; mexe só no índice do `brew update` e no arquivo de lock.
-FATIAS SEGUINTES (ga-3gh8dx7.1): Claude Code na mesma versão · MCP e browsers do Playwright · mini16 e MBP por ssh (com presença), --report, plist e runbook. A implementação completa e testada está em origin/wip/ga-3gh8dx7.1-completo.
-Env: GC_CITY_PATH · NU_OUT (estado) · NU_MANIFEST · NU_BD · NU_NOTIFY · NU_MIN_FREE_GB (10) · NU_LAST_START (04:30) · NU_MACHINE_TIMEOUT_S (5400) · NU_SMOKE_TIMEOUT_S (90) · de teste: NU_NOW ("AAAA-MM-DD HH:MM").
+FATIAS SEGUINTES (ga-3gh8dx7.1): MCP e browsers do Playwright · mini16 e MBP por ssh (com presença), --report, plist e runbook. A implementação completa e testada está em origin/wip/ga-3gh8dx7.1-completo.
+Env: GC_CITY_PATH · NU_OUT (estado) · NU_MANIFEST · NU_BD · NU_NOTIFY · NU_MIN_FREE_GB (10) · NU_LAST_START (04:30) · NU_MACHINE_TIMEOUT_S (5400) · NU_SMOKE_TIMEOUT_S (90) · NU_KEY_CMD (comando que imprime a chave do pool; sem ele, o provider gc-session-ssh) · de teste: NU_NOW ("AAAA-MM-DD HH:MM").
 CÓDIGOS  0 rodou (ferramenta que voltou atrás NÃO muda o código: o alarme é a bead e o notify) · 1 rodada cega · 2 uso.
 """
 from __future__ import annotations
@@ -31,9 +34,12 @@ from __future__ import annotations
 import argparse
 import datetime
 import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -47,6 +53,7 @@ CITY = os.environ.get("GC_CITY_PATH") or (os.path.dirname(HERE) if HERE else os.
 OUT = os.environ.get("NU_OUT") or os.path.join(CITY, ".gc", "nightly-update")
 LOG = os.path.join(OUT, "nightly-update.jsonl") if os.environ.get("NU_OUT") else os.path.join(CITY, ".gc", "logs", "nightly-update.jsonl")
 MARK, KEY_RE, VER_RE = "@@NU@@ ", re.compile(r"sk-ant-[A-Za-z0-9_-]+"), re.compile(r"\d+\.\d+(?:\.\d+)*")
+QUOTA_RE = re.compile(r"usage limit|rate.?limit|quota|credit balance|overloaded|\b429\b|\b529\b", re.I)  # limite da CONTA, não defeito da versão: a fumaça fica `unknown`
 NEVER = frozenset({"beads", "bd", "dolt", "gascity", "gc", "gastown", "tmux"})  # camada 2 (vigia semanal) e tmux (só com cidade drenada)
 BD, NOTIFY = os.environ.get("NU_BD", "bd"), os.environ.get("NU_NOTIFY", "notify")
 FAIL_STATUS = ("rolled_back", "rollback_failed", "update_failed")  # o que vira bead e o que o resumo conta como falha
@@ -56,6 +63,7 @@ BREW_ENV = {"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1", 
 
 SMOKE_PY = "import ssl, sqlite3, json, urllib.request"
 DEFAULT_MANIFEST = {
+    "claude": {"bin": "~/.local/bin/claude", "versions": "~/.local/share/claude/versions"},
     "brew": [
         {"name": "gh", "smoke": [["gh", "--version"], ["gh", "auth", "status"]]},
         {"name": "git", "smoke": [["git", "--version"]]},
@@ -176,6 +184,9 @@ def load_manifest(path: str = "") -> dict:
     brews = man.get("brew")
     if not isinstance(brews, list) or not brews:
         raise ValueError("manifest sem lista `brew` (chave errada, vazia ou torta): não é «nada a fazer», é manifest errado")
+    cl = man.get("claude")  # ausente → o job não mexe no claude; torto → rodada cega (o worker não pode cair com KeyError no meio da noite)
+    if cl is not None and not (isinstance(cl, dict) and all(isinstance(cl.get(k), str) and cl[k] for k in ("bin", "versions"))):
+        raise ValueError("item `claude` do manifest recusado (esperava {\"bin\": ..., \"versions\": ...})")
     for it in brews:
         if not isinstance(it, dict):
             raise ValueError(f"item de brew recusado: {it!r} (não é um objeto)")
@@ -219,6 +230,75 @@ class Tool:
     def upgrade(self) -> tuple: raise NotImplementedError  # (ok, saída)
     def smoke(self) -> tuple: raise NotImplementedError
     def rollback(self, before: str, after: str) -> str: raise NotImplementedError  # "" = voltou e conferiu · texto = por que não
+
+
+class ClaudeTool(Tool):
+    kind = "claude"
+
+    def __init__(self, ctx: dict):
+        super().__init__("claude", ctx)
+        spec = ctx["manifest"]["claude"]
+        self.bin, self.vdir = home(spec["bin"]), home(spec["versions"])
+
+    def present(self) -> bool:
+        return os.path.exists(self.bin)
+
+    def version(self) -> str:
+        # vazio/ilegível (sem número de versão na saída) → Unreadable, o item vira error; falhou (rc≠0, não roda) → o mesmo: nunca «atual»
+        r = sh([self.bin, "--version"], timeout=60)
+        v = ver_of(r.out) if r.rc == 0 else None
+        if v is None:
+            raise Unreadable(f"claude --version ilegível (rc {r.rc})")
+        return v
+
+    def candidate(self):
+        return "?"
+
+    def upgrade(self) -> tuple:
+        r = sh([self.bin, "update"], timeout=900)
+        return r.rc == 0, tail(r.text)
+
+    def smoke(self) -> tuple:
+        r = sh([self.bin, "--version"], timeout=60)
+        if r.rc != 0 or ver_of(r.out) is None:
+            return "fail", f"claude --version: rc {r.rc} {tail(r.text, 120)}"
+        key = self.ctx.get("key")
+        if not key:
+            return "unknown", "sem chave do pool: chamada real não feita"
+        with tempfile.TemporaryDirectory(prefix="nu-claude-") as d:
+            env = dict(os.environ, CLAUDE_CODE_OAUTH_TOKEN=key)
+            r = sh([self.bin, "-p", "Responda apenas: OK", "--model", "haiku", "--output-format", "json", "--no-session-persistence", "--setting-sources", "local"],
+                   timeout=150, cwd=d, env=env)
+        if r.why == "timeout":
+            return "unknown", "chamada de modelo sem resposta em 150s"
+        if r.why == "oserror":
+            return "fail", "claude não roda"
+        if QUOTA_RE.search(r.text):
+            return "unknown", "cota/limite da conta (não é da versão): " + tail(r.text, 100)
+        try:
+            j = json.loads(r.out)
+        except ValueError:
+            return "fail", f"resposta ilegível (rc {r.rc}): {tail(r.text, 120)}"
+        if r.rc == 0 and isinstance(j, dict) and not j.get("is_error") and str(j.get("result", "")).strip():
+            return "ok", ""
+        return "fail", f"chamada de modelo falhou (rc {r.rc}): {tail(r.text, 160)}"
+
+    def rollback(self, before: str, after: str) -> str:
+        target = os.path.join(self.vdir, before)
+        if os.path.isfile(target) and os.path.islink(self.bin):
+            tmp = self.bin + ".nu-tmp"
+            try:
+                if os.path.lexists(tmp):
+                    os.unlink(tmp)
+                os.symlink(target, tmp)
+                os.replace(tmp, self.bin)  # troca atômica do symlink: nunca há um instante sem claude
+            except OSError as e:
+                return f"não consegui religar o symlink: {e.__class__.__name__}"
+        else:
+            r = sh([self.bin, "install", before], timeout=900)
+            if r.rc != 0:
+                return f"versão {before} não está em {self.vdir} e `claude install` falhou: {tail(r.text, 160)}"
+        return ""
 
 
 class BrewTool(Tool):
@@ -408,7 +488,7 @@ def hm(s: str) -> int:
 
 
 def worker() -> int:
-    sys.stdin.readline()  # 1ª linha: reservada à chave do pool (fatia do Claude Code); a 2ª é a configuração
+    key = (sys.stdin.readline() or "").strip()  # 1ª linha: a chave do pool (só por aqui: nunca argv/arquivo/log); a 2ª é a configuração
     try:
         cfg = json.loads(sys.stdin.readline() or "")
     except ValueError:
@@ -438,9 +518,9 @@ def worker() -> int:
     except ValueError as e:
         emit({"machine": True, "status": "error", "detail": one(e, 200)})
         return 1
-    ctx: dict = {}
+    ctx: dict = {"manifest": man, "key": key if KEY_RE.fullmatch(key) else ""}  # vazio → sem chamada real (fumaça `unknown`); falhou/ilegível (não é sk-ant-…) → o mesmo, nunca «chave boa»
     holds = cfg.get("holds") or {}
-    tools: list = []
+    tools: list = [ClaudeTool(ctx)] if man.get("claude") else []
     brews = man["brew"]  # load_manifest garante a lista não vazia
     if brews:
         # vazio → nenhuma fórmula; falhou/ilegível → ctx[...] fica None e cada item vira `error`, nunca «atual»
@@ -471,6 +551,35 @@ def worker() -> int:
 
 
 # ---------------------------------------------------------------- o orquestrador: roda no mini64 e lê o que o worker devolveu
+def load_mod(path: str, name: str):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def pool_key():
+    """(chave, motivo). vazio (nenhum host com claude_account) → sem chave, a fumaça do claude fica `unknown`; falhou/ilegível (cofre fechado, conta sem item) → o mesmo, NUNCA «chave boa». O texto do provider não traz a chave."""
+    cmd = os.environ.get("NU_KEY_CMD")
+    if cmd:
+        r = sh(shlex.split(cmd), timeout=30)
+        k = r.out.strip()
+        return (k, "") if r.rc == 0 and KEY_RE.fullmatch(k) else ("", f"NU_KEY_CMD rc {r.rc}")
+    try:
+        mod = load_mod(os.path.join(HERE, "gc-session-ssh"), "gc_session_ssh")
+        raw = mod.load_config()[2]
+        for h in sorted(raw.get("hosts") or {}):
+            try:
+                cfg = mod.Cfg(h)
+            except mod.Fail:
+                continue
+            if cfg.acct:
+                return mod.acct_key(cfg, mod.acct_email(cfg)), ""
+        return "", "nenhum host da config segue o pool (claude_account)"
+    except Exception as e:  # noqa: BLE001 — Fail, NoKey, SystemExit do provider: tudo é «sem chave»
+        return "", f"chave do pool ilegível: {e.__class__.__name__}: {one(e, 140)}"
+
+
 def read_rows(out: str) -> tuple:
     """(linhas de ferramenta, linhas de máquina, terminou?). Linha sem a marca (banner do ssh) some; JSON torto é pulado."""
     rows, mach, ended = [], [], False
@@ -491,10 +600,10 @@ def read_rows(out: str) -> tuple:
     return rows, mach, ended
 
 
-def run_machine(label: str, base: dict) -> dict:
+def run_machine(label: str, base: dict, key: str = "") -> dict:
     """{"host","state","detail","rows","machine"}; state ∈ ok·skipped_disk·outside_window·deadline·incomplete·error."""
     res = {"host": label, "state": "", "detail": "", "rows": [], "machine": []}
-    payload = ("\n" + json.dumps(dict(base, host=label)) + "\n").encode()  # 1ª linha reservada à chave do pool
+    payload = (key + "\n" + json.dumps(dict(base, host=label)) + "\n").encode()  # a chave vai só pela entrada padrão do worker
     r = sh([sys.executable, "-I", SELF, "--worker"], timeout=int(os.environ.get("NU_MACHINE_TIMEOUT_S", "5400")), data=payload)
     rows, mach, ended = read_rows(r.out)
     res["rows"], res["machine"] = rows, mach
@@ -570,7 +679,10 @@ def beads_for(results: list) -> list:
 
 
 def morning_line(results: list, night: str) -> str:
-    parts = []
+    cl = {m["host"]: r.get("after") or r.get("before") or "?" for m in results for r in m["rows"] if r.get("tool") == "claude" and r.get("kind") == "claude"}
+    vers = set(v for v in cl.values() if v != "?")
+    same = len(vers) == 1 and len(cl) == len(results) and "?" not in cl.values()
+    parts = [f"claude {', '.join(f'{h} {v}' for h, v in cl.items()) or 'sem leitura'}" + (" (mesma versão)" if same else " (VERSÕES DIFERENTES)" if len(vers) > 1 else "")]
     cnt: dict = {}
     for m in results:
         for r in m["rows"]:
@@ -658,12 +770,13 @@ def main() -> int:
         return 0
     try:
         man_path = os.environ.get("NU_MANIFEST", "")
-        load_manifest(man_path)  # manifest recusado ou ilegível levanta ValueError: rodada cega, nunca «nada a fazer»
+        man = load_manifest(man_path)  # manifest recusado ou ilegível levanta ValueError: rodada cega, nunca «nada a fazer»
+        key, key_why = pool_key() if man.get("claude") and not a.dry_run else ("", "")  # sem claude no manifest ou em --dry-run (não faz chamada real) o cofre nem é tocado
         state = read_state()
         base = {"manifest_path": man_path, "holds": state.get("holds") or {}, "dry": a.dry_run, "force_window": a.force_window, "min_free_gb": float(os.environ.get("NU_MIN_FREE_GB", "10")),
                 "last_start": os.environ.get("NU_LAST_START", "04:30"), "now": os.environ.get("NU_NOW", "")}
-        results = [run_machine("mini64", base)]
-        line = morning_line(results, night)
+        results = [run_machine("mini64", base, key)]
+        line = morning_line(results, night) + (f" · fumaça do claude sem chamada real ({key_why})" if man.get("claude") and not key and not a.dry_run else "")
         for m in results:
             print(f"{m['host']}: {m['state']}{(' — ' + one(m['detail'], 200)) if m['detail'] else ''}")
             for r in m["rows"]:
