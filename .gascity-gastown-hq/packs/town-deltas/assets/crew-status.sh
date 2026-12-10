@@ -4,26 +4,36 @@
 #
 # Usage: crew-status.sh <session> <agent> <configdir>
 #
-# Prints:  [🔔 PRECISA DE VOCÊ · ] <bead-id> · <title…> [· 📬 N] [· ✎]
+# Prints:  [🔔 PRECISA DE VOCÊ · ] <bead-id> · <title…> [· 📬 N[?]] [· ✎]
 # and flips the whole bar to an alert color while mail is pending.
 #
 # DOLT-SAFETY (the Mayor's gate): the tick itself makes ZERO blocking Dolt
 # calls. `bd show` (title) and `gc mail check` (mail count) run only in
 # detached BACKGROUND refreshers, guarded by a per-key lock and a TTL
 # (stale-while-revalidate). The tick reads local cache files + local git +
-# a tmux query — all instant. So the footer never blocks and never hammers
-# Dolt at 5s, even if Dolt is slow (gc mail check was measured at ~7.5s).
+# a tmux query — all instant. So the footer never blocks, even if Dolt is
+# slow (gc mail check was measured at ~7.5s). Dolt sees at most ONE refresh
+# per key at a time (the lock), every call has a hard deadline (gc 60 s, bd
+# 10 s, +5 s to kill what ignores TERM), an answer is reused for its TTL
+# (mail 300 s, title 120 s) and a FAILED refresh keeps the old cache and
+# waits FAIL_TTL (60 s) before the next try (ga-z4oexn5) — never 1 per 5 s
+# tick. A mail count older than 2×TTL (gc failing, or the refresh not back yet) is shown as '📬 N?'.
 
 SESSION="$1" AGENT="$2" CONFIGDIR="$3"
 [ -z "$AGENT" ] && exit 0
 
 gcmux() { tmux ${GC_TMUX_SOCKET:+-L "$GC_TMUX_SOCKET"} "$@"; }
-# Portable timeout wrapper (timeout/gtimeout/none) for the bg refreshers.
+# Deadline wrapper for the bg refreshers: `to <secs> <cmd...>`, needs timeout or gtimeout (coreutils); -k 5 also kills what ignores TERM.
+# Without either there is no way to bound the call, so it does NOT run (rc 127 = the refresh failed, the cache stays): a gc that never
+# ends would outlive the 90 s stale-lock drop, a second refresher would start, and the first one's rmdir would free the second's lock.
 to() {
-  if command -v timeout >/dev/null 2>&1; then timeout "$@"
-  elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$@"
-  else shift; "$@"; fi
+  if command -v timeout >/dev/null 2>&1; then timeout -k 5 "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then gtimeout -k 5 "$@"
+  else return 127; fi
 }
+# mtime of a file in seconds. GNU first (there `stat -f` is "filesystem" and prints junk); BSD/macOS (the mini) has no -c and answers `-f %m`.
+# vazio/falhou/ilegível (nenhuma forma do stat respondeu com número) → '' e cada chamador diz o que '' vale
+mtime() { _mt=$(stat -c %Y "$1" 2>/dev/null) || _mt=$(stat -f %m "$1" 2>/dev/null) || _mt=""; case "$_mt" in ''|*[!0-9]*) _mt="" ;; esac; printf '%s' "$_mt"; }
 
 base="${AGENT##*.}"; base="${base%%-*}"
 # ga-iklv818: cache privado do usuário (era /tmp compartilhado: outro usuário poderia plantar link/arquivo); dono conferido.
@@ -31,6 +41,8 @@ CACHE="${GC_FOOTER_CACHE:-${HOME:-/nonexistent}/.cache/gc-footer-cache}"
 (umask 077; mkdir -p "$CACHE") 2>/dev/null
 { [ -d "$CACHE" ] && [ ! -L "$CACHE" ] && [ -O "$CACHE" ]; } || exit 0
 now=$(date +%s)
+MAIL_TTL=300   # correio: consulta no máximo 1x a cada 5 min enquanto o gc responde
+FAIL_TTL=60    # ga-z4oexn5: espera depois de um refresh que FALHOU, antes de tentar de novo
 # Build "…" and "—" from explicit bytes — appending a literal multibyte char
 # directly after a $var expansion is mis-parsed by /bin/sh under some locales
 # (C.UTF-8), which silently mangles the whole string. Octal printf is locale-proof.
@@ -39,22 +51,33 @@ DASH=$(printf '\342\200\224')  # —
 
 # --- stale-while-revalidate: read cache now; refresh in background if stale ---
 # maybe_refresh <key> <ttl_sec> <cmd...>  (cmd's stdout becomes the new value)
+# ga-z4oexn5: cmd que sai ≠ 0 (ou um mv que falha) deixa o cache como está e grava o carimbo $key.fail; com o carimbo mais novo que FAIL_TTL
+# nenhum refresh começa (antes: 1 por tick de 5 s por crew, enquanto o Dolt estivesse fora, ou para uma branch que só parece bead). Sucesso
+# apaga o carimbo. O refresh que começa também varre os temporários tmp.* com mais de 10 min (resto de um refresher morto por kill -9).
 maybe_refresh() {
   key="$1"; ttl="$2"; shift 2
-  cf="$CACHE/$key"; lock="$CACHE/$key.lock"
-  # Drop a stale lock (a refresher that died mid-run) older than 90s (ga-iklv818: the mail refresh may run 60s).
+  cf="$CACHE/$key"; lock="$CACHE/$key.lock"; ff="$CACHE/$key.fail"
+  # Drop a stale lock (a refresher that died mid-run) older than 90s: o refresh mais longo é o gc, 60 s + 5 s do -k (ga-iklv818, ga-z4oexn5).
   if [ -d "$lock" ]; then
-    lm=$(stat -f %m "$lock" 2>/dev/null || echo "$now")
+    # vazio/ilegível → lm=$now (idade 0: o trinco fica e a próxima volta tenta de novo)
+    lm=$(mtime "$lock"); lm=${lm:-$now}
     [ $(( now - lm )) -gt 90 ] && rmdir "$lock" 2>/dev/null
   fi
   fresh=0
   if [ -f "$cf" ]; then
-    m=$(stat -f %m "$cf" 2>/dev/null || echo 0)
+    # vazio/ilegível → m=0 (velho: refaz)
+    m=$(mtime "$cf"); m=${m:-0}
     [ $(( now - m )) -lt "$ttl" ] && fresh=1
   fi
+  if [ "$fresh" -eq 0 ] && [ -f "$ff" ]; then
+    # vazio/ilegível → fm=$now (carimbo novo: espera FAIL_TTL, não martela o Dolt)
+    fm=$(mtime "$ff"); fm=${fm:-$now}
+    [ $(( now - fm )) -lt "$FAIL_TTL" ] && fresh=1
+  fi
   if [ "$fresh" -eq 0 ] && mkdir "$lock" 2>/dev/null; then
-    ( tf=$(mktemp "$CACHE/$key.XXXXXX" 2>/dev/null) || { rmdir "$lock" 2>/dev/null; exit 0; }
-      if "$@" > "$tf" 2>/dev/null; then mv -f "$tf" "$cf" 2>/dev/null; else rm -f "$tf"; fi
+    ( find "$CACHE" -maxdepth 1 -type f -name 'tmp.*' -mmin +10 -exec rm -f {} + 2>/dev/null
+      tf=$(mktemp "$CACHE/tmp.$key.XXXXXX" 2>/dev/null) || { rmdir "$lock" 2>/dev/null; exit 0; }
+      if "$@" > "$tf" 2>/dev/null && mv -f "$tf" "$cf" 2>/dev/null; then rm -f "$ff"; else rm -f "$tf"; : > "$ff"; fi
       rmdir "$lock" 2>/dev/null ) >/dev/null 2>&1 </dev/null &
   fi
 }
@@ -64,12 +87,17 @@ fetch_title() { _ft=$(to 10 bd show "$1" --json 2>/dev/null) || return 1; _ft=$(
 # ga-iklv818: prazo 60 s (cortar em 12 s deixava a consulta abandonada no Dolt). `gc mail check` sai 0 com "<N> unread…" quando
 # há correio e 1 com saída VAZIA quando a caixa está vazia (o caso normal, documentado no --help) → 0. Qualquer outro desfecho
 # (rc 1 com texto no stdout OU no stderr, rc>1, estouro 124, primeira palavra que não é número) é falha: rc 1 e o cache NÃO é trocado.
+# ga-z4oexn5: o gc real avisa 'warning: builtin pack "<nome>" …' no stderr (pack editado no disco; medido no mini em 10/12 com a caixa vazia:
+# rc 1, stdout vazio, 3 linhas, todas assim); só essas linhas são ignoradas: qualquer OUTRA, mesmo escrita 'warning: …', é erro e não é caixa vazia.
 fetch_mail()  {
   # gc sai 1 também em ERRO (mensagem no stderr, stdout vazio — gate ga-3lykciu): só é caixa vazia com stdout E stderr vazios
-  _fe=$(mktemp "$CACHE/mail-err.XXXXXX" 2>/dev/null) || return 1
+  _fe=$(mktemp "$CACHE/tmp.mail-err.XXXXXX" 2>/dev/null) || return 1
   _fm=$(to 60 gc mail check "$1" 2>"$_fe"); _rc=$?
-  # as linhas 'warning: …' que o gc imprime em TODA chamada (packs editados no disco) não são erro (gate ga-iklv818 tentativa 3)
-  _fes=$(grep -v '^warning:' "$_fe" 2>/dev/null | tr -d '[:space:]'); rm -f "$_fe"
+  # vazio → o stderr sem as linhas do pack está limpo (com rc 1 e stdout vazio é caixa vazia); falhou/ilegível (grep rc ≥ 2) → falha, o cache fica
+  _fes=$(grep -v '^warning: builtin pack' "$_fe" 2>/dev/null); _gr=$?
+  rm -f "$_fe"
+  [ "$_gr" -le 1 ] || return 1
+  _fes=$(printf '%s' "$_fes" | tr -d '[:space:]')
   if [ "$_rc" = 1 ] && [ -z "$(printf '%s' "$_fm" | tr -d '[:space:]')" ] && [ -z "$_fes" ]; then echo 0; return 0; fi
   [ "$_rc" = 0 ] || return 1
   _fm=$(printf '%s\n' "$_fm" | awk 'NR==1{print $1; exit}')
@@ -99,10 +127,20 @@ if [ -n "$bead" ]; then
   title=$(cat "$CACHE/title-$bead" 2>/dev/null)
 fi
 
-# --- mail: read cache instantly; refresh in bg (TTL 300s; ga-iklv818: 25 s fazia ~20 gc mail check/min com 8 crews) ---
-maybe_refresh "mail-$base" 300 fetch_mail "$AGENT"
-m=$(cat "$CACHE/mail-$base" 2>/dev/null)
-case "$m" in ''|*[!0-9]*) m=0 ;; esac
+# --- mail: read cache instantly; refresh in bg (MAIL_TTL 300s; ga-iklv818: 25 s fazia ~20 gc mail check/min com 8 crews) ---
+maybe_refresh "mail-$base" "$MAIL_TTL" fetch_mail "$AGENT"
+# ga-z4oexn5: contagem velha ou desconhecida não parece fresca. Sem cache → m=0, e '?' só se a última tentativa falhou (senão é a 1ª volta ou o
+# refresh ainda está rodando). Com cache: '?' se o texto não é número, se a idade passa de 2×MAIL_TTL ou se a idade não foi lida.
+mf="$CACHE/mail-$base"; m=0; unk=0
+if [ -f "$mf" ]; then
+  # vazio (arquivo sem texto) → m=0 e '?'; falhou/ilegível (cat falhou, texto que não é número) → m=0 e '?': nunca vale "sem correio"
+  m=$(cat "$mf" 2>/dev/null)
+  case "$m" in ''|*[!0-9]*) m=0; unk=1 ;; esac
+  # vazio/ilegível (mtime não lido) → idade desconhecida, '?'
+  cm=$(mtime "$mf")
+  if [ -z "$cm" ] || [ $(( now - cm )) -gt $(( 2 * MAIL_TTL )) ]; then unk=1; fi
+elif [ -f "$mf.fail" ]; then unk=1
+fi
 
 # --- dirty branch (local git, no Dolt) ---
 dirty=""
@@ -110,7 +148,7 @@ if [ -n "$wd" ] && [ -n "$(git -C "$wd" status --porcelain 2>/dev/null | head -1
   dirty=" · ✎"
 fi
 
-# --- alert flip: whole bar -> alert red while mail is pending ---
+# --- alert flip: whole bar -> alert red while mail is pending (a contagem velha > 0 mantém o alerta: o '?' diz que pode estar desatualizada) ---
 if [ "$m" -gt 0 ] 2>/dev/null; then
   gcmux set-option -t "$SESSION" status-style "bg=#c0392b,fg=#ffffff" 2>/dev/null
 else
@@ -130,7 +168,10 @@ if [ -n "$bead" ]; then
 else
   out="$out$DASH"
 fi
-[ "$m" -gt 0 ] 2>/dev/null && out="$out · 📬 $m"
+q=""; [ "$unk" -eq 1 ] && q="?"
+if [ "$m" -gt 0 ] 2>/dev/null; then out="$out · 📬 $m$q"
+elif [ "$unk" -eq 1 ]; then out="$out · 📬 ?"
+fi
 out="$out$dirty"
 
 printf '%s ' "$out"
