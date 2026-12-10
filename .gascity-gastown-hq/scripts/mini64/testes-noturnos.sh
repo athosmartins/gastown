@@ -5,7 +5,7 @@
 #   O que faz · Estado e chave de desligar · Saída
 #
 # O QUE FAZ: roda o hetzner-nightly-tests.sh SEM alterá-lo (o selftest dele não está no espelho do nó e dá para quebrá-lo sem ver; o script já orquestra no mini, só o lote ia ao nó por ssh). O que era do nó vira AMBIENTE:
-#   HZN_RUN = testes-noturnos-run-m16.py (o lote no mini 16; com a chave testes-noturnos-local.on, testes-noturnos-run.py: o lote local no 64, sob o perfil Seatbelt do gate) · HZN_SSH=true (o deploy ao nó vira no-op: o runner usa o plugin do repo) · HETZNER_RSYNC_FILTER vazio e HZN_PII_SCAN nulo (o 64 é a casa do dado e a
+#   HZN_RUN = testes-noturnos-run-m16.py (o lote no mini 16; com a chave testes-noturnos-local.on, testes-noturnos-run.py: o lote local no 64, sob o perfil Seatbelt do gate) · HZN_SSH=true (o deploy ao nó vira no-op: o runner usa o plugin do repo) · HETZNER_RSYNC_FILTER vazio e HZN_PII_SCAN nulo (o 64 é a casa do dado, o 16 também é máquina do Athos e pode ler dado (papeis-das-maquinas, regra 1): filtro e scanner guardam só o que sai para o Hetzner; e a
 #   rede está barrada: nada a reter, os arquivos que o nó não recebia passam a rodar; mac-only continua FORA, como no nó) · HZN_LANES=1. Na noite COMPLETA chama testes-noturnos-confirma.py (falha NOVA que continua na noite seguinte),
 #   mas só com a comparação DESTA noite «ok» e a linha de base avançada nela: o nightly deixa a lista de novas VAZIA também quando a comparação foi indisponível, e vazia aí é «não sei», não «nenhuma nova».
 # ONDE: o orquestrador (este script + hetzner-nightly-tests.sh: lotes, orçamento, relatório, comparação, confirmadas) roda SEMPRE no 64; só o pytest de cada lote vai, por padrão, para o mini 16 via testes-noturnos-run-m16.py
