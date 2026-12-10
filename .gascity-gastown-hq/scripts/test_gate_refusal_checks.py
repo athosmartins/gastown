@@ -270,6 +270,17 @@ class Registry(T):
         st, rows, problems = P.read_registry(self.reg)
         self.assertEqual((st, problems, rows["comment-lies"]["status"], rows["comment-lies"]["bead"]), ("ok", [], "desligada", "ga-38utcnm"))
 
+    def test_the_versioned_registry_decides_race_concurrency_without_a_check_so_the_refusals_that_opened_ga_u72rebl_open_nothing(self):
+        # ga-u72rebl: race-concurrency was measured (8 refusals in 8 beads, read one by one: 6 mechanisms; the largest, writing over a stale read, is 3 beads in 3 forms and only 2 are SQL, below the A/B ratchet floor; the SQL signature would refuse 497 of the 617 status UPDATEs of the WA repo that are already right) and the registry decides it; without its row these 6 refusals open a bead again
+        # vazio → o registro real sem a linha da classe: o ciclo abre a bead e o teste cai; falhou/ilegível → copyfile levanta e o teste cai
+        shutil.copyfile(os.path.join(HERE, "gate-refusal-checks.registry.tsv"), self.reg)
+        self.refuse("race-concurrency", 6)
+        rc, j = self.js("--apply")
+        self.assertEqual((rc, self.verds(j)["race-concurrency"], self.bd.created), (0, "coberta", []))
+        # vazio → sem a linha da classe: KeyError e o teste cai; falhou/ilegível → state != "ok" e rows vazio: o mesmo. A linha tem de ser `desligada`: `ativa` afirmaria uma checagem que não existe e `em-teste` sem caminho de script faria a catraca sair 2 (fora-do-contrato) todo dia
+        st, rows, problems = P.read_registry(self.reg)
+        self.assertEqual((st, problems, rows["race-concurrency"]["status"], rows["race-concurrency"]["bead"]), ("ok", [], "desligada", "ga-u72rebl"))
+
 
 class MeterInput(T):
     def test_unusable_meter_json_is_nao_sei_and_nothing_is_asked(self):
