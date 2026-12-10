@@ -2711,13 +2711,18 @@ GATE_LOCK_HB="$GATE_LOCK_DIR/heartbeat"
 # ga-wvfj70r: o trinco tem DONO. Cada processo grava, na pasta que tomou, um arquivo com a identidade dele (GATE_CLAIM_LATCH_ME); a soltura apaga só o PRÓPRIO arquivo e tenta o rmdir,
 # que só passa com a pasta vazia. Quem parou além do TTL e teve o trinco retomado por outra admissão solta, ao acordar, um arquivo que já não existe e NÃO leva o trinco vivo da outra.
 # A identidade não é exportada de propósito: o filho (o revisor que roda o dispatcher à mão) e o exec da rodada seguinte geram a deles.
-# gate_claim_latch_take <id> → 0 tomou · 1 outra admissão segura (vivo), ou duas tomadas se cruzaram na pasta e esta recuou · 2 não consegui criar/ler a pasta (nunca vira "tomou")
+# ga-mum7z0a: o que o FS recusa na retomada (rmdir ou mkdir) NÃO é «outra admissão segura»: a pasta que sumiu, ou que outra admissão já voltou a encher, é rc 1; a que existe VAZIA depois de o rmdir recusar, ou que não se lê, é rc 2
+# (a rodada não reserva nada e diz isso). Trinco velho com o que a retomada não apaga (arquivo estranho, arquivo-dono que o rm não leva) é rc 1 COM WARN: calado, o marker ficava pulado para sempre atrás do log «outra admissão está reservando».
+# gate_claim_latch_take <id> → 0 tomou · 1 outra admissão segura (vivo), ou duas tomadas se cruzaram na pasta e esta recuou, ou o trinco velho guarda o que a retomada não apaga (com WARN) · 2 não consegui criar/ler/retomar a pasta (erro de FS: nunca vira "tomou")
 # Sob set -e o rc≠0 é RESPOSTA, não falha: chame `gate_claim_latch_take "$id" || rc=$?`; `take; rc=$?` mata o script antes de ler o $? (ga-crajhwb).
 GATE_CLAIM_LATCH_DIR="${GATE_CLAIM_LATCH_DIR:-$GC_CITY/.gc/runtime/gate-claim-latch}"   # dentro da cidade, nunca /tmp compartilhado (revisão de segurança 09/12)
 GATE_CLAIM_LATCH_TTL="${GATE_CLAIM_LATCH_TTL:-180}"
+# ga-mum7z0a: só vale um prazo que o `[ -gt ]` compara (1 a 9 dígitos, não só zeros); o resto cai no padrão. abc/180s/1.5/20 dígitos davam rc 2 do `[`, lido como «ocupado» para sempre, e -5/0 faziam o trinco de outra admissão parecer velho (a exclusão cai)
+case "$GATE_CLAIM_LATCH_TTL" in ''|*[!0-9]*|??????????*) GATE_CLAIM_LATCH_TTL=180 ;; esac
+case "$GATE_CLAIM_LATCH_TTL" in *[!0]*) ;; *) GATE_CLAIM_LATCH_TTL=180 ;; esac
 GATE_CLAIM_LATCH_ME="own.$$.$(date +%s).$RANDOM"
 gate_claim_latch_take() {
-  local id="$1" d mt now seen f
+  local id="$1" d mt now seen f left stuck rc
   case "$id" in ''|*[!A-Za-z0-9._-]*) return 2 ;; esac
   d="$GATE_CLAIM_LATCH_DIR/$id"
   mkdir -p "$GATE_CLAIM_LATCH_DIR" 2>/dev/null || return 2
@@ -2729,18 +2734,36 @@ gate_claim_latch_take() {
     mt=$(stat -f %m "$d" 2>/dev/null || stat -c %Y "$d" 2>/dev/null) || return 2
     case "$mt" in ''|*[!0-9]*) return 2 ;; esac
     now=$(date +%s)
+    # vazio/falhou/ilegível (date sem número) → rc 2, como o stat acima: nunca "ocupado"
+    case "$now" in ''|*[!0-9]*) return 2 ;; esac
     [ $((now - mt)) -gt "$GATE_CLAIM_LATCH_TTL" ] || return 1
     # velho: tira SÓ os arquivos-dono vistos ANTES de medir a idade (o de outra retomada que cruzou com esta não entra) e tenta o rmdir, que falha se sobrar algo
     for f in $seen; do case "$f" in own.*) rm -f "$d/$f" 2>/dev/null || true ;; esac; done
-    rmdir "$d" 2>/dev/null || return 1
-    mkdir "$d" 2>/dev/null || return 1
+    if ! rmdir "$d" 2>/dev/null; then
+      # por que o rmdir recusou? a pasta sumiu (outra admissão a soltou) → rc 1, a próxima rodada pega; segue lá com algo dentro → contenda ou trinco que não sai (abaixo); segue lá VAZIA → erro de FS, rc 2
+      [ -d "$d" ] || return 1
+      # vazio (o rmdir recusou sem nada que o impeça: permissão, disco, EBUSY; ou a soltura de outra admissão pega entre o rm e o rmdir dela, microssegundos: a rodada fica inerte e a próxima pega) → rc 2; falhou/ilegível (ls) → rc 2 também: nunca "outra admissão segura"
+      left=$(ls -A "$d" 2>/dev/null) || left=""
+      [ -n "$left" ] || return 2
+      # o que já estava lá quando li a pasta e continua (arquivo estranho, arquivo-dono que o rm não levou) é trinco que não sai: WARN; o que é novo (não estava lá quando li) é de outra retomada que cruzou com esta, ou apareceu agora: rc 1 sem aviso, e a próxima rodada o enxerga
+      seen=" $(printf '%s' "$seen" | tr '\n' ' ') "
+      stuck=$(set -f; for f in $left; do case "$seen" in (*" $f "*) printf ' %s' "$f" ;; esac; done)
+      [ -z "$stuck" ] || warn "ga-mum7z0a: o trinco de reserva de $id está velho ($((now - mt))s, TTL ${GATE_CLAIM_LATCH_TTL}s) mas guarda${stuck}, que a retomada não apagou (ela só apaga arquivo-dono, nunca o que não reconhece nem a pasta inteira): o marker fica pulado a cada rodada até alguém limpar $d à mão."
+      return 1
+    fi
+    mkdir "$d" 2>/dev/null || { [ -d "$d" ] && return 1; return 2; }
   fi
   { : > "$d/$GATE_CLAIM_LATCH_ME"; } 2>/dev/null || { rmdir "$d" 2>/dev/null || true; return 2; }
-  # vazio/falhou/ilegível (ls) → não é "só o meu": recua. Duas tomadas que se cruzaram na mesma pasta deixam dois arquivos, e quem os vê recua (nenhuma "toma" vendo o arquivo de outra); a próxima rodada tenta de novo
-  [ "$(ls -A "$d" 2>/dev/null)" = "$GATE_CLAIM_LATCH_ME" ] && return 0
+  # vazio/falhou/ilegível (ls) → rc 2: não sei se sou o único, desfaço o que gravei e não "tomo"; viu o arquivo de outra → rc 1, recua: duas tomadas que se cruzaram na mesma pasta deixam dois arquivos, e quem os vê recua (nenhuma "toma" vendo o arquivo de outra); a próxima rodada tenta de novo
+  if left=$(ls -A "$d" 2>/dev/null); then
+    [ "$left" = "$GATE_CLAIM_LATCH_ME" ] && return 0
+    rc=1
+  else
+    rc=2
+  fi
   rm -f "$d/$GATE_CLAIM_LATCH_ME" 2>/dev/null || true
   rmdir "$d" 2>/dev/null || true
-  return 1
+  return "$rc"
 }
 # vazio (nunca tomou, ou já foi retomado) → não há arquivo meu a apagar, e o rmdir só passa com a pasta vazia: o trinco de outra admissão que já gravou o arquivo dela fica; falhou (rm/rmdir) → o trinco fica até o TTL, nunca um rmdir à força
 gate_claim_latch_drop() {
@@ -2963,7 +2986,8 @@ _gate_lock_hb_age() { _gate_lock_path_age "$GATE_LOCK_HB"; }
 # SELFTEST-EXTRACT admit-declared-fns: BEGIN
 GATE_ADMIT_DECLARED_FILE="${GATE_ADMIT_DECLARED_FILE:-$GC_CITY/.gc/runtime/gate-admit-declared}"
 GATE_ADMIT_DECLARED_TTL="${GATE_ADMIT_DECLARED_TTL:-1800}"
-case "$GATE_ADMIT_DECLARED_TTL" in ''|*[!0-9]*) GATE_ADMIT_DECLARED_TTL=1800 ;; esac
+# ga-mum7z0a: um valor de 19 dígitos ou mais pode estourar o `[ -le ]` (medido: 20 dígitos dá rc 2, lido como «mais que o TTL» numa marca fresca); 10 dígitos ou mais (mais de 30 anos) já não são prazo: caem no padrão
+case "$GATE_ADMIT_DECLARED_TTL" in ''|*[!0-9]*|??????????*) GATE_ADMIT_DECLARED_TTL=1800 ;; esac
 # falhou (a pasta não se cria, a escrita não dá) → WARN e rc 1: sem uma marca fresca o -2 recusa (inerte) e o job 1 segue como sempre
 gate_admit_declared_write() {
   mkdir -p "${GATE_ADMIT_DECLARED_FILE%/*}" 2>/dev/null && { printf '%s\n' "${GATE_ADMIT_INSTANCE:-}" > "$GATE_ADMIT_DECLARED_FILE"; } 2>/dev/null && return 0
@@ -15223,9 +15247,11 @@ if [ "$GATE_ROLE_EFF" = "finalize" ]; then
 fi
 
 # ga-wvfj70r: a ordem de religar o -2 é mecânica. O -2 (instância 2-9, papel admit) só segue com a marca FRESCA do job 1; o job de base (o lock de sempre) grava a marca se declarou a
-# instância e a retira se não. Fica de fora quem não admite com o lock de base: o finalizador e a passada só de Phase C (lock emprestado). Antes do banner: a recusa não é uma varredura de admissão.
+# instância e a retira se não. Fica de fora quem não admite com o lock de base: o finalizador e a passada só de Phase C (lock emprestado do pai, que já passou por aqui), a do -2 inclusive: ela herda GATE_ADMIT_INSTANCE=2,
+# e a checagem refeita pelo filho, com a marca envelhecida entre a do pai e a dele, saía 0 com WARN, que o pai não distingue de passada concluída (ga-mum7z0a; o papel admit tem a Phase C desligada e hoje não forka o filho: a exclusão é estrutural).
+# Antes do banner: a recusa não é uma varredura de admissão.
 # SELFTEST-EXTRACT admit-declared-gate: BEGIN
-if [ -n "$GATE_ADMIT_INSTANCE_EFF" ]; then
+if [ -n "$GATE_ADMIT_INSTANCE_EFF" ] && [ "${GATE_PHASE_C_ONLY:-0}" != "1" ]; then
   if ! _gad_why=$(gate_admit_declared_ok); then
     warn "ga-wvfj70r: o job -$GATE_ADMIT_INSTANCE_EFF NÃO admite nesta rodada: $_gad_why. Declare GATE_ADMIT_INSTANCE=1 no plist do job 1 e recarregue (docs/runbooks/gate-reviewer-remote.md); nada foi reservado (inerte)."
     exit 0
@@ -17614,7 +17640,7 @@ while [ "$_gcl_i" -lt "$_gcl_n" ]; do
       MARKER_ID="$_gcl_id"
       break
     elif [ "$_gcl_rc" = 2 ]; then
-      warn "ga-kzulj9w.4: o trinco de reserva de $_gcl_id não pôde ser criado nem lido ($GATE_CLAIM_LATCH_DIR) — NÃO reservo nada nesta rodada (inerte); a próxima tenta de novo."
+      warn "ga-kzulj9w.4: o trinco de reserva de $_gcl_id não pôde ser criado, lido nem retomado ($GATE_CLAIM_LATCH_DIR: erro de permissão/disco, ou a pasta não se lê) — NÃO reservo nada nesta rodada (inerte); a próxima tenta de novo."
       exit 0
     fi
     _gcl_skipped="$_gcl_skipped $_gcl_id"

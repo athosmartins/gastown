@@ -44,7 +44,7 @@ run_suite() {  # run_suite <dispatcher> → imprime ok/FAIL (sem QUIET) e devolv
   [ -s "$FNS" ] && [ -s "$DFN" ] && [ -s "$DGT" ] && [ -s "$LPA" ]; chk $? "os blocos claim-latch-fns, admit-declared-fns, admit-declared-gate e _gate_lock_path_age existem no dispatcher"
   local o rc n=0 ls1
   # uma admissão = um processo: o trinco, sob set -euo pipefail como o dispatcher (o rc que importa vai no eco, não na morte do processo)
-  own() { "${BASH:-bash}" -c "set -euo pipefail; GC_CITY=/x; GATE_CLAIM_LATCH_DIR='$1'; . '$FNS'; $2" 2>&1; }
+  own() { "${BASH:-bash}" -c "set -euo pipefail; GC_CITY=/x; warn() { echo \"WARN: \$*\"; }; GATE_CLAIM_LATCH_DIR='$1'; . '$FNS'; $2" 2>&1; }
 
   # 6. o trinco tem DONO
   local O="$T/own-$RANDOM" X R U OUT W
@@ -68,7 +68,7 @@ run_suite() {  # run_suite <dispatcher> → imprime ok/FAIL (sem QUIET) e devolv
   chk $(has "$o" "rc=1" && [ -e "$W/ga-o9/nao-e-dono" ]; echo $?) "o que não é arquivo-dono nunca é apagado: o trinco velho com um arquivo estranho não é retomado (rc 1) (got: $o)"
   if [ "$(id -u)" != 0 ]; then
     U="$T/umask-$RANDOM"; mkdir -p "$U"
-    o=$(own "$U" 'umask 0777; gate_claim_latch_take ga-o6 || echo "rc=$?"')
+    o=$(own "$U" 'umask 0222; gate_claim_latch_take ga-o6 || echo "rc=$?"')
     chk $(has "$o" "rc=2" && [ ! -e "$U/ga-o6" ]; echo $?) "o arquivo-dono que não se grava: rc 2 e a pasta que esta tomada criou é desfeita (got: $o)"
   fi
   OUT="$T/fora-$RANDOM"; mkdir -p "$OUT"
@@ -186,7 +186,7 @@ m drop-sem-guarda-de-id "  case \"\${1:-}\" in ''|*[!A-Za-z0-9._-]*) return 0 ;;
 m retomada-nao-tira-o-dono '    for f in $seen; do case "$f" in own.*) rm -f "$d/$f" 2>/dev/null || true ;; esac; done' '    :'
 m retomada-lista-depois-da-idade 'for f in $seen; do' 'for f in $(ls -A "$d" 2>/dev/null); do'
 m retomada-tira-qualquer-arquivo 'case "$f" in own.*) rm -f "$d/$f" 2>/dev/null || true ;; esac' 'rm -f "$d/$f" 2>/dev/null || true'
-m tomada-sem-conferir-so-o-meu '  [ "$(ls -A "$d" 2>/dev/null)" = "$GATE_CLAIM_LATCH_ME" ] && return 0' '  return 0'
+m tomada-sem-conferir-so-o-meu '    [ "$left" = "$GATE_CLAIM_LATCH_ME" ] && return 0' '    return 0'
 if [ "$(id -u)" = 0 ]; then echo "ok   mutante escrita-do-dono-ignorada pulado (root: o caso do arquivo-dono sem permissão não se mede)"; pass=$((pass+1))
 else m escrita-do-dono-ignorada '{ : > "$d/$GATE_CLAIM_LATCH_ME"; } 2>/dev/null || { rmdir "$d" 2>/dev/null || true; return 2; }' '{ : > "$d/$GATE_CLAIM_LATCH_ME"; } 2>/dev/null || true'; fi
 # a marca da instância declarada
@@ -194,15 +194,15 @@ m marca-nao-grava '{ printf '"'"'%s\n'"'"' "${GATE_ADMIT_INSTANCE:-}" > "$GATE_A
 m marca-sem-idade '  [ "$_age" -le "$GATE_ADMIT_DECLARED_TTL" ] || { echo "a marca do job 1 tem ${_age}s, mais que o TTL de ${GATE_ADMIT_DECLARED_TTL}s"; return 1; }' '  :'
 m idade-ilegivel-passa "case \"\$_age\" in ''|*[!0-9]*) echo \"a idade da marca do job 1 não se lê ('\$_age')\"; return 1 ;; esac" "case \"\$_age\" in ''|*[!0-9]*) _age=0 ;; esac"
 m sem-marca-passa '[ -f "$GATE_ADMIT_DECLARED_FILE" ] || { echo "o job 1 não declarou a instância (sem marca em $GATE_ADMIT_DECLARED_FILE)"; return 1; }' '[ -f "$GATE_ADMIT_DECLARED_FILE" ] || { echo "o job 1 não declarou a instância (sem marca em $GATE_ADMIT_DECLARED_FILE)"; return 0; }'
-m ttl-invalido-sem-padrao "case \"\$GATE_ADMIT_DECLARED_TTL\" in ''|*[!0-9]*) GATE_ADMIT_DECLARED_TTL=1800 ;; esac" ':'
+m ttl-invalido-sem-padrao "case \"\$GATE_ADMIT_DECLARED_TTL\" in ''|*[!0-9]*|??????????*) GATE_ADMIT_DECLARED_TTL=1800 ;; esac" ':'
 m ttl-padrao-zero 'GATE_ADMIT_DECLARED_TTL="${GATE_ADMIT_DECLARED_TTL:-1800}"' 'GATE_ADMIT_DECLARED_TTL="${GATE_ADMIT_DECLARED_TTL:-0}"'
 m ttl-ignora-o-ambiente 'GATE_ADMIT_DECLARED_TTL="${GATE_ADMIT_DECLARED_TTL:-1800}"' 'GATE_ADMIT_DECLARED_TTL=1800'
 m retirada-nunca-acontece 'if [ -z "${GATE_ADMIT_INSTANCE:-}" ]; then gate_admit_declared_retract || true;' 'if [ -z "${GATE_ADMIT_INSTANCE:-}" ]; then :;'
 m finalizador-mexe-na-marca 'elif [ "$GATE_ROLE_EFF" != "finalize" ] && [ "${GATE_PHASE_C_ONLY:-0}" != "1" ]; then' 'elif [ "${GATE_PHASE_C_ONLY:-0}" != "1" ]; then'
 m passada-de-fase-c-mexe-na-marca 'elif [ "$GATE_ROLE_EFF" != "finalize" ] && [ "${GATE_PHASE_C_ONLY:-0}" != "1" ]; then' 'elif [ "$GATE_ROLE_EFF" != "finalize" ]; then'
 m recusa-sem-sair "nada foi reservado (inerte).\"${NL}    exit 0" "nada foi reservado (inerte).\"${NL}    :"
-m secundario-e-o-declarado 'if [ -n "$GATE_ADMIT_INSTANCE_EFF" ]; then' 'if [ -n "${GATE_ADMIT_INSTANCE:-}" ]; then'
-m so-a-instancia-2-exige 'if [ -n "$GATE_ADMIT_INSTANCE_EFF" ]; then' 'if [ "$GATE_ADMIT_INSTANCE_EFF" = 2 ]; then'
+m secundario-e-o-declarado 'if [ -n "$GATE_ADMIT_INSTANCE_EFF" ] && [ "${GATE_PHASE_C_ONLY:-0}" != "1" ]; then' 'if [ -n "${GATE_ADMIT_INSTANCE:-}" ] && [ "${GATE_PHASE_C_ONLY:-0}" != "1" ]; then'
+m so-a-instancia-2-exige 'if [ -n "$GATE_ADMIT_INSTANCE_EFF" ] && [ "${GATE_PHASE_C_ONLY:-0}" != "1" ]; then' 'if [ "$GATE_ADMIT_INSTANCE_EFF" = 2 ] && [ "${GATE_PHASE_C_ONLY:-0}" != "1" ]; then'
 
 echo "gate-wvfj70r-latch-order-and-owner selftest: PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]
