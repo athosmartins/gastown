@@ -4,16 +4,17 @@
 Contents
   Casos · Mutantes · Como roda
 
-CASOS  brew: atualiza · volta atrás (e retém a versão ruim na noite seguinte) · volta que NÃO volta (rollback_failed; link que mente) · já quebrava antes · pinned/ausente/atual · comando de atualizar falha · índice ilegível = error, nunca atual · worker que morre = incomplete (e diz o item em curso)
-  tabela de decisão (`decide()`, todas as 108 combinações): só `updated` com comando 0 + versão lida e diferente + fumaça ok · comando 0 e versão igual com fumaça quebrada volta atrás · versão depois ilegível nunca é updated/current e não solta a retenção · fumaça sem resposta = kept_unknown, e a volta com fumaça sem resposta diz «NÃO conferida» · linha da manhã conta `deadline` e máquina incompleta · estouro de prazo mata os netos que saíram do grupo
-  alarme (fatia 2): rolled_back/update_failed = bead P1, rollback_failed = P0 + notify P4, máquina incompleta = bead `_machine` · UMA bead por rótulo (já há → comenta) · `bd list` que falha NÃO cria e a bead fica pendente para a noite seguinte · `create` sem id não conta · pendente torto no state.json é descartado e os holds são gravados antes do `bd` (prio True/1.0 e a fila que não é lista: test_nightly_update_pending_beads.py, travado) · notify que falha diz no stderr · rodada cega faz notify P4 (o --dry-run não)
+CASOS  brew: atualiza · volta atrás (e retém a versão ruim na noite seguinte) · volta que NÃO volta (rollback_failed; link que mente) · já quebrava antes · pinned/ausente/atual · comando de atualizar falha · índice ilegível = error, nunca atual · worker que morre = incomplete (e diz o item em curso) · prefixo do brew ilegível = error antes de qualquer upgrade
+  tabela de decisão (`decide()`, todas as 108 combinações): só `updated` com comando 0 + versão lida e diferente + fumaça ok · comando 0 e versão igual com fumaça quebrada volta atrás · versão depois ilegível nunca é updated/current e não solta a retenção · fumaça sem resposta = kept_unknown, e a volta com fumaça sem resposta diz «NÃO conferida» · linha da manhã conta `deadline` e máquina incompleta · estouro de prazo mata os netos que saíram do grupo · passo NOVO quebrado sempre volta atrás e só passo velho é broken_before (`new_fail`)
+  alarme (fatia 2): rolled_back/update_failed = bead P1, rollback_failed = P0 + notify P4, máquina incompleta = bead `_machine` · UMA bead por rótulo (já há → comenta) · `bd list` que falha NÃO cria e a bead fica pendente para a noite seguinte · `create` sem id não conta · pendente torto no state.json é descartado e os holds e a fila são gravados antes do log, da linha e do `bd` (prio True/1.0 e a fila que não é lista: test_nightly_update_pending_beads.py, travado) · `holds` que não é objeto é descartado com aviso (test_nightly_update_holds.py, travado) · notify que falha diz no stderr · rodada cega faz notify P4 (o --dry-run não)
   janela e prazo: fora de 00-06h · depois das 04:30 · --force-window · --dry-run não muda nada · disco baixo · lock · manifest com NEVER (dolt, bd, tmux..., inclusive com prefixo de tap) recusado · manifest sem lista `brew` / ilegível / NU_NOW ou NU_LAST_START tortos = rodada cega · estado ilegível guardado
 MUTANTES  `--mutants` aplica trocas no nightly-update.py (cópia) e exige que o teste escolhido REPROVE com cada uma (`arquivo/Classe.teste` roda o caso de outro arquivo de teste): um teste que só passa não prova nada.
-Como roda: `python3 -I scripts/test_nightly_update.py [Classe.teste ...]` (NU_SCRIPT troca o alvo) · `... --mutants`.
+Como roda: `python3 -I scripts/test_nightly_update.py [Classe.teste ...]` (NU_SCRIPT troca o alvo) · `... --mutants`. Os 7 achados RARO do gate (ga-a32iyof) têm os casos em test_nightly_update_raro.py (travado, mesmo arnês); os mutantes deles rodam por aqui («arquivo/Classe.teste»).
 """
 from __future__ import annotations
 
 import fcntl
+import itertools
 import json
 import os
 import shutil
@@ -33,6 +34,7 @@ C="$ST/cellar"
 case "$1" in
   update) [ -e "$ST/update_fail" ] && { echo "update boom" >&2; exit 1; }; exit 0;;
   --cellar) echo "$C";;
+  --prefix) [ -e "$ST/prefix_fail" ] && exit 1; cd "$(dirname "$0")/.." && pwd;;  # o prefixo é o pai da pasta do brew: <prefixo>/bin/brew, como no Homebrew de verdade
   list) ls "$C" 2>/dev/null;;
   outdated)
     [ -e "$ST/outdated_garbage" ] && { echo "isto nao e json"; exit 0; }
@@ -259,6 +261,14 @@ class BrewCases(Base):
         self.assertEqual(self.status("gh"), "error")
         self.assertNotIn("upgrade", self.read("brew.log"))
 
+    def test_unreadable_brew_prefix_is_error_before_any_upgrade(self):
+        self.brew("gh", "2.100", "2.106")
+        self.flag("prefix_fail")  # `brew --prefix` sai com erro: não sei qual binário a fumaça exercita
+        self.run_nu()
+        self.assertEqual(self.status("gh"), "error")
+        self.assertIn("prefixo do brew ilegível", self.rows()["gh"]["detail"])
+        self.assertNotIn("upgrade", self.read("brew.log"))
+
     # ---- gate ga-3gh8dx7.1 tentativa 1: combinações que chegavam a um estado bom SEM prova
     def test_upgrade_ok_same_version_smoke_breaks_is_rolled_back_not_current(self):
         self.brew("gh", "2.100", "2.106")
@@ -364,6 +374,12 @@ class BrewCases(Base):
                             if act != "updated" and act != "current" and act != "rollback":
                                 self.assertTrue(why or act == "broken_before", key)
         self.assertEqual(n, 2 * 3 * 2 * 3 * 3)
+
+    def test_decide_a_new_failing_step_always_rolls_back_and_only_old_ones_are_broken_before(self):
+        decide = load_module()["decide"]
+        for ok, after, cand, sb in itertools.product((True, False), ("", "1.0", "2.0"), ("?", "2.0"), ("ok", "fail", "unknown")):
+            self.assertEqual(decide(ok, "1.0", after, cand, sb, "fail", True)[0], "rollback", (ok, after, cand, sb))
+            self.assertEqual(decide(ok, "1.0", after, cand, sb, "fail", False)[0], "broken_before" if sb == "fail" else "rollback", (ok, after, cand, sb))
 
     def test_morning_line_counts_deadline_and_incomplete(self):
         ns = load_module()
@@ -611,8 +627,8 @@ def run_suite() -> int:
 
 MUTANTS = [  # (nome, trecho exato do nightly-update.py, troca, teste que TEM que reprovar): cada mutante roda só o seu teste
     ("M1 rollback_failed escondido como rolled_back", 'row["status"] = "rollback_failed" if err else "rolled_back"', 'row["status"] = "rolled_back"', "BrewCases.test_rollback_that_does_not_roll_back"),
-    ("M2 sem conferir a volta", 'if back != before or sback == "fail":', "if False:", "BrewCases.test_rollback_command_ok_but_state_wrong_is_caught"),
-    ("M3 volta atrás mesmo quando já falhava antes", 'return ("broken_before", "") if sb == "fail" else ("rollback", "")', 'return ("rollback", "")', "BrewCases.test_broken_before_is_not_rolled_back"),
+    ("M2 sem conferir a volta", 'if back != before or (sback == "fail" and fk - fb):', "if False:", "BrewCases.test_rollback_command_ok_but_state_wrong_is_caught"),
+    ("M3 volta atrás mesmo quando já falhava antes", 'return ("broken_before", "") if sb == "fail" and not new_fail else ("rollback", "")', 'return ("rollback", "")', "BrewCases.test_broken_before_is_not_rolled_back"),
     ("M4 retenção ignorada", 'if cand != "?" and holds.get(f"{host}:{tool.name}") == cand:', "if False:", "BrewCases.test_rollback_and_hold_next_night"),
     ("M5 NEVER aceita dolt", 'base in NEVER', "False", "ManifestCases.test_never_list_is_refused"),
     ("M6 janela ignorada no orquestrador", "if not a.force_window and not (WINDOW[0] <= now.hour < WINDOW[1]):", "if False:", "WindowCases.test_outside_window_does_nothing"),
@@ -665,6 +681,17 @@ MUTANTS = [  # (nome, trecho exato do nightly-update.py, troca, teste que TEM qu
     ("M51 holds torto descartado sem aviso", 'print(f"nightly-update: holds do state.json com forma ilegível (era {type(raw_holds).__name__}, não um objeto): descartados, começo sem holds", file=sys.stderr)', "pass", "test_nightly_update_holds/HoldsShape.test_holds_that_is_not_an_object_does_not_blind_the_night"),
     ("M52 avisa mas o holds torto segue para o worker", 'state["holds"] = {}', "pass", "test_nightly_update_holds/HoldsShape.test_holds_that_is_not_an_object_does_not_blind_the_night"),
     ("M53 o ensaio não descarta o holds torto", "if raw_holds is not None and not isinstance(raw_holds, dict):", "if raw_holds is not None and not isinstance(raw_holds, dict) and not a.dry_run:", "test_nightly_update_holds/HoldsShape.test_dry_run_with_holds_that_is_not_an_object_rehearses_and_says_so"),
+    # ga-a32iyof (achados RARO): «arquivo/Classe.teste» = o caso travado de test_nightly_update_raro.py
+    ("M54 quebra NOVA atrás de uma que já havia vira broken_before", 'if sb == "fail" and not new_fail else ("rollback", "")', 'if sb == "fail" else ("rollback", "")', "test_nightly_update_raro/RaroCases.test_a_new_break_hidden_behind_a_failure_that_was_already_there_is_rolled_back"),
+    ("M55 a volta reprova por passo que já falhava antes do upgrade", 'if back != before or (sback == "fail" and fk - fb):', 'if back != before or sback == "fail":', "test_nightly_update_raro/RaroCases.test_a_new_break_hidden_behind_a_failure_that_was_already_there_is_rolled_back"),
+    ("M56 a fumaça do gh volta a precisar de rede", '["gh", "auth", "token"]', '["gh", "auth", "status"]', "test_nightly_update_raro/RaroCases.test_network_down_in_the_smoke_after_a_good_upgrade_does_not_roll_gh_back"),
+    ("M57 fumaça pelo 1º binário do PATH", 'run_step(s if "/" in s[0] else [os.path.join(bindir, s[0])] + s[1:], timeout=SMOKE_TIMEOUT_S)', "run_step(s, timeout=SMOKE_TIMEOUT_S)", "test_nightly_update_raro/RaroCases.test_smoke_runs_the_binary_under_the_brew_prefix_even_with_another_one_first_on_the_path"),
+    ("M58 --dry-run renomeia o state.json torto", "if not dry:\n            try:", "if True:\n            try:", "test_nightly_update_raro/RaroCases.test_dry_run_leaves_a_corrupt_state_where_it_is_so_the_next_real_run_still_warns"),
+    ("M59 holds gravados depois do log", 'write_json(os.path.join(OUT, "state.json"), {"holds": holds, "pending_beads": queue[:50], "last_night": night})', 'open(LOG, "a").close(); write_json(os.path.join(OUT, "state.json"), {"holds": holds, "pending_beads": queue[:50], "last_night": night})', "test_nightly_update_raro/RaroCases.test_holds_are_written_even_when_the_log_cannot_be"),
+    ("M60 holds gravados depois da linha da manhã", 'write_json(os.path.join(OUT, "state.json"), {"holds": holds, "pending_beads": queue[:50], "last_night": night})', 'open(os.path.join(OUT, "morning-line.txt"), "a").close(); write_json(os.path.join(OUT, "state.json"), {"holds": holds, "pending_beads": queue[:50], "last_night": night})', "test_nightly_update_raro/RaroCases.test_holds_are_written_even_when_the_morning_line_cannot_be"),
+    ("M61 brew que não roda vira «nenhuma fórmula instalada»", 'ctx["brew_installed"] = set(li.out.split()) if li.rc == 0 else None', 'ctx["brew_installed"] = set(li.out.split()) if li.rc == 0 else (set() if li.why == "oserror" else None)', "test_nightly_update_raro/RaroCases.test_a_brew_that_does_not_run_makes_every_tool_an_error_never_absent"),
+    ("M62 linha de item perdida some em silêncio", "for n in want if n not in got]", "for n in want if False]", "test_nightly_update_raro/RaroCases.test_a_tool_row_lost_on_the_way_is_an_error_not_a_silent_ok"),
+    ("M63 prefixo do brew ilegível não para o item antes do upgrade", "if not bindir:\n            raise Unreadable(", "if False:\n            raise Unreadable(", "BrewCases.test_unreadable_brew_prefix_is_error_before_any_upgrade"),
 ]
 
 
@@ -681,7 +708,7 @@ def run_mutants() -> int:
             p = os.path.join(d, "nightly-update.py")
             with open(p, "w") as f:
                 f.write(src.replace(old, new, 1))
-            tfile, _, tname = test.rpartition("/")  # «arquivo/Classe.teste»: o caso mora noutro arquivo de teste (os da ga-5353jch, travados, em test_nightly_update_pending_beads.py)
+            tfile, _, tname = test.rpartition("/")  # «arquivo/Classe.teste»: o caso mora noutro arquivo de teste (os travados da ga-5353jch, ga-3d3a09i e ga-a32iyof: test_nightly_update_pending_beads.py, test_nightly_update_holds.py, test_nightly_update_raro.py)
             r = subprocess.run([sys.executable, "-I", os.path.join(HERE, tfile + ".py") if tfile else os.path.realpath(__file__), tname], env=dict(os.environ, NU_SCRIPT=p), capture_output=True, text=True, timeout=600)
             return name, "MORTO" if r.returncode != 0 else "SOBREVIVEU"
         finally:

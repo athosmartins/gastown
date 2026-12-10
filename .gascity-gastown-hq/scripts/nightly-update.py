@@ -8,20 +8,20 @@ POR QUÊ  08/12: o MBP passou o dia parado com o Claude Code 2.1.143 e o mini es
 O QUE ATUALIZA  a lista é o MANIFEST deste arquivo (ou NU_MANIFEST, um json). FORA, de propósito, e o job RECUSA o manifest que os traga (NEVER): beads/bd, dolt, gascity/gc, gastown (camada 2: o vigia semanal abre bead, a troca é decisão) e tmux (só com a cidade
   drenada). Fórmula não instalada é `absent`; fórmula com `brew pin` é `pinned` (o `beads` está pinado de propósito).
 COMO DECIDE  o orquestrador roda um worker (este mesmo arquivo, `--worker`; as fatias seguintes o mandam também por ssh) que, por fórmula: versão antes → candidata (igual = `current`; igual à que já reprovou = `held`) → fumaça ANTES → `brew upgrade` → versão depois →
-  fumaça DEPOIS. Fumaça = comandos simples que provam que a ferramenta serve (gh auth status, bw status, python importando ssl/sqlite3...); cada passo dá ok / fail / unknown (OSError e rc≠0 = fail; estouro de prazo = unknown). VOLTA ATRÁS só quando a fumaça DEPOIS falha
-  e a de ANTES não tinha falhado (ou quando o comando falhou, a versão mudou e a fumaça não deu para julgar: ferramenta pela metade): se já falhava antes o defeito não é da atualização (`broken_before`, nada é desfeito). A volta é VERIFICADA (versão == a de antes E fumaça
-  de novo; fumaça sem resposta depois da volta fica gravada como «não conferida»); não bateu = `rollback_failed`, o estado mais grave. Só vira `updated` o que reúne as QUATRO provas: comando rc 0, versão depois LIDA e diferente, fumaça depois ok. Versão depois ilegível, ou rc 0 sem a
+  fumaça DEPOIS. Fumaça = comandos simples, SEM rede, que provam que a ferramenta serve (gh --version e gh auth token, bw status, python importando ssl/sqlite3...), rodados pelo caminho ABSOLUTO sob o prefixo do brew (o git/jq da Apple na frente do PATH não podem passar pelo keg); cada passo dá ok / fail / unknown (OSError e rc≠0 = fail; estouro de prazo = unknown). VOLTA ATRÁS só quando a fumaça DEPOIS falha
+  num passo que NÃO falhava na de ANTES (a comparação é por NOME de passo: uma quebra velha não esconde uma nova) (ou quando o comando falhou, a versão mudou e a fumaça não deu para julgar: ferramenta pela metade): se todo passo que falha depois já falhava antes o defeito não é da atualização (`broken_before`, nada é desfeito). A volta é VERIFICADA (versão == a de antes E nenhum passo novo falhando
+  na fumaça da volta; fumaça sem resposta depois da volta fica gravada como «não conferida»); não bateu = `rollback_failed`, o estado mais grave. Só vira `updated` o que reúne as QUATRO provas: comando rc 0, versão depois LIDA e diferente, fumaça depois ok. Versão depois ilegível, ou rc 0 sem a
   versão ligada mudar, nunca vira bom: `kept_unknown` (comando ok, fumaça ok, versão ilegível) ou `update_failed`. `decide()` é a tabela, varrida por todas as combinações no teste. Brew: `brew unlink` + o keg
   novo vai para <Cellar>/.nu-quarantine + `brew link --overwrite` (o `brew link` liga o keg MAIS NOVO, por isso o novo sai do caminho; HOMEBREW_NO_INSTALL_CLEANUP=1 mantém o antigo). A versão reprovada vai para `holds` (state.json): a noite seguinte NÃO a reinstala
   (`held`) até sair uma versão diferente. `holds` que não é um objeto é descartado inteiro, com aviso no stderr: a noite começa sem retenções.
 ESTADOS (por fórmula)  updated · current (já era a mais nova) · held · absent · pinned · would_update (--dry-run) · kept_unknown (ficou, sem prova inteira: fumaça DEPOIS sem resposta, versão depois ilegível, ou o comando saiu com erro mas a versão mudou e a fumaça passa; aparece com «?») · broken_before · update_failed (o comando falhou,
   ou saiu 0 sem a versão mudar, ou a versão depois é ilegível; a ferramenta serve, mas a atualização não está provada: conta como falha) ·
-  rolled_back · rollback_failed · deadline (passou das 04:30: não começa item novo, o rebuild do engine é 04:45; a linha da manhã lista quem ficou sem rodar) · error (defeito do job nesse item: nunca vira ok). Por máquina: ok · skipped_disk (< NU_MIN_FREE_GB livres) · outside_window ·
+  rolled_back · rollback_failed · deadline (passou das 04:30: não começa item novo, o rebuild do engine é 04:45; a linha da manhã lista quem ficou sem rodar) · error (defeito do job nesse item, ou a linha dele não chegou do worker: nunca vira ok). Por máquina: ok · skipped_disk (< NU_MIN_FREE_GB livres) · outside_window ·
   deadline (NENHUMA ferramenta rodou: já passava das 04:30 no 1º item) · incomplete (o worker morreu ou estourou o prazo da máquina no meio: sem a linha final; o item em curso fica dito) · error. Três estados em toda leitura: não consegui saber nunca vira «ok» nem «falhou» sem dizer qual.
-SAÍDA  stdout (uma linha por ferramenta que mudou ou falhou + a linha da manhã), .gc/logs/nightly-update.jsonl (uma linha por ferramenta e uma de resumo), .gc/nightly-update/morning-line.txt e state.json (holds). Rodada cega (manifest recusado ou sem lista `brew`, relógio ou horário ilegível, defeito do job) = notify P4, rc 1 e a mensagem no stderr.
+SAÍDA  stdout (uma linha por ferramenta que mudou ou falhou + a linha da manhã), .gc/logs/nightly-update.jsonl (uma linha por ferramenta e uma de resumo), .gc/nightly-update/morning-line.txt e state.json (holds e beads pendentes; gravado ANTES do log e da linha: é o estado de segurança). Rodada cega (manifest recusado ou sem lista `brew`, relógio ou horário ilegível, defeito do job) = notify P4, rc 1 e a mensagem no stderr.
 ALARME  rolled_back/update_failed → bead P1; rollback_failed → bead P0; máquina `incomplete`/`error` → bead P1. UMA bead por rótulo nightly-update:<máquina>:<ferramenta> (a máquina inteira usa `_machine`): se já há uma não fechada, comenta nela; a bead NÃO fecha sozinha, quem a fecha é gente.
   `bd list` que falha NÃO cria (duplicata é pior que esperar a noite): a bead fica em `pending_beads` do state.json e a rodada seguinte repete; pendente torta no state.json (item sem forma, prio que não é int de 0 a 4, ou `pending_beads` que não é lista) é descartada com aviso no stderr. Notify P3 (P4 se houve rollback_failed) com a linha da manhã. broken_before, kept_unknown, held e deadline vão só para a linha da manhã, sem bead.
-SEGURANÇA  o worker se recusa fora de 00:00-06:00 do relógio DA MÁQUINA (só o --force-window do operador passa). --dry-run não instala nada, não grava log, estado nem resumo, não cria bead nem notify; mexe só no índice do `brew update` e no arquivo de lock.
+SEGURANÇA  o worker se recusa fora de 00:00-06:00 do relógio DA MÁQUINA (só o --force-window do operador passa). --dry-run não instala nada, não grava log, estado nem resumo (state.json torto só avisa, nunca é renomeado), não cria bead nem notify; mexe só no índice do `brew update` e no arquivo de lock.
 FATIAS SEGUINTES (ga-3gh8dx7.1): Claude Code na mesma versão · MCP e browsers do Playwright · mini16 e MBP por ssh (com presença), --report, plist e runbook. A implementação completa e testada está em origin/wip/ga-3gh8dx7.1-completo.
 Env: GC_CITY_PATH · NU_OUT (estado) · NU_MANIFEST · NU_BD · NU_NOTIFY · NU_MIN_FREE_GB (10) · NU_LAST_START (04:30) · NU_MACHINE_TIMEOUT_S (5400) · NU_SMOKE_TIMEOUT_S (90) · de teste: NU_NOW ("AAAA-MM-DD HH:MM").
 CÓDIGOS  0 rodou (ferramenta que voltou atrás NÃO muda o código: o alarme é a bead e o notify) · 1 rodada cega · 2 uso.
@@ -55,9 +55,10 @@ SMOKE_TIMEOUT_S = int(os.environ.get("NU_SMOKE_TIMEOUT_S", "90"))  # por passo d
 BREW_ENV = {"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1", "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_ENV_HINTS": "1"}
 
 SMOKE_PY = "import ssl, sqlite3, json, urllib.request"
+# a fumaça NÃO usa a rede (rede fora na hora da fumaça não pode virar «a atualização quebrou»): `gh auth token` lê a credencial guardada, offline; só o rc conta (com rc 0 `run_step` descarta a saída, o token, sem gravar; sem credencial ele não imprime token)
 DEFAULT_MANIFEST = {
     "brew": [
-        {"name": "gh", "smoke": [["gh", "--version"], ["gh", "auth", "status"]]},
+        {"name": "gh", "smoke": [["gh", "--version"], ["gh", "auth", "token"]]},
         {"name": "git", "smoke": [["git", "--version"]]},
         {"name": "python@3.13", "smoke": [["python3.13", "-c", SMOKE_PY]]},
         {"name": "python@3.14", "smoke": [["python3.14", "-c", SMOKE_PY]]},
@@ -217,7 +218,7 @@ class Tool:
     def version(self) -> str: raise NotImplementedError
     def candidate(self): raise NotImplementedError  # None = já é a mais nova · "?" = só se sabe instalando · str = a mais nova
     def upgrade(self) -> tuple: raise NotImplementedError  # (ok, saída)
-    def smoke(self) -> tuple: raise NotImplementedError
+    def smoke(self) -> tuple: raise NotImplementedError  # (estado, motivo, NOMES dos passos que falharam)
     def rollback(self, before: str, after: str) -> str: raise NotImplementedError  # "" = voltou e conferiu · texto = por que não
 
 
@@ -272,7 +273,14 @@ class BrewTool(Tool):
         return r.rc == 0, tail(r.text)
 
     def smoke(self) -> tuple:
-        return judge([run_step(s, timeout=SMOKE_TIMEOUT_S) for s in self.smoke_steps])
+        # vazio/falhou/ilegível (prefixo do brew não lido) → Unreadable: sem saber qual binário exercitar o item vira error ANTES do upgrade (a 1ª fumaça é a de antes)
+        bindir = self.ctx.get("bindir")
+        if not bindir:
+            raise Unreadable("prefixo do brew ilegível: não sei qual binário a fumaça exercita")
+        # caminho ABSOLUTO sob o prefixo do brew: com /usr/bin na frente do PATH (o padrão do launchd) o git/jq da Apple passaria sem exercitar o keg
+        rs = [run_step(s if "/" in s[0] else [os.path.join(bindir, s[0])] + s[1:], timeout=SMOKE_TIMEOUT_S) for s in self.smoke_steps]
+        st, why = judge(rs)
+        return st, why, frozenset(" ".join(s) for s, r in zip(self.smoke_steps, rs) if r[0] == "fail")  # os NOMES: comparar só o agregado esconde uma quebra nova atrás de uma que já havia
 
     def rollback(self, before: str, after: str) -> str:
         cellar = self.ctx.get("cellar")
@@ -294,12 +302,12 @@ class BrewTool(Tool):
 
 
 # ---------------------------------------------------------------- um item: antes → atualiza → depois → decide
-def decide(ok: bool, before: str, after: str, cand: str, sb: str, sa: str) -> tuple:
-    """(ação, motivo) depois de um `upgrade`. ok = o comando saiu 0 · after "" = versão depois ILEGÍVEL · cand "?" = a candidata só se descobre instalando · sb/sa = fumaça antes/depois (ok·fail·unknown).
+def decide(ok: bool, before: str, after: str, cand: str, sb: str, sa: str, new_fail: bool = False) -> tuple:
+    """(ação, motivo) depois de um `upgrade`. ok = o comando saiu 0 · after "" = versão depois ILEGÍVEL · cand "?" = a candidata só se descobre instalando · sb/sa = fumaça antes/depois (ok·fail·unknown) · new_fail = algum passo que falha depois NÃO falhava antes (só pesa com sa == fail; omitido = nenhum).
     ação ∈ updated · current · update_failed · kept_unknown · broken_before · rollback. Só `updated` reúne as quatro provas (comando 0, versão lida E diferente, fumaça depois ok); tabela completa varrida no teste."""
     changed = bool(after) and after != before
     if sa == "fail":  # fumaça quebrada: a versão ter mudado ou não, e o comando ter saído 0 ou não, não absolve
-        return ("broken_before", "") if sb == "fail" else ("rollback", "")
+        return ("broken_before", "") if sb == "fail" and not new_fail else ("rollback", "")  # broken_before só se TODO passo que falha depois já falhava antes
     if not after:  # versão depois ilegível: não sei o que está instalado, então nunca `updated` nem `current`
         return ("kept_unknown", "versão depois do comando ilegível; fumaça " + sa) if ok else ("update_failed", "o comando falhou e a versão depois está ilegível; fumaça " + sa)
     if not changed:
@@ -335,16 +343,16 @@ def process(tool: Tool, host: str, holds: dict, dry: bool) -> dict:
             row["detail"] = "a candidata só se descobre instalando" if cand == "?" else ""
             return row
         tool.cand = cand
-        sb, why_b = tool.smoke()
+        sb, why_b, fb = tool.smoke()
         row["smoke_before"] = sb
         ok, out = tool.upgrade()
         try:
             row["after"] = after = tool.version()
         except Unreadable:
             row["after"], after = "", ""
-        sa, why_a = tool.smoke()
+        sa, why_a, fa = tool.smoke()
         row["smoke_after"] = sa
-        act, why = decide(ok, before, after, cand, sb, sa)
+        act, why = decide(ok, before, after, cand, sb, sa, bool(fa - fb))
         if act == "rollback":  # a nova versão não serve (ou o comando deixou a ferramenta pela metade) e a anterior servia ou não se sabia: volta atrás e CONFERE
             bad = after if after and after != before else cand  # versão igual à de antes: o que reprovou é a candidata (e o que ela puxou), não a instalada
             row["bad_version"] = bad if bad != "?" else ""
@@ -357,8 +365,8 @@ def process(tool: Tool, host: str, holds: dict, dry: bool) -> dict:
                 except Unreadable as e:
                     err = f"versão depois da volta ilegível: {e}"
                 else:
-                    sback, why_back = tool.smoke()
-                    if back != before or sback == "fail":
+                    sback, why_back, fk = tool.smoke()
+                    if back != before or (sback == "fail" and fk - fb):  # a volta só reprova por passo que NÃO falhava antes: o que já falhava antes do upgrade não é culpa dela
                         err = f"depois da volta: versão {back} (esperava {before}), fumaça {sback} {one(why_back, 100)}"
             row["after"], row["smoke_back"] = back or row["after"], sback
             row["status"] = "rollback_failed" if err else "rolled_back"
@@ -415,7 +423,7 @@ def worker() -> int:
         emit({"machine": True, "status": "error", "detail": "configuração do worker ilegível"})
         return 1
     host, dry = cfg.get("host", "?"), bool(cfg.get("dry"))
-    cur = os.environ.get("PATH", "/usr/bin:/bin").split(":")  # o PATH herdado primeiro (o plist põe o /opt/homebrew/bin na frente), os padrões que faltam no fim
+    cur = os.environ.get("PATH", "/usr/bin:/bin").split(":")  # o PATH herdado primeiro (o plist põe o /opt/homebrew/bin na frente), os padrões que faltam no fim: só serve para achar o `brew`, a fumaça roda por caminho absoluto
     os.environ["PATH"] = ":".join(cur + [d for d in ("/opt/homebrew/bin", "/usr/local/bin") if d not in cur])
     try:
         now, last = clock(cfg), hm(cfg.get("last_start") or "04:30")
@@ -448,7 +456,8 @@ def worker() -> int:
         if u.rc != 0:
             emit({"machine": True, "status": "brew_update_failed", "detail": tail(u.text, 300)})
         li = sh(["brew", "list", "--formula", "-1"], timeout=120, env=dict(os.environ, **BREW_ENV))
-        ctx["brew_installed"] = set(li.out.split()) if li.rc == 0 else (set() if li.why == "oserror" else None)  # sem o brew na máquina: tudo `absent`; brew que roda e falha: `error`
+        # vazio (rc 0, nenhuma fórmula) → set(); falhou/ilegível (rc≠0, ou o brew nem roda) → None: o manifest TEM lista brew, então a máquina deve ter brew e todo item vira `error`, nunca `absent`
+        ctx["brew_installed"] = set(li.out.split()) if li.rc == 0 else None
         o = sh(["brew", "outdated", "--formula", "--json=v2"], timeout=300, env=dict(os.environ, **BREW_ENV))
         try:
             ctx["brew_outdated"] = {x["name"]: x for x in json.loads(o.out)["formulae"]} if o.rc == 0 else None
@@ -456,6 +465,9 @@ def worker() -> int:
             ctx["brew_outdated"] = None
         c = sh(["brew", "--cellar"], timeout=60, env=dict(os.environ, **BREW_ENV))
         ctx["cellar"] = c.out.strip() if c.rc == 0 and os.path.isabs(c.out.strip()) else None
+        p = sh(["brew", "--prefix"], timeout=60, env=dict(os.environ, **BREW_ENV))
+        # vazio/falhou/ilegível (rc≠0 ou saída que não é caminho absoluto) → None: a fumaça não sabe qual binário exercitar e o item que ia atualizar vira `error` antes do upgrade
+        ctx["bindir"] = os.path.join(p.out.strip(), "bin") if p.rc == 0 and os.path.isabs(p.out.strip()) else None
         tools += [BrewTool(i, ctx) for i in brews]
     for t in tools:
         now = clock(cfg) if cfg.get("now") else datetime.datetime.now()
@@ -515,8 +527,18 @@ def run_machine(label: str, base: dict) -> dict:
         res.update(state="deadline", detail=one(rows[0].get("detail", ""), 200))
         return res
     res["state"] = "ok"
+    notes = []
     if "brew_update_failed" in st:
-        res["detail"] = "brew update falhou: o índice pode estar velho (" + one(st["brew_update_failed"].get("detail", ""), 160) + ")"
+        notes.append("brew update falhou: o índice pode estar velho (" + one(st["brew_update_failed"].get("detail", ""), 160) + ")")
+    # vazio → manifest sem itens (load_manifest recusa); falhou/ilegível → não sei o que esperar: fica o aviso na máquina, nunca «chegou tudo»
+    try:
+        want = [i["name"] for i in load_manifest(base.get("manifest_path", ""))["brew"]]
+    except ValueError as e:
+        want = []
+        notes.append(f"não conferi as linhas recebidas com o manifest ({one(e, 100)})")
+    got = {x.get("tool") for x in rows}  # `rows` é a MESMA lista de res["rows"]: a linha de item perdida (JSON cortado, pulado em read_rows) entra como error
+    rows += [{"tool": n, "kind": "brew", "status": "error", "detail": "a linha deste item não chegou do worker (cortada ou perdida): sem prova do que aconteceu com ele"} for n in want if n not in got]
+    res["detail"] = " · ".join(notes)
     return res
 
 
@@ -601,8 +623,8 @@ def write_json(path: str, obj) -> None:
     os.replace(tmp, path)
 
 
-def read_state() -> dict:
-    # vazio (sem arquivo) → estado novo; falhou/ilegível → estado novo MAS o arquivo torto é guardado e o stderr diz: perder os holds só repete uma tentativa que já falhou uma vez
+def read_state(dry: bool = False) -> dict:
+    # vazio (sem arquivo) → estado novo; falhou/ilegível → estado novo MAS o arquivo torto é guardado (no --dry-run só avisa: renomear gastaria o alarme da rodada de verdade) e o stderr diz: perder os holds só repete uma tentativa que já falhou uma vez
     try:
         with open(os.path.join(OUT, "state.json")) as f:
             s = json.load(f)
@@ -610,11 +632,12 @@ def read_state() -> dict:
     except FileNotFoundError:
         return {}
     except (OSError, ValueError):
-        try:
-            os.replace(os.path.join(OUT, "state.json"), os.path.join(OUT, "state.json.corrupt"))  # guarda o arquivo torto: ele tem os holds e as beads pendentes que esta rodada vai deixar de ver
-        except OSError:
-            pass
-        print("nightly-update: state.json ilegível (guardado em state.json.corrupt), começo sem holds nem beads pendentes", file=sys.stderr)
+        if not dry:
+            try:
+                os.replace(os.path.join(OUT, "state.json"), os.path.join(OUT, "state.json.corrupt"))  # guarda o arquivo torto: ele tem os holds e as beads pendentes que esta rodada vai deixar de ver
+            except OSError:
+                pass
+        print(f"nightly-update: state.json ilegível ({'ensaio: deixei o arquivo como está' if dry else 'guardado em state.json.corrupt'}), começo sem holds nem beads pendentes", file=sys.stderr)
         return {}
 
 
@@ -659,7 +682,7 @@ def main() -> int:
     try:
         man_path = os.environ.get("NU_MANIFEST", "")
         load_manifest(man_path)  # manifest recusado ou ilegível levanta ValueError: rodada cega, nunca «nada a fazer»
-        state = read_state()
+        state = read_state(a.dry_run)
         # vazio (sem a chave, ou null) → sem holds e sem aviso; ilegível (não é um objeto) → sem holds e o stderr diz: o worker (`holds.get`) e a regravação (`dict(...)`) esperam um objeto
         raw_holds = state.get("holds")
         if raw_holds is not None and not isinstance(raw_holds, dict):
@@ -677,16 +700,6 @@ def main() -> int:
         print(line)
         if a.dry_run:
             return 0
-        stamp = now.strftime("%Y-%m-%dT%H:%M:%S")
-        os.makedirs(os.path.dirname(LOG), exist_ok=True)
-        with open(LOG, "a") as f:
-            for m in results:
-                f.write(json.dumps({"ts": stamp, "night": night, "host": m["host"], "machine_state": m["state"], "detail": one(m["detail"], 300)}, ensure_ascii=False) + "\n")
-                for r in m["rows"]:
-                    f.write(json.dumps(dict({"ts": stamp, "night": night, "host": m["host"]}, **{k: (one(v, 600) if isinstance(v, str) else v) for k, v in r.items()}), ensure_ascii=False) + "\n")
-            f.write(json.dumps({"ts": stamp, "night": night, "summary": True, "morning_line": line, "machines": {m["host"]: m["state"] for m in results}}, ensure_ascii=False) + "\n")
-        with open(os.path.join(OUT, "morning-line.txt"), "w") as f:
-            f.write(line + "\n")
         holds = dict(state.get("holds") or {})
         for m in results:
             for r in m["rows"]:
@@ -703,7 +716,17 @@ def main() -> int:
         dropped += [p for p in prior if not bead_ok(p)]
         todo, pending = beads_for(results), []
         queue = [p for p in prior if bead_ok(p)] + todo
-        write_json(os.path.join(OUT, "state.json"), {"holds": holds, "pending_beads": queue[:50], "last_night": night})  # holds e fila já no disco: um kill no meio do `bd` não perde nenhum
+        write_json(os.path.join(OUT, "state.json"), {"holds": holds, "pending_beads": queue[:50], "last_night": night})  # PRIMEIRO, antes do log e da linha: holds e fila são o estado de segurança; se o log ou a linha não gravarem, a versão ruim continua retida e a bead continua devida (e um kill no meio do `bd` não perde nenhuma)
+        stamp = now.strftime("%Y-%m-%dT%H:%M:%S")
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a") as f:
+            for m in results:
+                f.write(json.dumps({"ts": stamp, "night": night, "host": m["host"], "machine_state": m["state"], "detail": one(m["detail"], 300)}, ensure_ascii=False) + "\n")
+                for r in m["rows"]:
+                    f.write(json.dumps(dict({"ts": stamp, "night": night, "host": m["host"]}, **{k: (one(v, 600) if isinstance(v, str) else v) for k, v in r.items()}), ensure_ascii=False) + "\n")
+            f.write(json.dumps({"ts": stamp, "night": night, "summary": True, "morning_line": line, "machines": {m["host"]: m["state"] for m in results}}, ensure_ascii=False) + "\n")
+        with open(os.path.join(OUT, "morning-line.txt"), "w") as f:
+            f.write(line + "\n")
         for p in queue:
             try:
                 raised = bead_raise(p)
