@@ -4,13 +4,13 @@
 
 • O que a varredura faz · Os botões GATE_GUARD_* · O fetch do clone · Como ler o log · Medida de 10/12 · O caminho de volta
 
-Origem: ga-78zeb8u (varredura com vários marcadores), ga-ma34d8x (o `git fetch` colidia entre os filhos; auditoria ga-xegimg2, achados E1–E3). Código: `packs/town-deltas/assets/quality-gate-guard.sh` (`gate_run_sweep`, `gate_process_one_marker`, `gate_fetch_origin`).
+Origem: ga-78zeb8u (varredura com vários marcadores), ga-ma34d8x (o `git fetch` colidia entre os filhos; auditoria ga-xegimg2, achados E1–E3), ga-91qjup8 (os 3 achados RARO do gate no trinco do fetch: dono = o processo que roda, `08`/`09`, trava sem pid). Código: `packs/town-deltas/assets/quality-gate-guard.sh` (`gate_run_sweep`, `gate_process_one_marker`, `gate_fetch_origin`).
 
 ## O que a varredura faz
 Uma varredura paga uma vez o custo fixo (passos 0/0b/0d) e depois leva os marcadores prontos na ordem do gate (prioridade do bead de origem > feature > idade, ga-96kuvs9), em ondas de até `GATE_GUARD_PARALLEL` lado a lado. Cada marcador roda num subshell próprio (`GATE_LOG_TAG=<id>` põe `[<id>] ` na frente de cada linha do log; quem lê esse log por regex — `third-state-arm-coverage.py` — aceita a marca opcional). O driver limpa o diretório dos `handoff.*` ao sair por qualquer caminho (`gate_sweep_cleanup`, trap EXIT; o sinal TERM/INT chama a mesma função). A fase serial (claim e validação) é um marcador por vez: o filho avisa o fim dela por um arquivo (`handoff.*`) e só então o próximo começa; só as checagens duras (E11, bash 3.2, PSC, HC) se sobrepõem — e elas usam **o mesmo clone** do rig.
 
 ## Os botões GATE_GUARD_*
-Todos são lidos do ambiente do launchd job; valor vazio ou não numérico volta ao padrão, e 0 também (menos nos dois `FETCH_*`, onde 0 vale: sem espera).
+Todos são lidos do ambiente do launchd job; valor vazio ou não numérico volta ao padrão, e 0 também (menos nos dois `FETCH_*`, onde 0 vale: sem espera). Zeros à esquerda (`08`, `09`) valem como decimal.
 
 | Botão | Padrão | Efeito |
 |---|---|---|
@@ -28,7 +28,7 @@ Todos são lidos do ambiente do launchd job; valor vazio ou não numérico volta
 Os filhos de uma onda fazem `git fetch origin main <branch>` no **mesmo** `$RIG_PATH`; dois ao mesmo tempo colidem na trava de `refs/remotes/origin/main` (`cannot lock ref`, rc=1 — 12 de 18 no repro da auditoria). Antes, o primeiro fetch falho virava `nao-consegui-medir / fetch-falhou` (E11, bash 3.2, PSC, HC: passa como «não medido») ou, em CBC e ABT (`|| true`), lia um `origin/main` velho.
 
 `gate_fetch_origin <rig> <branch>` (rc 0 buscou, rc 1 não buscou):
-- um fetch por vez por clone: trava `mkdir` em `<git-dir>/gate-fetch.lock.d` (macOS não tem `flock`); dono morto (`kill -0`) é retomado; esperar além do limite busca sem a trava — a trava evita colisão, não é necessária para o fetch estar certo;
+- um fetch por vez por clone: trava `mkdir` em `<git-dir>/gate-fetch.lock.d` (macOS não tem `flock`); o `pid` gravado é o do PROCESSO que roda a função: num filho `( … ) &` da onda o `$$` é o do driver (vivo) e o `$BASHPID` não existe no bash 3.2 do mini, então o pid vem do `PPID` de um `sh -c 'echo $PPID'` (se o `sh` não responder grava o `$$`: o irmão espera o teto, nunca retoma uma trava viva); dono morto (`kill -0`) é retomado; trava sem pid usável (ausente, vazio ou não numérico: o dono morreu entre o `mkdir` e a gravação) é retomada quando tem 5 s ou mais pelo mtime do diretório (idade ilegível vale como recente); esperar além do limite busca sem a trava — a trava evita colisão, não é necessária para o fetch estar certo;
 - **uma** nova tentativa depois da espera; só então devolve 1, e o chamador diz «não medido». CBC e ABT deixaram de ler ref velha: sem fetch, sem sha, sem medida.
 - os blocos extraídos pelos selftests (`SELFTEST-EXTRACT`) levam uma linha-reserva (só o retry) para rodar sem o guard; dentro do guard vale a função daqui.
 

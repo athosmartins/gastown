@@ -6596,6 +6596,16 @@ validate_bead_id() {
   return 1
 }
 
+# gate_fetch_lock_age <path> — whole seconds since <path> was last modified (GNU `stat -c %Y` first: on GNU the BSD `stat -f %m` prints filesystem info; then BSD's).
+# vazio → n/a; falhou/ilegível → sem saída e rc 1: quem chama lê «idade desconhecida» como «recente», nunca como velha. Used by gate_fetch_origin below.
+gate_fetch_lock_age() {
+  local _mt=""
+  _mt=$(stat -c %Y "$1" 2>/dev/null) || _mt=""
+  case "$_mt" in (''|*[!0-9]*) _mt=$(stat -f %m "$1" 2>/dev/null) || _mt="" ;; esac
+  case "$_mt" in (''|*[!0-9]*) return 1 ;; esac
+  echo $(( $(date +%s) - 10#$_mt ))
+}
+
 # ga-ma34d8x (audit ga-xegimg2, E1): gate_fetch_origin <rig_path> <branch> — `git fetch origin main <branch>` that survives
 # the sweep's own parallelism. Up to GATE_GUARD_PARALLEL children (ga-78zeb8u) run the hard checks side by side in the SAME
 # rig clone, and two fetches at once collide on the ref lock of refs/remotes/origin/main ("cannot lock ref", rc=1: 12 of 18
@@ -6604,6 +6614,9 @@ validate_bead_id() {
 # What it does: (1) one fetch at a time per clone — a mkdir lock in the clone's own git dir (macOS has no flock; mkdir is
 # atomic on bash 3.2), a lock whose owner is dead is taken over, and a wait that times out fetches anyway: the lock avoids
 # collisions, it is not needed for the fetch to be correct; (2) ONE retry after a short wait before it answers "failed".
+# ga-91qjup8 (gate RARO on ga-ma34d8x): the owner is the process that RUNS this function, so its own pid goes in <lock>/pid. In a ( ... ) &
+# child of the sweep $$ is the DRIVER's pid (alive), so a child killed mid-fetch left a lock nobody retook; $BASHPID needs bash 4, but the PPID
+# of a one-shot sh is the shell running that line, on 3.2 too. A lock with no usable pid (its owner died between the mkdir and the write) is retaken once it is 5 s old.
 # rc 0 = a fetch ended successfully (origin/main and origin/<branch> are as of now); rc 1 = it did not, after the retry:
 # the caller says "could not measure", never reads a ref that may be stale.
 # vazio → rig_path ou branch vazio: rc 1, nada foi buscado (o chamador já trata rc≠0 como "não medido"); falhou → rc 1, idem
@@ -6612,11 +6625,11 @@ validate_bead_id() {
 # Defined HERE, above the GATE_GUARD_LIB_ONLY cutoff, so a selftest that sources the guard in lib mode can call it; the
 # SELFTEST-EXTRACT blocks that use it carry a one-line fallback (retry only) for the case they run without this file.
 gate_fetch_origin() {
-  local _rig="${1:-}" _br="${2:-}" _gd="" _lock="" _try=1 _held=0 _w=0 _max=0 _pid="" _rc=0 _err="" _rw="${GATE_GUARD_FETCH_RETRY_WAIT_SECONDS:-2}"
+  local _rig="${1:-}" _br="${2:-}" _gd="" _lock="" _try=1 _held=0 _w=0 _max=0 _pid="" _age="" _rc=0 _err="" _rw="${GATE_GUARD_FETCH_RETRY_WAIT_SECONDS:-2}"
   [ -n "$_rig" ] && [ -n "$_br" ] || return 1
   case "$_rw" in (''|*[!0-9]*) _rw=2 ;; esac
   _max="${GATE_GUARD_FETCH_LOCK_WAIT_SECONDS:-60}"; case "$_max" in (''|*[!0-9]*) _max=60 ;; esac
-  _max=$((_max * 5))                                   # polls of 0.2 s
+  _max=$((10#$_max * 5))                               # polls of 0.2 s; 10#: 08 and 09 are decimal (read as octal they abort the shell)
   # vazio → não é um clone: sem trava (o fetch abaixo falha por si e o chamador diz "não medido"); falhou → idem
   _gd=$(git -C "$_rig" rev-parse --absolute-git-dir 2>/dev/null || echo "")
   [ -n "$_gd" ] && _lock="$_gd/gate-fetch.lock.d"
@@ -6624,10 +6637,17 @@ gate_fetch_origin() {
     _held=0; _w=0
     if [ -n "$_lock" ]; then
       while :; do
-        if mkdir "$_lock" 2>/dev/null; then echo "$$" > "$_lock/pid" 2>/dev/null || true; _held=1; break; fi
-        # vazio → o dono ainda não gravou o pid (acabou de criar a trava): espera como se estivesse vivo; falhou → idem
-        _pid=$(cat "$_lock/pid" 2>/dev/null || echo "")
+        if mkdir "$_lock" 2>/dev/null; then
+          # the owner is THIS process, and inside a ( ... ) child $$ is the driver's pid, not this one's; vazio → o sh não imprimiu um número: grava o $$ (o dono vira o driver, vivo: no pior caso o irmão espera o teto); falhou/ilegível → idem
+          sh -c 'echo $PPID' > "$_lock/pid" 2>/dev/null || true
+          case "$(cat "$_lock/pid" 2>/dev/null)" in (''|*[!0-9]*) echo "$$" > "$_lock/pid" 2>/dev/null || true ;; esac
+          _held=1; break
+        fi
+        # vazio → sem pid (o dono ainda não gravou, ou morreu entre o mkdir e a gravação): espera e só retoma a trava com 5 s de vida; falhou/ilegível (não numérico) → idem, nunca "dono morto"
+        _pid=$(cat "$_lock/pid" 2>/dev/null || echo ""); case "$_pid" in (''|*[!0-9]*) _pid="" ;; esac
         if [ -n "$_pid" ] && ! kill -0 "$_pid" 2>/dev/null; then rm -f "$_lock/pid" 2>/dev/null; rmdir "$_lock" 2>/dev/null || true; fi   # owner dead: take it over
+        # vazio/falhou → idade desconhecida (rc 1, sem saída): a trava vale como recente e é respeitada
+        if [ -z "$_pid" ] && _age=$(gate_fetch_lock_age "$_lock") && [ "$_age" -ge 5 ]; then rm -f "$_lock/pid" 2>/dev/null; rmdir "$_lock" 2>/dev/null || true; fi   # no owner pid for 5 s: its owner died before writing it
         [ "$_w" -ge "$_max" ] && break                  # waited long enough: fetch without the lock
         _w=$((_w + 1)); sleep 0.2
       done

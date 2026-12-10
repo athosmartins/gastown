@@ -3,6 +3,8 @@
 # `git fetch origin main <branch>` for the children of a multi-marker sweep that share ONE rig clone.
 # (The locked repro, gate-guard-ga-ma34d8x-fetch-collision.selftest.sh, proves the headline: one collision does not cost
 # the measurement. This one locks the helper itself, and proves the test can fail.)
+# (ga-91qjup8: this file writes the lock owner's pid BY HAND; the pid a real ( ... ) & child records, the 08/09 knob and the lock
+# with no pid are in gate-guard-ga-91qjup8-fetch-lock-owner.selftest.sh, with its mutants in the -mutants file beside it.)
 #   1 real concurrency: 8 helpers at once on one clone, three rounds with new commits on the origin: every one succeeds
 #   2 a lock held by a LIVE owner is respected: no fetch while it is held, the fetch runs once it is released
 #   3 a lock whose owner is dead is taken over (and left clean)
