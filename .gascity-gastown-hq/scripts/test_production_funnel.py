@@ -404,6 +404,18 @@ class TestVagas(Mundo):
         with mock.patch.object(M, "run", side_effect=[(0, ""), (None, "")]):   # o `gate` não rodou ou estourou o prazo
             self.assertEqual(M.ler_vagas(self.city, T)["srv"]["estado"], "nao_medido")
 
+    def test_json_do_freio_corrompido_ou_truncado_e_veredito_nao_lido_e_nao_decide_nem_aberto_nem_fechado(self):
+        # production-funnel.py, `ler_freio`: o `gate` respondeu, mas o JSON veio corrompido/truncado: com exit 0 ou 1 o corpo não prova nada, e nem o exit nem o texto viram «aberto» ou «fechado»
+        for rc in (0, 1):
+            for corpo in ('{"ok": true, "reason": "json corrupt', '{{{ not json', "garbage", '{"ok": fals'):
+                with mock.patch.object(M, "run", return_value=(rc, corpo)):
+                    self.assertEqual(M.ler_freio(self.city, "srv"), (None, "gate sem veredito legível (rc %d)" % rc), (rc, corpo))
+        self.cfg_hosts({"srv": {"cap": 4}})
+        with mock.patch.object(M, "run", side_effect=[(0, ""), (0, '{"ok": true, "reason": "json corrupt')]):   # 0 sessões vivas e o veredito truncado: não se sabe se está ocioso
+            v = M.ler_vagas(self.city, T)["srv"]
+        self.assertEqual((v["estado"], v["cap"]), ("nao_medido", 4))
+        self.assertNotIn("pct", v)
+
     def test_o_freio_so_e_perguntado_quando_nao_ha_sessao_viva(self):
         self.cfg_hosts({"srv": {"cap": 4}})
         with mock.patch.object(M, "run", return_value=(0, "a\n")) as r:
