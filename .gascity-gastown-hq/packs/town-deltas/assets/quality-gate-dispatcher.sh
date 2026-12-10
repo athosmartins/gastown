@@ -2679,6 +2679,7 @@ GATE_LOCK_DIR="${TMPDIR:-/tmp}/quality-gate-dispatcher$(printf '%s' "$GC_CITY" |
 # ga-kzulj9w.4: uma 2ª admissão em paralelo (job com GATE_ADMIT_INSTANCE=2..9, SÓ no papel admit) tem o lock PRÓPRIO; as duas nunca
 # pegam o mesmo marker porque a reserva passa pelo trinco atômico (gate_claim_latch_take, abaixo). Vazio/1 = o lock de sempre; valor
 # que não é 2-9, ou papel que não é admit = o lock de sempre também (um erro de digitação só faz a 2ª esperar a 1ª, nunca as duas soltas).
+# ga-crajhwb: o TRINCO só vale com a instância DECLARADA (GATE_ADMIT_INSTANCE não vazio, "1" inclusive: ao ligar o -2, o job 1 declara 1); vazio = modo único, sem trinco.
 # SELFTEST-EXTRACT admit-instance-lock: BEGIN
 GATE_ADMIT_INSTANCE_EFF=""
 case "${GATE_ADMIT_INSTANCE:-}" in [2-9]) [ "$GATE_ROLE_EFF" = "admit" ] && GATE_ADMIT_INSTANCE_EFF="$GATE_ADMIT_INSTANCE" ;; esac
@@ -2693,6 +2694,7 @@ GATE_LOCK_HB="$GATE_LOCK_DIR/heartbeat"
 # mesmo disco (pasta da cidade, não /tmp); o trinco só vale entre escolher o marker e gravar gate-status:dispatching (segundos) e é solto logo depois. Trinco mais
 # velho que GATE_CLAIM_LATCH_TTL (180 s) = de uma admissão que morreu no meio: é retomado.
 # gate_claim_latch_take <id> → 0 tomou · 1 outra admissão segura (vivo) · 2 não consegui criar/ler a pasta (nunca vira "tomou")
+# Sob set -e o rc≠0 é RESPOSTA, não falha: chame `gate_claim_latch_take "$id" || rc=$?`; `take; rc=$?` mata o script antes de ler o $? (ga-crajhwb).
 GATE_CLAIM_LATCH_DIR="${GATE_CLAIM_LATCH_DIR:-$GC_CITY/.gc/runtime/gate-claim-latch}"   # dentro da cidade, nunca /tmp compartilhado (revisão de segurança 09/12)
 GATE_CLAIM_LATCH_TTL="${GATE_CLAIM_LATCH_TTL:-180}"
 gate_claim_latch_take() {
@@ -2711,6 +2713,9 @@ gate_claim_latch_take() {
   return 1
 }
 gate_claim_latch_drop() { rmdir "$GATE_CLAIM_LATCH_DIR/$1" 2>/dev/null || true; }
+# ga-crajhwb: solta o trinco que ESTE processo ainda segura e zera a posse, para uma 2ª soltura (a de saída, depois da do claim) nunca tocar o trinco que outra admissão
+# tomou depois. Vazio (não segura nenhum) = nada a fazer. Quem chama: o claim e _release_gate_lock (o trap EXIT); SIGKILL/OOM não roda trap, e aí vale o TTL.
+gate_claim_latch_release_held() { [ -z "${GATE_CLAIM_LATCH_HELD:-}" ] || { gate_claim_latch_drop "$GATE_CLAIM_LATCH_HELD"; GATE_CLAIM_LATCH_HELD=""; }; }
 # SELFTEST-EXTRACT claim-latch-fns: END
 # A real gate sweep can legitimately run to the verdict timeout (~22m); 1800s
 # (30 min) is a margin past that which still reclaims a wedged holder within a
@@ -2945,6 +2950,10 @@ _gate_lock_write_hb() { printf '%s\n' "$GATE_LOCK_TOKEN" > "$GATE_LOCK_HB" 2>/de
 # peer that recovered our lock after we were (wrongly) judged stale.
 _release_gate_lock() {
   local _own
+  # ga-crajhwb: o trap EXIT chega aqui em toda saída que roda trap (exit, abort sob set -e; SIGTERM/SIGINT/SIGHUP também, medido no bash 5.2 e no 3.2.57), então o trinco de
+  # reserva que esta varredura pegou e ainda não soltou (saiu antes do claim terminar) é solto aqui; vazio = não segura nenhum. Sem trap (SIGKILL/OOM, ou GATE_LOCK_ENABLED=0, que não
+  # instala este trap antes do Step 7) vale o TTL do trinco.
+  [ -z "${GATE_CLAIM_LATCH_HELD:-}" ] || gate_claim_latch_release_held
   # ga-bk5j8u.1: a Phase-C-only child BORROWS its parent's lock (see
   # _gate_lock_borrow_ok); the parent still holds it, so the borrower must never
   # remove it — not from its own EXIT, nor from cleanup_reviewer_sessions that
@@ -17490,17 +17499,26 @@ fi
 # ga-kzulj9w.4: a 1ª da ordem cujo TRINCO DE RESERVA esta admissão consegue (mkdir atômico, uma pasta por marker). Outra admissão
 # segurando o trinco = pula para a próxima da ordem (a ordem de prioridade continua valendo); trinco que não se lê = esta rodada não
 # reserva nada (inerte; a próxima lê de novo), nunca "reserva sem trinco".
-MARKER=""; MARKER_CLASS=""; GATE_CLAIM_LATCH_HELD=""; _gcl_skipped=""; _gcl_i=0
-_gcl_n=$(printf '%s\n' "$MARKER_ORDER_JSON" | jq 'length' 2>/dev/null) || _gcl_n=0
-case "$_gcl_n" in ''|*[!0-9]*) _gcl_n=0 ;; esac
+# ga-crajhwb: SÓ com a instância DECLARADA (GATE_ADMIT_INSTANCE não vazio: "1" no job 1, 2-9 nos outros). Vazio = modo único: nenhum trinco, MARKER e MARKER_CLASS ficam
+# os da seleção por prioridade e o fluxo é o de antes do kzulj9w.4. O trinco que esta admissão pega é solto pelo claim e, em qualquer saída antes dele, por
+# _release_gate_lock no trap EXIT (gate_claim_latch_release_held).
+GATE_CLAIM_LATCH_HELD=""; _gcl_skipped=""; _gcl_i=0; _gcl_n=0
+if [ -n "${GATE_ADMIT_INSTANCE:-}" ]; then
+  MARKER=""; MARKER_CLASS=""
+  # vazio (a ordem sem marker, n=0) e falhou/ilegível (o jq) → o mesmo, inerte: warn e exit 0 abaixo; a seleção por prioridade acima só chega aqui com ao menos um marker, então n<1 é leitura que falhou
+  _gcl_n=$(printf '%s\n' "$MARKER_ORDER_JSON" | jq 'length' 2>/dev/null) || _gcl_n=0
+  case "$_gcl_n" in ''|*[!0-9]*) _gcl_n=0 ;; esac
+  [ "$_gcl_n" -gt 0 ] || { warn "ga-crajhwb: a ordem dos markers não pôde ser lida para o trinco de reserva — NÃO reservo nada nesta rodada (inerte); a próxima tenta de novo."; exit 0; }
+fi
 while [ "$_gcl_i" -lt "$_gcl_n" ]; do
   _gcl_id=$(printf '%s\n' "$MARKER_ORDER_JSON" | jq -r ".[$_gcl_i].id // empty" 2>/dev/null)
   if [ -n "$_gcl_id" ]; then
-    gate_claim_latch_take "$_gcl_id"; _gcl_rc=$?
+    # sob set -e, `take; rc=$?` MATAVA a varredura (exit 1, sem aviso) no rc 1 (trinco de outra admissão) e no 2 (ilegível) antes de ler o $?: a lista `|| rc=$?` não é fatal (ga-crajhwb)
+    _gcl_rc=0; gate_claim_latch_take "$_gcl_id" || _gcl_rc=$?
     if [ "$_gcl_rc" = 0 ]; then
+      GATE_CLAIM_LATCH_HELD="$_gcl_id"   # a posse nasce junto com o trinco: um abort dos jq abaixo cai no trap EXIT, que só solta o que está registrado aqui
       MARKER=$(printf '%s\n' "$MARKER_ORDER_JSON" | jq ".[$_gcl_i]")
       MARKER_CLASS=$(printf '%s\n' "$MARKER_ORDER_JSON" | jq -r ".[$_gcl_i].gate_order_class // empty")
-      GATE_CLAIM_LATCH_HELD="$_gcl_id"
       MARKER_ID="$_gcl_id"
       break
     elif [ "$_gcl_rc" = 2 ]; then
@@ -17594,6 +17612,7 @@ fi
 # a failed stamp falls back to the old age and must never block the claim
 # (`|| true`: an undefined helper, i.e. a guard sibling from before this fix,
 # is command-not-found = 127, also swallowed here).
+# SELFTEST-EXTRACT claim-commit: BEGIN
 stamp_marker_state_since "$MARKER_ID" dispatching || true
 
 # We believe we can claim it — add dispatching before removing queued.
@@ -17604,7 +17623,8 @@ bd -C "$GC_CITY" label add "$MARKER_ID" "gate-status:dispatching" -q 2>/dev/null
 bd -C "$GC_CITY" label remove "$MARKER_ID" "gate-status:queued" -q 2>/dev/null || true
 
 log "Marker $MARKER_ID claimed for dispatching."
-[ -z "${GATE_CLAIM_LATCH_HELD:-}" ] || gate_claim_latch_drop "$GATE_CLAIM_LATCH_HELD"   # ga-kzulj9w.4: o rótulo dispatching já protege daqui em diante
+gate_claim_latch_release_held   # ga-kzulj9w.4: o rótulo dispatching já protege daqui em diante; zera a posse (ga-crajhwb), e a soltura de saída não toca o trinco que outra admissão pegar depois
+# SELFTEST-EXTRACT claim-commit: END
 
 # ── Step 2: Extract fields from marker description ────────────────────────────
 
