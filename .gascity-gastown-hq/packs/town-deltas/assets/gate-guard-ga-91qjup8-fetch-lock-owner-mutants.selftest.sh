@@ -34,7 +34,8 @@ trap finish EXIT
 cat > "$WORK/mutants.txt" <<'TABLE_EOF'
 none@@all@@@@@@
 owner-is-driver@@owner@@owner-pid,owner-takeover,owner-no-wait@@sh -c 'echo $PPID' > "$_lock/pid" 2>/dev/null || true@@echo "$$" > "$_lock/pid" 2>/dev/null || true
-owner-is-the-dead-sh@@owner@@owner-pid,owner-live-respected@@sh -c 'echo $PPID' > "$_lock/pid"@@sh -c 'echo $$' > "$_lock/pid"
+# ga-17pqrgg: o dono confirma o pid gravado contra o seu ($$ ou o PPID de um sh novo), então um pid que não é o dele (aqui o do sh já morto) nunca segura a trava: ela é solta e o fetch segue sem ela. Sem trava no ar não há trava viva para o irmão retomar: só owner-pid acusa o mutante (o owner-live-respected, que media esse dano, não tem mais como falhar)
+owner-is-the-dead-sh@@owner@@owner-pid@@sh -c 'echo $PPID' > "$_lock/pid"@@sh -c 'echo $$' > "$_lock/pid"
 no-pid-fallback@@shfail@@owner-sh-fails@@case "$(cat "$_lock/pid" 2>/dev/null)" in (''|*[!0-9]*) echo "$$" > "$_lock/pid" 2>/dev/null || true ;; esac@@true
 octal-wait@@zero@@zero-08,zero-09@@_max=$((10#$_max * 5))@@_max=$((_max * 5))
 pidless-forever@@pidless@@pidless-old,pidless-empty-file,pidless-old-garbage,pidless-old-bsd-stat@@[ "$_age" -ge 5 ]@@false

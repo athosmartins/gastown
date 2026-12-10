@@ -6619,6 +6619,7 @@ gate_fetch_lock_age() {
 # of a one-shot sh is the shell running that line, on 3.2 too. A lock with no usable pid (its owner died between the mkdir and the write) is retaken once it is 5 s old.
 # ga-8tiqaqg (gate RARO on ga-91qjup8): that retake also caught a LIVE owner that could not write its pid (disk full, quota, lock dir not writable), and the end of its fetch
 # then removed the lock the retaker had taken. An owner whose pid did not land (neither the sh's PPID nor $$) releases the lock at once, fetches without it and logs FETCH-LOCK-NOPID (when a log() exists, as for FETCH-RETRY).
+# ga-17pqrgg (gate RARO on ga-8tiqaqg): the read-back that decides "landed" also has to CONFIRM the pid, not only see digits: a write cut mid-line ('9' of '97023') is digits too. What is on disk must equal the owner's $$ or the PPID of a second one-shot sh run from here; anything else counts as not landed.
 # rc 0 = a fetch ended successfully (origin/main and origin/<branch> are as of now); rc 1 = it did not, after the retry:
 # the caller says "could not measure", never reads a ref that may be stale.
 # vazio → rig_path ou branch vazio: rc 1, nada foi buscado (o chamador já trata rc≠0 como "não medido"); falhou → rc 1, idem
@@ -6644,11 +6645,16 @@ gate_fetch_origin() {
           sh -c 'echo $PPID' > "$_lock/pid" 2>/dev/null || true
           case "$(cat "$_lock/pid" 2>/dev/null)" in (''|*[!0-9]*) echo "$$" > "$_lock/pid" 2>/dev/null || true ;; esac
           # ga-8tiqaqg: an owner that could not record ANY pid (disk full, quota, lock dir not writable) is alive but looks dead: a sibling retakes a lock with no pid after 5 s while this fetch still runs, and the release at the end of this fetch would then remove the SIBLING's lock
-          # vazio → nem o pid do sh nem o $$ ficaram gravados: solta a trava e busca sem ela, dizendo no log quando há log(); falhou/ilegível → idem (_held fica 0: nunca se trata como dono de uma trava sem dono gravado)
-          case "$(cat "$_lock/pid" 2>/dev/null)" in
+          # ga-17pqrgg (gate RARO on ga-8tiqaqg): digits are not enough. A write cut mid-line ('9' of '97023'; the finding's ENOSPC case, which the test reproduces with a file-size limit) is digits too, and a sibling treats a pid that is gone, or not its user's, as a dead owner's at once (kill -0 fails on it; for a plain user every pid 1-9 does), then the release at the end of this fetch removes ITS lock: the same wreck as the empty pid. So the pid read back has to EQUAL one this process knows by another way: its $$ (the fallback above) or the PPID of a fresh one-shot sh run from this very shell (the measure of the write above; never inside a $( ), whose subshell would be that sh's parent)
+          # vazio → o arquivo não tem número (nada gravado, ou não deu para lê-lo): não é o meu pid; falhou/ilegível → idem
+          _pid=$(cat "$_lock/pid" 2>/dev/null || echo "")
+          # vazio → o sh não imprimiu um número: um pid lido que não é o $$ e que ele não confirmou não vale como o meu; falhou → idem (_pid esvazia: o caso abaixo solta a trava e o fetch segue sem ela)
+          if [ "$_pid" != "$$" ]; then sh -c 'echo $PPID' 2>/dev/null | { read -r _p; [ "$_p" = "$_pid" ]; } || _pid=""; fi
+          # an owner whose pid did not land whole (nothing, cut, or not this process') releases the lock at once, fetches without it and logs FETCH-LOCK-NOPID (when a log() exists): _held stays 0, so the lock is not kept through the fetch
+          case "$_pid" in
             (''|*[!0-9]*)
               rm -f "$_lock/pid" 2>/dev/null || true; rmdir "$_lock" 2>/dev/null || true
-              if declare -F log >/dev/null 2>&1; then log "FETCH-LOCK-NOPID rig=$_rig branch=$_br lock=$_lock: the owner pid could not be written; fetching without the lock"; fi
+              if declare -F log >/dev/null 2>&1; then log "FETCH-LOCK-NOPID rig=$_rig branch=$_br lock=$_lock: the owner pid did not land whole (empty, cut or not this process'); fetching without the lock"; fi
               break ;;                                  # _held stays 0: the end of this fetch releases nothing
           esac
           _held=1; break
