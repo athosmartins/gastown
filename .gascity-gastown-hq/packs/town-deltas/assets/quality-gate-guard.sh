@@ -2729,7 +2729,7 @@ $one"
 # SELFTEST-EXTRACT gate-rare-fix-bead-fn: BEGIN
 # gate_rare_fix_bead <source-bead> <store> <gate-run> <non-blocking block> — ga-5taq701 (Athos 09/12): as linhas "RARO:" do
 # PASS (defeito real cujo gatilho não acontece em operação normal hoje) viram UMA bead bug P2 de conserto no rig da bead-fonte,
-# pronta para despacho. Uma por run: o rótulo gate:raro-fix-run:<run> na bead-fonte marca que já foi aberta.
+# pronta para despacho (rótulo raro-de:<fonte>, NUNCA gate:*: o Pilot exclui bead com rótulo gate:* — 09/12 8 beads ficaram 5 h paradas). Uma por run: o rótulo gate:raro-fix-run:<run> na bead-fonte marca que já foi aberta.
 # Sem linha RARO → nada (0). Bead-fonte ilegível → NÃO cria (não sei se já existe; criar duas é pior que não criar: o achado segue
 # no comentário do PASS) e diz isso (1). Criação que falha → diz e devolve 1. Nunca bloqueia o PASS (quem chama ignora o rc).
 gate_rare_fix_bead() {
@@ -2755,7 +2755,7 @@ $raro"
     log "RARO: não consegui criar a bead de conserto para $src (bd create falhou) — o achado segue no comentário do PASS"
     return 1
   fi
-  bd -C "$store" update "$new" --add-label exec:auto --add-label story:approved --add-label "gate:raro-de:$src" >/dev/null 2>&1 || log "RARO: $new criada mas sem os rótulos de despacho — confira à mão"
+  bd -C "$store" update "$new" --add-label exec:auto --add-label story:approved --add-label "raro-de:$src" >/dev/null 2>&1 || log "RARO: $new criada mas sem os rótulos de despacho — confira à mão"
   [ -z "$run" ] || bd -C "$store" label add "$src" "gate:raro-fix-run:$run" >/dev/null 2>&1 || true
   log "RARO: bead de conserto $new aberta para $src ($(printf '%s\n' "$raro" | wc -l | tr -d ' ') achado(s))"
   return 0

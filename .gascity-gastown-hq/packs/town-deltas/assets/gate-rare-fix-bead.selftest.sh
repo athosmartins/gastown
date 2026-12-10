@@ -38,6 +38,7 @@ suite() {  # suite <guard> → falhas
   chk $([ $rc = 0 ] && grep -q -- '-C /store create -t bug -p 2' "$T/bd.log"; echo $?) "com RARO → cria bug P2 na loja da fonte"
   chk $(grep -q 'exec:auto' "$T/bd.log" && grep -q 'story:approved' "$T/bd.log"; echo $?) "a bead nasce despachável (exec:auto + story:approved)"
   chk $(grep -q 'label add wa-x1 gate:raro-fix-run:ga-run1' "$T/bd.log"; echo $?) "a fonte ganha gate:raro-fix-run:<run>"
+  chk $(grep -q 'add-label raro-de:wa-x1' "$T/bd.log" && ! grep -qE 'add-label gate:raro' "$T/bd.log"; echo $?) "a bead de conserto leva raro-de:<fonte>, nunca gate:* (o Pilot exclui gate:*)"
   FAKE_LABELS='"gate:raro-fix-run:ga-run1"' call wa-x1 /store ga-run1 $'RARO: x'; rc=$?
   chk $([ $rc = 0 ] && ! grep -q create "$T/bd.log"; echo $?) "mesmo run de novo → não cria outra"
   FAKE_SHOW_FAIL=1 call wa-x1 /store ga-run1 $'RARO: x'; rc=$?
@@ -48,7 +49,8 @@ suite() {  # suite <guard> → falhas
 }
 
 echo "== ga-5taq701: achado RARO vira bead de conserto =="
-suite "$GUARD" | grep -vE '^[0-9]+$'
+suite "$GUARD" > "$T/main.out"; grep -vE '^[0-9]+$' "$T/main.out"
+pass=$((pass + $(grep -c '^ok ' "$T/main.out"))); fail=$((fail + $(grep -c '^FAIL ' "$T/main.out")))
 for form in 'EXCEPTION, RARE TODAY (decision of the owner, 2026-12-09)' 'EXCEPTION, RARE TODAY (owner, 2026-12-09)'; do
   grep -qF "$form" "$TASK"; chk $? "texto do revisor tem a exceção: $form"
 done
@@ -67,6 +69,7 @@ EOF
 mut sem-idempotencia 'printf '"'"',%s,'"'"' "$labels" | grep -qF ",gate:raro-fix-run:$run,"' 'false'
 mut ilegivel-cria-mesmo-assim 'log "RARO: bead-fonte $src ilegível — NÃO abri a bead de conserto (não sei se já existe); o achado segue no comentário do PASS"
     return 1' ':'
+mut rotulo-gate-volta '--add-label "raro-de:$src"' '--add-label "gate:raro-de:$src"'
 mut qualquer-achado-vira-bead "grep -E 'RARO:'" "grep -E '.'"
 echo "gate-rare-fix-bead selftest: PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]
