@@ -5,7 +5,7 @@
 # Contents
 #   Etapas · Saída
 #
-# ETAPAS  1) a bateria (51 casos, ~3 min no mini sob carga)  2) os 7 casos da fila pending_beads (ga-5353jch, test_nightly_update_pending_beads.py, travado)  3) 44 mutantes em paralelo, cada um roda só o teste que o deve matar.
+# ETAPAS  1) a bateria (58 casos, ~3 min no mini sob carga)  2) os 7 casos da fila pending_beads (ga-5353jch, test_nightly_update_pending_beads.py, travado)  3) 44 mutantes em paralelo, cada um roda só o teste que o deve matar.
 # SAÍDA   rc 0 só se as duas baterias passaram E todos os mutantes morreram.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"

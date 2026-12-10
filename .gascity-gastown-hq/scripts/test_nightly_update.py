@@ -9,6 +9,7 @@ CASOS  brew: atualiza · volta atrás (e retém a versão ruim na noite seguinte
   alarme (fatia 2): rolled_back/update_failed = bead P1, rollback_failed = P0 + notify P4, máquina incompleta = bead `_machine` · UMA bead por rótulo (já há → comenta) · `bd list` que falha NÃO cria e a bead fica pendente para a noite seguinte · `create` sem id não conta · pendente torto no state.json é descartado e os holds são gravados antes do `bd` (prio True/1.0 e a fila que não é lista: test_nightly_update_pending_beads.py, travado) · notify que falha diz no stderr · rodada cega faz notify P4 (o --dry-run não)
   janela e prazo: fora de 00-06h · depois das 04:30 · --force-window · --dry-run não muda nada · disco baixo · lock · manifest com NEVER (dolt, bd, tmux..., inclusive com prefixo de tap) recusado · manifest sem lista `brew` / ilegível / NU_NOW ou NU_LAST_START tortos = rodada cega · estado ilegível guardado
 claude (fatia 3): atualiza com chamada real e a chave nunca vaza (log, estado, bead, notify, argv) · fumaça ruim volta o symlink e mascara a chave no erro · sem chave = kept_unknown (não ok, não volta atrás) · cota da conta = kept_unknown, sem bead · nada mais novo = current · chave pelo provider de verdade · item `claude` torto no manifest = rodada cega
+  gate da fatia 3: erro de API/rede/chave (503, «Connection error», 401) = kept_unknown, nunca volta atrás nem P0, com a versão igual ou mudada · só prova de defeito do binário é `fail` (sinal de falha, saiu 0 com lixo; SIGKILL e prazo não) · versão igual com a fumaça falhando = kept_unknown · a versão retida volta na hora (`held`), sem chamada de modelo nem bead, e uma versão diferente sai da retenção · symlink quebrado = error, não «ausente» · «mesma versão» só com 2+ máquinas
 MUTANTES  `--mutants` aplica trocas no nightly-update.py (cópia) e exige que o teste escolhido REPROVE com cada uma (`arquivo/Classe.teste` roda o caso de outro arquivo de teste): um teste que só passa não prova nada.
 Como roda: `python3 -I scripts/test_nightly_update.py [Classe.teste ...]` (NU_SCRIPT troca o alvo) · `... --mutants`.
 """
@@ -84,16 +85,23 @@ BIN="$HOME/bin/claude"; VD="$HOME/versions"
 case "$1" in
   --version) echo "$V (Claude Code)";;
   update)
+    for f in api bad; do [ -e "$ST/claude_${f}_next" ] && mv "$ST/claude_${f}_next" "$ST/claude_$f"; done
     [ -e "$ST/claude_update_fail" ] && { echo "update boom" >&2; exit 1; }
     L=$(cat "$ST/claude_latest" 2>/dev/null); { [ -z "$L" ] || [ "$L" = "$V" ]; } && { echo "up to date"; exit 0; }
+    [ -e "$ST/claude_update_rm_old" ] && rm -f "$VD/$V"
     sed "s/^V=.*/V=$L/" "$0" > "$VD/$L"; chmod +x "$VD/$L"; ln -sfn "$VD/$L" "$BIN"; echo updated;;
-  install) [ -e "$VD/$2" ] || { sed "s/^V=.*/V=$2/" "$0" > "$VD/$2"; chmod +x "$VD/$2"; }; ln -sfn "$VD/$2" "$BIN";;
+  install) [ -e "$ST/claude_install_fail" ] && exit 1; [ -e "$VD/$2" ] || { sed "s/^V=.*/V=$2/" "$0" > "$VD/$2"; chmod +x "$VD/$2"; }; ln -sfn "$VD/$2" "$BIN";;
   -p)
     [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] && { echo '{"is_error":true,"result":"not logged in"}'; exit 1; }
-    echo "$CLAUDE_CODE_OAUTH_TOKEN" | cut -c1-7 > "$ST/token_prefix_seen"
+    echo "$CLAUDE_CODE_OAUTH_TOKEN" | cut -c1-7 > "$ST/token_prefix_seen"; echo "$V" >> "$ST/p_calls"
     [ -e "$ST/claude_quota" ] && { echo '{"is_error":true,"result":"Claude usage limit reached"}'; exit 1; }
-    [ "$V" = "$(cat "$ST/claude_bad" 2>/dev/null)" ] && { echo "boom token=$CLAUDE_CODE_OAUTH_TOKEN" >&2; echo '{"is_error":true,"result":"Invalid API key"}'; exit 1; }
-    echo '{"type":"result","is_error":false,"result":"OK"}';;
+    case "$(cat "$ST/claude_api" 2>/dev/null)" in  # a API/rede/chave com problema: NÃO é defeito da versão, seja qual for a versão
+      503) echo '{"is_error":true,"result":"API Error: 503 upstream unavailable"}'; exit 1;;
+      conn) echo "Connection error." >&2; exit 1;;
+      auth) echo '{"is_error":true,"result":"Invalid API key - Please run /login"}'; exit 1;;
+    esac
+    [ "$V" = "$(cat "$ST/claude_bad" 2>/dev/null)" ] && { echo "boom token=$CLAUDE_CODE_OAUTH_TOKEN" >&2; echo "garbled output, not json"; exit 0; }  # versão ruim de verdade: sai 0 e devolve lixo
+    echo '{"type":"result","is_error":false,"result":"OK","duration_ms":429}';;
 esac
 '''
 NOTIFY = '#!/bin/sh\necho "$*" >> "$ST_ROOT/notify.log"\n[ -e "$ST_ROOT/notify_fail" ] && exit 1\nexit 0\n'
@@ -147,14 +155,14 @@ class Base(unittest.TestCase):
     def flag(self, name: str, text: str = "1") -> None:
         put(os.path.join(self.st(), name), text + "\n", 0o644)
 
-    def claude(self, ver: str, latest: str = "", bad: str = "") -> None:
+    def claude(self, ver: str, latest: str = "", bad: str = "", api_next: str = "", bad_next: str = "") -> None:
         vd = os.path.join(self.st(), "h", "versions")
         put(os.path.join(vd, ver), CLAUDE.replace("__V__", ver))
         link = os.path.join(self.st(), "h", "bin", "claude")
         if os.path.lexists(link):
             os.unlink(link)
         os.symlink(os.path.join(vd, ver), link)
-        for name, v in (("claude_latest", latest), ("claude_bad", bad)):
+        for name, v in (("claude_latest", latest), ("claude_bad", bad), ("claude_api_next", api_next), ("claude_bad_next", bad_next)):
             if v:
                 self.flag(name, v)
         self.manifest["claude"] = {"bin": "~/bin/claude", "versions": "~/versions"}
@@ -410,7 +418,8 @@ class BrewCases(Base):
                             if after == "":
                                 self.assertNotIn(act, ("updated", "current"), key)
                             if sa == "fail":
-                                self.assertEqual(act, "broken_before" if sb == "fail" else "rollback", key)
+                                nothing_installed = cand == "?" and after == "1.0"  # claude: versão igual = nada foi instalado, nada a desfazer
+                                self.assertEqual(act, "broken_before" if sb == "fail" else "kept_unknown" if nothing_installed else "rollback", key)
                             else:
                                 self.assertNotEqual(act, "broken_before", key)
                                 if act == "rollback":  # fumaça sem resposta + comando com erro + versão mudou: ferramenta pela metade
@@ -479,7 +488,9 @@ class ClaudeCases(Base):
         self.assertEqual(self.linked_claude(), "2.1.341")
         self.assertEqual(self.read("token_prefix_seen"), "sk-ant-", "a chamada real tem que levar a chave")
         self.assertNotIn("TESTKEYSECRET", self.all_text() + r.stdout + r.stderr)
-        self.assertIn("claude mini64 2.1.341 (mesma versão)", open(os.path.join(self.out, "morning-line.txt")).read())
+        line = open(os.path.join(self.out, "morning-line.txt")).read()
+        self.assertIn("claude mini64 2.1.341", line)
+        self.assertNotIn("mesma versão", line, "uma máquina só não prova «mesma versão» (vale vazio)")
 
     def test_rollback_relinks_and_key_is_masked_in_failure_text(self):
         self.claude("2.1.340", latest="2.1.341", bad="2.1.341")
@@ -503,7 +514,96 @@ class ClaudeCases(Base):
         self.flag("claude_quota")
         self.run_nu()
         self.assertEqual(self.status("claude"), "kept_unknown")
+        self.assertIn("cota", self.rows()["claude"]["detail"], "a linha tem que dizer que é a conta, não a versão")
         self.assertNotIn("create", self.log("bd.log"))
+
+    def test_api_trouble_after_the_update_is_not_a_bad_version(self):
+        """API 5xx, «Connection error», 401: o claude não sabe nada sobre a versão. Nunca volta atrás, nunca bead, nunca notify P4 (era rollback_failed + P0 com a versão igual)."""
+        for mode in ("503", "conn", "auth"):
+            for latest in ("2.1.340", "2.1.341"):  # a versão não mudou · a versão mudou
+                with self.subTest(mode=mode, latest=latest):
+                    self.setUp()
+                    self.claude("2.1.340", latest=latest, api_next=mode)
+                    r = self.run_nu()
+                    self.assertEqual(self.status("claude"), "kept_unknown", r.stdout + r.stderr)
+                    self.assertEqual(self.linked_claude(), latest, "sem prova de defeito da versão não há volta atrás")
+                    self.assertNotIn("create", self.log("bd.log"))
+                    self.assertNotIn("-p 4", self.log("notify.log"))
+                    self.assertEqual(self.state()["holds"], {}, "versão que ninguém provou ruim não fica retida")
+
+    def test_smoke_fail_on_the_same_version_is_not_a_rollback(self):
+        self.claude("2.1.340", latest="2.1.340", bad_next="2.1.340")  # a fumaça passa antes e o lixo aparece depois, com a MESMA versão: nada foi instalado
+        r = self.run_nu()
+        self.assertEqual(self.status("claude"), "kept_unknown", r.stdout + r.stderr)
+        self.assertEqual(self.rows()["claude"]["smoke_after"], "fail")
+        self.assertNotIn("create", self.log("bd.log"))
+        self.assertNotIn("-p 4", self.log("notify.log"))
+
+    def test_held_version_is_rolled_back_at_once_without_a_model_call_or_a_bead(self):
+        self.claude("2.1.340", latest="2.1.341", bad="2.1.341")
+        self.run_nu()
+        self.assertEqual(self.status("claude"), "rolled_back")
+        self.assertEqual(self.state()["holds"], {"mini64:claude": "2.1.341"})
+        calls, beads, notes = self.read("p_calls").count("2.1.341"), self.log("bd.log").count(" create "), self.log("notify.log")
+        self.run_nu()  # a noite seguinte: o `claude update` traz de novo a versão que já reprovou
+        self.assertEqual(self.status("claude"), "held", self.rows()["claude"]["detail"])
+        self.assertEqual(self.linked_claude(), "2.1.340", "a retida não pode ficar ligada")
+        self.assertEqual(self.read("p_calls").count("2.1.341"), calls, "versão retida não ganha outra chamada de modelo")
+        self.assertEqual(self.log("bd.log").count(" create "), beads, "a retida não abre outra bead")
+        self.assertEqual(self.log("notify.log"), notes)
+        self.assertEqual(self.state()["holds"], {"mini64:claude": "2.1.341"})
+        self.assertIn("retidas: mini64/claude", open(os.path.join(self.out, "morning-line.txt")).read())
+        self.flag("claude_latest", "2.1.342")  # uma versão DIFERENTE sai da retenção
+        self.run_nu()
+        self.assertEqual(self.status("claude"), "updated")
+        self.assertEqual(self.state()["holds"], {})
+
+    def test_held_version_that_cannot_be_rolled_back_is_rollback_failed(self):
+        self.claude("2.1.340", latest="2.1.341", bad="2.1.341")
+        self.run_nu()
+        self.assertEqual(self.status("claude"), "rolled_back")
+        self.flag("claude_update_rm_old")  # o update apaga o arquivo da versão de antes e o `claude install` falha: não há como voltar
+        self.flag("claude_install_fail")
+        r = self.run_nu()
+        self.assertEqual(self.status("claude"), "rollback_failed", r.stdout + r.stderr)
+        self.assertIn("--priority 0", self.log("bd.log"))
+
+    def test_smoke_classification_by_evidence_about_the_binary(self):
+        ns = load_module()
+        R = ns["R"]
+        tool = ns["ClaudeTool"]({"manifest": {"claude": {"bin": "/x/claude", "versions": "/x/v"}}, "key": KEY})
+
+        def smoke(rc, out="", err="", why=""):
+            ns["sh"] = lambda argv, **kw: R(0, "2.1.340 (Claude Code)") if "--version" in argv else R(rc, out, err, why)
+            return tool.smoke()[0]
+        ok = '{"is_error":false,"result":"OK","duration_ms":429}'
+        self.assertEqual(smoke(0, ok), "ok", "429 num campo numérico não é cota")
+        self.assertEqual(smoke(-11), "fail", "morreu por SIGSEGV: defeito do binário")
+        self.assertEqual(smoke(-6), "fail", "morreu por SIGABRT: defeito do binário")
+        self.assertEqual(smoke(-9), "unknown", "SIGKILL pode ser o sistema sem memória: não prova nada")
+        self.assertEqual(smoke(0, "lixo"), "fail", "saiu 0 mas a saída não é o que o claude devolve")
+        self.assertEqual(smoke(0, '{"is_error":false,"result":""}'), "fail", "a API respondeu e o claude não entregou texto")
+        self.assertEqual(smoke(1, '{"is_error":true,"result":"API Error: 503"}'), "unknown")
+        self.assertEqual(smoke(0, '{"is_error":true,"result":"Invalid API key"}'), "unknown")
+        self.assertEqual(smoke(1, "", "Connection error."), "unknown")
+        self.assertEqual(smoke(1, "lixo sem json"), "unknown", "rc≠0 sem JSON: pode ser rede, chave ou proxy; não é prova da versão")
+        self.assertEqual(smoke(None, "", "x", "oserror"), "fail")
+        self.assertEqual(smoke(None, "", "", "timeout"), "unknown")
+        ns["sh"] = lambda argv, **kw: R(None, "", "", "timeout")  # `claude --version` que estoura o prazo (máquina a load 100): não é «binário quebrado»
+        self.assertEqual(tool.smoke()[0], "unknown")
+
+    def test_dangling_symlink_is_error_not_absent(self):
+        self.claude("2.1.340", latest="2.1.341")
+        os.unlink(os.path.join(self.st(), "h", "versions", "2.1.340"))  # o symlink do claude aponta para o nada: está instalado e quebrado, não «ausente»
+        self.run_nu()
+        self.assertEqual(self.status("claude"), "error")
+
+    def test_morning_line_says_same_version_only_with_two_machines(self):
+        ns = load_module()
+        row = lambda h, v: {"host": h, "state": "ok", "detail": "", "machine": [], "rows": [{"tool": "claude", "kind": "claude", "status": "current", "before": v, "after": v}]}
+        self.assertIn("(mesma versão)", ns["morning_line"]([row("mini64", "2.1.341"), row("mini16", "2.1.341")], "2026-12-09"))
+        self.assertIn("VERSÕES DIFERENTES", ns["morning_line"]([row("mini64", "2.1.341"), row("mini16", "2.1.143")], "2026-12-09"))
+        self.assertNotIn("mesma versão", ns["morning_line"]([row("mini64", "2.1.341")], "2026-12-09"))
 
     def test_nothing_newer_is_current(self):
         self.claude("2.1.340", latest="2.1.340")
@@ -735,9 +835,9 @@ def run_suite() -> int:
 
 
 MUTANTS = [  # (nome, trecho exato do nightly-update.py, troca, teste que TEM que reprovar): cada mutante roda só o seu teste
-    ("M1 rollback_failed escondido como rolled_back", 'row["status"] = "rollback_failed" if err else "rolled_back"', 'row["status"] = "rolled_back"', "BrewCases.test_rollback_that_does_not_roll_back"),
+    ("M1 rollback_failed escondido como rolled_back", 'row["status"] = "rollback_failed" if err else "held" if held else "rolled_back"', 'row["status"] = "held" if held else "rolled_back"', "BrewCases.test_rollback_that_does_not_roll_back"),
     ("M2 sem conferir a volta", 'if back != before or sback == "fail":', "if False:", "BrewCases.test_rollback_command_ok_but_state_wrong_is_caught"),
-    ("M3 volta atrás mesmo quando já falhava antes", 'return ("broken_before", "") if sb == "fail" else ("rollback", "")', 'return ("rollback", "")', "BrewCases.test_broken_before_is_not_rolled_back"),
+    ("M3 volta atrás mesmo quando já falhava antes", 'if sb == "fail":\n            return "broken_before", ""', 'if False:\n            return "broken_before", ""', "BrewCases.test_broken_before_is_not_rolled_back"),
     ("M4 retenção ignorada", 'if cand != "?" and holds.get(f"{host}:{tool.name}") == cand:', "if False:", "BrewCases.test_rollback_and_hold_next_night"),
     ("M5 NEVER aceita dolt", 'base in NEVER', "False", "ManifestCases.test_never_list_is_refused"),
     ("M6 janela ignorada no orquestrador", "if not a.force_window and not (WINDOW[0] <= now.hour < WINDOW[1]):", "if False:", "WindowCases.test_outside_window_does_nothing"),
@@ -775,9 +875,18 @@ MUTANTS = [  # (nome, trecho exato do nightly-update.py, troca, teste que TEM qu
     ("M38 notify que falha fica calado", "if r.rc != 0:  # notify que falha", "if False:  # notify que falha", "ManifestCases.test_notify_that_fails_is_said_on_stderr"),
     ("M39 holds só gravados depois do bd", 'write_json(os.path.join(OUT, "state.json"), {"holds": holds, "pending_beads": queue[:50]', 'pass  # ({"holds": holds, "pending_beads": queue[:50]', "BeadCases.test_holds_are_on_disk_before_bd_runs"),
     ("M40 ensaio notifica a rodada cega", "    if not dry:  # o ensaio não acorda ninguém", "    if True:  # o ensaio não acorda ninguém", "ManifestCases.test_blind_dry_run_does_not_notify"),
-    ("M16 cota lida como falha da versão", "if QUOTA_RE.search(r.text):", "if False:", "ClaudeCases.test_quota_is_unknown_not_a_failure"),
+    ("M16b cota sem a razão dita (a linha da manhã tem que dizer que é a conta)", "if QUOTA_RE.search(why):", "if False:", "ClaudeCases.test_quota_is_unknown_not_a_failure"),
     ("M41 item claude torto passa no manifest", "if cl is not None and not (", "if False and not (", "ClaudeCases.test_malformed_claude_item_is_blind_not_a_worker_crash"),
     ("M42 cofre tocado sem claude no manifest", 'pool_key() if man.get("claude") and not a.dry_run else ("", "")', "pool_key()", "ClaudeCases.test_no_claude_in_the_manifest_never_touches_the_vault"),
+    # gate ga-3gh8dx7.1.2 tentativa 1: erro de API não é versão ruim; a retenção do claude existe de verdade
+    ("M43 erro de API/rede/chave lido como versão ruim", 'return "unknown", f"a chamada de modelo não completou', 'return "fail", f"a chamada de modelo não completou', "ClaudeCases.test_api_trouble_after_the_update_is_not_a_bad_version"),
+    ("M44 versão igual com fumaça quebrada volta atrás (rollback_failed + P0)", 'if cand == "?" and after == before:  # claude:', "if False:  # claude:", "ClaudeCases.test_smoke_fail_on_the_same_version_is_not_a_rollback"),
+    ("M45 retenção do claude ignorada depois do update", 'held = cand == "?" and bool(after) and after != before and holds.get(f"{host}:{tool.name}") == after', "held = False", "ClaudeCases.test_held_version_is_rolled_back_at_once_without_a_model_call_or_a_bead"),
+    ("M46 qualquer sinal conta como defeito do binário", "if -r.rc in CRASH_SIGNALS:", "if True:", "ClaudeCases.test_smoke_classification_by_evidence_about_the_binary"),
+    ("M47 sucesso lido como erro de modelo", 'if r.rc == 0 and not j.get("is_error"):', 'if False and not j.get("is_error"):', "ClaudeCases.test_smoke_classification_by_evidence_about_the_binary"),
+    ("M48 symlink quebrado vira «ausente»", "return os.path.lexists(self.bin)", "return os.path.exists(self.bin)", "ClaudeCases.test_dangling_symlink_is_error_not_absent"),
+    ("M49 «mesma versão» com uma máquina só", "same = len(cl) >= 2 and len(vers) == 1", "same = len(vers) == 1", "ClaudeCases.test_morning_line_says_same_version_only_with_two_machines"),
+    ("M50 `claude --version` que estoura o prazo vira binário quebrado", 'if r.why == "timeout":\n            return "unknown", "claude --version sem resposta em 60s"', 'if False:\n            return "unknown", "claude --version sem resposta em 60s"', "ClaudeCases.test_smoke_classification_by_evidence_about_the_binary"),
     ("M28 fumaça sem resposta depois do upgrade vira updated", 'return ("kept_unknown", "comando 0 e fumaça depois sem resposta") if ok else ("rollback", "")', 'return ("updated", "") if ok else ("rollback", "")', "BrewCases.test_smoke_with_no_answer_after_upgrade_is_kept_unknown"),
     # ga-5353jch: a fila pending_beads do state.json com valor torto (os casos moram em test_nightly_update_pending_beads.py, travado)
     ("M41 prio booleana volta a passar (isinstance em vez de type)", 'type(p.get("prio")) is int and', 'isinstance(p.get("prio"), int) and', "test_nightly_update_pending_beads/PendingBeads.test_bool_prio_is_dropped_before_bd"),
