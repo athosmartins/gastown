@@ -139,7 +139,7 @@ EOF
   echo "FAIL mutante $1 SOBREVIVEU"; return 1
 }
 m() { if mutant "$@"; then pass=$((pass+1)); else fail=$((fail+1)); fi; }
-m mkdir-p-no-lugar-do-mkdir 'if mkdir "$d" 2>/dev/null; then return 0; fi' 'if mkdir -p "$d" 2>/dev/null; then return 0; fi'
+m mkdir-p-no-lugar-do-mkdir 'if ! mkdir "$d" 2>/dev/null; then' 'if ! mkdir -p "$d" 2>/dev/null; then'
 m ilegivel-vira-tomou '[ -d "$d" ] || return 2' '[ -d "$d" ] || return 0'
 m nunca-retoma-velho '[ $((now - mt)) -gt "$GATE_CLAIM_LATCH_TTL" ] || return 1' 'return 1'
 m selecao-sempre-a-primeira 'MARKER=$(printf '"'"'%s\n'"'"' "$MARKER_ORDER_JSON" | jq ".[$_gcl_i]")' 'MARKER=$(printf '"'"'%s\n'"'"' "$MARKER_ORDER_JSON" | jq ".[0]")'
