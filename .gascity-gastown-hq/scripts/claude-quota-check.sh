@@ -147,11 +147,17 @@
 #                                 `timeout` on 482 of 482 reads.
 #   CLAUDE_QUOTA_TAIL_BYTES    ga-u8mwppv: read only the last N bytes of each transcript
 #                                 (default 131072 = 128 KB). An exhaustion event is the line a
-#                                 session writes when it stops, so it sits at the end; a file
-#                                 that kept growing by more than N bytes after it was not
-#                                 limited at that point. Measured 10/12 at load ~100 over the 51
+#                                 session writes when it stops, so normally it is the last
+#                                 thing in its file; an event that is followed, in the SAME
+#                                 file, by more than N bytes is NOT seen, and the scan does not
+#                                 count or report the files it cut. --deep and
+#                                 CLAUDE_QUOTA_SCAN_ALL=1 (forensics / tests) read whole files
+#                                 unless this is set. Measured 10/12 at load ~100 over the 51
 #                                 files of the 60 min horizon: 512 KB = 25 MB / 9 s, 128 KB =
-#                                 6.6 MB / 2 s. 0 = read whole files (forensics; slow).
+#                                 6.6 MB / 2 s. 0 = read whole files (slow). A value that is
+#                                 not a plain number of at most 9 digits is ignored (default).
+#   CLAUDE_QUOTA_XARGS_FILES   ga-u8mwppv: max files per tail/grep invocation (default 1000;
+#                                 a test hook — the selftest sets 1 to force the batch seam).
 #   CLAUDE_QUOTA_SKIP_WINDOW   1 = skip the token-window scan (window_5h.*) even in
 #                                 --json/--human mode, forcing WANT_WINDOW=0. The window
 #                                 scan is the slow part (reads every transcript touched in
@@ -179,10 +185,16 @@ WINDOW_SEC=18000   # 5h rolling session window
 # Lido/ilegível: a value that is not a plain number ("abc", "-5", "") falls back
 # to the default of that setting — for the horizon that is the widest one (360
 # min) — never to a narrower reading: a typo in an env var must cost time, not
-# hide a limit.
-_is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
-TAIL_BYTES="${CLAUDE_QUOTA_TAIL_BYTES:-131072}"
-_is_uint "$TAIL_BYTES" || TAIL_BYTES=131072
+# hide a limit. "Plain number" means at most 9 digits: a 20-digit value would pass
+# a digits-only test, then make `[ -lt ]` error out and `find -mmin -<huge>` fail
+# (stderr discarded → empty list → "not limited"), the very silent hide this guards.
+_is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "${#1}" -le 9 ]; }
+# empty = no valid override: the default depends on --deep/SCAN_ALL (parsed below),
+# so exhaust_lines decides it when it reads.
+TAIL_BYTES="${CLAUDE_QUOTA_TAIL_BYTES:-}"
+_is_uint "$TAIL_BYTES" || TAIL_BYTES=""
+XARGS_N="${CLAUDE_QUOTA_XARGS_FILES:-1000}"
+{ _is_uint "$XARGS_N" && [ "$XARGS_N" -ge 1 ]; } || XARGS_N=1000
 SCAN_MINUTES="${CLAUDE_QUOTA_SCAN_MINUTES:-}"
 if ! _is_uint "$SCAN_MINUTES" || [ "$SCAN_MINUTES" -lt 1 ]; then
   SCAN_MINUTES=360
@@ -280,23 +292,44 @@ exhaust_files() {
 }
 
 # stdout: the transcript lines that can carry an exhaustion event, from the files
-# listed in $1 (newline-separated). ONE tail|grep pipeline over every file — a
-# fork per file cost ~0.25 s each at load 110+ (ga-u8mwppv). With TAIL_BYTES > 0
-# only the last TAIL_BYTES of each file are read; `tail` prints a "==> file <=="
-# header (preceded by a newline) between files, so a file that does not end in a
-# newline cannot glue its last line to the next file's first (cut) line. The
-# first line of each tail is usually a fragment: the caller parses with
+# listed in $1 (newline-separated). One tail|grep pipeline over the whole list — a
+# fork per file cost ~0.25 s each at load 110+ (ga-u8mwppv). With a tail cap > 0
+# only the last N bytes of each file are read (default 128 KB; 0 = whole file, the
+# default under --deep / CLAUDE_QUOTA_SCAN_ALL=1). Two seams could glue the last
+# (unterminated) line of one transcript to the first (cut) line of the next:
+#   (a) inside one tail call: `tail` prints a "==> file <==" header, preceded by a
+#       newline, between files — but BSD tail does NOT put that newline before the
+#       FIRST header of a call, so
+#   (b) between two calls (xargs splits the list past ARG_MAX): each call starts
+#       with `echo`, a newline of its own.
+# The order the files come in is whatever `find` walked, so either seam can sit between
+# any two files; the selftest builds a pair that hits it whichever order they are in.
+# The first line of each tail is usually a fragment: the caller parses with
 # `fromjson?`, which drops it instead of aborting the stream.
-# vazio → sem linhas, ou seja, "sem evento"; falhou/ilegível (tail ou grep com
-# erro, arquivo que sumiu no meio) → o stderr é descartado e o resultado é o MESMO
-# "sem evento" do vazio. Isso é fail-open e já era assim antes (find/grep/jq com
-# 2>/dev/null); este script não sinaliza leitura falha, só o exit 1 do jq ausente.
+# vazio → sem linhas, ou seja, "sem evento"; falhou/ilegível (tail/grep com erro,
+# arquivo que sumiu ou sem permissão) → continua "sem evento" para o veredito
+# (fail-open, como antes: find/grep/jq já usavam 2>/dev/null), mas agora o script
+# AVISA no stderr que a leitura foi parcial; stdout e exit code não mudam.
 exhaust_lines() {
-  if [ "$TAIL_BYTES" -gt 0 ]; then
-    printf '%s\n' "$1" | tr '\n' '\0' | xargs -0 tail -c "$TAIL_BYTES" 2>/dev/null
+  local tb="$TAIL_BYTES" rc
+  if [ -z "$tb" ]; then
+    if [ "${CLAUDE_QUOTA_SCAN_ALL:-0}" = "1" ] || [ "${CLAUDE_QUOTA_DEEP:-0}" = "1" ]; then
+      tb=0
+    else
+      tb=131072
+    fi
+  fi
+  if [ "$tb" -gt 0 ]; then
+    printf '%s\n' "$1" | tr '\n' '\0' \
+      | xargs -0 -n "$XARGS_N" sh -c 'echo; exec tail -c "$@"' sh "$tb" 2>/dev/null
   else
-    printf '%s\n' "$1" | tr '\n' '\0' | xargs -0 grep -h -F "hit your" 2>/dev/null
+    # grep exits 1 for "no match in this batch" — normal; only rc>=2 is a read error
+    printf '%s\n' "$1" | tr '\n' '\0' \
+      | xargs -0 -n "$XARGS_N" sh -c 'grep -h -F "hit your" "$@"; r=$?; [ "$r" -le 1 ]' sh 2>/dev/null
   fi | grep -F "hit your" 2>/dev/null | grep -F "isApiErrorMessage" 2>/dev/null
+  rc=${PIPESTATUS[0]}
+  [ "$rc" -eq 0 ] || echo "claude-quota-check: WARN: reading some transcripts failed (xargs rc=$rc); the verdict covers only what could be read (fail-open)" >&2
+  return 0
 }
 window_files() {
   if [ "${CLAUDE_QUOTA_SCAN_ALL:-0}" = "1" ]; then

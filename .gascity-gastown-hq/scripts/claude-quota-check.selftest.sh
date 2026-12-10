@@ -467,17 +467,87 @@ if [ "$RC" = "2" ]; then ok "tail cut mid-line (fragment mentions 'hit your') �
 else bad "a cut fragment must not break the scan" "rc=$RC (want 2)"; fi
 rm -f "$FIX2/p/cut.jsonl"
 
-# 10f: two files, the FIRST ends WITHOUT a trailing newline (a session killed
-#      mid-write) and holds the burst's last event → tail's "==> file <==" header
-#      must keep that line apart from the next file's first line, so it is found.
-: > "$FIX2/p/a-unterminated.jsonl"
-exhaust_line -240 "You've hit your session limit · resets 1:00pm (America/Sao_Paulo)" >> "$FIX2/p/a-unterminated.jsonl"
-printf '%s' "$(exhaust_line -60 "You've hit your session limit · resets 1:00pm (America/Sao_Paulo)")" >> "$FIX2/p/a-unterminated.jsonl"   # $(...) drops the trailing newline
-usage_line -30 1 1 1 1 > "$FIX2/p/b-next.jsonl"
+# 10f: two files that each hold ONE event and end WITHOUT a trailing newline (a
+#      session killed mid-write). Whichever of them is read first, its last line
+#      must stay apart from the other's first line — tail's "==> file <==" header
+#      does that. Both are burst events and a glued pair is one invalid JSON line,
+#      so BOTH are lost (count 0) when the seam is broken, and the case does not
+#      depend on the order `find` lists the two files in (gate review of
+#      ga-u8mwppv: a version with one unterminated file passed with the header
+#      removed, because find happened to list the terminated file first).
+mk_unterminated_pair() {
+  printf '%s' "$(exhaust_line -60  "You've hit your session limit · resets 1:00pm (America/Sao_Paulo)")" > "$FIX2/p/a-unterminated.jsonl"   # $(...) drops the trailing newline
+  printf '%s' "$(exhaust_line -100 "You've hit your session limit · resets 1:00pm (America/Sao_Paulo)")" > "$FIX2/p/b-unterminated.jsonl"
+}
+mk_unterminated_pair
 run2 bash "$SUT" --quiet
 if [ "$RC" = "2" ]; then ok "file without trailing newline does not swallow the next file's first line (exit 2) (ga-u8mwppv)"
 else bad "unterminated last line must not glue to the next file" "rc=$RC (want 2)"; fi
-rm -f "$FIX2/p/a-unterminated.jsonl" "$FIX2/p/b-next.jsonl"
+# 10g: the same pair when xargs puts each file in its OWN tail call (what happens
+#      past ARG_MAX). A call with one file prints no header, so the seam is the
+#      start of the next call: it must open with a newline of its own.
+run2 CLAUDE_QUOTA_XARGS_FILES=1 bash "$SUT" --quiet
+if [ "$RC" = "2" ]; then ok "unterminated last line does not glue across two tail calls (XARGS_FILES=1, exit 2) (ga-u8mwppv)"
+else bad "unterminated last line must not glue across xargs batches" "rc=$RC (want 2)"; fi
+# 10g2: and the whole-file reader (TAIL_BYTES=0) finds it too.
+run2 CLAUDE_QUOTA_TAIL_BYTES=0 CLAUDE_QUOTA_XARGS_FILES=1 bash "$SUT" --quiet
+if [ "$RC" = "2" ]; then ok "TAIL_BYTES=0 with one file per call → event still found (exit 2) (ga-u8mwppv)"
+else bad "TAIL_BYTES=0 path must find the unterminated event" "rc=$RC (want 2)"; fi
+rm -f "$FIX2/p/a-unterminated.jsonl" "$FIX2/p/b-unterminated.jsonl"
+
+# 10h: --deep (and CLAUDE_QUOTA_SCAN_ALL) are the forensic modes: they must read
+#      whole files, not inherit the 128 KB default cap — the event sits ~300 KB
+#      before the end of a recent file. Default scan: not seen (documented limit);
+#      --deep: seen; the explicit cap still wins over --deep.
+: > "$FIX2/p/deepbig.jsonl"; burst_events "$FIX2/p/deepbig.jsonl"
+BIGLINE=$(usage_line -30 1 1 1 1)
+yes "$BIGLINE" | head -n 2000 >> "$FIX2/p/deepbig.jsonl"        # ~330 KB of later lines
+run2 bash "$SUT" --quiet
+if [ "$RC" = "0" ]; then ok "default scan: event > 128 KB before the end of the file is not read (exit 0) (ga-u8mwppv)"
+else bad "default scan must cap the bytes read per file" "rc=$RC (want 0)"; fi
+run2 bash "$SUT" --quiet --deep
+if [ "$RC" = "2" ]; then ok "--deep reads whole files: finds the event the default cap skips (exit 2) (ga-u8mwppv)"
+else bad "--deep must not inherit the 128 KB tail cap" "rc=$RC (want 2)"; fi
+run2 CLAUDE_QUOTA_SCAN_ALL=1 bash "$SUT" --quiet
+if [ "$RC" = "2" ]; then ok "CLAUDE_QUOTA_SCAN_ALL=1 reads whole files too (exit 2) (ga-u8mwppv)"
+else bad "SCAN_ALL must not inherit the 128 KB tail cap" "rc=$RC (want 2)"; fi
+run2 CLAUDE_QUOTA_TAIL_BYTES=131072 bash "$SUT" --quiet --deep
+if [ "$RC" = "0" ]; then ok "--deep with an explicit TAIL_BYTES keeps the cap (exit 0) (ga-u8mwppv)"
+else bad "explicit CLAUDE_QUOTA_TAIL_BYTES must win over --deep" "rc=$RC (want 0)"; fi
+rm -f "$FIX2/p/deepbig.jsonl"
+
+# 10i: a SCAN_MINUTES typo with 20+ digits passes a digits-only test, then
+#      `find -mmin -<huge>` fails with stderr discarded → empty list → "not
+#      limited". It must fall back to the widest horizon (360 min) instead, so a
+#      burst in a 3 h old file is still found. (FRESHNESS_SECS=0 would also
+#      give 360; the point is the value is NOT used as given.)
+: > "$FIX2/p/old2.jsonl"; burst_events "$FIX2/p/old2.jsonl"; touch -t "$OLD_TS" "$FIX2/p/old2.jsonl"
+run2 CLAUDE_QUOTA_SCAN_MINUTES=99999999999999999999999 CLAUDE_QUOTA_FRESHNESS_SECS=0 bash "$SUT" --quiet
+if [ "$RC" = "2" ]; then ok "SCAN_MINUTES with 23 digits is ignored → falls back to 360 min, 3 h old burst found (exit 2) (ga-u8mwppv)"
+else bad "an over-long SCAN_MINUTES must fall back, not hide the limit" "rc=$RC (want 2)"; fi
+run2 CLAUDE_QUOTA_SCAN_MINUTES=99999999999999999999999 bash "$SUT" --quiet
+if [ "$RC" = "0" ]; then ok "SCAN_MINUTES with 23 digits and live guards → default 60 min horizon, 3 h old file skipped (exit 0) (ga-u8mwppv)"
+else bad "an over-long SCAN_MINUTES must fall back to the default horizon" "rc=$RC (want 0)"; fi
+rm -f "$FIX2/p/old2.jsonl"
+
+# 10j: a transcript that cannot be read (here: mode 000) stays "no event" for the
+#      verdict (fail-open, as before) but is NOT silent: a WARN goes to stderr.
+#      A clean run prints nothing on stderr. stdout and exit code are unchanged.
+ERRF="$FIX2/stderr.txt"
+: > "$FIX2/p/okfile.jsonl"; usage_line -30 1 1 1 1 >> "$FIX2/p/okfile.jsonl"
+env CLAUDE_PROJECTS_DIR="$FIX2" CLAUDE_QUOTA_NOW="$NOW" CLAUDE_QUOTA_TZ="$TZ_RESET" bash "$SUT" --quiet >/dev/null 2>"$ERRF"; RC=$?
+if [ "$RC" = "0" ] && [ ! -s "$ERRF" ]; then ok "clean scan: exit 0 and nothing on stderr (ga-u8mwppv)"
+else bad "a clean scan must be silent" "rc=$RC stderr=$(head -c 200 "$ERRF")"; fi
+: > "$FIX2/p/locked.jsonl"; burst_events "$FIX2/p/locked.jsonl"; chmod 000 "$FIX2/p/locked.jsonl"
+if [ -r "$FIX2/p/locked.jsonl" ]; then
+  echo "  - 10j locked-file case skipped (running as a user that can read mode 000 files)"
+else
+  OUT=$(env CLAUDE_PROJECTS_DIR="$FIX2" CLAUDE_QUOTA_NOW="$NOW" CLAUDE_QUOTA_TZ="$TZ_RESET" bash "$SUT" --json 2>"$ERRF"); RC=$?
+  if [ "$RC" = "0" ] && [ "$(printf '%s' "$OUT" | jq -r '.limited' 2>/dev/null)" = "false" ] && grep -q 'WARN: reading some transcripts failed' "$ERRF"; then
+    ok "unreadable transcript: verdict unchanged (not limited, exit 0) AND a WARN on stderr (ga-u8mwppv)"
+  else bad "an unreadable transcript must warn on stderr and keep the fail-open verdict" "rc=$RC limited=$(printf '%s' "$OUT" | jq -r '.limited' 2>/dev/null) stderr=$(head -c 200 "$ERRF")"; fi
+fi
+chmod 600 "$FIX2/p/locked.jsonl"; rm -f "$FIX2/p/locked.jsonl" "$FIX2/p/okfile.jsonl" "$ERRF"
 
 # 10e: no file in the horizon at all → clean answer (exit 0), not an error.
 run2 bash "$SUT" --json
