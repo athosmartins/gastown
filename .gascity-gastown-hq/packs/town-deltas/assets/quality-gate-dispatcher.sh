@@ -572,6 +572,38 @@ gate_ack_loop_needed() {
 }
 # SELFTEST-EXTRACT gate-ack-loop-needed-fn: END
 
+# ga-kzulj9w.6: the ACK baseline is taken only when the ACK loop can read it.
+# The baseline (a `gc session peek` fingerprint, ga-noxbv) is read by exactly one place: the soft ACK of the Step 7b loop. Since ga-86aie91 that loop does
+# not run when the nudge queue ACCEPTED every slot's task (1798 of 1800 admissions measured), yet the baseline was still taken before every delivery — one
+# `gc session peek` per admission, 34-35 s each on the loaded mini (measured on 3 live sessions, 10/12), ~15% of a 233 s round, on the critical path under
+# the gate lock, for a value nobody reads. Now:
+#   • gate_peek_baseline_eager (rc 0): the ACK-skip kill switch is on (GATE_ACK_SKIP=0 or .gc/gate-ack-skip.off), so the old loop runs whatever the nudge does and
+#     its soft ACK needs the snapshot as it was BEFORE the task went in → taken before the delivery, exactly as before. Decided by asking gate_ack_loop_needed
+#     itself about a slot whose nudge WAS accepted (the one question that differs only by the kill switch), so the two can never disagree about it.
+#   • otherwise the snapshot waits: gate_peek_baseline_fill runs once after the spawn loop and takes it only if gate_ack_loop_needed says the loop will run
+#     (a slot whose first send was refused, or a slot nobody filled in), for the slots that have no baseline yet. For such a slot nothing was consumed, so
+#     the baseline is still "before the task"; for a slot the queue accepted in a mixed run it is the weaker "after the delivery" — its nudge is never re-sent
+#     (rc 10, ga-g3m45n), so the only effect is a later soft ACK, never a false one: an EMPTY baseline would ACK at once on any output, and that is the one
+#     thing this function must not leave behind (a peek that fails still yields cksum-of-nothing, a non-empty fingerprint, as the inline version did).
+# vazio (no slot / array not declared) → nothing to fill (gate_ack_loop_needed says "run" and the loop over no slots does nothing); falhou (the peek itself
+# fails) → the fingerprint is whatever the pipeline printed, a non-empty cksum of nothing, exactly as the inline version did — never an empty baseline.
+# SELFTEST-EXTRACT gate-peek-baseline: BEGIN
+gate_peek_baseline_eager() {
+  ( VERDICT_BEAD_IDS=(x); REVIEWER_ACKED=(0); REVIEWER_NUDGE_SENT=(1); gate_ack_loop_needed )
+}
+gate_peek_fingerprint() {
+  gc --city "$GC_CITY" session peek "$1" --lines 40 2>/dev/null | cksum 2>/dev/null | awk '{print $1}' || echo ""
+}
+gate_peek_baseline_fill() {
+  local _pb
+  gate_ack_loop_needed || return 0
+  for _pb in "${!VERDICT_BEAD_IDS[@]}"; do
+    [ -z "${REVIEWER_PEEK_BASELINE[$_pb]:-}" ] || continue
+    REVIEWER_PEEK_BASELINE[$_pb]=$(gate_peek_fingerprint "${SESSION_IDS[$_pb]:-}")
+  done
+}
+# SELFTEST-EXTRACT gate-peek-baseline: END
+
 # ga-fe5at: cascade extracted from ga-z3i2p's Step 5a fix (quality-gate-guard.sh)
 # — the SAME undeliverable-bare-name defect existed at 4 more mail(NOTIFY_AUTHOR)
 # sites in THIS file, each copy-pasting a bare `gc mail send "$NOTIFY_AUTHOR"`
@@ -2353,7 +2385,21 @@ gate_dolt_reading_too_old() {
 # internal error (exit 1), a timeout (124), no `timeout` binary (127) — is "unknown":
 # the read FAILED, which is not the same as "not limited". Honors GATE_QUOTA_OVERRIDE
 # (selftest seam: "2"=limited, anything else=ok — an operator override is a stated
-# fact, not a failed read). Bounded by `timeout`. No mutation of gate state.
+# fact, not a failed read). Bounded by `timeout`. No mutation of gate state: the only
+# write is the timeout stamp below, a runtime file under $GC_CITY/.gc/runtime.
+#
+# ga-kzulj9w.6: a checker that does not answer inside its timeout is not asked again for
+# GATE_QUOTA_BACKOFF_SECS (default 900). Measured 09-10/12: 482 of 482 headroom readings were
+# `cota=ilegivel(fail-open)` — the checker scans every transcript of the last 6 h (~140 s on the
+# loaded mini), so each admission round waited the whole 15 s for the answer it would have had
+# for free ("unknown", and the headroom decision is fail-open on it). While the stamp is young the
+# answer is the SAME "unknown", only without the wait (and without the find+grep over ~1900
+# project dirs that the round paid every time). Three states, none collapsed: ok / limited are
+# only ever the checker's own exit 0 / 2 (a stamp never produces them); every other outcome is
+# unknown; and an unreadable stamp, a stamp in the future (clock moved) or an unreadable clock
+# mean "no usable stamp" = ask the checker, exactly as before. Only an exit 124 (the timeout
+# killed it) writes a stamp; ok / limited clear it, so a checker that recovers is heard on the
+# first probe after the backoff. GATE_QUOTA_BACKOFF_SECS=0 restores the old probe on every call (no stamp is ever younger than 0 s).
 # SELFTEST-EXTRACT gate-quota-state: BEGIN
 gate_quota_state() {
   if [ -n "${GATE_QUOTA_OVERRIDE:-}" ]; then
@@ -2362,11 +2408,32 @@ gate_quota_state() {
   fi
   local _qc="${GC_CITY}/scripts/claude-quota-check.sh"
   [ -x "$_qc" ] || { printf 'unknown'; return 0; }
+  local _qt="${GATE_QUOTA_TIMEOUT_SECS:-15}" _qb="${GATE_QUOTA_BACKOFF_SECS:-900}" _qf="${GC_CITY}/.gc/runtime/gate-quota-timeout-at" _now="" _then=""
+  # a typo in either knob falls back to the shipped value (never to "no timeout" / "backoff forever")
+  case "$_qt" in ''|*[!0-9]*|0) _qt=15 ;; esac
+  case "$_qb" in ''|*[!0-9]*) _qb=900 ;; esac
+  _now=$(date +%s 2>/dev/null) || _now=""
+  case "$_now" in ''|*[!0-9]*) _now="" ;; esac
+  # vazio (no stamp file) → ask the checker; falhou/ilegível (stamp is not a number, the clock cannot be read, the stamp is in the future)
+  # → ask the checker too (the old behaviour is the inert state): only a number, not in the future, younger than the backoff, skips the ask
+  if [ -n "$_now" ] && [ -r "$_qf" ]; then
+    _then=$(head -n 1 "$_qf" 2>/dev/null) || _then=""
+    case "$_then" in
+      ''|*[!0-9]*) ;;
+      *) if [ "$_then" -le "$_now" ] && [ $(( _now - _then )) -lt "$_qb" ]; then printf 'unknown'; return 0; fi ;;
+    esac
+  fi
   local _rc=0
-  timeout 15 bash "$_qc" --quiet >/dev/null 2>&1 || _rc=$?
+  timeout "$_qt" bash "$_qc" --quiet >/dev/null 2>&1 || _rc=$?
   case "$_rc" in
-    0) printf 'ok' ;;
-    2) printf 'limited' ;;
+    0) rm -f "$_qf" 2>/dev/null || true; printf 'ok' ;;
+    2) rm -f "$_qf" 2>/dev/null || true; printf 'limited' ;;
+    124)
+      # the timeout killed the checker: remember WHEN, so the next rounds do not wait for it again. A failed write leaves no stamp = ask again next time.
+      if [ -n "$_now" ] && mkdir -p "${_qf%/*}" 2>/dev/null && printf '%s\n' "$_now" > "$_qf.$$" 2>/dev/null; then
+        mv -f "$_qf.$$" "$_qf" 2>/dev/null || rm -f "$_qf.$$" 2>/dev/null || true
+      fi
+      printf 'unknown' ;;
     *) printf 'unknown' ;;
   esac
   return 0
@@ -21732,7 +21799,10 @@ This bead ID will be delivered to the reviewer session via nudge with exact comm
   # ACK pass (Step 7b) compares a fresh peek against this baseline — any change
   # means the reviewer came alive and consumed input. cksum of the peek buffer is
   # a cheap stable fingerprint. `|| echo ""` keeps set -euo pipefail happy.
-  _peek_base=$(gc --city "$GC_CITY" session peek "$SESSION_ID" --lines 40 2>/dev/null | cksum 2>/dev/null | awk '{print $1}' || echo "")
+  # ga-kzulj9w.6: the peek costs ~35 s and only the ACK loop reads it — taken HERE (before the task goes in) only when that loop runs whatever the nudge
+  # does (kill switch); otherwise gate_peek_baseline_fill, after the spawn loop, takes it for the slots the loop can still act on. "" until then.
+  _peek_base=""
+  if gate_peek_baseline_eager; then _peek_base=$(gate_peek_fingerprint "$SESSION_ID"); fi
   REVIEW_TASKS+=("$REVIEW_TASK")
   if [ "$GATE_E5_ACTIVE" = "1" ]; then
     [ "$i" = "1" ] && gate_e5_log_admit "$REVIEW_TASK" "$VERDICT_BEAD_ID"
@@ -21800,6 +21870,9 @@ if [ "$GATE_E5_ACTIVE" = "1" ] && [ "$GATE_E5_TRIGGER" = "big-diff" ]; then
 fi
 
 log "All $REQUIRED_REVIEWERS reviewer sessions spawned: ${SESSION_IDS[*]}"
+
+# ga-kzulj9w.6: the ACK baselines the delivery loop above left empty (see gate_peek_baseline_fill: only when the Step 7b loop can still act on a slot).
+gate_peek_baseline_fill || true
 
 # ── ga-4u16h: per-slot re-convene state (index-aligned with VERDICT_BEAD_IDS /
 # SESSION_IDS / REVIEW_TASKS). RESPAWN_BUDGET caps re-spawns per slot;
