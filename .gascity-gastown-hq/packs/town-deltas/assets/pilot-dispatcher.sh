@@ -3102,12 +3102,14 @@ _dolt_probe() {
   DOLT_PID=$(printf '%s' "$_h" | jq -r 'if .server.reachable == true then (.server.pid // empty) else empty end' 2>/dev/null || echo "")
   # ga-6dh445f: o teste compartilhado traz `cache_age_s`. O Pilot lê uma vez por varredura (StartInterval de 120 s mais uma varredura de minutos), então uma leitura de minutos é o normal dele e a decisão não muda;
   # só o log diz quando ela passou de PILOT_DOLT_HEALTH_STALE_S (300 s), para quem investigar um "Dolt health OK" com a latência velha.
-  # vazio (sem idade: gc ao vivo) → nada a registrar; falhou/ilegível (idade que não é inteiro) → nada a registrar também: a decisão usa só o que o payload deu, como antes
   local _age _stale="${PILOT_DOLT_HEALTH_STALE_S:-300}"
-  case "$_stale" in ''|*[!0-9]*) _stale=300 ;; esac
-  _age=$(printf '%s' "$_h" | jq -r '.cache_age_s // empty' 2>/dev/null || echo "")
+  case "$_stale" in ''|*[!0-9]*|??????????*) _stale=300 ;; esac   # o mesmo corte do gate (10 dígitos): o `[ -le ]` erra com 20 e o log dispararia em TODA idade (ga-xy9rwp3)
+  # vazio (sem o campo: gc ao vivo; ou payload que o jq não lê) → nada a registrar; falhou/ilegível (campo PRESENTE que não é um inteiro curto: em branco, null, texto que não é só dígitos, fração, negativo, 10+ dígitos) → o log diz que
+  # a idade é desconhecida (o gate trata o mesmo campo como leitura velha, «idade ?»), e a decisão segue só no payload, como antes. O jq só entrega nada (sem o campo), dígitos ou "?" (o `$( )` engole a quebra de linha do fim: "100\n" valeria 100, e "\n" valeria «sem o campo»).
+  _age=$(printf '%s' "$_h" | jq -r 'if type == "object" and has("cache_age_s") then (.cache_age_s | tostring | if length > 0 and (explode | all(. >= 48 and . <= 57)) then . else "?" end) else empty end' 2>/dev/null || echo "")
   case "$_age" in
-    ''|*[!0-9]*) ;;
+    '') ;;
+    *[!0-9]*|??????????*) log "Dolt health: o teste compartilhado trouxe cache_age_s fora do contrato (esperava um inteiro de até 9 dígitos) — a idade da leitura é desconhecida: a latência e o pid abaixo podem estar velhos (ga-xy9rwp3)." ;;
     *) [ "$_age" -le "$_stale" ] || log "Dolt health: a leitura do teste compartilhado tem ${_age}s (> ${_stale}s) — a latência e o pid abaixo podem estar velhos (ga-6dh445f)." ;;
   esac
 }

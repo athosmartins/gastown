@@ -12,12 +12,14 @@
 # COMO: o código VIVO (funções e linhas extraídas dos scripts de verdade, não cópias) roda contra o dolt-health-cached.sh de verdade, com a atualização em segundo plano FALHANDO (o gatilho do
 #   achado: o JSON antigo segue sendo servido). Este é o ramo do cache dos chamadores que nenhum teste cobria (dolt-health-unreachable roda sem o script de cache). DHA_GATE / DHA_PILOT /
 #   DHA_CACHED apontam para outra cópia (os mutantes abaixo as usam); DHA_ONLY=gate|pilot roda só uma metade; DHA_BASH=<bash> roda o código extraído nele (o 3.2.57 do mini).
-# MUTANTES: uma troca por vez numa cópia do gate ou do Pilot; só conta como morto se a linha de falha ESPERADA aparecer (quebrar à toa não vale).
+# MUTANTES: uma troca por vez numa cópia do gate ou do Pilot; só conta como morto se a linha de falha ESPERADA aparecer (quebrar à toa não vale). Os marcados «edge» (ga-xy9rwp3: idade em branco, pid de leitura
+#   velha, prazo torto e idade torta no Pilot) são mortos pelo dolt-health-age-edge.selftest.sh, que roda sobre a cópia mutada (DHA_EDGE aponta para outra cópia dele).
 set -u
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GATE="${DHA_GATE:-$SELF_DIR/quality-gate-dispatcher.sh}"
 PILOT="${DHA_PILOT:-$SELF_DIR/pilot-dispatcher.sh}"
 REFINO="${DHA_REFINO:-$SELF_DIR/auto-refino-dispatcher.sh}"
+EDGE="${DHA_EDGE:-$SELF_DIR/dolt-health-age-edge.selftest.sh}"
 CACHED="${DHA_CACHED:-$SELF_DIR/../../../scripts/dolt-health-cached.sh}"
 ONLY="${DHA_ONLY:-all}"
 PASS=0; FAIL=0
@@ -140,7 +142,7 @@ fi
 
 if [ -z "${DHA_NO_MUT:-}" ] && [ "$ONLY" = all ]; then
 echo "(M) mutantes — cada troca tem de derrubar a linha de falha esperada"
-mut() { # nome, arquivo (gate|pilot), trecho (1 ocorrência), troca, linha esperada
+mut() { # nome, arquivo (gate|pilot), trecho (1 ocorrência), troca, linha esperada [, edge = quem mata o mutante é o dolt-health-age-edge.selftest.sh e não este arquivo]
   local src M="$WORK/mut-$1.sh" out
   case "$2" in gate) src="$GATE" ;; pilot) src="$PILOT" ;; esac
   rm -f "$M"
@@ -151,7 +153,9 @@ assert s.count(a) == 1, "ocorrências: %d" % s.count(a)
 open(sys.argv[2], "w").write(s.replace(a, b))
 PY
   then bad "mutante $1: trecho ausente ou repetido no $2"; return; fi
-  if [ "$2" = gate ]; then out=$(DHA_NO_MUT=1 DHA_ONLY=gate DHA_GATE="$M" bash "${BASH_SOURCE[0]}" 2>&1); else out=$(DHA_NO_MUT=1 DHA_ONLY=pilot DHA_PILOT="$M" bash "${BASH_SOURCE[0]}" 2>&1); fi
+  if [ "${6:-}" = edge ]; then
+    if [ "$2" = gate ]; then out=$(EDGE_BASH="${DHA_BASH:-bash}" EDGE_GATE="$M" bash "$EDGE" 2>&1); else out=$(EDGE_BASH="${DHA_BASH:-bash}" EDGE_PILOT="$M" bash "$EDGE" 2>&1); fi
+  elif [ "$2" = gate ]; then out=$(DHA_NO_MUT=1 DHA_ONLY=gate DHA_GATE="$M" bash "${BASH_SOURCE[0]}" 2>&1); else out=$(DHA_NO_MUT=1 DHA_ONLY=pilot DHA_PILOT="$M" bash "${BASH_SOURCE[0]}" 2>&1); fi
   if printf '%s\n' "$out" | grep -qF "✗ $5"; then ok "mutante $1 morto por «$5»"; else bad "mutante $1 SOBREVIVEU (esperava ✗ $5)"; fi
 }
 mut limite-vira-velho   gate  '[ "$_age" -gt "$_max" ] || return 1'           '[ "$_age" -ge "$_max" ] || return 1'      '(a2)'
@@ -168,6 +172,13 @@ mut log-prazo-cru       gate  '(prazo ${HR_MAX}s)'                            '(
 mut pilot-limite-torto  pilot '[ "$_age" -le "$_stale" ] || log'              '[ "$_age" -ge "$_stale" ] || log'         '(c2)'
 mut pilot-prazo-zero    pilot '*) _stale=300 ;; esac'                         '*) _stale=0 ;; esac'                      '(c4)'
 mut pilot-nao-loga      pilot '|| log "Dolt health: a leitura do teste compartilhado tem'  '|| : "Dolt health: a leitura do teste compartilhado tem'  '(c1) …e o log'
+# ga-xy9rwp3 — o conserto das bordas, mutante por mutante (a linha esperada é a do dolt-health-age-edge.selftest.sh):
+mut pid-fica            gate  '      HR_PID=""'                                   '      :'                                          '(f1) leitura de 400 s' edge
+mut branco-vale         gate  '(.cache_age_s | tostring | if length > 0 and (explode | all(. >= 48 and . <= 57)) then . else "?" end)'  '(.cache_age_s | tostring)'  '(e1)' edge
+mut so-vazio-trata      gate  'if length > 0 and (explode | all(. >= 48 and . <= 57)) then . else "?" end'  'if length > 0 then . else "?" end'  '(e3)' edge
+mut pilot-prazo-longo   pilot "''|*[!0-9]*|??????????*) _stale=300 ;; esac"      "''|*[!0-9]*) _stale=300 ;; esac"                '(g1)' edge
+mut pilot-torta-calada  pilot '*[!0-9]*|??????????*) log "Dolt health: o teste compartilhado trouxe cache_age_s'  '*[!0-9]*|??????????*) : "Dolt health: o teste compartilhado trouxe cache_age_s'  '(g7)' edge
+mut pilot-branco-calado pilot '(.cache_age_s | tostring | if length > 0 and (explode | all(. >= 48 and . <= 57)) then . else "?" end)'  '(.cache_age_s | tostring | if length > 0 and (explode | all(. >= 48 and . <= 57)) then . else empty end)'  '(g7) cache_age_s=""' edge
 fi
 echo
 echo "dolt-health-age-callers.selftest: $PASS passed, $FAIL failed"
