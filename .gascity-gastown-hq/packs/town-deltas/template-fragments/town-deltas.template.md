@@ -11,7 +11,7 @@ marcador de uma linha; `grep -n 'td:' <este arquivo>` lista os pontos de entrada
   worktree-commit-hygiene · bd-list-limit · rm-rf-safe-clean · pool-probe-script
 - Guardadas por papel (TD_ROLE; agente sem TD_ROLE recebe tudo): mockup-s3 · graph-v2-formulas ·
   engine-window-patch · nudge-permission-dialog · research-only-channels ·
-  next-action-mayor-waiting · assignee-when-building · claudemd-carryover ·
+  next-action-mayor-waiting · assignee-when-building · tipo-de-bead (todos menos o revisor) · claudemd-carryover ·
   dolt-cleanup-hazards · e12-write-time-doctrine (título: Write-time doctrine — experiment E12 (ga-4q2zo5); GERADA por e12-crew-doctrine.sh a partir do e12_block_text; não edite o corpo à mão) ·
   ram-heavy-hetzner (crew + dog/ps-worker/wa-worker) · repro-lock (dog/wa-worker) · witness-startup · patrol-bootstrap
 */ -}}
@@ -1162,6 +1162,14 @@ o pool inteiro lê. A correção é no HÁBITO de quem cria bead pro próprio
 trabalho já em andamento, não na ferramenta. A razão precisa vir junto: bead
 sem dono = disponível pra despacho. Sem ela, esta regra vira decorativa e
 ninguém aplica.
+
+{{ end -}}
+{{ if or (not .TD_ROLE) (eq .TD_ROLE "dog") (eq .TD_ROLE "ps-worker") (eq .TD_ROLE "wa-worker") -}}{{/* td:tipo-de-bead */ -}}
+**Ao criar uma bead, o TIPO diz se ela gera código: pergunte «isto vai gerar diff?» (Athos 07/12, wa-dmdx25; ga-kjmvhud).** O 🏁 Done do painel separa «com código × sem código» pelo tipo, e `bd create` sem `-t` faz `task`, que conta como COM código.
+- **Vai gerar diff** (código, teste, doc, prompt) → `feature`, `bug`, `task` ou `chore`, como sempre; passa pelo gate.
+- **Não gera diff, é uma AÇÃO** (religar aparelho, conferir no ar, cadastro, pedido externo) → `bd create -t ops`. Termina sem commit e sem gate: `bd close <id> --reason "<o que foi feito ou medido>"`.
+- **Pesquisa** → `-t spike`. **Decisão entre opções** → `-t decision`. **Contêiner de outras beads** → `-t epic`.
+- **O `bd` recusou `-t ops`** (o rig ainda não o tem em `types.custom`)? Crie como `task`, escreva «sem código (ops)» na descrição e avise o Mayor com `gc session nudge`; não deixe de criar a bead.
 
 {{ end -}}
 {{ if or (eq .TD_ROLE "ps-worker") (eq .TD_ROLE "wa-worker") -}}{{/* td:mbp-offload-tests */ -}}

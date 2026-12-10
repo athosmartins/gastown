@@ -461,6 +461,10 @@
      "wa-worker"
     ]
    },
+   "tipo-de-bead": {
+    "roles": ["dog", "ps-worker", "wa-worker"],
+    "_why": "ga-kjmvhud (follow-up da wa-dmdx25, Athos 07/12): tarefa sem código nasce `bd create -t ops` (pesquisa = spike, decisão = decision, contêiner = epic) porque o 🏁 Done do painel separa «com código × sem código» pelo tipo. Quem CRIA bead (Mayor, crews, refino, dog, wa-worker, ps-worker) precisa da regra; o revisor fica de fora, como em assignee-when-building (nenhum prompt de revisor manda criar bead; as fichas gate-review-assignment são criadas pelo coordenador do gate, e são chore de maquinaria). show_unset fica no padrão (true): Mayor, crews, refino, witness e deacon (sem TD_ROLE) a recebem. Não foi pelo bloco E12 (e12-arms.sh): ele é o TRATAMENTO de um A/B (ga-4q2zo5), só a metade treated o recebe e o texto dele é a variável medida; uma regra universal ali contaminaria o experimento."
+   },
    "witness-startup": {
     "roles": []
    },
@@ -610,7 +614,8 @@
     "hq-selftest-node": "Relevância não é função do texto: qualquer tarefa que mexa em scripts/ ou packs/ do hq pode acabar numa bateria *.selftest.sh pesada, e a seção é curta (dois parágrafos, ~2,5k chars desde a ga-vln2py) — o Jev dispensá-la devolve a carga ao mini (load 45-60) com o nó parado.",
     "ram-heavy-hetzner": "Relevância não é função do texto: qualquer tarefa pode virar um build ou backfill de mais de 1 GB na hora de rodar, e o estrago (swapfile permanente no disco do mini, que o macOS só devolve no reboot) não desfaz; a seção é um parágrafo (~0,8k tokens), cortar quase não economiza.",
     "research-only-channels": "Protege contra mutação irreversível pra fora (API viva de terceiros, identidade) por subagente; se a sessão vai delegar pesquisa não é função do texto da tarefa, e o estrago não desfaz.",
-    "next-action-mayor-waiting": "Relevância não é função do texto: QUALQUER tarefa pode travar esperando decisão. Jev responderia ruído, e a falha (sessão invisível parada por 76 min) é a que a seção existe pra evitar."
+    "next-action-mayor-waiting": "Relevância não é função do texto: QUALQUER tarefa pode travar esperando decisão. Jev responderia ruído, e a falha (sessão invisível parada por 76 min) é a que a seção existe pra evitar.",
+    "tipo-de-bead": "Relevância não é função do texto: qualquer tarefa pode terminar criando uma bead (follow-up, achado, pedido externo) e o tipo errado a manda para a coluna errada do 🏁 Done; a seção é curta (883 chars, ~0,4k tokens), cortar quase não economiza, e o Jev responder 'não precisa' é exatamente o buraco que ela fecha."
    },
    "must_include": {
     "_doc": "Piso ESTRUTURAL: independe do Jev. Casa por campo do bead (issue_type, chaves de metadata, labels) e por regex no título+descrição (sem diferenciar maiúsculas). Disparou = a seção entra, seja qual for a resposta do Jev.",

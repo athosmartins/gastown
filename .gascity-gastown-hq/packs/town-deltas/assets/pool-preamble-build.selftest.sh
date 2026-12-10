@@ -84,6 +84,81 @@ sys.exit(1 if errs else 0)
 EOF
 if pin_out="$(python3 -I "$PIN_PY" "$SELF_DIR/claude-overlays" "$HQ/skills/rea-scraper-first/SKILL.md" 2>&1)"; then ok "skill rea-scraper-first: wa-worker/ps-worker a listam, dog/revisor a têm desligada, SKILL.md existe com frontmatter coerente"; else bad "pino da skill rea-scraper-first:"; echo "$pin_out" | sed 's/^/      /'; fi
 
+# ga-kjmvhud: pino INDEPENDENTE do manifesto para a regra de TIPO de bead («tarefa sem código = -t ops»). O `check` acima só prova
+# fragment == manifesto: se a seção saísse dos dois juntos, ou perdesse um papel nos dois, nada reclamaria. A tabela WANT é escrita à
+# mão; o pino lê o texto que o gerador entrega a cada papel (role_text: a mesma referência que a metade D compara com o motor real, que
+# o nó Linux não tem). Mayor/crews/refino (sem TD_ROLE) e os 3 construtores criam bead e precisam da regra; o revisor fica de fora
+# (nenhum prompt de revisor manda criar bead).
+PIN_TD_PY="$W/pin_tipo_de_bead.py"
+cat > "$PIN_TD_PY" <<'EOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("ppb", sys.argv[1]); ppb = importlib.util.module_from_spec(spec); spec.loader.exec_module(ppb)
+# vazio → n/a (manifesto/fragment sem blocos não passa do parse); falhou/ilegível → a exceção sobe e o pino REPROVA com a causa, nunca "sem seção"
+m = ppb.load_manifest(); blocks = ppb.parse_fragment(ppb.FRAGMENT.read_text(encoding="utf-8"))
+NEEDLE = "bd create -t ops"
+PARTS = (NEEDLE, "-t spike", "-t decision", "-t epic")
+WANT = {None: True, "dog": True, "wa-worker": True, "ps-worker": True, "reviewer": False}  # None = agente sem TD_ROLE
+errs = []
+for role, want in WANT.items():
+    text = ppb.role_text(blocks, m, role)
+    if want:
+        miss = [p for p in PARTS if text.count(p) != 1]
+        if miss: errs.append(f"{role or 'sem TD_ROLE'}: a regra de tipo de bead deveria aparecer UMA vez, mas faltou/duplicou: {miss}")
+    elif NEEDLE in text:
+        errs.append(f"{role}: a regra de tipo de bead VAZOU (o revisor não cria bead de trabalho)")
+for r in sorted({x["td_role"] for x in m["roles"].values()} - set(WANT)):
+    errs.append(f"papel novo '{r}' no manifesto sem decisão sobre a regra de tipo de bead: acrescente-o em WANT")
+sec = [b for b in blocks if any(NEEDLE in ln for ln in b["lines"])]
+if len(sec) != 1:
+    errs.append(f"a regra deve morar em UMA seção do fragment (achei {len(sec)})")
+else:
+    # um '{{' solto derruba o fragment INTEIRO de todo prompt, calado (ga-8fwusw); o parse de verdade só roda no gate (gc lint)
+    stray = [ln[:70] for ln in sec[0]["lines"] if "{{" in ln or "}}" in ln]
+    if stray: errs.append(f"seção '{sec[0]['id']}' tem delimitador de template no corpo: {stray}")
+print("\n".join(errs))
+sys.exit(1 if errs else 0)
+EOF
+if pin_out="$(python3 -I "$PIN_TD_PY" "$BUILD" 2>&1)"; then ok "tipo de bead (ga-kjmvhud): Mayor/crews/refino, dog, wa-worker e ps-worker recebem «tarefa sem código = -t ops» uma vez só; o revisor não; o corpo da seção não tem delimitador de template"; else bad "pino da regra de tipo de bead:"; echo "$pin_out" | sed 's/^/      /'; fi
+# Controles do pino (regra 7: teste que só passa não prova nada). Cada mutante é COERENTE (fragment e manifesto mudam juntos, então o `check`
+# fica verde: é o buraco que o pino existe para fechar) e SÓ o pino reprova, pelo motivo certo. Mutação que não aplicou = controle falso: falha.
+PIN_TD_MUT="$W/pin_tipo_de_bead_mutants.py"
+cat > "$PIN_TD_MUT" <<'EOF'
+import importlib.util, json, os, re, subprocess, sys
+from pathlib import Path
+build, pin, frag_path, man_path, work = sys.argv[1:6]; work = Path(work)
+spec = importlib.util.spec_from_file_location("ppb", build); ppb = importlib.util.module_from_spec(spec); spec.loader.exec_module(ppb)
+# vazio → o marcador não é achado (count 0) e o script sai 1 com a contagem; falhou/ilegível → a exceção sobe e o controle REPROVA, nunca "sem mutantes"
+frag0 = Path(frag_path).read_text(encoding="utf-8"); man0 = json.loads(Path(man_path).read_text(encoding="utf-8"))
+SID = "tipo-de-bead"
+marker = lambda roles: "{{ if " + ppb.guard_cond(roles) + " -}}{{/* td:" + SID + " */ -}}"
+M0 = marker(man0["doctrine"]["guarded"][SID]["roles"])
+if frag0.count(M0) != 1: sys.exit(f"o marcador de '{SID}' não está UMA vez no fragment (achei {frag0.count(M0)})")
+def man_with(roles):
+    m = json.loads(json.dumps(man0)); m["doctrine"]["guarded"][SID]["roles"] = roles; return m
+gone = json.loads(json.dumps(man0)); del gone["doctrine"]["guarded"][SID]; del gone["doctrine"]["per_task"]["never_cut"][SID]
+muts = [
+    ("dog sai da regra", frag0.replace(M0, marker(["ps-worker", "wa-worker"])), man_with(["ps-worker", "wa-worker"]), "dog: a regra de tipo de bead deveria aparecer UMA vez"),
+    ("o revisor entra na regra", frag0.replace(M0, marker(["dog", "ps-worker", "reviewer", "wa-worker"])), man_with(["dog", "ps-worker", "reviewer", "wa-worker"]), "reviewer: a regra de tipo de bead VAZOU"),
+    ("'{{' solto no corpo", frag0.replace("avise o Mayor com `gc session nudge`", "avise o Mayor com `gc session nudge` {{ .X }}"), man0, "tem delimitador de template no corpo"),
+    ("a regra aparece em 2 seções", frag0.replace("### Town Deltas (ADITIVO", "### Town Deltas bd create -t ops (ADITIVO", 1), man0, "(achei 2)"),
+    ("a seção some do fragment e do manifesto", re.sub(re.escape(M0) + r"\n.*?\n\{\{ end -\}\}\n", "", frag0, count=1, flags=re.S), gone, "(achei 0)"),
+]
+errs = []
+for i, (what, frag, man, want) in enumerate(muts):
+    if frag == frag0 and man == man0: errs.append(f"{what}: a mutação NÃO aplicou (controle falso)"); continue
+    d = work / str(i); d.mkdir(parents=True)
+    (d / "frag.md").write_text(frag, encoding="utf-8"); (d / "man.json").write_text(json.dumps(man, ensure_ascii=False, indent=1), encoding="utf-8")
+    env = dict(os.environ, PP_FRAGMENT=str(d / "frag.md"), PP_MANIFEST=str(d / "man.json"))
+    # vazio → saída sem o motivo esperado: o controle REPROVA (rc 0 do pino também); falhou/ilegível → rc != 0 do check vira erro "mutante deveria ser coerente", nunca passa calado
+    chk = subprocess.run([sys.executable, "-I", build, "check"], env=env, capture_output=True, text=True)
+    pn = subprocess.run([sys.executable, "-I", pin, build], env=env, capture_output=True, text=True)
+    if chk.returncode != 0: errs.append(f"{what}: o mutante deveria ser COERENTE (check verde), mas o check reprovou: {chk.stdout.strip()[:200]}")
+    elif pn.returncode == 0 or want not in pn.stdout: errs.append(f"{what}: o pino NÃO reprovou por '{want}' (rc={pn.returncode}): {pn.stdout.strip()[:200]}")
+print("\n".join(errs))
+sys.exit(1 if errs else 0)
+EOF
+if pin_out="$(python3 -I "$PIN_TD_MUT" "$BUILD" "$PIN_TD_PY" "$SELF_DIR/../template-fragments/town-deltas.template.md" "$SELF_DIR/claude-overlays/pool-roles.json" "$W/pin-td-mut" 2>&1)"; then ok "controles do pino de tipo de bead: dog fora, revisor dentro, '{{' solto, regra em 2 seções e seção removida (todos coerentes, check verde) — só o pino reprova"; else bad "controles do pino de tipo de bead:"; echo "$pin_out" | sed 's/^/      /'; fi
+
 echo "== B. controles negativos (cada mutação TEM que reprovar o check)"
 # árvore descartável: a mesma estrutura packs/town-deltas/{assets/claude-overlays,template-fragments}
 T="$W/mut"; mkdir -p "$T/packs/town-deltas/assets" "$T/packs/town-deltas/template-fragments"
