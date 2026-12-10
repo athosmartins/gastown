@@ -7,7 +7,8 @@
 # O QUE PROVA: sem resultado → sai 1 sem imprimir e dispara UMA atualização · resultado fresco → devolve e não testa de novo ·
 #   velho mas utilizável → devolve o antigo e atualiza em segundo plano · velho demais → 1 · teste que falha ou devolve lixo →
 #   o arquivo NÃO é trocado · 5 leitores ao mesmo tempo com o resultado velho → 1 teste só · nunca espera o teste (gc lento 3 s).
-# COMO: `gc` falso que conta chamadas, dorme e responde conforme variáveis. A idade da leitura (ga-6dh445f) mora em dolt-health-cached-age.selftest.sh; os mutantes dela estão no fim daqui.
+# COMO: `gc` falso que conta chamadas, dorme e responde conforme variáveis. A idade da leitura (ga-6dh445f) mora em dolt-health-cached-age.selftest.sh e o python3 que existe mas não roda
+#   (ga-0vlzmsn) em dolt-health-cached-python-quebrado.selftest.sh; os mutantes dos dois estão no fim daqui.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"; EXE="${EXE:-$HERE/dolt-health-cached.sh}"
 T=$(mktemp -d "${TMPDIR:-/tmp}/dhc.XXXXXX"); trap 'rm -rf "$T"' EXIT
@@ -80,7 +81,7 @@ mut vencido-vale '[ "$age" -lt "$MAX" ]' '[ "$age" -ge 0 ]'
 mut espera-o-teste 'os.close(r); os.setsid(); os.close(w); os.execvp' 'os.close(r); os.setsid(); import time; time.sleep(5); os.close(w); os.execvp'
 mut mesmo-grupo 'if command -v python3 >/dev/null 2>&1; then' 'if false; then'
 # ga-6dh445f: a idade da leitura (cache_age_s), o arquivo datado do futuro e a folga de relógio são provados em dolt-health-cached-age.selftest.sh (travado); aqui só os mutantes dele,
-# e um mutante só conta como morto se a linha de falha ESPERADA do teste de idade aparecer (quebrar à toa não vale)
+# e um mutante só conta como morto se a linha de falha ESPERADA do teste dele aparecer (quebrar à toa não vale); o teste é o de idade, ou o 5º argumento do muta
 AGE="$HERE/dolt-health-cached-age.selftest.sh"
 muta() {
   local M="$T/muta.sh" out
@@ -89,7 +90,7 @@ muta() {
 import sys
 s=open(sys.argv[1]).read(); a,b=sys.argv[3],sys.argv[4]; assert s.count(a)==1; open(sys.argv[2],"w").write(s.replace(a,b))
 EOF
-  out=$(EXE="$M" bash "$AGE" 2>&1)
+  out=$(EXE="$M" bash "${5:-$AGE}" 2>&1)
   if printf '%s\n' "$out" | grep -qF "FAIL $4"; then pass=$((pass+1)); echo "ok   mutante $1 morto"; else fail=$((fail+1)); echo "FAIL mutante $1 SOBREVIVEU"; fi
 }
 muta sem-carimbo        'then . + {cache_age_s: $a} else' 'then . else'                 'fresca (10 s)'
@@ -99,5 +100,11 @@ muta futuro-sem-atualiza 'then age=0; else age=""; fi'    'then age=0; else exit
 muta folga-zero         'SKEW=5'                          'SKEW=0'                      'folga de relógio (+2 s)'
 muta sem-clamp          'then age=0; else'                'then :; else'                'folga de relógio (+2 s)'
 muta lixo-sai           'else empty end'                  'else . end'                  'controle: arquivo que não é objeto'
+# ga-0vlzmsn: o python3 que existe mas não roda é provado em dolt-health-cached-python-quebrado.selftest.sh (travado); aqui só os mutantes dele, pela mesma regra (a linha de falha ESPERADA tem de aparecer)
+BROKEN="$HERE/dolt-health-cached-python-quebrado.selftest.sh"
+muta python-ignorado    '--refresh-worker </dev/null >/dev/null 2>&1 && return'  '--refresh-worker </dev/null >/dev/null 2>&1; return'  'python quebrado (shim, sai 1) → a atualização ACONTECE'  "$BROKEN"
+muta reserva-sempre     '--refresh-worker </dev/null >/dev/null 2>&1 && return'  '--refresh-worker </dev/null >/dev/null 2>&1'          'controle: python que roda → UMA atualização só'          "$BROKEN"
+muta reserva-espera     '( probe_once ) </dev/null >/dev/null 2>&1 &'            '( probe_once ) </dev/null >/dev/null 2>&1'            'python quebrado + teste de 4 s → quem lê sai em até 3 s' "$BROKEN"
+muta reserva-segura-saida '( probe_once ) </dev/null >/dev/null 2>&1 &'          '( probe_once ) &'                                     'python quebrado + teste de 4 s → quem lê sai em até 3 s' "$BROKEN"
 echo "dolt-health-cached selftest: PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]
