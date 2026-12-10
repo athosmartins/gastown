@@ -5,7 +5,8 @@
 #   O que prova · Como · Casos
 #
 # O QUE PROVA (cada achado vira casos vermelhos em HEAD e verdes com o conserto, mais CONTROLES que já passam e matam os mutantes):
-#   F1  falha de refresh (gc mail check OU bd show) não é refeita a cada tick de 5 s: espera ~60 s (carimbo <chave>.fail)
+#   F1  falha de refresh (gc mail check OU bd show) não é refeita a cada tick de 5 s: espera o TTL (carimbo <chave>.tried, ga-iklv818/ac63d33a2,
+#       já em main: F1 é CONTROLE do que main já faz; o marcador <chave>.fail só diz que a última tentativa falhou e não segura nada)
 #   F2  contagem de correio velha ou desconhecida não parece fresca: '📬 N?' (cache com mais de 2×TTL), '📬 ?' (velho em 0, texto que não é número, ou nunca leu e a última falhou)
 #   F3  rc 1 + stdout vazio só é caixa vazia se o stderr SEM as linhas 'warning: builtin pack' também está vazio, e se o grep conseguiu ler
 #   F4  to() nunca roda sem prazo: sem timeout/gtimeout não roda; com timeout o prazo vale também para quem ignora TERM (-k)
@@ -92,10 +93,15 @@ bdcalls() { [ -f "$T/bdcalls" ] && wc -l < "$T/bdcalls" | tr -d ' ' || echo 0; }
 reset() { rm -f "$T/calls" "$T/bdcalls" "$T/tmux.log" "$C"/* 2>/dev/null; rmdir "$C"/*.lock 2>/dev/null; mkdir -p "$C"; }
 lastbg() { tail -1 "$T/tmux.log" 2>/dev/null | sed -n 's/.*bg=\(#[0-9a-f]*\).*/\1/p'; }
 seed() { reset; echo "$1" > "$C/mail-$AG"; age "$C/mail-$AG" "$2"; }   # cache de correio com o valor $1 e a idade $2 s
-# restos no cache: tudo que não é o cache, o trinco, o carimbo ou o título (os temporários de um refresher morto)
-strays() { local f n=0; for f in "$C"/*; do case "${f##*/}" in "mail-$AG"|"mail-$AG.lock"|"mail-$AG.fail"|title-*) ;; *) [ -e "$f" ] && n=$((n+1)) ;; esac; done; echo "$n"; }
+# restos no cache: tudo que não é o cache, o trinco, o marcador, o carimbo de tentativa ou o título (os temporários de um refresher morto)
+strays() { local f n=0; for f in "$C"/*; do case "${f##*/}" in "mail-$AG"|"mail-$AG.lock"|"mail-$AG.fail"|"mail-$AG.tried"|title-*) ;; *) [ -e "$f" ] && n=$((n+1)) ;; esac; done; echo "$n"; }
 # estado de um refresher morto (kill -9 entre o mktemp e o rm): temporários no cache e o trinco ainda lá
-leak() { seed 7 400; FAKE_KILLPAT="crew-status.sh sess x.$AG" FAKE_FAIL=1 tick >/dev/null; sleep 1; }
+#   O kill é de verdade quando o pkill roda (nó Linux). Em sessão de agente do mini o pkill é BLOQUEADO (rc 77), nada morre e o refresher termina limpo
+#   (0 resto): aí o mesmo resto é montado à mão (2 temporários e o trinco), o que o kill -9 deixaria.
+leak() {
+  seed 7 400; FAKE_KILLPAT="crew-status.sh sess x.$AG" FAKE_FAIL=1 tick >/dev/null; sleep 1
+  if [ "$(strays)" = 0 ]; then rmdir "$C/mail-$AG.lock" 2>/dev/null; : > "$C/tmp.mail-$AG.dead1"; : > "$C/tmp.mail-err.dead2"; mkdir "$C/mail-$AG.lock"; fi
+}
 secs() { local s e; s=$(date +%s); "$@" >/dev/null 2>&1; e=$(date +%s); echo $((e - s)); }
 
 # ---- F1: a falha não é refeita a cada tick ----
@@ -103,11 +109,11 @@ seed 7 400; FAKE_FAIL=1 tick >/dev/null; waitall; FAKE_FAIL=1 tick >/dev/null; w
 [ "$(calls)" = 1 ]; chk F1a $? "gc que falha: o 2º tick seguido NÃO consulta de novo (a falha espera)"
 reset; for _ in 1 2; do FAKE_BD=fail FAKE_BRANCH=crew/ga-abc123 tick >/dev/null; waitall; done
 [ "$(bdcalls)" = 1 ]; chk F1b $? "bd show que falha (branch com cara de bead): o 2º tick NÃO consulta de novo"
-seed 7 400; FAKE_FAIL=1 tick >/dev/null; waitall; [ -f "$C/mail-$AG.fail" ] && age "$C/mail-$AG.fail" 70; FAKE_FAIL=1 tick >/dev/null; waitall
-[ "$(calls)" = 2 ]; chk F1c $? "controle: passado o recuo (carimbo de 70 s) volta a tentar"
-seed 7 400; FAKE_FAIL=1 tick >/dev/null; waitall; [ -f "$C/mail-$AG.fail" ] && age "$C/mail-$AG.fail" 30; FAKE_FAIL=1 tick >/dev/null; waitall
-[ "$(calls)" = 1 ]; chk F1d $? "carimbo de 30 s ainda segura a nova tentativa (o recuo é de ~60 s, não de segundos)"
-seed 7 400; FAKE_FAIL=1 tick >/dev/null; waitall; [ -f "$C/mail-$AG.fail" ] && age "$C/mail-$AG.fail" 70; tick >/dev/null; waitall
+seed 7 400; FAKE_FAIL=1 tick >/dev/null; waitall; [ -f "$C/mail-$AG.tried" ] && age "$C/mail-$AG.tried" 400; FAKE_FAIL=1 tick >/dev/null; waitall
+[ "$(calls)" = 2 ]; chk F1c $? "controle: passado o TTL (carimbo de tentativa de 400 s) volta a tentar"
+seed 7 400; FAKE_FAIL=1 tick >/dev/null; waitall; [ -f "$C/mail-$AG.tried" ] && age "$C/mail-$AG.tried" 120; FAKE_FAIL=1 tick >/dev/null; waitall
+[ "$(calls)" = 1 ]; chk F1d $? "carimbo de tentativa de 120 s ainda segura a nova tentativa (o recuo é o TTL de 300 s, não os ~60 s de antes de ga-iklv818)"
+seed 7 400; FAKE_FAIL=1 tick >/dev/null; waitall; [ -f "$C/mail-$AG.tried" ] && age "$C/mail-$AG.tried" 400; tick >/dev/null; waitall
 n=$(calls); tick >/dev/null; waitall
 [ "$(calls)" = "$n" ] && [ ! -e "$C/mail-$AG.fail" ] && [ "$(cat "$C/mail-$AG")" = 7 ]; chk F1e $? "controle: falha e depois sucesso → cache novo, sem carimbo, e o TTL normal volta a valer"
 seed 7 400; TICKPRE="$T/badmv" tick >/dev/null; waitall; TICKPRE="$T/badmv" tick >/dev/null; waitall
@@ -124,7 +130,7 @@ reset; FAKE_FAIL=1 tick >/dev/null; waitall; bar=$(FAKE_FAIL=1 tick); waitall
 has "$bar" "📬 ?"; chk F2d $? "nunca leu e a última tentativa falhou → '📬 ?'"
 reset; bar=$(tick); waitall
 ! has "$bar" "📬"; chk F2e $? "controle: 1º tick, sem cache e sem falha registrada → sem '📬' (o refresh só foi disparado)"
-seed 7 700; FAKE_FAIL=1 tick >/dev/null; waitall; [ -f "$C/mail-$AG.fail" ] && age "$C/mail-$AG.fail" 70; tick >/dev/null; waitall; bar=$(tick); waitall
+seed 7 700; FAKE_FAIL=1 tick >/dev/null; waitall; [ -f "$C/mail-$AG.tried" ] && age "$C/mail-$AG.tried" 400; tick >/dev/null; waitall; bar=$(tick); waitall
 has "$bar" "📬 7" && ! has "$bar" "📬 7?"; chk F2f $? "controle: o gc volta → '📬 7' sem '?'"
 seed abc 10; bar=$(tick); waitall
 has "$bar" "📬 ?"; chk F2g $? "cache com texto que não é número (ilegível) → '📬 ?', não 'sem correio'"
@@ -156,7 +162,7 @@ leak; s0=$(strays)
 for f in "$C"/*; do case "${f##*/}" in "mail-$AG"|"mail-$AG.fail"|title-*) ;; *) age "$f" 1200 ;; esac; done
 FAKE_FAIL=1 tick >/dev/null; waitall
 [ "$s0" -ge 1 ] && [ "$(calls)" = 2 ] && [ "$(strays)" = 0 ]; chk F5a $? "refresher morto deixou $s0 resto(s) e o trinco; o próximo refresh varre os de 20 min (restos agora: $(strays))"
-leak; s0=$(strays); [ -d "$C/mail-$AG.lock" ] && age "$C/mail-$AG.lock" 200
+leak; s0=$(strays); [ -d "$C/mail-$AG.lock" ] && age "$C/mail-$AG.lock" 200; [ -f "$C/mail-$AG.tried" ] && age "$C/mail-$AG.tried" 400
 FAKE_FAIL=1 tick >/dev/null; waitall
 [ "$s0" -ge 1 ] && [ "$(calls)" = 2 ] && [ "$(strays)" = "$s0" ]; chk F5b $? "controle: temporário NOVO (podia ser de um refresher vivo) NÃO é varrido (restos antes $s0, depois $(strays))"
 reset; TICKPRE="$T/gnu" tick > "$T/o1"; r1=$?; waitall; TICKPRE="$T/gnu" tick > "$T/o2"; r2=$?; waitall
