@@ -63,18 +63,25 @@ refresh() {  # uma atualização por vez; trava velha (> PROBE+30 s) é de um pr
   # grupo inteiro quando o job chamador (rodada do gate) terminava: a atualização morria no meio, sobrava health.json.tmp.<pid> e
   # o resultado envelhecia (medido: 340 s de idade, 8 temporários órfãos com JSON completo).
   self="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")"
-  if command -v python3 >/dev/null 2>&1; then
-    # o filho faz setsid ANTES de o pai voltar (o pai espera o fim do pipe, que o filho fecha depois do setsid): quem leu só sai
+  # ga-arcw20o: vazio → n/a ($self nunca vem vazio: leva «/» e o nome do script); falhou/ilegível ($self não é um arquivo legível: o cd do dirname falhou e $self virou «/nome», ou o script sumiu) → não há script
+  # para o worker abrir e vai direto para a atualização de baixo; antes o exec dava certo, o bash do worker não abria o script e saía, e a trava ficava presa até PROBE+30 s, sem worker e sem log
+  if [ -f "$self" ] && [ -r "$self" ] && command -v python3 >/dev/null 2>&1; then
+    # o filho faz setsid ANTES de o pai voltar (o pai espera o fim do pipe, que só fecha no exec: o w não é herdável): quem leu só sai
     # quando a atualização já está fora do seu grupo — sem a espera, um chamador que mata o grupo logo ao sair ainda a pegava
     # ga-0vlzmsn: vazio → n/a (o exit é 0 ou não); falhou/ilegível (exit ≠ 0: python3 que existe mas não roda — o shim do /usr/bin sem as ferramentas de desenvolvedor, um interpretador removido) →
     # vale como «o worker não nasceu» e o fluxo cai na atualização de baixo; antes o exit era ignorado: a trava ficava presa até PROBE+30 s, sem worker e sem log (o stderr do python vai para /dev/null)
+    # ga-arcw20o: o w fica aberto até o exec (o python o cria não herdável: fecha sozinho quando o exec dá certo) e o filho que levanta antes do exec escreve UM byte nele (um exec que dá certo não volta: o finally só roda
+    # se ele levantou, e a exceção segue matando o filho). vazio (o pipe fechou sem byte) → vale como «o exec deu certo»: o worker nasceu, sai 0 (um filho morto por sinal antes do exec também cai aqui, e a trava que
+    # ficar presa é recolhida depois de PROBE+30 s); byte lido (/bin/bash sumido ou sem permissão, setsid recusado) → sai 1 e o fluxo cai na atualização de baixo; falhou/ilegível (o os.read levanta) → o python sai 1, o
+    # mesmo. Antes o filho fechava o w ANTES do exec: a morte dele no exec também fechava o pipe, o pai lia o fim e saía 0, o `&& return` pulava a reserva e a trava ficava presa até PROBE+30 s, sem worker e sem log
     python3 -I -c 'import os,sys
 r,w=os.pipe(); pid=os.fork()
 if pid==0:
-    os.close(r); os.setsid(); os.close(w); os.execvp(sys.argv[1], sys.argv[1:])
-os.close(w); os.read(r,1)' /bin/bash "$self" --refresh-worker </dev/null >/dev/null 2>&1 && return
+    try: os.close(r); os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])
+    finally: os.write(w,b"x")
+os.close(w); sys.exit(1 if os.read(r,1) else 0)' /bin/bash "$self" --refresh-worker </dev/null >/dev/null 2>&1 && return
   fi
-  # sem python3, ou com um que não rodou (acima): a atualização no grupo de quem leu, como antes do setsid de ga-2pqvaep — sem ele o launchd pode matá-la quando o job chamador termina,
+  # sem python3, ou com um que não rodou, ou com um worker que não nasceu (acima): a atualização no grupo de quem leu, como antes do setsid de ga-2pqvaep — sem ele o launchd pode matá-la quando o job chamador termina,
   # e a trava que ficar presa é recolhida pelo próximo leitor depois de PROBE+30 s. Se o python morrer DEPOIS do fork, saem duas atualizações em paralelo: sem dano ao arquivo (o mv -f é atômico)
   ( probe_once ) </dev/null >/dev/null 2>&1 &
 }

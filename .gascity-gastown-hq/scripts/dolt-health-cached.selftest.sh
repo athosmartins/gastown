@@ -7,8 +7,8 @@
 # O QUE PROVA: sem resultado → sai 1 sem imprimir e dispara UMA atualização · resultado fresco → devolve e não testa de novo ·
 #   velho mas utilizável → devolve o antigo e atualiza em segundo plano · velho demais → 1 · teste que falha ou devolve lixo →
 #   o arquivo NÃO é trocado · 5 leitores ao mesmo tempo com o resultado velho → 1 teste só · nunca espera o teste (gc lento 3 s).
-# COMO: `gc` falso que conta chamadas, dorme e responde conforme variáveis. A idade da leitura (ga-6dh445f) mora em dolt-health-cached-age.selftest.sh e o python3 que existe mas não roda
-#   (ga-0vlzmsn) em dolt-health-cached-python-quebrado.selftest.sh; os mutantes dos dois estão no fim daqui.
+# COMO: `gc` falso que conta chamadas, dorme e responde conforme variáveis. A idade da leitura (ga-6dh445f) mora em dolt-health-cached-age.selftest.sh, o python3 que existe mas não roda
+#   (ga-0vlzmsn) em dolt-health-cached-python-quebrado.selftest.sh e o worker que não nasce (ga-arcw20o) em dolt-health-cached-worker-nao-nasce.selftest.sh; os mutantes dos três estão no fim daqui.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"; EXE="${EXE:-$HERE/dolt-health-cached.sh}"
 T=$(mktemp -d "${TMPDIR:-/tmp}/dhc.XXXXXX"); trap 'rm -rf "$T"' EXIT
@@ -78,8 +78,8 @@ EOF
 mut sem-trava 'if ! mkdir "$LOCK" 2>/dev/null; then' 'if false; then'
 mut lixo-vira-resultado "&& jq -e 'type == \"object\"' \"\$tmp\" >/dev/null 2>&1; then" "; then"
 mut vencido-vale '[ "$age" -lt "$MAX" ]' '[ "$age" -ge 0 ]'
-mut espera-o-teste 'os.close(r); os.setsid(); os.close(w); os.execvp' 'os.close(r); os.setsid(); import time; time.sleep(5); os.close(w); os.execvp'
-mut mesmo-grupo 'if command -v python3 >/dev/null 2>&1; then' 'if false; then'
+mut espera-o-teste 'os.close(r); os.setsid(); os.execvp' 'os.close(r); os.setsid(); import time; time.sleep(5); os.execvp'
+mut mesmo-grupo 'command -v python3 >/dev/null 2>&1; then' 'false; then'
 # ga-6dh445f: a idade da leitura (cache_age_s), o arquivo datado do futuro e a folga de relógio são provados em dolt-health-cached-age.selftest.sh (travado); aqui só os mutantes dele,
 # e um mutante só conta como morto se a linha de falha ESPERADA do teste dele aparecer (quebrar à toa não vale); o teste é o de idade, ou o 5º argumento do muta
 AGE="$HERE/dolt-health-cached-age.selftest.sh"
@@ -106,5 +106,16 @@ muta python-ignorado    '--refresh-worker </dev/null >/dev/null 2>&1 && return' 
 muta reserva-sempre     '--refresh-worker </dev/null >/dev/null 2>&1 && return'  '--refresh-worker </dev/null >/dev/null 2>&1'          'controle: python que roda → UMA atualização só'          "$BROKEN"
 muta reserva-espera     '( probe_once ) </dev/null >/dev/null 2>&1 &'            '( probe_once ) </dev/null >/dev/null 2>&1'            'python quebrado + teste de 4 s → quem lê sai em até 3 s' "$BROKEN"
 muta reserva-segura-saida '( probe_once ) </dev/null >/dev/null 2>&1 &'          '( probe_once ) &'                                     'python quebrado + teste de 4 s → quem lê sai em até 3 s' "$BROKEN"
+# ga-arcw20o: o worker que não nasce é provado em dolt-health-cached-worker-nao-nasce.selftest.sh (travado); aqui só os mutantes dele, pela mesma regra (a linha de falha ESPERADA tem de aparecer)
+NASCE="$HERE/dolt-health-cached-worker-nao-nasce.selftest.sh"
+muta exec-sem-aviso      'sys.exit(1 if os.read(r,1) else 0)'                                 'os.read(r,1)'                                                     'E1 /bin/bash sumiu (ENOENT)'          "$NASCE"
+muta filho-sem-byte      'finally: os.write(w,b"x")'                                          'finally: pass'                                                    'E1 /bin/bash sumiu (ENOENT)'          "$NASCE"
+muta w-fecha-antes-exec  'os.setsid(); os.execvp'                                             'os.setsid(); os.close(w); os.execvp'                              'E1 /bin/bash sumiu (ENOENT)'          "$NASCE"
+muta reserva-invertida   '--refresh-worker </dev/null >/dev/null 2>&1 && return'              '--refresh-worker </dev/null >/dev/null 2>&1 || return'            'E1 /bin/bash sumiu (ENOENT)'          "$NASCE"
+muta pai-sempre-falha    'sys.exit(1 if os.read(r,1) else 0)'                                 'os.read(r,1); sys.exit(1)'                                        'C1 controle: worker que nasce'        "$NASCE"
+muta w-herdavel          'r,w=os.pipe(); pid=os.fork()'                                       'r,w=os.pipe(); os.set_inheritable(w,True); pid=os.fork()'         'C1 controle: worker que nasce'        "$NASCE"
+muta sem-guarda-do-self  'if [ -f "$self" ] && [ -r "$self" ] && command -v python3'          'if command -v python3'                                            'S1 $self torto'                       "$NASCE"
+muta self-sem-f          '[ -f "$self" ] && [ -r "$self" ] && command -v'                     '[ -r "$self" ] && command -v'                                     'S2 $self é uma pasta'                 "$NASCE"
+muta self-sem-r          '[ -f "$self" ] && [ -r "$self" ] && command -v'                     '[ -f "$self" ] && command -v'                                     'S3 $self existe mas o bash não o lê'  "$NASCE"
 echo "dolt-health-cached selftest: PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]
