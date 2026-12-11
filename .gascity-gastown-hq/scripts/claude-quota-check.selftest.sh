@@ -558,6 +558,23 @@ if [ "$RC" = "0" ] && [ "$(printf '%s' "$OUT" | jq -r '.limited' 2>/dev/null)" =
 else bad "a transcripts dir that cannot be listed must warn on stderr" "rc=$RC out=$(printf '%s' "$OUT" | head -c 100) stderr=$(head -c 200 "$FIX2/stderr.txt")"; fi
 rm -f "$FIX2/stderr.txt"
 
+# 10l (ga-bumj85c): a raw NUL byte in ONE transcript must not hide the burst of the others. Without grep -a the default
+#      scan feeds every file's tail to one grep stream and a NUL anywhere in it turns the whole stream binary: the
+#      burst vanishes, stderr stays empty and the verdict flips to "not limited" (exit 0). Portable cases of the same
+#      class (burst.count, the token window, the corrupt event line) live in claude-quota-check.raro-u8mwppv.selftest.sh.
+: > "$FIX2/p/recent.jsonl"; burst_events "$FIX2/p/recent.jsonl"
+printf 'junk\0junk\n' > "$FIX2/p/z-nul.jsonl"
+run2 bash "$SUT" --quiet
+if [ "$RC" = "2" ]; then ok "default scan: a NUL byte in another transcript does not hide the burst (exit 2) (ga-bumj85c)"
+else bad "a NUL byte in one transcript must not hide the burst of the others" "rc=$RC (want 2)"; fi
+rm -f "$FIX2/p/recent.jsonl" "$FIX2/p/z-nul.jsonl"
+# 10m: whole-file branch (a grep per batch): the burst sits in the transcript that also holds the NUL byte.
+{ printf 'junk\0junk\n'; } > "$FIX2/p/z-nul.jsonl"; burst_events "$FIX2/p/z-nul.jsonl"
+run2 CLAUDE_QUOTA_SCAN_ALL=1 bash "$SUT" --quiet
+if [ "$RC" = "2" ]; then ok "SCAN_ALL=1: the burst of a transcript that also holds a NUL byte is still found (exit 2) (ga-bumj85c)"
+else bad "grep -a must read the clean event lines of a transcript with a NUL byte" "rc=$RC (want 2)"; fi
+rm -f "$FIX2/p/z-nul.jsonl"
+
 # 10e: no file in the horizon at all → clean answer (exit 0), not an error.
 run2 bash "$SUT" --json
 if [ "$RC" = "0" ] && [ "$(printf '%s' "$OUT" | jq -r '.limited' 2>/dev/null)" = "false" ]; then

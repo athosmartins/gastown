@@ -149,8 +149,15 @@
 #                                 (default 131072 = 128 KB). An exhaustion event is the line a
 #                                 session writes when it stops, so normally it is the last
 #                                 thing in its file; an event that is followed, in the SAME
-#                                 file, by more than N bytes is NOT seen, and the scan does not
-#                                 count or report the files it cut. --deep and
+#                                 file, by more than N bytes is NOT seen. ga-bumj85c: the scan
+#                                 COUNTS the files it cut (larger than N bytes: a file of exactly
+#                                 N is read whole) and says so in --json (scan.files / .tail_bytes
+#                                 / .cut_files; cut_files is null, never 0, when the count could
+#                                 not be made) and in the human report. It does NOT warn on
+#                                 stderr for them: at the default cap nearly every transcript of
+#                                 the horizon is cut (10/12: 6.6 MB read over 51 files; 11/12 on
+#                                 the Hetzner node: 8 of 8 files of the last hour), so a routine
+#                                 WARN would drown the real ones, and a clean scan is silent. --deep and
 #                                 CLAUDE_QUOTA_SCAN_ALL=1 (forensics / tests) read whole files
 #                                 unless this is set. Measured 10/12 at load ~100 over the 51
 #                                 files of the 60 min horizon: 512 KB = 25 MB / 9 s, 128 KB =
@@ -291,11 +298,47 @@ exhaust_files() {
   fi
 }
 
+# sets SCAN_TAIL_BYTES, the effective cap of the tail read in bytes (0 = whole files): the valid CLAUDE_QUOTA_TAIL_BYTES,
+# else 128 KB for the default scan and 0 for --deep / CLAUDE_QUOTA_SCAN_ALL=1 (forensics read whole files unless a cap is
+# given). A plain assignment, not a $(...): the --quiet probe runs under a 15 s timeout at load 100+ and gets no extra fork.
+# vazio → o padrão do modo; ilegível (não é número de até 9 dígitos) → já virou vazio lá em cima (padrão), nunca um corte
+# menor. Zeros à esquerda ("004096") passam como vieram: test, tail e o --argjson do jq leem decimal (medido, jq 1.7).
+set_scan_tail_bytes() {
+  if [ -n "$TAIL_BYTES" ]; then
+    SCAN_TAIL_BYTES="$TAIL_BYTES"
+  elif [ "${CLAUDE_QUOTA_SCAN_ALL:-0}" = "1" ] || [ "${CLAUDE_QUOTA_DEEP:-0}" = "1" ]; then
+    SCAN_TAIL_BYTES=0
+  else
+    SCAN_TAIL_BYTES=131072
+  fi
+}
+
+# stdout: how many non-empty lines $1 has (pure bash: no external command).
+count_lines() {
+  local n=0 l
+  while IFS= read -r l; do
+    if [ -n "$l" ]; then n=$((n + 1)); fi
+  done <<< "$1"
+  printf '%s' "$n"
+}
+
+# stdout: how many of the files listed in $1 (newline-separated) are larger than $2 bytes, i.e. cut by the tail cap
+# (`tail -c N` reads a file of exactly N bytes whole). One xargs over the list, like the tail pass itself: no fork per file.
+# vazio → 0 (nenhum arquivo passa do corte); falhou/ilegível (find ou xargs com rc != 0, p.ex. arquivo que sumiu entre a
+# listagem e a conta) → rc 1 e nenhum número: quem chama grava "" (desconhecido: o JSON diz null) e avisa no stderr;
+# o veredito não muda e a falta de contagem nunca vira 0.
+count_cut_files() {
+  local listed
+  listed=$(printf '%s\n' "$1" | tr '\n' '\0' \
+    | xargs -0 -n "$XARGS_N" sh -c 'tb=$1; shift; exec find "$@" -size +"${tb}c" -print' sh "$2" 2>/dev/null) || return 1
+  count_lines "$listed"
+}
+
 # stdout: the transcript lines that can carry an exhaustion event, from the files
 # listed in $1 (newline-separated). One tail|grep pipeline over the whole list — a
 # fork per file cost ~0.25 s each at load 110+ (ga-u8mwppv). With a tail cap > 0
-# only the last N bytes of each file are read (default 128 KB; 0 = whole file, the
-# default under --deep / CLAUDE_QUOTA_SCAN_ALL=1). Two seams could glue the last
+# (SCAN_TAIL_BYTES, set by scan_exhaustion) only the last N bytes of each file are read
+# (0 = whole file). Two seams could glue the last
 # (unterminated) line of one transcript to the first (cut) line of the next:
 #   (a) inside one tail call: `tail` prints a "==> file <==" header, preceded by a
 #       newline, between files — but BSD tail does NOT put that newline before the
@@ -306,27 +349,26 @@ exhaust_files() {
 # any two files; the selftest builds a pair that hits it whichever order they are in.
 # The first line of each tail is usually a fragment: the caller parses with
 # `fromjson?`, which drops it instead of aborting the stream.
+# Every grep here reads with -a (ga-bumj85c). A raw NUL byte in ANY transcript makes grep treat its input as
+# binary, so the event lines of the OTHER files in the same stream vanish: measured with GNU grep 3.11 (both clean
+# events lost, in either file order); the gate reviewer reproduced it with BSD grep ("Binary file (standard input)
+# matches"). xargs still exits 0 and nothing is printed. With -a a corrupt line is only a line: jq's `fromjson?`
+# drops it and the clean ones pass. All three greps need it: a corrupt line that still mentions "hit your" gets
+# past the first and flips the next; the whole-file branch greps each batch the same way.
 # vazio → sem linhas, ou seja, "sem evento"; falhou/ilegível (tail/grep com erro,
 # arquivo que sumiu ou sem permissão) → continua "sem evento" para o veredito
 # (fail-open, como antes: find/grep/jq já usavam 2>/dev/null), mas agora o script
 # AVISA no stderr que a leitura foi parcial; stdout e exit code não mudam.
 exhaust_lines() {
-  local tb="$TAIL_BYTES" rc
-  if [ -z "$tb" ]; then
-    if [ "${CLAUDE_QUOTA_SCAN_ALL:-0}" = "1" ] || [ "${CLAUDE_QUOTA_DEEP:-0}" = "1" ]; then
-      tb=0
-    else
-      tb=131072
-    fi
-  fi
+  local tb="$SCAN_TAIL_BYTES" rc
   if [ "$tb" -gt 0 ]; then
     printf '%s\n' "$1" | tr '\n' '\0' \
       | xargs -0 -n "$XARGS_N" sh -c 'echo; exec tail -c "$@"' sh "$tb" 2>/dev/null
   else
     # grep exits 1 for "no match in this batch" — normal; only rc>=2 is a read error
     printf '%s\n' "$1" | tr '\n' '\0' \
-      | xargs -0 -n "$XARGS_N" sh -c 'grep -h -F "hit your" "$@"; r=$?; [ "$r" -le 1 ]' sh 2>/dev/null
-  fi | grep -F "hit your" 2>/dev/null | grep -F "isApiErrorMessage" 2>/dev/null
+      | xargs -0 -n "$XARGS_N" sh -c 'grep -a -h -F "hit your" "$@"; r=$?; [ "$r" -le 1 ]' sh 2>/dev/null
+  fi | grep -a -F "hit your" 2>/dev/null | grep -a -F "isApiErrorMessage" 2>/dev/null
   rc=${PIPESTATUS[0]}
   [ "$rc" -eq 0 ] || echo "claude-quota-check: WARN: reading some transcripts failed (xargs rc=$rc); the verdict covers only what could be read (fail-open)" >&2
   return 0
@@ -361,9 +403,13 @@ WEEKLY_RESET_TEXT=""
 WEEKLY_RESET_EPOCH=0
 WEEKLY_LAST_EVENT_EPOCH=0   # ga-z0n9f: most-recent weekly exhaustion event time
 WEEKLY_STALE=0              # ga-sdkqs: 1 = freshness guard cleared the weekly latch
+SCAN_TAIL_BYTES=0           # ga-bumj85c: tail cap in force for the exhaustion scan (0 = whole files); set by scan_exhaustion
+SCAN_FILES=0                # ga-bumj85c: transcripts the scan listed (counted only where it is printed: --json, human)
+SCAN_CUT_FILES=0            # ga-bumj85c: of those, the ones larger than the cap; "" = the count could not be made
 
 scan_exhaustion() {
   local scope text reset ev_iso ev_epoch reset_epoch files find_rc
+  set_scan_tail_bytes
   # vazio → nenhum transcrito no horizonte: nada a varrer, sem evento (return 0);
   # falhou (pasta de transcritos ausente/ilegível, find com erro) → o veredito segue
   # "sem evento" (fail-open histórico, o stderr do find é descartado), mas agora avisa
@@ -373,6 +419,19 @@ scan_exhaustion() {
   [ "$find_rc" -eq 0 ] || echo "claude-quota-check: WARN: listing transcripts under $PROJ failed (find rc=$find_rc); the verdict covers only what could be listed (fail-open)" >&2
   # guard: empty list would make `xargs` read stdin and hang interactively
   [ -n "$files" ] || return 0
+  # ga-bumj85c: how much the tail cap leaves unread. Only where it is printed (--json, human): the dispatchers'
+  # 15 s --quiet probe does not pay for it. falhou → "" (o JSON diz null, nunca 0) + WARN; o veredito não muda.
+  if [ "$WANT_COVERAGE" = "1" ]; then
+    SCAN_FILES=$(count_lines "$files")
+    if [ "$SCAN_TAIL_BYTES" -gt 0 ]; then
+      SCAN_CUT_FILES=$(count_cut_files "$files" "$SCAN_TAIL_BYTES") || {
+        SCAN_CUT_FILES=""
+        echo "claude-quota-check: WARN: could not count the transcripts larger than the ${SCAN_TAIL_BYTES}-byte tail cap (find/xargs failed); scan.cut_files is null and the verdict is unchanged" >&2
+      }
+    else
+      SCAN_CUT_FILES=0   # whole files are read: nothing is cut
+    fi
+  fi
   # ga-u8mwppv: ONE tail|grep|jq pipeline over all files (see exhaust_lines)
   # instead of grep -l over every transcript plus a grep|jq per matching file.
   while IFS=$'\t' read -r scope text ev_iso; do
@@ -520,8 +579,11 @@ scan_window() {
   cutoff_iso=$(date -u -r "$((NOW - WINDOW_SEC))" +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null)
   wfiles=$(window_files)
   [ -n "$wfiles" ] || { TOK_INPUT=0; TOK_OUTPUT=0; TOK_CACHE_CREATE=0; TOK_CACHE_READ=0; TOK_MSGS=0; TOK_BILLABLE=0; return 0; }
+  # -a (ga-bumj85c): with a NUL byte in a transcript grep skips that file's usage lines (GNU grep 3.11, measured:
+  # window_5h.messages 1 of 2) or prints "Binary file X matches" instead (BSD; not measured here), which `jq -s`
+  # cannot parse. Either way the token window would undercount or zero without a word.
   json=$(printf '%s\n' "$wfiles" | tr '\n' '\0' \
-    | xargs -0 grep -h '"usage"' 2>/dev/null \
+    | xargs -0 grep -a -h '"usage"' 2>/dev/null \
     | jq -s --arg cutoff "$cutoff_iso" '
         [ .[]
           | select((.message.usage != null) and ((.timestamp // "") >= $cutoff))
@@ -551,6 +613,10 @@ case "$MODE" in human|json) WANT_WINDOW=1 ;; esac
 # that want the fast ground-truth exhaustion verdict without paying for the
 # slower token-window scan. Checked last so it wins over FORCE_WINDOW.
 [ "${CLAUDE_QUOTA_SKIP_WINDOW:-0}" = "1" ] && WANT_WINDOW=0
+# ga-bumj85c: the scan coverage (transcripts listed / cut by the tail cap) is printed by --json and the human report
+# only, so --line / --quiet never pay for counting it.
+WANT_COVERAGE=0
+case "$MODE" in human|json) WANT_COVERAGE=1 ;; esac
 
 scan_exhaustion
 resolve_verdict          # ga-ot735: scope the hard verdict (session pauses, weekly advisory)
@@ -594,6 +660,17 @@ else
   VERDICT="not limited — no active exhaustion event in transcripts. NOT quota."
 fi
 
+# one phrase for the human report: how much of each transcript the exhaustion scan read (ga-bumj85c)
+scan_coverage_text() {
+  if [ "$SCAN_TAIL_BYTES" -eq 0 ]; then
+    printf 'whole files read (no tail cap)'
+  elif [ -z "$SCAN_CUT_FILES" ]; then
+    printf 'tail cap %s bytes; the files larger than the cap could not be counted' "$SCAN_TAIL_BYTES"
+  else
+    printf 'tail cap %s bytes; %s larger than the cap (only their last %s bytes were read)' "$SCAN_TAIL_BYTES" "$SCAN_CUT_FILES" "$SCAN_TAIL_BYTES"
+  fi
+}
+
 emit_json() {
   jq -n \
     --argjson limited "$([ "$LIMITED" = 1 ] && echo true || echo false)" \
@@ -614,6 +691,8 @@ emit_json() {
     --argjson weekly_advisory "$([ "$WEEKLY_ADVISORY" = 1 ] && echo true || echo false)" \
     --argjson weekly_stale "$([ "$WEEKLY_STALE" = 1 ] && echo true || echo false)" \
     --argjson weekly_freshness_threshold_secs "$WEEKLY_FRESHNESS_MAX_SECS" \
+    --argjson scan_files "$SCAN_FILES" --argjson scan_tail_bytes "$SCAN_TAIL_BYTES" \
+    --argjson scan_cut_files "${SCAN_CUT_FILES:-null}" \
     --argjson input "$TOK_INPUT" --argjson output "$TOK_OUTPUT" \
     --argjson cache_creation "$TOK_CACHE_CREATE" --argjson cache_read "$TOK_CACHE_READ" \
     --argjson billable "$TOK_BILLABLE" --argjson messages "$TOK_MSGS" \
@@ -640,6 +719,7 @@ emit_json() {
        weekly: { active: $weekly_active, reset_time_text: $weekly_reset,
                  hard: $weekly_hard, advisory: $weekly_advisory,
                  stale: $weekly_stale, freshness_threshold_secs: $weekly_freshness_threshold_secs },
+       scan: { files: $scan_files, tail_bytes: $scan_tail_bytes, cut_files: $scan_cut_files },
        window_5h: {
          input_tokens: $input, output_tokens: $output,
          cache_creation_tokens: $cache_creation, cache_read_tokens: $cache_read,
@@ -684,6 +764,7 @@ case "$MODE" in
       echo " 🟢 NOT limited — no active exhaustion event in transcripts."
       echo "    → If something is stalled, it is NOT quota. Investigate infra."
     fi
+    echo "    Exhaustion scan: ${SCAN_FILES} transcript(s); $(scan_coverage_text)"
     echo
     echo " Rolling 5h token usage (real, measured):"
     echo "    output:          ${TOK_OUTPUT}"
