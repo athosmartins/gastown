@@ -85,12 +85,16 @@ maybe_refresh() {
     [ $(( now - tm )) -ge 0 ] && [ $(( now - tm )) -lt "$ttl" ] && fresh=1
   fi
   if [ "$fresh" -eq 0 ] && mkdir "$lock" 2>/dev/null; then
-    : > "$cf.tried" 2>/dev/null
+    # ga-f5878ll: TODO marcador que este script grava (.tried, .fail) usa printf, nunca ':' — ':' é builtin especial e o redirecionamento que falha MATA o sh
+    # (aqui, o shell principal: a barra inteira sairia vazia, com o trinco de pé). Com printf só o próprio printf falha; o '2>/dev/null' vem ANTES do '>' para
+    # que a mensagem do redirecionamento que falha também suma. Marcador que não grava: .tried → o TTL não segura e o próximo tick tenta (o trinco segura).
+    printf '' 2>/dev/null > "$cf.tried"
     ( find "$CACHE" -maxdepth 1 -type f -name 'tmp.*' -mmin +10 -exec rm -f {} + 2>/dev/null
       # ga-nppi7iv: sem temporário não há como tentar: grava o marcador .fail (sem cache, a barra diz '📬 ?' em vez de calar) e solta o trinco. printf, não ':':
       # se o diretório não aceita nem o marcador, o redirecionamento que falha MATA o sh (':' é builtin especial) e o trinco ficaria; aqui só falha o printf.
-      tf=$(mktemp "$CACHE/tmp.$key.XXXXXX" 2>/dev/null) || { printf '' > "$ff" 2>/dev/null; rmdir "$lock" 2>/dev/null; exit 0; }
-      if "$@" > "$tf" 2>/dev/null && mv -f "$tf" "$cf" 2>/dev/null; then rm -f "$ff"; else rm -f "$tf"; : > "$ff"; fi
+      tf=$(mktemp "$CACHE/tmp.$key.XXXXXX" 2>/dev/null) || { printf '' 2>/dev/null > "$ff"; rmdir "$lock" 2>/dev/null; exit 0; }
+      # ga-f5878ll: o mesmo no ramo em que o gc falhou: o .fail que não grava não pode matar o refresher antes do rmdir (o trinco ficaria até o LOCK_MAX)
+      if "$@" > "$tf" 2>/dev/null && mv -f "$tf" "$cf" 2>/dev/null; then rm -f "$ff"; else rm -f "$tf"; printf '' 2>/dev/null > "$ff"; fi
       rmdir "$lock" 2>/dev/null ) >/dev/null 2>&1 </dev/null &
   fi
 }
