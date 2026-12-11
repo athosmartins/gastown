@@ -25,7 +25,7 @@ spec.loader.exec_module(S)
 
 # saídas CRUAS do sh remoto, como o macOS e o Linux as dão (a conta é do Python, para ser testável aqui sem ter o host)
 MAC = "os=Darwin\niostat= 8  6 86   2.10   2.40   2.60\nmemfree=41\n"  # `iostat -c 2 -w 1 -n 0 | tail -1`: us sy id e as 3 médias de carga (o `top` leva 10 s com o mini a load 100+)
-LINUX = ("os=Linux\nstat1=cpu  4705 150 3120 16000 200 0 100 0 0 0\nstat2=cpu  4725 150 3130 16080 200 0 100 0 0 0\n"
+LINUX = ("os=Linux\nstat1=cpu  4705 150 3120 16000 200 0 100 0 0 0\nstat2=cpu  4725 150 3130 16070 210 0 100 0 0 0\n"
          "mem_total=65839248\nmem_avail=41230000\n")
 H = lambda s: M._utc(s)  # noqa: E731
 
@@ -34,8 +34,11 @@ class TestInterpretar(unittest.TestCase):
     def test_macos_cpu_e_100_menos_ocioso_e_ram_e_100_menos_livre(self):
         self.assertEqual(S.interpretar(MAC), {"cpu": 14.0, "ram": 59.0})
 
+    def test_macos_soma_101_por_arredondamento_do_iostat_e_leitura_boa(self):
+        self.assertEqual(S.interpretar("os=Darwin\niostat= 32 27 42   1.0   1.0   1.0\nmemfree=63\n"), {"cpu": 58.0, "ram": 37.0})  # leitura real de 10/12 (load 116)
+
     def test_linux_cpu_pelo_delta_do_proc_stat_e_ram_pelo_mem_available(self):
-        # delta: total 110, ocioso (idle+iowait) 80 → ocupado 27,3 %; RAM: 1 − 41,23 GB/65,84 GB = 37,4 %
+        # delta: total 110, ocioso (idle +70 e iowait +10 = 80) → ocupado 27,3 %; RAM: 1 − 41,23 GB/65,84 GB = 37,4 %
         self.assertEqual(S.interpretar(LINUX), {"cpu": 27.3, "ram": 37.4})
 
     def test_lixo_vazio_e_fora_de_faixa_nao_viram_numero(self):
@@ -52,10 +55,11 @@ class TestInterpretar(unittest.TestCase):
             ("mac sem memfree", "os=Darwin\niostat= 8  6 86   2.10   2.40   2.60\nmemfree=\n"),
             ("mac memfree texto", "os=Darwin\niostat= 8  6 86   2.10   2.40   2.60\nmemfree=abc\n"),
             ("mac memfree >100", "os=Darwin\niostat= 8  6 86   2.10   2.40   2.60\nmemfree=140\n"),
-            ("linux delta zero", LINUX.replace("4725 150 3130 16080", "4705 150 3120 16000")),
+            ("linux delta zero", LINUX.replace("4725 150 3130 16070 210", "4705 150 3120 16000 200")),
             ("linux mem_total zero", LINUX.replace("mem_total=65839248", "mem_total=0")),
+            ("linux mem zerada", LINUX.replace("mem_total=65839248", "mem_total=0").replace("mem_avail=41230000", "mem_avail=0")),
             ("linux avail > total", LINUX.replace("mem_avail=41230000", "mem_avail=99999999")),
-            ("linux stat truncada", LINUX.replace("stat2=cpu  4725 150 3130 16080 200 0 100 0 0 0", "stat2=cpu  4725")),
+            ("linux stat truncada", LINUX.replace("stat2=cpu  4725 150 3130 16070 210 0 100 0 0 0", "stat2=cpu  4725")),
         ):
             r = S.interpretar(bruto)
             self.assertIn("erro", r, nome)
@@ -66,12 +70,12 @@ class TestInterpretar(unittest.TestCase):
 class TestMedirHost(unittest.TestCase):
     def test_ssh_que_nao_conecta_e_erro_nunca_zero(self):
         r = S.medir_host(["ssh", "x"], 10, lambda a, i, t: (255, "", "ssh: connect to host x port 22: Operation timed out"))
-        self.assertIn("erro", r)
+        self.assertIn("255", r["erro"])  # o motivo é o do ssh, não um «ilegível» genérico
         self.assertNotIn("cpu", r)
 
     def test_nao_rodou_ou_estourou_o_prazo_e_erro(self):
         r = S.medir_host(["ssh", "x"], 10, lambda a, i, t: (None, "", "tempo esgotado"))
-        self.assertIn("erro", r)
+        self.assertEqual(r, {"erro": "tempo esgotado"})
         self.assertNotIn("ram", r)
 
     def test_sai_ok_mas_a_saida_e_lixo_e_erro(self):
@@ -95,7 +99,7 @@ class TestMedirHost(unittest.TestCase):
         self.assertIn("ControlMaster=no", argv)
 
     def test_destino_ssh_que_vira_opcao_ou_tem_espaco_e_recusado(self):
-        for ruim in ("-oProxyCommand=x", "a b", "", None, 7, "a;b"):
+        for ruim in ("-oProxyCommand=x", "-oProxyCommand", "a b", "", None, 7, "a;b"):
             with self.assertRaises(ValueError, msg=repr(ruim)):
                 S.argv_host("m", {"ssh": ruim})
         with self.assertRaises(ValueError):
@@ -148,11 +152,12 @@ class Ciclo(unittest.TestCase):
 
         def f(argv, entrada, prazo):
             chamadas.append(argv)
+            f.prazos.append(prazo)
             alvo = next((h for h in ("hetzner-teste", "athos@mbp", "athos@m16") if h in argv), "local")
             if alvo in mudos:
                 return 255, "", "ssh: connect to host: Operation timed out"
             return 0, (respostas or {}).get(alvo, LINUX if alvo == "hetzner-teste" else MAC), ""
-        f.chamadas = chamadas
+        f.chamadas, f.prazos = chamadas, []
         return f
 
 
@@ -160,6 +165,7 @@ class TestCiclo(Ciclo):
     def test_quatro_maquinas_e_uma_muda_vira_erro_sem_derrubar_as_outras(self):
         f = self.rodar(mudos=("athos@mbp",))
         rec = S.ciclo(self.city, 1000, f)
+        self.assertEqual(set(f.prazos), {S.PRAZO_S})  # o prazo de cada host é o da constante, nunca o padrão do subprocess (sem prazo, um ssh pendurado seguraria a rodada)
         self.assertEqual(sorted(rec["hosts"]), ["hetzner", "mbp", "mini16", "mini64"])
         self.assertEqual(rec["hosts"]["mini64"], {"cpu": 14.0, "ram": 59.0})
         self.assertEqual(rec["hosts"]["hetzner"], {"cpu": 27.3, "ram": 37.4})
@@ -175,6 +181,17 @@ class TestCiclo(Ciclo):
         m16 = next(a for a in f.chamadas if "athos@m16" in a)
         self.assertIn("/k", m16)  # ssh_opts do host entram (a chave certa), como no provider
         self.assertEqual(m16[-1], "sh -s")
+
+    def test_host_que_levanta_excecao_vira_erro_e_os_outros_seguem(self):
+        base = self.rodar()
+
+        def f(argv, entrada, prazo):
+            if "athos@mbp" in argv:
+                raise RuntimeError("boom")
+            return base(argv, entrada, prazo)
+        rec = S.ciclo(self.city, 1000, f)
+        self.assertIn("falha interna: RuntimeError", rec["hosts"]["mbp"]["erro"])
+        self.assertIn("cpu", rec["hosts"]["mini64"])
 
     def test_config_ilegivel_mede_so_o_local_e_diz_porque(self):
         W(self.city + "/.gc/session-ssh.json", "{isto nao e json")
@@ -230,8 +247,9 @@ class TestMain(Ciclo):
             rc = self.main(self.rodar(mudos=("hetzner-teste", "athos@mbp", "athos@m16", "local")))
         self.assertEqual(rc, 1)
         self.assertIn("job falhou", err.getvalue())
+        self.assertTrue(all("erro" in v and "cpu" not in v for v in self.linhas()[0]["hosts"].values()))  # a linha é gravada mesmo assim: documenta a tentativa (o funil conta `tentativas`)
 
-    def test_nao_escreve_em_lugar_que_nao_existe_sem_criar_a_pasta(self):
+    def test_grava_o_arquivo_de_saida(self):
         import contextlib
         import io
         with contextlib.redirect_stdout(io.StringIO()):
@@ -261,6 +279,18 @@ class TestMain(Ciclo):
         self.assertEqual(rc, 0)
         self.assertIn("anterior ainda roda", buf.getvalue())
         self.assertFalse(os.path.exists(self.out))  # não mediu nem gravou
+
+    def test_a_rodada_gira_o_arquivo_quando_ele_passou_do_tamanho_de_checagem(self):
+        import contextlib
+        import io
+        from unittest import mock
+        os.makedirs(os.path.dirname(self.out), exist_ok=True)
+        velho = json.dumps({"v": 1, "ts": H("2026-12-01T10:00:00Z"), "hosts": {}})
+        with open(self.out, "w") as fh:
+            fh.write(velho + "\n")
+        with mock.patch.object(S, "CHECA_BYTES", 10), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.main(self.rodar()), 0)
+        self.assertEqual(len(self.linhas()), 1)  # a de 01/12 saiu, a de agora ficou
 
     def test_uso_errado_e_exit_2(self):
         import contextlib
@@ -316,6 +346,14 @@ class TestGirar(unittest.TestCase):
         self.assertEqual(json.loads(ls[-1])["ts"], ts[-1])  # a mais nova fica sempre
         for x in ls:
             json.loads(x)  # nenhuma linha cortada ao meio
+
+    def test_teto_menor_que_uma_linha_ainda_guarda_a_mais_nova(self):
+        agora = H("2026-12-06T22:14:00Z")
+        with open(self.p, "w") as fh:
+            fh.write(self.linha(agora - 300) + "\n" + self.linha(agora) + "\n")
+        S.girar(self.p, agora, forcar=True, teto=10)
+        with open(self.p) as fh:
+            self.assertEqual([json.loads(x)["ts"] for x in fh], [agora])
 
     def test_arquivo_pequeno_nem_e_relido(self):
         agora = H("2026-12-06T22:14:00Z")
@@ -428,6 +466,47 @@ class TestRecursosComLixo(Recursos):
         for h in ("hetzner", "mbp"):
             self.assertEqual(r["hosts"][h]["estado"], "sem_leitura", h)
             self.assertNotIn("cpu", r["hosts"][h], h)
+
+
+class TestRecursosHostTorto(Recursos):
+    arquivo = [
+        amostra("2026-12-06T10:00:00Z", mini64={"erro": ""}, hetzner={"erro": "x", "cpu": "alto"}, mbp={"cpu": 5.0}),   # erro vazio · erro misturado com número torto · só cpu, sem ram
+        '{"v":1,"ts":NaN,"hosts":{"mini64":{"cpu":1.0,"ram":1.0}}}',                                                  # o json do Python aceita a palavra NaN como ts
+        amostra("2026-12-06T10:05:00Z", mini64={"cpu": 5.0, "ram": 6.0}),
+    ]
+
+    def test_so_o_que_e_leitura_ou_erro_de_verdade_conta(self):
+        r = self.r()
+        self.assertEqual((r["hosts"]["mini64"]["amostras"], r["hosts"]["mini64"]["tentativas"]), (1, 1))  # o `{"erro": ""}` não é tentativa
+        for h in ("hetzner", "mbp"):
+            self.assertEqual((r["hosts"][h]["estado"], r["hosts"][h]["tentativas"]), ("sem_leitura", 0), h)
+        self.assertEqual(r["ilegiveis"], 4)  # 3 hosts tortos + a linha de ts NaN: cada um contado, nenhum calado
+
+
+class TestRecursosLimites(Recursos):
+    arquivo = [amostra(t, mini64={"cpu": 10.0, "ram": 90.0}, hetzner={"cpu": 10.0, "ram": 89.9}) for t in ("2026-12-06T10:00:00Z", "2026-12-06T10:05:00Z")]
+
+    def test_pico_de_ram_acende_em_exatamente_90_e_nao_em_89_9(self):
+        h = self.r()["hosts"]
+        self.assertTrue(h["mini64"]["ram"]["pico_alto"])
+        self.assertFalse(h["hetzner"]["ram"]["pico_alto"])
+
+    def test_host_com_todas_as_leituras_boas_nao_leva_nota(self):
+        self.assertNotIn("nota", self.r()["hosts"]["mini64"])
+
+
+class TestRecursosConfigIlegivel(Recursos):
+    arquivo = [amostra("2026-12-06T10:00:00Z", mini64={"cpu": 1.0, "ram": 2.0}, hetzner={"cpu": 3.0, "ram": 4.0})]
+
+    def setUp(self):
+        super().setUp()
+        W(self.city + "/.gc/session-ssh.json", "{isto nao e json")
+
+    def test_sem_a_lista_de_hosts_aparecem_so_os_que_o_amostrador_registrou_e_a_nota_diz_porque(self):
+        r = self.r()
+        self.assertEqual(list(r["hosts"]), ["mini64", "hetzner"])
+        self.assertIn("config dos hosts ilegível", r["nota"])
+        self.assertEqual(r["estado"], "ok")
 
 
 class TestRecursosArquivoIlegivel(Recursos):
