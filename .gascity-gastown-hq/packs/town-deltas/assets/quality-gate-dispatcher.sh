@@ -2409,6 +2409,8 @@ gate_dolt_reading_too_old() {
 # checker whatever the stamp says (the answer still writes / clears the stamp, so the admission hears it too): Phase C does (gate_quota_limited fresh), because for it "unknown" means a
 # genuine timeout, a false FAIL where a quota-stop wants a re-queue. Any other argument is ignored (the stamp is honored). The stamp is a DECIMAL number whatever its spelling (10#):
 # $(( )) reads a leading 0 as octal, so "0900" or a zero-padded epoch with an 8 or 9 killed this function (rc 1, no answer, stamp never rewritten), and one without 8/9 silently meant another age.
+# ga-65sruds: a number is bounded in SIZE too. More than 18 digits can overflow the integer tests (`[` prints "integer expression expected" on stderr and falls through; $(( )) wraps without a word), so the stamp
+# (the zeros at its left are spelling and do not count), the clock and GATE_QUOTA_BACKOFF_SECS are unreadable at 19+ digits: the stamp and the clock mean "ask the checker" (a clock like that never writes a stamp), the knob the shipped value.
 # SELFTEST-EXTRACT gate-quota-state: BEGIN
 gate_quota_state() {
   if [ -n "${GATE_QUOTA_OVERRIDE:-}" ]; then
@@ -2417,19 +2419,21 @@ gate_quota_state() {
   fi
   local _qc="${GC_CITY}/scripts/claude-quota-check.sh"
   [ -x "$_qc" ] || { printf 'unknown'; return 0; }
-  local _qt="${GATE_QUOTA_TIMEOUT_SECS:-15}" _qb="${GATE_QUOTA_BACKOFF_SECS:-900}" _qf="${GC_CITY}/.gc/runtime/gate-quota-timeout-at" _now="" _then=""
+  local _qt="${GATE_QUOTA_TIMEOUT_SECS:-15}" _qb="${GATE_QUOTA_BACKOFF_SECS:-900}" _qf="${GC_CITY}/.gc/runtime/gate-quota-timeout-at" _now="" _then="" _sig=""
   # a typo in either knob falls back to the shipped value (never to "no timeout" / "backoff forever"); for the timeout that includes zero in ANY spelling (timeout(1) reads 0, 00, 000 as no limit)
   case "$_qt" in *[!0-9]*) _qt=15 ;; *[1-9]*) ;; *) _qt=15 ;; esac
-  case "$_qb" in ''|*[!0-9]*) _qb=900 ;; esac
+  # 19+ digits can overflow the integer tests below: that is a typo too (the shipped value), and for the clock it is no clock (ask the checker, write no stamp)
+  case "$_qb" in ''|*[!0-9]*|???????????????????*) _qb=900 ;; esac
   _now=$(date +%s 2>/dev/null) || _now=""
-  case "$_now" in ''|*[!0-9]*) _now="" ;; esac
-  # vazio (no stamp file) → ask the checker; falhou/ilegível (stamp is not a number, the clock cannot be read, the stamp is in the future)
+  case "$_now" in ''|*[!0-9]*|???????????????????*) _now="" ;; esac
+  # vazio (no stamp file) → ask the checker; falhou/ilegível (stamp is not a number, has no digit but zeros or more than 18 digits after the zeros at its left, the clock cannot be read, the stamp is in the future)
   # → ask the checker too (the old behaviour is the inert state): only a number, not in the future, younger than the backoff, skips the ask;
   # `fresh` never skips it, and 10# reads the stamp as decimal whatever its spelling (both in the header above)
   if [ "${1:-}" != fresh ] && [ -n "$_now" ] && [ -r "$_qf" ]; then
     _then=$(head -n 1 "$_qf" 2>/dev/null) || _then=""
-    case "$_then" in
-      ''|*[!0-9]*) ;;
+    _sig=${_then#"${_then%%[!0]*}"}   # the digits that count: the zeros at the left are spelling (10# reads them as decimal), not size
+    case "$_sig" in
+      ''|*[!0-9]*|???????????????????*) ;;
       *) if [ "$_then" -le "$_now" ] && [ $(( _now - 10#$_then )) -lt "$_qb" ]; then printf 'unknown'; return 0; fi ;;
     esac
   fi

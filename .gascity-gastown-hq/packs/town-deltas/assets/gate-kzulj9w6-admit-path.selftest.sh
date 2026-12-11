@@ -23,9 +23,11 @@
 #      Q7 falha RÁPIDA do verificador (exit 1) não grava carimbo: só o prazo estourado (124) conta
 #      Q8 `fresh` (a Phase C pergunta ao verificador com o carimbo da admissão jovem, e a resposta ainda grava ou limpa o carimbo); sem `fresh` (admissão, freio do E5) ou com outro argumento o carimbo vale
 #      Q9 fiação estática: o único `$(gate_quota_limited …)` do dispatcher é o da Phase C e pede `fresh`
+#      Q10 número de 19+ dígitos (o carimbo depois dos zeros à esquerda, o GATE_QUOTA_BACKOFF_SECS, o relógio) não é número: o carimbo e o relógio valem «pergunta» (um relógio assim não grava carimbo), o knob
+#          vale o padrão, e nada disso faz ruído no stderr; 18 dígitos ainda valem; os zeros à esquerda não contam no tamanho (ga-65sruds)
 #   M  mutantes: cada guarda tem um que precisa deixar algo vermelho
 #   S  bash -n em bash 5 e no /bin/bash 3.2 do mini
-# Exit 0 iff tudo vale. QG_KZULJ9W6_DISPATCHER=<arquivo> roda contra outro dispatcher (o HEAD anterior ao ga-kzulj9w.6 fica vermelho em P1, P3 e Q2; o anterior ao ga-naxxqkv, em Q4, Q6, Q8 e Q9).
+# Exit 0 iff tudo vale. QG_KZULJ9W6_DISPATCHER=<arquivo> roda contra outro dispatcher (o HEAD anterior ao ga-kzulj9w.6 fica vermelho em P1, P3 e Q2; o anterior ao ga-naxxqkv, em Q4, Q6, Q8 e Q9; o anterior ao ga-65sruds, em Q10).
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -266,6 +268,18 @@ for SH in "$B3" "$B5"; do
   eq "Q8 ($TAG) ...sem perguntar" "$(qcount)" "0"
   eq "Q8 ($TAG) outro argumento que não fresh é ignorado: o carimbo vale, 0" "$(q_unit "$SH" "$BLK_Q" 'gate_quota_limited quick')" "0"
   eq "Q8 ($TAG) ...sem perguntar" "$(qcount)" "0"
+
+  # ga-65sruds: 19+ dígitos não é número (q_unit junta o stderr à saída: o ruído do `[` apareceria como diferença)
+  qreset ok; echo 9223372036854775808 > "$STAMP"
+  eq "Q10 ($TAG) carimbo de 19 dígitos que estouram int64: pergunta, sem ruído" "$(q_unit "$SH" "$BLK_Q" 'gate_quota_state')" "ok"
+  qreset ok; printf '000000000000000000%s\n' "$((NOW - 10))" > "$STAMP"
+  eq "Q10 ($TAG) carimbo de 28 caracteres (18 zeros + época jovem): os zeros à esquerda não contam, unknown" "$(q_unit "$SH" "$BLK_Q" 'gate_quota_state')" "unknown"
+  eq "Q10 ($TAG) ...sem perguntar ao verificador" "$(qcount)" "0"
+  qreset ok; echo "$((NOW - 10))" > "$STAMP"
+  eq "Q10 ($TAG) GATE_QUOTA_BACKOFF_SECS com 19 dígitos que estouram int64: vale o padrão (900) → pula, sem ruído" "$(q_unit "$SH" "$BLK_Q" 'gate_quota_state' GATE_QUOTA_BACKOFF_SECS=9223372036854775808)" "unknown"
+  qreset t124
+  eq "Q10 ($TAG) relógio de 19 dígitos que estouram int64 + prazo estourado: unknown" "$(q_unit "$SH" "$BLK_Q" 'date() { printf "%s\n" 9223372036854775808; }; gate_quota_state')" "unknown"
+  [ ! -e "$STAMP" ] && ok "Q10 ($TAG): um relógio assim não grava carimbo" || bad "Q10 ($TAG): o relógio ilegível gravou carimbo: $(cat "$STAMP")"
 done
 
 echo "── Q9. fiação estática da Phase C (ga-naxxqkv) ──"
@@ -320,7 +334,7 @@ r=0; mp pm6 '    [ -z "${REVIEWER_PEEK_BASELINE[$_pb]:-}" ] || continue
 r=0; mp pm7 'for _pb in "${!VERDICT_BEAD_IDS[@]}"; do' 'for _pb in 0; do' || r=$?; caught "o fill cobre só o slot 0" "$r"
 r=0; mp pm8 '"${SESSION_IDS[$_pb]:-}"' '"S1"' || r=$?; caught "o fill espia sempre a sessão 1" "$r"
 # cota
-sc_quota() { # <block> → rc 0 só se Q2, Q3, Q4 (futuro, lixo, 0900), Q5, Q6 (0, 00, 1m), Q7, Q8 e o clear do limited valem no 3.2
+sc_quota() { # <block> → rc 0 só se Q2, Q3, Q4 (futuro, lixo, 0900), Q5, Q6 (0, 00, 1m), Q7, Q8, o clear do limited e Q10 (19+ dígitos) valem no 3.2
   local b="$1" o
   qreset hang; o="$(q_unit "$B3" "$b" 'a=$(gate_quota_state); b=$(gate_quota_state); echo "$a $b"' GATE_QUOTA_TIMEOUT_SECS=1)"; [ "$o" = "unknown unknown" ] && [ "$(qcount)" = "1" ] && [ -s "$STAMP" ] || return 2
   qreset t124; o="$(q_unit "$B3" "$b" 'a=$(gate_quota_state); b=$(gate_quota_state); echo "$a $b"')"; [ "$o" = "unknown unknown" ] && [ "$(qcount)" = "1" ] || return 2
@@ -342,8 +356,19 @@ sc_quota() { # <block> → rc 0 só se Q2, Q3, Q4 (futuro, lixo, 0900), Q5, Q6 (
   qreset limited; echo "$((NOW - 10))" > "$STAMP"; o="$(q_unit "$B3" "$b" 'gate_quota_limited')"; [ "$o" = "0" ] && [ "$(qcount)" = "0" ] || return 9
   qreset limited; echo "$((NOW - 10))" > "$STAMP"; o="$(q_unit "$B3" "$b" 'gate_quota_limited quick')"; [ "$o" = "0" ] && [ "$(qcount)" = "0" ] || return 9
   for _v in 00 000 1m; do qreset ok; q_unit "$B3" "$b" 'gate_quota_state' PATH="$ROOT/tbin:$PATH" GATE_QUOTA_TIMEOUT_SECS=$_v >/dev/null; [ "$(targ)" = "15" ] || return 6; done
+  # ga-65sruds: 19+ dígitos não é número; q_unit junta o stderr à saída, então o ruído do `[` faria $o diferir
+  qreset ok; echo 9223372036854775808 > "$STAMP"; o="$(q_unit "$B3" "$b" 'gate_quota_state')"; [ "$o" = "ok" ] || return 10
+  qreset ok; : > "$STAMP"; o="$(q_unit "$B3" "$b" 'gate_quota_state')"; [ "$o" = "ok" ] || return 10
+  qreset ok; printf '000000000000000000%s\n' "$((NOW - 10))" > "$STAMP"; o="$(q_unit "$B3" "$b" 'gate_quota_state')"; [ "$o" = "unknown" ] && [ "$(qcount)" = "0" ] || return 10
+  qreset ok; echo 999999999999999989 > "$STAMP"; o="$(q_unit "$B3" "$b" 'date() { printf "%s\n" 999999999999999999; }; gate_quota_state')"; [ "$o" = "unknown" ] && [ "$(qcount)" = "0" ] || return 10
+  qreset ok; echo "$((NOW - 10))" > "$STAMP"; o="$(q_unit "$B3" "$b" 'gate_quota_state' GATE_QUOTA_BACKOFF_SECS=9223372036854775808)"; [ "$o" = "unknown" ] && [ "$(qcount)" = "0" ] || return 11
+  qreset ok; echo "$((NOW - 1000))" > "$STAMP"; o="$(q_unit "$B3" "$b" 'gate_quota_state' GATE_QUOTA_BACKOFF_SECS=1800)"; [ "$o" = "unknown" ] && [ "$(qcount)" = "0" ] || return 11
+  qreset ok; echo "$((NOW - 10000))" > "$STAMP"; o="$(q_unit "$B3" "$b" 'gate_quota_state' GATE_QUOTA_BACKOFF_SECS=999999999999999999)"; [ "$o" = "unknown" ] && [ "$(qcount)" = "0" ] || return 11
+  qreset t124; o="$(q_unit "$B3" "$b" 'date() { printf "%s\n" 9223372036854775808; }; gate_quota_state')"; [ "$o" = "unknown" ] && [ ! -e "$STAMP" ] || return 12
+  qreset ok; echo "$((NOW - 10))" > "$STAMP"; o="$(q_unit "$B3" "$b" 'date() { printf "%s\n" 99999999999999999999; }; gate_quota_state')"; [ "$o" = "ok" ] || return 12
   return 0
 }
+qpat() { local n="$1" s=""; while [ "$n" -gt 0 ]; do s="$s?"; n=$((n-1)); done; printf '%s' "$s"; }   # n pontos de interrogação: o `case` casa «n ou mais caracteres»
 sc_quota "$BLK_Q" && ok "controle: os cenários Q passam no texto real (a base dos mutantes)" || bad "controle: os cenários Q falham no texto real (rc $?)"
 mq() { mutate "$BLK_Q" "$ROOT/mut/$1" "$2" "$3" || { bad "mutante $1 é vazio"; return 1; }; sc_quota "$ROOT/mut/$1"; }
 r=0; mq qm1 '[ "$_then" -le "$_now" ] && [ $(( _now - 10#$_then )) -lt "$_qb" ]' '[ $(( _now - 10#$_then )) -lt "$_qb" ]' || r=$?; caught "carimbo no futuro vale (relógio que anda para trás desliga a sonda por horas)" "$r"
@@ -356,9 +381,9 @@ r=0; mq qm5 "then printf 'unknown'; return 0; fi ;;" "then printf 'ok'; return 0
 r=0; mq qm6 '    124)
 ' '    1|124)
 ' || r=$?; caught "falha rápida (exit 1) também grava carimbo" "$r"
-r=0; mq qm8 "      ''|*[!0-9]*) ;;" "      ''|*[!0-9]*) printf 'unknown'; return 0 ;;" || r=$?; caught "carimbo com lixo pula a sonda" "$r"
+r=0; mq qm8 "      ''|*[!0-9]*|$(qpat 19)*) ;;" "      ''|*[!0-9]*|$(qpat 19)*) printf 'unknown'; return 0 ;;" || r=$?; caught "carimbo com lixo pula a sonda" "$r"
 r=0; mq qm9 "  case \"\$_qt\" in *[!0-9]*) _qt=15 ;; *[1-9]*) ;; *) _qt=15 ;; esac" ':' || r=$?; caught "valor torto em GATE_QUOTA_TIMEOUT_SECS passa direto ao timeout" "$r"
-r=0; mq qm10 "  case \"\$_qb\" in ''|*[!0-9]*) _qb=900 ;; esac" ':' || r=$?; caught "valor torto em GATE_QUOTA_BACKOFF_SECS passa direto à conta" "$r"
+r=0; mq qm10 "  case \"\$_qb\" in ''|*[!0-9]*|$(qpat 19)*) _qb=900 ;; esac" ':' || r=$?; caught "valor torto em GATE_QUOTA_BACKOFF_SECS passa direto à conta" "$r"
 # ga-naxxqkv
 r=0; mq qm11 '$(( _now - 10#$_then ))' '$(( _now - _then ))' || r=$?; caught "o carimbo volta a ser lido com zero à esquerda como octal (0900 mata a função)" "$r"
 r=0; mq qm12 'if [ "${1:-}" != fresh ] && [ -n "$_now" ] && [ -r "$_qf" ]; then' 'if [ -n "$_now" ] && [ -r "$_qf" ]; then' || r=$?; caught "fresh é ignorado (a Phase C volta a ler o carimbo da admissão)" "$r"
@@ -369,6 +394,19 @@ r=0; mq qm16 'case "$_qt" in *[!0-9]*) _qt=15 ;; *[1-9]*) ;;' 'case "$_qt" in *[
 r=0; mq qm17 '[ "${1:-}" != fresh ]' '[ -z "${1:-}" ]' || r=$?; caught "qualquer argumento vale como fresh" "$r"
 r=0; mq qm18 'if [ -n "$_now" ] && mkdir -p "${_qf%/*}"' 'if [ "${1:-}" != fresh ] && [ -n "$_now" ] && mkdir -p "${_qf%/*}"' || r=$?; caught "o estouro pedido com fresh não renova o carimbo" "$r"
 r=0; mq qm19 "    2) rm -f \"\$_qf\" 2>/dev/null || true; printf 'limited' ;;" "    2) [ \"\${1:-}\" = fresh ] || rm -f \"\$_qf\" 2>/dev/null || true; printf 'limited' ;;" || r=$?; caught "o limited pedido com fresh não limpa o carimbo" "$r"
+# ga-65sruds: um mutante por decisão do teto de tamanho (19+ dígitos); «frouxo / apertado por um» são os vizinhos da fronteira de 18 dígitos
+r=0; mq qm20 "      ''|*[!0-9]*|$(qpat 19)*) ;;" "      ''|*[!0-9]*) ;;" || r=$?; caught "carimbo de 19+ dígitos chega ao [ (ruído no stderr)" "$r"
+r=0; mq qm21 "      ''|*[!0-9]*|$(qpat 19)*) ;;" "      ''|*[!0-9]*|$(qpat 20)*) ;;" || r=$?; caught "teto do carimbo frouxo por um: 19 dígitos que estouram int64 ainda passam" "$r"
+r=0; mq qm22 "      ''|*[!0-9]*|$(qpat 19)*) ;;" "      ''|*[!0-9]*|$(qpat 18)*) ;;" || r=$?; caught "teto do carimbo apertado por um: época de 18 dígitos vira ilegível" "$r"
+r=0; mq qm23 '_sig=${_then#"${_then%%[!0]*}"}' '_sig=$_then' || r=$?; caught "o teto conta os zeros à esquerda (carimbo decimal jovem e comprido vira ilegível)" "$r"
+r=0; mq qm24 "      ''|*[!0-9]*|$(qpat 19)*) ;;" "      *[!0-9]*|$(qpat 19)*) ;;" || r=$?; caught "carimbo vazio chega ao [ (ruído)" "$r"
+r=0; mq qm25 "      ''|*[!0-9]*|$(qpat 19)*) ;;" "      ''|$(qpat 19)*) ;;" || r=$?; caught "carimbo com lixo chega ao [ (ruído)" "$r"
+r=0; mq qm26 "  case \"\$_qb\" in ''|*[!0-9]*|$(qpat 19)*) _qb=900 ;; esac" "  case \"\$_qb\" in ''|*[!0-9]*) _qb=900 ;; esac" || r=$?; caught "GATE_QUOTA_BACKOFF_SECS de 19+ dígitos passa à conta (ruído, e deixa de valer o padrão)" "$r"
+r=0; mq qm27 "  case \"\$_qb\" in ''|*[!0-9]*|$(qpat 19)*) _qb=900 ;; esac" "  case \"\$_qb\" in ''|*[!0-9]*|$(qpat 20)*) _qb=900 ;; esac" || r=$?; caught "teto do knob frouxo por um: 19 dígitos que estouram int64 ainda passam" "$r"
+r=0; mq qm28 "  case \"\$_qb\" in ''|*[!0-9]*|$(qpat 19)*) _qb=900 ;; esac" "  case \"\$_qb\" in ''|*[!0-9]*|$(qpat 18)*) _qb=900 ;; esac" || r=$?; caught "teto do knob apertado por um: 18 dígitos viram o padrão" "$r"
+r=0; mq qm29 "  case \"\$_now\" in ''|*[!0-9]*|$(qpat 19)*) _now=\"\" ;; esac" "  case \"\$_now\" in ''|*[!0-9]*) _now=\"\" ;; esac" || r=$?; caught "relógio de 19+ dígitos vale (grava carimbo ilegível e faz ruído)" "$r"
+r=0; mq qm30 "  case \"\$_now\" in ''|*[!0-9]*|$(qpat 19)*) _now=\"\" ;; esac" "  case \"\$_now\" in ''|*[!0-9]*|$(qpat 20)*) _now=\"\" ;; esac" || r=$?; caught "teto do relógio frouxo por um: 19 dígitos que estouram int64 ainda valem" "$r"
+r=0; mq qm31 "  case \"\$_now\" in ''|*[!0-9]*|$(qpat 19)*) _now=\"\" ;; esac" "  case \"\$_now\" in ''|*[!0-9]*|$(qpat 18)*) _now=\"\" ;; esac" || r=$?; caught "teto do relógio apertado por um: relógio de 18 dígitos vira ilegível" "$r"
 
 # ── S: sintaxe ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 echo "── S. sintaxe ──"
