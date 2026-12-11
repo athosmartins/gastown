@@ -87,9 +87,9 @@ class TestNaoEscalarNuncaChegaAoStr(Mundo):
         self.assertEqual((f.estado, f.ilegiveis, f.ev), ("ok", 0, []))
 
     def test_dry_run_escalar_segue_como_antes(self):
-        # 1 (inteiro) é ensaio como "1"; nulo e decimal não são, e o veredito conta; nenhum deles é ilegível
+        # 1 (inteiro) é ensaio como "1"; nulo e "0" não são, e o veredito conta; nenhum deles é ilegível. O decimal (0.5) estava aqui como «veredito que conta» e mudou no wa-2dd69l: decimal e booleano são ilegíveis (test_production_funnel_dry_run_booleano_decimal.py)
         path = self.gate_jsonl(GATE[0], V("2026-12-06T15:00:00Z", "ga-a", "PASS", "r1", dry=1), V("2026-12-06T15:10:00Z", "ga-b", "PASS", "r2", dry=None),
-                               V("2026-12-06T15:20:00Z", "ga-c", "FAIL", "r3", dry=0.5), V("2026-12-06T15:30:00Z", "ga-d", "PASS", "r4", dry="1"))
+                               V("2026-12-06T15:20:00Z", "ga-c", "FAIL", "r3", dry="0"), V("2026-12-06T15:30:00Z", "ga-d", "PASS", "r4", dry="1"))
         f = M.ler_gate(path)
         self.assertEqual((f.ilegiveis, [d["bead"] for _, k, d in f.ev if k == "veredito"]), (0, ["ga-b", "ga-c"]))
 

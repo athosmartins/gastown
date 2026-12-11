@@ -88,6 +88,11 @@ def _texto(v):
     return str(v) if isinstance(v, ESCALAR) else None
 
 
+def _marca(v):
+    """O texto de uma marca do gate (`dry_run`), ou None (ilegível) quando o valor não é o que o gate grava. O gate só grava TEXTO (`jq --arg`), e o dispatcher só trata o texto exato «1» como ensaio: texto e inteiro seguem por `_texto`, e outro texto («true» de um `DRY_RUN=true`, que roda de verdade) é rodada real, como antes. `true`/`false` e decimal (`1.0`) são escalares que o gate nunca escreve e cujo `str()` («True», «1.0») não é «1»: a leitura não sabe se quis dizer ensaio, então vale None, nunca veredito (wa-2dd69l)."""
+    return None if isinstance(v, (bool, float)) else _texto(v)
+
+
 def run(argv, timeout, env=None):
     """-> (rc, stdout); (None, "") quando não rodou ou estourou o prazo."""
     # vazio → (rc, ""): rodou e não imprimiu nada; falhou → (None, ""): quem chama lê "não medido", nunca resposta vazia
@@ -149,7 +154,7 @@ def ler_pilot(path):
 def ler_gate(path):
     """quality-gate.jsonl (UTC): `guard_queued` = enviada ao gate; `dispatcher_complete` PASS|FAIL fora do dry-run = veredito (um por gate_run e resultado)."""
     f, runs = Fonte("gate_jsonl"), set()
-    # vazio → ok sem eventos (0 medido nas janelas que o arquivo cobre); falhou/ilegível → ausente/ilegivel e nenhum evento; linha com palavra-chave que não é JSON com ts → ilegiveis, nunca omitida; veredito PASS|FAIL com `dry_run` que não é escalar (lista/objeto) → ilegiveis e fora dos indicadores: não dá para saber se é ensaio, então não vira merge (wa-0ggd8s)
+    # vazio → ok sem eventos (0 medido nas janelas que o arquivo cobre); falhou/ilegível → ausente/ilegivel e nenhum evento; linha com palavra-chave que não é JSON com ts → ilegiveis, nunca omitida; veredito PASS|FAIL com `dry_run` que o gate não grava (lista/objeto, `true`/`false`, decimal) → ilegiveis e fora dos indicadores: não dá para saber se é ensaio, então não vira merge (wa-0ggd8s, wa-2dd69l)
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             for ln in fh:
@@ -167,7 +172,7 @@ def ler_gate(path):
                 if d.get("event") == "guard_queued":
                     f.ev.append((t, "enviada", d))
                 elif d.get("event") == "dispatcher_complete" and d.get("result") in ("PASS", "FAIL"):
-                    dry = _texto(d.get("dry_run"))
+                    dry = _marca(d.get("dry_run"))
                     if dry is None:
                         f.ilegiveis += 1
                         continue
