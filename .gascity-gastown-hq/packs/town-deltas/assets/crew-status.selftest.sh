@@ -116,6 +116,8 @@ chk $([ "$o" = hi ]; echo $?) "com timeout, to() roda o comando e devolve a saí
 # o trinco velho só é solto depois do prazo do gc + o -k: senão um refresher ainda vivo perderia o trinco para um 2º
 dl=$(sed -n 's/.*to \([0-9][0-9]*\) gc mail check.*/\1/p' "$EXE" | head -1)
 kg=$(sed -n 's/.*timeout -k \([0-9][0-9]*\) .*/\1/p' "$EXE" | head -1)
-th=$(sed -n '/now - lm/s/.*-gt \([0-9][0-9]*\).*/\1/p' "$EXE" | head -1)
-chk $([ -n "$dl" ] && [ -n "$kg" ] && [ -n "$th" ] && [ "$th" -gt $((dl + kg)) ]; echo $?) "o trinco velho (${th:-?} s) é maior que o prazo do gc (${dl:-?} s) + o -k (${kg:-?} s)"
+# ga-nppi7iv: o prazo vive em LOCK_MAX=<n> (a queda do trinco e o '?' do carimbo sem cache leem o mesmo número); a linha que solta o trinco tem de USÁ-LO
+th=$(sed -n 's/^LOCK_MAX=\([0-9][0-9]*\).*/\1/p' "$EXE" | head -1)
+grep -q 'now - lm )) -gt "\$LOCK_MAX"' "$EXE"; used=$?
+chk $([ -n "$dl" ] && [ -n "$kg" ] && [ -n "$th" ] && [ "$used" = 0 ] && [ "$th" -gt $((dl + kg)) ]; echo $?) "o trinco velho (${th:-?} s) é maior que o prazo do gc (${dl:-?} s) + o -k (${kg:-?} s) e é este o número que solta o trinco"
 echo "crew-status selftest: PASS=$pass FAIL=$fail"; [ "$fail" = 0 ]

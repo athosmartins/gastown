@@ -18,7 +18,8 @@
 # (mail 300 s, title 120 s) and an ATTEMPT, failed or not, also waits that TTL
 # before the next one (the .tried stamp, ga-iklv818): a failed refresh keeps the
 # old cache and never makes 1 call per 5 s tick. A mail count older than 2×TTL
-# (gc failing, or the refresh not back yet) is shown as '📬 N?'.
+# (gc failing, or the refresh not back yet) is shown as '📬 N?'. With no count at all, '📬 ?' says the last attempt failed or its refresher
+# died (ga-nppi7iv); a cache/stamp dated in the future (clock stepped back) is never "fresh", and a cache so dated also gets the '?'.
 
 SESSION="$1" AGENT="$2" CONFIGDIR="$3"
 [ -z "$AGENT" ] && exit 0
@@ -43,6 +44,7 @@ CACHE="${GC_FOOTER_CACHE:-${HOME:-/nonexistent}/.cache/gc-footer-cache}"
 { [ -d "$CACHE" ] && [ ! -L "$CACHE" ] && [ -O "$CACHE" ]; } || exit 0
 now=$(date +%s)
 MAIL_TTL=300   # correio: consulta no máximo 1x a cada 5 min, tenha dado certo ou não (a tentativa conta: $cf.tried)
+LOCK_MAX=90    # trinco de refresher mais velho que isto é de refresher morto (o refresh mais longo é o gc: 60 s + 5 s do -k); o carimbo .tried sem cache e sem trinco vale o mesmo
 # Build "…" and "—" from explicit bytes — appending a literal multibyte char
 # directly after a $var expansion is mis-parsed by /bin/sh under some locales
 # (C.UTF-8), which silently mangles the whole string. Octal printf is locale-proof.
@@ -58,17 +60,21 @@ DASH=$(printf '\342\200\224')  # —
 maybe_refresh() {
   key="$1"; ttl="$2"; shift 2
   cf="$CACHE/$key"; lock="$CACHE/$key.lock"; ff="$CACHE/$key.fail"
-  # Drop a stale lock (a refresher that died mid-run) older than 90s: o refresh mais longo é o gc, 60 s + 5 s do -k (ga-iklv818, ga-z4oexn5).
+  # Drop a stale lock (a refresher that died mid-run) older than $LOCK_MAX s: o refresh mais longo é o gc, 60 s + 5 s do -k (ga-iklv818, ga-z4oexn5).
+  # ga-nppi7iv: trinco datado mais de $LOCK_MAX s À FRENTE (o relógio voltou, o refresher morreu) também cai: idade negativa não é «recente», senão o
+  # trinco travava todo refresh até o relógio alcançá-lo. Avanço pequeno (acerto de relógio) fica: pode ser de um refresher vivo.
   if [ -d "$lock" ]; then
     # vazio/ilegível → lm=$now (idade 0: o trinco fica e a próxima volta tenta de novo)
     lm=$(mtime "$lock"); lm=${lm:-$now}
-    [ $(( now - lm )) -gt 90 ] && rmdir "$lock" 2>/dev/null
+    { [ $(( now - lm )) -gt "$LOCK_MAX" ] || [ $(( lm - now )) -gt "$LOCK_MAX" ]; } && rmdir "$lock" 2>/dev/null
   fi
   fresh=0
+  # ga-nppi7iv: idade NEGATIVA (cache ou carimbo datado no futuro: o relógio voltou) não vale «fresco» e não segura o refresh; o refresh que roda
+  # regrava o carimbo com a data de agora (e o cache, se der certo) e, para o cache assim datado, a barra põe '?' na contagem enquanto isso (abaixo).
   if [ -f "$cf" ]; then
     # vazio/ilegível → m=0 (velho: refaz)
     m=$(mtime "$cf"); m=${m:-0}
-    [ $(( now - m )) -lt "$ttl" ] && fresh=1
+    [ $(( now - m )) -ge 0 ] && [ $(( now - m )) -lt "$ttl" ] && fresh=1
   fi
   # ga-iklv818 (10/12 13h): a TENTATIVA também conta para o TTL ($cf.tried), não só o acerto. Antes, consulta que falhava ou
   # estourava (gc mail check >60 s sob carga) não gravava nada e o tick seguinte (5 s) disparava outra: 1 consulta contínua por
@@ -76,12 +82,14 @@ maybe_refresh() {
   if [ "$fresh" -eq 0 ] && [ -f "$cf.tried" ]; then
     # vazio/ilegível → tm=$now (tentativa recém-feita: espera, não martela o Dolt)
     tm=$(mtime "$cf.tried"); tm=${tm:-$now}
-    [ $(( now - tm )) -lt "$ttl" ] && fresh=1
+    [ $(( now - tm )) -ge 0 ] && [ $(( now - tm )) -lt "$ttl" ] && fresh=1
   fi
   if [ "$fresh" -eq 0 ] && mkdir "$lock" 2>/dev/null; then
     : > "$cf.tried" 2>/dev/null
     ( find "$CACHE" -maxdepth 1 -type f -name 'tmp.*' -mmin +10 -exec rm -f {} + 2>/dev/null
-      tf=$(mktemp "$CACHE/tmp.$key.XXXXXX" 2>/dev/null) || { rmdir "$lock" 2>/dev/null; exit 0; }
+      # ga-nppi7iv: sem temporário não há como tentar: grava o marcador .fail (sem cache, a barra diz '📬 ?' em vez de calar) e solta o trinco. printf, não ':':
+      # se o diretório não aceita nem o marcador, o redirecionamento que falha MATA o sh (':' é builtin especial) e o trinco ficaria; aqui só falha o printf.
+      tf=$(mktemp "$CACHE/tmp.$key.XXXXXX" 2>/dev/null) || { printf '' > "$ff" 2>/dev/null; rmdir "$lock" 2>/dev/null; exit 0; }
       if "$@" > "$tf" 2>/dev/null && mv -f "$tf" "$cf" 2>/dev/null; then rm -f "$ff"; else rm -f "$tf"; : > "$ff"; fi
       rmdir "$lock" 2>/dev/null ) >/dev/null 2>&1 </dev/null &
   fi
@@ -136,7 +144,10 @@ fi
 # --- mail: read cache instantly; refresh in bg (MAIL_TTL 300s; ga-iklv818: 25 s fazia ~20 gc mail check/min com 8 crews) ---
 maybe_refresh "mail-$base" "$MAIL_TTL" fetch_mail "$AGENT"
 # ga-z4oexn5: contagem velha ou desconhecida não parece fresca. Sem cache → m=0, e '?' só se a última tentativa falhou (senão é a 1ª volta ou o
-# refresh ainda está rodando). Com cache: '?' se o texto não é número, se a idade passa de 2×MAIL_TTL ou se a idade não foi lida.
+# refresh ainda está rodando). Com cache: '?' se o texto não é número, se a idade passa de 2×MAIL_TTL, se a idade é NEGATIVA (data no futuro: o
+# relógio voltou, ga-nppi7iv) ou se a idade não foi lida.
+# ga-nppi7iv: sem cache e sem .fail, o carimbo .tried com mais de $LOCK_MAX s e SEM trinco vivo é de um refresher que morreu antes de gravar
+# qualquer coisa (kill -9, reboot): '?', não o silêncio de «sem correio». Carimbo mais novo, ou com o trinco de pé, é refresher começando/rodando.
 mf="$CACHE/mail-$base"; m=0; unk=0
 if [ -f "$mf" ]; then
   # vazio (arquivo sem texto) → m=0 e '?'; falhou/ilegível (cat falhou, texto que não é número) → m=0 e '?': nunca vale "sem correio"
@@ -144,8 +155,12 @@ if [ -f "$mf" ]; then
   case "$m" in ''|*[!0-9]*) m=0; unk=1 ;; esac
   # vazio/ilegível (mtime não lido) → idade desconhecida, '?'
   cm=$(mtime "$mf")
-  if [ -z "$cm" ] || [ $(( now - cm )) -gt $(( 2 * MAIL_TTL )) ]; then unk=1; fi
+  if [ -z "$cm" ] || [ $(( now - cm )) -gt $(( 2 * MAIL_TTL )) ] || [ $(( now - cm )) -lt 0 ]; then unk=1; fi
 elif [ -f "$mf.fail" ]; then unk=1
+elif [ -f "$mf.tried" ] && [ ! -d "$mf.lock" ]; then
+  # vazio/ilegível (mtime do carimbo não lido) → não dá para dizer que o refresher está vivo: '?'; idade negativa também é desconhecida: '?'
+  tt=$(mtime "$mf.tried")
+  if [ -z "$tt" ] || [ $(( now - tt )) -gt "$LOCK_MAX" ] || [ $(( now - tt )) -lt 0 ]; then unk=1; fi
 fi
 
 # --- dirty branch (local git, no Dolt) ---
