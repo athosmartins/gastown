@@ -2782,14 +2782,33 @@ GATE_LOCK_HB="$GATE_LOCK_DIR/heartbeat"
 # A identidade não é exportada de propósito: o filho (o revisor que roda o dispatcher à mão) e o exec da rodada seguinte geram a deles.
 # ga-mum7z0a: o que o FS recusa na retomada (rmdir ou mkdir) NÃO é «outra admissão segura»: a pasta que sumiu, ou que outra admissão já voltou a encher, é rc 1; a que existe VAZIA depois de o rmdir recusar, ou que não se lê, é rc 2
 # (a rodada não reserva nada e diz isso). Trinco velho com o que a retomada não apaga (arquivo estranho, arquivo-dono que o rm não leva) é rc 1 COM WARN: calado, o marker ficava pulado para sempre atrás do log «outra admissão está reservando».
-# gate_claim_latch_take <id> → 0 tomou · 1 outra admissão segura (vivo), ou duas tomadas se cruzaram na pasta e esta recuou, ou o trinco velho guarda o que a retomada não apaga (com WARN) · 2 não consegui criar/ler/retomar a pasta (erro de FS: nunca vira "tomou")
+# gate_claim_latch_take <id> → 0 tomou · 1 outra admissão segura (vivo), ou duas tomadas se cruzaram na pasta e esta recuou, ou o trinco velho guarda o que a retomada não apaga (com WARN) · 2 não consegui criar/ler/retomar a pasta, ou a idade dela é ilegível (erro de FS, ou data de modificação mais de um TTL no futuro): nunca vira "tomou"
 # Sob set -e o rc≠0 é RESPOSTA, não falha: chame `gate_claim_latch_take "$id" || rc=$?`; `take; rc=$?` mata o script antes de ler o $? (ga-crajhwb).
 GATE_CLAIM_LATCH_DIR="${GATE_CLAIM_LATCH_DIR:-$GC_CITY/.gc/runtime/gate-claim-latch}"   # dentro da cidade, nunca /tmp compartilhado (revisão de segurança 09/12)
 GATE_CLAIM_LATCH_TTL="${GATE_CLAIM_LATCH_TTL:-180}"
 # ga-mum7z0a: só vale um prazo que o `[ -gt ]` compara (1 a 9 dígitos, não só zeros); o resto cai no padrão. abc/180s/1.5/20 dígitos davam rc 2 do `[`, lido como «ocupado» para sempre, e -5/0 faziam o trinco de outra admissão parecer velho (a exclusão cai)
 case "$GATE_CLAIM_LATCH_TTL" in ''|*[!0-9]*|??????????*) GATE_CLAIM_LATCH_TTL=180 ;; esac
 case "$GATE_CLAIM_LATCH_TTL" in *[!0]*) ;; *) GATE_CLAIM_LATCH_TTL=180 ;; esac
+# ga-h2zlh7x: uma pasta de trinco que não se lê (rc 2) num marker NÃO pode parar a admissão da fila inteira para sempre: depois de GATE_CLAIM_LATCH_RC2_SKIP_AFTER varreduras SEGUIDAS
+# com rc 2 no MESMO marker, a seleção o pula (como o trinco velho que não sai) e avisa uma vez. O placar fica FORA da pasta do trinco (ela é a que não se lê), na pasta GATE_CLAIM_LATCH_RC2_DIR.
+# Mesma regra de validade do TTL: 1 a 9 dígitos e não só zeros (senão 3); um valor que o `[ -ge ]` não compara nunca pode virar «pule sempre» nem «nunca pule».
+GATE_CLAIM_LATCH_RC2_DIR="${GATE_CLAIM_LATCH_RC2_DIR:-$GC_CITY/.gc/runtime/gate-claim-latch-rc2}"
+GATE_CLAIM_LATCH_RC2_SKIP_AFTER="${GATE_CLAIM_LATCH_RC2_SKIP_AFTER:-3}"
+case "$GATE_CLAIM_LATCH_RC2_SKIP_AFTER" in ''|*[!0-9]*|??????????*) GATE_CLAIM_LATCH_RC2_SKIP_AFTER=3 ;; esac
+case "$GATE_CLAIM_LATCH_RC2_SKIP_AFTER" in *[!0]*) ;; *) GATE_CLAIM_LATCH_RC2_SKIP_AFTER=3 ;; esac
+GATE_CLAIM_LATCH_RC2_PAGE_EVERY="${GATE_CLAIM_LATCH_RC2_PAGE_EVERY:-21600}"   # um aviso por episódio: no máximo um a cada 6 h, mesmo com vários markers envenenados (pasta dos trincos inteira quebrada)
+case "$GATE_CLAIM_LATCH_RC2_PAGE_EVERY" in ''|*[!0-9]*|??????????*) GATE_CLAIM_LATCH_RC2_PAGE_EVERY=21600 ;; esac
 GATE_CLAIM_LATCH_ME="own.$$.$(date +%s).$RANDOM"
+# ga-h2zlh7x: o nome que gate_claim_latch_take grava, own.<pid>.<época>.<sorteio> (três campos só de dígitos). A retomada do trinco velho só apaga o que tem ESTE formato: um arquivo qualquer chamado own.* é estranho.
+gate_claim_latch_owner_name() {
+  local rest a b c
+  case "${1:-}" in own.*.*.*) ;; *) return 1 ;; esac
+  rest="${1#own.}"; a="${rest%%.*}"; rest="${rest#*.}"; b="${rest%%.*}"; c="${rest#*.}"
+  case "$a" in ''|*[!0-9]*) return 1 ;; esac
+  case "$b" in ''|*[!0-9]*) return 1 ;; esac
+  case "$c" in ''|*[!0-9]*) return 1 ;; esac
+  return 0
+}
 gate_claim_latch_take() {
   local id="$1" d mt now seen f left stuck rc
   case "$id" in ''|*[!A-Za-z0-9._-]*) return 2 ;; esac
@@ -2805,9 +2824,16 @@ gate_claim_latch_take() {
     now=$(date +%s)
     # vazio/falhou/ilegível (date sem número) → rc 2, como o stat acima: nunca "ocupado"
     case "$now" in ''|*[!0-9]*) return 2 ;; esac
+    # ga-h2zlh7x: data de modificação à frente do relógio por mais que o TTL (relógio atrasado, pasta restaurada) dá idade negativa, que valia «vivo» até o relógio alcançar: não sei a idade → rc 2, nada é apagado nem retomado.
+    # Até um TTL à frente (relógios que diferem por segundos) segue «vivo», como antes.
+    if [ "$mt" -gt $((now + GATE_CLAIM_LATCH_TTL)) ]; then
+      warn "ga-h2zlh7x: o trinco de reserva de $id tem data de modificação $((mt - now))s À FRENTE do relógio (mais que o TTL de ${GATE_CLAIM_LATCH_TTL}s: relógio atrasado ou pasta restaurada) — não sei a idade dele, NÃO o retomo nem o apago e a rodada não reserva este marker; $d precisa de limpeza à mão se o relógio estiver certo."
+      return 2
+    fi
     [ $((now - mt)) -gt "$GATE_CLAIM_LATCH_TTL" ] || return 1
     # velho: tira SÓ os arquivos-dono vistos ANTES de medir a idade (o de outra retomada que cruzou com esta não entra) e tenta o rmdir, que falha se sobrar algo
-    for f in $seen; do case "$f" in own.*) rm -f "$d/$f" 2>/dev/null || true ;; esac; done
+    # ga-h2zlh7x: sem glob (um arquivo estranho chamado «*» virava a lista do diretório de trabalho: apagava arquivo-dono que NÃO estava na leitura) e só o nome no formato real
+    ( set -f; for f in $seen; do if gate_claim_latch_owner_name "$f"; then rm -f "$d/$f" 2>/dev/null || true; fi; done ) || true
     if ! rmdir "$d" 2>/dev/null; then
       # por que o rmdir recusou? a pasta sumiu (outra admissão a soltou) → rc 1, a próxima rodada pega; segue lá com algo dentro → contenda ou trinco que não sai (abaixo); segue lá VAZIA → erro de FS, rc 2
       [ -d "$d" ] || return 1
@@ -2833,6 +2859,50 @@ gate_claim_latch_take() {
   rm -f "$d/$GATE_CLAIM_LATCH_ME" 2>/dev/null || true
   rmdir "$d" 2>/dev/null || true
   return "$rc"
+}
+# ga-h2zlh7x: placar de rc 2 SEGUIDOS por marker. gate_claim_latch_rc2_note <id> imprime o que fazer com o rc 2 desta varredura:
+#   inert    → ainda abaixo do limite (ou o placar não gravou): a rodada não reserva nada, como sempre foi (rc 2 pode ser um erro de FS passageiro)
+#   skip-new → ESTA varredura chegou ao limite: pule o marker e avise (uma vez por marker: o placar fica no limite e não volta a dar skip-new)
+#   skip     → já estava no limite: pule o marker sem avisar de novo (a seleção registra a cada rodada, em log, que o pulou; o gate_claim_latch_page só fala uma vez por episódio)
+# vazio (sem placar: 1ª vez) → começa em 0; falhou/ilegível (cat, valor que não é número) → 0 também, e sem placar que se grave o marker segue parando a rodada (inerte, o comportamento de antes), nunca «pule»
+gate_claim_latch_rc2_note() {
+  local id="${1:-}" f cur new
+  case "$id" in ''|*[!A-Za-z0-9._-]*) echo inert; return 0 ;; esac
+  f="$GATE_CLAIM_LATCH_RC2_DIR/$id"
+  cur=$(cat "$f" 2>/dev/null) || cur=0
+  case "$cur" in ''|*[!0-9]*|??????????*) cur=0 ;; esac
+  if [ "$cur" -ge "$GATE_CLAIM_LATCH_RC2_SKIP_AFTER" ]; then echo skip; return 0; fi
+  new=$((cur + 1))
+  # falhou ao gravar (disco, permissão) → o número não vale: inerte. Gravar num arquivo temporário e mv: a leitura de outra admissão nunca vê o arquivo pela metade
+  if ! { mkdir -p "$GATE_CLAIM_LATCH_RC2_DIR" 2>/dev/null && printf '%s\n' "$new" > "$f.$$" 2>/dev/null && mv -f "$f.$$" "$f" 2>/dev/null; }; then
+    rm -f "$f.$$" 2>/dev/null || true
+    echo inert; return 0
+  fi
+  if [ "$new" -ge "$GATE_CLAIM_LATCH_RC2_SKIP_AFTER" ]; then echo skip-new; else echo inert; fi
+}
+# o take deu rc 0 ou 1 (a pasta do marker se lê): zera o placar. Falhou (rm) → o placar fica e o próximo rc 2 conta como seguido: pior caso, um pulo a mais antes da hora de um marker que já se leu
+gate_claim_latch_rc2_clear() {
+  [ -n "${1:-}" ] || return 0
+  case "$1" in *[!A-Za-z0-9._-]*) return 0 ;; esac
+  rm -f "$GATE_CLAIM_LATCH_RC2_DIR/$1" 2>/dev/null || true
+}
+# avisa UMA vez por episódio: gate_claim_latch_page <ids pulados agora>. No máximo um aviso por GATE_CLAIM_LATCH_RC2_PAGE_EVERY, mesmo com vários markers (a pasta dos trincos inteira quebrada pula um marker
+# a cada N varreduras; sem o prazo seriam dezenas de avisos). vazio (nunca avisou) → avisa; falhou/ilegível (a marca de hora) → avisa também: o excesso é limitado pelo número de markers, e calar seria o erro.
+gate_claim_latch_page() {
+  local ids="${1:-}" stamp last now
+  [ -n "$ids" ] || return 0
+  stamp="$GATE_CLAIM_LATCH_RC2_DIR/@paged-at"   # «@» não existe num id de marker: a marca de hora nunca colide com o placar de um marker
+  now=$(date +%s 2>/dev/null) || now=0
+  case "$now" in ''|*[!0-9]*) now=0 ;; esac
+  last=$(cat "$stamp" 2>/dev/null) || last=0
+  case "$last" in ''|*[!0-9]*|???????????*) last=0 ;; esac   # época: 10 dígitos são válidos (o corte do TTL, 10+, derrubaria toda marca de hora)
+  if [ "$now" -gt 0 ] && [ "$last" -gt 0 ] && [ $((now - last)) -lt "$GATE_CLAIM_LATCH_RC2_PAGE_EVERY" ]; then
+    warn "ga-h2zlh7x: marker(s) pulado(s) por trinco ilegível depois de ${GATE_CLAIM_LATCH_RC2_SKIP_AFTER} varreduras seguidas:$ids (já avisei há $((now - last))s; o próximo aviso só depois de ${GATE_CLAIM_LATCH_RC2_PAGE_EVERY}s)."
+    return 0
+  fi
+  warn "ga-h2zlh7x: marker(s) pulado(s) por trinco ilegível depois de ${GATE_CLAIM_LATCH_RC2_SKIP_AFTER} varreduras seguidas:$ids — a pasta do trinco em $GATE_CLAIM_LATCH_DIR não se lê (permissão/disco/data de modificação no futuro); a fila segue sem eles até alguém limpar a pasta à mão."
+  notify -t "Gate: trinco de reserva ilegível" -p 4 "Gate: marker(s)$ids pulado(s) depois de ${GATE_CLAIM_LATCH_RC2_SKIP_AFTER} varreduras com a pasta do trinco ilegível em $GATE_CLAIM_LATCH_DIR (erro de FS ou data no futuro). A fila segue sem eles; limpar a pasta à mão." 2>/dev/null || true
+  { mkdir -p "$GATE_CLAIM_LATCH_RC2_DIR" 2>/dev/null && printf '%s\n' "$now" > "$stamp" 2>/dev/null; } || true
 }
 # vazio (nunca tomou, ou já foi retomado) → não há arquivo meu a apagar, e o rmdir só passa com a pasta vazia: o trinco de outra admissão que já gravou o arquivo dela fica; falhou (rm/rmdir) → o trinco fica até o TTL, nunca um rmdir à força
 gate_claim_latch_drop() {
@@ -17689,10 +17759,13 @@ fi
 # ga-kzulj9w.4: a 1ª da ordem cujo TRINCO DE RESERVA esta admissão consegue (mkdir atômico, uma pasta por marker). Outra admissão
 # segurando o trinco = pula para a próxima da ordem (a ordem de prioridade continua valendo); trinco que não se lê = esta rodada não
 # reserva nada (inerte; a próxima lê de novo), nunca "reserva sem trinco".
+# ga-h2zlh7x: o inerte tem prazo POR MARKER. Uma pasta de trinco envenenada (rc 2 todas as varreduras) parava a admissão da fila inteira: depois de GATE_CLAIM_LATCH_RC2_SKIP_AFTER (3) varreduras
+# seguidas com rc 2 no mesmo marker, ele é pulado como o trinco de outra admissão (a ordem de prioridade dos outros continua valendo) e a cidade é avisada uma vez. Pular = não reservar ESTE marker:
+# nunca "reserva sem trinco". O placar (gate_claim_latch_rc2_note) fica fora da pasta do trinco; se ele não grava, o marker segue parando a rodada como antes.
 # ga-crajhwb: SÓ com a instância DECLARADA (GATE_ADMIT_INSTANCE não vazio: "1" no job 1, 2-9 nos outros). Vazio = modo único: nenhum trinco, MARKER e MARKER_CLASS ficam
 # os da seleção por prioridade e o fluxo é o de antes do kzulj9w.4. O trinco que esta admissão pega é solto pelo claim e, em qualquer saída antes dele, por
 # _release_gate_lock no trap EXIT (gate_claim_latch_release_held).
-GATE_CLAIM_LATCH_HELD=""; _gcl_skipped=""; _gcl_i=0; _gcl_n=0
+GATE_CLAIM_LATCH_HELD=""; _gcl_skipped=""; _gcl_i=0; _gcl_n=0; _gcl_rc2skipped=""; _gcl_poisoned=""
 if [ -n "${GATE_ADMIT_INSTANCE:-}" ]; then
   MARKER=""; MARKER_CLASS=""
   # vazio (a ordem sem marker, n=0) e falhou/ilegível (o jq) → o mesmo, inerte: warn e exit 0 abaixo; a seleção por prioridade acima só chega aqui com ao menos um marker, então n<1 é leitura que falhou
@@ -17705,6 +17778,8 @@ while [ "$_gcl_i" -lt "$_gcl_n" ]; do
   if [ -n "$_gcl_id" ]; then
     # sob set -e, `take; rc=$?` MATAVA a varredura (exit 1, sem aviso) no rc 1 (trinco de outra admissão) e no 2 (ilegível) antes de ler o $?: a lista `|| rc=$?` não é fatal (ga-crajhwb)
     _gcl_rc=0; gate_claim_latch_take "$_gcl_id" || _gcl_rc=$?
+    # ga-h2zlh7x: a pasta deste marker se lê (rc 0 ou 1): o placar de rc 2 seguidos recomeça
+    [ "$_gcl_rc" = 2 ] || gate_claim_latch_rc2_clear "$_gcl_id"
     if [ "$_gcl_rc" = 0 ]; then
       GATE_CLAIM_LATCH_HELD="$_gcl_id"   # a posse nasce junto com o trinco: um abort dos jq abaixo cai no trap EXIT, que só solta o que está registrado aqui
       MARKER=$(printf '%s\n' "$MARKER_ORDER_JSON" | jq ".[$_gcl_i]")
@@ -17712,7 +17787,17 @@ while [ "$_gcl_i" -lt "$_gcl_n" ]; do
       MARKER_ID="$_gcl_id"
       break
     elif [ "$_gcl_rc" = 2 ]; then
-      warn "ga-kzulj9w.4: o trinco de reserva de $_gcl_id não pôde ser criado, lido nem retomado ($GATE_CLAIM_LATCH_DIR: erro de permissão/disco, ou a pasta não se lê) — NÃO reservo nada nesta rodada (inerte); a próxima tenta de novo."
+      # vazio/falhou → inert (o placar não grava ou não se lê: a rodada para, como antes do ga-h2zlh7x); skip/skip-new → pula este marker e segue a ordem
+      _gcl_act=$(gate_claim_latch_rc2_note "$_gcl_id") || _gcl_act=inert
+      case "$_gcl_act" in
+        skip|skip-new)
+          _gcl_rc2skipped="$_gcl_rc2skipped $_gcl_id"
+          [ "$_gcl_act" != skip-new ] || _gcl_poisoned="$_gcl_poisoned $_gcl_id"
+          _gcl_i=$((_gcl_i + 1))
+          continue ;;
+      esac
+      warn "ga-kzulj9w.4: o trinco de reserva de $_gcl_id não pôde ser criado, lido nem retomado ($GATE_CLAIM_LATCH_DIR: erro de permissão/disco, ou a pasta não se lê) — NÃO reservo nada nesta rodada (inerte); a próxima tenta de novo (depois de ${GATE_CLAIM_LATCH_RC2_SKIP_AFTER} varreduras seguidas com rc 2 neste marker, ele é pulado)."
+      gate_claim_latch_page "$_gcl_poisoned"
       exit 0
     fi
     _gcl_skipped="$_gcl_skipped $_gcl_id"
@@ -17720,8 +17805,10 @@ while [ "$_gcl_i" -lt "$_gcl_n" ]; do
   _gcl_i=$((_gcl_i + 1))
 done
 [ -z "$_gcl_skipped" ] || log "ga-kzulj9w.4: pulei marker(s) que outra admissão está reservando agora:$_gcl_skipped"
+[ -z "$_gcl_rc2skipped" ] || log "ga-h2zlh7x: pulei marker(s) cuja pasta de trinco não se lê há ${GATE_CLAIM_LATCH_RC2_SKIP_AFTER} varreduras seguidas (rc 2):$_gcl_rc2skipped"
+gate_claim_latch_page "$_gcl_poisoned"
 if [ -z "$MARKER" ] && [ "$_gcl_n" -gt 0 ]; then
-  log "ga-kzulj9w.4: os $_gcl_n marker(s) da fila estão com o trinco de outra admissão — nada a reservar nesta rodada."
+  log "ga-kzulj9w.4: os $_gcl_n marker(s) da fila estão com o trinco de outra admissão (ou com a pasta do trinco ilegível) — nada a reservar nesta rodada."
   exit 0
 fi
 # SELFTEST-EXTRACT claim-latch-select: END

@@ -31,8 +31,8 @@ case "$(stat -f %m / 2>/dev/null || true)" in ''|*[!0-9]*) printf '#!/bin/sh\nif
 export PATH="$T/bin:$PATH"
 # shims de um passo só, para forçar um cruzamento que numa corrida real depende de sorte: ls (uma rival aparece na pasta antes da conferência) e stat (outra retomada põe o arquivo dela e a pasta volta a parecer velha)
 mkdir -p "$T/lsbin" "$T/statbin"
-printf '#!/bin/sh\n[ "$1" = "-A" ] && : > "$2/own.rival"\nexec /bin/ls "$@"\n' > "$T/lsbin/ls"
-printf '#!/bin/sh\nfor a; do :; done\nif [ -d "$a" ] && [ ! -e "$a/own.rival" ]; then : > "$a/own.rival"; touch -t 202001010000 "$a"; fi\nif /usr/bin/stat -c %%Y / >/dev/null 2>&1; then exec /usr/bin/stat -c %%Y "$a"; else exec /usr/bin/stat -f %%m "$a"; fi\n' > "$T/statbin/stat"
+printf '#!/bin/sh\n[ "$1" = "-A" ] && : > "$2/own.7005.1700000005.15"\nexec /bin/ls "$@"\n' > "$T/lsbin/ls"
+printf '#!/bin/sh\nfor a; do :; done\nif [ -d "$a" ] && [ ! -e "$a/own.7005.1700000005.15" ]; then : > "$a/own.7005.1700000005.15"; touch -t 202001010000 "$a"; fi\nif /usr/bin/stat -c %%Y / >/dev/null 2>&1; then exec /usr/bin/stat -c %%Y "$a"; else exec /usr/bin/stat -f %%m "$a"; fi\n' > "$T/statbin/stat"
 chmod +x "$T/lsbin/ls" "$T/statbin/stat"
 
 run_suite() {  # run_suite <dispatcher> → imprime ok/FAIL (sem QUIET) e devolve o nº de falhas na última linha
@@ -59,10 +59,10 @@ run_suite() {  # run_suite <dispatcher> → imprime ok/FAIL (sem QUIET) e devolv
   chk $([ "$rc" = 0 ] && [ "$(ls -A "$O/ga-o1" | wc -l | tr -d ' ')" = 1 ] && [ "$(ls -A "$O/ga-o1")" != "$ls1" ]; echo $?) "retomar o trinco velho tira o arquivo do dono morto: sobra um só, o novo (rc=$rc)"
   X="$T/cross-$RANDOM"
   o=$(PATH="$T/lsbin:$PATH" own "$X" 'gate_claim_latch_take ga-o5 || echo "rc=$?"')
-  chk $(has "$o" "rc=1" && [ "$(ls -A "$X/ga-o5" 2>/dev/null)" = "own.rival" ]; echo $?) "duas tomadas cruzadas na mesma pasta: a que vê o rival recua (rc 1), o arquivo do rival fica e o dela some (got: $o | $(ls -A "$X/ga-o5" 2>&1 | tr '\n' ' '))"
+  chk $(has "$o" "rc=1" && [ "$(ls -A "$X/ga-o5" 2>/dev/null)" = "own.7005.1700000005.15" ]; echo $?) "duas tomadas cruzadas na mesma pasta: a que vê o rival recua (rc 1), o arquivo do rival fica e o dela some (got: $o | $(ls -A "$X/ga-o5" 2>&1 | tr '\n' ' '))"
   R="$T/reclaim-$RANDOM"; own "$R" 'gate_claim_latch_take ga-o8' >/dev/null; touch -t 202001010000 "$R/ga-o8"
   o=$(PATH="$T/statbin:$PATH" own "$R" 'gate_claim_latch_take ga-o8 || echo "rc=$?"')
-  chk $(has "$o" "rc=1" && [ "$(ls -A "$R/ga-o8" 2>/dev/null)" = "own.rival" ]; echo $?) "a retomada tira só o que já via ANTES de medir a idade: o arquivo de outra retomada que apareceu depois fica, e ela recua (rc 1) (got: $o | $(ls -A "$R/ga-o8" 2>&1 | tr '\n' ' '))"
+  chk $(has "$o" "rc=1" && [ "$(ls -A "$R/ga-o8" 2>/dev/null)" = "own.7005.1700000005.15" ]; echo $?) "a retomada tira só o que já via ANTES de medir a idade: o arquivo de outra retomada que apareceu depois fica, e ela recua (rc 1) (got: $o | $(ls -A "$R/ga-o8" 2>&1 | tr '\n' ' '))"
   W="$T/junk-$RANDOM"; own "$W" 'gate_claim_latch_take ga-o9' >/dev/null; : > "$W/ga-o9/nao-e-dono"; touch -t 202001010000 "$W/ga-o9"
   o=$(own "$W" 'gate_claim_latch_take ga-o9 || echo "rc=$?"')
   chk $(has "$o" "rc=1" && [ -e "$W/ga-o9/nao-e-dono" ]; echo $?) "o que não é arquivo-dono nunca é apagado: o trinco velho com um arquivo estranho não é retomado (rc 1) (got: $o)"
@@ -155,7 +155,7 @@ race() {
   local R="$T/race-$RANDOM" i w dup=0 zero=0 p
   mkdir -p "$R"; extract claim-latch-fns "$DISP" > "$R/fns.sh"
   for i in $(seq 1 80); do
-    mkdir -p "$R/L$i/X"; [ $((i % 2)) = 0 ] || : > "$R/L$i/X/own.morto.1.1"
+    mkdir -p "$R/L$i/X"; [ $((i % 2)) = 0 ] || : > "$R/L$i/X/own.7004.1700000004.14"
     touch -t 202001010000 "$R/L$i/X"
     for p in 1 2; do ( GC_CITY=/x GATE_CLAIM_LATCH_DIR="$R/L$i" "${BASH:-bash}" -c ". '$R/fns.sh'; gate_claim_latch_take X && echo won" 2>/dev/null ) >> "$R/L$i/won" & done; wait
     w=$(grep -c won "$R/L$i/won" 2>/dev/null || true)
@@ -183,9 +183,9 @@ NL=$'\n'
 # o dono do trinco
 m drop-por-caminho 'rm -f "$GATE_CLAIM_LATCH_DIR/$1/$GATE_CLAIM_LATCH_ME" 2>/dev/null || true' 'rm -rf "$GATE_CLAIM_LATCH_DIR/$1" 2>/dev/null || true'
 m drop-sem-guarda-de-id "  case \"\${1:-}\" in ''|*[!A-Za-z0-9._-]*) return 0 ;; esac" '  :'
-m retomada-nao-tira-o-dono '    for f in $seen; do case "$f" in own.*) rm -f "$d/$f" 2>/dev/null || true ;; esac; done' '    :'
+m retomada-nao-tira-o-dono '    ( set -f; for f in $seen; do if gate_claim_latch_owner_name "$f"; then rm -f "$d/$f" 2>/dev/null || true; fi; done ) || true' '    :'
 m retomada-lista-depois-da-idade 'for f in $seen; do' 'for f in $(ls -A "$d" 2>/dev/null); do'
-m retomada-tira-qualquer-arquivo 'case "$f" in own.*) rm -f "$d/$f" 2>/dev/null || true ;; esac' 'rm -f "$d/$f" 2>/dev/null || true'
+m retomada-tira-qualquer-arquivo 'if gate_claim_latch_owner_name "$f"; then rm -f "$d/$f"' 'if true; then rm -f "$d/$f"'
 m tomada-sem-conferir-so-o-meu '    [ "$left" = "$GATE_CLAIM_LATCH_ME" ] && return 0' '    return 0'
 if [ "$(id -u)" = 0 ]; then echo "ok   mutante escrita-do-dono-ignorada pulado (root: o caso do arquivo-dono sem permissão não se mede)"; pass=$((pass+1))
 else m escrita-do-dono-ignorada '{ : > "$d/$GATE_CLAIM_LATCH_ME"; } 2>/dev/null || { rmdir "$d" 2>/dev/null || true; return 2; }' '{ : > "$d/$GATE_CLAIM_LATCH_ME"; } 2>/dev/null || true'; fi

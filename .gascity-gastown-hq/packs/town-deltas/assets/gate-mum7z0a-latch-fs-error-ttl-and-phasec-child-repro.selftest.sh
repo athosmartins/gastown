@@ -64,7 +64,7 @@ cat > "$T/shim-enospc.sh" <<'SHIM'
 MK=0; RMK=$(type -P mkdir); mkdir() { case "$*" in "$GATE_CLAIM_LATCH_DIR/ga-x") MK=$((MK+1)); if [ "$MK" -ge 2 ]; then echo "mkdir: cannot create directory: No space left on device" >&2; return 1; fi ;; esac; "$RMK" "$@" || return $?; }
 SHIM
 cat > "$T/shim-rival-mkdir.sh" <<'SHIM'
-MK=0; RMK=$(type -P mkdir); mkdir() { case "$*" in "$GATE_CLAIM_LATCH_DIR/ga-x") MK=$((MK+1)); if [ "$MK" -ge 2 ]; then "$RMK" "$GATE_CLAIM_LATCH_DIR/ga-x"; : > "$GATE_CLAIM_LATCH_DIR/ga-x/own.rival"; return 1; fi ;; esac; "$RMK" "$@" || return $?; }
+MK=0; RMK=$(type -P mkdir); mkdir() { case "$*" in "$GATE_CLAIM_LATCH_DIR/ga-x") MK=$((MK+1)); if [ "$MK" -ge 2 ]; then "$RMK" "$GATE_CLAIM_LATCH_DIR/ga-x"; : > "$GATE_CLAIM_LATCH_DIR/ga-x/own.7005.1700000005.15"; return 1; fi ;; esac; "$RMK" "$@" || return $?; }
 SHIM
 cat > "$T/shim-ebusy.sh" <<'SHIM'
 rmdir() { echo "rmdir: failed to remove: Device or resource busy" >&2; return 1; }
@@ -83,14 +83,14 @@ cat > "$T/shim-stat-vanish.sh" <<'SHIM'
 RST=$(type -P stat); stat() { local a; for a; do :; done; "$RST" -c %Y "$a" 2>/dev/null || "$RST" -f %m "$a"; rm -rf "$a"; }
 SHIM
 cat > "$T/shim-stat-rival.sh" <<'SHIM'
-RST=$(type -P stat); stat() { local a; for a; do :; done; if [ -d "$a" ] && [ ! -e "$a/own.rival" ]; then : > "$a/own.rival"; touch -t 202001010000 "$a"; fi; "$RST" -c %Y "$a" 2>/dev/null || "$RST" -f %m "$a"; }
+RST=$(type -P stat); stat() { local a; for a; do :; done; if [ -d "$a" ] && [ ! -e "$a/own.7005.1700000005.15" ]; then : > "$a/own.7005.1700000005.15"; touch -t 202001010000 "$a"; fi; "$RST" -c %Y "$a" 2>/dev/null || "$RST" -f %m "$a"; }
 SHIM
 
 n=0; L=""; OUT=""; TAKE_RC=""
 mkdir -p "$T/cwd"; : > "$T/cwd/arquivo-um"; : > "$T/cwd/arquivo-dois"   # o diretório de trabalho do filho tem nomes conhecidos: o glob de um arquivo «*» no trinco não pode depender de onde o teste roda
 fresh() { n=$((n+1)); L="$T/c$n/latch"; mkdir -p "$L"; }
 age() { python3 -I -c 'import os, sys, time; t = time.time() - float(sys.argv[2]); os.utime(sys.argv[1], (t, t))' "$1" "$2"; }   # a pasta com a idade que o caso quer (touch -t só sabe datas absolutas)
-stale_dead() { mkdir -p "$1/ga-x"; : > "$1/ga-x/own.dead.1.1"; touch -t 202001010000 "$1/ga-x"; }                                    # o trinco velho de um dono que morreu sem soltar
+stale_dead() { mkdir -p "$1/ga-x"; : > "$1/ga-x/own.7001.1700000001.11"; touch -t 202001010000 "$1/ga-x"; }                                    # o trinco velho de um dono que morreu sem soltar
 listing() { local e; [ -d "$1" ] || return 0; if e=$(ls -A "$1" 2>/dev/null); then printf '%s' "$e" | tr '\n' ' ' | sed 's/ *$//'; else printf 'LS-FAILED'; fi; }
 # lt <pasta dos trincos> <prelúdio, termina em ;> → OUT (stdout+stderr do processo) e TAKE_RC (o rc que gate_claim_latch_take devolveu; vazio = o processo morreu antes de dizer)
 lt() {
@@ -117,7 +117,7 @@ chk M4 "o rmdir recusa e a pasta do trinco não se lê (o ls falha): rc 2, nunca
 fresh; lt "$L" ". '$T/shim-ls-fails.sh';"
 chk M5 "a tomada de um trinco novo cujo ls de conferência falha (não sei se sou o único): rc 2, e a pasta que esta tomada criou é desfeita" "$([ "$TAKE_RC" = 2 ] && [ ! -e "$L/ga-x" ]; echo $?)" "rc=${TAKE_RC:-?} (esperado 2) trinco=[$(listing "$L/ga-x")]"
 fresh; stale_dead "$L"; lt "$L" ". '$T/shim-date-fails.sh';"
-chk M6 "o relógio não devolve a hora (date sem número) diante de um trinco velho: rc 2, e nada é apagado" "$([ "$TAKE_RC" = 2 ] && [ "$(listing "$L/ga-x")" = "own.dead.1.1" ]; echo $?)" "rc=${TAKE_RC:-?} (esperado 2; rc 1 = lido como ocupado) trinco=[$(listing "$L/ga-x")]"
+chk M6 "o relógio não devolve a hora (date sem número) diante de um trinco velho: rc 2 PELO relógio (não pela guarda de data no futuro, ga-h2zlh7x), e nada é apagado" "$([ "$TAKE_RC" = 2 ] && ! has "$OUT" "À FRENTE" && [ "$(listing "$L/ga-x")" = "own.7001.1700000001.11" ]; echo $?)" "rc=${TAKE_RC:-?} (esperado 2; rc 1 = lido como ocupado) trinco=[$(listing "$L/ga-x")]"
 
 echo "== T: GATE_CLAIM_LATCH_TTL que não é um prazo =="
 bad_t=""
@@ -128,8 +128,8 @@ done
 chk T1 "TTL que não é número (abc, 180s, 1.5, 0x10, 20 dígitos) cai no padrão: o trinco velho é retomado (rc 0)" "$([ -z "$bad_t" ]; echo $?)" "ocupado para sempre em:$bad_t"
 bad_t=""
 for v in -5 0; do
-  fresh; mkdir -p "$L/ga-x"; : > "$L/ga-x/own.other.1.1"; age "$L/ga-x" 5; lt "$L" "GATE_CLAIM_LATCH_TTL='$v';"
-  [ "$TAKE_RC" = 1 ] && [ "$(listing "$L/ga-x")" = "own.other.1.1" ] || bad_t="$bad_t [$v → rc=${TAKE_RC:-?} trinco=[$(listing "$L/ga-x")]]"
+  fresh; mkdir -p "$L/ga-x"; : > "$L/ga-x/own.7002.1700000002.12"; age "$L/ga-x" 5; lt "$L" "GATE_CLAIM_LATCH_TTL='$v';"
+  [ "$TAKE_RC" = 1 ] && [ "$(listing "$L/ga-x")" = "own.7002.1700000002.12" ] || bad_t="$bad_t [$v → rc=${TAKE_RC:-?} trinco=[$(listing "$L/ga-x")]]"
 done
 chk T2 "TTL -5 ou 0 cai no padrão: o trinco de 5 s de outra admissão NÃO é retomado (rc 1, o arquivo dela fica)" "$([ -z "$bad_t" ]; echo $?)" "o trinco vivo foi tomado em:$bad_t"
 mk fresh; gt "$MG" 'GATE_ROLE_EFF=admit; GATE_ADMIT_INSTANCE=2; GATE_ADMIT_DECLARED_TTL=99999999999999999999'
@@ -145,10 +145,10 @@ for kind in arquivo pasta; do
 done
 chk W1 "trinco velho com arquivo ou pasta estranhos: rc 1, WARN com o marker e o nome, e o estranho NÃO é apagado" "$([ -z "$bad_w" ]; echo $?)" "calado ou errado em:$bad_w"
 fresh; stale_dead "$L"; lt "$L" ". '$T/shim-rm-fails.sh';"
-chk W2 "arquivo-dono que o rm não leva: rc 1 e WARN com o marker e o nome do arquivo" "$([ "$TAKE_RC" = 1 ] && has "$OUT" "WARN" && has "$OUT" "ga-x" && has "$OUT" "own.dead.1.1" && [ -e "$L/ga-x/own.dead.1.1" ]; echo $?)" "rc=${TAKE_RC:-?} aviso=$(has "$OUT" WARN && echo sim || echo não) saída=[$(printf '%s' "$OUT" | tr '\n' '|' | cut -c1-140)]"
+chk W2 "arquivo-dono que o rm não leva: rc 1 e WARN com o marker e o nome do arquivo" "$([ "$TAKE_RC" = 1 ] && has "$OUT" "WARN" && has "$OUT" "ga-x" && has "$OUT" "own.7001.1700000001.11" && [ -e "$L/ga-x/own.7001.1700000001.11" ]; echo $?)" "rc=${TAKE_RC:-?} aviso=$(has "$OUT" WARN && echo sim || echo não) saída=[$(printf '%s' "$OUT" | tr '\n' '|' | cut -c1-140)]"
 
-fresh; mkdir -p "$L/ga-x"; : > "$L/ga-x/own.dead.1.1"; : > "$L/ga-x/lixo-alheio"; touch -t 202001010000 "$L/ga-x"; lt "$L" ':;'
-chk W3 "trinco velho com arquivo-dono E arquivo estranho: o dono sai, o estranho fica, e o WARN nomeia só o que NÃO saiu" "$([ "$TAKE_RC" = 1 ] && has "$OUT" "WARN" && has "$OUT" "lixo-alheio" && ! has "$OUT" "own.dead.1.1" && [ "$(listing "$L/ga-x")" = "lixo-alheio" ]; echo $?)" "rc=${TAKE_RC:-?} trinco=[$(listing "$L/ga-x")] saída=[$(printf '%s' "$OUT" | tr '\n' '|' | cut -c1-170)]"
+fresh; mkdir -p "$L/ga-x"; : > "$L/ga-x/own.7001.1700000001.11"; : > "$L/ga-x/lixo-alheio"; touch -t 202001010000 "$L/ga-x"; lt "$L" ':;'
+chk W3 "trinco velho com arquivo-dono E arquivo estranho: o dono sai, o estranho fica, e o WARN nomeia só o que NÃO saiu" "$([ "$TAKE_RC" = 1 ] && has "$OUT" "WARN" && has "$OUT" "lixo-alheio" && ! has "$OUT" "own.7001.1700000001.11" && [ "$(listing "$L/ga-x")" = "lixo-alheio" ]; echo $?)" "rc=${TAKE_RC:-?} trinco=[$(listing "$L/ga-x")] saída=[$(printf '%s' "$OUT" | tr '\n' '|' | cut -c1-170)]"
 fresh; mkdir -p "$L/ga-x"; : > "$L/ga-x/*"; touch -t 202001010000 "$L/ga-x"; lt "$L" ':;'
 chk W4 "trinco velho com um arquivo estranho chamado «*»: rc 1 e o WARN o nomeia (o nome não vira glob dos arquivos do diretório de trabalho)" "$([ "$TAKE_RC" = 1 ] && has "$OUT" "mas guarda *," && [ -e "$L/ga-x/*" ]; echo $?)" "rc=${TAKE_RC:-?} saída=[$(printf '%s' "$OUT" | tr '\n' '|' | cut -c1-170)]"
 
@@ -160,16 +160,16 @@ chk P2 "o filho de Phase C do -2 com a marca velha: o bloco segue (eff=[2]), sem
 
 echo "== K: controles =="
 fresh; stale_dead "$L"; lt "$L" ':;'
-chk K1 "o trinco velho de um dono morto é retomado (rc 0) sem aviso: sobra um só arquivo, o novo" "$([ "$TAKE_RC" = 0 ] && ! has "$OUT" WARN && [ "$(listing "$L/ga-x" | wc -w | tr -d ' ')" = 1 ] && [ "$(listing "$L/ga-x")" != "own.dead.1.1" ]; echo $?)" "rc=${TAKE_RC:-?} trinco=[$(listing "$L/ga-x")]"
-fresh; mkdir -p "$L/ga-x"; : > "$L/ga-x/own.other.1.1"; age "$L/ga-x" 5; lt "$L" ':;'
-chk K2 "o trinco de 5 s de outra admissão: rc 1, sem aviso, e o arquivo dela fica" "$([ "$TAKE_RC" = 1 ] && ! has "$OUT" WARN && [ "$(listing "$L/ga-x")" = "own.other.1.1" ]; echo $?)" "rc=${TAKE_RC:-?} saída=[$(printf '%s' "$OUT" | tr '\n' '|' | cut -c1-140)]"
-fresh; mkdir -p "$L/ga-x"; : > "$L/ga-x/own.o.1.1"; age "$L/ga-x" 200; lt "$L" 'GATE_CLAIM_LATCH_TTL=100;'; k3a="$TAKE_RC"
-fresh; mkdir -p "$L/ga-x"; : > "$L/ga-x/own.o.1.1"; age "$L/ga-x" 200; lt "$L" 'GATE_CLAIM_LATCH_TTL=300;'; k3b="$TAKE_RC"
+chk K1 "o trinco velho de um dono morto é retomado (rc 0) sem aviso: sobra um só arquivo, o novo" "$([ "$TAKE_RC" = 0 ] && ! has "$OUT" WARN && [ "$(listing "$L/ga-x" | wc -w | tr -d ' ')" = 1 ] && [ "$(listing "$L/ga-x")" != "own.7001.1700000001.11" ]; echo $?)" "rc=${TAKE_RC:-?} trinco=[$(listing "$L/ga-x")]"
+fresh; mkdir -p "$L/ga-x"; : > "$L/ga-x/own.7002.1700000002.12"; age "$L/ga-x" 5; lt "$L" ':;'
+chk K2 "o trinco de 5 s de outra admissão: rc 1, sem aviso, e o arquivo dela fica" "$([ "$TAKE_RC" = 1 ] && ! has "$OUT" WARN && [ "$(listing "$L/ga-x")" = "own.7002.1700000002.12" ]; echo $?)" "rc=${TAKE_RC:-?} saída=[$(printf '%s' "$OUT" | tr '\n' '|' | cut -c1-140)]"
+fresh; mkdir -p "$L/ga-x"; : > "$L/ga-x/own.7003.1700000003.13"; age "$L/ga-x" 200; lt "$L" 'GATE_CLAIM_LATCH_TTL=100;'; k3a="$TAKE_RC"
+fresh; mkdir -p "$L/ga-x"; : > "$L/ga-x/own.7003.1700000003.13"; age "$L/ga-x" 200; lt "$L" 'GATE_CLAIM_LATCH_TTL=300;'; k3b="$TAKE_RC"
 chk K3 "o TTL do ambiente vale: o trinco de 200 s é velho com TTL 100 (rc 0) e vivo com TTL 300 (rc 1)" "$([ "$k3a" = 0 ] && [ "$k3b" = 1 ]; echo $?)" "TTL 100 → rc=${k3a:-?}; TTL 300 → rc=${k3b:-?}"
 fresh; stale_dead "$L"; lt "$L" ". '$T/shim-stat-rival.sh';"
-chk K4 "duas retomadas que se cruzam: a que perde recua (rc 1) sem aviso, e o arquivo da rival fica" "$([ "$TAKE_RC" = 1 ] && ! has "$OUT" WARN && [ "$(listing "$L/ga-x")" = "own.rival" ]; echo $?)" "rc=${TAKE_RC:-?} trinco=[$(listing "$L/ga-x")] saída=[$(printf '%s' "$OUT" | tr '\n' '|' | cut -c1-140)]"
+chk K4 "duas retomadas que se cruzam: a que perde recua (rc 1) sem aviso, e o arquivo da rival fica" "$([ "$TAKE_RC" = 1 ] && ! has "$OUT" WARN && [ "$(listing "$L/ga-x")" = "own.7005.1700000005.15" ]; echo $?)" "rc=${TAKE_RC:-?} trinco=[$(listing "$L/ga-x")] saída=[$(printf '%s' "$OUT" | tr '\n' '|' | cut -c1-140)]"
 fresh; stale_dead "$L"; lt "$L" ". '$T/shim-rival-mkdir.sh';"
-chk K5 "o mkdir da retomada perdido para outra admissão que criou a pasta: rc 1 sem aviso, e o arquivo dela fica" "$([ "$TAKE_RC" = 1 ] && ! has "$OUT" WARN && [ "$(listing "$L/ga-x")" = "own.rival" ]; echo $?)" "rc=${TAKE_RC:-?} trinco=[$(listing "$L/ga-x")] saída=[$(printf '%s' "$OUT" | tr '\n' '|' | cut -c1-140)]"
+chk K5 "o mkdir da retomada perdido para outra admissão que criou a pasta: rc 1 sem aviso, e o arquivo dela fica" "$([ "$TAKE_RC" = 1 ] && ! has "$OUT" WARN && [ "$(listing "$L/ga-x")" = "own.7005.1700000005.15" ]; echo $?)" "rc=${TAKE_RC:-?} trinco=[$(listing "$L/ga-x")] saída=[$(printf '%s' "$OUT" | tr '\n' '|' | cut -c1-140)]"
 fresh; stale_dead "$L"; lt "$L" ". '$T/shim-stat-vanish.sh';"
 chk K9 "o trinco velho some entre o stat e o rmdir (outra admissão o soltou): rc 1 sem aviso, a próxima rodada pega" "$([ "$TAKE_RC" = 1 ] && ! has "$OUT" WARN && [ ! -e "$L/ga-x" ]; echo $?)" "rc=${TAKE_RC:-?} trinco=[$(listing "$L/ga-x")] saída=[$(printf '%s' "$OUT" | tr '\n' '|' | cut -c1-140)]"
 fresh; : > "$L/ga-x"; lt "$L" ':;'

@@ -86,9 +86,10 @@ echo "== A: pasta de trinco envenenada de UM marker não para a fila inteira =="
 fresh; : > "$L/ga-p0"   # um arquivo no lugar da pasta do marker: o take dá rc 2 (nunca «tomou»)
 sweep 1; r1="$RC"; p1=$(picked); w1=$(has "$OUT" WARN && echo sim || echo não)
 chk K4 "as primeiras varreduras com rc 2 seguem inertes: a 1ª não reserva nada, sai 0 e avisa (WARN)" "$([ "$r1" = 0 ] && [ -z "$p1" ] && [ "$w1" = sim ]; echo $?)" "rc=$r1 pegou=[$p1] WARN=$w1"
-all=""; first_pick=""
-for i in 2 3 4 5 6; do sweep "$i"; all="$all $(picked)"; [ -n "$first_pick" ] || { [ -z "$(picked)" ] || first_pick="$i"; }; done
-chk A1 "depois de N varreduras seguidas com rc 2 no mesmo marker (ga-p0), ele é pulado e a varredura reserva o próximo da ordem (ga-p1), rc 0" "$([ "$first_pick" != "" ] && [ "$(echo $all | awk '{print $NF}')" = ga-p1 ]; echo $?)" "pegou nas varreduras 2-6:[$all] (esperado: ga-p1 antes da 6ª; hoje a varredura sai 0 sem reservar nada, para sempre)"
+# o driver não solta o trinco entre varreduras (cada uma é um processo que sai sem o trap do dispatcher real): depois do 1º pego, o trinco dele fica e a varredura seguinte pega o marker seguinte. Por isso se confere o PRIMEIRO pego.
+all=""; first_pick=""; first_at=""
+for i in 2 3 4 5 6; do sweep "$i"; all="$all $(picked)"; if [ -z "$first_pick" ] && [ -n "$(picked)" ]; then first_pick="$(picked)"; first_at="$i"; fi; done
+chk A1 "depois de N varreduras seguidas com rc 2 no mesmo marker (ga-p0), ele é pulado e a varredura reserva o próximo da ordem (ga-p1), rc 0" "$([ "$first_pick" = ga-p1 ]; echo $?)" "1º marker pego nas varreduras 2-6: [${first_pick:-nenhum}] (todos:[$all]; esperado ga-p1; hoje a varredura sai 0 sem reservar nada, para sempre)"
 chk A2 "avisa UMA vez (notify/gc em uma só varredura), não um por varredura nem nenhum" "$([ "$(paged_sweeps)" = 1 ]; echo $?)" "varreduras que avisaram=$(paged_sweeps) (esperado 1) log=[$(flat "$(cat "$NLOG")" 200)]"
 rm -f "$L/ga-p0"; sweep 7; back=$(picked)
 chk A3a "a pasta volta a ler (o arquivo some): ga-p0 é reservável de novo" "$([ "$back" = ga-p0 ]; echo $?)" "pegou=[$back] (esperado ga-p0)"
