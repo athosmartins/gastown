@@ -10,7 +10,7 @@
 #
 # FORMAS REAIS (medidas em 11/12 com `bd show`, ids no relato do gate): story raro ga-fuxjvbl = open, assignee null, SEM gc.routed_to, rótulos story:in-flight (+ gate:queued depois do gate-done), metadata
 # pilot.sling_bead=<sling>; sling ga-5fa140f = task, gc.routed_to=gastown.dog, assignee gastown.dog-N, pilot.sling_for=<story>, FECHADA pelo /gate-done do dog (a story fica em gate:queued segurando
-# story:in-flight, sem ocupar vaga). Nenhuma sling estava viva na hora da medida: o fixture «sling em andamento» é a real com só status/closed_at trocados. `bd list --id a,b,c` devolve só as NÃO
+# story:in-flight, sem ocupar vaga). Nenhuma sling estava viva na hora da medida: o fixture «sling em andamento» é a real com status trocado e sem closed_at/close_reason; ids, sessões e caminhos neutros. `bd list --id a,b,c` devolve só as NÃO
 # fechadas (medido: a viva veio, as duas fechadas não) — o fake abaixo faz o mesmo. Forma do nó (ga-dnap4dj.1 em dog-remote-1): assignee dog-remote-N, sem rota, pilot.sling_bead = a própria bead.
 # O QUE PROVA: (A) story+sling reais: sling viva conta, fechada não, na fila do worker conta, de outro pool não, a do nó nem lê a sling, uma leitura só · (B) NÃO SEI segura (sling que não se leu, sling
 # viva sem rota nem dono, lista de rigs sem .rigs, store que não é diretório) e NUNCA é cacheado como 0 · (C) a varredura seguinte vê a raro que a anterior despachou (o teto limita o que está EM CURSO,
