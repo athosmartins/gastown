@@ -65,11 +65,11 @@ def _utc(s):
 
 
 def _pct(txt):
-    """Um número 0..100 escrito em decimal puro, ou None (texto, sinal, vazio ou fora da faixa valem o mesmo: ilegível)."""
+    """Um número 0..100 escrito em decimal puro, ou None (texto, sinal, vazio ou acima de 100 valem o mesmo: ilegível). O regex já exclui o sinal: não há piso a conferir."""
     if not isinstance(txt, str) or not NUM.fullmatch(txt.strip()):
         return None
     v = float(txt)
-    return v if 0.0 <= v <= 100.0 else None
+    return v if v <= 100.0 else None
 
 
 def _contadores(txt, minimo):
@@ -195,7 +195,7 @@ def girar(path, agora, forcar=False, teto=None):
                 except ValueError:
                     continue  # linha corrompida: sai (é higiene do arquivo, não leitura de dado)
                 ts = d.get("ts") if isinstance(d, dict) else None
-                if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts >= corte:
+                if isinstance(ts, (int, float)) and ts >= corte:  # um bool vale 1 e nunca passa do corte
                     mantidas.append(ln)
         total, ini = 0, len(mantidas)
         for i in range(len(mantidas) - 1, -1, -1):

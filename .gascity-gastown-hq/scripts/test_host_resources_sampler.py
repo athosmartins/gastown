@@ -37,6 +37,11 @@ class TestInterpretar(unittest.TestCase):
     def test_macos_soma_101_por_arredondamento_do_iostat_e_leitura_boa(self):
         self.assertEqual(S.interpretar("os=Darwin\niostat= 32 27 42   1.0   1.0   1.0\nmemfree=63\n"), {"cpu": 58.0, "ram": 37.0})  # leitura real de 10/12 (load 116)
 
+    def test_macos_soma_das_tres_colunas_aceita_97_a_103_e_recusa_fora_disso(self):
+        for soma, cols, bom in ((96, "30 30 36", False), (97, "30 30 37", True), (103, "30 30 43", True), (104, "30 30 44", False)):
+            r = S.interpretar("os=Darwin\niostat= %s   1.0   1.0   1.0\nmemfree=63\n" % cols)
+            self.assertEqual("erro" not in r, bom, soma)
+
     def test_linux_cpu_pelo_delta_do_proc_stat_e_ram_pelo_mem_available(self):
         # delta: total 110, ocioso (idle +70 e iowait +10 = 80) → ocupado 27,3 %; RAM: 1 − 41,23 GB/65,84 GB = 37,4 %
         self.assertEqual(S.interpretar(LINUX), {"cpu": 27.3, "ram": 37.4})
@@ -57,6 +62,11 @@ class TestInterpretar(unittest.TestCase):
             ("mac memfree >100", "os=Darwin\niostat= 8  6 86   2.10   2.40   2.60\nmemfree=140\n"),
             ("linux delta zero", LINUX.replace("4725 150 3130 16070 210", "4705 150 3120 16000 200")),
             ("linux mem_total zero", LINUX.replace("mem_total=65839248", "mem_total=0")),
+            ("linux ocioso maior que o total", LINUX.replace("stat1=cpu  4705 150 3120 16000 200 0 100 0 0 0", "stat1=cpu  100 0 100 1000 0 0 0 0 0 0").replace("stat2=cpu  4725 150 3130 16070 210 0 100 0 0 0", "stat2=cpu  50 0 100 1200 0 0 0 0 0 0")),
+            ("linux ocioso anda pra tras", LINUX.replace("stat1=cpu  4705 150 3120 16000 200 0 100 0 0 0", "stat1=cpu  100 0 100 1000 0 0 0 0 0 0").replace("stat2=cpu  4725 150 3130 16070 210 0 100 0 0 0", "stat2=cpu  400 0 100 900 0 0 0 0 0 0")),
+            ("linux stat sem a palavra cpu", LINUX.replace("stat1=cpu ", "stat1=mem ")),
+            ("linux avail texto", LINUX.replace("mem_avail=41230000", "mem_avail=abc")),
+            ("linux avail vazio", LINUX.replace("mem_avail=41230000", "mem_avail=")),
             ("linux mem zerada", LINUX.replace("mem_total=65839248", "mem_total=0").replace("mem_avail=41230000", "mem_avail=0")),
             ("linux avail > total", LINUX.replace("mem_avail=41230000", "mem_avail=99999999")),
             ("linux stat truncada", LINUX.replace("stat2=cpu  4725 150 3130 16070 210 0 100 0 0 0", "stat2=cpu  4725")),
@@ -452,6 +462,7 @@ class TestRecursosComLixo(Recursos):
         json.dumps({"v": 1, "ts": "ontem", "hosts": {}}),
         json.dumps({"v": 1, "ts": H("2026-12-06T10:00:00Z"), "hosts": ["nao", "e", "dict"]}),
         amostra("2026-12-06T10:10:00Z", mini64={"cpu": "alto", "ram": 50.0}, hetzner={"cpu": 250.0, "ram": 10.0}, mbp={"cpu": True, "ram": 10.0}),
+        amostra("2026-12-06T10:15:00Z", hetzner={"cpu": -5.0, "ram": 10.0}),
         amostra("2026-12-06T10:20:00Z", mini64={"cpu": 10.0, "ram": 20.0}),
     ]
 
@@ -463,9 +474,10 @@ class TestRecursosComLixo(Recursos):
 
     def test_numero_fora_de_faixa_ou_booleano_e_ilegivel_nunca_media(self):
         r = self.r()
-        for h in ("hetzner", "mbp"):
+        for h in ("hetzner", "mbp"):  # hetzner: 250 e -5,0 (acima de 100 e abaixo de zero) · mbp: True
             self.assertEqual(r["hosts"][h]["estado"], "sem_leitura", h)
             self.assertNotIn("cpu", r["hosts"][h], h)
+
 
 
 class TestRecursosHostTorto(Recursos):
