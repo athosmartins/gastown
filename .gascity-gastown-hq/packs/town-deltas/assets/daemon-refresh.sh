@@ -824,13 +824,19 @@
 #      LSTART_EPOCHS report of point 24, same pin classifier (lstart_pin_classify), same epoch.
 #      Five states, never collapsed:
 #        <epoch>     live process, positively pinned to $RUNTIME_DIR: its start time (unix)
-#        UNPINNED    live process whose code is NOT positively the runtime checkout
-#                    (an EXTRA_RUNTIME_ROOT clone, an unreadable plist): its start time is no proof
-#        NOTLOADED   launchd answers and does not have the label loaded: nothing runs the old code
+#        UNPINNED    live process — or a scheduled job between runs — whose code is NOT positively
+#                    the runtime checkout (an EXTRA_RUNTIME_ROOT clone, an unreadable plist): a start
+#                    time is no proof, and neither is "the next run loads what is on disk" (ga-qmplpyp)
+#        NOTLOADED   launchd answers and says the label does not exist (`launchctl list <label>` rc 113,
+#                    "Could not find service"): nothing runs the old code. Any other failure of that
+#                    call is "não sei" (ga-qmplpyp)
 #        SCHEDULED   loaded, no live process, plist has StartInterval/StartCalendarInterval and no
-#                    KeepAlive: the next run loads whatever is on disk then
+#                    KeepAlive, AND positively pinned to $RUNTIME_DIR: the next run loads whatever is
+#                    on disk then
 #        (absent)    não sei — loaded but no live pid and not scheduled (a KeepAlive daemon that is
-#                    down), ps/date unreadable, launchd not answering. NEVER read as fresh.
+#                    down), a PID key launchctl printed that could not be read (a running job we
+#                    cannot see), ps/date unreadable, launchd not answering or failing for a reason
+#                    other than "no such service". NEVER read as fresh.
 #      It only REPORTS; it restarts nothing and decides nothing. The consumer joins an <epoch>
 #      with the checkout's reflog (runtime_head_at_epoch) to say whether the merge was in it.
 #
@@ -1762,8 +1768,16 @@ sys.exit(0 if (timed and not kept) else 1)
 PY
 }
 
+# probe_list_names_pid <launchctl list output>: rc 0 iff the output has a PID key at all, whatever
+# its value looks like ("PID" = 12;  PID = 12;  "PID" = (null);). daemon_pid reads only a quoted
+# "PID" key whose value has digits, so any other PID line leaves it empty — and "there is a PID I
+# could not read" is not "there is no PID" (ga-qmplpyp).
+probe_list_names_pid() {
+  grep -Eiq '^[[:space:]]*"?pid"?[[:space:]]*[=:]' <<< "$1"
+}
+
 probe_lstart_main() {
-  local l pins=" " kind why cls_out out="" pid ep launchd_answers=0
+  local l pins=" " kind why cls_out out="" pid ep launchd_answers=0 lout lrc
   cls_out="$(lstart_pin_classify $PROBE_LSTART_LABELS)" || cls_out=""
   while IFS=$'\t' read -r l kind why; do
     [ "$kind" = "pinned" ] && pins="${pins}${l} "
@@ -1771,13 +1785,29 @@ probe_lstart_main() {
   # a "not loaded" answer is only believable while launchd itself is answering
   $LAUNCHCTL_BIN list >/dev/null 2>&1 && launchd_answers=1
   for l in $PROBE_LSTART_LABELS; do
-    if ! $LAUNCHCTL_BIN list "$l" >/dev/null 2>&1; then
-      [ "$launchd_answers" = "1" ] && out="${out} ${l}=NOTLOADED"
+    # vazio (rc 0, sem PID) → carregado e parado; falhou → só rc 113 é "launchd não tem o rótulo"
+    lrc=0
+    lout="$($LAUNCHCTL_BIN list "$l" 2>&1)" || lrc=$?
+    if [ "$lrc" != "0" ]; then
+      # NOTLOADED is a positive claim ("nothing runs the old code"): it needs launchd's own "no such
+      # service" answer (rc 113, "Could not find service"). Any other failure — a transient error, a
+      # label in another domain — says nothing about whether the label is loaded: absent (ga-qmplpyp).
+      [ "$launchd_answers" = "1" ] && [ "$lrc" = "113" ] && out="${out} ${l}=NOTLOADED"
       continue
     fi
     pid="$(daemon_pid "$l")"
     if [ -z "$pid" ]; then
-      probe_is_scheduled "$l" && out="${out} ${l}=SCHEDULED"
+      # a PID key daemon_pid could not read = a running job we cannot see: absent, not "scheduled"
+      probe_list_names_pid "$lout" && continue
+      probe_is_scheduled "$l" || continue
+      # SCHEDULED promises "the next run loads whatever is on disk"; that only answers the consumer
+      # (which compares against $RUNTIME_DIR's HEAD) when the plist is positively pinned there.
+      # A scheduled job from an EXTRA_RUNTIME_ROOT clone / an unclassifiable launch gets the word a
+      # live process of the same clone gets: UNPINNED (ga-qmplpyp).
+      case "$pins" in
+        *" $l "*) out="${out} ${l}=SCHEDULED" ;;
+        *)        out="${out} ${l}=UNPINNED" ;;
+      esac
       continue
     fi
     case "$pins" in
