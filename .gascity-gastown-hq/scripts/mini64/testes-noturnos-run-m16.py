@@ -18,7 +18,7 @@ O QUE FAZ: UMA sessão ssh com o 16 dura o lote inteiro e é a DONA da trava (um
   trava solta na hora (no pior caso, em GO_WAIT s, o teto do `read` de lá).
 
 FAIL-CLOSED: qualquer coisa que impeça o lote de começar COMPLETO (ssh, rsync, disco baixo, venv ausente, preflight ilegível, link que cai no meio) sai 98 com a razão na ÚLTIMA linha (o nightly a mostra) → «não rodou»,
-  resultado descartado, nova tentativa; nunca verde. Erro inesperado do próprio wrapper (ssh/rsync ausente, bug) também sai 98, nunca o exit 1 de um traceback. 16 ocupado (dono vivo da trava, ou dono que não se prova morto) → 95 (o nightly espera sem gastar tentativa); pid reaproveitado depois de um reboot do 16 NÃO é dono (o registro leva a hora de início). Prazo estourado antes de começar o pytest → 124. Não há fallback para o 64:
+  resultado descartado, nova tentativa; nunca verde. Erro inesperado do próprio wrapper (ssh/rsync ausente, bug) também sai 98, nunca o exit 1 de um traceback. 16 ocupado (dono vivo da trava, ou dono que não se prova morto) → 95 (o nightly espera sem gastar tentativa); pid reaproveitado depois de um reboot do 16 NÃO é dono (o registro leva a hora de início; só um registro de antes do conserto, sem ela, ainda lê «vivo»). Prazo estourado antes de começar o pytest → 124. Não há fallback para o 64:
   a chave de voltar ao 64 é o arquivo `$CITY/.gc/testes-noturnos-local.on` (lida pelo testes-noturnos.sh, não por aqui).
 
 AMBIENTE (todos opcionais): T64M16_SSH (athos@athoss-mac-mini-16.local) · T64M16_SSH_BIN (ssh) · T64M16_RSYNC_BIN (rsync) · T64M16_WA_REPO (/Users/athos/gt/whatsapp_automation: o venv vem dele) · T64M16_STAGE (pasta relativa à HOME do 16, nunca a própria HOME;
@@ -59,7 +59,7 @@ def say(msg):
 
 
 def die(rc, msg):
-    drop_session()   # fecha a sessão do 16 (o EOF faz o shell de lá soltar a trava) ANTES da mensagem: ela é a ÚLTIMA linha da saída, o que o nightly mostra como motivo
+    drop_session()   # fecha a sessão do 16 antes de sair: o EOF faz o shell de lá soltar a trava (a mensagem abaixo segue sendo a ÚLTIMA linha da saída, o que o nightly mostra como motivo)
     say(msg)
     sys.exit(rc)
 
@@ -328,13 +328,12 @@ def main(argv):
         die(124, "o prazo do lote (%ds) acabou antes de o pytest começar (árvore e pacote levaram %ds)" % (total, total - left()))
     say("árvore e pacote no 16 em %ds; workers e teto saem da memória livre de lá, agora" % (time.monotonic() - t0))
 
-    # ---- (3) o `go`: a MESMA sessão (dona da trava) roda o lote; a trava solta quando o runner acaba (ou quando o 16 reinicia)
+    # ---- (3) o `go`: a MESMA sessão (dona da trava) roda o lote; a trava solta quando o runner acaba (se o 16 reinicia, o registro fica órfão e a próxima chamada o retoma)
     need_session("antes do go")
     n, lim = int(left()), int(left() + 180)   # lim: o prazo restante + 180 s de folga para o runner no 16 se encerrar sozinho; o aviso abaixo cita esta mesma conta, não uma recalculada depois
     try:
         SESS.stdin.write(b"go %d\n" % n)
-        SESS.stdin.flush()
-        SESS.stdin.close()
+        SESS.stdin.close()   # o close esvazia o buffer: é ele que manda o go
     except OSError as e:
         die(98, "não consegui mandar o go à sessão do 16 (%s): o lote não rodou" % type(e).__name__)
     _, how = pump(SESS, time.monotonic() + lim, echo=True)

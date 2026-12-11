@@ -8,7 +8,7 @@
 # CASOS: (C) contrato: uso errado (argumentos, HETZNER_ISOLATE, prazo, --dir, STAGE/WA_REPO fora do formato) = 97 sem tocar o ssh · (P) preflight: ssh caído, resposta ilegível, df ilegível, disco baixo, venv ausente = 98 com a razão na ÚLTIMA
 #   linha; trava viva = 95 · (R) rsync da árvore/pacote que falha = 98; árvore espelhada EXATA (o que sobrou lá é apagado), pacote com o layout do runner · (L) o lote: o exit do runner passa (0/1/97/124/137), a saída dele passa, argumentos com
 #   espaço/aspas/$() chegam intactos (e 600 arquivos), T64_* do 16 + prazo restante + PATH do homebrew chegam ao runner, a trava solta ao fim e a de um pid morto é retomada · (F) ssh que cai no meio do lote = 98, prazo menor que o
-#   necessário = 124, SIGTERM = 143 sem deixar filho · (T) a trava: dono que não apaga trava alheia, `ps` mudo e «não sei», mkdir que perde a corrida, go hostil, read -t, sessão morta no meio do rsync · (N) o testes-noturnos.sh escolhe o 16 por padrão e o 64 com a chave testes-noturnos-local.on (arquivo ou elo solto), e o nó sai no HZN_NODE_HOST.
+#   necessário = 124, SIGTERM = 143 sem deixar filho · (T) a trava: dono que não apaga trava alheia, `ps` mudo e «não sei», início em UTC com outro TZ, mkdir que perde a corrida, go hostil, read -t, sessão morta no meio do rsync · (N) o testes-noturnos.sh escolhe o 16 por padrão e o 64 com a chave testes-noturnos-local.on (arquivo ou elo solto), e o nó sai no HZN_NODE_HOST.
 # VARIÁVEIS: T64_UNDER_M16 / T64_UNDER_DRV apontam para a cópia a testar (bateria de mutantes); T64_FAILFAST=1 para no primeiro FAIL.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -130,6 +130,8 @@ mklk "$SL2 Mon Jan 1 00:00:00 2001"; run PATH="$B/psx:$PATH"; ck "ps sem respost
 mklk "999999 Mon Jan 1 00:00:00 2001"; run PATH="$B/psx:$PATH"; ck "dono MORTO (kill -0: No such process) é órfão mesmo com o ps mudo: o lote roda" eval '[ "$RC" = 0 ]'; dolk
 mklk "1 Mon Jan 1 00:00:00 2001"; run PATH="$B/psx:$PATH"; ck "pid de OUTRO usuário (kill -0: Operation not permitted) é vivo: 95" rcis 95 "16 ocupado"; dolk
 mklk "99999999999999999999 Mon Jan 1 00:00:00 2001"; run PATH="$B/psx:$PATH"; ck "pid que o kill não entende é «não sei» = ocupada (95), nunca órfã" rcis 95 "16 ocupado"; dolk
+# a hora de início é gravada e lida em UTC: o 16 roda com o TZ do Athos, e um `ps` que lesse a hora local veria «início diferente» num dono VIVO e o julgaria órfão
+mklk "$SL2 $(LC_ALL=C TZ=UTC ps -o lstart= -p "$SL2" | sed 's/  */ /g;s/^ //;s/ $//')"; run TZ=JST-9; ck "início gravado em UTC e o 16 com outro TZ: o dono VIVO segue dono (95)" rcis 95 "16 ocupado"; dolk
 run PATH="$B/psall:$PATH"; ck "ps que nem responde para o próprio shell → 98, sem pegar a trava às cegas" eval '[ "$RC" = 98 ] && last "$T/out" | grep -q "preflight ilegível (ps)" && [ ! -e "$STAGE/run.lock" ]'
 { kill "$SL2"; wait "$SL2"; } 2>/dev/null; rm -f "$T/ps.fail"
 # mkdir de mentira: cria a pasta e (A) já deixa um registro alheio dentro (outro dono ganhou a corrida) ou (B) a deixa sem escrita
@@ -148,6 +150,8 @@ PYEOF
 ck "GO_WAIT cobre o rsync da árvore + o do pacote + 60 s de folga" "$P3" -I "$T/render.py" "$M16" inv
 "$P3" -I "$T/render.py" "$M16" "$WA" 30 > "$T/sess.sh"; ( cd "$T" && printf 'go 5 touch -- %s/PWNED2\n' "$T" | HOME="$H16" bash "$T/sess.sh" > "$T/sess.out" 2>&1 ); SRC=$?
 ck "go com lixo depois do número → 98, nada roda (nem o touch que iria para o env) e a trava é solta" eval '[ "$SRC" = 98 ] && [ ! -e "$T/PWNED2" ] && [ ! -e "$STAGE/run.lock" ]'
+rm -f "$T/py.seen"; ( cd "$T" && printf '\n' | HOME="$H16" bash "$T/sess.sh" > "$T/sess.out" 2>&1 ); SRC=$?
+ck "go vazio (linha em branco) → 98, o runner não roda e a trava é solta" eval '[ "$SRC" = 98 ] && [ ! -e "$T/py.seen" ] && [ ! -e "$STAGE/run.lock" ]'
 "$P3" -I "$T/render.py" "$M16" "$WA" 1 > "$T/sess1.sh"; mkfifo "$T/ff"; exec 8<>"$T/ff"
 HOME="$H16" bash "$T/sess1.sh" < "$T/ff" > "$T/sess.out" 2>&1 & SP=$!
 for i in $(seq 1 60); do kill -0 "$SP" 2>/dev/null || break; sleep 0.1; done
