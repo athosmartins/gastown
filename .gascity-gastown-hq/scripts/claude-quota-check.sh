@@ -153,7 +153,10 @@
 #                                 COUNTS the files it cut (larger than N bytes: a file of exactly
 #                                 N is read whole) and says so in --json (scan.files / .tail_bytes
 #                                 / .cut_files; cut_files is null, never 0, when the count could
-#                                 not be made) and in the human report. It does NOT warn on
+#                                 not be made; files and cut_files are BOTH null when the listing
+#                                 of the transcripts itself failed, even if part of it came back:
+#                                 ga-3e3riqc, a listing that failed is not an empty horizon) and
+#                                 in the human report. It does NOT warn on
 #                                 stderr for them: at the default cap nearly every transcript of
 #                                 the horizon is cut (10/12: 6.6 MB read over 51 files; 11/12 on
 #                                 the Hetzner node: 8 of 8 files of the last hour), so a routine
@@ -404,24 +407,30 @@ WEEKLY_RESET_EPOCH=0
 WEEKLY_LAST_EVENT_EPOCH=0   # ga-z0n9f: most-recent weekly exhaustion event time
 WEEKLY_STALE=0              # ga-sdkqs: 1 = freshness guard cleared the weekly latch
 SCAN_TAIL_BYTES=0           # ga-bumj85c: tail cap in force for the exhaustion scan (0 = whole files); set by scan_exhaustion
-SCAN_FILES=0                # ga-bumj85c: transcripts the scan listed (counted only where it is printed: --json, human)
-SCAN_CUT_FILES=0            # ga-bumj85c: of those, the ones larger than the cap; "" = the count could not be made
+SCAN_FILES=0                # ga-bumj85c: transcripts the scan listed (counted only where it is printed: --json, human); "" = the listing failed
+SCAN_CUT_FILES=0            # ga-bumj85c: of those, the ones larger than the cap; "" = the count could not be made, or the listing failed
 
 scan_exhaustion() {
   local scope text reset ev_iso ev_epoch reset_epoch files find_rc
   set_scan_tail_bytes
-  # vazio → nenhum transcrito no horizonte: nada a varrer, sem evento (return 0);
-  # falhou (pasta de transcritos ausente/ilegível, find com erro) → o veredito segue
-  # "sem evento" (fail-open histórico, o stderr do find é descartado), mas agora avisa
-  # no stderr; stdout e exit code não mudam.
+  # vazio → nenhum transcrito no horizonte: nada a varrer, sem evento (return 0), e a contagem do relatório fica 0;
+  # falhou (pasta de transcritos ausente/ilegível, find com erro, mesmo que parte da lista tenha voltado) → o veredito
+  # cobre só o que deu para listar (fail-open histórico: com a lista vazia, "sem evento"; o stderr do find é descartado) e
+  # agora avisa no stderr; o veredito e o exit code não mudam, mas a contagem do relatório vira DESCONHECIDA ("" = null no
+  # JSON, ga-3e3riqc): lista que falhou não é horizonte vazio, e uma lista parcial não diz quantos transcritos há nem
+  # quantos o corte do tail deixou sem ler.
   files=$(exhaust_files)
   find_rc=$?
-  [ "$find_rc" -eq 0 ] || echo "claude-quota-check: WARN: listing transcripts under $PROJ failed (find rc=$find_rc); the verdict covers only what could be listed (fail-open)" >&2
+  if [ "$find_rc" -ne 0 ]; then
+    echo "claude-quota-check: WARN: listing transcripts under $PROJ failed (find rc=$find_rc); the verdict covers only what could be listed (fail-open)" >&2
+    SCAN_FILES=""; SCAN_CUT_FILES=""
+  fi
   # guard: empty list would make `xargs` read stdin and hang interactively
   [ -n "$files" ] || return 0
   # ga-bumj85c: how much the tail cap leaves unread. Only where it is printed (--json, human): the dispatchers'
-  # 15 s --quiet probe does not pay for it. falhou → "" (o JSON diz null, nunca 0) + WARN; o veredito não muda.
-  if [ "$WANT_COVERAGE" = "1" ]; then
+  # 15 s --quiet probe does not pay for it, and a listing that failed has nothing to count (the counts stay "").
+  # falhou → "" (o JSON diz null, nunca 0) + WARN; o veredito não muda.
+  if [ "$WANT_COVERAGE" = "1" ] && [ "$find_rc" -eq 0 ]; then
     SCAN_FILES=$(count_lines "$files")
     if [ "$SCAN_TAIL_BYTES" -gt 0 ]; then
       SCAN_CUT_FILES=$(count_cut_files "$files" "$SCAN_TAIL_BYTES") || {
@@ -575,25 +584,61 @@ resolve_verdict() {
 # ----- Signal B: real token usage over the rolling 5h window -----
 TOK_INPUT=0; TOK_OUTPUT=0; TOK_CACHE_CREATE=0; TOK_CACHE_READ=0; TOK_MSGS=0; TOK_BILLABLE=0
 scan_window() {
-  local cutoff_iso json wfiles
+  local cutoff_iso json wfiles wfind_rc dropped
   cutoff_iso=$(date -u -r "$((NOW - WINDOW_SEC))" +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null)
+  # vazio → nenhum transcrito na janela: tokens 0, sem aviso; falhou (find com erro: pasta ausente/ilegível, ou só parte da
+  # lista voltou) → a janela soma o que deu para listar (zeros se nada) e agora AVISA no stderr (ga-3e3riqc): lista que
+  # falhou não é janela vazia. Só no stderr: window_5h.* seguem números (o sinal B é informativo, não é o veredito, e o
+  # JSON não muda de forma).
   wfiles=$(window_files)
+  wfind_rc=$?
+  [ "$wfind_rc" -eq 0 ] || echo "claude-quota-check: WARN: listing transcripts for the token window under $PROJ failed (find rc=$wfind_rc); window_5h covers only what could be listed" >&2
   [ -n "$wfiles" ] || { TOK_INPUT=0; TOK_OUTPUT=0; TOK_CACHE_CREATE=0; TOK_CACHE_READ=0; TOK_MSGS=0; TOK_BILLABLE=0; return 0; }
   # -a (ga-bumj85c): with a NUL byte in a transcript grep skips that file's usage lines (GNU grep 3.11, measured:
-  # window_5h.messages 1 of 2) or prints "Binary file X matches" instead (BSD; not measured here), which `jq -s`
-  # cannot parse. Either way the token window would undercount or zero without a word.
+  # window_5h.messages 1 of 2) or prints "Binary file X matches" instead (BSD; not measured here), which jq cannot parse.
+  # ga-3e3riqc: jq reads the lines ONE BY ONE (-n -R + inputs), not as a slurp. A slurp is all-or-nothing: ONE line it
+  # cannot take (a half-written last line of a live transcript, a NUL byte, or valid JSON of the wrong shape: the 8 shapes
+  # of claude-quota-check.raro-bumj85c.selftest.sh, measured with jq 1.7) made the whole parse fail, `2>/dev/null`
+  # swallowed it and the window fell back to zeros. Now a line costs only itself. Counted in "dropped" (and named by the
+  # WARN below): a line that is not JSON, or a .message.usage that is not an object, or a token that is not a number.
+  # Skipped without a word, because it is no usage record and so no defect: a line that is not an object, whose .message
+  # is not an object, or that has no .message.usage (the first two used to crash the slurp too).
+  # vazio → nenhuma linha de uso: o jq devolve tudo 0 e dropped 0 (é janela vazia de verdade, sem aviso); falhou (jq com
+  # erro, sem saída) → $json vazio, tratado logo abaixo
   json=$(printf '%s\n' "$wfiles" | tr '\n' '\0' \
     | xargs -0 grep -a -h '"usage"' 2>/dev/null \
-    | jq -s --arg cutoff "$cutoff_iso" '
-        [ .[]
-          | select((.message.usage != null) and ((.timestamp // "") >= $cutoff))
-          | .message.usage ]
-        | { input:          (map(.input_tokens // 0)                | add // 0),
-            output:         (map(.output_tokens // 0)               | add // 0),
-            cache_creation: (map(.cache_creation_input_tokens // 0) | add // 0),
-            cache_read:     (map(.cache_read_input_tokens // 0)     | add // 0),
-            messages:       length }' 2>/dev/null)
-  [ -n "$json" ] || json='{"input":0,"output":0,"cache_creation":0,"cache_read":0,"messages":0}'
+    | jq -n -R --arg cutoff "$cutoff_iso" '
+        def num: if type == "number" then . else error("not a number") end;
+        [ inputs
+          | try (fromjson
+                 | objects
+                 | select((.timestamp // "") >= $cutoff)
+                 | .message | objects
+                 | .usage | select(. != null)
+                 | if type == "object"
+                   then [ (.input_tokens // 0 | num), (.output_tokens // 0 | num),
+                          (.cache_creation_input_tokens // 0 | num), (.cache_read_input_tokens // 0 | num) ]
+                   else error("usage is not an object") end)
+            catch "bad" ]
+        | (map(select(. == "bad")) | length) as $bad
+        | map(select(type == "array")) as $u
+        | { input:          ($u | map(.[0]) | add // 0),
+            output:         ($u | map(.[1]) | add // 0),
+            cache_creation: ($u | map(.[2]) | add // 0),
+            cache_read:     ($u | map(.[3]) | add // 0),
+            messages:       ($u | length),
+            dropped:        $bad }' 2>/dev/null)
+  # falhou (jq não totalizou) → zeros que NÃO são uma medição: o fallback é o de sempre, mas agora diz (ga-3e3riqc)
+  if [ -z "$json" ]; then
+    echo "claude-quota-check: WARN: could not total the token window (jq failed); window_5h.* are zeros, not a measurement" >&2
+    json='{"input":0,"output":0,"cache_creation":0,"cache_read":0,"messages":0}'
+  fi
+  # vazio/ausente → sem aviso: o literal do fallback não traz dropped (lê null, que não é > 0, e o aviso do fallback já foi
+  # dado); fora dele $json é o que o nosso próprio jq acabou de imprimir, com dropped sempre inteiro. Só dropped > 0 avisa.
+  dropped=$(printf '%s' "$json" | jq -r '.dropped')
+  if [ "$dropped" -gt 0 ] 2>/dev/null; then
+    echo "claude-quota-check: WARN: ${dropped} line(s) that mention \"usage\" could not be read and were left out of the token window; window_5h undercounts by at most that many messages" >&2
+  fi
   TOK_INPUT=$(printf '%s' "$json" | jq -r '.input')
   TOK_OUTPUT=$(printf '%s' "$json" | jq -r '.output')
   TOK_CACHE_CREATE=$(printf '%s' "$json" | jq -r '.cache_creation')
@@ -691,7 +736,7 @@ emit_json() {
     --argjson weekly_advisory "$([ "$WEEKLY_ADVISORY" = 1 ] && echo true || echo false)" \
     --argjson weekly_stale "$([ "$WEEKLY_STALE" = 1 ] && echo true || echo false)" \
     --argjson weekly_freshness_threshold_secs "$WEEKLY_FRESHNESS_MAX_SECS" \
-    --argjson scan_files "$SCAN_FILES" --argjson scan_tail_bytes "$SCAN_TAIL_BYTES" \
+    --argjson scan_files "${SCAN_FILES:-null}" --argjson scan_tail_bytes "$SCAN_TAIL_BYTES" \
     --argjson scan_cut_files "${SCAN_CUT_FILES:-null}" \
     --argjson input "$TOK_INPUT" --argjson output "$TOK_OUTPUT" \
     --argjson cache_creation "$TOK_CACHE_CREATE" --argjson cache_read "$TOK_CACHE_READ" \
@@ -764,7 +809,12 @@ case "$MODE" in
       echo " 🟢 NOT limited — no active exhaustion event in transcripts."
       echo "    → If something is stalled, it is NOT quota. Investigate infra."
     fi
-    echo "    Exhaustion scan: ${SCAN_FILES} transcript(s); $(scan_coverage_text)"
+    # SCAN_FILES is empty only when the listing failed (scan_exhaustion): say so, never "0 transcript(s)"
+    if [ -z "$SCAN_FILES" ]; then
+      echo "    Exhaustion scan: the transcripts could not be counted (the listing failed; the verdict covers only what could be listed)"
+    else
+      echo "    Exhaustion scan: ${SCAN_FILES} transcript(s); $(scan_coverage_text)"
+    fi
     echo
     echo " Rolling 5h token usage (real, measured):"
     echo "    output:          ${TOK_OUTPUT}"
