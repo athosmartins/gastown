@@ -37,6 +37,7 @@ CHECA_BYTES, TETO_BYTES = 256 * 1024, 1024 * 1024  # a rotação só relê o arq
 DEST_OK = re.compile(r"[A-Za-z0-9._@:-]+")  # destino ssh: nada que comece com «-» (viraria opção do ssh) nem com espaço
 NUM = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 INTEIRO = re.compile(r"[0-9]+")
+JSON_RUIM = (ValueError, RecursionError)  # `json.load(s)` num texto fundo demais levanta RecursionError, que NÃO é ValueError: quem lê JSON de fora (a config editada à mão, uma linha do jsonl) pega os dois, senão o job cai com exit 3 por um texto torto (wa-0wdqt8; o mesmo nome e a mesma tupla do production-funnel.py)
 
 # sh puro (dash/macOS): só imprime chave=valor. O `iostat` do macOS imprime dois cabeçalhos e duas linhas (desde o boot e o delta de 1 s): fica a última.
 SCRIPT_SH = r"""u=$(uname -s)
@@ -150,13 +151,13 @@ def ciclo(city, agora, rodar):
     """Uma rodada: mede o local e cada host da config, em paralelo -> o registro {"v","ts","hosts"[,"nota"]}."""
     cfg = os.environ.get("GC_SSH_CONFIG") or os.path.join(city, ".gc", "session-ssh.json")
     nota = None
-    # vazio → config sem a chave `hosts` = {} (só o mini local, sem nota); falhou/ilegível (não abre, não é JSON, `hosts` não é objeto) → só o local e a `nota` com o motivo: o resto fica SEM registro, nunca com 0
+    # vazio → config sem a chave `hosts` = {} (só o mini local, sem nota); falhou/ilegível (não abre, não é JSON, aninhado fundo demais, `hosts` não é objeto) → só o local e a `nota` com o motivo: o resto fica SEM registro, nunca com 0
     try:
         with open(cfg, encoding="utf-8") as fh:
             hosts = json.load(fh).get("hosts", {})
         if not isinstance(hosts, dict):
             raise ValueError("hosts não é um objeto")
-    except (OSError, ValueError, AttributeError):
+    except (OSError, *JSON_RUIM, AttributeError):
         hosts, nota = {}, "config dos hosts ilegível: %s" % cfg
     alvos, res = [(LOCAL, ["sh", "-s"])], {}
     for h, c in sorted(hosts.items()):
@@ -192,8 +193,8 @@ def girar(path, agora, forcar=False, teto=None):
                 ln = ln.strip()
                 try:
                     d = json.loads(ln)
-                except ValueError:
-                    continue  # linha corrompida: sai (é higiene do arquivo, não leitura de dado)
+                except JSON_RUIM:
+                    continue  # linha corrompida ou funda demais para o decodificador: sai (é higiene do arquivo, não leitura de dado)
                 ts = d.get("ts") if isinstance(d, dict) else None
                 if isinstance(ts, (int, float)) and ts >= corte:  # um bool vale 1 e nunca passa do corte
                     mantidas.append(ln)
