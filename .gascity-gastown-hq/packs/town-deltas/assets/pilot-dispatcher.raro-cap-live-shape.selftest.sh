@@ -186,6 +186,10 @@ for gl in gate:queued gate:reviewing gate:passed; do
   r=$(JS="$(story wa-r-new '')" run_rc '_pilot_raro_cap_full_for "$JS" wa-worker; echo "rc=$? n=$_PRARO_N"')
   [ "$r" = "rc=1 n=0" ] && ok "rig-native com $gl (o worker já entregou ao gate): não ocupa vaga, cabe" || bad "$gl contou como vaga: $r"
 done
+reset; b="$(story ga-r-dup ga-s-dup)"; put city inprog "$(jq -cn --argjson b "$b" '[$b | .status = "in_progress"]')"; put city inflight "$(jq -cn --argjson b "$b" '[$b]')"
+put city all "$(printf '%s\n' "$b" "$(sling ga-s-dup ga-r-dup in_progress gastown.dog-2 gastown.dog)" | jq -cs '.')"
+r=$(JS="$NEW" RC_DOG_MAX=8 run_rc "$DOG")
+[ "$r" = "rc=1 n=1 teto=2 kind=" ] && ok "a mesma raro nas duas listas (in_progress e story:in-flight) conta UMA vez: 8 vagas → teto 2, 1 em curso, cabe" || bad "raro duplicada nas duas listas: $r"
 reset; hq_put "$(story ga-feat ga-s-feat | jq -c '.labels |= map(select(startswith("raro-de:") | not))')" "$(sling ga-s-feat ga-feat in_progress gastown.dog-2 gastown.dog)"
 r=$(JS="$NEW" RC_DOG_MAX=4 run_rc "$DOG")
 [ "$r" = "rc=1 n=0 teto=1 kind=" ] && ok "feature com sling viva no dog não é raro: não conta" || bad "feature contada como raro: $r"
@@ -203,15 +207,18 @@ emit() { # emit '<resultado>' — roda o evento pilot_sweep com uma bead que ter
 [ "$(emit raro_cap_queued)" = "1 0" ] && ok "pilot_sweep: raro_cap_queued (teto cheio) = queued_pool_cap" || bad "pilot_sweep raro_cap_queued: $(emit raro_cap_queued)"
 [ "$(emit raro_cap_unread)" = "0 1" ] && ok "pilot_sweep: raro_cap_unread (não li) = failed_other, fora de queued_pool_cap" || bad "pilot_sweep raro_cap_unread: $(emit raro_cap_unread)"
 DO="$(fn_src dispatch_one)"; DL="$(fn_src dispatch_lane)"
-has() { grep -qF -- "$1" <<<"$2"; }   # here-string, não pipe: com pipefail, `printf | grep -q` numa função de 300 KB morre de SIGPIPE e dá falso negativo
-has '_pilot_release_count_unreadable "$STORY_ID" "$STORY_BEAD_CITY" "$BUILDER_TARGET"' "$DO" && has 'DISPATCH_RESULT="raro_cap_unread"' "$DO" \
-  && ok "dispatch_one: raro cujo teto não se leu solta a claim como a contagem de sessões ilegível (não como fila de capacidade)" || bad "dispatch_one sem o ramo raro_cap_unread"
+ln_of() { awk -v pat="$1" 'index($0, pat) { print NR; exit }' <<<"$2"; }   # here-string, não pipe: com pipefail, `printf | grep -q` numa função de 300 KB morre de SIGPIPE e dá falso negativo
+RB="$(awk '/_pilot_raro_cap_full_for "\$STORY" "\$_raro_pool"/ { f = 1 } f { print } f && /^    fi$/ { exit }' <<<"$DO")"
+k=$(ln_of '"${_PRARO_KIND:-}" = "unread"' "$RB"); rc=$(ln_of '_pilot_release_count_unreadable "$STORY_ID" "$STORY_BEAD_CITY" "$BUILDER_TARGET"' "$RB"); ur=$(ln_of 'DISPATCH_RESULT="raro_cap_unread"' "$RB")
+dq=$(ln_of '_pilot_capacity_queued "$STORY_ID"' "$RB"); qq=$(ln_of 'DISPATCH_RESULT="raro_cap_queued"' "$RB"); rq=$(ln_of '_pilot_release_pool_cap_queued "$STORY_ID" "$STORY_BEAD_CITY" "$BUILDER_TARGET"' "$RB")
+{ [ -n "$k" ] && [ -n "$rc" ] && [ -n "$ur" ] && [ -n "$dq" ] && [ -n "$qq" ] && [ -n "$rq" ] && [ "$k" -lt "$rc" ] && [ "$rc" -lt "$ur" ] && [ "$ur" -lt "$dq" ] && [ "$dq" -lt "$qq" ] && [ "$qq" -lt "$rq" ]; } \
+  && ok "dispatch_one: teto que não se leu (condição na linha $k) solta a claim como a contagem de sessões ilegível (linha $rc) e diz raro_cap_unread (linha $ur); só depois vêm a fila do DRY_RUN do teto cheio (_pilot_capacity_queued, linha $dq; resultado, linha $qq) e a soltura de fila (linha $rq)" \
+  || bad "dispatch_one: ramo raro_cap_unread fora de ordem ou ausente (condição=$k release=$rc resultado=$ur dry-fila=$dq dry-resultado=$qq solta-fila=$rq)"
 LB="$(printf '%s\n' "$DL" | awk '/_pilot_raro_cap_full_for "\$pick"/ { f = 1 } f { print } f && /^    fi$/ { exit }')"
-ln_of() { awk -v pat="$1" 'index($0, pat) { print NR; exit }' <<<"$2"; }
-u=$(ln_of '"raro_cap_unread"' "$LB"); nq=$(ln_of 'NONQUEUE_FAILS=$((NONQUEUE_FAILS + 1))' "$LB"); q=$(ln_of '_pilot_note_pool_cap_queued "$pick_id"' "$LB")
-{ [ -n "$u" ] && [ -n "$nq" ] && [ -n "$q" ] && [ "$u" -lt "$q" ] && [ "$nq" -lt "$q" ]; } \
-  && ok "dispatch_lane: o pulo pré-claim de raro não lida (linha $u) conta em NONQUEUE_FAILS (linha $nq) ANTES de qualquer _pilot_note_pool_cap_queued (linha $q): o Step 5 vê a varredura que não despachou por falta de leitura" \
-  || bad "dispatch_lane: o ramo raro_cap_unread do pulo pré-claim não existe como deve (unread=$u NONQUEUE=$nq fila=$q)"
+k=$(ln_of '"${_PRARO_KIND:-}" = "unread"' "$LB"); u=$(ln_of '"raro_cap_unread"' "$LB"); nq=$(ln_of 'NONQUEUE_FAILS=$((NONQUEUE_FAILS + 1))' "$LB"); q=$(ln_of '_pilot_note_pool_cap_queued "$pick_id"' "$LB")
+{ [ -n "$k" ] && [ -n "$u" ] && [ -n "$nq" ] && [ -n "$q" ] && [ "$k" -lt "$u" ] && [ "$u" -lt "$q" ] && [ "$nq" -lt "$q" ]; } \
+  && ok "dispatch_lane: no pulo pré-claim, raro cujo teto não se leu (condição na linha $k) é anotada raro_cap_unread (linha $u) e conta em NONQUEUE_FAILS (linha $nq) ANTES de qualquer _pilot_note_pool_cap_queued (linha $q): o Step 5 vê a varredura que não despachou por falta de leitura" \
+  || bad "dispatch_lane: o ramo raro_cap_unread do pulo pré-claim não existe como deve (kind=$k unread=$u NONQUEUE=$nq fila=$q)"
 
 echo "── (F) rótulo ilegível não segura e não passa calado"
 reset
@@ -220,5 +227,54 @@ r=$(JS='{"id":"ga-x","labels":null}' run_rc '_pilot_raro_cap_full_for "$JS" wa-w
 
 echo
 echo "RESULT $FAIL/$((PASS+FAIL)) falhas"
+
+# ── CONTROLE NEGATIVO: cada guarda desligada numa cópia do dispatcher tem que reprovar este arquivo (rc 1 = uma asserção falhou; rc 2 = o mutante quebrou o bloco: não vale) ──────────────────
+# A tabela vive num python embutido (âncoras multilinha em aspas de bash são um convite ao erro): cada trecho tem de aparecer EXATAMENTE 1 vez, a cópia tem de passar `bash -n` (mutante que quebra a
+# sintaxe reprova por acidente) e roda com o MESMO bash deste teste. A linha impressa é o ✗ que o matou: dá para conferir que foi o cenário projetado e não outro.
+if [ -z "${RSHAPE_MUTANT:-}" ] && [ -z "${RSHAPE_NO_MUTANTS:-}" ] && [ "$FAIL" = 0 ]; then
+  cat > "$WORK/mutants.py" <<'PY'
+import os, subprocess, sys
+dispatcher, test, work, bash = sys.argv[1:5]
+M = [
+    ("sling-ignorada", '($sl[$c.sling] == null)', 'true'),
+    ("sling-que-falha-liberava", '|| { _PRARO_UNREAD="slings das raro em curso nao se leram"; return 1; }', '|| _sl="[]"'),
+    ("sling-fechada-contada", 'select(.status != "closed" and .status != "done")', 'select(true)'),
+    ("sling-sem-rota-liberava", 'if ($sr == "") and ($so == "") then "sem-rota"', 'if false then "sem-rota"'),
+    ("gate-queued-contado", '. == "gate:queued" or ', ''),
+    ("gate-reviewing-contado", ' or . == "gate:reviewing"', ''),
+    ("gate-passed-contado", ' or . == "gate:passed"', ''),
+    ("lista-de-rigs-sem-array", "jq -e '(.rigs | type) == \"array\"'", "jq -e 'true'"),
+    ("store-ausente-pulado", '[ -d "$_st" ] || { _PRARO_UNREAD="store $_st nao e diretorio"; return 1; }', '[ -d "$_st" ] || continue'),
+    ("pool-da-sling-ignorado", 'elif mine($sr; $so) then "yes"', 'elif true then "yes"'),
+    ("rota-da-propria-bead-perdida", 'if mine($c.routed; $c.assignee) then "yes"', 'if false then "yes"'),
+    ("sem-unique-por-id", '[ .[] | select(.v == "yes") | .id ] | unique | length', '[ .[] | select(.v == "yes") | .id ] | length'),
+    ("sling-sem-status-nao-e-ilegivel", '((.status | type) != "string")', 'false'),
+    ("kind-vagas-vira-full", 'if ! _teto=$(_pilot_raro_teto "$_max"); then\n    _PRARO_KIND="unread"', 'if ! _teto=$(_pilot_raro_teto "$_max"); then\n    _PRARO_KIND="full"'),
+    ("kind-contagem-vira-full", 'if ! _pilot_raro_in_flight_count "$_pool"; then\n    _PRARO_KIND="unread"', 'if ! _pilot_raro_in_flight_count "$_pool"; then\n    _PRARO_KIND="full"'),
+    ("lane-unread-vira-fila", 'if [ "${_PRARO_KIND:-}" = "unread" ]; then\n        _pilot_raro_hold_say "$pick_id"', 'if false; then\n        _pilot_raro_hold_say "$pick_id"'),
+    ("one-unread-vira-fila", 'if [ "${_PRARO_KIND:-}" = "unread" ]; then\n        if [ "$DRY_RUN" = "1" ]; then', 'if false; then\n        if [ "$DRY_RUN" = "1" ]; then'),
+    ("rotulo-ilegivel-calado", 'log "ga-dnap4dj.1: ${_bid:-?} tem rotulos', ': "ga-dnap4dj.1: ${_bid:-?} tem rotulos'),
+    ("dry-run-sem-fila", '_pilot_capacity_queued "$STORY_ID"\n        DISPATCH_RESULT="raro_cap_queued"', 'DISPATCH_RESULT="raro_cap_queued"'),
+    ("so-a-primeira-sling", '--id "$_sids" -n 0', '--id "${_sids%%,*}" -n 0'),
+]
+src = open(dispatcher, encoding='utf-8').read()
+for name, a, b in M:
+    if src.count(a) != 1:
+        print("FATAL|%s|trecho nao encontrado exatamente 1 vez (%d)" % (name, src.count(a)))
+        sys.exit(2)
+    copy = os.path.join(work, "mut-%s.sh" % name)
+    open(copy, 'w', encoding='utf-8').write(src.replace(a, b))
+    if subprocess.run([bash, "-n", copy], capture_output=True).returncode != 0:
+        print("FATAL|%s|o mutante nao parseia (reprovaria por acidente)" % name)
+        sys.exit(2)
+    r = subprocess.run([bash, test], capture_output=True, text=True, timeout=300, env=dict(os.environ, RSHAPE_MUTANT="1", PILOT_DISPATCHER_PATH=copy))
+    killer = next((l.strip() for l in r.stdout.splitlines() if "✗" in l), "")
+    print("%s|%s|%s" % ("OK" if r.returncode == 1 and killer else "BAD", name, killer[:150] if killer else "rc=%d sem nenhum ✗ (0 = o teste passou com a guarda desligada)" % r.returncode))
+PY
+  echo "── controle negativo: cada guarda desligada tem que reprovar"
+  while IFS='|' read -r verdict name why; do
+    if [ "$verdict" = OK ]; then ok "mutante '$name' reprovado por: $why"; else bad "mutante '$name': $verdict $why"; fi
+  done < <(python3 -I "$WORK/mutants.py" "$DISPATCHER" "$0" "$WORK" "$BASH")
+fi
 [ "$FAIL" = 0 ] || { echo "FALHOU"; exit 1; }
 echo "OK"
