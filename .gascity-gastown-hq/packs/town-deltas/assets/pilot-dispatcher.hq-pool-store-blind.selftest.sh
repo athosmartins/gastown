@@ -110,7 +110,7 @@ build_preludes() { # re-extract from $DISP (the mutation controls point $DISP at
 _PSV_WARNED=\"\"; _PSV_VERDICT=\"\"; _PSV_POOL_RIG=\"\""
   LOOP_PRELUDE=". \"$SELF_DIR/scripts/work-order.sh\"
 $COMMON_PRELUDE
-$(need _topup_rig_serves_pool _topup_rig_pending _topup_exclude_braked _topup_validate_input _topup_pick_first \
+$(need _topup_rig_serves_pool _topup_rig_pending _topup_exclude_braked _topup_exclude_raro_capped _topup_validate_input _topup_pick_first \
        _topup_pending_store _topup_note_spawn _topup_worker_probe_migrated _pilot_pool_topup)"
   HEAL_PRELUDE="$COMMON_PRELUDE
 $(need _pilot_heal_hq_blind_routes)"

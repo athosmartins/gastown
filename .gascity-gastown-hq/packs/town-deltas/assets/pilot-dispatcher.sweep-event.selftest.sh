@@ -201,6 +201,16 @@ expect '.refused_by_guard | has("kimi_lane_failed")' 'false' "A2d: …and it is 
 expect '.unclassified' '1'         "A2d: a Kimi-pass exit with no name is unclassified (never dropped, never a success)"
 expect '.dispatched' '1'           "A2d: the Kimi pass's dispatch (rc 0) is dispatched"
 expect '.results.kimi_lane_wait' '1' "A2d: kimi_lane_wait shows up BY NAME in results"
+
+# A2e — ga-dnap4dj.1: a raro-de:* fix held by the 1-in-4 raro cap is a CAPACITY queue of its pool (the bead stays story:approved and is re-judged every sweep): queued_pool_cap, BY NAME in results,
+# never failed_other (a Pilot-fault tile that would light for every raro bead waiting its turn) and never refused_by_guard (nothing refused it: there is just no raro slot yet).
+run_sweep 'r1 1 raro_cap_queued
+r2 1 raro_cap_queued
+r3 0 rig_native_ok' >/dev/null 2>&1
+expect '.queued_pool_cap' '2'      "A2e: the raro cap (ga-dnap4dj.1) → queued_pool_cap, counted per bead"
+expect '.results.raro_cap_queued' '2' "A2e: raro_cap_queued shows up BY NAME in results, so it can be told apart from the plain pool cap inside the one bucket"
+expect '.failed_other' '0'         "A2e: …and it is NOT a failure"
+expect '.refused_by_guard | has("raro_cap_queued")' 'false' "A2e: …and it is NOT a guard refusal"
 expect '.candidates == (.dispatched + .queued_pool_cap + .queued_global_cap + .spawn_failed + .yielded_priority + ([.refused_by_guard[]] | add // 0) + .failed_other + .unclassified)' 'true' \
        "A2d: accounting closes with the Kimi pass's outcomes"
 
@@ -356,7 +366,7 @@ fi
 # B4 — drift guard. A new DISPATCH_RESULT literal that is not classified would silently land in
 # failed_other: a BENIGN new state (e.g. another kind of queue) would then read as a Pilot failure on
 # the painel. Adding a result now means classifying it in _pilot_sweep_emit AND listing it here.
-KNOWN_RESULTS=" sling_ok rig_native_ok dry_run rig_native_pool_session_cap_queued rig_native_global_session_cap_queued local_builder_cap_queued rig_native_spawn_failed pool_ownership_refuse rig_native_dog_store_blind rig_native_dog_store_migrated rig_native_pool_store_blind rig_native_pool_store_migrated rig_native_pool_target_only rig_dedup_skip rig_assign_failed sling_no_bead_id sling_phantom_bead inflight_unconfirmed rig_native_pool_count_unreadable rig_native_spawn_deferred_slow remerge_branch_lookup_unknown wa_node_unknown ps_node_unknown hq_pool_store_blind pool_store_unknown priority_yield node_ok node_rollback_unconfirmed disk_floor_node_only wa_node_pass_released kimi_lane_released kimi_lane_wait kimi_lane_failed "
+KNOWN_RESULTS=" sling_ok rig_native_ok dry_run raro_cap_queued rig_native_pool_session_cap_queued rig_native_global_session_cap_queued local_builder_cap_queued rig_native_spawn_failed pool_ownership_refuse rig_native_dog_store_blind rig_native_dog_store_migrated rig_native_pool_store_blind rig_native_pool_store_migrated rig_native_pool_target_only rig_dedup_skip rig_assign_failed sling_no_bead_id sling_phantom_bead inflight_unconfirmed rig_native_pool_count_unreadable rig_native_spawn_deferred_slow remerge_branch_lookup_unknown wa_node_unknown ps_node_unknown hq_pool_store_blind pool_store_unknown priority_yield node_ok node_rollback_unconfirmed disk_floor_node_only wa_node_pass_released kimi_lane_released kimi_lane_wait kimi_lane_failed "
 # (rig_native_pool_count_unreadable, ga-oa004t: the session count could not be READ, so the spawn was not
 #  attempted — a FAULT, deliberately left in failed_other and NOT in a *_queued bucket: a dead `session list`
 #  is not a busy pool, and filing it as saturation would hide it from the Step 5 stall gate.)
@@ -382,7 +392,7 @@ done
                              || bad "B4: DISPATCH_RESULT name(s) not classified:$unclassified_names — classify in _pilot_sweep_emit, then add to KNOWN_RESULTS here"
 # … and the names the emitter classifies explicitly must still be REAL names (a rename in dispatch_one
 # would otherwise leave the emitter matching nothing and everything falling into failed_other).
-for _nm in rig_native_pool_session_cap_queued rig_native_global_session_cap_queued local_builder_cap_queued rig_native_spawn_failed \
+for _nm in rig_native_pool_session_cap_queued raro_cap_queued rig_native_global_session_cap_queued local_builder_cap_queued rig_native_spawn_failed \
            pool_ownership_refuse rig_native_dog_store_blind rig_native_dog_store_migrated rig_native_pool_target_only rig_dedup_skip \
            rig_native_spawn_deferred_slow disk_floor_node_only wa_node_pass_released kimi_lane_released kimi_lane_wait; do
   if grep -q "DISPATCH_RESULT=\"$_nm\"" "$DISPATCHER" && grep -q "$_nm" <<< "$EMIT_FN"; then
