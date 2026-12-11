@@ -11750,17 +11750,23 @@ _pilot_pool_cap_full_for() {
 # A REGRA. Uma bead com rótulo raro-de:* NÃO abre sessão de um pool (wa-worker, ps-worker, gastown.dog) quando já há raro em curso nesse pool em número >= teto, onde
 # teto = max(1, vagas/4) (PILOT_RARO_CAP_DIV, padrão 4; o piso 1 evita que um pool de 2 vagas — ps-worker — nunca rode um raro). "Vagas" = as REAIS do pool, lidas na hora:
 # PILOT_WA_WORKER_MAX / PILOT_PS_WORKER_MAX (já limitadas ao teto do motor e à rampa dinâmica) e, para o dog, PILOT_DOG_POOL_MAX ou o teto efetivo do motor
-# (pool_ceiling_engine_cap) — nunca um 4 escrito aqui. "Em curso" = bead raro com status in_progress OU rótulo story:in-flight, do pool (rota gc.routed_to ou dono
-# <pool>-N; sessão -remote- é do nó, não conta), em TODO store (HQ + rigs).
+# (pool_ceiling_engine_cap) — nunca um 4 escrito aqui. "Em curso" = bead raro com status in_progress OU rótulo story:in-flight que o worker AINDA tem — fora do gate (gate:queued/
+# reviewing/passed = já entregue, não ocupa vaga; é a exclusão que o Pilot já faz nas sondas de pool) — e que é do pool por uma de duas formas: (a) a PRÓPRIA bead traz a rota
+# (gc.routed_to) ou o dono <pool>-N (rig-native; e a que o gate devolve e o worker pega); (b) a rota mora numa SLING (1º despacho HQ→dog por `gc sling`: a story não tem assignee nem
+# gc.routed_to, só pilot.sling_bead=<sling>): conta enquanto a sling está VIVA (não fechada: o /gate-done do dog a fecha) e roteada ou de dono do pool. Sessão -remote- é do nó, não conta.
+# Em TODO store (HQ + rigs). MEDIDO em 11/12 (revisor do gate, ga-i5qszi6): 4 raro do HQ com assignee e gc.routed_to nulos; contar só a forma (a) lia "0 em curso" no dog.
 #
-# TRÊS ESTADOS, nunca dois. Cabe (contagem < teto): segue. Cheio (contagem >= teto): SEGURA, zero escrita, a bead fica story:approved na fila (como _pilot_pool_cap_full_for).
-# NÃO SEI — vagas que não são número, contagem que não se leu (um store falhou, a lista de rigs não veio, bd devolveu lixo): SEGURA TAMBÉM. "Nunca libera tudo": ilegível não é
-# "0 em curso" nem "pool vazio" (Athos: ilegível = não despacha raro). A bead raro de pool que não leu o teto só espera na fila; não vira erro nem alarme de parada.
-# Bead que NÃO é raro (ou cujo rótulo não se lê como lista de strings — como o work-order.sh, sem rótulo legível não promove nem segura) nunca é tocada por nada daqui.
+# TRÊS ESTADOS, nunca dois. Cabe (contagem < teto): segue. Cheio (contagem >= teto): SEGURA, a bead fica story:approved na fila (como _pilot_pool_cap_full_for; zero escrita só no pulo pré-claim).
+# NÃO SEI — vagas que não são número, contagem que não se leu (um store falhou ou não é diretório, a lista de rigs não veio ou veio sem .rigs, a sling de uma raro em curso não se leu ou
+# está viva sem rota nem dono, bd devolveu lixo): SEGURA TAMBÉM. "Nunca libera tudo": ilegível não é "0 em curso" nem "pool vazio" (Athos: ilegível = não despacha raro). A bead raro de pool
+# que não leu o teto só espera na fila; não vira erro da bead. Mas NÃO é fila de capacidade: o resultado é raro_cap_unread (_PRARO_KIND=unread), que cai em failed_other e em NONQUEUE_FAILS como a
+# contagem de sessões ilegível (ga-oa004t: "a dead session list is not a busy pool"); só raro_cap_queued (_PRARO_KIND=full, teto cheio) conta em queued_pool_cap e em POOL_CAP_QUEUED.
+# Bead que NÃO é raro (ou cujo rótulo não se lê como lista de strings — como o work-order.sh, sem rótulo legível não promove nem segura; agora com uma linha no log) nunca é segurada por nada daqui.
 #
 # ONDE VALE (todo ponto em que o Pilot abre sessão de pool): (1) dispatch_lane, pulo PRÉ-claim de bead que já se sabe presa a um pool (rota ou rig→dog): zero escrita;
-# (2) dispatch_one, ANTES de carimbar gc.routed_to (primeira vista: o pool só se sabe aqui): solta a claim, NÃO carimba rota — um raro que o teto segura não pode ficar visível
-# à sonda própria dos workers, que o pega por fora do Pilot; (3) o top-up de pool, como filtro da lista de candidatas (_topup_exclude_raro_capped: o raro segurado SAI da
+# (2) dispatch_one, ANTES de carimbar gc.routed_to (primeira vista: o pool só se sabe aqui, depois da escolha do builder — o dono de um domínio pode levar a bead a uma crew): solta a claim, NÃO
+# carimba rota — um raro que o teto segura não pode ficar visível à sonda própria dos workers, que o pega por fora do Pilot. Custo dito: claim + soltura (~5 escritas) a cada varredura em que
+# a raro de primeira vista continuar segurada; derivar o pool ANTES da claim (rig → builder) ficou fora; (3) o top-up de pool, como filtro da lista de candidatas (_topup_exclude_raro_capped: o raro segurado SAI da
 # lista, não para o top-up — uma raro P2 presa não bloqueia a feature P3 atrás dela).
 # LIMITES DITOS (auditados em 11/12, ga-dnap4dj.1 item c — o Pilot NÃO é o único a rotear): (i) raro JÁ roteado (gc.routed_to=<pool>) antes desta regra continua visível às sondas dos
 # workers (wa/ps no prompt do agente, dog em scripts/pool-probe.sh) e elas o pegam sem passar por aqui; (ii) o GATE devolve ao pool, com gc.routed_to carimbado por ele
@@ -11781,6 +11787,8 @@ _PRARO_POOL=""   # saídas de _pilot_raro_cap_full_for (valem após rc 0): pool,
 _PRARO_MAX=""
 _PRARO_TETO=""
 _PRARO_WHY=""
+_PRARO_KIND=""    # saída de _pilot_raro_cap_full_for (vale após rc 0): full = teto cheio (fila de capacidade) | unread = não li vagas/contagem (leitura que falhou; não é fila)
+_PRARO_UNREAD=""  # saída de _pilot_raro_in_flight_count (vale após rc 1): por que a contagem não se leu, em uma frase
 
 # _pilot_raro_label_state <bead-json (objeto ou array de 1)> — imprime yes | no | unreadable. Sempre rc 0.
 # vazio (sem a chave labels: o bd a omite quando não há rótulo) → no; falhou/ilegível (labels que não é lista de strings, JSON que o jq não lê) → unreadable. Nunca "yes" por palpite.
@@ -11872,15 +11880,15 @@ _pilot_raro_pool_of_bead() {
   return 0
 }
 
-# _pilot_raro_in_flight_count <pool> — define _PRARO_N e devolve 0 só se a contagem for um inteiro LIDO; 1 = não consegui ler (nunca "0"). NUNCA via $(...) no chamador que quer o
-# cache na própria shell (a gravação do arquivo vale nos dois casos; só _PRARO_N se perde).
+# _pilot_raro_in_flight_count <pool> — define _PRARO_N e devolve 0 só se a contagem for um inteiro LIDO; 1 = não consegui ler (nunca "0"), e o porquê fica em _PRARO_UNREAD. NUNCA via $(...) no chamador
+# que quer o cache na própria shell (a gravação do arquivo vale nos dois casos; só _PRARO_N se perde). Quem conta e quem não conta: "Em curso" no cabeçalho do bloco.
 # Semente de teste: PILOT_TEST_RARO_IN_FLIGHT_COUNT (inteiro; nunca definida em produção).
 _pilot_raro_in_flight_count() {
-  local _pool="${1:-}" _dir _f _key _k="" _n="" _stores _st _ids="" _a _b _rows _total=0 _tmp
-  _PRARO_N=""
-  [ -n "$_pool" ] || return 1
+  local _pool="${1:-}" _dir _f _key _k="" _n="" _stores _st _cands="" _a _b _rows _total=0 _tmp _sl="[]" _flat _sids
+  _PRARO_N=""; _PRARO_UNREAD=""
+  [ -n "$_pool" ] || { _PRARO_UNREAD="pool vazio"; return 1; }
   if [ -n "${PILOT_TEST_RARO_IN_FLIGHT_COUNT:-}" ]; then
-    case "$PILOT_TEST_RARO_IN_FLIGHT_COUNT" in *[!0-9]*) return 1 ;; esac
+    case "$PILOT_TEST_RARO_IN_FLIGHT_COUNT" in *[!0-9]*) _PRARO_UNREAD="semente de teste que nao e numero"; return 1 ;; esac
     _PRARO_N="$PILOT_TEST_RARO_IN_FLIGHT_COUNT"
     return 0
   fi
@@ -11892,32 +11900,58 @@ _pilot_raro_in_flight_count() {
     read -r _k _n < "$_f" 2>/dev/null || true
     case "$_n" in ''|*[!0-9]*) ;; *) if [ "$_k" = "$_key" ]; then _PRARO_N="$_n"; return 0; fi ;; esac
   fi
-  # Os stores: o HQ e os rigs da varredura. A lista de rigs que NÃO veio (gc rig list falhou) deixa a contagem incompleta → "não sei", nunca "só o HQ".
-  [ -n "${_TOPUP_RIG_PATHS_JSON:-}" ] || return 1
+  # Os stores: o HQ e os rigs da varredura. Lista de rigs que NÃO veio (gc rig list falhou) ou que veio sem .rigs array (a resposta mudou: o jq que monta _TOPUP_RIG_PATHS engole o erro) deixa a
+  # contagem incompleta → "não sei", nunca "só o HQ". vazio ({"rigs":[]}: só o HQ, e é completo) → só o HQ.
+  printf '%s' "${_TOPUP_RIG_PATHS_JSON:-}" | jq -e '(.rigs | type) == "array"' >/dev/null 2>&1 || { _PRARO_UNREAD="lista de rigs ausente ou sem .rigs"; return 1; }
   _stores="$GC_CITY
 ${_TOPUP_RIG_PATHS:-}"
   while IFS= read -r _st; do
     [ -n "$_st" ] || continue
-    [ -d "$_st" ] || continue
+    # falhou/ilegível: store da lista que não é diretório (desmontado, removido) → a contagem dele não existe → "não sei", nunca "0 nesse store"
+    [ -d "$_st" ] || { _PRARO_UNREAD="store $_st nao e diretorio"; return 1; }
     # vazio (nenhuma raro em curso neste store) → []; falhou/ilegível (bd falhou, não é um array JSON) → o store inteiro é "não sei" → a contagem toda é "não sei"
-    _a=$(timeout 20 bd -C "$_st" list --json --status in_progress -n 0 2>/dev/null) || return 1
-    _b=$(timeout 20 bd -C "$_st" list --json -l story:in-flight -n 0 2>/dev/null) || return 1
-    _rows=$(printf '%s\n%s' "$_a" "$_b" | jq -cs --arg pool "$_pool" '
+    _a=$(timeout 20 bd -C "$_st" list --json --status in_progress -n 0 2>/dev/null) || { _PRARO_UNREAD="bd falhou no store $_st"; return 1; }
+    _b=$(timeout 20 bd -C "$_st" list --json -l story:in-flight -n 0 2>/dev/null) || { _PRARO_UNREAD="bd falhou no store $_st"; return 1; }
+    # candidata = raro que o worker ainda tem (fora do gate), com o que decide o pool: rota e dono da própria bead e o ponteiro para a sling
+    _rows=$(printf '%s\n%s' "$_a" "$_b" | jq -cs '
       if (length == 2 and all(.[]; type == "array")) | not then error("not two arrays") else . end
       | add
       | [ .[] | select(type == "object")
           | select(((.labels // []) | if type == "array" then any(.[]; type == "string" and startswith("raro-de:")) else false end))
-          | select( ((.metadata["gc.routed_to"] // "") == $pool)
-                    or ( ((.assignee // "") | tostring) as $o
-                         | (($o | test("(^|-)remote(-|$)")) | not) and ($o == $pool or ($o | startswith($pool + "-"))) ) )
-          | (.id // empty) | tostring ]' 2>/dev/null) || return 1
-    _ids="$_ids
+          | select(((.labels // []) | any(.[]; . == "gate:queued" or . == "gate:reviewing" or . == "gate:passed")) | not)
+          | { id: ((.id // empty) | tostring), routed: ((.metadata["gc.routed_to"] // "") | tostring), assignee: ((.assignee // "") | tostring), sling: ((.metadata["pilot.sling_bead"] // "") | tostring) } ]' 2>/dev/null) \
+      || { _PRARO_UNREAD="resposta do bd ilegivel no store $_st"; return 1; }
+    _cands="$_cands
 $_rows"
   done <<EOF_RARO_STORES
 $_stores
 EOF_RARO_STORES
-  _total=$(printf '%s\n' "$_ids" | jq -rs '[ .[] | select(type == "array") | .[] ] | unique | length' 2>/dev/null) || return 1
-  case "$_total" in ''|*[!0-9]*) return 1 ;; esac
+  # A rota que a própria bead não traz (forma (b)) está na sling a que ela aponta: UMA leitura das slings (bd list --id devolve só as NÃO fechadas) no store da cidade, onde o Pilot cria toda sling.
+  # vazio (nenhuma candidata aponta para outra bead) → nenhuma leitura; falhou/ilegível (bd falhou, lixo, registro sem id ou status) → "não sei", nunca "nenhuma sling viva"
+  _flat=$(printf '%s\n' "$_cands" | jq -cs '[ .[] | select(type == "array") | .[] ]' 2>/dev/null) || { _PRARO_UNREAD="candidatas ilegiveis"; return 1; }
+  _sids=$(printf '%s' "$_flat" | jq -r '[ .[] | select(.sling != "" and .sling != .id) | .sling ] | unique | join(",")' 2>/dev/null) || { _PRARO_UNREAD="candidatas ilegiveis"; return 1; }
+  if [ -n "$_sids" ]; then
+    _sl=$(timeout 20 bd -C "$GC_CITY" list --json --id "$_sids" -n 0 2>/dev/null) || { _PRARO_UNREAD="slings das raro em curso nao se leram"; return 1; }
+  fi
+  # sling que a leitura não devolveu = fechada (ou sem registro): não ocupa vaga → "no". Sling VIVA sem rota nem dono não diz de que pool é → "sem-rota" → não sei. O resto conta por id (unique).
+  _total=$(printf '%s' "$_sl" | jq -r --arg pool "$_pool" --argjson cands "$_flat" '
+    def mine($r; $o): ($r == $pool) or ((($o | test("(^|-)remote(-|$)")) | not) and ($o == $pool or ($o | startswith($pool + "-"))));
+    if (type != "array") or any(.[]; type != "object") or any(.[]; ((.id | type) != "string") or ((.status | type) != "string")) then "sling-ilegivel"
+    else
+      (map(select(.status != "closed" and .status != "done") | {key: .id, value: .}) | from_entries) as $sl
+      | [ $cands[] | . as $c
+          | { id: $c.id, v: (if mine($c.routed; $c.assignee) then "yes"
+                             elif ($c.sling == "") or ($c.sling == $c.id) or ($sl[$c.sling] == null) then "no"
+                             else ($sl[$c.sling]) as $s
+                                  | (($s.metadata["gc.routed_to"] // "") | tostring) as $sr | (($s.assignee // "") | tostring) as $so
+                                  | if ($sr == "") and ($so == "") then "sem-rota" elif mine($sr; $so) then "yes" else "no" end
+                             end) } ]
+      | if any(.[]; .v == "sem-rota") then "sem-rota" else [ .[] | select(.v == "yes") | .id ] | unique | length end
+    end' 2>/dev/null) || { _PRARO_UNREAD="slings das raro em curso ilegiveis"; return 1; }
+  case "$_total" in
+    sem-rota) _PRARO_UNREAD="sling viva sem rota nem dono"; return 1 ;;
+    ''|*[!0-9]*) _PRARO_UNREAD="slings das raro em curso ilegiveis"; return 1 ;;
+  esac
   _PRARO_N="$_total"
   # grava o cache da varredura (melhor esforço: sem ele a próxima pergunta relê o bd — mais lento, igualmente certo)
   mkdir -p "$_dir" 2>/dev/null || return 0
@@ -11942,13 +11976,18 @@ _pilot_raro_admit() {
   return 0
 }
 
-# _pilot_raro_cap_full_for <bead-json> [<pool>] — rc 0 = SEGURA a bead (não abre sessão); rc 1 = segue. Em rc 0 deixa _PRARO_POOL/_PRARO_MAX/_PRARO_TETO/_PRARO_N/_PRARO_WHY.
+# _pilot_raro_cap_full_for <bead-json> [<pool>] — rc 0 = SEGURA a bead (não abre sessão); rc 1 = segue. Em rc 0 deixa _PRARO_POOL/_PRARO_MAX/_PRARO_TETO/_PRARO_N/_PRARO_WHY e _PRARO_KIND (full | unread).
 # <pool> vazio → o pool a que a bead já está presa (_pilot_raro_pool_of_bead); sem pool conhecido → rc 1 (dispatch_one decide depois, com o alvo de verdade).
 _pilot_raro_cap_full_for() {
-  local _b="${1:-}" _pool="${2:-}" _st _max _teto
-  _PRARO_POOL=""; _PRARO_MAX=""; _PRARO_TETO=""; _PRARO_N=""; _PRARO_WHY=""
+  local _b="${1:-}" _pool="${2:-}" _st _max _teto _bid
+  _PRARO_POOL=""; _PRARO_MAX=""; _PRARO_TETO=""; _PRARO_N=""; _PRARO_WHY=""; _PRARO_KIND=""; _PRARO_UNREAD=""
   case "${PILOT_RARO_CAP:-on}" in off|0) return 1 ;; esac
   _st=$(_pilot_raro_label_state "$_b")
+  # rótulo ilegível → a bead segue SEM teto, como no work-order.sh (sem rótulo legível não promove nem segura), mas não em silêncio: uma linha no log com o id
+  if [ "$_st" = "unreadable" ]; then
+    _bid=$(printf '%s' "$_b" | jq -r '(if type == "array" then .[0] else . end) | .id // ""' 2>/dev/null) || _bid=""
+    log "ga-dnap4dj.1: ${_bid:-?} tem rotulos que nao se leem como lista de strings — nao da para dizer se e conserto de achado raro; segue SEM teto (como o work-order.sh: sem rotulo legivel nao segura)."
+  fi
   [ "$_st" = "yes" ] || return 1
   [ -n "$_pool" ] || _pool=$(_pilot_raro_pool_of_bead "$_b")
   [ -n "$_pool" ] || return 1
@@ -11956,15 +11995,18 @@ _pilot_raro_cap_full_for() {
   _max=$(_pilot_raro_pool_max "$_pool")
   _PRARO_MAX="$_max"
   if ! _teto=$(_pilot_raro_teto "$_max"); then
+    _PRARO_KIND="unread"
     _PRARO_WHY="vagas de $_pool ilegiveis (max='$_max'): sem teto nao ha como dizer que cabe"
     return 0
   fi
   _PRARO_TETO="$_teto"
   if ! _pilot_raro_in_flight_count "$_pool"; then
-    _PRARO_WHY="contagem de raro em curso no $_pool nao se leu (store, lista de rigs ou bd): nao ha como dizer que cabe"
+    _PRARO_KIND="unread"
+    _PRARO_WHY="contagem de raro em curso no $_pool nao se leu (${_PRARO_UNREAD:-motivo nao registrado}): nao ha como dizer que cabe"
     return 0
   fi
   if [ "$_PRARO_N" -ge "$_teto" ]; then
+    _PRARO_KIND="full"
     _PRARO_WHY="$_PRARO_N raro em curso >= teto $_teto (= max(1, $_max vagas / ${PILOT_RARO_CAP_DIV:-4}))"
     return 0
   fi
@@ -11973,7 +12015,7 @@ _pilot_raro_cap_full_for() {
 
 # _pilot_raro_hold_say <bead-id> <o que acontece> — a linha de log da regra (grep "ga-dnap4dj.1" responde "quem foi segurado e por quê").
 _pilot_raro_hold_say() {
-  log "ga-dnap4dj.1: $1 (conserto de achado raro) SEGURA no $_PRARO_POOL — $_PRARO_WHY; ${2:-fica story:approved na fila, sem escrita}."
+  log "ga-dnap4dj.1: $1 (conserto de achado raro) SEGURA no $_PRARO_POOL — $_PRARO_WHY; ${2:-fica story:approved na fila}."
 }
 
 # _topup_exclude_raro_capped <pool> — stdin: array de candidatas do top-up; stdout: o mesmo array SEM as raro que o teto segura no <pool>. Faz o que _topup_exclude_braked faz: TIRA a
@@ -18841,19 +18883,28 @@ TASK
     return 1
   fi
 
-  # ── ga-2hd02v.17: o sling ao dog do MINI só sai com vaga no teto de construtores locais ──────────────────────────────────────────────────────────────────────────────────
-  # O dog do `gc sling` nasce depois, no controller: sem este portão a bead seria slingada a um pool cheio (max do gastown.dog) e esperaria na fila do engine como "em execução" sem worker (a classe do
-  # ga-in9ebr). Só a bead do HQ que o nó NÃO levou (nem em DRY_RUN, que não escreve); crew nomeada e rig-native seguem como antes. Cheio = a claim é liberada como fila e a bead segue story:approved.
   # ── ga-dnap4dj.1: teto de conserto de achado raro (raro-de:*): no maximo 1 de cada 4 vagas do pool — ANTES de carimbar gc.routed_to nos bracos de pool abaixo ──
   # Aqui o no (acima) ja decidiu: bead que ele levou nao ocupa vaga do mini e nao passa por este teto. A bead de primeira vista so conhece o pool agora (o alvo); segurar ANTES do carimbo
-  # e o que mantem a raro invisivel a sonda propria dos workers (que a pegariam por fora do Pilot). Cheio, ou sem como ler vagas/contagem: solta a claim sem carimbar rota, zero outra escrita.
-  # Crew nomeada e alvo -remote nao tem pool aqui (_pilot_raro_pool_of_target vazio) e seguem como antes.
+  # e o que mantem a raro invisivel a sonda propria dos workers (que a pegariam por fora do Pilot). Cheio: solta a claim sem carimbar rota (claim + soltura, ~5 escritas: o preco da primeira
+  # vista) e conta como fila de capacidade. Sem como ler vagas/contagem (raro_cap_unread): solta do mesmo jeito, mas como a contagem de sessoes ilegivel (ga-oa004t): NAO e fila de capacidade
+  # (NONQUEUE_FAILS e failed_other, sem POOL-SATURATED nem crew-release suprimido). Crew nomeada e alvo -remote nao tem pool aqui (_pilot_raro_pool_of_target vazio) e seguem como antes.
   if [ "${_PNF_RESULT:-}" != "node" ]; then
     local _raro_pool
     _raro_pool=$(_pilot_raro_pool_of_target "$_SLING_TARGET")
     if [ -n "$_raro_pool" ] && _pilot_raro_cap_full_for "$STORY" "$_raro_pool"; then
+      if [ "${_PRARO_KIND:-}" = "unread" ]; then
+        if [ "$DRY_RUN" = "1" ]; then
+          _pilot_raro_hold_say "$STORY_ID" "DRY_RUN=1 — WOULD hold (teto nao lido): claim solta, gc.routed_to NAO carimbada"
+        else
+          _pilot_raro_hold_say "$STORY_ID" "teto nao lido: claim solta, gc.routed_to NAO carimbada, sem fila de capacidade; a bead segue story:approved"
+          _pilot_release_count_unreadable "$STORY_ID" "$STORY_BEAD_CITY" "$BUILDER_TARGET"
+        fi
+        DISPATCH_RESULT="raro_cap_unread"
+        return 1
+      fi
       if [ "$DRY_RUN" = "1" ]; then
         _pilot_raro_hold_say "$STORY_ID" "DRY_RUN=1 — WOULD hold: claim solta, gc.routed_to NAO carimbada"
+        _pilot_capacity_queued "$STORY_ID"
         DISPATCH_RESULT="raro_cap_queued"
         return 1
       fi
@@ -18866,6 +18917,9 @@ TASK
     if [ -n "$_raro_pool" ] && [ -n "${_PRARO_POOL:-}" ] && [ "$DRY_RUN" != "1" ]; then _pilot_raro_admit "$_PRARO_POOL"; fi
   fi
 
+  # ── ga-2hd02v.17: o sling ao dog do MINI só sai com vaga no teto de construtores locais ──────────────────────────────────────────────────────────────────────────────────
+  # O dog do `gc sling` nasce depois, no controller: sem este portão a bead seria slingada a um pool cheio (max do gastown.dog) e esperaria na fila do engine como "em execução" sem worker (a classe do
+  # ga-in9ebr). Só a bead do HQ que o nó NÃO levou (nem em DRY_RUN, que não escreve); crew nomeada e rig-native seguem como antes. Cheio = a claim é liberada como fila e a bead segue story:approved.
   case "$_SLING_TARGET" in
     gastown.dog|gastown.dog-*)
       if [ "$DRY_RUN" != "1" ] && [ "$_IS_RIG_NATIVE" != "1" ] && [ "${_PNF_RESULT:-}" != "node" ] \
@@ -20249,9 +20303,16 @@ dispatch_lane() {
     fi
 
     # ── ga-dnap4dj.1: conserto de achado raro (raro-de:*) preso a um pool que ja tem raro em curso no teto (1 em 4 vagas) — pulado ANTES da claim, zero escrita ──
-    # Mesma forma do pulo do teto do pool logo abaixo, e conta como fila de capacidade (nao e parada: a bead segue story:approved e e reavaliada na proxima varredura).
+    # Mesma forma do pulo do teto do pool logo abaixo, e o teto CHEIO conta como fila de capacidade (nao e parada: a bead segue story:approved e e reavaliada na proxima varredura).
     # A bead de primeira vista (sem rota) nao tem pool conhecido aqui: dispatch_one decide, com o alvo de verdade, antes de carimbar a rota.
     if [ "$_mbp_pass" != 1 ] && _pilot_raro_cap_full_for "$pick"; then
+      # teto que NAO se leu (_PRARO_KIND=unread) nao e fila de capacidade: fora de POOL_CAP_QUEUED (que acende o POOL-SATURATED e suprime o crew-release) e dentro de NONQUEUE_FAILS, como a contagem de sessoes ilegivel (ga-oa004t)
+      if [ "${_PRARO_KIND:-}" = "unread" ]; then
+        _pilot_raro_hold_say "$pick_id" "nao claimada, nenhuma escrita nesta varredura; teto nao lido, segue story:approved e e reavaliada a cada varredura"
+        _pilot_sweep_note "$pick_id" 1 "raro_cap_unread"
+        NONQUEUE_FAILS=$((NONQUEUE_FAILS + 1))
+        continue
+      fi
       if _pilot_note_pool_cap_queued "$pick_id"; then
         _pilot_raro_hold_say "$pick_id" "nao claimada, nenhuma escrita nesta varredura; segue story:approved e e reavaliada a cada varredura"
       fi
