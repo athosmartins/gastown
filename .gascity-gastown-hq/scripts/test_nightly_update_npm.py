@@ -38,7 +38,9 @@ case "$1" in
     g=""; spec=""; for a in "$@"; do case "$a" in -g) g=1;; -*|install) ;; *) spec="$a";; esac; done
     name="${spec%@*}"; ver="${spec##*@}"
     if [ -n "$g" ]; then mkdir -p "$ST/npm_global"; echo "$ver" > "$ST/npm_global/$name"
-    else case "$PWD" in "$HOME"/*) ;; *) echo "npm ERR! install fora do HOME do teste: $PWD" >&2; exit 1;; esac  # um install no cwd errado (a pasta do pacote não foi usada) falha em vez de sujar o repositório
+    else h=$(cd "$HOME" 2>/dev/null && pwd -P); p=$(pwd -P)  # caminho FÍSICO dos dois lados: no mac o TMPDIR passa por /var → /private/var, e comparar o $PWD físico com o $HOME simbólico como texto reprova todo install
+      case "$h" in "") echo "npm ERR! HOME do teste ilegível: $HOME" >&2; exit 1;; esac  # HOME ilegível = falha, nunca prefixo vazio (que casaria qualquer caminho)
+      case "$p" in "$h"/*) ;; *) echo "npm ERR! install fora do HOME do teste: $p" >&2; exit 1;; esac  # um install no cwd errado (a pasta do pacote não foi usada) falha em vez de sujar o repositório
       mkdir -p "node_modules/$name"; printf '{"name":"%s","version":"%s"}' "$name" "$ver" > "node_modules/$name/package.json"; fi;;
 esac
 '''
