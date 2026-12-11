@@ -2410,7 +2410,8 @@ gate_dolt_reading_too_old() {
 # genuine timeout, a false FAIL where a quota-stop wants a re-queue. Any other argument is ignored (the stamp is honored). The stamp is a DECIMAL number whatever its spelling (10#):
 # $(( )) reads a leading 0 as octal, so "0900" or a zero-padded epoch with an 8 or 9 killed this function (rc 1, no answer, stamp never rewritten), and one without 8/9 silently meant another age.
 # ga-65sruds: a number is bounded in SIZE too. More than 18 digits can overflow the integer tests (`[` prints "integer expression expected" on stderr and falls through; $(( )) wraps without a word), so the stamp
-# (the zeros at its left are spelling and do not count), the clock and GATE_QUOTA_BACKOFF_SECS are unreadable at 19+ digits: the stamp and the clock mean "ask the checker" (a clock like that never writes a stamp), the knob the shipped value.
+# and GATE_QUOTA_BACKOFF_SECS (the zeros at their left are spelling and do not count: ga-fuxjvbl gave the knob the same exemption the stamp had) and the clock are unreadable at 19+ significant digits: the stamp and the clock mean "ask the checker"
+# (a clock like that never writes a stamp), the knob the shipped value.
 # SELFTEST-EXTRACT gate-quota-state: BEGIN
 gate_quota_state() {
   if [ -n "${GATE_QUOTA_OVERRIDE:-}" ]; then
@@ -2422,8 +2423,13 @@ gate_quota_state() {
   local _qt="${GATE_QUOTA_TIMEOUT_SECS:-15}" _qb="${GATE_QUOTA_BACKOFF_SECS:-900}" _qf="${GC_CITY}/.gc/runtime/gate-quota-timeout-at" _now="" _then="" _sig=""
   # a typo in either knob falls back to the shipped value (never to "no timeout" / "backoff forever"); for the timeout that includes zero in ANY spelling (timeout(1) reads 0, 00, 000 as no limit)
   case "$_qt" in *[!0-9]*) _qt=15 ;; *[1-9]*) ;; *) _qt=15 ;; esac
-  # 19+ digits can overflow the integer tests below: that is a typo too (the shipped value), and for the clock it is no clock (ask the checker, write no stamp)
-  case "$_qb" in ''|*[!0-9]*|???????????????????*) _qb=900 ;; esac
+  # 19+ SIGNIFICANT digits can overflow the integer tests below: that is a typo too (the shipped value), and for the clock it is no clock (ask the checker, write no stamp). The knob is counted like the stamp
+  # (ga-fuxjvbl): the zeros at its left are spelling, not size (0000000000000000900 is 900, and 19 zeros is 0 = no backoff); what is kept is the number without them ('' = all zeros = 0), never the spelling.
+  case "$_qb" in
+    ''|*[!0-9]*) _qb=900 ;;
+    *) _qb=${_qb#"${_qb%%[!0]*}"}
+       case "$_qb" in '') _qb=0 ;; ???????????????????*) _qb=900 ;; esac ;;
+  esac
   _now=$(date +%s 2>/dev/null) || _now=""
   case "$_now" in ''|*[!0-9]*|???????????????????*) _now="" ;; esac
   # vazio (no stamp file) → ask the checker; falhou/ilegível (stamp is not a number, has no digit but zeros or more than 18 digits after the zeros at its left, the clock cannot be read, the stamp is in the future)
