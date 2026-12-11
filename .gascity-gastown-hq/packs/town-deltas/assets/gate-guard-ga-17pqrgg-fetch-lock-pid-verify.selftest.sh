@@ -13,7 +13,11 @@
 #   healthy      o pid é gravado inteiro e o 2º sh o confirma, rodando sob set -e como a varredura (os outros grupos rodam com +e): a trava é
 #                mantida com o pid do filho que roda a função e nada de FETCH-LOCK-NOPID (o controle do caminho de TODA trava)
 #   unreadable   o arquivo do pid existe mas o dono não consegue lê-lo de volta (umask 0477: pasta 0300, arquivo 0200), rodando sob set -e
-#                como a varredura (o guard o liga): idem unconfirmed, e sem abortar (o $(cat …) sem o «|| echo ""» derrubaria o shell)
+#                como a varredura (o guard o liga): idem unconfirmed, e sem abortar (a leitura sem o «|| _pid=""» derrubaria o shell)
+# O shell do dono é o que roda o guard em produção (o launchd usa /bin/bash: o 3.2 do mini). No bash 3.2 o que um echo cortado não conseguiu
+# gravar fica no buffer de saída do shell e sai no fim de um $( ) forkado logo depois (o gate reprovou a 1ª entrega por isso: o pid relido virava
+# «49897» com «4» no arquivo); o bash 5 não faz isso, e com o dono nele o fallback-cut passa mesmo com o código errado. Por isso o padrão é
+# /bin/bash, e GATE_PIDVERIFY_OWNER_BASH=<bash> troca.
 # Cada caso tira a foto da trava com o fetch do dono ABERTO (o git de mentira o segura até soltar) e olha o log.
 # Cada afirmação tem um id; a última linha é «RESULTADO falhas=N de M: <ids das que falharam>».
 # GATE_GUARD_SUT=<arquivo> aponta o guard sob teste (cópia mutada, ou a de HEAD no A/B); GATE_PIDVERIFY_ONLY=<grupo> roda um grupo só.
@@ -31,7 +35,12 @@ echo "== gate-guard-ga-17pqrgg-fetch-lock-pid-verify.selftest (ga-17pqrgg) =="
 [ -f "$GUARD" ] || { echo "FATAL: missing $GUARD"; exit 1; }
 REAL_GIT=$(command -v git) || { echo "FATAL: git missing"; exit 1; }
 REAL_SH=$(command -v sh) || { echo "FATAL: sh missing"; exit 1; }
+# vazio → sem /bin/bash executável: o bash do PATH; falhou → idem (o cabeçalho diz o que isso custa: o vazamento do 3.2 não é medido)
+OWNER_BASH="${GATE_PIDVERIFY_OWNER_BASH:-}"
+if [ -z "$OWNER_BASH" ]; then if [ -x /bin/bash ]; then OWNER_BASH=/bin/bash; else OWNER_BASH=$(command -v bash) || OWNER_BASH=""; fi; fi
+[ -n "$OWNER_BASH" ] && [ -x "$OWNER_BASH" ] || { echo "FATAL: no bash for the owner ($OWNER_BASH)"; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "FATAL: python3 missing"; exit 1; }
+echo "owner shell: $OWNER_BASH ($("$OWNER_BASH" --version 2>/dev/null | head -1 | cut -c1-60))"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/gate-17pqrgg-verify.XXXXXX") || { echo "FATAL: no scratch dir"; exit 1; }
 case "$WORK" in /?*) ;; *) echo "FATAL: unusable scratch path '$WORK'"; exit 1 ;; esac
@@ -136,7 +145,7 @@ reset_case() { : > "$SHIM_LOG"; : > "$LOGF"; rm -f "$WORK"/started.* "$WORK"/rel
 # takes the photo (STARTED, L_EXISTS, L_PID, LOGGED; D = the owner's shell, P = the child that runs the function), then lets the fetch end
 owner_midfetch() {
   reset_case
-  if [ "$1" = 1 ]; then python3 -I "$CUT" 1 bash "$OWNER" >/dev/null 2>&1 & else bash "$OWNER" >/dev/null 2>&1 & fi
+  if [ "$1" = 1 ]; then python3 -I "$CUT" 1 "$OWNER_BASH" "$OWNER" >/dev/null 2>&1 & else "$OWNER_BASH" "$OWNER" >/dev/null 2>&1 & fi
   D=$!
   wait_for "$WORK/started.1"; wait_for "$WORK/A.pid" 20
   P=$(cat "$WORK/A.pid" 2>/dev/null)
@@ -195,7 +204,7 @@ CASES_EOF
 
 # run_case <case> -> the PASS/FAIL lines of one case on stdout
 run_case() {
-  env GUARD_UNDER_TEST="$GUARD" CASE="$1" WORK="$WORK" RIG="$RIG" LOCK="$LOCK" REAL_GIT="$REAL_GIT" REAL_SH="$REAL_SH" SHIM="$SHIM" SHFAIL="$SHFAIL" SHC="$SHC" CUT="$CUT" OWNER="$OWNER" \
+  env GUARD_UNDER_TEST="$GUARD" CASE="$1" WORK="$WORK" RIG="$RIG" LOCK="$LOCK" REAL_GIT="$REAL_GIT" REAL_SH="$REAL_SH" SHIM="$SHIM" SHFAIL="$SHFAIL" SHC="$SHC" CUT="$CUT" OWNER="$OWNER" OWNER_BASH="$OWNER_BASH" \
       SHIM_LOG="$WORK/shim.log" SHIM_COUNT="$WORK/fetchcount" SH_COUNT="$WORK/shcalls" LOGF="$WORK/guard.log" \
       bash -c '. "$0"' "$CASES" 2>&1
 }

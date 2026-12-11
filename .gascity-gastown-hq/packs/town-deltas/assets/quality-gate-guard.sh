@@ -6628,7 +6628,7 @@ gate_fetch_lock_age() {
 # Defined HERE, above the GATE_GUARD_LIB_ONLY cutoff, so a selftest that sources the guard in lib mode can call it; the
 # SELFTEST-EXTRACT blocks that use it carry a one-line fallback (retry only) for the case they run without this file.
 gate_fetch_origin() {
-  local _rig="${1:-}" _br="${2:-}" _gd="" _lock="" _try=1 _held=0 _w=0 _max=0 _pid="" _age="" _rc=0 _err="" _rw="${GATE_GUARD_FETCH_RETRY_WAIT_SECONDS:-2}"
+  local _rig="${1:-}" _br="${2:-}" _gd="" _lock="" _try=1 _held=0 _w=0 _max=0 _pid="" _p="" _age="" _rc=0 _err="" _rw="${GATE_GUARD_FETCH_RETRY_WAIT_SECONDS:-2}"
   [ -n "$_rig" ] && [ -n "$_br" ] || return 1
   case "$_rw" in (''|*[!0-9]*) _rw=2 ;; esac
   _max="${GATE_GUARD_FETCH_LOCK_WAIT_SECONDS:-60}"; case "$_max" in (''|*[!0-9]*) _max=60 ;; esac
@@ -6646,8 +6646,9 @@ gate_fetch_origin() {
           case "$(cat "$_lock/pid" 2>/dev/null)" in (''|*[!0-9]*) echo "$$" > "$_lock/pid" 2>/dev/null || true ;; esac
           # ga-8tiqaqg: an owner that could not record ANY pid (disk full, quota, lock dir not writable) is alive but looks dead: a sibling retakes a lock with no pid after 5 s while this fetch still runs, and the release at the end of this fetch would then remove the SIBLING's lock
           # ga-17pqrgg (gate RARO on ga-8tiqaqg): digits are not enough. A write cut mid-line ('9' of '97023'; the finding's ENOSPC case, which the test reproduces with a file-size limit) is digits too, and a sibling treats a pid that is gone, or not its user's, as a dead owner's at once (kill -0 fails on it; for a plain user every pid 1-9 does), then the release at the end of this fetch removes ITS lock: the same wreck as the empty pid. So the pid read back has to EQUAL one this process knows by another way: its $$ (the fallback above) or the PPID of a fresh one-shot sh run from this very shell (the measure of the write above; never inside a $( ), whose subshell would be that sh's parent)
-          # vazio → o arquivo não tem número (nada gravado, ou não deu para lê-lo): não é o meu pid; falhou/ilegível → idem
-          _pid=$(cat "$_lock/pid" 2>/dev/null || echo "")
+          # gate FAIL 1 on this fix: in bash 3.2 (the shell launchd runs this guard under) an echo whose write was cut (ENOSPC, a file-size limit) keeps the part it could not write in the shell's stdout buffer, and a $( ) forked right after it prints that part after its own output: $(cat pid) read '4' back as '49897', so the cut write looked whole (measured: file '4', read '49897'). The read-back is therefore the builtin read, which forks nothing; a line that has no newline (the write was cut before its end) makes read return rc 1, and rc 1 counts as not landed
+          # vazio → o arquivo não tem uma linha inteira (nada gravado, cortado sem o fim da linha, ou não deu para lê-lo): não é o meu pid; falhou/ilegível → idem (read devolve rc ≠ 0 e _pid esvazia)
+          _pid=""; read -r _pid 2>/dev/null < "$_lock/pid" || _pid=""
           # vazio → o sh não imprimiu um número: um pid lido que não é o $$ e que ele não confirmou não vale como o meu; falhou → idem (_pid esvazia: o caso abaixo solta a trava e o fetch segue sem ela)
           if [ "$_pid" != "$$" ]; then sh -c 'echo $PPID' 2>/dev/null | { read -r _p; [ "$_p" = "$_pid" ]; } || _pid=""; fi
           # an owner whose pid did not land whole (nothing, cut, or not this process') releases the lock at once, fetches without it and logs FETCH-LOCK-NOPID (when a log() exists): _held stays 0, so the lock is not kept through the fetch

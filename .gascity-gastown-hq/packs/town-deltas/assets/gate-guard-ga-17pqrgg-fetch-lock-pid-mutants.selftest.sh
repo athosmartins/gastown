@@ -6,15 +6,24 @@
 # gate-guard-ga-17pqrgg-fetch-lock-pid-verify) e owner (o do ga-91qjup8, que também vê o conserto). Os textos do guard que os mutantes miram
 # ficam AQUI, não nos testes, para a trava do teste não depender deles.
 # Cada linha da tabela: nome@@alvos (suite:grupo separados por +)@@ids que têm de falhar (separados por vírgula)@@trecho do guard (1
-# ocorrência exata)@@substituição. Uma linha com trecho vazio é o controle (cópia sem mudança) e roda a suíte inteira.
+# ocorrência exata)@@substituição. Uma linha com trecho vazio é o controle (cópia sem mudança) e roda a suíte inteira. Vários trechos numa
+# linha: separados por %% (trechos e substituições na mesma ordem, cada trecho 1 ocorrência).
+# A leitura estrita (read: sem fim de linha = não gravado) e a confirmação do 2º sh pegam a gravação cortada CADA UMA sozinha: são duas camadas,
+# e por isso nenhum mutante tira só uma delas dos ids de corte (o digits-only tira as duas; unconfirmed e mismatch são só da confirmação).
+# Mutante «b32-…»: só o bash 3.2 o distingue do código certo (o vazamento do buffer de um echo cortado é DELE: ver o cabeçalho do verify).
+# Onde o bash do dono (/bin/bash, ou GATE_PIDVERIFY_OWNER_BASH) não é 3.x ele NÃO é medido: sai dito como AMBIENTE e o exit é 97
+# («não verifiquei tudo», não verde; o mbp-run.sh lê 96..99 como «rode local», no mini).
 # Exit 0 iff os controles passam e todo mutante é pego. Roda no bash 3.2 do mini e no 5.x do nó (precisa de python3).
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GUARD="${GATE_GUARD_SUT:-$SELF_DIR/quality-gate-guard.sh}"
-PASS=0; FAIL=0
+PASS=0; FAIL=0; SKIP=0
 ok()  { echo "  ok $*"; PASS=$((PASS+1)); }
 bad() { echo "  FAIL $*"; FAIL=$((FAIL+1)); }
+# vazio/falhou → o bash do dono não responde a --version: não vale como 3.x (os «b32-» não são medidos, e o exit diz 97)
+OWNER_SH="${GATE_PIDVERIFY_OWNER_BASH:-/bin/bash}"
+if "$OWNER_SH" --version 2>/dev/null | head -1 | grep -q 'version 3\.'; then HAVE_B32=1; else HAVE_B32=0; fi
 
 echo "== gate-guard-ga-17pqrgg-fetch-lock-pid-mutants.selftest (ga-17pqrgg) =="
 [ -f "$GUARD" ] || { echo "FATAL: missing $GUARD"; exit 1; }
@@ -37,13 +46,14 @@ trap finish EXIT
 
 cat > "$WORK/mutants.txt" <<'TABLE_EOF'
 none@@@@@@@@
-shape-only@@cut:cut+verify:unconfirmed+verify:mismatch+verify:fallback-cut@@cut-no-wrong-pid-lock,cut-logged,cut-sibling-survives,unconfirmed-no-lock,mismatch-no-lock,fallback-cut-no-lock@@if [ "$_pid" != "$$" ]; then sh -c 'echo $PPID' 2>/dev/null | { read -r _p; [ "$_p" = "$_pid" ]; } || _pid=""; fi@@true
+digits-only@@cut:cut+verify:unconfirmed+verify:mismatch+verify:fallback-cut@@cut-no-wrong-pid-lock,cut-logged,cut-sibling-survives,unconfirmed-no-lock,mismatch-no-lock,fallback-cut-no-lock@@if [ "$_pid" != "$$" ]; then sh -c 'echo $PPID' 2>/dev/null | { read -r _p; [ "$_p" = "$_pid" ]; } || _pid=""; fi%%_pid=""; read -r _pid 2>/dev/null < "$_lock/pid" || _pid=""@@true%%_pid=""; read -r _pid 2>/dev/null < "$_lock/pid" || true
 no-dollar-dollar@@verify:fallback+owner:shfail@@fallback-held-with-dollar-dollar,owner-sh-fails@@if [ "$_pid" != "$$" ]; then sh -c@@if true; then sh -c
-trust-unconfirmed@@cut:cut+verify:unconfirmed+verify:mismatch@@cut-no-wrong-pid-lock,unconfirmed-no-lock,mismatch-no-lock@@} || _pid=""; fi@@} || true; fi
-compare-nonempty@@cut:cut+verify:mismatch@@cut-no-wrong-pid-lock,mismatch-no-lock@@[ "$_p" = "$_pid" ]@@[ -n "$_p" ]
+trust-unconfirmed@@verify:unconfirmed+verify:mismatch@@unconfirmed-no-lock,mismatch-no-lock@@} || _pid=""; fi@@} || true; fi
+compare-nonempty@@verify:mismatch@@mismatch-no-lock@@[ "$_p" = "$_pid" ]@@[ -n "$_p" ]
 confirm-in-comsub@@cut:ctl+owner:owner@@ctl-own-pid-held,owner-pid@@sh -c 'echo $PPID' 2>/dev/null | { read -r _p; [ "$_p" = "$_pid" ]; } || _pid=""@@{ _p=$(sh -c 'echo $PPID' 2>/dev/null); [ "$_p" = "$_pid" ]; } || _pid=""
-unreadable-is-mine@@verify:unreadable@@unreadable-no-lock,unreadable-logged@@          _pid=$(cat "$_lock/pid" 2>/dev/null || echo "")@@          _pid=$(cat "$_lock/pid" 2>/dev/null || echo "$$")
-unreadable-aborts@@verify:unreadable@@unreadable-no-lock,unreadable-logged@@          _pid=$(cat "$_lock/pid" 2>/dev/null || echo "")@@          _pid=$(cat "$_lock/pid" 2>/dev/null)
+unreadable-is-mine@@verify:unreadable@@unreadable-no-lock,unreadable-logged@@_pid=""; read -r _pid 2>/dev/null < "$_lock/pid" || _pid=""@@_pid=""; read -r _pid 2>/dev/null < "$_lock/pid" || _pid="$$"
+unreadable-aborts@@verify:unreadable@@unreadable-no-lock,unreadable-logged@@_pid=""; read -r _pid 2>/dev/null < "$_lock/pid" || _pid=""@@_pid=""; read -r _pid 2>/dev/null < "$_lock/pid"
+b32-readback-comsub@@verify:fallback-cut@@fallback-cut-no-lock,fallback-cut-logged@@_pid=""; read -r _pid 2>/dev/null < "$_lock/pid" || _pid=""@@_pid=$(cat "$_lock/pid" 2>/dev/null || echo "")
 release-removed@@cut:cut+verify:unconfirmed@@cut-no-wrong-pid-lock,unconfirmed-no-lock@@rm -f "$_lock/pid" 2>/dev/null || true; rmdir "$_lock" 2>/dev/null || true@@true
 nopid-holds@@cut:cut@@cut-sibling-survives@@break ;;                                  # _held stays 0: the end of this fetch releases nothing@@_held=1; break ;;
 nopid-silent@@cut:cut+verify:unconfirmed+verify:mismatch+verify:fallback-cut+verify:unreadable@@cut-logged,unconfirmed-logged,mismatch-logged,fallback-cut-logged,unreadable-logged@@if declare -F log >/dev/null 2>&1; then log "FETCH-LOCK-NOPID rig=$_rig branch=$_br lock=$_lock: the owner pid did not land whole (empty, cut or not this process'); fetching without the lock"; fi@@true
@@ -60,11 +70,20 @@ for raw in open(table, encoding="utf-8").read().splitlines():
     if not raw.strip() or raw.startswith("#"):
         continue
     name, targets, ids, anchor, repl = raw.split("@@")
-    if anchor and text.count(anchor) != 1:
-        sys.stderr.write("mutant %s: the trecho is in the guard %d times, not once: %s\n" % (name, text.count(anchor), anchor))
+    anchors = anchor.split("%%") if anchor else []
+    repls = repl.split("%%") if anchor else []
+    if len(anchors) != len(repls):
+        sys.stderr.write("mutant %s: %d trechos but %d substituições\n" % (name, len(anchors), len(repls)))
         bad += 1
         continue
-    mutated = text.replace(anchor, repl) if anchor else text
+    wrong = [a for a in anchors if text.count(a) != 1]
+    if wrong:
+        sys.stderr.write("mutant %s: the trecho is in the guard %d times, not once: %s\n" % (name, text.count(wrong[0]), wrong[0]))
+        bad += 1
+        continue
+    mutated = text
+    for a, r in zip(anchors, repls):
+        mutated = mutated.replace(a, r)
     if anchor and mutated == text:
         sys.stderr.write("mutant %s: identical to the guard (the mutation did not change anything)\n" % name)
         bad += 1
@@ -111,6 +130,7 @@ done
 while IFS="$(printf '\t')" read -r name targets want; do
   [ "$name" != none ] || continue
   failed=""; unseen=""; missing=""
+  case "$name" in (b32-*) if [ "$HAVE_B32" -ne 1 ]; then echo "  AMBIENTE mutant '$name' NOT measured: the owner shell ($OWNER_SH) is not a bash 3.x, and the leak it catches exists only there"; SKIP=$((SKIP+1)); continue; fi ;; esac
   for pair in $(printf '%s' "$targets" | tr '+' ' '); do
     run_target "$WORK/out/$name.sh" "${pair%%:*}" "${pair#*:}"
     if [ -z "$T_RES" ]; then unseen="$unseen $pair"; fi
@@ -124,5 +144,6 @@ while IFS="$(printf '\t')" read -r name targets want; do
   else bad "mutant '$name' SURVIVED in${missing} (what failed: $(printf '%s' "$failed" | tr -s ' ' | cut -c1-200))"; fi
 done < "$WORK/manifest.txt"
 
-echo "pass=$PASS fail=$FAIL"
-[ "$FAIL" -eq 0 ]
+echo "pass=$PASS fail=$FAIL skipped=$SKIP"
+[ "$FAIL" -eq 0 ] || exit 1
+[ "$SKIP" -eq 0 ] || { echo "AMBIENTE: $SKIP mutant(s) not measured (no bash 3.x as the owner shell here): exit 97 = not verified, not green; run it where /bin/bash is 3.2 (the mini)"; exit 97; }
