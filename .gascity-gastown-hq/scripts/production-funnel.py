@@ -45,6 +45,7 @@ FILA_MAX_DIGITOS, CAP_MAX = 9, 10_000  # FILA_MAX_DIGITOS: um `count=` com mais 
 RAM_PICO_ALTO, LOCAL_HOST = 90.0, "mini64"  # RAM com pico a partir daqui acende `pico_alto` (decisão técnica do wa-l2qcy7, 10/12) · nome do mini local nos registros do amostrador
 ID_OK = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")  # id de bead que vai em argv do bd: o que não casa não é consultado e entra em `sem_leitura`
 JSON_RUIM = (ValueError, RecursionError)  # `json.loads` num texto fundo demais levanta RecursionError, que NÃO é ValueError: quem lê JSON de fora pega os dois, senão o funil inteiro cai por um texto torto (wa-0wdqt8)
+ESCALAR = (str, int, float, bool, type(None))  # o que o JSON de fora tem de não aninhado: lista e objeto (fundos ou rasos) NÃO são escalares e nunca entram em `str()`, ver `_texto` (wa-0ggd8s)
 
 
 def tipo(k):
@@ -78,6 +79,11 @@ def _json(s):
     except JSON_RUIM:
         return None
     return d if isinstance(d, dict) else None
+
+
+def _texto(v):
+    """`str(v)` de um valor de JSON de fora SÓ se ele é escalar; lista ou objeto vale None (ilegível), nunca um `str()`. Um aninhamento de ~100 mil níveis decodifica (o decodificador chega a ~116 mil), mas o `str()` dele estoura RecursionError depois, fora de qualquer `try` do decodificador, e antes gasta ~17 s de CPU (Python 3.14.10 no mini, 11/12) (wa-0ggd8s)."""
+    return str(v) if isinstance(v, ESCALAR) else None
 
 
 def run(argv, timeout, env=None):
@@ -141,7 +147,7 @@ def ler_pilot(path):
 def ler_gate(path):
     """quality-gate.jsonl (UTC): `guard_queued` = enviada ao gate; `dispatcher_complete` PASS|FAIL fora do dry-run = veredito (um por gate_run e resultado)."""
     f, runs = Fonte("gate_jsonl"), set()
-    # vazio → ok sem eventos (0 medido nas janelas que o arquivo cobre); falhou/ilegível → ausente/ilegivel e nenhum evento; linha com palavra-chave que não é JSON com ts → ilegiveis, nunca omitida
+    # vazio → ok sem eventos (0 medido nas janelas que o arquivo cobre); falhou/ilegível → ausente/ilegivel e nenhum evento; linha com palavra-chave que não é JSON com ts → ilegiveis, nunca omitida; veredito PASS|FAIL com `dry_run` que não é escalar (lista/objeto) → ilegiveis e fora dos indicadores: não dá para saber se é ensaio, então não vira merge (wa-0ggd8s)
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             for ln in fh:
@@ -158,7 +164,13 @@ def ler_gate(path):
                 f.ate = t
                 if d.get("event") == "guard_queued":
                     f.ev.append((t, "enviada", d))
-                elif d.get("event") == "dispatcher_complete" and str(d.get("dry_run")) != "1" and d.get("result") in ("PASS", "FAIL"):
+                elif d.get("event") == "dispatcher_complete" and d.get("result") in ("PASS", "FAIL"):
+                    dry = _texto(d.get("dry_run"))
+                    if dry is None:
+                        f.ilegiveis += 1
+                        continue
+                    if dry == "1":
+                        continue
                     g = d.get("gate_run")
                     ch = (g, d["result"]) if isinstance(g, str) and g else None  # o mesmo gate_run com o MESMO resultado é um veredito só; com resultado diferente (FAIL e depois PASS) são dois, e um merge nunca some; sem gate_run legível não há como dedupar
                     if ch is None or ch not in runs:
@@ -221,7 +233,7 @@ def noite(agora):
 
 def ler_freio(city, h):
     """O veredito de abrir sessão NOVA no host (`gc-session-ssh gate <host>`: só lê, JSON; exit 0 libera, 1 recusa, 2 não consultou) -> (True|False|None, motivo). Só com 0 sessões vivas: é ele que diz se «0 de N» é ociosidade ou host fechado (wa-6dc94z)."""
-    # vazio → saída em branco = veredito não lido (None), nunca «aberto»; falhou/ilegível (não rodou, prazo, exit fora de 0/1, não é um objeto JSON nem fundo demais pro decodificador, `ok` que não é booleano, exit que contradiz o `ok`) → (None, motivo): o inerte é não decidir
+    # vazio → saída em branco = veredito não lido (None), nunca «aberto»; falhou/ilegível (não rodou, prazo, exit fora de 0/1, não é um objeto JSON nem fundo demais pro decodificador, `ok` que não é booleano, exit que contradiz o `ok`) → (None, motivo): o inerte é não decidir; `reason` lista/objeto não vazio (vazio vale «sem motivo», como todo `reason` falso) → o veredito segue lido e só o motivo vira «motivo ilegível» (wa-0ggd8s)
     rc, out = run([os.path.join(city, "scripts", "gc-session-ssh"), "gate", h], 60, dict(os.environ, GC_SSH_HOST=h))
     try:
         v = json.loads(out)
@@ -229,7 +241,8 @@ def ler_freio(city, h):
         v = None
     if rc not in (0, 1) or not isinstance(v, dict) or not isinstance(v.get("ok"), bool) or v["ok"] != (rc == 0):
         return None, "gate sem veredito legível (rc %s)" % rc
-    return v["ok"], " ".join(str(v.get("reason") or "sem motivo").split())[:160]
+    motivo = _texto(v.get("reason") or "sem motivo")
+    return v["ok"], " ".join(("motivo ilegível" if motivo is None else motivo).split())[:160]
 
 
 def ler_vagas(city, agora):
@@ -397,7 +410,7 @@ def celula(k, valor, dur, full, nota=None, n=None, sem=None):
 
 def remerge(d):
     """O gate escreve `remerge` como a string "0"|"1". O remerge reaproveita uma aprovação que revisores anteriores já deram e roda sem revisor (0 revisores, como a faixa rápida): não é tentativa nem revisão."""
-    return str(d.get("remerge")) == "1"
+    return _texto(d.get("remerge")) == "1"  # `remerge` lista/objeto: _texto dá None e não é remerge (igual ao campo ausente), sem `str()` do aninhado (wa-0ggd8s)
 
 
 def primeiras(gate):
