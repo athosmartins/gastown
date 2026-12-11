@@ -11902,6 +11902,7 @@ _pilot_raro_in_flight_count() {
   fi
   # Os stores: o HQ e os rigs da varredura. Lista de rigs que NÃO veio (gc rig list falhou) ou que veio sem .rigs array (a resposta mudou: o jq que monta _TOPUP_RIG_PATHS engole o erro) deixa a
   # contagem incompleta → "não sei", nunca "só o HQ". vazio ({"rigs":[]}: só o HQ, e é completo) → só o HQ.
+  # vazio ({"rigs":[]}: nenhum rig, a lista está completa) → conta só o HQ; falhou/ilegível (variável vazia, JSON que o jq não lê ou sem .rigs array) → "não sei" (rc 1), nunca "só o HQ"
   printf '%s' "${_TOPUP_RIG_PATHS_JSON:-}" | jq -e '(.rigs | type) == "array"' >/dev/null 2>&1 || { _PRARO_UNREAD="lista de rigs ausente ou sem .rigs"; return 1; }
   _stores="$GC_CITY
 ${_TOPUP_RIG_PATHS:-}"
@@ -11985,6 +11986,7 @@ _pilot_raro_cap_full_for() {
   _st=$(_pilot_raro_label_state "$_b")
   # rótulo ilegível → a bead segue SEM teto, como no work-order.sh (sem rótulo legível não promove nem segura), mas não em silêncio: uma linha no log com o id
   if [ "$_st" = "unreadable" ]; then
+    # vazio (bead sem .id) → "" e a linha de log mostra "?"; falhou/ilegível (o jq não lê o JSON) → "" também: só o id some da linha, e a bead segue SEM teto do mesmo jeito
     _bid=$(printf '%s' "$_b" | jq -r '(if type == "array" then .[0] else . end) | .id // ""' 2>/dev/null) || _bid=""
     log "ga-dnap4dj.1: ${_bid:-?} tem rotulos que nao se leem como lista de strings — nao da para dizer se e conserto de achado raro; segue SEM teto (como o work-order.sh: sem rotulo legivel nao segura)."
   fi
