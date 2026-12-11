@@ -8,7 +8,8 @@
 #   velho mas utilizável → devolve o antigo e atualiza em segundo plano · velho demais → 1 · teste que falha ou devolve lixo →
 #   o arquivo NÃO é trocado · 5 leitores ao mesmo tempo com o resultado velho → 1 teste só · nunca espera o teste (gc lento 3 s).
 # COMO: `gc` falso que conta chamadas, dorme e responde conforme variáveis. A idade da leitura (ga-6dh445f) mora em dolt-health-cached-age.selftest.sh, o python3 que existe mas não roda
-#   (ga-0vlzmsn) em dolt-health-cached-python-quebrado.selftest.sh e o worker que não nasce (ga-arcw20o) em dolt-health-cached-worker-nao-nasce.selftest.sh; os mutantes dos três estão no fim daqui.
+#   (ga-0vlzmsn) em dolt-health-cached-python-quebrado.selftest.sh e o worker que não nasce (ga-arcw20o) em dolt-health-cached-worker-nao-nasce.selftest.sh, a trava de worker morto (ga-c2ht4v5) em dolt-health-cached-trava-sem-worker.selftest.sh e o contrato do pid da trava em
+#   dolt-health-cached-trava-dono.selftest.sh; os mutantes dos cinco estão no fim daqui.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"; EXE="${EXE:-$HERE/dolt-health-cached.sh}"
 T=$(mktemp -d "${TMPDIR:-/tmp}/dhc.XXXXXX"); trap 'rm -rf "$T"' EXIT
@@ -78,7 +79,7 @@ EOF
 mut sem-trava 'if ! mkdir "$LOCK" 2>/dev/null; then' 'if false; then'
 mut lixo-vira-resultado "&& jq -e 'type == \"object\"' \"\$tmp\" >/dev/null 2>&1; then" "; then"
 mut vencido-vale '[ "$age" -lt "$MAX" ]' '[ "$age" -ge 0 ]'
-mut espera-o-teste 'os.close(r); os.setsid(); os.execvp' 'os.close(r); os.setsid(); import time; time.sleep(5); os.execvp'
+mut espera-o-teste 'os.setsid(); os.read(r2,1); os.execvp' 'os.setsid(); import time; time.sleep(5); os.read(r2,1); os.execvp'
 mut mesmo-grupo 'command -v python3 >/dev/null 2>&1; then' 'false; then'
 # ga-6dh445f: a idade da leitura (cache_age_s), o arquivo datado do futuro e a folga de relógio são provados em dolt-health-cached-age.selftest.sh (travado); aqui só os mutantes dele,
 # e um mutante só conta como morto se a linha de falha ESPERADA do teste dele aparecer (quebrar à toa não vale); o teste é o de idade, ou o 5º argumento do muta
@@ -110,12 +111,23 @@ muta reserva-segura-saida '( probe_once ) </dev/null >/dev/null 2>&1 &'         
 NASCE="$HERE/dolt-health-cached-worker-nao-nasce.selftest.sh"
 muta exec-sem-aviso      'sys.exit(1 if os.read(r,1) else 0)'                                 'os.read(r,1)'                                                     'E1 /bin/bash sumiu (ENOENT)'          "$NASCE"
 muta filho-sem-byte      'finally: os.write(w,b"x")'                                          'finally: pass'                                                    'E1 /bin/bash sumiu (ENOENT)'          "$NASCE"
-muta w-fecha-antes-exec  'os.setsid(); os.execvp'                                             'os.setsid(); os.close(w); os.execvp'                              'E1 /bin/bash sumiu (ENOENT)'          "$NASCE"
+muta w-fecha-antes-exec  'os.setsid(); os.read(r2,1); os.execvp'                                 'os.setsid(); os.read(r2,1); os.close(w); os.execvp'               'E1 /bin/bash sumiu (ENOENT)'          "$NASCE"
 muta reserva-invertida   '--refresh-worker </dev/null >/dev/null 2>&1 && return'              '--refresh-worker </dev/null >/dev/null 2>&1 || return'            'E1 /bin/bash sumiu (ENOENT)'          "$NASCE"
 muta pai-sempre-falha    'sys.exit(1 if os.read(r,1) else 0)'                                 'os.read(r,1); sys.exit(1)'                                        'C1 controle: worker que nasce'        "$NASCE"
-muta w-herdavel          'r,w=os.pipe(); pid=os.fork()'                                       'r,w=os.pipe(); os.set_inheritable(w,True); pid=os.fork()'         'C1 controle: worker que nasce'        "$NASCE"
+muta w-herdavel          'r,w=os.pipe(); r2,w2=os.pipe(); pid=os.fork()'                      'r,w=os.pipe(); os.set_inheritable(w,True); r2,w2=os.pipe(); pid=os.fork()' 'C1 controle: worker que nasce'    "$NASCE"
 muta sem-guarda-do-self  'if [ -f "$self" ] && [ -r "$self" ] && command -v python3'          'if command -v python3'                                            'S1 $self torto'                       "$NASCE"
 muta self-sem-f          '[ -f "$self" ] && [ -r "$self" ] && command -v'                     '[ -r "$self" ] && command -v'                                     'S2 $self é uma pasta'                 "$NASCE"
 muta self-sem-r          '[ -f "$self" ] && [ -r "$self" ] && command -v'                     '[ -f "$self" ] && command -v'                                     'S3 $self existe mas o bash não o lê'  "$NASCE"
+# ga-c2ht4v5: a trava de worker morto é provada em dolt-health-cached-trava-sem-worker.selftest.sh (travado) e o contrato do pid em dolt-health-cached-trava-dono.selftest.sh; aqui só os mutantes deles, pela mesma regra (a linha de falha ESPERADA tem de aparecer)
+SEMW="$HERE/dolt-health-cached-trava-sem-worker.selftest.sh"; DONO="$HERE/dolt-health-cached-trava-dono.selftest.sh"
+muta dono-nunca-morto    'if [ -n "$op" ] && dono_morto "$op"; then dono=morto; fi'           'if false; then dono=morto; fi'                                    'K1 filho morto'                       "$SEMW"
+muta pid-nao-gravado     'try: open(sys.argv[1],"w").write(str(pid))'                         'try: pass'                                                        'K2 worker morto'                      "$SEMW"
+muta solta-sem-tirar-pid 'rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null   # o pid gravado'     'rmdir "$LOCK" 2>/dev/null   # o pid gravado'                        'L1 controle: trava de worker VIVO'    "$SEMW"
+muta pid-do-pai          'write(str(pid))'                                                    'write(str(os.getpid()))'                                          'D8 o pid da trava é o do WORKER'      "$DONO"
+muta zumbi-vale-vivo     'Z*) return 0 ;;'                                                    'Z*) return 1 ;;'                                                  'D6 trava jovem de dono ZUMBI'         "$DONO"
+muta ps-vazio-vale-morto "'') kill -0 \"\$1\" 2>/dev/null && return 1; return 0 ;;"           "'') return 0 ;;"                                                  'D2b ps que não lista'                 "$DONO"
+muta pid-lixo-vale-pid   '*[!0-9]*) op="" ;; esac'                                            '*[!0-9]*) ;; esac'                                                'D3 pid com lixo'                      "$DONO"
+muta idade-some          '[ "$dono" = morto ] || [ $((now - lm)) -gt $((PROBE + 30)) ] || return' '[ "$dono" = morto ] || return'                                 'D5 trava velha'                       "$DONO"
+muta fallback-sem-pid    '{ echo "$!" > "$LOCK/pid"; } 2>/dev/null'                           ':'                                                                'D9 reserva'                           "$DONO"
 echo "dolt-health-cached selftest: PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]
