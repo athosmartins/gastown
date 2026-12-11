@@ -84,6 +84,7 @@ ck C11 "rsync que falha → 98 e a trava (tomada antes dele) é solta" eval '[ "
 reset; : > "$T/rsync.slow"; "$P3" -I "$M16" --host linux --repo wa --dir "$TREE" -- tests/test_a.py -n auto > "$T/out" 2>&1 & WP=$!
 for i in $(seq 1 50); do [ -e "$T/lk.tree" ] && break; sleep 0.2; done
 kill -TERM "$WP"; wait "$WP" 2>/dev/null; RC=$?
+for i in $(seq 1 50); do [ -e "$STAGE/run.lock" ] || break; sleep 0.1; done   # o trap do shell remoto roda DEPOIS de o wrapper sair (o líder do grupo morre antes dele): espera até 5 s
 ck C12 "SIGTERM no meio do rsync, com a trava já tomada → 143 e a trava é solta" eval '[ "$RC" = 143 ] && [ ! -e "$STAGE/run.lock" ]'
 
 # ---- (2) o dono da trava é pid + início do processo
