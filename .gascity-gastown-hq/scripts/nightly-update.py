@@ -1,12 +1,12 @@
 #!/usr/bin/env -S python3 -I
-"""nightly-update.py — atualização noturna (00-06h) do brew no mini64, com teste de fumaça e volta atrás (ga-3gh8dx7.1, fatias 1 a 3; épico ga-3gh8dx7). Python 3.9+, só biblioteca padrão.
+"""nightly-update.py — atualização noturna (00-06h) do brew no mini64, com teste de fumaça e volta atrás (ga-3gh8dx7.1, fatias 1 a 4; épico ga-3gh8dx7). Python 3.9+, só biblioteca padrão.
 
 Contents
   Por quê · O que atualiza · Como decide · Estados · Saída · Alarme · Segurança · Fatias seguintes · Env · Códigos
 
-POR QUÊ  08/12: o MBP passou o dia parado com o Claude Code 2.1.143 e o mini estava na 2.1.339: nada mantinha as máquinas em dia. Estas fatias entregam o miolo, no mini64, para o Claude Code e para o brew (gh, git, python, bitwarden-cli, cloudflared, tailscale, jq, uv); o resto vem nas fatias seguintes.
-O QUE ATUALIZA  a lista é o MANIFEST deste arquivo (ou NU_MANIFEST, um json). FORA, de propósito, e o job RECUSA o manifest que os traga (NEVER): beads/bd, dolt, gascity/gc, gastown (camada 2: o vigia semanal abre bead, a troca é decisão) e tmux (só com a cidade
-  drenada). Fórmula não instalada é `absent`; fórmula com `brew pin` é `pinned` (o `beads` está pinado de propósito).
+POR QUÊ  08/12: o MBP passou o dia parado com o Claude Code 2.1.143 e o mini estava na 2.1.339: nada mantinha as máquinas em dia. Estas fatias entregam o miolo, no mini64, para o Claude Code, o brew (gh, git, python, bitwarden-cli, cloudflared, tailscale, jq, uv) e os pacotes npm dos servidores MCP (playwright-mcp e o browser dele, mcp-gdrive); o resto vem nas fatias seguintes.
+O QUE ATUALIZA  a lista é o MANIFEST deste arquivo (ou NU_MANIFEST, um json). FORA, de propósito, e o job RECUSA o manifest que os traga (NEVER, também no nome e no escopo de um item npm): beads/bd, dolt, gascity/gc, gastown (camada 2: o vigia semanal abre bead, a troca é decisão) e tmux (só com a cidade
+  drenada). Fórmula ou pacote npm não instalado é `absent` (o job nunca instala o que não está lá); fórmula com `brew pin` é `pinned` (o `beads` está pinado de propósito).
 COMO DECIDE  o orquestrador roda um worker (este mesmo arquivo, `--worker`; as fatias seguintes o mandam também por ssh) que, por fórmula: versão antes → candidata (igual = `current`; igual à que já reprovou = `held`) → fumaça ANTES → `brew upgrade` → versão depois →
   fumaça DEPOIS. Fumaça = comandos simples, SEM rede, que provam que a ferramenta serve (gh --version e gh auth token, bw status, python importando ssl/sqlite3...), rodados pelo caminho ABSOLUTO sob o prefixo do brew (o git/jq da Apple na frente do PATH não podem passar pelo keg); cada passo dá ok / fail / unknown (OSError e rc≠0 = fail; estouro de prazo = unknown). VOLTA ATRÁS só quando a fumaça DEPOIS falha
   num passo que NÃO falhava na de ANTES (a comparação é por NOME de passo: uma quebra velha não esconde uma nova) (ou quando o comando falhou, a versão mudou e a fumaça não deu para julgar: ferramenta pela metade): se todo passo que falha depois já falhava antes o defeito não é da atualização (`broken_before`, nada é desfeito). A volta é VERIFICADA (versão == a de antes E nenhum passo novo falhando
@@ -19,6 +19,8 @@ COMO DECIDE  o orquestrador roda um worker (este mesmo arquivo, `--worker`; as f
   A volta religa o symlink para <versions>/<antes> (troca atômica; sem o arquivo, `claude install <antes>`). A linha da manhã diz a versão do claude por máquina e se são iguais (só com 2 ou mais máquinas).
   A fumaça é `fail` SÓ com prova de defeito do binário (não roda: ENOENT/EACCES/ENOEXEC; morreu por sinal de falha; `--version` com rc≠0 ou sem versão; saiu 0 sem o JSON do claude); erro de API/rede/chave/cota, falta de recurso no spawn (EAGAIN, ENOMEM), SIGKILL, rc≠0 sem prova e UMA amostra sem texto são `unknown`. Versão igual depois do update com a fumaça falhando não tem o que desfazer: kept_unknown, sem volta atrás.
   RETENÇÃO: a candidata só se descobre instalando, então a noite seguinte reinstala a versão retida, vê que a versão depois É a retida e volta atrás na hora (`held`: sem chamada de modelo NELA e sem bead; a fumaça de antes e a da volta ainda chamam o modelo, na versão de antes; se a volta falhar, rollback_failed/P0).
+  NPM (fatia 4): a candidata é `npm view <pacote> version`, SÓ se for mais nova que a instalada (`latest` recuado ou instalação à mão adiante nunca rebaixa); `npm install <pacote>@<candidata>` e depois os PÓS-PASSOS do item (playwright: `install chromium`), e pós-passo com erro é comando com erro. Fumaça = os passos do item, sem rede (chromium headless abre e fecha; `npm ls`), mais o servidor MCP: `initialize` + `tools/list` com pelo menos 1 ferramenta, `fail` SÓ com prova
+  (não sobe, morre sem responder, responde erro ou sem ferramenta); calado até o prazo, SIGKILL e falta de recurso no spawn são `unknown`. A volta é `npm install <pacote>@<antes>` (o pós-passo dela não é fatal: a fumaça depois da volta decide). Pacote JÁ em dia com pós-passo roda o pós-passo mesmo assim (o defeito real de 09/12: o mini tinha o MCP novo sem o chromium que ele pede): `updated` só com a fumaça que falhava passando E o pós-passo rc 0; a fumaça que continua falhando é `update_failed`; sem resposta, `kept_unknown`.
 ESTADOS (por fórmula)  updated · current (já era a mais nova) · held · absent · pinned · would_update (--dry-run) · kept_unknown (ficou, sem prova inteira: fumaça DEPOIS sem resposta, versão depois ilegível, ou o comando saiu com erro mas a versão mudou e a fumaça passa; aparece com «?») · broken_before · update_failed (o comando falhou,
   ou saiu 0 sem a versão mudar, ou a versão depois é ilegível; a ferramenta serve, mas a atualização não está provada: conta como falha) ·
   rolled_back · rollback_failed · deadline (passou das 04:30: não começa item novo, o rebuild do engine é 04:45; a linha da manhã lista quem ficou sem rodar) · error (defeito do job nesse item, ou a linha dele não chegou do worker: nunca vira ok). Por máquina: ok · skipped_disk (< NU_MIN_FREE_GB livres) · outside_window ·
@@ -27,7 +29,7 @@ SAÍDA  stdout (uma linha por ferramenta que mudou ou falhou + a linha da manhã
 ALARME  rolled_back/update_failed → bead P1; rollback_failed → bead P0; máquina `incomplete`/`error` → bead P1. UMA bead por rótulo nightly-update:<máquina>:<ferramenta> (a máquina inteira usa `_machine`): se já há uma não fechada, comenta nela; a bead NÃO fecha sozinha, quem a fecha é gente.
   `bd list` que falha NÃO cria (duplicata é pior que esperar a noite): a bead fica em `pending_beads` do state.json e a rodada seguinte repete; pendente torta no state.json (item sem forma, prio que não é int de 0 a 4, ou `pending_beads` que não é lista) é descartada com aviso no stderr. Notify P3 (P4 se houve rollback_failed) com a linha da manhã. broken_before, kept_unknown, held e deadline vão só para a linha da manhã, sem bead.
 SEGURANÇA  o worker se recusa fora de 00:00-06:00 do relógio DA MÁQUINA (só o --force-window do operador passa). --dry-run não instala nada, não grava log, estado nem resumo (state.json torto só avisa, nunca é renomeado), não cria bead nem notify; mexe só no índice do `brew update` e no arquivo de lock.
-FATIAS SEGUINTES (ga-3gh8dx7.1): MCP e browsers do Playwright · mini16 e MBP por ssh (com presença), --report, plist e runbook. A implementação completa e testada está em origin/wip/ga-3gh8dx7.1-completo.
+FATIAS SEGUINTES (ga-3gh8dx7.1): mini16 e MBP por ssh (com presença), --report, plist e runbook. A implementação completa e testada está em origin/wip/ga-3gh8dx7.1-completo.
 Env: GC_CITY_PATH · NU_OUT (estado) · NU_MANIFEST · NU_BD · NU_NOTIFY · NU_MIN_FREE_GB (10) · NU_LAST_START (04:30) · NU_MACHINE_TIMEOUT_S (5400) · NU_SMOKE_TIMEOUT_S (90) · NU_KEY_CMD (comando que imprime a chave do pool; sem ele, o provider gc-session-ssh) · de teste: NU_NOW ("AAAA-MM-DD HH:MM").
 CÓDIGOS  0 rodou (ferramenta que voltou atrás NÃO muda o código: o alarme é a bead e o notify) · 1 rodada cega · 2 uso.
 """
@@ -42,6 +44,7 @@ import importlib.util
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -56,6 +59,7 @@ CITY = os.environ.get("GC_CITY_PATH") or (os.path.dirname(HERE) if HERE else os.
 OUT = os.environ.get("NU_OUT") or os.path.join(CITY, ".gc", "nightly-update")
 LOG = os.path.join(OUT, "nightly-update.jsonl") if os.environ.get("NU_OUT") else os.path.join(CITY, ".gc", "logs", "nightly-update.jsonl")
 MARK, KEY_RE, VER_RE = "@@NU@@ ", re.compile(r"sk-ant-[A-Za-z0-9_-]+"), re.compile(r"\d+\.\d+(?:\.\d+)*")
+NPM_VER, NPM_NAME = re.compile(r"\d+\.\d+\.\d+"), re.compile(r"(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*")  # versão ESTÁVEL X.Y.Z e nome de pacote npm, sempre com fullmatch: pré-lançamento («1.0.0-beta.1») é ilegível → error, nunca um «1.0.0» tirado dele (instalaria uma versão que não existe) e nada fora do padrão vai para argv ou holds
 QUOTA_RE = re.compile(r"usage limit|rate.?limit|quota|credit balance|overloaded|\b429\b|\b529\b", re.I)  # limite da CONTA, não defeito da versão: a fumaça fica `unknown`
 CRASH_SIGNALS = frozenset(int(x) for x in (signal.SIGILL, signal.SIGABRT, signal.SIGBUS, signal.SIGFPE, signal.SIGSEGV))  # o binário morreu por defeito dele; SIGKILL/SIGTERM podem ser o sistema (sem memória, prazo)
 BROKEN_SPAWN = frozenset({errno.ENOENT, errno.EACCES, errno.ENOEXEC})  # o spawn que prova o BINÁRIO: não está lá, não executa, não tem formato; EAGAIN/ENOMEM/EMFILE (o mini a load 56-64) são a máquina
@@ -67,6 +71,8 @@ SMOKE_TIMEOUT_S = int(os.environ.get("NU_SMOKE_TIMEOUT_S", "90"))  # por passo d
 BREW_ENV = {"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1", "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_ENV_HINTS": "1"}
 
 SMOKE_PY = "import ssl, sqlite3, json, urllib.request"
+SMOKE_CHROMIUM = ("const {chromium}=require('playwright-core');(async()=>{const b=await chromium.launch({headless:true});await b.close()})()"  # o browser que o MCP pede abre e fecha: o `tools/list` é só uma lista e não o exercita (o defeito de 09/12 foi o chromium não baixado)
+                  ".catch(e=>{console.error(e.message);process.exit(1)})")
 # a fumaça NÃO usa a rede (rede fora na hora da fumaça não pode virar «a atualização quebrou»): `gh auth token` lê a credencial guardada, offline; só o rc conta (com rc 0 `run_step` descarta a saída, o token, sem gravar; sem credencial ele não imprime token)
 DEFAULT_MANIFEST = {
     "claude": {"bin": "~/.local/bin/claude", "versions": "~/.local/share/claude/versions"},
@@ -80,6 +86,11 @@ DEFAULT_MANIFEST = {
         {"name": "tailscale", "smoke": [["tailscale", "version"]]},
         {"name": "jq", "smoke": [["jq", "--version"], ["jq", "-n", "1"]]},
         {"name": "uv", "smoke": [["uv", "--version"]]},
+    ],
+    "npm": [  # `dir`: pacote instalado numa pasta (a fumaça e os pós-passos rodam nela) · `global`: `npm -g`. `mcp`: o servidor que a fumaça conversa · `post`: o que baixa o que o pacote precisa
+        {"name": "@playwright/mcp", "dir": "~/.local/share/playwright-mcp", "mcp": ["node", "node_modules/@playwright/mcp/cli.js"],
+         "post": [["node", "node_modules/playwright-core/cli.js", "install", "chromium"]], "smoke": [["node", "-e", SMOKE_CHROMIUM]]},
+        {"name": "@isaacphi/mcp-gdrive", "global": True, "smoke": [["npm", "ls", "-g", "--depth=0", "@isaacphi/mcp-gdrive"]]},
     ],
 }
 
@@ -204,7 +215,20 @@ def load_manifest(path: str = "") -> dict:
         base = str(it.get("name", "")).split("/")[-1].split("@")[0].lower()  # `homebrew/core/tmux@3` → `tmux`
         if not isinstance(it.get("smoke"), list) or not it.get("name") or base in NEVER:
             raise ValueError(f"item de brew recusado: {it.get('name')!r} (sem smoke, sem nome ou em NEVER)")
+    npms = man.get("npm")  # ausente → o job não mexe em npm; torto (não é lista, item sem forma) → rodada cega, como o `claude`: o worker não pode cair com TypeError no meio da noite
+    if npms is not None and not isinstance(npms, list):
+        raise ValueError("`npm` do manifest recusado (esperava uma lista de itens)")
+    for it in npms or []:
+        nm = it.get("name") if isinstance(it, dict) else None
+        if not (isinstance(nm, str) and NPM_NAME.fullmatch(nm) and not NEVER.intersection(re.split(r"[@/]", nm)) and bool(it.get("dir")) != bool(it.get("global")) and isinstance(it.get("dir", ""), str)
+                and argvs(it.get("smoke")) and argvs(it.get("post", [])) and argvs([it["mcp"]] if "mcp" in it else [])):
+            raise ValueError(f"item de npm recusado: {nm!r} (nome fora do padrão npm ou em NEVER, `dir` e `global` juntos ou nenhum, ou smoke/post/mcp que não são comandos)")
     return man
+
+
+def argvs(x) -> bool:
+    """x é uma lista de comandos, cada um uma lista não vazia de textos não vazios: um texto solto no lugar do comando viraria um Popen em cima da string."""
+    return isinstance(x, list) and all(isinstance(a, list) and a and all(isinstance(w, str) and w for w in a) for a in x)
 
 
 # ---------------------------------------------------------------- fumaça
@@ -228,6 +252,84 @@ def run_step(argv: list, cwd: str = None, env: dict = None, timeout: int = 90) -
     return ("ok", "") if r.rc == 0 else ("fail", f"{' '.join(argv[:3])}: rc {r.rc}: {tail(r.text, 200)}")
 
 
+def mcp_tools(argv: list, cwd: str = None, timeout: int = SMOKE_TIMEOUT_S) -> tuple:
+    """Fumaça de servidor MCP por stdio: `initialize` + `tools/list` com pelo menos 1 ferramenta. (estado, motivo). `fail` SÓ com prova de defeito do servidor: não sobe (ENOENT/EACCES/ENOEXEC), morre sem responder (saiu sozinho ou por sinal de falha), responde com erro ou responde sem ferramenta. Calado até o prazo (o mini a load 56-64 pode só estar lento), falta de recurso no spawn e SIGKILL/SIGTERM são `unknown`: a máquina, não a versão."""
+    with tempfile.TemporaryFile() as errf:  # o stderr do servidor vai para um arquivo: um cano cheio travaria a conversa, e o fim dele diz por que o servidor morreu
+        try:
+            p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf, cwd=cwd, start_new_session=True)
+        except OSError as e:
+            return ("fail" if e.errno in BROKEN_SPAWN else "unknown"), f"servidor MCP não sobe ({e.__class__.__name__})"
+        buf, end = b"", time.monotonic() + timeout
+
+        def send(msg: dict) -> None:
+            try:
+                p.stdin.write((json.dumps(msg) + "\n").encode())
+                p.stdin.flush()
+            except OSError:  # cano quebrado: o servidor já fechou a entrada e morreu; o recv() seguinte vê a saída fechar
+                pass
+
+        def recv(n: int):
+            """dict = a resposta de id `n` · "calado" = nada até o prazo · "morreu" = a saída do servidor fechou."""
+            nonlocal buf
+            while True:
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    try:
+                        m = json.loads(line)
+                    except ValueError:
+                        continue  # vazio/ilegível (linha de log do servidor, não é resposta) → pula a linha
+                    if isinstance(m, dict) and m.get("id") == n:
+                        return m
+                left = end - time.monotonic()
+                if left <= 0:
+                    return "calado"
+                if select.select([p.stdout], [], [], min(left, 1.0))[0]:
+                    chunk = os.read(p.stdout.fileno(), 65536)
+                    if not chunk:
+                        return "morreu"
+                    buf += chunk
+
+        def gone(why: str) -> tuple:
+            """(estado, motivo) de uma resposta que não veio."""
+            if why == "calado":
+                return "unknown", f"servidor MCP calado por {timeout}s (a máquina pode estar lenta: não prova defeito da versão)"
+            try:
+                rc = p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                return "unknown", "servidor MCP fechou a saída mas segue vivo"
+            errf.seek(0)
+            txt = tail(errf.read().decode("utf-8", "replace"), 160)  # vazio (o servidor não escreveu nada) → texto vazio; falhou (o arquivo não lê) → o OSError sobe e o item vira `error`, nunca um `fail` sem prova
+            if rc < 0 and -rc not in CRASH_SIGNALS:
+                return "unknown", f"servidor MCP morto pelo sinal {-rc} (pode ser o sistema, não a versão)"
+            return "fail", f"servidor MCP morreu sem responder (rc {rc}): {txt}"
+
+        try:
+            init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "nightly-update", "version": "1"}}}
+            for n, msgs in ((1, [init]), (2, [{"jsonrpc": "2.0", "method": "notifications/initialized"}, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}])):
+                for x in msgs:
+                    send(x)
+                m = recv(n)
+                if not isinstance(m, dict):
+                    return gone(m)
+                if m.get("error") is not None:
+                    return "fail", f"servidor MCP respondeu erro ao {'initialize' if n == 1 else 'tools/list'}: {one(m['error'], 120)}"
+            res = m.get("result")
+            tools = res.get("tools") if isinstance(res, dict) else None  # vazio ([]) e ilegível (sem `result`, ou `tools` que não é lista) → fail: o servidor RESPONDEU e não tem o que a fumaça pede
+            return ("ok", f"{len(tools)} ferramenta(s)") if isinstance(tools, list) and tools else ("fail", "servidor MCP respondeu ao tools/list sem nenhuma ferramenta")
+        finally:
+            if p.poll() is None:  # só mata quem ainda vive: o pid de quem já foi recolhido pode ser de outro processo
+                kill_tree(p.pid)
+            for f in (p.stdin, p.stdout):
+                try:
+                    f.close()
+                except OSError:  # a entrada com cano quebrado reclama ao descarregar
+                    pass
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+
+
 # ---------------------------------------------------------------- ferramentas (uma classe por tipo)
 class Tool:
     kind = ""
@@ -241,6 +343,8 @@ class Tool:
     def upgrade(self) -> tuple: raise NotImplementedError  # (ok, saída)
     def smoke(self) -> tuple: raise NotImplementedError  # (estado, motivo, NOMES dos passos que falharam)
     def rollback(self, before: str, after: str) -> str: raise NotImplementedError  # "" = voltou e conferiu · texto = por que não
+    def has_refresh(self) -> bool: return False  # só o pacote npm com pós-passo tem o que rodar com a versão já em dia
+    def refresh(self) -> tuple: raise NotImplementedError  # (ok, saída) dos pós-passos
 
 
 class ClaudeTool(Tool):
@@ -418,6 +522,107 @@ class BrewTool(Tool):
         return ""
 
 
+class NpmTool(Tool):
+    kind = "npm"
+
+    def __init__(self, item: dict, ctx: dict):
+        super().__init__(item["name"], ctx)
+        self.item = item
+        self.dir = home(item["dir"]) if item.get("dir") else None  # None = pacote global (`npm -g`)
+
+    def _npm(self, args: list, timeout: int = 600) -> R:
+        return sh(["npm"] + args, timeout=timeout, cwd=self.dir)
+
+    def _pkg_json(self) -> str:
+        return os.path.join(self.dir, "node_modules", self.name, "package.json")
+
+    def _deps(self) -> dict:
+        # vazio (rc 0 sem `dependencies`) → {} (nenhum pacote global); falhou/ilegível (npm que não roda, saída que não é um objeto JSON, rc≠0 sem `dependencies`: o `{"error": …}` de um npm que falhou) → Unreadable: o item vira error, nunca «ausente». rc≠0 COM `dependencies` é o `npm ls` que acha problema na árvore (peer faltando) e imprime o JSON bom: vale.
+        r = self._npm(["ls", "-g", "--depth=0", "--json"], 120)
+        try:
+            deps = json.loads(r.out).get("dependencies", {} if r.rc == 0 else None)
+        except (ValueError, AttributeError):
+            deps = None
+        if not isinstance(deps, dict):
+            raise Unreadable(f"npm ls -g ilegível (rc {r.rc})")
+        return deps
+
+    def present(self) -> bool:
+        if not self.dir:
+            return self.name in self._deps()
+        # vazio (sem package.json: não instalado) → False; falhou/ilegível (sem permissão, caminho torto) → Unreadable: error, nunca «ausente»
+        try:
+            os.stat(self._pkg_json())
+            return True
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError as e:
+            raise Unreadable(f"{self.name} ilegível: {e.__class__.__name__} ao procurar o pacote em {self.dir}")
+
+    def version(self) -> str:
+        # vazio (sem `version`) e falhou/ilegível (package.json que não abre ou não é JSON, versão fora do padrão) → Unreadable: o item vira error, nunca «atual»
+        if self.dir:
+            try:
+                with open(self._pkg_json()) as f:
+                    v = json.load(f).get("version")
+            except (OSError, ValueError, AttributeError):
+                v = None
+        else:
+            d = self._deps().get(self.name)
+            v = d.get("version") if isinstance(d, dict) else None
+        if not isinstance(v, str) or not NPM_VER.fullmatch(v):
+            raise Unreadable(f"versão de {self.name} ilegível")
+        return v
+
+    def candidate(self):
+        # vazio/falhou/ilegível (npm view sem versão: rede fora, pacote sumido, saída que não é só uma versão) → Unreadable: error, nunca «já é a mais nova»
+        r = self._npm(["view", self.name, "version"], 120)
+        v = r.out.strip() if r.rc == 0 else ""
+        if not NPM_VER.fullmatch(v):
+            raise Unreadable(f"npm view {self.name} ilegível (rc {r.rc})")
+        num = lambda s: tuple(int(x) for x in s.split("."))  # noqa: E731
+        return v if num(v) > num(self.version()) else None  # nunca rebaixa: `latest` recuado ou instalação à mão adiante é «nada mais novo»
+
+    def _install(self, ver: str) -> R:
+        return self._npm(["install"] + ([] if self.dir else ["-g"]) + [f"{self.name}@{ver}", "--no-audit", "--no-fund"])
+
+    def _post(self) -> tuple:
+        """os pós-passos do item, em ordem: (ok, saída do que falhou). Vazio (item sem `post`) → (True, "")."""
+        for cmd in self.item.get("post") or []:
+            p = sh(cmd, timeout=900, cwd=self.dir)
+            if p.rc != 0:
+                return False, "pós-passo falhou: " + tail(p.text)
+        return True, ""
+
+    def upgrade(self) -> tuple:
+        r = self._install(self.cand)
+        return self._post() if r.rc == 0 else (False, tail(r.text))
+
+    def has_refresh(self) -> bool:
+        return bool(self.item.get("post"))
+
+    def refresh(self) -> tuple:
+        return self._post()
+
+    def smoke(self) -> tuple:
+        # vazio (item sem `smoke` nem `mcp`) → judge([]) = unknown: sem passo não há prova, nunca `ok`; falhou → o passo que falha entra nos NOMES, como no brew (a comparação antes × depois é por nome)
+        steps = self.item.get("smoke") or []
+        rs = [run_step(s, cwd=self.dir, timeout=SMOKE_TIMEOUT_S) for s in steps]
+        names = [" ".join(s) for s in steps]
+        if self.item.get("mcp"):
+            rs.append(mcp_tools(self.item["mcp"], cwd=self.dir))
+            names.append("mcp tools/list")
+        st, why = judge(rs)
+        return st, why, frozenset(n for n, r in zip(names, rs) if r[0] == "fail")
+
+    def rollback(self, before: str, after: str) -> str:
+        r = self._install(before)
+        if r.rc != 0:
+            return f"npm install {self.name}@{before} falhou: {tail(r.text, 160)}"
+        self._post()  # o pós-passo da volta (baixar o browser da versão antiga, em geral já baixado) NÃO é fatal: a fumaça depois da volta decide
+        return ""
+
+
 # ---------------------------------------------------------------- um item: antes → atualiza → depois → decide
 def decide(ok: bool, before: str, after: str, cand: str, sb: str, sa: str, new_fail: bool = False) -> tuple:
     """(ação, motivo) depois de um `upgrade`. ok = o comando saiu 0 · after "" = versão depois ILEGÍVEL · cand "?" = a candidata só se descobre instalando · sb/sa = fumaça antes/depois (ok·fail·unknown) · new_fail = algum passo que falha depois NÃO falhava antes (só pesa com sa == fail; omitido = nenhum).
@@ -444,6 +649,22 @@ def decide(ok: bool, before: str, after: str, cand: str, sb: str, sa: str, new_f
     return ("kept_unknown", "comando 0 e fumaça depois sem resposta") if ok else ("rollback", "")  # sa == unknown: comando com erro + sem como julgar = ferramenta pela metade
 
 
+def refresh(tool: Tool, row: dict) -> None:
+    """Pacote JÁ na versão mais nova com pós-passo (npm: baixar o browser que a fumaça pede): roda o pós-passo e confere. `row` chega `current` e só muda com prova: `updated` (a fumaça que FALHAVA passa E o pós-passo saiu 0), `update_failed` (a fumaça segue falhando depois do pós-passo), `kept_unknown` (sem como julgar: fumaça sem resposta depois, ou passa mas o pós-passo saiu com erro). A versão não mudou: não há volta atrás."""
+    sb, why_b, _ = tool.smoke()
+    ok, out = tool.refresh()
+    sa, why_a, _ = tool.smoke()
+    row["smoke_before"], row["smoke_after"] = sb, sa
+    if sa == "fail":
+        row["status"], row["detail"] = "update_failed", f"a fumaça segue falhando depois do pós-passo: {one(why_a, 200)}" + ("" if ok else f" · {out}")
+    elif sa != "ok":
+        row["status"], row["detail"] = "kept_unknown", f"fumaça depois do pós-passo sem resposta: {one(why_a, 200)}" + ("" if ok else f" · {out}")
+    elif sb == "fail":
+        row["status"], row["detail"] = ("updated", f"pós-passo instalou o que faltava: a fumaça que falhava ({one(why_b, 100)}) passa") if ok else ("kept_unknown", f"a fumaça que falhava passa, mas {out}: ficou, sem prova de instalação inteira")
+    elif not ok:
+        row["detail"] = f"{out} (a fumaça passa: nada a fazer)"
+
+
 def process(tool: Tool, host: str, holds: dict, dry: bool) -> dict:
     row = {"tool": tool.name, "kind": tool.kind, "status": "", "before": "", "after": "", "candidate": "", "smoke_before": "", "smoke_after": "", "smoke_back": "", "detail": "", "bad_version": ""}
     try:
@@ -455,6 +676,8 @@ def process(tool: Tool, host: str, holds: dict, dry: bool) -> dict:
         row["candidate"] = cand or ""
         if cand is None or cand == before:
             row["status"] = "current"
+            if not dry and tool.has_refresh():  # em dia, mas o browser do pacote pode faltar (09/12: o mini tinha o playwright-mcp novo sem o chromium que ele pede)
+                refresh(tool, row)
             return row
         if cand != "?" and holds.get(f"{host}:{tool.name}") == cand:
             row["status"], row["detail"] = "held", f"{cand} já reprovou nesta máquina; espera uma versão diferente"
@@ -591,6 +814,7 @@ def worker() -> int:
         # vazio/falhou/ilegível (rc≠0 ou saída que não é caminho absoluto) → None: a fumaça não sabe qual binário exercitar e o item que ia atualizar vira `error` antes do upgrade
         ctx["bindir"] = os.path.join(p.out.strip(), "bin") if p.rc == 0 and os.path.isabs(p.out.strip()) else None
         tools += [BrewTool(i, ctx) for i in brews]
+    tools += [NpmTool(i, ctx) for i in man.get("npm") or []]  # vazio (sem a chave) → nenhum item npm; torto já foi recusado em load_manifest
     for t in tools:
         now = clock(cfg) if cfg.get("now") else datetime.datetime.now()
         if not cfg.get("force_window") and now.hour * 60 + now.minute >= last:
@@ -690,12 +914,13 @@ def run_machine(label: str, base: dict, key: str = "") -> dict:
         notes.append("brew update falhou: o índice pode estar velho (" + one(st["brew_update_failed"].get("detail", ""), 160) + ")")
     # vazio → manifest sem itens (load_manifest recusa); falhou/ilegível → não sei o que esperar: fica o aviso na máquina, nunca «chegou tudo»
     try:
-        want = [i["name"] for i in load_manifest(base.get("manifest_path", ""))["brew"]]
+        man = load_manifest(base.get("manifest_path", ""))
+        want = {**{i["name"]: "brew" for i in man["brew"]}, **{i["name"]: "npm" for i in man.get("npm") or []}}  # nome → tipo
     except ValueError as e:
-        want = []
+        want = {}
         notes.append(f"não conferi as linhas recebidas com o manifest ({one(e, 100)})")
     got = {x.get("tool") for x in rows}  # `rows` é a MESMA lista de res["rows"]: a linha de item perdida (JSON cortado, pulado em read_rows) entra como error
-    rows += [{"tool": n, "kind": "brew", "status": "error", "detail": "a linha deste item não chegou do worker (cortada ou perdida): sem prova do que aconteceu com ele"} for n in want if n not in got]
+    rows += [{"tool": n, "kind": want[n], "status": "error", "detail": "a linha deste item não chegou do worker (cortada ou perdida): sem prova do que aconteceu com ele"} for n in want if n not in got]
     res["detail"] = " · ".join(notes)
     return res
 
