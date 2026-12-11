@@ -2410,8 +2410,8 @@ gate_dolt_reading_too_old() {
 # genuine timeout, a false FAIL where a quota-stop wants a re-queue. Any other argument is ignored (the stamp is honored). The stamp is a DECIMAL number whatever its spelling (10#):
 # $(( )) reads a leading 0 as octal, so "0900" or a zero-padded epoch with an 8 or 9 killed this function (rc 1, no answer, stamp never rewritten), and one without 8/9 silently meant another age.
 # ga-65sruds: a number is bounded in SIZE too. More than 18 digits can overflow the integer tests (`[` prints "integer expression expected" on stderr and falls through; $(( )) wraps without a word), so the stamp
-# and GATE_QUOTA_BACKOFF_SECS (the zeros at their left are spelling and do not count: ga-fuxjvbl gave the knob the same exemption the stamp had) and the clock are unreadable at 19+ significant digits: the stamp and the clock mean "ask the checker"
-# (a clock like that never writes a stamp), the knob the shipped value.
+# and GATE_QUOTA_BACKOFF_SECS are unreadable at 19+ SIGNIFICANT digits (the zeros at their left are spelling and do not count: ga-fuxjvbl gave the knob the same exemption the stamp had), the clock at 19+ characters (it has no such exemption):
+# the stamp and the clock mean "ask the checker" (a clock like that never writes a stamp), the knob the shipped value.
 # SELFTEST-EXTRACT gate-quota-state: BEGIN
 gate_quota_state() {
   if [ -n "${GATE_QUOTA_OVERRIDE:-}" ]; then
