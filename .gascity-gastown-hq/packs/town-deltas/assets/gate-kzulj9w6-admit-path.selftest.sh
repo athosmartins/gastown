@@ -18,14 +18,14 @@
 #      Q3 carimbo velho (> espera) → pergunta de novo; ok / limited APAGAM o carimbo (um verificador que volta é ouvido)
 #      Q4 carimbo no futuro, lixo, vazio ou ilegível → pergunta (o estado inerte é o de sempre, nunca "pular"); zero à esquerda ("0900", época preenchida com zeros) é DECIMAL (10#): a função não morre (ga-naxxqkv)
 #      Q5 carimbo jovem + verificador que diria limited → unknown (o custo declarado da espera; nunca ok, nunca limited vindo do carimbo)
-#      Q6 GATE_QUOTA_BACKOFF_SECS=0 → pergunta toda vez; valor torto (oops, -1) → vale o padrão (900), não "sem espera" nem "espera para sempre"
+#      Q6 GATE_QUOTA_BACKOFF_SECS=0 → pergunta toda vez; valor torto (oops, -1) → vale o padrão (900), não "sem espera" nem "espera para sempre"; GATE_QUOTA_TIMEOUT_SECS com zero em qualquer
+#         grafia (00, 000) ou com unidade (1m) → vale o padrão (15): o prazo que o timeout(1) recebe é medido com um timeout falso
 #      Q7 falha RÁPIDA do verificador (exit 1) não grava carimbo: só o prazo estourado (124) conta
 #      Q8 `fresh` (a Phase C pergunta ao verificador com o carimbo da admissão jovem, e a resposta ainda grava ou limpa o carimbo); sem `fresh` (admissão, freio do E5) ou com outro argumento o carimbo vale
 #      Q9 fiação estática: o único `$(gate_quota_limited …)` do dispatcher é o da Phase C e pede `fresh`
-#      (Q6 também: GATE_QUOTA_TIMEOUT_SECS com zero em qualquer grafia, 00 / 000, ou com unidade, 1m, vale o padrão: o prazo que o timeout(1) recebe é medido com um timeout falso)
 #   M  mutantes: cada guarda tem um que precisa deixar algo vermelho
 #   S  bash -n em bash 5 e no /bin/bash 3.2 do mini
-# Exit 0 iff tudo vale. QG_KZULJ9W6_DISPATCHER=<arquivo> roda contra outro dispatcher (o HEAD anterior fica vermelho em P1, P3 e Q2).
+# Exit 0 iff tudo vale. QG_KZULJ9W6_DISPATCHER=<arquivo> roda contra outro dispatcher (o HEAD anterior ao ga-kzulj9w.6 fica vermelho em P1, P3 e Q2; o anterior ao ga-naxxqkv, em Q4, Q6, Q8 e Q9).
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
