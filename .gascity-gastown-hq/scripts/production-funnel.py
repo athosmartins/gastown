@@ -10,6 +10,7 @@ USO  production-funnel.py [--city DIR] [--agora ISO|epoch] [--dias N=7] [--horas
 
 OS 8 INDICADORES  mergeadas 160/dia · despachadas 200 · enviadas ao gate 200 · revisadas 200 · aprovação na 1ª tentativa 80% · mergeadas no ar em ≤ 2 h 95% · fila despachável ≥ 20 · vagas ocupadas ≥ 80% por máquina.
   De onde vem cada um, a definição e o que fica de fora: docs/runbooks/production-funnel.md.
+CONSERTO RARO  (ga-dnap4dj.2, decisão do Athos 11/12) a bead mergeada com rótulo `raro-de:*` conta À PARTE, fora da meta de 160: a célula `mergeadas` traz `valor` = as que NÃO são conserto raro (é ele que a meta compara), `raros` = os consertos raro-de:* ("+M") e `rotulo_ilegivel` = as mergeadas cujo rótulo não deu para ler (bead que o `bd` não devolveu, `labels` que não é lista de texto, veredito sem id de bead legível). Três estados: ilegível NÃO entra no `valor` (não vira «não é raro») e NÃO some (tem linha própria); bead SEM a chave `labels` é bead sem rótulo (o `bd` a omite quando não há), não ilegível. Nenhuma lida = `valor` null. Campos ADITIVOS: `versao` segue 1.
 ERRO × VAZIO  cada célula é um valor medido (0 medido incluso) ou null com a `nota` do motivo. Fonte que não abre, que não cobre a janela inteira (log girado), que falha ou que não distingue zero de «não respondeu» (lista vazia de notebook: o provider cala o que não responde) dá null: nunca 0.
   Entrega lida só em parte (o gc ou o bd falhou): a célula do indicador 6 traz `merges` e `sem_leitura` com a `nota`, a linha do placar diz «(entregas lidas X de Y)», e com mais de 10% sem leitura a célula perde o status.
 RECURSOS  `recursos` (wa-l2qcy7.1, campo ADITIVO: o contrato `versao` 1 não muda): média e pico de CPU% e RAM% de cada máquina NO DIA local (e a média por hora), lidos de .gc/host-resources.jsonl, que o
@@ -43,6 +44,7 @@ DESPACHO = re.compile(r"\[pilot-dispatcher\] +Dispatch complete(?: \([a-z-]+\))?
 FILA = re.compile(r"Emitted dispatchable queue .*\(count=(\d+),")
 FILA_MAX_DIGITOS, CAP_MAX = 9, 10_000  # FILA_MAX_DIGITOS: um `count=` com mais dígitos não é tamanho de fila · CAP_MAX: um `cap` de host acima dele não é vaga de sessão (hoje são 3 a 10). Os dois vêm de arquivo editável à mão e, sem teto, um número gigante virava OverflowError/ValueError que derrubava o funil inteiro (wa-v24hdn)
 RAM_PICO_ALTO, LOCAL_HOST = 90.0, "mini64"  # RAM com pico a partir daqui acende `pico_alto` (decisão técnica do wa-l2qcy7, 10/12) · nome do mini local nos registros do amostrador
+RARO_DE = "raro-de:"  # o rótulo do conserto de achado raro (`raro-de:<fonte>`, aberto pelo quality-gate-guard.sh, ga-5taq701): a bead mergeada que o leva sai da meta de 160 (ga-dnap4dj.2)
 ID_OK = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")  # id de bead que vai em argv do bd: o que não casa não é consultado e entra em `sem_leitura`
 JSON_RUIM = (ValueError, RecursionError)  # `json.loads` num texto fundo demais levanta RecursionError, que NÃO é ValueError: quem lê JSON de fora pega os dois, senão o funil inteiro cai por um texto torto (wa-0wdqt8)
 ESCALAR = (str, int, float, bool, type(None))  # o que o JSON de fora tem de não aninhado: lista e objeto (fundos ou rasos) NÃO são escalares e nunca entram em `str()`, ver `_texto` (wa-0ggd8s)
@@ -185,8 +187,27 @@ def ler_gate(path):
     return f
 
 
+def _rotulo(r):
+    """raro | normal | ilegivel: a linha que o `bd list --json` devolveu para a bead mergeada. TRÊS estados, nunca dois (ga-dnap4dj.2)."""
+    # vazio → linha sem a chave `labels` = bead sem rótulo nenhum (o `bd` a omite quando não há): normal; falhou/ilegível → ilegivel: bead que o `bd` não devolveu (r None), `labels` que não é lista de texto (null, texto solto, objeto, elemento que não é texto): não dá para saber se é raro, e nunca vira «normal»
+    if not isinstance(r, dict):
+        return "ilegivel"
+    if "labels" not in r:
+        return "normal"
+    lab = r["labels"]
+    if not isinstance(lab, list) or not all(isinstance(x, str) for x in lab):
+        return "ilegivel"
+    return "raro" if any(x.startswith(RARO_DE) and len(x) > len(RARO_DE) for x in lab) else "normal"  # `raro-de:` sem fonte não é o rótulo do guard (que exige ao menos um caractere depois dos dois pontos)
+
+
 def ler_entrega(city, merges, agora):
     """merges {bead: (epoch do merge, rig)} -> ({bead: no_prazo|atrasada|pendente}, nota). Bead sem leitura NÃO entra no dict nem em lado nenhum da conta: quem chama a conta como `sem_leitura`. nota = por que o `gc rig list` não valeu (None se valeu)."""
+    res, nota, _ = ler_entrega_e_rotulos(city, merges, agora)
+    return res, nota
+
+
+def ler_entrega_e_rotulos(city, merges, agora):
+    """O mesmo de `ler_entrega`, e um terceiro valor: {bead: raro|normal|ilegivel} para TODA bead de `merges` (as linhas do `bd` que dão a entrega dão também os rótulos: uma leitura só). Bead sem linha, de rig sem store ou de rig cujo `bd` falhou é `ilegivel`."""
     paths, nota = {"gascity": city}, None
     # vazio → `rigs` [] = só o HQ tem store (os beads dos outros rigs ficam sem leitura); falhou/ilegível (prazo, saída vazia, JSON torto ou fundo demais) → `nota` com o motivo e o mesmo: sem leitura, nunca "tudo no prazo"
     rc, out = run([GC_BIN, "--city", city, "rig", "list", "--json"], RIGS_S)
@@ -195,7 +216,7 @@ def ler_entrega(city, merges, agora):
             paths[r["name"]] = city if r.get("hq") else r["path"]
     except (*JSON_RUIM, KeyError, TypeError, AttributeError):
         nota = "gc rig list sem resposta válida (rc %s): os rigs que ele não listou ficaram sem leitura" % rc
-    por_rig, res = {}, {}
+    por_rig, res, rot = {}, {}, {}
     for b, (t, rig) in merges.items():
         por_rig.setdefault(rig, []).append(b)
     for rig, ids in por_rig.items():
@@ -213,6 +234,7 @@ def ler_entrega(city, merges, agora):
             achados.update({r["id"]: r for r in lin if isinstance(r, dict) and isinstance(r.get("id"), str)})
         for b in ids:
             r, t = (achados or {}).get(b), merges[b][0]
+            rot[b] = _rotulo(r)
             st = r.get("status") if r else None  # bead que o bd não devolveu, ou linha sem status, é "sem leitura": nunca "aberta"
             if not isinstance(st, str):
                 est = None
@@ -223,7 +245,7 @@ def ler_entrega(city, merges, agora):
                 est = "atrasada" if t + NO_AR_S <= agora else "pendente"
             if est:
                 res[b] = est
-    return res, nota
+    return res, nota, rot
 
 
 def noite(agora):
@@ -394,15 +416,15 @@ def grupos(f, jans, tp, evs=None):
     return out
 
 
-def celula(k, valor, dur, full, nota=None, n=None, sem=None):
-    """Uma célula do relatório: valor (null = não medido), meta do DIA, status por ritmo (taxa) ou por valor (pct, nivel). sem = (merges sem leitura, merges da janela) quando a população é lida por partes: o valor sai com a contagem e, com mais de MAX_SEM sem leitura, sem status."""
+def celula(k, valor, dur, full, nota=None, n=None, sem=None, raros=None, ileg=None):
+    """Uma célula do relatório: valor (null = não medido), meta do DIA, status por ritmo (taxa) ou por valor (pct, nivel). sem = (merges sem leitura, merges da janela) quando a população é lida por partes: o valor sai com a contagem e, com mais de MAX_SEM sem leitura, sem status. raros = os consertos de achado raro que ficaram FORA do valor e da meta; ileg = (mergeadas de rótulo ilegível, mergeadas da janela): sai como `rotulo_ilegivel` e, com mais de MAX_SEM ilegíveis, a célula também fica sem status (ga-dnap4dj.2)."""
     meta, tp, st = METAS[k], tipo(k), None
     esp = meta * dur / 86400.0 if tp == "taxa" else float(meta)
-    if valor is not None and dur / full >= MIN_FRAC and (n is None or n >= MIN_N) and not (sem and sem[0] > MAX_SEM * sem[1]):
+    if valor is not None and dur / full >= MIN_FRAC and (n is None or n >= MIN_N) and not (sem and sem[0] > MAX_SEM * sem[1]) and not (ileg and ileg[0] > MAX_SEM * ileg[1]):
         r = valor / esp
         st = "verde" if r >= 1 else "amarelo" if r >= PISO[tp] else "vermelho"
     c = {"valor": valor, "meta": meta, "status": st}
-    for nome, v in (("esperado", round(esp, 1) if tp == "taxa" else None), ("n", n), ("nota", nota), ("merges", sem and sem[1]), ("sem_leitura", sem and sem[0])):
+    for nome, v in (("esperado", round(esp, 1) if tp == "taxa" else None), ("n", n), ("nota", nota), ("merges", sem and sem[1]), ("sem_leitura", sem and sem[0]), ("raros", raros), ("rotulo_ilegivel", ileg and ileg[0])):
         if v is not None:
             c[nome] = v
     return c
@@ -432,8 +454,15 @@ def pct(ok, n):
     return round(100.0 * ok / n, 1) if n else None
 
 
-def tabela(jans, agora, pil, gate, ent):
-    """Uma linha por janela com os 7 indicadores de histórico (o 8º, vagas, é do instante: vai em `agora`). ent = um evento (t, "ent", no_prazo|atrasada|pendente|sem_leitura) por merge da população do indicador 6."""
+def estado_rotulo(d, rot):
+    """raro | normal | ilegivel do veredito PASS `d`: o rótulo da bead que ele mergeou. Veredito sem id de bead que o bd aceite, ou bead de que não houve leitura, é `ilegivel`: nunca «normal» (ga-dnap4dj.2)."""
+    b = d.get("bead")
+    return rot.get(b, "ilegivel") if isinstance(b, str) and ID_OK.fullmatch(b) else "ilegivel"
+
+
+def tabela(jans, agora, pil, gate, ent, rotulos=None):
+    """Uma linha por janela com os 7 indicadores de histórico (o 8º, vagas, é do instante: vai em `agora`). ent = um evento (t, "ent", no_prazo|atrasada|pendente|sem_leitura) por merge da população do indicador 6. rotulos = {bead: raro|normal|ilegivel} das beads mergeadas: separa os consertos de achado raro da meta de `mergeadas` (sem ele, nenhuma bead tem rótulo lido: tudo ilegível)."""
+    rotulos = rotulos or {}  # (`rot` é o rótulo da janela no laço abaixo: outro nome)
     ver, env, prim = grupos(gate, jans, "veredito"), grupos(gate, jans, "enviada"), grupos(gate, jans, "prim", primeiras(gate))
     desp, fila, entg = grupos(pil, jans, "despacho"), grupos(pil, jans, "fila"), grupos(gate, jans, "ent", ent)
     rows = []
@@ -441,10 +470,14 @@ def tabela(jans, agora, pil, gate, ent):
         dur, full = max(min(fim, agora) - ini, 0.0), fim - ini
         r = {"dia" if len(rot) == 10 else "hora": rot, "parcial": fim > agora, "decorrido": round(dur / full, 3)}
 
-        def cel(k, v, fonte, vazio, n=None, sem=None):  # v None = sem valor: o motivo é a fonte que não cobre a janela, ou `vazio` (a fonte cobre e não há o que medir); sem = (merges sem leitura, merges da janela): a nota diz quantas foram lidas, com ou sem valor
+        def cel(k, v, fonte, vazio, n=None, sem=None, **ex):  # v None = sem valor: o motivo é a fonte que não cobre a janela, ou `vazio` (a fonte cobre e não há o que medir); sem = (merges sem leitura, merges da janela): a nota diz quantas foram lidas, com ou sem valor; ex = raros/ileg da célula `mergeadas`
             nota = "entregas lidas %d de %d merges da janela" % (sem[1] - sem[0], sem[1]) if sem and sem[0] else None
-            r[k] = celula(k, v, dur, full, nota or (None if v is not None else (fonte.motivo() if not fonte.cobre(ini) else vazio)), n, sem)
-        cel("mergeadas", cnt(ver[i], lambda d: d.get("result") == "PASS"), gate, "")
+            r[k] = celula(k, v, dur, full, nota or (None if v is not None else (fonte.motivo() if not fonte.cobre(ini) else vazio)), n, sem, **ex)
+        # mergeadas = só as que NÃO são conserto de achado raro (a meta de 160 compara o `valor`); os raros (+M) e os de rótulo ilegível (K) saem à parte e nenhuma PASS some: valor + raros + rotulo_ilegivel = as PASS da janela. Fonte que não cobre a janela (ver[i] None) → tudo None. Nenhuma PASS com rótulo lido (todas ilegíveis) → valor None («não medido», nunca 0 nem «todas normais»)
+        pas = None if ver[i] is None else [estado_rotulo(d, rotulos) for d in ver[i] if d.get("result") == "PASS"]
+        norm, raro, ileg = (None,) * 3 if pas is None else (pas.count("normal"), pas.count("raro"), pas.count("ilegivel"))
+        nada_lido = bool(pas) and ileg == len(pas)
+        cel("mergeadas", None if pas is None or nada_lido else norm, gate, "rótulo ilegível em todas as %d mergeadas da janela: nenhuma foi separada em conserto raro ou não" % ileg if nada_lido else "", raros=raro, ileg=None if pas is None else (ileg, len(pas)))
         # vazio/ilegível (campo `reviewers` ausente ou não numérico) → conta como revisada: não dá para saber e o gate sempre o grava; ficam fora o 0 numérico (a faixa rápida e o remerge rodam com 0 revisores) e a linha marcada remerge
         cel("revisadas", cnt(ver[i], lambda d: not remerge(d) and d.get("reviewers") != 0), gate, "")
         cel("despachadas", cnt(desp[i]), pil, "")
@@ -476,7 +509,8 @@ def montar(city, agora, ndias, nhoras):
             rep += 1  # a 2ª merge do MESMO bead: o indicador 1 a conta, o 6 mede a 1ª (o bead fecha uma vez); fica em `entregas.repetidas`, não some
         else:
             merges[b] = (t, d.get("rig") if isinstance(d.get("rig"), str) else "")
-    res, nota = ler_entrega(city, merges, agora) if merges else ({}, None)
+    # vazio → sem merge na janela: nada a ler, `rot` {} (e nenhuma PASS para classificar); falhou/ilegível → `ler_entrega_e_rotulos` devolve `ilegivel` para a bead de que não houve leitura, nunca «normal»
+    res, nota, rot = ler_entrega_e_rotulos(city, merges, agora) if merges else ({}, None, {})
     ent = [(t, "ent", res.get(b, "sem_leitura")) for b, (t, _) in merges.items()] + [(t, "ent", "sem_leitura") for t in sem_id]
     sem = sum(e[2] == "sem_leitura" for e in ent)
     # nenhuma merge lida = não medido, nunca "todos no prazo"; lidas só em parte = parcial (a nota diz por que o gc não valeu, se foi ele)
@@ -495,7 +529,7 @@ def montar(city, agora, ndias, nhoras):
         "fontes": {"pilot_log": pil.resumo(), "gate_jsonl": gate.resumo(), "entregas": entregas, "recursos": {k: rec[k] for k in ("estado", "desde", "ate", "ilegiveis")}},
         "agora": {"vagas": vagas, "vagas_pior_pct": pior, "vagas_status": celula("vagas", pior, 1, 1)["status"], "vagas_medidas": len(medidas),
                   "vagas_total": sum(v["estado"] != "fora_da_janela" for v in vagas.values())},
-        "recursos": rec, "dias": tabela(dj, agora, pil, gate, ent), "horas": tabela(hj, agora, pil, gate, ent),
+        "recursos": rec, "dias": tabela(dj, agora, pil, gate, ent, rot), "horas": tabela(hj, agora, pil, gate, ent, rot),
     }
 
 
@@ -506,7 +540,10 @@ def linha_placar(rel):
         c, suf = hoje[k], "%" if tipo(k) == "pct" else ""
         v = "n/m" if c["valor"] is None else "%g%s" % (c["valor"], suf)
         lidas = " (entregas lidas %d de %d)" % (c["merges"] - c["sem_leitura"], c["merges"]) if c.get("sem_leitura") else ""  # a cobertura que a célula traz (só o indicador 6): a linha diz quantas entregas foram lidas, em vez de dar a cor como se todas tivessem sido
-        partes.append("%s %s/%d%s %s%s" % (rot, v, c["meta"], suf, SEMAFORO[c["status"]], lidas))
+        raros = " (+%d consertos de achado raro)" % c["raros"] if c.get("raros") else ""  # o «+M» fica fora da meta: só o `valor` dela é comparado com os 160 (ga-dnap4dj.2)
+        partes.append("%s %s/%d%s %s%s%s" % (rot, v, c["meta"], suf, SEMAFORO[c["status"]], raros, lidas))
+        if c.get("rotulo_ilegivel"):
+            partes.append("rótulo ilegível: %d" % c["rotulo_ilegivel"])  # mergeadas de que o rótulo não deu para ler: nem no valor nem nos raros, e não somem
     a = rel["agora"]
     v = "n/m" if a["vagas_pior_pct"] is None else "%g%%" % a["vagas_pior_pct"]
     partes.append("vagas %s/%d%% %s%s" % (v, METAS["vagas"], SEMAFORO[a["vagas_status"]], "" if a["vagas_medidas"] == a["vagas_total"] else " (%d de %d máquinas)" % (a["vagas_medidas"], a["vagas_total"])))

@@ -58,7 +58,9 @@ GATE = [
     V("2026-12-06T21:00:00Z", "wa-z", "PASS", "r6", rig="whatsapp_automation", remerge="1"),
     '{"event":"dispatcher_complete", not json',
 ]
-BEADS = {"hq": [{"id": "ga-a", "status": "closed", "closed_at": "2026-12-06T15:30:00Z"}, {"id": "ga-b", "status": "open"}],
+# ga-c, ga-f, ga-j, ga-k, ga-n e ga-r: beads sem rótulo nenhum (sem a chave `labels`) dos testes que contam mergeadas de verdade. Desde o ga-dnap4dj.2 a mergeada de bead que o bd não devolve é «rótulo ilegível» e fica FORA do valor de `mergeadas`;
+# os testes que medem outra coisa (dedupe, remerge, 1ª tentativa) precisam que o rótulo se leia como «não é conserto raro»
+BEADS = {"hq": [{"id": "ga-a", "status": "closed", "closed_at": "2026-12-06T15:30:00Z"}, {"id": "ga-b", "status": "open"}] + [{"id": "ga-" + x, "status": "open"} for x in "cfjknr"],
          "wa": [{"id": "wa-z", "status": "open"}]}
 BD = "b = json.load(open(%r))\na = sys.argv[1:]\nstore, ids = a[a.index('-C') + 1], a[a.index('--id') + 1].split(',')\nprint(json.dumps([r for r in b.get(store, []) if r['id'] in ids]))\n"
 GCRIGS = "print(json.dumps({'rigs': [{'name': 'gascity', 'hq': True, 'path': %r}, {'name': 'whatsapp_automation', 'hq': False, 'path': %r}]}))\n"
@@ -177,7 +179,9 @@ class TestFontes(Mundo):
                   J("2026-12-06T15:20:00Z", "dispatcher_complete", result="PASS", dry_run="0", remerge="0", rig="gascity"))
         h, rel = self.gate_com(*tortas), self.rel()
         # as três contam como merge (as duas sem gate_run legível nunca se deduplicam entre si); as três aparecem em `ilegiveis`; as duas sem id de bead valem `sem_leitura` no indicador 6
-        self.assertEqual((h["mergeadas"]["valor"], rel["fontes"]["gate_jsonl"]["ilegiveis"], rel["fontes"]["entregas"]["sem_leitura"]), (3, 3, 2))
+        # e (ga-dnap4dj.2) `rotulo_ilegivel` no indicador 1: sem id de bead não há rótulo para ler, então ficam FORA do valor (1 = a ga-a) e nunca viram «não é raro»; 1 + 0 + 2 = as 3 PASS, nenhuma some
+        self.assertEqual((h["mergeadas"]["valor"], h["mergeadas"]["raros"], h["mergeadas"]["rotulo_ilegivel"]), (1, 0, 2))
+        self.assertEqual((rel["fontes"]["gate_jsonl"]["ilegiveis"], rel["fontes"]["entregas"]["sem_leitura"]), (3, 2))
 
     def test_revisada_e_a_rodada_com_revisor_e_a_1a_tentativa_nao_e_remerge(self):
         rapida = J("2026-12-06T15:00:00Z", "dispatcher_complete", bead="ga-f", result="PASS", gate_run="r1", dry_run="0", remerge="0", rig="gascity", reviewers=0, lane="fast")
