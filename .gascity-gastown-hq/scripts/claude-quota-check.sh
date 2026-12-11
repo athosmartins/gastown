@@ -584,7 +584,7 @@ resolve_verdict() {
 # ----- Signal B: real token usage over the rolling 5h window -----
 TOK_INPUT=0; TOK_OUTPUT=0; TOK_CACHE_CREATE=0; TOK_CACHE_READ=0; TOK_MSGS=0; TOK_BILLABLE=0
 scan_window() {
-  local cutoff_iso json wfiles wfind_rc dropped
+  local cutoff_iso json wfiles wfind_rc dropped window_out read_rc
   cutoff_iso=$(date -u -r "$((NOW - WINDOW_SEC))" +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null)
   # vazio → nenhum transcrito na janela: tokens 0, sem aviso; falhou (find com erro: pasta ausente/ilegível, ou só parte da
   # lista voltou) → a janela soma o que deu para listar (zeros se nada) e agora AVISA no stderr (ga-3e3riqc): lista que
@@ -603,10 +603,17 @@ scan_window() {
   # WARN below): a line that is not JSON, or a .message.usage that is not an object, or a token that is not a number.
   # Skipped without a word, because it is no usage record and so no defect: a line that is not an object, whose .message
   # is not an object, or that has no .message.usage (the first two used to crash the slurp too).
+  # ga-s8aw7lb: the reader is `sh -c 'grep ...; r=$?; [ "$r" -le 1 ]'` under xargs, and its exit code is carried out of the
+  # substitution on a last line (xargs_rc=N, from PIPESTATUS: a pipeline inside $( ) cannot be asked from outside). grep exits
+  # 1 for "no match in this batch" (an empty window: normal, and xargs would turn it into 123); only rc>=2 is a read error
+  # (a transcript deleted or chmod'ed between the find and the grep). It used to be `xargs -0 grep` with `2>/dev/null`: grep
+  # exit 2, xargs exit 123, both thrown away, and window_5h undercounted without a word. The pattern is the first argument
+  # of the wrapper ("$1"), not a quoted string inside the script, because the script itself sits in single quotes.
   # vazio → nenhuma linha de uso: o jq devolve tudo 0 e dropped 0 (é janela vazia de verdade, sem aviso); falhou (jq com
-  # erro, sem saída) → $json vazio, tratado logo abaixo
-  json=$(printf '%s\n' "$wfiles" | tr '\n' '\0' \
-    | xargs -0 grep -a -h '"usage"' 2>/dev/null \
+  # erro, sem saída) → $json vazio, tratado logo abaixo; falhou (grep rc>=2 em algum transcrito) → o que deu para ler é
+  # totalizado e o AVISO abaixo diz que a janela cobre só isso (stdout e exit code não mudam)
+  window_out=$(printf '%s\n' "$wfiles" | tr '\n' '\0' \
+    | xargs -0 sh -c 'p=$1; shift; grep -a -h "$p" "$@"; r=$?; [ "$r" -le 1 ]' sh '"usage"' 2>/dev/null \
     | jq -n -R --arg cutoff "$cutoff_iso" '
         def num: if type == "number" then . else error("not a number") end;
         [ inputs
@@ -627,11 +634,24 @@ scan_window() {
             cache_creation: ($u | map(.[2]) | add // 0),
             cache_read:     ($u | map(.[3]) | add // 0),
             messages:       ($u | length),
-            dropped:        $bad }' 2>/dev/null)
+            dropped:        $bad }' 2>/dev/null; echo "xargs_rc=${PIPESTATUS[2]}")
+  # the marker is the last line, whatever jq printed before it (it prints numbers only, never the marker)
+  read_rc=${window_out##*xargs_rc=}
+  json=${window_out%xargs_rc=*}
   # falhou (jq não totalizou) → zeros que NÃO são uma medição: o fallback é o de sempre, mas agora diz (ga-3e3riqc)
   if [ -z "$json" ]; then
     echo "claude-quota-check: WARN: could not total the token window (jq failed); window_5h.* are zeros, not a measurement" >&2
     json='{"input":0,"output":0,"cache_creation":0,"cache_read":0,"messages":0}'
+  else
+    # vazio → rc 0, janela lida inteira, sem aviso; falhou (rc de leitura diferente de 0: transcrito que sumiu ou ficou
+    # sem permissão) → AVISO no stderr, a janela soma o que deu para ler (ga-s8aw7lb); rc que não dá para ler (marcador
+    # ausente) → também avisa, dizendo que não sabe. Só quando o jq totalizou: se ele morreu antes de ler a entrada, o rc
+    # do leitor é SIGPIPE de quem perdeu o consumidor, não transcrito ilegível, e o aviso do jq acima já cobre o caso.
+    case "$read_rc" in
+      0) : ;;
+      ''|*[!0-9]*) echo "claude-quota-check: WARN: could not tell whether every transcript of the token window was read; window_5h may undercount" >&2 ;;
+      *) echo "claude-quota-check: WARN: reading some transcripts for the token window failed (xargs rc=$read_rc); window_5h covers only what could be read" >&2 ;;
+    esac
   fi
   # vazio/ausente → sem aviso: o literal do fallback não traz dropped (lê null, que não é > 0, e o aviso do fallback já foi
   # dado); fora dele $json é o que o nosso próprio jq acabou de imprimir, com dropped sempre inteiro. Só dropped > 0 avisa.
