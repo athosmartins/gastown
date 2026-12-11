@@ -12,6 +12,8 @@ OS 8 INDICADORES  mergeadas 160/dia · despachadas 200 · enviadas ao gate 200 �
   De onde vem cada um, a definição e o que fica de fora: docs/runbooks/production-funnel.md.
 ERRO × VAZIO  cada célula é um valor medido (0 medido incluso) ou null com a `nota` do motivo. Fonte que não abre, que não cobre a janela inteira (log girado), que falha ou que não distingue zero de «não respondeu» (lista vazia de notebook: o provider cala o que não responde) dá null: nunca 0.
   Entrega lida só em parte (o gc ou o bd falhou): a célula do indicador 6 traz `merges` e `sem_leitura` com a `nota`, a linha do placar diz «(entregas lidas X de Y)», e com mais de 10% sem leitura a célula perde o status.
+RECURSOS  `recursos` (wa-l2qcy7.1, campo ADITIVO: o contrato `versao` 1 não muda): média e pico de CPU% e RAM% de cada máquina NO DIA local (e a média por hora), lidos de .gc/host-resources.jsonl, que o
+  host-resources-sampler.py grava a cada 5 min. Host que não respondeu (o MBP dorme) é `sem_leitura`, nunca 0%; `amostras` × `tentativas` dizem quantas leituras sustentam o número; RAM com pico ≥ 90% acende `pico_alto`.
 SAÍDA  exit 0 = relatório impresso (células null são válidas) · 2 = uso errado · 3 = erro interno nosso (mensagem no stderr, sem traceback).
 """
 from __future__ import annotations
@@ -21,6 +23,7 @@ import bisect
 import calendar
 import datetime
 import json
+import math
 import os
 import re
 import subprocess
@@ -38,6 +41,7 @@ SEMAFORO = {"verde": "🟢", "amarelo": "🟡", "vermelho": "🔴", None: "⚪"}
 PILOT_TS = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] ")
 DESPACHO = re.compile(r"\[pilot-dispatcher\] +Dispatch complete(?: \([a-z-]+\))?: ")  # as 3 formas (sling, node, rig-native) são exclusivas por despacho
 FILA = re.compile(r"Emitted dispatchable queue .*\(count=(\d+),")
+RAM_PICO_ALTO, LOCAL_HOST = 90.0, "mini64"  # RAM com pico a partir daqui acende `pico_alto` (decisão técnica do wa-l2qcy7, 10/12) · nome do mini local nos registros do amostrador
 ID_OK = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")  # id de bead que vai em argv do bd: o que não casa não é consultado e entra em `sem_leitura`
 
 
@@ -264,6 +268,84 @@ def ler_vagas(city, agora):
     return out
 
 
+def _taxa(v):
+    """Um percentual 0..100 numérico (bool, texto, NaN e fora da faixa valem o mesmo: ilegível)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= v <= 100.0
+
+
+def _media(xs):
+    return round(sum(xs) / len(xs), 1)
+
+
+def _por_hora(ok, i):
+    """A média de cada hora LOCAL do dia (24 posições) do campo `i` das leituras (t, cpu, ram); hora sem leitura é None, nunca 0."""
+    h = [[] for _ in range(24)]
+    for x in ok:
+        h[time.localtime(x[0]).tm_hour].append(x[i])
+    return [_media(v) if v else None for v in h]
+
+
+def ler_recursos(city, agora):
+    """CPU%/RAM% de cada máquina NO DIA local de `agora`, do .gc/host-resources.jsonl do host-resources-sampler.py: {estado, desde, ate, ilegiveis, hosts: {h: {estado, amostras, tentativas, cpu, ram, horas, nota}}}. Ontem e o que vem depois de `agora` ficam fora."""
+    f, por, ini = Fonte("host_resources"), {}, janelas(agora, 1, "dia")[0][1]
+    # vazio → ok sem leitura (todo host «sem_leitura», amostras 0); falhou/ilegível → ausente (ENOENT) / ilegivel (outro erro) e nenhum número: todo host «sem_leitura», nunca 0%; linha torta, host torto e número fora de 0..100 → `ilegiveis`, nunca média
+    try:
+        with open(os.path.join(city, ".gc", "host-resources.jsonl"), encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if not ln.strip():
+                    continue
+                d = _json(ln)
+                t, hs = (d.get("ts"), d.get("hosts")) if d else (None, None)
+                if not (isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) and isinstance(hs, dict)):
+                    f.ilegiveis += 1
+                    continue
+                if not ini <= t <= agora:
+                    continue
+                f.desde, f.ate = t if f.desde is None else min(f.desde, t), t if f.ate is None else max(f.ate, t)
+                for h, v in hs.items():
+                    am = por.setdefault(h, {"ok": [], "tent": 0})
+                    if isinstance(v, dict) and _taxa(v.get("cpu")) and _taxa(v.get("ram")):
+                        am["ok"].append((t, float(v["cpu"]), float(v["ram"])))
+                        am["tent"] += 1
+                    elif isinstance(v, dict) and isinstance(v.get("erro"), str) and v["erro"] and "cpu" not in v and "ram" not in v:
+                        am["tent"] += 1  # o host não respondeu: conta como tentativa, fica fora da média
+                    else:
+                        f.ilegiveis += 1
+    except FileNotFoundError:
+        f.estado = "ausente"
+    except OSError:
+        f.estado = "ilegivel"
+    cfg, nota = os.environ.get("GC_SSH_CONFIG") or os.path.join(city, ".gc", "session-ssh.json"), None
+    # vazio → config sem a chave `hosts` = só o mini local; falhou/ilegível → os hosts que o amostrador registrou hoje + o local, e a `nota` diz que a lista dos configurados não foi lida
+    try:
+        with open(cfg, encoding="utf-8") as fh:
+            conf = json.load(fh).get("hosts", {})
+        if not isinstance(conf, dict):
+            raise ValueError("hosts não é um objeto")
+        nomes = [LOCAL_HOST] + sorted(h for h in conf if h != LOCAL_HOST)
+    except (OSError, ValueError, AttributeError):
+        nomes, nota = [LOCAL_HOST] + sorted(h for h in por if h != LOCAL_HOST), "config dos hosts ilegível (%s): só aparecem as máquinas que o amostrador registrou hoje" % cfg
+    hosts = {}
+    for h in nomes:
+        ok, tent = por.get(h, {}).get("ok", []), por.get(h, {}).get("tent", 0)
+        c = {"estado": "ok" if ok else "sem_leitura", "amostras": len(ok), "tentativas": tent}
+        if ok:
+            cpu, ram = [x[1] for x in ok], [x[2] for x in ok]
+            c["cpu"], c["ram"] = {"media": _media(cpu), "pico": round(max(cpu), 1)}, {"media": _media(ram), "pico": round(max(ram), 1), "pico_alto": max(ram) >= RAM_PICO_ALTO}
+            c["horas"] = {"cpu": _por_hora(ok, 1), "ram": _por_hora(ok, 2)}
+            if len(ok) < tent:
+                c["nota"] = "%d de %d leituras do dia: nas outras o host não respondeu" % (len(ok), tent)
+        elif tent:
+            c["nota"] = "%d tentativas hoje, nenhuma respondeu" % tent
+        else:
+            c["nota"] = "nenhuma leitura hoje" if f.estado == "ok" else "fonte de leituras %s" % f.estado
+        hosts[h] = c
+    rel = dict(f.resumo(), hosts=hosts)
+    if nota:
+        rel["nota"] = nota
+    return rel
+
+
 def janelas(agora, n, unid):
     """As n últimas janelas locais (dia|hora), até a que contém `agora`, a mais antiga primeiro: [(rótulo, ini, fim)]."""
     lt, out = time.localtime(agora), []
@@ -380,14 +462,15 @@ def montar(city, agora, ndias, nhoras):
         entregas["repetidas"] = rep
     vagas = ler_vagas(city, agora)
     vagas["local"] = {"estado": "nao_medido", "nota": "vagas da máquina local: o teto é dinâmico por pool e não há número único (ver o runbook)"}
+    rec = ler_recursos(city, agora)
     medidas = [v["pct"] for v in vagas.values() if v["estado"] == "ok"]
     pior = min(medidas) if medidas else None
     return {
         "versao": 1, "gerado_em": iso(agora), "meta_ate": META_ATE, "metas": METAS,
-        "fontes": {"pilot_log": pil.resumo(), "gate_jsonl": gate.resumo(), "entregas": entregas},
+        "fontes": {"pilot_log": pil.resumo(), "gate_jsonl": gate.resumo(), "entregas": entregas, "recursos": {k: rec[k] for k in ("estado", "desde", "ate", "ilegiveis")}},
         "agora": {"vagas": vagas, "vagas_pior_pct": pior, "vagas_status": celula("vagas", pior, 1, 1)["status"], "vagas_medidas": len(medidas),
                   "vagas_total": sum(v["estado"] != "fora_da_janela" for v in vagas.values())},
-        "dias": tabela(dj, agora, pil, gate, ent), "horas": tabela(hj, agora, pil, gate, ent),
+        "recursos": rec, "dias": tabela(dj, agora, pil, gate, ent), "horas": tabela(hj, agora, pil, gate, ent),
     }
 
 
