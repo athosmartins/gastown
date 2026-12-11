@@ -43,6 +43,7 @@ DESPACHO = re.compile(r"\[pilot-dispatcher\] +Dispatch complete(?: \([a-z-]+\))?
 FILA = re.compile(r"Emitted dispatchable queue .*\(count=(\d+),")
 RAM_PICO_ALTO, LOCAL_HOST = 90.0, "mini64"  # RAM com pico a partir daqui acende `pico_alto` (decisão técnica do wa-l2qcy7, 10/12) · nome do mini local nos registros do amostrador
 ID_OK = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")  # id de bead que vai em argv do bd: o que não casa não é consultado e entra em `sem_leitura`
+JSON_RUIM = (ValueError, RecursionError)  # `json.loads` num texto fundo demais levanta RecursionError, que NÃO é ValueError: quem lê JSON de fora pega os dois, senão o funil inteiro cai por um texto torto (wa-0wdqt8)
 
 
 def tipo(k):
@@ -70,10 +71,10 @@ def iso(t):
 
 
 def _json(s):
-    """O objeto JSON de `s` se for um dict, senão None (lixo, truncado, lista ou escalar valem o mesmo: ilegível)."""
+    """O objeto JSON de `s` se for um dict, senão None (lixo, truncado, fundo demais, lista ou escalar valem o mesmo: ilegível)."""
     try:
         d = json.loads(s)
-    except ValueError:
+    except JSON_RUIM:
         return None
     return d if isinstance(d, dict) else None
 
@@ -172,12 +173,12 @@ def ler_gate(path):
 def ler_entrega(city, merges, agora):
     """merges {bead: (epoch do merge, rig)} -> ({bead: no_prazo|atrasada|pendente}, nota). Bead sem leitura NÃO entra no dict nem em lado nenhum da conta: quem chama a conta como `sem_leitura`. nota = por que o `gc rig list` não valeu (None se valeu)."""
     paths, nota = {"gascity": city}, None
-    # vazio → `rigs` [] = só o HQ tem store (os beads dos outros rigs ficam sem leitura); falhou/ilegível (prazo, saída vazia ou JSON torto) → `nota` com o motivo e o mesmo: sem leitura, nunca "tudo no prazo"
+    # vazio → `rigs` [] = só o HQ tem store (os beads dos outros rigs ficam sem leitura); falhou/ilegível (prazo, saída vazia, JSON torto ou fundo demais) → `nota` com o motivo e o mesmo: sem leitura, nunca "tudo no prazo"
     rc, out = run([GC_BIN, "--city", city, "rig", "list", "--json"], RIGS_S)
     try:
         for r in json.loads(out)["rigs"]:
             paths[r["name"]] = city if r.get("hq") else r["path"]
-    except (ValueError, KeyError, TypeError, AttributeError):
+    except (*JSON_RUIM, KeyError, TypeError, AttributeError):
         nota = "gc rig list sem resposta válida (rc %s): os rigs que ele não listou ficaram sem leitura" % rc
     por_rig, res = {}, {}
     for b, (t, rig) in merges.items():
@@ -185,11 +186,11 @@ def ler_entrega(city, merges, agora):
     for rig, ids in por_rig.items():
         achados = {} if paths.get(rig) else None
         for i in range(0, len(ids), 300) if achados is not None else ():
-            # vazio → `[]` válido: os beads não foram achados e ficam sem leitura (não são "entregues"); falhou/ilegível/não-lista → o rig inteiro fica sem leitura
+            # vazio → `[]` válido: os beads não foram achados e ficam sem leitura (não são "entregues"); falhou/ilegível (JSON torto ou fundo demais)/não-lista → o rig inteiro fica sem leitura
             rc, out = run([BD_BIN, "-C", paths[rig], "list", "--all", "--limit", "0", "--json", "--id", ",".join(ids[i:i + 300])], 60)
             try:
                 lin = json.loads(out) if rc == 0 else None
-            except ValueError:
+            except JSON_RUIM:
                 lin = None
             if not isinstance(lin, list):
                 achados = None
@@ -217,11 +218,11 @@ def noite(agora):
 
 def ler_freio(city, h):
     """O veredito de abrir sessão NOVA no host (`gc-session-ssh gate <host>`: só lê, JSON; exit 0 libera, 1 recusa, 2 não consultou) -> (True|False|None, motivo). Só com 0 sessões vivas: é ele que diz se «0 de N» é ociosidade ou host fechado (wa-6dc94z)."""
-    # vazio → saída em branco = veredito não lido (None), nunca «aberto»; falhou/ilegível (não rodou, prazo, exit fora de 0/1, não é um objeto JSON, `ok` que não é booleano, exit que contradiz o `ok`) → (None, motivo): o inerte é não decidir
+    # vazio → saída em branco = veredito não lido (None), nunca «aberto»; falhou/ilegível (não rodou, prazo, exit fora de 0/1, não é um objeto JSON nem fundo demais pro decodificador, `ok` que não é booleano, exit que contradiz o `ok`) → (None, motivo): o inerte é não decidir
     rc, out = run([os.path.join(city, "scripts", "gc-session-ssh"), "gate", h], 60, dict(os.environ, GC_SSH_HOST=h))
     try:
         v = json.loads(out)
-    except ValueError:
+    except JSON_RUIM:
         v = None
     if rc not in (0, 1) or not isinstance(v, dict) or not isinstance(v.get("ok"), bool) or v["ok"] != (rc == 0):
         return None, "gate sem veredito legível (rc %s)" % rc
@@ -231,13 +232,13 @@ def ler_freio(city, h):
 def ler_vagas(city, agora):
     """{host: {vivas, cap, pct, estado}} do INSTANTE da execução (o `--agora` só decide a janela da noite): sessões vivas (`gc-session-ssh list-running`, uma por linha) ÷ `cap` do host. Notebook (`sleeps`) com lista vazia = nao_medido. Host com 0 sessões só vale «0%» se o freio de admissão (`gate`) o diz ABERTO: fechado = `fechada`, veredito não lido = nao_medido (wa-6dc94z)."""
     cfg = os.environ.get("GC_SSH_CONFIG") or os.path.join(city, ".gc", "session-ssh.json")
-    # vazio → config sem a chave `hosts` = {} (nada a medir); falhou/ilegível (não abre, não é JSON, `hosts` não é objeto) → nao_medido com o motivo, nunca 0 vagas ocupadas
+    # vazio → config sem a chave `hosts` = {} (nada a medir); falhou/ilegível (não abre, não é JSON ou é fundo demais, `hosts` não é objeto) → nao_medido com o motivo, nunca 0 vagas ocupadas
     try:
         with open(cfg, encoding="utf-8") as fh:
             hosts = json.load(fh).get("hosts", {})
         if not isinstance(hosts, dict):
             raise ValueError("hosts não é um objeto")
-    except (OSError, ValueError, AttributeError):
+    except (OSError, *JSON_RUIM, AttributeError):
         return {"_config": {"estado": "nao_medido", "nota": "config dos hosts ilegível: %s" % cfg}}
     out = {}
     for h, c in sorted(hosts.items()):
@@ -316,14 +317,14 @@ def ler_recursos(city, agora):
     except OSError:
         f.estado = "ilegivel"
     cfg, nota = os.environ.get("GC_SSH_CONFIG") or os.path.join(city, ".gc", "session-ssh.json"), None
-    # vazio → config sem a chave `hosts` = só o mini local; falhou/ilegível → os hosts que o amostrador registrou hoje + o local, e a `nota` diz que a lista dos configurados não foi lida
+    # vazio → config sem a chave `hosts` = só o mini local; falhou/ilegível (não abre, JSON torto ou fundo demais) → os hosts que o amostrador registrou hoje + o local, e a `nota` diz que a lista dos configurados não foi lida
     try:
         with open(cfg, encoding="utf-8") as fh:
             conf = json.load(fh).get("hosts", {})
         if not isinstance(conf, dict):
             raise ValueError("hosts não é um objeto")
         nomes = [LOCAL_HOST] + sorted(h for h in conf if h != LOCAL_HOST)
-    except (OSError, ValueError, AttributeError):
+    except (OSError, *JSON_RUIM, AttributeError):
         nomes, nota = [LOCAL_HOST] + sorted(h for h in por if h != LOCAL_HOST), "config dos hosts ilegível (%s): só aparecem as máquinas que o amostrador registrou hoje" % cfg
     hosts = {}
     for h in nomes:
