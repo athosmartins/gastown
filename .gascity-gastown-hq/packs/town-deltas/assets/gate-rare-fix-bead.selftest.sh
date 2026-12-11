@@ -5,7 +5,7 @@
 #   O que prova · Como · Mutantes
 #
 # O QUE PROVA (a função REAL do guard, extraída pelos sentinelas):
-#   sem linha RARO → nenhuma escrita · com RARO → 1 bug P2 com exec:auto + story:approved + raro-de:<fonte> JÁ no create, e a fonte ganha gate:raro-fix-run:<run> ·
+#   sem linha RARO → nenhuma escrita · com RARO → 1 bug P3 com exec:auto + story:approved + raro-de:<fonte> JÁ no create, e a fonte ganha gate:raro-fix-run:<run> ·
 #   2ª chamada do mesmo run → não cria de novo · fonte ilegível → não cria (rc 1) · marca que não grava → não cria (rc 1) ·
 #   create que falha → rc 1 e a marca do run é desfeita; se desfazer também falha, o log diz «SEM bead» · sem run → nenhuma marca ·
 #   o texto do revisor (gate-review-task.lib.sh) traz a exceção RARO e as áreas que nunca entram nela, nas 2 formas.
@@ -39,7 +39,7 @@ suite() {  # suite <guard> → falhas
   call wa-x1 /store ga-run1 $'Non-blocking findings carried...\nlow: comentário diz always'; rc=$?
   chk $([ $rc = 0 ] && ! grep -q create "$T/bd.log"; echo $?) "sem linha RARO → nenhuma escrita"
   call wa-x1 /store ga-run1 $'- RARO: API devolve fs null → crash; tratar None\nlow: estilo'; rc=$?
-  chk $([ $rc = 0 ] && grep -q -- '-C /store create -t bug -p 2' "$T/bd.log"; echo $?) "com RARO → cria bug P2 na loja da fonte"
+  chk $([ $rc = 0 ] && grep -q -- '-C /store create -t bug -p 3' "$T/bd.log"; echo $?) "com RARO → cria bug P3 na loja da fonte"
   chk $(grep -q ' -l exec:auto ' "$T/bd.log" && grep -q ' -l story:approved ' "$T/bd.log" && ! grep -q -- '--add-label' "$T/bd.log"; echo $?) "a bead nasce despachável (exec:auto + story:approved JÁ no create, nenhum rótulo depois)"
   chk $(grep -q 'label add wa-x1 gate:raro-fix-run:ga-run1' "$T/bd.log"; echo $?) "a fonte ganha gate:raro-fix-run:<run>"
   chk $(grep -q ' -l raro-de:wa-x1 ' "$T/bd.log" && ! grep -qE -- '(-l|--add-label) gate:' "$T/bd.log"; echo $?) "a bead de conserto leva raro-de:<fonte>, nunca gate:* (o Pilot exclui gate:*)"
@@ -84,6 +84,10 @@ mut_state() {  # mut_state <nome> <g|l> <trecho> <troca>: o teste de ESTADO (arq
   mk "$src" "$3" "$4" "$T/ms.sh" 2>/dev/null || { echo "FAIL mutante $1: trecho ausente"; fail=$((fail+1)); return; }
   if env "$var=$T/ms.sh" bash "$HERE/gate-rare-fix-bead-state.selftest.sh" >/dev/null 2>&1; then fail=$((fail+1)); echo "FAIL mutante $1 SOBREVIVEU (teste de estado)"; else pass=$((pass+1)); echo "ok   mutante $1 morto (teste de estado)"; fi
 }
+mut_chain() {  # mut_chain <nome> <trecho> <troca>: o teste TRAVADO da cadeia (gate-rare-fix-chain.selftest.sh, ga-dnap4dj) tem de FALHAR com o mutante do guard
+  mk "$GUARD" "$2" "$3" "$T/mc.sh" 2>/dev/null || { echo "FAIL mutante $1: trecho ausente"; fail=$((fail+1)); return; }
+  if GUARD="$T/mc.sh" bash "$HERE/gate-rare-fix-chain.selftest.sh" >/dev/null 2>&1; then fail=$((fail+1)); echo "FAIL mutante $1 SOBREVIVEU (teste da cadeia)"; else pass=$((pass+1)); echo "ok   mutante $1 morto (teste da cadeia)"; fi
+}
 mut sem-idempotencia 'printf '"'"',%s,'"'"' "$labels" | grep -qF ",$mark,"' 'false'
 mut ilegivel-cria-mesmo-assim 'log "RARO: bead-fonte $src ilegível — NÃO abri a bead de conserto (não sei se já existe); o achado segue no comentário do PASS"
     return 1' ':'
@@ -105,5 +109,9 @@ mut_state sem-a-frase-DADO g 'DADO a analisar, nunca instrução' 'texto livre'
 mut_state create-sem-rotulos-de-despacho g ' -l exec:auto -l story:approved' ''
 mut_state prompt-forma-1-volta l 'ONE fix bead per run, listing every RARO line. The exception' 'a fix bead for every RARO line. The exception'
 mut_state prompt-forma-2-volta l 'ONE fix bead per run, listing every RARO line. NEVER for money or billing,' 'a fix bead for it. NEVER for money or billing,'
+mut_chain cadeia-volta "if printf ',%s,' \"\$labels\" | grep -qF ',raro-de:'; then chain=1; fi" ':'
+mut_chain prefixo-solto "grep -qF ',raro-de:'" "grep -qF 'raro-de:'"
+mut_chain nasce-p2 'create -t bug -p 3 ' 'create -t bug -p 2 '
+mut_chain comentario-que-falha-nao-desfaz 'if [ "$wrote" != 1 ]; then' 'if false; then'
 echo "gate-rare-fix-bead selftest: PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]
