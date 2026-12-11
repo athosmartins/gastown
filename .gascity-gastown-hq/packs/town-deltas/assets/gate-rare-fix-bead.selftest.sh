@@ -39,12 +39,14 @@ suite() {  # suite <guard> → falhas
   call wa-x1 /store ga-run1 $'Non-blocking findings carried...\nlow: comentário diz always'; rc=$?
   chk $([ $rc = 0 ] && ! grep -q create "$T/bd.log"; echo $?) "sem linha RARO → nenhuma escrita"
   call wa-x1 /store ga-run1 $'- RARO: API devolve fs null → crash; tratar None\nlow: estilo'; rc=$?
-  chk $([ $rc = 0 ] && grep -q -- '-C /store create -t bug -p 2' "$T/bd.log"; echo $?) "com RARO → cria bug P2 na loja da fonte"
+  chk $([ $rc = 0 ] && grep -q -- '-C /store create -t bug -p 3' "$T/bd.log"; echo $?) "com RARO → cria bug P3 na loja da fonte (atrás das features P2, ga-dnap4dj)"
   chk $(grep -q ' -l exec:auto ' "$T/bd.log" && grep -q ' -l story:approved ' "$T/bd.log" && ! grep -q -- '--add-label' "$T/bd.log"; echo $?) "a bead nasce despachável (exec:auto + story:approved JÁ no create, nenhum rótulo depois)"
   chk $(grep -q 'label add wa-x1 gate:raro-fix-run:ga-run1' "$T/bd.log"; echo $?) "a fonte ganha gate:raro-fix-run:<run>"
   chk $(grep -q ' -l raro-de:wa-x1 ' "$T/bd.log" && ! grep -qE -- '(-l|--add-label) gate:' "$T/bd.log"; echo $?) "a bead de conserto leva raro-de:<fonte>, nunca gate:* (o Pilot exclui gate:*)"
   FAKE_LABELS='"gate:raro-fix-run:ga-run1"' call wa-x1 /store ga-run1 $'RARO: x'; rc=$?
   chk $([ $rc = 0 ] && ! grep -q create "$T/bd.log"; echo $?) "mesmo run de novo → não cria outra"
+  FAKE_LABELS='"story:approved","raro-de:wa-old1"' call wa-x1 /store ga-run1 $'RARO: x'; rc=$?
+  chk $([ $rc = 0 ] && ! grep -q ' create ' "$T/bd.log" && ! grep -q 'label add' "$T/bd.log"; echo $?) "fonte que já é conserto raro (raro-de:*) → não abre outro nem marca o run (ga-dnap4dj)"
   FAKE_SHOW_FAIL=1 call wa-x1 /store ga-run1 $'RARO: x'; rc=$?
   chk $([ $rc = 1 ] && ! grep -q create "$T/bd.log"; echo $?) "fonte ilegível → não cria e devolve 1"
   FAKE_CREATE_FAIL=1 call wa-x1 /store ga-run1 $'RARO: x'; rc=$?

@@ -2728,7 +2728,7 @@ $one"
 
 # SELFTEST-EXTRACT gate-rare-fix-bead-fn: BEGIN
 # gate_rare_fix_bead <source-bead> <store> <gate-run> <non-blocking block> — ga-5taq701 (Athos 09/12): as linhas "RARO:" do
-# PASS (defeito real cujo gatilho não acontece em operação normal hoje) viram UMA bead bug P2 de conserto no rig da bead-fonte (UMA por run, com
+# PASS (defeito real cujo gatilho não acontece em operação normal hoje) viram UMA bead bug P3 de conserto no rig (P3 desde ga-dnap4dj: atrás das features P2, Athos 11/12) da bead-fonte (UMA por run, com
 # TODAS as linhas RARO), pronta para despacho (rótulo raro-de:<fonte>, NUNCA gate:*: o Pilot exclui bead com rótulo gate:* — 09/12 8 beads ficaram 5 h paradas).
 # O rótulo gate:raro-fix-run:<run> na bead-fonte marca que o run já abriu a sua.
 # Sem linha RARO → nada (0). Bead-fonte ilegível → NÃO cria (não sei se já existe; criar duas é pior que não criar: o achado segue
@@ -2749,6 +2749,11 @@ gate_rare_fix_bead() {
     log "RARO: bead-fonte $src ilegível — NÃO abri a bead de conserto (não sei se já existe); o achado segue no comentário do PASS"
     return 1
   fi
+  # ga-dnap4dj (Athos 11/12): conserto de achado raro NÃO abre outro — a cadeia chegou a 77% das aprovadas; o achado segue no comentário do PASS
+  if printf ',%s,' "$labels" | grep -qE ',raro-de:[^,]+,'; then
+    log "RARO: $src já é um conserto de achado raro (raro-de:*) — NÃO abro outro (ga-dnap4dj); o achado segue no comentário do PASS"
+    return 0
+  fi
   if [ -n "$run" ] && printf ',%s,' "$labels" | grep -qF ",$mark,"; then
     log "RARO: o run $run já está marcado em $src ($mark) — nada a fazer"
     return 0
@@ -2767,7 +2772,7 @@ $raro
     return 1
   fi
   # (2) a bead já nasce com os rótulos de despacho (-l, como a bead do run do gate): não sobra 2ª escrita que possa falhar e deixá-la órfã
-  if ! new=$(bd -C "$store" create -t bug -p 2 --title "$title" --description "$desc" -l exec:auto -l story:approved -l "raro-de:$src" --json 2>/dev/null | jq -er '.id // empty' 2>/dev/null); then
+  if ! new=$(bd -C "$store" create -t bug -p 3 --title "$title" --description "$desc" -l exec:auto -l story:approved -l "raro-de:$src" --json 2>/dev/null | jq -er '.id // empty' 2>/dev/null); then
     log "RARO: não consegui criar a bead de conserto para $src (bd create falhou) — o achado segue no comentário do PASS"
     if [ -n "$run" ] && ! bd -C "$store" label remove "$src" "$mark" >/dev/null 2>&1; then
       log "RARO: o run $run ficou marcado em $src SEM bead de conserto (desfazer a marca falhou) — tire o rótulo $mark à mão para o gate poder tentar de novo"
