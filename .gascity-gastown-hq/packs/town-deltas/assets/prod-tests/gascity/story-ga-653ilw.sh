@@ -46,7 +46,7 @@ log "  syntax OK ✓"
 # ── 2. Every new function is defined in the DEPLOYED file ───────────────────────────────────────────────────────
 log "Checking the new functions are defined..."
 for _fn in _pilot_rig_builds_pool _pilot_pool_rig _pilot_rig_name_for_path _pilot_same_dir _pilot_pool_store_blind_guard \
-           _topup_rig_serves_pool _topup_exclude_braked _topup_pending_store _topup_note_spawn; do
+           _topup_rig_serves_pool _topup_exclude_braked _topup_exclude_raro_capped _topup_pending_store _topup_note_spawn; do
   grep -q "^${_fn}() {" "$DISPATCHER" || fail "${_fn}() missing from the deployed dispatcher"
 done
 log "  present ✓"
