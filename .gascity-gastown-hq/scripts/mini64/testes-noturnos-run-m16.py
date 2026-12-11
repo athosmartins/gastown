@@ -168,29 +168,49 @@ def need_session(when):
         die(98, "a sessão ssh do 16 acabou %s: a trava deixou de valer e o lote não rodou" % when)
 
 
-# A SESSÃO NO 16 (bash 3.2 do macOS, userland BSD: nada de GNU). O gabarito é formatado com `%` do Python: nenhum `%` literal no shell (um `${x%%…}` virou `${x%…}` em silêncio). O que cada leitura faz no vazio e na falha:
+# A SESSÃO NO 16 (bash 3.2 do macOS, userland BSD: nada de GNU). O gabarito é formatado com `%` do Python: o `%%` do shell se escreve `%%%%` aqui (escrito `%%` ele sai `%`, que é outro operador, em silêncio; o caso J0 de `testes-noturnos-run-m16-janelas.selftest.sh` confere o texto renderizado). O que cada leitura faz no vazio e na falha:
 #   · mkdir -p / df: vazio ou falhou → `GTN-M16-PRE erro=…` e sai 0 (o 64 lê «preflight ilegível» = 98, não rodou); venv ausente → py=falta (o 64 sai 98 com a razão)
 #   · `ps -o lstart=` de mim mesmo: vazio → erro=ps (sem a minha hora de início ninguém prova que estou vivo: não pego a trava às cegas)
-#   · registro run.lock/pid (`pid início`): ausente, vazio ou lixo → «não sei» = ocupada, a não ser que a PASTA tenha mais de 2 min (o dono grava em ms: pasta velha sem registro é de um dono que morreu entre o mkdir e a gravação);
-#     existe e não abre → «não sei» sempre (dono vivo que não consigo ler nunca é órfão); só o pid (registro de antes do conserto) → o pid responder já basta (não há início para comparar)
+#   · registro run.lock/pid (`pid início`), lido UMA vez (`cat`): o pid, o início e o `jrec` que a remoção da órfã compara saem DESSA cópia, nunca de uma 2ª leitura do arquivo (se a pasta trocasse de dono entre as duas, julgava-se um registro e removia-se o de outro); só a 1ª linha conta.
+#     Ausente, vazio ou lixo → «não sei» = ocupada, a não ser que a PASTA tenha mais de 2 min (o dono grava em ms: pasta velha sem registro é de um dono que morreu entre o mkdir e a gravação);
+#     existe e o `cat` dele falha (não abre) → «não sei» sempre (dono vivo que não consigo ler nunca é órfão); só o pid (registro de antes do conserto) → o pid responder já basta (não há início para comparar)
 #   · `ps -o lstart=` do dono: início IGUAL → vivo; DIFERENTE → pid reaproveitado (reboot do 16): órfã; vazio (o processo não existe OU o ps falhou) → o `kill -0` decide: só «No such process» é morto,
 #     «not permitted» (processo de outro usuário) é vivo, qualquer outra mensagem é «não sei» = ocupada. A hora de início é lida com LC_ALL=C TZ=UTC na gravação e na leitura, sempre a mesma string (o `rea-run.sh` fixa o mesmo env pelo mesmo motivo: o `ps` muda com o TZ e o locale de quem o chama)
 #   · `find -mmin +2` (idade da pasta): vazio ou falhou → «não é velha» = ocupada
-#   · registro do runner `run.lock/runner.<pid do shell>` (`pid início`, gravado pelo PRÓPRIO runner um instante antes do `exec`, para o pid ser o do python): só é lido quando o shell dono já se provou morto; ausente → sem runner (a trava é órfã);
-#     existe e não abre → «não sei» = ocupada; vazio ou lixo → ocupada, a não ser que o arquivo tenha mais de 2 min; senão o runner é julgado pelo mesmo critério do dono (início igual → vivo; `ps` mudo → o `kill -0` decide). Runner vivo = trava ocupada
+#   · registro do runner `run.lock/runner.<pid do shell>` (`pid início`, gravado pelo PRÓPRIO runner um instante antes do `exec`, para o pid ser o do python): o `judge` só o lê quando o shell dono já se provou morto; ausente → sem runner (a trava é órfã);
+#     existe e não abre → «não sei» = ocupada; vazio ou lixo → ocupada, a não ser que o arquivo tenha mais de 2 min; senão o runner é julgado pelo mesmo critério do dono (início igual → vivo; `ps` mudo → o `kill -0` decide). Runner vivo = trava ocupada.
+#     SEM a hora de início (o `ps` mudo na hora de gravar) o runner nem roda: sai 98 «não rodou», a mesma regra do dono no preflight (erro=ps), porque um registro só com o pid, de um pid reaproveitado depois, lê «vivo» até o processo alheio sair
+#   · trap de saída (`rel`) lê o MESMO registro do runner: ausente → solta; runner MORTO (início diferente, ou o `kill -0` diz «No such process») → solta; VIVO ou «não sei» (registro ilegível, `kill -0` que não decide) → olha por ele até 3 vezes, 1 s entre as olhadas (um TERM no GRUPO
+#     o leva em milissegundos: é o caso «SIGTERM no meio do lote» do selftest principal; o runner de verdade trata o TERM com `sys.exit(143)` e mata o grupo do pytest) e, se segue vivo, MANTÉM a trava e os dois registros e sai: o lote seguinte lê «shell morto + runner vivo» = ocupada (95) até os dois morrerem, como no `kill -9`. O trap lê o registro com `cat` + `case`, sem depender de IFS
 #   · remoção da órfã: `mv run.lock run.lock.stale.<pid>` (rename atômico: de dois contendores só um leva a pasta que julgou; quem perde o `mv` relê) e, com a pasta já fora do nome, confere se o registro que levou é o que julgou; se levou OUTRA
-#     trava (um 2º contendor já a tinha refeito), a devolve ao nome só se `run.lock` não existe e confere de novo, e NÃO vira dono (ocupada; se a devolução falha, `erro=lock` = 98 e a pasta fica em run.lock.stale.<pid> para diagnóstico)
+#     trava (um 2º contendor já a tinha refeito), a devolve e NÃO vira dono (ocupada). A devolução é `mkdir run.lock` (atômico: falha se um 3º contendor já o recriou) e, só se criou, move o CONTEÚDO de volta (o registro do dono e o do runner) e confere de novo; nunca um `mv` da pasta:
+#     sobre um nome que já existe ele a ANINHARIA lá dentro (run.lock/run.lock.stale.<pid>) e o `rmdir` do dono novo falharia. Se a devolução não vale, `erro=lock` = 98 e a pasta fica em run.lock.stale.<pid> para diagnóstico (se o `mkdir` valeu e o `mv` não, sobra também um `run.lock` vazio e recém-criado, que lê «ocupada» por 2 min em vez de abrir a trava a quem já a perdeu)
 #   · stdout fechado (a conexão caiu, o wrapper saiu): o shell ignora SIGPIPE (`trap '' PIPE`); sem isso o primeiro aviso que o bash escreve («Terminated» do filho morto) o mata NO MEIO do trap, entre o `rm` e o `rmdir`, e deixa a pasta da trava vazia (medido com strace; o caso G1 de `testes-noturnos-run-m16-corrida.selftest.sh` mede o guarda: stdout num pipe sem leitor + stdin EOF → sai 98 e solta a trava)
 #   · `read -t` do `go`: EOF (o 64 fechou o stdin: morreu ou desistiu), prazo ou linha que não é `go <inteiro>` → sai 98 e o trap solta a trava. SEM `IFS=` na frente do `read`: um builtin com atribuição temporária que um SIGTERM
 #     interrompe deixa o `IFS=` valendo DENTRO do trap de saída (medido nos bash 5.2 e 3.2.57), e o trap então lia a linha do registro inteira num campo só e nunca soltava a trava; o `rel` também não depende de IFS (cat + case)
 # Limites conhecidos (janelas estreitas, não fechadas): (a) a remoção da órfã é um rename com conferência (acima), não um mutex do kernel (o `rea-run.sh` usa `lockf`, que o 16 não garante): sobra a janela de um 3º contendor criar `run.lock` entre o `mv` e a devolução,
-# e aí o dono que foi tirado segue sem trava (o lote dele corre sem exclusão; quem tirou sai 98, não vira dono); o `set -C` só faz perder o criador que ficou parado entre o mkdir e a gravação; (b) o dono que morre sem rodar o trap
-# (kill -9, queda de energia) deixa a trava até a próxima chamada julgá-la, e um runner vivo a mantém ocupada; o que sobra é o `kill -9` do shell nos milissegundos entre largar o runner e ele gravar o próprio registro (aí a trava lê órfã
-# com o runner vivo), e o trap de saída (EOF, SIGTERM) que solta a trava com o runner ainda correndo (ele acaba no prazo dele); (c) uma sessão que cai NO MEIO do rsync solta a trava enquanto o rsync dela ainda termina: um 2º lote pode espelhar a sua árvore por cima (o 1º é descartado
+# e aí o dono que foi tirado segue sem trava (o lote dele corre sem exclusão; quem tirou sai 98, não vira dono; nada se aninha); o `set -C` só faz perder o criador que ficou parado entre o mkdir e a gravação; (b) o dono que morre sem rodar o trap
+# (kill -9, queda de energia) deixa a trava até a próxima chamada julgá-la, e um runner vivo a mantém ocupada (o trap também a mantém, no SIGTERM, enquanto o runner vive); o que sobra é o `kill -9` ou o TERM do shell nos milissegundos entre largar o runner e ele gravar o próprio
+# registro (aí a trava lê órfã com o runner vivo); (c) uma sessão que cai NO MEIO do rsync solta a trava enquanto o rsync dela ainda termina: um 2º lote pode espelhar a sua árvore por cima (o 1º é descartado
 # antes do `go`, 98; o 2º pode ver uma árvore misturada); (d) registro de antes do conserto (só o pid) de um pid reaproveitado lê «vivo»: não há início gravado para provar o contrário.
 SESSION_SH = r'''
 S=%(stage)s; W=%(wa)s; L="$S/run.lock"; got=0; owner=?; jrec=
-rel() { local x; [ "$got" = 1 ] || return 0; rm -f "$L/runner.$$"; x=$(cat "$L/pid" 2>/dev/null); case "$x" in "$$ "*|"$$") rm -f "$L/pid"; rmdir "$L" 2>/dev/null ;; esac; return 0; }
+rel() {
+  local x r rp rs i a
+  [ "$got" = 1 ] || return 0
+  if [ -e "$L/runner.$$" ]; then
+    i=0
+    while :; do
+      r=$(cat "$L/runner.$$" 2>/dev/null)
+      case "$r" in *" "*) rp=${r%%%% *}; rs=${r#* } ;; *) rp=$r; rs= ;; esac
+      case "$rp" in ""|*[!0-9]*) a=2 ;; *) alive "$rp" "$rs"; a=$? ;; esac
+      [ "$a" = 1 ] && break
+      i=$((i+1)); [ "$i" -lt 3 ] || return 0
+      sleep 1
+    done
+  fi
+  rm -f "$L/runner.$$"; x=$(cat "$L/pid" 2>/dev/null); case "$x" in "$$ "*|"$$") rm -f "$L/pid"; rmdir "$L" 2>/dev/null ;; esac; return 0
+}
 trap rel EXIT
 trap '' PIPE
 pstart() { LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null | sed 's/  */ /g;s/^ //;s/ $//'; }
@@ -206,9 +226,13 @@ alive() {
   return 2
 }
 judge() {
-  local p= st= rp= rs= a
+  local p= st= rp= rs= a l1
   jrec=
-  if [ -e "$L/pid" ]; then [ -r "$L/pid" ] || return 2; read -r p st < "$L/pid"; jrec=$(cat "$L/pid" 2>/dev/null); fi
+  if [ -e "$L/pid" ]; then
+    jrec=$(cat "$L/pid" 2>/dev/null) || return 2
+    l1=${jrec%%%%$'\n'*}
+    case "$l1" in *" "*) p=${l1%%%% *}; st=${l1#* } ;; *) p=$l1 ;; esac
+  fi
   case "$p" in
     ""|*[!0-9]*) [ -n "$(find "$L" -maxdepth 0 -mmin +2 2>/dev/null)" ] && return 1; return 2 ;;
   esac
@@ -242,7 +266,10 @@ for i in 1 2 3; do
   now=$(cat "$v/pid" 2>/dev/null)
   if [ "$now" = "$jrec" ]; then find "$v" -mindepth 1 -delete 2>/dev/null; rmdir "$v" 2>/dev/null; continue; fi
   lk=2
-  if [ ! -e "$L" ] && mv "$v" "$L" 2>/dev/null && [ "$(cat "$L/pid" 2>/dev/null)" = "$now" ]; then lk=1; owner=${now%%%% *}; fi
+  if mkdir "$L" 2>/dev/null; then
+    for f in "$v"/*; do mv "$f" "$L/" 2>/dev/null; done
+    if [ "$(cat "$L/pid" 2>/dev/null)" = "$now" ]; then lk=1; owner=${now%%%% *}; rmdir "$v" 2>/dev/null; fi
+  fi
   break
 done
 case $lk in 0) lock=mine; owner=$$ ;; 1) lock=busy ;; *) echo "GTN-M16-PRE erro=lock"; exit 0 ;; esac
@@ -251,7 +278,7 @@ echo "GTN-M16-PRE free_mb=$((fk/1024)) lock=$lock py=$y owner=$owner"
 read -r -t %(wait)d go || { echo "GTN-M16: o 64 não mandou o go (a conexão caiu, ou passou de %(wait)ds)"; exit 98; }
 case "$go" in "go "[0-9]*) n=${go#go } ;; *) echo "GTN-M16: o go do 64 veio ilegível"; exit 98 ;; esac
 case "$n" in *[!0-9]*) echo "GTN-M16: o go do 64 veio ilegível"; exit 98 ;; esac
-bash -c 'echo "$$ $(LC_ALL=C TZ=UTC ps -o lstart= -p $$ 2>/dev/null | sed "s/  */ /g;s/^ //;s/ $//")" > "$0" 2>/dev/null || { echo "GTN-M16: não consegui gravar o registro do runner na trava"; exit 98; }; exec "$@"' "$L/runner.$$" env PATH=%(path)s HETZNER_ISOLATE=1 MBP_RUN_TIMEOUT_S=$n HZN_WA_REPO="$W" %(tun)s "$W/venv/bin/python" -I "$S/bundle/scripts/mini64/testes-noturnos-run.py" --host linux --repo wa --dir "$S/tree" -- %(args)s </dev/null &
+bash -c 's=$(LC_ALL=C TZ=UTC ps -o lstart= -p $$ 2>/dev/null | sed "s/  */ /g;s/^ //;s/ $//"); [ -n "$s" ] || { echo "GTN-M16: o ps não disse a hora de início do runner: sem ela a trava não prova que ele vive"; exit 98; }; echo "$$ $s" > "$0" 2>/dev/null || { echo "GTN-M16: não consegui gravar o registro do runner na trava"; exit 98; }; exec "$@"' "$L/runner.$$" env PATH=%(path)s HETZNER_ISOLATE=1 MBP_RUN_TIMEOUT_S=$n HZN_WA_REPO="$W" %(tun)s "$W/venv/bin/python" -I "$S/bundle/scripts/mini64/testes-noturnos-run.py" --host linux --repo wa --dir "$S/tree" -- %(args)s </dev/null &
 rp=$!
 wait "$rp"; rc=$?
 rm -f "$L/runner.$$"; exit $rc
