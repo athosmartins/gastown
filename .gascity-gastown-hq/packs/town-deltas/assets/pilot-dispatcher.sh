@@ -11751,7 +11751,7 @@ _pilot_pool_cap_full_for() {
 # teto = max(1, vagas/4) (PILOT_RARO_CAP_DIV, padrão 4; o piso 1 evita que um pool de 2 vagas — ps-worker — nunca rode um raro). "Vagas" = as REAIS do pool, lidas na hora:
 # PILOT_WA_WORKER_MAX / PILOT_PS_WORKER_MAX (já limitadas ao teto do motor e à rampa dinâmica) e, para o dog, PILOT_DOG_POOL_MAX ou o teto efetivo do motor
 # (pool_ceiling_engine_cap) — nunca um 4 escrito aqui. "Em curso" = bead raro com status in_progress OU rótulo story:in-flight que o worker AINDA tem — fora do gate (gate:queued/
-# reviewing/passed = já entregue, não ocupa vaga; é a exclusão que o Pilot já faz nas sondas de pool) — e que é do pool por uma de duas formas: (a) a PRÓPRIA bead traz a rota
+# reviewing/passed = já entregue, não ocupa vaga; o Pilot já exclui esses três rótulos das candidatas a despacho) — e que é do pool por uma de duas formas: (a) a PRÓPRIA bead traz a rota
 # (gc.routed_to) ou o dono <pool>-N (rig-native; e a que o gate devolve e o worker pega); (b) a rota mora numa SLING (1º despacho HQ→dog por `gc sling`: a story não tem assignee nem
 # gc.routed_to, só pilot.sling_bead=<sling>): conta enquanto a sling está VIVA (não fechada: o /gate-done do dog a fecha) e roteada ou de dono do pool. Sessão -remote- é do nó, não conta.
 # Em TODO store (HQ + rigs). MEDIDO em 11/12 (revisor do gate, ga-i5qszi6): 4 raro do HQ com assignee e gc.routed_to nulos; contar só a forma (a) lia "0 em curso" no dog.
