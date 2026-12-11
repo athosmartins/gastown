@@ -16,10 +16,13 @@
 #      Q1 estados: 0 → ok, 2 → limited, 1 → unknown, verificador ausente → unknown; o seam GATE_QUOTA_OVERRIDE não consulta o verificador
 #      Q2 um verificador que ESTOURA o prazo → unknown e grava o carimbo; a leitura seguinte (dentro do prazo de espera) → unknown SEM chamar o verificador
 #      Q3 carimbo velho (> espera) → pergunta de novo; ok / limited APAGAM o carimbo (um verificador que volta é ouvido)
-#      Q4 carimbo no futuro, lixo, vazio ou ilegível → pergunta (o estado inerte é o de sempre, nunca "pular")
+#      Q4 carimbo no futuro, lixo, vazio ou ilegível → pergunta (o estado inerte é o de sempre, nunca "pular"); zero à esquerda ("0900", época preenchida com zeros) é DECIMAL (10#): a função não morre (ga-naxxqkv)
 #      Q5 carimbo jovem + verificador que diria limited → unknown (o custo declarado da espera; nunca ok, nunca limited vindo do carimbo)
 #      Q6 GATE_QUOTA_BACKOFF_SECS=0 → pergunta toda vez; valor torto (oops, -1) → vale o padrão (900), não "sem espera" nem "espera para sempre"
 #      Q7 falha RÁPIDA do verificador (exit 1) não grava carimbo: só o prazo estourado (124) conta
+#      Q8 `fresh` (a Phase C pergunta ao verificador com o carimbo da admissão jovem, e a resposta ainda grava ou limpa o carimbo); sem `fresh` (admissão, freio do E5) ou com outro argumento o carimbo vale
+#      Q9 fiação estática: o único `$(gate_quota_limited …)` do dispatcher é o da Phase C e pede `fresh`
+#      (Q6 também: GATE_QUOTA_TIMEOUT_SECS com zero em qualquer grafia, 00 / 000, ou com unidade, 1m, vale o padrão: o prazo que o timeout(1) recebe é medido com um timeout falso)
 #   M  mutantes: cada guarda tem um que precisa deixar algo vermelho
 #   S  bash -n em bash 5 e no /bin/bash 3.2 do mini
 # Exit 0 iff tudo vale. QG_KZULJ9W6_DISPATCHER=<arquivo> roda contra outro dispatcher (o HEAD anterior fica vermelho em P1, P3 e Q2).
@@ -168,8 +171,12 @@ esac
 exit 1
 EOF
 chmod +x "$QC"
-qreset() { rm -f "$STAMP" "$STAMP".* "$QCALLS"; : > "$QCALLS"; printf '%s' "${1:-ok}" > "$QMODE"; }
+# timeout(1) falso (só nos cenários que o põem no PATH): anota o prazo que recebeu e entrega ao de verdade
+TLOG2="$ROOT/tlog2"; mkdir -p "$ROOT/tbin"
+printf '#!/bin/bash\necho "$1" >> "%s"\nexec "%s" "$@"\n' "$TLOG2" "$(command -v timeout)" > "$ROOT/tbin/timeout"; chmod +x "$ROOT/tbin/timeout"
+qreset() { rm -f "$STAMP" "$STAMP".* "$QCALLS"; : > "$QCALLS"; : > "$TLOG2"; printf '%s' "${1:-ok}" > "$QMODE"; }
 qcount() { wc -l < "$QCALLS" | tr -d ' '; }
+targ() { head -n 1 "$TLOG2" 2>/dev/null; }
 # q_unit <shell> <block> <snippet> [ENV=val ...]
 q_unit() {
   local sh="$1" blk="$2" snippet="$3"; shift 3
@@ -213,6 +220,11 @@ for SH in "$B3" "$B5"; do
   eq "Q4 ($TAG) carimbo no FUTURO (relógio andou para trás): pergunta" "$(q_unit "$SH" "$BLK_Q" 'gate_quota_state')" "ok"
   qreset ok; echo "abc" > "$STAMP"
   eq "Q4 ($TAG) carimbo com lixo: pergunta" "$(q_unit "$SH" "$BLK_Q" 'gate_quota_state')" "ok"
+  qreset ok; echo "0900" > "$STAMP"
+  eq "Q4 ($TAG) carimbo 0900 (zero à esquerda com 9: octal inválido, a função morria): pergunta" "$(q_unit "$SH" "$BLK_Q" 'gate_quota_state')" "ok"
+  qreset ok; echo "000$((NOW - 10))" > "$STAMP"
+  eq "Q4 ($TAG) época jovem preenchida com zeros: lida como decimal, unknown" "$(q_unit "$SH" "$BLK_Q" 'gate_quota_state')" "unknown"
+  eq "Q4 ($TAG) ...sem perguntar ao verificador" "$(qcount)" "0"
   qreset ok; : > "$STAMP"
   eq "Q4 ($TAG) carimbo vazio: pergunta" "$(q_unit "$SH" "$BLK_Q" 'gate_quota_state')" "ok"
   qreset ok; echo "$((NOW - 10))" > "$STAMP"; chmod 000 "$STAMP"
@@ -233,12 +245,32 @@ for SH in "$B3" "$B5"; do
   eq "Q6 ($TAG) GATE_QUOTA_TIMEOUT_SECS=abc: vale o padrão (15) — o verificador roda e responde ok" "$(q_unit "$SH" "$BLK_Q" 'gate_quota_state' GATE_QUOTA_TIMEOUT_SECS=abc)" "ok"
   qreset ok
   eq "Q6 ($TAG) GATE_QUOTA_TIMEOUT_SECS=0: vale o padrão (15), não 'sem prazo'" "$(q_unit "$SH" "$BLK_Q" 'gate_quota_state' GATE_QUOTA_TIMEOUT_SECS=0)" "ok"
+  for _v in 00 000 1m; do   # o verificador responde ok em qualquer dos casos: o que muda é o prazo que o timeout(1) recebeu ("00" = sem prazo para ele; "1m" = 60 s)
+    qreset ok; q_unit "$SH" "$BLK_Q" 'gate_quota_state' PATH="$ROOT/tbin:$PATH" GATE_QUOTA_TIMEOUT_SECS=$_v >/dev/null
+    eq "Q6 ($TAG) GATE_QUOTA_TIMEOUT_SECS=$_v: o timeout(1) recebe o padrão (15)" "$(targ)" "15"
+  done
 
   qreset err
   q_unit "$SH" "$BLK_Q" 'gate_quota_state >/dev/null; gate_quota_state >/dev/null' >/dev/null
   eq "Q7 ($TAG) falha rápida (exit 1) duas vezes: o verificador é chamado 2 vezes" "$(qcount)" "2"
   [ ! -e "$STAMP" ] && ok "Q7 ($TAG): falha rápida não grava carimbo" || bad "Q7 ($TAG): exit 1 gravou carimbo (só o prazo estourado conta)"
+
+  qreset limited; echo "$((NOW - 10))" > "$STAMP"
+  eq "Q8 ($TAG) gate_quota_limited fresh, carimbo jovem + limited: pergunta e diz 1" "$(q_unit "$SH" "$BLK_Q" 'gate_quota_limited fresh')" "1"
+  eq "Q8 ($TAG) ...uma pergunta" "$(qcount)" "1"
+  [ ! -e "$STAMP" ] && ok "Q8 ($TAG): o limited apagou o carimbo (a admissão ouve a notícia)" || bad "Q8 ($TAG): o carimbo sobrou depois de um limited pedido com fresh"
+  qreset t124; echo "$((NOW - 10))" > "$STAMP"; q_unit "$SH" "$BLK_Q" 'gate_quota_limited fresh' >/dev/null
+  if [ "$(cat "$STAMP" 2>/dev/null || echo 0)" -gt "$((NOW - 10))" ] 2>/dev/null; then ok "Q8 ($TAG): o prazo estourado pedido com fresh renova o carimbo"; else bad "Q8 ($TAG): o carimbo não foi renovado pelo estouro pedido com fresh"; fi
+  qreset limited; echo "$((NOW - 10))" > "$STAMP"
+  eq "Q8 ($TAG) sem fresh (admissão, freio do E5): o carimbo vale, 0" "$(q_unit "$SH" "$BLK_Q" 'gate_quota_limited')" "0"
+  eq "Q8 ($TAG) ...sem perguntar" "$(qcount)" "0"
+  eq "Q8 ($TAG) outro argumento que não fresh é ignorado: o carimbo vale, 0" "$(q_unit "$SH" "$BLK_Q" 'gate_quota_limited quick')" "0"
+  eq "Q8 ($TAG) ...sem perguntar" "$(qcount)" "0"
 done
+
+echo "── Q9. fiação estática da Phase C (ga-naxxqkv) ──"
+eq "Q9: o dispatcher tem UM só \$(gate_quota_limited …) (o freio do E5 mora noutro arquivo)" "$(grep -c '\$(gate_quota_limited' "$DISPATCHER" || true)" "1"
+if grep -q '^        PC_QLIM=\$(gate_quota_limited fresh)$' "$DISPATCHER"; then ok "Q9: a Phase C pergunta com fresh (o carimbo é da admissão)"; else bad "Q9: a Phase C não pede fresh: um limited real fica invisível a ela por até GATE_QUOTA_BACKOFF_SECS"; fi
 
 # ── M: mutantes ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 echo "── M. mutantes (cada um precisa deixar algo vermelho) ──"
@@ -288,7 +320,7 @@ r=0; mp pm6 '    [ -z "${REVIEWER_PEEK_BASELINE[$_pb]:-}" ] || continue
 r=0; mp pm7 'for _pb in "${!VERDICT_BEAD_IDS[@]}"; do' 'for _pb in 0; do' || r=$?; caught "o fill cobre só o slot 0" "$r"
 r=0; mp pm8 '"${SESSION_IDS[$_pb]:-}"' '"S1"' || r=$?; caught "o fill espia sempre a sessão 1" "$r"
 # cota
-sc_quota() { # <block> → rc 0 só se Q2, Q3, Q4 (futuro e lixo), Q5, Q6 (0), Q7 e o clear do limited valem no 3.2
+sc_quota() { # <block> → rc 0 só se Q2, Q3, Q4 (futuro, lixo, 0900), Q5, Q6 (0, 00, 1m), Q7, Q8 e o clear do limited valem no 3.2
   local b="$1" o
   qreset hang; o="$(q_unit "$B3" "$b" 'a=$(gate_quota_state); b=$(gate_quota_state); echo "$a $b"' GATE_QUOTA_TIMEOUT_SECS=1)"; [ "$o" = "unknown unknown" ] && [ "$(qcount)" = "1" ] && [ -s "$STAMP" ] || return 2
   qreset t124; o="$(q_unit "$B3" "$b" 'a=$(gate_quota_state); b=$(gate_quota_state); echo "$a $b"')"; [ "$o" = "unknown unknown" ] && [ "$(qcount)" = "1" ] || return 2
@@ -301,11 +333,20 @@ sc_quota() { # <block> → rc 0 só se Q2, Q3, Q4 (futuro e lixo), Q5, Q6 (0), Q
   qreset ok; echo "$((NOW - 100))" > "$STAMP"; o="$(q_unit "$B3" "$b" 'gate_quota_state' GATE_QUOTA_BACKOFF_SECS=oops)"; [ "$o" = "unknown" ] || return 6
   qreset ok; o="$(q_unit "$B3" "$b" 'gate_quota_state' GATE_QUOTA_TIMEOUT_SECS=abc)"; [ "$o" = "ok" ] || return 6
   qreset err; q_unit "$B3" "$b" 'gate_quota_state >/dev/null; gate_quota_state >/dev/null' >/dev/null; [ "$(qcount)" = "2" ] && [ ! -e "$STAMP" ] || return 7
+  # ga-naxxqkv: zero à esquerda é decimal; fresh pergunta e ainda grava / limpa; sem fresh (ou outro argumento) o carimbo vale; zero e unidade no prazo caem no padrão
+  qreset ok; echo 0900 > "$STAMP"; o="$(q_unit "$B3" "$b" 'gate_quota_state')"; [ "$o" = "ok" ] || return 4
+  qreset ok; echo "000$((NOW - 10))" > "$STAMP"; o="$(q_unit "$B3" "$b" 'gate_quota_state')"; [ "$o" = "unknown" ] && [ "$(qcount)" = "0" ] || return 4
+  qreset limited; echo "$((NOW - 10))" > "$STAMP"; o="$(q_unit "$B3" "$b" 'gate_quota_limited fresh')"; [ "$o" = "1" ] && [ "$(qcount)" = "1" ] && [ ! -e "$STAMP" ] || return 8
+  qreset ok; echo "$((NOW - 10))" > "$STAMP"; o="$(q_unit "$B3" "$b" 'gate_quota_limited fresh')"; [ "$o" = "0" ] && [ ! -e "$STAMP" ] || return 8
+  qreset t124; echo "$((NOW - 10))" > "$STAMP"; q_unit "$B3" "$b" 'gate_quota_limited fresh' >/dev/null; [ "$(cat "$STAMP" 2>/dev/null || echo 0)" -gt "$((NOW - 10))" ] 2>/dev/null || return 8
+  qreset limited; echo "$((NOW - 10))" > "$STAMP"; o="$(q_unit "$B3" "$b" 'gate_quota_limited')"; [ "$o" = "0" ] && [ "$(qcount)" = "0" ] || return 9
+  qreset limited; echo "$((NOW - 10))" > "$STAMP"; o="$(q_unit "$B3" "$b" 'gate_quota_limited quick')"; [ "$o" = "0" ] && [ "$(qcount)" = "0" ] || return 9
+  for _v in 00 000 1m; do qreset ok; q_unit "$B3" "$b" 'gate_quota_state' PATH="$ROOT/tbin:$PATH" GATE_QUOTA_TIMEOUT_SECS=$_v >/dev/null; [ "$(targ)" = "15" ] || return 6; done
   return 0
 }
 sc_quota "$BLK_Q" && ok "controle: os cenários Q passam no texto real (a base dos mutantes)" || bad "controle: os cenários Q falham no texto real (rc $?)"
 mq() { mutate "$BLK_Q" "$ROOT/mut/$1" "$2" "$3" || { bad "mutante $1 é vazio"; return 1; }; sc_quota "$ROOT/mut/$1"; }
-r=0; mq qm1 '[ "$_then" -le "$_now" ] && [ $(( _now - _then )) -lt "$_qb" ]' '[ $(( _now - _then )) -lt "$_qb" ]' || r=$?; caught "carimbo no futuro vale (relógio que anda para trás desliga a sonda por horas)" "$r"
+r=0; mq qm1 '[ "$_then" -le "$_now" ] && [ $(( _now - 10#$_then )) -lt "$_qb" ]' '[ $(( _now - 10#$_then )) -lt "$_qb" ]' || r=$?; caught "carimbo no futuro vale (relógio que anda para trás desliga a sonda por horas)" "$r"
 r=0; mq qm2 '    124)
 ' '    1240)
 ' || r=$?; caught "o prazo estourado não grava carimbo (a espera de 15 s volta a cada rodada)" "$r"
@@ -316,8 +357,18 @@ r=0; mq qm6 '    124)
 ' '    1|124)
 ' || r=$?; caught "falha rápida (exit 1) também grava carimbo" "$r"
 r=0; mq qm8 "      ''|*[!0-9]*) ;;" "      ''|*[!0-9]*) printf 'unknown'; return 0 ;;" || r=$?; caught "carimbo com lixo pula a sonda" "$r"
-r=0; mq qm9 "  case \"\$_qt\" in ''|*[!0-9]*|0) _qt=15 ;; esac" ':' || r=$?; caught "valor torto em GATE_QUOTA_TIMEOUT_SECS passa direto ao timeout" "$r"
+r=0; mq qm9 "  case \"\$_qt\" in *[!0-9]*) _qt=15 ;; *[1-9]*) ;; *) _qt=15 ;; esac" ':' || r=$?; caught "valor torto em GATE_QUOTA_TIMEOUT_SECS passa direto ao timeout" "$r"
 r=0; mq qm10 "  case \"\$_qb\" in ''|*[!0-9]*) _qb=900 ;; esac" ':' || r=$?; caught "valor torto em GATE_QUOTA_BACKOFF_SECS passa direto à conta" "$r"
+# ga-naxxqkv
+r=0; mq qm11 '$(( _now - 10#$_then ))' '$(( _now - _then ))' || r=$?; caught "o carimbo volta a ser lido com zero à esquerda como octal (0900 mata a função)" "$r"
+r=0; mq qm12 'if [ "${1:-}" != fresh ] && [ -n "$_now" ] && [ -r "$_qf" ]; then' 'if [ -n "$_now" ] && [ -r "$_qf" ]; then' || r=$?; caught "fresh é ignorado (a Phase C volta a ler o carimbo da admissão)" "$r"
+r=0; mq qm13 '[ "$(gate_quota_state "${1:-}")" = "limited" ]' '[ "$(gate_quota_state)" = "limited" ]' || r=$?; caught "gate_quota_limited não repassa o argumento" "$r"
+r=0; mq qm14 '[ "$(gate_quota_state "${1:-}")" = "limited" ]' '[ "$(gate_quota_state fresh)" = "limited" ]' || r=$?; caught "gate_quota_limited sempre fresh (o freio do E5 paga 15 s a cada pergunta enquanto o verificador não responde)" "$r"
+r=0; mq qm15 '*[1-9]*) ;; *) _qt=15 ;; esac' '*[1-9]*) ;; *) ;; esac' || r=$?; caught "00 / 000 chegam ao timeout(1) (zero em qualquer grafia = sem prazo)" "$r"
+r=0; mq qm16 'case "$_qt" in *[!0-9]*) _qt=15 ;; *[1-9]*) ;;' 'case "$_qt" in *[1-9]*) ;;' || r=$?; caught "1m chega ao timeout(1) (60 s: texto com dígito não é número)" "$r"
+r=0; mq qm17 '[ "${1:-}" != fresh ]' '[ -z "${1:-}" ]' || r=$?; caught "qualquer argumento vale como fresh" "$r"
+r=0; mq qm18 'if [ -n "$_now" ] && mkdir -p "${_qf%/*}"' 'if [ "${1:-}" != fresh ] && [ -n "$_now" ] && mkdir -p "${_qf%/*}"' || r=$?; caught "o estouro pedido com fresh não renova o carimbo" "$r"
+r=0; mq qm19 "    2) rm -f \"\$_qf\" 2>/dev/null || true; printf 'limited' ;;" "    2) [ \"\${1:-}\" = fresh ] || rm -f \"\$_qf\" 2>/dev/null || true; printf 'limited' ;;" || r=$?; caught "o limited pedido com fresh não limpa o carimbo" "$r"
 
 # ── S: sintaxe ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 echo "── S. sintaxe ──"

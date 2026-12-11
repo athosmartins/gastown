@@ -583,10 +583,14 @@ gate_ack_loop_needed() {
 #   • otherwise the snapshot waits: gate_peek_baseline_fill runs once after the spawn loop and takes it only if gate_ack_loop_needed says the loop will run
 #     (a slot whose first send was refused, or a slot nobody filled in), for the slots that have no baseline yet. For such a slot nothing was consumed, so
 #     the baseline is still "before the task"; for a slot the queue accepted in a mixed run it is the weaker "after the delivery" — its nudge is never re-sent
-#     (rc 10, ga-g3m45n), so the only effect is a later soft ACK, never a false one: an EMPTY baseline would ACK at once on any output, and that is the one
-#     thing this function must not leave behind (a peek that fails still yields cksum-of-nothing, a non-empty fingerprint, as the inline version did).
+#     (rc 10, ga-g3m45n), so the only effect is a later soft ACK, never a false one: an EMPTY baseline would ACK at once on any output, which is why a fill that sees
+#     the loop needed leaves no slot without a baseline (a peek that fails still yields cksum-of-nothing, a non-empty fingerprint, as the inline version did).
+#   • One window stays open (ga-naxxqkv): Step 7b asks gate_ack_loop_needed AGAIN, after the re-convene setup, and the kill-switch FILE can appear in between. A fill that found
+#     "no loop needed" left the baselines empty, so the loop that now runs soft-ACKs any output ("ACK (session-alive)" for a session that may have consumed nothing). That costs
+#     a log line, not a re-queue: "no loop needed" meant every slot not yet ACKed has its nudge accepted, the loop dismisses a retry for such a slot (rc 10) whatever the ACK
+#     flag says, and only three places read REVIEWER_ACKED (gate_ack_loop_needed, the loop, the loop's closing warning).
 # vazio (no slot / array not declared) → nothing to fill (gate_ack_loop_needed says "run" and the loop over no slots does nothing); falhou (the peek itself
-# fails) → the fingerprint is whatever the pipeline printed, a non-empty cksum of nothing, exactly as the inline version did — never an empty baseline.
+# fails) → the fingerprint is whatever the pipeline printed, a non-empty cksum of nothing, exactly as the inline version did — a failed peek never leaves an empty baseline.
 # SELFTEST-EXTRACT gate-peek-baseline: BEGIN
 gate_peek_baseline_eager() {
   ( VERDICT_BEAD_IDS=(x); REVIEWER_ACKED=(0); REVIEWER_NUDGE_SENT=(1); gate_ack_loop_needed )
@@ -2400,6 +2404,11 @@ gate_dolt_reading_too_old() {
 # mean "no usable stamp" = ask the checker, exactly as before. Only an exit 124 (the timeout
 # killed it) writes a stamp; ok / limited clear it, so a checker that recovers is heard on the
 # first probe after the backoff. GATE_QUOTA_BACKOFF_SECS=0 restores the old probe on every call (no stamp is ever younger than 0 s).
+# ga-naxxqkv: the stamp is the ADMISSION's. The headroom decision and the E5 extra-reviewer brake (through gate_quota_limited) are fail-open on "unknown": a "limited" the stamp hides for
+# up to the backoff costs them a brake that does not engage, and the first probe after the backoff sees it. A caller whose "unknown" decides a VERDICT passes `fresh` and asks the
+# checker whatever the stamp says (the answer still writes / clears the stamp, so the admission hears it too): Phase C does (gate_quota_limited fresh), because for it "unknown" means a
+# genuine timeout, a false FAIL where a quota-stop wants a re-queue. Any other argument is ignored (the stamp is honored). The stamp is a DECIMAL number whatever its spelling (10#):
+# $(( )) reads a leading 0 as octal, so "0900" or a zero-padded epoch with an 8 or 9 killed this function (rc 1, no answer, stamp never rewritten), and one without 8/9 silently meant another age.
 # SELFTEST-EXTRACT gate-quota-state: BEGIN
 gate_quota_state() {
   if [ -n "${GATE_QUOTA_OVERRIDE:-}" ]; then
@@ -2409,18 +2418,19 @@ gate_quota_state() {
   local _qc="${GC_CITY}/scripts/claude-quota-check.sh"
   [ -x "$_qc" ] || { printf 'unknown'; return 0; }
   local _qt="${GATE_QUOTA_TIMEOUT_SECS:-15}" _qb="${GATE_QUOTA_BACKOFF_SECS:-900}" _qf="${GC_CITY}/.gc/runtime/gate-quota-timeout-at" _now="" _then=""
-  # a typo in either knob falls back to the shipped value (never to "no timeout" / "backoff forever")
-  case "$_qt" in ''|*[!0-9]*|0) _qt=15 ;; esac
+  # a typo in either knob falls back to the shipped value (never to "no timeout" / "backoff forever"); for the timeout that includes zero in ANY spelling (timeout(1) reads 0, 00, 000 as no limit)
+  case "$_qt" in *[!0-9]*) _qt=15 ;; *[1-9]*) ;; *) _qt=15 ;; esac
   case "$_qb" in ''|*[!0-9]*) _qb=900 ;; esac
   _now=$(date +%s 2>/dev/null) || _now=""
   case "$_now" in ''|*[!0-9]*) _now="" ;; esac
   # vazio (no stamp file) → ask the checker; falhou/ilegível (stamp is not a number, the clock cannot be read, the stamp is in the future)
-  # → ask the checker too (the old behaviour is the inert state): only a number, not in the future, younger than the backoff, skips the ask
-  if [ -n "$_now" ] && [ -r "$_qf" ]; then
+  # → ask the checker too (the old behaviour is the inert state): only a number, not in the future, younger than the backoff, skips the ask;
+  # `fresh` never skips it, and 10# reads the stamp as decimal whatever its spelling (both in the header above)
+  if [ "${1:-}" != fresh ] && [ -n "$_now" ] && [ -r "$_qf" ]; then
     _then=$(head -n 1 "$_qf" 2>/dev/null) || _then=""
     case "$_then" in
       ''|*[!0-9]*) ;;
-      *) if [ "$_then" -le "$_now" ] && [ $(( _now - _then )) -lt "$_qb" ]; then printf 'unknown'; return 0; fi ;;
+      *) if [ "$_then" -le "$_now" ] && [ $(( _now - 10#$_then )) -lt "$_qb" ]; then printf 'unknown'; return 0; fi ;;
     esac
   fi
   local _rc=0
@@ -2439,12 +2449,13 @@ gate_quota_state() {
   return 0
 }
 
-# gate_quota_limited → "1" iff Claude quota is exhausted (a new run would burn
-# into a hard limit), else "0". The headroom decision reads this one, and it stays
-# FAIL-OPEN ("0" also for "unknown"), so an unmerged/flaky checker never wedges the
-# gate. Only the dynamic pool ceiling needs the third state (gate_quota_state).
+# gate_quota_limited [fresh] → "1" iff Claude quota is exhausted (a new run would burn
+# into a hard limit), else "0". It stays FAIL-OPEN ("0" also for "unknown"), so an
+# unmerged/flaky checker never wedges the gate. Callers: Phase C (`fresh`: its answer decides
+# a verdict) and the E5 extra-reviewer brake (the stamp is honored). The headroom decision and
+# the dynamic pool ceiling read the third state directly (gate_quota_state).
 gate_quota_limited() {
-  [ "$(gate_quota_state)" = "limited" ] && { printf '1'; return 0; }
+  [ "$(gate_quota_state "${1:-}")" = "limited" ] && { printf '1'; return 0; }
   printf '0'; return 0
 }
 # SELFTEST-EXTRACT gate-quota-state: END
@@ -16100,7 +16111,8 @@ if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ] && [ "${GATE_LIGHT_OK:-0}" != "1" ]; t
         warn "Phase C: gate-run $GATE_RUN_ID (branch=$BRANCH) has a PRIMARY reviewer session CONFIRMED CLOSED — re-queuing now instead of waiting out the ${PC_TIMEOUT_MIN}m timeout, whatever its other slots do (ga-s4potx, ga-peb71d)."
         gate_finalize_run
       elif [ "$PC_ELAPSED" -gt "$PC_TIMEOUT_SECS" ]; then
-        PC_QLIM=$(gate_quota_limited)
+        # ga-naxxqkv: `fresh` — this answer decides a verdict (proceed = the timeout is genuine), so it asks the checker itself, not the admission's backoff stamp
+        PC_QLIM=$(gate_quota_limited fresh)
         if [ "$(gate_quota_stop_verdict "$PC_QLIM")" = "requeue" ]; then
           QUOTA_REQUEUE=1
           warn "Phase C: gate-run $GATE_RUN_ID timed out (${PC_ELAPSED}s) but Claude 5h quota is LIMITED — quota-stop re-queue (ga-x3nmz)."
