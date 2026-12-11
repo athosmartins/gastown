@@ -213,13 +213,15 @@ def girar(path, agora, forcar=False, teto=None):
 
 
 def veredito(rec):
-    """-> (n medidos, n total, linha de resumo)."""
+    """-> (n medidos, n total, linha de resumo). A `nota` do registro (config dos hosts ilegível: só o mini local foi medido) também rebaixa para PARCIAL: «OK 1/1» diria que a máquina inteira foi lida (wa-v24hdn)."""
     h = rec["hosts"]
     ok = [n for n, v in h.items() if "cpu" in v]
     falhas = ["%s: %s" % (n, v.get("erro", "?")) for n, v in h.items() if "cpu" not in v]
-    if not falhas:
+    nota = rec.get("nota")  # vazio → registro sem `nota` (ausente ou texto vazio) = nada a avisar; presente → o motivo entra na linha e o veredito é PARCIAL
+    if not falhas and not nota:
         return len(ok), len(h), "OK %d/%d · %s" % (len(ok), len(h), " · ".join("%s cpu %g%% ram %g%%" % (n, h[n]["cpu"], h[n]["ram"]) for n in ok))
-    return len(ok), len(h), "PARCIAL %d/%d (sem leitura: %s)" % (len(ok), len(h), "; ".join(falhas))
+    avisos = ([str(nota)] if nota else []) + (["sem leitura: %s" % "; ".join(falhas)] if falhas else [])
+    return len(ok), len(h), "PARCIAL %d/%d (%s)" % (len(ok), len(h), "; ".join(avisos))
 
 
 def main(argv=None, rodar=rodar_real):

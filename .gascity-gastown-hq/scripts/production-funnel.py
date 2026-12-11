@@ -41,6 +41,7 @@ SEMAFORO = {"verde": "🟢", "amarelo": "🟡", "vermelho": "🔴", None: "⚪"}
 PILOT_TS = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] ")
 DESPACHO = re.compile(r"\[pilot-dispatcher\] +Dispatch complete(?: \([a-z-]+\))?: ")  # as 3 formas (sling, node, rig-native) são exclusivas por despacho
 FILA = re.compile(r"Emitted dispatchable queue .*\(count=(\d+),")
+FILA_MAX_DIGITOS, CAP_MAX = 9, 10_000  # FILA_MAX_DIGITOS: um `count=` com mais dígitos não é tamanho de fila · CAP_MAX: um `cap` de host acima dele não é vaga de sessão (hoje são 3 a 10). Os dois vêm de arquivo editável à mão e, sem teto, um número gigante virava OverflowError/ValueError que derrubava o funil inteiro (wa-v24hdn)
 RAM_PICO_ALTO, LOCAL_HOST = 90.0, "mini64"  # RAM com pico a partir daqui acende `pico_alto` (decisão técnica do wa-l2qcy7, 10/12) · nome do mini local nos registros do amostrador
 ID_OK = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")  # id de bead que vai em argv do bd: o que não casa não é consultado e entra em `sem_leitura`
 JSON_RUIM = (ValueError, RecursionError)  # `json.loads` num texto fundo demais levanta RecursionError, que NÃO é ValueError: quem lê JSON de fora pega os dois, senão o funil inteiro cai por um texto torto (wa-0wdqt8)
@@ -123,10 +124,12 @@ def ler_pilot(path):
                 if not m and not ("Dispatch complete" in ln and DESPACHO.search(ln)):
                     continue
                 t = _local(ln[1:20])
-                if t is None:
+                # despacho não traz número (vale 1); `count=` com mais de FILA_MAX_DIGITOS dígitos não é tamanho de fila (o `int()` recusa 4301+ e a média estoura o float com 309+) → n = None: a linha entra em `ilegiveis` e não vira amostra
+                n = (int(m.group(1)) if len(m.group(1)) <= FILA_MAX_DIGITOS else None) if m else 1
+                if t is None or n is None:
                     f.ilegiveis += 1
                 else:
-                    f.ev.append((t, "fila" if m else "despacho", int(m.group(1)) if m else 1))
+                    f.ev.append((t, "fila" if m else "despacho", n))
     except FileNotFoundError:
         f.estado, f.ev = "ausente", []
     except OSError:
@@ -243,7 +246,7 @@ def ler_vagas(city, agora):
     out = {}
     for h, c in sorted(hosts.items()):
         cap = c.get("cap") if isinstance(c, dict) else None
-        if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
+        if not isinstance(cap, int) or isinstance(cap, bool) or not 1 <= cap <= CAP_MAX:
             out[h] = {"estado": "nao_medido", "nota": "host sem cap válido"}
         elif c.get("presence_gate") and not noite(agora):
             out[h] = {"estado": "fora_da_janela", "cap": cap, "nota": "notebook: só conta das %02d às %02d h" % NOITE}
@@ -274,6 +277,14 @@ def _taxa(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= v <= 100.0
 
 
+def _finito(x):
+    """True se o número é finito E cabe em float. `math.isfinite` levanta OverflowError num inteiro de 309+ dígitos (o int de Python não tem teto, o float tem): o que não cabe é ilegível, não um crash (wa-v24hdn)."""
+    try:
+        return math.isfinite(x)
+    except OverflowError:
+        return False
+
+
 def _media(xs):
     return round(sum(xs) / len(xs), 1)
 
@@ -289,7 +300,7 @@ def _por_hora(ok, i):
 def ler_recursos(city, agora):
     """CPU%/RAM% de cada máquina NO DIA local de `agora`, do .gc/host-resources.jsonl do host-resources-sampler.py: {estado, desde, ate, ilegiveis, hosts: {h: {estado, amostras, tentativas, cpu, ram, horas, nota}}}. Ontem e o que vem depois de `agora` ficam fora."""
     f, por, ini = Fonte("host_resources"), {}, janelas(agora, 1, "dia")[0][1]
-    # vazio → ok sem leitura (todo host «sem_leitura», amostras 0); falhou/ilegível → ausente (ENOENT) / ilegivel (outro erro) e nenhum número: todo host «sem_leitura», nunca 0%; linha torta, host torto e número fora de 0..100 → `ilegiveis`, nunca média
+    # vazio → ok sem leitura (todo host «sem_leitura», amostras 0); falhou/ilegível → ausente (ENOENT) / ilegivel (outro erro) e nenhum número: todo host «sem_leitura», nunca 0%; linha torta, `ts` que não cabe em float, host torto e número fora de 0..100 → `ilegiveis`, nunca média
     try:
         with open(os.path.join(city, ".gc", "host-resources.jsonl"), encoding="utf-8", errors="replace") as fh:
             for ln in fh:
@@ -297,7 +308,7 @@ def ler_recursos(city, agora):
                     continue
                 d = _json(ln)
                 t, hs = (d.get("ts"), d.get("hosts")) if d else (None, None)
-                if not (isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) and isinstance(hs, dict)):
+                if not (isinstance(t, (int, float)) and not isinstance(t, bool) and _finito(t) and isinstance(hs, dict)):
                     f.ilegiveis += 1
                     continue
                 if not ini <= t <= agora:
