@@ -95,9 +95,13 @@ sel D5; chk $([ "$(calls)" = 1 ] && gravou && trava_solta; echo $?) "D5 trava ve
 if [ "$ZOMBI_OK" = 1 ]; then sel D6; chk $([ "$(calls)" = 1 ] && gravou && trava_solta; echo $?) "D6 trava jovem de dono ZUMBI → recolhida e a atualização acontece [$(estado)]"
 else echo "SKIP D6 (o sistema não deixou observar o zumbi: ZPID=${ZPID:-vazio}); não conta como ok"; fi
 sel D8; p8=$(cat "$T/pid8" 2>/dev/null); c8=$(cat "$T/cmd8" 2>/dev/null)
-chk $(case "$p8" in ''|*[!0-9]*) false ;; *) case "$c8" in *--refresh-worker*) true ;; *) false ;; esac ;; esac; echo $?) "D8 o pid da trava é o do WORKER (linha de comando com --refresh-worker) [pid='${p8:-vazio}' cmd='${c8:-vazio}']"
+# vazio ou nao numerico → reprova (r8=1); so o pid numerico com --refresh-worker na linha de comando passa. case fora do $( ): o bash 3.2 do macOS recusa case sem parenteses dentro de $( ) (ga-7dx2vw)
+r8=1; case "$p8" in ''|*[!0-9]*) ;; *) case "$c8" in *--refresh-worker*) r8=0 ;; esac ;; esac
+chk "$r8" "D8 o pid da trava é o do WORKER (linha de comando com --refresh-worker) [pid='${p8:-vazio}' cmd='${c8:-vazio}']"
 sel D9; p9=$(cat "$T/pid9" 2>/dev/null)
-chk $(case "$p9" in ''|*[!0-9]*) false ;; *) [ "$(calls)" = 2 ] && gravou && trava_solta ;; esac; echo $?) "D9 reserva (python quebrado): o pid do subshell morto → o leitor seguinte recolhe e a atualização acontece [pid='${p9:-vazio}', $(estado)]"
+# vazio ou nao numerico → reprova (r9=1); pid numerico → vale o resultado da atualizacao (2 chamadas, gravou, trava solta)
+r9=1; case "$p9" in ''|*[!0-9]*) ;; *) if [ "$(calls)" = 2 ] && gravou && trava_solta; then r9=0; fi ;; esac
+chk "$r9" "D9 reserva (python quebrado): o pid do subshell morto → o leitor seguinte recolhe e a atualização acontece [pid='${p9:-vazio}', $(estado)]"
 if [ "$fail" -gt 0 ]; then echo "falhas:"; for f in "${falhas[@]:0:8}"; do echo "  FAIL $f"; done; fi
 echo "dolt-health-cached-trava-dono selftest: PASS=$pass FAIL=$fail"
 ids=""; [ "$fail" -gt 0 ] && ids=$(printf '%s,' "${falhas[@]:0:8}")
