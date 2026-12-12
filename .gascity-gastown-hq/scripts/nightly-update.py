@@ -1,10 +1,10 @@
 #!/usr/bin/env -S python3 -I
-"""nightly-update.py — atualização noturna (00-06h) do brew no mini64, com teste de fumaça e volta atrás (ga-3gh8dx7.1, fatias 1 a 4; épico ga-3gh8dx7). Python 3.9+, só biblioteca padrão.
+"""nightly-update.py — atualização noturna (00-06h) das 3 máquinas (mini64, mini16, MBP), com teste de fumaça e volta atrás (ga-3gh8dx7.1, fatias 1 a 5; épico ga-3gh8dx7). Python 3.9+, só biblioteca padrão.
 
 Contents
-  Por quê · O que atualiza · Como decide · Estados · Saída · Alarme · Segurança · Fatias seguintes · Env · Códigos
+  Por quê · O que atualiza · Como decide · Estados · Saída · Alarme · Segurança · As 3 máquinas · Env · Códigos
 
-POR QUÊ  08/12: o MBP passou o dia parado com o Claude Code 2.1.143 e o mini estava na 2.1.339: nada mantinha as máquinas em dia. Estas fatias entregam o miolo, no mini64, para o Claude Code, o brew (gh, git, python, bitwarden-cli, cloudflared, tailscale, jq, uv) e os pacotes npm dos servidores MCP (playwright-mcp e o browser dele, mcp-gdrive); o resto vem nas fatias seguintes.
+POR QUÊ  08/12: o MBP passou o dia parado com o Claude Code 2.1.143 e o mini estava na 2.1.339: nada mantinha as máquinas em dia. Atualiza o Claude Code, o brew (gh, git, python, bitwarden-cli, cloudflared, tailscale, jq, uv) e os pacotes npm dos servidores MCP (playwright-mcp e o browser dele, mcp-gdrive) nas três máquinas.
 O QUE ATUALIZA  a lista é o MANIFEST deste arquivo (ou NU_MANIFEST, um json). FORA, de propósito, e o job RECUSA o manifest que os traga (NEVER, também no nome e no escopo de um item npm): beads/bd, dolt, gascity/gc, gastown (camada 2: o vigia semanal abre bead, a troca é decisão) e tmux (só com a cidade
   drenada). Fórmula ou pacote npm não instalado é `absent` (o job nunca instala o que não está lá); fórmula com `brew pin` é `pinned` (o `beads` está pinado de propósito).
 COMO DECIDE  o orquestrador roda um worker (este mesmo arquivo, `--worker`; as fatias seguintes o mandam também por ssh) que, por fórmula: versão antes → candidata (igual = `current`; igual à que já reprovou = `held`) → fumaça ANTES → `brew upgrade` → versão depois →
@@ -23,15 +23,15 @@ COMO DECIDE  o orquestrador roda um worker (este mesmo arquivo, `--worker`; as f
   (não sobe, morre sem responder, responde erro ou sem ferramenta); calado até o prazo, SIGKILL e falta de recurso no spawn são `unknown`. Só é RESPOSTA a mensagem com o id esperado, sem `method` e com `result` ou `error`: o pedido do próprio servidor (ping, roots/list) leva o mesmo id e é pulado. No browser, o erro de prazo que o próprio Playwright dá ao abrir (TimeoutError; o padrão é 30 s até o Playwright 1.56, que estoura ANTES dos 90 s do prazo do passo, e 3 min na doc da main, onde o prazo do passo estoura primeiro e já era `unknown`) é `unknown` também: o snippet sai com rc 75 só no erro de nome TimeoutError; «Executable doesn't exist» e todo outro erro de abertura seguem rc 1 = `fail`. A volta é `npm install <pacote>@<antes>` (o pós-passo dela não é fatal: a fumaça depois da volta decide). Pacote JÁ em dia com pós-passo roda o pós-passo mesmo assim (o defeito real de 09/12: o mini tinha o MCP novo sem o chromium que ele pede): `updated` só com a fumaça que falhava passando E o pós-passo rc 0; a fumaça que continua falhando é `update_failed`; sem resposta, `kept_unknown`.
 ESTADOS (por fórmula)  updated · current (já era a mais nova) · held · absent · pinned · would_update (--dry-run) · kept_unknown (ficou, sem prova inteira: fumaça DEPOIS sem resposta, versão depois ilegível, ou o comando saiu com erro mas a versão mudou e a fumaça passa; aparece com «?») · broken_before · update_failed (o comando falhou,
   ou saiu 0 sem a versão mudar, ou a versão depois é ilegível; a ferramenta serve, mas a atualização não está provada: conta como falha) ·
-  rolled_back · rollback_failed · deadline (passou das 04:30: não começa item novo, o rebuild do engine é 04:45; a linha da manhã lista quem ficou sem rodar) · error (defeito do job nesse item, ou a linha dele não chegou do worker: nunca vira ok). Por máquina: ok · skipped_disk (< NU_MIN_FREE_GB livres) · outside_window ·
+  rolled_back · rollback_failed · deadline (passou das 04:30: não começa item novo, o rebuild do engine é 04:45; a linha da manhã lista quem ficou sem rodar) · error (defeito do job nesse item, ou a linha dele não chegou do worker: nunca vira ok). Por máquina: ok · skipped_disk (< NU_MIN_FREE_GB livres) · outside_window · asleep (ssh não chega e o host dorme: esperado, sem bead) · unreachable (ssh não chega e o host não dorme: bead P1) · skipped_presence (MBP em uso, pausado ou presença ilegível) ·
   deadline (NENHUMA ferramenta rodou: já passava das 04:30 no 1º item) · incomplete (o worker morreu ou estourou o prazo da máquina no meio: sem a linha final; o item em curso fica dito) · error. Três estados em toda leitura: não consegui saber nunca vira «ok» nem «falhou» sem dizer qual.
 SAÍDA  stdout (uma linha por ferramenta que mudou ou falhou + a linha da manhã), .gc/logs/nightly-update.jsonl (uma linha por ferramenta e uma de resumo), .gc/nightly-update/morning-line.txt e state.json (holds e beads pendentes; gravado ANTES do log e da linha: é o estado de segurança). Rodada cega (manifest recusado ou sem lista `brew`, relógio ou horário ilegível, defeito do job) = notify P4, rc 1 e a mensagem no stderr.
 ALARME  rolled_back/update_failed → bead P1; rollback_failed → bead P0; máquina `incomplete`/`error` → bead P1. UMA bead por rótulo nightly-update:<máquina>:<ferramenta> (a máquina inteira usa `_machine`): se já há uma não fechada, comenta nela; a bead NÃO fecha sozinha, quem a fecha é gente.
   `bd list` que falha NÃO cria (duplicata é pior que esperar a noite): a bead fica em `pending_beads` do state.json e a rodada seguinte repete; pendente torta no state.json (item sem forma, prio que não é int de 0 a 4, ou `pending_beads` que não é lista) é descartada com aviso no stderr. Notify P3 (P4 se houve rollback_failed) com a linha da manhã. broken_before, kept_unknown, held e deadline vão só para a linha da manhã, sem bead.
 SEGURANÇA  o worker se recusa fora de 00:00-06:00 do relógio DA MÁQUINA (só o --force-window do operador passa). --dry-run não instala nada, não grava log, estado nem resumo (state.json torto só avisa, nunca é renomeado), não cria bead nem notify; mexe só no índice do `brew update` e no arquivo de lock.
-FATIAS SEGUINTES (ga-3gh8dx7.1): mini16 e MBP por ssh (com presença), --report, plist e runbook. A implementação completa e testada está em origin/wip/ga-3gh8dx7.1-completo.
-Env: GC_CITY_PATH · NU_OUT (estado) · NU_MANIFEST · NU_BD · NU_NOTIFY · NU_MIN_FREE_GB (10) · NU_LAST_START (04:30) · NU_MACHINE_TIMEOUT_S (5400) · NU_SMOKE_TIMEOUT_S (90) · NU_KEY_CMD (comando que imprime a chave do pool; sem ele, o provider gc-session-ssh) · de teste: NU_NOW ("AAAA-MM-DD HH:MM").
-CÓDIGOS  0 rodou (ferramenta que voltou atrás NÃO muda o código: o alarme é a bead e o notify) · 1 rodada cega · 2 uso.
+AS 3 MÁQUINAS (fatia 5)  mini64 roda o worker local; mini16 e MBP recebem este arquivo por ssh (`python3 -I -c`: nada fica gravado lá; a chave e a config só pela entrada padrão). O PATH vem de `path_extra` do host em session-ssh.json (GC_SSH_CONFIG). O MBP só atualiza com presença LIVRE e não pausada (mbp-presence.sh, a mesma do offload): ele dorme (`sleeps`) → `asleep`.\n  As máquinas rodam em PARALELO, cada uma com o prazo dela; uma que quebra vira `error` (bead) e não derruba as outras. Config do ssh ilegível com máquina remota pedida = rodada cega. `--only mini16,mbp` escolhe; `--report [--nights N]` mostra as noites e a sequência de noites BOAS (as 3 `ok`, o claude na mesma versão nas 3, nenhuma falha; meta 3 seguidas).\n  Plist: com.gascity.nightly-update (01:30); runbook: docs/runbooks/nightly-update.md. Mergeado ≠ vivo: o `launchctl bootstrap` é do Mayor.
+Env: GC_CITY_PATH · GC_SSH_CONFIG · NU_MACHINES (as máquinas, como --only) · NU_SSH · NU_PRESENCE_SH · NU_OUT (estado) · NU_MANIFEST · NU_BD · NU_NOTIFY · NU_MIN_FREE_GB (10) · NU_LAST_START (04:30) · NU_MACHINE_TIMEOUT_S (5400) · NU_SMOKE_TIMEOUT_S (90) · NU_KEY_CMD (comando que imprime a chave do pool; sem ele, o provider gc-session-ssh) · de teste: NU_NOW ("AAAA-MM-DD HH:MM").
+CÓDIGOS  0 rodou (ferramenta que voltou atrás NÃO muda o código: o alarme é a bead e o notify) · 1 rodada cega (--report: log ilegível) · 2 uso.
 """
 from __future__ import annotations
 
@@ -52,6 +52,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 SELF = os.path.realpath(__file__) if "__file__" in globals() else ""  # o worker enviado por `-c` não tem arquivo
 HERE = os.path.dirname(SELF)
@@ -65,6 +66,9 @@ CRASH_SIGNALS = frozenset(int(x) for x in (signal.SIGILL, signal.SIGABRT, signal
 BROKEN_SPAWN = frozenset({errno.ENOENT, errno.EACCES, errno.ENOEXEC})  # o spawn que prova o BINÁRIO: não está lá, não executa, não tem formato; EAGAIN/ENOMEM/EMFILE (o mini a load 56-64) são a máquina
 NEVER = frozenset({"beads", "bd", "dolt", "gascity", "gc", "gastown", "tmux"})  # camada 2 (vigia semanal) e tmux (só com cidade drenada)
 BD, NOTIFY = os.environ.get("NU_BD", "bd"), os.environ.get("NU_NOTIFY", "notify")
+SSH = os.environ.get("NU_SSH", "ssh")
+FLEET = {"mini64": "local", "mini16": "mini16", "mbp": "mbp"}  # rótulo → chave em session-ssh.json («local» = esta máquina, sem ssh); a «noite boa» do --report exige as TRÊS
+PATH_OK = re.compile(r"[A-Za-z0-9_./@+-]+")  # só isto entra no PATH do comando remoto
 FAIL_STATUS = ("rolled_back", "rollback_failed", "update_failed")  # o que vira bead e o que o resumo conta como falha
 WINDOW = (0, 6)  # hora local da máquina: [0, 6)
 SMOKE_TIMEOUT_S = int(os.environ.get("NU_SMOKE_TIMEOUT_S", "90"))  # por passo de fumaça; estouro = unknown
@@ -889,11 +893,64 @@ def read_rows(out: str) -> tuple:
     return rows, mach, ended
 
 
-def run_machine(label: str, base: dict, key: str = "") -> dict:
-    """{"host","state","detail","rows","machine"}; state ∈ ok·skipped_disk·outside_window·deadline·incomplete·error."""
+def ssh_worker(hostkey: str, raw: dict, payload: bytes, res: dict):
+    """O R do ssh que rodou o worker em `hostkey` (o script vai no comando, `python3 -I -c`: nada fica gravado lá; a chave e a config vão SÓ pela entrada padrão), ou None com `res` preenchido: a máquina não rodou (error · skipped_presence · asleep · unreachable)."""
+    h = (raw.get("hosts") or {}).get(hostkey)
+    # vazio/ilegível (host ausente, `ssh` que não é nome de host) → error: nunca «ok» e nunca «dormindo»
+    if not isinstance(h, dict) or not isinstance(h.get("ssh"), str) or not re.fullmatch(r"[A-Za-z0-9._@-]+", h["ssh"]):
+        res.update(state="error", detail=f"host {hostkey!r} ausente ou torto em session-ssh.json")
+        return None
+
+    def strs(k: str) -> list:  # lista de textos; o que não é lista, ou não é texto, some
+        v = h.get(k)
+        return [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
+
+    extra = [x for x in strs("path_extra") if PATH_OK.fullmatch(x)]
+    opts = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6"] + strs("ssh_opts")
+
+    def down(r: R):  # ssh que não chegou (rc 255, ou None = prazo): host que dorme é esperado e host que não dorme é `unreachable` (bead); o spawn que nem rodou aqui é defeito do JOB
+        if r.why == "oserror":
+            res.update(state="error", detail=f"não consegui rodar o ssh: {one(r.err, 120)}")
+        else:
+            res.update(state="asleep" if h.get("sleeps") else "unreachable", detail=f"ssh {'sem resposta' if r.rc is None else 'rc 255'}: {tail(r.err, 140)}")
+        return None
+
+    if h.get("presence_gate"):
+        ps = os.environ.get("NU_PRESENCE_SH") or os.path.join(HERE, "mbp-presence.sh")
+        # vazio/ilegível (sem o arquivo, sem a linha presence=, «uso» ou «?») → skipped_presence, o lado que protege o Athos: só «livre» positivo atualiza; falhou (ssh 255, prazo) → asleep/unreachable, nunca «livre»
+        try:
+            with open(ps, "rb") as f:
+                lib = f.read()
+        except OSError:
+            res.update(state="skipped_presence", detail="mbp-presence.sh ilegível: sem evidência de «livre», não atualiza")
+            return None
+        pr = sh([SSH] + opts + [h["ssh"], "bash -s"], timeout=90, data=lib + b"\npresence_probe\n")
+        if pr.rc in (None, 255):
+            return down(pr)
+        kv = dict(x.split("=", 1) for x in pr.out.splitlines() if "=" in x)
+        if kv.get("presence") != "livre" or kv.get("paused", "1") != "0":
+            res.update(state="skipped_presence", detail=f"presence={kv.get('presence', 'ilegível')} ({kv.get('presence_why', '')}) paused={kv.get('paused', '?')}")
+            return None
+    try:
+        with open(SELF) as f:
+            src = f.read()
+    except OSError as e:  # sem o próprio arquivo (nunca no worker) não há o que enviar: defeito do job, a máquina vira `error`
+        res.update(state="error", detail=f"não li o script para enviar: {e.__class__.__name__}")
+        return None
+    rcmd = "PATH=" + ":".join(extra + ['"$PATH"', "$HOME/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"]) + "; export PATH; exec python3 -I -c " + shlex.quote(src) + " --worker"
+    r = sh([SSH] + opts + [h["ssh"], rcmd], timeout=int(os.environ.get("NU_MACHINE_TIMEOUT_S", "5400")), data=payload)
+    if r.rc in (255, None) and not any(read_rows(r.out)[:2]):  # nenhuma linha do worker: o ssh não chegou; com linhas (rc 255 no meio) é worker que caiu, `incomplete`
+        return down(r)
+    return r
+
+
+def run_machine(label: str, base: dict, key: str = "", hostkey: str = "local", raw: dict = None) -> dict:
+    """{"host","state","detail","rows","machine"}; state ∈ ok·skipped_disk·outside_window·deadline·incomplete·error, e por ssh asleep·unreachable·skipped_presence. hostkey «local» = esta máquina (sem ssh)."""
     res = {"host": label, "state": "", "detail": "", "rows": [], "machine": []}
     payload = (key + "\n" + json.dumps(dict(base, host=label)) + "\n").encode()  # a chave vai só pela entrada padrão do worker
-    r = sh([sys.executable, "-I", SELF, "--worker"], timeout=int(os.environ.get("NU_MACHINE_TIMEOUT_S", "5400")), data=payload)
+    r = sh([sys.executable, "-I", SELF, "--worker"], timeout=int(os.environ.get("NU_MACHINE_TIMEOUT_S", "5400")), data=payload) if hostkey == "local" else ssh_worker(hostkey, raw or {}, payload, res)
+    if r is None:  # a máquina não rodou: `res` já diz por quê
+        return res
     rows, mach, ended = read_rows(r.out)
     res["rows"], res["machine"] = rows, mach
     st = {m.get("status"): m for m in mach}
@@ -927,6 +984,13 @@ def run_machine(label: str, base: dict, key: str = "") -> dict:
     rows += [{"tool": n, "kind": want[n], "status": "error", "detail": "a linha deste item não chegou do worker (cortada ou perdida): sem prova do que aconteceu com ele"} for n in want if n not in got]
     res["detail"] = " · ".join(notes)
     return res
+
+
+def run_safe(*args) -> dict:
+    try:
+        return run_machine(*args)
+    except Exception as e:  # noqa: BLE001 — defeito do job nesta máquina: ela vira `error` (bead P1) e as outras seguem; nunca «ok» e nunca rodada inteira perdida
+        return {"host": args[0], "state": "error", "detail": f"defeito do job: {e.__class__.__name__}: {one(e, 200)}", "rows": [], "machine": []}
 
 
 def bead_find(label: str):
@@ -966,7 +1030,7 @@ def beads_for(results: list) -> list:
     out = []
     for m in results:
         h = m["host"]
-        if m["state"] in ("incomplete", "error"):
+        if m["state"] in ("unreachable", "incomplete", "error"):
             out.append({"label": f"nightly-update:{h}:_machine", "prio": 1, "title": f"Atualização noturna não rodou em {h}: {m['state']}", "desc": f"{h}: {m['state']} — {one(m['detail'], 500)}"})
         for r in m["rows"]:
             if r.get("status") in FAIL_STATUS:
@@ -1046,13 +1110,21 @@ def blind(why: str, dry: bool) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="atualização noturna do brew no mini64")
+    ap = argparse.ArgumentParser(description="atualização noturna das 3 máquinas (mini64, mini16, mbp)")
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--force-window", action="store_true", help="ensaia fora de 00-06h")
+    ap.add_argument("--only", default="", help="máquinas separadas por vírgula (padrão: as três; NU_MACHINES faz o mesmo)")
+    ap.add_argument("--report", action="store_true", help="as últimas noites e a sequência de noites boas")
+    ap.add_argument("--nights", type=int, default=7, help="com --report: quantas noites mostrar")
     a = ap.parse_args()
     if a.worker:
         return worker()
+    if a.report:
+        return report(a.nights)
+    wanted = list(dict.fromkeys(x for x in (a.only or os.environ.get("NU_MACHINES", "")).split(",") if x)) or list(FLEET)
+    if [w for w in wanted if w not in FLEET]:  # nome fora do padrão (typo) é uso errado, não «sem máquinas»
+        ap.error(f"máquina desconhecida em {wanted}: use {', '.join(FLEET)}")
     try:
         now = clock({"now": os.environ.get("NU_NOW", "")})
         hm(os.environ.get("NU_LAST_START", "04:30"))
@@ -1073,6 +1145,17 @@ def main() -> int:
     try:
         man_path = os.environ.get("NU_MANIFEST", "")
         man = load_manifest(man_path)  # manifest recusado ou ilegível levanta ValueError: rodada cega, nunca «nada a fazer»
+        raw: dict = {}
+        if any(FLEET[w] != "local" for w in wanted):
+            cfg_path = os.environ.get("GC_SSH_CONFIG") or os.path.join(CITY, ".gc", "session-ssh.json")
+            # vazio (hosts {}) → cada máquina remota pedida vira `error` com bead (host ausente), nunca «não há máquinas remotas»; falhou/ilegível (sem arquivo, json torto, sem o objeto hosts) → rodada CEGA: não sei alcançar mini16/mbp
+            try:
+                with open(cfg_path) as f:
+                    raw = json.load(f)
+                if not isinstance(raw, dict) or not isinstance(raw.get("hosts"), dict):
+                    raise ValueError("sem o objeto hosts")
+            except (OSError, ValueError) as e:
+                return blind(f"config do provider ilegível ({cfg_path}: {e.__class__.__name__}): não sei alcançar mini16/mbp", a.dry_run)
         key, key_why = pool_key() if man.get("claude") and not a.dry_run else ("", "")  # sem claude no manifest ou em --dry-run (não faz chamada real) o cofre nem é tocado
         state = read_state(a.dry_run)
         # vazio (sem a chave, ou null) → sem holds e sem aviso; ilegível (não é um objeto) → sem holds e o stderr diz: o worker (`holds.get`) e a regravação (`dict(...)`) esperam um objeto
@@ -1088,7 +1171,8 @@ def main() -> int:
             state["holds"] = {k: v for k, v in state["holds"].items() if k not in bad_holds}
         base = {"manifest_path": man_path, "holds": state.get("holds") or {}, "dry": a.dry_run, "force_window": a.force_window, "min_free_gb": float(os.environ.get("NU_MIN_FREE_GB", "10")),
                 "last_start": os.environ.get("NU_LAST_START", "04:30"), "now": os.environ.get("NU_NOW", "")}
-        results = [run_machine("mini64", base, key)]
+        with ThreadPoolExecutor(max_workers=len(wanted)) as ex:  # as máquinas em paralelo: a noite de uma não espera a da outra (o prazo de cada uma é o dela)
+            results = [f.result() for f in [ex.submit(run_safe, w, base, key, FLEET[w], raw) for w in wanted]]
         line = morning_line(results, night) + (f" · fumaça do claude sem chamada real ({key_why})" if man.get("claude") and not key and not a.dry_run else "")
         for m in results:
             print(f"{m['host']}: {m['state']}{(' — ' + one(m['detail'], 200)) if m['detail'] else ''}")
@@ -1134,7 +1218,7 @@ def main() -> int:
                 pending.append(p)
         write_json(os.path.join(OUT, "state.json"), {"holds": holds, "pending_beads": pending[:50], "last_night": night})
         alarms = [r for m in results for r in m["rows"] if r.get("status") in FAIL_STATUS]
-        sick = [m for m in results if m["state"] in ("incomplete", "error")]
+        sick = [m for m in results if m["state"] in ("unreachable", "incomplete", "error")]
         if alarms or sick:
             worst = 4 if any(r["status"] == "rollback_failed" for r in alarms) else 3
             notify(f"Atualização noturna: {len(alarms)} ferramenta(s), {len(sick)} máquina(s) com problema", line, worst)
@@ -1149,6 +1233,55 @@ def main() -> int:
         return blind(f"defeito do job: {e.__class__.__name__}: {one(e, 200)}", a.dry_run)
     finally:
         lock.close()
+
+
+# ---------------------------------------------------------------- --report: a sequência de noites boas (critério do épico: 3 seguidas)
+def report(nights: int) -> int:
+    """Noite BOA = as 3 máquinas `ok`, o claude na MESMA versão lida nas 3, e nenhuma ferramenta com falha da atualização (FAIL_STATUS) nem `error`. A sequência são as noites boas em dias seguidos até a última registrada."""
+    # vazio (sem log) → «sem noites», rc 0; falhou (o arquivo não abre) → rc 1, nunca «0 noites boas»; ilegível (linha torta, noite que não é data) → a linha é pulada e o stderr diz quantas
+    try:
+        with open(LOG) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        print("sem noites registradas ainda")
+        return 0
+    except OSError as e:
+        print(f"nightly-update: log ilegível: {e.__class__.__name__}", file=sys.stderr)
+        return 1
+    by: dict = {}
+    skipped = 0
+    for ln in lines:
+        try:
+            r = json.loads(ln)
+            if r.get("summary"):
+                continue
+            night, host = datetime.date.fromisoformat(r["night"]), str(r["host"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            skipped += 1
+            continue
+        n = by.setdefault(night, {"claude": {}, "bad": 0, "hosts": {}})
+        if "machine_state" in r:
+            n["hosts"][host] = r["machine_state"]
+        elif r.get("tool") == "claude" and r.get("kind") == "claude":
+            n["claude"][host] = str(r.get("after") or r.get("before") or "?")
+        if r.get("status") in FAIL_STATUS + ("error",):
+            n["bad"] += 1
+    good = {}
+    for night, n in sorted(by.items()):
+        vs = set(n["claude"].values())
+        good[night] = set(n["claude"]) == set(FLEET) and len(vs) == 1 and "?" not in vs and n["bad"] == 0 and all(n["hosts"].get(h) == "ok" for h in FLEET)
+    for night in sorted(by)[-max(nights, 1):]:
+        n = by[night]
+        print(f"{night}  claude={n['claude']}  falhas={n['bad']}  máquinas={n['hosts']}  {'BOA' if good[night] else 'não'}")
+    streak, prev = 0, None
+    for night in sorted(good, reverse=True):
+        if not good[night] or (prev is not None and (prev - night).days != 1):
+            break
+        streak, prev = streak + 1, night
+    if skipped:
+        print(f"nightly-update: {skipped} linha(s) do log ilegível(is): pulada(s)", file=sys.stderr)
+    print(f"sequência de noites boas até a última: {streak} (meta 3)")
+    return 0
 
 
 if __name__ == "__main__":
