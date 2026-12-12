@@ -6,7 +6,7 @@
 • Fence 2: parking labels on currently-open beads (HQ + WA, non-closed; ages in days; bead-days = sum of age since created)
 • Fence 3: story:approved with no activity > 3 days
 • Where the 334 open beads really are (non-closed, classified once, in priority order)
-• Top 5 levers (most flow into the gate) · Re-medição 2026-12-09 (janela 09/11-09/12, ga-dw96dvn)
+• Top 5 levers (most flow into the gate) · Re-medição 2026-12-09 (janela 09/11-09/12, ga-dw96dvn) · Re-medição 2026-12-12 (fluxo 3 dias depois de desligar skill-mention, ga-nvlx9r1)
 • UNMEASURED (reason)
 
 ## Headline
@@ -155,7 +155,28 @@ Stale pilot:no-auto-dispatch (all blocking deps closed, label still holds): HQ g
 | revisadas (PASSED+FAILED)/h, 30d / 3d / 24h | ~3,8 (30d; derivado de 2.719/720 h; os 3,0/h da bead vêm de outra medida, não reproduzida) | 3,63 / 4,51 / 4,62 |
 | fila do gate (`gate-queue-composition.sh`) | vazia | 21 marcadores: 19 reais, 2 fantasma, 0 ilegíveis |
 - Meta do Athos: 8/h. Continuamos em ~2,6 PASSED/h e ~4,6 revisadas/h: o gargalo medido em 29/11 (capacidade de construtor) não mudou, e a fila agora tem 19 marcadores reais esperando revisor.
-- A medida "3 dias depois do desligamento" (entrega da bead) é o follow-up para 2026-12-12: repetir os mesmos comandos e comparar com a coluna 09/12.
+- A medida "3 dias depois do desligamento" (entrega da bead) foi feita em 2026-12-12: ver "Re-medição 2026-12-12" abaixo.
+
+## Re-medição 2026-12-12 (fluxo 3 dias depois de desligar skill-mention, ga-nvlx9r1)
+- Resultado: o fluxo do gate subiu ~2x depois de 09/12 (PASSED/h 3d 2,76 → 5,35; 24h 2,58 → 5,04) e a fila caiu de 21 para 4 marcadores. A cerca desligada NÃO coincide com piora. Que ela tenha CAUSADO a melhora não está provado (ver "Atribuição"). Meta do Athos: 8/h — ainda não atingida.
+- Método: o mesmo da seção de 09/12. Marcadores `bd list --label type:quality-gate-marker --status closed --closed-after 2026-11-09 --limit 0 --json` (3.355 em 12/12 ~09:32 local = 12:32Z), janelas por `closed_at` (30d = 720 h, 3d = 72 h, 24h = 24 h), PASSED = `close_reason` começa com "Gate marker terminal: PASSED", FAILED = "Gate marker terminal: FAILED". Corte novo: 2026-12-12T12:32:25Z.
+- Recontagem da coluna 09/12 pelo MESMO método (corte 2026-12-09T13:00Z = 10:00 local): PASSED/h 2,52 / 2,76 / 2,58 e revisadas/h 3,63 / 4,51 / 4,58 (30d/3d/24h) — bate com o doc (2,52 / 2,75 / 2,58 e 3,63 / 4,51 / 4,62; diferença só de arredondamento e de marcadores fechados depois da primeira leitura). A diferença de 09/12 → 12/12 abaixo é, portanto, de fato, não de definição.
+
+| medida | 29/11 (Mayor) | 09/12 | 12/12 (esta medição) |
+|---|---|---|---|
+| PASSED/h, 30d | 2,65 | 2,52 | 2,83 (2.038 PASSED / 720 h) |
+| PASSED/h, 3d | — | 2,75 | **5,35** (385 / 72 h) |
+| PASSED/h, 24h | — | 2,58 | **5,04** (121 / 24 h) |
+| revisadas (PASSED+FAILED)/h, 30d / 3d / 24h | ~3,8 | 3,63 / 4,51 / 4,62 | 4,01 / 7,13 / 6,50 |
+| FAILED em 3d | — | 126 | 128 (a taxa de reprovação por revisão caiu de 39% para 25%) |
+| fila do gate (`gate-queue-composition.sh`) | vazia | 21: 19 reais, 2 fantasma, 0 ilegíveis | **4: 4 reais, 0 fantasma, 0 ilegíveis** (3 `needs-rebase`, 1 `dispatching`) |
+| `.gc/gate-skillmention.off` | — | criado 09/12 10:06 local | existe, mtime 09/12 10:06 (inalterado) |
+
+- Dia a dia (UTC, PASSED / FAILED): 12/05 85/40; 12/06 48/25; 12/07 89/32; 12/08 69/53; 12/09 68/51; **12/10 132/54; 12/11 150/35**; 12/12 (até 12:32Z) 65/13. O degrau começa em 12/09 ~17Z (de 12/09 17Z a 12/10 23Z: 1-9 PASSED por hora, uma só hora vazia — 12/09 23Z —, contra 1-7 por hora e várias horas com 1 na manhã de 12/09) e se mantém por 12/10 e 12/11 inteiros.
+- Antes/depois do corte da cerca (12/09 13:06Z, momento do `.off`): 72 h antes 199 PASSED / 127 FAILED = 2,76 PASSED/h e 4,53 revisadas/h; 71,4 h depois 384 / 127 = 5,38 PASSED/h e 7,15 revisadas/h.
+- Atribuição: o efeito esperado da cerca desligada era NENHUM no fluxo (uma passada de git/fetch a menos por submissão de prompt; ver "Desligado"), e a série é um antes/depois sem grupo de controle. O que mais mudou no intervalo não foi isolado: o teto de conserto de achado raro (ga-dnap4dj, commit de 11/12 10:48) e `wa-worker` 12→10 por fila com revisor sem abrir (ga-kzulj9w, 11/12 11:51) vêm DEPOIS do início do degrau (12/09 ~17Z), então não o explicam — no máximo ajudam a mantê-lo; o que mudou em 12/09 ~17Z não foi investigado. O modo foco do gate está desligado agora (`.gc/gate-focus.state`: `active=0`, `depth=0`, desde 11/12 16:54Z); não medi se esteve ligado dentro da janela. Conclusão honesta: sem piora; melhora real do fluxo; a parcela devida à cerca não é mensurável com estes dados. Se o Athos quiser a prova, a única forma é religar a cerca (`rm .gc/gate-skillmention.off`) por uma janela de 3 dias e medir de novo — custo: uma passada de git por submissão de prompt e voltar a ter ~50 "nao-consegui-medir" fail-open em 30d.
+- Leitura (não medida nesta rodada): a fila de 4 marcadores, 3 deles em `needs-rebase` (esperam o construtor, não o revisor), indica que hoje o revisor não é o limite; o que separa ~5,3/h de 8/h é o que chega ao gate. Se a causa ainda é capacidade de construtor, como em 29/11, esta rodada não remediu.
+- Não medido nesta rodada: P3+ não separado (a contagem inclui toda prioridade); FAILED/h por tipo de reprovação; se a queda da taxa de reprovação (39% → 25% em 3d) vem de menos retrabalho ou de outra mistura de beads.
 
 ## UNMEASURED (reason)
 - Guard-log refusals per check for 2026-10-30..11-05: `.gc/logs/quality-gate-guard.log` starts 11/06 03:12 (older tail file ends 10/14). E11, reviewer FAIL, needs-rebase, needs-human, error counts are from marker beads and DO cover the full 30d; A/B, hardchecks, skill-mention, bash32, coherence cover 24d only.
