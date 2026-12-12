@@ -361,8 +361,26 @@ class TestPacote(unittest.TestCase):
         for i, s in enumerate(f["steps"]):
             self.assertTrue(set(s.get("needs", [])) <= set(ids[:i]), "needs só aponta para passo anterior: %s" % s["id"])
         texto = f["description"] + "\n".join(s["description"] for s in f["steps"])
-        for codigo in (2, 3, 4, 5, 6, 7, 8):
-            self.assertRegex(texto, r"\b%d\b" % codigo, "a formula tem de dizer o que fazer com o exit %d" % codigo)
+        # Cada exit tem de ter a SUA instrução, no passo que roda o comando: um «\bN\b» solto no texto inteiro
+        # casa «A cada 2 h», «1 a 3 linhas», «Aprovadas 5 -> 41» e deixa o guarda vazio (gate ga-q3v1evi).
+        def passo(trecho):
+            achados = [s["description"] for s in f["steps"] if trecho in s["description"]]
+            self.assertEqual(len(achados), 1, "um só passo roda %r" % trecho)
+            return achados[0]
+
+        def linha(desc, codigo):
+            # a linha do exit: «  <n>  <o que fazer>» (dois espaços depois do número)
+            self.assertRegex(desc, r"(?m)^[ \t]+%d {2}\S" % codigo, "falta a linha do exit %d" % codigo)
+
+        abrir, fechar, travadas = passo('esteira-destravador.py" start'), passo('esteira-destravador.py" end --rodada'), passo("lote travadas 18")
+        for codigo in (0, 2, 3, 4, 6, 8):
+            linha(abrir, codigo)
+        for codigo in (0, 5, 7):
+            linha(fechar, codigo)
+        self.assertIn("Em 2, 3, 4, 6 e 8: encerre a rodada SEM comentar", abrir)
+        self.assertIn("não comente nada", fechar)
+        self.assertRegex(travadas, r"Exit 6: o painel não foi medido")
+        self.assertRegex(travadas, r"Exit 5: a rodada foi trocada; termine sem comentar")
         for cmd in ('esteira-destravador.py" start', "lote travadas 18", "lote suavez 6", "lote triagem 6", 'esteira-destravador.py" end --rodada', "%d beads" % m.LOTE_MAX):
             self.assertIn(cmd, texto)
         self.assertEqual(18 + 6 + 6, m.LOTE_MAX, "os três pedidos de lote somam o teto da rodada")
