@@ -12,11 +12,18 @@ the label for more than 24 h (newest `label_added` event) is looked at again; th
 
 Three answers, never two (E12): an unreadable list/label/assignee/type, a missing or future `label_added`, a failed
 children or re-read read -> NOTHING is written and the bead is counted nao_verificado (a store: stores_unreadable).
-Write order of (a): labels on, veto off, read back, comment LAST: a failure midway leaves it parked and never duplicates
-the comment. The race with a claiming worker is only NARROWED (re-read right before the first write; bd's
---if-assignee does not cover labels). A ping-pong is bounded to one return per 24 h: the age restarts at the new label.
+Write order of (a): labels on, veto off, read back, comment LAST. A write that fails leaves it parked; a read-back that
+fails or disagrees is counted write_failed (never returned) and posts no comment; a comment that fails after the proof
+leaves it returned and is counted comment_failed.
+Write order of (b): comment FIRST, then next-action:mayor + the stamp, read back: a failed comment writes nothing, so the
+next cycle asks; a failed label leaves the text posted and the next cycle asks again (one more copy per cycle that fails,
+never silence).
+The race with a claiming worker is only NARROWED (re-read right before the first write, which also re-checks the
+code-work answer; bd's --if-assignee does not cover labels). A ping-pong is bounded to one return per 24 h: the age
+restarts at the new label.
 
     python3 scripts/no_auto_dispatch_expiry.py --audit --root /path/to/store [--root /path/to/other]
+    (exit 3 when a store or a bead could not be read: a blind audit is not a clean one)
 """
 import json
 import os
@@ -249,28 +256,42 @@ def _write_ok(res):
 
 
 def _return_to_pool(bd, root, bead_id, age_h):
-    """(a). True when the bead is back in the pool AND a fresh read proves it; False leaves it parked."""
-    # falhou em qualquer escrita → False: a bead segue estacionada (o estado inerte), sem comentário
+    """(a). (returned, commented). returned: the bead is back in the pool AND a fresh read proves it (False: not proven,
+    and no comment is posted). commented: the comment, written LAST, was posted (a returned bead cannot be taken back)."""
+    # falhou em qualquer escrita → (False, False): a bead segue estacionada (o estado inerte), sem comentário
     if not _write_ok(_run(bd, root, ["update", bead_id, "--add-label", "exec:auto", "--add-label", "story:approved"])):
-        return False
+        return False, False
     if not _write_ok(_run(bd, root, ["update", bead_id, "--remove-label", LABEL])):
-        return False
+        return False, False
     try:
         after = _labels(_show(bd, root, bead_id))
     except _Unreadable:
-        return False                       # não confirmei: não afirmo "devolvida" nem comento
+        return False, False                # não confirmei: não afirmo "devolvida" nem comento
     if LABEL in after or "exec:auto" not in after or "story:approved" not in after:
-        return False
-    _run(bd, root, ["comment", bead_id,
-                    "expirou (24 h sem dono): %s estava há ~%d h sem dono nem razão do vocabulário fechado "
-                    "(pilot:park-reason:{decisao-produto,janela-motor,hardware,externo}) — voltou ao pool com "
-                    "exec:auto + story:approved. Se era para ficar parada, ponha uma dessas razões. (ga-n4iqmbp)"
-                    % (LABEL, age_h)])
-    return True
+        return False, False
+    # falhou o comentário → (True, False): a bead já voltou ao pool; o chamador conta comment_failed (o rastro não existe)
+    posted = _run(bd, root, ["comment", bead_id,
+                             "expirou (24 h sem dono): %s estava há ~%d h sem dono nem razão do vocabulário fechado "
+                             "(pilot:park-reason:{decisao-produto,janela-motor,hardware,externo}) — voltou ao pool com "
+                             "exec:auto + story:approved. Se era para ficar parada, ponha uma dessas razões. (ga-n4iqmbp)"
+                             % (LABEL, age_h)])
+    return True, _write_ok(posted)
 
 
 def _ask_mayor(bd, root, bead_id, age_h, why, label_ts):
-    """(b). True when next-action:mayor is on the bead and the dedup stamp is written (the comment follows)."""
+    """(b). True when the question is posted, next-action:mayor is on the bead and the dedup stamp is written."""
+    # falhou em qualquer escrita → False. O comentário vai PRIMEIRO: se ele falha nada mais é escrito e a próxima passada
+    # pergunta de novo; o rótulo e o carimbo só vêm depois de a pergunta existir (nunca «perguntada» sem pergunta). Se o
+    # rótulo falha depois do comentário, a próxima passada repete o texto: uma cópia a mais por ciclo que falha, nunca silêncio.
+    posted = _run(bd, root, ["comment", bead_id,
+                             "Pergunta ao Mayor (ga-n4iqmbp): esta bead está com %s há ~%d h, sem dono e sem razão do "
+                             "vocabulário fechado, e NÃO é trabalho que o pool pegue sozinho — %s. Decida: (1) devolver ao "
+                             "pool (tirar %s e pôr exec:auto + story:approved), (2) registrar a razão de ficar parada com "
+                             "pilot:park-reason:{decisao-produto|janela-motor|hardware|externo}, ou (3) fechar. Depois "
+                             "remova next-action:mayor. Esta pergunta é feita uma vez só por estacionamento."
+                             % (LABEL, age_h, why, LABEL)])
+    if not _write_ok(posted):
+        return False
     stamp = str(int(label_ts))
     if not _write_ok(_run(bd, root, ["update", bead_id, "--add-label", "next-action:mayor",
                                      "--set-metadata", "%s=%s" % (ESCALATED_KEY, stamp)])):
@@ -279,23 +300,15 @@ def _ask_mayor(bd, root, bead_id, age_h, why, label_ts):
         after = _labels(_show(bd, root, bead_id))
     except _Unreadable:                    # vazio/falhou/ilegível na releitura → False: não afirmo «perguntada»
         return False
-    if "next-action:mayor" not in after:
-        return False
-    _run(bd, root, ["comment", bead_id,
-                    "Pergunta ao Mayor (ga-n4iqmbp): esta bead está com %s há ~%d h, sem dono e sem razão do "
-                    "vocabulário fechado, e NÃO é trabalho que o pool pegue sozinho — %s. Decida: (1) devolver ao "
-                    "pool (tirar %s e pôr exec:auto + story:approved), (2) registrar a razão de ficar parada com "
-                    "pilot:park-reason:{decisao-produto|janela-motor|hardware|externo}, ou (3) fechar. Depois "
-                    "remova next-action:mayor. Esta pergunta é feita uma vez só por estacionamento."
-                    % (LABEL, age_h, why, LABEL)])
-    return True
+    return "next-action:mayor" in after
 
 
 # ── the sweep ─────────────────────────────────────────────────────────────────
 def _new_counters():
     return {"stores": 0, "stores_unreadable": 0, "parked": 0, "young": 0, "com_dono": 0, "park_reason": 0,
             "outro_dono": 0, "nao_verificado": 0, "race_skipped": 0, "returned": 0, "would_return": 0,
-            "escalated": 0, "would_escalate": 0, "already_escalated": 0, "write_failed": 0, "deferred": 0}
+            "escalated": 0, "would_escalate": 0, "already_escalated": 0, "write_failed": 0, "comment_failed": 0,
+            "deferred": 0}
 
 
 def _note_unverified(c, bead_id, log, why):
@@ -364,7 +377,8 @@ def sweep(rig_roots, bd, now=None, dry_run=False, log=None, max_fixes=DEFAULT_MA
 
             # 3) code work or not
             try:
-                why = why_not_code_work(b, labels)
+                why_listed = why_not_code_work(b, labels)
+                why = why_listed
                 if why is None:
                     # vazio (nenhum filho aberto) → é trabalho de código; falhou/ilegível → NÃO VERIFICADO, não "sem filhos"
                     kids = _open_children(bd, root, bid)
@@ -375,18 +389,20 @@ def sweep(rig_roots, bd, now=None, dry_run=False, log=None, max_fixes=DEFAULT_MA
                 continue
             path = "b" if why else "a"
 
-            # 4) re-read right before writing: an owner, a closed-vocabulary label or a move that appeared since
-            # vazio/falhou/ilegível → NÃO VERIFICADO, nada escrito
+            # 4) re-read right before writing: an owner, a closed-vocabulary label, a move or another code-work answer
+            # (gate:passed, an epic label...) that appeared since; the path was decided on the list-time copy
+            # vazio/falhou/ilegível (incluso tipo ausente na cópia nova) → NÃO VERIFICADO, nada escrito
             try:
                 fresh = _show(bd, root, bid)
                 f_labels = _labels(fresh)
                 f_assignee = _assignee(fresh)
                 f_status = fresh.get("status")
+                f_why = why_not_code_work(fresh, f_labels)
             except _Unreadable as exc:
                 _note_unverified(c, bid, log, "releitura falhou: %s" % exc)
                 continue
             if (LABEL not in f_labels or f_assignee or f_status != "open" or park_reason(f_labels)
-                    or owned_by_other(f_labels)):
+                    or owned_by_other(f_labels) or f_why != why_listed):
                 c["race_skipped"] += 1
                 continue
 
@@ -396,12 +412,19 @@ def sweep(rig_roots, bd, now=None, dry_run=False, log=None, max_fixes=DEFAULT_MA
                     log("  no-auto-dispatch expiry: %s voltaria ao pool (dry-run, ~%d h)" % (bid, age_h))
                     continue
                 spent += 1
-                if _return_to_pool(bd, root, bid, age_h):
-                    c["returned"] += 1
+                returned, commented = _return_to_pool(bd, root, bid, age_h)
+                if not returned:
+                    c["write_failed"] += 1
+                    log("  no-auto-dispatch expiry: %s escrita falhou ou não confirmou — não afirmo «devolvida» (se a bead "
+                        "não voltou, a próxima passada tenta de novo)" % bid)
+                    continue
+                c["returned"] += 1
+                if commented:
                     log("  no-auto-dispatch expiry: %s DEVOLVIDA ao pool (~%d h sem dono)" % (bid, age_h))
                 else:
-                    c["write_failed"] += 1
-                    log("  no-auto-dispatch expiry: %s escrita falhou ou não confirmou — segue estacionada" % bid)
+                    c["comment_failed"] += 1
+                    log("  no-auto-dispatch expiry: %s DEVOLVIDA ao pool (~%d h sem dono), mas o comentário «expirou» "
+                        "NÃO foi gravado" % (bid, age_h))
                 continue
 
             # path b — asked once per parking (the stamp is the epoch of the label that is on the bead now)
@@ -419,7 +442,8 @@ def sweep(rig_roots, bd, now=None, dry_run=False, log=None, max_fixes=DEFAULT_MA
                 log("  no-auto-dispatch expiry: %s -> next-action:mayor (%s)" % (bid, why))
             else:
                 c["write_failed"] += 1
-                log("  no-auto-dispatch expiry: %s escrita falhou ou não confirmou — segue como estava" % bid)
+                log("  no-auto-dispatch expiry: %s escrita falhou ou não confirmou — o comentário pode já estar na bead; "
+                    "a próxima passada reavalia" % bid)
     return c
 
 
@@ -444,7 +468,8 @@ def _main(argv):
         return 2
     counters = sweep(roots, lambda root, args: real_bd(root, args), dry_run=True, log=lambda m: print(m, file=sys.stderr))
     print(summary_line(counters))
-    return 0
+    # nada ilegível → 0; loja ou bead que não deu para ler → 3: uma auditoria cega não sai como limpa
+    return 3 if counters["stores_unreadable"] or counters["nao_verificado"] else 0
 
 
 if __name__ == "__main__":
