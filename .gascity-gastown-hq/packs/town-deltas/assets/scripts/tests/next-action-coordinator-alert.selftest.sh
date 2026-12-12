@@ -85,7 +85,7 @@ run_guard() {
         GC_CITY_PATH="$STORE1" \
         NEXT_ACTION_ALERT_STORES="$STORE1 $STORE2" \
         NEXT_ACTION_ALERT_SEEN_FILE="$WORK/seen.json" \
-        NEXT_ACTION_ALERT_COOLDOWN_S="${TEST_COOLDOWN_S:-14400}" \
+        ${TEST_COOLDOWN_S:+NEXT_ACTION_ALERT_COOLDOWN_S="$TEST_COOLDOWN_S"} \
         GC_PACK_STATE_DIR="$WORK/state" \
         BD_BIN="$FAKE_BD" \
         GC_BIN="$FAKE_GC" \
@@ -130,10 +130,49 @@ if [ "$MAIL_COUNT2" = "$MAIL_COUNT1" ]; then ok "second run within cooldown adde
 if [ "$NOTIFY_COUNT2" = "$NOTIFY_COUNT1" ]; then ok "second run within cooldown added zero new notifies"; else bad "second run re-notified"; fi
 if [ "$BD_COUNT2" = "$BD_COUNT1" ]; then ok "second run within cooldown added zero new bd comments"; else bad "second run added new bd comments -- will spam the bead once per order tick"; fi
 
-echo "── 6. functional: a run past the cooldown window DOES re-alert all 3 (re-fire cadence, not permanent silence) ──"
-TEST_COOLDOWN_S=0 run_guard >/dev/null
-MAIL_COUNT3=$(wc -l < "$MAIL_LOG" | tr -d ' ')
-if [ "$MAIL_COUNT3" -gt "$MAIL_COUNT2" ]; then ok "re-alerted after cooldown elapsed ($MAIL_COUNT2 -> $MAIL_COUNT3)"; else bad "did NOT re-alert after cooldown elapsed (stuck at $MAIL_COUNT3) -- a bead nobody ever answers would go silent forever"; fi
+mail_count() { wc -l < "$MAIL_LOG" | tr -d ' '; }
+age_ledger() { jq 'with_entries(.value = 1)' "$WORK/seen.json" > "$WORK/seen.aged" && mv "$WORK/seen.aged" "$WORK/seen.json"; }
+
+echo "── 6. one alert per bead (ga-ow5rrme): long after the first alert, the default config does NOT alert the bead again ──"
+age_ledger
+run_guard >/dev/null
+MAIL_COUNT3=$(mail_count)
+if [ "$MAIL_COUNT3" = "$MAIL_COUNT2" ]; then ok "ledger aged to 1970: still zero new mail (one per bead, not every N hours)"; else bad "re-alerted $((MAIL_COUNT3 - MAIL_COUNT2)) bead(s) long after the first alert -- the 'Decisão pendente' flood is back"; fi
+if grep -q "Re-alerta a cada" "$MAIL_BODY_LOG"; then bad "a mail body promises a re-alert the default config never sends"; else ok "no mail body promises a re-alert"; fi
+
+echo "── 7. opt-in: NEXT_ACTION_ALERT_COOLDOWN_S>0 re-alerts what is past the window and the body says the cadence; garbage = quiet ──"
+TEST_COOLDOWN_S=3600 run_guard >/dev/null
+MAIL_COUNT4=$(mail_count)
+if [ "$MAIL_COUNT4" = "$((MAIL_COUNT3 + 3))" ]; then ok "all 3 re-alerted with COOLDOWN=3600 over an aged ledger"; else bad "expected 3 re-alerts with COOLDOWN=3600, got $((MAIL_COUNT4 - MAIL_COUNT3))"; fi
+if grep -q "Re-alerta a cada 1h" "$MAIL_BODY_LOG"; then ok "the re-fire mail body states its cadence (1h)"; else bad "the re-fire mail body does not state its cadence"; fi
+GARBAGE_ERR=$(TEST_COOLDOWN_S=abc run_guard 2>&1 >/dev/null)
+if [ "$(mail_count)" = "$MAIL_COUNT4" ] && [ -z "$GARBAGE_ERR" ]; then ok "a garbage cooldown means quiet: no storm, no stderr noise every tick"; else bad "a garbage cooldown re-alerted or made noise: $GARBAGE_ERR"; fi
+
+echo "── 8. an episode ends when the label goes: the ledger forgets that bead, and a NEW question on it alerts again ──"
+cp "$STORE1/list-open,in_progress.json" "$WORK/store1-list.full"
+jq '[.[] | select(.id != "ga-alertx")]' "$WORK/store1-list.full" > "$STORE1/list-open,in_progress.json"
+BEFORE=$(mail_count)
+run_guard >/dev/null
+if [ "$(mail_count)" = "$BEFORE" ]; then ok "no mail while ga-alertx has no label"; else bad "mailed with ga-alertx unlabelled"; fi
+if jq -e 'keys | map(select(endswith("|ga-alertx|mayor"))) | length == 0' "$WORK/seen.json" >/dev/null; then ok "ledger forgot ga-alertx (label gone)"; else bad "ledger still holds ga-alertx after its label went"; fi
+if jq -e 'keys | map(select(endswith("|ga-alerty|deacon") or endswith("|ga-alertw|mayor"))) | length == 2' "$WORK/seen.json" >/dev/null; then ok "ledger kept the beads that still carry the label"; else bad "ledger lost a bead that still has its label"; fi
+cp "$WORK/store1-list.full" "$STORE1/list-open,in_progress.json"
+run_guard >/dev/null
+if [ "$(mail_count)" = "$((BEFORE + 1))" ] && tail -n1 "$MAIL_LOG" | grep -q "ga-alertx"; then ok "label back = new episode: exactly one new alert, for ga-alertx"; else bad "a new question on ga-alertx did not alert exactly once"; fi
+
+echo "── 9. a store that cannot be READ is not an empty store: its ledger stays and nothing storms when it comes back ──"
+BEFORE=$(mail_count)
+: > "$STORE2/list-fail"
+run_guard >/dev/null
+if jq -e 'keys | map(select(endswith("|ga-alertw|mayor"))) | length == 1' "$WORK/seen.json" >/dev/null; then ok "unreadable store2: ga-alertw stays in the ledger"; else bad "an unreadable store2 wiped ga-alertw from the ledger (error treated as empty)"; fi
+rm -f "$STORE2/list-fail"
+cp "$STORE2/list-open,in_progress.json" "$WORK/store2-list.full"
+printf 'not json' > "$STORE2/list-open,in_progress.json"   # the list ANSWERS but the label filter cannot read it
+run_guard >/dev/null
+if jq -e 'keys | map(select(endswith("|ga-alertw|mayor"))) | length == 1' "$WORK/seen.json" >/dev/null; then ok "an answer jq cannot read: ga-alertw stays in the ledger"; else bad "an unparseable list wiped ga-alertw from the ledger"; fi
+cp "$WORK/store2-list.full" "$STORE2/list-open,in_progress.json"
+run_guard >/dev/null
+if [ "$(mail_count)" = "$BEFORE" ]; then ok "store2 readable again: ga-alertw not re-alerted"; else bad "store2 came back and ga-alertw alerted again"; fi
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed"
