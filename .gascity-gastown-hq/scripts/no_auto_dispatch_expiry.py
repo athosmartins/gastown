@@ -1,48 +1,20 @@
 #!/usr/bin/env python3
 """no_auto_dispatch_expiry.py — a `pilot:no-auto-dispatch` bead with no owner does not stay parked forever (ga-n4iqmbp).
 
-THE GAP: any worker, dog or crew parks a bead with `pilot:no-auto-dispatch` (a refusal, "no code to
-write", a reclaim, a pending decision) and nothing took the label off again — 92 added in Dec/2026,
-264 beads in the painel's Travadas on 12/12. This module is the step the approved-state-reconciler runs
-every cycle (and `--audit` runs read-only by hand) that gives such a bead a second look once the label
-is more than 24 h old.
+Any worker, dog or crew parks a bead with the label and nothing took it off (264 in Travadas on 12/12). The
+approved-state-reconciler runs this step every cycle (`--audit` runs it read-only by hand). An OPEN bead that carries
+the label for more than 24 h (newest `label_added` event) is looked at again; the first line that matches wins:
+  - younger than 24 h; has an assignee (a dead owner is inflight-reclaim-guard's); has pilot:park-reason:<v> with v in
+    PARK_REASONS (an unknown v does not protect); carries a label saying someone else owns the next move -> stays.
+  - CODE WORK (bug/feature/task/chore, not an epic, no gate:passed, no open child, no scope:needs-review, no story:*
+    state other than story:approved) -> (a) RETURNED: exec:auto + story:approved on, label off, "expirou (24 h sem dono)".
+  - anything else -> (b) ASKED: next-action:mayor + ONE comment, deduped per parking by metadata ESCALATED_KEY.
 
-THE RULE, per OPEN bead that carries the label:
-  1. the label is YOUNGER than 24 h                      -> stays (young)
-  2. it has an assignee                                  -> stays (com_dono). An owner is never cleared or
-                                                            replaced here; a dead owner's bead is reclaimed by
-                                                            inflight-reclaim-guard, not by this step.
-  3. it carries pilot:park-reason:<v>, v in PARK_REASONS -> stays (park_reason). The closed vocabulary that does
-                                                            NOT expire; an unknown <v> does not protect.
-  4. it carries a label saying someone else already owns the next move or that the pool cannot build it (the
-     park_labels.py vocabulary: needs-human, exec:manual, blocked/waiting-on, ctx:thin, gate pipeline, story:in-flight
-     ... plus a few it does not name: aguarda:*, needs:*, gt:* rig beads)        -> stays (outro_dono)
-  5. CODE WORK (type bug/feature/task/chore, not an epic, no gate:passed, no open child, no scope:needs-review,
-     and no story:* state other than story:approved — story:done is FINISHED, approving it would build it twice)
-                                                         -> (a) RETURNED TO THE POOL: exec:auto + story:approved
-                                                            on, the label off, comment "expirou (24 h sem dono)"
-  6. anything else (epic, ops/decision/spike, gate:passed, story:done, open children, scope:needs-review)
-                                                         -> (b) ASKED: next-action:mayor on + ONE comment with the
-                                                            question, deduped per bead by metadata
-                                                            `pilot.noauto_expiry_escalated_for=<epoch of the label>`
-
-THREE ANSWERS, never two (doctrine E12): every read has a comment saying what "empty" does and what "failed /
-unreadable" does, because the action it authorizes is a WRITE. Unreadable list, unreadable label array, a bead
-with no `label_added` event, an event time that is not a number or lies in the future, a failed children read ->
-NOTHING is written and the bead is counted `nao_verificado` (or the store `stores_unreadable`); a failed read is
-never read as "no children", "no owner" or "young".
-
-SAFE ORDER OF WRITES: (a) adds exec:auto/story:approved FIRST (the bead is still vetoed by the label), takes the
-veto label off SECOND, reads the bead back THIRD, and writes the comment LAST — a write that fails midway leaves the
-bead parked (the inert state; labels already added stay and the next cycle retries, every write is idempotent)
-and never produces a duplicate comment. bd's --if-assignee guard does not cover label
-edits, so the race with a worker that claims the bead meanwhile is only NARROWED, by re-reading the bead right
-before the first write; a claim that still lands inside that window is harmless — the worker finds the bead
-already approved, and the assignee is never touched.
-
-SAFETY: kill-switch and cap live in the reconciler (ARC_NO_AUTO_DISPATCH_EXPIRY_ENABLED / _MAX_FIXES); `dry_run`
-writes nothing and answers `would_return` / `would_escalate`; a ping-pong (the pool re-parks it) is bounded to one
-return per 24 h per bead because the age restarts at the newest `label_added`.
+Three answers, never two (E12): an unreadable list/label/assignee/type, a missing or future `label_added`, a failed
+children or re-read read -> NOTHING is written and the bead is counted nao_verificado (a store: stores_unreadable).
+Write order of (a): labels on, veto off, read back, comment LAST: a failure midway leaves it parked and never duplicates
+the comment. The race with a claiming worker is only NARROWED (re-read right before the first write; bd's
+--if-assignee does not cover labels). A ping-pong is bounded to one return per 24 h: the age restarts at the new label.
 
     python3 scripts/no_auto_dispatch_expiry.py --audit --root /path/to/store [--root /path/to/other]
 """
@@ -71,16 +43,14 @@ EPIC_TITLE = re.compile(r"^\s*(EPIC|ÉPICO|EPICO)\b[:\s]", re.I)
 EPIC_LABELS = frozenset({"story:epic", "story:epic-split"})
 DECISION_LABELS = frozenset({"scope:needs-review"})
 
-# "Somebody else already owns the next move, or the pool cannot build this": the bead stays parked, nothing is
-# written. The vocabulary is park_labels.py's (its docstring: import it, do not copy it) — human-in-the-loop,
-# manual/device, blocked family, not-ready, in the gate pipeline, held, already flowing — read with its own
-# label_matches (base, base:*, base-*). NOT taken wholesale: PILOT_HELD_LABELS (it contains THIS label) and
-# FLOWING_OR_DONE_LABELS (story:done is not "someone owns it" — it is "finished", and gets the question, path b).
+# "Somebody else owns the next move, or the pool cannot build this": the bead stays parked. The vocabulary is
+# park_labels.py's (imported, not copied), read with its own matcher (base, base:*, base-*). NOT taken wholesale:
+# PILOT_HELD_LABELS (it contains THIS label) and FLOWING_OR_DONE_LABELS (story:done is "finished": it gets the question).
 _OWNED_BASES = (park_labels.NEEDS_HUMAN_LABELS | park_labels.MANUAL_EXEC_LABELS
                 | park_labels.BLOCKED_FAMILY_LABELS | park_labels.NOT_READY_LABELS
                 | park_labels.GATE_PARK_LABELS
                 | {park_labels.PILOT_HELD_LABEL, "story:in-flight", "pilot:dispatched", "pilot:dispatching"})
-# What the ~110 parked beads of 12/12 carried that park_labels does not name (prefix / exact):
+# What the ~110 parked beads of 12/12 carried that park_labels does not name:
 _OWNED_EXTRA_PREFIXES = (
     "aguarda:", "needs:", "depends-on", "decisao-athos", "autoheal:", "pilot:refused-reason:",
     "pilot:text-veto", "lifecycle:",
@@ -100,8 +70,7 @@ class _Unreadable(Exception):
 
 # ── pure pieces ───────────────────────────────────────────────────────────────
 def _labels(bead):
-    """The label list of a bead. A bead with no `labels` key is a bead with no labels (bd omits an empty
-    array); a `labels` that is present but not a list of strings is unreadable."""
+    """The labels of a bead (bd omits an empty array: no key = no labels); present but not a list of strings = unreadable."""
     # vazio (chave ausente / null) → []; falhou/ilegível (não é lista de strings) → _Unreadable, nada é escrito
     raw = bead.get("labels")
     if raw is None:
@@ -162,8 +131,7 @@ def why_not_code_work(bead, labels):
     found = sorted(DECISION_LABELS & set(labels))
     if found:
         return "carrega label de decisão (%s)" % ", ".join(found)
-    # story:done (already built: story:approved + exec:auto on it would build it AGAIN) or a story:* state this step
-    # does not know -> not returned to the pool; the Mayor is asked. Only no story:* label, or story:approved, is "to be built".
+    # story:done (already built: story:approved + exec:auto would build it AGAIN) or an unknown story:* state: ask the Mayor
     states = sorted(l for l in labels if l.startswith("story:") and l != "story:approved")
     if states:
         return "carrega o estado de story %s (não é «a construir»)" % ", ".join(states)
@@ -189,7 +157,7 @@ def parse_json(out):
 
 
 def _as_beads(payload):
-    """List of bead dicts out of a `bd list/show --json` payload; _Unreadable when it is not one."""
+    """Bead dicts out of a `bd list/show --json` payload; _Unreadable when it is not one."""
     if isinstance(payload, dict):
         payload = [payload]
     if not isinstance(payload, list) or not all(isinstance(b, dict) for b in payload):
@@ -234,11 +202,9 @@ def _open_children(bd, root, bead_id):
 
 
 def _epoch_sql(ids):
-    """Epoch seconds of the NEWEST `label_added` event of LABEL per bead. The server's session time zone is
-    SYSTEM (UTC-3 here) while created_at is stored in UTC, so a bare UNIX_TIMESTAMP(created_at) is 10800 s too
-    large (measured 12/12: ts 1797090586 vs wall clock 1797080070) and a 25 h label would read as 22 h — the
-    skew is taken out inside the same statement: UNIX_TIMESTAMP(UTC_TIMESTAMP()) - UNIX_TIMESTAMP(NOW())
-    is exactly the zone offset, whatever the zone."""
+    """Epoch seconds of the NEWEST `label_added` event of LABEL per bead. The session time zone is SYSTEM (UTC-3)
+    while created_at is UTC, so a bare UNIX_TIMESTAMP(created_at) is 10800 s too large (a 25 h label would read as
+    22 h): the skew UNIX_TIMESTAMP(UTC_TIMESTAMP()) - UNIX_TIMESTAMP(NOW()) is taken out inside the statement."""
     in_list = ",".join("'%s'" % i for i in ids)          # every id passed _SAFE_TOKEN: no bind parameters in bd sql
     return ("SELECT issue_id, MAX(UNIX_TIMESTAMP(created_at) - "
             "(UNIX_TIMESTAMP(UTC_TIMESTAMP()) - UNIX_TIMESTAMP(NOW()))) AS ts "
@@ -329,14 +295,11 @@ def _ask_mayor(bd, root, bead_id, age_h, why, label_ts):
 def _new_counters():
     return {"stores": 0, "stores_unreadable": 0, "parked": 0, "young": 0, "com_dono": 0, "park_reason": 0,
             "outro_dono": 0, "nao_verificado": 0, "race_skipped": 0, "returned": 0, "would_return": 0,
-            "escalated": 0, "would_escalate": 0, "already_escalated": 0, "write_failed": 0, "deferred": 0,
-            "returned_ids": [], "escalated_ids": [], "nao_verificado_ids": []}
+            "escalated": 0, "would_escalate": 0, "already_escalated": 0, "write_failed": 0, "deferred": 0}
 
 
 def _note_unverified(c, bead_id, log, why):
     c["nao_verificado"] += 1
-    if len(c["nao_verificado_ids"]) < 50:
-        c["nao_verificado_ids"].append(bead_id)
     log("  no-auto-dispatch expiry: %s NÃO VERIFICADO (%s) — nada escrito" % (bead_id, why))
 
 
@@ -435,7 +398,6 @@ def sweep(rig_roots, bd, now=None, dry_run=False, log=None, max_fixes=DEFAULT_MA
                 spent += 1
                 if _return_to_pool(bd, root, bid, age_h):
                     c["returned"] += 1
-                    c["returned_ids"].append(bid)
                     log("  no-auto-dispatch expiry: %s DEVOLVIDA ao pool (~%d h sem dono)" % (bid, age_h))
                 else:
                     c["write_failed"] += 1
@@ -454,7 +416,6 @@ def sweep(rig_roots, bd, now=None, dry_run=False, log=None, max_fixes=DEFAULT_MA
             spent += 1
             if _ask_mayor(bd, root, bid, age_h, why, ts):
                 c["escalated"] += 1
-                c["escalated_ids"].append(bid)
                 log("  no-auto-dispatch expiry: %s -> next-action:mayor (%s)" % (bid, why))
             else:
                 c["write_failed"] += 1
@@ -463,12 +424,7 @@ def sweep(rig_roots, bd, now=None, dry_run=False, log=None, max_fixes=DEFAULT_MA
 
 
 def summary_line(c):
-    return ("no-auto-dispatch expiry: stores=%d (unreadable=%d) parked=%d young=%d com_dono=%d park_reason=%d "
-            "outro_dono=%d returned=%d would_return=%d escalated=%d would_escalate=%d already_escalated=%d "
-            "nao_verificado=%d race_skipped=%d write_failed=%d deferred=%d" % (
-                c["stores"], c["stores_unreadable"], c["parked"], c["young"], c["com_dono"], c["park_reason"],
-                c["outro_dono"], c["returned"], c["would_return"], c["escalated"], c["would_escalate"],
-                c["already_escalated"], c["nao_verificado"], c["race_skipped"], c["write_failed"], c["deferred"]))
+    return "no-auto-dispatch expiry: " + " ".join("%s=%d" % (k, v) for k, v in c.items() if isinstance(v, int))
 
 
 def real_bd(root, args, bd_bin=None):
@@ -482,23 +438,11 @@ def real_bd(root, args, bd_bin=None):
 
 
 def _main(argv):
-    roots, i = [], 0
-    audit = False
-    while i < len(argv):
-        if argv[i] == "--audit":
-            audit = True
-        elif argv[i] == "--root" and i + 1 < len(argv):
-            roots.append(argv[i + 1])
-            i += 1
-        else:
-            print(__doc__)
-            return 2
-        i += 1
-    if not audit or not roots:
-        print("usage: no_auto_dispatch_expiry.py --audit --root <store> [--root <store> ...]   (read-only)")
+    roots = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--root"]
+    if "--audit" not in argv or not roots or len(argv) != 1 + 2 * len(roots):
+        print(__doc__)
         return 2
-    counters = sweep(roots, lambda root, args: real_bd(root, args), dry_run=True,
-                     log=lambda m: print(m, file=sys.stderr))
+    counters = sweep(roots, lambda root, args: real_bd(root, args), dry_run=True, log=lambda m: print(m, file=sys.stderr))
     print(summary_line(counters))
     return 0
 
