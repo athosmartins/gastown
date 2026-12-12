@@ -240,23 +240,76 @@ def test_a_write_that_fails_or_lies_leaves_it_parked_uncommented_and_not_reporte
     assert LABEL in fake.beads["ga-w"]["labels"]
 
 
-def test_a_failed_question_write_is_retried_next_cycle_and_never_double_commented():
+def test_a_comment_that_fails_after_the_return_is_counted_never_swallowed():
+    fake = FakeBd([bead("ga-c")], {"ga-c": NOW - 30 * H}, fail=lambda r, a: a[0] == "comment")
+    c = run(fake)
+    assert c["returned"] == 1 and c["comment_failed"] == 1 and c["write_failed"] == 0       # back in the pool, trace missing
+    assert LABEL not in fake.beads["ga-c"]["labels"]
+
+
+def test_a_question_whose_comment_fails_leaves_no_label_and_no_stamp_so_the_next_cycle_asks():
+    state = {"fail": True}
+    fake = FakeBd([bead("ga-q", issue_type="epic")], {"ga-q": NOW - 30 * H},
+                  fail=lambda root, args: state["fail"] and args[0] == "comment")
+    c = run(fake)
+    assert c["write_failed"] == 1 and c["escalated"] == 0
+    assert "next-action:mayor" not in fake.beads["ga-q"]["labels"] and nade.ESCALATED_KEY not in fake.beads["ga-q"]["metadata"]
+    state["fail"] = False                                  # the question was never asked, so the next cycle asks it
+    c = run(fake)
+    assert c["escalated"] == 1 and c["already_escalated"] == 0 and len(fake.comments) == 1
+
+
+@pytest.mark.parametrize("lost", ["exec:auto", "story:approved"])
+def test_a_label_that_the_write_reported_but_did_not_land_is_not_reported_returned(lost):
+    def drop(beads, bid):                                  # before every show: the re-read has no `lost` label yet, the read-back does
+        beads[bid]["labels"] = [lab for lab in beads[bid]["labels"] if lab != lost]
+    c = run(FakeBd([bead("ga-nl")], {"ga-nl": NOW - 30 * H}, on_show=drop))
+    assert c["write_failed"] == 1 and c["returned"] == 0
+
+
+def test_a_question_whose_label_write_lies_is_not_reported_asked():
+    fake = FakeBd([bead("ga-l", issue_type="epic")], {"ga-l": NOW - 30 * H}, lie=True)
+    c = run(fake)
+    assert c["write_failed"] == 1 and c["escalated"] == 0 and "next-action:mayor" not in fake.beads["ga-l"]["labels"]
+
+
+@pytest.mark.parametrize("b", [bead("ga-rb"), bead("ga-rb", issue_type="epic")])
+def test_a_read_back_that_fails_is_never_reported_done(b):
+    shows = []
+
+    def fail(root, args):
+        if args[0] != "show":
+            return False
+        shows.append(args)
+        return len(shows) > 1                              # the re-read before the writes answers, the read-back does not
+    c = run(FakeBd([b], {"ga-rb": NOW - 30 * H}, fail=fail))
+    assert c["write_failed"] == 1 and c["returned"] == 0 and c["escalated"] == 0
+
+
+def test_a_label_write_that_fails_after_the_comment_is_retried_next_cycle_and_never_silenced():
     state = {"fail": True}
     fake = FakeBd([bead("ga-q", issue_type="epic")], {"ga-q": NOW - 30 * H},
                   fail=lambda root, args: state["fail"] and args[0] == "update")
-    assert run(fake)["write_failed"] == 1 and fake.comments == []
+    assert run(fake)["write_failed"] == 1 and len(fake.comments) == 1       # the comment goes first: it is there, the label is not
     state["fail"] = False
-    assert run(fake)["escalated"] == 1 and len(fake.comments) == 1
+    assert run(fake)["escalated"] == 1 and len(fake.comments) == 2          # asked again (one more copy), never "already asked"
 
 
 @pytest.mark.parametrize("appears", [
     lambda beads, bid: beads[bid].update(assignee="wa-worker-adhoc-1"),
     lambda beads, bid: beads[bid]["labels"].append("pilot:park-reason:hardware"),
+    lambda beads, bid: beads[bid]["labels"].append("gate:passed"),          # it stopped being code work: no exec:auto for it
 ])
-def test_an_owner_or_a_park_reason_that_appears_between_list_and_write_wins(appears):
+def test_an_owner_a_park_reason_or_a_gate_pass_that_appears_between_list_and_write_wins(appears):
     fake = FakeBd([bead("ga-race")], {"ga-race": NOW - 30 * H}, on_show=appears)
     c = run(fake)
     assert c["race_skipped"] == 1 and c["returned"] == 0 and fake.writes() == []
+
+
+def test_a_re_read_that_lost_the_issue_type_is_nao_verificado_not_a_crash():
+    fake = FakeBd([bead("ga-nt")], {"ga-nt": NOW - 30 * H}, on_show=lambda beads, bid: beads[bid].pop("issue_type"))
+    c = run(fake)
+    assert c["nao_verificado"] == 1 and c["returned"] == 0 and fake.writes() == []
 
 
 # ── dry-run and the cap ───────────────────────────────────────────────────────
@@ -265,6 +318,16 @@ def test_dry_run_writes_nothing_and_says_what_it_would_do():
     c = run(fake, dry_run=True)
     assert c["would_return"] == 1 and c["would_escalate"] == 1 and c["returned"] == 0 and c["escalated"] == 0
     assert fake.writes() == [] and "would_return=1" in nade.summary_line(c)
+
+
+@pytest.mark.parametrize("world,rc", [
+    (FakeBd([], {}), 0),
+    (FakeBd([bead("ga-x")], {}), 3),                          # a parked bead with no label_added event: not verified
+    (FakeBd([], {}, fail=lambda r, a: True), 3),              # the list itself failed: a blind store
+])
+def test_the_audit_exits_nonzero_when_part_of_the_world_could_not_be_read(monkeypatch, world, rc):
+    monkeypatch.setattr(nade, "real_bd", world)
+    assert nade._main(["--audit", "--root", R]) == rc
 
 
 def test_the_cap_bounds_the_writes_of_one_pass_but_not_a_dry_run_audit():
