@@ -48,12 +48,13 @@ Formato OBRIGATÓRIO, sem exceção:
    a pergunta, na mesma estrutura, com `python3 -I $GC_CITY_PATH/scripts/athos-questions.py ask <bead>
    --contexto "…" --pergunta "…?" --opcao "rótulo | ganha …; perde …"` (2 a 4 vezes, a sua
    recomendação 1ª; grava a metadata `athos.*`, o comentário e os rótulos `aguarda:athos` +
-   `next-action:mayor`; no nó Hetzner o script está no seu worktree, em `.gascity-gastown-hq/scripts/`)
-   e pare; o Mayor a leva ao Athos e te acorda com a resposta (o hook barra a chamada;
-   ga-ij162cl, ga-ow5rrme). **Mayor:** `athos-questions.py list` é a fila única (as 4 mais
-   destravadoras vão ao Athos por AskUserQuestion, a recomendada 1ª, assim que entra
-   uma) e `answer <bead> <n>` aplica cada resposta; bead que espera o Athos sem pergunta
-   pronta é defeito do destravador, nunca uma pergunta a ele. Detalhe: `docs/runbooks/athos-questions.md`.
+   `next-action:mayor`; dog remoto do nó: `.gascity-gastown-hq/scripts/` do worktree; worker de outro
+   rig no nó: grave `athos.*` à mão, tabela no runbook) e pare; o Mayor a leva ao Athos e te
+   acorda com a resposta (o hook barra a chamada; ga-ij162cl, ga-ow5rrme). **Mayor:**
+   `athos-questions.py list` é a fila única (as 4 mais destravadoras vão ao Athos por
+   AskUserQuestion, a recomendada 1ª, assim que entra uma) e `answer <bead> <n>` aplica cada
+   resposta; bead que espera o Athos sem pergunta pronta é defeito do destravador, nunca uma
+   pergunta a ele. Detalhe: `docs/runbooks/athos-questions.md`.
 
 ❌ PROIBIDO: "O que você acha?", "Como prefere que eu siga?", "Pode confirmar?",
 "Alguma preferência?" — qualquer coisa que obrigue o Athos a redigir a resposta

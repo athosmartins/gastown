@@ -2,7 +2,7 @@
 """athos-questions.py (ga-ow5rrme): the ONE list of product questions that wait for the Athos. He does not open the Kanban (decision 12/12): the Mayor takes the questions to him in his own conversation
 (AskUserQuestion, up to 4 at a time, recommendation first) and applies each answer on the bead at once. The record lives in the bead's metadata, because a remote dog can write only athos.* (a file would have a second owner):
 athos.contexto (1 line), athos.pergunta (1 line, ends in ?), athos.opcoes (JSON [{opcao, efeito}], 2-4, the 1st is the recommendation, each efeito says what he gains and what he loses), athos.pergunta_em, athos.resposta, athos.resposta_em.
-ask     records a question: metadata, a "Pergunta:" comment, the labels aguarda:athos + next-action:mayor where the node allows (the relay then wakes the Mayor), a nudge to the Mayor only when the labels did not go.
+ask     records a question: metadata, a "Pergunta:" comment, the labels aguarda:athos + next-action:mayor where the node allows (the relay repeats the nudge from them), and a nudge to the Mayor at once (not repeated for the same question).
 list    reads every store: the ready questions, the most unblocking first; --json carries the AskUserQuestion payload. A bead that waits for the Athos WITHOUT a ready question is a DEFECT of the unblocker, never a question for him.
 answer  (the Mayor or a crew, never a pool session: a worker cannot speak for the Athos, rule Nº 4) writes his answer verbatim with the date, removes the labels one per call, checks, wakes the worker.
 STATES  every read has three (found / not found / could not read); a store that cannot be read is NÃO CONFERI (exit 1), never "no questions". EXIT 0 done · 1 not done or not read · 2 refused or usage. Runbook: docs/runbooks/athos-questions.md"""
@@ -19,7 +19,7 @@ CITY_DEFAULT = "/Users/athos/gt/.gascity-gastown-hq"
 LABELS = ("aguarda:athos", "next-action:mayor")  # the pool convention (ga-ij162cl): the relay sees the 1st, the reclaim guards respect the 2nd
 WAIT = LABELS + ("story:needs-approval", "blocked-reason:decision")  # + any next-action:athos*: a bead with one of these waits for a decision
 GONE = LABELS + ("blocked-reason:decision",)  # what an answer lifts (+ next-action:athos*); story:needs-approval and exec:manual are other states: list keeps showing them
-CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f  ‎‏؜‪-‮⁦-⁩]")  # the node shim's own set: what it refuses to type into another session
+CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]")  # the node shim's own set: what it refuses to type into another session
 GAIN, LOSS = re.compile(r"\bganha\b", re.I), re.compile(r"\bperde\b", re.I)
 
 
@@ -129,7 +129,8 @@ def cmd_ask(io, cfg, a):
     md = b.get("metadata") if isinstance(b.get("metadata"), dict) else {}
     new = {"athos.contexto": a.contexto.strip(), "athos.pergunta": a.pergunta.strip(), "athos.opcoes": json.dumps(ops, ensure_ascii=False, separators=(",", ":"))}
     bd = cfg.bd_at(a.store)
-    if all(md.get(k) == v for k, v in new.items()) and not str(md.get("athos.resposta") or "").strip():
+    noop = all(md.get(k) == v for k, v in new.items()) and not str(md.get("athos.resposta") or "").strip()
+    if noop:
         print("pergunta já registrada em %s (igual à gravada e ainda sem resposta): metadata e comentário ficam como estão" % a.bead)
     else:
         new.update({"athos.pergunta_em": iso(io.now()), "athos.resposta": "", "athos.resposta_em": ""})
@@ -141,11 +142,12 @@ def cmd_ask(io, cfg, a):
             print("AVISO: o comentário «Pergunta:» NÃO foi gravado (a metadata está): o alerta do Mayor vai citar o texto de reserva")
     labelled = all([ok(io.run(bd + ["label", "add", a.bead, lab], cfg.call_t)) for lab in LABELS])
     msg = "ASK-ATHOS: pergunta de produto pronta em %s (%d opções, a 1ª é a recomendada): rode python3 -I $GC_CITY_PATH/scripts/athos-questions.py list --top 4" % (a.bead, len(ops))
-    woke = labelled or ok(io.run([cfg.gc, "session", "nudge", cfg.mayor, msg, "--delivery", "wait-idle"], cfg.call_t))
-    if not woke:
+    # the Athos wants the Mayor woken as soon as a question exists and the relay that repeats it from the labels is not proven live: every NEW question nudges; a repeat of the same one nudges only when the labels cannot go (then it is the only way to tell)
+    told = (not noop or not labelled) and ok(io.run([cfg.gc, "session", "nudge", cfg.mayor, msg, "--delivery", "wait-idle"], cfg.call_t))
+    if not (labelled or told):
         return say(1, "pergunta gravada em %s, mas NINGUÉM foi avisado: os rótulos não saíram e o nudge ao Mayor falhou. Avise: gc session nudge %s \"%s\"" % (a.bead, cfg.mayor, msg))
-    return say(0, "pergunta registrada em %s (%d opções); " % (a.bead, len(ops)) + ("rótulos %s gravados: o relay acorda o Mayor em até 3 min" % " + ".join(LABELS) if labelled
-               else "rótulos NÃO gravados (o nó não deixa): o Mayor foi avisado por nudge"))
+    return say(0, "pergunta registrada em %s (%d opções); rótulos %s; Mayor %s" % (a.bead, len(ops), "gravados" if labelled else "NÃO gravados (o nó não deixa)",
+               "avisado por nudge" if told else "sem novo nudge (pergunta já registrada)" if noop else "NÃO avisado (o nudge falhou): só o relay, a cada 3 min e se estiver de pé, o avisa"))
 
 
 def jload(io, argv, timeout):
@@ -182,7 +184,7 @@ def qstate(b):
         return "broken", "athos.opcoes ausente"
     try:
         ops = json.loads(raw) if isinstance(raw, str) else raw
-    except ValueError:
+    except (ValueError, RecursionError):  # a bead whose JSON nests deeper than the parser takes (RecursionError) must be ONE defect, not a crash of the whole list
         return "broken", "athos.opcoes ilegível (não é JSON)"
     ctx = str(md.get("athos.contexto") or "").strip()
     ops, err = check_question(ctx, perg, ops)
@@ -199,6 +201,10 @@ def ask_payload(it):
     """the AskUserQuestion parameters, ready to paste: the recommendation is the 1st option"""
     return {"question": "%s %s" % (it["contexto"], it["pergunta"]), "header": it["id"][:12], "multiSelect": False,
             "options": [{"label": o["opcao"] + (" (Recomendada)" if i == 0 else ""), "description": o["efeito"]} for i, o in enumerate(it["opcoes"])]}
+
+
+def num(v, dflt):
+    return v if isinstance(v, int) else dflt
 
 
 def scan(io, cfg):
@@ -218,7 +224,6 @@ def scan(io, cfg):
                 continue
             kind, q = qstate(b)
             why = waiting_why(b)
-            num = lambda v, dflt: v if isinstance(v, int) and not isinstance(v, bool) else dflt  # noqa: E731
             it = {"id": b["id"], "loja": name, "prioridade": num(b.get("priority"), 9), "destrava": num(b.get("dependent_count"), 0), "titulo": str(b.get("title") or "")[:80], "rotulos": why}
             if kind == "ready":
                 it.update(q)
@@ -266,7 +271,7 @@ def cmd_list(io, cfg, a):
     return 1 if unread else 0
 
 
-POOL = re.compile(r"(dog|wa-worker|ps-worker|kimi-worker|gate-reviewer|refino-gate-reviewer|claude-headless)(-.*)?")  # the pool roles of ask-athos-relay.sh: they never talk to the Athos
+POOL = re.compile(r"(dog|wa-worker|ps-worker|kimi-worker|gate-reviewer|refino-gate-reviewer|claude-headless|auto-refiner|context-check-reviewer|gemini-worker|gemini-test|codex-test)(-.*)?")  # the pool roles of ask-athos-relay.sh + the other headless agents of agents/: none talks to the Athos
 
 
 def is_pool(env):
@@ -277,7 +282,7 @@ def is_pool(env):
 
 def pick(arg, ops):
     arg = re.sub(r"\s*\(recomendada\)\s*$", "", arg.strip(), flags=re.I)
-    if arg.isdigit():
+    if arg.isdecimal():  # not isdigit(): "²" is a digit that int() refuses
         return int(arg) - 1 if 1 <= int(arg) <= len(ops) else None
     return next((i for i, o in enumerate(ops) if o["opcao"].lower() == arg.lower()), None)
 

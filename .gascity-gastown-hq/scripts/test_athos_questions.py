@@ -2,7 +2,7 @@
 """test_athos_questions.py (ga-ow5rrme): hermetic suite for athos-questions.py, the ONE list of product questions waiting for the Athos (ask / list / answer).
 World = a FakeIO with a small stateful bd/gc: `bd update` really changes the fake bead, so ask -> list -> answer run end to end; a call nobody planned fails the test.
 `python3 -I scripts/test_athos_questions.py` (3.9+); ATHOS_Q_UNDER_TEST=<copy.py> runs it against a mutant."""
-import calendar, contextlib, importlib.util, io as _io, json, os, sys, unittest  # noqa: E401
+import calendar, contextlib, importlib.util, io as _io, json, os, pathlib, sys, unittest  # noqa: E401
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -109,6 +109,7 @@ class Validate(T):
         good = [{"opcao": o, "efeito": e} for o, e in OPS]
         third = {"opcao": "Terceira", "efeito": "Ganha: x muito; perde: y bastante"}
         cases = (("sem pergunta", dict(pergunta=""), "pergunta"), ("sem ?", dict(pergunta="Libero o envio"), "?"), ("contexto em 2 linhas", dict(contexto="a\nb c d e f g h i"), "1 linha"),
+                 ("contexto com marca bidi", dict(contexto="Contexto de uma linha" + chr(0x202e) + " sobre o impacto."), "1 linha"), ("contexto com C1 (NEL)", dict(contexto="Contexto de uma linha" + chr(0x85) + " sobre o impacto."), "1 linha"),
                  ("contexto longo", dict(contexto="x" * 241), "contexto"), ("1 opção", dict(opcoes=good[:1]), "2 a 4"), ("5 opções", dict(opcoes=good + [third] * 3), "2 a 4"),
                  ("rótulo longo", dict(opcoes=[dict(good[0], opcao="r" * 41), good[1]]), "rótulo"), ("rótulos iguais", dict(opcoes=[good[0], dict(good[1], opcao="LIBERAR COM CANÁRIO")]), "repetid"),
                  ("sem tradeoff", dict(opcoes=[good[0], dict(good[1], efeito="Faz o que precisa ser feito agora")]), "ganha"), ("efeito vazio", dict(opcoes=[good[0], dict(good[1], efeito="")]), "efeito"),
@@ -118,17 +119,22 @@ class Validate(T):
             self.assertTrue(ops is None and needle in err, (name, err))
 
 
+    def test_the_source_carries_no_literal_bidi_or_separator_character(self):  # the CTRL class is written as escapes: a literal copy is invisible in a diff (and U+202A-E / U+2066-9 are the "Trojan Source" set)
+        src = pathlib.Path(P.__file__).read_text(encoding="utf-8")
+        self.assertEqual([hex(ord(c)) for c in src if ord(c) in (0x2028, 0x2029, 0x200e, 0x200f, 0x61c) or 0x202a <= ord(c) <= 0x202e or 0x2066 <= ord(c) <= 0x2069], [])
+
+
 class Ask(T):
     def setUp(self):
         self.w = World()
         self.w.beads[CITY] = [bead("ga-q1", status="in_progress", assignee="dog-remote-3")]
         self.b = self.w.beads[CITY][0]
 
-    def test_it_writes_the_metadata_then_the_comment_then_the_two_labels_and_leaves_the_wake_up_to_the_relay(self):
+    def test_it_writes_the_metadata_then_the_comment_then_the_two_labels_and_wakes_the_mayor_at_once(self):
         w, md = self.w, self.b["metadata"]
-        self.res(w.ask(), 0)
-        self.assertEqual((md["athos.pergunta"], md["athos.resposta"], md["athos.pergunta_em"], sorted(self.b["labels"]), len(w.comments), w.nudges),
-                         ("Libero o envio?", "", "2026-12-12T15:00:00Z", ["aguarda:athos", "next-action:mayor"], 1, []))  # no nudge: the relay wakes the Mayor within 3 minutes for a labelled bead
+        self.res(w.ask(), 0, "avisado por nudge")
+        self.assertEqual((md["athos.pergunta"], md["athos.resposta"], md["athos.pergunta_em"], sorted(self.b["labels"]), len(w.comments), [(n[0], "ga-q1" in n[1]) for n in w.nudges]),
+                         ("Libero o envio?", "", "2026-12-12T15:00:00Z", ["aguarda:athos", "next-action:mayor"], 1, [("gastown.mayor", True)]))  # at once: the relay that repeats it from the labels is not proven live
         self.assertEqual(json.loads(md["athos.opcoes"])[0], {"opcao": OPS[0][0], "efeito": OPS[0][1]})
         c = w.comments[0][1]
         self.assertTrue(c.startswith("Pergunta:") and "1) Liberar com canário (recomendada)" in c, c)  # next-action-coordinator-alert quotes the latest comment that starts so
@@ -140,11 +146,14 @@ class Ask(T):
         self.res(w.ask(), 0, "rótulos")
         self.assertEqual((self.b["labels"], len(w.nudges), w.nudges[0][0], "ga-q1" in w.nudges[0][1], "\n" in w.nudges[0][1]), ([], 1, "gastown.mayor", True, False))  # a nudge is typed into a terminal: one line
 
-    def test_a_failure_to_tell_anyone_is_a_failure_but_a_comment_that_fails_is_only_a_warning(self):
+    def test_a_failure_to_tell_anyone_is_a_failure_but_a_failed_nudge_with_labels_or_a_failed_comment_is_only_a_warning(self):
         self.w.refuse_labels = True
         self.w.fail.add("nudge")
         self.res(self.w.ask(), 1, "NINGUÉM foi avisado")
         self.assertEqual(self.b["metadata"]["athos.pergunta"], "Libero o envio?")  # the question stands
+        self.setUp()
+        self.w.fail.add("nudge")
+        self.res(self.w.ask(), 0, "NÃO avisado")  # the labels went: the relay can still tell the Mayor
         self.setUp()
         self.w.fail.add("comment")
         self.res(self.w.ask(), 0, "AVISO")
@@ -168,8 +177,12 @@ class Ask(T):
         w, md = self.w, self.b["metadata"]
         w.ask()
         n = len(w.calls)
-        self.res(w.ask(), 0, "já registrada")
-        self.assertEqual([x[1] for x in w.calls[n:] if x[1] in ("update", "comment")], [])  # no 2nd comment; the labels are re-checked on purpose (idempotent: a retry after a failed label step must finish the job)
+        self.res(w.ask(), 0, "já registrada", "sem novo nudge")
+        self.assertEqual(([x[1] for x in w.calls[n:] if x[1] in ("update", "comment")], len(w.nudges)), ([], 1))  # no 2nd comment and no 2nd nudge; the labels are re-checked on purpose (a retry after a failed label step must finish the job)
+        w.refuse_labels = True
+        self.res(w.ask(), 0, "já registrada", "avisado por nudge")  # same question, but the labels cannot go: the nudge is the only way to tell
+        self.assertEqual(len(w.nudges), 2)
+        w.refuse_labels = False
         md["athos.resposta"] = "Manter desligado"
         self.res(w.ask(pergunta="Libero só para a MBE?"), 0)
         self.assertEqual((md["athos.pergunta"], md["athos.resposta"]), ("Libero só para a MBE?", ""))
@@ -222,12 +235,12 @@ class Listing(T):
     def test_waiting_beads_without_a_ready_question_are_defects_and_never_questions(self):
         self.w.beads[CITY] = [bead("ga-w1", labels=["aguarda:athos"]), bead("ga-w2", labels=["next-action:mayor"]), bead("ga-w3", labels=["next-action:athos-decide"]), bead("ga-w4", labels=["story:needs-approval"]),
                               bead("ga-w5", labels=["blocked-reason:decision"]), bead("ga-w6", labels=["exec:manual"]), bead("ga-w7", labels=["exec:manual"], assignee="batista-wa"), bead("ga-plain", labels=["lane:small"]),
-                              asked("ga-badjson", md={"athos.opcoes": "{not json"}), asked("ga-one", ops=OPS[:1]), bead("ga-lonely", metadata={"athos.pergunta": "Libero?"}),
+                              asked("ga-badjson", md={"athos.opcoes": "{not json"}), asked("ga-deep", md={"athos.opcoes": "[" * 20000}), asked("ga-one", ops=OPS[:1]), bead("ga-lonely", metadata={"athos.pergunta": "Libero?"}),
                               asked("ga-ok", labels=["aguarda:athos", "next-action:mayor"]), asked("ga-done", labels=["aguarda:athos"], md={"athos.resposta": "Manter desligado"})]
         d = self.lst()[1]
         why = {x["id"]: x["motivo"] for x in d["sem_pergunta"]}
-        self.assertEqual(([x["id"] for x in d["prontas"]], sorted(why)), (["ga-ok"], ["ga-badjson", "ga-done", "ga-lonely", "ga-one", "ga-w1", "ga-w2", "ga-w3", "ga-w4", "ga-w5", "ga-w6"]))
-        for bid, needle in (("ga-badjson", "athos.opcoes"), ("ga-lonely", "athos.opcoes"), ("ga-one", "2 a 4"), ("ga-done", "respondida"), ("ga-w3", "sem pergunta pronta")):
+        self.assertEqual(([x["id"] for x in d["prontas"]], sorted(why)), (["ga-ok"], ["ga-badjson", "ga-deep", "ga-done", "ga-lonely", "ga-one", "ga-w1", "ga-w2", "ga-w3", "ga-w4", "ga-w5", "ga-w6"]))  # ga-deep: nesting deeper than the JSON parser takes is ONE defect, not a crash of the list
+        for bid, needle in (("ga-badjson", "athos.opcoes"), ("ga-deep", "ilegível"), ("ga-lonely", "athos.opcoes"), ("ga-one", "2 a 4"), ("ga-done", "respondida"), ("ga-w3", "sem pergunta pronta")):
             self.assertIn(needle, why[bid], bid)
         self.assertEqual([x["rotulos"] for x in d["sem_pergunta"] if x["id"] == "ga-w3"], [["next-action:athos-decide"]])
 
@@ -283,7 +296,7 @@ class Answer(T):
         self.assertIn("texto livre", self.w.comments[-1][1])
 
     def test_an_option_that_does_not_exist_or_a_bead_without_an_open_question_or_an_answered_one_writes_nothing(self):
-        for arg in ("3", "0", "xpto"):
+        for arg in ("3", "0", "xpto", "²"):  # "²" is a digit that int() refuses: a clean refusal, not a crash
             self.res(self.ans("--opcao", arg), 2, "1) Liberar com canário", "2) Manter desligado", msg=arg)
         self.res(self.ans("--texto", "   "), 2)
         self.assertEqual(self.w.writes(), [])
@@ -299,7 +312,7 @@ class Answer(T):
         self.assertEqual((w.writes(), w.beads[CITY][0]["metadata"]["athos.resposta"]), ([], "Manter desligado"))
 
     def test_a_pool_session_cannot_answer_for_the_athos_but_the_mayor_a_crew_and_a_terminal_can(self):
-        for env in (POOL, {"GC_TEMPLATE": "wa-worker"}, {"GC_AGENT": "dog-remote-1"}, {"GC_ALIAS": "ps-worker-3"}, {"GC_TEMPLATE": "whatsapp_automation/claude-headless"}):
+        for env in (POOL, {"GC_TEMPLATE": "wa-worker"}, {"GC_AGENT": "dog-remote-1"}, {"GC_ALIAS": "ps-worker-3"}, {"GC_TEMPLATE": "whatsapp_automation/claude-headless"}, {"GC_TEMPLATE": "auto-refiner"}, {"GC_AGENT": "gemini-worker-2"}):
             self.setUp()
             self.res(self.ans("--opcao", "1", env=env), 2, "Nº 4", msg=str(env))
             self.assertEqual(self.w.writes(), [], env)
