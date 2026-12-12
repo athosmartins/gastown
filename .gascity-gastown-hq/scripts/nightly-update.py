@@ -26,12 +26,12 @@ ESTADOS (por fórmula)  updated · current (já era a mais nova) · held · abse
   rolled_back · rollback_failed · deadline (passou das 04:30: não começa item novo, o rebuild do engine é 04:45; a linha da manhã lista quem ficou sem rodar) · error (defeito do job nesse item, ou a linha dele não chegou do worker: nunca vira ok). Por máquina: ok · skipped_disk (< NU_MIN_FREE_GB livres) · outside_window · asleep (ssh não chega e o host dorme: esperado, sem bead) · unreachable (ssh não chega e o host não dorme: bead P1) · skipped_presence (MBP em uso, pausado ou presença ilegível) ·
   deadline (NENHUMA ferramenta rodou: já passava das 04:30 no 1º item) · incomplete (o worker morreu ou estourou o prazo da máquina no meio: sem a linha final; o item em curso fica dito) · error. Três estados em toda leitura: não consegui saber nunca vira «ok» nem «falhou» sem dizer qual.
 SAÍDA  stdout (uma linha por ferramenta que mudou ou falhou + a linha da manhã), .gc/logs/nightly-update.jsonl (uma linha por ferramenta e uma de resumo), .gc/nightly-update/morning-line.txt e state.json (holds e beads pendentes; gravado ANTES do log e da linha: é o estado de segurança). Rodada cega (manifest recusado ou sem lista `brew`, relógio ou horário ilegível, defeito do job) = notify P4, rc 1 e a mensagem no stderr.
-ALARME  rolled_back/update_failed → bead P1; rollback_failed → bead P0; máquina `incomplete`/`error` → bead P1. UMA bead por rótulo nightly-update:<máquina>:<ferramenta> (a máquina inteira usa `_machine`): se já há uma não fechada, comenta nela; a bead NÃO fecha sozinha, quem a fecha é gente.
+ALARME  rolled_back/update_failed → bead P1; rollback_failed → bead P0; máquina `unreachable`/`incomplete`/`error` → bead P1. UMA bead por rótulo nightly-update:<máquina>:<ferramenta> (a máquina inteira usa `_machine`): se já há uma não fechada, comenta nela; a bead NÃO fecha sozinha, quem a fecha é gente.
   `bd list` que falha NÃO cria (duplicata é pior que esperar a noite): a bead fica em `pending_beads` do state.json e a rodada seguinte repete; pendente torta no state.json (item sem forma, prio que não é int de 0 a 4, ou `pending_beads` que não é lista) é descartada com aviso no stderr. Notify P3 (P4 se houve rollback_failed) com a linha da manhã. broken_before, kept_unknown, held e deadline vão só para a linha da manhã, sem bead.
 SEGURANÇA  o worker se recusa fora de 00:00-06:00 do relógio DA MÁQUINA (só o --force-window do operador passa). --dry-run não instala nada, não grava log, estado nem resumo (state.json torto só avisa, nunca é renomeado), não cria bead nem notify; mexe só no índice do `brew update` e no arquivo de lock.
-AS 3 MÁQUINAS (fatia 5)  mini64 roda o worker local; mini16 e MBP recebem este arquivo por ssh (`python3 -I -c`: nada fica gravado lá; a chave e a config só pela entrada padrão). O PATH vem de `path_extra` do host em session-ssh.json (GC_SSH_CONFIG). O MBP só atualiza com presença LIVRE e não pausada (mbp-presence.sh, a mesma do offload): ele dorme (`sleeps`) → `asleep`.\n  As máquinas rodam em PARALELO, cada uma com o prazo dela; uma que quebra vira `error` (bead) e não derruba as outras. Config do ssh ilegível com máquina remota pedida = rodada cega. `--only mini16,mbp` escolhe; `--report [--nights N]` mostra as noites e a sequência de noites BOAS (as 3 `ok`, o claude na mesma versão nas 3, nenhuma falha; meta 3 seguidas).\n  Plist: com.gascity.nightly-update (01:30); runbook: docs/runbooks/nightly-update.md. Mergeado ≠ vivo: o `launchctl bootstrap` é do Mayor.
+AS 3 MÁQUINAS (fatia 5)  mini64 roda o worker local; mini16 e MBP recebem este arquivo por ssh (`python3 -I -c`: nada fica gravado lá; a chave e a config só pela entrada padrão). O PATH vem de `path_extra` do host em session-ssh.json (GC_SSH_CONFIG). O MBP só atualiza com presença LIVRE e não pausada (mbp-presence.sh, a mesma do offload), mesmo que a config esqueça a flag `presence_gate`. Num host que dorme (`sleeps`) o ssh que não chega é `asleep`, salvo chave recusada, host key ou nome que não resolve (NOT_SLEEP: config quebrada, não sono) = `unreachable` com bead; o que o job não reconhece segue como sono.\n  As máquinas rodam em PARALELO, cada uma com o prazo dela; uma que quebra vira `error` (bead) e não derruba as outras. Config do ssh ilegível com máquina remota pedida = rodada cega. `--only mini16,mbp` escolhe; `--report [--nights N]` mostra as noites e a sequência de noites BOAS (as 3 `ok`, o claude na mesma versão nas 3, nenhuma falha; meta 3 seguidas) e a IDADE da última noite registrada.\n  Plist: com.gascity.nightly-update (01:30); runbook: docs/runbooks/nightly-update.md. Mergeado ≠ vivo: o `launchctl bootstrap` é do Mayor.
 Env: GC_CITY_PATH · GC_SSH_CONFIG · NU_MACHINES (as máquinas, como --only) · NU_SSH · NU_PRESENCE_SH · NU_OUT (estado) · NU_MANIFEST · NU_BD · NU_NOTIFY · NU_MIN_FREE_GB (10) · NU_LAST_START (04:30) · NU_MACHINE_TIMEOUT_S (5400) · NU_SMOKE_TIMEOUT_S (90) · NU_KEY_CMD (comando que imprime a chave do pool; sem ele, o provider gc-session-ssh) · de teste: NU_NOW ("AAAA-MM-DD HH:MM").
-CÓDIGOS  0 rodou (ferramenta que voltou atrás NÃO muda o código: o alarme é a bead e o notify) · 1 rodada cega (--report: log ilegível) · 2 uso.
+CÓDIGOS  0 rodou (ferramenta que voltou atrás NÃO muda o código: o alarme é a bead e o notify) · 1 rodada cega (--report: log ilegível ou NU_NOW torto) · 2 uso.
 """
 from __future__ import annotations
 
@@ -69,6 +69,7 @@ BD, NOTIFY = os.environ.get("NU_BD", "bd"), os.environ.get("NU_NOTIFY", "notify"
 SSH = os.environ.get("NU_SSH", "ssh")
 FLEET = {"mini64": "local", "mini16": "mini16", "mbp": "mbp"}  # rótulo → chave em session-ssh.json («local» = esta máquina, sem ssh); a «noite boa» do --report exige as TRÊS
 PATH_OK = re.compile(r"[A-Za-z0-9_./@+-]+")  # só isto entra no PATH do comando remoto
+NOT_SLEEP = re.compile(r"Permission denied|Host key verification failed|Could not resolve hostname")  # o ssh que falhou por chave, host key ou nome: config quebrada, não notebook dormindo
 FAIL_STATUS = ("rolled_back", "rollback_failed", "update_failed")  # o que vira bead e o que o resumo conta como falha
 WINDOW = (0, 6)  # hora local da máquina: [0, 6)
 SMOKE_TIMEOUT_S = int(os.environ.get("NU_SMOKE_TIMEOUT_S", "90"))  # por passo de fumaça; estouro = unknown
@@ -912,10 +913,12 @@ def ssh_worker(hostkey: str, raw: dict, payload: bytes, res: dict):
         if r.why == "oserror":
             res.update(state="error", detail=f"não consegui rodar o ssh: {one(r.err, 120)}")
         else:
-            res.update(state="asleep" if h.get("sleeps") else "unreachable", detail=f"ssh {'sem resposta' if r.rc is None else 'rc 255'}: {tail(r.err, 140)}")
+            # vazio (stderr sem texto de config quebrada: o prazo esgotado do notebook dormindo e tudo que o job não reconhece) → asleep; chave recusada, host key ou nome que não resolve → unreachable com bead, não «dormindo» para sempre
+            asleep = h.get("sleeps") and not NOT_SLEEP.search(r.err)
+            res.update(state="asleep" if asleep else "unreachable", detail=f"ssh {'sem resposta' if r.rc is None else 'rc 255'}: {tail(r.err, 140)}")
         return None
 
-    if h.get("presence_gate"):
+    if h.get("presence_gate") or hostkey == "mbp":  # a flag é do provider (gc-session-ssh): esquecida lá, o job não pode passar a atualizar o notebook do Athos em uso
         ps = os.environ.get("NU_PRESENCE_SH") or os.path.join(HERE, "mbp-presence.sh")
         # vazio/ilegível (sem o arquivo, sem a linha presence=, «uso» ou «?») → skipped_presence, o lado que protege o Athos: só «livre» positivo atualiza; falhou (ssh 255, prazo) → asleep/unreachable, nunca «livre»
         try:
@@ -1237,7 +1240,13 @@ def main() -> int:
 
 # ---------------------------------------------------------------- --report: a sequência de noites boas (critério do épico: 3 seguidas)
 def report(nights: int) -> int:
-    """Noite BOA = as 3 máquinas `ok`, o claude na MESMA versão lida nas 3, e nenhuma ferramenta com falha da atualização (FAIL_STATUS) nem `error`. A sequência são as noites boas em dias seguidos até a última registrada."""
+    """Noite BOA = as 3 máquinas `ok`, o claude na MESMA versão lida nas 3, e nenhuma ferramenta com falha da atualização (FAIL_STATUS) nem `error`. A sequência são as noites boas em dias seguidos até a última registrada; a idade dessa última vai numa linha à parte, para quem lê ver que o job parou (a sequência não a desconta)."""
+    # vazio (NU_NOW ausente) → o relógio da máquina; falhou/ilegível (NU_NOW torto) → rc 1 e o stderr diz: sem relógio não se afirma a idade da última noite, e nenhuma é inventada
+    try:
+        today = clock({"now": os.environ.get("NU_NOW", "")}).date()
+    except ValueError as e:
+        print(f"nightly-update: {one(e, 200)}", file=sys.stderr)
+        return 1
     # vazio (sem log) → «sem noites», rc 0; falhou (o arquivo não abre) → rc 1, nunca «0 noites boas»; ilegível (linha torta, noite que não é data) → a linha é pulada e o stderr diz quantas
     try:
         with open(LOG) as f:
@@ -1280,6 +1289,8 @@ def report(nights: int) -> int:
         streak, prev = streak + 1, night
     if skipped:
         print(f"nightly-update: {skipped} linha(s) do log ilegível(is): pulada(s)", file=sys.stderr)
+    if by:  # sem nenhuma noite legível não há o que datar
+        print(f"última noite registrada: {max(by)} (há {(today - max(by)).days} dia(s))")
     print(f"sequência de noites boas até a última: {streak} (meta 3)")
     return 0
 
