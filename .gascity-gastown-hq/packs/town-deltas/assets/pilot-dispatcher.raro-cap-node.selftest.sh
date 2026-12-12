@@ -184,6 +184,7 @@ import os, subprocess, sys
 dispatcher, test, work, bash = sys.argv[1:5]
 GATE = 'if [ "${_PILOT_KIMI_PASS:-0}" != "1" ]; then\n    local _raro_pool'
 CASE_V = 'case "$_v" in \'\'|*[!0-9]*|?????*) return 1 ;; esac'
+SUM = 'case "$_max" in \'\'|*[!0-9]*|?????*) ;; *)\n    if declare -F _pilot_raro_node_slots >/dev/null 2>&1; then\n      _nd=$(_pilot_raro_node_slots "$_pool") || _nrc=$?\n      if [ "$_nrc" = 0 ]; then _max=$((10#$_max + 10#$_nd)); else _max=""; fi'
 M = [
     ("no-do-dog-nao-conta", ' or (($pool == "gastown.dog") and ($o == "dog-remote" or ($o | startswith("dog-remote-"))))', ''),
     ("no-do-dog-conta-em-todo-pool", '(($pool == "gastown.dog") and ($o == "dog-remote" or ($o | startswith("dog-remote-"))))', '($o == "dog-remote" or ($o | startswith("dog-remote-")))'),
@@ -194,7 +195,7 @@ M = [
     ("sem-leitura-do-no", 'if declare -F _pilot_raro_node_slots >/dev/null 2>&1; then', 'if false; then'),
     ("motivo-sem-o-agent-toml", '[ "$_nrc" = 0 ] || _PRARO_WHY=', '[ "$_nrc" = 0 ] && _PRARO_WHY='),
     ("motivo-sem-a-composicao", '; mini $_mini + node $_nd)"', ')"'),
-    ("mini-ilegivel-so-o-no", 'case "$_max" in \'\'|*[!0-9]*|?????*) ;; *)', 'case "$_max" in ?????*) ;; *)'),
+    ("mini-ilegivel-vira-zero", SUM, SUM.replace("''|*[!0-9]*|?????*) ;;", "?????*) ;;").replace('10#$_max', '10#${_max:-0}')),
     ("comentario-do-toml-lido", "_re='s/^max_active_sessions", "_re='s/max_active_sessions"),
     ("glob-largo-wa", 'wa-worker) _pfx="wa-worker-remote" ;;', 'wa-worker) _pfx="wa-worker" ;;'),
     ("glob-largo-ps", 'ps-worker) _pfx="ps-worker-remote" ;;', 'ps-worker) _pfx="ps-worker" ;;'),
