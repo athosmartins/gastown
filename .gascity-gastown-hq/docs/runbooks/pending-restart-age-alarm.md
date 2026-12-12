@@ -1,0 +1,44 @@
+## Contents
+
+O problema · O que o vigia faz · O que ele NÃO faz · Como ligar · Ler um alarme · Como provar que funciona · Limites conhecidos
+
+# pending-restart-age-alarm — bead do WA mergeada esperando restart há mais de 2 h (ga-ultd2lp.1.1)
+
+Entrega em 3 fatias (a bead original estourou o teto E11 de tamanho de diff): **esta é a fatia .1.1 — o alarme**. "Quem segura" (daemon que segura a bead, lido do hold e do log do reconciler) vem em `ga-ultd2lp.1.2`; a medida diária "no ar em ≤ 2 h" vem em `ga-ultd2lp.1.3`. Enquanto elas não entram, o alarme cita bead e idade, não o daemon.
+
+## O problema
+Medido em 12/12: 9 beads do WhatsApp mergeadas esperavam restart de daemon (`delivery:pending-restart`) por até 42 h; passaram pela janela da madrugada sem restart. Nenhum detector media a IDADE do rótulo: `gate-recovery-watchdog`, `false-executing-watchdog`, `approved-state-reconciler` e `merged-bead-janitor` só SUPRIMEM bead que o carrega. Causa medida (dog-3, comentário em ga-ultd2lp): nenhuma automação reinicia daemon fora de `restart_policy.yaml`, então a fila volta a encher em silêncio a cada merge.
+
+## O que o vigia faz
+`scripts/pending-restart-age-alarm.py`, a cada 1207 s (um run mede ~50 s). Só detecta; nenhuma bead é alterada (nem comentário: mexeria em `updated_at`, que o `story-delivery` usa como âncora).
+
+1. `bd -C whatsapp_automation list --label delivery:pending-restart --limit 0` (sem `--limit 0` o bd trunca em 50 sem avisar).
+2. Idade = agora − quando o rótulo foi posto: o evento `Added label: delivery:pending-restart` da tabela `events`; sem ele, o comentário de hold do gate. Nenhum dos dois legível → idade **DESCONHECIDA**: a bead alarma assim mesmo e o texto diz isso. Nunca vira "idade zero".
+3. Passou de 2 h (estritamente): UM nudge ao `mayor/` + UM `notify`, agregados, **1 vez por bead por faixa** (>2 h, >6 h, >24 h, >72 h). Estado em `.gc/state/pending-restart-age-alarm.json`.
+
+## O que ele NÃO faz
+- Não reinicia daemon nenhum, não muda rótulo, não comenta bead. Quem decide o restart é o Mayor: daemon que ENVIA a cliente (referral-outreach, auto-response-v2-listener) pede restart guardado; `frota-dashboard` derruba o WhatsApp dos celulares físicos no boot.
+- Não cobre `delivery:partial` nem `delivery:close-retry-exhausted` como alarme.
+- Não mede o ar de beads que o gate nunca mergeou.
+
+## Como ligar
+O plist NÃO está carregado ao mergear (mergeado ≠ vivo). Fica em `scripts/` de propósito: o deploy só instala `com.gascity.*.plist` de `packs/town-deltas/assets/`.
+```bash
+PRA_DRY_RUN=1 python3 scripts/pending-restart-age-alarm.py     # na mão: lê tudo, não envia, não grava o estado do alarme
+cp scripts/com.gascity.pending-restart-age-alarm.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gascity.pending-restart-age-alarm.plist
+```
+O plist vem com `PRA_DRY_RUN=0`: a primeira rodada manda UM nudge+notify com todas as beads que já passaram de 2 h. Para observar antes, ponha `PRA_DRY_RUN=1` no plist. Kill-switch: `PRA_ENABLED=0`. Registrar no `daemon-presence-watchdog.sh` DEPOIS de carregar (nome em `DPW_CRITICAL` e `com.gascity.pending-restart-age-alarm|$HQ/.gc/logs/pending-restart-age-alarm.out|3600` no mapa de batimento: 3× o `StartInterval`; o `.out` ganha uma linha `start` por rodada): registrado antes de carregado, ele acusa "daemon ausente".
+
+## Ler um alarme
+Cada linha do nudge: `- <bead> — <idade> [faixa >N h]`. As mesmas linhas saem como `ALERT` no `.out`, que é o registro durável (o nudge é efêmero). Para conferir uma bead: `bd -C /Users/athos/gt/whatsapp_automation show <id>`.
+
+**Detector cego:** `bd list` falhou/ilegível → rc 1, nada é lido como "nenhuma presa", o estado do alarme fica intacto. Na 3ª rodada seguida cega o Mayor recebe UM aviso "DETECTOR CEGO"; uma leitura boa zera o contador.
+
+## Como provar que funciona
+`python3 scripts/pending-restart-age-alarm.selftest.py` (funções puras em tabela, `run_cycle` num mundo falso cujo `bd`/`gc`/`notify` falham de todo jeito, e o processo real para kill-switch e instância única). Reprova com os mutantes do alarme (limite de 2 h inclusivo, idade desconhecida lida como zero, store ilegível lido como vazio, estado esquecido na leitura cega, repetição de alarme, canal falho marcado como enviado, id sem validação entrando em SQL, kill-switch ignorado, dry-run que envia ou grava): 20 de 22 reprovam; os 2 que sobrevivem são equivalentes (o `<=` na guarda de `band_of`, já estrito pela soma logo abaixo; `_sql` devolvendo `[]` em vez de `None`, que só muda a linha de WARN). Rode um mutante com `PRA_UNDER_TEST=<copia do script>`, sob `heavy-guard.sh --max-file-mb 512`.
+
+## Limites conhecidos
+- O horário do alarme é o do rótulo, não o do merge: ~7 min depois (o gate demora entre o merge e o hold).
+- A bead `wa-emqyxx` tem o rótulo há ~9 dias sem comentário de hold: o alarme diz "sem comentário de hold do gate"; achar o dono é trabalho humano.
+- `delivery:partial` e `delivery:pending-vm` não geram alarme próprio.

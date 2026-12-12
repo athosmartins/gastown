@@ -60,6 +60,7 @@ com.gascity.engine-refusal-strip-watchdog	1	guarda do motor
 com.gascity.eval-window-concurrency-guard	1	guarda do motor
 com.gascity.false-executing-watchdog	1	guarda do motor
 com.gascity.flow-ledger-collector	1	coletor do motor
+com.gascity.pending-restart-age-alarm	1	guarda do motor (le o store do WA pelo bd: precisa do Dolt da camada 0)
 com.gascity.gate	1	gate (inclui gatefix-)
 com.gascity.idle-crew-suspender	1	crews
 com.gascity.inflight-reclaim-guard	1	guarda do motor
