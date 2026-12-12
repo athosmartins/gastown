@@ -45,6 +45,7 @@ cmd = a[0] if a else ""
 sl = (env("FAKE_BD_SLEEP") or ":").split(":")   # ga-phpp1n9: FAKE_BD_SLEEP=create:40 dorme 40 s DEPOIS de registrar a chamada `create` (o corte do wrapper pega a submissão aí)
 if sl[0] == cmd and sl[1]:
     import time; time.sleep(float(sl[1]))
+if cmd == "list" and env("FAKE_BD_FAIL_LABEL") and env("FAKE_BD_FAIL_LABEL") in [a[i + 1] for i, x in enumerate(a) if x in ("--label", "-l") and i + 1 < len(a)]: sys.stderr.write("fake: bd falhou (so a leitura com o rotulo)\n"); sys.exit(1)   # ga-phpp1n9: derruba só a conferência dos marcadores
 if env("FAKE_BD_FAIL") == cmd or (env("FAKE_BD_FAIL") == "list-wa" and cmd == "list" and db_path.endswith("/db-wa.json")): sys.stderr.write("fake: bd falhou\n"); sys.exit(1)
 if cmd == "list":
     if env("FAKE_BD_BADJSON") == "list": print("isto nao e json"); sys.exit(0)
@@ -1329,6 +1330,21 @@ os.killpg(p.pid, signal.SIGKILL); p.wait()
 sys.exit(0 if seen else 3)
 PYEOF
 }
+kill_at_lease_push() {  # como kill_mid_script, mas o kill pega a execução no `git ls-remote` do lease_push: worktree e branch já criados, os blocos do gate-done.md ainda NÃO começaram (a lease não tem blocks_t)
+  python3 -I - "$CITY" "$BIN" "$T" "$ALIAS" "$SESS" <<'PYEOF'
+import os, re, signal, subprocess, sys, time
+city, binp, t, alias, sess = sys.argv[1:]
+env = {"HOME": t + "/home", "USER": "t", "LOGNAME": "t", "LANG": "en_US.UTF-8", "PATH": binp + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "BEADS_ACTOR": alias, "GC_ALIAS": alias,
+       "GC_SESSION_NAME": sess, "GC_TEMPLATE": "dog-remote", "FAKE_GIT_SLEEP_CMD": "ls-remote", "FAKE_GIT_SLEEP_SUB": "origin", "FAKE_GIT_SLEEP_S": "60"}
+p = subprocess.Popen([city + "/scripts/gate-done-remote.py"], cwd=city, env=env, stdout=open(t + "/out", "w"), stderr=open(t + "/err", "w"), start_new_session=True)
+end = time.time() + 90; seen = False
+while time.time() < end and p.poll() is None:
+    if any(" ls-remote " in " " + ln for ln in open(t + "/git.args")): seen = True; break
+    time.sleep(0.1)
+os.killpg(p.pid, signal.SIGKILL); p.wait()
+sys.exit(0 if seen else 3)
+PYEOF
+}
 fresh() { reset_db; git --git-dir="$ORIGIN" update-ref -d "refs/heads/$BR"; git -C "$OUTER" worktree remove --force "$WORKD/wt-ga-t1" 2>/dev/null; git -C "$OUTER" branch -q -D "$BR" 2>/dev/null; rm -f "$WORKD/ga-t1.lease"; git -C "$OUTER" for-each-ref --format='%(refname)' refs/gt-remote | while read -r r; do git -C "$OUTER" update-ref -d "$r"; done; : > "$T/git.args"; }
 fresh
 # 14a. prazo curto: recusa 2 ANTES de qualquer fetch ou escrita (a 1ª parada, em deliver)
@@ -1380,6 +1396,78 @@ case_lease_stale; ok $? "lease: velha e de OUTRO caminho, sem resto no disco →
 case_lease_gone() { fresh; printf '{"v": 1, "pid": 1, "t": 1, "sess": "x", "repo": "%s", "wt": "%s", "branch": "%s", "sha": "%s", "refs": ["refs/gt-remote/x"]}' "$OUTER" "$WORKD/wt-ga-t1" "$BR" "$SHA" > "$WORKD/ga-t1.lease"; run_exe
   [ "$RC" = 0 ] && has "$T/err" "recolhi o resto de uma execução anterior" && has "$T/out" "Marker created: ga-mk1" && [ ! -e "$WORKD/ga-t1.lease" ] && clean_after; }
 case_lease_gone; ok $? "lease: de ESTE worktree mas o kill veio antes de criar qualquer coisa → o recolhimento acha só a lease, e a submissão segue; a lease nova também some no fim"
+# 14n. gate-fix 1 (ga-15nducc): o kill veio DEPOIS de os blocos do gate-done.md começarem → o marcador PODE existir, e o gate-done.md cria o marcador sem olhar se já há um. A lease diz que os blocos começaram (blocks_t) e a tentativa
+# seguinte confere os marcadores da bead ANTES de recolher e retentar. Três respostas: tem → recusa 4 (NÃO repito); nenhum → recolhe e segue; não consegui saber → recusa 1; em nenhuma das recusas se apaga ou escreve algo.
+put_marker() {  # put_marker ID [created_at]: o marcador que a execução morta teria criado (o `create` falso dorme ANTES de gravar, então o kill nunca o deixa; aqui ele é posto como se o kill tivesse vindo depois)
+  python3 -I - "$DB" "$1" "${2:-}" <<'PYEOF'
+import json, sys, time
+db, mid, at = sys.argv[1:]
+d = json.load(open(db)); at = at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+d["beads"][mid] = {"id": mid, "title": "marcador", "status": "open", "labels": ["type:quality-gate-marker", "source-bead:ga-t1"], "description": "", "metadata": {}, "issue_type": "chore", "created_at": at}
+json.dump(d, open(db, "w"))
+PYEOF
+}
+untouched_after_refusal() {  # a recusa não apagou nem escreveu nada: o worktree, o branch local e a lease seguem, e o banco não ganhou escrita
+  [ "$(mut_count)" = 0 ] && [ -d "$WORKD/wt-ga-t1" ] && [ -s "$WORKD/ga-t1.lease" ] && git -C "$OUTER" show-ref -q --verify "refs/heads/$BR"
+}
+case_lease_before_blocks() { fresh; kill_at_lease_push || return 1; [ -d "$WORKD/wt-ga-t1" ] && [ -s "$WORKD/ga-t1.lease" ] && ! grep -q blocks_t "$WORKD/ga-t1.lease" || return 1
+  : > "$T/bd.log"; run_exe; [ "$RC" = 0 ] && has "$T/err" "recolhi o resto de uma execução anterior" && ! has "$T/err" "conferi que nenhum marcador" && has "$T/out" "Marker created: ga-mk1" && clean_after && [ ! -e "$WORKD/ga-t1.lease" ]; }
+case_lease_before_blocks; ok $? "lease: o kill veio ANTES de os blocos começarem (no ls-remote do lease_push, worktree e branch já criados) → a lease, sem blocks_t, basta: a tentativa seguinte recolhe e submete, sem conferir marcador que nunca poderia existir"
+case_lease_blocks_t() { fresh; kill_mid_script || return 1; python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d["blocks_t"], int) and d["blocks_t"] >= d["t"], d' "$WORKD/ga-t1.lease"; }
+case_lease_blocks_t; ok $? "lease: o kill no meio dos blocos do gate-done.md deixa a lease com blocks_t (o segundo em que eles começaram, gravado antes de rodarem)"
+case_lease_marker_landed() { fresh; kill_mid_script || return 1; put_marker ga-mk0; : > "$T/bd.log"; run_exe
+  [ "$RC" = 4 ] && has "$T/err" "NÃO repito" && has "$T/err" "ga-mk0" && has "$T/err" "bd list --all -l type:quality-gate-marker -l source-bead:ga-t1" && untouched_after_refusal && [ "$(dbq '.beads | has("ga-mk1")')" = false ]; }
+case_lease_marker_landed; ok $? "lease: o kill veio depois de o marcador nascer → a tentativa seguinte recusa 4 («NÃO repito», cita o marcador e o comando que o lista), sem marcador em dobro, e worktree, branch e lease ficam como estão"
+case_lease_old_marker() { fresh; kill_mid_script || return 1; put_marker ga-mk0 2026-10-19T20:00:00Z; : > "$T/bd.log"; run_exe
+  [ "$RC" = 0 ] && has "$T/err" "recolhi o resto de uma execução anterior" && has "$T/err" "conferi que nenhum marcador de ga-t1 nasceu desde então" && has "$T/out" "Marker created: ga-mk1" && clean_after && [ ! -e "$WORKD/ga-t1.lease" ]; }
+case_lease_old_marker; ok $? "lease: um marcador de uma entrega ANTERIOR da mesma bead (criado antes de os blocos começarem) não segura a tentativa seguinte: confere, diz que conferiu, recolhe e submete"
+case_lease_marker_unreadable() { fresh; kill_mid_script || return 1; put_marker ga-mk0 ontem-de-tarde; : > "$T/bd.log"; run_exe
+  [ "$RC" = 1 ] && has "$T/err" "created_at que não sei ler" && has "$T/err" "não sei se ela criou o seu" && untouched_after_refusal; }
+case_lease_marker_unreadable; ok $? "lease: marcador cujo created_at não leio → não sei se é o da execução morta: recusa 1, nada apagado nem escrito (nunca vira «é antigo»)"
+case_lease_markers_fail() { fresh; kill_mid_script || return 1; : > "$T/bd.log"; run_exe FAKE_BD_FAIL_LABEL=type:quality-gate-marker
+  [ "$RC" = 1 ] && has "$T/err" "não consegui ler os marcadores de ga-t1" && has "$T/err" "Repita: a conferência se refaz" && untouched_after_refusal; }
+case_lease_markers_fail; ok $? "lease: a leitura dos marcadores falha (bd rc 1) → recusa 1 dizendo que a conferência se refaz; nada apagado, nada escrito (nunca vira «nenhum marcador»)"
+case_lease_read_error() { fresh; kill_mid_script || return 1; rm -f "$WORKD/ga-t1.lease"; mkdir "$WORKD/ga-t1.lease"; : > "$T/bd.log"; run_exe; local r=$RC k=0
+  [ "$r" = 1 ] && has "$T/err" "não consegui ler a lease ga-t1.lease" && [ "$(mut_count)" = 0 ] && [ -d "$WORKD/wt-ga-t1" ] && git -C "$OUTER" show-ref -q --verify "refs/heads/$BR" && [ -d "$WORKD/ga-t1.lease" ] && k=1
+  rmdir "$WORKD/ga-t1.lease" 2>/dev/null; [ "$k" = 1 ]; }
+case_lease_read_error; ok $? "lease: a LEITURA da lease falha (aqui, um diretório no lugar dela → EISDIR) → recusa 1 dizendo que não leu; nada apagado (não vira «lease ilegível, apague»)"
+case_lease_gone_msg() { fresh; printf '{"v": 1, "pid": 1, "t": 1, "sess": "x", "repo": "%s", "wt": "%s", "branch": "%s", "sha": "%s", "refs": ["refs/gt-remote/x"]}' "$OUTER" "$WORKD/wt-ga-t1" "$BR" "$SHA" > "$WORKD/ga-t1.lease"; run_exe
+  [ "$RC" = 0 ] && has "$T/err" "recolhi o resto de uma execução anterior desta bead que o wrapper cortou (só a lease;" && ! has "$T/err" "refs temporárias"; }
+case_lease_gone_msg; ok $? "lease: o kill veio antes de criar qualquer coisa → o aviso diz «só a lease» e NÃO afirma ter recolhido refs temporárias que não existiam"
+# 14o. gate-fix 1, achados menores: a faxina do fim do node_forget não tem orçamento (Stop 2 dentro do finally trocaria a mensagem e o rc); o rc não depende de o stderr aceitar a linha tempos:
+case_node_forget_unbudgeted() { fresh; git --git-dir="$MIRROR" update-ref "refs/gt-node/$NSESS/heads/worker/$NSESS-x" "$MAINSHA" || return 1
+  REMOTE_SHIM_TIMEOUT_S=1 python3 -I - "$CITY/scripts/gate-done-remote.py" "$MIRROR" "$NSESS" <<'PYEOF'
+import importlib.util, sys
+s = importlib.util.spec_from_file_location("gdr", sys.argv[1]); m = importlib.util.module_from_spec(s); sys.modules["gdr"] = m; s.loader.exec_module(m)
+mirror, sess = sys.argv[2:]
+try:
+    m.node_forget(mirror, sess, strict=True); raise SystemExit("strict (antes de buscar) com o prazo esgotado deveria recusar 2")
+except m.Stop as e:
+    assert e.rc == 2, e.rc
+m.node_forget(mirror, sess)   # a faxina do fim: com o prazo esgotado ela roda mesmo assim, sem levantar Stop
+PYEOF
+  [ "$?" = 0 ] && [ -z "$(git --git-dir="$MIRROR" for-each-ref "refs/gt-node/$NSESS/")" ]; }
+case_node_forget_unbudgeted; ok $? "prazo: com o prazo esgotado, o node_forget do FIM do desfecho ainda recolhe o espaço privado (sem Stop 2 dentro do finally); o de antes da busca (strict) continua recusando 2"
+case_report_times_pipe() { fresh; ( cd "$CITY" && env -i HOME="$T/home" USER=t LOGNAME=t LANG=en_US.UTF-8 PATH="$BIN:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" BEADS_ACTOR="$ALIAS" GC_ALIAS="$ALIAS" GC_SESSION_NAME="$SESS" GC_TEMPLATE=dog-remote GATE_DONE_REMOTE_DRY_RUN=1 \
+    python3 -I - "$CITY/scripts/gate-done-remote.py" <<'PYEOF' ) > "$T/pipe.out" 2>/dev/null
+import runpy, sys
+real = sys.stderr
+class Dead:  # o stderr cujo leitor foi embora NA HORA da linha tempos: só ela levanta (os AVISOs que o estado da bateria faz sair antes dela seguem para o stderr de verdade)
+    def write(self, s):
+        if "tempos" in s: raise BrokenPipeError(32, "Broken pipe")
+        return real.write(s)
+    def flush(self): return real.flush()
+sys.stderr = Dead(); exe = sys.argv[1]; sys.argv = [exe]
+try:
+    runpy.run_path(exe, run_name="__main__"); code = "sem-saida"
+except SystemExit as e:
+    code = e.code
+except BaseException as e:
+    code = "excecao:" + type(e).__name__
+sys.stdout.write("CODE=%s\n" % code)
+PYEOF
+  if [ "$(tail -n 1 "$T/pipe.out")" = "CODE=0" ]; then return 0; fi; cp "$T/pipe.out" "$T/err"; return 1; }   # reprovou: a saída do driver vai para o stderr que o `ok` imprime
+case_report_times_pipe; ok $? "saída: o stderr que não aceita escrita (cano quebrado) na linha tempos: não troca o rc do desfecho (ensaio sai 0, não 1/120)"
 # 14m. depois que os blocos do gate-done.md começaram, o marcador PODE existir: nenhum comando (soltar a bead) pode virar «recusa 2, nada foi escrito» por falta de prazo; antes deles, vira
 case_run_after_script() { REMOTE_SHIM_TIMEOUT_S=1 python3 -I - "$CITY/scripts/gate-done-remote.py" <<'PYEOF'
 import importlib.util, sys
@@ -1415,7 +1503,7 @@ mutant prazo-sem-parada-antes-do-worktree 'need_time("o worktree, o push, os blo
 mutant prazo-comando-sem-o-que-sobra 'timeout = min(timeout, left)' 'timeout = timeout' case_run_cap
 mutant prazo-blocos-sem-teto 'out, _ = p.communicate(timeout=max(1, left_s()))' 'out, _ = p.communicate()' case_script_timeout
 mutant prazo-ilegivel-vira-outro-valor 'say(f"AVISO: {BUDGET_ENV}={raw[:20]!r} ilegível (esperava um inteiro de 1 a 3600): valho o padrão de {WRAPPER_BUDGET_S}s")' 'pass' case_budget_bad
-mutant lease-nao-gravada 'write_lease(lease_path, {"v": LEASE_TAG,' '(lambda *a: None)(lease_path, {"v": LEASE_TAG,' case_lease_retry
+mutant lease-nao-gravada 'write_lease(lease_path, lease_doc)' '(lambda *a: None)(lease_path, lease_doc)' case_lease_before_blocks
 mutant lease-apaga-branch-com-commit-alheio 'if tip and tip != lease["sha"]:' 'if False:' case_lease_tip_moved
 mutant lease-apaga-guards-de-outra-bead 'work.glob(f"guards-{bid}-*")' 'work.glob("guards-*")' case_lease_scope
 mutant lease-ilegivel-vale 'return d if ok else False' 'return d' case_lease_garbage
@@ -1423,6 +1511,21 @@ mutant lease-de-outro-caminho-vale 'if isinstance(lease, dict) and (lease["repo"
 mutant lease-velha-fica 'say(f"AVISO: apaguei a lease velha {lease_path.name} (não descrevia nenhum resto no disco)")' 'say("x"); return 1' case_lease_stale
 mutant prazo-recusa-depois-do-script 'if SCRIPT_RAN[0]:  # os blocos do gate-done.md já começaram' 'if False:  # os blocos do gate-done.md já começaram' case_run_after_script
 mutant lease-recolhimento-sem-aviso 'say(f"AVISO: recolhi o resto de uma execução anterior desta bead' '(f"AVISO: recolhi o resto de uma execução anterior desta bead' case_lease_gone
+mutant lease-sem-blocks_t 'write_lease(lease_path, {**lease_doc, "blocks_t": int(time.time())})' 'pass' case_lease_blocks_t
+mutant lease-retenta-sem-conferir-o-marcador 'newer = markers_since(city, bid, lease["blocks_t"])' 'newer = []' case_lease_marker_landed
+mutant lease-marcador-antigo-segura-a-retentativa 'if iso_epoch(x["created_at"]) >= since - MARKER_SKEW_S' 'if True' case_lease_old_marker
+mutant lease-created_at-ilegivel-vira-antigo 'raise Stop(f"marcadores de {bid}: created_at que não sei ler ({e})")' 'return []' case_lease_marker_unreadable
+mutant lease-marcadores-que-nao-leio-viram-nenhum '    except Stop as e:
+        raise Stop(f"{e}: a execução anterior desta bead' '    except Stop as e:
+        return []
+        raise Stop(f"{e}: a execução anterior desta bead' case_lease_markers_fail
+mutant lease-leitura-que-falha-vira-ilegivel '    except OSError as e:
+        raise Stop(f"não consegui ler a lease' '    except OSError as e:
+        return False
+        raise Stop(f"não consegui ler a lease' case_lease_read_error
+mutant lease-diz-refs-que-nao-havia 'if had_refs:' 'if True:' case_lease_gone_msg
+mutant node-forget-do-fim-com-orcamento '"--format=%(refname)", ns], timeout=30, budgeted=strict)' '"--format=%(refname)", ns], timeout=30)' case_node_forget_unbudgeted
+mutant report-times-sem-try '    except OSError:  # stderr fechado (cano quebrado)' '    except KeyError:  # stderr fechado (cano quebrado)' case_report_times_pipe
 fresh
 
 # ── 12. ga-2hd02v.3.12: o prompt de cada worker remoto descreve a volta do gate COMO o executável a implementa ──

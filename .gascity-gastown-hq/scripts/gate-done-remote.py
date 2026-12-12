@@ -54,6 +54,8 @@ O QUE NÃO FAZ
   Se uma execução morrer no meio (kill do wrapper: SIGKILL pula o `finally`), sobra o worktree/branch/refs. Antes de criar qualquer coisa a execução grava uma LEASE (`<cidade>/.gc/gate-done-remote/<bead>.lease`: repo, worktree, branch, sha e as refs
   que vai criar) e a apaga ao recolher. A próxima tentativa, com a trava da bead na mão (nenhuma execução viva), recolhe o que a lease descreve — worktree, branch local (só se a ponta ainda é o sha em que foi criado), refs e a pasta
   dos guards DESTA bead — e segue, dizendo o que recolheu. Resto SEM lease que o descreva (ou com a ponta do branch mexida) continua recusado, com «recolha à mão antes»: nunca apaga o que não criou.
+  A lease também guarda `blocks_t`, o segundo em que os blocos do gate-done.md COMEÇARAM (gravado antes de eles rodarem): daí em diante o kill pode ter deixado o marcador, e o `bd create` dele não é idempotente. Lease com `blocks_t` → a tentativa
+  seguinte lê os marcadores da bead (markers_since) ANTES de recolher qualquer coisa: algum nasceu desde então → recusa 4 («NÃO repito»), nada apagado; nenhum → recolhe, diz que conferiu e segue; não consegui ler → recusa 1, nada apagado.
 
 O PRAZO (ga-phpp1n9)
   O wrapper corta a execução inteira em `timeout_s` (SIGKILL, rc 124, sem a nossa mensagem) e passa o valor em REMOTE_SHIM_TIMEOUT_S (só ao gate-done). `left_s()` = esse prazo, menos o que já passou, menos END_MARGIN_S; TODO comando (run) usa o menor entre o teto
@@ -64,12 +66,13 @@ O PRAZO (ga-phpp1n9)
 CÓDIGOS DE SAÍDA (o wrapper devolve o do executável; 77 e 124-127 são DELE, e o stderr diz de quem é cada um)
   0 submetido (marcador criado; a linha `bead solta:` ou `AVISO:` diz se a bead foi solta) · 1 recusado ou falhou ANTES do marcador (a bead não mudou; um branch
   fix/… pode ter chegado ao origin) · 2 ambiente ou gate-done.md fora do esperado, os guards do WA não puderam ser verificados, ou NÃO SOBROU PRAZO do wrapper para o que falta (nada foi escrito) · 4 o script terminou 0 sem UM marcador
-  identificável, ou os blocos do gate-done.md estouraram o prazo (NÃO repita às cegas: `bd list -l type:quality-gate-marker -l source-bead:<bead>`).
+  identificável, ou os blocos do gate-done.md estouraram o prazo, ou o resto de uma execução cortada DEPOIS de os blocos começarem já tem marcador (NÃO repita às cegas: `bd list -l type:quality-gate-marker -l source-bead:<bead>`).
 
 MODO DE ENSAIO: `GATE_DONE_REMOTE_DRY_RUN=1` resolve tudo (alias, bead, sha, branch, blocos) e imprime o plano; não cria worktree, não empurra, não escreve.
 """
 from __future__ import annotations
 
+import datetime
 import fcntl
 import json
 import os
@@ -128,6 +131,7 @@ WRAPPER_BUDGET_S = 300  # o prazo QUANDO o wrapper não diz o dele (wrapper anti
 END_MARGIN_S = 15  # o que fica de sobra no fim do prazo: o `finally` recolhe o worktree, o branch e as refs, e a saída diz o desfecho ANTES de o wrapper cortar
 GUARDS_MIN_S = 30  # menos que isto os guards (17 a 65 s medidos) não têm como terminar: recusa antes de começar
 POST_WORKTREE_MIN_S = 150  # o que o RESTO da submissão pede depois dos guards: worktree, lease_push (ls-remote + fetch + push), os blocos do gate-done.md (~15 chamadas bd/gc/git), soltar a bead e recolher. ESTIMATIVA, não medida por fase (a execução inteira de um dog leva 91 s, a do WA 128-298 s com os guards dentro): o `tempos:` que a saída agora imprime dá a medida para trocar este número
+MARKER_SKEW_S = 2  # folga (para o lado de RECUSAR) ao comparar o created_at do marcador com o relógio em que os blocos do gate-done.md começaram: o created_at tem resolução de segundo, o `blocks_t` da lease é o segundo TRUNCADO
 RUN_MIN_S = 3  # menos que isto sobrando, um comando nem começa: Stop 2 em vez de um rc 255 sem explicação
 T0 = time.monotonic()  # o começo desta execução (o import é o começo do processo): dele sai quanto do prazo do wrapper já foi gasto
 PHASES: list = []  # (nome, segundos desde T0) de cada marco: a saída termina com a linha `tempos:`, a medida que faltava para calibrar POST_WORKTREE_MIN_S
@@ -260,15 +264,42 @@ def check_ref(raw: str, sess: str, bid: str) -> str:
     return name
 
 
+def marker_rows(city: str, bid: str):
+    """Os marcadores de `bid` na loja da cidade, de QUALQUER status (--all: o gate fecha os marcadores, e um fechado ainda é uma entrega), sem teto de linhas. Falhou/ilegível → Stop do bd_json; quem chama valida a forma."""
+    return bd_json(city, ["list", "--all", "--label", "type:quality-gate-marker", "--label", f"source-bead:{bid}", "--json", "--limit", "0"], f"os marcadores de {bid}")
+
+
 def last_delivery(city: str, bid: str) -> dict:
     """O marcador MAIS NOVO da bead (a última entrega ao gate), de qualquer status: os fechados contam. Lista vazia → Stop (nunca foi entregue: não há volta do gate);
     marcador sem created_at → Stop (não sei qual é o mais novo); leitura que falha/ilegível → Stop do bd_json. Nunca 'não achei' = 'pode'."""
-    rows = bd_json(city, ["list", "--all", "--label", "type:quality-gate-marker", "--label", f"source-bead:{bid}", "--json", "--limit", "0"], f"os marcadores de {bid}")
+    rows = marker_rows(city, bid)
     if not isinstance(rows, list) or not all(isinstance(x, dict) and isinstance(x.get("created_at"), str) and x["created_at"] for x in rows):
         raise Stop(f"marcadores de {bid}: resposta do bd com forma inesperada (sem created_at?)")
     if not rows:
         raise Stop(f"{bid} nunca foi entregue ao gate (nenhum marcador source-bead:{bid}): não há volta do gate para submeter")
     return max(rows, key=lambda x: (x["created_at"], str(x.get("id", ""))))
+
+
+def iso_epoch(raw: str) -> float:
+    """O `created_at` do bd (ISO 8601 com fuso: `…Z` ou `…-03:00`, com ou sem fração) em segundos desde a época. Sem fuso ou fora da forma → ValueError: hora que não sei ler nunca vira "antiga"."""
+    t = re.sub(r"(\.[0-9]+)(?=Z|[+-][0-9]{2}:?[0-9]{2}$)", "", raw.strip().replace(" ", "T", 1))
+    return datetime.datetime.strptime(t, "%Y-%m-%dT%H:%M:%S%z").timestamp()
+
+
+def markers_since(city: str, bid: str, since: int) -> list:
+    """Os ids dos marcadores de `bid` (de qualquer status) criados a partir de `since` (época) menos MARKER_SKEW_S: o que uma execução cortada DEPOIS de começar os blocos do gate-done.md pode ter deixado.
+    Três estados: nenhum → []; algum → os ids; não consegui saber (o bd falhou, resposta fora da forma, marcador sem `created_at` que eu leia) → Stop 1, nunca []: sem a leitura, "não vi" não é "não existe"."""
+    try:
+        rows = marker_rows(city, bid)
+        if not isinstance(rows, list) or not all(isinstance(x, dict) and isinstance(x.get("created_at"), str) and isinstance(x.get("id"), str) for x in rows):
+            raise Stop(f"marcadores de {bid}: resposta do bd com forma inesperada (sem id/created_at?)")
+        try:
+            return sorted(x["id"] for x in rows if iso_epoch(x["created_at"]) >= since - MARKER_SKEW_S)
+        except ValueError as e:
+            raise Stop(f"marcadores de {bid}: created_at que não sei ler ({e})")
+    except Stop as e:
+        raise Stop(f"{e}: a execução anterior desta bead foi cortada depois de começar os blocos do gate-done.md e, sem ler os marcadores, não sei se ela criou o seu. Não recolho nada nem submeto; nada foi apagado nem escrito. "
+                   f"Repita: a conferência se refaz", e.rc)
 
 
 def delivered_by(marker: dict, alias: str) -> bool:
@@ -377,7 +408,7 @@ def node_forget(mirror: str, sess: str, strict: bool = False) -> None:
         return
     ns = f"{NODE_NS}/{sess}/"
     # vazio (nenhuma ref no espaço) → nada a apagar; falhou/ilegível (git que não listou) → strict: Stop; senão aviso
-    ls = run(["git", f"--git-dir={mirror}", "for-each-ref", "--format=%(refname)", ns])
+    ls = run(["git", f"--git-dir={mirror}", "for-each-ref", "--format=%(refname)", ns], timeout=30, budgeted=strict)  # a faxina do fim (strict=False) roda no `finally`: sem orçamento, para o prazo gasto não virar Stop 2 que troca a mensagem e o rc do desfecho (a margem é para isso)
     if ls.returncode != 0:
         if strict:
             raise Stop(f"não consegui listar o espaço privado {ns} do espelho (git rc={ls.returncode}: {ls.stderr.strip()[:120]}): nada foi submetido")
@@ -386,7 +417,7 @@ def node_forget(mirror: str, sess: str, strict: bool = False) -> None:
     for ref in ls.stdout.split():
         if not ref.startswith(ns):  # o git só devolve o que casa com o prefixo; conferir é o cinto: nunca apago fora do espaço
             continue
-        d = run(["git", f"--git-dir={mirror}", "update-ref", "-d", ref])
+        d = run(["git", f"--git-dir={mirror}", "update-ref", "-d", ref], timeout=30, budgeted=strict)
         if d.returncode != 0:
             if strict:
                 raise Stop(f"não consegui apagar {ref} do espelho (git rc={d.returncode}: {d.stderr.strip()[:120]}): nada foi submetido")
@@ -668,19 +699,23 @@ LEASE_TAG = 1  # a forma da lease que este executável grava e que reap_dead_run
 
 
 def read_lease(path: Path):
-    """A lease de uma execução (o que ela PROMETEU criar), no mesmo diretório da trava. Três estados: ausente → None; legível e na forma esperada → dict; existe mas ilegível / forma outra → False
-    ("não sei o que descreve": nunca vira "ausente", senão um resto de outra mão seria recolhido por uma lease que não é dele)."""
+    """A lease de uma execução (o que ela PROMETEU criar), no mesmo diretório da trava. Quatro estados: ausente → None; legível e na forma esperada → dict; lida mas com conteúdo ilegível / forma outra → False
+    ("não sei o que descreve": nunca vira "ausente", senão um resto de outra mão seria recolhido por uma lease que não é dele); a LEITURA que falha (disco, permissão) → Stop: não li, então não sei nem se o conteúdo é ruim, e quem a apagasse
+    perderia a descrição do que uma execução morta deixou (refs, pasta dos guards) e se os blocos do gate-done.md chegaram a começar."""
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
-    except (OSError, UnicodeError):
+    except OSError as e:
+        raise Stop(f"não consegui ler a lease {path.name} ({type(e).__name__}: {e.strerror}): não sei o que ela descreve, então não apago nada. Nada foi escrito")
+    except UnicodeError:
         return False
     try:
         d = json.loads(raw)
     except ValueError:
         return False
     ok = (isinstance(d, dict) and d.get("v") == LEASE_TAG and all(isinstance(d.get(k), str) and d[k] for k in ("repo", "wt", "branch", "sha"))
+          and ("blocks_t" not in d or (isinstance(d["blocks_t"], int) and not isinstance(d["blocks_t"], bool)))  # blocks_t: o segundo em que os blocos do gate-done.md começaram (ausente = não chegaram a começar)
           and isinstance(d.get("refs"), list) and all(isinstance(x, str) and x.startswith("refs/gt-remote/") for x in d["refs"]))
     return d if ok else False
 
@@ -696,7 +731,7 @@ def write_lease(path: Path, d: dict) -> None:
             tmp.unlink()
         except OSError:
             pass
-        raise Stop(f"não consegui gravar a lease {path.name} ({type(e).__name__}: {e.strerror}): não começo uma submissão que um corte do wrapper deixaria sem dono. Nada foi escrito")
+        raise Stop(f"não consegui gravar a lease {path.name} ({type(e).__name__}: {e.strerror}): não começo uma submissão que um corte do wrapper deixaria sem dono. Nenhum marcador foi criado")
 
 
 def reap_dead_run(repo: str, work: Path, bid: str, lease_path: Path, lease: dict) -> list:
@@ -722,11 +757,15 @@ def reap_dead_run(repo: str, work: Path, bid: str, lease_path: Path, lease: dict
         if b.returncode != 0:
             raise Stop(f"não consegui apagar o branch local {lease['branch']} da execução anterior (git rc={b.returncode}: {b.stderr.strip()[:120]}): recolha à mão antes (git branch -D)")
         done.append("branch local")
+    # vazio (nenhuma das refs existe) → nada a dizer; lista que falhou → também não digo (não sei que havia), mas o apagamento abaixo roda igual e quem falha ali é Stop
+    ex = run(["git", "-C", repo, "for-each-ref", "--format=%(refname)"] + lease["refs"], timeout=30)
+    had_refs = ex.returncode == 0 and bool(ex.stdout.strip())
     for rf in lease["refs"]:  # `update-ref -d` de ref ausente sai 0: o kill pode ter vindo antes de a ref nascer
         d = run(["git", "-C", repo, "update-ref", "-d", rf], timeout=30)
         if d.returncode != 0:
             raise Stop(f"não consegui apagar a ref {rf} da execução anterior (git rc={d.returncode}: {d.stderr.strip()[:120]})")
-    done.append("refs temporárias")
+    if had_refs:
+        done.append("refs temporárias")
     for p in sorted(work.glob(f"guards-{bid}-*")):  # o id da bead no nome: a trava desta bead garante que ninguém a usa; as de outras beads (execuções vivas) não casam
         shutil.rmtree(p, ignore_errors=True)
         if os.path.exists(p):
@@ -764,9 +803,20 @@ def submit(city: str, ctx: Ctx, alias: str, sess: str, bid: str, sha: str, src: 
             raise Stop(f"não consegui listar os branches locais (git rc={refs.returncode}: {refs.stderr.strip()[:100]})")
         leftover = os.path.exists(wt) or bool(refs.stdout.strip())
         lease = read_lease(lease_path)  # a trava é nossa: nenhuma execução desta bead está viva, então a lease que sobrou é de uma morta (o kernel solta o flock quando o processo morre)
+        blocks_note = ""
+        if isinstance(lease, dict) and "blocks_t" in lease:
+            # A execução morta chegou a começar os blocos do gate-done.md (o `bd create` do marcador não é idempotente: o gate-done.md não olha se já há marcador). Recolher o resto e rodar os blocos de novo é RETENTAR uma ação que pode ter
+            # valido; só segue se a loja diz que nenhum marcador desta bead nasceu desde então. Antes de apagar qualquer coisa, para o estado ficar como está se a resposta for "tem" ou "não sei".
+            # tem marcador → Stop 4 (não repita); nenhum → recolhe e segue; não consegui ler → Stop 1 (markers_since): "não vi" nunca vira "não existe"
+            newer = markers_since(city, bid, lease["blocks_t"])
+            if newer:
+                raise Stop(f"a execução anterior desta bead foi cortada DEPOIS de começar os blocos do gate-done.md (às {utc(lease['blocks_t'])}, lease {lease_path.name}) e já existe marcador de {bid} criado desde então ({', '.join(newer)}): "
+                           f"NÃO repito, seria um marcador em dobro. Confira `bd list --all -l type:quality-gate-marker -l source-bead:{bid}`; se o marcador serve, a bead só falta ser solta (avise o Mayor com o id dele) e o resto desta execução "
+                           f"(worktree, branch local, lease) se recolhe à mão antes de qualquer nova submissão. Nada foi apagado nem escrito", 4)
+            blocks_note = f"; os blocos do gate-done.md tinham começado às {utc(lease['blocks_t'])} e conferi que nenhum marcador de {bid} nasceu desde então"
         if isinstance(lease, dict) and (lease["repo"], lease["wt"], lease["branch"]) == (repo, wt, branch):
             done = reap_dead_run(repo, work, bid, lease_path, lease)
-            say(f"AVISO: recolhi o resto de uma execução anterior desta bead que o wrapper cortou ({', '.join(done)}; lease {lease_path.name}, de {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(lease.get('t', 0))) if isinstance(lease.get('t'), int) else '?'}): sigo com esta")
+            say(f"AVISO: recolhi o resto de uma execução anterior desta bead que o wrapper cortou ({', '.join(done) or 'só a lease'}; lease {lease_path.name}, de {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(lease.get('t', 0))) if isinstance(lease.get('t'), int) else '?'}{blocks_note}): sigo com esta")
         elif leftover:
             raise Stop(f"resto de uma submissão anterior ({wt} ou o branch local {branch}): recolha à mão antes (git worktree remove --force; git branch -D)")
         elif lease is not None:  # lease sem nada no disco para ela descrever (ou de outra forma): é arquivo NOSSO, numa pasta nossa, e sem resto algum o que sobra é só ele
@@ -775,7 +825,8 @@ def submit(city: str, ctx: Ctx, alias: str, sess: str, bid: str, sha: str, src: 
             except OSError as e:
                 raise Stop(f"não consegui apagar a lease velha {lease_path.name} ({type(e).__name__}: {e.strerror})")
             say(f"AVISO: apaguei a lease velha {lease_path.name} (não descrevia nenhum resto no disco)")
-        write_lease(lease_path, {"v": LEASE_TAG, "pid": os.getpid(), "t": int(time.time()), "sess": sess, "repo": repo, "wt": wt, "branch": branch, "sha": sha, "refs": [ref, f"{ref}.origin", f"{ref}.main"]})
+        lease_doc = {"v": LEASE_TAG, "pid": os.getpid(), "t": int(time.time()), "sess": sess, "repo": repo, "wt": wt, "branch": branch, "sha": sha, "refs": [ref, f"{ref}.origin", f"{ref}.main"]}
+        write_lease(lease_path, lease_doc)
         wrote_lease = True  # daqui em diante tudo o que esta execução criar está descrito: um SIGKILL do wrapper não deixa resto sem dono
         made_ref = True  # daqui em diante a ref temporária é desta execução (antes disso ela pode ser de quem segura a trava)
         r = run(["git", "-C", repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head", mirror, f"+{mirror_refs(sess).heads}/{src}:{ref}"], timeout=240)
@@ -802,6 +853,9 @@ def submit(city: str, ctx: Ctx, alias: str, sess: str, bid: str, sha: str, src: 
         mark("worktree")
         lease_push(repo, wt, env, sess, branch, sha, tmp_refs)  # antes de qualquer escrita no banco: o origin com o fix/ reescrito não derruba o passo 1 do gate-done.md
         mark("lease_push")
+        # ANTES de os blocos começarem a lease passa a dizer que eles começaram (escrita atômica): um SIGKILL daqui em diante pode ter deixado o marcador, e a tentativa seguinte confere (markers_since) antes de recolher e retentar.
+        # Falhou (disco, permissão) → Stop 1 antes de SCRIPT_RAN: os blocos não rodaram, o `finally` recolhe e a lease sai com ele
+        write_lease(lease_path, {**lease_doc, "blocks_t": int(time.time())})
         SCRIPT_RAN[0] = True
         # o prazo dos blocos do gate-done.md é o que SOBRA (nunca menos de 1 s): estourou → encerra o bash e diz a verdade (rc 4: o marcador PODE existir) antes de o wrapper cortar o grupo sem aviso. Os netos (git push, bd) que
         # o bash deixar vivos acabam sozinhos (têm teto próprio); o cano de saída deles não é esperado
@@ -987,5 +1041,8 @@ if __name__ == "__main__":
         else:
             say(f"RECUSADO: erro interno {type(e).__name__}: {e}")
             RC = 1
-    report_times()  # depois da mensagem do desfecho, em QUALQUER um deles
+    try:
+        report_times()  # depois da mensagem do desfecho, em QUALQUER um deles
+    except OSError:  # stderr fechado (cano quebrado): o desfecho já foi decidido e o rc é o que o wrapper lê; a linha de tempos não pode trocá-lo por 1/120
+        pass
     sys.exit(RC)
