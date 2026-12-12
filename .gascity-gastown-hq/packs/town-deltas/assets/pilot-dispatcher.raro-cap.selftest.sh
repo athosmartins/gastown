@@ -9,7 +9,7 @@
 #
 # O QUE PROVA: (A) a ORDEM — feature P2 antes de raro P2, raro P2 antes só de P3, pela própria _pilot_order_pool do Pilot (esta parte já passava antes do conserto: é regressão TRAVADA, não conserto) ·
 #   (B) o teto = max(1, vagas/4); vagas que não são número → "não sei" · (C) o rótulo: sim / não / ilegível · (D) o teto em ação com um `bd` falso: cabe / cheio / não consegui ler; "4 vagas e 3 raro na
-#   fila → só 1 despachada"; só raro em curso DO POOL conta, em TODO store, e sessão -remote- não; contagem ou vagas ilegíveis SEGURAM o raro (nunca liberam), e bead que não é raro nunca é tocada;
+#   fila → só 1 despachada"; só raro em curso DO POOL conta (o da sessão -remote- dele inclusive, ga-5lb1rct), em TODO store; contagem ou vagas ilegíveis SEGURAM o raro (nunca liberam), e bead que não é raro nunca é tocada;
 #   pool sem rota conhecida não decide aqui; botão PILOT_RARO_CAP=off; a contagem é lida UMA vez por varredura (cache) · (E) o filtro do top-up tira o raro segurado e deixa o resto (uma raro P2 presa
 #   não bloqueia a feature P3 atrás) · (F) a LIGAÇÃO: dispatch_lane (pulo pré-claim, antes do teto do pool), dispatch_one (ANTES de carimbar gc.routed_to, depois do nó), os 4 pipelines do top-up, a nota
 #   de spawn do top-up e a classe do evento pilot_sweep.
@@ -135,8 +135,8 @@ a=$(ln_of '_pilot_raro_cap_full_for "$pick"' "$DL"); b=$(ln_of '_pilot_pool_cap_
 has '"raro_cap_queued"' "$DL" && ok "dispatch_lane anota o resultado raro_cap_queued" || bad "dispatch_lane não anota raro_cap_queued"
 s=$(ln_of '_SLING_TARGET=$(wa_worker_template' "$DO"); g=$(ln_of '_pilot_raro_cap_full_for "$STORY" "$_raro_pool"' "$DO")
 st=$(ln_of 'gc.routed_to=wa-worker" -q' "$DO"); nf=$(ln_of '_pilot_node_first_dispatch "$STORY_ID"' "$DO"); dr=$(ln_of 'WOULD DISPATCH (tier=' "$DO")
-{ [ -n "$g" ] && [ -n "$s" ] && [ -n "$st" ] && [ -n "$nf" ] && [ -n "$dr" ] && [ "$s" -lt "$g" ] && [ "$nf" -lt "$g" ] && [ "$g" -lt "$st" ] && [ "$g" -lt "$dr" ]; } \
-  && ok "dispatch_one: o teto do raro (linha $g) fica depois do alvo ($s) e do nó ($nf) e ANTES do carimbo de gc.routed_to ($st) e do ramo DRY_RUN ($dr)" \
+{ [ -n "$g" ] && [ -n "$s" ] && [ -n "$st" ] && [ -n "$nf" ] && [ -n "$dr" ] && [ "$s" -lt "$g" ] && [ "$g" -lt "$nf" ] && [ "$g" -lt "$st" ] && [ "$g" -lt "$dr" ]; } \
+  && ok "dispatch_one: o teto do raro (linha $g) fica depois do alvo ($s) e ANTES do nó ($nf: o nó entra no teto, ga-5lb1rct), do carimbo de gc.routed_to ($st) e do ramo DRY_RUN ($dr)" \
   || bad "dispatch_one: posição do teto do raro errada (alvo=$s nó=$nf teto=$g carimbo=$st dry=$dr)"
 has '_pilot_release_pool_cap_queued "$STORY_ID" "$STORY_BEAD_CITY" "$BUILDER_TARGET"' "$DO" && has 'DISPATCH_RESULT="raro_cap_queued"' "$DO" && ok "dispatch_one: raro segurada solta a claim e diz raro_cap_queued" || bad "dispatch_one não solta a claim da raro segurada"
 has '_pilot_raro_admit "$_PRARO_POOL"' "$DO" && ok "dispatch_one: a raro admitida soma 1 no teto da varredura" || bad "dispatch_one não soma a raro admitida"
@@ -187,10 +187,10 @@ r=$(JS="$(bead ga-r1 "$RARO" '' wa-worker)" run_rc '_pilot_raro_cap_full_for "$J
 reset; b="$(bead ga-run "$RARO" wa-worker-1 wa-worker)"; jq -cn --argjson b "$b" '[$b]' > "$WORK/rig-wa/inprog.json"; jq -cn --argjson b "$b" '[$b]' > "$WORK/rig-wa/inflight.json"
 r=$(JS="$(bead ga-r1 "$RARO" '' wa-worker)" RC_WA_MAX=8 run_rc '_pilot_raro_cap_full_for "$JS" wa-worker; echo "rc=$? n=$_PRARO_N teto=$_PRARO_TETO"')
 [ "$r" = "rc=1 n=1 teto=2" ] && ok "a mesma bead nas duas listas conta 1; 8 vagas → teto 2: cabe" || bad "contagem duplicada: $r"
-# (D5) raro de OUTRO pool não conta; sessão -remote- não conta; bead que não é raro não conta
-reset; jq -cn --argjson a "$(bead ga-ps "$RARO" ps-worker-1 ps-worker)" --argjson b "$(bead ga-rem "$RARO" wa-worker-remote-1 '')" --argjson c "$(bead ga-feat '["story:approved"]' wa-worker-2 wa-worker)" --argjson d "$(bead ga-dog "$RARO" gastown.dog-1 gastown.dog)" '[$a,$b,$c,$d]' > "$WORK/rig-wa/inprog.json"
+# (D5) raro de OUTRO pool não conta (nem o da sessão -remote- dele; a do nó do PRÓPRIO pool conta: pilot-dispatcher.raro-cap-node.selftest.sh); bead que não é raro não conta
+reset; jq -cn --argjson a "$(bead ga-ps "$RARO" ps-worker-1 ps-worker)" --argjson b "$(bead ga-rem "$RARO" dog-remote-1 '')" --argjson c "$(bead ga-feat '["story:approved"]' wa-worker-2 wa-worker)" --argjson d "$(bead ga-dog "$RARO" gastown.dog-1 gastown.dog)" '[$a,$b,$c,$d]' > "$WORK/rig-wa/inprog.json"
 r=$(JS="$(bead ga-r1 "$RARO" '' wa-worker)" run_rc '_pilot_raro_cap_full_for "$JS" wa-worker; echo "rc=$? n=$_PRARO_N"')
-[ "$r" = "rc=1 n=0" ] && ok "raro de ps-worker e de dog, raro de sessão -remote- e feature em curso NÃO contam para o wa-worker" || bad "contou o que não devia: $r"
+[ "$r" = "rc=1 n=0" ] && ok "raro de ps-worker e de dog (inclusive a de sessão dog-remote-1) e feature em curso NÃO contam para o wa-worker" || bad "contou o que não devia: $r"
 # (D6) o raro em curso no HQ (outro store) conta
 reset; jq -cn --argjson b "$(bead ga-run "$RARO" gastown.dog-3 gastown.dog)" '[$b]' > "$WORK/city/inprog.json"
 r=$(JS="$(bead ga-r1 "$RARO" '' gastown.dog)" RC_DOG_MAX=3 run_rc '_pilot_raro_cap_full_for "$JS" gastown.dog; echo "rc=$? n=$_PRARO_N teto=$_PRARO_TETO"')
@@ -314,7 +314,6 @@ PY
   mutate gate-one-removido   'if [ -n "$_raro_pool" ] && _pilot_raro_cap_full_for "$STORY" "$_raro_pool"; then' 'if false; then'
   mutate filtro-topup-mudo   'if _pilot_raro_cap_full_for "$_b" "$_pool"; then'                      'if false; then'
   mutate feature-segurada    'any(startswith("raro-de:"))'                                            'any(startswith(""))'
-  mutate remote-contado      '(($o | test("(^|-)remote(-|$)")) | not) and '                          ''
   mutate outro-pool-contado  '($o == $pool or ($o | startswith($pool + "-")))'                        'true'
   mutate cache-sem-chave     '[ "$_k" = "$_key" ]'                                                    'true'
 fi

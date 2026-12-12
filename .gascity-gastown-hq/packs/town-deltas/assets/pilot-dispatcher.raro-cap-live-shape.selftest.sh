@@ -138,7 +138,7 @@ r=$(JS="$NEW" RC_DOG_MAX=4 run_rc "$DOG"); w=$(JS="$(story ga-r-new2 '')" run_rc
 [ "$r" = "rc=1 n=0 teto=1 kind=" ] && [ "$w" = "rc=0 n=1" ] && ok "sling viva roteada ao wa-worker: não conta para o dog e conta para o wa-worker" || bad "atribuição por pool da sling: dog=[$r] wa=[$w]"
 reset; hq_put "$(jq -cn '{id:"ga-r-node",status:"in_progress",priority:3,issue_type:"bug",assignee:"dog-remote-1",labels:["raro-de:ga-src","story:approved","story:in-flight"],metadata:{"pilot.sling_bead":"ga-r-node","pilot.dispatched_at":"1796998332"}}')"
 r=$(JS="$NEW" RC_DOG_MAX=4 run_rc "$DOG"); n=$(bdcalls)
-[ "$r" = "rc=1 n=0 teto=1 kind=" ] && [ "$n" = 6 ] && ok "raro do nó (assignee dog-remote-1, sling = ela mesma): fora do teto do mini e sem ler sling nenhuma (6 chamadas)" || bad "raro do nó: $r, chamadas=$n"
+[ "$r" = "rc=0 n=1 teto=1 kind=full" ] && [ "$n" = 6 ] && ok "raro do nó (assignee dog-remote-1, sling = ela mesma): CONTA no dog (o nó entra no teto, ga-5lb1rct) e sem ler sling nenhuma (6 chamadas)" || bad "raro do nó: $r, chamadas=$n"
 
 echo "── (B) o terceiro estado: o que não se leu segura, e não vira «0 em curso» nem fica no cache"
 reset; hq_put "$(story ga-r-live ga-s-live)" "$(sling ga-s-live ga-r-live in_progress gastown.dog-2 gastown.dog)"; : > "$WORK/city/id.fail"
