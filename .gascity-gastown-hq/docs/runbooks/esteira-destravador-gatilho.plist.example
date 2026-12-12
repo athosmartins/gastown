@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.gascity.esteira-destravador-gatilho</string>
+
+  <!-- Esteira, trigger on a low queue: the fast leg (ga-hh035n2, epic ga-etjnc38). READY, NOT INSTALLED.
+
+       WHAT: runs `esteira-destravador.py gatilho`. It reads the Pilot dispatchable queue file (HOME/.gc/pilot-dispatchable.json) and, when the queue is below 20 with no round active or recent,
+       runs `gc order run esteira-destravador`, which wakes a dog with the triage protocol. Local files only: no bd, no panel, no Dolt. A queue file that is old, missing or off contract is "unknown", never 0, and fires nothing.
+       The 2 hour clock is the formula order esteira-destravador (it goes live on merge); this job and the order of the same family (orders/esteira-destravador-gatilho.toml) share one state file and one lease, so one incident wakes one round.
+
+       WHY A LAUNCHD JOB AND NOT ONLY THE ORDER: the controller serves each cooldown order once per rotation of its dispatcher (median about 35 min, measured 2026-11-03, see jsonl-hourly-offsite.md), so "immediately" needs this leg.
+       Same reasoning and same shape as jsonl-table-age.plist.example.
+
+       WHY IT IS A .example IN docs/runbooks AND NOT IN scripts/: daemon-presence-watchdog.sh alerts (PRESENCE-DRIFT) on any com.gascity.* plist in scripts/ that is not loaded. To install (Mayor):
+         1. cp this file to $HQ/scripts/com.gascity.esteira-destravador-gatilho.plist (git mv it out of docs/runbooks in the same commit) and to ~/Library/LaunchAgents/
+         2. launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gascity.esteira-destravador-gatilho.plist
+         3. register it in scripts/daemon-presence-watchdog.sh like child-priority-janitor: DPW_CRITICAL plus the heartbeat line
+            com.gascity.esteira-destravador-gatilho|$HQ/.gc/logs/esteira-destravador-gatilho.out|700   (the limit is above 2x StartInterval)
+         4. check: `launchctl print gui/$(id -u)/com.gascity.esteira-destravador-gatilho | grep -E 'state|last exit'`, then `python3 -I $HQ/scripts/esteira-destravador.py status` and the last lines of $HQ/.gc/logs/esteira-destravador.log.
+       Turn it off without unloading: touch $HQ/.gc/esteira.off (the order, the trigger and the rounds all honor it).
+
+       CADENCE: StartInterval=291, off the 300 s and 600 s tiers so it does not arrive with the other jobs. One run is a file read and a state write, well under 1 s (a gc order run that hangs is cut at 120 s).
+       No KeepAlive. Single instance: the script holds its own lock directory, and a lock older than 10 min is taken over.
+
+       BD NEVER STARTS A DOLT FROM THIS JOB: BEADS_DOLT_AUTO_START=0 below, same reason as ga-u4z4hwb (a bd under launchd without it started a decoy Dolt at the 23/11 reboot). The gc it runs may call bd. No Dolt port is written here, on purpose. -->
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-I</string>
+    <string>/Users/athos/gt/.gascity-gastown-hq/scripts/esteira-destravador.py</string>
+    <string>gatilho</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq</string>
+
+  <key>StartInterval</key><integer>291</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/esteira-destravador-gatilho.out</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/esteira-destravador-gatilho.err</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/athos/go/bin:/Users/athos/.local/bin</string>
+    <key>HOME</key>
+    <string>/Users/athos</string>
+    <key>GC_CITY_PATH</key>
+    <string>/Users/athos/gt/.gascity-gastown-hq</string>
+    <key>BD_ACTOR</key>
+    <string>automation</string>
+    <key>BEADS_DOLT_AUTO_START</key>
+    <string>0</string>
+  </dict>
+</dict>
+</plist>

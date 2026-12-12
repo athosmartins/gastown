@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """test_esteira_destravador.py (ga-hh035n2): suíte hermética de scripts/esteira-destravador.py e dos arquivos que o cercam. Cidade, HOME, estado e relógio (ESTEIRA_NOW) são de mentira; o painel é um servidor HTTP de verdade (porta efêmera) servindo o /api/data que o daemon serve; gc e bd são executáveis falsos que gravam o argv de cada chamada, então «não disparou» se prova olhando as chamadas.
 `python3 -I scripts/test_esteira_destravador.py` (3.11+ para os testes de TOML). ED_UNDER_TEST=<cópia do script ao lado dos irmãos> roda a suíte contra um mutante."""
-import importlib.util, json, os, re, shutil, subprocess, sys, tempfile, threading, time, unittest  # noqa: E401
+import importlib.util, json, os, plistlib, re, shutil, subprocess, sys, tempfile, threading, time, unittest  # noqa: E401
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -56,7 +56,8 @@ class World:
         self.city, self.home, self.fake = (os.path.join(self.tmp, d) for d in ("city", "home", "fake"))
         for d in (os.path.join(self.city, ".gc"), os.path.join(self.home, ".gc"), self.fake):
             os.makedirs(d)
-        self.escreve(os.path.join(self.fake, "bd"), FAKE, 0o755)
+        for n in ("gc", "bd"):
+            self.escreve(os.path.join(self.fake, n), FAKE, 0o755)
         self.escreve(os.path.join(self.city, "city.toml"), '[workspace]\nname = "hq"\n\n[[rigs]]\nname = "whatsapp_automation"\nprefix = "wa"\n\n[[rigs]]\nname = "sem_caminho"\nprefix = "zz"\n')
         self.escreve(os.path.join(self.city, ".gc", "site.toml"), '[[rigs]]\nname = "whatsapp_automation"\npath = "/rigs/wa"\n')
         self.now, self.painel = int(time.time()), Painel()
@@ -80,6 +81,10 @@ class World:
         self.painel.payload = {"board": quadro if quadro is not None else {CHAVES[k]: [{"id": "%s-%s%d" % (PREF[k], k[:3], i), "title": "T  %s\t%d" % (k, i)} for i in range(v)] for k, v in c.items()},
                                "rig_health": rh or {}, "restaurado_de": restaurado, "refreshed_at": hora or time.strftime("%Y-%m-%d %H:%M", time.gmtime(self.now - 3 * 3600 - 30))}
 
+    def fila(self, count, idade=120, ttl=1800, **cru):
+        d = dict({"generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now - idade)), "ttl_seconds": ttl, "count": count, "items": []}, **cru)
+        self.escreve(os.path.join(self.home, ".gc", "pilot-dispatchable.json"), json.dumps(d))
+
     def estado(self, **kw):
         self.escreve(os.path.join(self.estado_dir, "state.json"), json.dumps(kw))
 
@@ -92,7 +97,7 @@ class World:
         os.utime(self.lease, (self.now - idade, self.now - idade))
 
     def env(self, **extra):
-        e = dict(os.environ, GC_CITY_PATH=self.city, HOME=self.home, ESTEIRA_NOW=str(self.now), ESTEIRA_PAINEL_URL=self.painel.url, FAKE_DIR=self.fake, ESTEIRA_BD=os.path.join(self.fake, "bd"))
+        e = dict(os.environ, GC_CITY_PATH=self.city, HOME=self.home, ESTEIRA_NOW=str(self.now), ESTEIRA_PAINEL_URL=self.painel.url, FAKE_DIR=self.fake, ESTEIRA_GC=os.path.join(self.fake, "gc"), ESTEIRA_BD=os.path.join(self.fake, "bd"))
         e.update({k: str(v) for k, v in extra.items()})
         return e
 
@@ -138,6 +143,33 @@ class Base(unittest.TestCase):
 
 
 class TestPuras(Base):
+    def test_decidir(self):
+        n, d = self.w.now, self.w.mod().decidir
+        E = lambda **kw: dict(dict(last_start=0, last_fire=0, last_try=0), **kw)  # noqa: E731
+        for rotulo, fila, lease, est, esperado in (
+                ("19 dispara", 19, "livre", E(), "disparar"), ("20 espera", 20, "livre", E(), "esperar"), ("0 é fila vazia de verdade, não «não sei»", 0, "livre", E(), "disparar"), ("desconhecida", None, "livre", E(), "esperar"),
+                ("lease ativa", 5, "ativa", E(), "esperar"), ("lease ilegível", 5, "ilegivel", E(), "esperar"), ("lease velha", 5, "velha", E(), "disparar"),
+                ("start há 3599 s", 5, "livre", E(last_start=n - 3599), "esperar"), ("start há 3600 s", 5, "livre", E(last_start=n - 3600), "disparar"), ("disparo há 3599 s", 5, "livre", E(last_fire=n - 3599), "esperar"),
+                ("disparo há 3600 s", 5, "livre", E(last_fire=n - 3600), "disparar"), ("tentativa há 899 s", 5, "livre", E(last_try=n - 899), "esperar"), ("tentativa há 900 s", 5, "livre", E(last_try=n - 900), "disparar")):
+            with self.subTest(rotulo):
+                self.assertEqual(d(n, fila, est, lease)[0], esperado)
+
+    def test_ler_fila(self):
+        m = self.w.mod()
+        for rotulo, kw, esperado in (("fresco com 14", dict(count=14), 14), ("fresco com 0", dict(count=0), 0), ("no limite do ttl", dict(count=3, idade=1800), 3), ("um segundo além do ttl", dict(count=3, idade=1801), None),
+                                     ("do futuro", dict(count=3, idade=-301), None), ("bool", dict(count=True), None), ("negativo", dict(count=-1), None), ("tamanho absurdo", dict(count=10 ** 9), None),
+                                     ("sem itens", dict(count=3, items="x"), None), ("ttl zero", dict(count=3, ttl=0), None), ("ttl bool", dict(count=3, ttl=True), None)):
+            with self.subTest(rotulo):
+                self.w.fila(**kw)
+                self.assertEqual(m.ler_fila(self.w.now)[0], esperado)
+        caminho = os.path.join(self.w.home, ".gc", "pilot-dispatchable.json")
+        os.remove(caminho)
+        self.assertIn("ausente", m.ler_fila(self.w.now)[1])
+        for texto in ("{not json", "[1, 2]", '{"count": 3}', '{"count": 3, "ttl_seconds": 9, "items": [], "generated_at": "ontem"}'):
+            with self.subTest(texto):
+                self.w.escreve(caminho, texto)
+                self.assertIsNone(m.ler_fila(self.w.now)[0])
+
     def test_ler_painel(self):
         m, n = self.w.mod(), self.w.now
         p, erro = m.ler_painel(n)
@@ -163,6 +195,60 @@ class TestPuras(Base):
         self.w.painel.close()
         self.assertIn("não respondeu", m.ler_painel(n)[1])
         self.w.painel = Painel()
+
+
+class TestGatilho(Base):
+    def gc(self):
+        return self.w.chamadas("gc")
+
+    def test_dispara_so_quando_deve(self):
+        w = lambda: self.w  # noqa: E731
+        for rotulo, prepara, n_gc in (
+                ("fila 14", lambda: w().fila(14), 1), ("fila 20", lambda: w().fila(20), 0), ("sem arquivo da fila", lambda: None, 0), ("arquivo velho", lambda: w().fila(3, idade=1801), 0),
+                ("rodada ativa", lambda: (w().fila(3), w().lease_velha(1, 10)), 0), ("lease morta", lambda: (w().fila(3), w().lease_velha(1, 5401)), 1),
+                ("rodada recente", lambda: (w().fila(3), w().estado(last_start=w().now - 3599)), 0), ("tentativa recente", lambda: (w().fila(3), w().estado(last_try=w().now - 899)), 0),
+                ("desligada", lambda: (w().fila(3), w().escreve(w().off, "")), 0), ("trava do gatilho fresca", lambda: (w().fila(3), os.makedirs(os.path.join(w().estado_dir, "gatilho.lock"))), 0),
+                ("trava do gatilho de quem morreu", lambda: (w().fila(3), os.makedirs(os.path.join(w().estado_dir, "gatilho.lock")), os.utime(os.path.join(w().estado_dir, "gatilho.lock"), (w().now - 601,) * 2)), 1)):
+            with self.subTest(rotulo):
+                self.novo()
+                prepara()
+                rc = self.w.run("gatilho")[0]
+                self.assertEqual((rc, self.gc()), (0, [["gc", "--city", self.w.city, "order", "run", "esteira-destravador"]] * n_gc))
+                self.assertFalse(os.path.exists(os.path.join(self.w.estado_dir, "gatilho.lock")) and n_gc)  # a trava do próprio gatilho é solta ao sair
+
+    def test_disparo_grava_o_estado(self):
+        self.w.fila(14)
+        self.w.run("gatilho")
+        e = self.w.le_estado()
+        self.assertEqual((e["last_fire"], e["last_try"]), (self.w.now, self.w.now))
+
+    def test_falha_do_disparo_e_nova_tentativa(self):
+        self.w.fila(3), self.w.escreve(os.path.join(self.w.fake, "rc.gc"), "1")
+        self.assertEqual(self.w.run("gatilho")[0], 1)  # rc 1: o order sai com falha e o order-exec-failure-watchdog o vê
+        e = self.w.le_estado()
+        self.assertEqual((e["last_fire"], e["last_try"]), (0, self.w.now))
+        self.w.avanca(899), self.w.fila(3)
+        self.w.run("gatilho")
+        self.assertEqual(len(self.gc()), 1)
+        self.w.avanca(1), self.w.fila(3)
+        self.assertEqual((self.w.run("gatilho")[0], len(self.gc())), (1, 2))
+
+    def test_gc_inexistente_e_falha_nao_silencio(self):
+        self.w.fila(3)
+        self.assertEqual(self.w.run("gatilho", ESTEIRA_GC="/nonexistent/gc")[0], 1)
+
+    def test_estado_ilegivel_fica_inerte(self):
+        self.w.fila(3)
+        for texto in ("{not json", '{"last_start": "ontem"}', '{"last_try": true}', "[]"):
+            with self.subTest(texto):
+                self.w.escreve(os.path.join(self.w.estado_dir, "state.json"), texto)
+                self.assertEqual((self.w.run("gatilho")[0], self.gc()), (2, []))
+
+    def test_aviso_de_disparo_sem_start(self):
+        self.w.fila(30), self.w.estado(last_fire=self.w.now - 1801)
+        self.w.run("gatilho")
+        with open(os.path.join(self.w.city, ".gc", "logs", "esteira-destravador.log")) as f:
+            self.assertIn("disparo de 30 min atrás sem start", f.read())
 
 
 class TestRodada(Base):
@@ -207,9 +293,11 @@ class TestRodada(Base):
         self.assertEqual(sorted((p.communicate(), p.returncode)[1] for p in ps), [0, 4, 4, 4])
 
     def test_quem_abriu_a_rodada(self):
-        self.assertIn("gatilho=tempo", self.w.run("start")[1])
-        self.novo()
-        self.assertIn("gatilho=manual", self.w.run("start", "--manual")[1])
+        for rotulo, estado, args, esperado in (("disparo há 900 s", dict(last_fire=-900), (), "fila"), ("disparo há 901 s", dict(last_fire=-901), (), "tempo"), ("manual", {}, ("--manual",), "manual")):
+            with self.subTest(rotulo):
+                self.novo()
+                self.w.estado(**{k: self.w.now + v for k, v in estado.items()})
+                self.assertIn("gatilho=" + esperado, self.w.run("start", *args)[1])
 
     def test_lote_exige_a_rodada_certa(self):
         self.assertEqual(self.w.run("lote", "travadas", "--rodada", "1")[0], 5)  # sem lease
@@ -319,8 +407,9 @@ class TestLeiturasQueFalham(Base):
 
 class TestStatusUso(Base):
     def test_status(self):
+        self.w.fila(14)
         s = json.loads(self.w.run("status")[1])
-        self.assertEqual((s["lease"], s["desligada"], s["estado"]["last_start"], s["painel"]["travadas"], s["painel"]["parcial"]), ("livre", False, 0, 214, []))
+        self.assertEqual((s["fila"], s["lease"], s["desligada"], s["estado"]["last_start"], s["painel"]["travadas"], s["painel"]["parcial"]), (14, "livre", False, 0, 214, []))
         self.w.painel.status = 500
         self.assertIn("não respondeu", json.loads(self.w.run("status")[1])["painel"])
         for idade, esperado in ((5400, "ativa"), (5401, "velha")):
@@ -349,9 +438,11 @@ class TestPacote(unittest.TestCase):
         return m
 
     @unittest.skipIf(tomllib is None, "tomllib é 3.11+")
-    def test_order(self):
-        o = self.toml("orders/esteira-destravador.toml")["order"]
+    def test_orders(self):
+        o, g = self.toml("orders/esteira-destravador.toml")["order"], self.toml("orders/esteira-destravador-gatilho.toml")["order"]
         self.assertEqual((o["formula"], o["pool"], o["trigger"], o["interval"], "exec" in o), ("mol-esteira-destravador", "dog", "cooldown", "2h", False))
+        self.assertEqual((g["trigger"], g["interval"], g["exec"].endswith("esteira-destravador.py gatilho")), ("cooldown", "5m", True))
+        self.assertGreaterEqual(int(g["timeout"].rstrip("s")), self.modulo().CALL_TIMEOUT + 30, "o timeout da order tem de caber o pior caso do script (um `gc order run` que estoura o prazo)")
 
     @unittest.skipIf(tomllib is None, "tomllib é 3.11+")
     def test_formula(self):
@@ -367,6 +458,17 @@ class TestPacote(unittest.TestCase):
             self.assertIn(cmd, texto)
         self.assertEqual(18 + 6 + 6, m.LOTE_MAX, "os três pedidos de lote somam o teto da rodada")
         self.assertEqual(re.findall(r"(?<![\w/.:-])/(?:gate-done|refino|destravar-painel|wa-travadas|gc-[a-z]+)\b", texto), [], "token /skill vira skill_mention no boot do worker (ga-7nxfa1)")
+
+    def test_plist_de_exemplo(self):
+        with open(os.path.join(HQ, "docs", "runbooks", "esteira-destravador-gatilho.plist.example"), "rb") as f:
+            cru = f.read()
+        p = plistlib.loads(cru)
+        a = p["ProgramArguments"]
+        self.assertEqual((p["EnvironmentVariables"]["BEADS_DOLT_AUTO_START"], a[-1], a[-2].endswith("/scripts/esteira-destravador.py"), "-I" in a), ("0", "gatilho", True, True))
+        self.assertTrue(p["StartInterval"] >= 120 and p["StartInterval"] % 60 != 0, "fora do degrau de 300 s/600 s: não chega junto com os outros jobs ao Dolt")
+        for comentario in re.findall(rb"<!--(.*?)-->", cru, re.S):
+            self.assertNotIn(b"--", comentario, "«--» dentro de comentário XML não carrega no launchd")
+
 
 if __name__ == "__main__":
     unittest.main()
