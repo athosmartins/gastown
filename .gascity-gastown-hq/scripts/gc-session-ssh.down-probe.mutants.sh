@@ -51,6 +51,7 @@ run_one() {  # run_one INDEX → $T/res/INDEX = "killed" | "SURVIVED" | "NOT-APP
 }
 running=0
 for i in "${!names[@]}"; do
+  if [ -n "${MUT_FILTER:-}" ] && ! printf '%s' "${names[$i]}" | grep -qiE -- "$MUT_FILTER"; then echo "FILTRADO" > "$T/res/$i"; continue; fi   # MUT_FILTER=regex: roda só os mutantes cujo nome casa (depuração)
   run_one "$i" &
   running=$((running + 1))
   if [ "$running" -ge "$JOBS" ]; then
@@ -62,6 +63,7 @@ wait
 fails=0; n=0
 for i in "${!names[@]}"; do
   r="$(cat "$T/res/$i" 2>/dev/null || echo NO-RESULT)"; n=$((n + 1))
+  [ "$r" = FILTRADO ] && { n=$((n - 1)); continue; }
   if [ "$r" = killed ]; then echo "ok   mutante morto: ${names[$i]}"; else echo "FAIL mutante $r: ${names[$i]}"; fails=$((fails + 1)); fi
 done
 echo "gc-session-ssh.down-probe.mutants: $((n - fails))/$n mortos"

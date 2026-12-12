@@ -133,10 +133,21 @@ for good in 0 1 120; do
 done
 cfg 10; reset; pv list-running ""; [ $RC = 0 ]; ok $? "cf: sem a chave vale o padrão (10 s) e a config é aceita (rc=$RC)"
 
+# o prazo curto nunca passa do `timeout` do host: timeout 3 e down_probe_timeout 30 → o re-teste espera 3 s, não 30
+cfg 3 '{"down_probe_timeout":30}'
+seed_down; age "$D" 60; start=$SECONDS; FAKE_SSH_HANG=1 pv list-running ""; el=$((SECONDS - start))
+[ $RC = 1 ] && [ "$el" -le 8 ] && has "$T/err" 'não respondeu em 3s'; ok $? "dp: down_probe_timeout (30) maior que o timeout (3): o re-teste espera o timeout, não o prazo curto (levou ${el}s, rc=$RC)"
+cfg 10 '{"down_probe_timeout":1}'
+
 # ---------- off: o que desliga ----------
 cfg 10 '{"down_probe_timeout":0}'
 seed_down; age "$D" 60; start=$SECONDS; FAKE_SSH_HANG=1 pv list-running ""; el=$((SECONDS - start))
 [ $RC = 1 ] && [ "$el" -ge 9 ]; ok $? "off: down_probe_timeout 0 desliga o prazo curto: o re-teste espera o prazo inteiro (levou ${el}s)"
+# fato desligado (list_down_cache_s 0) = um down.json velho, de antes de desligar, não encurta nada
+cfg 10 '{"down_probe_timeout":1}'; seed_down; age "$D" 60
+cfg 10 '{"down_probe_timeout":1,"list_down_cache_s":0}'
+start=$SECONDS; FAKE_SSH_HANG=1 pv list-running ""; el=$((SECONDS - start))
+[ $RC = 1 ] && [ "$el" -ge 9 ]; ok $? "off: list_down_cache_s 0 com um down.json velho no disco: prazo inteiro, o fato desligado não encurta o re-teste (levou ${el}s)"
 cfg 10 '{"down_probe_timeout":1,"list_down_cache_s":0}'
 reset; FAKE_SSH_FAIL=1 pv peek nome-qualquer 120; FAKE_SSH_FAIL=1 pv peek nome-qualquer 120
 [ "$(calls)" = 2 ] && [ ! -e "$D" ]; ok $? "off: list_down_cache_s 0 desliga o fato também no peek: 2 chamadas, 2 ssh, nada guardado (ssh=$(calls))"
