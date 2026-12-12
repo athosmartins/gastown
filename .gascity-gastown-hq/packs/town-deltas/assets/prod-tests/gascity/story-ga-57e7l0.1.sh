@@ -48,7 +48,7 @@ log "formula: valid TOML, step 2e once, no backslash, parses under /bin/bash ✓
 # ── 3. gate-done.md ────────────────────────────────────────────────────────────────────────────
 AUDIT="$(grep -n '^## Pre-flight Self-Audit: THE THIRD STATE' "$GATE_DONE" | head -1 | cut -d: -f1)"
 SECT="$(grep -n '^## Pre-flight Check: NEW READS NEED A FAILURE TEST' "$GATE_DONE" | head -1 | cut -d: -f1)"
-STEP1="$(grep -n '^## Step 1: Push your branch' "$GATE_DONE" | head -1 | cut -d: -f1)"
+STEP1="$(grep -n '^## Submit: steps 1-4 in one script' "$GATE_DONE" | head -1 | cut -d: -f1)"   # ga-h92i9z3.2: Step 1 bash moved to scripts/gate-done.sh
 [[ -n "$AUDIT" && -n "$SECT" && -n "$STEP1" && "$SECT" -gt "$AUDIT" && "$SECT" -lt "$STEP1" ]] || fail "gate-done.md: refusal section at '$SECT' is not between the audit ('$AUDIT') and Step 1 ('$STEP1')"
 sed -n '/^## Contents/,/^## [^C]/p' "$GATE_DONE" | grep -q 'NEW READS NEED A FAILURE TEST' || fail "gate-done.md: the section is not listed under ## Contents"
 log "gate-done.md: the refusal section sits between the self-audit and Step 1, listed under ## Contents ✓"

@@ -50,6 +50,8 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GATE_DONE="$SELF_DIR/../../../commands/gate-done.md"
 [ -f "$GATE_DONE" ] || GATE_DONE="$SELF_DIR/../../../internal/templates/commands/bodies/gate-done.md"
 [ -f "$GATE_DONE" ] || GATE_DONE="$SELF_DIR/gate-done.md"
+# ga-h92i9z3.2: the bash of steps 1-4 lives in scripts/gate-done.sh, not in the command text (which every agent reads and now stays short)
+GATE_DONE_SH="$SELF_DIR/../../../scripts/gate-done.sh"
 
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "  ok $1"; }
@@ -209,7 +211,7 @@ pre_fix_flow "mk-10"
 
 # ── (H) source drift-guards against deployed gate-done.md ──────────────────
 if [ -f "$GATE_DONE" ]; then
-  src=$(cat "$GATE_DONE")
+  src=$(cat "$GATE_DONE" "$GATE_DONE_SH")
   step3_src=$(printf '%s\n' "$src" | awk '/^## Step 3:/{flag=1} flag; /^## Step 4:/{flag=0}')
 
   printf '%s' "$step3_src" | grep -F '_MARKER_LABELS=$(bd -C "$GC_CITY_PATH" show "$MARKER_ID"' >/dev/null \

@@ -52,6 +52,8 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GATE_DONE="$SELF_DIR/../../../commands/gate-done.md"
 [ -f "$GATE_DONE" ] || GATE_DONE="$SELF_DIR/../../../internal/templates/commands/bodies/gate-done.md"
 [ -f "$GATE_DONE" ] || GATE_DONE="$SELF_DIR/gate-done.md"
+# ga-h92i9z3.2: the bash of steps 1-4 lives in scripts/gate-done.sh, not in the command text (which every agent reads and now stays short)
+GATE_DONE_SH="$SELF_DIR/../../../scripts/gate-done.sh"
 
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "  ✓ $1"; }
@@ -71,7 +73,8 @@ extract_guard_block() {
     found && /^fi$/ { exit }
   ' "$1"
 }
-GUARD_SNIPPET="$(extract_guard_block "$GATE_DONE")"
+[ -f "$GATE_DONE_SH" ] || { echo "FATAL: scripts/gate-done.sh not found at $GATE_DONE_SH"; exit 1; }
+GUARD_SNIPPET="$(extract_guard_block "$GATE_DONE_SH")"
 # Deliberately NOT gated on GUARD_SNIPPET being non-empty: pre-fix, this is
 # "", `eval ""` is a harmless no-op, and the (A)/(B) assertions below then
 # correctly observe "guard never fired" — which is exactly the bug.

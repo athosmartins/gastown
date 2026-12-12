@@ -77,6 +77,9 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GATE_DONE="$SELF_DIR/../../../commands/gate-done.md"
 [ -f "$GATE_DONE" ] || GATE_DONE="$SELF_DIR/../../../internal/templates/commands/bodies/gate-done.md"
 [ -f "$GATE_DONE" ] || GATE_DONE="$SELF_DIR/gate-done.md"
+# ga-h92i9z3.2: the bash of steps 1-4 moved from the command text to scripts/gate-done.sh; code asserts read it
+GATE_DONE_SH="$SELF_DIR/../../../scripts/gate-done.sh"
+[ -f "$GATE_DONE_SH" ] || GATE_DONE_SH="$SELF_DIR/gate-done.sh"
 
 GUARD_SH="$SELF_DIR/quality-gate-guard.sh"
 
@@ -235,8 +238,8 @@ else
 fi
 
 # ── (J)/(K)/(L) source drift-guards against the deployed files ────────────
-if [ -f "$GATE_DONE" ]; then
-  src=$(cat "$GATE_DONE")
+if [ -f "$GATE_DONE_SH" ]; then
+  src=$(cat "$GATE_DONE_SH")
   step3_src=$(printf '%s\n' "$src" | awk '/^## Step 3:/{flag=1} flag; /^## Step 4:/{flag=0}')
 
   # ga-b3gso9-selftest: here-string, NOT `printf ... | grep -q` — under
@@ -262,7 +265,7 @@ if [ -f "$GATE_DONE" ]; then
     && ok "(J3) gate-done.md guards the write behind a non-empty check -- never writes an invented/blank author" \
     || bad "(J3) gate-done.md missing the third-state guard around the freeze write"
 else
-  bad "(J) gate-done.md not found at $GATE_DONE"
+  bad "(J) gate-done.sh not found at $GATE_DONE_SH"
 fi
 
 if [ -f "$GUARD_SH" ]; then

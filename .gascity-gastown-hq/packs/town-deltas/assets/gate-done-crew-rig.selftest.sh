@@ -47,6 +47,9 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GATE_DONE="$SELF_DIR/../../../commands/gate-done.md"
 [ -f "$GATE_DONE" ] || GATE_DONE="$SELF_DIR/../../../internal/templates/commands/bodies/gate-done.md"
 [ -f "$GATE_DONE" ] || GATE_DONE="$SELF_DIR/gate-done.md"
+# ga-h92i9z3.2: the bash of steps 1-4 moved out of the command text into scripts/gate-done.sh (the command stays short for the
+# agents that read it on every submission). The checks below read the two together: the text (headings, rules) and the script (code).
+GATE_DONE_SH="$SELF_DIR/../../../scripts/gate-done.sh"
 
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "  ✓ $1"; }
@@ -387,7 +390,7 @@ rm -f "$GA8A9N_ERR"
 
 # ── (G) source drift-guards against deployed gate-done.md ─────────────────────
 if [ -f "$GATE_DONE" ]; then
-  src=$(cat "$GATE_DONE")
+  src=$(cat "$GATE_DONE" "$GATE_DONE_SH")
   printf '%s' "$src" | grep -F '.path as $p' >/dev/null \
     && ok "(G1) gate-done.md binds .path to a local var before the pipe (ga-8a9n jq-context fix)" \
     || bad "(G1) gate-done.md missing '.path as \$p' binding — ga-8a9n jq-context-corruption regression"
@@ -505,11 +508,13 @@ else
       echo "is a REGULAR file, not a symlink to canonical — drifts silently from ga-owfll/ga-u4yi/ga-dmox fixes"
       return 1
     fi
-    if ! grep -q 'bead_rig:' "$f" 2>/dev/null; then
-      echo "symlink does not resolve to bead_rig-carrying content (broken link or wrong target?)"
+    # ga-h92i9z3.2: the bash (and its `bead_rig:` fix) moved out of the command text into scripts/gate-done.sh; the
+    # text now points at it. Until the prod checkout carries the slim text, the old marker is accepted too.
+    if ! grep -q -e 'bead_rig:' -e 'scripts/gate-done\.sh' "$f" 2>/dev/null; then
+      echo "symlink does not resolve to gate-done content (broken link or wrong target?)"
       return 1
     fi
-    echo "symlinked to canonical, resolves with bead_rig fix present"
+    echo "symlinked to canonical, resolves with the gate-done content present"
     return 0
   }
 
@@ -670,7 +675,7 @@ B=$(extract_bead_from_branch "crew/thies/demand-mobile-phase2")
 # ── (L) ga-pkvfc source drift-guard: deployed gate-done.md captures the
 #    dotted suffix and performs the identity check, not just existence.
 if [ -f "$GATE_DONE" ]; then
-  src=$(cat "$GATE_DONE")
+  src=$(cat "$GATE_DONE" "$GATE_DONE_SH")
   printf '%s' "$src" | grep -F '(\.[0-9]{1,4}){0,8}' >/dev/null \
     && ok "(L1) gate-done.md crew regex captures the optional dotted sub-bead suffix" \
     || bad "(L1) gate-done.md missing the dotted sub-bead suffix capture group (ga-pkvfc regression)"
@@ -770,7 +775,7 @@ run_step3_prefix "" ""
 # ── (N) ga-kkwsa source drift-guard: deployed gate-done.md's Step 3 fails
 #    closed on blank BRANCH/BEAD_ID BEFORE calling bd create.
 if [ -f "$GATE_DONE" ]; then
-  src=$(cat "$GATE_DONE")
+  src=$(cat "$GATE_DONE" "$GATE_DONE_SH")
   # Isolate Step 3's block so this cannot be satisfied by Step 2's UNRELATED
   # BEAD_ID fail-closed guard earlier in the same file.
   step3_src=$(printf '%s\n' "$src" | awk '/^## Step 3:/{flag=1} flag; /^## Step 4:/{flag=0}')
@@ -806,7 +811,7 @@ fi
 # lived only in the reviewer's prompt template — a path builders never read
 # before submitting — so it never reached the WRITE side at all.
 if [ -f "$GATE_DONE" ]; then
-  src=$(cat "$GATE_DONE")
+  src=$(cat "$GATE_DONE" "$GATE_DONE_SH")
   printf '%s' "$src" | grep -F 'Pre-flight Self-Audit: THE THIRD STATE' >/dev/null \
     && ok "(O1) gate-done.md has a mandatory Pre-flight Self-Audit section" \
     || bad "(O1) gate-done.md missing the Pre-flight Self-Audit section (ga-ogvyk regression)"
@@ -952,7 +957,7 @@ R=$(apply_ljbx_pin "fix/ga-c1yqp-panel-canonical-state" "/Users/athos/gt/whatsap
 #    pin on the physical cwd being inside $GC_CITY_PATH, not on branch text
 #    alone.
 if [ -f "$GATE_DONE" ]; then
-  src=$(cat "$GATE_DONE")
+  src=$(cat "$GATE_DONE" "$GATE_DONE_SH")
   printf '%s' "$src" | grep -F 'CWD_PHYSICAL=$(pwd -P' >/dev/null \
     && ok "(Q1) gate-done.md computes CWD_PHYSICAL via pwd -P for the ga-ljbx pin" \
     || bad "(Q1) gate-done.md missing CWD_PHYSICAL computation (ga-3dhdg regression)"
@@ -1072,7 +1077,7 @@ R=$(derive_rig_prebug "/Users/athos/gt" "wa-sowus" "mayor")
 #    (so it takes priority over the bead-prefix heuristic, not just patches
 #    around it after the fact).
 if [ -f "$GATE_DONE" ]; then
-  src=$(cat "$GATE_DONE")
+  src=$(cat "$GATE_DONE" "$GATE_DONE_SH")
   printf '%s' "$src" | grep -F 'ga-6mir5 PRIMARY-continued' >/dev/null \
     && ok "(S1) gate-done.md has the ga-6mir5 PRIMARY-continued reverse-containment check" \
     || bad "(S1) gate-done.md missing the ga-6mir5 fix (regression)"
@@ -1249,7 +1254,7 @@ B=$(resolve_bead_id_from_branch "crew/ps-worker/ps-8iuu.4")
 #    exact-identity upgrade step, positioned to run AFTER the existing
 #    ga-u4yi existence check (not replacing it).
 if [ -f "$GATE_DONE" ]; then
-  src=$(cat "$GATE_DONE")
+  src=$(cat "$GATE_DONE" "$GATE_DONE_SH")
   printf '%s' "$src" | grep -F 'ga-3xuanq' >/dev/null \
     && ok "(U1) gate-done.md references the ga-3xuanq fix" \
     || bad "(U1) gate-done.md missing the ga-3xuanq fix marker (regression)"
@@ -1416,7 +1421,7 @@ B=$(resolve_identity_probe_prebug fail_garbled "wa-campanha" "wa-campanha-diaria
 #    mere presence/absence is not a reliable signal; only markers unique to
 #    THIS fix are checked.
 if [ -f "$GATE_DONE" ]; then
-  src=$(cat "$GATE_DONE")
+  src=$(cat "$GATE_DONE" "$GATE_DONE_SH")
   printf '%s' "$src" | grep -F '_BEAD_ID_JSON_RC' >/dev/null \
     && ok "(W1) gate-done.md captures bd's own exit status separately from jq's parse" \
     || bad "(W1) gate-done.md missing _BEAD_ID_JSON_RC (gate-feedback ga-3xuanq attempt 1 regression)"
@@ -1485,7 +1490,7 @@ B=$(resolve_bead_id_from_branch "fix/wa-27jn")
 # (X6) source drift-guard: deployed gate-done.md's generic-case regex
 # carries the '(-|$)' alternation, not just a literal trailing '-'.
 if [ -f "$GATE_DONE" ]; then
-  src=$(cat "$GATE_DONE")
+  src=$(cat "$GATE_DONE" "$GATE_DONE_SH")
   printf '%s' "$src" | grep -F 'ga-ghnff9' >/dev/null \
     && ok "(X6a) gate-done.md references the ga-ghnff9 fix" \
     || bad "(X6a) gate-done.md missing the ga-ghnff9 fix marker (regression)"
@@ -1627,7 +1632,7 @@ R=$(apply_ljbx_pin "fix/wa-xd0zg-rebase" \
 # (Y6) source drift-guard: deployed gate-done.md's ga-ljbx pin block checks
 # the worktree's own git origin before pinning to gascity.
 if [ -f "$GATE_DONE" ]; then
-  src=$(cat "$GATE_DONE")
+  src=$(cat "$GATE_DONE" "$GATE_DONE_SH")
   printf '%s' "$src" | grep -F 'ga-5nshv' >/dev/null \
     && ok "(Y6a) gate-done.md references the ga-5nshv fix" \
     || bad "(Y6a) gate-done.md missing the ga-5nshv fix marker (regression)"
@@ -1717,7 +1722,7 @@ B=$(extract_bead_from_branch "crew/ps-worker/ps-8iuu.4")
 # (Z7) source drift-guard: deployed gate-done.md's generic-case regex
 # carries the dotted sub-bead capture group, not just the crew arm.
 if [ -f "$GATE_DONE" ]; then
-  src=$(cat "$GATE_DONE")
+  src=$(cat "$GATE_DONE" "$GATE_DONE_SH")
   printf '%s' "$src" | grep -F 'ga-stmh8' >/dev/null \
     && ok "(Z7a) gate-done.md references the ga-stmh8 fix" \
     || bad "(Z7a) gate-done.md missing the ga-stmh8 fix marker (regression)"
@@ -1776,7 +1781,7 @@ R=$(derive_rig "/tmp/detached-checkout" "wa-27jn" "" "$GC_CITY_PATH_STUB" "whats
 # (AA5) source drift-guard: deployed gate-done.md's FALLBACK 1 actually
 # prefers _BEAD_HOME_RIG over the blind prefix match.
 if [ -f "$GATE_DONE" ]; then
-  src=$(cat "$GATE_DONE")
+  src=$(cat "$GATE_DONE" "$GATE_DONE_SH")
   printf '%s' "$src" | grep -F 'ga-x7asi' >/dev/null \
     && ok "(AA5a) gate-done.md references the ga-x7asi fix" \
     || bad "(AA5a) gate-done.md missing the ga-x7asi fix marker (regression)"
@@ -1846,7 +1851,7 @@ fi
 # against BASE_COMMIT, positioned before FALLBACK 1 (same priority as
 # ga-6mir5, so it takes precedence over the bead-prefix heuristic).
 if [ -f "$GATE_DONE" ]; then
-  src=$(cat "$GATE_DONE")
+  src=$(cat "$GATE_DONE" "$GATE_DONE_SH")
   printf '%s' "$src" | grep -F 'ga-mxwg89' >/dev/null \
     && ok "(AB7a) gate-done.md references the ga-mxwg89 fix" \
     || bad "(AB7a) gate-done.md missing the ga-mxwg89 fix marker (regression)"

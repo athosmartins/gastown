@@ -42,6 +42,10 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GATE_DONE="$SELF_DIR/../../../commands/gate-done.md"
 [ -f "$GATE_DONE" ] || GATE_DONE="$SELF_DIR/../../../internal/templates/commands/bodies/gate-done.md"
 [ -f "$GATE_DONE" ] || GATE_DONE="$SELF_DIR/gate-done.md"
+GATE_DONE_MD="$GATE_DONE"   # the command text (copy-parity check below)
+# ga-h92i9z3.2: the bash of steps 1-4 lives in scripts/gate-done.sh, not in the command text (which every agent reads and now stays short)
+GATE_DONE_SH="$SELF_DIR/../../../scripts/gate-done.sh"
+GATE_DONE="$GATE_DONE_SH"      # code asserts and SELFTEST-EXTRACT regions: the script
 GATE_DONE_COPY="$SELF_DIR/../../../../internal/templates/commands/bodies/gate-done.md"
 PG="$SELF_DIR/pre-gate-review.sh"
 
@@ -323,8 +327,8 @@ if [ -f "$GATE_DONE" ]; then
   create_block="$(awk '/MARKER_ID=\$\(bd -C "\$GC_CITY_PATH" create/ { f = 1 } f { print } /--json 2>\/dev\/null/ { if (f) exit }' "$GATE_DONE")"
   not_str "$create_block" 'pregate' "(P8) the marker's bd create call carries no pregate argument"
 fi
-if [ -f "$GATE_DONE_COPY" ] && [ -f "$GATE_DONE" ]; then
-  if cmp -s "$GATE_DONE" "$GATE_DONE_COPY"; then ok "(P8) commands/gate-done.md and internal/templates/.../gate-done.md are byte-identical"
+if [ -f "$GATE_DONE_COPY" ] && [ -f "$GATE_DONE_MD" ]; then
+  if cmp -s "$GATE_DONE_MD" "$GATE_DONE_COPY"; then ok "(P8) commands/gate-done.md and internal/templates/.../gate-done.md are byte-identical"
   else bad "(P8) the two copies of gate-done.md differ — the engine template would ship a different Step 3"; fi
 else
   echo "  (skip) (P8) copy-parity: only one copy of gate-done.md is reachable from here"

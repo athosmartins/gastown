@@ -21,7 +21,8 @@
 set -uo pipefail  # no -e: we deliberately provoke non-zero exits and must capture them
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-GATE_DONE_MD="${GATE_DONE_MD:-$SELF_DIR/../../../commands/gate-done.md}"
+# ga-h92i9z3.2: the bash of step 1 moved from the command text to scripts/gate-done.sh
+GATE_DONE_MD="${GATE_DONE_MD:-$SELF_DIR/../../../scripts/gate-done.sh}"
 
 PASS=0
 FAIL=0
@@ -37,14 +38,13 @@ fi
 # ── Extract the REAL Step 1 bash block (drift-safe: never a hand copy) ────────
 STEP1_SCRIPT=$(awk '
   /^## Step 1: Push your branch/ { found=1; next }
-  found && /^```bash/ { incode=1; next }
-  found && incode && /^```/ { exit }
-  found && incode { print }
+  found && /^## Step 2/ { exit }
+  found { print }
 ' "$GATE_DONE_MD")
 
 if [ -z "$STEP1_SCRIPT" ] || ! printf '%s' "$STEP1_SCRIPT" | grep 'git push origin HEAD' >/dev/null; then
   echo "FATAL: could not extract Step 1's bash block from $GATE_DONE_MD"
-  echo "  (heading '## Step 1: Push your branch' or its \`\`\`bash fence may have moved)."
+  echo "  (the '## Step 1: Push your branch' comment line of scripts/gate-done.sh may have moved)."
   exit 1
 fi
 

@@ -44,9 +44,9 @@ set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GUARD="$SELF_DIR/quality-gate-guard.sh"
+# ga-h92i9z3.2: the code lives in scripts/gate-done.sh; the engine template copy of the command text carries none
 BODIES=(
-  "$SELF_DIR/../../../commands/gate-done.md"
-  "$SELF_DIR/../../../../internal/templates/commands/bodies/gate-done.md"
+  "$SELF_DIR/../../../scripts/gate-done.sh"
 )
 
 PASS=0; FAIL=0
@@ -128,8 +128,8 @@ for BODY in "${BODIES[@]}"; do
     bad "gate-done body not found: $BODY"
     continue
   fi
-  LABEL="$(basename "$(dirname "$(dirname "$BODY")")")/$(basename "$(dirname "$BODY")")"
-  echo "── Step 2 of $LABEL/gate-done.md ──"
+  LABEL="$(basename "$(dirname "$BODY")")"
+  echo "── Step 2 of $LABEL/$(basename "$BODY") ──"
   BLOCK=$(step2_block "$BODY")
   if [ -z "$BLOCK" ]; then
     bad "could not cut the Step 2 branch->bead block out of $BODY (anchor changed?) — nothing below is meaningful"
