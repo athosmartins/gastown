@@ -65,7 +65,8 @@ fi
 STATE_DIR="${GC_PACK_STATE_DIR:-${GC_CITY_RUNTIME_DIR:-$CITY_DEFAULT/.gc/runtime}/packs/maintenance}"
 SEEN_FILE="${NEXT_ACTION_ALERT_SEEN_FILE:-$STATE_DIR/next-action-coordinator-alert-seen.json}"
 # ga-ow5rrme: ONE alert per bead per episode (the label staying on); 0 = never re-fire (the old 4h re-fire mailed the
-# Mayor ~400x/day for beads he already knew about). N>0 brings the re-fire back, every N seconds, as an opt-in.
+# Mayor "Decisão pendente" again and again for beads he already knew about; the bead counts ~400 mails/day to him in all).
+# N>0 brings the re-fire back, every N seconds, as an opt-in.
 COOLDOWN_SEC="${NEXT_ACTION_ALERT_COOLDOWN_S:-0}"
 MAYOR_ADDR="${MAYOR_ADDR:-mayor}"
 DEACON_ADDR="${DEACON_ADDR:-deacon}"
