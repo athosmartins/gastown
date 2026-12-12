@@ -31,7 +31,7 @@ bad() { FAIL=$((FAIL+1)); echo "  ✗ $*"; [ -z "${ND_MUTANT:-}" ] || { echo "RE
 
 fn_src() { awk -v n="$1" '$0 ~ "^"n"\\(\\) *\\{"{f=1} f{print} f&&/^}$/{exit}' "$DISPATCHER"; }
 FUNCS=""
-for f in gc_json_or_unknown _pilot_slow_spawn_budget_spent _pilot_note_spawn_timing _pilot_node_pick_alias _pilot_node_first_rollback _pilot_node_first_dispatch; do
+for f in gc_json_or_unknown _pilot_slow_spawn_budget_spent _pilot_note_spawn_timing _pilot_node_pick_alias _pilot_node_first_rollback _pilot_node_host_state _pilot_node_first_dispatch; do
   src="$(fn_src "$f")"
   [ -n "$src" ] || { echo "FATAL: $f() not found in $DISPATCHER (ga-2hd02v.1.14 not applied)" >&2; exit 2; }
   FUNCS="$FUNCS
@@ -93,7 +93,10 @@ chmod +x "$WORK/bin/gc" "$WORK/bin/bd"
 sandbox_path_init "$WORK" jq date timeout mkdir dirname cat sleep || exit 2
 
 CALLS="$WORK/calls.log"; LINES="$WORK/lines.txt"
-reset() { rm -f "$WORK"/gc.*.rc "$WORK"/bd.*.rc "$WORK"/bd.assign.partial "$WORK"/bd.keepstatus "$WORK"/sessions.json "$WORK"/bead.assignee "$WORK"/bead.status "$WORK"/slow.flag "$CALLS" "$LINES"; echo open > "$WORK/bead.status"; : > "$CALLS"; }
+# ga-l5rikzn: o despacho só escreve com o host DE PÉ (resposta recente do provider em <estado>/<host>/lr/cache.json); esta matriz mede a escolha do alias e o desfazer, então cada caso começa com os dois hosts de pé.
+# O que acontece com o host fora / sem prova mora em pilot-dispatcher.node-host-down.selftest.sh.
+host_up() { local h; for h in hetzner mini16; do mkdir -p "$WORK/ssh-state/$h/lr"; printf 'g' > "$WORK/ssh-state/$h/lr/gen"; jq -n --argjson t "$(jq -n 'now - 1')" '{gen:"g", ts:$t, live:[]}' > "$WORK/ssh-state/$h/lr/cache.json"; done; }
+reset() { host_up; rm -f "$WORK"/gc.*.rc "$WORK"/bd.*.rc "$WORK"/bd.assign.partial "$WORK"/bd.keepstatus "$WORK"/sessions.json "$WORK"/bead.assignee "$WORK"/bead.status "$WORK"/slow.flag "$CALLS" "$LINES"; echo open > "$WORK/bead.status"; : > "$CALLS"; }
 sess() { # sess alias:state[:template] ... → sessions.json (alias vazio = sessão do pool sem alias, só com name)
   local a j='[]' al st tp
   for a in "$@"; do
@@ -116,7 +119,7 @@ run_nd() {
     PATH="$SANDBOX_PATH"; SELFTEST_WORK="$WORK"; export SELFTEST_WORK
     log()  { echo "LOG $*" >> "$LINES"; }
     warn() { echo "WARN $*" >> "$LINES"; }
-    GC_CITY="$WORK/city"; PILOT_SPAWN_TIMEOUT_SECS=20
+    GC_CITY="$WORK/city"; PILOT_SPAWN_TIMEOUT_SECS=20; PILOT_NODE_SSH_STATE_DIR="$WORK/ssh-state"; export PILOT_NODE_SSH_STATE_DIR
     _PILOT_SLOW_SPAWN_SEEN="${ND_SLOW:-0}"
     eval "$FUNCS"
     # BARE: a função devolve 0 sempre; um comando que aborta sob errexit derruba este filho e o teste vê a saída sem "res=".

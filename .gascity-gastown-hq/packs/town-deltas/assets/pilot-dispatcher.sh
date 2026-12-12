@@ -14893,6 +14893,55 @@ _pilot_node_first_rollback() {
   return 1
 }
 
+# _pilot_node_host_state <host> — ga-l5rikzn: o host do nó está de pé? Lê os FATOS que o provider (gc-session-ssh) já guarda em <estado>/<host>/lr/, SEM ssh: o `down.json` ("o host não respondeu",
+# com o carimbo de quando a falha foi VISTA) e o `cache.json` (a última resposta COMPLETA do host, com o carimbo de quando ele respondeu), ambos da geração de `lr/gen`. O motor pergunta ao host a cada
+# poucos segundos (list-running), então um host de pé tem uma resposta nova e um host fora tem um `down.json` novo. Deixa o resultado em _PNF_HOST_STATE e o porquê em _PNF_HOST_WHY; sempre devolve 0.
+#   fora (down)    = down.json de forma válida, da geração de agora, de há menos de PILOT_NODE_HOST_FACT_TTL_S s (30; o prazo do provider). O "fora" fresco GANHA da resposta.
+#   de pé (up)     = cache.json de forma válida, da geração de agora, de há menos de PILOT_NODE_HOST_FACT_TTL_S s, e NENHUM down.json válido mais novo que ela (o host respondeu depois da última falha).
+#   não sei        = tudo o mais: sem fato, fato velho, torto, de outra geração, com carimbo do futuro, de outro host, ilegível. "Não sei" NUNCA é "nó": só um de pé PROVADO leva a bead ao nó.
+# Por que a janela da resposta é a mesma do "fora" (e não maior): a falha vista agora deixa o down.json fresco por 30 s e a última resposta antes dela envelhece junto — passados os 30 s não sobra um
+# buraco em que a resposta velha pareça "de pé" com o "fora" já vencido. Host que o provider não consulta (list_cache_s 0 no host) nunca tem resposta guardada: é "não sei", ou seja, o nó fica desligado.
+# O nome do host vira caminho: só [A-Za-z0-9._-] (e nunca `.`/`..`), senão "não sei" — nunca sai da pasta de estado. A pasta é PILOT_NODE_SSH_STATE_DIR ou <cidade>/.gc/runtime/session-ssh.
+_PNF_HOST_STATE=""    # saída: up | down | unknown
+_PNF_HOST_WHY=""      # saída: o porquê, curto, para o log
+_pilot_node_host_state() {
+  local _hs_host="${1:-}" _hs_ttl="${PILOT_NODE_HOST_FACT_TTL_S:-30}" _hs_dir="" _hs_gen="" _hs_c="" _hs_d="" _hs_r=""
+  _PNF_HOST_STATE="unknown"; _PNF_HOST_WHY=""
+  # vazio (nome vazio) → não sei; falhou/ilegível (caractere fora de [A-Za-z0-9._-], `.`, `..`, `a/b`) → não sei também: o nome vira caminho e nunca sai da pasta de estado
+  case "$_hs_host" in
+    ''|.|..|*[!A-Za-z0-9._-]*) _PNF_HOST_WHY="nome de host inválido ('${_hs_host:-}')"; return 0 ;;
+  esac
+  # vazio (variável ausente) → 30 s, o prazo do provider; ilegível (não é inteiro de 1 a 30) → 30 s também: a variável só ENCURTA, nunca passa dos 30 s do `list_down_cache_s` padrão
+  case "$_hs_ttl" in ''|*[!0-9]*|0*) _hs_ttl=30 ;; esac
+  { [ "${#_hs_ttl}" -le 2 ] && [ "$_hs_ttl" -le 30 ]; } || _hs_ttl=30
+  _hs_dir="${PILOT_NODE_SSH_STATE_DIR:-$GC_CITY/.gc/runtime/session-ssh}/$_hs_host/lr"
+  # vazio (sem lr/gen) → geração "" (nunca houve start/stop: vale, como no provider); falhou/ilegível (existe e não abre) → não sei: sem a geração não se sabe se o guardado ainda vale
+  if [ -e "$_hs_dir/gen" ]; then
+    _hs_gen=$(cat "$_hs_dir/gen" 2>/dev/null) || { _PNF_HOST_WHY="não consegui ler a geração do cache ($_hs_dir/gen)"; return 0; }
+    _hs_gen="${_hs_gen:0:64}"
+  fi
+  # vazio (sem cache.json) → nenhuma resposta guardada, e o jq lê "" como ausente; falhou/ilegível (sem permissão, não abre) → o mesmo: nenhuma resposta provada, nunca "de pé"
+  _hs_c=$(cat "$_hs_dir/cache.json" 2>/dev/null) || _hs_c=""
+  # vazio (sem down.json) → nenhum "fora" visto; falhou/ilegível (sem permissão, não abre) → o mesmo: um arquivo que não se lê nunca inventa "fora" (mesma regra do lr_down_read do provider)
+  _hs_d=$(cat "$_hs_dir/down.json" 2>/dev/null) || _hs_d=""
+  # vazio (jq sem saída) → não sei; falhou/ilegível (jq que falha, saída que não é up|down|unknown) → não sei também. Só a forma EXATA do provider conta: objeto, gen igual, ts numérico (idade >= 0:
+  # carimbo do futuro não prova nada), msg texto não vazio no down.json, lista `live` no cache.json — cada pedaço que falta tira o fato, nunca inventa um estado
+  _hs_r=$(jq -nr --arg gen "$_hs_gen" --argjson ttl "$_hs_ttl" --arg c "$_hs_c" --arg d "$_hs_d" '
+      now as $n
+      | ($c | try fromjson catch null) as $cj
+      | ($d | try fromjson catch null) as $dj
+      | (if ($dj | type) == "object" and $dj.gen == $gen and ($dj.ts | type) == "number" and ($dj.msg | type) == "string" and ($dj.msg | length) > 0 and ($n - $dj.ts) >= 0 then $dj else null end) as $down
+      | (if ($cj | type) == "object" and $cj.gen == $gen and ($cj.ts | type) == "number" and ($cj.live | type) == "array" and ($n - $cj.ts) >= 0 then $cj else null end) as $ans
+      | if $down != null and ($n - $down.ts) < $ttl then "down|o provider viu o host sem resposta há \(($n - $down.ts) | floor)s: \($down.msg[0:80])"
+        elif $ans != null and ($n - $ans.ts) < $ttl and ($down == null or $down.ts < $ans.ts) then "up|o host respondeu ao provider há \(($n - $ans.ts) | floor)s"
+        else "unknown|nenhuma resposta do host dentro de \($ttl)s e nenhum \"fora\" fresco (fato ausente, velho, torto, de outra geração ou com carimbo do futuro)" end' 2>/dev/null) || _hs_r=""
+  case "${_hs_r%%|*}" in
+    up|down|unknown) _PNF_HOST_STATE="${_hs_r%%|*}"; _PNF_HOST_WHY="${_hs_r#*|}" ;;
+    *) _PNF_HOST_WHY="não consegui avaliar os fatos do provider em $_hs_dir" ;;
+  esac
+  return 0
+}
+
 # _pilot_node_first_dispatch <bead_id> <bead_city> <title> <effective> — ga-2hd02v.1.14: leva a bead de dog ao nó (PILOT_NODE_FIRST=on, veredito node). Sempre devolve 0 e deixa o resultado em
 # _PNF_RESULT (node = a bead está com o alias e a sessão avisada · mini = nada ficou escrito, siga o despacho normal · stuck = o desfazer não se confirmou, NÃO siga para o mini) e
 # _PNF_ALIAS (o alias em node/stuck; vazio em mini). Ordem: escolher alias → atribuir → abrir/acordar a sessão → avisar. QUALQUER falha desfaz (_pilot_node_first_rollback) e a bead segue no
@@ -14901,12 +14950,22 @@ _PNF_RESULT=""        # saída: node | mini | stuck
 _PNF_ALIAS=""         # saída: dog-remote-<n> (node/stuck); vazio em mini
 _PNF_ALIAS_STATE=""   # interno de _pilot_node_pick_alias: new | asleep
 _pilot_node_first_dispatch() {
-  local _nd_id="$1" _nd_city="$2" _nd_title="$3" _nd_eff="${4:-}" _nd_alias="" _nd_state="" _nd_rc=0 _nd_t0=0 _nd_msg="" _nd_step="" _nd_sess=0 _nd_tpl="dog-remote"
+  local _nd_id="$1" _nd_city="$2" _nd_title="$3" _nd_eff="${4:-}" _nd_alias="" _nd_state="" _nd_rc=0 _nd_t0=0 _nd_msg="" _nd_step="" _nd_sess=0 _nd_tpl="dog-remote" _nd_host=""
   # ga-svly3kb.2.2.2: veredito do 16 → o template da sessão nova é dog-remote-mini16 (o host sai do NOME da sessão); vazio ou outro valor → dog-remote, o de antes
   [ "${_PNF_HOST:-}" != mini16 ] || _nd_tpl="dog-remote-mini16"
   _PNF_RESULT="mini"; _PNF_ALIAS=""
   if _pilot_slow_spawn_budget_spent; then
     log "  node-first (on): $_nd_id fica no mini — uma sessão lenta já gastou o orçamento de spawn deste sweep (uma por sweep)"
+    return 0
+  fi
+  # ga-l5rikzn: o host do nó tem que estar DE PÉ antes de a bead ser escrita. Em 12/12 a ga-iup6ppx (P0) foi atribuída a dog-remote-2 com o Hetzner fora (ssh `Operation timed out`) e ficou 52 min
+  # sem dono que a pegasse, até o inflight-reclaim-guard. Só "up" (resposta recente do provider, nenhum "fora" visto depois) segue; "down" e "unknown" ficam no mini SEM escrever nada — "não sei" é local,
+  # nunca nó. O host é o do veredito: mini16 (PILOT_NODE_HOST_MINI16) com _PNF_HOST=mini16, senão o Hetzner (PILOT_NODE_HOST_HETZNER). Fica ANTES do alias: sem host de pé não há o que escolher.
+  _nd_host="${PILOT_NODE_HOST_HETZNER:-hetzner}"
+  [ "${_PNF_HOST:-}" != mini16 ] || _nd_host="${PILOT_NODE_HOST_MINI16:-mini16}"
+  _pilot_node_host_state "$_nd_host"
+  if [ "$_PNF_HOST_STATE" != up ]; then
+    log "  node-first (on): $_nd_id fica no mini — o host do nó ($_nd_host) está '$_PNF_HOST_STATE': $_PNF_HOST_WHY. Só um host DE PÉ provado leva a bead ao nó (ga-l5rikzn)"
     return 0
   fi
   if ! _pilot_node_pick_alias "$_nd_eff"; then

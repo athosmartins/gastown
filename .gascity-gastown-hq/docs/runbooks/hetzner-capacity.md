@@ -2,7 +2,7 @@
 
 ## Contents
 
-• O que esta fatia é — e o que não é · Estado: o que está vivo · Como usar (comandos) · Os degraus e os limites (e por quê) · Encher o nó: relógio próprio, CPU e carga externa (ga-2hd02v.2) · O veredito · Sessão ocupada × sessão viva (ga-2hd02v.1.22) · Como ligar a sombra do Pilot · Como ler a sombra · Ligar e desligar o nó primeiro (`on`) · Teto de construtores locais no mini (ga-2hd02v.17) · Subir os tetos fixos · O que falta para o "nó primeiro" de verdade · Medido, inferido, não testado · Limites
+• O que esta fatia é — e o que não é · Estado: o que está vivo · Como usar (comandos) · Os degraus e os limites (e por quê) · Encher o nó: relógio próprio, CPU e carga externa (ga-2hd02v.2) · O veredito · Sessão ocupada × sessão viva (ga-2hd02v.1.22) · Como ligar a sombra do Pilot · Como ler a sombra · Ligar e desligar o nó primeiro (`on`) · O host do nó tem que estar de pé (ga-l5rikzn) · Teto de construtores locais no mini (ga-2hd02v.17) · Subir os tetos fixos · O que falta para o "nó primeiro" de verdade · Medido, inferido, não testado · Limites
 
 Bead ga-2hd02v.1.11 (fatia da ga-2hd02v.1; objetivo do Athos: o mini para de entrar em swap, o Hetzner pago trabalha 24/7). **Entrega duas peças, em duas fatias** (a ga-2hd02v.1.11 foi recusada 3x pelo teto de tamanho do gate): (1) `scripts/hetzner-capacity.py` — fatia A, ga-5yp4n1, **tem que estar no main antes desta** — que mede o nó e responde "quantas sessões ele aguenta agora" (um teto que sobe em degraus 1→3→6→10 só com evidência, e desce sozinho) e "esta bead vai ao nó ou fica no mini" (`verdict`); (2) o **modo sombra** do Pilot (`PILOT_NODE_FIRST=shadow`) — fatia B, ga-elvr8e, esta —, que consulta o veredito para cada bead de dog do HQ e **registra** o que faria, sem mudar o despacho.
 
@@ -175,6 +175,24 @@ Se `node_rollback_unconfirmed` aparecer, olhe a bead (`bd show <id>`): se ainda 
 **Desligar** (na hora, sem perder nada): tire `PILOT_NODE_FIRST` do plist (volta a `off`) ou ponha `shadow`, e `launchctl bootout` + `bootstrap`. Beads já no nó **terminam lá** ou voltam pelo reclaim no TTL; o Pilot não puxa de volta bead em andamento. Para travar só o envio sem reiniciar o Pilot: `scripts/hetzner-capacity.py pause --reason <texto>` (próximo veredito já diz `mini paused`).
 
 **`DRY_RUN=1`** com `on` não consulta o nó (a consulta mede e grava estado) e imprime o plano de 4 passos por bead de dog (ou o veto que a deixa no mini); nada é escrito.
+
+## O host do nó tem que estar de pé (ga-l5rikzn)
+
+**O bug (12/12).** Com `PILOT_NODE_FIRST=on` o Pilot mandou a ga-iup6ppx (P0) ao `dog-remote-2` às 17:52Z com o ssh do Hetzner dando timeout: a bead ficou 52 min sem dono, até o `inflight-reclaim-guard` soltá-la às 18:44Z. O oráculo (`verdict`) mede o nó, mas o fato "o host não responde" estava só no provider (`gc-session-ssh`); o despacho nunca o lia.
+
+**Agora**, antes de escolher o alias e de escrever qualquer coisa, `_pilot_node_first_dispatch` pergunta a `_pilot_node_host_state <host>` (`hetzner`; `mini16` para a perna do 16) e só segue ao nó com **de pé**. São três estados, e **"não sei" é mini, nunca nó**:
+
+| Estado | Prova (arquivos do provider em `<cidade>/.gc/runtime/session-ssh/<host>/lr/`) | Despacho |
+|---|---|---|
+| **de pé** | `cache.json` = a última resposta COMPLETA do host (objeto, `gen` igual ao de `lr/gen`, `ts` numérico, lista `live`) de há menos de 30 s **e** nenhum `down.json` mais novo que ela | nó |
+| **fora** | `down.json` válido (`gen` igual, `ts` numérico, `msg` não vazia) de há menos de 30 s — ganha da resposta | mini (local) |
+| **não sei** | o resto: sem fato, fato velho, torto, vazio, de outra geração, com carimbo do futuro, sem `live`, `lr/gen` que existe e não se lê, nome de host que não é nome (`..`, `a/b`) | mini (local) |
+
+Nada é escrito (nem `bd update`, nem `gc session new`) quando o estado não é "de pé"; a linha do log do Pilot diz o host, o estado e o porquê (`node-first (on): … fica no mini — o host do nó (hetzner) está 'down': o provider viu o host sem resposta há 5s: …`). Com o 16 fora e o Hetzner de pé, a cadeia 16 → Hetzner → mini segue pelo Hetzner; com os dois fora, a bead fica no pool local.
+
+**Por que arquivos e não `gc-session-ssh gate <host>`.** O gate faz ssh (até 10 s por bead) e mistura recusas de admissão que nada têm a ver com "host fora". Os fatos acima já existem: o provider escreve `cache.json` a cada resposta do host (o motor consulta a cada ~10 s) e `down.json` quando o host não responde (e o apaga quando responde ou no start/stop). A janela de "de pé" é igual à do "fora" (30 s) e exige que nenhum `down.json` seja mais novo que a resposta: assim não sobra buraco em que uma resposta velha pareça "de pé" depois que o fato de "fora" venceu.
+
+**Ajustes** (todos opcionais): `PILOT_NODE_SSH_STATE_DIR` (pasta dos fatos; padrão `$GC_CITY/.gc/runtime/session-ssh`), `PILOT_NODE_HOST_HETZNER` (padrão `hetzner`), `PILOT_NODE_HOST_MINI16` (padrão `mini16`), `PILOT_NODE_HOST_FACT_TTL_S` (só ENCURTA a janela: inteiro de 1 a 30; vazio, lixo, 0 ou acima de 30 valem 30). **Pré-requisito:** o host tem que ter `list_cache_s` > 0 no `.gc/session-ssh.json` (padrão 10): com 0 o provider nunca grava `cache.json`, o host fica sempre "não sei" e o nó fica desligado para ele (falha para o lado seguro). **Cobertura:** só o dog (`_pilot_node_first_dispatch`); a abertura do nó para WA/PS, as passadas só-nó e o Kimi têm caminho próprio e **não** passam por esta guarda (bead de seguimento). **Testes:** `pilot-dispatcher.node-host-down.selftest.sh` (o repro-lock da ga-l5rikzn: 40 casos de despacho) e `pilot-dispatcher.node-host-state.selftest.sh` (a função, o porquê, a janela, o nome do host e o controle negativo com mutantes). **Não testado:** o Pilot vivo com o host do nó realmente fora (só fatos gravados em arquivo; ssh real nunca foi cortado de propósito).
 
 ## Teto de construtores locais no mini (ga-2hd02v.17)
 

@@ -35,7 +35,7 @@ CFG_LINE="$(grep -E '^PILOT_NODE_NUDGE_TIMEOUT="' "$DISPATCHER" | head -1)"
 CFG_CASE="$(grep -E '^case "\$PILOT_NODE_NUDGE_TIMEOUT" in' "$DISPATCHER" | head -1)"
 [ -n "$CFG_LINE" ] && [ -n "$CFG_CASE" ] || { echo "FATAL: PILOT_NODE_NUDGE_TIMEOUT config lines not found in $DISPATCHER (ga-2hd02v.3.24 not applied)" >&2; exit 2; }
 FUNCS=""
-for f in gc_json_or_unknown _pilot_slow_spawn_budget_spent _pilot_note_spawn_timing _pilot_node_pick_alias _pilot_node_first_rollback _pilot_node_first_dispatch; do
+for f in gc_json_or_unknown _pilot_slow_spawn_budget_spent _pilot_note_spawn_timing _pilot_node_pick_alias _pilot_node_first_rollback _pilot_node_host_state _pilot_node_first_dispatch; do
   src="$(fn_src "$f")"
   [ -n "$src" ] || { echo "FATAL: $f() not found in $DISPATCHER (ga-2hd02v.1.14 not applied)" >&2; exit 2; }
   FUNCS="$FUNCS
@@ -152,12 +152,14 @@ done
 # run_dispatch <tag> <valor|@unset> <sleep> — uma chamada de _pilot_node_first_dispatch com o aviso demorando <sleep> s; resultado em $WORK/run.<tag>/out
 run_dispatch() {
   local run="$WORK/run.$1"; mkdir -p "$run/city"; echo '{"sessions":[]}' > "$run/sessions.json"; echo open > "$run/bead.status"; printf '%s' "$3" > "$run/nudge.sleep"
+  # ga-l5rikzn: o despacho só escreve com o host do nó DE PÉ (resposta recente do provider em <estado>/<host>/lr/cache.json); aqui o que se mede é o prazo do aviso, então o Hetzner está de pé
+  mkdir -p "$run/ssh-state/hetzner/lr"; printf 'g' > "$run/ssh-state/hetzner/lr/gen"; jq -n --argjson t "$(jq -n 'now - 1')" '{gen:"g", ts:$t, live:[]}' > "$run/ssh-state/hetzner/lr/cache.json"
   (
     set -euo pipefail
     PATH="$SANDBOX_PATH"; NT_RUN="$run"; export NT_RUN
     log()  { echo "LOG $*" >> "$run/lines.txt"; }
     warn() { echo "WARN $*" >> "$run/lines.txt"; }
-    GC_CITY="$run/city"; PILOT_SPAWN_TIMEOUT_SECS=20; _PILOT_SLOW_SPAWN_SEEN=0
+    GC_CITY="$run/city"; PILOT_SPAWN_TIMEOUT_SECS=20; _PILOT_SLOW_SPAWN_SEEN=0; PILOT_NODE_SSH_STATE_DIR="$run/ssh-state"; export PILOT_NODE_SSH_STATE_DIR
     if [ "$2" = "@unset" ]; then unset PILOT_NODE_NUDGE_TIMEOUT; else PILOT_NODE_NUDGE_TIMEOUT="$2"; fi
     eval "$CFG_LINE"; eval "$CFG_CASE"
     eval "$FUNCS"

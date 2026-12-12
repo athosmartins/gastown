@@ -37,7 +37,7 @@ eq() { if [ "$2" = "$3" ]; then ok "$1"; else fail "$1 — obtido '$2', esperado
 fn_of() { awk -v n="$1" '$0 ~ "^"n"\\(\\)"{f=1} f{print} f&&/^}$/{exit}' "$DISPATCHER"; }
 FNS=""
 for _f in _pilot_wa_node_decide _pilot_node_only_wa_pre _pilot_node_only_wa_route_on _pilot_mini16_flag_state _pilot_mini16_flag_on _pilot_mini16_node_try _pilot_mini16_node_open _pilot_mini16_node_settle _pilot_mini16_dog_first _pilot_mini16_cooling _pilot_mini16_cool_set \
-          _pilot_node_pick_alias _pilot_node_first_dispatch _pilot_node_first_rollback _pilot_node_first_hetzner_retry _pilot_node_first_shadow _pilot_node_first_veto _pilot_wa_node_read _pilot_node_remote_open _pilot_node_remote_rollback \
+          _pilot_node_pick_alias _pilot_node_host_state _pilot_node_first_dispatch _pilot_node_first_rollback _pilot_node_first_hetzner_retry _pilot_node_first_shadow _pilot_node_first_veto _pilot_wa_node_read _pilot_node_remote_open _pilot_node_remote_rollback \
           _pilot_node_idle_secs _pilot_slow_spawn_budget_spent _pilot_note_spawn_timing _pilot_wa_node_spawn_mode gc_json_or_unknown; do
   _b="$(fn_of "$_f")"
   [ -n "$_b" ] || { echo "FATAL: $_f() não está em $DISPATCHER" >&2; exit 2; }
@@ -182,6 +182,9 @@ reset() {
   : > "$T/bdcalls"; : > "$T/gccalls"; : > "$T/err"; : > "$T/order"; : > "$T/m16calls"; : > "$T/hzcalls"; : > "$T/oraclecalls"; : > "$T/hzoraclecalls"
   rm -f "$T/city/.gc/mini16-node-route.jsonl" "$FLAG" "$COOL"; rm -rf "$T/city/.gc/flagdir"
   cp "$T/b.free.json" "$T/state.json"
+  # ga-l5rikzn: o despacho do dog só escreve com o host do nó DE PÉ (resposta recente do provider em <cidade>/.gc/runtime/session-ssh/<host>/lr/cache.json); aqui os dois hosts estão de pé.
+  # O que acontece com o host fora / sem prova mora em pilot-dispatcher.node-host-down.selftest.sh.
+  for _h in hetzner mini16; do mkdir -p "$T/city/.gc/runtime/session-ssh/$_h/lr"; printf 'g' > "$T/city/.gc/runtime/session-ssh/$_h/lr/gen"; jq -n --argjson t "$(jq -n 'now - 1')" '{gen:"g", ts:$t, live:[]}' > "$T/city/.gc/runtime/session-ssh/$_h/lr/cache.json"; done
   unset FAKE_BD_SHOW_FAIL FAKE_BD_SHOW_EMPTY FAKE_GC_LIST_RC FAKE_GC_NEW_RC FAKE_GC_CLOSE_RC FAKE_GC_NUDGE_RC FAKE_APPLY_WRITES FAKE_RC FAKE_OUT FAKE_SESSIONS FAKE_HZ_RC FAKE_HZ_OPEN_RC \
         FAKE_ORACLE_OUT FAKE_ORACLE_RC FAKE_HZORACLE_OUT FAKE_HZORACLE_RC PRE_SLOW DRY_RUN PILOT_MINI16_FLAG_FILE PILOT_WA_NODE_ROUTE PILOT_NODE_FIRST PILOT_WA_NODE_SPAWN PRE_HOST PRE_ELIG
   export FAKE_BEAD2="$T/b.m1.json"
