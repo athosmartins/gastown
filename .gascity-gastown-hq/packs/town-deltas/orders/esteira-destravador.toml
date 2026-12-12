@@ -1,0 +1,17 @@
+# ga-hh035n2 (épico ga-etjnc38, Athos 12/12): o relógio de 2 h do destravador recorrente da esteira. Order de FORMULA, no mesmo molde de upstream-triage: o motor despeja um wisp de mol-esteira-destravador no pool de dogs a cada 2 h; o protocolo mora na formula (packs/town-deltas/formulas/mol-esteira-destravador.toml), não aqui.
+#
+# O gatilho «fila despachável do Pilot < 20» vem em fatia própria: um job que chama `gc order run esteira-destravador`, então o nome deste arquivo é o nome que ele dispara.
+#
+# Rodadas não se sobrepõem: o passo 1 da formula toma uma lease (scripts/esteira-destravador.py start) e recusa uma 2ª rodada a menos de 45 min da anterior, então duas portas chegando juntas geram UMA rodada, e a que chega tarde encerra em silêncio.
+#
+# Desligar sem apagar nada: touch $GC_CITY_PATH/.gc/esteira.off (a rodada abre, vê o arquivo e encerra em silêncio; apague o arquivo para religar). Runbook: docs/runbooks/esteira-destravador.md.
+#
+# Conferir depois de um reload:  gc order show esteira-destravador   -> Source: .../town-deltas/orders/...
+#                                gc order history esteira-destravador
+#                                python3 -I $GC_CITY_PATH/scripts/esteira-destravador.py status
+[order]
+description = "Esteira (ga-hh035n2): a cada 2 h um dog tria Travadas, Triagem e Sua vez e leva o máximo possível a Aprovadas, com antes/depois por coluna na ga-etjnc38"
+formula = "mol-esteira-destravador"
+trigger = "cooldown"
+interval = "2h"
+pool = "dog"

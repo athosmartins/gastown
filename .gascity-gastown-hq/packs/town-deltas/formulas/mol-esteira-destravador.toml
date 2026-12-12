@@ -1,0 +1,148 @@
+# mol-esteira-destravador (ga-hh035n2, épico ga-etjnc38; Athos 12/12)
+#
+# POR QUE EXISTE: em 12/12 o painel tinha 264 Travadas e 5 Aprovadas e o despacho secou. Uma triagem à mão
+# (Mayor + 3 agentes, 264 beads) levou Aprovadas a 41; o Athos pediu que isso aconteça sozinho, sem depender
+# dele. Esta formula é o protocolo dessa triagem, despachado a um dog pela order de 2 h
+# (orders/esteira-destravador.toml, cooldown). O gatilho «fila despachável do Pilot < 20» vem em fatia
+# própria e chama `gc order run esteira-destravador`: a formula já o espera (o passo 1 recusa rodada colada em outra).
+#
+# POR QUE O PROTOCOLO ESTÁ INLINE: o papel dog roda com as skills em modo `off` (pool-roles.json, só uma
+# lista `keep`): as skills destravar-painel e wa-travadas, onde o Mayor escreveu isto, NÃO existem para ele.
+# Uma formula que dissesse «siga a skill» mandaria o dog procurar o que ele não enxerga.
+#
+# O QUE ESTA FORMULA NÃO FAZ: não conta nem escolhe beads (o motor esteira-destravador.py lê o painel, dá o
+# lote e o teto); não decide pelo Athos (pergunta de produto vira texto pronto, o Mayor a leva); não refina
+# (o refino automático é outro daemon). Uma rodada nunca atravessa a outra: o passo 1 toma uma lease.
+#
+# Literais TOML ('''): sem escape, então o que está escrito é o que o dog lê (o digest já perdeu um JSON
+# para uma barra invertida dentro de uma string normal).
+
+formula = "mol-esteira-destravador"
+version = 1
+
+description = '''
+Esteira — destravador recorrente. A cada 2 h (e, quando o gatilho por fila estiver ligado, na hora em que a fila despachável do Pilot cai abaixo de 20) um dog tria Travadas, Triagem e Sua vez e leva ao Pilot o máximo de beads possível.
+
+Ordem do Athos (12/12): «não pode depender de mim; toda bead não feita, quando possível, em Aprovadas para o Pilot despachar». Meta: Aprovadas >= 20 em >= 90% das horas. Em 12/12 o Mayor fez isto à mão (264 beads, Aprovadas 5 -> 41); você repete o que ele fez, com teto e com prova.
+
+Uma bead só conta como movida se anda de verdade: aprovada sem rota, ou fechada sem prova, só troca o problema de coluna. E você nunca pergunta a ninguém: decisão técnica é sua; decisão de produto vira UMA pergunta escrita, pronta para o Mayor levar ao Athos.
+
+REGRAS DE TODA AÇÃO (valem em todos os passos)
+
+R1. Uma ação por bead, com prova. Cada bead que você toca termina com UM comentário «esteira <rodada>: <ação> — <prova>». Prova é o que um terceiro confere sem acreditar em você: sha no main, id da duplicata, saída de comando, rótulo que sumiu. Sem prova você não fecha, não aprova e não devolve: MANTÉM.
+
+R2. Confira o efeito, não o retorno. Depois de cada escrita, `bd -C <pasta> show <id> --json` e olhe o campo que mudou. `bd label remove` leva UM rótulo por chamada (com vários, os extras viram ids e nada sai: o «libero todas» de 08/12 deixou no-auto-dispatch em ~9 beads). `--set-labels` substitui TODOS os rótulos: use add/remove, um por chamada.
+
+R3. Banco em série; o Dolt é frágil. Uma chamada `bd` por vez, nunca em paralelo nem em segundo plano; `sleep 1` entre escritas. Três erros ou timeouts seguidos: pare a rodada e vá ao último passo com o que já fez (diga «parcial: Dolt lento»).
+
+R4. O que você não faz, mesmo que pareça ajudar: abrir bead nova; mandar mail; falar com o Athos; tocar em bead com `impacto:dano-ao-vivo` (é incidente em curso: o Mayor a acompanha e o rótulo exige evidência) ou cujo assignee tem sessão viva (`gc session list`): ela é de quem está com ela. E não aprova nem devolve ao pool bead com linha 🚨 na descrição, nem bead cujo efeito sai da cidade (mensagem a lead ou cliente, gasto, publicação, apagar dado) sem autorização do Athos CITÁVEL (bead + comentário + carimbo): isso é pergunta de produto. Por quê: mensagem enviada não desfaz; 4 saíram a leads reais por uma «autorização» que o Athos não deu (ga-duwz22).
+
+R5. Técnico não vai ao Athos. É pergunta de PRODUTO só quando a resposta muda o impacto para usuário, cliente, faturamento, risco ou prioridade. O resto (timeout, schema, biblioteca, rebase ou merge, qual abordagem) é seu: decida, escreva a decisão com o tradeoff no comentário e aja. Travou numa decisão técnica difícil: chame o especialista do rig por nudge (oracle, peter, mila, thies, batista) ou mande ao gate; o Athos não é desempatador de engenharia.
+
+R6. Como se escreve uma pergunta de produto. Contexto em bullets curtos; 2 a 4 opções mutuamente exclusivas, cada uma com «ganha ... perde ...»; a 1ª é a SUA recomendação; texto livre só como uma das opções. Se existir `$GC_CITY_PATH/scripts/athos-questions.py`, use o subcomando `ask` (rode `--help` antes: ele valida e grava metadata, comentário e rótulos). Se ainda não existir, grave à mão: o texto como comentário da bead; `bd label add <id> aguarda:athos` e, em outra chamada, `bd label add <id> next-action:mayor`; e `bd update <id> --set-metadata athos.acao="<o que o Athos faz, 1 a 3 linhas, em produto>"`. O painel lê `athos.acao`: sem ele o card mostra «ninguém escreveu o que você precisa fazer». Bead que espera o Athos sem pergunta pronta é defeito (decisão dele, 12/12): quem a vê escreve a pergunta.
+
+Teto da rodada: 30 beads, entregues pelo script (lote). Não pegue bead por outro caminho. O Pilot só despacha o que está em Aprovadas COM rota (`gc.routed_to`); aprovar sem rota é a morte silenciosa descrita em story-bead-convention.md.
+'''
+
+[[steps]]
+id = "abrir-rodada"
+title = "Abrir a rodada: lease e a contagem de ANTES"
+description = '''
+Abra a rodada:
+
+  python3 -I "$GC_CITY_PATH/scripts/esteira-destravador.py" start
+
+Guarde o número de `RODADA=<n>`: todo `lote` e o `end` pedem `--rodada <n>`. Leia ANTES (as quatro colunas) e TETO.
+
+O exit diz o que fazer:
+  0  rodada aberta: siga para o próximo passo.
+  3  a esteira foi desligada à mão (arquivo .gc/esteira.off).
+  4  outra rodada está ativa.
+  8  uma rodada começou há menos de 45 min (duas portas despacharam a rodada juntas, ou um start à mão logo depois).
+  6  o painel não foi medido (o motivo vem na saída); sem ele não há como contar nem escolher beads.
+  2  não deu para gravar o estado da rodada.
+
+Em 2, 3, 4, 6 e 8: encerre a rodada SEM comentar em lugar nenhum, sem abrir bead e sem mandar mail. O script já deixou o motivo em .gc/logs/esteira-destravador.log e a próxima rodada tenta de novo. Um dog que comenta cada rodada que não rodou transforma a esteira em ruído, e ruído se aprende a ignorar.
+'''
+
+[[steps]]
+id = "travadas"
+title = "Travadas: uma ação com prova por bead"
+needs = ["abrir-rodada"]
+description = '''
+Peça as beads (o painel as ordena por prioridade):
+
+  python3 -I "$GC_CITY_PATH/scripts/esteira-destravador.py" lote travadas 18 --rodada <n>
+
+Cada linha traz id, pasta do store e título. Use `bd -C <pasta> ...` em tudo dessa bead; `?` na pasta é um prefixo que o script não resolve: deixe a bead com um comentário. Exit 6: o painel não foi medido; espere 2 min e tente uma vez, e se persistir pule para o próximo passo. Exit 5: a rodada foi trocada; termine sem comentar. Lote vazio: nada a fazer aqui.
+
+Para cada bead, uma por vez: `bd -C <pasta> show <id> --json` (rótulos, status, assignee, dependências, últimos comentários). Escolha UMA ação; vale a primeira que servir:
+
+1. FECHAR. Feita (o branch está no main: `gate:passed`, ou o commit citado é ancestral de origin/main), obsoleta (o sintoma não existe mais: prove com um comando) ou duplicada (cite o id). `bd -C <pasta> close <id> --reason "esteira <n>: <prova>"`.
+
+2. DEVOLVER AO POOL. Tem trabalho de código e nenhuma pergunta de produto. Tire `pilot:no-auto-dispatch` e todo `blocked-on:X` ou `pool:refused:stacked-on-unmerged-X` cujo X já fechou ou mergeou (um rótulo por chamada). Garanta, também um por chamada, `story:approved` e `exec:auto`, e a rota: `bd -C <pasta> update <id> --set-metadata gc.routed_to=<pool>` com wa-... -> wa-worker, ps-... -> ps-worker, ga-... -> gastown.dog. Outro prefixo: não adivinhe (uma rota errada joga a bead num pool sem contexto do rig); vá a ROTEAR. Bead reprovada no gate volta COM `gate:needs-fix` e `gate:fix-attempt:N`: o próximo construtor precisa deles. Comentário: «esteira <n>: devolvida ao pool — <por quê e o que o construtor encontra>».
+
+3. ROTEAR AO DONO. Uma crew real tem o próximo passo: o assignee anterior ou quem fez os commits; sem histórico, UI -> mila, ETL ou backfill -> digo, refactor de app -> batista, framework gastown -> mayor. `bd -C <pasta> update <id> --assignee <crew>` (o painel decide a coluna pelo assignee; prosa no comentário não vale), comentário com o próximo passo CONCRETO, e `gc session nudge <crew> "<id>: <1 linha>"`.
+
+4. DECIDIR O TÉCNICO. A trava é uma escolha de engenharia (R5): escolha, registre opções e tradeoff, e execute 1, 2 ou 3.
+
+5. JUNTAR PERGUNTA DE PRODUTO (R6). A bead fica onde está, agora com a pergunta pronta.
+
+6. MANTER. Só por motivo legítimo e nomeado: épico com filhas vivas, deferred ou held com data, espera por evento real, janela de motor, hardware. Comentário de uma linha com o motivo. Quando for um destes quatro, ponha o rótulo `pilot:park-reason:<motivo>`: decisao-produto, janela-motor, hardware, externo (vocabulário fechado de ga-n4iqmbp, o que impede o vencimento de 24 h do no-auto-dispatch de reavaliar a bead à toa).
+
+Conte o que fez por ação: você vai reportá-las no último passo.
+'''
+
+[[steps]]
+id = "sua-vez"
+title = "Sua vez: só pergunta de produto pronta"
+needs = ["travadas"]
+description = '''
+  python3 -I "$GC_CITY_PATH/scripts/esteira-destravador.py" lote suavez 6 --rodada <n>
+
+Sua vez tem de ter SÓ pergunta de produto pronta: o Athos decidiu (12/12) que não entra no Kanban para destravar, quem precisa dele vai até ele. Para cada bead, `bd show` e uma destas:
+
+a. Alarme técnico (autoheal sem pergunta, `needs-human` sem pergunta, `next-action:mayor` técnico, bloqueio de infraestrutura): decida (R5) e aja como no passo anterior (FECHAR, DEVOLVER, ROTEAR); depois tire dela `aguarda:athos` e `next-action:athos*`, um por chamada.
+
+b. Refinada e esperando aprovação (`story:needs-approval`), sem pergunta de produto real, sem linha 🚨 e sem efeito para fora da cidade (R4): APROVAR. `bd label add <id> story:approved` e `bd label remove <id> story:needs-approval` (um por chamada); arme como na seção «Arm for dispatch» de skills/refino/references/story-bead-convention.md (`ctx:ready`, `exec:auto`, `gc.routed_to` pelo prefixo); `bd update <id> --set-metadata story.aprovado_em=<UTC ISO>`. O refino já passou pelo gate de refino, é por isso que ela está ali. Comentário: «esteira <n>: aprovada — sem pergunta de produto».
+
+c. Pergunta de produto real, sem opções prontas: escreva (R6). Com opções prontas: deixe como está.
+
+d. Fica em Sua vez sem `athos.acao`: escreva (1 a 3 linhas do que ele faz). Sem isso o painel mostra o aviso amarelo.
+'''
+
+[[steps]]
+id = "triagem"
+title = "Triagem: destravar o refino e completar o que está raso"
+needs = ["sua-vez"]
+description = '''
+  python3 -I "$GC_CITY_PATH/scripts/esteira-destravador.py" lote triagem 6 --rodada <n>
+
+Triagem são histórias cruas e bug, chore ou task que ainda não estão prontos (sem descrição útil, `ctx:thin`). Quem refina feature e story é o refino automático (auto-refino-dispatcher.sh, a cada 5 min, uma história por vez, e depois o gate de refino): você não refina à mão. O que é seu:
+
+a. bug, chore ou task sem descrição útil ou com `ctx:thin`: complete o contexto a partir da própria bead (título, comentários, histórico) e do código, em um parágrafo «o que / por quê / como saber que acabou»; tire `ctx:thin`; e DEVOLVA AO POOL (passo Travadas, ação 2). Se nem com o código dá para saber o que pedir: FECHAR como obsoleta ou duplicada com prova, ou JUNTAR PERGUNTA.
+
+b. feature ou story crua parada: `bd show` e o fim de .gc/logs/auto-refino-dispatcher.log. Claim `auto-refino:refining` velho não é seu: o próprio dispatcher o devolve à fila depois de 50 min (AUTO_REFINO_REFINING_TTL_MINUTES), e mexer nele disputa com essa recuperação. O que é seu: a escalada (`auto-refino:escalated`). Por falta de contexto técnico, decida (R5); por falta de decisão de produto, escreva a pergunta (R6).
+
+c. Por último, chame o refino uma vez, em segundo plano (é a única exceção ao R3: ele tem trava de instância única, então se o do launchd estiver rodando o seu sai sozinho):
+  bash "$GC_CITY_PATH/packs/town-deltas/assets/auto-refino-dispatcher.sh" >> "$GC_CITY_PATH/.gc/logs/auto-refino-dispatcher.log" 2>&1 &
+Não espere por ele. As histórias que o refino entregar (`story:needs-approval`) caem em Sua vez e saem na próxima rodada, ou nesta, se ainda houver teto.
+'''
+
+[[steps]]
+id = "fechar-rodada"
+title = "Fechar a rodada: antes/depois por coluna na ga-etjnc38"
+needs = ["triagem"]
+description = '''
+Feche com o que você FEZ, em contagens suas e reais (não estime):
+
+  python3 -I "$GC_CITY_PATH/scripts/esteira-destravador.py" end --rodada <n> --acoes "fechou N, devolveu N, roteou N, decidiu N, perguntas N, mantidas N, aprovadas N"
+
+O script mede o painel de novo e comenta a ga-etjnc38 com o antes/depois por coluna. O painel mede a cada 2 min: o «depois» pode não incluir as suas últimas escritas; é esperado, não repita nem espere. Rodada interrompida (Dolt lento, 3 erros seguidos): diga no --acoes, «parcial: Dolt lento».
+
+  0  comentado: terminou.
+  7  o comentário não saiu e o texto ficou salvo (a saída diz onde): copie a linha «Aprovadas ... -> ...» para o motivo de fechamento da sua bead.
+  5  a rodada foi trocada ou já estava fechada: não comente nada.
+
+Não crie bead nem mande mail com o resumo: o comentário na ga-etjnc38 é o relatório.
+'''
