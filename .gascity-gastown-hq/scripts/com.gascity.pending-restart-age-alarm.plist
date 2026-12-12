@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.gascity.pending-restart-age-alarm</string>
+
+  <!-- Pending-Restart Age Alarm (2026-12-12, ga-ultd2lp.1): bead do WA mergeada que espera restart de daemon (delivery:pending-restart)
+       ha mais de 2 h. Por rodada: lê o store whatsapp_automation, manda UM nudge + UM notify agregados ao Mayor (1 vez por bead por faixa:
+       >2 h, >6 h, >24 h, >72 h; cita bead, idade e qual daemon segura) e grava a medida do dia "no ar em <= 2 h" (meta >= 95%) em
+       .gc/state/pending-restart-delivery-daily.jsonl. DETECCAO APENAS: nenhuma bead e alterada.
+       KILL-SWITCH PRA_ENABLED=0. PRA_DRY_RUN=1 loga o que alarmaria sem enviar nem gravar o estado do alarme (a medida segue).
+       StartInterval 1207: UM run medido em ~50 s (12/12, load alto, dry-run no store real); 1207 > 24x isso, fora das faixas 297/300/318/899,
+       e o flock do script impede dois ao mesmo tempo (ga-y0g5x). Instancia unica.
+       NAO ESTA CARREGADO AO MERGEAR ESTE ARQUIVO (fica em scripts/ DE PROPOSITO: o deploy so instala plist de packs/town-deltas/assets/).
+       Carregar: docs/runbooks/pending-restart-age-alarm.md. -->
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/athos/gt/.gascity-gastown-hq/scripts/pending-restart-age-alarm.py</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq</string>
+
+  <key>StartInterval</key><integer>1207</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/pending-restart-age-alarm.out</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/pending-restart-age-alarm.err</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/athos/go/bin:/Users/athos/.local/bin</string>
+    <key>HOME</key>
+    <string>/Users/athos</string>
+    <key>GC_CITY_PATH</key>
+    <string>/Users/athos/gt/.gascity-gastown-hq</string>
+    <key>PRA_ENABLED</key>
+    <string>1</string>
+    <key>PRA_DRY_RUN</key>
+    <string>0</string>
+    <key>BEADS_DOLT_AUTO_START</key>
+    <string>0</string>
+  </dict>
+</dict>
+</plist>
