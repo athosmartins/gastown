@@ -4,27 +4,31 @@
 Contents
   Casos · Mutantes · Como roda
 
-CASOS  3 máquinas na mesma versão, e a chave nunca no argv do ssh · máquina quebrada não para as outras · ssh fora: mini16 = unreachable com bead, MBP = asleep sem bead · MBP em uso, pausado, presença ilegível ou script de presença ilegível não é tocado · worker que morre = incomplete com bead · versões diferentes ditas · config do ssh ilegível com máquina remota = rodada cega (só o mini segue) · --only escolhe, nome torto é uso errado · host torto na config = error com bead · defeito do job numa máquina não derruba as outras · --report: 3 noites boas seguidas, falha/versão diferente/buraco/máquina faltando quebram a sequência, --nights limita e linha torta é pulada com aviso.
-MUTANTES  os desta fatia (M131 em diante) moram na lista MUTANTS de test_nightly_update.py como «test_nightly_update_machines/Classe.teste».
+CASOS  3 máquinas na mesma versão, e a chave nunca no argv do ssh · máquina quebrada não para as outras · ssh fora: mini16 = unreachable com bead, MBP = asleep sem bead · MBP em uso, pausado, presença ilegível ou script de presença ilegível não é tocado · worker que morre = incomplete com bead · versões diferentes ditas · config do ssh ilegível com máquina remota = rodada cega (só o mini segue) · --only escolhe, nome torto é uso errado · host torto na config = error com bead · defeito do job numa máquina não derruba as outras · --report: 3 noites boas seguidas, falha/versão diferente/buraco/máquina faltando quebram a sequência, --nights limita e linha torta é pulada com aviso · gate-fix 1: o MBP tem a porta de presença mesmo sem a flag na config · ssh que falha por chave, host key ou nome é unreachable com bead até no MBP · o --report diz a idade da última noite e relógio torto é rc 1 · o plist (BEADS_DOLT_AUTO_START e BD_ACTOR, 01:30, RunAtLoad false, o guard de script ausente; mutantes do plist: à mão, o arnês só muta o script).
+MUTANTES  os desta fatia (M132 em diante; o M131 é da fatia 4) moram na lista MUTANTS de test_nightly_update.py como «test_nightly_update_machines/Classe.teste».
 Como roda: `python3 -I scripts/test_nightly_update_machines.py [Classe.teste ...]` (NU_SCRIPT troca o alvo).
 """
 from __future__ import annotations
 
 import json
 import os
+import plistlib
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)  # `python3 -I` não põe a pasta do script no caminho de import
 from test_nightly_update import Base, load_module, put  # noqa: E402
 
-# ssh de mentira: roda o comando na «máquina» $ST_ROOT/<host> (estado e HOME dela); ssh_down/<host> = host que não responde (rc 255, como o ssh)
+# ssh de mentira: roda o comando na «máquina» $ST_ROOT/<host> (estado e HOME dela); ssh_down/<host> = host que não responde (rc 255, como o ssh); o texto do arquivo, se houver, é o stderr dele (vazio = o prazo esgotado de um notebook dormindo)
 SSH = r'''#!/bin/sh
 echo "$@" >> "$ST_ROOT/ssh.log"
 while [ "$1" = "-o" ]; do shift 2; done
 host="$1"; shift
-[ -e "$ST_ROOT/ssh_down/$host" ] && { echo "ssh: connect to host $host: Operation timed out" >&2; exit 255; }
+[ -e "$ST_ROOT/ssh_down/$host" ] && { { [ -s "$ST_ROOT/ssh_down/$host" ] && cat "$ST_ROOT/ssh_down/$host" || echo "ssh: connect to host $host: Operation timed out"; } >&2; exit 255; }
 ST="$ST_ROOT/$host"; HOME="$ST/h"; export ST HOME
 exec sh -c "$*"
 '''
@@ -131,6 +135,31 @@ class MachineCases(Fleet):
             self.assertFalse(os.path.exists(os.path.join(self.root, "mbpt", "brew.log")), "nem o brew rodou")
             self.assertNotIn("nightly-update:mbp", self.log("bd.log"))
 
+    def test_the_mbp_is_gated_by_presence_even_when_the_config_forgets_the_flag(self):
+        self.fleet()
+        del self.cfg["hosts"]["mbp"]["presence_gate"]  # a flag é do provider (gc-session-ssh): esquecida lá, o job não pode passar a atualizar um MBP em uso
+        self.write_cfg()
+        for m in ("mbpt", "mini16t"):  # o MBP em uso e, de controle, o mini16 «em uso» também: a porta é só do notebook
+            self.cur = m
+            self.flag("presence", "uso")
+        self.cur = "local"
+        r = self.run3()
+        self.assertIn("mbp: skipped_presence", r.stdout, r.stdout + r.stderr)
+        self.assertEqual((self.at("mbpt", "gh"), self.at("mini16t", "gh")), ("2.100", "2.106"), "o MBP não é tocado; o mini16 não tem porta e atualiza")
+
+    def test_a_ssh_that_fails_for_a_reason_other_than_sleep_is_unreachable_with_a_bead_even_on_the_sleeping_mbp(self):
+        self.fleet()
+        for why, token in (("Permission denied (publickey).", "Permission denied"), ("Host key verification failed.", "Host key verification"), ("ssh: Could not resolve hostname mbpt: Name or service not known", "Could not resolve hostname")):
+            put(os.path.join(self.root, "ssh_down", "mbpt"), why + "\n", 0o644)
+            for f in ("bd.log", "notify.log"):  # um log por volta: o `create` de uma volta não pode provar a seguinte
+                if os.path.exists(os.path.join(self.root, f)):
+                    os.unlink(os.path.join(self.root, f))
+            r = self.run3()
+            self.assertIn("mbp: unreachable", r.stdout, why + r.stdout + r.stderr)
+            self.assertIn(token, r.stdout, "o motivo do ssh aparece, para quem abrir a bead")
+            self.assertIn("não rodou em mbp: unreachable", self.log("bd.log"), why)
+            self.assertIn("1 máquina(s) com problema", self.log("notify.log"), why)
+
     def test_worker_that_dies_midway_is_incomplete_with_a_bead(self):
         self.fleet()
         put(os.path.join(self.bin, "smokebrew"), '#!/bin/sh\n[ "$ST" = "' + self.st("mini16t") + '" ] && kill -9 $PPID\n[ "$(cat "$ST/linked/$1")" != "$(cat "$ST/bad/$1" 2>/dev/null)" ]\n')
@@ -192,6 +221,42 @@ class MachineCases(Fleet):
         self.assertIn("RuntimeError", got["mbp"]["detail"])
 
 
+class PlistCases(unittest.TestCase):
+    """o plist que o job entrega: o selftest antigo não o lia, e foi dele que veio o bloqueio do gate (BEADS_DOLT_AUTO_START ausente)."""
+    PLIST = os.path.join(HERE, "com.gascity.nightly-update.plist")
+    SCRIPT_IN_PLIST = "/Users/athos/gt/.gascity-gastown-hq/scripts/nightly-update.py"
+
+    def load(self) -> dict:
+        with open(self.PLIST, "rb") as f:
+            return plistlib.load(f)
+
+    def test_it_carries_what_the_city_demands_of_every_plist_it_loads(self):
+        env = self.load()["EnvironmentVariables"]
+        self.assertEqual(env.get("BEADS_DOLT_AUTO_START"), "0", "o bd que o launchd sobe sem isto levanta um Dolt próprio quando não acha o servidor (ga-d3ryi7k, 23/11), e este job só chama o bd quando algo falhou")
+        self.assertEqual(env.get("BD_ACTOR"), "automation", "o `bd comment` do job (o `create` leva --actor) sai com o ator da automação, não com o do usuário")
+        for lint in ("plist-bd-env-lint.py", "plist-comment-lint.py"):  # as duas guardas de plist do pre-push, nos mesmos termos
+            r = subprocess.run([sys.executable, "-I", os.path.join(HERE, lint), self.PLIST], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, lint + r.stdout + r.stderr)
+
+    def test_it_runs_at_0130_without_run_at_load_and_the_guard_alarms_when_the_script_is_gone(self):
+        d = self.load()
+        self.assertEqual((d["StartCalendarInterval"], d["RunAtLoad"]), ({"Hour": 1, "Minute": 30}, False))
+        home = tempfile.mkdtemp(prefix="nu-plist-")
+        self.addCleanup(shutil.rmtree, home, True)
+        put(os.path.join(home, ".local", "bin", "notify"), '#!/bin/sh\necho "$*" >> "$HOME/notify.log"\n')
+
+        def guard(script: str):  # o comando do plist com o script e o python do mini trocados pelos do teste: o que muda é só o caminho
+            cmd = d["ProgramArguments"][2].replace(self.SCRIPT_IN_PLIST, script).replace("/usr/bin/python3", sys.executable)
+            return subprocess.run(["/bin/bash", "-c", cmd], env={"HOME": home, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=60)
+        r = guard(os.path.join(home, "nao-existe.py"))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        with open(os.path.join(home, "notify.log")) as f:
+            self.assertIn("nao existe", f.read(), "script ausente avisa em vez de falhar calado")
+        put(os.path.join(home, "ok.py"), "import sys; print('isolado', sys.flags.isolated)\n", 0o644)
+        r = guard(os.path.join(home, "ok.py"))
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "isolado 1"), r.stderr)
+
+
 class ReportCases(Base):
     SAME = {"mini64": "2.1.341", "mini16": "2.1.341", "mbp": "2.1.341"}
 
@@ -243,6 +308,28 @@ class ReportCases(Base):
         self.assertEqual((r.stdout.count("BOA"), "2026-12-07" in r.stdout), (2, False), r.stdout)
         self.assertIn("2 linha(s) do log ilegível", r.stderr)
         self.assertEqual(self.streak(), 3, "a linha torta não desfaz as noites boas")
+
+    def test_the_report_says_how_old_the_last_recorded_night_is(self):
+        for d in ("2026-12-07", "2026-12-08", "2026-12-09"):
+            self.night(d, self.SAME)
+        r = self.run_nu("--report", now="2026-12-14 09:00")
+        self.assertIn("última noite registrada: 2026-12-09 (há 5 dia(s))", r.stdout)
+        self.assertEqual(r.stdout.strip().splitlines()[-1], "sequência de noites boas até a última: 3 (meta 3)", "a sequência segue sendo a última linha e não é desfeita: a idade vai ao lado, e quem lê vê que o job parou")
+        self.assertIn("(há 0 dia(s))", self.run_nu("--report", now="2026-12-09 09:00").stdout)
+        os.unlink(os.path.join(self.out, "nightly-update.jsonl"))
+        with open(os.path.join(self.out, "nightly-update.jsonl"), "w") as f:  # só linhas tortas: nenhuma noite para datar, e a sequência é 0 (sem a idade inventada)
+            f.write('{"night": "ontem", "host": "mini64"}\nnão é json\n')
+        r = self.run_nu("--report", now="2026-12-14 09:00")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("última noite registrada", r.stdout)
+        self.assertEqual(r.stdout.strip().splitlines()[-1], "sequência de noites boas até a última: 0 (meta 3)")
+
+    def test_an_unreadable_clock_is_rc_1_with_no_made_up_age(self):
+        self.night("2026-12-09", self.SAME)
+        r = self.run_nu("--report", now="ontem")
+        self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+        self.assertIn("NU_NOW ilegível", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@
        RunAtLoad false: instalar ou relogar nao atualiza nada; so o relogio dispara.
        O comando e um guard, nao o script direto: o plist pode ser carregado antes do script existir (o PRESENCE-DRIFT do
        daemon-presence-watchdog alarma plist de scripts/ nao carregado); sem o script, o disparo avisa em vez de falhar calado.
+       O job chama o bd so quando algo falhou (abre ou comenta a bead), isto e, quando a infra pode estar doente: BEADS_DOLT_AUTO_START=0 e regra da cidade em todo plist
+       (ga-d3ryi7k: sem ele, um bd subido pelo launchd que nao acha o servidor levanta um Dolt proprio, o chamariz de 23/11); BD_ACTOR=automation assina o comentario (o create leva o ator no argv).
        MERGEADO != VIVO: nada roda ate o `launchctl bootstrap` (decisao do Mayor, docs/runbooks/nightly-update.md). -->
   <key>ProgramArguments</key>
   <array>
@@ -24,6 +26,8 @@
     <key>GC_CITY_PATH</key><string>/Users/athos/gt/.gascity-gastown-hq</string>
     <key>HOME</key><string>/Users/athos</string>
     <key>PATH</key><string>/opt/homebrew/bin:/Users/athos/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>BEADS_DOLT_AUTO_START</key><string>0</string>
+    <key>BD_ACTOR</key><string>automation</string>
   </dict>
 
   <key>WorkingDirectory</key>
