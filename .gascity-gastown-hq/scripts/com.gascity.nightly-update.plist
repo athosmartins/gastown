@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.gascity.nightly-update</string>
+
+  <!-- Atualizacao noturna das 3 maquinas (ga-3gh8dx7.1): scripts/nightly-update.py atualiza Claude Code, brew, pacotes MCP e browsers
+       do Playwright, com teste de fumaca e volta atras por ferramenta (nunca beads/dolt/gc/tmux: NEVER no script).
+       01:30, todo dia: depois do reboot noturno (23:00, dreno ate ~00:30), antes do rebuild do engine (04:45), do restic (04:47-05:37)
+       e do reseed do MBP (05:50). O script se recusa fora de 00-06h e nao comeca item novo depois das 04:30.
+       RunAtLoad false: instalar ou relogar nao atualiza nada; so o relogio dispara.
+       O comando e um guard, nao o script direto: o plist pode ser carregado antes do script existir (o PRESENCE-DRIFT do
+       daemon-presence-watchdog alarma plist de scripts/ nao carregado); sem o script, o disparo avisa em vez de falhar calado.
+       MERGEADO != VIVO: nada roda ate o `launchctl bootstrap` (decisao do Mayor, docs/runbooks/nightly-update.md). -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>-c</string>
+    <string>S=/Users/athos/gt/.gascity-gastown-hq/scripts/nightly-update.py; if [ -f "$S" ]; then exec /usr/bin/python3 -I "$S"; fi; "$HOME/.local/bin/notify" -t "Atualizacao noturna: job falhou (script ausente)" -p 3 "nightly-update.py nao existe em $S"; exit 2</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>GC_CITY_PATH</key><string>/Users/athos/gt/.gascity-gastown-hq</string>
+    <key>HOME</key><string>/Users/athos</string>
+    <key>PATH</key><string>/opt/homebrew/bin:/Users/athos/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq</string>
+
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key><integer>1</integer>
+    <key>Minute</key><integer>30</integer>
+  </dict>
+
+  <key>RunAtLoad</key><false/>
+
+  <key>StandardOutPath</key><string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/nightly-update.out</string>
+  <key>StandardErrorPath</key><string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/nightly-update.err</string>
+</dict>
+</plist>
