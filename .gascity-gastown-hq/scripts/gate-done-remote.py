@@ -29,9 +29,9 @@ O QUE FAZ, EM ORDEM (passo que não consegue saber algo para sem escrever nada: 
   3b. O fix/<bead>-… que o origin já tem (lease_push, antes de qualquer escrita no banco): ausente, igual ao sha ou ancestral dele → o passo 1 empurra como sempre. Não-FF (o dispatcher rebaseou) →
      busca o branch e o main do origin em refs temporárias e só empurra se NADA se perde (`rev-list --right-only --cherry-pick`: todo commit do origin já está no main ou existe no sha como patch
      equivalente), com --force-with-lease=<ref>:<sha lido>; senão recusa dizendo para refazer sobre o que o origin tem. Nunca força às cegas.
-  4. A submissão É o /gate-done: os blocos bash dos passos 1 a 4 de commands/gate-done.md são lidos DAQUI, a cada execução, e rodados juntos no worktree
-     (push do branch, bead e rig, marcador, gate:queued, gate.submitted_by). Não há cópia deles neste arquivo: mudar o gate-done.md muda isto também.
-     Se o arquivo mudar de forma (não achar exatamente um bloco bash por passo), nada é empurrado.
+  4. A submissão É o /gate-done: o bash dos passos 1 a 4 (scripts/gate-done.sh, que o commands/gate-done.md manda rodar) é lido DAQUI, a cada execução, e rodado inteiro no worktree
+     (push do branch, bead e rig, marcador, gate:queued, gate.submitted_by). Não há cópia dele neste arquivo: mudar o gate-done.sh muda isto também.
+     Se o arquivo mudar de forma (não achar exatamente uma seção `## Step N` por passo 1-4, nessa ordem), nada é empurrado.
   5. Só depois do marcador, e só se `gate.submitted_by` aparece nele: solta a bead (tira `gc.routed_to`, depois o assignee, que só sai se ainda for o
      alias). Sem isso o pool do dog-remote recria uma sessão fresca a cada idle_timeout (15 min) enquanto a bead seguir atribuída ao alias (achado do
      dog-4 em ga-2hd02v.1.6). O guarda do gate faz o mesmo ao claimar; aqui é antes, para a janela não existir.
@@ -436,29 +436,17 @@ def pick_ref(mirror: str, refs: "MirrorRefs", sess: str, bid: str, rig: str) -> 
     return tip
 
 
-def gate_done_script(md: Path) -> str:
-    # falhou/ilegível (arquivo ausente ou não UTF-8) → Stop rc 2; vazio de blocos ou forma outra que 1 bloco por passo → Stop rc 2. Nada foi escrito ainda.
+def gate_done_script(sh: Path) -> str:
+    # falhou/ilegível (arquivo ausente ou não UTF-8) → Stop rc 2; sem as quatro seções `## Step N` (uma por passo 1-4, nessa ordem; o `## Step 2b` não conta) → Stop rc 2. Nada foi escrito ainda.
     try:
-        lines = md.read_text(encoding="utf-8").splitlines()
+        text = sh.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as e:
-        raise Stop(f"não consegui ler {md}: {e}", 2)
-    blocks: dict = {}
-    step, cur = None, None
-    for ln in lines:
-        if cur is None and ln.startswith("## "):
-            m = re.match(r"^## Step (\d+)\b", ln)
-            step = int(m.group(1)) if m else None
-        if cur is None and step in (1, 2, 3, 4) and ln.strip() == "```bash":
-            cur = []
-        elif cur is not None and ln.strip() == "```":
-            blocks.setdefault(step, []).append("\n".join(cur))
-            cur = None
-        elif cur is not None:
-            cur.append(ln)
-    if cur is not None or sorted(blocks) != [1, 2, 3, 4] or any(len(v) != 1 for v in blocks.values()):
-        got = ", ".join(f"passo {k}: {len(v)}" for k, v in sorted(blocks.items())) or "nenhum"
-        raise Stop(f"{md.name} mudou de forma (esperado exatamente 1 bloco bash em cada passo 1-4; achei {got}): não sei montar a submissão", 2)
-    return "\n".join(blocks[i][0] for i in (1, 2, 3, 4)) + "\n"
+        raise Stop(f"não consegui ler {sh}: {e}", 2)
+    steps = [int(m.group(1)) for m in re.finditer(r"^## Step (\d+)\b", text, re.M)]
+    if steps != [1, 2, 3, 4]:
+        got = ", ".join(f"passo {k}: {steps.count(k)}" for k in sorted(set(steps))) or "nenhum"
+        raise Stop(f"{sh.name} mudou de forma (esperado exatamente 1 seção `## Step N` em cada passo 1-4, nessa ordem; achei {got}): não sei montar a submissão", 2)
+    return text if text.endswith("\n") else text + "\n"
 
 
 def release(city: str, bead: str, alias: str, marker: str, store: str = "") -> None:
@@ -776,10 +764,10 @@ def deliver(city: str, ctx: Ctx, alias: str, sess: str, bead: dict, want: str | 
     branch = src if src.startswith("fix/") else f"fix/{bid}-{slugify(bead.get('title', ''))}"  # o nome no origin SEMPRE leva o id da bead (o gate o extrai dele); worker/… não leva
     if run(["git", "check-ref-format", "--branch", branch]).returncode != 0:
         raise Stop(f"{branch!r} não é um nome de branch válido")
-    script = gate_done_script(Path(city) / "commands" / "gate-done.md")
+    script = gate_done_script(Path(city) / "scripts" / "gate-done.sh")
     print(f"gate-done-remote: alias={alias} sessão={sess} bead={bid} {src}@{sha[:12]} → {branch}", flush=True)
     if os.environ.get("GATE_DONE_REMOTE_DRY_RUN") == "1":
-        print(f"ensaio: nada foi escrito (blocos do gate-done.md: {len(script.splitlines())} linhas)", flush=True)
+        print(f"ensaio: nada foi escrito (gate-done.sh: {len(script.splitlines())} linhas)", flush=True)
         if ctx.rig.guards:
             print(f"ensaio: no envio de verdade G12/G6/G7/G7b de {ctx.rig.name} rodam antes do worktree, pelos objetos de {sha[:12]} (wa-remote-guards.py); o ensaio não os roda", flush=True)
         return 0

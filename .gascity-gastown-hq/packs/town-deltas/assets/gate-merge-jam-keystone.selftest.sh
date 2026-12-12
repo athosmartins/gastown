@@ -22,6 +22,10 @@ DISPATCHER="$SELF_DIR/quality-gate-dispatcher.sh"
 GATE_DONE="$SELF_DIR/gate-done.md"
 # gate-done.md may live under commands/ when deployed; allow override.
 [ -f "$GATE_DONE" ] || GATE_DONE="$SELF_DIR/../../../commands/gate-done.md"
+# ga-h92i9z3.2: the bash of steps 1-4 moved from the command text to scripts/gate-done.sh; code asserts read it
+GATE_DONE_SH="$SELF_DIR/../../../scripts/gate-done.sh"
+[ -f "$GATE_DONE_SH" ] || GATE_DONE_SH="$SELF_DIR/gate-done.sh"
+GATE_DONE="$GATE_DONE_SH"
 
 PASS=0; FAIL=0
 ok()   { PASS=$((PASS+1)); echo "  ✓ $1"; }

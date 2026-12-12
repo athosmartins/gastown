@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # gate-done-remote.selftest.sh — prova hermética de scripts/gate-done-remote.py (ga-2hd02v.1.13): cidade, origin e espelho FALSOS em tmp, `bd`/`gc` falsos,
-# e o commands/gate-done.md DE VERDADE (a fonte única que o executável reaproveita: se ele mudar de forma, este teste quebra). Uma seção final roda a cadeia
+# e o scripts/gate-done.sh DE VERDADE (a fonte única que o executável reaproveita: se ele mudar de forma, este teste quebra). Uma seção final roda a cadeia
 # pelo remote-shim-wrapper.py real (ambiente montado do zero, cwd = cidade) e outra mata os mutantes (a seção 11, ga-2hd02v.3.10: o rig WA roda SEM o pre-push que executaria a árvore do nó). Nada toca a cidade nem o origin de verdade.
 # ga-2hd02v.1.18: as seções 9 e 9b cobrem `gate-done <bead> <ref> <sha>` (2ª bead da sessão, sha conferido antes do marcador, refs que a sessão não pode submeter) e a volta do gate.
 # ga-2hd02v.3.13: a seção 12 cobre o ref que o atalho submete (o commit da bead ATUAL, não o worker/<sessão> fixo preso em commit velho ou de outra bead), a recusa ANTES do push quando o commit não cita a bead,
@@ -108,6 +108,7 @@ git init -q --bare -b main "$ORIGIN"
 git clone -q "$ORIGIN" "$OUTER" 2>/dev/null
 mkdir -p "$CITY/scripts" "$CITY/commands" "$CITY/packs/town-deltas/assets"
 cp "$HQ/commands/gate-done.md" "$CITY/commands/gate-done.md"
+cp "$HQ/scripts/gate-done.sh" "$CITY/scripts/gate-done.sh"   # ga-h92i9z3.2: o bash dos passos 1-4 mora aqui; é o que o executável lê
 printf '#!/bin/sh\nexit 5\n' > "$CITY/packs/town-deltas/assets/pre-gate-review.sh"   # programa do pre-gate FECHADO (rc 5, nada no stdout): é o estado real desde 03/10
 printf 'base\n' > "$CITY/base.txt"
 G -C "$OUTER" add city/base.txt city/commands city/packs >/dev/null && G -C "$OUTER" commit -qm "base" && G -C "$OUTER" push -q origin HEAD:main 2>/dev/null
@@ -155,7 +156,7 @@ has "$T/out" "ensaio: nada foi escrito"; ok $? "ensaio diz que nada foi escrito"
 reset_db; FH_BEFORE=$(ls -l "$OUTER/.git/FETCH_HEAD" 2>&1); run_exe
 ok $((RC != 0)) "feliz: sai 0"
 [ "$(origin_has "$BR")" = "$SHA" ]; ok $? "feliz: o origin tem $BR no MESMO sha do espelho"
-has "$T/out" "Marker created: ga-mk1"; ok $? "feliz: o marcador foi criado (linha do gate-done.md)"
+has "$T/out" "Marker created: ga-mk1"; ok $? "feliz: o marcador foi criado (linha do gate-done.sh)"
 [ "$(dbq '.beads["ga-mk1"].metadata["gate.submitted_by"] // ""')" = "$ALIAS" ]; ok $? "feliz: gate.submitted_by = alias remoto"
 [ "$(dbq '[.beads["ga-mk1"].labels[] | select(startswith("branch:") or startswith("source-bead:") or startswith("type:") or startswith("gate-status:"))] | sort | join(",")')" = "branch:$BR,gate-status:ready,source-bead:ga-t1,type:quality-gate-marker" ]; ok $? "feliz: o marcador leva branch, source-bead, type e gate-status:ready"
 has_desc() { dbq '.beads["ga-mk1"].description' | grep -qF -- "$1"; }
@@ -168,7 +169,7 @@ has_desc "NAO verificada aqui"; ok $? "feliz: a auto-auditoria aparece como NÃO
 has "$T/out" "bead solta: ga-t1"; ok $? "feliz: a saída diz que soltou"
 has "$T/out" "submetido: $BR @ $SHA"; ok $? "feliz: a saída imprime o sha submetido"
 clean_after; ok $? "feliz: worktree, branch local e ref temporária foram recolhidos"
-[ -s "$T/git.log" ] && ! grep -qv '^cfg=2$' "$T/git.log"; ok $? "feliz: TODO git da submissão (exe e blocos do gate-done.md) leva gc.auto/maintenance.auto desligados"
+[ -s "$T/git.log" ] && ! grep -qv '^cfg=2$' "$T/git.log"; ok $? "feliz: TODO git da submissão (exe e passos do gate-done.sh) leva gc.auto/maintenance.auto desligados"
 eqs "$FH_BEFORE" "$(ls -l "$OUTER/.git/FETCH_HEAD" 2>&1)"; ok $? "feliz: o FETCH_HEAD do repositório compartilhado não foi tocado"
 [ "$(git -C "$OUTER" rev-parse main)" = "$MAINSHA" ] && [ "$(git -C "$OUTER" branch --show-current)" = main ]; ok $? "feliz: a árvore principal (main) ficou onde estava"
 
@@ -185,7 +186,7 @@ run_exe; ok $((RC != 1)) "reescrita (não-FF): recusa com 1, sem forçar"
 clean_after; ok $? "reescrita: o que a execução criou foi recolhido"
 git -C "$OUTER" push -q -f "$MIRROR" "$SHA:refs/heads/worker/$SESS"; git --git-dir="$ORIGIN" update-ref -d "refs/heads/$BR"   # volta ao estado do caso feliz
 
-# ── 4. recusas ANTES de qualquer escrita: a bead, o espelho, o ambiente e a forma do gate-done.md ──────────────────────────────────────────────────
+# ── 4. recusas ANTES de qualquer escrita: a bead, o espelho, o ambiente e a forma do gate-done.sh ──────────────────────────────────────────────────
 nothing_written() { [ "$(mut_count)" = 0 ] && ! origin_has "$BR" >/dev/null && [ ! -e "$CITY/.gc/gate-done-remote/wt-ga-t1" ]; }
 reset_db; python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d["beads"]["ga-t1"]["assignee"]="outro"; json.dump(d,open(sys.argv[1],"w"))' "$DB"
 run_exe; ok $((RC != 1)) "sem bead do alias: recusa 1"; has "$T/err" "nenhuma bead in_progress"; ok $? "sem bead: diz o motivo"; nothing_written; ok $? "sem bead: nada escrito"
@@ -202,17 +203,16 @@ reset_db; run_exe GC_SESSION_NAME=dog-remote-zzz999; ok $((RC != 1)) "espelho se
 reset_db; run_exe GATE_DONE_REMOTE_MIRROR="$T/nao-existe.git"; ok $((RC != 1)) "espelho ausente: recusa 1"; has "$T/err" "não existe neste mini"; ok $? "espelho ausente: diz o motivo"
 mkdir -p "$T/naogit"; reset_db; run_exe GATE_DONE_REMOTE_MIRROR="$T/naogit"; ok $((RC != 1)) "espelho que o git não lê: recusa 1"; has "$T/err" "não consegui ler worker/"; ok $? "espelho ilegível: 'não consegui ler', não 'o push não chegou'"; nothing_written; ok $? "espelho ilegível: nada escrito"
 ( cd "$T" && env -i HOME="$T/home" PATH="$BIN:/usr/bin:/bin" BEADS_ACTOR="$ALIAS" GC_SESSION_NAME="$SESS" "$CITY/scripts/gate-done-remote.py" ) > "$T/out" 2> "$T/err"; ok $(( $? != 2 )) "cwd fora da cidade: recusa 2"
-cp "$CITY/commands/gate-done.md" "$T/gate-done.md.orig"
-python3 -I - "$CITY/commands/gate-done.md" <<'EOF'
-import re, sys
-p = sys.argv[1]; s = open(p).read()
-i = s.index("## Step 3"); j = s.index("```bash", i); k = s.index("```", j + 8)
-open(p, "w").write(s[:j] + "```text" + s[j + 7:k] + "```" + s[k + 3:])   # o bloco do passo 3 deixa de ser bash
+cp "$CITY/scripts/gate-done.sh" "$T/gate-done.sh.orig"
+python3 -I - "$CITY/scripts/gate-done.sh" <<'EOF'
+import sys
+p = sys.argv[1]; s = open(p).read(); a = "\n## Step 3:"; assert s.count(a) == 1
+open(p, "w").write(s.replace(a, "\n## Passo 3:"))   # a seção do passo 3 deixa de existir com esse nome
 EOF
-reset_db; run_exe; ok $((RC != 2)) "gate-done.md sem o bloco do passo 3: recusa 2"; has "$T/err" "mudou de forma"; ok $? "md mudou: diz 'mudou de forma'"; nothing_written; ok $? "md mudou: NADA foi empurrado nem escrito"
-cp "$T/gate-done.md.orig" "$CITY/commands/gate-done.md"
-mv "$CITY/commands/gate-done.md" "$T/gdm.moved"; reset_db; run_exe; ok $((RC != 2)) "gate-done.md ilegível/ausente: recusa 2"; nothing_written; ok $? "md ausente: nada escrito"
-mv "$T/gdm.moved" "$CITY/commands/gate-done.md"
+reset_db; run_exe; ok $((RC != 2)) "gate-done.sh sem a seção do passo 3: recusa 2"; has "$T/err" "mudou de forma"; ok $? "script mudou: diz 'mudou de forma'"; nothing_written; ok $? "script mudou: NADA foi empurrado nem escrito"
+cp "$T/gate-done.sh.orig" "$CITY/scripts/gate-done.sh"
+mv "$CITY/scripts/gate-done.sh" "$T/gds.moved"; reset_db; run_exe; ok $((RC != 2)) "gate-done.sh ilegível/ausente: recusa 2"; nothing_written; ok $? "script ausente: nada escrito"
+mv "$T/gds.moved" "$CITY/scripts/gate-done.sh"
 
 # ── 5. restos de execução morta nunca são apagados; trava de instância única ───────────────────────────────────────────────────────────────────────
 reset_db; G -C "$OUTER" branch "$BR" "$MAINSHA"; run_exe; ok $((RC != 1)) "branch local de mesmo nome já existe: recusa 1"; has "$T/err" "resto de uma submissão anterior"; ok $? "resto: diz o que recolher"
@@ -239,14 +239,14 @@ git --git-dir="$ORIGIN" update-ref -d "refs/heads/$BR"
 reset_db; run_exe FAKE_BD_STEAL=1; ok $((RC != 0)) "bead que mudou de dono no meio: a submissão vale (sai 0)"
 [ "$(dbq '.beads["ga-t1"].assignee // ""')" = "outro-dono" ]; ok $? "mudou de dono: o dono novo NÃO foi tirado (sem força)"; has "$T/out" "AVISO: ga-t1 NÃO ficou solta"; ok $? "mudou de dono: AVISO, não 'solta'"
 git --git-dir="$ORIGIN" update-ref -d "refs/heads/$BR"
-python3 -I - "$CITY/commands/gate-done.md" <<'EOF'
+python3 -I - "$CITY/scripts/gate-done.sh" <<'EOF'
 import sys
 p = sys.argv[1]; s = open(p).read(); a = 'echo "Marker created: $MARKER_ID"'; assert a in s
 open(p, "w").write(s.replace(a, "true"))
 EOF
 reset_db; run_exe; ok $((RC != 4)) "script que sai 0 sem 'Marker created': sai 4"; has "$T/err" "NÃO repita às cegas"; ok $? "sem a linha do marcador: avisa para não repetir"
 [ "$(dbq '.beads["ga-t1"].assignee // ""')" = "$ALIAS" ]; ok $? "sem a linha do marcador: a bead NÃO foi solta"
-cp "$T/gate-done.md.orig" "$CITY/commands/gate-done.md"; git --git-dir="$ORIGIN" update-ref -d "refs/heads/$BR"
+cp "$T/gate-done.sh.orig" "$CITY/scripts/gate-done.sh"; git --git-dir="$ORIGIN" update-ref -d "refs/heads/$BR"
 
 # ── 7. a cadeia pelo remote-shim-wrapper REAL (ambiente do zero, cwd = cidade, config com gate_done_bin) ───────────────────────────────────────────
 WRAP="$HERE/remote-shim-wrapper.py"
@@ -306,7 +306,7 @@ has "$T/out" "submetido: $BR2 @ $SHAB"; ok $? "2ª bead: a saída imprime o sha 
 clean_after2 ga-t2 "$BR2"; ok $? "2ª bead: worktree, branch local e ref temporária foram recolhidos"
 reset_db2; run_exe_a -- ga-t2 "refs/heads/worker/$SESS-2" "$SHAB"
 ok $((RC != 0)) "ref escrito com refs/heads/: aceito, mesmo caminho"
-# ga-ldg7vyv: o id da bead tem o MESMO teto de níveis `.N` do passo 2 do gate-done.md e do validate_bead_id do guard (8): 4 e 8 níveis passam da guarda de forma
+# ga-ldg7vyv: o id da bead tem o MESMO teto de níveis `.N` do passo 2 do gate-done.sh e do validate_bead_id do guard (8): 4 e 8 níveis passam da guarda de forma
 # (qualquer recusa que venha depois é outra, nunca "forma:"); 9 níveis é recusa de forma (sai 2, nada lido nem escrito).
 for deep in wa-p7ag21.14.2.2.1 wa-d3ys32.1.2.3.4.5.6.7.8; do
   reset_db2; run_exe_a -- "$deep" "worker/$SESS-2" "$SHAB"
@@ -469,7 +469,7 @@ has "$T/out" "Marker created: ga-mk1"; ok $? "PS feliz: o marcador foi criado (n
 [ "$(dbq '.beads["ga-mk1"].metadata["gate.submitted_by"] // ""')" = "$PSALIAS" ]; ok $? "PS feliz: gate.submitted_by = alias do PS"
 [ "$(dbq '[.beads["ga-mk1"].labels[] | select(startswith("source-bead:") or startswith("bead-rig:") or startswith("branch:"))] | sort | join(",")')" = "bead-rig:property_scrapers,branch:$PSBR,source-bead:ps-t1" ]; ok $? "PS feliz: o marcador leva source-bead:ps-t1, bead-rig:property_scrapers e o branch"
 grep -qF "$PSRIG/.gc-worktrees/gate-done-remote/wt-ps-t1 -C create" "$T/bd.cwd"; ok $? "PS feliz: o marcador foi criado de DENTRO do worktree sob o caminho do rig ($PSRIG/.gc-worktrees/gate-done-remote)"
-dbq '.beads["ga-mk1"].description' | grep -qF -- "rig: property_scrapers"; ok $? "PS feliz: rig: property_scrapers na descrição (o worktree está SOB o caminho do rig, e o gate-done.md acha o rig por ele)"
+dbq '.beads["ga-mk1"].description' | grep -qF -- "rig: property_scrapers"; ok $? "PS feliz: rig: property_scrapers na descrição (o worktree está SOB o caminho do rig, e o gate-done.sh acha o rig por ele)"
 dbq '.beads["ga-mk1"].description' | grep -qF -- "bead_rig: property_scrapers"; ok $? "PS feliz: bead_rig: property_scrapers (a bead foi achada na loja do rig)"
 [ "$(psq '.beads["ps-t1"].labels | index("gate:queued") != null')" = true ]; ok $? "PS feliz: gate:queued na bead, NA LOJA DO RIG"
 [ -z "$(psq '.beads["ps-t1"].assignee // ""')" ] && [ "$(psq '.beads["ps-t1"].metadata | has("gc.routed_to")')" = false ] && [ "$(psq '.beads["ps-t1"].metadata | has("pilot.wa_node_alias")')" = false ]; ok $? "PS feliz: a bead foi SOLTA na loja do rig (sem assignee, sem rota e sem a marca do nó)"
@@ -1101,8 +1101,7 @@ EOF
 case_release_without_who() { run_exe FAKE_BD_NO_SUBMITTED_BY=1; [ "$(dbq '.beads["ga-t1"].assignee // ""')" = "$ALIAS" ]; }
 case_fetch_head() { b=$(ls -l "$OUTER/.git/FETCH_HEAD" 2>&1); run_exe; eqs "$b" "$(ls -l "$OUTER/.git/FETCH_HEAD" 2>&1)"; }
 case_md_shape() { python3 -I -c '
-import sys; p=sys.argv[1]; s=open(p).read(); i=s.index("## Step 3"); j=s.index("```bash", i); k=s.index("```", j + 8)
-open(p, "w").write(s[:j] + "```text" + s[j + 7:k] + "```" + s[k + 3:])' "$CITY/commands/gate-done.md"; run_exe; r=$RC; cp "$T/gate-done.md.orig" "$CITY/commands/gate-done.md"; [ "$r" = 2 ] && ! origin_has "$BR" >/dev/null; }
+import sys; p=sys.argv[1]; s=open(p).read(); open(p, "w").write(s.replace("\n## Step 3:", "\n## Passo 3:"))' "$CITY/scripts/gate-done.sh"; run_exe; r=$RC; cp "$T/gate-done.sh.orig" "$CITY/scripts/gate-done.sh"; [ "$r" = 2 ] && ! origin_has "$BR" >/dev/null; }
 case_list_fail() { run_exe FAKE_GIT_FAIL_SUB="--format=%(refname)"; [ "$RC" = 1 ] && ! origin_has "$BR" >/dev/null; }
 case_leftover_branch() { G -C "$OUTER" branch "$BR" "$MAINSHA"; run_exe; k=0; has "$T/err" "resto de uma submissão anterior" && k=1; git -C "$OUTER" branch -q -D "$BR" 2>/dev/null; [ "$k" = 1 ]; }
 case_cas() { run_exe FAKE_BD_STEAL=1; [ "$(dbq '.beads["ga-t1"].assignee // ""')" = "outro-dono" ]; }
@@ -1122,7 +1121,7 @@ mutant no-16-lista-que-falha-vira-vazia '    if ls.returncode != 0:
 mutant no-16-nao-apaga-o-resto-de-antes 'node_forget(mirror, sess, strict=True)  # resto de uma execução morta' 'pass  # resto de uma execução morta' case_node_stale
 mutant sem-checar-submitted_by 'if not who:' 'if False:' case_release_without_who
 mutant fetch-escreve-FETCH_HEAD '"--no-write-fetch-head", mirror, ' 'mirror, ' case_fetch_head
-mutant md-sem-checar-forma 'if cur is not None or sorted(blocks) != [1, 2, 3, 4] or any(len(v) != 1 for v in blocks.values()):' 'if False:' case_md_shape
+mutant md-sem-checar-forma 'if steps != [1, 2, 3, 4]:' 'if False:' case_md_shape
 mutant branch-alheio-nao-recusado 'if os.path.exists(wt) or refs.stdout.strip():' 'if os.path.exists(wt):' case_leftover_branch
 mutant listar-branches-falho-vira-vazio 'if refs.returncode != 0:' 'if False:' case_list_fail
 mutant solta-sem-compare-and-swap '"--if-assignee", alias, ' '' case_cas

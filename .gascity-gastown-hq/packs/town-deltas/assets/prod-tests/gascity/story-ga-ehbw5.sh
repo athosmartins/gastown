@@ -19,22 +19,24 @@ set -uo pipefail
 
 CITY="${CITY:-/Users/athos/gt/.gascity-gastown-hq}"
 GATE_DONE="$CITY/commands/gate-done.md"
+GATE_DONE_SH="$CITY/scripts/gate-done.sh"   # ga-h92i9z3.2: the bash moved out of the command text
 SELFTEST="$CITY/packs/town-deltas/assets/gate-done-marker-readback-selfheal.selftest.sh"
 
 log()  { echo "[prod-test:gascity ga-ehbw5] $*"; }
 fail() { echo "[prod-test:gascity ga-ehbw5] FAIL: $*" >&2; exit 1; }
 
 [[ -f "$GATE_DONE" ]] || fail "gate-done.md missing: $GATE_DONE"
+[[ -f "$GATE_DONE_SH" ]] || fail "gate-done.sh missing: $GATE_DONE_SH"
 [[ -x "$SELFTEST" ]] || fail "selftest missing or not executable: $SELFTEST"
 
 log "Checking the marker readback+self-heal block is present in Step 3..."
-grep -qF '_MARKER_LABELS=$(bd -C "$GC_CITY_PATH" show "$MARKER_ID"' "$GATE_DONE" \
-  || fail "marker readback not found in deployed gate-done.md — the fix did not deploy"
+grep -qF '_MARKER_LABELS=$(bd -C "$GC_CITY_PATH" show "$MARKER_ID"' "$GATE_DONE_SH" \
+  || fail "marker readback not found in deployed gate-done.sh — the fix did not deploy"
 log "  readback present ✓"
 
 log "Checking the self-heal call is present..."
-grep -qF 'bd -C "$GC_CITY_PATH" label add "$MARKER_ID" "gate-status:ready"' "$GATE_DONE" \
-  || fail "self-heal bd label add not found in deployed gate-done.md"
+grep -qF 'bd -C "$GC_CITY_PATH" label add "$MARKER_ID" "gate-status:ready"' "$GATE_DONE_SH" \
+  || fail "self-heal bd label add not found in deployed gate-done.sh"
 log "  self-heal present ✓"
 
 log "Checking the go:embed twin stayed in sync (ga-54iu invariant)..."

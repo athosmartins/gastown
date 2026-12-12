@@ -26,6 +26,9 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GATE_DONE="$SELF_DIR/../../../commands/gate-done.md"
 [ -f "$GATE_DONE" ] || GATE_DONE="$SELF_DIR/../../../internal/templates/commands/bodies/gate-done.md"
 [ -f "$GATE_DONE" ] || GATE_DONE="$SELF_DIR/gate-done.md"
+# ga-h92i9z3.2: the bash moved to scripts/gate-done.sh; the code asserts below read it
+GATE_DONE_SH="$SELF_DIR/../../../.gascity-gastown-hq/scripts/gate-done.sh"
+[ -f "$GATE_DONE_SH" ] && GATE_DONE="$GATE_DONE_SH"
 
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "  ✓ $1"; }
