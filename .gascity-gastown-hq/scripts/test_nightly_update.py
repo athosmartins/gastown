@@ -216,7 +216,8 @@ class Base(unittest.TestCase):
     def run_nu(self, *args: str, now: str = NIGHT, key: bool = True, extra: dict = None, input_: bytes = None) -> subprocess.CompletedProcess:
         env = {"PATH": self.bin + ":/usr/bin:/bin", "HOME": os.path.join(self.st(), "h"), "ST": self.st(), "ST_ROOT": self.root, "NU_OUT": self.out,
                "NU_BD": os.path.join(self.bin, "bd"), "NU_NOTIFY": os.path.join(self.bin, "notify"), "GC_CITY_PATH": self.T,
-               "NU_MANIFEST": os.path.join(self.T, "manifest.json"), "NU_NOW": now, "NU_KEY_CMD": os.path.join(self.bin, "secret") if key else "/usr/bin/false", "NU_MIN_FREE_GB": "0.001", "NU_MACHINE_TIMEOUT_S": "120"}
+               "NU_MANIFEST": os.path.join(self.T, "manifest.json"), "NU_NOW": now, "NU_KEY_CMD": os.path.join(self.bin, "secret") if key else "/usr/bin/false", "NU_MIN_FREE_GB": "0.001", "NU_MACHINE_TIMEOUT_S": "120",
+               "NU_MACHINES": "mini64"}  # só esta máquina: o padrão de produção são as três, e nenhum teste fora do test_nightly_update_machines.py pode chegar ao ssh
         env.update(extra or {})
         return subprocess.run([sys.executable, "-I", SCRIPT, *args], capture_output=True, text=True, env=env, timeout=240, input=input_ and input_.decode())
 
@@ -1036,7 +1037,7 @@ MUTANTS = [  # (nome, trecho exato do nightly-update.py, troca, teste que TEM qu
     ("M33 bead que já existe é duplicada em vez de comentada", "    if bid:\n        return sh(", "    if False:\n        return sh(", "BeadCases.test_existing_bead_is_commented_not_duplicated"),
     ("M34 bead que o bd não aceitou some em vez de ficar pendente", "            if not raised:\n                pending.append(p)", "            if not raised:\n                pass", "BeadCases.test_bd_down_keeps_it_pending_and_next_night_retries"),
     ("M35 `create` sem id conta como bead criada", 'return bool(re.fullmatch(r"[A-Za-z0-9._-]+", new))', "return True", "BeadCases.test_create_that_prints_no_id_stays_pending"),
-    ("M36 máquina incompleta sem bead", 'if m["state"] in ("incomplete", "error"):\n            out.append', 'if False:\n            out.append', "BrewCases.test_worker_that_dies_midway_is_incomplete"),
+    ("M36 máquina incompleta sem bead", 'if m["state"] in ("unreachable", "incomplete", "error"):\n            out.append', 'if False:\n            out.append', "BrewCases.test_worker_that_dies_midway_is_incomplete"),
     ("M37 pendente torto no state.json entra na fila", "queue = [p for p in prior if bead_ok(p)] + todo", "queue = prior + todo", "BeadCases.test_malformed_pending_beads_are_dropped_and_holds_survive"),
     ("M38 notify que falha fica calado", "if r.rc != 0:  # notify que falha", "if False:  # notify que falha", "ManifestCases.test_notify_that_fails_is_said_on_stderr"),
     ("M39 holds só gravados depois do bd", 'write_json(os.path.join(OUT, "state.json"), {"holds": holds, "pending_beads": queue[:50]', 'pass  # ({"holds": holds, "pending_beads": queue[:50]', "BeadCases.test_holds_are_on_disk_before_bd_runs"),
@@ -1144,6 +1145,25 @@ MUTANTS = [  # (nome, trecho exato do nightly-update.py, troca, teste que TEM qu
     ("M128 npm instala fora da pasta do pacote", 'return sh(["npm"] + args, timeout=timeout, cwd=self.dir)', 'return sh(["npm"] + args, timeout=timeout)', "test_nightly_update_npm/NpmCases.test_updated_runs_the_post_step_and_a_good_night_is_quiet"),
     ("M129 sem a fumaça de ANTES do pós-passo o browser que faltava não é provado", "    sb, why_b, _ = tool.smoke()\n    ok, out = tool.refresh()", '    sb, why_b, _ = "ok", "", frozenset()\n    ok, out = tool.refresh()', "test_nightly_update_npm/NpmCases.test_a_current_package_with_a_missing_browser_gets_it_installed"),
     ("M130 pacote global ausente vira presente", "return self.name in self._deps()", "self._deps(); return True", "test_nightly_update_npm/NpmCases.test_a_global_package_is_updated_rolled_back_and_never_installed_when_absent"),
+    ('M131 MBP em uso atualiza', 'if kv.get("presence") != "livre" or kv.get("paused", "1") != "0":', 'if False:', 'test_nightly_update_machines/MachineCases.test_mbp_in_use_paused_or_with_unreadable_presence_is_not_touched'),
+    ('M132 MBP pausado atualiza', ' or kv.get("paused", "1") != "0":', ':', 'test_nightly_update_machines/MachineCases.test_mbp_in_use_paused_or_with_unreadable_presence_is_not_touched'),
+    ('M133 sem a porta de presença', 'if h.get("presence_gate"):', 'if False:', 'test_nightly_update_machines/MachineCases.test_mbp_in_use_paused_or_with_unreadable_presence_is_not_touched'),
+    ('M134 ssh que não chega não é detectado', 'if r.rc in (255, None) and not any(read_rows(r.out)[:2]):', 'if False:', 'test_nightly_update_machines/MachineCases.test_ssh_down_mini16_is_unreachable_with_a_bead_and_the_sleeping_mbp_is_asleep_without_one'),
+    ('M135 host que não dorme vira asleep (sem bead)', '"asleep" if h.get("sleeps") else "unreachable"', '"asleep"', 'test_nightly_update_machines/MachineCases.test_ssh_down_mini16_is_unreachable_with_a_bead_and_the_sleeping_mbp_is_asleep_without_one'),
+    ('M136 unreachable não alarma', 'sick = [m for m in results if m["state"] in ("unreachable", "incomplete", "error")]', 'sick = [m for m in results if m["state"] in ("incomplete", "error")]', 'test_nightly_update_machines/MachineCases.test_ssh_down_mini16_is_unreachable_with_a_bead_and_the_sleeping_mbp_is_asleep_without_one'),
+    ('M137 worker sem linha final conta como ok (por ssh)', 'if not ended:', 'if False:', 'test_nightly_update_machines/MachineCases.test_worker_that_dies_midway_is_incomplete_with_a_bead'),
+    ('M138 chave na linha de comando do ssh', '; export PATH; exec python3 -I -c "', '; export PATH; K=" + payload.decode().split(chr(10))[0] + "; exec python3 -I -c "', 'test_nightly_update_machines/MachineCases.test_three_machines_same_version_and_the_key_never_reaches_the_ssh_argv'),
+    ('M139 --only ignorado', 'wanted = list(dict.fromkeys(x for x in (a.only or os.environ.get("NU_MACHINES", "")).split(",") if x)) or list(FLEET)', 'wanted = list(FLEET)', 'test_nightly_update_machines/MachineCases.test_only_picks_the_machines_and_a_wrong_name_is_a_usage_error'),
+    ('M140 nome de máquina torto aceito', 'if [w for w in wanted if w not in FLEET]:', 'if False:', 'test_nightly_update_machines/MachineCases.test_only_picks_the_machines_and_a_wrong_name_is_a_usage_error'),
+    ('M141 host torto na config é aceito', 'if not isinstance(h, dict) or not isinstance(h.get("ssh"), str) or not re.fullmatch(r"[A-Za-z0-9._@-]+", h["ssh"]):', 'if not isinstance(h, dict):', 'test_nightly_update_machines/MachineCases.test_a_malformed_host_in_the_config_is_an_error_with_a_bead_and_the_others_run'),
+    ('M142 config do ssh ilegível não é rodada cega', 'return blind(f"config do provider ilegível ({cfg_path}: {e.__class__.__name__}): não sei alcançar mini16/mbp", a.dry_run)', 'raw = {}', 'test_nightly_update_machines/MachineCases.test_unreadable_ssh_config_is_a_blind_round_only_when_a_remote_machine_is_wanted'),
+    ('M143 defeito numa máquina derruba a rodada', 'except Exception as e:  # noqa: BLE001 — defeito do job nesta máquina', 'except ZeroDivisionError as e:  # noqa: BLE001 — defeito do job nesta máquina', 'test_nightly_update_machines/MachineCases.test_a_job_defect_in_one_machine_does_not_lose_the_others'),
+    ('M144 report ignora a falha', 'n["bad"] == 0 and', 'True and', 'test_nightly_update_machines/ReportCases.test_a_failure_a_different_version_or_a_gap_breaks_the_streak'),
+    ('M145 report: claude de menos de 3 máquinas serve', 'set(n["claude"]) == set(FLEET) and', 'True and', 'test_nightly_update_machines/ReportCases.test_a_night_without_proof_for_all_three_machines_is_not_a_good_night'),
+    ('M146 report: estado da máquina não conta', 'all(n["hosts"].get(h) == "ok" for h in FLEET)', 'True', 'test_nightly_update_machines/ReportCases.test_a_night_without_proof_for_all_three_machines_is_not_a_good_night'),
+    ('M147 report: buraco entre as noites conta', '(prev - night).days != 1', 'False', 'test_nightly_update_machines/ReportCases.test_a_failure_a_different_version_or_a_gap_breaks_the_streak'),
+    ('M148 report: --nights ignorado', 'sorted(by)[-max(nights, 1):]', 'sorted(by)', 'test_nightly_update_machines/ReportCases.test_nights_limits_the_listing_and_a_torn_line_is_skipped_with_a_warning'),
+    ('M149 report: linha torta pulada em silêncio', '    if skipped:\n', '    if False:\n', 'test_nightly_update_machines/ReportCases.test_nights_limits_the_listing_and_a_torn_line_is_skipped_with_a_warning'),
 ]
 
 
