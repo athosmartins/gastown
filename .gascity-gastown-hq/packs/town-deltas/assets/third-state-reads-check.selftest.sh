@@ -11,6 +11,7 @@
 #   C. modes     conf absent / off / warn / enforce / invalid, kill switches, enforce_pct arms (first assignment wins, unreadable arms file = rc 2)
 #   D. controls  sixteen mutants of the checker, each of which one case above must catch (a check that cannot fail proves nothing)
 #   E. wiring    step 2e of the gate formula extracted and run (bash 3.2 and zsh) against fixture worktrees; gate-done.md and its template copy, in parity
+#   F. units     the checker's own helpers and numbers (strip_comments, call_args, parse_diff, the 3-line window, the draw, the caps) called directly: ga-rvdgu3a
 # Hermetic: scratch dir only, throw-away git repos, needs python3 and git. Env: TSR_HQ (city root, default: three levels up), TSR_KEEP=1. bash 3.2 safe.
 set -uo pipefail
 
@@ -335,6 +336,275 @@ AUDIT="$(grep -n '^## Pre-flight Self-Audit: THE THIRD STATE' "$GATE_DONE" | hea
 grep -q '^## Pre-flight Check: NEW READS NEED A FAILURE TEST' "$GATE_DONE" && sed -n '/^## Contents/,/^## [^C]/p' "$GATE_DONE" | grep -q 'NEW READS NEED A FAILURE TEST' && ok "gate-done.md: the section exists and is listed under ## Contents" || bad "gate-done.md: section or its Contents entry missing"
 if [ -f "$GATE_DONE_BODY" ]; then cmp -s "$GATE_DONE" "$GATE_DONE_BODY" && ok "internal/templates/commands/bodies/gate-done.md is byte-identical to the city copy" || bad "the two gate-done.md copies differ"
 else echo "  SKIP $GATE_DONE_BODY not present in this tree (parity checked where the repo is)"; fi
+
+echo "== F. units: the helpers and numbers of the checker, called directly (ga-rvdgu3a: mutants the end-to-end cases above cannot see) =="
+# EQUIVALENT e0e8593402: the initial ln = 0 of parse_diff is never read: every hunk header assigns ln before a '+' line can be collected, and hunk is False until then
+UNITS="$W/units.py"; mkdir -p "$W/units-tmp"
+cat > "$UNITS" <<'PYEOF'
+# Calls the checker's own functions (argv[1] = the checker, argv[2] = a scratch dir) and prints one "ok<TAB>label" or "bad<TAB>label<TAB>detail" line per
+# assertion, then "end<TAB>n". A checker that cannot even be imported or a run that never reaches "end" is a failure for the caller.
+import importlib.util, sys, os, io, errno, shutil, tempfile, types, subprocess, contextlib
+
+spec = importlib.util.spec_from_file_location("tsr", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+CHK = sys.argv[1]
+T = tempfile.mkdtemp(prefix="units.", dir=sys.argv[2])
+N = [0]
+
+
+def check(label, cond, detail=""):
+    N[0] += 1
+    print(("ok\t%s" % label) if cond else ("bad\t%s\t%s" % (label, str(detail)[:300].replace("\n", "|"))))
+
+
+def guard(label, fn):
+    try:
+        fn()
+    except BaseException as e:  # a mutant that crashes a helper is a mutant that is caught
+        print("bad\t%s\tcrashed: %s: %s" % (label, type(e).__name__, str(e)[:120]))
+
+
+# --- strip_comments: a '#' inside quotes is not a comment, an escaped quote does not close the string
+def u1():
+    check("strip_comments keeps a '#' inside double quotes and cuts the real comment", m.strip_comments('x = "a # b"  # c') == 'x = "a # b"  ', m.strip_comments('x = "a # b"  # c'))
+    check("strip_comments keeps a '#' inside single quotes", m.strip_comments("x = 'a # b' # c") == "x = 'a # b' ", m.strip_comments("x = 'a # b' # c"))
+    check("strip_comments: an escaped quote does not close the string", m.strip_comments('x = "a\\" # b"') == 'x = "a\\" # b"', m.strip_comments('x = "a\\" # b"'))
+    check("strip_comments: a whole-line comment is empty, '#' glued to a word is no comment", m.strip_comments("# c") == "" and m.strip_comments("a#b") == "a#b" and m.strip_comments("x = 1  # c") == "x = 1  ")
+guard("u1", u1)
+
+
+# --- call_args: top-level arguments of a call
+def u2():
+    check("call_args splits at the top level only (nested call and brackets)", m.call_args("f(1), 2)", 0) == ["f(1)", "2"] and m.call_args("[1, 2], {3: 4})", 0) == ["[1, 2]", "{3: 4}"], (m.call_args("f(1), 2)", 0), m.call_args("[1, 2], {3: 4})", 0)))
+    check("call_args: an escaped quote inside a string argument stays in that argument", m.call_args('"a\\"b", 2)', 0) == ['"a\\"b"', "2"], m.call_args('"a\\"b", 2)', 0))
+    check("call_args: a comma inside a string is not a separator", m.call_args('"a,b", 2)', 0) == ['"a,b"', "2"], m.call_args('"a,b", 2)', 0))
+    check("call_args: a call that never closes is None, an empty call is []", m.call_args("a, b", 0) is None and m.call_args(")", 0) == [])
+guard("u2", u2)
+
+
+# --- file_not_read: a read beside a write is still a read
+def u3():
+    c = 'open(a, "w").write(p.read_text())'
+    check("file_not_read: read_text beside a write-mode open is still a read", m.file_not_read(c, c) is False)
+    check("file_not_read: a write-only open is not a read, a plain open is", m.file_not_read('open(a, "w")', 'open(a, "w")') is True and m.file_not_read("open(a)", "open(a)") is False)
+guard("u3", u3)
+
+
+# --- git_diff: the timeout and the stderr cut, through a stub
+def u4():
+    seen = {}
+
+    def mk(rc, err=b"", out=b"", boom=None):
+        def run(cmd, **kw):
+            seen.update(kw)
+            if boom:
+                raise boom
+            return types.SimpleNamespace(returncode=rc, stderr=err, stdout=out)
+        return types.SimpleNamespace(run=run, SubprocessError=subprocess.SubprocessError)
+    real = m.subprocess
+    try:
+        m.subprocess = mk(0, out=b"hello")
+        check("git_diff returns the diff text", m.git_diff("r", "b", "h") == "hello")
+        check("git_diff gives git 120 s", seen.get("timeout") == 120, seen.get("timeout"))
+        m.subprocess = mk(128, err=b"x" * 300)
+        try:
+            m.git_diff("r", "b", "h")
+            check("git_diff: a failing git raises Cant", False, "no exception")
+        except m.Cant as e:
+            s = str(e)
+            check("git_diff: a failing git raises Cant with the rc and at most 200 chars of stderr", "(rc 128)" in s and "x" * 200 in s and "x" * 201 not in s, s[:80])
+        m.subprocess = mk(0, boom=OSError("boom"))
+        try:
+            m.git_diff("r", "b", "h")
+            check("git_diff: git that cannot run raises Cant", False, "no exception")
+        except m.Cant as e:
+            check("git_diff: git that cannot run raises Cant", "could not run: boom" in str(e), str(e))
+    finally:
+        m.subprocess = real
+guard("u4", u4)
+
+
+# --- parse_diff: only added lines, with their line numbers; what it cannot place is counted
+def u5():
+    pd = m.parse_diff
+    check("parse_diff: added lines with their numbers", pd("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1,2 @@\n+one\n+two\n") == ({"x": [(1, "one"), (2, "two")]}, 0))
+    r = pd("--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+hello\n")
+    check("parse_diff: a header with no 'diff --git' line before it is still read", r == ({"x": [(1, "hello")]}, 0), r)
+    r = pd("diff --git a/x b/x\n--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n")
+    check("parse_diff: a deleted file (+++ /dev/null) is not an unreadable header", r == ({}, 0), r)
+    r = pd("diff --git a/x b/x\n+++ c/x\n@@ -0,0 +1 @@\n+z\n")
+    check("parse_diff: a non-default prefix is counted (header + the line it hides = 2)", r == ({}, 2), r)
+    r = pd("diff --git a/x b/x\n+++ b/x\n@@ garbage @@\n+z\n")
+    check("parse_diff: a hunk header it cannot read is counted, and the line number falls back to 0", r == ({"x": [(0, "z")]}, 1), r)
+    r = pd("diff --git a/x b/x\n+stray\n")
+    check("parse_diff: a '+' line outside any hunk is ignored", r == ({}, 0), r)
+    r = pd("diff --git a/x b/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n")
+    check("parse_diff: a removed line is not an added one", r == ({"x": [(1, "new")]}, 0), r)
+    r = pd("diff --git a/x b/x\n@@ -0,0 +1 @@\n+x\n")
+    check("parse_diff: an added line in a hunk of no known file is counted", r == ({}, 1), r)
+guard("u5", u5)
+
+
+# --- lang_of / waiver_of
+def u6():
+    lo = m.lang_of
+    check("lang_of: by extension", lo("x.py", [(1, "")]) == "py" and lo("x.sh", [(1, "")]) == "sh" and lo("x.rb", [(1, "")]) == "")
+    check("lang_of: a new extensionless file by its shebang on line 1", lo("bin/t", [(1, "#!/usr/bin/env python3")]) == "py" and lo("bin/t", [(1, "#!/bin/bash")]) == "sh")
+    check("lang_of: a shebang on line 2 is not a shebang", lo("bin/t", [(2, "#!/bin/bash")]) == "")
+    check("lang_of: a file with an unknown extension is not read by its shebang", lo("x.txt", [(1, "#!/bin/bash")]) == "")
+    check("lang_of: an extensionless file with no added lines is unknown, not a crash", lo("Makefile", []) == "")
+guard("u6", u6)
+
+
+def u7():
+    w = m.waiver_of
+    check("waiver_of: the reason, without the marker", w("x = 1  # third-state-waiver: it cannot fail here", "") == "it cannot fail here", w("x = 1  # third-state-waiver: it cannot fail here", ""))
+    check("waiver_of: the line above counts", w("x", "# third-state-waiver: cannot be missing at all") == "cannot be missing at all")
+    check("waiver_of: a reason under 10 chars is no waiver", w("# third-state-waiver: short", "") == "")
+guard("u7", u7)
+
+
+# --- find_reads: the 3-line probe window and the cap of 3 unsupported lines
+def u8():
+    unsup = m.find_reads({"a.go": [(i, "f, _ = os.Open(p)") for i in range(1, 6)]})[2]
+    check("find_reads: at most 3 unsupported-language lines are reported per file", len(unsup) == 3, unsup)
+    gap = m.find_reads({"lib/m.py": [(1, "f = open("), (2, "p,"), (3, "a=1,"), (4, "b=2,"), (5, '"w")')]})[0]
+    check("find_reads: a call whose mode is past the 3-line window is a read (never hidden by a guess)", len(gap) == 1 and gap[0][1] == 1, gap)
+    near = m.find_reads({"lib/m.py": [(1, "f = open("), (2, "p,"), (3, "a=1,"), (4, '"w")')]})[0]
+    check("find_reads: a call whose mode is on the 3rd following line is judged on the whole call (write-only: no read)", near == [], near)
+guard("u8", u8)
+
+
+# --- load_conf
+def conf_of(text):
+    d = tempfile.mkdtemp(dir=T)
+    with open(os.path.join(d, m.CONF), "w") as fh:
+        fh.write(text)
+    return m.load_conf(d)
+
+
+def u9():
+    check("load_conf: mode alone leaves enforce_pct at 100", conf_of("mode=enforce\n") == ("ok", "enforce", 100), conf_of("mode=enforce\n"))
+    check("load_conf: an inline comment is cut", conf_of("mode=warn   # a note\n") == ("ok", "warn", 100), conf_of("mode=warn   # a note\n"))
+    check("load_conf: enforce_pct 1 and 100 are valid", conf_of("enforce_pct=1\n") == ("ok", "enforce", 1) and conf_of("enforce_pct=100\n") == ("ok", "enforce", 100), (conf_of("enforce_pct=1\n"), conf_of("enforce_pct=100\n")))
+    check("load_conf: enforce_pct 0 and 101 are invalid", conf_of("enforce_pct=0\n")[0].startswith("invalid:") and conf_of("enforce_pct=101\n")[0].startswith("invalid:"), (conf_of("enforce_pct=0\n"), conf_of("enforce_pct=101\n")))
+    check("load_conf: an empty file is invalid, never absent", conf_of("# only a comment\n")[0] == "invalid:no-keys", conf_of("# only a comment\n"))
+guard("u9", u9)
+
+
+# --- arm_of: the draw is a contract (a bead's arm must not move between releases)
+def u10():
+    d = tempfile.mkdtemp(dir=T)
+    got = {b: m.arm_of(d, b, 50, False) for b in ("ga-g1", "ga-g4", "ga-g7", "ga-g8")}
+    want = {"ga-g1": ("enforce", ""), "ga-g4": ("holdout", ""), "ga-g7": ("enforce", ""), "ga-g8": ("enforce", "")}
+    check("arm_of: the arm drawn at pct 50 for four known beads never changes", got == want, got)
+    check("arm_of: a draw exactly on the pct is a holdout (enforce only when value mod 100 < pct)", m.arm_of(d, "ga-edge130", 37, False) == ("holdout", "") and m.arm_of(d, "ga-edge130", 38, False) == ("enforce", ""), (m.arm_of(d, "ga-edge130", 37, False), m.arm_of(d, "ga-edge130", 38, False)))
+    e = tempfile.mkdtemp(dir=T)
+    os.mkdir(os.path.join(e, m.ARMS))
+    arm, why = m.arm_of(e, "ga-q", 50, False)
+    check("arm_of: an unreadable arms file says why in words (strerror), and draws nothing", arm is None and os.strerror(errno.EISDIR) in why, (arm, why))
+guard("u10", u10)
+
+
+# --- main(), in-process, with the diff stubbed
+def run_main(argv, diff=None, conf=None, env=None, cant=None):
+    d = tempfile.mkdtemp(dir=T)
+    if conf is not None:
+        with open(os.path.join(d, m.CONF), "w") as fh:
+            fh.write(conf)
+    saved_env, saved_argv, saved_gd = dict(os.environ), sys.argv, m.git_diff
+    out = io.StringIO()
+    try:
+        for k in ("THIRD_STATE_READS_STATE_DIR", "THIRD_STATE_READS_CHECK", "GC_CITY", "GC_CITY_PATH"):
+            os.environ.pop(k, None)
+        if env is None:
+            os.environ["THIRD_STATE_READS_STATE_DIR"] = d
+        else:
+            os.environ.update(env(d))
+        os.environ["COLUMNS"] = "300"
+
+        def gd(repo, base, head):
+            if cant:
+                raise m.Cant(cant)
+            return diff
+        m.git_diff = gd
+        sys.argv = ["third-state-reads-check.py"] + argv
+        rc = None
+        with contextlib.redirect_stdout(out):
+            try:
+                rc = m.main()
+            except SystemExit as e:
+                rc = e.code
+        return rc, out.getvalue()
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+        sys.argv, m.git_diff = saved_argv, saved_gd
+
+
+def newfile(path, lines):
+    return "diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n%s" % (path, path, path, len(lines), "".join("+%s\n" % l for l in lines))
+
+
+GAP = newfile("lib/m.py", ["def load(p):", "    return open(p).read()"])
+
+
+def u11():
+    rc, out = run_main([], diff=GAP, conf="mode=enforce\n")
+    check("main: enforce + a read with no failure test = rc 1 and 'REFUSED'", rc == 1 and "REFUSED" in out and "AVISO" not in out, (rc, out[:200]))
+    rc, out = run_main([], diff=GAP, conf="mode=warn\n")
+    check("main: warn = rc 0, 'AVISO (mode warn, does not refuse)' and no 'REFUSED'", rc == 0 and "AVISO (mode warn, does not refuse)" in out and "REFUSED" not in out, (rc, out[:200]))
+    rc, out = run_main([], conf="mode=enforce\n", cant="boom")
+    check("main: a diff that cannot be read says reads=0 (nothing was recognised), rc 2", rc == 2 and "reads=0 uncovered=0" in out and "verdict=nao-sei" in out, (rc, out[-200:]))
+    long = "    return open(p).read()  " + "z" * 130
+    rc, out = run_main([], diff=newfile("lib/m.py", ["def load(p):", long]), conf="mode=enforce\n")
+    t = long.strip()
+    check("main: the finding line is cut at exactly 110 chars", rc == 1 and t[:110] in out and t[:111] not in out, (rc, out[:300]))
+    docs6 = "".join(newfile("docs/%s.md" % c, ["x"]) for c in "abcdef")
+    rc, out = run_main([], diff=docs6, conf="mode=enforce\n")
+    check("main: 6 skipped files: 5 are named, then ' ...'", "6 changed file(s) NOT analysed" in out and "docs/e.md ..." in out and "docs/f.md" not in out, out[:300])
+    docs5 = "".join(newfile("docs/%s.md" % c, ["x"]) for c in "abcde")
+    rc, out = run_main([], diff=docs5, conf="mode=enforce\n")
+    check("main: exactly 5 skipped files: all named, no ' ...'", "5 changed file(s) NOT analysed" in out and "docs/e.md" in out and " ..." not in out, out[:300])
+guard("u11", u11)
+
+
+def u12():
+    a, b = os.path.join(T, "cityA"), os.path.join(T, "cityB")
+    rc, out = run_main([], diff="", env=lambda d: {"GC_CITY": a})
+    check("main: the state dir comes from GC_CITY first", os.path.join(a, ".gc") in out, out[:200])
+    rc, out = run_main([], diff="", env=lambda d: {"GC_CITY_PATH": b})
+    check("main: ...then from GC_CITY_PATH", os.path.join(b, ".gc") in out, out[:200])
+    rc, out = run_main([], diff="", env=lambda d: {"GC_CITY": a, "GC_CITY_PATH": b})
+    check("main: ...and GC_CITY wins when both are set", os.path.join(a, ".gc") in out and os.path.join(b, ".gc") not in out, out[:200])
+    rc, out = run_main(["--help"], diff="", conf="mode=enforce\n")
+    check("main --help describes the tool with the first line of the docstring", rc == 0 and "refuses a NEW failable read" in out, out[:300])
+guard("u12", u12)
+
+
+def u13():
+    d = tempfile.mkdtemp(dir=T)
+    with open(os.path.join(d, m.CONF), "w") as fh:
+        fh.write("mode=enforce\nenforce_pct=50\n")
+    env = dict(os.environ, THIRD_STATE_READS_STATE_DIR=d)
+    env.pop("THIRD_STATE_READS_CHECK", None)
+    code = "import runpy, sys\nsys.argv = ['x', '--bead', 'ga-\\udcff']\nrunpy.run_path(%r, run_name='__main__')\n" % CHK
+    p = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, env=env, timeout=60)
+    out = p.stdout.decode("utf-8", "replace")
+    check("an internal error exits 2 with 'NÃO SEI', never 1 (a crash must not look like a finding)", p.returncode == 2 and "internal error" in out, (p.returncode, out[:200], p.stderr[:200]))
+guard("u13", u13)
+
+shutil.rmtree(T, ignore_errors=True)
+print("end\t%d" % N[0])
+PYEOF
+"$PY" -I "$UNITS" "${CHKX:-$CHK}" "$W/units-tmp" > "$W/units.out" 2> "$W/units.err"; URC=$?
+# vazio → no "end" line, so the last check below is bad; falhou/ilegível → rc != 0 or a crash before "end", same; only ok/bad/end lines are read (the end line proves the run reached its last assertion)
+UNITS_END=0; UNITS_OK=0
+while IFS="$(printf '\t')" read -r st label detail; do
+  case "$st" in ok) UNITS_OK=$((UNITS_OK+1)); ok "units: $label" ;; bad) bad "units: $label :: ${detail:-}" ;; end) UNITS_END=1 ;; esac
+done < "$W/units.out"
+[ "$URC" = 0 ] && [ "$UNITS_END" = 1 ] && [ "$UNITS_OK" -ge 50 ] && ok "units: the run reached its last assertion ($UNITS_OK ok)" || bad "units: rc=$URC end=$UNITS_END ok=$UNITS_OK :: $(head -c 300 "$W/units.err" | tr '\n' '|')"
 
 echo "selftest: $PASS passed, $FAILN failed"
 REACHED_END=1
