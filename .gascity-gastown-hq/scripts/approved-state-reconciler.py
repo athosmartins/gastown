@@ -52,6 +52,13 @@ ALSO (ga-2xdj1x): once per cycle, apart from the story:approved work above, it r
 are slices of a feature to feature (feature_slice_type.py has the rule; own kill-switch
 ARC_FEATURE_SLICE_TYPE_ENABLED, and DRY_RUN covers it too).
 
+ALSO (ga-n4iqmbp): once per cycle it gives a second look to the open beads that carry
+`pilot:no-auto-dispatch` for more than 24 h with no owner: code work goes back to the pool (exec:auto +
+story:approved, the label off), the rest gets ONE question to the Mayor (next-action:mayor); the
+`pilot:park-reason:{decisao-produto,janela-motor,hardware,externo}` vocabulary never expires and an unreadable
+read changes nothing (no_auto_dispatch_expiry.py has the rule; own kill-switch
+ARC_NO_AUTO_DISPATCH_EXPIRY_ENABLED, and DRY_RUN covers it too).
+
 LAUNCHD: one-shot, StartInterval=600 — launchd controls cadence, not internal sleep.
 DPW: add com.gascity.approved-state-reconciler to DPW_CRITICAL after Mayor deploys.
 """
@@ -82,6 +89,7 @@ except ImportError:
 import park_labels
 import bead_state
 import feature_slice_type
+import no_auto_dispatch_expiry
 import gate_queue_backlog
 from gate_queue_backlog import (
     _gate_queue_depth, _gate_queue_throughput, _gate_queue_suppress_reason,
@@ -172,6 +180,14 @@ try:
         "ARC_FEATURE_SLICE_TYPE_MAX_FIXES", str(feature_slice_type.DEFAULT_MAX_FIXES)))
 except ValueError:      # a typo in this env must not stop the whole reconciler at import
     FEATURE_SLICE_TYPE_MAX_FIXES = feature_slice_type.DEFAULT_MAX_FIXES
+# ga-n4iqmbp: the step that expires `pilot:no-auto-dispatch` after 24 h with no owner (no_auto_dispatch_expiry.py).
+# Its own kill-switch; DRY_RUN above covers it too. The cap bounds how many beads ONE cycle may return or ask about.
+NO_AUTO_DISPATCH_EXPIRY_ENABLED = os.environ.get("ARC_NO_AUTO_DISPATCH_EXPIRY_ENABLED", "1") == "1"
+try:
+    NO_AUTO_DISPATCH_EXPIRY_MAX_FIXES = int(os.environ.get(
+        "ARC_NO_AUTO_DISPATCH_EXPIRY_MAX_FIXES", str(no_auto_dispatch_expiry.DEFAULT_MAX_FIXES)))
+except ValueError:      # a typo in this env must not stop the whole reconciler at import
+    NO_AUTO_DISPATCH_EXPIRY_MAX_FIXES = no_auto_dispatch_expiry.DEFAULT_MAX_FIXES
 # STARVE_MIN: a buildable bead should dispatch within ~2 pilot sweeps (5min each) + margin.
 STARVE_MIN = int(os.environ.get("STARVE_MIN", "20"))
 # STARVE_MIN_PRI2/PRI3: lower-priority beads legitimately queue longer behind higher-
@@ -495,6 +511,8 @@ _bd_delivery_branch_prefixes = None  # () -> list[str]|None; ga-3ebneo — the s
 _bd_branch_stranded = None  # (bead_id) -> (repo, ref, age_days)|None; ga-32u6s orphan-branch probe
 _bd_slice_run = None        # (rig_root, args) -> (rc, stdout)|None; every bd call of the
                             # slice-type step (ga-2xdj1x) — list, show, update, comment
+_bd_expiry_run = None       # (rig_root, args) -> (rc, stdout)|None; every bd call of the
+                            # no-auto-dispatch expiry step (ga-n4iqmbp) — list, show, sql, update, comment
 # _bd_gate_queue_markers/_read_gate_log_lines moved to gate_queue_backlog.py (ga-ahn3v) —
 # selftest scenarios below stub them as gate_queue_backlog.<name>, not a local global.
 _read_pilot_dispatchable_file = None  # () -> dict|None; parsed+freshness-checked
@@ -5397,6 +5415,38 @@ def _sweep_feature_slice_types(now=None, state=None):
     return counters
 
 
+# ── no-auto-dispatch expiry step (ga-n4iqmbp) ─────────────────────────────────
+def _sweep_no_auto_dispatch_expiry(now=None, state=None):
+    """An open bead that carries `pilot:no-auto-dispatch` for more than 24 h with no owner goes back to the
+    pool (code work) or gets ONE question to the Mayor (no_auto_dispatch_expiry.py has the rule, the
+    closed vocabulary that never expires, and the three answers every read can give). Returns the counters
+    dict, or None when the step did not run (kill-switch off, or the stubbed world below).
+
+    Same shape as _sweep_feature_slice_types: it reads and writes through bd in EVERY store, so the ~100
+    hermetic scenarios of --selftest — which stub `_bd_approved` and never expect a live bd — must not
+    reach it: with `_bd_approved` stubbed and no `_bd_expiry_run` of its own, the step stays out. A test of
+    this step sets `_bd_expiry_run`. The last counters are kept in state["noauto_expiry_last"] (the log line
+    is the count today; a `nao_verificado` that does not go away shows there across cycles)."""
+    if not NO_AUTO_DISPATCH_EXPIRY_ENABLED:
+        _log("  no-auto-dispatch expiry step disabled via ARC_NO_AUTO_DISPATCH_EXPIRY_ENABLED=0")
+        return None
+    run = _bd_expiry_run
+    roots = [r.strip() for r in RIG_ROOTS if r.strip()]
+    if run is None:
+        if _bd_approved is not None:
+            return None
+        roots = [r for r in roots if os.path.isdir(r)]
+        run = lambda root, args: no_auto_dispatch_expiry.real_bd(root, args, BD_BIN)
+    counters = no_auto_dispatch_expiry.sweep(
+        roots, run, now=now, dry_run=DRY_RUN, log=_log, max_fixes=NO_AUTO_DISPATCH_EXPIRY_MAX_FIXES)
+    _log("  " + no_auto_dispatch_expiry.summary_line(counters))
+    if isinstance(state, dict):
+        state["noauto_expiry_last"] = {
+            k: v for k, v in counters.items() if not isinstance(v, list)}
+        state["noauto_expiry_last"]["ts"] = now if now is not None else time.time()
+    return counters
+
+
 # ── main reconciliation cycle ─────────────────────────────────────────────────
 def run_cycle(now, state):
     """One full cycle across all rig stores. Returns (processed, routed, alarmed)."""
@@ -5545,6 +5595,13 @@ def run_cycle(now, state):
         _sweep_feature_slice_types(now, state)
     except Exception as e:
         _log("  slice-type step UNEXPECTED ERROR (fail-open): %r" % (e,))
+
+    # ga-n4iqmbp: `pilot:no-auto-dispatch` with no owner expires after 24 h — its own fail-open try, for the
+    # same reason as the slice-type step above.
+    try:
+        _sweep_no_auto_dispatch_expiry(now, state)
+    except Exception as e:
+        _log("  no-auto-dispatch expiry step UNEXPECTED ERROR (fail-open): %r" % (e,))
 
     _log("cycle done:%d processed, %d routed, %d alarmed" % (total_p, total_r, total_a))
     return total_p, total_r, total_a
