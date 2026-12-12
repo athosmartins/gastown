@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""test_esteira_destravador.py (ga-hh035n2): suíte hermética de scripts/esteira-destravador.py e dos arquivos que o cercam. Cidade, HOME, estado e relógio (ESTEIRA_NOW) são de mentira; o painel é um servidor HTTP de verdade (porta efêmera) servindo o /api/data que o daemon serve; gc e bd são executáveis falsos que gravam o argv de cada chamada, então «não disparou» se prova olhando as chamadas.
+`python3 -I scripts/test_esteira_destravador.py` (3.11+ para os testes de TOML). ED_UNDER_TEST=<cópia do script ao lado dos irmãos> roda a suíte contra um mutante."""
+import importlib.util, json, os, re, shutil, subprocess, sys, tempfile, threading, time, unittest  # noqa: E401
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - python < 3.11
+    tomllib = None
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+SUT = os.environ.get("ED_UNDER_TEST") or os.path.join(HERE, "esteira-destravador.py")
+HQ, PACK = os.path.dirname(HERE), os.path.join(os.path.dirname(HERE), "packs", "town-deltas")
+FAKE = '''#!/usr/bin/env python3
+import json, os, sys
+d, n = os.environ["FAKE_DIR"], os.path.basename(sys.argv[0])
+with open(os.path.join(d, "calls.jsonl"), "a") as f:
+    f.write(json.dumps([n] + sys.argv[1:]) + "\\n")
+p = os.path.join(d, "rc." + n)
+sys.exit(int(open(p).read()) if os.path.exists(p) else 0)
+'''
+CHAVES = {"aprovadas": "story:approved", "travadas": "story:travada", "triagem": "esteira:auto", "suavez": "sua:vez"}
+PREF = {"aprovadas": "ga", "travadas": "wa", "triagem": "ps", "suavez": "ga"}
+
+
+class Painel:
+    """O daemon do painel: GET /api/data devolve `payload` (ou `body` cru, ou `status` != 200)."""
+
+    def __init__(self):
+        self.payload, self.status, self.body, fora = {}, 200, None, self
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(h):
+                h.send_response(fora.status if h.path == "/api/data" else 404)
+                h.end_headers()
+                h.wfile.write(fora.body if fora.body is not None else json.dumps(fora.payload).encode())
+
+            def log_message(h, *a):
+                pass
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = "http://127.0.0.1:%d" % self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class World:
+    def __init__(self):
+        self.tmp = tempfile.mkdtemp(prefix="esteira-")
+        self.city, self.home, self.fake = (os.path.join(self.tmp, d) for d in ("city", "home", "fake"))
+        for d in (os.path.join(self.city, ".gc"), os.path.join(self.home, ".gc"), self.fake):
+            os.makedirs(d)
+        self.escreve(os.path.join(self.fake, "bd"), FAKE, 0o755)
+        self.escreve(os.path.join(self.city, "city.toml"), '[workspace]\nname = "hq"\n\n[[rigs]]\nname = "whatsapp_automation"\nprefix = "wa"\n\n[[rigs]]\nname = "sem_caminho"\nprefix = "zz"\n')
+        self.escreve(os.path.join(self.city, ".gc", "site.toml"), '[[rigs]]\nname = "whatsapp_automation"\npath = "/rigs/wa"\n')
+        self.now, self.painel = int(time.time()), Painel()
+        self.estado_dir = os.path.join(self.city, ".gc", "esteira")
+        self.lease, self.off = os.path.join(self.estado_dir, "rodada.lock"), os.path.join(self.city, ".gc", "esteira.off")
+        self.publicar()
+
+    @staticmethod
+    def escreve(caminho, texto, modo=0o644):
+        os.makedirs(os.path.dirname(caminho), exist_ok=True)
+        with open(caminho, "w") as f:
+            f.write(texto)
+        os.chmod(caminho, modo)
+
+    def close(self):
+        self.painel.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def publicar(self, rh=None, restaurado=None, hora=None, quadro=None, **n):
+        c = dict(dict(aprovadas=12, travadas=214, triagem=40, suavez=9), **n)
+        self.painel.payload = {"board": quadro if quadro is not None else {CHAVES[k]: [{"id": "%s-%s%d" % (PREF[k], k[:3], i), "title": "T  %s\t%d" % (k, i)} for i in range(v)] for k, v in c.items()},
+                               "rig_health": rh or {}, "restaurado_de": restaurado, "refreshed_at": hora or time.strftime("%Y-%m-%d %H:%M", time.gmtime(self.now - 3 * 3600 - 30))}
+
+    def estado(self, **kw):
+        self.escreve(os.path.join(self.estado_dir, "state.json"), json.dumps(kw))
+
+    def le_estado(self):
+        with open(os.path.join(self.estado_dir, "state.json")) as f:
+            return json.load(f)
+
+    def lease_velha(self, inicio, idade):
+        self.escreve(os.path.join(self.lease, "info.json"), json.dumps({"inicio": inicio, "usados": 0}))
+        os.utime(self.lease, (self.now - idade, self.now - idade))
+
+    def env(self, **extra):
+        e = dict(os.environ, GC_CITY_PATH=self.city, HOME=self.home, ESTEIRA_NOW=str(self.now), ESTEIRA_PAINEL_URL=self.painel.url, FAKE_DIR=self.fake, ESTEIRA_BD=os.path.join(self.fake, "bd"))
+        e.update({k: str(v) for k, v in extra.items()})
+        return e
+
+    def run(self, *args, **extra):
+        p = subprocess.run([sys.executable, "-I", SUT] + list(args), env=self.env(**extra), capture_output=True, text=True, timeout=60)
+        return p.returncode, p.stdout, p.stderr
+
+    def mod(self):
+        with mock.patch.dict(os.environ, self.env()):
+            m = importlib.util.module_from_spec(importlib.util.spec_from_file_location("ed", SUT))
+            m.__spec__.loader.exec_module(m)
+        return m
+
+    def chamadas(self, nome):
+        try:
+            with open(os.path.join(self.fake, "calls.jsonl")) as f:
+                return [c for c in map(json.loads, f) if c[0] == nome]
+        except FileNotFoundError:
+            return []
+
+    def avanca(self, s):
+        self.now += s
+        self.publicar()
+
+    def abrir(self, *args, **extra):
+        rc, out, _ = self.run("start", *args, **extra)
+        assert rc == 0, out
+        return str(self.now)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.w = World()
+        self.addCleanup(lambda: self.w.close())  # fecha o mundo de QUANDO o teste acabou: novo() troca o mundo no meio de um teste
+
+    def novo(self):
+        self.w.close()
+        self.w = World()
+
+    @staticmethod
+    def ids(out):
+        return [ln.split("\t")[0] for ln in out.splitlines()]
+
+
+class TestPuras(Base):
+    def test_ler_painel(self):
+        m, n = self.w.mod(), self.w.now
+        p, erro = m.ler_painel(n)
+        self.assertEqual((erro, p["parcial"], p["hora"], m.contagem(p)), (None, [], time.strftime("%H:%M", time.gmtime(n - 3 * 3600 - 30)), dict(aprovadas=12, travadas=214, triagem=40, suavez=9)))
+        self.w.publicar(rh={"hq": {"status": "partial"}, "wa": {"status": "down"}, "ok": {"status": "up"}})
+        self.assertEqual(m.ler_painel(n)[0]["parcial"], ["hq", "wa"])
+        self.w.publicar(aprovadas=0, travadas=0, triagem=0, suavez=0)
+        self.assertEqual(m.contagem(m.ler_painel(n)[0]), dict(aprovadas=0, travadas=0, triagem=0, suavez=0))  # quadro vazio de verdade, sem bucket fora do ar
+        self.w.publicar(quadro={"story:approved": [{"id": "ga-1"}], "story:travada": []})
+        self.assertEqual(m.contagem(m.ler_painel(n)[0]), dict(aprovadas=1, travadas=0, triagem=None, suavez=None))  # coluna ausente: não medida, não 0
+        for rotulo, ajuste in (("quadro vazio", lambda: self.w.publicar(quadro={})), ("restaurado do disco", lambda: self.w.publicar(restaurado="09:40")), ("medido há 21 min", lambda: self.w.publicar(hora=time.strftime("%Y-%m-%d %H:%M", time.gmtime(n - 3 * 3600 - 1260)))),
+                               ("sem refreshed_at", lambda: self.w.publicar(hora="ontem")), ("medido no futuro", lambda: self.w.publicar(hora=time.strftime("%Y-%m-%d %H:%M", time.gmtime(n - 3 * 3600 + 600)))), ("tudo zero com bucket fora do ar", lambda: self.w.publicar(rh={"hq": {"status": "down"}}, aprovadas=0, travadas=0, triagem=0, suavez=0))):
+            with self.subTest(rotulo):
+                ajuste()
+                self.assertIsNone(m.ler_painel(n)[0])
+        na = n - n % 60  # no minuto cheio: refreshed_at tem granularidade de minuto, só assim a idade é exatamente 1200 s
+        self.w.publicar(hora=time.strftime("%Y-%m-%d %H:%M", time.gmtime(na - 3 * 3600 - 1200)))
+        self.assertIsNotNone(m.ler_painel(na)[0])  # exatamente no limite ainda vale
+        self.w.publicar()
+        for body, status in ((b"{not json", 200), (None, 500)):
+            self.w.painel.body, self.w.painel.status = body, status
+            self.assertIn("não respondeu", m.ler_painel(n)[1])
+        self.w.painel.close()
+        self.assertIn("não respondeu", m.ler_painel(n)[1])
+        self.w.painel = Painel()
+
+
+class TestRodada(Base):
+    def test_start_abre_a_rodada(self):
+        rc, out, _ = self.w.run("start")
+        self.assertEqual(rc, 0)
+        for trecho in ("RODADA=%d gatilho=tempo" % self.w.now, "ANTES  aprovadas=12 travadas=214 triagem=40 suavez=9  (painel ", "TETO   30 beads"):
+            self.assertIn(trecho, out)
+        self.assertEqual((os.path.isdir(self.w.lease), self.w.le_estado()["last_start"]), (True, self.w.now))
+
+    def test_start_recusas_e_o_que_nao_deixam_para_tras(self):
+        w = lambda: self.w  # noqa: E731
+        for rotulo, prepara, rc, lease in (
+                ("desligada", lambda: w().escreve(w().off, ""), 3, False), ("painel fora", lambda: setattr(w().painel, "status", 500), 6, False), ("rodada recente (2699 s)", lambda: w().estado(last_start=w().now - 2699), 8, False),
+                ("no intervalo exato (2700 s)", lambda: w().estado(last_start=w().now - 2700), 0, True), ("lease ainda viva (5400 s)", lambda: w().lease_velha(1, 5400), 4, True), ("lease morta (5401 s)", lambda: w().lease_velha(1, 5401), 0, True),
+                ("estado ilegível: segue e conserta", lambda: w().escreve(os.path.join(w().estado_dir, "state.json"), "{not json"), 0, True)):
+            with self.subTest(rotulo):
+                self.novo()
+                prepara()
+                self.assertEqual((self.w.run("start")[0], os.path.isdir(self.w.lease)), (rc, lease))
+        self.novo()
+        self.w.abrir()
+        self.assertEqual(self.w.run("start")[0], 8)
+        rc, out, _ = self.w.run("start", "--forcar")
+        self.assertEqual((rc, "OUTRA RODADA ATIVA" in out), (4, True))
+
+    def test_start_que_nao_consegue_gravar_devolve_a_lease(self):
+        os.makedirs(os.path.join(self.w.estado_dir, "state.json"))  # um diretório onde devia haver o arquivo: ler e gravar falham (IsADirectoryError)
+        rc, out, _ = self.w.run("start")
+        self.assertEqual((rc, os.path.exists(self.w.lease), "não consegui gravar" in out), (2, False, True))
+
+    def test_start_rouba_lease_morta_e_avisa(self):
+        self.w.lease_velha(1234, 5401)
+        rc, out, _ = self.w.run("start")
+        self.assertEqual(rc, 0)
+        self.assertIn("a rodada anterior (início 1234) não fechou", out)
+        with open(os.path.join(self.w.lease, "info.json")) as f:
+            self.assertEqual(json.load(f)["anterior_sem_fim"], 1234)
+
+    def test_so_um_de_varios_starts_simultaneos_abre(self):
+        ps = [subprocess.Popen([sys.executable, "-I", SUT, "start", "--forcar"], env=self.w.env(), stdout=subprocess.PIPE, text=True) for _ in range(4)]
+        self.assertEqual(sorted((p.communicate(), p.returncode)[1] for p in ps), [0, 4, 4, 4])
+
+    def test_quem_abriu_a_rodada(self):
+        self.assertIn("gatilho=tempo", self.w.run("start")[1])
+        self.novo()
+        self.assertIn("gatilho=manual", self.w.run("start", "--manual")[1])
+
+    def test_lote_exige_a_rodada_certa(self):
+        self.assertEqual(self.w.run("lote", "travadas", "--rodada", "1")[0], 5)  # sem lease
+        r = self.w.abrir()
+        for rotulo, args, rc in (("rodada trocada", ("travadas", "--rodada", "999"), 5), ("sem --rodada", ("travadas",), 64), ("coluna que não é de lote", ("aprovadas", "--rodada", r), 64),
+                                 ("N que não é número", ("travadas", "x", "--rodada", r), 64), ("sem coluna", ("--rodada", r), 64), ("posicional a mais", ("travadas", "3", "9", "--rodada", r), 64), ("opção desconhecida", ("travadas", "--rodada", r, "--nao-existe"), 64)):
+            with self.subTest(rotulo):
+                self.assertEqual(self.w.run("lote", *args)[0], rc)
+
+    def test_lote_formato_stores_e_titulo(self):
+        r = self.w.abrir()
+        self.assertEqual(self.w.run("lote", "travadas", "2", "--rodada", r)[1], "wa-tra0\t/rigs/wa\tT travadas 0\nwa-tra1\t/rigs/wa\tT travadas 1\n")
+        self.assertEqual(self.w.run("lote", "triagem", "1", "--rodada", r)[1], "ps-tri0\t?\tT triagem 0\n")  # prefixo que não resolve: «?», nunca um chute
+        self.assertEqual(self.w.run("lote", "suavez", "1", "--rodada", r)[1], "ga-sua0\t%s\tT suavez 0\n" % self.w.city)
+
+    def test_lote_teto_sem_repeticao_e_renova_a_lease(self):
+        r = self.w.abrir()
+        os.utime(self.w.lease, (self.w.now - 5000,) * 2)
+        a = self.ids(self.w.run("lote", "travadas", "3", "--rodada", r, ESTEIRA_LOTE_MAX=5)[1])
+        self.assertGreaterEqual(os.stat(self.w.lease).st_mtime, self.w.now - 2)
+        b = self.ids(self.w.run("lote", "travadas", "9", "--rodada", r, ESTEIRA_LOTE_MAX=5)[1])
+        self.assertEqual((a, b), (["wa-tra0", "wa-tra1", "wa-tra2"], ["wa-tra3", "wa-tra4"]))
+        rc, out, err = self.w.run("lote", "travadas", "--rodada", r, ESTEIRA_LOTE_MAX=5)
+        self.assertEqual((rc, out, "teto" in err), (0, "", True))
+        self.w.escreve(os.path.join(self.w.lease, "info.json"), json.dumps({"inicio": int(r), "usados": "x"}))  # contador ilegível: o teto vale cheio, nada sai
+        self.assertEqual(self.w.run("lote", "suavez", "1", "--rodada", r)[1], "")
+
+    def test_lote_sem_n_entrega_o_que_falta_e_sem_painel_nao_gasta_o_teto(self):
+        r = self.w.abrir()
+        self.w.painel.status = 500
+        rc, out, _ = self.w.run("lote", "travadas", "--rodada", r)
+        self.assertEqual((rc, "PAINEL NÃO MEDIDO" in out, len(out.splitlines())), (6, True, 1))
+        self.w.painel.status = 200
+        self.assertEqual(len(self.w.run("lote", "travadas", "--rodada", r, ESTEIRA_LOTE_MAX=4)[1].splitlines()), 4)
+
+    def test_vistas_valem_12_horas_e_sobrevivem_a_rodada(self):
+        r = self.w.abrir()
+        self.w.run("lote", "suavez", "2", "--rodada", r)
+        self.w.run("end", "--rodada", r)
+        self.w.avanca(43199)
+        r = self.w.abrir()
+        self.assertEqual(self.ids(self.w.run("lote", "suavez", "1", "--rodada", r)[1]), ["ga-sua2"])
+        self.w.run("end", "--rodada", r)
+        self.w.avanca(1)
+        self.w.estado()
+        r = self.w.abrir()
+        self.assertEqual(self.ids(self.w.run("lote", "suavez", "1", "--rodada", r)[1]), ["ga-sua0"])  # a primeira saiu há 12 h exatas: volta
+        self.w.escreve(os.path.join(self.w.estado_dir, "vistas.json"), "{not json")  # vistas ilegíveis não escondem bead nenhuma
+        self.assertEqual(self.ids(self.w.run("lote", "suavez", "1", "--rodada", r)[1]), ["ga-sua0"])
+
+    def test_end_relatorio_antes_depois_e_lease_solta(self):
+        r = self.w.abrir()
+        self.w.avanca(2400)
+        self.w.publicar(aprovadas=31, travadas=190, triagem=33, suavez=3)
+        rc, out, _ = self.w.run("end", "--rodada", r, "--acoes", "fechou 5, devolveu 12")
+        (_, c, city, verbo, epico, texto), = self.w.chamadas("bd")
+        linhas = texto.splitlines()
+        self.assertEqual((rc, c, city, verbo, epico, out.strip()), (0, "-C", self.w.city, "comment", "ga-etjnc38", texto))
+        self.assertIn("(40 min) · gatilho: tempo", linhas[0])
+        self.assertEqual(linhas[1:4:2], ["Aprovadas 12 → 31 (+19) · Travadas 214 → 190 (-24) · Triagem 40 → 33 (-7) · Sua vez 9 → 3 (-6)", "Feito: fechou 5, devolveu 12"])
+        self.assertFalse(os.path.exists(self.w.lease))
+        self.assertEqual((self.w.run("end", "--rodada", r)[0], len(self.w.chamadas("bd"))), (5, 1))  # fechar duas vezes não comenta duas vezes
+
+    def test_end_degradado_diz_interrogacao_e_avisos(self):
+        self.w.lease_velha(777, 5401)
+        self.w.publicar(rh={"wa": {"status": "partial"}})
+        r = self.w.abrir()
+        self.w.painel.status = 500
+        self.w.run("end", "--rodada", r)
+        texto = self.w.chamadas("bd")[0][5]
+        for trecho in ("Aprovadas 12 → ? · Travadas 214 → ? · Triagem 40 → ? · Sua vez 9 → ?", "(o dog não resumiu)", "→ não medido BRT", "AVISO: leitura parcial do painel (wa)",
+                       "AVISO: a rodada anterior (início %s UTC) não fechou" % time.strftime("%Y-%m-%d %H:%M", time.gmtime(777))):
+            self.assertIn(trecho, texto)
+
+    def test_end_com_bd_falhando_guarda_o_texto_e_solta_a_lease(self):
+        r = self.w.abrir()
+        self.w.escreve(os.path.join(self.w.fake, "rc.bd"), "1")
+        rc, out, _ = self.w.run("end", "--rodada", r, "--acoes", "x")
+        self.assertEqual((rc, "NÃO POSTADO" in out, os.path.exists(self.w.lease)), (7, True, False))
+        with open(os.path.join(self.w.estado_dir, "relatorios", "%s.txt" % r)) as f:
+            self.assertIn("Feito: x", f.read())
+
+    def test_end_com_rodada_trocada_nao_mexe_na_lease_alheia(self):
+        self.w.abrir()
+        self.assertEqual(self.w.run("end", "--rodada", "999")[0], 5)
+        self.assertEqual((os.path.isdir(self.w.lease), self.w.chamadas("bd")), (True, []))
+
+
+class TestLeiturasQueFalham(Base):
+    def test_arquivos_ilegiveis_nao_viram_vazio(self):
+        m = self.w.mod()
+        with mock.patch("builtins.open", side_effect=PermissionError("negado")), mock.patch.object(m, "log") as log:
+            self.assertIn("ilegível", m.ler_json("/nonexistent/x.json")[1])
+            self.assertEqual(m.mapa_stores(), {"ga": self.w.city})  # sem o mapa dos rigs só o HQ resolve; o resto sai «?»
+            self.assertIn("mapa de stores ilegível", log.call_args[0][0])  # e a causa vai ao log, não some
+        with mock.patch("urllib.request.urlopen", side_effect=m.urllib.error.URLError("fora")):
+            self.assertIn("não respondeu", m.ler_painel(self.w.now)[1])
+
+    def test_rodar_binario_ausente_prazo_e_descendente_que_segura_o_pipe(self):
+        m = self.w.mod()
+        self.assertEqual(m.rodar(["sh", "-c", "echo oi; exit 3"], 5), (3, "oi"))
+        self.assertIsNone(m.rodar(["/nonexistent/bin"], 5)[0])
+        t0 = time.time()
+        rc, motivo = m.rodar(["sh", "-c", "sleep 30 & sleep 30"], 1)  # o neto segura o pipe: só matar o GRUPO libera o communicate
+        self.assertEqual((rc, "prazo" in motivo, time.time() - t0 < 10), (None, True, True))
+
+
+class TestStatusUso(Base):
+    def test_status(self):
+        s = json.loads(self.w.run("status")[1])
+        self.assertEqual((s["lease"], s["desligada"], s["estado"]["last_start"], s["painel"]["travadas"], s["painel"]["parcial"]), ("livre", False, 0, 214, []))
+        self.w.painel.status = 500
+        self.assertIn("não respondeu", json.loads(self.w.run("status")[1])["painel"])
+        for idade, esperado in ((5400, "ativa"), (5401, "velha")):
+            self.novo()
+            self.w.lease_velha(1, idade)
+            self.assertEqual(json.loads(self.w.run("status")[1])["lease"], esperado)
+
+    def test_uso_e_excecao(self):
+        for args in ((), ("nao-existe",), ("start", "--nao-existe"), ("start", "x"), ("end", "--rodada", "1", "x"), ("end", "--rodada"), ("end",)):
+            with self.subTest(args):
+                self.assertEqual(self.w.run(*args)[0], 64)
+        rc, _, err = self.w.run("status", ESTEIRA_NOW="abc")  # relógio ilegível: o ValueError de agora() é o imprevisto
+        self.assertEqual((rc, "exceção não prevista" in err), (70, True))
+        with open(os.path.join(self.w.city, ".gc", "logs", "esteira-destravador.log")) as f:
+            self.assertIn("EXCEÇÃO ValueError", f.read())
+
+
+class TestPacote(unittest.TestCase):
+    def toml(self, rel):
+        with open(os.path.join(PACK, rel), "rb") as f:
+            return tomllib.load(f)
+
+    def modulo(self):
+        m = importlib.util.module_from_spec(importlib.util.spec_from_file_location("ed", SUT))
+        m.__spec__.loader.exec_module(m)
+        return m
+
+    @unittest.skipIf(tomllib is None, "tomllib é 3.11+")
+    def test_order(self):
+        o = self.toml("orders/esteira-destravador.toml")["order"]
+        self.assertEqual((o["formula"], o["pool"], o["trigger"], o["interval"], "exec" in o), ("mol-esteira-destravador", "dog", "cooldown", "2h", False))
+
+    @unittest.skipIf(tomllib is None, "tomllib é 3.11+")
+    def test_formula(self):
+        f, m = self.toml("formulas/mol-esteira-destravador.toml"), self.modulo()
+        ids = [s["id"] for s in f["steps"]]
+        self.assertEqual((f["formula"], len(ids)), ("mol-esteira-destravador", len(set(ids))))
+        for i, s in enumerate(f["steps"]):
+            self.assertTrue(set(s.get("needs", [])) <= set(ids[:i]), "needs só aponta para passo anterior: %s" % s["id"])
+        texto = f["description"] + "\n".join(s["description"] for s in f["steps"])
+        for codigo in (2, 3, 4, 5, 6, 7, 8):
+            self.assertRegex(texto, r"\b%d\b" % codigo, "a formula tem de dizer o que fazer com o exit %d" % codigo)
+        for cmd in ('esteira-destravador.py" start', "lote travadas 18", "lote suavez 6", "lote triagem 6", 'esteira-destravador.py" end --rodada', "%d beads" % m.LOTE_MAX):
+            self.assertIn(cmd, texto)
+        self.assertEqual(18 + 6 + 6, m.LOTE_MAX, "os três pedidos de lote somam o teto da rodada")
+        self.assertEqual(re.findall(r"(?<![\w/.:-])/(?:gate-done|refino|destravar-painel|wa-travadas|gc-[a-z]+)\b", texto), [], "token /skill vira skill_mention no boot do worker (ga-7nxfa1)")
+
+if __name__ == "__main__":
+    unittest.main()
