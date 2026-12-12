@@ -299,7 +299,10 @@ def espera_declarada(bead: dict, agora: float) -> bool:
     if ate in (None, "") or not str(motivo or "").strip():
         return False
     t = _ate(ate)
-    return t is not None and t > agora
+    if t is None:   # wait.until ilegível: sem escudo (a ordem continua valendo), mas a linha de log deixa o campo torto à vista
+        log(f"espera declarada ilegível em {bead.get('id')}: wait.until={str(ate)[:40]!r} não é data nem epoch — não conta como espera")
+        return False
+    return t > agora
 
 
 def prioridade_p01(bead: dict) -> bool:
@@ -484,6 +487,8 @@ def soltar(sess: str, bead: dict, store: str, ordens: int, parado_min: int, dry:
         return "nota-incerta", "a nota de contexto saiu com rc=5 (gravei, mas não sei se entrou): não repito às cegas"
     if rc != 0:
         # exit 0 = HÁ nota; 3 = nada gravado; 4 = outra execução ainda monta; None = não respondeu: em todos o estado inerte é NÃO soltar
+        if rc is None:   # sem resposta (timeout): não sei se a nota entrou — não digo «não gravada»
+            return "nao-solta", f"a nota de contexto não respondeu em {NOTE_TIMEOUT}s (não sei se foi gravada): nada foi solto"
         return "nao-solta", f"a nota de contexto não está gravada (crew-context-note rc={rc})"
     # rc 0 = HÁ nota na bead, mas o caminho diz que nota: «nao-extraido» é um aviso de que o contexto NÃO foi extraído (quem pega a bead no pool lê isso, não «gravada»)
     # vazio/ilegível (stdout sem JSON, sem o campo) → «nota de contexto pedida» sem afirmar mais do que se sabe
