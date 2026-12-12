@@ -1,5 +1,9 @@
 # `pilot:no-auto-dispatch` expira em 24 h sem dono (ga-n4iqmbp)
 
+## Contents
+
+• O que ele faz com cada bead · Como proteger uma bead de verdade · Operação · Limites conhecidos
+
 **O que é.** Um passo do `approved-state-reconciler` (a cada 600 s) que dá uma segunda olhada nas beads **abertas**
 com `pilot:no-auto-dispatch` há mais de 24 h (hora do último `label_added` na tabela `events`). Antes dele, nada tirava
 o label: 92 em dez/2026, 264 beads em Travadas em 12/12. Código: `scripts/no_auto_dispatch_expiry.py`.
