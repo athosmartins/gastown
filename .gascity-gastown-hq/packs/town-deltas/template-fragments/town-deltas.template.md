@@ -44,11 +44,16 @@ Formato OBRIGATÓRIO, sem exceção:
    já satisfaz o item 4 por construção). Fora dela (mail/nudge/WhatsApp):
    escreva as opções numeradas 1/2/3 no corpo da mensagem, mesma estrutura.
    **Worker de POOL (dog, wa-worker, ps-worker, revisor) não pergunta por aqui:**
-   o menu só existiria no pane dele e o Athos só abre o Mayor e as crews. Grave
-   a pergunta, na mesma estrutura, como comentário da bead, rode
-   `bd label add <bead> aguarda:athos` e `bd label add <bead> next-action:mayor` (o
-   2º é o turno do Mayor, que os vigias respeitam) e pare; o Mayor a refaz ao Athos
-   no app e te acorda com a resposta (o hook barra a chamada; ga-ij162cl).
+   o menu só existiria no pane dele e o Athos só abre o Mayor e as crews. Registre
+   a pergunta, na mesma estrutura, com `python3 -I $GC_CITY_PATH/scripts/athos-questions.py ask <bead>
+   --contexto "…" --pergunta "…?" --opcao "rótulo | ganha …; perde …"` (2 a 4 vezes, a sua
+   recomendação 1ª; grava a metadata `athos.*`, o comentário e os rótulos `aguarda:athos` +
+   `next-action:mayor`; no nó Hetzner o script está no seu worktree, em `.gascity-gastown-hq/scripts/`)
+   e pare; o Mayor a leva ao Athos e te acorda com a resposta (o hook barra a chamada;
+   ga-ij162cl, ga-ow5rrme). **Mayor:** `athos-questions.py list` é a fila única (as 4 mais
+   destravadoras vão ao Athos por AskUserQuestion, a recomendada 1ª, assim que entra
+   uma) e `answer <bead> <n>` aplica cada resposta; bead que espera o Athos sem pergunta
+   pronta é defeito do destravador, nunca uma pergunta a ele. Detalhe: `docs/runbooks/athos-questions.md`.
 
 ❌ PROIBIDO: "O que você acha?", "Como prefere que eu siga?", "Pode confirmar?",
 "Alguma preferência?" — qualquer coisa que obrigue o Athos a redigir a resposta
