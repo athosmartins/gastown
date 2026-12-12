@@ -10,6 +10,7 @@
 #
 # O QUE PROVA: um valor → ele; o mesmo valor em dois blocos → ele; DOIS valores diferentes em blocos distintos → nada (não dá para dizer qual vale: "não sei", nunca o primeiro); só o bloco do
 #   gastown.dog conta (o max de outro agente não); chave antes do name vale; comentário no fim da linha; sem city.toml / sem a chave → nada; a ordem de preferência em _pilot_raro_pool_max.
+#   O rc 1 do leitor nos casos «não sei» (ambíguo, ilegível, valor que não é número) e o que o teto faz com ele: pilot-dispatcher.raro-cap-absent-vs-unread.selftest.sh (ga-0nwdkb9).
 # COMO RODA: as duas funções saem VERBATIM do dispatcher (awk) e rodam num shell filho com PATH enxuto. Contra um dispatcher sem elas o arquivo se recusa a começar (exit 2).
 # CONTROLE NEGATIVO: o leitor sem o filtro de nome do agente tem que reprovar (RCAPD_NO_MUTANTS=1 pula).
 set -uo pipefail

@@ -11757,8 +11757,8 @@ _pilot_pool_cap_full_for() {
 # Em TODO store (HQ + rigs). MEDIDO em 11/12 (revisor do gate, ga-i5qszi6): 4 raro do HQ com assignee e gc.routed_to nulos; contar só a forma (a) lia "0 em curso" no dog.
 #
 # TRÊS ESTADOS, nunca dois. Cabe (contagem < teto): segue. Cheio (contagem >= teto): SEGURA, a bead fica story:approved na fila (como _pilot_pool_cap_full_for; zero escrita só no pulo pré-claim).
-# NÃO SEI — vagas que não são número, contagem que não se leu (um store falhou ou não é diretório, a lista de rigs não veio ou veio sem .rigs, a sling de uma raro em curso não se leu ou
-# está viva sem rota nem dono, bd devolveu lixo): SEGURA TAMBÉM. "Nunca libera tudo": ilegível não é "0 em curso" nem "pool vazio" (Athos: ilegível = não despacha raro). A bead raro de pool
+# NÃO SEI — vagas que não são número (o city.toml do dog ambíguo ou ilegível é uma delas: não cai no teto do motor), contagem que não se leu (um store falhou ou não é diretório, a lista de rigs não
+# veio ou veio sem .rigs, a sling de uma raro em curso não se leu, está viva sem rota nem dono ou o store da cidade não a tem — nem viva nem fechada —, bd devolveu lixo): SEGURA TAMBÉM. "Nunca libera tudo": ilegível não é "0 em curso" nem "pool vazio" (Athos: ilegível = não despacha raro). A bead raro de pool
 # que não leu o teto só espera na fila; não vira erro da bead. Mas NÃO é fila de capacidade: o resultado é raro_cap_unread (_PRARO_KIND=unread), que cai em failed_other e em NONQUEUE_FAILS como a
 # contagem de sessões ilegível (ga-oa004t: "a dead session list is not a busy pool"); só raro_cap_queued (_PRARO_KIND=full, teto cheio) conta em queued_pool_cap e em POOL_CAP_QUEUED.
 # Bead que NÃO é raro (ou cujo rótulo não se lê como lista de strings — como o work-order.sh, sem rótulo legível não promove nem segura; agora com uma linha no log) nunca é segurada por nada daqui.
@@ -11825,23 +11825,30 @@ _pilot_raro_teto() {
 
 # _pilot_raro_dog_max_from_city — imprime o max_active_sessions do pool gastown.dog em $GC_CITY/city.toml (bloco [[patches.agent]] com name = "gastown.dog": o guarda de janela
 # eval-window-concurrency-guard reescreve esse valor no lugar, então ele é o teto REAL do dog e acompanha a janela). O dog não tem agents/gastown.dog/agent.toml.
-# vazio (sem city.toml, sem bloco do dog ou sem a chave) → nada; falhou/ilegível (dois valores DIFERENTES em blocos distintos: não dá para dizer qual vale) → nada. Sempre rc 0.
+# vazio (sem city.toml, sem bloco do dog ou sem a chave) → nada e rc 0; falhou/ilegível (city.toml que existe e não é arquivo legível, dois valores DIFERENTES em blocos do dog, valor da chave que não é
+# número, awk que falhou: não dá para dizer qual vale) → nada e rc 1. Quem chama NÃO trata o rc 1 como «sem bloco»: o «não sei» não vira o teto do motor (ga-0nwdkb9).
 _pilot_raro_dog_max_from_city() {
-  local _f="${GC_CITY:-/nonexistent}/city.toml"
-  [ -r "$_f" ] || return 0
-  awk '
-    function flush() { if (inb && isdog && mv != "") seen[mv] = 1; inb = 0; isdog = 0; mv = "" }
+  local _f="${GC_CITY:-/nonexistent}/city.toml" _o
+  # vazio (o arquivo não existe) → nada, rc 0; falhou/ilegível (existe e não é arquivo legível: pasta, sem permissão) → nada, rc 1
+  [ -e "$_f" ] || return 0
+  { [ -f "$_f" ] && [ -r "$_f" ]; } || return 1
+  # vazio (sem bloco do dog ou sem a chave) → nada, rc 0; falhou/ilegível (awk falhou, dois valores diferentes, chave do dog com valor que não é número: exit 3) → rc 1. Só comandos simples no awk (o do mini é o BSD).
+  _o=$(awk '
+    function flush() { if (inb && isdog && mv != "") seen[mv] = 1; if (inb && isdog && bk) bad = 1; inb = 0; isdog = 0; mv = ""; bk = 0 }
     /^\[\[/ { flush(); inb = ($0 ~ /^\[\[patches\.agent\]\][ \t]*(#.*)?$/); next }
     /^\[/ { flush(); next }
     inb && /^name[ \t]*=[ \t]*"gastown\.dog"[ \t]*(#.*)?$/ { isdog = 1; next }
     inb && /^max_active_sessions[ \t]*=[ \t]*[0-9]+[ \t]*(#.*)?$/ { v = $0; sub(/^max_active_sessions[ \t]*=[ \t]*/, "", v); sub(/[ \t]*(#.*)?$/, "", v); mv = v; next }
-    END { flush(); n = 0; for (k in seen) { n++; val = k } if (n == 1) printf "%s", val }
-  ' "$_f" 2>/dev/null || true
+    inb && /^max_active_sessions[ \t]*=/ { bk = 1; next }
+    END { flush(); n = 0; for (k in seen) { n++; val = k } if (bad || n > 1) exit 3; if (n == 1) printf "%s", val }
+  ' "$_f" 2>/dev/null) || return 1
+  printf '%s' "$_o"
   return 0
 }
 
-# _pilot_raro_pool_max <pool> — imprime as vagas REAIS do pool, ou nada. wa-worker/ps-worker: o teto que o Pilot já usa (PILOT_*_WORKER_MAX, depois do clamp ao motor e da rampa).
+# _pilot_raro_pool_max <pool> — imprime as vagas REAIS do pool, ou nada (rc 0), ou nada com rc 1 quando o city.toml do dog não se leu. wa-worker/ps-worker: o teto que o Pilot já usa (PILOT_*_WORKER_MAX, depois do clamp ao motor e da rampa).
 # gastown.dog: PILOT_DOG_POOL_MAX, senão o max_active_sessions do city.toml (acima), senão o teto efetivo do motor (pool_ceiling_engine_cap); nenhum dos três → nada (→ "não sei").
+# O teto do motor só entra no lugar de um bloco que NÃO EXISTE, nunca de um que não se entendeu (ambíguo, ilegível): o rc 1 do leitor sai daqui como rc 1 e nada impresso (ga-0nwdkb9).
 _pilot_raro_pool_max() {
   local _d
   case "${1:-}" in
@@ -11850,7 +11857,8 @@ _pilot_raro_pool_max() {
     gastown.dog)
       if [ -n "${PILOT_DOG_POOL_MAX:-}" ]; then printf '%s' "$PILOT_DOG_POOL_MAX"; return 0; fi
       _d=""
-      if declare -F _pilot_raro_dog_max_from_city >/dev/null 2>&1; then _d=$(_pilot_raro_dog_max_from_city); fi
+      # vazio (rc 0, nada impresso) → o teto do motor logo abaixo; falhou/ilegível (rc 1 do leitor) → rc 1 e nada impresso, sem consultar o motor
+      if declare -F _pilot_raro_dog_max_from_city >/dev/null 2>&1; then _d=$(_pilot_raro_dog_max_from_city) || return 1; fi
       if [ -n "$_d" ]; then printf '%s' "$_d"
       elif declare -F pool_ceiling_engine_cap >/dev/null 2>&1; then pool_ceiling_engine_cap gastown.dog 2>/dev/null || true
       fi ;;
@@ -11927,29 +11935,37 @@ $_rows"
   done <<EOF_RARO_STORES
 $_stores
 EOF_RARO_STORES
-  # A rota que a própria bead não traz (forma (b)) está na sling a que ela aponta: UMA leitura das slings (bd list --id devolve só as NÃO fechadas) no store da cidade, onde o Pilot cria toda sling.
-  # vazio (nenhuma candidata aponta para outra bead) → nenhuma leitura; falhou/ilegível (bd falhou, lixo, registro sem id ou status) → "não sei", nunca "nenhuma sling viva"
+  # A rota que a própria bead não traz (forma (b)) está na sling a que ela aponta: UMA leitura das slings no store da cidade, onde o Pilot cria toda sling. Com --all: sem ele o bd só devolve as NÃO fechadas, e
+  # «a sling fechada» e «a sling que o store não tem» (cego, atrasado, noutro store) saíam iguais e somavam 0 (ga-0nwdkb9). Com ele a fechada volta com status closed e a que não volta é AUSENTE.
+  # vazio (nenhuma candidata aponta para outra bead) → nenhuma leitura; [] com rc 0 para uma sling que uma candidata aponta → sling ausente → "não sei" (no jq abaixo); falhou/ilegível (bd falhou, lixo, registro sem id ou status) → "não sei", nunca "nenhuma sling viva"
   _flat=$(printf '%s\n' "$_cands" | jq -cs '[ .[] | select(type == "array") | .[] ]' 2>/dev/null) || { _PRARO_UNREAD="candidatas ilegiveis"; return 1; }
   _sids=$(printf '%s' "$_flat" | jq -r '[ .[] | select(.sling != "" and .sling != .id) | .sling ] | unique | join(",")' 2>/dev/null) || { _PRARO_UNREAD="candidatas ilegiveis"; return 1; }
   if [ -n "$_sids" ]; then
-    _sl=$(timeout 20 bd -C "$GC_CITY" list --json --id "$_sids" -n 0 2>/dev/null) || { _PRARO_UNREAD="slings das raro em curso nao se leram"; return 1; }
+    _sl=$(timeout 20 bd -C "$GC_CITY" list --json --id "$_sids" --all -n 0 2>/dev/null) || { _PRARO_UNREAD="slings das raro em curso nao se leram"; return 1; }
   fi
-  # sling que a leitura não devolveu = fechada (ou sem registro): não ocupa vaga → "no". Sling VIVA sem rota nem dono não diz de que pool é → "sem-rota" → não sei. O resto conta por id (unique).
+  # sling fechada (closed/done) = não ocupa vaga → "no". Sling que a leitura não devolveu = AUSENTE (o store não a tem ou não respondeu): não dá para dizer se está fechada → "ausente" → não sei, com os ids (saneados: vêm de
+  # metadado de bead e vão para uma linha de log). Sling VIVA sem rota nem dono não diz de que pool é → "sem-rota" → não sei. O resto conta por id (unique).
   _total=$(printf '%s' "$_sl" | jq -r --arg pool "$_pool" --argjson cands "$_flat" '
     def mine($r; $o): ($r == $pool) or ((($o | test("(^|-)remote(-|$)")) | not) and ($o == $pool or ($o | startswith($pool + "-"))));
+    def safe: tostring | gsub("[^A-Za-z0-9._-]"; "?") | .[0:60];
     if (type != "array") or any(.[]; type != "object") or any(.[]; ((.id | type) != "string") or ((.status | type) != "string")) then "sling-ilegivel"
     else
-      (map(select(.status != "closed" and .status != "done") | {key: .id, value: .}) | from_entries) as $sl
+      (map({key: .id, value: .}) | from_entries) as $sl
       | [ $cands[] | . as $c
-          | { id: $c.id, v: (if mine($c.routed; $c.assignee) then "yes"
-                             elif ($c.sling == "") or ($c.sling == $c.id) or ($sl[$c.sling] == null) then "no"
+          | { id: $c.id, sl: $c.sling, v: (if mine($c.routed; $c.assignee) then "yes"
+                             elif ($c.sling == "") or ($c.sling == $c.id) then "no"
+                             elif $sl[$c.sling] == null then "ausente"
+                             elif ($sl[$c.sling].status == "closed") or ($sl[$c.sling].status == "done") then "no"
                              else ($sl[$c.sling]) as $s
                                   | (($s.metadata["gc.routed_to"] // "") | tostring) as $sr | (($s.assignee // "") | tostring) as $so
                                   | if ($sr == "") and ($so == "") then "sem-rota" elif mine($sr; $so) then "yes" else "no" end
                              end) } ]
-      | if any(.[]; .v == "sem-rota") then "sem-rota" else [ .[] | select(.v == "yes") | .id ] | unique | length end
+      | if any(.[]; .v == "ausente") then ([ .[] | select(.v == "ausente") ][0] | "ausente " + (.sl | safe) + " " + (.id | safe))
+        elif any(.[]; .v == "sem-rota") then "sem-rota"
+        else [ .[] | select(.v == "yes") | .id ] | unique | length end
     end' 2>/dev/null) || { _PRARO_UNREAD="slings das raro em curso ilegiveis"; return 1; }
   case "$_total" in
+    ausente\ *) _total="${_total#ausente }"; _PRARO_UNREAD="sling ${_total%% *} apontada pela raro ${_total#* } ausente do store da cidade, nem viva nem fechada"; return 1 ;;
     sem-rota) _PRARO_UNREAD="sling viva sem rota nem dono"; return 1 ;;
     ''|*[!0-9]*) _PRARO_UNREAD="slings das raro em curso ilegiveis"; return 1 ;;
   esac
@@ -11980,7 +11996,7 @@ _pilot_raro_admit() {
 # _pilot_raro_cap_full_for <bead-json> [<pool>] — rc 0 = SEGURA a bead (não abre sessão); rc 1 = segue. Em rc 0 deixa _PRARO_POOL/_PRARO_MAX/_PRARO_TETO/_PRARO_N/_PRARO_WHY e _PRARO_KIND (full | unread).
 # <pool> vazio → o pool a que a bead já está presa (_pilot_raro_pool_of_bead); sem pool conhecido → rc 1 (dispatch_one decide depois, com o alvo de verdade).
 _pilot_raro_cap_full_for() {
-  local _b="${1:-}" _pool="${2:-}" _st _max _teto _bid
+  local _b="${1:-}" _pool="${2:-}" _st _max _teto _bid _mrc=0
   _PRARO_POOL=""; _PRARO_MAX=""; _PRARO_TETO=""; _PRARO_N=""; _PRARO_WHY=""; _PRARO_KIND=""; _PRARO_UNREAD=""
   case "${PILOT_RARO_CAP:-on}" in off|0) return 1 ;; esac
   _st=$(_pilot_raro_label_state "$_b")
@@ -11994,11 +12010,13 @@ _pilot_raro_cap_full_for() {
   [ -n "$_pool" ] || _pool=$(_pilot_raro_pool_of_bead "$_b")
   [ -n "$_pool" ] || return 1
   _PRARO_POOL="$_pool"
-  _max=$(_pilot_raro_pool_max "$_pool")
+  # vazio (nada impresso, rc 0) → "vagas ilegiveis" logo abaixo; falhou/ilegível (rc 1: o city.toml do dog não se leu) → o mesmo "vagas ilegiveis", dizendo por quê. O `||` mantém o set -e do Pilot de fora.
+  _max=$(_pilot_raro_pool_max "$_pool") || _mrc=$?
   _PRARO_MAX="$_max"
   if ! _teto=$(_pilot_raro_teto "$_max"); then
     _PRARO_KIND="unread"
     _PRARO_WHY="vagas de $_pool ilegiveis (max='$_max'): sem teto nao ha como dizer que cabe"
+    [ "$_mrc" = 0 ] || _PRARO_WHY="vagas de $_pool ilegiveis (o max_active_sessions do bloco gastown.dog no city.toml e ambiguo ou nao se le): sem teto nao ha como dizer que cabe"
     return 0
   fi
   _PRARO_TETO="$_teto"

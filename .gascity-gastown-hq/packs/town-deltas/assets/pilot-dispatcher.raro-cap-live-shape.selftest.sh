@@ -11,7 +11,7 @@
 # FORMAS REAIS (medidas em 11/12 com `bd show`, ids no relato do gate): story raro ga-fuxjvbl = open, assignee null, SEM gc.routed_to, rótulos story:in-flight (+ gate:queued depois do gate-done), metadata
 # pilot.sling_bead=<sling>; sling ga-5fa140f = task, gc.routed_to=gastown.dog, assignee gastown.dog-N, pilot.sling_for=<story>, FECHADA pelo /gate-done do dog (a story fica em gate:queued segurando
 # story:in-flight, sem ocupar vaga). Nenhuma sling estava viva na hora da medida: o fixture «sling em andamento» é a real com status trocado e sem closed_at/close_reason; ids, sessões e caminhos neutros. `bd list --id a,b,c` devolve só as NÃO
-# fechadas (medido: a viva veio, as duas fechadas não) — o fake abaixo faz o mesmo. Forma do nó (ga-dnap4dj.1 em dog-remote-1): assignee dog-remote-N, sem rota, pilot.sling_bead = a própria bead.
+# fechadas (medido: a viva veio, as duas fechadas não) — o fake abaixo faz o mesmo, e com --all devolve também as fechadas (o código passa --all: ga-0nwdkb9, ver raro-cap-absent-vs-unread). Forma do nó (ga-dnap4dj.1 em dog-remote-1): assignee dog-remote-N, sem rota, pilot.sling_bead = a própria bead.
 # O QUE PROVA: (A) story+sling reais: sling viva conta, fechada não, na fila do worker conta, de outro pool não, a do nó nem lê a sling, uma leitura só · (B) NÃO SEI segura (sling que não se leu, sling
 # viva sem rota nem dono, lista de rigs sem .rigs, store que não é diretório) e NUNCA é cacheado como 0 · (C) a varredura seguinte vê a raro que a anterior despachou (o teto limita o que está EM CURSO,
 # não o que cabe por varredura) · (D) o que já valia continua: rota/dono na própria bead (rig-native e a devolvida pelo gate), e raro no gate (gate:queued/reviewing/passed) não ocupa vaga ·
@@ -44,7 +44,7 @@ RARO_INIT="$(grep -E '^_PRARO_(T0|N|POOL|MAX|TETO|WHY)=' "$DISPATCHER")"
 [ "$(printf '%s\n' "$RARO_INIT" | grep -c .)" = 6 ] || { echo "FATAL: _PRARO_* initialisers not found in $DISPATCHER" >&2; exit 2; }
 
 # bd falso (executável de verdade): lê os arquivos do próprio store. inprog.json / inflight.json = as duas listas por store; all.json = TODAS as beads do store, de qualquer status, de onde `list --id`
-# tira o que o bd real devolve (só as não fechadas; id.all.flag = devolve também as fechadas, para provar que o código não depende disso); bd.fail → falha; id.fail → só `list --id` falha; id.junk → lixo.
+# tira o que o bd real devolve (sem --all só as não fechadas; com --all também as fechadas, o contrato que scripts/worktree-reaper.sh e scripts/pilot-missing-route-watchdog.sh usam em produção); bd.fail → falha; id.fail → só `list --id` falha; id.junk → lixo.
 cat > "$WORK/bin/bd" <<'EOF'
 #!/usr/bin/env bash
 W="${SELFTEST_WORK:?}"
@@ -56,8 +56,9 @@ case "$*" in
     [ -f "$store/id.fail" ] && { echo "boom" >&2; exit 1; }
     [ -f "$store/id.junk" ] && { echo "Error: database not found"; exit 0; }
     args="$*"; ids="${args#list --json --id }"; ids="${ids%% *}"   # nunca ${*#…}: a remoção de prefixo vale para CADA parâmetro posicional, não para a string junta
+    all=no; case " $args " in *" --all "*) all=yes ;; esac
     if [ -f "$store/all.json" ]; then
-      jq -c --arg ids "$ids" --arg closed "$([ -f "$store/id.all.flag" ] && echo yes || echo no)" '($ids | split(",")) as $w | [ .[] | select(.id as $i | $w | index($i)) | select($closed == "yes" or .status != "closed") ]' "$store/all.json"
+      jq -c --arg ids "$ids" --arg all "$all" '($ids | split(",")) as $w | [ .[] | select(.id as $i | $w | index($i)) | select($all == "yes" or .status != "closed") ]' "$store/all.json"
     else echo '[]'; fi ;;
   "list --json --status in_progress"*) if [ -f "$store/inprog.json" ]; then cat "$store/inprog.json"; else echo '[]'; fi ;;
   "list --json -l story:in-flight"*)   if [ -f "$store/inflight.json" ]; then cat "$store/inflight.json"; else echo '[]'; fi ;;
@@ -66,7 +67,7 @@ exit 0
 EOF
 chmod +x "$WORK/bin/bd"
 
-reset() { rm -f "$WORK"/bd.calls "$WORK"/lines.txt "$WORK"/*/inprog.json "$WORK"/*/inflight.json "$WORK"/*/all.json "$WORK"/*/*.fail "$WORK"/*/id.junk "$WORK"/*/id.all.flag; rm -rf "$WORK/state" "$WORK/ndir"; mkdir -p "$WORK/state"; }
+reset() { rm -f "$WORK"/bd.calls "$WORK"/lines.txt "$WORK"/*/inprog.json "$WORK"/*/inflight.json "$WORK"/*/all.json "$WORK"/*/*.fail "$WORK"/*/id.junk; rm -rf "$WORK/state" "$WORK/ndir"; mkdir -p "$WORK/state"; }
 bdcalls() { [ -f "$WORK/bd.calls" ] && wc -l < "$WORK/bd.calls" | tr -d ' ' || echo 0; }
 put() { printf '%s\n' "$3" > "$WORK/$1/$2.json"; }   # put <store> <inprog|inflight|all> '<array json>'
 # story <id> <sling> [rótulos extras (array json)] [status] — a raro do HQ como ga-fuxjvbl: sem assignee, sem gc.routed_to; a rota está na sling (sling vazio = sem ponteiro, primeira vista)
@@ -119,9 +120,9 @@ r=$(JS="$NEW" RC_DOG_MAX=4 run_rc "$DOG")
 reset; hq_put "$(story ga-r-done ga-s-done '["gate:queued"]')" "$(sling ga-s-done ga-r-done closed gastown.dog-2 gastown.dog)"
 r=$(JS="$NEW" RC_DOG_MAX=4 run_rc "$DOG")
 [ "$r" = "rc=1 n=0 teto=1 kind=" ] && ok "sling FECHADA e story em gate:queued (o dog terminou, a bead espera o gate): não ocupa vaga, cabe" || bad "raro no gate segurou uma vaga: $r"
-reset; hq_put "$(story ga-r-done ga-s-done)" "$(sling ga-s-done ga-r-done closed gastown.dog-2 gastown.dog)"; : > "$WORK/city/id.all.flag"
+reset; hq_put "$(story ga-r-done ga-s-done)" "$(sling ga-s-done ga-r-done closed gastown.dog-2 gastown.dog)"
 r=$(JS="$NEW" RC_DOG_MAX=4 run_rc "$DOG")
-[ "$r" = "rc=1 n=0 teto=1 kind=" ] && ok "bd que devolvesse também as fechadas: o código confere o status e não conta a sling fechada" || bad "sling fechada contada: $r"
+[ "$r" = "rc=1 n=0 teto=1 kind=" ] && ok "sling FECHADA que a story ainda aponta (o --all a devolve com status closed): o código confere o status e não a conta" || bad "sling fechada contada: $r"
 reset; hq_put "$(story ga-r-x ga-s-x '["gate:queued"]')" "$(sling ga-s-x ga-r-x in_progress gastown.dog-2 gastown.dog)"
 r=$(JS="$NEW" RC_DOG_MAX=4 run_rc "$DOG")
 [ "$r" = "rc=1 n=0 teto=1 kind=" ] && ok "raro em gate:queued não conta nem com sling viva (já entregue ao gate)" || bad "gate:queued contou: $r"
@@ -142,7 +143,7 @@ r=$(JS="$NEW" RC_DOG_MAX=4 run_rc "$DOG"); n=$(bdcalls)
 echo "── (B) o terceiro estado: o que não se leu segura, e não vira «0 em curso» nem fica no cache"
 reset; hq_put "$(story ga-r-live ga-s-live)" "$(sling ga-s-live ga-r-live in_progress gastown.dog-2 gastown.dog)"; : > "$WORK/city/id.fail"
 r=$(JS="$NEW" RC_DOG_MAX=4 RC_TAIL=1 run_rc '_pilot_raro_cap_full_for "$JS" gastown.dog; echo "rc=$? n=[$_PRARO_N] kind=${_PRARO_KIND:-} why=[$_PRARO_WHY]"')
-case "$r" in "rc=0 n=[] kind=unread why=[contagem de raro em curso"*"sling"*) ok "bd list --id falhando: NÃO SEI, segura (kind=unread), n vazio — $r" ;; *) bad "falha na leitura da sling liberou ou mentiu: $r" ;; esac
+case "$r" in "rc=0 n=[] kind=unread why=[contagem de raro em curso"*"slings das raro em curso nao se leram"*) ok "bd list --id falhando: NÃO SEI, segura (kind=unread), n vazio, e o motivo diz que a leitura FALHOU (não «sling ausente»: o mesmo kind, outra causa) — $r" ;; *) bad "falha na leitura da sling liberou ou mentiu: $r" ;; esac
 rm -f "$WORK/city/id.fail"
 r=$(JS="$NEW" RC_DOG_MAX=4 run_rc "$DOG")
 [ "$r" = "rc=0 n=1 teto=1 kind=full" ] && ok "a falha não foi cacheada como 0: a pergunta seguinte da MESMA varredura relê e conta 1" || bad "falha ficou no cache: $r"
@@ -236,9 +237,9 @@ if [ -z "${RSHAPE_MUTANT:-}" ] && [ -z "${RSHAPE_NO_MUTANTS:-}" ] && [ "$FAIL" =
 import os, subprocess, sys
 dispatcher, test, work, bash = sys.argv[1:5]
 M = [
-    ("sling-ignorada", '($sl[$c.sling] == null)', 'true'),
+    ("sling-ignorada", 'elif $sl[$c.sling] == null then "ausente"', 'elif true then "no"'),
     ("sling-que-falha-liberava", '|| { _PRARO_UNREAD="slings das raro em curso nao se leram"; return 1; }', '|| _sl="[]"'),
-    ("sling-fechada-contada", 'select(.status != "closed" and .status != "done")', 'select(true)'),
+    ("sling-fechada-contada", 'elif ($sl[$c.sling].status == "closed") or ($sl[$c.sling].status == "done") then "no"', 'elif false then "no"'),
     ("sling-sem-rota-liberava", 'if ($sr == "") and ($so == "") then "sem-rota"', 'if false then "sem-rota"'),
     ("gate-queued-contado", '. == "gate:queued" or ', ''),
     ("gate-reviewing-contado", ' or . == "gate:reviewing"', ''),
@@ -255,7 +256,7 @@ M = [
     ("one-unread-vira-fila", 'if [ "${_PRARO_KIND:-}" = "unread" ]; then\n        if [ "$DRY_RUN" = "1" ]; then', 'if false; then\n        if [ "$DRY_RUN" = "1" ]; then'),
     ("rotulo-ilegivel-calado", 'log "ga-dnap4dj.1: ${_bid:-?} tem rotulos', ': "ga-dnap4dj.1: ${_bid:-?} tem rotulos'),
     ("dry-run-sem-fila", '_pilot_capacity_queued "$STORY_ID"\n        DISPATCH_RESULT="raro_cap_queued"', 'DISPATCH_RESULT="raro_cap_queued"'),
-    ("so-a-primeira-sling", '--id "$_sids" -n 0', '--id "${_sids%%,*}" -n 0'),
+    ("so-a-primeira-sling", '--id "$_sids" --all -n 0', '--id "${_sids%%,*}" --all -n 0'),
 ]
 src = open(dispatcher, encoding='utf-8').read()
 for name, a, b in M:
