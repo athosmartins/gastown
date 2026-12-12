@@ -104,21 +104,35 @@ else
   bad "ordering wrong: gate-main-close=${MAINCLOSE_BLOCK:-missing} VALIDATION_OK_block=${VALIDFAIL_BLOCK:-missing} — gate-main-close must come first"
 fi
 
-echo "── 4. dog-side gap (investigation, not fix) ──"
+echo "── 4. dog-side guard: gate-done refuses to build a marker on main/master (ga-mxhf6) ──"
 
-# Verify the canonical gate-done template does NOT currently guard against branch=main.
-# This is the dog-side root cause: gate-done should ideally refuse to create a marker
-# when BRANCH=main. Note: absent guard is EXPECTED (not a test failure) — the fix here
-# is guard-side (durable safety net); the dog-side guard is a separate follow-up.
-GATE_DONE_TEMPLATE="/Users/athos/gt/internal/templates/commands/bodies/gate-done.md"
-if [ -f "$GATE_DONE_TEMPLATE" ]; then
-  if grep -q 'BRANCH.*=.*main\|branch.*main' "$GATE_DONE_TEMPLATE" 2>/dev/null; then
-    ok "gate-done template already guards against branch=main (dog-side fix deployed)"
+# The dog-side guard now EXISTS: Step 1 of scripts/gate-done.sh (the bash moved out of the command
+# text there, ga-h92i9z3.2) refuses BRANCH=main/master before anything is pushed or created, so the
+# guard in quality-gate-guard.sh above is the second line, not the only one. Asserted on the code
+# (comments stripped), and only if the file is found: a missing script is a FAIL, not a skip — it
+# used to say "skip" and pass, which let this check go vacuous.
+GATE_DONE_SCRIPT="${GATE_DONE_SCRIPT:-$SELF_DIR/../../../scripts/gate-done.sh}"
+if [ -f "$GATE_DONE_SCRIPT" ]; then
+  # (set -e/pipefail: a grep that matches nothing must not abort the whole test silently — `|| true`, the asserts judge)
+  GD_CODE=$(grep -vE '^[[:space:]]*#' "$GATE_DONE_SCRIPT" || true)
+  # the refusal block: from the main/master test to its `fi`; must exit non-zero and say no marker.
+  GD_REFUSE=$(printf '%s\n' "$GD_CODE" | awk '/\$BRANCH" = "main" \] \|\| \[ "\$BRANCH" = "master"/ { on=1 } on { print } on && /^fi$/ { exit }' || true)
+  if [ -n "$GD_REFUSE" ] && printf '%s' "$GD_REFUSE" | grep -qE '^[[:space:]]*exit 1$' \
+     && printf '%s' "$GD_REFUSE" | grep -q 'Marker NOT created'; then
+    ok "gate-done.sh Step 1 refuses BRANCH=main/master (exit 1, 'Marker NOT created')"
   else
-    ok "gate-done template has NO branch=main guard (expected — follow-up work, guard-side is the safety net)"
+    bad "gate-done.sh has no main/master refusal with exit 1 — dog-side guard (ga-mxhf6) missing or reverted"
+  fi
+  # ordering: the refusal must come BEFORE the push (otherwise main would already be pushed).
+  L_REFUSE=$(printf '%s\n' "$GD_CODE" | grep -n '"\$BRANCH" = "main"' | head -1 | cut -d: -f1 || true)
+  L_PUSH=$(printf '%s\n' "$GD_CODE" | grep -n '^git push origin HEAD' | head -1 | cut -d: -f1 || true)
+  if [ -n "$L_REFUSE" ] && [ -n "$L_PUSH" ] && [ "$L_REFUSE" -lt "$L_PUSH" ]; then
+    ok "the main/master refusal (code line $L_REFUSE) comes before the push (code line $L_PUSH)"
+  else
+    bad "ordering wrong: refusal=${L_REFUSE:-missing} push=${L_PUSH:-missing} — the refusal must precede git push"
   fi
 else
-  ok "gate-done template not found at expected path (skip dog-side check)"
+  bad "scripts/gate-done.sh not found at $GATE_DONE_SCRIPT — cannot verify the dog-side guard"
 fi
 
 echo ""

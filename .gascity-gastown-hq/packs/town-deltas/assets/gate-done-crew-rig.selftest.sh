@@ -509,13 +509,22 @@ else
       return 1
     fi
     # ga-h92i9z3.2: the bash (and its `bead_rig:` fix) moved out of the command text into scripts/gate-done.sh; the
-    # text now points at it. Until the prod checkout carries the slim text, the old marker is accepted too.
-    if ! grep -q -e 'bead_rig:' -e 'scripts/gate-done\.sh' "$f" 2>/dev/null; then
-      echo "symlink does not resolve to gate-done content (broken link or wrong target?)"
-      return 1
+    # text now points at it, so the slim marker is `scripts/gate-done.sh`. The OLD marker (`bead_rig:`) is accepted ONLY
+    # until LEGACY_MARKER_UNTIL — the window for the prod checkout (what these symlinks resolve to) to receive the slim
+    # text. After that date a fat copy is a stale deploy and this check goes red; then delete the legacy branch below.
+    # Date unreadable (`date` fails/empty) → treated as past the window (99999999): fails closed, never accepts silently.
+    LEGACY_MARKER_UNTIL=20270115
+    _today=$(date +%Y%m%d 2>/dev/null); [ -n "$_today" ] || _today=99999999
+    if grep -q 'scripts/gate-done\.sh' "$f" 2>/dev/null; then
+      echo "symlinked to canonical, resolves with the slim gate-done text (points at scripts/gate-done.sh)"
+      return 0
     fi
-    echo "symlinked to canonical, resolves with the gate-done content present"
-    return 0
+    if [ "$_today" -le "$LEGACY_MARKER_UNTIL" ] && grep -q 'bead_rig:' "$f" 2>/dev/null; then
+      echo "symlinked to canonical, still the pre-slim text (bead_rig:) — accepted until $LEGACY_MARKER_UNTIL (ga-h92i9z3.2)"
+      return 0
+    fi
+    echo "symlink does not resolve to the slim gate-done text (broken link, wrong target, or a pre-slim copy past $LEGACY_MARKER_UNTIL)"
+    return 1
   }
 
   for f in "${DEPLOYED_COPIES[@]}"; do

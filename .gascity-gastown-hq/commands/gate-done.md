@@ -185,7 +185,9 @@ What it does, in order (the code and its incident notes are in the script):
 
 1. **Push**, fail-closed: refuses `main`/`master`, checks the push exit code, then
    that origin holds exactly your HEAD (`Push verified: <branch> present on origin at <sha>`).
-   With the mini's disk low, run the push through `heavy-guard.sh` (ga-pwd2h6, runbook).
+   With the mini's disk low, first run `bash "$GC_CITY_PATH/scripts/heavy-guard.sh" --check --what pre-push --wait-secs 600 || exit $?`,
+   then the script. The push inside it is a fixed `git push origin HEAD`, outside the guard's stop-watch and lock (no rc 78/79),
+   and wrapping the whole script is refused below 6144 MB (ga-pwd2h6, runbook).
 2. **Gather context:** the story bead from the branch name (`<prefix>/<bead-id>-<desc>`,
    or `crew/<name>/<bead-id>[-desc]`; else your `story:in-flight` bead), validated
    against the stores; base commit from a fresh fetch of origin/main (refuses an
@@ -211,7 +213,7 @@ You are done. The guard and the dispatcher handle the rest.
 | marker refused: `diff-size cap (E11)` | `gate:needs-fix` + `VERDICT: FAIL`: slice as above, one branch and one `/gate-done` per slice |
 | marker refused: `base-commit-test-check (ga-rstae, arm B)` | your tests pass on base, so they prove nothing: make them fail without your fix, `git push origin HEAD`, rerun |
 | found a third-state bug in the self-audit | fix, commit, push, rerun the whole sequence: the audit doing its job |
-| Step blocked by `DANGEROUS COMMAND BLOCKED` | shorten `SELF_AUDIT_SUMMARY`; if it still trips, write the marker description to a file (Write tool) and pass `bd create --body-file <path>` |
+| Step blocked by `DANGEROUS COMMAND BLOCKED` | shorten `SELF_AUDIT_SUMMARY` to one short literal line (the `bd create` is inside the script and takes no body file) |
 | waiting more than 5 min | `launchctl list \| grep quality-gate-guard`; if absent `launchctl load ~/Library/LaunchAgents/com.gascity.quality-gate-guard.plist`; log: `tail -50 $GC_CITY_PATH/.gc/logs/quality-gate-guard.log` |
 
 The marker is fixable and re-submittable: nothing is lost on a refusal. Full
