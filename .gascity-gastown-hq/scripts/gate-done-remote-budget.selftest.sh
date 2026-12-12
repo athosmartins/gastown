@@ -84,6 +84,7 @@ git init -q --bare -b main "$ORIGIN"
 git clone -q "$ORIGIN" "$OUTER" 2>/dev/null
 mkdir -p "$CITY/scripts" "$CITY/commands" "$CITY/packs/town-deltas/assets"
 cp "$HQ/commands/gate-done.md" "$CITY/commands/gate-done.md"
+cp "$HQ/scripts/gate-done.sh" "$CITY/scripts/gate-done.sh"   # ga-h92i9z3.2: o bash dos passos 1-4 mora aqui; o executável o lê de $CITY/scripts (sem ele toda submissão é recusada)
 printf '#!/bin/sh\nexit 5\n' > "$CITY/packs/town-deltas/assets/pre-gate-review.sh"
 printf 'base\n' > "$CITY/base.txt"
 G -C "$OUTER" add city/base.txt city/commands city/packs >/dev/null && G -C "$OUTER" commit -qm "base" && G -C "$OUTER" push -q origin HEAD:main 2>/dev/null
