@@ -50,6 +50,9 @@ SUBCOMANDOS
 
 CONFIG (JSON): {"city": "/abs", "identity_pattern": "regex", "nudge_pattern": "regex", "gate_done_bin": "/abs"|null, "log": "/abs", "timeout_s": 300, "bin_dirs": ["/abs"]}
   Só `city` e `identity_pattern` são obrigatórios (sem `nudge_pattern` o nudge é recusado); chave desconhecida é erro.
+  `timeout_s` (1 a 3600, padrão 300) é o prazo do comando inteiro e vale para todas as ferramentas; o gate-done recebe o valor em REMOTE_SHIM_TIMEOUT_S (ga-phpp1n9) para não começar o que o corte não deixa terminar.
+  Prazos em CADEIA: o `timeout_s` deste wrapper tem de ser MENOR que o do cliente do atalho (remote-shim.py, no nó: senão ele desiste com 125 "pode ter rodado" antes do corte limpo, rc 124) e que o limite do puxador (remote-shim-pump.py: lê o
+  timeout_s da config a cada pedido e soma 120 s; senão encerraria o wrapper no meio). Hoje: wrapper 900 < cliente 960 < puxador 1020 (mini16-install.py e mbp-proof.py gravam os dois primeiros).
 
 CÓDIGOS: o do comando executado · 77 recusado (nada executou) · 124 estourou timeout_s · 125 o comando FOI iniciado e o wrapper falhou antes de saber o desfecho (pode ter rodado) ·
   126 não consegui executar · 127 ferramenta não encontrada · 2 uso. O código do próprio comando pode coincidir com estes; o stderr (`remote-shim-wrapper: …`) e o log dizem de quem é.
@@ -501,6 +504,8 @@ def serve(config: str) -> int:
         home, user = cfg["home"], pwd.getpwuid(os.getuid()).pw_name
         child = {"HOME": home, "USER": user, "LOGNAME": user, "LANG": "en_US.UTF-8",
                  "PATH": ":".join(cfg["bin_dirs"] + ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]), "BEADS_ACTOR": alias, **env}
+        if tool == "gate-done":  # ga-phpp1n9: o executável reparte o orçamento por ESTE número (cada passo usa o menor entre o teto dele e o que sobra) e recusa antes de começar o que o corte deste wrapper (SIGKILL, rc 124) pegaria no meio. Depois do **env: um pedido nunca o escolhe
+            child["REMOTE_SHIM_TIMEOUT_S"] = str(cfg["timeout_s"])
         actor = alias  # em nome de quem o comando roda (BEADS_ACTOR e a coluna do log): o alias, salvo na bead de veredito, que é do NOME da sessão (owner_gate)
         if rule.owner_lock:  # antes de gravar o `ok`: recusa por dono ou por leitura que falhou não executa nada, e fica no log como `refused`
             bead = rule.apply(final[len(rule.words):], alias)[1][0]  # o <id> (a 1ª posicional; `bd close --reason x <id>` tem flag antes dele em `final`)

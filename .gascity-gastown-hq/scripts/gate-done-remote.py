@@ -51,12 +51,20 @@ O QUE NÃO FAZ
   Só os rigs da tabela RIGS (gascity, property_scrapers, whatsapp_automation; ga-2hd02v.4): o PAPEL da sessão decide o único rig, e com ele a loja da bead, o repositório do worktree e o espelho. O Kimi GA lê só a loja do HQ e o Kimi WA só a do WA; uma leitura que falha aborta antes de qualquer escrita.
   Alias e sessão de papéis diferentes, bead fora dos prefixos permitidos ao papel, ou prefixo fora da tabela → recusa; nome de sessão que não é de nenhum papel vale como dog-remote, o comportamento de antes. O marcador do gate mora SEMPRE na loja da cidade; a bead, na do rig. Só reescreve um branch fix/<bead>-… do origin com --force-with-lease e quando
   nada do origin se perde (passo 3b); fora disso o push é o do passo 1 do gate-done.md, que recusa o não-FF.
-  Se uma execução morrer no meio (kill do wrapper), sobra o worktree/branch: a próxima recusa e diz o que recolher (nunca apaga o que não criou).
+  Se uma execução morrer no meio (kill do wrapper: SIGKILL pula o `finally`), sobra o worktree/branch/refs. Antes de criar qualquer coisa a execução grava uma LEASE (`<cidade>/.gc/gate-done-remote/<bead>.lease`: repo, worktree, branch, sha e as refs
+  que vai criar) e a apaga ao recolher. A próxima tentativa, com a trava da bead na mão (nenhuma execução viva), recolhe o que a lease descreve — worktree, branch local (só se a ponta ainda é o sha em que foi criado), refs e a pasta
+  dos guards DESTA bead — e segue, dizendo o que recolheu. Resto SEM lease que o descreva (ou com a ponta do branch mexida) continua recusado, com «recolha à mão antes»: nunca apaga o que não criou.
+
+O PRAZO (ga-phpp1n9)
+  O wrapper corta a execução inteira em `timeout_s` (SIGKILL, rc 124, sem a nossa mensagem) e passa o valor em REMOTE_SHIM_TIMEOUT_S (só ao gate-done). `left_s()` = esse prazo, menos o que já passou, menos END_MARGIN_S; TODO comando (run) usa o menor entre o teto
+  dele e o que sobra, e sem RUN_MIN_S de sobra nem começa (recusa 2). Duas paradas ANTES de escrever: ao começar (deliver) e logo antes do worktree (depois do fetch e dos guards) exigem POST_WORKTREE_MIN_S para o que vem depois (worktree, push, blocos do
+  gate-done.md, soltar a bead, recolher); os guards recebem o que sobra DEPOIS dessa reserva. Os blocos do gate-done.md rodam com o que sobrar de prazo; se estourarem, o bash é encerrado e o rc é 4 («o marcador PODE existir, NÃO repita às cegas»).
+  Sem REMOTE_SHIM_TIMEOUT_S (wrapper antigo, execução à mão) vale WRAPPER_BUDGET_S = 300, o padrão de antes. A linha `tempos:` no fim do stderr diz os segundos de cada marco: é com ela que se recalibra POST_WORKTREE_MIN_S.
 
 CÓDIGOS DE SAÍDA (o wrapper devolve o do executável; 77 e 124-127 são DELE, e o stderr diz de quem é cada um)
   0 submetido (marcador criado; a linha `bead solta:` ou `AVISO:` diz se a bead foi solta) · 1 recusado ou falhou ANTES do marcador (a bead não mudou; um branch
-  fix/… pode ter chegado ao origin) · 2 ambiente ou gate-done.md fora do esperado, ou os guards do WA não puderam ser verificados (nada foi escrito) · 4 o script terminou 0 sem UM marcador identificável (NÃO
-  repita às cegas: `bd list -l type:quality-gate-marker -l source-bead:<bead>`).
+  fix/… pode ter chegado ao origin) · 2 ambiente ou gate-done.md fora do esperado, os guards do WA não puderam ser verificados, ou NÃO SOBROU PRAZO do wrapper para o que falta (nada foi escrito) · 4 o script terminou 0 sem UM marcador
+  identificável, ou os blocos do gate-done.md estouraram o prazo (NÃO repita às cegas: `bd list -l type:quality-gate-marker -l source-bead:<bead>`).
 
 MODO DE ENSAIO: `GATE_DONE_REMOTE_DRY_RUN=1` resolve tudo (alias, bead, sha, branch, blocos) e imprime o plano; não cria worktree, não empurra, não escreve.
 """
@@ -111,11 +119,18 @@ RIGS = {
     "wa": Rig("wa", "whatsapp_automation", "wa-worker-remote", ("wa-worker", "wa-worker-remote"), prepush=False, also=("kimi-worker-wa-remote",), guards=True),  # medido 22/10: ~12 dos ~15 guards do pre-push do WA rodam arquivos de $REPO_ROOT (a árvore empurrada); HQ e PS seguem com o hook (PS: só um shim do bd)
 }
 GUARDS_BIN = Path(__file__).resolve().with_name("wa-remote-guards.py")
-GUARDS_TIMEOUT = 270  # o teto dos guards: medido 23/10 com o mini a load 55: 17 s (WA main, 304 plists) a 65 s. Quem manda de verdade é o PRAZO DO WRAPPER (abaixo): 270 s sozinho não cabe nos 300 s dele depois do node_fetch e das leituras do bd
-WRAPPER_BUDGET_S = 300  # o timeout_s PADRÃO do remote-shim-wrapper.py, que corta a execução inteira (rc 124, sem a nossa mensagem). O executável não lê a config do wrapper e o wrapper monta o ambiente do zero sem o prazo (ga-spqqd8j): vale o padrão; config viva com mais prazo só dá folga
-GUARDS_MARGIN_S = 15  # o que fica de sobra depois dos guards, para recolher a pasta temporária e dizer a recusa antes de o wrapper cortar
+GUARDS_TIMEOUT = 270  # o teto dos guards: medido 23/10 com o mini a load 55: 17 s (WA main, 304 plists) a 65 s. Quem manda de verdade é o PRAZO DO WRAPPER (abaixo): o guards recebe o MENOR entre este teto e o que sobra do prazo depois de reservar o resto da submissão (POST_WORKTREE_MIN_S)
+# O PRAZO ÚNICO (ga-phpp1n9). O wrapper corta a execução inteira em `timeout_s` com SIGKILL (rc 124, sem a nossa mensagem, sem o `finally`), e antes cada passo tinha o SEU teto (fetch 240, guards 270, worktree 240,
+# push 240): a soma passava do prazo. 3 das 20 últimas execuções do log do MBP (10-12/12) morreram assim, e as 2 entregas reais do 16 que o bead cita também; as bem-sucedidas do log do MBP levaram 128 a 298 s (mediana ~240; remote-shim-mbp.log). Agora o wrapper põe o timeout_s dele em
+# REMOTE_SHIM_TIMEOUT_S no ambiente do gate-done e TODO passo usa o menor entre o teto dele e o que sobra (run); sem sobra para o que vem a seguir, recusa 2 ANTES de escrever.
+BUDGET_ENV = "REMOTE_SHIM_TIMEOUT_S"
+WRAPPER_BUDGET_S = 300  # o prazo QUANDO o wrapper não diz o dele (wrapper antigo, execução à mão, valor ilegível): o timeout_s PADRÃO do wrapper — o comportamento de antes. Config viva com mais prazo só dá folga; com menos, o wrapper novo diz
+END_MARGIN_S = 15  # o que fica de sobra no fim do prazo: o `finally` recolhe o worktree, o branch e as refs, e a saída diz o desfecho ANTES de o wrapper cortar
 GUARDS_MIN_S = 30  # menos que isto os guards (17 a 65 s medidos) não têm como terminar: recusa antes de começar
+POST_WORKTREE_MIN_S = 150  # o que o RESTO da submissão pede depois dos guards: worktree, lease_push (ls-remote + fetch + push), os blocos do gate-done.md (~15 chamadas bd/gc/git), soltar a bead e recolher. ESTIMATIVA, não medida por fase (a execução inteira de um dog leva 91 s, a do WA 128-298 s com os guards dentro): o `tempos:` que a saída agora imprime dá a medida para trocar este número
+RUN_MIN_S = 3  # menos que isto sobrando, um comando nem começa: Stop 2 em vez de um rc 255 sem explicação
 T0 = time.monotonic()  # o começo desta execução (o import é o começo do processo): dele sai quanto do prazo do wrapper já foi gasto
+PHASES: list = []  # (nome, segundos desde T0) de cada marco: a saída termina com a linha `tempos:`, a medida que faltava para calibrar POST_WORKTREE_MIN_S
 GUARDS_PASS_RE = re.compile(r"^wa-remote-guards: RESULT=PASS sha=([0-9a-f]{40}) trusted=([0-9a-f]{40})\s*$", re.M)  # o "certificado": sem esta linha um rc 0 não vale
 GUARDS_BLOCK_RE = re.compile(r"^wa-remote-guards: RESULT=BLOCKED sha=([0-9a-f]{40}) trusted=([0-9a-f]{40})\s*$", re.M)  # idem para o rc 1: um Python que estoura também sai 1, e isso NÃO é "reprovou"
 GUARDS_WARN_RE = re.compile(r"^wa-remote-guards:\s+AVISO:\s*(.*?)\s*$", re.M)  # uma linha AVISO do exe (G12: plist ilegível / agendado sem entrypoint; G6: fragmento MDS inválido); o grupo é o texto depois de "AVISO:"
@@ -140,8 +155,54 @@ def say(msg: str) -> None:
     print(f"gate-done-remote: {msg}", file=sys.stderr, flush=True)
 
 
-def run(cmd: list, timeout: int = TIMEOUT_CMD, env: dict | None = None) -> subprocess.CompletedProcess:
-    """Sem shell. Não levanta: comando que não rodou ou pendurou vira rc 255 com o motivo no stderr (quem chama decide; nunca lido como sucesso vazio). `env` None = o do processo."""
+_BUDGET: list = []  # o prazo lido uma vez (o aviso de valor ilegível sai uma vez só)
+
+
+def wrapper_budget() -> int:
+    """O prazo, em segundos, que o wrapper deu a ESTA execução: o `timeout_s` dele, que ele põe em REMOTE_SHIM_TIMEOUT_S (só no ambiente do gate-done) e com o qual corta o grupo.
+    vazio (sem a variável: wrapper antigo ou execução à mão) → WRAPPER_BUDGET_S, o padrão do wrapper; ilegível (não é inteiro de 1 a 3600, a faixa que o wrapper aceita) → o mesmo, dito no stderr: nunca um prazo MAIOR que o de antes."""
+    if not _BUDGET:
+        raw = os.environ.get(BUDGET_ENV, "")
+        if raw == "":
+            _BUDGET.append(WRAPPER_BUDGET_S)
+        elif re.fullmatch(r"[0-9]{1,4}", raw) and 1 <= int(raw) <= 3600:
+            _BUDGET.append(int(raw))
+        else:
+            say(f"AVISO: {BUDGET_ENV}={raw[:20]!r} ilegível (esperava um inteiro de 1 a 3600): valho o padrão de {WRAPPER_BUDGET_S}s")
+            _BUDGET.append(WRAPPER_BUDGET_S)
+    return _BUDGET[0]
+
+
+def left_s() -> int:
+    """Segundos que sobram do prazo ÚTIL: o do wrapper menos o que esta execução já gastou, menos a margem do fim. Zero ou negativo = não há mais o que começar."""
+    return int(wrapper_budget() - (time.monotonic() - T0)) - END_MARGIN_S
+
+
+def need_time(what: str, need: int) -> int:
+    """Devolve quanto sobra, ou recusa 2 (nada foi escrito por quem chama antes de um passo que escreve) quando não sobra `need`: começar o que não termina deixa o wrapper cortar com SIGKILL no meio, e o resto fica no disco."""
+    left = left_s()
+    if left < need:
+        raise Stop(f"sobraram {left}s do prazo do wrapper ({wrapper_budget()}s, com {END_MARGIN_S}s de margem no fim) depois do que a submissão já gastou, e {what} pede pelo menos {need}s: não começo o que não termina. "
+                   f"Nada foi escrito: repita; se repetir, avise o Mayor (o timeout_s do wrapper do nó)", 2)
+    return left
+
+
+def mark(name: str) -> None:
+    PHASES.append((name, round(time.monotonic() - T0)))
+
+
+def run(cmd: list, timeout: int = TIMEOUT_CMD, env: dict | None = None, budgeted: bool = True) -> subprocess.CompletedProcess:
+    """Sem shell. Não levanta: comando que não rodou ou pendurou vira rc 255 com o motivo no stderr (quem chama decide; nunca lido como sucesso vazio). `env` None = o do processo.
+    `budgeted` (padrão): o teto é o MENOR entre `timeout` e o que sobra do prazo do wrapper, e sem RUN_MIN_S de sobra o comando nem começa (Stop 2, nada foi escrito por ele). A faxina do `finally` roda com budgeted=False:
+    ela tem de acontecer mesmo no fim do prazo (a margem existe para isso) e tem teto próprio."""
+    if budgeted:
+        left = left_s()
+        if SCRIPT_RAN[0]:  # os blocos do gate-done.md já começaram: o marcador PODE existir, e "recusa 2, nada foi escrito" seria mentira. Daqui em diante (soltar a bead) nunca recusa: só limita, com no mínimo 10 s
+            timeout = min(timeout, max(left, 10))
+        else:
+            if left < RUN_MIN_S:
+                raise Stop(f"o prazo do wrapper ({wrapper_budget()}s) acabou antes de `{' '.join(str(x) for x in cmd[:4])[:60]}` (sobraram {left}s depois da margem): recuso em vez de deixar o wrapper cortar no meio", 2)
+            timeout = min(timeout, left)
     try:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except (OSError, subprocess.SubprocessError) as e:
@@ -572,16 +633,17 @@ def guards_avisos(out: str) -> str:
             + (f" | (+{len(linhas) - 4} nao listado(s))" if len(linhas) > 4 else ""))
 
 
-def wa_guards(ctx: Ctx, sha: str, work: Path) -> str:
+def wa_guards(ctx: Ctx, sha: str, work: Path, bid: str) -> str:
     """Roda G12/G6/G7/G7b sobre os OBJETOS de `sha` (wa-remote-guards.py, em subprocesso: código de confiança de origin/main do rig, dados inertes do sha). Devolve a nota do self_audit.
     Reprovou (rc 1 dele COM `RESULT=BLOCKED sha=<este sha>`) → Stop rc 1; não deu para saber (rc 2, timeout, estouro que também sai 1, saída sem o certificado, qualquer outra coisa) → Stop rc 2. Nunca chega ao marcador sem o certificado `RESULT=PASS sha=<este sha>`."""
-    # o prazo que SOBRA do wrapper (relógio local, nada a ler): menos que o mínimo → Stop rc 2 antes de começar ("não consegui verificar", nunca "passou"); senão o menor entre o teto e o que sobra
-    left = int(WRAPPER_BUDGET_S - (time.monotonic() - T0)) - GUARDS_MARGIN_S
+    # o prazo que SOBRA do wrapper (relógio local, nada a ler), DEPOIS de reservar o que o resto da submissão pede (POST_WORKTREE_MIN_S): menos que o mínimo dos guards → Stop rc 2 antes de começar
+    # ("não consegui verificar", nunca "passou"); senão o menor entre o teto e o que sobra. Sem a reserva os guards podiam comer o prazo inteiro e o worktree/push/gate-done.md nasciam já mortos (ga-phpp1n9)
+    left = left_s() - POST_WORKTREE_MIN_S
     if left < GUARDS_MIN_S:
-        raise Stop(f"sobraram {left}s do prazo do wrapper ({WRAPPER_BUDGET_S}s) depois do que a submissão já gastou: não rodo os guards G12/G6/G7/G7b sem tempo de terminá-los, e não submeto sem eles. "
-                   f"Nada foi escrito: repita; se repetir, avise o Mayor (o timeout_s do wrapper do nó)", 2)
+        raise Stop(f"sobraram {left}s do prazo do wrapper ({wrapper_budget()}s) para os guards, depois do que a submissão já gastou e de reservar {POST_WORKTREE_MIN_S}s para o resto: não rodo os guards G12/G6/G7/G7b sem tempo de terminá-los, "
+                   f"e não submeto sem eles. Nada foi escrito: repita; se repetir, avise o Mayor (o timeout_s do wrapper do nó)", 2)
     guards_timeout = min(GUARDS_TIMEOUT, left)
-    scratch = tempfile.mkdtemp(prefix="guards-", dir=work)  # falhou (disco, permissão) → OSError sobe como erro interno antes do script: nada foi escrito
+    scratch = tempfile.mkdtemp(prefix=f"guards-{bid}-", dir=work)  # falhou (disco, permissão) → OSError sobe como erro interno antes do script: nada foi escrito. O id da bead no nome: o kill do wrapper pula o `finally`, e a execução seguinte recolhe a pasta que a lease descreve (reap_dead_run), nunca a de outra bead
     try:
         # vazio (sem saída) → sem certificado → Stop rc 2; falhou/ilegível (rc != 0, timeout 255, sem a linha RESULT, sha diferente) → Stop; nunca "passou"
         r = run([sys.executable, "-I", "-B", str(GUARDS_BIN), "--repo", ctx.repo, "--sha", sha, "--scratch", scratch], timeout=guards_timeout)
@@ -602,33 +664,127 @@ def wa_guards(ctx: Ctx, sha: str, work: Path) -> str:
             say(f"AVISO: não recolhi a pasta temporária dos guards {scratch}")
 
 
+LEASE_TAG = 1  # a forma da lease que este executável grava e que reap_dead_run aceita
+
+
+def read_lease(path: Path):
+    """A lease de uma execução (o que ela PROMETEU criar), no mesmo diretório da trava. Três estados: ausente → None; legível e na forma esperada → dict; existe mas ilegível / forma outra → False
+    ("não sei o que descreve": nunca vira "ausente", senão um resto de outra mão seria recolhido por uma lease que não é dele)."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        return False
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return False
+    ok = (isinstance(d, dict) and d.get("v") == LEASE_TAG and all(isinstance(d.get(k), str) and d[k] for k in ("repo", "wt", "branch", "sha"))
+          and isinstance(d.get("refs"), list) and all(isinstance(x, str) and x.startswith("refs/gt-remote/") for x in d["refs"]))
+    return d if ok else False
+
+
+def write_lease(path: Path, d: dict) -> None:
+    # falhou (disco, permissão) → Stop: sem a lease o kill do wrapper deixaria um resto que ninguém prova ser nosso, e a próxima tentativa pediria mão — o defeito que esta lease conserta. Nada foi criado ainda
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(d), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as e:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise Stop(f"não consegui gravar a lease {path.name} ({type(e).__name__}: {e.strerror}): não começo uma submissão que um corte do wrapper deixaria sem dono. Nada foi escrito")
+
+
+def reap_dead_run(repo: str, work: Path, bid: str, lease_path: Path, lease: dict) -> list:
+    """Recolhe o que uma execução MORTA (o wrapper cortou com SIGKILL, que pula o `finally`) deste executável criou, descrito pela lease dela. Quem chama já provou que nenhuma execução desta bead está viva (tem a trava) e que a lease
+    descreve ESTE worktree e ESTE branch. Aqui, antes de apagar qualquer coisa: o branch local tem de estar no sha em que a execução morta o criou (ponta diferente = alguém commitou nele: não é só o resto dela → Stop, nada apagado).
+    Só então: worktree, branch, refs listadas na lease (todas sob refs/gt-remote/), pasta temporária dos guards DESTA bead e a própria lease. Falha em qualquer um → Stop (a lease fica: a próxima tentativa recomeça). Devolve o que recolheu."""
+    done = []
+    # vazio (o branch não existe mais) → nada a apagar nele; falhou/ilegível (git que não leu) → Stop: "não consegui ler" nunca vira "não tem"
+    r = run(["git", "-C", repo, "for-each-ref", "--format=%(objectname)", f"refs/heads/{lease['branch']}"], timeout=30)
+    if r.returncode != 0:
+        raise Stop(f"não consegui ler o branch local {lease['branch']} para recolher o resto da execução anterior (git rc={r.returncode}: {r.stderr.strip()[:120]}): não apago nada")
+    tip = r.stdout.strip()
+    if tip and tip != lease["sha"]:
+        raise Stop(f"o branch local {lease['branch']} está em {tip[:12]}, e a execução anterior o criou em {lease['sha'][:12]}: tem commit que ela não fez, então não é só o resto dela e eu não apago. "
+                   f"Recolha à mão antes (git worktree remove --force; git branch -D)")
+    if os.path.exists(lease["wt"]):
+        w = run(["git", "-C", repo, "worktree", "remove", "--force", lease["wt"]], timeout=60)
+        if w.returncode != 0 or os.path.exists(lease["wt"]):
+            raise Stop(f"não consegui recolher o worktree {lease['wt']} da execução anterior (git rc={w.returncode}: {w.stderr.strip()[:120]}): recolha à mão antes (git worktree remove --force)")
+        done.append("worktree")
+    if tip:
+        b = run(["git", "-C", repo, "branch", "-D", lease["branch"]], timeout=30)
+        if b.returncode != 0:
+            raise Stop(f"não consegui apagar o branch local {lease['branch']} da execução anterior (git rc={b.returncode}: {b.stderr.strip()[:120]}): recolha à mão antes (git branch -D)")
+        done.append("branch local")
+    for rf in lease["refs"]:  # `update-ref -d` de ref ausente sai 0: o kill pode ter vindo antes de a ref nascer
+        d = run(["git", "-C", repo, "update-ref", "-d", rf], timeout=30)
+        if d.returncode != 0:
+            raise Stop(f"não consegui apagar a ref {rf} da execução anterior (git rc={d.returncode}: {d.stderr.strip()[:120]})")
+    done.append("refs temporárias")
+    for p in sorted(work.glob(f"guards-{bid}-*")):  # o id da bead no nome: a trava desta bead garante que ninguém a usa; as de outras beads (execuções vivas) não casam
+        shutil.rmtree(p, ignore_errors=True)
+        if os.path.exists(p):
+            raise Stop(f"não consegui recolher a pasta temporária dos guards {p} da execução anterior: recolha à mão antes")
+        done.append("pasta dos guards")
+    try:
+        lease_path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise Stop(f"não consegui apagar a lease {lease_path.name} depois de recolher o resto ({type(e).__name__}: {e.strerror}): recolha à mão antes")
+    return done
+
+
 def submit(city: str, ctx: Ctx, alias: str, sess: str, bid: str, sha: str, src: str, branch: str, script: str) -> int:
     repo, mirror = ctx.repo, ctx.mirror
     work = Path(city) / ".gc" / "gate-done-remote"    # a trava mora na cidade; o worktree, sob o caminho do rig (HQ: a mesma pasta de antes)
     work.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock = open(work / f"{bid}.lock", "a")
+    lease_path = work / f"{bid}.lease"
     wtd = Path(ctx.wt_base)
     wtd.mkdir(parents=True, exist_ok=True, mode=0o700)
     wt, ref = str(wtd / f"wt-{bid}"), f"refs/gt-remote/{sess}"
-    made_wt = made_ref = False
+    made_wt = made_ref = wrote_lease = False
     tmp_refs: list = []  # as refs temporárias que a busca no origin cria (lease_push); recolhidas no finally
     try:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise Stop(f"outra submissão de {bid} está em curso (trava {work / (bid + '.lock')})")
-        # vazio (nenhuma ref com esse nome) → segue; achou ref ou pasta sobrando → Stop (resto de execução morta, pode ser de outra mão: não apago);
-        # falhou (git rc != 0) → Stop: sem saber se há um branch alheio com o nome, não crio o meu
+        # vazio (nenhuma ref com esse nome) → segue; achou ref ou pasta sobrando → só some se uma LEASE desta bead (a de uma execução nossa que o wrapper cortou) a descreve e o branch está onde ela o criou (reap_dead_run);
+        # sem lease que a descreva é resto de outra mão → Stop, não apago; falhou (git rc != 0) → Stop: sem saber se há um branch alheio com o nome, não crio o meu
         refs = run(["git", "-C", repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}"])
         if refs.returncode != 0:
             raise Stop(f"não consegui listar os branches locais (git rc={refs.returncode}: {refs.stderr.strip()[:100]})")
-        if os.path.exists(wt) or refs.stdout.strip():
+        leftover = os.path.exists(wt) or bool(refs.stdout.strip())
+        lease = read_lease(lease_path)  # a trava é nossa: nenhuma execução desta bead está viva, então a lease que sobrou é de uma morta (o kernel solta o flock quando o processo morre)
+        if isinstance(lease, dict) and (lease["repo"], lease["wt"], lease["branch"]) == (repo, wt, branch):
+            done = reap_dead_run(repo, work, bid, lease_path, lease)
+            say(f"AVISO: recolhi o resto de uma execução anterior desta bead que o wrapper cortou ({', '.join(done)}; lease {lease_path.name}, de {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(lease.get('t', 0))) if isinstance(lease.get('t'), int) else '?'}): sigo com esta")
+        elif leftover:
             raise Stop(f"resto de uma submissão anterior ({wt} ou o branch local {branch}): recolha à mão antes (git worktree remove --force; git branch -D)")
+        elif lease is not None:  # lease sem nada no disco para ela descrever (ou de outra forma): é arquivo NOSSO, numa pasta nossa, e sem resto algum o que sobra é só ele
+            try:
+                lease_path.unlink()
+            except OSError as e:
+                raise Stop(f"não consegui apagar a lease velha {lease_path.name} ({type(e).__name__}: {e.strerror})")
+            say(f"AVISO: apaguei a lease velha {lease_path.name} (não descrevia nenhum resto no disco)")
+        write_lease(lease_path, {"v": LEASE_TAG, "pid": os.getpid(), "t": int(time.time()), "sess": sess, "repo": repo, "wt": wt, "branch": branch, "sha": sha, "refs": [ref, f"{ref}.origin", f"{ref}.main"]})
+        wrote_lease = True  # daqui em diante tudo o que esta execução criar está descrito: um SIGKILL do wrapper não deixa resto sem dono
         made_ref = True  # daqui em diante a ref temporária é desta execução (antes disso ela pode ser de quem segura a trava)
         r = run(["git", "-C", repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head", mirror, f"+{mirror_refs(sess).heads}/{src}:{ref}"], timeout=240)
         if r.returncode != 0:
             raise Stop(f"não consegui buscar {src} do espelho (git rc={r.returncode}: {r.stderr.strip()[:160]})")
-        guards_note = wa_guards(ctx, sha, work) if ctx.rig.guards else ""  # depois do fetch (os objetos já estão em `repo`) e ANTES de criar o worktree: reprovou → nada além da ref temporária, que o finally recolhe
+        mark("busca no espelho")
+        guards_note = wa_guards(ctx, sha, work, bid) if ctx.rig.guards else ""  # depois do fetch (os objetos já estão em `repo`) e ANTES de criar o worktree: reprovou → nada além da ref temporária, que o finally recolhe
+        mark("guards")
+        need_time("o worktree, o push, os blocos do gate-done.md, soltar a bead e recolher", POST_WORKTREE_MIN_S)  # a última parada ANTES de escrever: sem sobra, o kill do wrapper pegaria a submissão no meio
         r = run(["git", "-C", repo, "worktree", "add", "-q", "--no-checkout", "-b", branch, wt, sha], timeout=240)
         if r.returncode != 0:
             raise Stop(f"não consegui criar o worktree de {branch} em {sha[:12]} (git rc={r.returncode}: {r.stderr.strip()[:160]})")
@@ -643,27 +799,50 @@ def submit(city: str, ctx: Ctx, alias: str, sess: str, bid: str, sha: str, src: 
             env["SELF_AUDIT_SUMMARY"] += f"; ATENCAO: o pre-push de {ctx.rig.name} NAO rodou no mini (executaria codigo do no antes da revisao): " + (guards_note or "os guards dele nao foram verificados")
             say(f"AVISO: o pre-push de {ctx.rig.name} NÃO roda no mini (ele executaria scripts da árvore do nó antes da revisão); o marcador registra isso em self_audit"
                 + ("; G12, G6, G7 e G7b passaram pelos objetos do sha, o resto do hook (suítes pytest incluídas) NÃO foi verificado" if guards_note else ""))
+        mark("worktree")
         lease_push(repo, wt, env, sess, branch, sha, tmp_refs)  # antes de qualquer escrita no banco: o origin com o fix/ reescrito não derruba o passo 1 do gate-done.md
+        mark("lease_push")
         SCRIPT_RAN[0] = True
-        p = subprocess.run(["bash", "-c", script], cwd=wt, env=env, stdout=subprocess.PIPE, text=True, errors="replace")  # o stderr do script segue direto ao cliente
-        print(p.stdout, end="", flush=True)
+        # o prazo dos blocos do gate-done.md é o que SOBRA (nunca menos de 1 s): estourou → encerra o bash e diz a verdade (rc 4: o marcador PODE existir) antes de o wrapper cortar o grupo sem aviso. Os netos (git push, bd) que
+        # o bash deixar vivos acabam sozinhos (têm teto próprio); o cano de saída deles não é esperado
+        p = subprocess.Popen(["bash", "-c", script], cwd=wt, env=env, stdout=subprocess.PIPE, text=True, errors="replace")  # o stderr do script segue direto ao cliente
+        try:
+            out, _ = p.communicate(timeout=max(1, left_s()))
+        except subprocess.TimeoutExpired:
+            p.kill()
+            try:
+                out, _ = p.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                out = ""
+            print(out or "", end="", flush=True)
+            say(f"ATENÇÃO: os blocos do gate-done.md passaram do prazo do wrapper ({wrapper_budget()}s) e foram encerrados: o marcador PODE existir — NÃO repita às cegas, confira `bd list -l type:quality-gate-marker -l source-bead:{bid}`")
+            return 4
+        mark("blocos do gate-done.md")
+        print(out, end="", flush=True)
         if p.returncode != 0:
             raise Stop(f"os blocos do gate-done.md saíram {p.returncode}: nenhum marcador criado; veja as linhas acima")
-        found = MARKER_RE.findall(p.stdout)
+        found = MARKER_RE.findall(out)
         if len(found) != 1:
             say(f"ATENÇÃO: o script saiu 0 mas vi {len(found)} linha(s) 'Marker created': NÃO repita às cegas, confira os marcadores de {bid}")
             return 4
         release(city, bid, alias, found[0], ctx.store)
         print(f"submetido: {branch} @ {sha} (marcador {found[0]}); confira com `git rev-parse HEAD` no servidor", flush=True)
         return 0
-    finally:  # recolhe só o que ESTA execução criou; falha aqui é aviso (o resultado já foi dito acima)
+    finally:  # recolhe só o que ESTA execução criou; falha aqui é aviso (o resultado já foi dito acima) e deixa a lease: a próxima tentativa recolhe o que sobrou (reap_dead_run)
         steps = ([["git", "-C", repo, "worktree", "remove", "--force", wt], ["git", "-C", repo, "branch", "-D", branch]] if made_wt else []) \
             + ([["git", "-C", repo, "update-ref", "-d", ref]] if made_ref else []) \
             + [["git", "-C", repo, "update-ref", "-d", t] for t in tmp_refs]
+        clean = True
         for cmd in steps:
-            r = run(cmd)
+            r = run(cmd, timeout=30, budgeted=False)  # a faxina roda mesmo no fim do prazo (é para isso que há a margem), com teto próprio
             if r.returncode != 0:
+                clean = False
                 say(f"AVISO: não recolhi ({' '.join(cmd[3:6])}): {r.stderr.strip()[:120]}")
+        if wrote_lease and clean:
+            try:
+                lease_path.unlink()
+            except OSError as e:
+                say(f"AVISO: não apaguei a lease {lease_path.name} ({type(e).__name__}): a próxima tentativa a recolhe")
         lock.close()
 
 
@@ -755,6 +934,7 @@ def main() -> int:
         raise Stop(f"a bead {bid} não é do rig {ctx.rig.name} (prefixo {ctx.rig.prefix}): não submeto")
     try:
         node_fetch(ctx.mirror, sess, "" if want is None else src)  # ga-csppynh: 16/MBP empurram ao GitHub; Hetzner → nada muda
+        mark("busca no origin")
         return deliver(city, ctx, alias, sess, bead, want, src)
     finally:  # o espaço privado que o node_fetch encheu (só ele; nada do que o sync ou o servidor gravaram) sai, qualquer que seja o desfecho, inclusive busca que falhou pela metade
         node_forget(ctx.mirror, sess)
@@ -783,18 +963,29 @@ def deliver(city: str, ctx: Ctx, alias: str, sess: str, bead: dict, want: str | 
         if ctx.rig.guards:
             print(f"ensaio: no envio de verdade G12/G6/G7/G7b de {ctx.rig.name} rodam antes do worktree, pelos objetos de {sha[:12]} (wa-remote-guards.py); o ensaio não os roda", flush=True)
         return 0
+    need_time("submeter (worktree, push, blocos do gate-done.md, soltar a bead)", POST_WORKTREE_MIN_S)  # a 1ª parada: com um prazo que nem cabe o resto, recusa já, antes dos guards e do fetch
     return submit(city, ctx, alias, sess, bid, sha, src, branch, script)
+
+
+def report_times() -> None:
+    """A medida que faltava (ga-phpp1n9): uma linha com os segundos de cada marco, em QUALQUER desfecho. Quem for recalibrar POST_WORKTREE_MIN_S lê isto no stderr do cliente e no log do wrapper, em vez de adivinhar."""
+    if PHASES:
+        mark("fim")
+        say("tempos (s desde o início): " + ", ".join(f"{n} {t}" for n, t in PHASES) + f"; prazo do wrapper {wrapper_budget()}s")
 
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        RC = main()
     except Stop as e:
         say(f"RECUSADO: {e}")
-        sys.exit(e.rc)
+        RC = e.rc
     except Exception as e:  # o que não previ: antes do script nada foi escrito (1); depois dele o marcador pode existir (4, não repita às cegas)
         if SCRIPT_RAN[0]:
             say(f"ATENÇÃO: erro interno depois de iniciar a submissão ({type(e).__name__}: {e}); o marcador pode existir — NÃO repita às cegas")
-            sys.exit(4)
-        say(f"RECUSADO: erro interno {type(e).__name__}: {e}")
-        sys.exit(1)
+            RC = 4
+        else:
+            say(f"RECUSADO: erro interno {type(e).__name__}: {e}")
+            RC = 1
+    report_times()  # depois da mensagem do desfecho, em QUALQUER um deles
+    sys.exit(RC)

@@ -254,6 +254,11 @@ def host_block() -> dict:
 # MBP recebia só wa-worker (escopo do ga-gkm3hbn, decisão do Mayor em 23/11) e outro papel é decisão e bead próprias. ga-2wsr0pn (pedido do Athos, 07/12) é essa bead para o REVISOR do gate: o template `gate-reviewer-remote-mbp` e a sessão de pool
 # `gate-reviewer-remote-mbp-adhoc-<10>` (assim o motor nomeia o pool de mais de 1, alias = nome: medido no revisor do Hetzner em 06/12, ga-m7swpln; NÃO visto no MBP); nenhuma outra cauda (numerada, gawisp) e nenhum outro host.
 _REVIEWER_ALT = "|gate-reviewer-remote-mbp(-adhoc-[A-Za-z0-9]{10})?"
+# Prazos em CADEIA (ga-phpp1n9): wrapper (no mini) < cliente do atalho (no MBP) < limite do puxador (timeout_s do wrapper + 120, lido por remote-shim-pump.py a cada pedido). O wrapper corta o gate-done com SIGKILL em WRAPPER_TIMEOUT_S; o gate-done do WA leva
+# 128-298 s (mediana ~240 no log do MBP; 3 das 20 últimas execuções passaram dos 300 s e morreram). Subir só um elo não adianta: o cliente com 330 s desiste (rc 125, "pode ter rodado") antes de o wrapper de 900 s cortar. O gate-done-remote.py lê o prazo do wrapper (REMOTE_SHIM_TIMEOUT_S).
+# mini16-install.py tem os mesmos dois números (um teste do gate-done-remote.selftest.sh confere que os dois instaladores concordam).
+WRAPPER_TIMEOUT_S = 900
+CLIENT_TIMEOUT_S = 960
 MBP_IDENTITY_PATTERN = "^(remote-test-remote-mbp-[0-9]{1,3}" + _REVIEWER_ALT + "|wa-worker-remote-mbp(-([0-9]{1,3}|[A-Za-z0-9]{3,12}))?)$"
 
 
@@ -262,10 +267,12 @@ def previous_wrapper_configs() -> list:
     o `install --apply` do passo C do ga-w7qwl1.2.5 subir o padrão novo no mini sem edição à mão. Qualquer outro conteúdo (de outra ferramenta, editado à mão) continua recusado.
     Hoje: a de antes do ga-gkm3hbn, só com a sessão de teste da prova (`^remote-test-remote-mbp-[0-9]{1,3}$`); a de antes do ga-2wsr0pn, a de agora SEM o trecho do revisor do gate (a sessão de teste e o wa-worker); e a de antes do
     ga-csppynh, o padrão de agora com `gate_done_bin` NULO (ga-spqqd8j: sem ela o `install --apply` recusava a config viva do mini, que é exatamente esta, e o gate_done_bin só se ligava com edição à mão). As duas últimas são derivadas do
-    padrão atual, para o texto do trecho novo viver num lugar só. Todas têm `gate_done_bin` nulo: nenhuma gravou o gate-done-remote.py."""
-    return [{"city": CITY, "identity_pattern": pat, "nudge_pattern": "gastown\\.(mayor|deacon)", "gate_done_bin": None,
+    padrão atual, para o texto do trecho novo viver num lugar só. Essas três têm `gate_done_bin` nulo: nenhuma gravou o gate-done-remote.py. A QUARTA (ga-phpp1n9) é a de agora SEM `timeout_s` (gate_done_bin ligado, prazo padrão de 300 s):
+    a que estava viva no mini até o prazo subir para WRAPPER_TIMEOUT_S."""
+    base = [{"city": CITY, "identity_pattern": pat, "nudge_pattern": "gastown\\.(mayor|deacon)", "gate_done_bin": None,
              "log": os.path.join(MINI_HOME, ".gastown", "logs", "remote-shim-mbp.log")}
             for pat in ("^remote-test-remote-mbp-[0-9]{1,3}$", MBP_IDENTITY_PATTERN.replace(_REVIEWER_ALT, ""), MBP_IDENTITY_PATTERN)]
+    return base + [{k: v for k, v in wrapper_config().items() if k != "timeout_s"}]
 
 
 def wrapper_config_text(cfg: dict) -> str:
@@ -276,11 +283,11 @@ def wrapper_config() -> dict:
     """A config do wrapper no MINI para o MBP: a sessão de teste da prova, a sessão real do wa-worker e a do revisor do gate (MBP_IDENTITY_PATTERN). `gate_done_bin` é o gate-done-remote.py (ga-csppynh,
     a opção b2 da ga-gkm3hbn): o MBP empurra direto ao origin e o gate-done-remote busca no origin, para o espelho, os refs da sessão -remote-mbp- antes de ler."""
     return {"city": CITY, "identity_pattern": MBP_IDENTITY_PATTERN, "nudge_pattern": "gastown\\.(mayor|deacon)", "gate_done_bin": os.path.join(CITY, "scripts", "gate-done-remote.py"),
-            "log": os.path.join(MINI_HOME, ".gastown", "logs", "remote-shim-mbp.log")}
+            "log": os.path.join(MINI_HOME, ".gastown", "logs", "remote-shim-mbp.log"), "timeout_s": WRAPPER_TIMEOUT_S}
 
 
 def client_config() -> dict:
-    return {"transport": "spool", "spool_dir": SPOOL, "timeout_s": 330}
+    return {"transport": "spool", "spool_dir": SPOOL, "timeout_s": CLIENT_TIMEOUT_S}
 
 
 def start_request(bead: str, model: str, run: str, workdir: str) -> dict:

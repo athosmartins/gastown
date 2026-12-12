@@ -42,6 +42,9 @@ def flag(name, default=None):
     return default
 def multi(name): return [a[i + 1] for i, x in enumerate(a) if x == name and i + 1 < len(a)]
 cmd = a[0] if a else ""
+sl = (env("FAKE_BD_SLEEP") or ":").split(":")   # ga-phpp1n9: FAKE_BD_SLEEP=create:40 dorme 40 s DEPOIS de registrar a chamada `create` (o corte do wrapper pega a submissão aí)
+if sl[0] == cmd and sl[1]:
+    import time; time.sleep(float(sl[1]))
 if env("FAKE_BD_FAIL") == cmd or (env("FAKE_BD_FAIL") == "list-wa" and cmd == "list" and db_path.endswith("/db-wa.json")): sys.stderr.write("fake: bd falhou\n"); sys.exit(1)
 if cmd == "list":
     if env("FAKE_BD_BADJSON") == "list": print("isto nao e json"); sys.exit(0)
@@ -91,6 +94,8 @@ REAL_GIT=$(command -v git)
 cat > "$BIN/git" <<GITEOF
 #!/bin/sh
 echo "cfg=\${GIT_CONFIG_COUNT:-UNSET}" >> "$T/git.log"
+printf '%s\\n' "\$*" >> "$T/git.args"   # ga-phpp1n9: os argumentos de cada chamada (o caso do prazo confere que NENHUM fetch do espelho aconteceu)
+case " \$* " in *" \${FAKE_GIT_SLEEP_CMD:-@@nenhum@@} "*"\${FAKE_GIT_SLEEP_SUB:-@@nenhum@@}"*) sleep "\${FAKE_GIT_SLEEP_S:-0}";; esac   # git lento: só a chamada do comando E do trecho pedidos
 case " \$* " in *" \${FAKE_GIT_FAIL:-@@nenhum@@} "*) echo "fake git: \$FAKE_GIT_FAIL falhou" >&2; exit 128;; esac
 case " \$* " in *"\${FAKE_GIT_FAIL_SUB:-@@nenhum@@}"*) echo "fake git: falhou (argumento com \$FAKE_GIT_FAIL_SUB)" >&2; exit 128;; esac   # falha só a chamada cujos argumentos CONTÊM o trecho (separa o 2º fetch do 1º)
 case " \$* " in *" push "*) [ -n "\${FAKE_GIT_ON_LEASE:-}" ] && eval "\$FAKE_GIT_ON_LEASE";; esac   # corrida: alguém mexe no origin entre a leitura do exe e o push (qualquer push: o do lease, ou o de um mutante que força às cegas)
@@ -795,12 +800,8 @@ case_wg_blocked_other_sha() { fake_case rc1-other-sha; refused2; }
 case_wg_rc1() { fake_case rc1; [ "$GR" = 1 ] && has "$T/err" "BLOQUEADO Label=com.fake" && has "$T/err" "reprovaram" && wa_nothing && wa_clean && ! guards_left; }
 case_wg_default_off() { fake_guards; reset_ps; run_ps FAKE_GUARDS_MODE=rc2; GR=$RC; k=0; [ -s "$T/guards.calls" ] && k=1; reset_db; git --git-dir="$ORIGIN" update-ref -d "refs/heads/$BR"; run_exe FAKE_GUARDS_MODE=rc2; [ -s "$T/guards.calls" ] && k=1; HQRC=$RC
   reset_wa; run_wa GATE_DONE_REMOTE_DRY_RUN=1 FAKE_GUARDS_MODE=rc2; [ -s "$T/guards.calls" ] && k=1; real_guards; [ "$GR" = 0 ] && [ "$HQRC" = 0 ] && [ "$k" = 0 ]; }
-case_wg_budget() { fake_guards; cp -p "$CITY/scripts/gate-done-remote.py" "$T/exe.keep"; python3 -I - "$CITY/scripts/gate-done-remote.py" <<'PYEOF'
-import re, sys
-p = sys.argv[1]; s = open(p).read(); s2, n = re.subn(r"(?m)^WRAPPER_BUDGET_S = [0-9]+", "WRAPPER_BUDGET_S = 20", s); assert n == 1; open(p, "w").write(s2)
-PYEOF
-  reset_wa; run_wa FAKE_GUARDS_MODE=pass; GR=$RC; k=0; [ -s "$T/guards.calls" ] && k=1; cp -p "$T/exe.keep" "$CITY/scripts/gate-done-remote.py"; real_guards
-  [ "$GR" = 2 ] && [ "$k" = 0 ] && has "$T/err" "sobraram" && has "$T/err" "do prazo do wrapper" && wa_nothing && wa_clean && ! guards_left; }
+case_wg_budget() { fake_guards; reset_wa; run_wa FAKE_GUARDS_MODE=pass REMOTE_SHIM_TIMEOUT_S=190; GR=$RC; k=0; [ -s "$T/guards.calls" ] && k=1; real_guards   # ga-phpp1n9: 190 s − 15 de margem passam da 1ª parada (150 para o resto), mas sobram ~20 s aos guards: menos que os 30 do mínimo → recusa 2 ANTES de rodá-los
+  [ "$GR" = 2 ] && [ "$k" = 0 ] && has "$T/err" "sobraram" && has "$T/err" "do prazo do wrapper" && has "$T/err" "para os guards" && wa_nothing && wa_clean && ! guards_left; }
 case_wg_hang() { fake_guards; cp -p "$CITY/scripts/gate-done-remote.py" "$T/exe.keep"; python3 -I - "$CITY/scripts/gate-done-remote.py" <<'PYEOF'
 import sys
 import re; p = sys.argv[1]; s = open(p).read(); s2, n = re.subn(r"(?m)^GUARDS_TIMEOUT = [0-9]+", "GUARDS_TIMEOUT = 2", s); assert n == 1; open(p, "w").write(s2)   # qualquer que seja o número de hoje (180 virou 270 e o patch por texto exato deixou de achar o trecho: o caso passava a esperar 270 s)
@@ -1123,7 +1124,7 @@ mutant no-16-nao-apaga-o-resto-de-antes 'node_forget(mirror, sess, strict=True) 
 mutant sem-checar-submitted_by 'if not who:' 'if False:' case_release_without_who
 mutant fetch-escreve-FETCH_HEAD '"--no-write-fetch-head", mirror, ' 'mirror, ' case_fetch_head
 mutant md-sem-checar-forma 'if cur is not None or sorted(blocks) != [1, 2, 3, 4] or any(len(v) != 1 for v in blocks.values()):' 'if False:' case_md_shape
-mutant branch-alheio-nao-recusado 'if os.path.exists(wt) or refs.stdout.strip():' 'if os.path.exists(wt):' case_leftover_branch
+mutant branch-alheio-nao-recusado 'leftover = os.path.exists(wt) or bool(refs.stdout.strip())' 'leftover = os.path.exists(wt)' case_leftover_branch
 mutant listar-branches-falho-vira-vazio 'if refs.returncode != 0:' 'if False:' case_list_fail
 mutant solta-sem-compare-and-swap '"--if-assignee", alias, ' '' case_cas
 # ga-2hd02v.1.18: as guardas da volta do gate e da ambiguidade do -N (cada caso devolve 0 quando o comportamento BOM aparece: recusa 1 e nada no origin)
@@ -1227,7 +1228,7 @@ mutant wa-pasta-sem-hooks-nao-vazia  'if found:' 'if False:' case_wa_planted
 mutant wa-config-sobrescreve-a-do-main 'n = int(env.get("GIT_CONFIG_COUNT") or "0")' 'n = int(env.get("GIT_CONFIG_COUNT") or "0") * 0' case_wa_cfg
 
 # ga-2hd02v.3.11: os mutantes dos guards do WA (G12/G6/G7/G7b antes do worktree): cada caso devolve 0 quando o comportamento BOM aparece
-mutant wg-guards-nao-chamados          'guards_note = wa_guards(ctx, sha, work) if ctx.rig.guards else ""' 'guards_note = ""' case_wg_paid
+mutant wg-guards-nao-chamados          'guards_note = wa_guards(ctx, sha, work, bid) if ctx.rig.guards else ""' 'guards_note = ""' case_wg_paid
 mutant wg-reprovou-vira-nao-sei        'if r.returncode == 1 and len(blocked) == 1 and blocked[0][0] == sha:' 'if False:' case_wg_rc1
 mutant wg-estouro-vira-reprovou        ' and len(blocked) == 1 and blocked[0][0] == sha:' ':' case_wg_crash
 mutant wg-reprovou-de-outro-sha        ' and blocked[0][0] == sha:' ':' case_wg_blocked_other_sha
@@ -1297,6 +1298,132 @@ mutant s12-desempate-pelo-mais-velho 'key=lambda x: x[0], reverse=True)' 'key=la
 mutant s12-empate-de-hora-chuta 'if stamped[0][0] == stamped[1][0]:' 'if False:' case_s5_tie
 mutant s12-hora-ilegivel-vira-zero 'raise Stop(f"não consegui ler a hora do commit {sha[:12]} no espelho' $'return 0  # ' case_s5_time_fail
 c12_start; reset_db
+
+# ── 14. ga-phpp1n9: o PRAZO ÚNICO do wrapper e o resto de execução morta (a lease). O teste que reproduz o bug está em gate-done-remote-budget.selftest.sh (travado); aqui, as bordas e os mutantes ───────────
+# O wrapper corta o grupo com SIGKILL no timeout_s dele (rc 124, sem o `finally`): 3 das 20 últimas execuções do log do MBP (10-12/12) morreram assim. O exe lê o prazo em REMOTE_SHIM_TIMEOUT_S, reparte por passo, recusa antes de escrever
+# quando não sobra, e recolhe na tentativa seguinte o que a execução morta deixou (lease em .gc/gate-done-remote/<bead>.lease).
+patch_exe() {  # patch_exe NOME=valor ... : troca constantes de topo (inteiros) do exe da cidade; restore_exe devolve. Os números dos casos abaixo ficam pequenos para o teste não esperar minutos
+  cp -p "$CITY/scripts/gate-done-remote.py" "$T/exe.keep"
+  python3 -I - "$CITY/scripts/gate-done-remote.py" "$@" <<'PYEOF'
+import re, sys
+p, *kv = sys.argv[1:]; s = open(p).read()
+for x in kv:
+    k, v = x.split("=", 1); s, n = re.subn(rf"(?m)^{k} = [0-9]+", f"{k} = {v}", s); assert n == 1, k
+open(p, "w").write(s)
+PYEOF
+}
+restore_exe() { cp -p "$T/exe.keep" "$CITY/scripts/gate-done-remote.py"; }
+WORKD="$CITY/.gc/gate-done-remote"
+kill_mid_script() {  # sobe o exe no grupo próprio (como o wrapper), espera os blocos do gate-done.md chegarem ao `bd create` do marcador (que dorme) e mata o GRUPO com SIGKILL: o que o wrapper faz no timeout_s
+  python3 -I - "$CITY" "$BIN" "$T" "$ALIAS" "$SESS" "${1:-60}" <<'PYEOF'
+import os, re, signal, subprocess, sys, time
+city, binp, t, alias, sess, slp = sys.argv[1:]
+env = {"HOME": t + "/home", "USER": "t", "LOGNAME": "t", "LANG": "en_US.UTF-8", "PATH": binp + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "BEADS_ACTOR": alias, "GC_ALIAS": alias,
+       "GC_SESSION_NAME": sess, "GC_TEMPLATE": "dog-remote", "FAKE_BD_SLEEP": "create:" + slp}
+p = subprocess.Popen([city + "/scripts/gate-done-remote.py"], cwd=city, env=env, stdout=open(t + "/out", "w"), stderr=open(t + "/err", "w"), start_new_session=True)
+end = time.time() + 90; seen = False
+while time.time() < end and p.poll() is None:
+    if any(re.match(r"^(-C \S+ )?create ", ln) for ln in open(t + "/bd.log")): seen = True; break
+    time.sleep(0.1)
+os.killpg(p.pid, signal.SIGKILL); p.wait()
+sys.exit(0 if seen else 3)
+PYEOF
+}
+fresh() { reset_db; git --git-dir="$ORIGIN" update-ref -d "refs/heads/$BR"; git -C "$OUTER" worktree remove --force "$WORKD/wt-ga-t1" 2>/dev/null; git -C "$OUTER" branch -q -D "$BR" 2>/dev/null; rm -f "$WORKD/ga-t1.lease"; git -C "$OUTER" for-each-ref --format='%(refname)' refs/gt-remote | while read -r r; do git -C "$OUTER" update-ref -d "$r"; done; : > "$T/git.args"; }
+fresh
+# 14a. prazo curto: recusa 2 ANTES de qualquer fetch ou escrita (a 1ª parada, em deliver)
+case_budget_early() { fresh; run_exe REMOTE_SHIM_TIMEOUT_S=100; [ "$RC" = 2 ] && has "$T/err" "pede pelo menos 150s" && has "$T/err" "do prazo do wrapper" && ! grep -q 'refs/gt-remote' "$T/git.args" && nothing_written && clean_after; }
+case_budget_early; ok $? "prazo: 100 s de wrapper (não cabe o resto) → recusa 2 ANTES do fetch do espelho e de qualquer escrita, dizendo quanto sobra e quanto o resto pede"
+# 14b. a 2ª parada, logo antes do worktree: o fetch lento do espelho comeu o prazo (constantes pequenas para não esperar minutos: 30 s para o resto, margem 0, wrapper de 45 s, fetch de 20 s)
+case_budget_late() { fresh; patch_exe POST_WORKTREE_MIN_S=30 END_MARGIN_S=0; run_exe REMOTE_SHIM_TIMEOUT_S=45 FAKE_GIT_SLEEP_CMD=fetch FAKE_GIT_SLEEP_SUB="$MIRROR" FAKE_GIT_SLEEP_S=20; local r=$RC; restore_exe
+  [ "$r" = 2 ] && has "$T/err" "o worktree, o push" && nothing_written && clean_after; }
+case_budget_late; ok $? "prazo: o fetch lento do espelho come o que o resto pedia → recusa 2 logo antes do worktree; nada escrito e a ref temporária recolhida"
+# 14c. cada comando usa o MENOR entre o teto dele e o que sobra: o fetch pendurado é cortado no prazo (rc 1, 'não consegui buscar'), não espera os 40 s dele
+case_run_cap() { fresh; patch_exe POST_WORKTREE_MIN_S=5 END_MARGIN_S=0; local t0=$SECONDS; run_exe REMOTE_SHIM_TIMEOUT_S=20 FAKE_GIT_SLEEP_CMD=fetch FAKE_GIT_SLEEP_SUB="$MIRROR" FAKE_GIT_SLEEP_S=40; local r=$RC dt=$((SECONDS - t0)); restore_exe
+  [ "$r" = 1 ] && has "$T/err" "não consegui buscar" && [ "$dt" -lt 33 ] && nothing_written && clean_after; }
+case_run_cap; ok $? "prazo: fetch pendurado (40 s) com 20 s de wrapper é cortado NO PRAZO (rc 1 'não consegui buscar'), sem esperar o teto dele; nada escrito"
+# 14d. os blocos do gate-done.md estouram o prazo: o bash é encerrado e a saída diz a verdade (rc 4, NÃO repita às cegas) antes de o wrapper cortar sem aviso
+case_script_timeout() { fresh; patch_exe POST_WORKTREE_MIN_S=6 END_MARGIN_S=0; local t0=$SECONDS; run_exe REMOTE_SHIM_TIMEOUT_S=30 FAKE_BD_SLEEP=create:60; local r=$RC dt=$((SECONDS - t0)); restore_exe
+  pkill -KILL -f "$BIN/bd" 2>/dev/null   # o bd create falso que o bash deixou órfão dormindo: acordaria depois e gravaria um marcador no banco de OUTRO caso
+  [ "$r" = 4 ] && has "$T/err" "passaram do prazo do wrapper" && has "$T/err" "NÃO repita às cegas" && [ "$dt" -lt 48 ] && clean_after; }
+case_script_timeout; ok $? "prazo: o bd create do marcador pendura (60 s) com 30 s de wrapper → o bash é encerrado e sai 4 com «NÃO repita às cegas» antes do corte do wrapper; o resto é recolhido"
+# 14e. valor ilegível em REMOTE_SHIM_TIMEOUT_S: aviso e o padrão de 300 s (o comportamento de antes), nunca um prazo maior
+case_budget_bad() { fresh; run_exe REMOTE_SHIM_TIMEOUT_S=abc; [ "$RC" = 0 ] && has "$T/err" "ilegível" && has "$T/err" "padrão de 300s" && has "$T/out" "Marker created: ga-mk1"; }
+case_budget_bad; ok $? "prazo: REMOTE_SHIM_TIMEOUT_S ilegível → AVISO e o padrão de 300 s; a submissão segue"
+# 14f. a linha `tempos:` (a medida para recalibrar POST_WORKTREE_MIN_S) sai no desfecho feliz e na recusa
+fresh; run_exe REMOTE_SHIM_TIMEOUT_S=900; has "$T/err" "tempos (s desde o início):" && has "$T/err" "worktree" && has "$T/err" "blocos do gate-done.md" && has "$T/err" "prazo do wrapper 900s"; ok $? "tempos: o caminho feliz imprime os segundos de cada marco e o prazo do wrapper"
+fresh; run_exe REMOTE_SHIM_TIMEOUT_S=900 FAKE_GIT_FAIL=worktree; has "$T/err" "tempos (s desde o início):"; ok $? "tempos: a linha sai também quando a submissão é recusada"
+# 14g. lease: o kill do wrapper no meio dos blocos do gate-done.md → a tentativa seguinte recolhe e entrega
+case_lease_retry() { fresh; kill_mid_script; local k=$?; [ "$k" = 0 ] && [ -d "$WORKD/wt-ga-t1" ] && [ -s "$WORKD/ga-t1.lease" ] || return 1
+  : > "$T/bd.log"; run_exe; [ "$RC" = 0 ] && has "$T/err" "recolhi o resto de uma execução anterior" && has "$T/out" "Marker created: ga-mk1" && clean_after && [ ! -e "$WORKD/ga-t1.lease" ]; }
+case_lease_retry; ok $? "lease: kill (SIGKILL no grupo) no meio dos blocos → a lease descreve o resto; a tentativa seguinte o recolhe (diz o que), submete, e nem worktree, nem branch, nem ref, nem lease sobram"
+# 14h. o branch local tem commit que a execução morta não fez → NÃO apaga (nunca perde trabalho alheio)
+case_lease_tip_moved() { fresh; kill_mid_script || return 1; G -C "$WORKD/wt-ga-t1" commit -q --allow-empty -m "alheio: commit que a execução morta não fez" || return 1; local mv; mv=$(git -C "$OUTER" rev-parse "$BR")
+  : > "$T/bd.log"; run_exe; local r=$RC; [ "$r" = 1 ] && has "$T/err" "tem commit que ela não fez" && [ -d "$WORKD/wt-ga-t1" ] && [ "$(git -C "$OUTER" rev-parse "$BR")" = "$mv" ] && [ "$(mut_count)" = 0 ]; }
+case_lease_tip_moved; ok $? "lease: o branch local ganhou um commit alheio depois do kill → recusa 1 («tem commit que ela não fez»), worktree e branch intactos, nada escrito"
+# 14i. a pasta dos guards só some se for DESTA bead (a de outra bead pode ser de uma execução viva)
+case_lease_scope() { fresh; kill_mid_script || return 1; mkdir -p "$WORKD/guards-ga-t1-morta" "$WORKD/guards-ga-t9-viva"; : > "$T/bd.log"; run_exe; local r=$RC; local gone=0 kept=0; [ ! -e "$WORKD/guards-ga-t1-morta" ] && gone=1; [ -d "$WORKD/guards-ga-t9-viva" ] && kept=1; rmdir "$WORKD/guards-ga-t9-viva" 2>/dev/null
+  [ "$r" = 0 ] && [ "$gone" = 1 ] && [ "$kept" = 1 ]; }
+case_lease_scope; ok $? "lease: a pasta temporária dos guards DESTA bead é recolhida e a de OUTRA bead fica (a execução dela pode estar viva)"
+# 14j. sem lease que o descreva (ou lease ilegível), o resto continua recusado: nunca apaga o que não criou
+case_lease_garbage() { fresh; kill_mid_script || return 1; local r1 r2 g
+  printf 'isto nao e json' > "$WORKD/ga-t1.lease"; : > "$T/bd.log"; run_exe; r1=$RC; g=0; has "$T/err" "resto de uma submissão anterior" && [ -d "$WORKD/wt-ga-t1" ] && [ "$(mut_count)" = 0 ] && g=1
+  printf '{"v": 2, "repo": "x"}' > "$WORKD/ga-t1.lease"; : > "$T/bd.log"; run_exe; r2=$RC   # JSON válido, forma que não é a nossa (versão outra, chaves faltando)
+  [ "$r1" = 1 ] && [ "$g" = 1 ] && [ "$r2" = 1 ] && has "$T/err" "resto de uma submissão anterior" && [ -d "$WORKD/wt-ga-t1" ] && git -C "$OUTER" show-ref -q --verify "refs/heads/$BR" && [ "$(mut_count)" = 0 ]; }
+case_lease_garbage; ok $? "lease: ilegível (texto solto, ou JSON de outra forma) + resto no disco → segue recusando («recolha à mão antes»), nada apagado"
+case_lease_other_paths() { fresh; kill_mid_script || return 1; python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d["wt"]="/outro/lugar/wt-ga-t1"; json.dump(d,open(sys.argv[1],"w"))' "$WORKD/ga-t1.lease"; : > "$T/bd.log"; run_exe; local r=$RC; [ "$r" = 1 ] && has "$T/err" "resto de uma submissão anterior" && [ -d "$WORKD/wt-ga-t1" ] && [ "$(mut_count)" = 0 ]; }
+case_lease_other_paths; ok $? "lease: de OUTRO worktree (caminho diferente) não vale para o resto que está no disco → recusa 1, nada apagado"
+# 14k. lease velha sem nada no disco (kill logo no começo, ou limpeza que falhou): some e a submissão segue
+case_lease_stale() { fresh; printf '{"v": 1, "pid": 1, "t": 1, "sess": "x", "repo": "%s", "wt": "/outro/lugar/wt-ga-t1", "branch": "%s", "sha": "%s", "refs": ["refs/gt-remote/x"]}' "$OUTER" "$BR" "$SHA" > "$WORKD/ga-t1.lease"; run_exe
+  [ "$RC" = 0 ] && has "$T/err" "apaguei a lease velha" && has "$T/out" "Marker created: ga-mk1" && [ ! -e "$WORKD/ga-t1.lease" ] && clean_after; }
+case_lease_stale; ok $? "lease: velha e de OUTRO caminho, sem resto no disco → é só um arquivo nosso: apagada, e a submissão segue"
+case_lease_gone() { fresh; printf '{"v": 1, "pid": 1, "t": 1, "sess": "x", "repo": "%s", "wt": "%s", "branch": "%s", "sha": "%s", "refs": ["refs/gt-remote/x"]}' "$OUTER" "$WORKD/wt-ga-t1" "$BR" "$SHA" > "$WORKD/ga-t1.lease"; run_exe
+  [ "$RC" = 0 ] && has "$T/err" "recolhi o resto de uma execução anterior" && has "$T/out" "Marker created: ga-mk1" && [ ! -e "$WORKD/ga-t1.lease" ] && clean_after; }
+case_lease_gone; ok $? "lease: de ESTE worktree mas o kill veio antes de criar qualquer coisa → o recolhimento acha só a lease, e a submissão segue; a lease nova também some no fim"
+# 14m. depois que os blocos do gate-done.md começaram, o marcador PODE existir: nenhum comando (soltar a bead) pode virar «recusa 2, nada foi escrito» por falta de prazo; antes deles, vira
+case_run_after_script() { REMOTE_SHIM_TIMEOUT_S=1 python3 -I - "$CITY/scripts/gate-done-remote.py" <<'PYEOF'
+import importlib.util, sys
+s = importlib.util.spec_from_file_location("gdr", sys.argv[1]); m = importlib.util.module_from_spec(s); sys.modules["gdr"] = m; s.loader.exec_module(m)
+try:
+    m.run(["true"]); raise SystemExit("antes dos blocos: com o prazo esgotado deveria recusar")
+except m.Stop as e:
+    assert e.rc == 2 and "prazo" in str(e), (e.rc, str(e))
+m.SCRIPT_RAN[0] = True
+r = m.run(["true"]); assert r.returncode == 0, r   # depois deles nunca recusa: o marcador pode existir e "nada foi escrito" seria mentira
+PYEOF
+}
+case_run_after_script; ok $? "prazo: com o prazo esgotado, um comando ANTES dos blocos do gate-done.md recusa 2, e DEPOIS deles (marcador possível) roda — nunca «recusa 2, nada foi escrito» depois de escrever"
+# 14l. os dois instaladores gravam a MESMA cadeia de prazos (wrapper < cliente) e o wrapper do nó passa de 300 s; um dos elos fora do lugar reproduz o rc 125 «pode ter rodado» antes do corte limpo
+python3 -I - "$HERE" <<'PYEOF'; ok $? "prazos em cadeia: mini16-install.py e mbp-proof.py gravam wrapper 900 s e cliente 960 s (os dois iguais, wrapper > 300, cliente > wrapper); a config do wrapper leva timeout_s, a do cliente também"
+import importlib.util, sys
+def load(n, f):
+    sp = importlib.util.spec_from_file_location(n, sys.argv[1] + "/" + f); m = importlib.util.module_from_spec(sp); sys.modules[n] = m; sp.loader.exec_module(m); return m
+a, b = load("m16", "mini16-install.py"), load("mbp", "mbp-proof.py")
+for m in (a, b):
+    w, c = m.wrapper_config()["timeout_s"], m.client_config()["timeout_s"]
+    assert w == m.WRAPPER_TIMEOUT_S == 900 and c == m.CLIENT_TIMEOUT_S == 960 and w > 300 and c > w, (m.__name__, w, c)
+assert (a.WRAPPER_TIMEOUT_S, a.CLIENT_TIMEOUT_S) == (b.WRAPPER_TIMEOUT_S, b.CLIENT_TIMEOUT_S)
+prev = [c for c in b.previous_wrapper_configs() if c["gate_done_bin"]]
+assert len(prev) == 1 and "timeout_s" not in prev[0], prev   # a config de ANTES do conserto (gate-done ligado, sem timeout_s) segue aceita pelo `install --apply`
+PYEOF
+fresh
+
+# mutantes da seção 14: cada guarda do prazo e da lease apagada reprova o caso que a prova
+mutant prazo-nao-le-o-do-wrapper 'raw = os.environ.get(BUDGET_ENV, "")' 'raw = ""' case_budget_early
+mutant prazo-sem-parada-antes-do-fetch 'need_time("submeter (worktree, push, blocos do gate-done.md, soltar a bead)", POST_WORKTREE_MIN_S)' 'pass' case_budget_early
+mutant prazo-sem-parada-antes-do-worktree 'need_time("o worktree, o push, os blocos do gate-done.md, soltar a bead e recolher", POST_WORKTREE_MIN_S)' 'pass' case_budget_late
+mutant prazo-comando-sem-o-que-sobra 'timeout = min(timeout, left)' 'timeout = timeout' case_run_cap
+mutant prazo-blocos-sem-teto 'out, _ = p.communicate(timeout=max(1, left_s()))' 'out, _ = p.communicate()' case_script_timeout
+mutant prazo-ilegivel-vira-outro-valor 'say(f"AVISO: {BUDGET_ENV}={raw[:20]!r} ilegível (esperava um inteiro de 1 a 3600): valho o padrão de {WRAPPER_BUDGET_S}s")' 'pass' case_budget_bad
+mutant lease-nao-gravada 'write_lease(lease_path, {"v": LEASE_TAG,' '(lambda *a: None)(lease_path, {"v": LEASE_TAG,' case_lease_retry
+mutant lease-apaga-branch-com-commit-alheio 'if tip and tip != lease["sha"]:' 'if False:' case_lease_tip_moved
+mutant lease-apaga-guards-de-outra-bead 'work.glob(f"guards-{bid}-*")' 'work.glob("guards-*")' case_lease_scope
+mutant lease-ilegivel-vale 'return d if ok else False' 'return d' case_lease_garbage
+mutant lease-de-outro-caminho-vale 'if isinstance(lease, dict) and (lease["repo"], lease["wt"], lease["branch"]) == (repo, wt, branch):' 'if isinstance(lease, dict):' case_lease_other_paths
+mutant lease-velha-fica 'say(f"AVISO: apaguei a lease velha {lease_path.name} (não descrevia nenhum resto no disco)")' 'say("x"); return 1' case_lease_stale
+mutant prazo-recusa-depois-do-script 'if SCRIPT_RAN[0]:  # os blocos do gate-done.md já começaram' 'if False:  # os blocos do gate-done.md já começaram' case_run_after_script
+mutant lease-recolhimento-sem-aviso 'say(f"AVISO: recolhi o resto de uma execução anterior desta bead' '(f"AVISO: recolhi o resto de uma execução anterior desta bead' case_lease_gone
+fresh
 
 # ── 12. ga-2hd02v.3.12: o prompt de cada worker remoto descreve a volta do gate COMO o executável a implementa ──
 # A wa-worker-remote-2 rodou `gate-done` sem argumentos numa bead que voltou do gate (aberta, sem assignee) e foi recusada; depois o push para worker/<sessão> deu non-fast-forward (wa-xr1xwt, 23/10).

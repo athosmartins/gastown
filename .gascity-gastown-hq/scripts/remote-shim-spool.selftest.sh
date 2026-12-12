@@ -365,6 +365,29 @@ rc, o, e = run((0, b"reap 0 3 0\n", b"")); assert rc == 0 and "não havia nada v
 rc, o, e = run((0, b"reap 3 1 0\n", b"")); assert rc == 0 and "limpei 3 arquivo(s) velho(s); poupei 1 dentro da carência" in o and e == "", (rc, o, e)
 rc, o, e = run((0, b"reap 3 1 2\n", b"")); assert rc == 1 and "NÃO DEU PARA LIMPAR" in e and "limpei 3" in e and o == "", (rc, o, e)
 PYEOF
+python3 -I - "$PUMP" "$T/wl" <<'PYEOF'; ok $? "puxador (ga-phpp1n9): o limite do pedido ao wrapper vem do timeout_s da config do wrapper + 120 s, lido a cada pedido (900 → 1020), e não é mais fixo em 420; config sem a chave vale o padrão de 300 (→ 420); config ilegível ou fora da faixa dá o limite MAIOR (3720) com aviso, nunca um menor que o do wrapper"
+import importlib.util, os, sys
+# remote-shim-pump.py, wrapper_limit(): as DUAS leituras novas (open + json.load da config do wrapper) FALHAM aqui — arquivo ausente (nao-existe.json) e JSON corrompido ('isto nao e json') — e o limite cai no MAIOR (3720), nunca num menor
+s = importlib.util.spec_from_file_location("pump", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+d = sys.argv[2]; os.makedirs(d, exist_ok=True)
+def lim(txt):
+    p = os.path.join(d, "w.json"); open(p, "w").write(txt); return m.wrapper_limit(p)
+assert lim('{"city":"/x","timeout_s":900}') == (1020, ""), lim('{"timeout_s":900}')
+assert lim('{"city":"/x","timeout_s":300}') == (420, ""), "o padrão de 300 deve dar o 420 de sempre"
+assert lim('{"city":"/x"}') == (420, ""), "sem a chave vale o padrão do wrapper"
+for bad in ('{"timeout_s":true}', '{"timeout_s":0}', '{"timeout_s":3601}', '{"timeout_s":"900"}', '{"timeout_s":9.5}', '[900]', 'isto nao e json', ''):
+    v, why = lim(bad)
+    assert v == 3720 and why, (bad, v, why)
+v, why = m.wrapper_limit(os.path.join(d, "nao-existe.json")); assert v == 3720 and "FileNotFoundError" in why, (v, why)
+real_load = m.json.load   # injeção da leitura que falha DEPOIS de o arquivo abrir: o json.load levanta (JSON corrompido no meio) → o mesmo limite MAIOR, com aviso
+def boom(*a, **k): raise ValueError("injetado: JSON corrompido")
+m.json.load = boom
+try:
+    v, why = lim('{"timeout_s":900}'); assert v == 3720 and "ValueError" in why, (v, why)
+finally:
+    m.json.load = real_load
+assert lim('{"timeout_s":900}') == (1020, ""), "o json.load voltou ao normal"
+PYEOF
 fi
 
 echo

@@ -37,6 +37,7 @@ D="$(cd "$(dirname "$0")" && pwd)"; n=$(basename "$0")
 # a leitura de estado que o atalho faz antes de bd comment/close (ga-2hd02v.1.16) roda com BD_READONLY=true, como o engine lê bead (internal/beads/database.go):
 # ela vai para reads.log, e calls.log segue sendo "uma linha por pedido" (o que `calls`, `allowed` e `lastis` contam são os COMANDOS)
 LOG="$D/calls.log"; [ "${BD_READONLY-}" = true ] && LOG="$D/reads.log"
+printf '%s\t%s\n' "$n" "${REMOTE_SHIM_TIMEOUT_S-UNSET}" >> "$D/budget.log"  # ga-phpp1n9: o prazo do wrapper que chegou ao filho (UNSET = não chegou); arquivo à parte para não mexer nas linhas que `lastis` casa
 { printf '%s\tcwd=%s\tactor=%s\talias=%s\thook=%s/%s\tbashenv=%s\tld=%s\tcitypath=%s\tpypath=%s\tro=%s/%s\targv=' "$n" "$PWD" "${BEADS_ACTOR-UNSET}" \
     "${GC_ALIAS-UNSET}" "${GC_MANAGED_SESSION_HOOK-UNSET}" "${GC_HOOK_EVENT_NAME-UNSET}" "${BASH_ENV-UNSET}" "${LD_PRELOAD-UNSET}" \
     "${GC_CITY_PATH-UNSET}" "${PYTHONPATH-UNSET}" "${BD_READONLY-UNSET}" "${BD_DOLT_AUTO_COMMIT-UNSET}"
