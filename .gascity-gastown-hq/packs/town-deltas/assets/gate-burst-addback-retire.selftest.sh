@@ -233,7 +233,7 @@ hasF "$DISPATCHER" 'GATE_ADMITS_DONE * GATE_REVIEWERS_PER_RUN' \
   "the formula itself is STILL present as a diagnostic (measures what would have been added, does not apply it — permanent 'Measured' evidence trail, not a silent deletion)"
 
 echo "── 8. drift-guard: Step 0a-2's ga-wcd86 guard — the SOLE remaining protection — is still wired ──"
-hasF "$DISPATCHER" 'R_BOOTING=$(session_is_booting "$R_STATE")' \
+hasF "$DISPATCHER" 'R_BOOTING=$(session_is_booting "$R_STATE" "$R_AGE_SECONDS")' \
   "Step 0a-2 still computes R_BOOTING via the real session_is_booting helper"
 hasF "$DISPATCHER" 'if [ "$R_BOOTING" != "1" ] && [ "$R_AGE_SECONDS" -ge "$RECONVENE_GRACE_SECS" ]; then' \
   "drain-exclusion still requires not-booting AND past-grace before trusting peek-dead"

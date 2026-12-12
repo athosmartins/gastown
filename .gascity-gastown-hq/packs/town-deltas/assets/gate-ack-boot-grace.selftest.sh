@@ -161,7 +161,7 @@ else
 fi
 
 echo "── 9. drift-guard: dispatcher wires the ga-xwdl gate at the ga-aknox call site ──"
-hasF "$DISPATCHER" '_ack_booting=$(session_is_booting "$_ack_state_flag")' \
+hasF "$DISPATCHER" '_ack_booting=$(session_is_booting "$_ack_state_flag" "$_ack_spawn_age")' \
   "ACK loop computes _ack_booting via the REAL session_is_booting helper"
 hasF "$DISPATCHER" '_ack_spawn_age=$(( _ack_now - ${SLOT_SPAWN_EPOCH[$k]:-$_ack_now} ))' \
   "ACK loop computes _ack_spawn_age from the shared SLOT_SPAWN_EPOCH (ga-4u16h), fail-safe default=now"

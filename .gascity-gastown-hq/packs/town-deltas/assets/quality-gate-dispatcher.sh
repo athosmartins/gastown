@@ -1147,9 +1147,28 @@ session_peek_reports_dead() {
 # genuinely alive-and-working or genuinely dead — so gating on it directly
 # distinguishes NOT-BORN from DIED instead of conflating them via a timeout
 # race. RECONVENE_GRACE_SECS remains the backstop for every OTHER state.
+#
+# ga-hmagfdk: `start-pending` is the same not-born-yet window, one step earlier:
+# the record exists and the reconciler has not reached it. Measured 12/12
+# (docs/research/ga-iup6ppx-boot-delay-2026-12-12.md) the wait is 500-790 s,
+# longer than RECONVENE_GRACE_SECS=360, so the grace alone read a reviewer still
+# queued to start as "drained" and a substitute was opened beside it. It is
+# "booting" for a BOUNDED wait — the optional 2nd arg is the session age in
+# seconds, GATE_START_PENDING_WAIT_SECS (default 1200; 0 = off, today's answer)
+# is the ceiling; past it the session is STUCK, not booting, and the old exclusion
+# applies. `creating` keeps its unbounded answer (ga-flfo).
+# vazio → sem idade (arg ausente/vazio) = 0, a resposta de antes do conserto (a
+# chamada antiga `session_is_booting <state>` segue igual); falhou/ilegível → idade
+# que não é número, ou teto que não é número (cai no default 1200) = o mesmo 0 /
+# o default; nunca "booting" por silêncio.
 session_is_booting() {
+  local _sb_age="${2:-}" _sb_wait="${GATE_START_PENDING_WAIT_SECS:-1200}"
+  case "$_sb_wait" in ''|*[!0-9]*) _sb_wait=1200 ;; esac
   case "$1" in
     creating) echo 1 ;;
+    start-pending)
+      case "$_sb_age" in ''|*[!0-9]*) echo 0; return 0 ;; esac
+      if [ "$_sb_age" -lt "$_sb_wait" ]; then echo 1; else echo 0; fi ;;
     *) echo 0 ;;
   esac
 }
@@ -16150,11 +16169,34 @@ if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ] && [ "${GATE_LIGHT_OK:-0}" != "1" ]; t
       PC_NOW_EPOCH=$(date +%s)
       # ga-ufskhy 07/10: the budget counts from the task-sent anchor when the run recorded one (gate_phase_c_anchor);
       # PC_START_EPOCH (run creation) stays the age the guard and E5 reason about.
+      # ga-hmagfdk: task-sent is when the task was QUEUED; the reviewer process can come up 157-790 s later (12/12), and
+      # that wait used to be charged to the verdict budget. When EVERY reviewer of the run has its POOL-ACCT SET line (the
+      # wrapper ran = the process exists) the clock starts at the latest of them, with the forgiven boot capped
+      # (GATE_REVIEWER_UP_ANCHOR_MAX_SECS, gate_phase_c_anchor). The offset reaches gate_e13_grace_secs below, so the
+      # 4800 s run ceiling still holds.
+      # vazio → nenhum revisor nomeado, ou algum ainda sem linha SET = PC_UP_EPOCH vazio e a âncora fica em task-sent, como antes;
+      # falhou/ilegível → log do pool ausente/ilegível, nome __UNKNOWN__ (bd show falhou), lib ausente = PC_UP_EPOCH vazio, o mesmo
+      # task-sent: nunca um relógio adiantado por palpite.
+      # A run with NO named reviewer at all (every SESSION_IDS entry empty — ga-dj7wyv1 14:33) used to print the same
+      # "anchor=created+0s" as a run that simply has no task-sent; it is named apart ("created-no-reviewer").
+      # SELFTEST-EXTRACT phase-c-anchor: BEGIN
       PC_ANCHOR_EPOCH="$PC_START_EPOCH"; PC_ANCHOR_OFFSET=0; PC_ANCHOR_SRC="created"
       if declare -F gate_phase_c_anchor >/dev/null 2>&1; then
-        read -r PC_ANCHOR_EPOCH PC_ANCHOR_OFFSET PC_ANCHOR_SRC <<< "$(gate_phase_c_anchor "$PC_START_EPOCH" "${PC_TASK_SENT_AT:-}" "$PC_NOW_EPOCH")"
+        PC_UP_EPOCH=""
+        if declare -F gate_reviewers_up_epoch >/dev/null 2>&1; then
+          PC_UP_EPOCH=$(gate_reviewers_up_epoch "${GATE_POOL_ACCT_LOG:-${GC_CITY:-}/.gc/logs/claude-pool-account.log}" ${SESSION_IDS[@]+"${SESSION_IDS[@]}"} 2>/dev/null) || PC_UP_EPOCH=""
+        fi
+        read -r PC_ANCHOR_EPOCH PC_ANCHOR_OFFSET PC_ANCHOR_SRC <<< "$(gate_phase_c_anchor "$PC_START_EPOCH" "${PC_TASK_SENT_AT:-}" "$PC_NOW_EPOCH" "$PC_UP_EPOCH")"
         case "$PC_ANCHOR_EPOCH" in ''|*[!0-9]*) PC_ANCHOR_EPOCH="$PC_START_EPOCH"; PC_ANCHOR_OFFSET=0; PC_ANCHOR_SRC="created" ;; esac
+        if [ "$PC_ANCHOR_SRC" = "created" ]; then
+          PC_ANY_NAMED=0
+          for _pc_n in ${SESSION_IDS[@]+"${SESSION_IDS[@]}"}; do
+            if [ -n "$_pc_n" ]; then PC_ANY_NAMED=1; fi
+          done
+          if [ "$PC_ANY_NAMED" = "0" ]; then PC_ANCHOR_SRC="created-no-reviewer"; fi
+        fi
       fi
+      # SELFTEST-EXTRACT phase-c-anchor: END
       PC_ELAPSED=$(( PC_NOW_EPOCH - PC_ANCHOR_EPOCH ))
       PC_TIMEOUT_SECS=$(( PC_TIMEOUT_MIN * 60 ))
       GATE_START_EPOCH="$PC_START_EPOCH"
@@ -16808,7 +16850,7 @@ if [ "$REVIEWER_SESSION_COUNT" -gt 0 ]; then
       # as any other non-not-found result already does.
       _R_PEEK_ERR=$(timeout -k 5 "$_R_GC_TMO" gc --city "$GC_CITY" session peek "$R_ID" --lines 1 2>&1 >/dev/null || true)
       R_AGE_SECONDS=$(( NOW_EPOCH_R - R_EPOCH ))
-      R_BOOTING=$(session_is_booting "$R_STATE")
+      R_BOOTING=$(session_is_booting "$R_STATE" "$R_AGE_SECONDS")
       if [ "$(session_peek_reports_dead "$_R_PEEK_ERR")" = "1" ]; then
         if [ "$R_BOOTING" != "1" ] && [ "$R_AGE_SECONDS" -ge "$RECONVENE_GRACE_SECS" ]; then
           log "Drained gate-reviewer session $R_ID (state=$R_STATE age=${R_AGE_MINUTES}m < TTL but peek reports session-gone) — excluding from headroom LIVE_REVIEWERS (gt-bewtm)."
@@ -22247,8 +22289,10 @@ for _ack_attempt in $(seq 1 "$ACK_MAX_RETRIES"); do
         _ack_state_flag=$(echo "$ACK_SESS_JSON" \
           | jq -r --arg s "$_sid" 'if type=="array" then . else .sessions end | map(select(.id==$s or .session_id==$s or .session_name==$s)) | .[0].state // ""' 2>/dev/null || echo "")
       fi
-      _ack_booting=$(session_is_booting "$_ack_state_flag")
+      # ga-hmagfdk: the spawn age goes in too — a start-pending session is booting for a bounded wait
+      # (GATE_START_PENDING_WAIT_SECS), longer than RECONVENE_GRACE_SECS on the 12/12 queue.
       _ack_spawn_age=$(( _ack_now - ${SLOT_SPAWN_EPOCH[$k]:-$_ack_now} ))
+      _ack_booting=$(session_is_booting "$_ack_state_flag" "$_ack_spawn_age")
       _ack_peek_stderr=$(gc --city "$GC_CITY" session peek "$_sid" --lines 5 2>&1 >/dev/null || true)
       if [ "$(session_peek_reports_dead "$_ack_peek_stderr")" = "1" ] && [ "$_ack_booting" != "1" ] && [ "$_ack_spawn_age" -ge "$RECONVENE_GRACE_SECS" ]; then
         warn "  ACK skip (ga-aknox): reviewer $((k+1)) session=$_sid drained during startup (stale_async_start race) — nudge skipped, re-convene will re-spawn"

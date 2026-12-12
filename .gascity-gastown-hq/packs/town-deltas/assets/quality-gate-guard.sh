@@ -2653,24 +2653,95 @@ gate_e13_grace_secs() {
 }
 # SELFTEST-EXTRACT gate-e13-grace-secs-fn: END
 
-# gate_phase_c_anchor <start_epoch> <task_sent_epoch> <now_epoch> — where the verdict budget clock starts.
+# gate_phase_c_anchor <start_epoch> <task_sent_epoch> <now_epoch> [<reviewer_up_epoch>] — where the verdict budget clock starts.
 # Pure. Prints "<anchor_epoch> <offset_secs> <source>": the task-sent moment when it is a number between
 # start and now ("task-sent"), else the run creation ("created", offset 0). Measured 05–07/10: run created →
 # task sent median 153 s, p90 350 s, 42/268 runs over 300 s (one 6 min of spawn retries) — all of it used
 # to count against the reviewer. Garbage/missing task-sent → created: today's behavior, named.
+# ga-hmagfdk: task-sent is when the task was QUEUED, not when the reviewer process exists — on 12/12 the
+# spawn → POOL-ACCT SET wait was 157-790 s (docs/research/ga-iup6ppx-boot-delay-2026-12-12.md), up to 26% of
+# the 3000 s budget spent before the reviewer could read a line. The optional 4th arg is the reviewer's REAL
+# start (gate_reviewers_up_epoch): when it is a number AFTER the base anchor and not past now, the clock starts
+# there ("reviewer-up"). It only ever moves the anchor LATER (never stricter than today) and the forgiven boot is
+# capped at GATE_REVIEWER_UP_ANCHOR_MAX_SECS (default 1200; 0 = off): past the cap the anchor stops at base+cap
+# ("reviewer-up-capped") — a wedged boot is not an unbounded extension. The run-ceiling math follows on its own:
+# the offset goes to gate_e13_grace_secs, which clamps budget+grace+offset against the 4800 s ceiling.
+# vazio → sem 4º arg (ausente/vazio) = a resposta de antes do conserto, "task-sent"/"created" como sempre;
+# falhou/ilegível → 4º arg que não é número, antes da âncora base ou depois de now, ou teto que não é número
+# (cai no default 1200) = o mesmo "task-sent"/"created" (ou o default): nunca um relógio mais cedo por silêncio.
 # SELFTEST-EXTRACT gate-phase-c-anchor-fn: BEGIN
 gate_phase_c_anchor() {
-  local start="${1:-}" sent="${2:-}" now="${3:-}"
+  local start="${1:-}" sent="${2:-}" now="${3:-}" up="${4:-}" cap="${GATE_REVIEWER_UP_ANCHOR_MAX_SECS:-1200}"
+  local base src
   case "$start" in ''|*[!0-9]*) start=0 ;; esac
   case "$now" in ''|*[!0-9]*) now=$(date +%s) ;; esac
-  case "$sent" in ''|*[!0-9]*) printf '%s 0 created\n' "$start"; return 0 ;; esac
-  if [ "$sent" -ge "$start" ] && [ "$sent" -le "$now" ]; then
-    printf '%s %s task-sent\n' "$sent" $(( sent - start ))
-  else
-    printf '%s 0 created\n' "$start"
-  fi
+  case "$cap" in ''|*[!0-9]*) cap=1200 ;; esac
+  base="$start"; src="created"
+  case "$sent" in
+    ''|*[!0-9]*) ;;
+    *) if [ "$sent" -ge "$start" ] && [ "$sent" -le "$now" ]; then base="$sent"; src="task-sent"; fi ;;
+  esac
+  case "$up" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ "$cap" -gt 0 ] && [ "$up" -gt "$base" ] && [ "$up" -le "$now" ]; then
+        if [ $(( up - base )) -gt "$cap" ]; then up=$(( base + cap )); src="reviewer-up-capped"; else src="reviewer-up"; fi
+        printf '%s %s %s\n' "$up" $(( up - start )) "$src"
+        return 0
+      fi ;;
+  esac
+  printf '%s %s %s\n' "$base" $(( base - start )) "$src"
 }
 # SELFTEST-EXTRACT gate-phase-c-anchor-fn: END
+
+# gate_reviewer_up_epoch <session_name> [<pool_account_log>] — when the reviewer's process really started: the epoch
+# of the FIRST "POOL-ACCT SET ... agent=<session_name>" line the claude wrapper wrote (the wrapper runs when the
+# process exists; the session list's created_at is only the RECORD creation, and the record then waits in
+# start-pending for the reconciler — ga-hmagfdk). Prints the epoch; rc 0 found | 1 not found / empty name |
+# 2 log unreadable. Reads only the last GATE_POOL_ACCT_TAIL_LINES (default 4000; ~13 days at the measured rate)
+# so a sweep never scans the whole file; an exact "agent=<name> " token so a longer name is not a match, and only
+# a SET line (a SKIP/RELEASE is not a start).
+# vazio → nome vazio ou sem linha SET = nada na saída, rc 1 (o chamador cai na âncora task-sent);
+# falhou/ilegível → log ausente/ilegível, tail que falha ou timestamp que não vira epoch = nada na saída, rc 2 /
+# rc 1 — nunca "achou", e o chamador cai na mesma âncora task-sent.
+# Needs gate_iso_to_epoch (above).
+# SELFTEST-EXTRACT gate-reviewer-up-epoch-fn: BEGIN
+gate_reviewer_up_epoch() {
+  local name="${1:-}" log="${2:-${GATE_POOL_ACCT_LOG:-${GC_CITY:-}/.gc/logs/claude-pool-account.log}}"
+  local tl="${GATE_POOL_ACCT_TAIL_LINES:-4000}" ts ep
+  case "$tl" in ''|*[!0-9]*) tl=4000 ;; esac
+  [ -n "$name" ] || return 1
+  [ -r "$log" ] || return 2
+  # vazio → nenhuma linha casa = ts vazio (rc 1 abaixo); falhou → tail/awk que falham = ts vazio e rc 2
+  ts=$(tail -n "$tl" "$log" 2>/dev/null \
+       | awk -v want="agent=${name} " '!f && index($0, want) && index($0, "POOL-ACCT SET") { print $1; f=1 }') || return 2
+  [ -n "$ts" ] || return 1
+  ep=$(gate_iso_to_epoch "$ts")
+  case "$ep" in ''|*[!0-9]*) return 1 ;; esac
+  printf '%s' "$ep"
+}
+# SELFTEST-EXTRACT gate-reviewer-up-epoch-fn: END
+
+# gate_reviewers_up_epoch <pool_account_log> <session_name...> — the moment ALL the run's reviewers were up: the LATEST
+# of their gate_reviewer_up_epoch. Prints the epoch (rc 0), or nothing (rc 1) when there is no name, a name is empty
+# or the unknown-read sentinel (__UNKNOWN__), or ANY reviewer has no start line yet / the log is unreadable: one
+# reviewer still booting means the run is not up, and the caller keeps the task-sent anchor (today's behavior).
+# vazio → nenhum nome = nada, rc 1; falhou/ilegível → qualquer nome vazio/__UNKNOWN__/sem linha/log ilegível = nada,
+# rc 1: o chamador cai na âncora task-sent, nunca num relógio adiantado por um palpite.
+# SELFTEST-EXTRACT gate-reviewers-up-epoch-fn: BEGIN
+gate_reviewers_up_epoch() {
+  local log="${1:-}" n up latest=""
+  shift || true
+  [ "$#" -gt 0 ] || return 1
+  for n in "$@"; do
+    case "$n" in ''|__UNKNOWN__) return 1 ;; esac
+    up=$(gate_reviewer_up_epoch "$n" "$log") || return 1
+    case "$up" in ''|*[!0-9]*) return 1 ;; esac
+    if [ -z "$latest" ] || [ "$up" -gt "$latest" ]; then latest="$up"; fi
+  done
+  printf '%s' "$latest"
+}
+# SELFTEST-EXTRACT gate-reviewers-up-epoch-fn: END
 
 # gate_extract_nonblocking_findings <comments_json> — pure. From the LAST comment that carries a
 # standalone "VERDICT: PASS|FAIL" line (the reviewer's verdict; the task text pasted earlier quotes

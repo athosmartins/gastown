@@ -743,7 +743,7 @@ if grep -qE '^\s*LIVE_REVIEWERS=\$\(\(\s*LIVE_REVIEWERS\s*\+\s*_(burst_admitted|
 else
   ok "ga-309v3/ga-pqbn0: the add-back no longer mutates LIVE_REVIEWERS (retired to a log-only diagnostic)"
 fi
-has "$DISPATCHER" 'R_BOOTING=\$\(session_is_booting "\$R_STATE"\)' \
+has "$DISPATCHER" 'R_BOOTING=\$\(session_is_booting "\$R_STATE" "\$R_AGE_SECONDS"\)' \
   "ga-pqbn0: Step 0a-2's boot-grace guard (the SOLE remaining protection against the 2026-06-12 scenario) is still wired"
 if [ -f "$SELF_DIR/gate-burst-addback-retire.selftest.sh" ]; then
   ok "ga-pqbn0: gate-burst-addback-retire.selftest.sh (the evidence + mutation test + non-regression coverage for this retirement) is present"

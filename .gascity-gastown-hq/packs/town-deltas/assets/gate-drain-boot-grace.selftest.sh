@@ -163,7 +163,7 @@ fi
 echo "── 9. drift-guard: dispatcher wires the ga-wcd86 gate at the Step 0a-2 call site ──"
 hasF "$DISPATCHER" 'R_AGE_SECONDS=$(( NOW_EPOCH_R - R_EPOCH ))' \
   "Step 0a-2 computes R_AGE_SECONDS from the same NOW_EPOCH_R/R_EPOCH already used for R_AGE_MINUTES"
-hasF "$DISPATCHER" 'R_BOOTING=$(session_is_booting "$R_STATE")' \
+hasF "$DISPATCHER" 'R_BOOTING=$(session_is_booting "$R_STATE" "$R_AGE_SECONDS")' \
   "Step 0a-2 computes R_BOOTING via the REAL session_is_booting helper, from R_STATE already fetched this sweep"
 hasF "$DISPATCHER" 'if [ "$R_BOOTING" != "1" ] && [ "$R_AGE_SECONDS" -ge "$RECONVENE_GRACE_SECS" ]; then' \
   "drain-exclusion requires not-booting AND past-grace before trusting peek-dead (both conjuncts present)"
