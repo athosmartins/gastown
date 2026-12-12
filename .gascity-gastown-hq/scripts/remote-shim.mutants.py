@@ -44,6 +44,7 @@ ENVVAR = {"w": "WRAPPER_UNDER_TEST", "s": "SHIM_UNDER_TEST", "p": "SHIM_UNDER_TE
 # w = wrapper · s = shim, transporte ssh · p = shim, transporte por puxada (spool) · u = o puxador do mini e o agente que ele carrega ao MBP
 
 MUTANTS = [
+    ("gate-done-sem-o-prazo", "w", 'child["REMOTE_SHIM_TIMEOUT_S"] = str(cfg["timeout_s"])', "pass", r"o gate-done recebe o prazo do wrapper"),  # ga-phpp1n9
     # --- wrapper: a tabela e o parser de argumentos
     ("argumento-a-mais", "w", "        if p != len(pos):\n", "        if False:\n", r"argumento a mais"),
     ("flag-desconhecida", "w", 'raise Refused(f"flag fora da lista: {a[:40]!r}")', "out.append(a); i += 1; continue", r"flag fora da lista"),
@@ -178,6 +179,8 @@ MUTANTS = [
     ("stdin-eof-aceita-bool", "p", 'need(type(c["stdin_eof_s"]) is int and 1 <= c["stdin_eof_s"] <= 600)', 'need(isinstance(c["stdin_eof_s"], int) and 1 <= c["stdin_eof_s"] <= 600)', r"stdin_eof_s=true recusado"),
     ("resposta-ilegivel-vira-nada", "p", 'die("resposta do mini ilegível; o pedido pode ter rodado — não repita às cegas", 125)', "return None", r"resposta corrompida no spool"),
     # --- o puxador e o agente do MBP (ga-w7qwl1.1)
+    ("puxador-limite-fixo", "u", 'return t + WRAPPER_SLACK_S, ""', 'return WRAPPER_LIMIT_S, ""', r"o limite do pedido ao wrapper vem do timeout_s"),  # ga-phpp1n9: o limite fixo em 420 encerrava no meio o wrapper de 900 s
+    ("puxador-config-ilegivel-limite-menor", "u", 'return WRAPPER_MAX_S + WRAPPER_SLACK_S, f"não li o timeout_s de', 'return WRAPPER_LIMIT_S, f"não li o timeout_s de', r"o limite do pedido ao wrapper vem do timeout_s"),
     ("agente-spool-largo", "u", "or st.st_mode & 0o077:", "or False:", r"modo largo"),
     ("agente-nome-sem-id", "u", "            if not ID.fullmatch(rid):\n                try: os.unlink", "            if False:\n                try: os.unlink", r"nome que não é id"),
     ("agente-id-de-dentro", "u", 'isinstance(d, dict) and d.get("id") == rid and', "isinstance(d, dict) and", r"id de dentro diferente"),

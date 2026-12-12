@@ -54,7 +54,28 @@ PATH_RE = re.compile(r"/[A-Za-z0-9_./+-]+")
 HOST_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 REAP_OUT = re.compile(r"reap ([0-9]+) ([0-9]+) ([0-9]+)")  # o que o modo `reap` do agente imprime: apagados, poupados (dentro da carência), que não saíram
 MAX_CMD, MAX_STDIN, MAX_OUT, MAX_BATCH = 200_000, 1 << 20, 8 << 20, 16
-WRAPPER_LIMIT_S = 420  # acima do timeout_s padrão (300) do wrapper: se estourar aqui o wrapper travou, e o grupo dele é encerrado
+WRAPPER_DEFAULT_S, WRAPPER_MAX_S, WRAPPER_SLACK_S = 300, 3600, 120  # o timeout_s padrão e o maior que o wrapper aceita (remote-shim-wrapper.py), e a folga do puxador por cima do que a config do wrapper diz
+WRAPPER_LIMIT_S = WRAPPER_DEFAULT_S + WRAPPER_SLACK_S  # o limite quando a config do wrapper NÃO traz timeout_s (o wrapper usa o padrão): se estourar aqui o wrapper travou, e o grupo dele é encerrado
+
+
+def wrapper_limit(cfg_path: str) -> tuple:
+    """(limite em segundos, aviso) de UM pedido ao wrapper: o `timeout_s` da config do wrapper + WRAPPER_SLACK_S (ga-phpp1n9). O limite era fixo em 420 s e o wrapper do nó passou a aceitar 900 s: o puxador o encerrava no meio
+    (rc 125, "pode ter rodado") antes de o prazo do wrapper valer. Lida a CADA pedido: mexer no timeout_s vale no pedido seguinte, sem reiniciar o puxador.
+    vazio (config sem a chave timeout_s: o wrapper usa o padrão de 300 s) → WRAPPER_LIMIT_S (420) e aviso vazio; falhou/ilegível (arquivo, JSON, tipo ou faixa que o wrapper recusaria) → o MAIOR limite (3600 + folga) e um aviso:
+    um limite menor que o do wrapper encerraria trabalho legítimo no meio, e um config ilegível o próprio wrapper recusa em segundos, então o limite largo só atrasa o corte de um wrapper pendurado."""
+    try:
+        with open(cfg_path) as f:
+            c = json.load(f)
+    except (OSError, ValueError) as e:
+        return WRAPPER_MAX_S + WRAPPER_SLACK_S, f"não li o timeout_s de {cfg_path} ({type(e).__name__}): limite {WRAPPER_MAX_S + WRAPPER_SLACK_S}s"
+    if not isinstance(c, dict):
+        return WRAPPER_MAX_S + WRAPPER_SLACK_S, f"a config do wrapper {cfg_path} não é um objeto: limite {WRAPPER_MAX_S + WRAPPER_SLACK_S}s"
+    if "timeout_s" not in c:
+        return WRAPPER_LIMIT_S, ""
+    t = c["timeout_s"]
+    if type(t) is not int or not 1 <= t <= WRAPPER_MAX_S:  # (type, não isinstance: o JSON `true` é int em Python)
+        return WRAPPER_MAX_S + WRAPPER_SLACK_S, f"timeout_s={str(t)[:20]!r} fora da faixa 1-{WRAPPER_MAX_S} em {cfg_path}: limite {WRAPPER_MAX_S + WRAPPER_SLACK_S}s"
+    return t + WRAPPER_SLACK_S, ""
 
 # O agente que roda NO MBP. Vai por `python3 -I -c` (base64 na linha de comando); nada fica gravado lá. Só mexe dentro do spool.
 AGENT = r'''
@@ -252,10 +273,13 @@ class Pump:
     def run_wrapper(self, cmd: str, stdin: bytes) -> tuple:
         env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": os.path.expanduser("~"), "LANG": "en_US.UTF-8",
                "SSH_ORIGINAL_COMMAND": cmd, "SSH_CLIENT": ""}  # SSH_CLIENT vazio: o wrapper registra "?" (não houve conexão ssh de entrada)
+        limit, why = wrapper_limit(self.cfg.wrapper_cfg)
+        if why:
+            self.cfg.log(f"AVISO: {why}")
         p = subprocess.Popen([sys.executable, "-I", WRAPPER, "serve", "--config", self.cfg.wrapper_cfg], env=env, stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         try:
-            out, err = p.communicate(stdin, timeout=WRAPPER_LIMIT_S)
+            out, err = p.communicate(stdin, timeout=limit)
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(p.pid, signal.SIGTERM)  # o wrapper tem handler: encerra o filho (bd/gc) e anota no log dele

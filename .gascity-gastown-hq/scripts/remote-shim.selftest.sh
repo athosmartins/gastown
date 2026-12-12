@@ -78,6 +78,8 @@ allowed "gc handoff --auto (decisão do Mayor)" gc handoff --auto; lastis "argv=
 allowed 'gc handoff --auto "context cycle" (a forma que o hook REAL manda)' gc handoff --auto "context cycle"; lastis "argv=[handoff][--auto][context cycle]"; ok $? "  argv canônico"
 allowed "gc nudge drain --inject (decisão do Mayor)" gc nudge drain --inject; lastis "argv=[nudge][drain][--inject]"; ok $? "  argv canônico"
 allowed "gate-done (executável configurado)" gate-done; lastis "gatedone	cwd=$CITY"; ok $? "  roda o gatedone da config, na cidade"
+[ "$(grep '^gatedone	' "$FB/budget.log" | tail -n 1)" = "gatedone	120" ]; ok $? "  o gate-done recebe o prazo do wrapper (timeout_s da config: 120 aqui) em REMOTE_SHIM_TIMEOUT_S (ga-phpp1n9): é por ele que o executável recusa antes de começar o que o corte não deixa terminar"
+! grep -E '^(bd|gc)	' "$FB/budget.log" | grep -qv 'UNSET$'; ok $? "  bd e gc NÃO recebem REMOTE_SHIM_TIMEOUT_S (só o gate-done: o prazo não vaza para ferramenta que não o usa)"
 call bd close ga-1 --reason FAIL7; [ "$RC" = 7 ] && has "$T/err" "fake-err"; ok $? "o código de saída (7) e o stderr do comando passam adiante"
 b=$(calls); call gc mail check --inject; [ "$RC" = 0 ] && [ "$(calls)" = $((b+1)) ] && [ ! -e "$T/PWNED-bashenv" ] && [ ! -e "$T/PWNED-pythonpath" ]; ok $? "higiene: o comando RODOU e BASH_ENV e PYTHONPATH do ambiente de entrada não executaram nada (sem o 'rodou', um pedido recusado também deixaria os arquivos sem nascer)"
 lastis "bashenv=UNSET	ld=UNSET	citypath=UNSET	pypath=UNSET"; ok $? "higiene: BASH_ENV, LD_PRELOAD, GC_CITY_PATH e PYTHONPATH não chegam ao filho"

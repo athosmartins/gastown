@@ -39,6 +39,10 @@ SESSION_PATH = [SHIMBIN, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bi
 CLAUDE_BIN = MHOME + "/.local/bin/claude"
 WORKTREE_RIGS = {"gate-reviewer": "gascity", "wa-worker": "whatsapp_automation", "dog": "gascity"}
 RIGS = {"gascity": "https://github.com/athosmartins/gastown.git", "whatsapp_automation": "https://github.com/athosmartins/whatsapp-automation.git"}
+# Prazos em CADEIA (ga-phpp1n9): wrapper (no mini) < cliente do atalho (neste nó) < limite do puxador (timeout_s do wrapper + 120, lido por remote-shim-pump.py a cada pedido). O wrapper corta o gate-done com SIGKILL em WRAPPER_TIMEOUT_S; o gate-done do WA leva
+# 128-298 s (mediana ~240 no log do MBP; 3 das 20 últimas execuções passaram dos 300 s e morreram). Subir só um elo não adianta: o cliente com 330 s desiste (rc 125, "pode ter rodado") antes de o wrapper de 900 s cortar. O gate-done-remote.py lê o prazo do wrapper (REMOTE_SHIM_TIMEOUT_S).
+WRAPPER_TIMEOUT_S = 900
+CLIENT_TIMEOUT_S = 960
 CAP = 3  # 16 GB de RAM, 10 núcleos: ~370 MB por sessão claude + testes (medido pelo Mayor em 04/12); sobe só com medida (docs/runbooks/gc-session-ssh.md)
 # Regra Nº 4: o carimbo que deixa o provider abrir sessão REAL no host cita a fonte que um terceiro confere (`bd show ga-svly3kb.2.2.1`): o comentário do Mayor, com carimbo de hora. O pedido do Athos (03-04/12, P0) é o que a descrição da bead registra, não uma citação direta dele.
 RELEASED_BY = "gastown.mayor, comentário de 2026-12-05 11:54Z em ga-svly3kb.2.2.1 (bd show ga-svly3kb.2.2.1): bead liberada ao pool; objetivo da descrição da bead (Athos 03-04/12, P0): mini 16 no lugar do Hetzner para gate-reviewer-remote, wa-worker-remote e dog-remote"
@@ -65,11 +69,11 @@ def host_block() -> dict:
 def wrapper_config() -> dict:
     """gate_done_bin = o gate-done-remote.py (ga-csppynh): o 16 empurra direto ao origin e ele busca no origin, para o espelho, os refs da sessão -remote-mini16- antes de ler."""
     return {"city": CITY, "identity_pattern": IDENTITY_PATTERN, "nudge_pattern": "gastown\\.(mayor|deacon)", "gate_done_bin": os.path.join(CITY, "scripts", "gate-done-remote.py"),
-            "log": os.path.join(MINI_HOME, ".gastown", "logs", "remote-shim-mini16.log")}
+            "log": os.path.join(MINI_HOME, ".gastown", "logs", "remote-shim-mini16.log"), "timeout_s": WRAPPER_TIMEOUT_S}
 
 
 def client_config() -> dict:
-    return {"transport": "spool", "spool_dir": SPOOL, "timeout_s": 330}
+    return {"transport": "spool", "spool_dir": SPOOL, "timeout_s": CLIENT_TIMEOUT_S}
 
 
 def merged_config(live: dict) -> dict:

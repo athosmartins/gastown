@@ -28,7 +28,7 @@ CONFIG (JSON em $REMOTE_SHIM_CONF, senão `remote-shim.json` ao lado do script i
   {"host": "127.0.0.1", "port": 2222, "user": "athos", "identity_file": "/home/runner/.ssh/mini_shim_ed25519",
    "known_hosts_file": "/home/runner/.ssh/mini_shim_known_hosts", "control_dir": "/home/runner/.cache/remote-shim", "connect_timeout": 10}
   `host`, `user`, `identity_file` e `known_hosts_file` são obrigatórios; o resto tem padrão. Config ausente ou ruim → exit 78 e NENHUM ssh.
-  Por puxada: {"transport": "spool", "spool_dir": "/Users/athos/gt-remote/shim", "timeout_s": 330}  (timeout_s 5-3600, padrão 330, acima dos 300 s do wrapper; stdin_eof_s 1-600, padrão 60)
+  Por puxada: {"transport": "spool", "spool_dir": "/Users/athos/gt-remote/shim", "timeout_s": 330}  (timeout_s 5-3600, padrão 330, acima dos 300 s do wrapper PADRÃO; com o wrapper do mini em 900 s (ga-phpp1n9) os instaladores mini16-install.py e mbp-proof.py gravam 960: o cliente tem de esperar MAIS que o wrapper, senão desiste com 125 antes do corte limpo; stdin_eof_s 1-600, padrão 60)
 
 INSTALAR (nada é gravado sem --apply):
   remote-shim.py install --bin-dir /home/runner/.local/bin [--apply] [--refuse-dolt]   # copia este arquivo para <bin-dir>/remote-shim e liga bd, gc, gate-done a ele
