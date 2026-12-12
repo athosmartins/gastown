@@ -77,9 +77,14 @@ seed_down; age "$D" 400; start=$SECONDS; FAKE_SSH_HANG=1 pv list-running ""; el=
 
 reset; start=$SECONDS; FAKE_SSH_HANG=1 pv list-running ""; el=$((SECONDS - start))
 [ $RC = 1 ] && [ "$el" -ge 9 ]; ok $? "dp: primeiro contato (nenhum fato) usa o prazo inteiro (levou ${el}s, rc=$RC)"
+seed_down; age "$D" -1000; start=$SECONDS; FAKE_SSH_HANG=1 pv list-running ""; el=$((SECONDS - start))
+[ $RC = 1 ] && [ "$el" -ge 9 ]; ok $? "dp: carimbo do fato no FUTURO (relógio que voltou) não prova nada: prazo inteiro (levou ${el}s, rc=$RC)"
 
+# o host RESPONDE: prazo curto folgado (8 s), porque o comando remoto de verdade (ps/awk, tmux) leva mais de 1 s com o mini a load 100 — o que se mede aqui é "a resposta boa apaga o fato", não o prazo
+cfg 10 '{"down_probe_timeout":8}'
 seed_down; age "$D" 60; fresh; pv list-running ""
 [ $RC = 0 ] && [ "$(calls)" = 1 ] && [ ! -e "$D" ] && [ -s "$LR/cache.json" ]; ok $? "dp: host de volta no re-teste: resposta de verdade, fato apagado, lista guardada (rc=$RC)"
+cfg 10 '{"down_probe_timeout":1}'
 
 seed_down; age "$D" 60; start=$SECONDS; FAKE_SSH_HANG=1 pv get-last-activity nome-qualquer; el=$((SECONDS - start))
 [ "$el" -le 5 ]; ok $? "dp: o snapshot de atividade (get-last-activity) também re-testa com o prazo curto (levou ${el}s)"
@@ -91,12 +96,12 @@ seed_down; age "$D" 60; start=$SECONDS; FAKE_SSH_HANG=1 pv is-running nome-qualq
 cfg 10 '{"down_probe_timeout":1}'
 seed_down; fresh; pv peek nome-qualquer 120
 [ $RC = 1 ] && has "$T/err" 'guardado' && [ "$(calls)" = 0 ]; ok $? "pk: peek com o fato 'fora' fresco → erro rápido, sem ssh (rc=$RC, ssh=$(calls))"
-fresh; echo nome-qualquer | pv process-alive nome-qualquer
+fresh; pv process-alive nome-qualquer <<< nome-qualquer
 [ $RC = 1 ] && has "$T/err" 'guardado' && [ "$(calls)" = 0 ]; ok $? "pk: process-alive com o fato 'fora' fresco → erro rápido, sem ssh (rc=$RC, ssh=$(calls))"
 
 reset; FAKE_SSH_FAIL=1 pv peek nome-qualquer 120; x=$RC; FAKE_SSH_FAIL=1 pv peek nome-qualquer 120
 [ $x = 1 ] && [ $RC = 1 ] && [ "$(calls)" = 1 ] && [ -s "$D" ]; ok $? "pk: peek que não teve resposta grava o fato: a 2ª chamada não faz ssh (rc=$x/$RC, ssh=$(calls))"
-reset; echo n | FAKE_SSH_FAIL=1 pv process-alive nome-qualquer; x=$RC; echo n | FAKE_SSH_FAIL=1 pv process-alive nome-qualquer
+reset; FAKE_SSH_FAIL=1 pv process-alive nome-qualquer <<< n; x=$RC; FAKE_SSH_FAIL=1 pv process-alive nome-qualquer <<< n
 [ $x = 1 ] && [ $RC = 1 ] && [ "$(calls)" = 1 ] && [ -s "$D" ]; ok $? "pk: process-alive que não teve resposta grava o fato: a 2ª chamada não faz ssh (rc=$x/$RC, ssh=$(calls))"
 
 seed_down; age "$D" 60; start=$SECONDS; FAKE_SSH_HANG=1 pv peek nome-qualquer 120; el=$((SECONDS - start))
@@ -107,11 +112,13 @@ reset; pv peek sessao-que-nao-existe 120; [ $RC = 1 ] && [ ! -e "$D" ]; ok $? "p
 
 # host de volta: a sessão existe, o peek responde e o fato velho morre
 tmux -L "$SOCK" new-session -d -s dpvivo 'sleep 120' 2>/dev/null
+cfg 10 '{"down_probe_timeout":8}'   # o host responde: prazo curto folgado (ver o caso de list-running acima)
 seed_down; age "$D" 60; fresh; pv peek dpvivo 20
 [ $RC = 0 ] && [ ! -e "$D" ] && [ "$(calls)" = 1 ]; ok $? "pk: peek que o host responde apaga o fato 'fora' de antes (rc=$RC, ssh=$(calls))"
-seed_down; age "$D" 60; fresh; echo sleep | pv process-alive dpvivo
+seed_down; age "$D" 60; fresh; pv process-alive dpvivo <<< sleep
 [ $RC = 0 ] && [ ! -e "$D" ] && [ "$(calls)" = 1 ]; ok $? "pk: process-alive que o host responde apaga o fato 'fora' de antes (rc=$RC, ssh=$(calls))"
 tmux -L "$SOCK" kill-server 2>/dev/null
+cfg 10 '{"down_probe_timeout":1}'
 
 seed_down; fresh; pv --dry-run peek nome-qualquer 5
 [ $RC = 0 ] && has "$T/out" '"script"' && [ "$(calls)" = 0 ]; ok $? "pk: dry-run de peek continua mostrando o que rodaria, sem ssh e sem ler o fato (rc=$RC)"

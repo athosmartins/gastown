@@ -77,6 +77,12 @@ CACHE DO list-running (ga-it7qiq.5)  `gc rig list --json` chama este script ~16-
   veio do guardado) — nunca lista, nem vazia, e um host `sleeps` segue a regra de sempre. Resposta cortada, sem marcadores e tmux ilegível NÃO viram esse fato (continuam erro de cada chamada). Vale a MESMA geração do cache de listas:
   start e stop apagam o fato, o host que voltou a responder também, e arquivo torto/ilegível/vazio/de outra geração/do futuro = pergunta ao host (nunca um "fora" inventado). `list_cache_s` 0 desliga o cache do list-running INTEIRO,
   os dois; --dry-run não usa. Custo aceito: o host que volta continua "fora" por até `list_down_cache_s` s depois da última falha vista (o engine trata o erro como lista parcial, igual durante a queda).
+  RE-TESTE DO HOST FORA (ga-iup6ppx)  O fato acima vale `list_down_cache_s` s, então a cada janela UMA pergunta real volta ao host — e com o host fora ela esperava o `timeout` inteiro (25 s), em série dentro do ciclo do
+  reconciliador do supervisor, que é onde a sessão nova realmente abre (medido 12/12: ciclo de ~150 s para 400-650 s; o das 19:45Z teve 26 falhas reais × 25 s ≈ 650 s dos 656 s). Agora a pergunta que RE-TESTA um host que falhou
+  há menos de 5 min (fato vencido, mesma geração) espera `down_probe_timeout` s (10 por padrão; inteiro de 0 a 120, 0 desliga; nunca passa do `timeout`): o re-teste só precisa saber se o host VOLTOU, e um host de volta responde
+  em segundos. Primeiro contato e host fora há mais de 5 min seguem com o prazo de sempre; falha do re-teste renova o fato, resposta boa o apaga. peek e process-alive, que nem liam o fato, agora seguem as mesmas regras (erro rápido
+  com o fato fresco, o ssh sem resposta o grava, a resposta boa o apaga; erro do host nunca vira fato). Só decide QUANTO esperar: erro continua erro, nunca lista, nem vazia, nem "false". Custo aceito: um host lento (>10 s) logo depois
+  de uma falha é lido como fora por mais uma janela (a próxima pergunta, dentro de `list_down_cache_s` s, o testa de novo).
   Várias chamadas SIMULTÂNEAS com o cache frio perguntam todas ao host (sem trava de voo único: as de um `rig list` são em série, medido, e uma trava transformaria host fora do ar em N prazos um atrás do outro).
 
 O QUE NÃO FAZ (cada item é de outra fatia ou é recusa de propósito)
@@ -102,7 +108,7 @@ CONFIGURAÇÃO  $GC_SSH_CONFIG ou <cidade>/.gc/session-ssh.json (cidade = pasta 
      "remote_root": "/home/runner/gt-remote/bundle", "remote_home": "/home/runner"}}}
   obrigatórios: ssh (alias/destino), cap (teto de sessões deste host, contado SÓ no socket do provider, separado do teto do mini),
   remote_root (= --remote-root do remote-bundle-build.py), remote_home. opcionais: socket (gc-remote), connect_timeout (10),
-  timeout (25) e start_timeout (60) em segundos, list_cache_s (10; inteiro de 0 a 120, 0 desliga o cache do list-running INTEIRO; qualquer outra coisa recusa a config), list_down_cache_s (30; inteiro de 0 a 60, 0 desliga só o cache do host fora; qualquer outra coisa recusa a config), ssh_opts [], env_allow [], mini_home, real_sessions_released_by (ver acima), worktree_prepare (true/false; padrão true, e false num host
+  timeout (25) e start_timeout (60) em segundos, list_cache_s (10; inteiro de 0 a 120, 0 desliga o cache do list-running INTEIRO; qualquer outra coisa recusa a config), list_down_cache_s (30; inteiro de 0 a 60, 0 desliga só o cache do host fora; qualquer outra coisa recusa a config), down_probe_timeout (10; inteiro de 0 a 120, 0 desliga o prazo curto do re-teste do host fora; qualquer outra coisa recusa a config), ssh_opts [], env_allow [], mini_home, real_sessions_released_by (ver acima), worktree_prepare (true/false; padrão true, e false num host
   com presence_gate: preparo do worktree no start, ver acima; texto no lugar de true/false é erro de configuração), claude_trust ("check" | "seed" | "off"; padrão "off" onde há preparo e "check" onde não há; a confiança do claude no CLONE, ver abaixo), worktree_rigs ({"dog": "gascity"}: papel → rig dos worktrees que o provider cria e recolhe; ausente = nenhum), worktree_bin e worktree_git (ga-dzexg3i: caminho ABSOLUTO do helper do wt-add/wt-rm no host e da raiz dos clones dele, GT_REMOTE_GIT; ausentes = o layout do Hetzner, <remote_home>/gt-remote/bin/hetzner-remote-git.sh e <remote_home>/gt-remote/git; o MBP, que não tem esse helper, aponta o próprio; texto fora do formato de caminho recusa a config nomeando a chave). Só para o notebook (MBP): path_extra [] (dirs
   absolutos à frente do PATH do ssh sem login: /opt/homebrew/bin), presence_gate (true), gate_cmd ([lista]), presence_lib (padrão
   <remote_home>/gt-remote/bin/mbp-presence.sh), watch_s (5), sleeps (true), session_env ({"path": [pastas], "claude": "/abs/claude"}; OBRIGATÓRIO em
@@ -170,6 +176,11 @@ LIST_TTL, LIST_TTL_MAX = 10, 120
 # Cache NEGATIVO (ga-sml4tqk): o FATO "o host não respondeu" (ssh 255 ou tempo esgotado) também é guardado por host, por `list_down_cache_s` s (padrão LIST_DOWN_TTL; 0 desliga; máximo LIST_DOWN_TTL_MAX), e dentro do prazo o list-running
 # devolve ERRO rápido sem tentar o ssh (nunca lista, nem vazia). Sem ele, com o host fora cada uma das 16-20 chamadas em série de um `gc rig list --json` pagava o ConnectTimeout/timeout inteiro: 160-500 s.
 LIST_DOWN_TTL, LIST_DOWN_TTL_MAX = 30, 60
+# Prazo CURTO do re-teste de um host que falhou há pouco (ga-iup6ppx, medido 12/12): o fato "fora" vale só LIST_DOWN_TTL s, então a cada janela UMA pergunta real volta ao host, e com o host fora essa pergunta esperava o
+# `timeout` inteiro (25 s) — em série dentro do ciclo do reconciliador do supervisor (o das 19:45Z: 26 falhas reais × 25 s ≈ 650 s dos 656 s; ciclo normal ~150 s, e é nele que a sessão nova abre). O re-teste só precisa saber se o host
+# VOLTOU, e um host de volta responde em segundos: com o fato vencido há menos de DOWN_RECENT_S s a pergunta espera `down_probe_timeout` s (padrão DOWN_PROBE_TIMEOUT; 0 desliga; máximo DOWN_PROBE_TIMEOUT_MAX).
+# Primeiro contato e host fora há mais de DOWN_RECENT_S s seguem com o prazo de sempre; falha do re-teste renova o fato, resposta boa o apaga. Só decide QUANTO esperar: erro continua erro, nunca lista nem "false".
+DOWN_PROBE_TIMEOUT, DOWN_PROBE_TIMEOUT_MAX, DOWN_RECENT_S = 10, 120, 300
 TEST_RE = re.compile(r"remote-(?:e2e|test)-[A-Za-z0-9_-]+")  # a sessão MÍNIMA de teste: a única que abre sem a liberação e sem o guarda de clone
 GUARD = "remote-clone-guard.py"
 # Lançadores de pool do MINI: claude-lowprio.sh baixa a prioridade (renice) e carrega o A/B de --effort; claude-ctxcap-ab.sh carrega o A/B de --autocompact
@@ -551,6 +562,10 @@ class Cfg:
         self.down_ttl = h.get("list_down_cache_s", LIST_DOWN_TTL)
         if not isinstance(self.down_ttl, int) or isinstance(self.down_ttl, bool) or not 0 <= self.down_ttl <= LIST_DOWN_TTL_MAX:
             raise Fail(f"host {self.host}: 'list_down_cache_s' tem que ser um inteiro de 0 a {LIST_DOWN_TTL_MAX} (0 desliga o cache do host fora) ({self.down_ttl!r})")
+        # prazo curto do re-teste de um host que falhou há pouco (ga-iup6ppx): ausente → DOWN_PROBE_TIMEOUT; 0 desliga (volta ao `timeout` inteiro); texto, bool, negativo, fracionário ou acima do teto → recusa a config
+        self.down_probe = h.get("down_probe_timeout", DOWN_PROBE_TIMEOUT)
+        if not isinstance(self.down_probe, int) or isinstance(self.down_probe, bool) or not 0 <= self.down_probe <= DOWN_PROBE_TIMEOUT_MAX:
+            raise Fail(f"host {self.host}: 'down_probe_timeout' tem que ser um inteiro de 0 a {DOWN_PROBE_TIMEOUT_MAX} (0 desliga o prazo curto do re-teste do host fora) ({self.down_probe!r})")
         self.ssh_opts = [str(x) for x in h.get("ssh_opts") or []]
         self.env_allow = set(h.get("env_allow") or [])
         self.mini_home = os.path.realpath(h.get("mini_home") or os.path.expanduser("~"))
@@ -1483,7 +1498,7 @@ def op_process_alive(cfg: Cfg, name: str, args: list, dry: bool) -> int:
     body = (f"has {q(name)}; r=$?; [ \"$r\" -ne 1 ] || {{ echo false; exit 0; }}; [ \"$r\" -eq 0 ] || exit 1\n"  # tmux sem resposta = erro, não "false"
             f"pp=$(T list-panes -t {ptgt(name)} -F '#{{pane_pid}}' 2>/dev/null | head -1); [ -n \"$pp\" ] || {{ echo false; exit 0; }}\n"
             f"hasproc \"$pp\" {q(','.join(names))}")
-    print(run(cfg, "process-alive", body, dry)[1])
+    print(run_read(cfg, "process-alive", body, dry)[1])
     return 0
 
 
@@ -1506,7 +1521,7 @@ def op_send_keys(cfg: Cfg, name: str, args: list, dry: bool) -> int:
 
 def op_peek(cfg: Cfg, name: str, args: list, dry: bool) -> int:
     n = int(args[0]) if args and re.fullmatch(r"-?\d+", args[0]) else 0
-    print(run(cfg, "peek", f"T capture-pane -p -t {ptgt(name)} -S {-n if n > 0 else '-'}", dry)[1])
+    print(run_read(cfg, "peek", f"T capture-pane -p -t {ptgt(name)} -S {-n if n > 0 else '-'}", dry)[1])
     return 0
 
 
@@ -1612,6 +1627,49 @@ def lr_down_write(cfg: Cfg, gen: str, msg: str) -> None:
             pass
 
 
+def probe_timeout(cfg: Cfg, gen) -> int:
+    """Quanto esperar (s) a pergunta que vai de verdade ao host: 0 = o `timeout` de sempre; >0 = o prazo CURTO do re-teste (ga-iup6ppx, ver DOWN_PROBE_TIMEOUT). Só vale quando o último "o host não respondeu" visto
+    (down.json, mesma geração) é de há menos de DOWN_RECENT_S s; nunca passa do `timeout`. Só decide QUANTO esperar: o que a pergunta devolve (resposta, Unreachable, Fail) não muda."""
+    if gen is None or not cfg.down_probe or not cfg.down_ttl:
+        return 0  # sem cache nesta chamada (dry-run, cache desligado, geração ilegível), prazo curto desligado ou fato desligado: o prazo de sempre
+    # vazio (sem arquivo) → prazo de sempre (primeiro contato); falhou/ilegível/forma errada/carimbo do futuro → prazo de sempre também: sem prova de "fora há pouco" nada encurta a espera
+    try:
+        with open(lr_path(cfg, "down.json")) as f:
+            c = json.load(f)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(c, dict):
+        return 0
+    ts, msg = c.get("ts"), c.get("msg")
+    if c.get("gen") != gen or not isinstance(ts, (int, float)) or isinstance(ts, bool) or not isinstance(msg, str) or not msg:
+        return 0
+    age = time.time() - ts
+    return min(cfg.down_probe, cfg.timeout) if 0 <= age < DOWN_RECENT_S else 0  # idade negativa = o relógio voltou: não prova nada
+
+
+def run_read(cfg: Cfg, what: str, body: str, dry: bool) -> tuple:
+    """`run` das perguntas de LEITURA que não passam pelo snapshot (peek, process-alive), com as mesmas regras de host fora do list-running (ga-iup6ppx): o fato "o host não respondeu" fresco vira ERRO rápido sem ssh
+    (UnreachableCached), um ssh que não responde grava o fato, a pergunta que re-testa um host que falhou há pouco espera o prazo curto, e a resposta boa apaga o fato. Antes cada peek com o nó fora pagava os 25 s inteiros,
+    um atrás do outro dentro do ciclo do supervisor. Erro do host (Fail: tmux sem acesso, sessão que não existe, resposta cortada) NÃO vira fato nem apaga o fato. Dry-run, cache desligado ou geração ilegível: como antes."""
+    gen = None if dry or not cfg.list_ttl or not cfg.down_ttl else lr_gen(cfg)
+    if gen is not None:
+        down = lr_down_read(cfg, gen)
+        if down is not None:
+            raise UnreachableCached(f"{down[0]} [fato guardado há {down[1]}s, vale {cfg.down_ttl}s: este ssh nem foi tentado]")
+    try:
+        res = run(cfg, what, body, dry, probe_timeout(cfg, gen))
+    except Unreachable as e:  # só "não respondeu" (ssh 255 ou tempo esgotado) vira o fato "fora"
+        if gen is not None and lr_gen(cfg) == gen:  # start/stop durante a pergunta: o fato pode ser de antes da mudança, não guarda
+            lr_down_write(cfg, gen, str(e))
+        raise
+    if gen is not None:
+        try:
+            os.unlink(lr_path(cfg, "down.json"))  # o host respondeu: o fato "fora" de antes morre
+        except OSError:
+            pass  # ausente (o normal) ou sem permissão: o fato vence sozinho em list_down_cache_s s
+    return res
+
+
 def host_live(cfg: Cfg, dry: bool) -> tuple:
     """(sessões do host, t0). t0 = quando a pergunta ao host começou; None = a lista veio do cache e o host NÃO foi perguntado. Erro do host (Unreachable/Fail) sobe como
     sempre: o cache de listas só guarda resposta boa e NUNCA é o plano B de um erro (ssh tentado que falha = erro, não a lista de segundos atrás). Dentro do prazo o ssh nem é tentado: é a defasagem aceita.
@@ -1626,7 +1684,7 @@ def host_live(cfg: Cfg, dry: bool) -> tuple:
             raise UnreachableCached(f"{down[0]} [fato guardado há {down[1]}s, vale {cfg.down_ttl}s: este ssh nem foi tentado]")
     t0 = time.time()
     try:
-        _, out, _ = run(cfg, "list-running", "sessions", dry)
+        _, out, _ = run(cfg, "list-running", "sessions", dry, probe_timeout(cfg, gen))
     except Unreachable as e:  # só "não respondeu" (ssh 255 ou tempo esgotado) vira o fato "fora"; resposta cortada/sem marcadores (Fail) continua erro de cada chamada
         if gen is not None and cfg.down_ttl and lr_gen(cfg) == gen:  # start/stop durante a pergunta: o fato pode ser de antes da mudança, não guarda
             lr_down_write(cfg, gen, str(e))
@@ -1709,7 +1767,7 @@ def host_activity(cfg: Cfg, dry: bool) -> dict:
             raise UnreachableCached(f"{down[0]} [fato guardado há {down[1]}s, vale {cfg.down_ttl}s: este ssh nem foi tentado]")
     t0 = time.time()
     try:
-        _, out, _ = run(cfg, "get-last-activity", ACT_BODY, dry)
+        _, out, _ = run(cfg, "get-last-activity", ACT_BODY, dry, probe_timeout(cfg, gen))
     except Unreachable as e:  # só "não respondeu" vira o fato "fora"; resposta cortada/sem marcadores (Fail) continua erro de cada chamada
         if gen is not None and cfg.down_ttl and lr_gen(cfg) == gen:
             lr_down_write(cfg, gen, str(e))
