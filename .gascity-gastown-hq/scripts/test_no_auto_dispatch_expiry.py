@@ -345,6 +345,34 @@ def test_a_failed_reread_before_the_write_is_nao_verificado():
     assert c["nao_verificado"] == 1 and fake.writes() == []
 
 
+def test_parse_json_reads_a_payload_behind_a_warning_line():
+    assert nade.parse_json('warning: stale cache\n[{"id": "ga-w"}]') == [{"id": "ga-w"}]
+    assert nade.parse_json('{"id": "ga-w"}') == {"id": "ga-w"}
+
+
+@pytest.mark.parametrize("out", [
+    "garbage that is not json at all",
+    '[{"id": "ga-c", "labels": [corrupt',
+    'warning: stale cache\n[{"id": "ga-t", truncated',
+    "",
+    None,
+])
+def test_parse_json_on_corrupt_or_empty_output_is_unreadable_never_an_empty_list(out):
+    with pytest.raises(nade._Unreadable):
+        nade.parse_json(out)
+
+
+def test_a_corrupt_bead_list_skips_the_store_and_writes_nothing():
+    class Corrupt(FakeBd):
+        def __call__(self, root, args):
+            if args[0] == "list" and "--parent" not in args:
+                return 0, '[{"id": "ga-c", "labels": [corrupt'
+            return super().__call__(root, args)
+    fake = Corrupt([bead("ga-c")], {"ga-c": NOW - 30 * H})
+    c = run(fake)
+    assert c["stores_unreadable"] == 1 and c["returned"] == 0 and c["escalated"] == 0 and fake.writes() == []
+
+
 def test_an_id_that_could_not_be_quoted_safely_never_reaches_the_sql():
     evil = "ga-x' OR '1'='1"
     fake = FakeBd([bead(evil)], {evil: NOW - 30 * H})
