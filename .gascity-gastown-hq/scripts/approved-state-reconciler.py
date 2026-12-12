@@ -48,6 +48,10 @@ SAFETY:
   • Per-bead cooldowns on both route and alarm (~30 min) to prevent churn/spam.
   • Fail-open on pilot liveness error: assume pilot dead → no alarm.
 
+ALSO (ga-btu250l): once per cycle it takes a `blocked-on:X` label off a bead whose X is done, and closes a split
+mother (`story:epic-split`) whose slices are all delivered (esteira_relacoes.py has the rules; own kill-switch
+ARC_ESTEIRA_RELACOES_ENABLED, and DRY_RUN covers it too).
+
 ALSO (ga-2xdj1x): once per cycle, apart from the story:approved work above, it retypes task beads that
 are slices of a feature to feature (feature_slice_type.py has the rule; own kill-switch
 ARC_FEATURE_SLICE_TYPE_ENABLED, and DRY_RUN covers it too).
@@ -81,6 +85,7 @@ except ImportError:
         return None
 import park_labels
 import bead_state
+import esteira_relacoes
 import feature_slice_type
 import gate_queue_backlog
 from gate_queue_backlog import (
@@ -163,6 +168,15 @@ MAYOR_ADDR = os.environ.get("ARC_MAYOR_ADDR", "mayor")
 # ── knobs (all env-overridable) ───────────────────────────────────────────────
 ENABLED = os.environ.get("APPROVED_RECONCILER_ENABLED", "1") == "1"
 DRY_RUN = os.environ.get("APPROVED_RECONCILER_DRY_RUN", "0") == "1"
+# ga-btu250l: the step that lets go of a blocker label whose blocker is done and closes a split mother whose slices
+# are all delivered (esteira_relacoes.py). Its own kill-switch; DRY_RUN above covers it too; the cap bounds how many
+# beads ONE cycle may write.
+ESTEIRA_RELACOES_ENABLED = os.environ.get("ARC_ESTEIRA_RELACOES_ENABLED", "1") == "1"
+try:
+    ESTEIRA_RELACOES_MAX_FIXES = int(os.environ.get(
+        "ARC_ESTEIRA_RELACOES_MAX_FIXES", str(esteira_relacoes.DEFAULT_MAX_FIXES)))
+except ValueError:      # a typo in this env must not stop the whole reconciler at import
+    ESTEIRA_RELACOES_MAX_FIXES = esteira_relacoes.DEFAULT_MAX_FIXES
 # ga-2xdj1x: the step that retypes a task slice of a feature to feature (feature_slice_type.py).
 # Its own kill-switch, so it can be turned off without taking the reconciler down with it; DRY_RUN
 # above covers it too. The cap bounds how many retypes ONE cycle may attempt.
@@ -493,6 +507,8 @@ _bd_has_built_branch = None  # (bead_id) -> bool; True iff a delivery branch for
 _bd_delivery_branch_prefixes = None  # () -> list[str]|None; ga-3ebneo — the shared prefix list;
                                       # None return = "could not read it"
 _bd_branch_stranded = None  # (bead_id) -> (repo, ref, age_days)|None; ga-32u6s orphan-branch probe
+_bd_relacoes_run = None     # (rig_root, args) -> (rc, stdout)|None; every bd call of the esteira-relacoes step
+                            # (ga-btu250l) — list, show, label remove, close, comment
 _bd_slice_run = None        # (rig_root, args) -> (rc, stdout)|None; every bd call of the
                             # slice-type step (ga-2xdj1x) — list, show, update, comment
 # _bd_gate_queue_markers/_read_gate_log_lines moved to gate_queue_backlog.py (ga-ahn3v) —
@@ -5364,6 +5380,28 @@ def _process_store(rig_root, now, state, pilot_alive, built_ids, blocked_ids,
     return processed, routed, alarmed
 
 
+# ── esteira-relacoes step (ga-btu250l) ─────────────────────────────────────────
+def _sweep_esteira_relacoes():
+    """Blocker labels whose blocker is done come off, and a split mother whose slices are all delivered closes
+    (esteira_relacoes.py has the rules and what a read can answer). Returns the counters, or None when the step did
+    not run (kill-switch off, or the stubbed world: it reads and writes bd in EVERY store, so the hermetic --selftest
+    scenarios — `_bd_approved` stubbed, no `_bd_relacoes_run` — must not reach it; a test of this step sets the seam)."""
+    if not ESTEIRA_RELACOES_ENABLED:
+        _log("  esteira-relacoes step disabled via ARC_ESTEIRA_RELACOES_ENABLED=0")
+        return None
+    run = _bd_relacoes_run
+    roots = [r.strip() for r in RIG_ROOTS if r.strip()]
+    if run is None:
+        if _bd_approved is not None:
+            return None
+        roots = [r for r in roots if os.path.isdir(r)]
+        run = lambda root, args: esteira_relacoes.real_bd(root, args, BD_BIN)
+    counters = esteira_relacoes.sweep(
+        roots, run, dry_run=DRY_RUN, log=_log, max_fixes=ESTEIRA_RELACOES_MAX_FIXES)
+    _log("  " + esteira_relacoes.summary_line(counters))
+    return counters
+
+
 # ── slice-type step (ga-2xdj1x) ───────────────────────────────────────────────
 def _sweep_feature_slice_types(now=None, state=None):
     """A task bead that is a slice of a feature becomes a feature (feature_slice_type.py has the
@@ -5538,6 +5576,13 @@ def run_cycle(now, state):
         pause_agg.flush(state)
     except Exception as e:
         _log("  pause-cause note UNEXPECTED ERROR (fail-open): %r" % (e,))
+
+    # ga-btu250l: a done blocker lets its bead go, a split mother with every slice delivered closes — its own
+    # fail-open try, like the steps around it.
+    try:
+        _sweep_esteira_relacoes()
+    except Exception as e:
+        _log("  esteira-relacoes step UNEXPECTED ERROR (fail-open): %r" % (e,))
 
     # ga-2xdj1x: a slice of a feature is a feature — its own fail-open try, so a problem in this
     # step can never cost the story:approved work above (or the "cycle done" line below).
