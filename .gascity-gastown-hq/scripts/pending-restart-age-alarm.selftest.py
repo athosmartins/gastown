@@ -476,6 +476,40 @@ check("bd list leva --limit 0", "--limit" in lc and lc[lc.index("--limit") + 1] 
 check("bd list filtra delivery:pending-restart", "delivery:pending-restart" in lc, str(lc))
 check("bd list usa -C do store WA", lc[:3] == ["bd", "-C", "/wa"], str(lc))
 
+# 15) arquivos ilegíveis (o caminho é um DIRETÓRIO: open() levanta IsADirectoryError, como um arquivo sem permissão): estado inerte
+fresh()
+dl_dir = os.path.join(TMP, "log-is-a-dir")
+os.mkdir(dl_dir)
+W.DELIVERY_LOG = dl_dir
+check("log do reconciler ilegível -> None (não '' e não texto inventado)", W._read_log_tail() is None)
+w15 = World(list=beadlist("wa-a"), anchors=anchors(**{"wa-a": 3 * H}))
+W._run = w15
+W.run_cycle(NOW)
+t15 = " ".join([c for c in w15.sent() if "nudge" in c][0]) if w15.sent() else ""
+check("log ilegível: o alarme sai e diz que não leu o motivo do reconciler", "story-delivery.log" in t15 and "wa-a" in t15, t15[-300:])
+os.rmdir(dl_dir)
+W.DELIVERY_LOG = os.path.join(TMP, "story-delivery.log")
+
+st_dir = os.path.join(TMP, "state-is-a-dir")
+os.mkdir(st_dir)
+W.STATE_PATH = st_dir
+check("estado ilegível (caminho é diretório) -> None", W._load_state() is None)
+w15b = World(list=beadlist("wa-a"), anchors=anchors(**{"wa-a": 3 * H}))
+W._run = w15b
+rc15 = W.run_cycle(NOW)
+check("estado ilegível: nada enviado nesta rodada", w15b.sent() == [], str(w15b.sent()))
+for q in (st_dir, st_dir + ".corrupt"):
+    if os.path.isdir(q):
+        os.rmdir(q)
+W.STATE_PATH = os.path.join(TMP, "state.json")
+
+dy_dir = os.path.join(TMP, "daily-is-a-dir")
+os.mkdir(dy_dir)
+W.DAILY_PATH = dy_dir
+check("medida: arquivo diário ilegível -> a linha NÃO é gravada (não apaga o histórico)", W._upsert_daily({"day": "2026-12-12", "merged": 1}) is False)
+os.rmdir(dy_dir)
+W.DAILY_PATH = os.path.join(TMP, "daily.jsonl")
+
 # ── processo de verdade: kill-switch e instância única ─────────────────────────────
 def spawn(env_extra):
     env = dict(os.environ, PRA_STATE=os.path.join(TMP, "s2.json"), PRA_DAILY=os.path.join(TMP, "d2.jsonl"), PRA_LOCK=os.path.join(TMP, "l2.lock"),
