@@ -21,6 +21,7 @@ case "$sub" in
                 *) shift ;;
             esac
         done
+        [ ! -f "$store/list-fail" ] || exit 1   # the selftest's "this store cannot be read" switch
         f="$store/list-$status.json"
         if [ -f "$f" ]; then cat "$f"; else echo "[]"; fi
         ;;

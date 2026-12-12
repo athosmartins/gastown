@@ -17,11 +17,13 @@
 # covered by approved-state-reconciler.py).
 #
 # Detection+alert only: mirrors stale-persistent-daemon-guard.sh's shape
-# (file-based JSON seen-ledger keyed by store|bead|target, cooldown-gated
-# re-fire, notify for immediate paging + gc mail send for durability across
-# a coordinator's own session restart — same reasoning agent-stuck-
-# escalation.sh already uses mail for real escalations). Never labels,
-# never reassigns, never closes anything.
+# (file-based JSON seen-ledger keyed by store|bead|target, notify for
+# immediate paging + gc mail send for durability across a coordinator's own
+# session restart — same reasoning agent-stuck-escalation.sh already uses mail
+# for real escalations). ONE alert per bead per episode (ga-ow5rrme): the
+# ledger forgets a bead when its label goes, and re-fires only if
+# NEXT_ACTION_ALERT_COOLDOWN_S>0. Never labels, never reassigns, never closes
+# anything.
 #
 # Dedup is FILE-based (SEEN_FILE), not in-process memory — learned from
 # wa-khond: an in-memory-only ledger dies on every daemon/order-runner
@@ -62,7 +64,9 @@ if [ "$_NEXT_ACTION_ALERT_STORES_CALLER_SET" != "1" ]; then
 fi
 STATE_DIR="${GC_PACK_STATE_DIR:-${GC_CITY_RUNTIME_DIR:-$CITY_DEFAULT/.gc/runtime}/packs/maintenance}"
 SEEN_FILE="${NEXT_ACTION_ALERT_SEEN_FILE:-$STATE_DIR/next-action-coordinator-alert-seen.json}"
-COOLDOWN_SEC="${NEXT_ACTION_ALERT_COOLDOWN_S:-14400}"   # 4h re-fire while still unaddressed
+# ga-ow5rrme: ONE alert per bead per episode (the label staying on); 0 = never re-fire (the old 4h re-fire mailed the
+# Mayor ~400x/day for beads he already knew about). N>0 brings the re-fire back, every N seconds, as an opt-in.
+COOLDOWN_SEC="${NEXT_ACTION_ALERT_COOLDOWN_S:-0}"
 MAYOR_ADDR="${MAYOR_ADDR:-mayor}"
 DEACON_ADDR="${DEACON_ADDR:-deacon}"
 NOW=$(date +%s)
@@ -78,16 +82,30 @@ mkdir -p "$STATE_DIR" 2>/dev/null || true
 SEEN_JSON=$(cat "$SEEN_FILE" 2>/dev/null || echo '{}')
 [ -n "$SEEN_JSON" ] || SEEN_JSON='{}'
 
-# due_for_alert: cooldown gate keyed by "<store>|<bead_id>|<target>". True
-# (fire) iff never alerted or past COOLDOWN_SEC since the last one — a
-# re-fire cadence, not a permanent silence, so a bead nobody ever answers
-# doesn't go quiet forever (mirrors stale-persistent-daemon-guard's
-# notify_once semantics exactly).
+# due_for_alert: gate keyed by "<store>|<bead_id>|<target>". True (fire) iff
+# never alerted; with the opt-in re-fire (COOLDOWN_SEC>0) also once COOLDOWN_SEC
+# has passed since the last one. A bead alerted once stays quiet while its label
+# stays; forget_gone ends the episode when the label goes (ga-ow5rrme).
 due_for_alert() {
     local key="$1" last
+    # vazio (chave ausente) → 0 = nunca alertada, alerta; falhou/ilegível (jq falhou, valor torto) → 0 também: um ledger ilegível recomeça do zero, no máximo 1 alerta a mais, nunca silêncio
     last=$(printf '%s' "$SEEN_JSON" | jq -r --arg k "$key" '.[$k] // 0' 2>/dev/null || echo 0)
     case "$last" in ''|*[!0-9]*) last=0 ;; esac
-    [ "$last" = "0" ] || [ $(( NOW - last )) -ge "$COOLDOWN_SEC" ]
+    [ "$last" = "0" ] && return 0
+    # COOLDOWN 0 (padrão) ou torto (não numérico) → quieto: o estado inerte, nunca uma tempestade
+    case "$COOLDOWN_SEC" in ''|*[!0-9]*|0) return 1 ;; esac
+    [ $(( NOW - last )) -ge "$COOLDOWN_SEC" ]
+}
+
+# forget_gone STORE PRESENT: the episode of a bead ends when its label goes, so a NEW question on the same bead alerts
+# again. Drops this store's ledger keys that are not in PRESENT (newline-separated keys seen WITH the label in this read).
+# Only called for a store whose list and label filter were both read fine: vazio (nenhuma bead com o rótulo) → apaga as chaves da
+# loja; falhou/ilegível → nunca é chamada e o ledger fica como está (erro não é «sem rótulo»), e se o jq do próprio corte falha o ledger segue intacto
+forget_gone() {
+    local store="$1" present="$2" kept
+    kept=$(printf '%s' "$SEEN_JSON" | jq --arg s "$store|" --arg p "$present" \
+        '($p | split("\n")) as $keep | with_entries(select((.key | startswith($s) | not) or (.key as $k | $keep | index($k) != null)))' 2>/dev/null) || return 0
+    [ -z "$kept" ] || SEEN_JSON="$kept"
 }
 
 mark_alerted() {
@@ -127,16 +145,19 @@ for store in $STORES; do
     beads_json=$("$BD_BIN" -C "$store" list --status open,in_progress --json --limit 0 2>/dev/null) || continue
     [ -n "$beads_json" ] || continue
 
+    present=""; store_ok=1   # keys seen WITH the label in this read; store_ok=0 = a label filter could not be read (nothing is forgotten)
     for target in mayor deacon; do
         label="next-action:$target"
+        # vazio (nenhuma bead com o rótulo) → segue, e a loja pode esquecer as chaves dela; falhou/ilegível (o jq não leu a lista) → store_ok=0: o ledger desta loja não é tocado
         ids=$(printf '%s' "$beads_json" | jq -r --arg l "$label" \
-            '.[] | select((.labels // []) | index($l)) | .id' 2>/dev/null) || continue
+            '.[] | select((.labels // []) | index($l)) | .id' 2>/dev/null) || { store_ok=0; continue; }
         [ -n "$ids" ] || continue
 
         while IFS= read -r id; do
             [ -n "$id" ] || continue
             total_found=$((total_found + 1))
             key="$store|$id|$target"
+            present="$present$key"$'\n'
             due_for_alert "$key" || continue
 
             addr="$MAYOR_ADDR"
@@ -148,14 +169,19 @@ for store in $STORES; do
             fi
 
             subject="Decisão pendente: $id (next-action:$target)"
+            # o corpo diz o que o código faz: com o re-disparo desligado (padrão) o alerta é único; ligado, a cadência real
+            if [ "$COOLDOWN_SEC" -gt 0 ] 2>/dev/null; then
+                cadence="Re-alerta a cada $((COOLDOWN_SEC / 3600))h enquanto o label continuar presente."
+            else
+                cadence="Alerta único por bead (ga-ow5rrme): só volta a avisar se o label sair e entrar de novo."
+            fi
             body="Bead $id está parada esperando sua decisão (next-action:$target).
 
 $question
 
 Store: $store
 (next-action-coordinator-alert, ga-njj5zk — rede de segurança; a convenção
-pede que quem pausou já tenha gravado a pergunta na bead. Re-alerta a cada
-$((COOLDOWN_SEC / 3600))h enquanto o label continuar presente.)"
+pede que quem pausou já tenha gravado a pergunta na bead. $cadence)"
 
             if command -v "$NOTIFY_BIN" >/dev/null 2>&1; then
                 "$NOTIFY_BIN" -t "Decisão pendente" -p 3 \
@@ -182,6 +208,7 @@ $((COOLDOWN_SEC / 3600))h enquanto o label continuar presente.)"
 $ids
 EOF_IDS
     done
+    if [ "$store_ok" = 1 ]; then forget_gone "$store" "$present"; fi
 done
 
 echo "$SEEN_JSON" > "$SEEN_FILE" 2>/dev/null || true
