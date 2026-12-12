@@ -1020,7 +1020,7 @@ PILOT_USED_BUILDERS=""
 # Matches path/keyword signals across title + description + criteria + labels
 # (case-insensitive). First match wins; order is most-specific-first.
 bead_domain() {
-  local bead="$1" hay dom_override
+  local bead="$1" hay dom_override hex_title
   # ga-cfc6wd: explicit label override, read FIRST, ahead of every keyword
   # check below — lets a misclassification be corrected (domain:<name>, e.g.
   # domain:data or domain:warming) without touching the regexes here. First
@@ -1051,22 +1051,47 @@ bead_domain() {
   # (hex)"): requires "hex" adjacent to a Hex.tech-specific term actually
   # observed in the cited beads (notebook/cell/célula/project/run/schedule/
   # publish/draft/native/monitor/api/.tech).
-  # KNOWN false-positive class (measured against all 59 open WA beads at fix
-  # time, 1 hit — wa-odbh9): a bead that CITES another hex-native bead's
-  # title as background context (e.g. a triage summary listing "ps-vvq1
-  # DECISAO DO ATHOS: malha de qualidade pro notebook Hex" alongside unrelated
-  # beads) inherits the domain even though its OWN work isn't hex-native.
-  # Accepted for this lane:small stopgap: the misroute this can cause (to
-  # batista-wa instead of the pool) is cheap to notice/bounce and far
-  # smaller than the reclaim-loop this fix closes; a keyword regex over
-  # freeform prose cannot fully distinguish "is about" from "mentions".
+  # ga-flvi4w4: the clause has TWO TIERS, because a keyword regex over prose
+  # cannot tell "is about" from "mentions" and the two ways to be wrong do not
+  # cost the same. This comment used to accept the false positive as "cheap to
+  # notice/bounce"; it is not, because the pin has no pool fallback (the
+  # persistent owner is the only target, the pool is excluded by
+  # rig_domain_exclude) and a refusal label parks the bead only until someone
+  # releases it, after which the next pass pins it to the same owner again.
+  # wa-hpr4gm.9, a plain repo task whose checklist said "dispara notebook do
+  # Hex", was dispatched to batista-wa 14 times in 3 days (17-20/11, from the
+  # bead's own comments) while the crew refused it four times for scope. A
+  # false NEGATIVE costs one pool dispatch and one pool:refused:hex-native-*
+  # refusal (the bead is parked until released), and that label is itself a
+  # tier-1 signal on the pass after the release.
+  #   tier 1 — explicit Hex vocabulary (hex cell/project/run/schedule/publish/
+  #     draft, hex-native/-monitor/-api, hex.tech): counts anywhere in the text;
+  #     these are CLI verbs, the Hex host and the domain's own refusal label,
+  #     specific to operating Hex rather than to citing a notebook.
+  #   tier 2 — a notebook mention ("notebook Hex", "Hex notebook", "célula ...
+  #     Hex"): the phrase beads use to CITE a notebook (as context, as a
+  #     reference, as a job that triggers it), so it counts only when the TITLE
+  #     names Hex or the text says outright that the deliverable has no git
+  #     form (cloud-side / sem diff de git / no git diff / sem cópia no repo).
+  # Residual false positive: a title that cites the notebook still pins (the
+  # Traço BIM bead wa-v9lfx9). Residual false negative: a Hex-native bead whose
+  # title does not name Hex, that quotes no tier-1 term and does not say it has
+  # no git form. A domain:<x> label (read first, above) corrects either by hand.
   # ga-a9zz5y: accented letters below are ALTERNATIONS (é|É|e), never bracket
   # classes ([ée]) — grep matches a bracket per BYTE, and under LC_ALL=C/POSIX
   # (the locale of the com.gascity.pilot launchd job, which sets no LANG/LC_*)
   # a UTF-8 letter is two loose bytes, so [ée] never matches "célula". Same
   # defect ga-671p6g fixed in escalation-router.sh's mirror of this function.
-  if printf '%s' "$hay" | grep -iE 'hex[ -]?notebook|notebook.{0,10}\bhex\b|hex[ -]?cell|c(é|É|e)lula.{0,15}\bhex\b|hex-native|hex-monitor|hex-api|hex\.tech|hex[ -]?project|hex[ -]?run|hex[ -]?schedule|hex[ -]?publish|hex[ -]?draft' >/dev/null; then
+  if printf '%s' "$hay" | grep -iE 'hex[ -]?cell|hex-native|hex-monitor|hex-api|hex\.tech|hex[ -]?project|hex[ -]?run|hex[ -]?schedule|hex[ -]?publish|hex[ -]?draft' >/dev/null; then
     echo "hex"; return 0
+  fi
+  if printf '%s' "$hay" | grep -iE 'hex[ -]?notebook|notebook.{0,10}\bhex\b|c(é|É|e)lula.{0,15}\bhex\b' >/dev/null; then
+    # vazio → hex_title is "" and nothing corroborates the mention, so no hex (normal pool rotation); falhou/ilegível → the same inert answer: a doubt never pins a bead to the persistent owner
+    hex_title=$(echo "$bead" | jq -r '(.title // "")' 2>/dev/null || echo "")
+    if printf '%s' "$hex_title" | grep -iE '\bhex\b' >/dev/null \
+       || printf '%s' "$hay" | grep -iE 'cloud-side|sem diff de git|no git diff|(n(ã|Ã|a)o h(á|Á|a)|sem) c(ó|Ó|o)pia no repo' >/dev/null; then
+      echo "hex"; return 0
+    fi
   fi
   if printf '%s' "$hay" | grep -iE 'urblink_design_system|design[ -]system|painel[ -]?hist|\bfrontend\b|\bui\b|\bux\b|\bkanban\b|\bcss\b|stylesheet|layout' >/dev/null; then
     echo "frontend"; return 0

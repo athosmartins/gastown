@@ -8,12 +8,14 @@
 # `notebook.{0,10}\bhex\b` and returned "hex". The hex domain is pinned to its persistent owner
 # (rig_domain_requires_persistent_owner) and the wa-worker slots are excluded for it (rig_domain_exclude), so the pool
 # could never take the bead. The bead's comments show 14 "Pilot dispatched builder 'batista-wa'" between 17/11 19:31Z
-# and 20/11 18:26Z; the crew refused for scope four times (it was on Traço BIM) and each refusal ended in a reclaim and
-# a new dispatch to the same crew, until it built the bead on the 14th.
+# and 20/11 18:26Z; the crew refused for scope four times (it was working on Traço BIM). Each time the bead came back
+# free, the Pilot pinned it to the same crew again, and the crew built it on 20/11 (its WIP comment is 18:45Z, 18
+# minutes after the 14th dispatch).
 #
-# The comment above the hex clause called this misroute "cheap to notice/bounce". It was not: the pin has no way out.
-# Precision wins over recall here. A Hex-native bead the classifier misses goes to the pool once, the pool worker
-# refuses it (pool:refused:hex-native-*), and that label is itself a hex signal on the next pass.
+# The comment above the hex clause called this misroute "cheap to notice/bounce". It was not: the pin has no pool
+# fallback and a refusal label parks the bead only until someone releases it. Precision wins over recall here. A
+# Hex-native bead the classifier misses goes to the pool once, the pool worker refuses it (pool:refused:hex-native-*),
+# and that label is itself a hex signal on the pass after the release.
 #
 # What this file pins (the bead's own decision table, one derived value per case: does the Pilot pin the bead to a
 # persistent owner? Not WHO the owner is: that is the Mayor's mapping and has its own scenarios in the main selftest):
@@ -111,7 +113,7 @@ expect_pin A4 no "$(mkbead \
   'retry do job noturno de consolidação' \
   'O job noturno dispara o Hex notebook de consolidação e espera; o retry fica no wrapper do job, no repo.')" \
   'Hex notebook, English order'
-# The title is the only corroboration the narrower rule accepts: absent or null title is "cannot tell" -> no pin.
+# A missing or null title leaves nothing to corroborate the mention with (the no-git phrases are the other way): no pin.
 expect_pin A5 no '{"id":"tt-fx","description":"dispara notebook do Hex: soft","labels":[]}' 'no title field'
 expect_pin A6 no '{"id":"tt-fx","title":null,"description":"dispara notebook do Hex: soft","labels":[]}' 'title null'
 # "Hex" in the title must be the WORD: hexagonal, hexadecimal and the like corroborate nothing.
@@ -141,10 +143,10 @@ expect_pin B2 yes "$(mkbead \
   'a celula de notebook Hex que decide qual proprietario fica usa pd.to_datetime(errors=coerce) sem format=mixed')" \
   'ga-pp00f fixture'
 # The "célula ... Hex" spelling is the only notebook mention here (no "notebook" next to Hex).
-expect_pin B3 yes "$(mkbead \
+LC_ALL=C expect_pin B3 yes "$(mkbead \
   "Hex: status 'anunciado não captado' fica grudado em unidade sem anúncio" \
   'Investigar a célula no Hex e onde o status é congelado.')" \
-  'célula no Hex + Hex in the title'
+  'célula no Hex + Hex in the title, LC_ALL=C'
 
 echo "── N. a notebook mention counts when the text says the deliverable has no git form ──"
 NOGIT_TITLE='Dedup de proprietário decide quem fica com pd.to_datetime sem format'
@@ -152,14 +154,17 @@ expect_pin N1 yes "$(mkbead "$NOGIT_TITLE" 'o codigo e uma celula de notebook He
 expect_pin N6 yes "$(mkbead "$NOGIT_TITLE" 'o codigo e uma celula de notebook Hex — nao ha copia no repo.')" 'wa-nr5b1 wording: nao ha copia no repo, no accents'
 expect_pin N2 yes "$(mkbead "$NOGIT_TITLE" 'Isto aqui é 100% Hex-notebook + Google Sheets, sem diff de git, então não passa pelo gate.')" 'sem diff de git'
 expect_pin N3 yes "$(mkbead "$NOGIT_TITLE" 'A correção mora no notebook Hex (no git diff to push).')" 'no git diff'
-expect_pin N4 yes "$(mkbead "$NOGIT_TITLE" 'A correção mora no notebook Hex; não há cópia no repo para editar.')" 'não há cópia no repo'
+# The accented phrases run under LC_ALL=C, the locale of the launchd job (no LANG/LC_*): a bracket class such as [ãa]
+# would be two loose bytes there (ga-a9zz5y), the alternations in the code are not.
+LC_ALL=C expect_pin N4 yes "$(mkbead "$NOGIT_TITLE" 'A correção mora no notebook Hex; não há cópia no repo para editar.')" 'não há cópia no repo, LC_ALL=C'
 expect_pin N5 yes "$(mkbead "$NOGIT_TITLE" 'A correção mora no notebook Hex e sem cópia no repo.')" 'sem cópia no repo'
+LC_ALL=C expect_pin N7 yes "$(mkbead "$NOGIT_TITLE" 'A correção mora no notebook Hex; NÃO HÁ CÓPIA NO REPO para editar.')" 'upper-case accents, LC_ALL=C'
 
 echo "── S. the explicit Hex vocabulary counts anywhere in the text: pin ──"
 S_TITLE='Ajustar a cobertura do relatório semanal'
 expect_pin S1 yes "$(mkbead "$S_TITLE" 'hex run list <projeto> mostra a rodada KILLED; hex run cancel antes de repetir.')" 'hex run'
 expect_pin S2 yes "$(mkbead 'Auto-detectado: job falhou: MEGA DATA SET Constructor' 'ERRORED em 2026-10-25 https://app.hex.tech/ws/app/abc')" 'hex.tech link'
-expect_pin S3 yes "$(mkbead "$S_TITLE" 'a causa está no notebook Hex' '["pool:refused:hex-native-no-git-diff"]')" 'hex-native refusal label (the self-healing path)'
+expect_pin S3 yes "$(mkbead "$S_TITLE" 'a causa está no notebook Hex' '["pool:refused:hex-native-no-git-diff"]')" 'hex-native refusal label'
 expect_pin S4 yes "$(mkbead "$S_TITLE" 'aplicar a correção com hex cell update na célula certa')" 'hex cell'
 _n=0
 for _w in 'hex-monitor' 'hex-api' 'hex project' 'hex schedule' 'hex publish' 'hex draft'; do
