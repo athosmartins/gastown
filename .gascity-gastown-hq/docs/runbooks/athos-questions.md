@@ -7,7 +7,7 @@
 - Provado e NÃO provado
 
 ## O que é
-ga-ow5rrme (fatia de ga-etjnc38). Decisão do Athos em 12/12: ele NÃO entra no Kanban para destravar; o Mayor leva as perguntas de produto à conversa dele (AskUserQuestion, até 4 por vez, recomendação 1ª, assim que houver uma) e aplica a resposta na bead na hora. Antes: ~400 correios «Decisão pendente» por dia ao Mayor e perguntas soltas em comentário. Agora: UMA fila, `scripts/athos-questions.py`, lida das próprias beads (nenhum arquivo à parte para desalinhar). Pergunta TÉCNICA não entra: bead que espera o Athos sem pergunta pronta é defeito do destravador (ga-hh035n2), que decide ou escreve a pergunta.
+ga-ow5rrme (fatia de ga-etjnc38). Decisão do Athos em 12/12: ele NÃO entra no Kanban para destravar; o Mayor leva as perguntas de produto à conversa dele (AskUserQuestion, até 4 por vez, recomendação 1ª, assim que houver uma) e aplica a resposta na bead na hora. Antes: dezenas de correios «Decisão pendente» por dia (~400 correios/dia ao Mayor, no total, segundo a bead) e perguntas soltas em comentário. Agora: UMA fila, `scripts/athos-questions.py`, lida das próprias beads (nenhum arquivo à parte para desalinhar). Pergunta TÉCNICA não entra: bead que espera o Athos sem pergunta pronta é defeito do destravador (ga-hh035n2), que decide ou escreve a pergunta.
 
 ## O registro: metadata `athos.*`
 O dog remoto só grava `athos.*`/`story.*` e não tem `bd label`; por isso o registro mora na metadata da bead:
