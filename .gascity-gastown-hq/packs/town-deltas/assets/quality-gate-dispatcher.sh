@@ -6841,6 +6841,44 @@ gate_spawn_failure_requeue_or_error() {
   return 0
 }
 
+# ── ga-rpegl5m: an aborted Step 7 must RETIRE the gate-run it opened ──────────────────────────────────────────────
+# MEASURED 12/12 (Mayor, 6 aborts in 3 h): when the reviewer spawn failed (3 in-process retries lost to a Dolt i/o timeout) or the
+# verdict bead could not be created, Step 7 put the MARKER back (ready / error) and exited — leaving the gate-run bead gate-status:running
+# and its verdict bead(s) open with no assignee and no session. Nothing owned them: Phase C re-read them on every pass ("neither its
+# assignee nor metadata.gc.session_name names a reviewer") until the run timeout (~35 min), then closed the run as a NO-EVAL re-queue —
+# which spends one of the marker's 2 no-eval requeues on a run that never had a reviewer (marker ga-x87ic24 reached "2 of 2" purely
+# from orphans, and the next one is the no-eval FAIL path).
+#
+# gate_abort_retire_run <run_id> <marker_id> <why> [<session_id> ...]
+#   Retires the run the way every other terminal path does (set superseded, close, then close_open_run_verdicts): the sessions given are
+#   closed first (reviewers of the EARLIER slots, already running when a later slot failed), so close_open_run_verdicts' premise "the
+#   run's reviewer sessions are already closed" is true when it force-closes the verdict beads. It never touches the marker and never
+#   reaches the no-eval counter: the run ends here, it does not time out.
+#   The `gate:spawn-abort` tag is written FIRST because this runs exactly when Dolt is unwell: if every write after it is lost, Phase C
+#   reads the tag on a later sweep and retires the run (SELFTEST-EXTRACT phase-c-spawn-abort), instead of timing it out as no-eval.
+#   Returns 0 only when the run reads closed AND no verdict bead of it is left open; 1 otherwise (the tag stays, Phase C finishes it).
+#   Run id "" / "unknown" (the gate-run bead was never created): nothing to retire, 0.
+# SELFTEST-EXTRACT spawn-abort-retire-run: BEGIN
+gate_abort_retire_run() {
+  local run_id="${1:-}" marker_id="${2:-}" why="${3:-}" _sid
+  case "$run_id" in ''|unknown) return 0 ;; esac
+  shift 3 2>/dev/null || shift $#
+  bd -C "$GC_CITY" label add "$run_id" "gate:spawn-abort" -q >/dev/null 2>&1 \
+    || warn "ga-rpegl5m: could not tag gate-run $run_id gate:spawn-abort — if the close below is lost too, Phase C has nothing to read and the run will time out as a no-eval re-queue."
+  # vazio (no sessions given) → nothing to close; falhou (the close errors, e.g. the session is already gone — the normal case) → ignored:
+  # nothing here depends on it, and the EXIT cleanup trap of Step 7 closes the same ids again.
+  for _sid in "$@"; do
+    [ -z "$_sid" ] && continue
+    gc --city "$GC_CITY" session close "$_sid" >/dev/null 2>&1 || true
+  done
+  bd -C "$GC_CITY" comment "$run_id" "Gate run aborted before any reviewer judged the code (ga-rpegl5m): ${why:-reviewer spawn failed}; marker ${marker_id:-?} was put back by the dispatcher. No verdict recorded — this is NOT a FAIL and NOT a no-eval re-queue; the run is closed as superseded." >/dev/null 2>&1 || true
+  set_gate_status "$run_id" "superseded" || true
+  bd -C "$GC_CITY" close "$run_id" -r "gate-run superseded (terminal) — ${why:-reviewer spawn aborted}, marker ${marker_id:-?} re-handled by the dispatcher. Closed by dispatcher (ga-rpegl5m)." >/dev/null 2>&1 || true
+  # close_open_run_verdicts reads the run back (closed / still open / unreadable) and only force-closes the verdicts of a run that reads closed.
+  close_open_run_verdicts "$run_id" "reviewer spawn aborted (ga-rpegl5m)"
+}
+# SELFTEST-EXTRACT spawn-abort-retire-run: END
+
 # branch_has_merge_in_range <branch_ref> <upstream_ref> — "1" if any commit
 # reachable from <branch_ref> but not from <upstream_ref> is itself a merge
 # commit (has 2+ parents), "0" otherwise — including when either ref cannot
@@ -15944,6 +15982,27 @@ if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ] && [ "${GATE_LIGHT_OK:-0}" != "1" ]; t
       case "$REQUIRED_REVIEWERS" in ''|*[!0-9]*) REQUIRED_REVIEWERS=1 ;; esac
       case "$PC_TIMEOUT_MIN" in ''|*[!0-9]*) PC_TIMEOUT_MIN="$VERDICT_TIMEOUT_MINUTES" ;; esac
 
+      # ga-rpegl5m: a run whose Step 7 ABORTED (no reviewer was ever opened, or all were closed again) carries gate:spawn-abort, written by
+      # gate_abort_retire_run. It is dead, not "unknown": its verdict beads have no assignee and no session_name because no reviewer exists,
+      # so the loop below would warn about them every pass until the timeout and then close it as a NO-EVAL re-queue — spending one of the
+      # marker's 2 no-eval requeues. Reached only when the abort's own close was lost (it runs under the Dolt trouble that caused the abort):
+      # retire it now (same helper, idempotent) and leave the marker alone — the abort already put it back. Runs before the young-run guard
+      # because the tag proves there is nothing for an admission to still be building.
+      # vazio (no labels key, or no tag) → "0", the run is judged as always; falhou/ilegível (labels not a list, jq failed) → "x": said, and the
+      # run is judged as always — never retired on a read that could not be made.
+      # SELFTEST-EXTRACT phase-c-spawn-abort: BEGIN
+      _pc_abort_tag=$(printf '%s' "$PC_RUN" | jq -r 'if type=="array" then .[0] else . end | (.labels // []) | if type=="array" then (if index("gate:spawn-abort") != null then "1" else "0" end) else "x" end' 2>/dev/null) || _pc_abort_tag="x"
+      case "$_pc_abort_tag" in
+        1)
+          log "Phase C: gate-run $GATE_RUN_ID carries gate:spawn-abort (its Step 7 aborted before any reviewer judged the code) — retiring it as superseded; marker $MARKER_ID is not touched and no no-eval requeue is spent (ga-rpegl5m)."
+          gate_abort_retire_run "$GATE_RUN_ID" "$MARKER_ID" "Phase C found the gate:spawn-abort tag on the run" \
+            || warn "Phase C: gate-run $GATE_RUN_ID could not be fully retired this sweep (it stays tagged) — next sweep tries again (ga-rpegl5m)."
+          continue ;;
+        0) ;;
+        *) warn "Phase C: gate-run $GATE_RUN_ID: its labels could not be read as a list — cannot tell whether it carries gate:spawn-abort; judging it as always (ga-rpegl5m)." ;;
+      esac
+      # SELFTEST-EXTRACT phase-c-spawn-abort: END
+
       # ga-kzulj9w.5 (finalize role): the admission runs in ANOTHER process now, so a run it is still building can be on this list: its verdict bead
       # exists but its reviewer session does not yet, which the dead-reviewer classifier below reads as "dead" and re-queues the marker underneath the
       # admission. A run younger than GATE_FIN_YOUNG_RUN_SECS is left alone (a review takes 17-30 min); one whose age cannot be read is looked at, as always — and a WARN says its age was not read (gate-fix 2).
@@ -21678,6 +21737,10 @@ This bead ID will be delivered to the reviewer session via nudge with exact comm
 
   if [ -z "$VERDICT_BEAD_ID" ]; then
     err "Failed to create verdict bead for reviewer $i. Aborting gate."
+    # ga-rpegl5m: the gate-run bead (Step 6) and the verdict beads / sessions of the EARLIER slots exist already; retire them BEFORE the
+    # marker changes state, or Phase C keeps sweeping an orphan run until its timeout and spends a no-eval requeue on it.
+    gate_abort_retire_run "$GATE_RUN_ID" "$MARKER_ID" "verdict bead for reviewer $i could not be created" ${SESSION_IDS[@]+"${SESSION_IDS[@]}"} \
+      || warn "ga-rpegl5m: gate-run ${GATE_RUN_ID:-?} not fully retired after the verdict-bead abort — it carries gate:spawn-abort, Phase C retires it on a later sweep."
     # ga-7fwt1: set_gate_status() — add-before-remove, queried live.
     set_gate_status "$MARKER_ID" "error"
     exit 1
@@ -21811,6 +21874,14 @@ This bead ID will be delivered to the reviewer session via nudge with exact comm
     # between here and that later write (exactly what the ga-kgtiw self-heal
     # exists to catch) — folding it into the transition write shrinks that
     # window instead of widening it.
+
+    # ── ga-rpegl5m: retire the run this abort leaves behind — FIRST, before the paging/mail below (which can be slow) and before the marker
+    # goes back to ready (so a re-admission never meets the old run). Without it the gate-run + verdict bead stayed open and unowned and
+    # Phase C timed the orphan out ~35 min later as a no-eval re-queue, spending one of the marker's 2 no-eval requeues on a run that
+    # never had a reviewer. Reviewers of the EARLIER slots are closed here too. A failure is said, never fatal: the abort goes on, and the
+    # gate:spawn-abort tag the helper wrote first lets Phase C retire the run on a later sweep.
+    gate_abort_retire_run "$GATE_RUN_ID" "$MARKER_ID" "reviewer $i spawn failed (spawn_err=${_spawn_err:-no output})" ${SESSION_IDS[@]+"${SESSION_IDS[@]}"} \
+      || warn "ga-rpegl5m: gate-run ${GATE_RUN_ID:-?} not fully retired after the spawn abort — it carries gate:spawn-abort, Phase C retires it on a later sweep."
 
     # ── ga-piscg: account this abort + escalate on K consecutive (across markers).
     # Every $() is guarded with `|| echo …` and every numeric is sanitized so this
