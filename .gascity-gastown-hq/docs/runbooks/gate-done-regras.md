@@ -200,11 +200,13 @@ file `$GC_CITY_PATH/.gc/third-state-reads-check.off`).
 
 **Mini's disk low (ga-pwd2h6).** A push with 5000-6144 MB free needs NO exception from the Mayor: `git push` has its own floor
 (5000 MB), lower than the 6144 MB that other heavy steps need. When the disk is the reason a push is held back (or a pre-push
-hook is heavy), run it through the guard, which waits for the disk, watches it while the push runs and lets one push at a time
-through: `bash "$GC_CITY_PATH/scripts/heavy-guard.sh" --what pre-push --wait-secs 600 -- git push origin HEAD` (then the
-verification above as usual). Below 5000 MB it waits up to 600 s, then refuses with rc 75: wait and retry, never `--no-verify`.
-rc 78 = the disk fell under 4000 MB while the push ran and the guard stopped it: do NOT repeat it, tell the Mayor. rc 79 = another
-push holds the lock: retry in a minute. Details: `docs/runbooks/disk-trabalho-pesado.md`, "Push (ga-pwd2h6)".
+hook is heavy), check the disk before the script: `bash "$GC_CITY_PATH/scripts/heavy-guard.sh" --check --what pre-push --wait-secs 600 || exit $?`,
+then run `scripts/gate-done.sh` as usual. Below 5000 MB the check waits up to 600 s, then refuses with rc 75: wait and retry, never
+`--no-verify`. The push inside the script is a fixed `git push origin HEAD` and runs OUTSIDE the guard: no stop-watch and no push
+lock, so rc 78 (disk under 4000 MB mid-push) and rc 79 (another push holds the lock) do not come from this path; `--check` is the
+floor alone. Do not wrap the whole script instead: a command that is not itself a `git push` gets the 6144 MB heavy floor, which
+refuses a disk the push floor would let through (measured: 5500 MB free, rc 75). Running the push by hand under the guard first does not
+help either: the script's own push runs the pre-push hook again. Details: `docs/runbooks/disk-trabalho-pesado.md`, "Push (ga-pwd2h6)".
 
 ## Notes on step 2 (context) and step 3 (marker)
 
@@ -322,10 +324,10 @@ cheaper here than at gate review, and far cheaper there than in production.
 dangerous-command guard pattern-matches the raw Bash command text, including
 prose — a long or descriptive `SELF_AUDIT_SUMMARY` can fuzzy-match an unrelated
 guarded pattern with no obvious connection to what it says. Keep the summary
-short and literal first; if it still trips, write the marker description to a
-file (Write tool, not a Bash heredoc) and pass it with `bd create --body-file
-<path>` instead of inlining it via `-d`— the prose then never appears in the
-matched command string.
+short and literal (one line): since the `bd create` moved into `scripts/gate-done.sh`, the
+tool call carries only `SELF_AUDIT_SUMMARY=... bash scripts/gate-done.sh`, so the summary is
+the only prose left in the matched command string. The script builds the marker description
+itself and takes no body file; there is no `--body-file` route.
 
 **Long wait (>5 min)**: Check guard is running:
 ```bash
