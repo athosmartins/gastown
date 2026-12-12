@@ -154,6 +154,10 @@ class MachineCases(Fleet):
         self.assertEqual(r.returncode, 1)
         self.assertIn("-p 4", self.log("notify.log"))
         self.assertEqual(self.at("local", "gh"), "2.100", "rodada cega não atualiza nem o mini")
+        for bad in ("{json torto", '{"hosts": []}'):  # JSON corrompido e `hosts` que não é objeto: o mesmo, rodada cega
+            put(os.path.join(self.T, "ssh.json"), bad, 0o644)
+            self.assertEqual(self.run3().returncode, 1, bad)
+            self.assertEqual(self.at("local", "gh"), "2.100", bad)
         r = self.run_nu("--only", "mini64", extra=dict(self.env, **gone))
         self.assertEqual((r.returncode, self.hstatus("mini64", "gh")), (0, "updated"), r.stderr)
 
