@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """esteira-destravador.py — ga-hh035n2 (épico ga-etjnc38): o motor mecânico do destravador recorrente da esteira. O que o Mayor fez à mão em 12/12 (264 Travadas, 5 Aprovadas) roda sozinho: um dog, com o protocolo da formula mol-esteira-destravador, tria Travadas, Triagem e Sua vez e leva o que puder a Aprovadas. Este arquivo NÃO decide nada de bead (é o dog): cuida do que tem de ser mecânico — QUANDO uma rodada começa, que duas não se sobreponham, QUANTAS beads ela recebe e o antes/depois por coluna. Runbook: docs/runbooks/esteira-destravador.md.
+  gatilho              fila despachável do Pilot < 20, sem rodada ativa nem recente -> `gc order run esteira-destravador` (o relógio de 2 h é a order de formula). Roda numa order exec de 5 min (piso) e, se o Mayor instalar, num launchd.
   start [--forcar] [--manual]   passo 1 da formula (a order de 2 h a despacha a um dog): lease + ANTES por coluna; imprime RODADA=<n>, que lote e end exigem (--rodada <n>).
   lote COL [N]         COL = travadas | suavez | triagem: ids do painel, no máximo o que falta do teto da rodada, sem repetir o que saiu nas últimas 12 h (a bead que o dog MANTÉM não volta toda rodada).
-  end [--acoes TXT]    DEPOIS por coluna, comentário na ga-etjnc38, solta a lease.      status   estado, lease e as 4 colunas agora.
-CONTAGEM vem do PRÓPRIO painel (GET :8202/api/data): panel_state_divergence.py explica por que reimplementar a regra das colunas já errou 240x. TRÊS ESTADOS: cada coluna é um número ou «não sei» (painel mudo, parado, degradado e vazio, ou servindo dado restaurado); «não sei» nunca vira 0 — o lote não sai e a célula do relatório diz «?».
-EXIT  0 ok · 2 estado não gravável · 3 desligada (touch .gc/esteira.off) · 4 outra rodada ativa · 5 sem rodada aberta / rodada trocada · 6 painel não medido · 7 relatório não postado (texto salvo) · 8 rodada recente · 64 uso · 70 exceção não prevista"""
+  end [--acoes TXT]    DEPOIS por coluna, comentário na ga-etjnc38, solta a lease.      status   estado, lease, fila e as 4 colunas agora.
+CONTAGEM vem do PRÓPRIO painel (GET :8202/api/data): panel_state_divergence.py explica por que reimplementar a regra das colunas já errou 240x. TRÊS ESTADOS: fila e colunas são um número ou «não sei» (arquivo velho, ausente, fora do contrato; painel mudo, parado ou servindo dado restaurado); «não sei» nunca vira 0 — o gatilho não dispara, o lote não sai, a célula do relatório diz «?».
+EXIT  0 ok · 1 o disparo falhou · 2 estado ilegível ou não gravável (inerte) · 3 desligada (touch .gc/esteira.off) · 4 outra rodada ativa · 5 sem rodada aberta / rodada trocada · 6 painel não medido · 7 relatório não postado (texto salvo) · 8 rodada recente · 64 uso · 70 exceção não prevista"""
 import calendar
 import json
 import os
@@ -21,15 +22,16 @@ CITY = os.environ.get("GC_CITY_PATH") or "/Users/athos/gt/.gascity-gastown-hq"
 ORDER, EPIC = "esteira-destravador", os.environ.get("ESTEIRA_EPIC") or "ga-etjnc38"
 STATE_DIR = os.environ.get("ESTEIRA_STATE_DIR") or os.path.join(CITY, ".gc", "esteira")
 STATE_FILE, VISTAS, INFO = os.path.join(STATE_DIR, "state.json"), os.path.join(STATE_DIR, "vistas.json"), os.path.join(STATE_DIR, "rodada.lock", "info.json")
-LEASE = os.path.dirname(INFO)
+LEASE, GATILHO_LOCK = os.path.dirname(INFO), os.path.join(STATE_DIR, "gatilho.lock")
 OFF = os.environ.get("ESTEIRA_OFF") or os.path.join(CITY, ".gc", "esteira.off")
 LOG = os.environ.get("ESTEIRA_LOG") or os.path.join(CITY, ".gc", "logs", "esteira-destravador.log")
 PAINEL = (os.environ.get("ESTEIRA_PAINEL_URL") or "http://127.0.0.1:8202").rstrip("/")
-BD = os.environ.get("ESTEIRA_BD") or "bd"
+PILOT_FILE = os.environ.get("PILOT_DISPATCHABLE_FILE") or os.path.join(os.environ.get("HOME") or os.path.expanduser("~"), ".gc", "pilot-dispatchable.json")
+GC, BD = os.environ.get("ESTEIRA_GC") or "gc", os.environ.get("ESTEIRA_BD") or "bd"
 COLUNAS = (("aprovadas", "story:approved"), ("travadas", "story:travada"), ("triagem", "esteira:auto"), ("suavez", "sua:vez"))  # chaves do quadro JÁ remapeado de painel_visibilidade._load_kanban
 ROTULO = {"aprovadas": "Aprovadas", "travadas": "Travadas", "triagem": "Triagem", "suavez": "Sua vez"}
-CAMPOS = ("last_start",)
-CALL_TIMEOUT, HTTP_TIMEOUT = 120, 30
+CAMPOS = ("last_start", "last_fire", "last_try")
+CALL_TIMEOUT, HTTP_TIMEOUT, GATILHO_LOCK_S = 120, 30, 600
 
 
 def knob(nome, padrao):
@@ -38,7 +40,10 @@ def knob(nome, padrao):
     return int(v) if v.isdigit() else padrao
 
 
-START_GAP_S = knob("ESTEIRA_START_GAP_S", 2700)  # `start` recusa uma 2ª rodada tão perto da anterior (dois despachos da order no mesmo instante, ou um start à mão logo depois)
+FILA_MIN = knob("ESTEIRA_FILA_MIN", 20)  # meta do Athos: fila despachável >= 20
+GAP_FILA_S = knob("ESTEIRA_GAP_FILA_S", 3600)  # entre dois disparos por fila: o arquivo do Pilot só mostra o efeito de uma rodada ~20 min depois
+RETRY_S = knob("ESTEIRA_RETRY_S", 900)  # depois de um disparo que FALHOU (e a janela em que um start conta como «por fila»)
+START_GAP_S = knob("ESTEIRA_START_GAP_S", 2700)  # `start` recusa uma 2ª rodada tão perto da anterior (a order de 2 h e o gatilho no mesmo instante)
 LEASE_S = knob("ESTEIRA_LEASE_S", 5400)  # lease sem sinal de vida (start/lote) por tanto tempo = rodada morta
 LOTE_MAX = knob("ESTEIRA_LOTE_MAX", 30)  # teto de beads por rodada
 VISTA_S = knob("ESTEIRA_VISTA_S", 43200)
@@ -89,7 +94,7 @@ def inteiro(v):
 
 def ler_estado():
     """-> (estado com todos os CAMPOS, None) | (None, motivo)."""
-    # vazio → tudo 0 (primeira vez: nunca houve rodada); falhou/ilegível/campo torto → (None, motivo): o start diz o motivo no log e segue sem a memória do último início
+    # vazio → tudo 0 (primeira vez: nunca houve rodada nem disparo); falhou/ilegível/campo torto → (None, motivo): o gatilho fica inerte neste ciclo e o start diz o motivo no log e segue sem a memória do último início
     d, erro = ler_json(STATE_FILE)
     d = {} if d is None and not erro else d
     if erro or not isinstance(d, dict) or not all(inteiro(d.get(k, 0)) for k in CAMPOS):
@@ -146,6 +151,24 @@ def estado_lease(t):
         return "ilegivel", {}
     info, _ = ler_json(INFO)
     return ("velha" if idade > LEASE_S else "ativa"), (info if isinstance(info, dict) else {})
+
+
+def ler_fila(t):
+    """-> (n, None) | (None, motivo). O arquivo que o Pilot escreve a cada varredura: {generated_at, ttl_seconds, count, items}."""
+    # vazio → 0 SÓ quando o arquivo é fresco e diz count 0 (fila vazia de verdade); ausente/velho/fora do contrato → (None, motivo): «não sei» nunca vira 0, que dispararia uma rodada à toa
+    d, erro = ler_json(PILOT_FILE)
+    if erro or d is None:
+        return None, erro or "arquivo da fila ausente"
+    try:
+        n, ttl, items = d["count"], d["ttl_seconds"], d["items"]
+        ger = calendar.timegm(time.strptime(d["generated_at"][:19], "%Y-%m-%dT%H:%M:%S"))
+    except (KeyError, TypeError, ValueError):
+        return None, "arquivo da fila fora do contrato"
+    if not inteiro(n) or n >= 10 ** 9 or not isinstance(items, list) or isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl <= 0:
+        return None, "arquivo da fila fora do contrato"
+    if t - ger > ttl or ger - t > 300:
+        return None, "arquivo da fila fora do prazo (gerado há %d s, ttl %d s)" % (t - ger, ttl)
+    return n, None
 
 
 def ler_painel(t):
@@ -207,6 +230,56 @@ def mapa_stores():
     return mapa
 
 
+def decidir(t, fila, est, lease):
+    """-> ('disparar' | 'esperar', motivo). Pura: o teste a chama direto."""
+    if lease in ("ativa", "ilegivel"):
+        return "esperar", "rodada ativa" if lease == "ativa" else "lease ilegível"
+    if fila is None:
+        return "esperar", "fila desconhecida"
+    if fila >= FILA_MIN:
+        return "esperar", "fila ok (%d >= %d)" % (fila, FILA_MIN)
+    if t - max(est["last_start"], est["last_fire"]) < GAP_FILA_S:
+        return "esperar", "rodada recente"
+    if t - est["last_try"] < RETRY_S:
+        return "esperar", "tentativa recente"
+    return "disparar", "fila %d < %d" % (fila, FILA_MIN)
+
+
+def cmd_gatilho(args):
+    t = agora()
+    if os.path.exists(OFF):
+        log("desligada (%s existe)" % OFF)
+        return 0
+    if not tomar(GATILHO_LOCK, GATILHO_LOCK_S, t)[0]:
+        log("outra execução do gatilho em andamento — pulando")
+        return 0
+    try:
+        est, erro = ler_estado()
+        if est is None:
+            log("ALARME %s — inerte neste ciclo (o próximo start reescreve o arquivo)" % erro)
+            return 2
+        fila, motivo = ler_fila(t)
+        lease, _ = estado_lease(t)
+        acao, porque = decidir(t, fila, est, lease)
+        sem_start = " ATENÇÃO: disparo de %d min atrás sem start" % ((t - est["last_fire"]) // 60) if est["last_fire"] > est["last_start"] and t - est["last_fire"] > 1800 else ""  # disparou e ninguém abriu rodada: o modo de falha que o `gc order run` sozinho não mostra
+        log("fila=%s lease=%s -> %s (%s)%s" % (fila if fila is not None else "? [%s]" % motivo, lease, acao, porque, sem_start))
+        if acao != "disparar":
+            return 0
+        est["last_try"] = t
+        gravar_json(STATE_FILE, est)  # antes de disparar: um crash no meio não vira tempestade de disparos
+        rc, saida = rodar([GC, "--city", CITY, "order", "run", ORDER], CALL_TIMEOUT)
+        if rc == 0:
+            est["last_fire"] = t
+            gravar_json(STATE_FILE, est)
+        log("gc order run %s: rc=%s %s" % (ORDER, rc, (saida or "")[:300]))
+        return 0 if rc == 0 else 1
+    except OSError as e:
+        log("ALARME não consegui gravar o estado (%s) — inerte" % e)
+        return 2
+    finally:
+        shutil.rmtree(GATILHO_LOCK, ignore_errors=True)
+
+
 def opcoes(args, com_valor=(), flags=()):
     """-> (posicionais, {opção: valor}). Opção desconhecida ou sem valor = Uso."""
     pos, op, it = [], {}, iter(args)
@@ -250,10 +323,11 @@ def cmd_start(args):
     if not ok:
         print("OUTRA RODADA ATIVA (%s). Encerre em silêncio." % motivo)
         return 4
-    anterior = info_velha.get("inicio") if est_lease == "velha" else None
-    gat, c = "manual" if "--manual" in op else "tempo", contagem(painel)
+    anterior, fila = (info_velha.get("inicio") if est_lease == "velha" else None), ler_fila(t)[0]
+    por_fila = 0 <= t - est["last_fire"] <= RETRY_S and est["last_fire"] > est["last_start"]
+    gat, c = "manual" if "--manual" in op else ("fila" if por_fila else "tempo"), contagem(painel)
     try:
-        gravar_json(INFO, {"inicio": t, "gatilho": gat, "antes": c, "painel_antes": painel["hora"], "parcial_antes": painel["parcial"], "usados": 0, "anterior_sem_fim": anterior})
+        gravar_json(INFO, {"inicio": t, "gatilho": gat, "antes": c, "painel_antes": painel["hora"], "parcial_antes": painel["parcial"], "fila": fila, "usados": 0, "anterior_sem_fim": anterior})
         est["last_start"] = t
         gravar_json(STATE_FILE, est)
     except OSError as e:
@@ -261,9 +335,10 @@ def cmd_start(args):
         log("start: não consegui gravar a rodada (%s) — lease devolvida" % e)
         print("ERRO: não consegui gravar o estado da rodada (%s). Encerre em silêncio." % e)
         return 2
-    log("start: rodada %d gatilho=%s antes=%s" % (t, gat, c))
+    log("start: rodada %d gatilho=%s antes=%s fila=%s" % (t, gat, c, fila))
     print("RODADA=%d gatilho=%s" % (t, gat))
     print("ANTES  " + " ".join("%s=%s" % (n, "?" if c[n] is None else c[n]) for n, _ in COLUNAS) + "  (painel %s BRT%s)" % (painel["hora"], ", parcial: " + ",".join(painel["parcial"]) if painel["parcial"] else ""))
+    print("FILA   pilot=%s (meta >= %d)" % ("?" if fila is None else fila, FILA_MIN))
     print("TETO   %d beads nesta rodada; uma chamada ao bd por vez. Peça: lote travadas 18 · lote suavez 6 · lote triagem 6 (sempre com --rodada %d)." % (LOTE_MAX, t))
     if anterior:
         print("AVISO  a rodada anterior (início %d) não fechou: ficou sem relatório." % anterior)
@@ -320,9 +395,9 @@ def relatorio(info, depois, t, acoes):
     for n, _ in COLUNAS:
         a, d = antes.get(n), dep.get(n)
         cel.append("%s %s → %s%s" % (ROTULO[n], "?" if a is None else a, "?" if d is None else d, " (%+d)" % (d - a) if inteiro(a) and inteiro(d) else ""))
-    utc = lambda e: time.strftime("%Y-%m-%d %H:%M", time.gmtime(e))  # noqa: E731
+    fila, utc = info.get("fila"), lambda e: time.strftime("%Y-%m-%d %H:%M", time.gmtime(e))
     txt = ["Esteira · rodada de %s UTC (%d min) · gatilho: %s" % (utc(info["inicio"]), (t - info["inicio"]) // 60, info.get("gatilho", "?")), " · ".join(cel),
-           "Painel %s → %s BRT" % (info.get("painel_antes", "?"), depois["hora"] if depois else "não medido"),
+           "Painel %s → %s BRT · fila do Pilot no início: %s (meta >= %d)" % (info.get("painel_antes", "?"), depois["hora"] if depois else "não medido", "?" if fila is None else fila, FILA_MIN),
            "Feito: %s" % (acoes or "(o dog não resumiu)")]
     ruins = sorted(set(info.get("parcial_antes") or []) | set(depois["parcial"] if depois else []))
     if ruins:
@@ -366,14 +441,15 @@ def cmd_status(args):
     t = agora()
     est, erro = ler_estado()
     lease, info = estado_lease(t)
+    fila, motivo = ler_fila(t)
     p, perro = ler_painel(t)
-    print(json.dumps({"desligada": os.path.exists(OFF), "estado": est if est is not None else erro, "lease": lease, "rodada": info.get("inicio"),
+    print(json.dumps({"desligada": os.path.exists(OFF), "estado": est if est is not None else erro, "lease": lease, "rodada": info.get("inicio"), "fila": fila, "fila_motivo": motivo,
                       "painel": dict(contagem(p), hora=p["hora"], parcial=p["parcial"]) if p else perro, "log": LOG}, sort_keys=True, indent=1))
     return 0
 
 
-CMDS = {"start": cmd_start, "lote": cmd_lote, "end": cmd_end, "status": cmd_status}
-USAGE = "uso: esteira-destravador.py start [--forcar] [--manual] | lote travadas|suavez|triagem [N] --rodada R | end --rodada R [--acoes TXT] | status"
+CMDS = {"gatilho": cmd_gatilho, "start": cmd_start, "lote": cmd_lote, "end": cmd_end, "status": cmd_status}
+USAGE = "uso: esteira-destravador.py gatilho | start [--forcar] [--manual] | lote travadas|suavez|triagem [N] --rodada R | end --rodada R [--acoes TXT] | status"
 
 
 def main(argv):

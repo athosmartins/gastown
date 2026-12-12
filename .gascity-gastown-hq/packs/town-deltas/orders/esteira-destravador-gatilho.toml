@@ -1,0 +1,11 @@
+# ga-hh035n2 (épico ga-etjnc38): o gatilho «fila despachável do Pilot < 20» do destravador da esteira. Lê ~/.gc/pilot-dispatchable.json (a fila que o Pilot escreve a cada varredura; arquivo velho, ausente ou fora do contrato é «não sei», nunca 0) e, com a fila abaixo de 20 e nenhuma rodada ativa nem recente, roda `gc order run esteira-destravador`. O relógio de 2 h é a order de formula esteira-destravador.toml.
+#
+# PISO, NÃO «IMEDIATO»: o despachante de orders do motor serve cada order `cooldown` uma vez por rodízio (mediana ~35 min, medido em 03/11: no máximo 4 orders por tick, ver jsonl-hourly-offsite.md). Este order liga no reload do pack, sem instalar nada, e pega a fila baixa em até ~35-70 min. A perna rápida (a cada ~5 min, de verdade) é o launchd de docs/runbooks/esteira-destravador-gatilho.plist.example: PRONTA, NÃO INSTALADA (um plist com.gascity.* em scripts/ antes de carregado faria o daemon-presence-watchdog alarmar). Os dois dividem o mesmo estado (.gc/esteira/state.json) e a mesma lease: um incidente dispara uma rodada, não duas.
+#
+# O que o script gasta no pior caso: um `gc order run` que estoura os 120 s + o notify de 30 s depois de 3 falhas seguidas; o teste (test_esteira_destravador.py) lê este arquivo e falha se o timeout deixar de caber. Ele nunca consulta o painel nem o Dolt (só o arquivo do Pilot e o estado local), então o intervalo curto não pesa no banco.
+[order]
+description = "Esteira (ga-hh035n2): fila despachável do Pilot < 20 e nenhuma rodada ativa ou recente -> dispara a order esteira-destravador"
+trigger = "cooldown"
+interval = "5m"
+timeout = "240s"
+exec = "python3 -I $PACK_DIR/../../scripts/esteira-destravador.py gatilho"

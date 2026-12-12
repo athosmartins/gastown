@@ -2,9 +2,9 @@
 #
 # POR QUE EXISTE: em 12/12 o painel tinha 264 Travadas e 5 Aprovadas e o despacho secou. Uma triagem à mão
 # (Mayor + 3 agentes, 264 beads) levou Aprovadas a 41; o Athos pediu que isso aconteça sozinho, sem depender
-# dele. Esta formula é o protocolo dessa triagem, despachado a um dog pela order de 2 h
-# (orders/esteira-destravador.toml, cooldown). O gatilho «fila despachável do Pilot < 20» vem em fatia
-# própria e chama `gc order run esteira-destravador`: a formula já o espera (o passo 1 recusa rodada colada em outra).
+# dele. Esta formula é o protocolo dessa triagem, despachado a um dog por duas portas: a order de 2 h
+# (orders/esteira-destravador.toml, cooldown) e o gatilho «fila despachável do Pilot < 20»
+# (orders/esteira-destravador-gatilho.toml + o plist de exemplo, que chamam `gc order run`).
 #
 # POR QUE O PROTOCOLO ESTÁ INLINE: o papel dog roda com as skills em modo `off` (pool-roles.json, só uma
 # lista `keep`): as skills destravar-painel e wa-travadas, onde o Mayor escreveu isto, NÃO existem para ele.
@@ -21,7 +21,7 @@ formula = "mol-esteira-destravador"
 version = 1
 
 description = '''
-Esteira — destravador recorrente. A cada 2 h (e, quando o gatilho por fila estiver ligado, na hora em que a fila despachável do Pilot cai abaixo de 20) um dog tria Travadas, Triagem e Sua vez e leva ao Pilot o máximo de beads possível.
+Esteira — destravador recorrente. A cada 2 h, ou na hora em que a fila despachável do Pilot cai abaixo de 20, um dog tria Travadas, Triagem e Sua vez e leva ao Pilot o máximo de beads possível.
 
 Ordem do Athos (12/12): «não pode depender de mim; toda bead não feita, quando possível, em Aprovadas para o Pilot despachar». Meta: Aprovadas >= 20 em >= 90% das horas. Em 12/12 o Mayor fez isto à mão (264 beads, Aprovadas 5 -> 41); você repete o que ele fez, com teto e com prova.
 
@@ -52,17 +52,17 @@ Abra a rodada:
 
   python3 -I "$GC_CITY_PATH/scripts/esteira-destravador.py" start
 
-Guarde o número de `RODADA=<n>`: todo `lote` e o `end` pedem `--rodada <n>`. Leia ANTES (as quatro colunas) e TETO.
+Guarde o número de `RODADA=<n>`: todo `lote` e o `end` pedem `--rodada <n>`. Leia ANTES (as quatro colunas), FILA (a fila despachável do Pilot) e TETO.
 
 O exit diz o que fazer:
   0  rodada aberta: siga para o próximo passo.
   3  a esteira foi desligada à mão (arquivo .gc/esteira.off).
   4  outra rodada está ativa.
-  8  uma rodada começou há menos de 45 min (duas portas despacharam a rodada juntas, ou um start à mão logo depois).
+  8  uma rodada começou há menos de 45 min (o relógio de 2 h e o gatilho por fila chegaram juntos).
   6  o painel não foi medido (o motivo vem na saída); sem ele não há como contar nem escolher beads.
   2  não deu para gravar o estado da rodada.
 
-Em 2, 3, 4, 6 e 8: encerre a rodada SEM comentar em lugar nenhum, sem abrir bead e sem mandar mail. O script já deixou o motivo em .gc/logs/esteira-destravador.log e a próxima rodada tenta de novo. Um dog que comenta cada rodada que não rodou transforma a esteira em ruído, e ruído se aprende a ignorar.
+Em 2, 3, 4, 6 e 8: encerre a rodada SEM comentar em lugar nenhum, sem abrir bead e sem mandar mail. O script já deixou o motivo em .gc/logs/esteira-destravador.log e o gatilho tenta de novo. Um dog que comenta cada rodada que não rodou transforma a esteira em ruído, e ruído se aprende a ignorar.
 '''
 
 [[steps]]
