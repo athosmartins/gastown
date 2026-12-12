@@ -1,6 +1,8 @@
-# ga-hh035n2 (épico ga-etjnc38, Athos 12/12): o relógio de 2 h do destravador recorrente da esteira. Order de FORMULA, no mesmo molde de upstream-triage: o motor despeja um wisp de mol-esteira-destravador no pool de dogs a cada 2 h; o protocolo mora na formula (packs/town-deltas/formulas/mol-esteira-destravador.toml), não aqui.
+# ga-hh035n2 (épico ga-etjnc38, Athos 12/12): o PISO do relógio de 2 h do destravador recorrente da esteira. Order de FORMULA, no mesmo molde de upstream-triage: o motor despeja um wisp de mol-esteira-destravador no pool de dogs quando o despachante olha esta order e já passaram 2 h do último disparo; o protocolo mora na formula (packs/town-deltas/formulas/mol-esteira-destravador.toml), não aqui.
 #
-# O gatilho «fila despachável do Pilot < 20» é OUTRO job (orders/esteira-destravador-gatilho.toml, e a perna launchd em docs/runbooks/esteira-destravador-gatilho.plist.example): ele chama `gc order run esteira-destravador`, então o nome deste arquivo é o nome que ele dispara.
+# 2 h É UM PISO, NÃO UM PERÍODO (ga-yswd1os, 12/12): o despachante olha cada order `cooldown` uma vez por rodízio (no máximo 4 por tick, mediana ~35 min, e mais com o Dolt lento), então o período real é um múltiplo do rodízio: o disparo das 15:12 de 12/12 foi seguido de uma rodada só às 18:43. O relógio de PAREDE é o launchd `gatilho --relogio`, que lê só o estado local, sem despachante nem histórico de beads (docs/runbooks/esteira-destravador.md, seção «O relógio de 2 h»).
+#
+# O relógio de parede e o gatilho «fila despachável do Pilot < 20» são OUTRO job (orders/esteira-destravador-gatilho.toml, e a perna launchd em docs/runbooks/esteira-destravador-gatilho.plist.example): ele chama `gc order run esteira-destravador`, então o nome deste arquivo é o nome que ele dispara.
 #
 # Rodadas não se sobrepõem: o passo 1 da formula toma uma lease (scripts/esteira-destravador.py start) e recusa uma 2ª rodada a menos de 45 min da anterior, então este relógio e o gatilho chegando juntos geram UMA rodada, e a que chega tarde encerra em silêncio.
 #

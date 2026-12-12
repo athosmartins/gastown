@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """test_esteira_destravador.py (ga-hh035n2): suíte hermética de scripts/esteira-destravador.py e dos arquivos que o cercam. Cidade, HOME, estado e relógio (ESTEIRA_NOW) são de mentira; o painel é um servidor HTTP de verdade (porta efêmera) servindo o /api/data que o daemon serve; gc e bd são executáveis falsos que gravam o argv de cada chamada, então «não disparou» se prova olhando as chamadas.
 `python3 -I scripts/test_esteira_destravador.py` (3.11+ para os testes de TOML). ED_UNDER_TEST=<cópia do script ao lado dos irmãos> roda a suíte contra um mutante."""
-import importlib.util, json, os, plistlib, re, shutil, subprocess, sys, tempfile, threading, time, unittest  # noqa: E401
+import fcntl, importlib.util, json, os, plistlib, re, shutil, subprocess, sys, tempfile, threading, time, unittest  # noqa: E401
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -245,10 +245,12 @@ class TestGatilho(Base):
                 self.assertEqual((self.w.run("gatilho")[0], self.gc()), (2, []))
 
     def test_aviso_de_disparo_sem_start(self):
-        self.w.fila(30), self.w.estado(last_fire=self.w.now - 1801)
-        self.w.run("gatilho")
-        with open(os.path.join(self.w.city, ".gc", "logs", "esteira-destravador.log")) as f:
-            self.assertIn("disparo de 30 min atrás sem start", f.read())
+        for idade, avisa in ((1801, True), (1800, False)):  # dentro da janela em que o dog ainda pode pegar o wisp, nada a avisar
+            self.novo()
+            self.w.fila(30), self.w.estado(last_fire=self.w.now - idade)
+            self.w.run("gatilho")
+            with open(os.path.join(self.w.city, ".gc", "logs", "esteira-destravador.log")) as f:
+                self.assertEqual("disparo de 30 min atrás sem start" in f.read(), avisa, idade)
 
 
 class TestRodada(Base):
@@ -293,10 +295,12 @@ class TestRodada(Base):
         self.assertEqual(sorted((p.communicate(), p.returncode)[1] for p in ps), [0, 4, 4, 4])
 
     def test_quem_abriu_a_rodada(self):
-        for rotulo, estado, args, esperado in (("disparo há 900 s", dict(last_fire=-900), (), "fila"), ("disparo há 901 s", dict(last_fire=-901), (), "tempo"), ("manual", {}, ("--manual",), "manual")):
+        for rotulo, estado, args, esperado in (("disparo há 1800 s", dict(last_fire=-1800), (), "fila"), ("disparo há 1801 s", dict(last_fire=-1801), (), "tempo"), ("manual", {}, ("--manual",), "manual"),
+                                               ("do relógio, há 1800 s", dict(last_fire=-1800, por="relogio"), (), "relogio"), ("do relógio, há 1801 s", dict(last_fire=-1801, por="relogio"), (), "tempo"), ("rótulo torto", dict(last_fire=-60, por=7), (), "fila"),
+                                               ("disparo que um start já atendeu", dict(last_fire=-600, last_start=-300, por="relogio"), ("--forcar",), "tempo")):
             with self.subTest(rotulo):
                 self.novo()
-                self.w.estado(**{k: self.w.now + v for k, v in estado.items()})
+                self.w.estado(**{k: self.w.now + v if k != "por" else v for k, v in estado.items()})
                 self.assertIn("gatilho=" + esperado, self.w.run("start", *args)[1])
 
     def test_lote_exige_a_rodada_certa(self):
@@ -386,6 +390,115 @@ class TestRodada(Base):
         self.assertEqual((os.path.isdir(self.w.lease), self.w.chamadas("bd")), (True, []))
 
 
+class TestRelogio(Base):
+    """O relógio de parede (ga-yswd1os): `gatilho --relogio`, que o launchd roda, não passa pelo despachante de orders nem pelo histórico de beads."""
+
+    def gc(self):
+        return self.w.chamadas("gc")
+
+    def log(self):
+        with open(os.path.join(self.w.city, ".gc", "logs", "esteira-destravador.log")) as f:
+            return f.read()
+
+    def test_decidir(self):
+        n, d = self.w.now, self.w.mod().decidir
+        E = lambda **kw: dict(dict(last_start=0, last_fire=0, last_try=0), **kw)  # noqa: E731
+        for rotulo, fila, lease, est, relogio, esperado in (
+                ("2 h exatas, fila cheia", 100, "livre", E(last_start=n - 7200), True, "disparar"), ("1 s antes", 100, "livre", E(last_start=n - 7199), True, "esperar"), ("fila desconhecida", None, "livre", E(last_start=n - 7200), True, "disparar"),
+                ("fila vazia", 0, "livre", E(last_start=n - 7200), True, "disparar"), ("o disparo conta como rodada", 100, "livre", E(last_start=n - 9000, last_fire=n - 7199), True, "esperar"), ("o start conta", 100, "livre", E(last_start=n - 7199, last_fire=n - 9000), True, "esperar"),
+                ("primeira vez, estado zerado", 100, "livre", E(), True, "disparar"), ("sem a opção só a fila decide", 100, "livre", E(last_start=n - 9000), False, "esperar"), ("rodada ativa", 100, "ativa", E(), True, "esperar"),
+                ("lease ilegível", 100, "ilegivel", E(), True, "esperar"), ("lease morta", 100, "velha", E(), True, "disparar"), ("tentativa há 899 s", 100, "livre", E(last_start=n - 9000, last_try=n - 899), True, "esperar"),
+                ("tentativa há 900 s", 100, "livre", E(last_start=n - 9000, last_try=n - 900), True, "disparar"), ("fila baixa, relógio ainda não", 3, "livre", E(last_start=n - 4000), True, "disparar")):
+            with self.subTest(rotulo):
+                self.assertEqual(d(n, fila, est, lease, relogio)[0], esperado)
+        for rotulo, fila, est, esperado in (("relógio vence", 100, E(last_start=n - 7200), "relógio: 120 min sem rodada (>= 120)"), ("tentativa recente", 100, E(last_start=n - 9000, last_try=n - 899), "relógio vencido, tentativa recente"),
+                                            ("relógio e fila baixa: o relógio rotula", 3, E(last_start=n - 9000), "relógio: 150 min sem rodada (>= 120)"), ("só a fila", 3, E(last_start=n - 4000), "fila 3 < 20")):
+            self.assertEqual(d(n, fila, est, "livre", True)[1], esperado, rotulo)
+
+    def test_dispara_grava_o_rotulo_e_a_opcao_torta_e_uso(self):
+        self.w.estado(last_start=self.w.now - 7200), self.w.fila(200)
+        self.assertEqual((self.w.run("gatilho", "--relogio")[0], self.gc()), (0, [["gc", "--city", self.w.city, "order", "run", "esteira-destravador"]]))
+        e = self.w.le_estado()
+        self.assertEqual((e["last_fire"], e["last_try"], e["por"]), (self.w.now, self.w.now, "relogio"))
+        self.assertIn("-> disparar (relógio: 120 min sem rodada (>= 120))", self.log())
+        self.assertEqual([self.w.run("gatilho", a)[0] for a in ("--nao-existe", "x")] + [len(self.gc())], [64, 64, 1])
+
+    def test_fila_baixa_com_a_opcao_ligada_rotula_fila_nao_relogio(self):
+        self.w.estado(last_start=self.w.now - 4000), self.w.fila(14)  # o relógio ainda não venceu: quem dispara é a fila
+        self.assertEqual(self.w.run("gatilho", "--relogio")[0], 0)
+        self.assertEqual((self.w.le_estado()["por"], "gatilho=fila" in self.w.run("start")[1]), ("fila", True))
+
+    def test_duas_rodadas_seguidas_a_cada_2_h_com_a_fila_cheia(self):
+        w, inicios = self.w, []
+        w.fila(200)  # fila boa o tempo todo: só o relógio dispara
+        for volta in range(2):
+            self.assertEqual((len(self.gc()), w.run("gatilho", "--relogio")[0], len(self.gc())), (volta, 0, volta + 1))
+            w.avanca(300), w.fila(200)  # o dog leva 5 min para pegar o wisp
+            rc, out, _ = w.run("start")
+            self.assertEqual((rc, "gatilho=relogio" in out), (0, True))
+            inicios.append(w.now)
+            w.avanca(1500), w.fila(200)  # a rodada dura 25 min
+            self.assertEqual(w.run("end", "--rodada", str(inicios[-1]))[0], 0)
+            self.assertIn("gatilho: relogio", w.chamadas("bd")[-1][5])  # é isto que o Mayor lê na ga-etjnc38 para saber que a porta foi a do relógio
+            w.avanca(7199 - 1500), w.fila(200)
+            w.run("gatilho", "--relogio")
+            self.assertEqual(len(self.gc()), volta + 1, "1 s antes dos 2 h do início da rodada: nada")
+            w.avanca(1), w.fila(200)
+        self.assertEqual(inicios[1] - inicios[0], 7500)  # 2 h de relógio + 5 min do dog pegar o wisp, sem rodízio nenhum no meio
+
+    def test_data_no_futuro_nao_trava_a_esteira(self):
+        self.w.fila(3), self.w.estado(last_start=self.w.now + 301)
+        self.assertEqual((self.w.run("gatilho", "--relogio")[0], self.gc()), (2, []))  # inerte, e o log diz por quê
+        self.assertIn("ALARME state.json ilegível: formato inesperado ou data no futuro", self.log())
+        rc, _, _ = self.w.run("start")  # o start segue sem a memória e a rodada que abre reescreve o arquivo
+        self.assertEqual((rc, self.w.le_estado()["last_start"]), (0, self.w.now))
+        self.novo(), self.w.fila(3), self.w.estado(last_start=self.w.now + 300)
+        self.assertEqual((self.w.run("gatilho")[0], self.gc()), (0, []))  # até 300 s de relógio andando para trás se tolera
+
+    def test_start_grava_no_log_as_saidas_em_silencio(self):
+        self.w.abrir()
+        self.assertEqual((self.w.run("start")[0], self.w.run("start", "--forcar")[0]), (8, 4))
+        for linha in ("start: rodada recente (a anterior começou há 0 min, mínimo 45)", "start: outra rodada ativa (ativa)"):
+            self.assertIn(linha, self.log())
+
+    def test_botao_torto_vale_o_padrao_e_avisa(self):
+        self.w.estado(last_start=self.w.now - 3600), self.w.fila(200)
+        rc, _, err = self.w.run("gatilho", "--relogio", ESTEIRA_RELOGIO_S="²")  # «²».isdigit() é True e int() estoura no import: o gatilho caía com traceback
+        self.assertEqual((rc, self.gc(), "ESTEIRA_RELOGIO_S='²' ignorado" in err), (0, [], True))
+        self.assertEqual((self.w.run("gatilho", "--relogio", ESTEIRA_RELOGIO_S=3600)[0], len(self.gc())), (0, 1))
+
+    def test_so_um_ladrao_por_vez_e_quem_espera_rele_a_idade(self):
+        self.w.lease_velha(1, 5401)  # a lease morta que dois starts querem roubar
+        with open(self.w.lease + ".ladrao", "w") as ladrao:
+            fcntl.flock(ladrao, fcntl.LOCK_EX)  # o ladrão A, no meio do roubo
+            b = subprocess.Popen([sys.executable, "-I", SUT, "start"], env=self.w.env(), stdout=subprocess.PIPE, text=True)
+            time.sleep(1.5)
+            self.assertIsNone(b.poll(), "o ladrão B espera o A, não rouba junto")
+            shutil.rmtree(self.w.lease)
+            self.w.lease_velha(2, 0)  # o A terminou: a lease NOVA dele
+        out = b.communicate(timeout=30)[0]
+        self.assertEqual((b.returncode, out.startswith("OUTRA RODADA ATIVA")), (4, True))
+        with open(os.path.join(self.w.lease, "info.json")) as f:
+            self.assertEqual(json.load(f)["inicio"], 2)  # a lease do A segue de pé, intacta
+
+    def test_tomar_que_nao_consegue_ler_a_idade_nao_toma_e_diz_por_que(self):
+        self.w.lease_velha(1, 5401)
+        os.makedirs(self.w.lease + ".ladrao")  # um diretório onde devia haver o arquivo do flock: o open falha
+        self.assertEqual(self.w.run("start")[0], 4)  # «não sei» não é «morta»: a lease não é tomada
+        self.assertIn("tomar rodada.lock: ", self.log())
+
+    def test_status_diz_quando_o_relogio_vence(self):
+        w = self.w
+        venc = lambda: json.loads(w.run("status")[1])["relogio_vence_em_min"]  # noqa: E731
+        self.assertEqual(venc(), 0)  # nunca houve rodada: vence já
+        w.estado(last_start=w.now - 3600)
+        self.assertEqual(venc(), 60)
+        w.estado(last_start=w.now - 9000)
+        self.assertEqual(venc(), 0)
+        w.escreve(os.path.join(w.estado_dir, "state.json"), "{not json")
+        self.assertIsNone(venc())  # estado ilegível: «não sei», nunca 0
+
+
 class TestLeiturasQueFalham(Base):
     def test_arquivos_ilegiveis_nao_viram_vazio(self):
         m = self.w.mod()
@@ -441,7 +554,7 @@ class TestPacote(unittest.TestCase):
     def test_orders(self):
         o, g = self.toml("orders/esteira-destravador.toml")["order"], self.toml("orders/esteira-destravador-gatilho.toml")["order"]
         self.assertEqual((o["formula"], o["pool"], o["trigger"], o["interval"], "exec" in o), ("mol-esteira-destravador", "dog", "cooldown", "2h", False))
-        self.assertEqual((g["trigger"], g["interval"], g["exec"].endswith("esteira-destravador.py gatilho")), ("cooldown", "5m", True))
+        self.assertEqual((g["trigger"], g["interval"], g["exec"].endswith("esteira-destravador.py gatilho")), ("cooldown", "5m", True))  # termina em «gatilho»: sem --relogio, que é do launchd
         self.assertGreaterEqual(int(g["timeout"].rstrip("s")), self.modulo().CALL_TIMEOUT + 30, "o timeout da order tem de caber o pior caso do script (um `gc order run` que estoura o prazo)")
 
     @unittest.skipIf(tomllib is None, "tomllib é 3.11+")
@@ -482,7 +595,7 @@ class TestPacote(unittest.TestCase):
             cru = f.read()
         p = plistlib.loads(cru)
         a = p["ProgramArguments"]
-        self.assertEqual((p["EnvironmentVariables"]["BEADS_DOLT_AUTO_START"], a[-1], a[-2].endswith("/scripts/esteira-destravador.py"), "-I" in a), ("0", "gatilho", True, True))
+        self.assertEqual((p["EnvironmentVariables"]["BEADS_DOLT_AUTO_START"], a[-2:], a[-3].endswith("/scripts/esteira-destravador.py"), "-I" in a), ("0", ["gatilho", "--relogio"], True, True))  # o relógio de parede é DESTE job; a order exec do despachante roda sem a opção
         self.assertTrue(p["StartInterval"] >= 120 and p["StartInterval"] % 60 != 0, "fora do degrau de 300 s/600 s: não chega junto com os outros jobs ao Dolt")
         for comentario in re.findall(rb"<!--(.*?)-->", cru, re.S):
             self.assertNotIn(b"--", comentario, "«--» dentro de comentário XML não carrega no launchd")

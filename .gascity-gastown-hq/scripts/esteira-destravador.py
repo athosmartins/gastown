@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """esteira-destravador.py — ga-hh035n2 (épico ga-etjnc38): o motor mecânico do destravador recorrente da esteira. O que o Mayor fez à mão em 12/12 (264 Travadas, 5 Aprovadas) roda sozinho: um dog, com o protocolo da formula mol-esteira-destravador, tria Travadas, Triagem e Sua vez e leva o que puder a Aprovadas. Este arquivo NÃO decide nada de bead (é o dog): cuida do que tem de ser mecânico — QUANDO uma rodada começa, que duas não se sobreponham, QUANTAS beads ela recebe e o antes/depois por coluna. Runbook: docs/runbooks/esteira-destravador.md.
-  gatilho              fila despachável do Pilot < 20, sem rodada ativa nem recente -> `gc order run esteira-destravador` (o relógio de 2 h é a order de formula). Roda numa order exec de 5 min (piso) e, se o Mayor instalar, num launchd.
-  start [--forcar] [--manual]   passo 1 da formula (a order de 2 h a despacha a um dog): lease + ANTES por coluna; imprime RODADA=<n>, que lote e end exigem (--rodada <n>).
+  gatilho [--relogio]  fila despachável do Pilot < 20, sem rodada ativa nem recente -> `gc order run esteira-destravador`. Roda numa order exec de 5 min (piso, sem --relogio) e, se o Mayor instalar, num launchd. Com --relogio (o launchd) dispara TAMBÉM quando faz >= 2 h (ESTEIRA_RELOGIO_S) desde o início ou o disparo da última rodada, com a fila que estiver: é o relógio de parede, que não passa pelo despachante de orders (uma olhada por rodízio, ~35 min e mais com o Dolt lento: a order de formula de 2 h é um piso, não um período) nem pelo histórico de beads.
+  start [--forcar] [--manual]   passo 1 da formula (a order de 2 h ou o gatilho a despacha a um dog): lease + ANTES por coluna; imprime RODADA=<n>, que lote e end exigem (--rodada <n>).
   lote COL [N]         COL = travadas | suavez | triagem: ids do painel, no máximo o que falta do teto da rodada, sem repetir o que saiu nas últimas 12 h (a bead que o dog MANTÉM não volta toda rodada).
   end [--acoes TXT]    DEPOIS por coluna, comentário na ga-etjnc38, solta a lease.      status   estado, lease, fila e as 4 colunas agora.
 CONTAGEM vem do PRÓPRIO painel (GET :8202/api/data): panel_state_divergence.py explica por que reimplementar a regra das colunas já errou 240x. TRÊS ESTADOS: fila e colunas são um número ou «não sei» (arquivo velho, ausente, fora do contrato; painel mudo, parado ou servindo dado restaurado); «não sei» nunca vira 0 — o gatilho não dispara, o lote não sai, a célula do relatório diz «?».
 EXIT  0 ok · 1 o disparo falhou · 2 estado ilegível ou não gravável (inerte) · 3 desligada (touch .gc/esteira.off) · 4 outra rodada ativa · 5 sem rodada aberta / rodada trocada · 6 painel não medido · 7 relatório não postado (texto salvo) · 8 rodada recente · 64 uso · 70 exceção não prevista"""
 import calendar
+import fcntl
 import json
 import os
 import re
@@ -35,14 +36,19 @@ CALL_TIMEOUT, HTTP_TIMEOUT, GATILHO_LOCK_S = 120, 30, 600
 
 
 def knob(nome, padrao):
-    # vazio → o padrão; ilegível (não é inteiro >= 0) → o padrão: um botão torto não pode parar a esteira nem inventar um valor
+    # vazio → o padrão; ilegível (não é inteiro ASCII >= 0: «²».isdigit() é True e int() estoura) → o padrão e UMA linha no stderr (o launchd ou a order a guarda): um botão torto não pode parar a esteira nem inventar um valor
     v = os.environ.get(nome, "")
-    return int(v) if v.isdigit() else padrao
+    ok = v.isascii() and v.isdigit()
+    if v and not ok:
+        sys.stderr.write("esteira: %s=%r ignorado (não é um inteiro >= 0), vale o padrão %s\n" % (nome, v, padrao))
+    return int(v) if ok else padrao
 
 
 FILA_MIN = knob("ESTEIRA_FILA_MIN", 20)  # meta do Athos: fila despachável >= 20
 GAP_FILA_S = knob("ESTEIRA_GAP_FILA_S", 3600)  # entre dois disparos por fila: o arquivo do Pilot só mostra o efeito de uma rodada ~20 min depois
-RETRY_S = knob("ESTEIRA_RETRY_S", 900)  # depois de um disparo que FALHOU (e a janela em que um start conta como «por fila»)
+RETRY_S = knob("ESTEIRA_RETRY_S", 900)  # depois de um disparo que FALHOU, nova tentativa só depois disto
+RELOGIO_S = knob("ESTEIRA_RELOGIO_S", 7200)  # o relógio de parede (gatilho --relogio): no máximo isto entre o início de uma rodada e o disparo da seguinte, com a fila que estiver
+PICKUP_S = 1800  # um disparo que nenhum dog abriu em tanto tempo vai para o log, e é a janela em que um start conta como «aberto pelo gatilho»
 START_GAP_S = knob("ESTEIRA_START_GAP_S", 2700)  # `start` recusa uma 2ª rodada tão perto da anterior (a order de 2 h e o gatilho no mesmo instante)
 LEASE_S = knob("ESTEIRA_LEASE_S", 5400)  # lease sem sinal de vida (start/lote) por tanto tempo = rodada morta
 LOTE_MAX = knob("ESTEIRA_LOTE_MAX", 30)  # teto de beads por rodada
@@ -94,11 +100,11 @@ def inteiro(v):
 
 def ler_estado():
     """-> (estado com todos os CAMPOS, None) | (None, motivo)."""
-    # vazio → tudo 0 (primeira vez: nunca houve rodada nem disparo); falhou/ilegível/campo torto → (None, motivo): o gatilho fica inerte neste ciclo e o start diz o motivo no log e segue sem a memória do último início
+    # vazio → tudo 0 (primeira vez: nunca houve rodada nem disparo); falhou/ilegível/campo torto/data no futuro → (None, motivo): o gatilho fica inerte neste ciclo e o start diz o motivo no log e segue sem a memória do último início (e a rodada que ele abre reescreve o arquivo)
     d, erro = ler_json(STATE_FILE)
     d = {} if d is None and not erro else d
-    if erro or not isinstance(d, dict) or not all(inteiro(d.get(k, 0)) for k in CAMPOS):
-        return None, erro or "state.json ilegível: formato inesperado"
+    if erro or not isinstance(d, dict) or not all(inteiro(d.get(k, 0)) and d.get(k, 0) <= agora() + 300 for k in CAMPOS):  # +300 s: o relógio anda um pouco para trás; uma data mais adiante é valor torto, e travaria todo start em «rodada recente» (e o relógio, mudo) até ela chegar
+        return None, erro or "state.json ilegível: formato inesperado ou data no futuro"
     return dict({k: 0 for k in CAMPOS}, **d), None
 
 
@@ -120,7 +126,7 @@ def rodar(argv, prazo):
 
 
 def tomar(caminho, max_idade, t):
-    """mkdir atômico como trava -> (True, None) | (False, motivo). Trava mais velha que max_idade é de quem morreu: sai por rename (só um ladrão ganha)."""
+    """mkdir atômico como trava -> (True, None) | (False, motivo). Trava mais velha que max_idade é de quem morreu: um ladrão por vez (flock) relê a idade, tira a velha por rename e toma."""
     try:
         os.makedirs(os.path.dirname(caminho), exist_ok=True)
         os.mkdir(caminho)
@@ -128,13 +134,16 @@ def tomar(caminho, max_idade, t):
     except FileExistsError:  # já tem dono: toma só se o dono morreu; não deu para ler a idade, ou outro ladrão chegou primeiro: «não sei», não toma
         velha = "%s.velha.%d" % (caminho, os.getpid())
         try:
-            if t - int(os.stat(caminho).st_mtime) <= max_idade:
-                return False, "ativa"
-            os.rename(caminho, velha)
-            shutil.rmtree(velha, ignore_errors=True)
-            os.mkdir(caminho)
-            return True, None
-        except OSError:
+            with open(caminho + ".ladrao", "w") as ladrao:
+                fcntl.flock(ladrao, fcntl.LOCK_EX)  # quem espera aqui relê a idade já com a trava NOVA de quem roubou antes, e recua: sem isto dois starts sobre a mesma lease morta tomavam os dois (gate ga-hh035n2)
+                if t - int(os.stat(caminho).st_mtime) <= max_idade:
+                    return False, "ativa"
+                os.rename(caminho, velha)
+                shutil.rmtree(velha, ignore_errors=True)
+                os.mkdir(caminho)
+                return True, None
+        except OSError as e:
+            log("tomar %s: %s (lido como «ativa»: não toma)" % (os.path.basename(caminho), e))
             return False, "ativa"
     except OSError as e:
         return False, "ilegivel: %s" % e
@@ -230,15 +239,20 @@ def mapa_stores():
     return mapa
 
 
-def decidir(t, fila, est, lease):
+def decidir(t, fila, est, lease, relogio=False):
     """-> ('disparar' | 'esperar', motivo). Pura: o teste a chama direto."""
     if lease in ("ativa", "ilegivel"):
         return "esperar", "rodada ativa" if lease == "ativa" else "lease ilegível"
+    sem_rodada = t - max(est["last_start"], est["last_fire"])
+    if relogio and sem_rodada >= RELOGIO_S:  # o relógio vale com a fila que estiver, até a desconhecida: é ele que cobre a falta dos outros sinais
+        if t - est["last_try"] < RETRY_S:
+            return "esperar", "relógio vencido, tentativa recente"
+        return "disparar", "relógio: %d min sem rodada (>= %d)" % (sem_rodada // 60, RELOGIO_S // 60)
     if fila is None:
         return "esperar", "fila desconhecida"
     if fila >= FILA_MIN:
         return "esperar", "fila ok (%d >= %d)" % (fila, FILA_MIN)
-    if t - max(est["last_start"], est["last_fire"]) < GAP_FILA_S:
+    if sem_rodada < GAP_FILA_S:
         return "esperar", "rodada recente"
     if t - est["last_try"] < RETRY_S:
         return "esperar", "tentativa recente"
@@ -246,6 +260,9 @@ def decidir(t, fila, est, lease):
 
 
 def cmd_gatilho(args):
+    pos, op = opcoes(args, flags=("--relogio",))
+    if pos:
+        raise Uso(pos[0])
     t = agora()
     if os.path.exists(OFF):
         log("desligada (%s existe)" % OFF)
@@ -260,12 +277,12 @@ def cmd_gatilho(args):
             return 2
         fila, motivo = ler_fila(t)
         lease, _ = estado_lease(t)
-        acao, porque = decidir(t, fila, est, lease)
-        sem_start = " ATENÇÃO: disparo de %d min atrás sem start" % ((t - est["last_fire"]) // 60) if est["last_fire"] > est["last_start"] and t - est["last_fire"] > 1800 else ""  # disparou e ninguém abriu rodada: o modo de falha que o `gc order run` sozinho não mostra
+        acao, porque = decidir(t, fila, est, lease, "--relogio" in op)
+        sem_start = " ATENÇÃO: disparo de %d min atrás sem start" % ((t - est["last_fire"]) // 60) if est["last_fire"] > est["last_start"] and t - est["last_fire"] > PICKUP_S else ""  # disparou e ninguém abriu rodada: o modo de falha que o `gc order run` sozinho não mostra
         log("fila=%s lease=%s -> %s (%s)%s" % (fila if fila is not None else "? [%s]" % motivo, lease, acao, porque, sem_start))
         if acao != "disparar":
             return 0
-        est["last_try"] = t
+        est["last_try"], est["por"] = t, "relogio" if porque.startswith("relógio") else "fila"  # `por` só rotula a rodada que este disparo abrir (o relatório diz gatilho: relogio); não decide nada
         gravar_json(STATE_FILE, est)  # antes de disparar: um crash no meio não vira tempestade de disparos
         rc, saida = rodar([GC, "--city", CITY, "order", "run", ORDER], CALL_TIMEOUT)
         if rc == 0:
@@ -311,6 +328,7 @@ def cmd_start(args):
         log("ALARME %s — start segue sem a memória do último início" % erro)
         est = {k: 0 for k in CAMPOS}
     if "--forcar" not in op and t - est["last_start"] < START_GAP_S:
+        log("start: rodada recente (a anterior começou há %d min, mínimo %d) — a rodada encerra em silêncio" % ((t - est["last_start"]) // 60, START_GAP_S // 60))
         print("RODADA RECENTE: a anterior começou há %d min (mínimo %d). Encerre em silêncio." % ((t - est["last_start"]) // 60, START_GAP_S // 60))
         return 8
     painel, erro = ler_painel(t)
@@ -321,11 +339,13 @@ def cmd_start(args):
     est_lease, info_velha = estado_lease(t)  # só para saber de quem era a lease morta; quem decide a posse é o mkdir de tomar()
     ok, motivo = tomar(LEASE, LEASE_S, t)
     if not ok:
+        log("start: outra rodada ativa (%s) — a rodada encerra em silêncio" % motivo)
         print("OUTRA RODADA ATIVA (%s). Encerre em silêncio." % motivo)
         return 4
     anterior, fila = (info_velha.get("inicio") if est_lease == "velha" else None), ler_fila(t)[0]
-    por_fila = 0 <= t - est["last_fire"] <= RETRY_S and est["last_fire"] > est["last_start"]
-    gat, c = "manual" if "--manual" in op else ("fila" if por_fila else "tempo"), contagem(painel)
+    por_disparo = 0 <= t - est["last_fire"] <= PICKUP_S and est["last_fire"] > est["last_start"]
+    # vazio → «fila» (estado de antes do relógio: todo disparo era por fila); valor torto → «fila» também: só muda o rótulo do relatório, nunca a decisão
+    gat, c = "manual" if "--manual" in op else (("relogio" if est.get("por") == "relogio" else "fila") if por_disparo else "tempo"), contagem(painel)
     try:
         gravar_json(INFO, {"inicio": t, "gatilho": gat, "antes": c, "painel_antes": painel["hora"], "parcial_antes": painel["parcial"], "fila": fila, "usados": 0, "anterior_sem_fim": anterior})
         est["last_start"] = t
@@ -443,13 +463,15 @@ def cmd_status(args):
     lease, info = estado_lease(t)
     fila, motivo = ler_fila(t)
     p, perro = ler_painel(t)
-    print(json.dumps({"desligada": os.path.exists(OFF), "estado": est if est is not None else erro, "lease": lease, "rodada": info.get("inicio"), "fila": fila, "fila_motivo": motivo,
+    # vazio/ilegível → None («não sei», nunca 0): sem o estado não há como dizer quando o relógio vence
+    venc = max(0, (RELOGIO_S - (t - max(est["last_start"], est["last_fire"]))) // 60) if est is not None else None
+    print(json.dumps({"desligada": os.path.exists(OFF), "estado": est if est is not None else erro, "relogio_vence_em_min": venc, "lease": lease, "rodada": info.get("inicio"), "fila": fila, "fila_motivo": motivo,
                       "painel": dict(contagem(p), hora=p["hora"], parcial=p["parcial"]) if p else perro, "log": LOG}, sort_keys=True, indent=1))
     return 0
 
 
 CMDS = {"gatilho": cmd_gatilho, "start": cmd_start, "lote": cmd_lote, "end": cmd_end, "status": cmd_status}
-USAGE = "uso: esteira-destravador.py gatilho | start [--forcar] [--manual] | lote travadas|suavez|triagem [N] --rodada R | end --rodada R [--acoes TXT] | status"
+USAGE = "uso: esteira-destravador.py gatilho [--relogio] | start [--forcar] [--manual] | lote travadas|suavez|triagem [N] --rodada R | end --rodada R [--acoes TXT] | status"
 
 
 def main(argv):
