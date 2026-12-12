@@ -12,7 +12,7 @@
 #   Mutante sem efeito observável seria "equivalente": o único candidato (down_probe 0 tirado da guarda) é equivalente por construção (min(0, x) = 0 = prazo de sempre) e por isso NÃO está aqui.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
-P="$HERE/gc-session-ssh"; ST="$HERE/gc-session-ssh.down-probe.selftest.sh"
+P="$HERE/gc-session-ssh"; ST="${MUT_SELFTEST:-$HERE/gc-session-ssh.down-probe.selftest.sh}"   # MUT_SELFTEST: a bateria a rodar (o teste deste script troca por um falso)
 JOBS="${MUT_JOBS:-4}"
 T="$(mktemp -d "${TMPDIR:-/tmp}/gcssh-mut.XXXXXX")" || exit 1
 trap 'chmod -R u+rwX "$T" 2>/dev/null; rm -rf "$T"' EXIT
@@ -21,7 +21,7 @@ mkdir -p "$T/res"
 
 echo "controle: a bateria no provider de verdade..."
 bash "$ST" > "$T/base.log" 2>&1 || { echo "FAIL: a bateria já reprova no provider de verdade — sem controle negativo possível"; tail -n 15 "$T/base.log"; exit 1; }
-echo "ok   a bateria passa no provider de verdade ($(tail -n 1 "$T/base.log"))"
+echo "ok   a bateria passa no provider de verdade ($(tail -n 1 "$T/base.log"))"   # third-state-waiver: só o texto da linha ok; o veredito (rc da bateria) saiu na linha acima, e um tail que falha só deixa o texto vazio
 
 names=(); seds=()
 mut() { names+=("$1"); seds+=("$2"); }   # mut NOME SED-EXPR (o sed roda no provider inteiro; use endereços /^def a/,/^def b/ para restringir a uma função)
@@ -62,9 +62,10 @@ wait
 
 fails=0; n=0
 for i in "${!names[@]}"; do
-  r="$(cat "$T/res/$i" 2>/dev/null || echo NO-RESULT)"; n=$((n + 1))
+  r="$(cat "$T/res/$i" 2>/dev/null || echo NO-RESULT)"; n=$((n + 1))   # third-state-waiver: resultado ausente vira NO-RESULT, contado como FALHA (nunca como mutante morto) e sai com rc 1
   [ "$r" = FILTRADO ] && { n=$((n - 1)); continue; }
   if [ "$r" = killed ]; then echo "ok   mutante morto: ${names[$i]}"; else echo "FAIL mutante $r: ${names[$i]}"; fails=$((fails + 1)); fi
 done
 echo "gc-session-ssh.down-probe.mutants: $((n - fails))/$n mortos"
+[ "$n" -gt 0 ] || { echo "FAIL: nenhum mutante rodou (MUT_FILTER=${MUT_FILTER:-} não casa nada?) — 0/0 não é verde"; exit 1; }
 [ "$fails" = 0 ]
