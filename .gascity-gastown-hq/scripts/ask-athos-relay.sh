@@ -22,8 +22,8 @@ L="${ASK_ATHOS_RELAY_LOG:-${HOME:-/tmp}/.gastown/logs/ask-athos-relay.log}"
 { mkdir -p "${L%/*}" && printf '%s\tBLOCKED\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$who" >> "$L"; } 2>/dev/null
 cat >&2 <<EOF
 ask-athos-relay: BLOCKED — AskUserQuestion não vale em sessão de pool ($who): o menu só existe neste pane, o Athos só abre o Mayor e as crews, e a pergunta ficaria invisível (ga-ij162cl). NÃO repita a chamada. Faça agora:
-1. Grave a pergunta INTEIRA como comentário da bead que você executa (contexto em bullets curtos, opções numeradas com o tradeoff de cada uma, a SUA recomendação como 1ª, links): bd comment <bead> "<pergunta>".
-2. Marque a bead com os DOIS rótulos (o 2º é o «turno do Mayor» que os vigias respeitam; sem ele a bead parece travada): bd label add <bead> aguarda:athos && bd label add <bead> next-action:mayor
+1. Registre a pergunta com UM comando, que valida e grava a metadata athos.*, o comentário «Pergunta:» e os dois rótulos, e avisa o Mayor (ga-ow5rrme): python3 -I "\$GC_CITY_PATH/scripts/athos-questions.py" ask <bead> --contexto "<1 linha: o problema e por que importa, em termos de produto>" --pergunta "<a decisão, termina em ?>" --opcao "<rótulo> | Ganha …; perde …" (2 a 4 vezes, a SUA recomendação como 1ª). Pergunta técnica não vai ao Athos: decida você.
+2. Se o comando não rodar, à mão: grave a pergunta INTEIRA como comentário da bead que você executa (contexto em bullets curtos, opções numeradas com o tradeoff de cada uma, a SUA recomendação como 1ª, links): bd comment <bead> "<pergunta>"; e marque a bead com os DOIS rótulos (o 2º é o «turno do Mayor» que os vigias respeitam; sem ele a bead parece travada): bd label add <bead> aguarda:athos && bd label add <bead> next-action:mayor
 3. Pare e termine o turno, sem trabalhar em cima de palpite: o Mayor refaz a MESMA pergunta ao Athos no app, grava a resposta na bead, tira o rótulo e te acorda por nudge; aí releia bd show <bead> e siga.
 Sem bead atribuída: gc session nudge mayor "<pergunta em opções 1/2/3, a recomendada primeiro>".
 EOF

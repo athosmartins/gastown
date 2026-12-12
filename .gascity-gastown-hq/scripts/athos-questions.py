@@ -18,6 +18,7 @@ import time
 CITY_DEFAULT = "/Users/athos/gt/.gascity-gastown-hq"
 LABELS = ("aguarda:athos", "next-action:mayor")  # the pool convention (ga-ij162cl): the relay sees the 1st, the reclaim guards respect the 2nd
 WAIT = LABELS + ("story:needs-approval", "blocked-reason:decision")  # + any next-action:athos*: a bead with one of these waits for a decision
+GONE = LABELS + ("blocked-reason:decision",)  # what an answer lifts (+ next-action:athos*); story:needs-approval and exec:manual are other states: list keeps showing them
 CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f  ‎‏؜‪-‮⁦-⁩]")  # the node shim's own set: what it refuses to type into another session
 GAIN, LOSS = re.compile(r"\bganha\b", re.I), re.compile(r"\bperde\b", re.I)
 
@@ -265,9 +266,89 @@ def cmd_list(io, cfg, a):
     return 1 if unread else 0
 
 
+POOL = re.compile(r"(dog|wa-worker|ps-worker|kimi-worker|gate-reviewer|refino-gate-reviewer|claude-headless)(-.*)?")  # the pool roles of ask-athos-relay.sh: they never talk to the Athos
+
+
+def is_pool(env):
+    # vazio (nenhuma GC_*: terminal, cron, o próprio Athos) → não é pool; falhou/ilegível (nome que não é papel de pool: Mayor, crew) → idem, a lista é fechada como a do hook; o 1º de TEMPLATE/AGENT/ALIAS manda (identidade incoerente não é pool)
+    who = (env.get("GC_TEMPLATE") or env.get("GC_AGENT") or env.get("GC_ALIAS") or "").rsplit("/", 1)[-1]
+    return POOL.fullmatch(who[len("gastown."):] if who.startswith("gastown.") else who) is not None
+
+
+def pick(arg, ops):
+    arg = re.sub(r"\s*\(recomendada\)\s*$", "", arg.strip(), flags=re.I)
+    if arg.isdigit():
+        return int(arg) - 1 if 1 <= int(arg) <= len(ops) else None
+    return next((i for i, o in enumerate(ops) if o["opcao"].lower() == arg.lower()), None)
+
+
+def find_bead(io, cfg, bead, store):
+    """(store path, bead, names that could not be read): the first store that has it"""
+    sts, rigs_ok = ([("--store", store)], True) if store else stores(io, cfg)
+    unread = [] if rigs_ok else ["rigs"]
+    for name, path in sts:
+        st, b = read_bead(io, cfg, bead, path)
+        if st == "found":
+            return path, b, unread
+        unread += [name] if st == "unreadable" else []
+    return None, None, unread
+
+
+def cmd_answer(io, cfg, a):
+    if is_pool(cfg.env):
+        return say(2, "answer RECUSADO: uma sessão de pool não fala pelo Athos (regra Nº 4); a resposta dele só entra pelo Mayor ou por uma crew. Nenhuma escrita feita")
+    store, b, unread = find_bead(io, cfg, a.bead, a.store)
+    if b is None:
+        return say(1, ("não achei %s nas lojas que li e NÃO consegui ler: %s. Nenhuma escrita feita" % (a.bead, ", ".join(unread))) if unread else "a bead %s não existe em nenhuma loja: nenhuma escrita feita" % a.bead)
+    md = b.get("metadata") if isinstance(b.get("metadata"), dict) else {}
+    kind, q = qstate(b)
+    ops = q["opcoes"] if kind == "ready" else []
+    if kind == "answered":
+        return say(2, "bead %s já respondida (athos.resposta = %r): a resposta anterior vale e nada foi escrito; pergunta nova = ask" % (a.bead, md.get("athos.resposta")))
+    i = None
+    if a.texto is not None:
+        ans, what = a.texto.strip(), "texto livre, verbatim"
+        if not ans:
+            return say(2, "--texto vazio: nenhuma escrita feita")
+    else:
+        i = pick(a.opcao, ops)
+        if i is None:
+            return say(2, "opção %r não existe em %s: %s. Nenhuma escrita feita" % (a.opcao, a.bead, "; ".join("%d) %s" % (n, o["opcao"]) for n, o in enumerate(ops, 1)) or "a bead não tem pergunta pronta, registre a resposta com --texto"))
+        ans, what = ops[i]["opcao"], "opção %d" % (i + 1)
+    when, bd = iso(io.now()), cfg.bd_at(store)
+    lines = ["Resposta do Athos (AskUserQuestion no chat do Mayor, %s): %s — «%s»." % (when, what, ans)]
+    lines += ["Pergunta: %s %s" % (q["contexto"], q["pergunta"])] if kind == "ready" else []
+    lines += ["Efeito escolhido: " + ops[i]["efeito"]] if i is not None else []
+    lines.append("[athos-questions answer: prova citável da Regra Nº 4; quem retomar esta bead segue esta resposta]")
+    if not ok(io.run(bd + ["comment", a.bead, "\n".join(lines)], cfg.call_t)):
+        return say(1, "gravar o comentário da resposta FALHOU: nada foi escrito, repita")
+    if not ok(io.run(bd + ["update", a.bead, "--set-metadata", "athos.resposta=" + ans, "--set-metadata", "athos.resposta_em=" + when], cfg.call_t)):
+        return say(1, "gravar athos.resposta FALHOU depois do comentário (o comentário ficou na bead): repita o comando")
+    mine = [x for x in (b.get("labels") or []) if x in GONE or x.startswith("next-action:athos")]
+    for lab in mine:  # ONE per call, checked below: a multi-label `bd label remove` has been silent before (ga-btu250l)
+        io.run(bd + ["label", "remove", a.bead, lab], cfg.call_t)
+    st, now_b = read_bead(io, cfg, a.bead, store)
+    if st != "found":
+        return say(1, "resposta gravada em %s, mas NÃO consegui reler a bead para conferir os rótulos (%s): confira com bd show %s" % (a.bead, st, a.bead))
+    left = [x for x in mine if x in (now_b.get("labels") or [])]
+    if left or (now_b.get("metadata") or {}).get("athos.resposta") != ans:
+        return say(1, "resposta gravada em %s, mas a conferência FALHOU: rótulo(s) que NÃO saíram: %s. Remova com bd label remove %s <rótulo>; até lá o list mostra a bead como defeito" % (a.bead, ", ".join(left) or "nenhum (athos.resposta não confere)", a.bead))
+    sess = str(md.get("gc.session_name") or "").strip()
+    msg = " ".join(CTRL.sub(" ", "Athos respondeu na bead %s: %s. Releia bd show %s e siga a resposta." % (a.bead, ans[:200], a.bead)).split())
+    woke = ("acordado" if ok(io.run([cfg.gc, "session", "nudge", sess, msg, "--delivery", "wait-idle"], cfg.call_t)) else "NÃO foi acordado (o nudge falhou; sessão morta?): reabra o despacho") if sess \
+        else "sem sessão registrada na bead (gc.session_name): reabra o despacho se ninguém a retomar"
+    return say(0, "resposta registrada em %s: %s — «%s»; rótulos removidos: %s; conferido na releitura; worker %s" % (a.bead, what, ans, ", ".join(mine) or "nenhum", woke))
+
+
 def parser():
     ap = argparse.ArgumentParser(prog="athos-questions.py", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("answer", help="apply the Athos's answer on the bead (the Mayor or a crew only)")
+    s.add_argument("bead")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--opcao", help="the option number (1 = the recommendation) or its label")
+    g.add_argument("--texto", help="free text (the AskUserQuestion «Other»)")
+    s.add_argument("--store", help="the rig's folder; without it every store is tried")
     s = sub.add_parser("list", help="the ready questions (the most unblocking first) and the defects")
     s.add_argument("--top", type=int, default=4, help="how many questions to show (default 4: one AskUserQuestion)")
     s.add_argument("--json", action="store_true", help="machine output, with the AskUserQuestion payload of each question")
@@ -288,7 +369,7 @@ def main(argv=None, env=None, io=None):
         return ex.code if isinstance(ex.code, int) else 2
     cfg, io = Cfg(os.environ if env is None else env), RealIO() if io is None else io
     try:
-        return {"ask": cmd_ask, "list": cmd_list}[a.cmd](io, cfg, a)
+        return {"ask": cmd_ask, "list": cmd_list, "answer": cmd_answer}[a.cmd](io, cfg, a)
     except Exception as ex:  # a crash is the same alarm: never a silent all-clear
         return say(1, "CRASH: %r" % ex)
 
