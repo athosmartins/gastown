@@ -4,7 +4,7 @@
 athos.contexto (1 line), athos.pergunta (1 line, ends in ?), athos.opcoes (JSON [{opcao, efeito}], 2-4, the 1st is the recommendation, each efeito says what he gains and what he loses), athos.pergunta_em, athos.resposta, athos.resposta_em.
 ask     records a question: metadata, a "Pergunta:" comment, the labels aguarda:athos + next-action:mayor where the node allows (the relay repeats the nudge from them), and a nudge to the Mayor at once (not repeated for the same question).
 list    reads every store: the ready questions, the most unblocking first; --json carries the AskUserQuestion payload. A bead that waits for the Athos WITHOUT a ready question is a DEFECT of the unblocker, never a question for him.
-answer  (the Mayor or a crew, never a pool session: a worker cannot speak for the Athos, rule Nº 4) writes his answer verbatim with the date, removes the labels one per call, checks, wakes the worker.
+answer  (the Mayor or a terminal ONLY, any other identity is refused: nobody else speaks for the Athos, rule Nº 4) writes his answer verbatim with the date, removes the labels one per call, checks, wakes the worker.
 STATES  every read has three (found / not found / could not read); a store that cannot be read is NÃO CONFERI (exit 1), never "no questions". EXIT 0 done · 1 not done or not read · 2 refused or usage. Runbook: docs/runbooks/athos-questions.md"""
 import argparse
 import calendar
@@ -58,12 +58,13 @@ def iso(t):
 
 
 def first_json(text):
-    """the first JSON value of the output (bd may print a WARN before it); None = none"""
-    i = min([k for k in (text.find("["), text.find("{")) if k >= 0], default=-1)
-    try:
-        return json.JSONDecoder().raw_decode(text, i)[0] if i >= 0 else None
-    except ValueError:
-        return None
+    """the first JSON value that starts a line (bd may print a WARN before it, even one that begins with a bracket, or a summary after it); None = none"""
+    for m in re.finditer(r"^[\[{]", text, re.M):
+        try:
+            return json.JSONDecoder().raw_decode(text, m.start())[0]
+        except ValueError:
+            continue
+    return None
 
 
 def read_bead(io, cfg, bead, store):
@@ -230,7 +231,7 @@ def scan(io, cfg):
                 it["ask"] = ask_payload(it)
                 ready.append(it)
             elif kind == "broken" or why:
-                it["motivo"] = ("pergunta ilegível: " + q) if kind == "broken" else ("respondida, mas o rótulo continua (a resposta não terminou de ser aplicada)" if kind == "answered"
+                it["motivo"] = ("pergunta ilegível: " + q) if kind == "broken" else ("respondida, mas ainda marcada como à espera: aplique a resposta (tire o rótulo ou faça a transição que ela pede)" if kind == "answered"
                                                                                   else "espera decisão sem pergunta pronta (o destravador decide, ou escreve a pergunta com athos-questions.py ask)")
                 defects.append(it)
     ready.sort(key=lambda x: (x["prioridade"], -x["destrava"], x["desde"] or "~", x["id"]))
@@ -251,9 +252,9 @@ def render(top, total, defects, unread, now):
     if top:
         L.append("PERGUNTAS DE PRODUTO PRONTAS: %d (as %d mais destravadoras primeiro; o AskUserQuestion leva até 4 por vez, --json traz o payload)" % (total, len(top)))
         for n, it in enumerate(top, 1):
-            L += ["%2d. %s  [P%s · destrava %d · %s · loja %s]" % (n, it["id"], it["prioridade"], it["destrava"], age(it["desde"], now), it["loja"]), "    %s %s" % (it["contexto"], it["pergunta"])]
+            L += ["%2d. %s  [P%s · destrava %d · %s · loja %s · visto %s]" % (n, it["id"], it["prioridade"], it["destrava"], age(it["desde"], now), it["loja"], it["desde"] or "-"), "    %s %s" % (it["contexto"], it["pergunta"])]
             L += ["    %d) %s%s — %s" % (i, o["opcao"], " (recomendada)" if i == 1 else "", o["efeito"]) for i, o in enumerate(it["opcoes"], 1)]
-        L.append("Resposta do Athos: athos-questions.py answer <bead> <n> (ou --texto \"…\" para o «Other»)")
+        L.append("Resposta do Athos: athos-questions.py answer <bead> --opcao <rótulo|n> --visto <o carimbo acima> (ou --texto \"…\" para o «Other»); o rótulo é o que o AskUserQuestion devolve")
     elif not unread:
         L.append("Nenhuma pergunta de produto pronta.")
     if defects:
@@ -271,20 +272,19 @@ def cmd_list(io, cfg, a):
     return 1 if unread else 0
 
 
-POOL = re.compile(r"(dog|wa-worker|ps-worker|kimi-worker|gate-reviewer|refino-gate-reviewer|claude-headless|auto-refiner|context-check-reviewer|gemini-worker|gemini-test|codex-test)(-.*)?")  # the pool roles of ask-athos-relay.sh + the other headless agents of agents/: none talks to the Athos
-
-
-def is_pool(env):
-    # vazio (nenhuma GC_*: terminal, cron, o próprio Athos) → não é pool; falhou/ilegível (nome que não é papel de pool: Mayor, crew) → idem, a lista é fechada como a do hook; o 1º de TEMPLATE/AGENT/ALIAS manda (identidade incoerente não é pool)
+def who_am_i(env):
+    # vazio (nenhuma GC_*: terminal, o próprio Athos) → "" e pode responder; qualquer nome que não seja o Mayor (pool, crew, deacon, um papel que nenhuma lista cita) → NÃO: é lista de permissão, porque sob dúvida fica o estado inerte (regra Nº 4); o 1º de TEMPLATE/AGENT/ALIAS manda
     who = (env.get("GC_TEMPLATE") or env.get("GC_AGENT") or env.get("GC_ALIAS") or "").rsplit("/", 1)[-1]
-    return POOL.fullmatch(who[len("gastown."):] if who.startswith("gastown.") else who) is not None
+    return who[len("gastown."):] if who.startswith("gastown.") else who
 
 
 def pick(arg, ops):
-    arg = re.sub(r"\s*\(recomendada\)\s*$", "", arg.strip(), flags=re.I)
-    if arg.isdecimal():  # not isdigit(): "²" is a digit that int() refuses
-        return int(arg) - 1 if 1 <= int(arg) <= len(ops) else None
-    return next((i for i, o in enumerate(ops) if o["opcao"].lower() == arg.lower()), None)
+    arg = arg.strip()
+    for cand in (arg, re.sub(r"\s*\(recomendada\)\s*$", "", arg, flags=re.I)):  # the exact label first ("2" can be a label); the payload marks the 1st option "(Recomendada)", so the suffix comes off second
+        hit = next((i for i, o in enumerate(ops) if o["opcao"].lower() == cand.lower()), None)
+        if hit is not None:
+            return hit
+    return int(arg) - 1 if arg.isdecimal() and 1 <= int(arg) <= len(ops) else None  # isdecimal, not isdigit: "²" is a digit that int() refuses
 
 
 def find_bead(io, cfg, bead, store):
@@ -300,8 +300,9 @@ def find_bead(io, cfg, bead, store):
 
 
 def cmd_answer(io, cfg, a):
-    if is_pool(cfg.env):
-        return say(2, "answer RECUSADO: uma sessão de pool não fala pelo Athos (regra Nº 4); a resposta dele só entra pelo Mayor ou por uma crew. Nenhuma escrita feita")
+    me = who_am_i(cfg.env)
+    if me not in ("", "mayor"):
+        return say(2, "answer RECUSADO: a resposta do Athos só entra pelo Mayor (ou por um terminal sem identidade GC_*); esta sessão é «%s» e ninguém mais fala pelo Athos (regra Nº 4). Nenhuma escrita feita" % me[:60])
     store, b, unread = find_bead(io, cfg, a.bead, a.store)
     if b is None:
         return say(1, ("não achei %s nas lojas que li e NÃO consegui ler: %s. Nenhuma escrita feita" % (a.bead, ", ".join(unread))) if unread else "a bead %s não existe em nenhuma loja: nenhuma escrita feita" % a.bead)
@@ -310,6 +311,8 @@ def cmd_answer(io, cfg, a):
     ops = q["opcoes"] if kind == "ready" else []
     if kind == "answered":
         return say(2, "bead %s já respondida (athos.resposta = %r): a resposta anterior vale e nada foi escrito; pergunta nova = ask" % (a.bead, md.get("athos.resposta")))
+    if a.visto and kind == "ready" and a.visto != q["desde"]:
+        return say(2, "a pergunta de %s MUDOU desde que você a viu (visto %s, agora %s): releia com list e responda a atual. Nenhuma escrita feita" % (a.bead, a.visto, q["desde"] or "sem carimbo"))
     i = None
     if a.texto is not None:
         ans, what = a.texto.strip(), "texto livre, verbatim"
@@ -325,24 +328,24 @@ def cmd_answer(io, cfg, a):
     lines += ["Pergunta: %s %s" % (q["contexto"], q["pergunta"])] if kind == "ready" else []
     lines += ["Efeito escolhido: " + ops[i]["efeito"]] if i is not None else []
     lines.append("[athos-questions answer: prova citável da Regra Nº 4; quem retomar esta bead segue esta resposta]")
-    if not ok(io.run(bd + ["comment", a.bead, "\n".join(lines)], cfg.call_t)):
-        return say(1, "gravar o comentário da resposta FALHOU: nada foi escrito, repita")
+    # metadata FIRST: if it fails nothing was written and a repeat cannot duplicate the proof comment; if the comment fails after it, the answer stands and the rest still runs
     if not ok(io.run(bd + ["update", a.bead, "--set-metadata", "athos.resposta=" + ans, "--set-metadata", "athos.resposta_em=" + when], cfg.call_t)):
-        return say(1, "gravar athos.resposta FALHOU depois do comentário (o comentário ficou na bead): repita o comando")
+        return say(1, "gravar athos.resposta FALHOU: nada foi escrito, repita o comando")
+    note = "" if ok(io.run(bd + ["comment", a.bead, "\n".join(lines)], cfg.call_t)) else " O comentário-prova da resposta FALHOU: grave à mão com bd comment %s (a regra Nº 4 pede a citação)." % a.bead
     mine = [x for x in (b.get("labels") or []) if x in GONE or x.startswith("next-action:athos")]
     for lab in mine:  # ONE per call, checked below: a multi-label `bd label remove` has been silent before (ga-btu250l)
         io.run(bd + ["label", "remove", a.bead, lab], cfg.call_t)
     st, now_b = read_bead(io, cfg, a.bead, store)
     if st != "found":
-        return say(1, "resposta gravada em %s, mas NÃO consegui reler a bead para conferir os rótulos (%s): confira com bd show %s" % (a.bead, st, a.bead))
+        return say(1, "resposta gravada em %s, mas NÃO consegui reler a bead para conferir os rótulos (%s): confira com bd show %s.%s" % (a.bead, st, a.bead, note))
     left = [x for x in mine if x in (now_b.get("labels") or [])]
     if left or (now_b.get("metadata") or {}).get("athos.resposta") != ans:
-        return say(1, "resposta gravada em %s, mas a conferência FALHOU: rótulo(s) que NÃO saíram: %s. Remova com bd label remove %s <rótulo>; até lá o list mostra a bead como defeito" % (a.bead, ", ".join(left) or "nenhum (athos.resposta não confere)", a.bead))
+        return say(1, "resposta gravada em %s, mas a conferência FALHOU: rótulo(s) que NÃO saíram: %s. Remova com bd label remove %s <rótulo>; até lá o list mostra a bead como defeito.%s" % (a.bead, ", ".join(left) or "nenhum (athos.resposta não confere)", a.bead, note))
     sess = str(md.get("gc.session_name") or "").strip()
     msg = " ".join(CTRL.sub(" ", "Athos respondeu na bead %s: %s. Releia bd show %s e siga a resposta." % (a.bead, ans[:200], a.bead)).split())
     woke = ("acordado" if ok(io.run([cfg.gc, "session", "nudge", sess, msg, "--delivery", "wait-idle"], cfg.call_t)) else "NÃO foi acordado (o nudge falhou; sessão morta?): reabra o despacho") if sess \
         else "sem sessão registrada na bead (gc.session_name): reabra o despacho se ninguém a retomar"
-    return say(0, "resposta registrada em %s: %s — «%s»; rótulos removidos: %s; conferido na releitura; worker %s" % (a.bead, what, ans, ", ".join(mine) or "nenhum", woke))
+    return say(0 if not note else 1, "resposta registrada em %s: %s — «%s»; rótulos removidos: %s; conferido na releitura; worker %s.%s" % (a.bead, what, ans, ", ".join(mine) or "nenhum", woke, note))
 
 
 def parser():
@@ -354,6 +357,7 @@ def parser():
     g.add_argument("--opcao", help="the option number (1 = the recommendation) or its label")
     g.add_argument("--texto", help="free text (the AskUserQuestion «Other»)")
     s.add_argument("--store", help="the rig's folder; without it every store is tried")
+    s.add_argument("--visto", help="the athos.pergunta_em of the question you took to the Athos (list shows it): refuses if the question changed since")
     s = sub.add_parser("list", help="the ready questions (the most unblocking first) and the defects")
     s.add_argument("--top", type=int, default=4, help="how many questions to show (default 4: one AskUserQuestion)")
     s.add_argument("--json", action="store_true", help="machine output, with the AskUserQuestion payload of each question")

@@ -119,6 +119,11 @@ class Validate(T):
             self.assertTrue(ops is None and needle in err, (name, err))
 
 
+    def test_a_warning_line_before_the_json_is_skipped_even_when_it_starts_with_a_bracket(self):
+        for txt in ('[WARN] dolt is slow\n[{"id": 1}]', 'Warning: {x}\n[{"id": 1}]', 'WARN slow\n[{"id": 1}]\n1 issue', 'note: {"a": 1} here\n[{"id": 1}]'):
+            self.assertEqual(P.first_json(txt), [{"id": 1}], txt)
+        self.assertIsNone(P.first_json("[WARN] only a warning"))
+
     def test_the_source_carries_no_literal_bidi_or_separator_character(self):  # the CTRL class is written as escapes: a literal copy is invisible in a diff (and U+202A-E / U+2066-9 are the "Trojan Source" set)
         src = pathlib.Path(P.__file__).read_text(encoding="utf-8")
         self.assertEqual([hex(ord(c)) for c in src if ord(c) in (0x2028, 0x2029, 0x200e, 0x200f, 0x61c) or 0x202a <= ord(c) <= 0x202e or 0x2066 <= ord(c) <= 0x2069], [])
@@ -267,7 +272,7 @@ class Listing(T):
     def test_the_human_view_shows_the_ranking_inputs_the_options_and_the_defects_apart(self):
         self.w.beads[CITY] = [asked("ga-p0", priority=0, dependent_count=3), bead("ga-w1", labels=["next-action:mayor"], title="alarme técnico sem pergunta")]
         got = self.w.go("list")
-        self.res(got, 0, "PERGUNTAS DE PRODUTO PRONTAS: 1", "ga-p0", "P0", "destrava 3", "há 3h", "loja hq", "1) Liberar com canário (recomendada)", "2) Manter desligado", "SEM PERGUNTA PRONTA", "ga-w1", "next-action:mayor", "alarme técnico")
+        self.res(got, 0, "PERGUNTAS DE PRODUTO PRONTAS: 1", "ga-p0", "P0", "destrava 3", "há 3h", "loja hq", "visto 2026-12-12T12:00:00Z", "1) Liberar com canário (recomendada)", "2) Manter desligado", "SEM PERGUNTA PRONTA", "ga-w1", "next-action:mayor", "alarme técnico")
         self.assertLess(got[1].index("PERGUNTAS DE PRODUTO PRONTAS"), got[1].index("SEM PERGUNTA PRONTA"))
 
 
@@ -294,6 +299,16 @@ class Answer(T):
             self.res(self.ans(*arg), 0, msg=str(arg))
             self.assertEqual(self.b["metadata"]["athos.resposta"], want, arg)
         self.assertIn("texto livre", self.w.comments[-1][1])
+        w = World()
+        w.beads[CITY] = [asked("ga-n", ops=[("2", "Ganha: a mesma coisa; perde: nada em especial"), ("Outra", "Ganha: algo diferente; perde: algo mais")])]
+        self.res(w.go("answer", "ga-n", "--opcao", "2"), 0)
+        self.assertEqual(w.beads[CITY][0]["metadata"]["athos.resposta"], "2")  # an exact label wins over the position: the Athos's answer is a label
+
+    def test_a_question_replaced_after_the_mayor_saw_it_is_refused_when_he_names_the_stamp_he_saw(self):
+        seen = self.b["metadata"]["athos.pergunta_em"]
+        self.res(self.ans("--opcao", "1", "--visto", "2026-12-12T09:00:00Z"), 2, "MUDOU", seen)  # the message names the current stamp
+        self.assertEqual(self.w.writes(), [])
+        self.res(self.ans("--opcao", "1", "--visto", seen), 0)
 
     def test_an_option_that_does_not_exist_or_a_bead_without_an_open_question_or_an_answered_one_writes_nothing(self):
         for arg in ("3", "0", "xpto", "²"):  # "²" is a digit that int() refuses: a clean refusal, not a crash
@@ -311,12 +326,13 @@ class Answer(T):
         self.res(w.go("answer", "ga-q1", "--texto", "outra coisa"), 2, "já respondida")
         self.assertEqual((w.writes(), w.beads[CITY][0]["metadata"]["athos.resposta"]), ([], "Manter desligado"))
 
-    def test_a_pool_session_cannot_answer_for_the_athos_but_the_mayor_a_crew_and_a_terminal_can(self):
-        for env in (POOL, {"GC_TEMPLATE": "wa-worker"}, {"GC_AGENT": "dog-remote-1"}, {"GC_ALIAS": "ps-worker-3"}, {"GC_TEMPLATE": "whatsapp_automation/claude-headless"}, {"GC_TEMPLATE": "auto-refiner"}, {"GC_AGENT": "gemini-worker-2"}):
+    def test_only_the_mayor_or_a_terminal_can_answer_for_the_athos_and_any_other_identity_is_refused_even_a_role_nobody_listed(self):
+        for env in (POOL, {"GC_TEMPLATE": "wa-worker"}, {"GC_AGENT": "dog-remote-1"}, {"GC_ALIAS": "ps-worker-3"}, {"GC_TEMPLATE": "whatsapp_automation/claude-headless"}, {"GC_TEMPLATE": "auto-refiner"}, {"GC_TEMPLATE": "gastown.deacon"},
+                    {"GC_TEMPLATE": "sling-worker"}, {"GC_TEMPLATE": "oracle-wa"}):  # an allow-list: under doubt the inert state stays (rule Nº 4), a role that is not in any list included
             self.setUp()
             self.res(self.ans("--opcao", "1", env=env), 2, "Nº 4", msg=str(env))
             self.assertEqual(self.w.writes(), [], env)
-        for env in ({}, MAYOR, {"GC_TEMPLATE": "oracle-wa"}, {"GC_TEMPLATE": "gastown.mayor", "GC_AGENT": "dog-remote-1"}):  # the template decides: an incoherent identity is not a pool session
+        for env in ({}, MAYOR, {"GC_TEMPLATE": "mayor"}, {"GC_TEMPLATE": "gastown/mayor"}, {"GC_TEMPLATE": "gastown.mayor", "GC_AGENT": "dog-remote-1"}):  # the template decides: an incoherent identity follows it
             self.setUp()
             self.res(self.ans("--opcao", "1", env=env), 0, msg=str(env))
 
@@ -330,14 +346,14 @@ class Answer(T):
     def test_a_label_that_will_not_leave_is_a_failure_that_names_it_and_the_list_then_shows_the_bead_as_a_defect(self):
         self.w.stuck.add("aguarda:athos")
         self.res(self.ans("--opcao", "1"), 1, "aguarda:athos", "NÃO")
-        self.assertIn("respondida", {x["id"]: x["motivo"] for x in lst(self.w)[1]["sem_pergunta"]}["ga-q1"])
+        self.assertIn("aplique a resposta", {x["id"]: x["motivo"] for x in lst(self.w)[1]["sem_pergunta"]}["ga-q1"])  # it does not claim the answer failed: it says what is left to do
 
-    def test_each_failed_step_stops_the_flow_and_a_re_read_that_fails_is_not_a_success(self):
-        for step, comments in (("comment", 0), ("update", 1)):
+    def test_a_failed_metadata_write_leaves_nothing_to_repeat_a_failed_proof_comment_is_a_failure_after_the_rest_is_done_and_a_re_read_that_fails_is_not_a_success(self):
+        for step, comments, labels, written in (("update", 0, ["aguarda:athos", "next-action:mayor", "lane:small"], False), ("comment", 0, ["lane:small"], True)):  # metadata first: a retry after a failed update cannot duplicate the proof comment
             self.setUp()
             self.w.fail.add(step)
             self.res(self.ans("--opcao", "1"), 1, "FALHOU", msg=step)
-            self.assertEqual((len(self.w.comments), self.b["labels"]), (comments, ["aguarda:athos", "next-action:mayor", "lane:small"]), step)
+            self.assertEqual((len(self.w.comments), self.b["labels"], self.b["metadata"].get("athos.resposta") == "Liberar com canário"), (comments, labels, written), step)
         self.setUp()
         self.w.show_dies_from = 2
         self.res(self.ans("--opcao", "1"), 1, "NÃO consegui reler")
