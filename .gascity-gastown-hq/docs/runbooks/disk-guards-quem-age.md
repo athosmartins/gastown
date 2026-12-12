@@ -22,7 +22,7 @@ usados: 85% ≈ 34 GiB livres, 92% ≈ 17, 97% ≈ 6.
 
 | Degrau | Job | Roda a cada | O que faz | Modo hoje |
 |---|---|---|---|---|
-| ≈34 → ≈17 → ≈6 GiB | `com.gastown.disk-pressure-monitor` — `~/.gastown/scripts/disk-pressure-monitor.sh` (repo git próprio, fora do gate da cidade) | 1 h | 14 passos: tmp órfão, tarballs, snapshots de scraper (mantém 3), Trash, caches (go-build, go/pkg/mod, uv…), transcripts >7 d, scratchpads >2 d, go-build órfãos, dirs de teste do bd, git gc | ATIVO — 07:53: 98%, STAGE-3 |
+| ≈34 → ≈17 → ≈6 GiB | `com.gastown.disk-pressure-monitor` — `~/.gastown/scripts/disk-pressure-monitor.sh` (repo git próprio, fora do gate da cidade) | 1 h | 14 passos: tmp órfão, tarballs, snapshots de scraper (mantém 3), Trash, caches (go-build, go/pkg/mod, uv…), transcripts e scratchpads de sessão MORTA (via os reapers; desde 12/12, ga-88pmhi), go-build órfãos, dirs de teste do bd, git gc | ATIVO — 07:53: 98%, STAGE-3 |
 | < 12 GiB | `com.gascity.disk-snapshot-guard` (LaunchDaemon, **root**) | 10 min | `tmutil thinlocalsnapshots` | ATIVO, sem efeito hoje (07:55: 5→5 GiB) |
 | < 8 GiB WARN, < 3 GiB CRITICAL | `com.gascity.dolt-disk-floor-guard` (FG) | 5 min | 12 funções de reclaim (reapers de scratchpad e transcript, GOCACHE, órfãos, resíduo de backup…), `gc dolt-cleanup`, ressuscita o Dolt | ATIVO, em WARN (07:52: `avail=6GB`) |
 | ≤ 2 GiB (recria a ≥ 15) | `com.gascity.disk-ballast-guard` | 2 min | só apaga/recria o próprio lastro de ~2 GiB e notifica; nunca chama `gc`/`bd` | ATIVO, ainda não disparou |
@@ -77,7 +77,7 @@ Não verificado: se `gc dolt start` e `gc dolt restart` disparados no mesmo minu
 2. "Os demais viram alerta" não vale ao pé da letra: o DPM age a ≈34 GiB livres e o FG a 8. DPM só-alerta deixaria
    8–34 GiB sem limpeza, e é o DPM que segura o disco no dia a dia (log: 4.136 snapshots de scraper e 2.616
    scratchpads removidos). O remédio que cumpre o critério do bead ("1 só script com `rm` por recurso") é manter os
-   degraus e fazer FG e DPM chamarem o mesmo reaper — `ga-88pmhi`.
+   degraus e fazer FG e DPM chamarem o mesmo reaper — `ga-88pmhi` (feito em 12/12, ver "Feito e pendente").
 3. Consertar o `df` do watchdog do WA ligaria um quarto limpador no meio da emergência — `wa-5wjfhg`.
 4. Fora do escopo, mas mais grave que o resto: o snapshot-guard roda como root e executa um script que o usuário
    `athos` pode reescrever — `ga-xpswpd`.
@@ -102,5 +102,18 @@ Não feito, de propósito: nenhuma guarda viva foi alterada. O disco está em em
 vivo; e a proposta literal pioraria os degraus (item 2). Critério "1 só script com `rm` por recurso": **não
 cumprido** para scratchpads, transcripts, cache do Go, go-build, code_sign_clone e dirs de teste do bd.
 
-Pendente: `ga-88pmhi` (DPM → reapers), `ga-xpswpd` (script do root),
-`wa-pjq3ff` (symlink pendurado `com.urblink.inbound-review-3d.plist`).
+Feito em 12/12 (`ga-88pmhi`): os passos #11/#12 do DPM não apagam mais por idade; chamam
+`transcript-reaper.sh` / `scratchpad-reaper.sh` (os mesmos do FG, prazo de 300 s cada) e, se o reaper falha, estoura o
+prazo ou não consegue ler `gc session list`, não apagam nada (sem fallback). Código em `~/.gastown`, master `4d697aa`
+(selftest 146/0). **Modo: dry-run por padrão** — só a palavra exata `prod` em `~/.gastown/state/dpm-session-reaper.mode`
+liga a remoção real (`echo prod > ~/.gastown/state/dpm-session-reaper.mode`); cada ciclo loga uma linha `COMPARE
+old-age-pass=… | reaper=…` e o reaper anexa uma linha por arquivo/sessão em `.gc/logs/{transcript,scratchpad}-reaper.log`.
+Enquanto estiver em dry-run, o DPM (≥ 85%) não limpa essas duas coisas e só o FG (< 8 GiB livres) as reapa. Os passos
+só rodam a ≥ 85%: com o disco baixo, meça forçando o passo (`DPM_SESSION_REAPER_MODE=dry-run bash -c
+'DISK_PRESSURE_MONITOR_LIB=1 . ~/.gastown/scripts/disk-pressure-monitor.sh; dpm_run_session_reaper transcripts'`).
+Medido em 12/12 com a máquina a load 130-164: o dry-run de scratchpads fechou em 134 s (0 elegíveis); o de transcripts
+(9.204 `.jsonl`, ~0,3 s por arquivo listado) estourou 300 s e também 1200 s, então **a linha COMPARE dos transcripts
+ainda não existe** — rode-o com a máquina menos carregada antes de gravar `prod`. Em prod o estouro é inerte: cada ciclo
+avança e o resto fica para o seguinte.
+
+Pendente: `ga-xpswpd` (script do root), `wa-pjq3ff` (symlink pendurado `com.urblink.inbound-review-3d.plist`).
