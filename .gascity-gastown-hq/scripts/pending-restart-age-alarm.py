@@ -8,9 +8,10 @@ bead que o carrega. A causa medida: nenhuma automação reinicia daemon fora de 
 
 SÓ DETECTA: nenhuma bead é alterada (nem comentário: mexeria em updated_at, que o story-delivery usa como âncora). Por rodada: lê
 `bd list --label delivery:pending-restart --limit 0` no store do WA. Idade = agora − o momento em que o rótulo foi posto (evento "Added label"
-da tabela events; se faltar, o comentário de hold do gate). Se nem um nem outro der para ler, a idade é DESCONHECIDA e a bead alarma assim
-mesmo, dizendo isso: nunca vira "idade zero". Passou de 2 h: UM nudge ao Mayor + UM notify, agregados, 1 vez por bead por FAIXA (>2 h, >6 h,
->24 h, >72 h), citando bead e idade. (QUAL daemon segura: fatia 2, ga-ultd2lp.1.2. A medida diária "no ar em <= 2 h": fatia 3, ga-ultd2lp.1.3.)
+da tabela events; se faltar, o comentário de hold do gate). Se nem um nem outro der para ler (ou o horário está no futuro), a idade é DESCONHECIDA: a bead alarma assim
+mesmo, dizendo isso, num lugar PRÓPRIO do estado ("unknown"), separado das faixas: nunca vira "idade zero" e nunca gasta a faixa >2 h, então quando
+a idade passar a ser legível e passar de 2 h o alarme conhecido sai. Passou de 2 h: UM nudge ao Mayor + UM notify, agregados, 1 vez por bead por FAIXA
+(>2 h, >6 h, >24 h, >72 h), citando bead e idade; idade desconhecida repete a cada 24 h enquanto durar. (QUAL daemon segura: fatia 2, ga-ultd2lp.1.2. A medida diária "no ar em <= 2 h": fatia 3, ga-ultd2lp.1.3.)
 
 TRÊS ESTADOS em toda leitura: tem / não tem / não consegui ler. `bd list` ilegível NÃO é "nenhuma presa": rc 1, nada enviado, estado intacto, e na
 3ª rodada seguinte cega o Mayor é avisado (um detector cego em silêncio é o defeito que este script existe para fechar).
@@ -37,9 +38,11 @@ STATE_PATH = os.environ.get("PRA_STATE", os.path.join(CITY, ".gc", "state", "pen
 LOCK_PATH = os.environ.get("PRA_LOCK", os.path.join(CITY, ".gc", "pending-restart-age-alarm.lock"))
 
 ENABLED = os.environ.get("PRA_ENABLED", "1") == "1"
-DRY_RUN = os.environ.get("PRA_DRY_RUN", "0") == "1"
+DRY_RUN = os.environ.get("PRA_DRY_RUN", "0") != "0"                # só "0" envia: "true", "yes", vazio ou erro de digitação ficam no lado inerte (dry-run)
 LIMIT_SEC = int(os.environ.get("PRA_LIMIT_SEC", "7200"))            # a meta: no ar em até 2 h
 BANDS = (LIMIT_SEC, 3 * LIMIT_SEC, 12 * LIMIT_SEC, 36 * LIMIT_SEC)  # >2 h, >6 h, >24 h, >72 h: 1 alarme por bead por faixa
+UNKNOWN_REPEAT = int(os.environ.get("PRA_UNKNOWN_REPEAT", str(12 * LIMIT_SEC)))  # idade desconhecida: re-alarma a cada 24 h (sem isto, um único aviso e nunca mais)
+SKEW_SEC = int(os.environ.get("PRA_SKEW_SEC", "300"))               # âncora no futuro além desta folga de relógio = lixo (idade DESCONHECIDA), não "idade zero"
 BLIND_AFTER = int(os.environ.get("PRA_BLIND_AFTER", "3"))           # rodadas seguidas sem ler o store -> avisa o Mayor
 MAX_LINES = int(os.environ.get("PRA_MAX_LINES", "10"))              # linhas de bead no nudge
 BD_TIMEOUT = int(os.environ.get("PRA_BD_TIMEOUT", "45"))
@@ -121,29 +124,41 @@ def band_of(age):
 
 
 def plan_alarms(held, state, now):
-    """held: [{id, anchor|None}] → itens a alarmar, o mais velho primeiro (idade desconhecida por último). 1 alarme por bead por faixa."""
+    """held: [{id, anchor|None}] → itens a alarmar, o mais velho primeiro (idade desconhecida por último). 1 alarme por bead por faixa;
+    idade desconhecida tem o seu próprio registro (state["unknown"]: bead → quando avisei) e band -1, abaixo da faixa 0."""
     done = state.get("alarmed", {})
+    unk_done = state.get("unknown", {})
     items = []
     for h in held:
         anchor = h.get("anchor")
-        age = None if anchor is None else max(0.0, now - anchor)
-        unknown = age is None
-        band = 0 if unknown else band_of(age)  # desconhecida alarma na 1ª faixa, nunca é lida como "recente"
+        # âncora ausente ou no futuro (além da folga de relógio) = idade DESCONHECIDA; nunca "idade zero", que não alarmaria nada
+        if anchor is None or anchor > now + SKEW_SEC:
+            last = unk_done.get(h["id"])
+            if last is None or not (0 <= now - last < UNKNOWN_REPEAT):  # data do último aviso no futuro (relógio torto) não cala o alarme
+                items.append({"id": h["id"], "age": None, "band": -1, "unknown": True})
+            continue
+        age = max(0.0, now - anchor)  # dentro da folga: relógio levemente adiantado, a bead é recém-chegada
+        band = band_of(age)
         if band < 0 or band <= done.get(h["id"], -1):
             continue
-        items.append({"id": h["id"], "age": age, "band": band, "unknown": unknown})
+        items.append({"id": h["id"], "age": age, "band": band, "unknown": False})
     items.sort(key=lambda i: (i["unknown"], -(i["age"] or 0), i["id"]))
     return items
 
 
-def reconcile_state(state, held_ids, sent, store_ok):
-    """Estado novo (não muta o de entrada). Quem saiu do pending-restart só some do estado se o store RESPONDEU."""
-    old = state.get("alarmed", {})
-    new = dict((k, v) for k, v in old.items() if (k in held_ids) or not store_ok)
+def reconcile_state(state, held_ids, sent, store_ok, now):
+    """Estado novo (não muta o de entrada). Quem saiu do pending-restart só some do estado se o store respondeu INTEIRO (store_ok)."""
+    def keep(k):
+        return (k in held_ids) or not store_ok
+    new = dict((k, v) for k, v in state.get("alarmed", {}).items() if keep(k))
+    unk = dict((k, v) for k, v in state.get("unknown", {}).items() if keep(k))
     for i in sent:
-        new[i["id"]] = max(new.get(i["id"], -1), i["band"])
+        if i["unknown"]:
+            unk[i["id"]] = int(now)  # idade desconhecida não toca a faixa: a faixa >2 h segue livre para quando a idade for legível
+        else:
+            new[i["id"]] = max(new.get(i["id"], -1), i["band"])
     out = dict(state)
-    out["alarmed"] = new
+    out["alarmed"], out["unknown"] = new, unk
     return out
 
 
@@ -162,8 +177,8 @@ def _sql(q):
 
 
 def _read_held():
-    """[id] das beads com delivery:pending-restart; falhou/ilegível → None (NÃO é 'nenhuma presa')."""
-    # vazio → [] (nenhuma presa, e o estado do alarme é limpo); falhou/ilegível → None (rodada cega: rc 1, estado intacto, nada enviado)
+    """([id], n_sem_id_legível) das beads com delivery:pending-restart; falhou/ilegível → None (NÃO é 'nenhuma presa')."""
+    # vazio → ([], 0) (nenhuma presa, e o estado do alarme é limpo); falhou/ilegível → None (rodada cega: rc 1, estado intacto, nada enviado)
     r = _sh([BD_BIN, "-C", STORE, "list", "--label", LABEL, "--limit", "0", "--json"], BD_TIMEOUT)
     d = _loads(r[1]) if r and r[0] == 0 else None
     if not isinstance(d, list):
@@ -177,7 +192,7 @@ def _read_held():
             bad += 1
     if bad:
         _log("WARN: %d registro(s) de bead sem id legível ignorado(s)" % bad)
-    return out
+    return out, bad
 
 
 def _anchors(ids):
@@ -192,8 +207,9 @@ def _anchors(ids):
               "AND issue_id IN (%s) GROUP BY issue_id" % lst)
     ev_at = dict((r.get("issue_id"), r.get("at")) for r in ev or [])
     hd_at = dict((r.get("issue_id"), r.get("at")) for r in hd or [])
-    if ev is None and hd is None:
-        _log("WARN: events e comments ilegíveis — idade DESCONHECIDA para %d bead(s)" % len(ok))
+    if ev is None or hd is None:  # um canal só ilegível também tira a rede de segurança do outro: bead sem linha no canal bom fica DESCONHECIDA
+        _log("WARN: %s ilegível — bead sem âncora no outro canal fica com idade DESCONHECIDA (%d bead(s) consultada(s))"
+             % ("events e comments" if ev is None and hd is None else ("events" if ev is None else "comments"), len(ok)))
     for i in ok:
         out[i] = pick_anchor(ev_at.get(i), hd_at.get(i))
     return out
@@ -205,19 +221,40 @@ def _h(sec):
 
 
 def _line(i):
-    age = "idade DESCONHECIDA (não consegui ler quando ficou presa)" if i["unknown"] else _h(i["age"])
-    return "- %s — %s [faixa >%s]" % (i["id"], age, _h(BANDS[i["band"]]))
+    if i["unknown"]:
+        return "- %s — idade DESCONHECIDA (não consegui ler quando ficou presa; pode ou não passar de %s)" % (i["id"], _h(LIMIT_SEC))
+    return "- %s — %s [faixa >%s]" % (i["id"], _h(i["age"]), _h(BANDS[i["band"]]))
 
 
 def format_alarm(items):
-    out = ["[pending-restart-age-alarm] %d bead(s) do WA mergeada(s) esperam restart de daemon há mais de %s (meta: no ar em até %s). "
-           "SÓ DETECÇÃO, nada foi alterado." % (len(items), _h(LIMIT_SEC), _h(LIMIT_SEC))]
+    nk = sum(1 for i in items if not i["unknown"])
+    head = []
+    if nk:
+        head.append("%d bead(s) do WA mergeada(s) esperam restart de daemon há mais de %s (meta: no ar em até %s)" % (nk, _h(LIMIT_SEC), _h(LIMIT_SEC)))
+    if len(items) > nk:
+        head.append("%d bead(s) com idade DESCONHECIDA (não sei se passou de %s)" % (len(items) - nk, _h(LIMIT_SEC)))
+    out = ["[pending-restart-age-alarm] %s. SÓ DETECÇÃO, nada foi alterado." % "; ".join(head)]
     for i in items[:MAX_LINES]:
         out.append(_line(i))
     if len(items) > MAX_LINES:
         out.append("  +%d" % (len(items) - MAX_LINES))
     out.append("Lista: bd -C %s list --label %s --limit 0. Quem decide o restart é o Mayor: daemon que ENVIA a cliente pede restart guardado (ga-ultd2lp)." % (STORE, LABEL))
     return "\n".join(out)
+
+
+def _short(items):
+    """Texto curto do notify: as conhecidas (há >2 h) e as de idade desconhecida em frases separadas."""
+    kn = [i["id"] for i in items if not i["unknown"]]
+    un = [i["id"] for i in items if i["unknown"]]
+
+    def ids(l):
+        return ", ".join(l[:5]) + (" ..." if len(l) > 5 else "")
+    parts = []
+    if kn:
+        parts.append("%d bead(s) do WA esperam restart há >%s: %s" % (len(kn), _h(LIMIT_SEC), ids(kn)))
+    if un:
+        parts.append("%d com idade DESCONHECIDA: %s" % (len(un), ids(un)))
+    return "; ".join(parts)
 
 
 def _nudge(msg):
@@ -243,7 +280,7 @@ def _send(title, long_msg, short_msg, prio):
 
 # ── estado ───────────────────────────────────────────────────────────────────────
 def _empty_state():
-    return {"alarmed": {}, "blind": 0, "blind_notified": False}
+    return {"alarmed": {}, "unknown": {}, "blind": 0, "blind_notified": False}
 
 
 def _load_state():
@@ -259,12 +296,13 @@ def _load_state():
 
     def num(v):
         return isinstance(v, int) and not isinstance(v, bool) and v >= 0
-    ok = (isinstance(d, dict) and isinstance(d.get("alarmed"), dict) and num(d.get("blind", 0))
+    ok = (isinstance(d, dict) and isinstance(d.get("alarmed"), dict) and isinstance(d.get("unknown", {}), dict) and num(d.get("blind", 0))
           and isinstance(d.get("blind_notified", False), bool)
-          and all(isinstance(k, str) and num(v) for k, v in d["alarmed"].items()))
+          and all(isinstance(k, str) and num(v) for m in (d["alarmed"], d.get("unknown", {})) for k, v in m.items()))
     if not ok:
         return None
-    return {"alarmed": dict(d["alarmed"]), "blind": d.get("blind", 0), "blind_notified": d.get("blind_notified", False)}
+    return {"alarmed": dict(d["alarmed"]), "unknown": dict(d.get("unknown", {})), "blind": d.get("blind", 0),
+            "blind_notified": d.get("blind_notified", False)}
 
 
 def _save_state(st):
@@ -299,8 +337,8 @@ def _alarm_part(now):
             return 1
         _log("STATE-ERROR: %s ilegível — sem deduplicação nada é enviado agora; arquivo posto de lado, a próxima rodada recomeça limpa" % STATE_PATH)
         return 0
-    held_ids = _read_held()
-    if held_ids is None:
+    res = _read_held()
+    if res is None:
         state = dict(state, blind=state["blind"] + 1)
         _log("WARN: bd list --label %s falhou/ilegível em %s (rodada cega nº %d) — NÃO é 'nenhuma presa'" % (LABEL, STORE, state["blind"]))
         if state["blind"] >= BLIND_AFTER and not state["blind_notified"] and not DRY_RUN:
@@ -311,6 +349,7 @@ def _alarm_part(now):
         if not DRY_RUN:
             _save_state(state)
         return 1
+    held_ids, unreadable = res
     state = dict(state, blind=0, blind_notified=False)
     anchors = _anchors(held_ids)
     held = [{"id": i, "anchor": anchors.get(i)} for i in held_ids]
@@ -320,17 +359,18 @@ def _alarm_part(now):
         for i in items:
             _log("ALERT %s idade=%s faixa=%d" % (i["id"], "desconhecida" if i["unknown"] else _h(i["age"]), i["band"]))
         long_msg = format_alarm(items)
-        short = "%d bead(s) do WA esperam restart há >%s: %s" % (len(items), _h(LIMIT_SEC), ", ".join(i["id"] for i in items[:5]) + (" ..." if len(items) > 5 else ""))
+        short = _short(items)
         if DRY_RUN:
             _log("DRY_RUN: não envia nem grava estado (%d bead(s) alarmariam)" % len(items))
         elif _send("Entrega WA parada", long_msg, short, 4 if any(i["band"] >= 2 for i in items) else 3):
             sent = items
         else:
             _log("WARN: nudge e notify falharam — as beads seguem 'não avisadas' e entram na próxima rodada")
-    _log("held=%d alarmadas=%d desconhecidas=%d" % (len(held_ids), len(sent), sum(1 for i in items if i["unknown"])))
+    _log("held=%d alarmadas=%d desconhecidas=%d registros_sem_id=%d" % (len(held_ids), len(sent), sum(1 for i in items if i["unknown"]), unreadable))
     if DRY_RUN:
         return 0
-    return 0 if _save_state(reconcile_state(state, set(held_ids), sent, True)) else 1
+    # registro sem id legível pode ser uma bead já alarmada: nesta rodada o store só respondeu em parte e ninguém é esquecido (store_ok=False)
+    return 0 if _save_state(reconcile_state(state, set(held_ids), sent, unreadable == 0, now)) else 1
 
 
 def run_cycle(now=None):

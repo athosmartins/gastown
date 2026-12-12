@@ -65,23 +65,39 @@ d = [i for i in items if i["id"] == "wa-d"][0]
 check("plan: idade desconhecida vem marcada e sem número", d["unknown"] is True and d["age"] is None, str(d))
 check("plan: faixa da wa-c (30 h) = 2", [i for i in items if i["id"] == "wa-c"][0]["band"] == 2)
 check("plan: o mais velho primeiro, o desconhecido por último", ids == ["wa-c", "wa-a", "wa-d"], str(ids))
-check("plan: mesma faixa já alarmada não repete",
-      W.plan_alarms(held, {"alarmed": {"wa-a": 0, "wa-c": 2, "wa-d": 0}}, NOW) == [])
-again = W.plan_alarms(held, {"alarmed": {"wa-a": 0, "wa-c": 1, "wa-d": 0}}, NOW)
+check("plan: mesma faixa já alarmada não repete (a desconhecida tem registro próprio)",
+      W.plan_alarms(held, {"alarmed": {"wa-a": 0, "wa-c": 2}, "unknown": {"wa-d": NOW - 60}}, NOW) == [])
+again = W.plan_alarms(held, {"alarmed": {"wa-a": 0, "wa-c": 1}, "unknown": {"wa-d": NOW - 60}}, NOW)
 check("plan: faixa nova (1 -> 2) alarma de novo, só ela", [i["id"] for i in again] == ["wa-c"], str(again))
-check("plan: estado com faixa MAIOR que a atual não alarma", W.plan_alarms(held, {"alarmed": {"wa-a": 3, "wa-c": 3, "wa-d": 3}}, NOW) == [])
+check("plan: estado com faixa MAIOR que a atual não alarma", W.plan_alarms(held, {"alarmed": {"wa-a": 3, "wa-c": 3}, "unknown": {"wa-d": NOW}}, NOW) == [])
+# idade desconhecida NÃO gasta a faixa >2 h (ga-ultd2lp.1.1, gate 1): "wa-d" avisada como desconhecida, depois com idade legível de 3 h -> alarma a faixa 0
+d3 = W.plan_alarms([{"id": "wa-d", "anchor": NOW - 3 * H}], {"alarmed": {}, "unknown": {"wa-d": NOW - 60}}, NOW)
+check("plan: desconhecida avisada antes NÃO cala a faixa >2 h quando a idade fica legível", [(i["id"], i["band"], i["unknown"]) for i in d3] == [("wa-d", 0, False)], str(d3))
+check("plan: desconhecida avisada há <24 h não repete", W.plan_alarms([{"id": "wa-d", "anchor": None}], {"unknown": {"wa-d": NOW - 23 * H}}, NOW) == [])
+check("plan: desconhecida avisada há >=24 h repete", len(W.plan_alarms([{"id": "wa-d", "anchor": None}], {"unknown": {"wa-d": NOW - 24 * H}}, NOW)) == 1)
+check("plan: data do último aviso no futuro não cala a desconhecida", len(W.plan_alarms([{"id": "wa-d", "anchor": None}], {"unknown": {"wa-d": NOW + 5 * H}}, NOW)) == 1)
+# âncora no futuro: lixo ou relógio torto = DESCONHECIDA (nunca "idade zero" calada); dentro da folga de 300 s é só uma bead recém-chegada
+fut = W.plan_alarms([{"id": "wa-f", "anchor": NOW + 86400}], {"alarmed": {}}, NOW)
+check("plan: âncora 1 dia no futuro = idade DESCONHECIDA, alarma", [(i["id"], i["unknown"], i["age"]) for i in fut] == [("wa-f", True, None)], str(fut))
+check("plan: âncora 60 s no futuro (folga de relógio) = recém-chegada, não alarma", W.plan_alarms([{"id": "wa-f", "anchor": NOW + 60}], {"alarmed": {}}, NOW) == [])
+check("plan: âncora 301 s no futuro já é desconhecida", len(W.plan_alarms([{"id": "wa-f", "anchor": NOW + 301}], {"alarmed": {}}, NOW)) == 1)
 check("plan: held vazio -> nada", W.plan_alarms([], {"alarmed": {}}, NOW) == [])
 
 # ── reconcile_state ──────────────────────────────────────────────────────────────
 st = {"alarmed": {"wa-a": 0, "wa-gone": 1}, "blind": 0}
 sent = [{"id": "wa-c", "band": 2, "unknown": False, "age": 30 * H}, {"id": "wa-a", "band": 1, "unknown": False, "age": 7 * H}]
-n = W.reconcile_state(st, {"wa-a", "wa-c"}, sent, True)
+n = W.reconcile_state(st, {"wa-a", "wa-c"}, sent, True, NOW)
 check("reconcile: grava a faixa enviada", n["alarmed"] == {"wa-a": 1, "wa-c": 2}, str(n))
 check("reconcile: bead que saiu do pending-restart sai do estado (loja legível)", "wa-gone" not in n["alarmed"])
-n2 = W.reconcile_state(st, set(), [], False)
+n2 = W.reconcile_state(st, set(), [], False, NOW)
 check("reconcile: loja ILEGÍVEL não esquece ninguém", n2["alarmed"] == {"wa-a": 0, "wa-gone": 1}, str(n2))
 check("reconcile: não muta o estado de entrada", st["alarmed"] == {"wa-a": 0, "wa-gone": 1})
-check("reconcile: nunca BAIXA a faixa", W.reconcile_state({"alarmed": {"wa-a": 3}}, {"wa-a"}, [{"id": "wa-a", "band": 0}], True)["alarmed"]["wa-a"] == 3)
+check("reconcile: nunca BAIXA a faixa", W.reconcile_state({"alarmed": {"wa-a": 3}}, {"wa-a"}, [{"id": "wa-a", "band": 0, "unknown": False}], True, NOW)["alarmed"]["wa-a"] == 3)
+nu = W.reconcile_state({"alarmed": {"wa-a": 0}, "unknown": {"wa-gone": 5}}, {"wa-a", "wa-u"}, [{"id": "wa-u", "band": -1, "unknown": True, "age": None}], True, NOW)
+check("reconcile: desconhecida enviada vai para 'unknown' com a hora, sem tocar as faixas", nu["unknown"] == {"wa-u": NOW} and nu["alarmed"] == {"wa-a": 0}, str(nu))
+check("reconcile: desconhecida que saiu do pending-restart some (loja legível)", "wa-gone" not in nu["unknown"])
+nf = W.reconcile_state({"alarmed": {"wa-a": 0}, "unknown": {"wa-gone": 5}}, {"wa-a"}, [], False, NOW)
+check("reconcile: loja só em parte legível não esquece ninguém (nem desconhecida)", nf["alarmed"] == {"wa-a": 0} and nf["unknown"] == {"wa-gone": 5}, str(nf))
 
 # ── run_cycle: mundo falso ─────────────────────────────────────────────────────────
 class World:
@@ -212,7 +228,75 @@ W.run_cycle(NOW)
 t7 = " ".join([c for c in w7.sent() if "nudge" in c][0]) if w7.sent() else ""
 check("âncora ilegível: alarma", t7 != "", str(w7.sent()))
 check("âncora ilegível: o texto diz idade DESCONHECIDA", "desconhecida" in t7.lower() and "wa-x" in t7, t7[:300])
-check("âncora ilegível: estado marca a bead (não repete a cada rodada)", state()["alarmed"] == {"wa-x": 0}, str(state()))
+check("âncora ilegível: o cabeçalho NÃO afirma 'há mais de 2.0 h' para quem tem idade desconhecida", "há mais de" not in t7 and "DESCONHECIDA" in t7, t7[:300])
+check("âncora ilegível: nenhuma faixa é gasta; o aviso fica no registro 'unknown'", state()["alarmed"] == {} and list(state()["unknown"]) == ["wa-x"], str(state()))
+check("âncora ilegível: o notify também não afirma '>2.0 h'", all(">2.0 h" not in " ".join(c) for c in w7.sent() if c[0] == W.NOTIFY_BIN), str(w7.sent()))
+w7r = World(list=beadlist("wa-x"), anchors=(1, ""), holds=(1, ""))
+W._run = w7r
+W.run_cycle(NOW + 1207)
+check("âncora ilegível: a rodada seguinte (ainda ilegível) não repete", w7r.sent() == [], str(w7r.sent()))
+# o caso do gate (ga-9gk84s3): bead de 10 min, bd sql piscou; 3 h depois a idade é legível -> o alarme conhecido sai (a faixa >2 h não foi gasta)
+fresh()
+wg1 = World(list=beadlist("wa-x"), anchors=(1, ""), holds=(1, ""))
+W._run = wg1
+W.run_cycle(NOW - 3 * H + 600)  # 10 min depois do rótulo, sql ilegível
+wg2 = World(list=beadlist("wa-x"), anchors=anchors(**{"wa-x": 3 * H}))
+W._run = wg2
+W.run_cycle(NOW)
+tg = " ".join([c for c in wg2.sent() if "nudge" in c][0]) if wg2.sent() else ""
+check("desconhecida aos 10 min, legível aos 3 h: ALARMA a faixa >2 h (idade 3.0 h)", "wa-x" in tg and "3.0 h" in tg and "DESCONHECIDA" not in tg, tg[:300])
+check("desconhecida -> conhecida: estado tem a faixa 0 e guarda o aviso de desconhecida", state()["alarmed"] == {"wa-x": 0} and "wa-x" in state()["unknown"], str(state()))
+wg3 = World(list=beadlist("wa-x"), anchors=(1, ""), holds=(1, ""))
+W._run = wg3
+W.run_cycle(NOW + 1207)
+check("conhecida e depois piscou: a desconhecida já avisada não repete em seguida", wg3.sent() == [], str(wg3.sent()))
+wg4 = World(list=beadlist("wa-x"), anchors=(1, ""), holds=(1, ""))
+W._run = wg4
+W.run_cycle(NOW + 24 * H + 1)
+check("desconhecida há mais de 24 h sem aviso: repete", len([c for c in wg4.sent() if "nudge" in c]) == 1, str(wg4.sent()))
+# mistura: cabeçalho separa conhecida (>2 h) de desconhecida
+fresh()
+wm = World(list=beadlist("wa-k", "wa-u"), anchors=anchors(**{"wa-k": 5 * H}), holds=(0, "[]"))
+W._run = wm
+W.run_cycle(NOW)
+tm = " ".join([c for c in wm.sent() if "nudge" in c][0]) if wm.sent() else ""
+check("mistura: 1 conhecida há mais de 2.0 h e 1 DESCONHECIDA, em frases separadas", "1 bead(s) do WA mergeada(s) esperam restart" in tm and "1 bead(s) com idade DESCONHECIDA" in tm, tm[:400])
+tn = [c for c in wm.sent() if c[0] == W.NOTIFY_BIN][0][-1]
+check("mistura: o notify separa '>2.0 h: wa-k' de 'DESCONHECIDA: wa-u'", ">2.0 h: wa-k" in tn and "DESCONHECIDA: wa-u" in tn, tn)
+# âncora no futuro = desconhecida (não vira idade zero calada)
+fresh()
+wf = World(list=beadlist("wa-f"), anchors=(0, json.dumps([{"issue_id": "wa-f", "at": iso(-86400)}])))
+W._run = wf
+W.run_cycle(NOW)
+tf = " ".join([c for c in wf.sent() if "nudge" in c][0]) if wf.sent() else ""
+check("âncora no futuro: alarma como idade DESCONHECIDA", "wa-f" in tf and "DESCONHECIDA" in tf, tf[:300])
+# um canal só ilegível (events ok, comments falhou, e vice-versa) também avisa no log
+import contextlib, io
+for lbl, kw, want in [("comments", dict(anchors=anchors(**{"wa-a": 3 * H}), holds=(1, "")), "comments ilegível"),
+                      ("events", dict(anchors=(1, ""), holds=(0, "[]")), "events ilegível"),
+                      ("os dois", dict(anchors=(1, ""), holds=(1, "")), "events e comments ilegível")]:
+    fresh()
+    W._run = World(list=beadlist("wa-a"), **kw)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        W.run_cycle(NOW)
+    check("WARN quando só %s falha" % lbl, "WARN: " + want in buf.getvalue(), buf.getvalue()[:300])
+fresh()
+W._run = World(list=beadlist("wa-a"), anchors=anchors(**{"wa-a": 3 * H}), holds=(0, "[]"))
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    W.run_cycle(NOW)
+check("sem WARN de âncora quando as duas leituras respondem", "ilegível" not in buf.getvalue(), buf.getvalue()[:300])
+# registro sem id legível: o store respondeu só em parte, ninguém é esquecido (a bead alarmada não pode alarmar de novo depois)
+fresh()
+with open(W.STATE_PATH, "w") as f:
+    json.dump({"alarmed": {"wa-a": 0}, "unknown": {"wa-u": NOW}, "blind": 0}, f)
+W._run = World(list=(0, json.dumps([{"id": "wa-z"}, {}])), anchors=anchors(**{"wa-z": 1 * H}))
+W.run_cycle(NOW + 60)
+check("registro sem id legível: estado de quem não apareceu fica intacto", state()["alarmed"] == {"wa-a": 0} and "wa-u" in state()["unknown"], str(state()))
+W._run = World(list=(0, json.dumps([{"id": "wa-z"}])), anchors=anchors(**{"wa-z": 1 * H}))
+W.run_cycle(NOW + 120)
+check("lista inteira legível sem elas: aí sim as que saíram são esquecidas", state()["alarmed"] == {} and state()["unknown"] == {}, str(state()))
 # âncora só pelo comentário de hold
 fresh()
 w7b = World(list=beadlist("wa-y"), anchors=(0, "[]"), holds=(0, json.dumps([{"issue_id": "wa-y", "at": iso(5 * H)}])))
@@ -268,7 +352,8 @@ W._run = w10b
 W.run_cycle(NOW + 60)
 check("estado corrompido: a rodada seguinte alarma normalmente", len(w10b.sent()) == 2)
 # estado com forma errada também é "ilegível"
-for badstate in ('{"alarmed": [], "blind": 0}', '{"alarmed": {"wa-a": "x"}, "blind": 0}', '{"alarmed": {}, "blind": "z"}', "[]"):
+for badstate in ('{"alarmed": [], "blind": 0}', '{"alarmed": {"wa-a": "x"}, "blind": 0}', '{"alarmed": {}, "blind": "z"}', "[]",
+                 '{"alarmed": {}, "unknown": [], "blind": 0}', '{"alarmed": {}, "unknown": {"wa-a": "x"}, "blind": 0}'):
     fresh()
     with open(W.STATE_PATH, "w") as f:
         f.write(badstate)
@@ -288,7 +373,7 @@ check("SQL: id malformado nunca entra na consulta", sqls and all("DROP" not in q
 check("SQL: o id bom entra", any("wa-ok1" in q for q in sqls))
 # cada camada de defesa sozinha: _read_held descarta o id ruim, e _ids_sql também (a outra camada não pode mascarar)
 W._run = World(list=(0, json.dumps([{"id": "wa-ok1"}, {"id": "x'; DROP"}, {"id": 7}, {}])))
-check("_read_held: só ids válidos passam", W._read_held() == ["wa-ok1"], str(W._read_held()))
+check("_read_held: só ids válidos passam, e diz quantos registros ficaram sem id legível", W._read_held() == (["wa-ok1"], 3), str(W._read_held()))
 lst12, ok12 = W._ids_sql(["wa-ok1", "x'; DROP", "wa-ok1", 7, None])
 check("_ids_sql: só ids válidos, sem repetição, entre aspas", ok12 == ["wa-ok1"] and lst12 == "'wa-ok1'", "%r %r" % (lst12, ok12))
 
@@ -332,6 +417,9 @@ def spawn(env_extra):
                PRA_BD=os.path.join(TMP, "nobd"), PRA_GC=os.path.join(TMP, "nogc"), PRA_NOTIFY=os.path.join(TMP, "nonotify"))
     env.update(env_extra)
     return subprocess.run([sys.executable, SCRIPT], capture_output=True, text=True, timeout=60, env=env)
+for val, want in [("1", True), ("0", False), ("true", True), ("", True), ("yes", True)]:  # só "0" envia: o erro de digitação cai no lado inerte
+    rd = spawn({"PRA_DRY_RUN": val})
+    check("PRA_DRY_RUN=%r -> dry_run=%s" % (val, want), ("dry_run=%s" % want) in rd.stdout, rd.stdout[:200])
 r = spawn({"PRA_ENABLED": "0"})
 check("kill-switch PRA_ENABLED=0: rc 0 e diz no log", r.returncode == 0 and "kill-switch" in r.stdout, r.stdout + r.stderr)
 check("kill-switch: loga 'start' primeiro (batimento)", r.stdout.lstrip().startswith("[pending-restart-alarm] start"), r.stdout[:200])

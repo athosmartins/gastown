@@ -13,7 +13,8 @@ Medido em 12/12: 9 beads do WhatsApp mergeadas esperavam restart de daemon (`del
 `scripts/pending-restart-age-alarm.py`, a cada 1207 s (um run mede ~50 s). Só detecta; nenhuma bead é alterada (nem comentário: mexeria em `updated_at`, que o `story-delivery` usa como âncora).
 
 1. `bd -C whatsapp_automation list --label delivery:pending-restart --limit 0` (sem `--limit 0` o bd trunca em 50 sem avisar).
-2. Idade = agora − quando o rótulo foi posto: o evento `Added label: delivery:pending-restart` da tabela `events`; sem ele, o comentário de hold do gate. Nenhum dos dois legível → idade **DESCONHECIDA**: a bead alarma assim mesmo e o texto diz isso. Nunca vira "idade zero".
+2. Idade = agora − quando o rótulo foi posto: o evento `Added label: delivery:pending-restart` da tabela `events`; sem ele, o comentário de hold do gate. Nenhum dos dois legível, ou um horário no futuro (além de 300 s de folga de relógio) → idade **DESCONHECIDA**: a bead alarma assim mesmo, numa frase própria ("idade DESCONHECIDA", sem afirmar que passou de 2 h). Nunca vira "idade zero".
+   O aviso de idade desconhecida tem registro PRÓPRIO no estado (`unknown`: bead → quando avisei) e **não gasta a faixa >2 h**: se a idade ficar legível depois e passar de 2 h, o alarme conhecido sai. Repete a cada 24 h enquanto a idade seguir desconhecida (`PRA_UNKNOWN_REPEAT`).
 3. Passou de 2 h (estritamente): UM nudge ao `mayor/` + UM `notify`, agregados, **1 vez por bead por faixa** (>2 h, >6 h, >24 h, >72 h). Estado em `.gc/state/pending-restart-age-alarm.json`.
 
 ## O que ele NÃO faz
@@ -24,7 +25,7 @@ Medido em 12/12: 9 beads do WhatsApp mergeadas esperavam restart de daemon (`del
 ## Como ligar
 O plist NÃO está carregado ao mergear (mergeado ≠ vivo). Fica em `scripts/` de propósito: o deploy só instala `com.gascity.*.plist` de `packs/town-deltas/assets/`.
 ```bash
-PRA_DRY_RUN=1 python3 scripts/pending-restart-age-alarm.py     # na mão: lê tudo, não envia, não grava o estado do alarme
+PRA_DRY_RUN=1 python3 scripts/pending-restart-age-alarm.py     # na mão: lê tudo, não envia, não grava o estado do alarme (qualquer valor ≠ 0 liga o dry-run; só "0" envia)
 cp scripts/com.gascity.pending-restart-age-alarm.plist ~/Library/LaunchAgents/
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gascity.pending-restart-age-alarm.plist
 ```
@@ -33,12 +34,13 @@ O plist vem com `PRA_DRY_RUN=0`: a primeira rodada manda UM nudge+notify com tod
 ## Ler um alarme
 Cada linha do nudge: `- <bead> — <idade> [faixa >N h]`. As mesmas linhas saem como `ALERT` no `.out`, que é o registro durável (o nudge é efêmero). Para conferir uma bead: `bd -C /Users/athos/gt/whatsapp_automation show <id>`.
 
-**Detector cego:** `bd list` falhou/ilegível → rc 1, nada é lido como "nenhuma presa", o estado do alarme fica intacto. Na 3ª rodada seguida cega o Mayor recebe UM aviso "DETECTOR CEGO"; uma leitura boa zera o contador.
+**Detector cego:** `bd list` falhou/ilegível → rc 1, nada é lido como "nenhuma presa", o estado do alarme fica intacto. Registro da lista sem `id` legível (`registros_sem_id` no log) conta como resposta PARCIAL: nessa rodada ninguém é esquecido do estado. Só um dos canais de âncora ilegível (`events` ou `comments`) também dá `WARN` no log. Na 3ª rodada seguida cega o Mayor recebe UM aviso "DETECTOR CEGO"; uma leitura boa zera o contador.
 
 ## Como provar que funciona
-`python3 scripts/pending-restart-age-alarm.selftest.py` (funções puras em tabela, `run_cycle` num mundo falso cujo `bd`/`gc`/`notify` falham de todo jeito, e o processo real para kill-switch e instância única). Reprova com os mutantes do alarme (limite de 2 h inclusivo, idade desconhecida lida como zero, store ilegível lido como vazio, estado esquecido na leitura cega, repetição de alarme, canal falho marcado como enviado, id sem validação entrando em SQL, kill-switch ignorado, dry-run que envia ou grava): 20 de 22 reprovam; os 2 que sobrevivem são equivalentes (o `<=` na guarda de `band_of`, já estrito pela soma logo abaixo; `_sql` devolvendo `[]` em vez de `None`, que só muda a linha de WARN). Rode um mutante com `PRA_UNDER_TEST=<copia do script>`, sob `heavy-guard.sh --max-file-mb 512`.
+`python3 scripts/pending-restart-age-alarm.selftest.py` (funções puras em tabela, `run_cycle` num mundo falso cujo `bd`/`gc`/`notify` falham de todo jeito, e o processo real para kill-switch e instância única). Reprova com 20 mutantes (medido na correção do gate 1, 20 de 20 mortos): limite de 2 h inclusivo, idade desconhecida que gasta a faixa 0, que nunca repete ou que repete com data no futuro, âncora no futuro lida como idade zero, folga de relógio zero, registro sem id que apaga o estado, dry-run só com `1`, `WARN` só quando os dois canais falham, cabeçalho e notify que afirmam ">2 h" para idade desconhecida, store ilegível lido como vazio, canal falho marcado como enviado, estado esquecido na leitura cega, alarme repetido na mesma faixa, kill-switch ignorado, dry-run que envia, id sem validação entrando em SQL, forma errada de `unknown` aceita, `unknown` não gravado. Os dois equivalentes da 1ª rodada (o `<=` na guarda de `band_of`; `_sql` devolvendo `[]` em vez de `None`) ficaram de fora desta bateria. Rode um mutante com `PRA_UNDER_TEST=<copia do script>`, sob `heavy-guard.sh --max-file-mb 512`.
 
 ## Limites conhecidos
 - O horário do alarme é o do rótulo, não o do merge: ~7 min depois (o gate demora entre o merge e o hold).
-- A bead `wa-emqyxx` tem o rótulo há ~9 dias sem comentário de hold: o alarme diz "sem comentário de hold do gate"; achar o dono é trabalho humano.
+- A bead `wa-emqyxx` tem o rótulo há ~9 dias sem comentário de hold: se também faltar o evento, a idade fica DESCONHECIDA e o alarme repete a cada 24 h; achar o dono é trabalho humano.
+- Idade conhecida não repete depois de >72 h (a última faixa): a bead segue na lista do `bd`, mas o alarme não a cita de novo.
 - `delivery:partial` e `delivery:pending-vm` não geram alarme próprio.
