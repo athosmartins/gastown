@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""athos-questions.py (ga-ow5rrme): the ONE list of product questions that wait for the Athos. He does not open the Kanban (decision 12/12): the Mayor takes the questions to him in his own conversation
+(AskUserQuestion, up to 4 at a time, recommendation first) and applies each answer on the bead at once. The record lives in the bead's metadata, because a remote dog can write only athos.* (a file would have a second owner):
+athos.contexto (1 line), athos.pergunta (1 line, ends in ?), athos.opcoes (JSON [{opcao, efeito}], 2-4, the 1st is the recommendation, each efeito says what he gains and what he loses), athos.pergunta_em, athos.resposta, athos.resposta_em.
+ask     records a question: metadata, a "Pergunta:" comment, the labels aguarda:athos + next-action:mayor where the node allows (the relay then wakes the Mayor), a nudge to the Mayor only when the labels did not go.
+list    reads every store: the ready questions, the most unblocking first; --json carries the AskUserQuestion payload. A bead that waits for the Athos WITHOUT a ready question is a DEFECT of the unblocker, never a question for him.
+answer  (the Mayor or a crew, never a pool session: a worker cannot speak for the Athos, rule Nº 4) writes his answer verbatim with the date, removes the labels one per call, checks, wakes the worker.
+STATES  every read has three (found / not found / could not read); a store that cannot be read is NÃO CONFERI (exit 1), never "no questions". EXIT 0 done · 1 not done or not read · 2 refused or usage. Runbook: docs/runbooks/athos-questions.md"""
+import argparse
+import calendar
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+CITY_DEFAULT = "/Users/athos/gt/.gascity-gastown-hq"
+LABELS = ("aguarda:athos", "next-action:mayor")  # the pool convention (ga-ij162cl): the relay sees the 1st, the reclaim guards respect the 2nd
+WAIT = LABELS + ("story:needs-approval", "blocked-reason:decision")  # + any next-action:athos*: a bead with one of these waits for a decision
+CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f  ‎‏؜‪-‮⁦-⁩]")  # the node shim's own set: what it refuses to type into another session
+GAIN, LOSS = re.compile(r"\bganha\b", re.I), re.compile(r"\bperde\b", re.I)
+
+
+class Cfg:
+    def __init__(self, env):
+        g = env.get
+        self.city, self.bd, self.gc, self.mayor, self.call_t, self.env = g("GC_CITY_PATH") or CITY_DEFAULT, g("BD_BIN") or "bd", g("GC_BIN") or "gc", g("ATHOS_Q_MAYOR") or "gastown.mayor", 40, env
+
+    def bd_at(self, store):
+        return [self.bd] + (["-C", store] if store else [])
+
+
+class RealIO:
+    now = staticmethod(time.time)
+
+    def run(self, argv, timeout):
+        """(rc, stdout); None = could not start or timed out: never an empty answer"""
+        try:
+            p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return p.returncode, p.stdout
+
+
+def ok(r):
+    return r is not None and r[0] == 0
+
+
+def say(rc, msg):
+    print(msg)
+    return rc
+
+
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def first_json(text):
+    """the first JSON value of the output (bd may print a WARN before it); None = none"""
+    i = min([k for k in (text.find("["), text.find("{")) if k >= 0], default=-1)
+    try:
+        return json.JSONDecoder().raw_decode(text, i)[0] if i >= 0 else None
+    except ValueError:
+        return None
+
+
+def read_bead(io, cfg, bead, store):
+    """('found', bead) | ('missing', None) | ('unreadable', None)"""
+    # vazio (lista vazia, ou o envelope «no issues found» que o bd devolve para id que a loja não tem, com rc 1 ou 0) → missing; falhou/ilegível (não rodou, rc≠0 sem o envelope, não é JSON, forma estranha) → unreadable, nunca «não existe»
+    r = io.run(cfg.bd_at(store) + ["show", bead, "--json"], cfg.call_t)
+    d = first_json(r[1]) if r is not None else None
+    if isinstance(d, dict) and "no issue" in str(d.get("error", "")):
+        return "missing", None
+    if r is None or r[0] != 0 or d is None:
+        return "unreadable", None
+    if d == []:
+        return "missing", None
+    b = d[0] if isinstance(d, list) else None
+    return ("found", b) if isinstance(b, dict) and b.get("id") == bead else ("unreadable", None)
+
+
+def one_line(s, lo, hi, what):
+    # vazio (só espaços) → o mesmo erro de tamanho; falhou/ilegível (quebra de linha, controle) → erro próprio: o valor que o nó recusaria ou que quebraria o nudge nunca é gravado
+    if CTRL.search(s):
+        return "%s tem de ser 1 linha, sem quebra nem caractere de controle" % what
+    return None if lo <= len(s) <= hi else "%s com %d caracteres (aceito %d a %d)" % (what, len(s), lo, hi)
+
+
+def check_question(contexto, pergunta, opcoes):
+    """(options as stored, None) | (None, why not): the same rules for what a worker writes and for what the list reads back"""
+    contexto, pergunta = (contexto or "").strip(), (pergunta or "").strip()
+    errs = [one_line(contexto, 10, 240, "contexto"), one_line(pergunta, 5, 240, "pergunta")]
+    if not errs[1] and not pergunta.endswith("?"):
+        errs[1] = "pergunta tem de terminar em «?»: é uma escolha para o Athos, não um aviso"
+    if not isinstance(opcoes, list) or not 2 <= len(opcoes) <= 4:
+        errs.append("opções: 2 a 4 (a 1ª é a SUA recomendação), recebi %s" % (len(opcoes) if isinstance(opcoes, list) else "algo que não é lista"))
+        opcoes = []
+    seen, ops = set(), []
+    for i, o in enumerate(opcoes, 1):
+        o = o if isinstance(o, dict) else {}
+        lab, ef = str(o.get("opcao") or "").strip(), str(o.get("efeito") or "").strip()
+        for what, val, lo, hi in (("rótulo", lab, 1, 40), ("efeito", ef, 10, 260)):
+            errs.append(one_line(val, lo, hi, what) and "opção %d: %s" % (i, one_line(val, lo, hi, what)))
+        if lab.lower() in seen:
+            errs.append("opção %d: rótulo repetido" % i)
+        seen.add(lab.lower())
+        if len(ef) >= 10 and not (GAIN.search(ef) and LOSS.search(ef)):
+            errs.append("opção %d: o efeito tem de dizer o que ele ganha e o que perde («Ganha …; perde …»)" % i)
+        ops.append({"opcao": lab, "efeito": ef})
+    errs = [e for e in errs if e]
+    return (None, "; ".join(errs)) if errs else (ops, None)
+
+
+def cmd_ask(io, cfg, a):
+    raw = [x.partition("|") for x in a.opcao]
+    if not all(sep for _, sep, _ in raw):
+        return say(2, "pergunta RECUSADA, nenhuma escrita feita: cada --opcao é 'rótulo | ganha …; perde …' (falta o «|» numa delas)")
+    ops, err = check_question(a.contexto, a.pergunta, [{"opcao": lab, "efeito": ef} for lab, _, ef in raw])
+    if err:
+        return say(2, "pergunta RECUSADA, nenhuma escrita feita: " + err)
+    st, b = read_bead(io, cfg, a.bead, a.store)
+    if st != "found":
+        return say(1, ("NÃO consegui ler a bead %s (o bd falhou ou a resposta não é legível): nenhuma escrita feita" % a.bead) if st == "unreadable"
+                   else "a bead %s não existe nesta loja (bead de outro rig? use --store <pasta do rig>): nenhuma escrita feita" % a.bead)
+    if b.get("status") == "closed":
+        return say(1, "a bead %s está fechada: pergunta ao Athos numa bead fechada não chega a ninguém, nenhuma escrita feita" % a.bead)
+    md = b.get("metadata") if isinstance(b.get("metadata"), dict) else {}
+    new = {"athos.contexto": a.contexto.strip(), "athos.pergunta": a.pergunta.strip(), "athos.opcoes": json.dumps(ops, ensure_ascii=False, separators=(",", ":"))}
+    bd = cfg.bd_at(a.store)
+    if all(md.get(k) == v for k, v in new.items()) and not str(md.get("athos.resposta") or "").strip():
+        print("pergunta já registrada em %s (igual à gravada e ainda sem resposta): metadata e comentário ficam como estão" % a.bead)
+    else:
+        new.update({"athos.pergunta_em": iso(io.now()), "athos.resposta": "", "athos.resposta_em": ""})
+        if not ok(io.run(bd + ["update", a.bead] + [x for k, v in new.items() for x in ("--set-metadata", "%s=%s" % (k, v))], cfg.call_t)):
+            return say(1, "a escrita da metadata em %s FALHOU: nada foi gravado, repita" % a.bead)
+        lines = ["Pergunta: %s %s" % (new["athos.contexto"], new["athos.pergunta"])] + ["%d) %s%s — %s" % (i, o["opcao"], " (recomendada)" if i == 1 else "", o["efeito"]) for i, o in enumerate(ops, 1)]
+        lines.append("[athos-questions ask, %s: o Mayor leva esta pergunta ao Athos por AskUserQuestion e grava a resposta aqui; técnico não vira pergunta]" % new["athos.pergunta_em"])
+        if not ok(io.run(bd + ["comment", a.bead, "\n".join(lines)], cfg.call_t)):
+            print("AVISO: o comentário «Pergunta:» NÃO foi gravado (a metadata está): o alerta do Mayor vai citar o texto de reserva")
+    labelled = all([ok(io.run(bd + ["label", "add", a.bead, lab], cfg.call_t)) for lab in LABELS])
+    msg = "ASK-ATHOS: pergunta de produto pronta em %s (%d opções, a 1ª é a recomendada): rode python3 -I $GC_CITY_PATH/scripts/athos-questions.py list --top 4" % (a.bead, len(ops))
+    woke = labelled or ok(io.run([cfg.gc, "session", "nudge", cfg.mayor, msg, "--delivery", "wait-idle"], cfg.call_t))
+    if not woke:
+        return say(1, "pergunta gravada em %s, mas NINGUÉM foi avisado: os rótulos não saíram e o nudge ao Mayor falhou. Avise: gc session nudge %s \"%s\"" % (a.bead, cfg.mayor, msg))
+    return say(0, "pergunta registrada em %s (%d opções); " % (a.bead, len(ops)) + ("rótulos %s gravados: o relay acorda o Mayor em até 3 min" % " + ".join(LABELS) if labelled
+               else "rótulos NÃO gravados (o nó não deixa): o Mayor foi avisado por nudge"))
+
+
+def jload(io, argv, timeout):
+    # vazio/falhou/ilegível: None = não rodou, rc≠0 ou sem JSON; quem chama trata None como «não li», nunca como lista vazia
+    r = io.run(argv, timeout)
+    return first_json(r[1]) if ok(r) else None
+
+
+def stores(io, cfg):
+    """([(name, path)] with the HQ first, the rig list was readable)"""
+    # vazio ({"rigs": []}) → só o HQ, e é leitura boa; falhou/ilegível (rc≠0, não é JSON, forma estranha) → só o HQ e False: o chamador diz NÃO CONFERI, nunca «não há rigs»
+    d = jload(io, [cfg.gc, "rig", "list", "--json"], cfg.call_t)
+    rigs = d.get("rigs") if isinstance(d, dict) else d
+    out = [("hq", cfg.city)]
+    if not isinstance(rigs, list):
+        return out, False
+    for r in rigs:
+        p = r.get("path") if isinstance(r, dict) and r.get("hq") is not True else None
+        if isinstance(p, str) and p and all(p != o[1] for o in out):
+            out.append((re.sub(r"[^\w.:@/-]", "?", str(r.get("name") or os.path.basename(p)))[:40], p))
+    return out, True
+
+
+def qstate(b):
+    """('none', None) | ('answered', None) | ('ready', question) | ('broken', why)"""
+    md = b.get("metadata") if isinstance(b.get("metadata"), dict) else {}
+    perg, raw = str(md.get("athos.pergunta") or "").strip(), md.get("athos.opcoes")
+    # vazio (nem athos.pergunta nem athos.opcoes) → none; falhou/ilegível (uma sem a outra, JSON torto, regra quebrada) → broken com o motivo: pergunta torta aparece como defeito, nunca some
+    if not perg and not raw:
+        return "none", None
+    if str(md.get("athos.resposta") or "").strip():
+        return "answered", None
+    if not raw:
+        return "broken", "athos.opcoes ausente"
+    try:
+        ops = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return "broken", "athos.opcoes ilegível (não é JSON)"
+    ctx = str(md.get("athos.contexto") or "").strip()
+    ops, err = check_question(ctx, perg, ops)
+    return ("broken", err) if err else ("ready", {"contexto": ctx, "pergunta": perg, "opcoes": ops, "desde": str(md.get("athos.pergunta_em") or "")})
+
+
+def waiting_why(b):
+    """the labels that say the bead waits for a decision (the pool convention and the painel's Sua-vez conditions); [] = it does not"""
+    labels = [x for x in (b.get("labels") if isinstance(b.get("labels"), list) else []) if isinstance(x, str)]
+    return [x for x in labels if x in WAIT or x.startswith("next-action:athos")] + (["exec:manual sem dono"] if "exec:manual" in labels and not b.get("assignee") else [])
+
+
+def ask_payload(it):
+    """the AskUserQuestion parameters, ready to paste: the recommendation is the 1st option"""
+    return {"question": "%s %s" % (it["contexto"], it["pergunta"]), "header": it["id"][:12], "multiSelect": False,
+            "options": [{"label": o["opcao"] + (" (Recomendada)" if i == 0 else ""), "description": o["efeito"]} for i, o in enumerate(it["opcoes"])]}
+
+
+def scan(io, cfg):
+    """(ready questions, defects, names of what could not be read)"""
+    ready, defects, unread = [], [], []
+    sts, rigs_ok = stores(io, cfg)
+    if not rigs_ok:
+        unread.append("rigs")
+    for name, path in sts:
+        # vazio ([]) → a loja não tem bead aberta; falhou/ilegível (rc≠0, não é lista, item que não é bead com id) → loja NÃO LIDA: entra em `unread`, nunca em «sem perguntas»
+        d = jload(io, [cfg.bd, "-C", path, "list", "--limit", "0", "--json"], cfg.call_t)
+        if not isinstance(d, list) or any(not (isinstance(b, dict) and isinstance(b.get("id"), str)) for b in d):
+            unread.append(name)
+            continue
+        for b in d:
+            if b.get("status") == "closed":
+                continue
+            kind, q = qstate(b)
+            why = waiting_why(b)
+            num = lambda v, dflt: v if isinstance(v, int) and not isinstance(v, bool) else dflt  # noqa: E731
+            it = {"id": b["id"], "loja": name, "prioridade": num(b.get("priority"), 9), "destrava": num(b.get("dependent_count"), 0), "titulo": str(b.get("title") or "")[:80], "rotulos": why}
+            if kind == "ready":
+                it.update(q)
+                it["ask"] = ask_payload(it)
+                ready.append(it)
+            elif kind == "broken" or why:
+                it["motivo"] = ("pergunta ilegível: " + q) if kind == "broken" else ("respondida, mas o rótulo continua (a resposta não terminou de ser aplicada)" if kind == "answered"
+                                                                                  else "espera decisão sem pergunta pronta (o destravador decide, ou escreve a pergunta com athos-questions.py ask)")
+                defects.append(it)
+    ready.sort(key=lambda x: (x["prioridade"], -x["destrava"], x["desde"] or "~", x["id"]))
+    defects.sort(key=lambda x: (x["prioridade"], x["id"]))
+    return ready, defects, unread
+
+
+def age(since, now):
+    try:
+        h = (now - calendar.timegm(time.strptime(since, "%Y-%m-%dT%H:%M:%SZ"))) / 3600.0
+    except ValueError:
+        return "há ?"
+    return "há %dh" % h if h >= 1 else "há %dmin" % (h * 60)
+
+
+def render(top, total, defects, unread, now):
+    L = []
+    if top:
+        L.append("PERGUNTAS DE PRODUTO PRONTAS: %d (as %d mais destravadoras primeiro; o AskUserQuestion leva até 4 por vez, --json traz o payload)" % (total, len(top)))
+        for n, it in enumerate(top, 1):
+            L += ["%2d. %s  [P%s · destrava %d · %s · loja %s]" % (n, it["id"], it["prioridade"], it["destrava"], age(it["desde"], now), it["loja"]), "    %s %s" % (it["contexto"], it["pergunta"])]
+            L += ["    %d) %s%s — %s" % (i, o["opcao"], " (recomendada)" if i == 1 else "", o["efeito"]) for i, o in enumerate(it["opcoes"], 1)]
+        L.append("Resposta do Athos: athos-questions.py answer <bead> <n> (ou --texto \"…\" para o «Other»)")
+    elif not unread:
+        L.append("Nenhuma pergunta de produto pronta.")
+    if defects:
+        L.append("SEM PERGUNTA PRONTA (defeito do destravador, NUNCA pergunta ao Athos): %d" % len(defects))
+        L += [" - %s [%s] %s — %s" % (d["id"], ", ".join(d["rotulos"]) or "-", d["titulo"], d["motivo"]) for d in defects]
+    if unread:
+        L.append("NÃO CONFERI: %s — a leitura falhou; isto NÃO quer dizer que não há perguntas lá" % ", ".join(unread))
+    return "\n".join(L)
+
+
+def cmd_list(io, cfg, a):
+    ready, defects, unread = scan(io, cfg)
+    top = ready[:max(1, a.top)]
+    print(json.dumps({"prontas": top, "total_prontas": len(ready), "sem_pergunta": defects, "nao_conferido": unread}, ensure_ascii=False, indent=1) if a.json else render(top, len(ready), defects, unread, io.now()))
+    return 1 if unread else 0
+
+
+def parser():
+    ap = argparse.ArgumentParser(prog="athos-questions.py", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("list", help="the ready questions (the most unblocking first) and the defects")
+    s.add_argument("--top", type=int, default=4, help="how many questions to show (default 4: one AskUserQuestion)")
+    s.add_argument("--json", action="store_true", help="machine output, with the AskUserQuestion payload of each question")
+    s = sub.add_parser("ask", help="record a product question on a bead")
+    s.add_argument("bead")
+    s.add_argument("--contexto", required=True, help="1 line: the problem and why the decision matters (product terms)")
+    s.add_argument("--pergunta", required=True, help="the decision as a question, ends in ?")
+    s.add_argument("--opcao", action="append", required=True, help="'rótulo | ganha …; perde …', 2-4 times, the 1st is your recommendation")
+    s.add_argument("--store", help="the rig's folder, when the bead is not in the store bd resolves from here")
+    return ap
+
+
+def main(argv=None, env=None, io=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    try:
+        a = parser().parse_args(argv)
+    except SystemExit as ex:
+        return ex.code if isinstance(ex.code, int) else 2
+    cfg, io = Cfg(os.environ if env is None else env), RealIO() if io is None else io
+    try:
+        return {"ask": cmd_ask, "list": cmd_list}[a.cmd](io, cfg, a)
+    except Exception as ex:  # a crash is the same alarm: never a silent all-clear
+        return say(1, "CRASH: %r" % ex)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
