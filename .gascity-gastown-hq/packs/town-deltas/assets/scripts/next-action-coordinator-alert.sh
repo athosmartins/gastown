@@ -98,8 +98,9 @@ due_for_alert() {
     [ $(( NOW - last )) -ge "$COOLDOWN_SEC" ]
 }
 
-# forget_gone STORE PRESENT: the episode of a bead ends when its label goes, so a NEW question on the same bead alerts
-# again. Drops this store's ledger keys that are not in PRESENT (newline-separated keys seen WITH the label in this read).
+# forget_gone STORE PRESENT: the episode of a bead ends when its label goes (or the bead leaves the open/in_progress list
+# this script reads), so a NEW question on the same bead alerts again. Drops this store's ledger keys that are not in
+# PRESENT (newline-separated keys seen WITH the label in this read).
 # Only called for a store whose list and label filter were both read fine: vazio (nenhuma bead com o rótulo) → apaga as chaves da
 # loja; falhou/ilegível → nunca é chamada e o ledger fica como está (erro não é «sem rótulo»), e se o jq do próprio corte falha o ledger segue intacto
 forget_gone() {

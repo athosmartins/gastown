@@ -52,9 +52,10 @@ Formato OBRIGATÓRIO, sem exceção:
    rig no nó: grave `athos.*` à mão, tabela no runbook) e pare; o Mayor a leva ao Athos e te
    acorda com a resposta (o hook barra a chamada; ga-ij162cl, ga-ow5rrme). **Mayor:**
    `athos-questions.py list` é a fila única (as 4 mais destravadoras vão ao Athos por
-   AskUserQuestion, a recomendada 1ª, assim que entra uma) e `answer <bead> <n>` aplica cada
-   resposta; bead que espera o Athos sem pergunta pronta é defeito do destravador, nunca uma
-   pergunta a ele. Detalhe: `docs/runbooks/athos-questions.md`.
+   AskUserQuestion, a recomendada 1ª, assim que entra uma) e `answer <bead> --opcao <rótulo>
+   --visto <carimbo do list>` aplica cada resposta (só o Mayor responde pelo Athos); bead que
+   espera o Athos sem pergunta pronta é defeito do destravador, nunca uma pergunta a ele.
+   Detalhe: `docs/runbooks/athos-questions.md`.
 
 ❌ PROIBIDO: "O que você acha?", "Como prefere que eu siga?", "Pode confirmar?",
 "Alguma preferência?" — qualquer coisa que obrigue o Athos a redigir a resposta

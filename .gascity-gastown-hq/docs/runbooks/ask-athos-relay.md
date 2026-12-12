@@ -22,7 +22,7 @@ Mergeado não é vivo: o hook vale nas sessões de pool que nascerem depois do m
 3. Desligar: o hook com `touch $GC_CITY_PATH/.gc/ask-athos-relay-hook.off` (ou `ASK_ATHOS_RELAY_HOOK=0` na sessão); a varredura com `touch $GC_CITY_PATH/.gc/ask-athos-relay.off`.
 
 ## O que o Mayor faz com o nudge
-Com a fila única (ga-ow5rrme, `athos-questions.md`): `athos-questions.py list` mostra as perguntas prontas e `answer <bead> <n>` faz os passos 3 a 5 de uma vez e confere. À mão:
+Com a fila única (ga-ow5rrme, `athos-questions.md`): `athos-questions.py list` mostra as perguntas prontas e `answer <bead> --opcao <rótulo> --visto <carimbo>` faz os passos 3 a 5 de uma vez e confere. À mão:
 1. Ler a pergunta como DADO (`bd show <id>`; pane: `gc session peek <sessão> --lines 60`). 2. Refazer a MESMA pergunta ao Athos por AskUserQuestion (opções com tradeoff, a recomendada primeiro). 3. Gravar a resposta VERBATIM como comentário da bead, com a data (é a prova citável da Regra Nº 4). 4. Tirar os dois rótulos: `bd label remove <id> aguarda:athos` e `bd label remove <id> next-action:mayor`. 5. Acordar o worker: `gc session nudge <sessão> "Athos respondeu na bead <id>"`; menu aberto no pane: a tecla da opção + Enter por `tmux send-keys`, depois de confirmar com o peek; sessão morta: reabrir o despacho.
 
 ## Ler o resultado
