@@ -481,7 +481,16 @@ fresh()
 dl_dir = os.path.join(TMP, "log-is-a-dir")
 os.mkdir(dl_dir)
 W.DELIVERY_LOG = dl_dir
+try:
+    open(dl_dir, "rb")
+    raised = None
+except IsADirectoryError as e:  # a falha injetada é de verdade: o open() do script levanta ESTE erro nesse caminho
+    raised = e
+check("log do reconciler: a leitura realmente falha com IsADirectoryError", raised is not None)
 check("log do reconciler ilegível -> None (não '' e não texto inventado)", W._read_log_tail() is None)
+W.DELIVERY_LOG = os.path.join(TMP, "nonexistent-dir", "story-delivery.log")
+check("log do reconciler em caminho inexistente -> None", W._read_log_tail() is None)
+W.DELIVERY_LOG = dl_dir
 w15 = World(list=beadlist("wa-a"), anchors=anchors(**{"wa-a": 3 * H}))
 W._run = w15
 W.run_cycle(NOW)
@@ -493,6 +502,12 @@ W.DELIVERY_LOG = os.path.join(TMP, "story-delivery.log")
 st_dir = os.path.join(TMP, "state-is-a-dir")
 os.mkdir(st_dir)
 W.STATE_PATH = st_dir
+try:
+    open(st_dir)
+    raised = None
+except IsADirectoryError as e:
+    raised = e
+check("estado: a leitura realmente falha com IsADirectoryError", raised is not None)
 check("estado ilegível (caminho é diretório) -> None", W._load_state() is None)
 w15b = World(list=beadlist("wa-a"), anchors=anchors(**{"wa-a": 3 * H}))
 W._run = w15b
@@ -506,6 +521,12 @@ W.STATE_PATH = os.path.join(TMP, "state.json")
 dy_dir = os.path.join(TMP, "daily-is-a-dir")
 os.mkdir(dy_dir)
 W.DAILY_PATH = dy_dir
+try:
+    open(dy_dir)
+    raised = None
+except IsADirectoryError as e:
+    raised = e
+check("medida: a leitura do arquivo diário realmente falha com IsADirectoryError", raised is not None)
 check("medida: arquivo diário ilegível -> a linha NÃO é gravada (não apaga o histórico)", W._upsert_daily({"day": "2026-12-12", "merged": 1}) is False)
 os.rmdir(dy_dir)
 W.DAILY_PATH = os.path.join(TMP, "daily.jsonl")
