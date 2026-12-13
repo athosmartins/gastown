@@ -8,7 +8,7 @@
 #   O que prova · Como roda · Controle negativo · Variáveis
 #
 # O QUE PROVA: de pé = resposta completa (objeto, geração igual, ts numérico, `live` lista) de há menos de 30 s e nenhum "fora" mais novo · fora = down.json válido de há menos de 30 s (ganha da resposta) ·
-#   não sei = o resto (sem fato, velho, torto, vazio, de outra geração, do futuro, sem `live`, sem msg, sem lr/gen legível quando a geração do fato não é a vazia, de outro host) · PILOT_NODE_HOST_FACT_TTL_S só
+#   não sei = o resto (sem fato, velho, torto, vazio, de outra geração, do futuro, sem `live`, sem msg, sem lr/gen legível quando a geração do fato não é a vazia, de outro host, lr/gen ou down.json que EXISTE e não se lê: sem permissão, pasta, link quebrado) · PILOT_NODE_HOST_FACT_TTL_S só
 #   ENCURTA a janela (vazio, lixo, 0 e valor acima de 30 valem 30) · o nome do host que não é nome (`..`, `a/b`, vazio, com espaço) é "não sei" e NUNCA lê fora da pasta de estado (o fato de verdade está
 #   posto onde o nome torto o acharia) · o porquê diz a idade e o host · a função devolve 0 e não aborta sob `set -euo pipefail`.
 # COMO RODA: a função é extraída VERBATIM do dispatcher (awk) e roda num shell filho sob o `set -euo pipefail` dele, num PATH só com jq/cat (nenhum ssh, nenhum gc-session-ssh: ela só LÊ arquivos).
@@ -77,7 +77,12 @@ reset; fact_up hetzner 2 ""; : > "$STATE/hetzner/lr/gen"; state_is up "geração
 reset; fact_up hetzner 2 ""; rm -f "$STATE/hetzner/lr/gen"; state_is up "sem lr/gen e cache.json de geração vazia: vale, como no provider" "$(hs hetzner)"
 reset; fact_up hetzner 2 ""; mkdir -p "$STATE/hetzner/lr/gen.d"; rm -f "$STATE/hetzner/lr/gen"; ln -s "$STATE/hetzner/lr/gen.d" "$STATE/hetzner/lr/gen"; state_is unknown "lr/gen que existe e não se lê (é uma pasta): não sei, nunca 'geração vazia'" "$(hs hetzner)"
 reset; fact_up hetzner 2; chmod 000 "$STATE/hetzner/lr/cache.json"; state_is unknown "cache.json sem permissão de leitura" "$(hs hetzner)"; chmod 600 "$STATE/hetzner/lr/cache.json"
-reset; fact_up hetzner 2; fact_down hetzner 2; chmod 000 "$STATE/hetzner/lr/down.json"; state_is up "down.json sem permissão de leitura NÃO inventa 'fora' (a resposta recente vale)" "$(hs hetzner)"; chmod 600 "$STATE/hetzner/lr/down.json"
+reset; fact_up hetzner 2; fact_down hetzner 2; chmod 000 "$STATE/hetzner/lr/down.json"; state_is unknown "down.json sem permissão de leitura (guarda um 'fora' fresco): não sei, a resposta recente não o desmente" "$(hs hetzner)"; chmod 600 "$STATE/hetzner/lr/down.json"
+reset; fact_up hetzner 2; mkdir "$STATE/hetzner/lr/down.json"; state_is unknown "down.json que é uma pasta: existe e não se lê, não sei" "$(hs hetzner)"
+reset; fact_up hetzner 2; ln -s "$WORK/nao-existe" "$STATE/hetzner/lr/down.json"; state_is unknown "down.json que é um link quebrado: existe e não se lê, não sei" "$(hs hetzner)"
+reset; fact_up hetzner 2; fact_down hetzner 45; mv "$STATE/hetzner/lr/down.json" "$WORK/down.alvo"; ln -s "$WORK/down.alvo" "$STATE/hetzner/lr/down.json"; state_is up "down.json que é um link que RESOLVE (para um 'fora' velho): vale pelo conteúdo" "$(hs hetzner)"
+reset; fact_up hetzner 2 ""; rm -f "$STATE/hetzner/lr/gen"; ln -s "$WORK/nao-existe" "$STATE/hetzner/lr/gen"; state_is unknown "lr/gen que é um link quebrado: existe e não se lê, não sei (nunca 'geração vazia')" "$(hs hetzner)"
+reset; fact_up hetzner 2 ""; chmod 000 "$STATE/hetzner/lr/gen"; state_is unknown "lr/gen sem permissão de leitura (cache de geração vazia): não sei, nunca 'geração vazia'" "$(hs hetzner)"; chmod 600 "$STATE/hetzner/lr/gen"
 reset; fact_up mini16 2; fact_down hetzner 2; state_is up "host mini16 independente do hetzner" "$(hs mini16)"
 reset; fact_up hetzner 2; state_is unknown "o fato do hetzner não vale para o mini16" "$(hs mini16)"
 
@@ -85,6 +90,7 @@ echo "── o porquê"
 reset; fact_up hetzner 7; r="$(hs hetzner)"; case "$r" in "up|"*"há 7s"*) ok "de pé diz a idade da resposta ($r)";; *) bad "porquê do de pé: '$r'";; esac
 reset; fact_down hetzner 5; r="$(hs hetzner)"; case "$r" in "down|"*"há 5s"*"Operation timed out"*) ok "fora diz a idade e a mensagem do provider ($r)";; *) bad "porquê do fora: '$r'";; esac
 reset; r="$(hs hetzner)"; case "$r" in "unknown|"*"30s"*) ok "não sei diz a janela ($r)";; *) bad "porquê do não sei: '$r'";; esac
+reset; fact_up hetzner 2; mkdir "$STATE/hetzner/lr/down.json"; r="$(hs hetzner)"; case "$r" in "unknown|"*"down.json"*) ok "o fato que não se lê diz qual arquivo ($r)";; *) bad "porquê do down.json que não se lê: '$r'";; esac
 reset; long=$(printf 'x%.0s' $(seq 1 300)); fact_up hetzner 2; fact_gen hetzner; jq -n --arg g "$GEN" --arg m "$long" --argjson t "$(now_minus 1)" '{gen:$g, ts:$t, msg:$m}' > "$STATE/hetzner/lr/down.json"; r="$(hs hetzner)"
 [ "${#r}" -lt 220 ] && ok "a mensagem do provider é cortada no log (${#r} caracteres)" || bad "porquê sem corte: ${#r} caracteres"
 
@@ -164,6 +170,15 @@ PY
   mutant "16 lido pelo host do Hetzner" '  [ "${_PNF_HOST:-}" != mini16 ] || _nd_host="${PILOT_NODE_HOST_MINI16:-mini16}"' '  :'
   # geração ilegível lida como vazia
   mutant "lr/gen ilegível vira geração vazia" '_hs_gen=$(cat "$_hs_dir/gen" 2>/dev/null) || { _PNF_HOST_WHY="não consegui ler a geração do cache ($_hs_dir/gen)"; return 0; }' '_hs_gen=$(cat "$_hs_dir/gen" 2>/dev/null) || _hs_gen=""'
+  # o fato "fora" que EXISTE e não se lê (ga-kruo90e): lido como "sem fora" · guarda que não vê o link quebrado, só vê o link, ou fica sempre aberta · qualquer link tratado como não sei · a leitura que aborta ou cala o porquê · o mesmo guard no lr/gen
+  mutant "down.json ilegível vira sem fora" '_hs_d=$(cat "$_hs_dir/down.json" 2>/dev/null) || { _PNF_HOST_WHY="não consegui ler o fato de host fora ($_hs_dir/down.json)"; return 0; }' '_hs_d=$(cat "$_hs_dir/down.json" 2>/dev/null) || _hs_d=""'
+  mutant "down.json link quebrado não existe" 'if [ -e "$_hs_dir/down.json" ] || [ -L "$_hs_dir/down.json" ]; then' 'if [ -e "$_hs_dir/down.json" ]; then'
+  mutant "down.json guarda só de link" 'if [ -e "$_hs_dir/down.json" ] || [ -L "$_hs_dir/down.json" ]; then' 'if [ -L "$_hs_dir/down.json" ]; then'
+  mutant "down.json guarda sempre aberta" 'if [ -e "$_hs_dir/down.json" ] || [ -L "$_hs_dir/down.json" ]; then' 'if true; then'
+  mutant "down.json qualquer link vira não sei" '_hs_d=$(cat "$_hs_dir/down.json" 2>/dev/null) ||' '[ ! -L "$_hs_dir/down.json" ] || return 0; _hs_d=$(cat "$_hs_dir/down.json" 2>/dev/null) ||'
+  mutant "down.json ilegível aborta" '($_hs_dir/down.json)"; return 0; }' '($_hs_dir/down.json)"; return 1; }'
+  mutant "down.json ilegível sem porquê" '_PNF_HOST_WHY="não consegui ler o fato de host fora ($_hs_dir/down.json)"' '_PNF_HOST_WHY=""'
+  mutant "lr/gen link quebrado não existe" 'if [ -e "$_hs_dir/gen" ] || [ -L "$_hs_dir/gen" ]; then' 'if [ -e "$_hs_dir/gen" ]; then'
 fi
 echo "── $PASS ok, $FAIL falhas"
 [ -z "${NS_MUTANT:-}" ] || echo "RESULT $FAIL/$((PASS+FAIL))"

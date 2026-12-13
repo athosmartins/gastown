@@ -14902,7 +14902,7 @@ _pilot_node_first_rollback() {
 # poucos segundos (list-running), então um host de pé tem uma resposta nova e um host fora tem um `down.json` novo. Deixa o resultado em _PNF_HOST_STATE e o porquê em _PNF_HOST_WHY; sempre devolve 0.
 #   fora (down)    = down.json de forma válida, da geração de agora, de há menos de PILOT_NODE_HOST_FACT_TTL_S s (30; o prazo do provider). O "fora" fresco GANHA da resposta.
 #   de pé (up)     = cache.json de forma válida, da geração de agora, de há menos de PILOT_NODE_HOST_FACT_TTL_S s, e NENHUM down.json válido mais novo que ela (o host respondeu depois da última falha).
-#   não sei        = tudo o mais: sem fato, fato velho, torto, de outra geração, com carimbo do futuro, de outro host, ilegível. "Não sei" NUNCA é "nó": só um de pé PROVADO leva a bead ao nó.
+#   não sei        = tudo o mais: sem fato, fato velho, torto, de outra geração, com carimbo do futuro, de outro host, ilegível (o down.json ou o lr/gen que EXISTE e não se lê, até o link quebrado: ga-kruo90e). "Não sei" NUNCA é "nó": só um de pé PROVADO leva a bead ao nó.
 # Por que a janela da resposta é a mesma do "fora" (e não maior): a falha vista agora deixa o down.json fresco por 30 s e a última resposta antes dela envelhece junto — passados os 30 s não sobra um
 # buraco em que a resposta velha pareça "de pé" com o "fora" já vencido. Host que o provider não consulta (list_cache_s 0 no host) nunca tem resposta guardada: é "não sei", ou seja, o nó fica desligado.
 # O nome do host vira caminho: só [A-Za-z0-9._-] (e nunca `.`/`..`), senão "não sei" — nunca sai da pasta de estado. A pasta é PILOT_NODE_SSH_STATE_DIR ou <cidade>/.gc/runtime/session-ssh.
@@ -14919,15 +14919,17 @@ _pilot_node_host_state() {
   case "$_hs_ttl" in ''|*[!0-9]*|0*) _hs_ttl=30 ;; esac
   { [ "${#_hs_ttl}" -le 2 ] && [ "$_hs_ttl" -le 30 ]; } || _hs_ttl=30
   _hs_dir="${PILOT_NODE_SSH_STATE_DIR:-$GC_CITY/.gc/runtime/session-ssh}/$_hs_host/lr"
-  # vazio (sem lr/gen) → geração "" (nunca houve start/stop: vale, como no provider); falhou/ilegível (existe e não abre) → não sei: sem a geração não se sabe se o guardado ainda vale
-  if [ -e "$_hs_dir/gen" ]; then
+  # vazio (sem lr/gen) → geração "" (nunca houve start/stop: vale, como no provider); falhou/ilegível (existe e não abre; um link quebrado também existe) → não sei: sem a geração não se sabe se o guardado ainda vale
+  if [ -e "$_hs_dir/gen" ] || [ -L "$_hs_dir/gen" ]; then
     _hs_gen=$(cat "$_hs_dir/gen" 2>/dev/null) || { _PNF_HOST_WHY="não consegui ler a geração do cache ($_hs_dir/gen)"; return 0; }
     _hs_gen="${_hs_gen:0:64}"
   fi
   # vazio (sem cache.json) → nenhuma resposta guardada, e o jq lê "" como ausente; falhou/ilegível (sem permissão, não abre) → o mesmo: nenhuma resposta provada, nunca "de pé"
   _hs_c=$(cat "$_hs_dir/cache.json" 2>/dev/null) || _hs_c=""
-  # vazio (sem down.json) → nenhum "fora" visto; falhou/ilegível (sem permissão, não abre) → o mesmo: um arquivo que não se lê nunca inventa "fora" (mesma regra do lr_down_read do provider)
-  _hs_d=$(cat "$_hs_dir/down.json" 2>/dev/null) || _hs_d=""
+  # vazio (sem down.json) → nenhum "fora" visto; falhou/ilegível (existe e não abre: sem permissão, pasta, link quebrado) → não sei: o "fora" fresco GANHA da resposta e este pode ser ele (o provider lê o ilegível como "sem fato" porque, nesse caso, pergunta ao host por ssh; o Pilot não faz ssh)
+  if [ -e "$_hs_dir/down.json" ] || [ -L "$_hs_dir/down.json" ]; then
+    _hs_d=$(cat "$_hs_dir/down.json" 2>/dev/null) || { _PNF_HOST_WHY="não consegui ler o fato de host fora ($_hs_dir/down.json)"; return 0; }
+  fi
   # vazio (jq sem saída) → não sei; falhou/ilegível (jq que falha, saída que não é up|down|unknown) → não sei também. Só a forma EXATA do provider conta: objeto, gen igual, ts numérico (idade >= 0:
   # carimbo do futuro não prova nada), msg texto não vazio no down.json, lista `live` no cache.json — cada pedaço que falta tira o fato, nunca inventa um estado
   _hs_r=$(jq -nr --arg gen "$_hs_gen" --argjson ttl "$_hs_ttl" --arg c "$_hs_c" --arg d "$_hs_d" '
