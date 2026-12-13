@@ -2,7 +2,8 @@
 
 ## Contents
 
-Estado do mundo · Causa · O que mudou · O que NÃO mudou · Aceite (depois do deploy) · Limites
+• Estado do mundo · Causa · O que mudou · O que NÃO mudou · Aceite (depois do deploy; por outro dog)
+• Limites
 
 ## Estado do mundo
 
