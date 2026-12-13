@@ -128,14 +128,11 @@ def _sh(argv, timeout):
     try:
         out, err = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        try:
+        try:  # passou do prazo: o resultado já é None; falhar ao limpar só vai para o log
             os.killpg(p.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        try:
             p.communicate(timeout=5)
-        except Exception:
-            pass
+        except (OSError, subprocess.TimeoutExpired) as e:
+            _log("WARN: não consegui recolher o grupo de processos %d depois do prazo: %r" % (p.pid, e))
         return None
     return p.returncode, out, err
 
