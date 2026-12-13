@@ -11057,7 +11057,12 @@ NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 # monitor, watchdog e diagnóstico da cidade, que então reportavam "nenhum run ativo"
 # com um run acontecendo. O bead de run é barato e o wisp-reaper já o recolhe; a
 # economia de mantê-lo ephemeral não paga a cegueira que ela causa.
-GATE_RUN_ID=$(bd -C "$GC_CITY" create \
+# Mayor 13/12 (ga-mqbv4h9): com set -euo pipefail, um `bd create` que falha (Dolt: invalid connection)
+# matava o filho AQUI, antes do fallback "unknown" abaixo: o marcador ficava preso em claimed ~30 min
+# até o Vector A (23 vezes em 13/12). Tenta 3x e, falhando, cai no fallback que já existia.
+GATE_RUN_ID=""
+for _gr_try in 1 2 3; do
+  GATE_RUN_ID=$(bd -C "$GC_CITY" create \
   "quality-gate: $BRANCH ($BEAD_ID)" \
   -t chore \
   -l type:quality-gate-run \
@@ -11070,7 +11075,10 @@ rig: $RIG
 base_commit: ${BASE_COMMIT:-unknown}
 marker_id: $MARKER_ID
 started_at: $NOW" \
-  --json 2>/dev/null | jq -r '.id // empty')
+  --json 2>/dev/null | jq -r '.id // empty') || GATE_RUN_ID=""
+  [ -n "$GATE_RUN_ID" ] && break
+  if [ "$_gr_try" -lt 3 ]; then sleep 5; fi
+done
 
 if [ -z "$GATE_RUN_ID" ]; then
   warn "Could not create gate-run tracking bead. Continuing without it."
