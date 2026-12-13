@@ -5,7 +5,7 @@ Funções puras em tabela; run_cycle por um mundo falso (seams `_run` e `_dial`)
 que o script cita (mbp-host.sh, inflight-reclaim-guard.py, mbp-node-capacity.py, o plist). "Não consegui ler" jamais vira "sem sessão", "MBP no ar" nem "alarme enviado".
 Uso:  python3 mbp-down-alarm.selftest.py     (rc 0 = verde; MBPDOWN_UNDER_TEST=<copia> roda um mutante)
 """
-import errno, fcntl, importlib.util, json, os, plistlib, re, socket, subprocess, sys, tempfile, threading, time
+import errno, fcntl, importlib.util, json, os, plistlib, re, shutil, socket, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.environ.get("MBPDOWN_UNDER_TEST", os.path.join(HERE, "mbp-down-alarm.py"))
@@ -478,5 +478,6 @@ for lint in ("plist-comment-lint.py", "plist-bd-env-lint.py"):
 rb = rd("../docs/runbooks/mbp-down-alarm.md")
 check("runbook: ## Contents, a receita de carregar e o desligar", "## Contents" in rb and "launchctl bootstrap" in rb and "MBP_DOWN_ENABLED=0" in rb)
 
+shutil.rmtree(TMP, ignore_errors=True)  # a pasta temporária não fica para trás (só uma rodada que quebra a deixa, para olhar)
 print("mbp-down-alarm selftest: %d ok, %d falhas" % (OK[0], len(BAD)))
 sys.exit(1 if BAD else 0)
