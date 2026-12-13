@@ -5,10 +5,11 @@
   lote COL [N]         COL = travadas | suavez | triagem: ids do painel, no máximo o que falta do teto da rodada, sem repetir o que saiu nas últimas 12 h (a bead que o dog MANTÉM não volta toda rodada).
   end [--acoes TXT]    DEPOIS por coluna, comentário na ga-etjnc38, solta a lease.      status   estado, lease, fila e as 4 colunas agora.
 CONTAGEM vem do PRÓPRIO painel (GET :8202/api/data): panel_state_divergence.py explica por que reimplementar a regra das colunas já errou 240x. TRÊS ESTADOS: fila e colunas são um número ou «não sei» (arquivo velho, ausente, fora do contrato; painel mudo, parado ou servindo dado restaurado); «não sei» nunca vira 0 — o gatilho não dispara, o lote não sai, a célula do relatório diz «?».
-EXIT  0 ok · 1 o disparo falhou · 2 estado ilegível ou não gravável (inerte) · 3 desligada (touch .gc/esteira.off) · 4 outra rodada ativa · 5 sem rodada aberta / rodada trocada · 6 painel não medido · 7 relatório não postado (texto salvo) · 8 rodada recente · 64 uso · 70 exceção não prevista"""
+EXIT  0 ok · 1 o disparo falhou · 2 gatilho inerte com ALARME no log (estado ilegível ou não gravável, trava do gatilho que não consegui tomar, ou disparo feito sem gravar last_fire) · 3 desligada (touch .gc/esteira.off) · 4 outra rodada ativa (ou lease que não consegui tomar: o log diz qual) · 5 sem rodada aberta / rodada trocada · 6 painel não medido · 7 relatório não postado (texto salvo) · 8 rodada recente · 64 uso · 70 exceção não prevista"""
 import calendar
 import fcntl
 import json
+import math
 import os
 import re
 import shutil
@@ -94,13 +95,22 @@ def gravar_json(caminho, obj):
     os.replace(tmp, caminho)
 
 
+def gravar_campos(base, **campos):
+    """Grava SÓ `campos` em cima do que está em state.json AGORA, não da cópia que o chamador leu há minutos: o `gc order run` do gatilho leva até CALL_TIMEOUT e um start que gravou last_start nesse meio tempo não pode ser desfeito (gate ga-yswd1os, 1ª reprova)."""
+    # vazio → zeros (o arquivo sumiu: nada a preservar); falhou/ilegível → parte de `base`, a memória que o chamador leu (é a mesma cura que o start já faz)
+    atual, _ = ler_estado()
+    novo = dict(base if atual is None else atual)
+    novo.update(campos)
+    gravar_json(STATE_FILE, novo)
+
+
 def inteiro(v):
     return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
 def ler_estado():
     """-> (estado com todos os CAMPOS, None) | (None, motivo)."""
-    # vazio → tudo 0 (primeira vez: nunca houve rodada nem disparo); falhou/ilegível/campo torto/data no futuro → (None, motivo): o gatilho fica inerte neste ciclo e o start diz o motivo no log e segue sem a memória do último início (e a rodada que ele abre reescreve o arquivo)
+    # vazio → tudo 0 (primeira vez: nunca houve rodada nem disparo); falhou/ilegível/campo torto/data no futuro → (None, motivo): o gatilho fica INERTE (alarme no log, exit 2) A CADA ciclo até um `start` rodar; o start diz o motivo no log, segue sem a memória do último início e a rodada que abre reescreve o arquivo. Só o despachante de orders (a porta lenta) ou um `start --forcar` à mão abre esse start: por isso o alarme é exit 2, que o launchd mostra em `last exit`
     d, erro = ler_json(STATE_FILE)
     d = {} if d is None and not erro else d
     if erro or not isinstance(d, dict) or not all(inteiro(d.get(k, 0)) and d.get(k, 0) <= agora() + 300 for k in CAMPOS):  # +300 s: o relógio anda um pouco para trás; uma data mais adiante é valor torto, e travaria todo start em «rodada recente» (e o relógio, mudo) até ela chegar
@@ -126,7 +136,8 @@ def rodar(argv, prazo):
 
 
 def tomar(caminho, max_idade, t):
-    """mkdir atômico como trava -> (True, None) | (False, motivo). Trava mais velha que max_idade é de quem morreu: um ladrão por vez (flock) relê a idade, tira a velha por rename e toma."""
+    """mkdir atômico como trava -> (True, None) | (False, "ativa") | (False, "ilegivel: <causa>"). "ativa" = SEI que outra instância a segura (ou acabou de largá-la na minha frente); "ilegivel" = não consegui nem tomar nem saber: o chamador NÃO pode tratar os dois como um só.
+    Trava mais velha que max_idade é de quem morreu: um ladrão por vez (flock) relê a idade, tira a velha por rename e toma."""
     try:
         os.makedirs(os.path.dirname(caminho), exist_ok=True)
         os.mkdir(caminho)
@@ -142,9 +153,12 @@ def tomar(caminho, max_idade, t):
                 shutil.rmtree(velha, ignore_errors=True)
                 os.mkdir(caminho)
                 return True, None
-        except OSError as e:
-            log("tomar %s: %s (lido como «ativa»: não toma)" % (os.path.basename(caminho), e))
+        except (FileNotFoundError, FileExistsError) as e:  # a trava sumiu entre o mkdir e o stat/rename, ou outro ladrão tomou entre o rename e o mkdir: perdi para uma instância de verdade
+            log("tomar %s: %s (outra instância chegou primeiro)" % (os.path.basename(caminho), e))
             return False, "ativa"
+        except OSError as e:  # não abri o arquivo do flock, o stat/rename falhou por permissão ou disco: NÃO sei se há dono, e dizer «ativa» esconderia a trava que ninguém consegue tomar
+            log("tomar %s: %s (não consegui nem ler a idade: não toma)" % (os.path.basename(caminho), e))
+            return False, "ilegivel: %s" % e
     except OSError as e:
         return False, "ilegivel: %s" % e
 
@@ -173,7 +187,7 @@ def ler_fila(t):
         ger = calendar.timegm(time.strptime(d["generated_at"][:19], "%Y-%m-%dT%H:%M:%S"))
     except (KeyError, TypeError, ValueError):
         return None, "arquivo da fila fora do contrato"
-    if not inteiro(n) or n >= 10 ** 9 or not isinstance(items, list) or isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl <= 0:
+    if not inteiro(n) or n >= 10 ** 9 or not isinstance(items, list) or isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or (isinstance(ttl, float) and not math.isfinite(ttl)) or ttl <= 0:  # json lê NaN e Infinity; com eles `t - ger > ttl` nunca vale e um arquivo velho passaria por fresco para sempre
         return None, "arquivo da fila fora do contrato"
     if t - ger > ttl or ger - t > 300:
         return None, "arquivo da fila fora do prazo (gerado há %d s, ttl %d s)" % (t - ger, ttl)
@@ -267,13 +281,17 @@ def cmd_gatilho(args):
     if os.path.exists(OFF):
         log("desligada (%s existe)" % OFF)
         return 0
-    if not tomar(GATILHO_LOCK, GATILHO_LOCK_S, t)[0]:
-        log("outra execução do gatilho em andamento — pulando")
-        return 0
+    ok, motivo = tomar(GATILHO_LOCK, GATILHO_LOCK_S, t)
+    if not ok:
+        if motivo == "ativa":  # SEI que outra instância roda: ela decide por nós dois
+            log("outra execução do gatilho em andamento — pulando")
+            return 0
+        log("ALARME não consegui tomar a trava do gatilho (%s) — inerte" % motivo)  # «não sei se há dono» NÃO é «há dono»: pular em silêncio com exit 0 deixava o relógio morto e o log (o heartbeat) fresco
+        return 2
     try:
         est, erro = ler_estado()
         if est is None:
-            log("ALARME %s — inerte neste ciclo (o próximo start reescreve o arquivo)" % erro)
+            log("ALARME %s — inerte; assim fica a cada ciclo até um start rodar e reescrever o arquivo" % erro)
             return 2
         fila, motivo = ler_fila(t)
         lease, _ = estado_lease(t)
@@ -285,11 +303,17 @@ def cmd_gatilho(args):
         est["last_try"], est["por"] = t, "relogio" if porque.startswith("relógio") else "fila"  # `por` só rotula a rodada que este disparo abrir (o relatório diz gatilho: relogio); não decide nada
         gravar_json(STATE_FILE, est)  # antes de disparar: um crash no meio não vira tempestade de disparos
         rc, saida = rodar([GC, "--city", CITY, "order", "run", ORDER], CALL_TIMEOUT)
-        if rc == 0:
-            est["last_fire"] = t
-            gravar_json(STATE_FILE, est)
-        log("gc order run %s: rc=%s %s" % (ORDER, rc, (saida or "")[:300]))
-        return 0 if rc == 0 else 1
+        log("gc order run %s: rc=%s %s" % (ORDER, rc, (saida or "")[:300]))  # primeiro: o que aconteceu com o disparo fica registrado seja qual for o destino do estado
+        if rc is None:
+            log("ALARME gc order run sem resposta (%s): o wisp PODE ter sido criado; a tentativa vale e last_fire não é gravado — o relógio repete em %d min, e o start (45 min entre rodadas + lease) limita a 1 sessão a mais" % (saida, RETRY_S // 60))
+        if rc != 0:
+            return 1
+        try:
+            gravar_campos(est, last_fire=t)  # só este campo, sobre o arquivo de AGORA: um start que gravou last_start durante o `gc order run` não é desfeito
+        except OSError as e:
+            log("ALARME o disparo ACONTECEU (rc=0) mas não consegui gravar last_fire (%s) — o relógio repete em %d min; o start (45 min entre rodadas + lease) limita a 1 sessão a mais" % (e, RETRY_S // 60))
+            return 2
+        return 0
     except OSError as e:
         log("ALARME não consegui gravar o estado (%s) — inerte" % e)
         return 2
@@ -339,6 +363,10 @@ def cmd_start(args):
     est_lease, info_velha = estado_lease(t)  # só para saber de quem era a lease morta; quem decide a posse é o mkdir de tomar()
     ok, motivo = tomar(LEASE, LEASE_S, t)
     if not ok:
+        if motivo != "ativa":  # não consegui tomar nem saber: o motivo diz isso, não «outra rodada ativa»
+            log("start: não consegui tomar a lease (%s) — a rodada encerra em silêncio" % motivo)
+            print("LEASE ILEGÍVEL (%s). Encerre em silêncio." % motivo)
+            return 4
         log("start: outra rodada ativa (%s) — a rodada encerra em silêncio" % motivo)
         print("OUTRA RODADA ATIVA (%s). Encerre em silêncio." % motivo)
         return 4
@@ -348,8 +376,7 @@ def cmd_start(args):
     gat, c = "manual" if "--manual" in op else (("relogio" if est.get("por") == "relogio" else "fila") if por_disparo else "tempo"), contagem(painel)
     try:
         gravar_json(INFO, {"inicio": t, "gatilho": gat, "antes": c, "painel_antes": painel["hora"], "parcial_antes": painel["parcial"], "fila": fila, "usados": 0, "anterior_sem_fim": anterior})
-        est["last_start"] = t
-        gravar_json(STATE_FILE, est)
+        gravar_campos(est, last_start=t)  # sobre o arquivo de AGORA: um gatilho que gravou last_try/por enquanto o start lia o painel não é desfeito
     except OSError as e:
         shutil.rmtree(LEASE, ignore_errors=True)
         log("start: não consegui gravar a rodada (%s) — lease devolvida" % e)

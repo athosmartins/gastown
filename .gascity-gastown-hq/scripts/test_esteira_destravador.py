@@ -22,6 +22,13 @@ with open(os.path.join(d, "calls.jsonl"), "a") as f:
 p = os.path.join(d, "rc." + n)
 sys.exit(int(open(p).read()) if os.path.exists(p) else 0)
 '''
+GC_QUE_ABRE_UM_START = '''#!/usr/bin/env python3
+import json, os
+p = os.path.join(os.environ["GC_CITY_PATH"], ".gc", "esteira", "state.json")
+d = json.load(open(p))
+d["last_start"] = int(os.environ["ESTEIRA_NOW"]) - 60  # um dog abriu a rodada enquanto o `gc order run` ainda rodava
+json.dump(d, open(p, "w"))
+'''
 CHAVES = {"aprovadas": "story:approved", "travadas": "story:travada", "triagem": "esteira:auto", "suavez": "sua:vez"}
 PREF = {"aprovadas": "ga", "travadas": "wa", "triagem": "ps", "suavez": "ga"}
 
@@ -446,7 +453,7 @@ class TestRelogio(Base):
             w.avanca(1), w.fila(200)
         self.assertEqual(inicios[1] - inicios[0], 7500)  # 2 h de relógio + 5 min do dog pegar o wisp, sem rodízio nenhum no meio
 
-    def test_data_no_futuro_nao_trava_a_esteira(self):
+    def test_data_no_futuro_deixa_o_gatilho_inerte_e_o_start_cura(self):
         self.w.fila(3), self.w.estado(last_start=self.w.now + 301)
         self.assertEqual((self.w.run("gatilho", "--relogio")[0], self.gc()), (2, []))  # inerte, e o log diz por quê
         self.assertIn("ALARME state.json ilegível: formato inesperado ou data no futuro", self.log())
@@ -484,8 +491,96 @@ class TestRelogio(Base):
     def test_tomar_que_nao_consegue_ler_a_idade_nao_toma_e_diz_por_que(self):
         self.w.lease_velha(1, 5401)
         os.makedirs(self.w.lease + ".ladrao")  # um diretório onde devia haver o arquivo do flock: o open falha
-        self.assertEqual(self.w.run("start")[0], 4)  # «não sei» não é «morta»: a lease não é tomada
+        rc, out, _ = self.w.run("start")
+        self.assertEqual(rc, 4)  # «não sei» não é «morta»: a lease não é tomada
         self.assertIn("tomar rodada.lock: ", self.log())
+        self.assertTrue(out.startswith("LEASE ILEGÍVEL (ilegivel: ") and "OUTRA RODADA" not in out, out)  # e não se diz «outra rodada ativa»: não sei se há
+        self.assertIn("start: não consegui tomar a lease (ilegivel: ", self.log())
+
+    def test_gatilho_que_nao_consegue_tomar_a_trava_alarma_e_nao_finge_outra_instancia(self):
+        # gate ga-yswd1os, 1ª reprova: «não consegui tomar a trava» saía igual a «outra instância roda» (log «pulando», exit 0) e o relógio morria com o log fresco
+        for rotulo, monta in (("arquivo do flock é uma pasta", lambda w: (os.makedirs(os.path.join(w.estado_dir, "gatilho.lock")), os.makedirs(os.path.join(w.estado_dir, "gatilho.lock.ladrao")))),
+                              ("a pasta do estado é um arquivo", lambda w: w.escreve(w.estado_dir, "não sou uma pasta"))):
+            with self.subTest(rotulo):
+                self.novo()
+                self.w.fila(200)
+                if rotulo.startswith("arquivo"):
+                    self.w.estado(last_start=self.w.now - 7200)
+                monta(self.w)
+                self.assertEqual((self.w.run("gatilho", "--relogio")[0], self.gc()), (2, []))  # inerte e com exit 2: o gc nunca é chamado
+                self.assertIn("ALARME não consegui tomar a trava do gatilho (ilegivel: ", self.log())
+                self.assertNotIn("pulando", self.log())
+
+    def test_gatilho_com_outra_instancia_de_verdade_pula_em_silencio(self):
+        self.w.estado(last_start=self.w.now - 7200), self.w.fila(200)
+        os.makedirs(os.path.join(self.w.estado_dir, "gatilho.lock"))  # a trava fresca de quem roda agora
+        self.assertEqual((self.w.run("gatilho", "--relogio")[0], self.gc()), (0, []))
+        self.assertIn("outra execução do gatilho em andamento — pulando", self.log())
+        self.assertNotIn("ALARME", self.log())
+
+    def test_tomar_diz_a_causa_de_cada_falha(self):
+        m, t = self.w.mod(), self.w.now
+        d = os.path.join(self.w.estado_dir, "x.lock")
+        self.assertEqual(m.tomar(d, 600, t), (True, None))
+        self.assertEqual(m.tomar(d, 600, t), (False, "ativa"))  # fresca e legível: SEI que há dono
+        os.remove(d + ".ladrao")  # o arquivo do flock que a chamada acima criou
+        os.makedirs(d + ".ladrao")  # no lugar dele, uma pasta: o open falha
+        ok, motivo = m.tomar(d, 600, t)
+        self.assertEqual((ok, motivo.startswith("ilegivel: ")), (False, True))  # não consegui ler a idade: NÃO é «ativa»
+        shutil.rmtree(d + ".ladrao"), shutil.rmtree(d)
+        os.makedirs(d)
+        real_stat = os.stat
+
+        def stat_que_perde_a_trava(caminho, *a, **k):
+            if str(caminho) == d:
+                raise FileNotFoundError("sumiu")  # o dono largou a trava entre o meu mkdir e o meu stat
+            return real_stat(caminho, *a, **k)
+        with mock.patch.object(m.os, "stat", side_effect=stat_que_perde_a_trava):
+            self.assertEqual(m.tomar(d, 600, t), (False, "ativa"))  # largada na minha frente: perdi para uma instância de verdade
+
+    def test_start_que_grava_durante_o_gc_order_run_nao_e_desfeito(self):
+        # gate ga-yswd1os, achado médio: o gatilho segurava o state.json lido antes do `gc order run` (até 120 s) e gravava o dicionário INTEIRO depois
+        w = self.w
+        w.estado(last_start=w.now - 7200), w.fila(200)
+        w.escreve(os.path.join(w.fake, "gc"), GC_QUE_ABRE_UM_START, 0o755)
+        self.assertEqual(w.run("gatilho", "--relogio")[0], 0)
+        e = w.le_estado()
+        self.assertEqual((e["last_start"], e["last_fire"], e["last_try"]), (w.now - 60, w.now, w.now))  # o start do meio fica; só last_fire entrou
+
+    def test_gravar_campos_so_toca_nos_campos_e_cura_o_arquivo_ilegivel(self):
+        w = self.w
+        m, zero = w.mod(), dict(last_start=0, last_fire=0, last_try=0)
+        w.estado(last_start=10, last_fire=20, last_try=30, por="relogio")
+        m.gravar_campos(zero, last_start=40)
+        self.assertEqual(w.le_estado(), dict(last_start=40, last_fire=20, last_try=30, por="relogio"))  # o que outro gravou e eu não li continua lá
+        w.escreve(os.path.join(w.estado_dir, "state.json"), "{not json")
+        m.gravar_campos(dict(last_start=1, last_fire=2, last_try=3), last_fire=7)
+        self.assertEqual(w.le_estado(), dict(last_start=1, last_fire=7, last_try=3))  # ilegível: parte da memória do chamador, como o start já fazia
+
+    def test_disparo_sem_resposta_pode_ter_criado_o_wisp_e_diz_isso(self):
+        w = self.w
+        m = w.mod()
+        w.estado(last_start=w.now - 7200), w.fila(200)
+        with mock.patch.object(m, "rodar", return_value=(None, "prazo de 120s estourado")), mock.patch.dict(os.environ, w.env()):
+            self.assertEqual(m.main(["gatilho", "--relogio"]), 1)
+        e = w.le_estado()
+        self.assertEqual((e["last_try"], e["last_fire"]), (w.now, 0))  # a tentativa vale (o repete em 15 min), o disparo não é dado como feito
+        self.assertIn("o wisp PODE ter sido criado", self.log())
+
+    def test_disparo_que_aconteceu_e_nao_gravou_last_fire_loga_o_disparo_e_alarma(self):
+        w = self.w
+        m = w.mod()
+        w.estado(last_start=w.now - 7200), w.fila(200)
+        with mock.patch.object(m, "rodar", return_value=(0, "criado")), mock.patch.object(m, "gravar_campos", side_effect=OSError("disco cheio")), mock.patch.dict(os.environ, w.env()):
+            self.assertEqual(m.main(["gatilho", "--relogio"]), 2)
+        self.assertIn("gc order run esteira-destravador: rc=0 criado", self.log())  # o disparo aparece no log mesmo sem o estado
+        self.assertIn("o disparo ACONTECEU (rc=0) mas não consegui gravar last_fire (disco cheio)", self.log())
+
+    def test_fila_com_ttl_nan_infinito_ou_enorme(self):
+        m = self.w.mod()
+        for ttl, esperado in ((float("nan"), (None, "arquivo da fila fora do contrato")), (float("inf"), (None, "arquivo da fila fora do contrato")), (10 ** 400, (3, None))):
+            self.w.fila(3, ttl=ttl)
+            self.assertEqual(m.ler_fila(self.w.now), esperado, repr(ttl))  # NaN/Infinity nunca viram «fresco para sempre»; um inteiro gigante não derruba a leitura
 
     def test_status_diz_quando_o_relogio_vence(self):
         w = self.w
