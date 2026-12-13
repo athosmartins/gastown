@@ -177,7 +177,7 @@ def g_pure():
         got, log = prov(body)
         check("_provider_host: %s" % d, got == want and ("WARN" in log) == (want[1] == "fallback"), "%s %s" % (got, log))
     got, log = prov(None, os.path.join(TMP, "naoexiste.json"))
-    check("_provider_host: arquivo ausente = fallback no Tailscale, dito no log (nunca «MBP de pé» nem alvo inventado)", got == fb and "WARN" in log and W.HOSTS[0][1] in log, "%s %s" % (got, log))
+    check("_provider_host: arquivo ausente = fallback no Tailscale, dito no log (nunca «MBP de pé» nem alvo inventado)", got == fb and "WARN" in log and "Tailscale (%s)" % W.HOSTS[0][1] in log, "%s %s" % (got, log))
     os.mkdir(os.path.join(TMP, "dir.json"))
     got, log = prov(None, os.path.join(TMP, "dir.json"))
     check("_provider_host: um diretório no lugar do arquivo (OSError) = fallback, dito no log", got == fb and "WARN" in log, "%s %s" % (got, log))
@@ -380,8 +380,8 @@ def g_blind():
         check("cega (%s): nada sai, o episódio aberto NÃO é fechado nem estendido, conta a rodada, o log diz «CEGA» e não «MBP de pé»" % d,
               w.out() == (0, 0) and (s["since"], s["last"], s["band"], s["blind"]) == (NOW - 700, NOW - ROUND, -1, 1) and "CEGA" in log and "mbp=up" not in log, "%s %s" % (s, log))
     fresh()
-    w, _, _ = once(0, st=None, probe={"ts.h": "unknown", "lan.h": "up"})
-    check("o provider sem saber e o .local respondendo = CEGA (o .local nunca decide: não é «MBP de pé»)", state()["blind"] == 1 and w.out() == (0, 0), str(state()))
+    w, _, log = once(0, st=None, probe={"ts.h": "unknown", "lan.h": "up"})
+    check("o provider sem saber e o .local respondendo = CEGA (o .local nunca decide: não é «MBP de pé») e o .local nem é sondado (só com o provider mudo)", state()["blind"] == 1 and w.out() == (0, 0) and "lan:" not in log, str(state()) + log)
     for d, kw in [("roster ilegível", dict(rows=(1, ""))), ("roster que não rodou", dict(rows=None))]:
         w, rc, log = once(0, **kw, probe="up")
         s = state()
