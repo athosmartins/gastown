@@ -11,7 +11,9 @@ CONTRATO  O wa-node-dispatch.sh (modo pilot) roda `python3 -I mbp-node-capacity.
   Qualquer outra coisa (prazo, traceback, JSON ruim, `free` que não é número >= 1 num `node`) o despachante também lê como "não sei". Só exit 0 + `node` autoriza.
 
 O QUE DECIDE  Duas leituras, em paralelo (cabem no prazo de 45 s do despachante): (1) `gc-session-ssh gate mbp`, o MESMO veredito que o start do provider aplica (bandeira, pausa do Athos, presença, saúde, slot_cap): este oráculo
-  não tem regra de presença própria, para não haver duas regras que discordem; (2) `GC_SSH_HOST=mbp gc-session-ssh list-running ""`, as sessões que EXISTEM no próprio MBP (uma por linha, de qualquer papel: worker, revisor de gate...).
+  não tem regra de presença própria, para não haver duas regras que discordem; (2) `GC_SSH_HOST=mbp GC_SSH_LIST_STRICT=1 gc-session-ssh list-running ""`, as sessões que EXISTEM no próprio MBP (uma por linha, de qualquer papel: worker, revisor de gate...).
+  O modo estrito (ga-62olujp) é o que faz «rc 0 e nada impresso» querer dizer «o host RESPONDEU e não tem sessão nossa»: sem ele o provider tira em silêncio da lista o notebook (`sleeps`) que não respondeu e não tem sessão registrada (o contrato do
+  engine) e o oráculo o contaria como 0 vivas, `node` com todas as vagas sobre um MBP que não respondeu (ssh 255, prazo ou o fato «host fora» guardado, com o gate «saudável» no mesmo instante); com ele esse caso sai rc 1 e vira `unknown` `sessoes_falhou`.
   A contagem NÃO passa pela lista global do engine (`gc session list --json`, lida no Dolt): com o mini sobrecarregado ela levou 47 s, o oráculo estourava o prazo, dizia `unknown` e o MBP ocioso recusava bead (ga-kx08xop).
   Vagas = teto − vivas, com o teto DINÂMICO (ga-ixr6fh4) = min(cap do host, slot_cap, teto da memória): o teto da memória é SESSIONS_MAX (4) com leitura positiva de memória livre >= 35% (`mem_free_pct`, o
   memory_pressure do MBP que o gate repassa) e SESSIONS_BASE (2, o teto de antes) sem ela; cap e slot_cap só baixam. Athos usando = o gate recusa = nenhuma sessão nova (o "1 quando ele usa" do aceite fica mais protetor: nada novo abre).
@@ -22,7 +24,7 @@ O QUE DECIDE  Duas leituras, em paralelo (cabem no prazo de 45 s do despachante)
 TRÊS ESTADOS  tem / não tem / não consegui saber: cada leitura abaixo diz, em comentário, o que o código faz no vazio e no que falhou, e falhou NUNCA vira `node`. Gate que RECUSA (ok false) → local, sem esperar a lista.
   A memória livre tem os três (`mem_state` no JSON: ok · ausente · ilegivel): só `ok` com >= 35% sobe o teto a 4; ausente e ilegível decidem igual (o teto de antes), e o estado fica no JSON para quem investiga.
 
-Env (teste): MBP_NODE_GATE_CMD e MBP_NODE_HOST_SESSIONS_CMD (lista JSON de argv que troca o `gc-session-ssh gate` / o `gc-session-ssh list-running`; texto não-JSON ou lista vazia = unknown, nunca o padrão),
+Env (teste): MBP_NODE_GATE_CMD e MBP_NODE_HOST_SESSIONS_CMD (lista JSON de argv que troca o `gc-session-ssh gate` / o `gc-session-ssh list-running`, e quem troca garante que «rc 0 e nada impresso» é resposta do host: o modo estrito é do comando padrão; texto não-JSON ou lista vazia = unknown, nunca o padrão),
   MBP_NODE_GATE_TIMEOUT_S (25) e MBP_NODE_HOST_SESSIONS_TIMEOUT_S (25): inteiro de 1 a 40; outro valor volta ao padrão (nunca a um prazo maior que o do despachante).
 """
 import argparse
@@ -171,7 +173,7 @@ def judge_sessions(res):
     # falhou (rc ≠ 0: host que não responde, config ilegível, ssh que não roda) → unknown, nunca "0 vivas": o provider trata host que não responde como ERRO, não como lista vazia
     if rc != 0:
         return ("unknown", "sessoes_falhou", f"gc-session-ssh list-running saiu com {rc} ({one_line(err) or 'sem mensagem'})")
-    # vazio (rc 0 e nada impresso) → 0 vivas, vagas cheias: o host respondeu e não tem sessão nossa; ilegível (linha que não é um nome de sessão: texto solto, JSON, mensagem de erro) → unknown, nunca "0 vivas"
+    # vazio (rc 0 e nada impresso) → 0 vivas, vagas cheias: o host respondeu e não tem sessão nossa (com GC_SSH_LIST_STRICT=1, o comando padrão, o provider só cala assim depois de o host RESPONDER; o notebook que não respondeu e não tem registro sai rc 1, ga-62olujp); ilegível (linha que não é um nome de sessão: texto solto, JSON, mensagem de erro) → unknown, nunca "0 vivas"
     names = [ln.strip() for ln in out.splitlines() if ln.strip()]
     for ln in names:
         if not SESSION_NAME_RE.fullmatch(ln):
@@ -183,7 +185,7 @@ def verdict() -> tuple:
     """(exit code, documento). Gate primeiro: se ele recusa ou não se sabe, a lista de sessões nem é olhada."""
     try:
         gate_cmd = cmd_from_env("MBP_NODE_GATE_CMD", [os.path.join(HERE, "gc-session-ssh"), "gate", HOST])
-        sess_cmd = cmd_from_env("MBP_NODE_HOST_SESSIONS_CMD", ["env", f"GC_SSH_HOST={HOST}", os.path.join(HERE, "gc-session-ssh"), "list-running", ""])
+        sess_cmd = cmd_from_env("MBP_NODE_HOST_SESSIONS_CMD", ["env", f"GC_SSH_HOST={HOST}", "GC_SSH_LIST_STRICT=1", os.path.join(HERE, "gc-session-ssh"), "list-running", ""])
     except ValueError as e:
         return 2, {"verdict": "unknown", "reason": "config", "detail": str(e), "free": None}
     gate = Job("gate", gate_cmd, timeout_s("MBP_NODE_GATE_TIMEOUT_S", 25))

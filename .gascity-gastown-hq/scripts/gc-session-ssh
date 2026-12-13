@@ -50,7 +50,7 @@ VÁRIOS HOSTS E O MBP (ga-w7qwl1)  O host de uma sessão vem de $GC_SSH_HOST, se
   `-remote-` do remote_match do híbrido), senão de default_host; nome que pede host fora da config recusa. list-running junta TODOS os hosts
   (ou só o de $GC_SSH_HOST); host que não responde é erro — salvo um host `sleeps` (notebook) sem nenhuma sessão nossa registrada em
   <estado>/<host>/running/, que só sai da lista ("não responde" = ssh 255 ou tempo esgotado; resposta truncada ou tmux ilegível seguem
-  erro). O registro nasce ANTES do ssh do start (start ambíguo fica registrado) e só uma recusa clara do host o apaga. Host com `presence_gate` (o MBP, notebook de trabalho do Athos): a CADA start roda
+  erro; com GC_SSH_LIST_STRICT ligado, que o oráculo do MBP liga porque CONTA vagas pela lista, esse silêncio também é erro: ga-62olujp). O registro nasce ANTES do ssh do start (start ambíguo fica registrado) e só uma recusa clara do host o apaga. Host com `presence_gate` (o MBP, notebook de trabalho do Athos): a CADA start roda
   `gate_cmd` (padrão: scripts/mbp-run.sh --check, a mesma regra do mbp-offload) e só abre com evidência POSITIVA de "Athos fora e MBP
   saudável" — em uso, pausa, bandeira desligada, sem saúde, resposta ilegível ou que não roda: recusa, sem ssh. O teto efetivo é o menor
   entre `cap` e o slot_cap da checagem (RAM). A sessão nasce em nice 10 com um vigia ao lado (biblioteca de presença do host, instalada por
@@ -1826,7 +1826,10 @@ def prune_registry(cfg: Cfg, live: list, t0: float, gen0) -> None:
 def op_list_running(prefix: str, dry: bool) -> int:
     """Sessões de TODOS os hosts da config (ou só do $GC_SSH_HOST). Host que não responde = erro (o engine trata como lista parcial),
     nunca "vazio" — salvo um host `sleeps` (notebook) sem nenhuma sessão nossa registrada: ali "não responde" é só o notebook fora do ar.
-    Resposta boa de até `list_cache_s` s (10 por padrão) atrás é reaproveitada (host_live); start/stop do provider a invalidam."""
+    Resposta boa de até `list_cache_s` s (10 por padrão) atrás é reaproveitada (host_live); start/stop do provider a invalidam.
+    ga-62olujp: o silêncio do notebook é o contrato do ENGINE, que só quer as sessões que existem; mas quem CONTA vagas pela lista (o oráculo do MBP, mbp-node-capacity.py) lia «rc 0 e nada impresso» como «o host respondeu
+    e não tem sessão nossa» e dava `node` com todas as vagas sobre um MBP que não respondeu (ssh 255, prazo estourado ou o fato «host fora» guardado). Com GC_SSH_LIST_STRICT ligado esse host `sleeps` sem registro que não
+    responde é ERRO como qualquer outro host, e «rc 0 sem nada» passa a querer dizer só «o host respondeu (ou respondeu há menos de `list_cache_s` s) e não tem sessão nossa». Sem a variável nada muda para o engine."""
     if not re.fullmatch(r"[A-Za-z0-9_-]*", prefix or ""):
         raise Fail(f"prefixo inválido: {prefix!r}")
     cfg_hosts = load_config()[2].get("hosts")
@@ -1835,12 +1838,18 @@ def op_list_running(prefix: str, dry: bool) -> int:
         raise Fail("a configuração não tem nenhum host")
     bad = []
     bad_fresh = False  # alguma falha que NÃO veio do fato guardado: vazio → só as guardadas (FailCached, sem linha de log); qualquer outra, ou não saber → Fail comum, que é registrada
+    # vazio (variável ausente, vazia ou "0") → o contrato do engine: o host que dorme sem registro sai da lista calado; ligado ("1") ou ilegível (qualquer outro texto: "true", erro de digitação) → estrito, o lado que recusa
+    strict = os.environ.get("GC_SSH_LIST_STRICT", "") not in ("", "0")
     for h in hosts:
         cfg = Cfg(host=h)
         gen0 = None if dry else lr_gen(cfg)  # a geração ANTES de perguntar ao host: se mudou até a poda, um start/stop correu ao lado da pergunta (prune_registry)
         try:
             live, t0 = host_live(cfg, dry)
         except Unreachable as e:  # só "não respondeu"; resposta truncada, tmux ilegível ou ssh que nem roda continuam erro
+            if strict and cfg.sleeps and not cfg.known():  # ga-62olujp: quem conta vagas pela lista não aceita o silêncio do notebook; a falha vinda do fato guardado segue sem linha de log (ga-mswg06s, `bad_fresh`)
+                bad.append(f"(modo estrito) host que dorme, nada registrado: {e}")
+                bad_fresh |= not isinstance(e, UnreachableCached)
+                continue
             if cfg.sleeps and not cfg.known():
                 if not isinstance(e, UnreachableCached):  # a do fato guardado repete a linha da chamada que tentou o ssh (ga-mswg06s)
                     cfg.log(f"list-running: host sem resposta e sem sessão nossa registrada, não conta: {e}")

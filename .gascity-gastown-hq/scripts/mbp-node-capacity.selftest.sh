@@ -8,8 +8,9 @@
 # CASOS: gate libera (vaga = min(cap, slot_cap, teto da memória) − sessões do MBP vivas; teto da memória = 4 com leitura positiva de memória livre >= 35%, 2 sem ela, ga-ixr6fh4) · gate RECUSA (o motivo passa adiante; a lista nem é esperada;
 #   o Athos de volta = nenhuma sessão nova, com qualquer memória) · gate ilegível/incoerente/sem teto/de outro host/prazo NUNCA vira node ·
 #   toda sessão que o host lista ocupa vaga, de qualquer papel (worker, revisor de gate, dog); host sem sessão = 0 vivas · lista que falha, pendura ou vem ilegível = unknown · o comando PADRÃO da lista é o
-#   `GC_SSH_HOST=mbp gc-session-ssh list-running ""` e nunca a lista global do engine (a que levou 47 s no Dolt lento) · config de teste ilegível = unknown · prazo mata o GRUPO · saída é UM objeto JSON.
-#   O teste que REPRODUZ o ga-kx08xop (a lista global pendurada com o host respondendo) mora, travado, em mbp-node-capacity.hostlist.selftest.sh.
+#   `GC_SSH_HOST=mbp GC_SSH_LIST_STRICT=1 gc-session-ssh list-running ""` e nunca a lista global do engine (a que levou 47 s no Dolt lento); o modo estrito faz o MBP que não respondeu e não tem sessão registrada dar unknown, não 0 vivas (ga-62olujp) ·
+#   config de teste ilegível = unknown · prazo mata o GRUPO · saída é UM objeto JSON.
+#   Os testes que REPRODUZEM os bugs moram, travados, em mbp-node-capacity.hostlist.selftest.sh (ga-kx08xop: a lista global pendurada com o host respondendo) e em mbp-node-capacity.host-fora.selftest.sh (ga-62olujp: o host que não respondeu lido como 0 vivas, de ponta a ponta com o provider REAL).
 # CONTROLE NEGATIVO: cada mutante troca UMA linha do oráculo numa cópia e o caso designado tem de reprovar; mutante que sobrevive reprova esta bateria.
 # COMO RODAR: bash scripts/mbp-node-capacity.selftest.sh   (macOS /bin/bash 3.2 e Linux; precisa de jq e python3)
 set -u
@@ -36,6 +37,10 @@ cat > "$T/gc-session-ssh" <<'SHEOF'
 #!/bin/sh
 # o provider de mentira que o oráculo acha pelo diretório (só `list-running ""` com GC_SSH_HOST=mbp responde; qualquer outra chamada é recusada com rc 64)
 [ "${GC_SSH_HOST:-}" = mbp ] && [ "$#" = 2 ] && [ "$1" = list-running ] && [ -z "$2" ] || { echo "uso errado: GC_SSH_HOST=${GC_SSH_HOST:-} args=$*" >&2; exit 64; }
+# MBP «fora do ar e sem sessão registrada» (o arquivo $STUB_HOSTFORA existe): o provider de verdade cala com rc 0 (o contrato do engine) e, com GC_SSH_LIST_STRICT ligado, sai rc 1 (ga-62olujp)
+if [ -e "$STUB_HOSTFORA" ]; then
+  case "${GC_SSH_LIST_STRICT:-}" in ""|0) exit 0 ;; *) echo "gc-session-ssh list-running: (modo estrito) host que dorme, nada registrado: host mbp não respondeu" >&2; exit 1 ;; esac
+fi
 cat "$STUB_SESSOUT"; exit "$(cat "$STUB_SESSRC")"
 SHEOF
 cat > "$T/hang.sh" <<'SHEOF'
@@ -44,7 +49,8 @@ sleep 37.31 &
 wait
 SHEOF
 chmod +x "$T/gate.sh" "$T/sess.sh" "$T/hang.sh" "$T/gc-session-ssh"
-export STUB_GATEOUT="$GATEOUT" STUB_GATERC="$GATERC" STUB_SESSOUT="$SESSOUT" STUB_SESSRC="$SESSRC"
+HOSTFORA="$T/hostfora"   # existe = o MBP está fora do ar e sem sessão registrada (o provider de mentira calado sem o modo estrito)
+export STUB_GATEOUT="$GATEOUT" STUB_GATERC="$GATERC" STUB_SESSOUT="$SESSOUT" STUB_SESSRC="$SESSRC" STUB_HOSTFORA="$HOSTFORA"
 
 GATE_OK='{"cap":2,"host":"mbp","ok":true,"reason":"Athos fora e MBP saudável","slot_cap":3}'
 SESS_NONE=''   # host sem sessão nossa: rc 0 e nada impresso
@@ -54,7 +60,7 @@ sessn() { # sessn <n>: o host lista n sessões (nomes de papéis diferentes, um 
   local i=1 names="" roles="wa-worker-remote-mbp gate-reviewer-remote-mbp dog-remote-mbp"; local r; while [ "$i" -le "$1" ]; do r=$(printf '%s' "$roles" | cut -d' ' -f$(( (i-1) % 3 + 1 ))); names="$names$r-ga$i"$'\n'; i=$((i+1)); done
   sess "$names"
 }
-reset() { gate "$GATE_OK" 0; sess "$SESS_NONE" 0; unset MBP_NODE_GATE_CMD MBP_NODE_HOST_SESSIONS_CMD MBP_NODE_GATE_TIMEOUT_S MBP_NODE_HOST_SESSIONS_TIMEOUT_S MBP_NODE_SESSIONS_CMD MBP_NODE_SESSIONS_TIMEOUT_S; export MBP_NODE_GATE_CMD="[\"$T/gate.sh\"]" MBP_NODE_HOST_SESSIONS_CMD="[\"$T/sess.sh\"]"; }
+reset() { rm -f "$HOSTFORA"; gate "$GATE_OK" 0; sess "$SESS_NONE" 0; unset MBP_NODE_GATE_CMD MBP_NODE_HOST_SESSIONS_CMD MBP_NODE_GATE_TIMEOUT_S MBP_NODE_HOST_SESSIONS_TIMEOUT_S MBP_NODE_SESSIONS_CMD MBP_NODE_SESSIONS_TIMEOUT_S; export MBP_NODE_GATE_CMD="[\"$T/gate.sh\"]" MBP_NODE_HOST_SESSIONS_CMD="[\"$T/sess.sh\"]"; }
 OUT=""; RC=0; STDERR_F="$T/stderr"
 run_oracle() { OUT=$(python3 -I "$1" "${@:2}" 2>"$STDERR_F"); RC=$?; }
 jget() { printf '%s' "$OUT" | jq -r ".$1 // \"\"" 2>/dev/null; }
@@ -204,6 +210,10 @@ pkill -f "sleep 37.31" 2>/dev/null
 # ---- o comando PADRÃO da lista (sem MBP_NODE_HOST_SESSIONS_CMD): `GC_SSH_HOST=mbp gc-session-ssh list-running ""`, achado pelo diretório do oráculo (aqui, o provider de mentira, que recusa qualquer outra forma com rc 64)
 reset; unset MBP_NODE_HOST_SESSIONS_CMD; gate_mem 4 8 52; sessn 3; verd; expect "comando padrão da lista: o provider do diretório, list-running, host mbp -> 3 vivas, free 1" 0 node ok 1
 [ "$(jget live)" = 3 ] && ok "  e as 3 vivas vêm do provider (o JSON diz live 3)" || bad "  live=$(jget live)"
+# o modo ESTRITO (ga-62olujp): o comando padrão liga GC_SSH_LIST_STRICT=1, então o MBP que não respondeu e não tem sessão registrada NÃO é «0 vivas» (o provider de mentira cala como o de verdade sem o modo, e sai rc 1 com ele)
+reset; unset MBP_NODE_HOST_SESSIONS_CMD; gate_mem 4 8 52; : > "$HOSTFORA"; verd; expect "comando padrão com o MBP fora do ar e sem sessão registrada: unknown sessoes_falhou, não '0 vivas'" 2 unknown sessoes_falhou
+case "$(jget detail)" in *"modo estrito"*) ok "  e o motivo que o provider deu (modo estrito) chega no detail" ;; *) bad "  detail=$(jget detail)" ;; esac
+[ -z "$(jget free)" ] && ok "  e o JSON não promete vaga (free nulo)" || bad "  free=$(jget free)"
 
 # ---- config de teste ilegível = unknown (o padrão NÃO volta calado)
 reset; export MBP_NODE_GATE_CMD='isto não é json'; verd; expect "MBP_NODE_GATE_CMD que não é JSON -> unknown config (não o gate real)" 2 unknown config
@@ -297,7 +307,10 @@ mutant so-conta-o-worker         'return ("ok", len(names))'                    
 mutant lista-do-host-errado      'f"GC_SSH_HOST={HOST}"'                                                      'f"GC_SSH_HOST=hetzner"'                                    sc_default 0 ok
 mutant subcomando-errado         '"list-running", ""'                                                         '"list-sessions", ""'                                       sc_default 0 ok
 mutant prefixo-do-provider-some  '"list-running", ""'                                                         '"list-running"'                                            sc_default 0 ok
-mutant lista-global-volta        '["env", f"GC_SSH_HOST={HOST}", os.path.join(HERE, "gc-session-ssh"), "list-running", ""]' '["gc", "session", "list", "--json"]' sc_default 0 ok
+mutant lista-global-volta        '["env", f"GC_SSH_HOST={HOST}", "GC_SSH_LIST_STRICT=1", os.path.join(HERE, "gc-session-ssh"), "list-running", ""]' '["gc", "session", "list", "--json"]' sc_default 0 ok
+sc_hostfora() { reset; unset MBP_NODE_HOST_SESSIONS_CMD; gate_mem 4 8 52; : > "$HOSTFORA"; }
+mutant sem-o-modo-estrito        '"GC_SSH_LIST_STRICT=1", '                                                   ''                                                          sc_hostfora 2 sessoes_falhou
+mutant modo-estrito-desligado    '"GC_SSH_LIST_STRICT=1"'                                                     '"GC_SSH_LIST_STRICT=0"'                                    sc_hostfora 2 sessoes_falhou
 mutant config-ruim-vira-padrao 'raise ValueError(f"{name} não é JSON ({e})")'                               'return default'                                            sc_badcfg 2 config
 mutant prazo-sem-matar-o-grupo 'os.killpg(p.pid, signal.SIGKILL)'                                           'p.kill()'                                                  sc_hang 2 gate_prazo v_noorphan
 mutant gate-recusa-espera-a-lista 'if g[0] == "local":'                                                     'if g[0] == "local" and sess.wait()[0] != "x":'              sc_refuse_hang 1 gate v_fast
