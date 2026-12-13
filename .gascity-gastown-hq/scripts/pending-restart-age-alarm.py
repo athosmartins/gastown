@@ -407,9 +407,10 @@ def _names(xs, n=4):
     return ", ".join(xs[:n]) + (" +%d" % (len(xs) - n) if len(xs) > n else "")
 
 
-def who_holds(holders, note, why):
+def who_holds(holders, note, why, log_unread=False):
     """Texto de QUEM segura. A prova é o motivo do reconciler (leu o processo vivo na última varredura que citou a bead); a lista do comentário de hold é só o que o gate
-    SUSPEITAVA no merge — vários já reiniciaram desde então —, então ela nunca é chamada de "segura"."""
+    SUSPEITAVA no merge — vários já reiniciaram desde então —, então ela nunca é chamada de "segura". Sem motivo na mão há dois casos que NÃO se confundem: o log foi LIDO
+    e não tem linha da bead (a linha diz só o que foi lido) ou NÃO foi lido (log_unread: "log do reconciler ilegível", nunca "não registrou motivo")."""
     proved, other = stale_from_why(why)
     if proved:
         return "segura (provado pelo reconciler): %s%s" % (_names(proved), "; sem prova: " + _names(other) if other else "")
@@ -417,20 +418,23 @@ def who_holds(holders, note, why):
         return "reconciler não provou o restart de: %s" % _names(other)
     if why:
         return "reconciler: %s" % (why if len(why) <= 220 else why[:217] + "...")
+    # vazio (log lido, sem motivo desta bead) → com hold nomeado, "o reconciler não registrou motivo nos últimos N MB do log" (só o trecho lido; sem hold nomeado a linha fica com a razão do hold); falhou/ilegível (log_unread) → "log do reconciler ilegível" em toda linha: não li, então não afirmo que ele não registrou
+    unread = "log do reconciler ilegível"
     if holders:
-        return "o reconciler não registrou motivo; nomeados no hold do merge (podem já ter reiniciado): %s" % _names(holders, 3)
-    return "daemon: %s" % note
+        lead = unread if log_unread else "o reconciler não registrou motivo nos últimos %g MB do log" % (LOG_TAIL_BYTES / 1048576.0)
+        return "%s; nomeados no hold do merge (podem já ter reiniciado): %s" % (lead, _names(holders, 3))
+    return "daemon: %s%s" % (note, "; " + unread if log_unread else "")
 
 
-def _line(i, holders, note, why):
+def _line(i, holders, note, why, log_unread):
     if i["unknown"]:
         head = "- %s — idade DESCONHECIDA (não consegui ler quando ficou presa; pode ou não passar de %s)" % (i["id"], _h(LIMIT_SEC))
     else:
         head = "- %s — %s [faixa >%s]" % (i["id"], _h(i["age"]), _h(BANDS[i["band"]]))
-    return "%s — %s" % (head, who_holds(holders, note, why))
+    return "%s — %s" % (head, who_holds(holders, note, why, log_unread))
 
 
-def format_alarm(items, details, log_note):
+def format_alarm(items, details, log_note, log_unread):
     nk = sum(1 for i in items if not i["unknown"])
     head = []
     if nk:
@@ -440,7 +444,7 @@ def format_alarm(items, details, log_note):
     out = ["[pending-restart-age-alarm] %s. SÓ DETECÇÃO, nada foi alterado." % "; ".join(head)]
     for i in items[:MAX_LINES]:
         holders, note, why = details.get(i["id"], (None, "detalhe não lido nesta rodada", None))
-        out.append(_line(i, holders, note, why))
+        out.append(_line(i, holders, note, why, log_unread))
     if len(items) > MAX_LINES:
         out.append("  +%d" % (len(items) - MAX_LINES))
     if log_note:
@@ -564,6 +568,8 @@ def _alarm_part(now):
     sent = []
     if items:
         log_text = _read_log_tail()
+        # vazio ("" = log lido, sem texto) → log_unread=False: a linha diz só o que foi lido; falhou/ilegível (None) → log_unread=True: cada linha, no nudge e no ALERT do .out, diz "log do reconciler ilegível"
+        log_unread = log_text is None
         log_note = None if log_text is not None else "o story-delivery.log não pôde ser lido: sem o motivo do reconciler"
         details = {}
         for i in items[:MAX_DETAIL]:
@@ -571,8 +577,8 @@ def _alarm_part(now):
             details[i["id"]] = (hs, note, reconciler_why(log_text, i["id"]))
         for i in items:
             hs, note, why = details.get(i["id"], (None, "detalhe não lido nesta rodada", None))
-            _log("ALERT %s idade=%s faixa=%d %s" % (i["id"], "desconhecida" if i["unknown"] else _h(i["age"]), i["band"], who_holds(hs, note, why)))
-        long_msg = format_alarm(items, details, log_note)
+            _log("ALERT %s idade=%s faixa=%d %s" % (i["id"], "desconhecida" if i["unknown"] else _h(i["age"]), i["band"], who_holds(hs, note, why, log_unread)))
+        long_msg = format_alarm(items, details, log_note, log_unread)
         short = _short(items)
         if DRY_RUN:
             _log("DRY_RUN: não envia nem grava estado (%d bead(s) alarmariam)" % len(items))

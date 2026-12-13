@@ -136,6 +136,24 @@ wh4 = W.who_holds(["com.a"], "", "hold #1 is 'JOB_NOT_INSTALLED', not NEEDS_GUAR
 check("who_holds: motivo sem daemon é citado (não é restart)", "JOB_NOT_INSTALLED" in wh4 and "segura" not in wh4, wh4)
 wh5 = W.who_holds(None, "", "com.x: could not read; com.y: unknown")
 check("who_holds: sem prova de restart não vira 'segura'", "segura" not in wh5 and "com.x" in wh5, wh5)
+wh6 = W.who_holds(["com.a", "com.b"], "", None, True)
+check("who_holds: log ilegível diz 'log do reconciler ilegível' e nunca 'não registrou motivo' (ga-c76afs9)",
+      "log do reconciler ilegível" in wh6 and "não registrou motivo" not in wh6 and "segura" not in wh6 and "com.a" in wh6 and "podem já ter reiniciado" in wh6, wh6)
+wh7 = W.who_holds(None, "sem comentário de hold do gate", None, True)
+check("who_holds: sem hold e com o log ilegível, a linha diz a razão do hold E que o log não foi lido", "sem comentário de hold do gate" in wh7 and "log do reconciler ilegível" in wh7, wh7)
+check("who_holds: log LIDO (o padrão e o False explícito) nunca diz 'ilegível'",
+      "ilegível" not in wh2 and "ilegível" not in W.who_holds(None, "sem comentário de hold do gate", None) and "ilegível" not in W.who_holds(None, "x", None, False))
+check("who_holds: log lido sem motivo da bead diz o trecho lido, não que o reconciler nunca registrou", "o reconciler não registrou motivo nos últimos 4 MB do log" in wh2, wh2)
+check("who_holds: o texto exato do log ilegível, com hold e sem hold",
+      wh6 == "log do reconciler ilegível; nomeados no hold do merge (podem já ter reiniciado): com.a, com.b" and wh7 == "daemon: sem comentário de hold do gate; log do reconciler ilegível", wh6 + " | " + wh7)
+check("who_holds: o texto exato do log lido sem motivo da bead", wh2 == "o reconciler não registrou motivo nos últimos 4 MB do log; nomeados no hold do merge (podem já ter reiniciado): com.a, com.b", wh2)
+_tail0 = W.LOG_TAIL_BYTES
+W.LOG_TAIL_BYTES = 512 * 1024  # o recorte do texto tem de seguir a janela que _read_log_tail de fato lê, não um "4 MB" escrito à mão
+try:
+    wh8 = W.who_holds(["com.a"], "", None)
+finally:
+    W.LOG_TAIL_BYTES = _tail0
+check("who_holds: o recorte do texto acompanha LOG_TAIL_BYTES (0.5 MB, não '4 MB' fixo)", "nos últimos 0.5 MB do log" in wh8 and "4 MB" not in wh8, wh8)
 
 # ── classify_merged: a medida diária ─────────────────────────────────────────────
 # "No ar" exige PROVA de entrega (bead fechada). Bead aberta sem rótulo conhecido NÃO é prova (gate ga-3c4pezp: wa-zyl168 aberta há 6,6 h, delivery:failed,
@@ -307,6 +325,12 @@ def state():
         return json.load(f)
 
 
+def nudge_line(world, bead):
+    """A linha `- <bead> ...` do nudge que o mundo falso recebeu ('' se não houve nudge ou a bead não está nele)."""
+    txt = " ".join([c for c in world.sent() if "nudge" in c][0]) if world.sent() else ""
+    return next((l for l in txt.split("\n") if l.startswith("- %s " % bead)), "")
+
+
 # 1) duas presas há >2 h -> UM nudge + UM notify, estado grava as faixas
 fresh()
 w = World(list=beadlist("wa-a", "wa-b", "wa-c"), anchors=anchors(**{"wa-a": 3 * H, "wa-b": 1 * H, "wa-c": 30 * H}))
@@ -367,6 +391,7 @@ W._run = w1e
 W.run_cycle(NOW)
 t1e = " ".join([c for c in w1e.sent() if "nudge" in c][0]) if w1e.sent() else ""
 check("MAX_DETAIL: lê os comentários de 1 bead só; a outra diz 'detalhe não lido nesta rodada'", len([c for c in w1e.calls if "comments" in c]) == 1 and "detalhe não lido nesta rodada" in t1e and "wa-d2" in t1e, t1e[:400])
+check("MAX_DETAIL + log ilegível: a bead de fora do detalhe também diz que o log não foi lido", "log do reconciler ilegível" in nudge_line(w1e, "wa-d2"), nudge_line(w1e, "wa-d2"))
 W.MAX_DETAIL = 12
 fresh()
 # 2) mesma foto -> silêncio (1 vez por bead por faixa)
@@ -433,6 +458,7 @@ W.run_cycle(NOW)
 t7 = " ".join([c for c in w7.sent() if "nudge" in c][0]) if w7.sent() else ""
 check("âncora ilegível: alarma", t7 != "", str(w7.sent()))
 check("âncora ilegível: o texto diz idade DESCONHECIDA", "desconhecida" in t7.lower() and "wa-x" in t7, t7[:300])
+check("âncora ilegível + log ilegível: a linha da bead de idade DESCONHECIDA também diz que o log não foi lido", "log do reconciler ilegível" in nudge_line(w7, "wa-x"), nudge_line(w7, "wa-x"))
 check("âncora ilegível: o cabeçalho NÃO afirma 'há mais de 2.0 h' para quem tem idade desconhecida", "há mais de" not in t7 and "DESCONHECIDA" in t7, t7[:300])
 check("âncora ilegível: nenhuma faixa é gasta; o aviso fica no registro 'unknown'", state()["alarmed"] == {} and list(state()["unknown"]) == ["wa-x"], str(state()))
 check("âncora ilegível: o notify também não afirma '>2.0 h'", all(">2.0 h" not in " ".join(c) for c in w7.sent() if c[0] == W.NOTIFY_BIN), str(w7.sent()))
@@ -487,6 +513,8 @@ for lbl, kw, want in [("comments", dict(anchors=anchors(**{"wa-a": 3 * H}), hold
         W.run_cycle(NOW)
     check("WARN quando só %s falha" % lbl, "WARN: " + want in buf.getvalue(), buf.getvalue()[:300])
 fresh()
+with open(W.DELIVERY_LOG, "w") as f:  # log LIDO: sem ele a linha da bead diz "log do reconciler ilegível" (ga-c76afs9) e a palavra deixaria de provar que não há WARN de âncora
+    f.write(LOG)
 W._run = World(list=beadlist("wa-a"), anchors=anchors(**{"wa-a": 3 * H}), holds=(0, "[]"))
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
@@ -788,19 +816,58 @@ check("log do reconciler ilegível -> None (não '' e não texto inventado)", W.
 W.DELIVERY_LOG = os.path.join(TMP, "nonexistent-dir", "story-delivery.log")
 check("log do reconciler ausente -> None", W._read_log_tail() is None)
 W.DELIVERY_LOG = dl_dir
-w16 = World(list=beadlist("wa-a"), anchors=anchors(**{"wa-a": 3 * H}))
+w16 = World(list=beadlist("wa-a"), anchors=anchors(**{"wa-a": 3 * H}), comments=(0, json.dumps([{"text": HOLD}])))  # bead COM hold: é nela que o texto afirmava "o reconciler não registrou motivo"
 W._run = w16
-W.run_cycle(NOW)
+buf16 = io.StringIO()
+with contextlib.redirect_stdout(buf16):
+    W.run_cycle(NOW)
 t16 = " ".join([c for c in w16.sent() if "nudge" in c][0]) if w16.sent() else ""
+a16 = next((l for l in buf16.getvalue().split("\n") if " ALERT wa-a " in l), "")
 check("log ilegível: o alarme sai e diz que não leu o motivo do reconciler", "story-delivery.log" in t16 and "wa-a" in t16, t16[-300:])
+check("log ilegível + hold que nomeia daemon: a linha da bead diz 'log do reconciler ilegível' e cita o hold como suspeito, nunca 'não registrou motivo'",
+      "log do reconciler ilegível" in nudge_line(w16, "wa-a") and "não registrou motivo" not in nudge_line(w16, "wa-a") and "com.whatsapp.clientes-dashboard" in nudge_line(w16, "wa-a")
+      and "segura" not in nudge_line(w16, "wa-a"), nudge_line(w16, "wa-a"))
+check("log ilegível: a linha ALERT do .out (o registro durável) diz o mesmo que a do nudge", "log do reconciler ilegível" in a16 and "não registrou motivo" not in a16 and "com.whatsapp.clientes-dashboard" in a16, a16)
 os.rmdir(dl_dir)
 W.DELIVERY_LOG = os.path.join(TMP, "story-delivery.log")
+# o log existe mas a permissão mudou (chmod 000): PermissionError cai no mesmo `except OSError` -> None, e a linha da bead diz que o log é ilegível
+with open(W.DELIVERY_LOG, "w") as f:
+    f.write(LOG)
+os.chmod(W.DELIVERY_LOG, 0)
+try:
+    try:
+        open(W.DELIVERY_LOG, "rb").close()
+        unreadable = False
+    except PermissionError:
+        unreadable = True
+    if unreadable:  # root lê tudo: aí o caso não se reproduz e fica de fora, dito
+        check("log do reconciler sem permissão de leitura (chmod 000) -> None", W._read_log_tail() is None)
+        if os.path.exists(W.STATE_PATH):  # a rodada anterior já gastou a faixa da bead: sem apagar o estado ela não alarma de novo
+            os.remove(W.STATE_PATH)
+        w16p = World(list=beadlist("wa-a"), anchors=anchors(**{"wa-a": 3 * H}), comments=(0, json.dumps([{"text": HOLD}])))
+        W._run = w16p
+        W.run_cycle(NOW)
+        check("log sem permissão + hold que nomeia daemon: a linha diz 'log do reconciler ilegível', nunca 'não registrou motivo'",
+              "log do reconciler ilegível" in nudge_line(w16p, "wa-a") and "não registrou motivo" not in nudge_line(w16p, "wa-a"), nudge_line(w16p, "wa-a"))
+    else:
+        print("  (AMBIENTE: chmod 000 não impede a leitura aqui — caso do log sem permissão pulado)")
+finally:
+    os.chmod(W.DELIVERY_LOG, 0o600)
 with open(W.DELIVERY_LOG, "w") as f:
     pass
 check("log do reconciler existe e está vazio -> '' (não None)", W._read_log_tail() == "")
 with open(W.DELIVERY_LOG, "w") as f:
     f.write("x" * (W.LOG_TAIL_BYTES + 10) + "\n" + LOG)
 check("log maior que o teto: lê só o rabo, e o motivo recente ainda está nele", W.reconciler_why(W._read_log_tail(), "wa-civymy") is not None and len(W._read_log_tail()) <= W.LOG_TAIL_BYTES)
+# o motivo da bead mais velho que o trecho lido: a linha diz só o que foi lido (o recorte), não que o reconciler nunca registrou motivo
+with open(W.DELIVERY_LOG, "w") as f:
+    f.write(REC % ("wa-civymy", "com.whatsapp.procob-api: process started 2026-12-12 — still running pre-merge code") + "x" * (W.LOG_TAIL_BYTES + 10) + "\n")
+w16b = World(list=beadlist("wa-civymy"), anchors=anchors(**{"wa-civymy": 9 * H}), comments=(0, json.dumps([{"text": HOLD}])))
+W._run = w16b
+W.run_cycle(NOW)
+check("motivo fora do trecho lido do log: a linha diz 'nos últimos 4 MB do log' (log lido, não ilegível, e sem 'segura')",
+      "o reconciler não registrou motivo nos últimos 4 MB do log" in nudge_line(w16b, "wa-civymy") and "ilegível" not in nudge_line(w16b, "wa-civymy") and "segura" not in nudge_line(w16b, "wa-civymy"),
+      nudge_line(w16b, "wa-civymy"))
 fresh()
 
 dy_dir = os.path.join(TMP, "daily-is-a-dir")
