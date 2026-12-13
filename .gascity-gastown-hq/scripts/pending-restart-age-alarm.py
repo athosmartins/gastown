@@ -18,6 +18,7 @@ enquanto durar.
 MEDIDA (fatia 3, ga-ultd2lp.1.3): por dia (hoje e ontem, hora local), das beads mergeadas no dia, quantas chegaram ao ar em <= 2 h (meta >= 95%).
 Separa delivery:close-retry-exhausted (código no ar, só o fecho falha) de "não no ar". Uma linha por dia em .gc/state/pending-restart-delivery-daily.jsonl.
 Leitura ilegível NÃO grava linha (nunca "0 merges"). A medida só LÊ o store: roda também em PRA_DRY_RUN.
+Linha do store que a medida não lê (merge sem id ou horário, evento/rótulo/estado torto) nunca some em silêncio nem vira "no ar": vira DESCONHECIDA (fora da taxa) e o log diz quantas (ga-07tku8u). Arquivo diário que não decodifica em UTF-8 é ilegível como o que dá OSError.
 
 TRÊS ESTADOS em toda leitura: tem / não tem / não consegui ler. `bd list` ilegível NÃO é "nenhuma presa": rc 1, nada enviado, estado intacto, e na
 3ª rodada seguinte cega o Mayor é avisado (um detector cego em silêncio é o defeito que este script existe para fechar).
@@ -284,6 +285,7 @@ def classify_merged(merged_at, events, cur, now):
     events: [(add|rm, epoch)] do rótulo pending-restart; cur: {status, closed_at, labels} ou None (estado atual ilegível).
     "No ar" exige PROVA de entrega: a bead FECHADA (o story-delivery só fecha depois de verificar o merge e, se houve hold de restart, de soltá-lo com prova).
     Não achar rótulo de entrega que eu conheço NÃO é prova: a consulta só olha 4 rótulos, e o rótulo de uma bead recém-mergeada demora minutos (até ~13 min) para aparecer.
+    Um rm só prova a entrega se nada prendeu a bead de novo depois dele (rótulo ainda ligado ou add mais novo): senão vale o fecho, como em "presa e sem rm" (ga-07tku8u).
     Limite conhecido: outros estados de entrega (deploy-pending, failed...) só são vistos enquanto a bead não fecha; ver o runbook."""
     if cur is None:
         return "unknown"  # não li o estado atual: jamais "no ar"
@@ -305,7 +307,8 @@ def classify_merged(merged_at, events, cur, now):
     # "ficou presa nesta entrega": o rótulo está ligado, ou há add dele a partir do merge (com folga de relógio: add no mesmo segundo do comentário do merge vem "antes"), ou um rm
     held = LABEL in labels or bool(rms) or any(k == "add" and t >= merged_at - SKEW_SEC for k, t in events)
     closed_at = parse_iso(cur.get("closed_at"))
-    if rms:
+    # rm de ANTES de um hold novo não prova a entrega final: rótulo ainda ligado (fechada à mão com o hold de pé; o story-delivery veta fechar bead presa) ou add mais novo que o rm; sem a prova vale o fecho
+    if rms and LABEL not in labels and not any(k == "add" and t > max(rms) for k, t in events):
         delivered = max(rms)
     elif closed_at is None or closed_at < merged_at - SKEW_SEC:
         return "unknown"  # fechada sem data legível, ou fechada ANTES deste merge: não é prova desta entrega
@@ -498,12 +501,12 @@ def _empty_state():
 def _load_state():
     # ausente → estado vazio (1ª rodada); ilegível ou de forma errada → None: sem ele não há como deduplicar, então NADA é enviado
     try:
-        # vazio (arquivo ausente) → estado vazio, 1ª rodada; falhou/ilegível/forma errada → None (nada é enviado; arquivo posto de lado)
+        # vazio (arquivo ausente) → estado vazio, 1ª rodada; falhou/ilegível (OSError, bytes que não decodificam, JSON torto ou aninhado demais para o json)/forma errada → None (nada é enviado; arquivo posto de lado)
         with open(STATE_PATH) as f:
             d = json.load(f)
     except FileNotFoundError:
         return _empty_state()
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
     def num(v):
@@ -609,15 +612,19 @@ def _measure_day(now_for_day, now):
     if merges is None:
         _log("WARN: medida de %s: merges ilegíveis — linha do dia NÃO é gravada (nunca '0 merges')" % _day_label(now_for_day))
         return None
-    merged = {}
+    # vazio → merged={} e nenhuma perdida (dia sem merge); linha que não se lê (sem id, id fora do formato ou horário torto) → a bead EXISTE e não dá para medi-la: conta em merged e em unknown, nunca some (ga-07tku8u)
+    merged, lost = {}, []
     for r in merges:
         t = parse_iso(r.get("at"))
         if isinstance(r.get("issue_id"), str) and _ID_RE.match(r["issue_id"]) and t is not None:
             merged[r["issue_id"]] = t
+        else:
+            lost.append(r)
     events_by, cur_by = {}, {}
+    bad, unread = [], set()  # bad: linhas de evento/rótulo/estado que não se leem; unread: beads cuja leitura ficou torta (viram DESCONHECIDAS)
     ids = sorted(merged)
     for k in range(0, len(ids), 150):
-        lst, _ok = _ids_sql(ids[k:k + 150])
+        lst, ok = _ids_sql(ids[k:k + 150])
         # vazio → bead sem evento do rótulo (nunca presa); falhou/ilegível → None em evs/iss/lab: a linha do dia NÃO é gravada
         evs = _sql("SELECT issue_id, comment, created_at FROM events WHERE comment IN ('Added label: %s','Removed label: %s') AND issue_id IN (%s) "
                    "ORDER BY created_at" % (LABEL, LABEL, lst))
@@ -627,18 +634,37 @@ def _measure_day(now_for_day, now):
         if evs is None or iss is None or lab is None:
             _log("WARN: medida de %s: eventos/estado ilegíveis — linha do dia NÃO é gravada" % _day_label(now_for_day))
             return None
+        # vazio → bead sem evento (nunca presa); linha que não se lê (sem id, horário torto, texto fora do par add/rm) → a bead dela vira DESCONHECIDA, e se a linha nem diz de quem é o lote inteiro (um add perdido faria bead presa parecer nunca presa)
         for r in evs:
-            t = parse_iso(r.get("created_at"))
-            c = r.get("comment")
-            if t is not None and isinstance(c, str) and c.startswith(("Added label", "Removed label")):
-                events_by.setdefault(r.get("issue_id"), []).append(("add" if c.startswith("Added") else "rm", t))
+            b, c, t = r.get("issue_id"), r.get("comment"), parse_iso(r.get("created_at"))
+            if isinstance(b, str) and t is not None and isinstance(c, str) and c.startswith(("Added label", "Removed label")):
+                events_by.setdefault(b, []).append(("add" if c.startswith("Added") else "rm", t))
+            else:
+                bad.append(r)
+                unread.update([b] if b in ok else ok)
+        # vazio → bead sem rótulo de entrega; linha sem id ou sem texto de rótulo → o mesmo: DESCONHECIDA, nunca "sem rótulo"
         lbl = {}
         for r in lab:
-            lbl.setdefault(r.get("issue_id"), set()).add(r.get("label"))
+            b, label = r.get("issue_id"), r.get("label")
+            if isinstance(b, str) and isinstance(label, str):
+                lbl.setdefault(b, set()).add(label)
+            else:
+                bad.append(r)
+                unread.update([b] if b in ok else ok)
+        # vazio → bead sem linha de estado (sai DESCONHECIDA: cur_by.get é None); linha sem id → só é contada, a bead que ela descrevia já sai DESCONHECIDA
         for r in iss:
             if isinstance(r.get("id"), str):
                 cur_by[r["id"]] = {"status": r.get("status"), "closed_at": r.get("closed_at"), "labels": lbl.get(r["id"], set())}
+            else:
+                bad.append(r)
+    for b in unread:
+        cur_by[b] = None
     m = day_metric(_day_label(now_for_day), merged, events_by, cur_by, now)
+    m["merged"] += len(lost)
+    m["unknown"] += len(lost)
+    if lost or bad:
+        _log("WARN: medida de %s: %d merge(s) sem id/horário legível e %d linha(s) de evento/rótulo/estado ilegível(is) — as beads que dependem delas contam como DESCONHECIDA "
+             "(fora da taxa), nunca como no ar; 1ª linha: %s" % (_day_label(now_for_day), len(lost), len(bad), repr((lost + bad)[0])[:120]))
     m["at"] = _iso(now)
     return m
 
@@ -647,28 +673,28 @@ def _upsert_daily(row):
     """Uma linha por dia; relê o arquivo, troca a linha do dia, mantém as outras (inclusive as que não consegue ler)."""
     keep = []
     try:
-        # vazio/ausente → só a linha nova; falhou/ilegível → a linha do dia NÃO é gravada (não apaga o histórico)
-        with open(DAILY_PATH) as f:
+        # vazio/ausente → só a linha nova; falhou/ilegível (OSError ou arquivo que não decodifica em UTF-8) → a linha do dia NÃO é gravada (não apaga o histórico); linha solta que não é JSON (ou aninha demais) fica como está
+        with open(DAILY_PATH, encoding="utf-8") as f:
             for line in f:
                 line = line.rstrip("\n")
                 try:
                     d = json.loads(line)
                     if isinstance(d, dict) and d.get("day") == row["day"]:
                         continue
-                except ValueError:
+                except (ValueError, RecursionError):
                     pass
                 if line.strip():
                     keep.append(line)
     except FileNotFoundError:
         pass
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         _log("WARN: não consegui ler %s (%r) — a linha de %s NÃO é gravada para não apagar o histórico" % (DAILY_PATH, e, row["day"]))
         return False
     keep.append(json.dumps(row, sort_keys=True))
     tmp = DAILY_PATH + ".tmp"
     try:
         os.makedirs(os.path.dirname(DAILY_PATH), exist_ok=True)
-        with open(tmp, "w") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             f.write("\n".join(keep) + "\n")
         os.replace(tmp, DAILY_PATH)
     except OSError as e:
@@ -680,18 +706,18 @@ def _upsert_daily(row):
 def _daily_row_at(day):
     """(estado, epoch): ("ok", quando a linha do dia foi gravada | None se o campo "at" não lê) | ("none", None) o arquivo não tem a linha do dia | ("err", None) não li o arquivo."""
     try:
-        # vazio/ausente → ("none", None) (nunca medido neste dia); falhou/ilegível → ("err", None) (não sei há quanto tempo)
-        with open(DAILY_PATH) as f:
+        # vazio/ausente → ("none", None) (nunca medido neste dia); falhou/ilegível (OSError ou arquivo que não decodifica em UTF-8) → ("err", None) (não sei há quanto tempo)
+        with open(DAILY_PATH, encoding="utf-8") as f:
             lines = f.read().split("\n")
     except FileNotFoundError:
         return "none", None
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return "err", None
     found = None
     for line in lines:
         try:
             d = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(d, dict) and d.get("day") == day:
             found = d

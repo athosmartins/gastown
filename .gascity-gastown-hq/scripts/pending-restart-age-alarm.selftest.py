@@ -652,6 +652,19 @@ w10b = World(list=beadlist("wa-a"), anchors=anchors(**{"wa-a": 3 * H}))
 W._run = w10b
 W.run_cycle(NOW + 60)
 check("estado corrompido: a rodada seguinte alarma normalmente", len(w10b.sent()) == 2)
+# estado que o json não lê por outro motivo (bytes que não decodificam, aninhamento que estoura a recursão do json) também é "ilegível": a rodada não levanta (ga-07tku8u)
+for name10, raw10 in (("com bytes que não decodificam", bytes([0xFF, 0xFE, 0x80]) + b" lixo"), ("com aninhamento absurdo", b"[" * 100000)):
+    fresh()
+    with open(W.STATE_PATH, "wb") as f:
+        f.write(raw10)
+    w10c = World(list=beadlist("wa-a"), anchors=anchors(**{"wa-a": 3 * H}))
+    W._run = w10c
+    try:
+        rc10c = W.run_cycle(NOW)
+    except Exception as e:  # a exceção vira dado do teste: o selftest segue e este caso reprova
+        rc10c = "levantou %s" % type(e).__name__
+    check("estado %s: a rodada não levanta, nada enviado e o arquivo fica de lado" % name10,
+          rc10c == 0 and w10c.sent() == [] and os.path.exists(W.STATE_PATH + ".corrupt") and not os.path.exists(W.STATE_PATH), "rc=%s sent=%s" % (rc10c, w10c.sent()))
 # estado com forma errada também é "ilegível"
 for badstate in ('{"alarmed": [], "blind": 0}', '{"alarmed": {"wa-a": "x"}, "blind": 0}', '{"alarmed": {}, "blind": "z"}', "[]",
                  '{"alarmed": {}, "unknown": [], "blind": 0}', '{"alarmed": {}, "unknown": {"wa-a": "x"}, "blind": 0}'):
@@ -798,7 +811,7 @@ finally:
     time.tzset()
 fresh()
 
-# id vindo do store entra em SQL: o id torto nem é contado, e não aparece em nenhuma consulta
+# id vindo do store entra em SQL: o id torto não aparece em nenhuma consulta, mas a bead EXISTE: conta como mergeada e DESCONHECIDA (fora da taxa), nunca some (ga-07tku8u)
 fresh()
 evil = "x'; DROP TABLE issues;--"
 mrg_evil = (0, json.dumps([{"issue_id": "wa-1", "at": iso(2 * H)}, {"issue_id": evil, "at": iso(2 * H)}]))
@@ -806,8 +819,50 @@ wev = World(list=(0, "[]"), merges=mrg_evil, mevents=mev, missues=miss, mlabels=
 W._run = wev
 W.run_cycle(NOW)
 today_rows = [r for r in (json.loads(l) for l in open(W.DAILY_PATH)) if r["day"] == time.strftime("%Y-%m-%d", time.localtime(NOW))]
-check("medida: id torto não é contado como bead mergeada", len(today_rows) == 1 and today_rows[0]["merged"] == 1, str(today_rows))
+check("medida: id torto é contado como bead mergeada DESCONHECIDA (não some da conta)", len(today_rows) == 1 and today_rows[0]["merged"] == 2 and today_rows[0]["unknown"] == 1, str(today_rows))
 check("medida: id torto não entra em nenhuma consulta SQL", not any("DROP" in " ".join(c) for c in wev.calls))
+
+
+def today_row():
+    return next((r for r in (json.loads(l) for l in open(W.DAILY_PATH)) if r["day"] == time.strftime("%Y-%m-%d", time.localtime(NOW))), None)
+
+
+# as linhas do store que a medida não lê SOMAM-SE (ga-07tku8u): cada uma conta uma vez e o log diz quantas de cada tipo
+fresh()
+lg3 = run_logged(World(list=(0, "[]"), missues=(0, json.dumps([{"id": "wa-1", "status": "closed", "closed_at": iso(19 * H)}])),
+                       merges=(0, json.dumps([{"issue_id": "wa-1", "at": iso(20 * H)}, {"issue_id": "wa mau id", "at": iso(20 * H)}, {"issue_id": None, "at": iso(20 * H)}, {"issue_id": "wa-2", "at": "ontem"}]))), NOW)
+r3 = today_row()
+check("medida: 3 merges ilegíveis + 1 legível -> merged=4 unknown=3 on_time=1 (cada ilegível conta UMA vez)", r3 and (r3["merged"], r3["unknown"], r3["on_time"]) == (4, 3, 1), str(r3))
+check("medida: o log diz 3 merge(s) ilegível(is), DESCONHECIDA", "3 merge(s)" in lg3 and "DESCONHECIDA" in lg3, lg3)
+fresh()
+lg3 = run_logged(World(list=(0, "[]"), merges=(0, json.dumps([{"issue_id": "wa-1", "at": iso(20 * H)}, {"issue_id": "wa-2", "at": iso(20 * H)}])),
+                       mevents=(0, json.dumps([{"issue_id": "wa-1", "comment": "Added label: delivery:pending-restart", "created_at": "faz tempo"}])),
+                       mlabels=(0, json.dumps([{"issue_id": "wa-2", "label": None}])),
+                       missues=(0, json.dumps([{"id": b, "status": "closed", "closed_at": iso(19 * H)} for b in ("wa-1", "wa-2", None)]))), NOW)
+r3 = today_row()
+check("medida: uma linha torta de cada tabela (evento, rótulo, estado) -> o log soma 3 linha(s) e as duas beads dos eventos/rótulos ficam DESCONHECIDAS",
+      r3 and (r3["merged"], r3["unknown"]) == (2, 2) and "3 linha(s)" in lg3 and "0 merge(s)" in lg3, "%s | %s" % (r3, lg3))
+
+
+class WorldLabelsFirstBatch(World):
+    """A 1ª consulta de rótulos de cada medida (o 1º lote de 150) devolve uma linha sem id; as seguintes, nada."""
+    def __call__(self, argv, timeout):
+        q = argv[-1]
+        if argv[0] == W.BD_BIN and "sql" in argv and "FROM comments" in q and "merged to" in q:
+            self.n_lb = 0
+        elif argv[0] == W.BD_BIN and "sql" in argv and "FROM labels" in q:
+            self.calls.append(argv)
+            self.n_lb += 1
+            return (0, json.dumps([{"issue_id": None, "label": "delivery:pending-restart"}])) if self.n_lb == 1 else (0, "[]")
+        return World.__call__(self, argv, timeout)
+
+
+fresh()
+big152 = ["wa-%03d" % i for i in range(152)]  # 152 beads = 1 lote de 150 + 1 de 2
+run_logged(WorldLabelsFirstBatch(list=(0, "[]"), merges=(0, json.dumps([{"issue_id": b, "at": iso(20 * H)} for b in big152])),
+                                 missues=(0, json.dumps([{"id": b, "status": "closed", "closed_at": iso(19 * H)} for b in big152]))), NOW)
+r3 = today_row()
+check("medida: rótulo sem id no 1º lote de 150 -> só esse lote vira DESCONHECIDO (o de 2 segue no ar)", r3 and (r3["merged"], r3["unknown"], r3["on_time"]) == (152, 150, 2), str(r3))
 # a medida quebrar não derruba o alarme: o nudge ainda sai e o rc é 0
 fresh()
 _orig_md = W._measure_day
