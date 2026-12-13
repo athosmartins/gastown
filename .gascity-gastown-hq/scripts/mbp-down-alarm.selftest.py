@@ -34,10 +34,41 @@ def check(name, cond, extra=""):
 print("== mbp-down-alarm selftest ==")
 
 # ── parse_addr: [usuário@]host[:porta]; o que não é isso é None (a sonda fica cega, nunca "no ar") ──
-for s, want in [("athos@athoss-macbook-pro", ("athoss-macbook-pro", 22)), ("mbp.local", ("mbp.local", 22)), ("u@h:2222", ("h", 2222)), ("127.0.0.1:65000", ("127.0.0.1", 65000))]:
+for s, want in [("athos@athoss-macbook-pro", ("athoss-macbook-pro", 22)), ("mbp.local", ("mbp.local", 22)), ("u@h:2222", ("h", 2222)), ("127.0.0.1:65000", ("127.0.0.1", 65000)), ("h:1", ("h", 1)), ("h:65535", ("h", 65535))]:
     check("parse_addr(%r)" % s, W.parse_addr(s) == want, str(W.parse_addr(s)))
 for s in ("", " ", "-oProxyCommand=x", "a b", "h:0", "h:99999", "h:abc", "u@", "@h", "h;rm", None, 5):
     check("parse_addr(%r) -> None" % (s,), W.parse_addr(s) is None)
+
+# ── a configuração por ambiente: erro de digitação nunca cala nem dispara; só "0" envia; os nomes são os do mbp-host.sh ──
+def load_with(**env):
+    names = ("MBP_DOWN_AFTER_S", "MBP_DOWN_ENABLED", "MBP_DOWN_DRY_RUN", "MBP_DOWN_ADDRS", "MBP_DOWN_STORES", "MBP_DOWN_HOST", "MBP_DOWN_MAYOR", "MBP_TS_HOST", "MBP_LAN_HOST", "GC_EXEC_STATE_DIR", "GC_CITY_PATH")
+    saved = {k: os.environ.pop(k, None) for k in names}
+    os.environ.update({k: v for k, v in env.items() if v is not None})
+    try:
+        sp = importlib.util.spec_from_file_location("mbpdown_env", SCRIPT)
+        m = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(m)
+        return m
+    finally:
+        for k in names:
+            os.environ.pop(k, None)
+        os.environ.update({k: v for k, v in saved.items() if v is not None})
+
+
+for raw, want in [(None, 600), ("", 600), ("120", 120), ("60", 60), ("59", 600), ("86400", 86400), ("86401", 600), ("abc", 600), (" 120", 600), ("-5", 600), (chr(0x0666) + chr(0x0660), 600)]:
+    check("AFTER_S de %r = %d" % (raw, want), load_with(MBP_DOWN_AFTER_S=raw).AFTER_S == want)
+for raw, want in [(None, False), ("0", False), ("", True), ("1", True), ("true", True)]:
+    check("DRY_RUN de %r = %s (só '0' envia)" % (raw, want), load_with(MBP_DOWN_DRY_RUN=raw).DRY_RUN is want)
+for raw, want in [(None, True), ("1", True), ("0", False), ("", False)]:
+    check("ENABLED de %r = %s" % (raw, want), load_with(MBP_DOWN_ENABLED=raw).ENABLED is want)
+m = load_with()
+check("padrões: host, endereços (os do mbp-host.sh), loja do WA, Mayor", (m.HOST, m.ADDR_LIST, m.STORES, m.MAYOR) == ("mbp", "athos@athoss-macbook-pro,athos@athoss-macbook-pro.local", ["/Users/athos/gt/whatsapp_automation"], "mayor/"))
+check("MBP_TS_HOST vale; MBP_LAN_HOST vazio volta ao padrão (como no mbp-host.sh)", load_with(MBP_TS_HOST="x@ts", MBP_LAN_HOST="").ADDR_LIST == "x@ts,athos@athoss-macbook-pro.local")
+check("MBP_DOWN_ADDRS vence os dois", load_with(MBP_DOWN_ADDRS="u@h:22", MBP_TS_HOST="x").ADDR_LIST == "u@h:22")
+check("MBP_DOWN_STORES: lista por vírgula, sem vazios", load_with(MBP_DOWN_STORES="/a,,/b").STORES == ["/a", "/b"])
+m = load_with(GC_CITY_PATH="/c")
+check("estado: sob a cidade; GC_EXEC_STATE_DIR vence", (m.STATE_DIR, m.STATE_PATH, m.LOCK_PATH) == ("/c/.gc/runtime/session-ssh", "/c/.gc/state/mbp-down-alarm.json", "/c/.gc/mbp-down-alarm.lock")
+      and load_with(GC_CITY_PATH="/c", GC_EXEC_STATE_DIR="/e").STATE_DIR == "/e")
 
 # ── step: a máquina de estados, pura. 1 aviso por episódio; cego não é "no ar" nem "fora" ──
 E = dict(last_ok=None, down_since=None, alerted=None, blind_since=None, blind_alerted=None)
@@ -110,6 +141,12 @@ for name, raw in [("texto solto", b"{not json"), ("lista", b"[]"), ("tipo errado
     check("estado torto (%s) = None" % name, W.load_state() is None, str(W.load_state()))
 open(W.STATE_PATH, "w").write("{}")
 check("estado {} = novo", W.load_state() == E)
+if os.geteuid() == 0:
+    print("  SKIP estado sem permissão (root lê tudo)")
+else:
+    os.chmod(W.STATE_PATH, 0)
+    check("estado sem permissão de leitura = None (PermissionError)", W.load_state() is None)
+    os.chmod(W.STATE_PATH, 0o600)
 real_replace = W.os.replace
 W.os.replace = lambda a, b: open(b, "w").write("{}")  # a escrita "deu certo" mas o arquivo não é o que foi escrito
 check("estado: gravação que não confere na releitura = False", W.save_state(good) is False)
@@ -117,13 +154,15 @@ W.os.replace = real_replace
 open(os.path.join(TMP, "afile"), "w").close()
 w_path, W.STATE_PATH = W.STATE_PATH, os.path.join(TMP, "afile", "sub", "s.json")  # o pai é um arquivo: não dá para gravar
 check("estado: pasta não gravável = False (nada é enviado depois)", W.save_state(good) is False)
+W.STATE_PATH = os.path.join(TMP, "novo", "fundo", "s.json")
+check("estado: cria a pasta que falta", W.save_state(good) is True and W.load_state() == good)
 W.STATE_PATH = w_path
 
 # ── _sh: o grupo de processos inteiro morre no prazo (subprocess.run esperaria o neto soltar o pipe) ──
 check("_sh: devolve (rc, saída, erro)", W._sh([sys.executable, "-c", "import sys; print('oi'); sys.stderr.write('x'); sys.exit(3)"], 20) == (3, "oi\n", "x"))
 check("_sh: comando que não existe = None", W._sh(["/nonexistent/mbp-down-alarm-bin"], 5) is None)
 t0 = time.time()
-check("_sh: prazo estourado (neto segurando o pipe) = None, sem esperar o neto", W._sh(["sh", "-c", "sleep 30 & wait"], 1) is None and time.time() - t0 < 10, "%.1fs" % (time.time() - t0))
+check("_sh: prazo estourado (neto segurando o pipe) = None, sem esperar o neto", W._sh(["sh", "-c", "sleep 30 & wait"], 1) is None and time.time() - t0 < 4, "%.1fs" % (time.time() - t0))
 
 # ── probe: algum endereço aceita = no ar; todos falham por rede = fora; erro NOSSO = cego (nunca "fora" nem "no ar") ──
 DIAL = []
@@ -171,6 +210,11 @@ srv = socket.socket()
 srv.bind(("127.0.0.1", 0))
 srv.listen(1)
 W._dial, W.ADDR_LIST = socket.create_connection, "127.0.0.1:%d" % srv.getsockname()[1]
+code = ("import importlib.util, threading; sp = importlib.util.spec_from_file_location('m', %r); m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); "
+        "m.PROBE_TIMEOUT, m.ADDR_LIST, m._dial = 0.2, 'h:22', lambda a, t: threading.Event().wait(20); print(m.probe()[0])" % SCRIPT)
+t0 = time.time()
+r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+check("probe: DNS pendurado não segura a saída do processo (thread daemon)", r.stdout.strip() == "down" and time.time() - t0 < 5, "%s %.1fs %s" % (r.stdout, time.time() - t0, r.stderr))
 check("probe real: porta que aceita = no ar", W.probe()[0] == "up")
 srv.close()
 got = W.probe()
@@ -196,7 +240,7 @@ def bead(i, a):
 
 W.STORES = ["/s%d" % i for i in range(1, 8)]
 calls = world({"/s1": (0, json.dumps([bead("wa-1", "wa-worker-remote-mbp-1"), bead("wa-2", "dog-remote-1"), bead("wa-3", "wa-worker-remote-mbp-2"), bead("wa-4", "wa-worker-remote-mbp-10"),
-                                      bead("wa-5", None), {"id": "wa-6"}]), ""),
+                                      bead("wa-5", None), {"id": "wa-6"}, {"assignee": "wa-worker-remote-mbp-3"}]), ""),
                "/s2": (0, "[]", ""), "/s3": (1, "", "boom: dolt fora"), "/s4": (0, "{lixo", ""), "/s5": None, "/s6": (0, json.dumps(["x"]), ""), "/s7": (0, json.dumps({"a": 1}), "")})
 rows, notes = W.read_holders()
 check("holders: só alias do MBP 1..9, das lojas lidas", rows == [("wa-1", "wa-worker-remote-mbp-1"), ("wa-3", "wa-worker-remote-mbp-2")], str(rows))
@@ -221,7 +265,8 @@ for part in ("12 min", "wa-worker-remote-mbp-2", "a:22 prazo", "wa-1 (wa-worker-
     check("aviso diz %r" % part, part in msg, msg)
 check("aviso: sem última resposta vista diz isso", "nenhuma" in W.format_alarm("down", S(down_since=NOW - 720), NOW, REG, "x", ([], [])))
 check("aviso: registro ilegível NÃO diz '0 sessões'", "NÃO consegui ler o registro" in (m := W.format_alarm("down", ST, NOW, ("ilegivel", "PermissionError: x"), "x", ([], []))) and "0 sess" not in m, m)
-check("aviso: loja ilegível aparece como nota", "NÃO consegui ler" in W.format_alarm("down", ST, NOW, REG, "x", ([], ["loja /s3: rc 1"])) and "loja /s3: rc 1" in W.format_alarm("down", ST, NOW, REG, "x", ([], ["loja /s3: rc 1"])))
+m = W.format_alarm("down", ST, NOW, REG, "x", ([], ["loja /s3: rc 1"]))
+check("aviso: loja ilegível vira nota e NÃO vira 'nenhuma bead'", "NÃO consegui ler: loja /s3: rc 1" in m and "nenhuma bead" not in m, m)
 check("aviso: beads lidas e vazias = 'nenhuma'", "nenhuma bead" in W.format_alarm("down", ST, NOW, REG, "x", ([], [])))
 dirty = "wa-" + chr(10) + "x" + chr(27) + "[31m" + chr(0x202e)
 m = W.format_alarm("down", ST, NOW, ("ok", [dirty]), dirty, ([("wa-9", dirty)], [dirty]))
@@ -400,7 +445,7 @@ def rd(rel):
     return open(os.path.join(HERE, rel), encoding="utf-8").read()
 
 
-src, host_sh, guard_py, prov = rd(os.path.basename(SCRIPT)), rd("mbp-host.sh"), rd("inflight-reclaim-guard.py"), rd("gc-session-ssh")
+src, host_sh, guard_py, prov = open(SCRIPT, encoding="utf-8").read(), rd("mbp-host.sh"), rd("inflight-reclaim-guard.py"), rd("gc-session-ssh")
 ts, lan = re.search(r"MBP_TS_HOST=\$\{MBP_TS_HOST:-([^}]+)\}", host_sh), re.search(r"MBP_LAN_HOST=\$\{MBP_LAN_HOST:-([^}]+)\}", host_sh)
 check("endereços padrão = os do mbp-host.sh", bool(ts and lan) and (ts.group(1), lan.group(1)) == (W.DEFAULT_TS, W.DEFAULT_LAN))
 g = re.search(r'MBP_NODE_ALIAS_RE = re\.compile\(r"([^"]+)"\)', guard_py)
