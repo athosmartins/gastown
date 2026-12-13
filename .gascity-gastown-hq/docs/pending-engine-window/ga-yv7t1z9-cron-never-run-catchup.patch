@@ -1,0 +1,382 @@
+diff --git a/cmd/gc/order_dispatch.go b/cmd/gc/order_dispatch.go
+index ab920462d8..22966b11a9 100644
+--- a/cmd/gc/order_dispatch.go
++++ b/cmd/gc/order_dispatch.go
+@@ -268,6 +268,10 @@ type memoryOrderDispatcher struct {
+ 	cityName             string
+ 	cacheMu              sync.Mutex
+ 	lastRunCache         map[string]time.Time
++	// firstSeen records, per order, the first instant dispatch() evaluated it
++	// in this controller life (guarded by cacheMu). It lets a never-run cron
++	// order catch up on occurrences missed after it was first seen (ga-yv7t1z9).
++	firstSeen map[string]time.Time
+ 
+ 	dispatchCtx    context.Context
+ 	dispatchCancel context.CancelFunc
+@@ -547,6 +551,9 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
+ 			}
+ 			continue
+ 		}
++		if a.Trigger == "cron" {
++			triggerOpts.FirstSeen = m.markFirstSeen(scoped, storeKeysForGate, now)
++		}
+ 		result := orders.CheckTriggerWithOptions(a, now, lastRunFn, m.ep, cursorFn, triggerOpts)
+ 		if lastRunErr != nil {
+ 			logDispatchError(m.stderr, "gc: order dispatch: reading last run for %s: %v", a.ScopedName(), lastRunErr)
+@@ -916,6 +923,24 @@ func (m *memoryOrderDispatcher) cachedLastRun(orderName string, storeKeys []stri
+ 	return last, false, nil
+ }
+ 
++// markFirstSeen returns the instant this order was first evaluated by this
++// dispatcher, recording now on the first call. In-memory only: a controller
++// restart starts the window over, so a never-run cron order never back-fills
++// occurrences from before the controller saw it.
++func (m *memoryOrderDispatcher) markFirstSeen(orderName string, storeKeys []string, now time.Time) time.Time {
++	key := orderHistoryCacheKey(orderName, storeKeys)
++	m.cacheMu.Lock()
++	defer m.cacheMu.Unlock()
++	if m.firstSeen == nil {
++		m.firstSeen = make(map[string]time.Time)
++	}
++	if seen, ok := m.firstSeen[key]; ok {
++		return seen
++	}
++	m.firstSeen[key] = now
++	return now
++}
++
+ func (m *memoryOrderDispatcher) rememberLastRun(orderName string, storeKeys []string, last time.Time) {
+ 	key := orderHistoryCacheKey(orderName, storeKeys)
+ 	m.cacheMu.Lock()
+diff --git a/cmd/gc/order_dispatch_cron_catchup_test.go b/cmd/gc/order_dispatch_cron_catchup_test.go
+new file mode 100644
+index 0000000000..9d3c4a1d4e
+--- /dev/null
++++ b/cmd/gc/order_dispatch_cron_catchup_test.go
+@@ -0,0 +1,178 @@
++package main
++
++import (
++	"context"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/gastownhall/gascity/internal/beads"
++	"github.com/gastownhall/gascity/internal/orders"
++)
++
++// cronNeverRunOrder is an exec cron order with no tracking history at all —
++// the shape of every freshly added cron order (ga-yv7t1z9).
++func cronNeverRunOrder(schedule string) []orders.Order {
++	return []orders.Order{{
++		Name:     "never-ran-cron",
++		Trigger:  "cron",
++		Schedule: schedule,
++		Exec:     "$ORDER_DIR/scripts/run.sh",
++		Source:   "/city/orders/never-ran-cron.toml",
++	}}
++}
++
++// fakeClockStore stamps every bead's CreatedAt with a settable test clock.
++// MemStore stamps wall-clock time, which would make tracking beads look like
++// they were created in the real present rather than at the simulated tick —
++// and checkCron compares lastRun with the simulated `now`.
++type fakeClockStore struct {
++	beads.Store
++
++	clock     time.Time
++	createdAt map[string]time.Time
++}
++
++func newFakeClockStore() *fakeClockStore {
++	return &fakeClockStore{Store: beads.NewMemStore(), createdAt: map[string]time.Time{}}
++}
++
++func (s *fakeClockStore) stamp(b beads.Bead) beads.Bead {
++	if at, ok := s.createdAt[b.ID]; ok {
++		b.CreatedAt = at
++	}
++	return b
++}
++
++func (s *fakeClockStore) Create(b beads.Bead) (beads.Bead, error) {
++	created, err := s.Store.Create(b)
++	if err != nil {
++		return beads.Bead{}, err
++	}
++	s.createdAt[created.ID] = s.clock
++	return s.stamp(created), nil
++}
++
++func (s *fakeClockStore) Get(id string) (beads.Bead, error) {
++	b, err := s.Store.Get(id)
++	return s.stamp(b), err
++}
++
++func (s *fakeClockStore) List(q beads.ListQuery) ([]beads.Bead, error) {
++	out, err := s.Store.List(q)
++	for i := range out {
++		out[i] = s.stamp(out[i])
++	}
++	return out, err
++}
++
++func (s *fakeClockStore) ListOpen(status ...string) ([]beads.Bead, error) {
++	out, err := s.Store.ListOpen(status...)
++	for i := range out {
++		out[i] = s.stamp(out[i])
++	}
++	return out, err
++}
++
++// tick runs one dispatcher evaluation at the simulated instant `at`.
++func (s *fakeClockStore) tick(t *testing.T, ad orderDispatcher, cityPath string, at time.Time) {
++	t.Helper()
++	s.clock = at
++	ad.dispatch(context.Background(), cityPath, at)
++	ad.drain(context.Background())
++}
++
++// TestOrderDispatchCronNeverRunCatchesUpMissedMinute reproduces ga-yv7t1z9.
++// The controller tick under load lands every 20+ minutes, so the exact
++// scheduled minute is almost never evaluated. A cron order WITH history gets
++// catch-up; one that never ran must get it too for every occurrence that
++// falls AFTER the dispatcher first evaluated it. Before the fix the order
++// stayed "schedule not matched" forever (checkCron skips catch-up when
++// lastRun is zero) and never fired.
++func TestOrderDispatchCronNeverRunCatchesUpMissedMinute(t *testing.T) {
++	store := newFakeClockStore()
++	var rec memRecorder
++	var runs atomic.Int32
++	fakeExec := func(_ context.Context, _, _ string, _ []string) ([]byte, error) {
++		runs.Add(1)
++		return []byte("ok\n"), nil
++	}
++	ad := buildOrderDispatcherFromListExec(cronNeverRunOrder("30 13 * * *"), store, nil, fakeExec, &rec)
++	if ad == nil {
++		t.Fatal("expected non-nil dispatcher")
++	}
++	cityPath := t.TempDir()
++
++	// First evaluation, 10 minutes BEFORE the scheduled minute: nothing due.
++	store.tick(t, ad, cityPath, time.Date(2026, 12, 9, 13, 20, 0, 0, time.UTC))
++	if got := runs.Load(); got != 0 {
++		t.Fatalf("runs after 13:20 tick = %d, want 0 (13:30 not reached yet)", got)
++	}
++
++	// The next tick only arrives at 13:45 — the 13:30 minute was never
++	// evaluated. The occurrence is after the first evaluation, so it is due.
++	store.tick(t, ad, cityPath, time.Date(2026, 12, 9, 13, 45, 0, 0, time.UTC))
++	if got := runs.Load(); got != 1 {
++		t.Fatalf("runs after 13:45 tick = %d, want 1 (missed 13:30 occurrence must be caught up)", got)
++	}
++
++	// The tracking bead is now the history: the same occurrence must not fire twice.
++	store.tick(t, ad, cityPath, time.Date(2026, 12, 9, 14, 5, 0, 0, time.UTC))
++	if got := runs.Load(); got != 1 {
++		t.Fatalf("runs after 14:05 tick = %d, want 1 (13:30 already fired, next is tomorrow)", got)
++	}
++}
++
++// TestOrderDispatchCronNeverRunDoesNotBackfillBeforeFirstEvaluation guards
++// the intent of the original "never back-filling history" comment: an
++// occurrence that was scheduled BEFORE the dispatcher ever saw the order must
++// stay unfired, otherwise adding a cron order late in the day would fire it
++// at once.
++func TestOrderDispatchCronNeverRunDoesNotBackfillBeforeFirstEvaluation(t *testing.T) {
++	store := newFakeClockStore()
++	var rec memRecorder
++	var runs atomic.Int32
++	fakeExec := func(_ context.Context, _, _ string, _ []string) ([]byte, error) {
++		runs.Add(1)
++		return []byte("ok\n"), nil
++	}
++	ad := buildOrderDispatcherFromListExec(cronNeverRunOrder("30 13 * * *"), store, nil, fakeExec, &rec)
++	if ad == nil {
++		t.Fatal("expected non-nil dispatcher")
++	}
++	cityPath := t.TempDir()
++
++	// First sighting is 15 minutes AFTER today's 13:30: that slot is history.
++	store.tick(t, ad, cityPath, time.Date(2026, 12, 9, 13, 45, 0, 0, time.UTC))
++	store.tick(t, ad, cityPath, time.Date(2026, 12, 9, 14, 10, 0, 0, time.UTC))
++	if got := runs.Load(); got != 0 {
++		t.Fatalf("runs = %d, want 0 (13:30 predates the first evaluation; no back-fill)", got)
++	}
++}
++
++// TestOrderDispatchCronNeverRunFiresOnExactMatchOnFirstEvaluation keeps the
++// pre-existing exact-minute path intact: first evaluation landing on the
++// scheduled minute fires exactly once.
++func TestOrderDispatchCronNeverRunFiresOnExactMatchOnFirstEvaluation(t *testing.T) {
++	store := newFakeClockStore()
++	var rec memRecorder
++	var runs atomic.Int32
++	fakeExec := func(_ context.Context, _, _ string, _ []string) ([]byte, error) {
++		runs.Add(1)
++		return []byte("ok\n"), nil
++	}
++	ad := buildOrderDispatcherFromListExec(cronNeverRunOrder("30 13 * * *"), store, nil, fakeExec, &rec)
++	if ad == nil {
++		t.Fatal("expected non-nil dispatcher")
++	}
++	cityPath := t.TempDir()
++
++	store.tick(t, ad, cityPath, time.Date(2026, 12, 9, 13, 30, 20, 0, time.UTC))
++	if got := runs.Load(); got != 1 {
++		t.Fatalf("runs after exact-minute first tick = %d, want 1", got)
++	}
++	store.tick(t, ad, cityPath, time.Date(2026, 12, 9, 13, 30, 50, 0, time.UTC))
++	if got := runs.Load(); got != 1 {
++		t.Fatalf("runs after second tick in the same minute = %d, want 1 (already run this minute)", got)
++	}
++}
+diff --git a/internal/orders/triggers.go b/internal/orders/triggers.go
+index 7bd82dc0c1..dd73a79a02 100644
+--- a/internal/orders/triggers.go
++++ b/internal/orders/triggers.go
+@@ -38,6 +38,14 @@ type TriggerOptions struct {
+ 	ConditionDir     string
+ 	ConditionEnv     []string
+ 	ConditionTimeout time.Duration
++	// FirstSeen is the instant the dispatcher first evaluated this order in
++	// the current controller life. Only the cron trigger reads it, and only
++	// when the order has no run history: it bounds the catch-up scan so a
++	// never-run order still fires for occurrences that fell AFTER it was first
++	// seen (the controller tick under load rarely lands on the exact scheduled
++	// minute), without back-filling occurrences that predate it. Zero means
++	// "unknown" and keeps the old behavior (exact-minute match only).
++	FirstSeen time.Time
+ }
+ 
+ var (
+@@ -63,7 +71,7 @@ func CheckTriggerWithOptions(a Order, now time.Time, lastRunFn LastRunFunc, ep e
+ 	case "cooldown":
+ 		return checkCooldown(a, now, lastRunFn)
+ 	case "cron":
+-		return checkCron(a, now, lastRunFn)
++		return checkCron(a, now, lastRunFn, opts)
+ 	case "condition":
+ 		return checkCondition(a, opts)
+ 	case "event":
+@@ -117,7 +125,7 @@ func checkCooldown(a Order, now time.Time, lastRunFn LastRunFunc) TriggerResult
+ // "0 */4 * * *" order miss every boundary (gastown td-4kziysy) because the
+ // controller's eval cadence rarely coincides with a once-per-4h minute.
+ // Schedule format: "minute hour day-of-month month day-of-week" (5 fields).
+-func checkCron(a Order, now time.Time, lastRunFn LastRunFunc) TriggerResult {
++func checkCron(a Order, now time.Time, lastRunFn LastRunFunc, opts TriggerOptions) TriggerResult {
+ 	fields := strings.Fields(a.Schedule)
+ 	if len(fields) != 5 {
+ 		return TriggerResult{Due: false, Reason: fmt.Sprintf("bad cron schedule: want 5 fields, got %d", len(fields))}
+@@ -150,17 +158,30 @@ func checkCron(a Order, now time.Time, lastRunFn LastRunFunc) TriggerResult {
+ 	// may have elapsed since lastRun without an evaluation landing on it. Scan
+ 	// minute-by-minute from just after lastRun up to now; any match is a missed
+ 	// occurrence that is now due. Bounded lookback so a very old lastRun cannot
+-	// spin (it is overdue regardless). Skipped when lastRun is zero (never run):
+-	// such an order fires only on an exact match, never back-filling history.
+-	if !last.IsZero() {
++	// spin (it is overdue regardless).
++	//
++	// A never-run order (lastRun zero) has no history to scan from, and must
++	// never back-fill the past. When the caller knows when the order was first
++	// evaluated (opts.FirstSeen), scan from that minute instead: occurrences
++	// after the order was first seen are real misses (ga-yv7t1z9). Without
++	// FirstSeen the order fires only on an exact match, as before.
++	var scanFrom time.Time
++	reason := "cron: caught up missed occurrence"
++	switch {
++	case !last.IsZero():
++		scanFrom = last.Truncate(time.Minute).Add(time.Minute)
++	case !opts.FirstSeen.IsZero():
++		scanFrom = opts.FirstSeen.Truncate(time.Minute)
++		reason = "cron: caught up missed occurrence since first evaluation"
++	}
++	if !scanFrom.IsZero() {
+ 		const maxCatchupLookback = 366 * 24 * time.Hour
+-		start := last.Truncate(time.Minute).Add(time.Minute)
+-		if floor := now.Add(-maxCatchupLookback).Truncate(time.Minute); start.Before(floor) {
+-			start = floor
++		if floor := now.Add(-maxCatchupLookback).Truncate(time.Minute); scanFrom.Before(floor) {
++			scanFrom = floor
+ 		}
+-		for t := start; !t.After(now); t = t.Add(time.Minute) {
++		for t := scanFrom; !t.After(now); t = t.Add(time.Minute) {
+ 			if matchesAt(t) {
+-				return TriggerResult{Due: true, Reason: "cron: caught up missed occurrence", LastRun: last}
++				return TriggerResult{Due: true, Reason: reason, LastRun: last}
+ 			}
+ 		}
+ 	}
+diff --git a/internal/orders/triggers_test.go b/internal/orders/triggers_test.go
+index ebcf404a17..ff79715de8 100644
+--- a/internal/orders/triggers_test.go
++++ b/internal/orders/triggers_test.go
+@@ -452,3 +452,67 @@ func TestMaxSeqFromLabelsEmpty(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestCheckTriggerCronNeverRunFirstSeenCatchesUp(t *testing.T) {
++	a := Order{Name: "nightly", Trigger: "cron", Schedule: "30 13 * * *"}
++	firstSeen := time.Date(2026, 12, 9, 13, 20, 0, 0, time.UTC)
++	now := time.Date(2026, 12, 9, 13, 45, 0, 0, time.UTC) // 13:30 elapsed unevaluated
++
++	got := CheckTriggerWithOptions(a, now, neverRan, nil, nil, TriggerOptions{FirstSeen: firstSeen})
++	if !got.Due {
++		t.Fatalf("Due = false (%s), want true: 13:30 fell after FirstSeen", got.Reason)
++	}
++	if !got.LastRun.IsZero() {
++		t.Errorf("LastRun = %v, want zero (never run)", got.LastRun)
++	}
++}
++
++func TestCheckTriggerCronNeverRunFirstSeenDoesNotBackfill(t *testing.T) {
++	a := Order{Name: "nightly", Trigger: "cron", Schedule: "30 13 * * *"}
++	firstSeen := time.Date(2026, 12, 9, 13, 45, 0, 0, time.UTC) // after today's 13:30
++	now := time.Date(2026, 12, 9, 14, 10, 0, 0, time.UTC)
++
++	got := CheckTriggerWithOptions(a, now, neverRan, nil, nil, TriggerOptions{FirstSeen: firstSeen})
++	if got.Due {
++		t.Fatalf("Due = true (%s), want false: 13:30 predates FirstSeen", got.Reason)
++	}
++}
++
++func TestCheckTriggerCronNeverRunWithoutFirstSeenKeepsExactMatchOnly(t *testing.T) {
++	a := Order{Name: "nightly", Trigger: "cron", Schedule: "30 13 * * *"}
++	now := time.Date(2026, 12, 9, 13, 45, 0, 0, time.UTC)
++
++	if got := CheckTrigger(a, now, neverRan, nil, nil); got.Due {
++		t.Fatalf("Due = true (%s), want false: no FirstSeen means no catch-up for a never-run order", got.Reason)
++	}
++	exact := time.Date(2026, 12, 9, 13, 30, 5, 0, time.UTC)
++	if got := CheckTrigger(a, exact, neverRan, nil, nil); !got.Due {
++		t.Fatalf("Due = false (%s), want true on the exact scheduled minute", got.Reason)
++	}
++}
++
++func TestCheckTriggerCronFirstSeenIgnoredWhenOrderHasHistory(t *testing.T) {
++	a := Order{Name: "nightly", Trigger: "cron", Schedule: "30 13 * * *"}
++	last := time.Date(2026, 12, 9, 13, 31, 0, 0, time.UTC) // today's slot already ran
++	lastRunFn := func(string) (time.Time, error) { return last, nil }
++	// FirstSeen is old; if it were honored the scan would re-find 13:30.
++	opts := TriggerOptions{FirstSeen: time.Date(2026, 12, 9, 13, 0, 0, 0, time.UTC)}
++	now := time.Date(2026, 12, 9, 14, 10, 0, 0, time.UTC)
++
++	if got := CheckTriggerWithOptions(a, now, lastRunFn, nil, nil, opts); got.Due {
++		t.Fatalf("Due = true (%s), want false: history wins over FirstSeen", got.Reason)
++	}
++}
++
++func TestCheckTriggerCronNeverRunFirstSeenLookbackIsBounded(t *testing.T) {
++	// An order first seen years ago must not spin a multi-year scan; the
++	// 366-day cap applies and a daily schedule is still found inside it.
++	a := Order{Name: "nightly", Trigger: "cron", Schedule: "30 13 * * *"}
++	firstSeen := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
++	now := time.Date(2026, 12, 9, 13, 45, 0, 0, time.UTC)
++
++	got := CheckTriggerWithOptions(a, now, neverRan, nil, nil, TriggerOptions{FirstSeen: firstSeen})
++	if !got.Due {
++		t.Fatalf("Due = false (%s), want true within the bounded lookback", got.Reason)
++	}
++}
