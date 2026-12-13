@@ -570,6 +570,14 @@ g_mbp() {
   printf '%s\n' "$L" | grep -qxF "export ZDOTDIR=$RR/zdot" && printf '%s\n' "$L" | grep -qxF "export CLAUDE_ENV_FILE=$RR/zdot/env.sh" && printf '%s\n' "$L" | grep -qxF "export PATH=$T/shim-bin:/usr/bin:/bin" && [ "${w:-9}" -lt "${e:-0}" ] && [ "${e:-9}" -lt "${r:-0}" ]
   ok $? "mbp: o lançador exporta ZDOTDIR, CLAUDE_ENV_FILE e o PATH explícito DEPOIS do vigia (que usa o PATH do host) e ANTES do comando"
   pv --dry-run start w-1 < <(req "claude --x"); [ "$(jq -r .host "$T/out")" = a ] && [ "$(jq -r .gate "$T/out")" = null ] && ! jq -r '.launcher[]' "$T/out" | grep -q 'taskpolicy\|^nice '; ok $? "mbp: nome sem -remote- continua no host padrão, sem regra de presença nem vigia (o servidor Linux não muda)"
+  # ga-sb2oyz0: o MBP liberado em força total dormiu de madrugada (ssh/ping fora, mDNS ainda anunciando) com sessão da cidade nele — nada segurava o sono. O lançador do host que dorme segura o sistema acordado enquanto a sessão existe.
+  # vazio (sem `caffeinate` no host) → o lançador AVISA no pane, nunca fica calado; o aviso e a trava só existem no host que dorme (o servidor Linux não muda).
+  mode livre; pv --dry-run start w-remote-m-0 < <(req "claude --x"); L=$(jq -r '.launcher[]' "$T/out")
+  printf '%s\n' "$L" | grep -qF 'caffeinate -i -s -w $$'; ok $? "mbp: o lançador do host que dorme segura o sistema acordado (caffeinate -i -s -w \$\$: preso ao pid do lançador, some quando a sessão acaba)"
+  k=$(printf '%s\n' "$L" | grep -n 'caffeinate -i -s -w' | head -1 | cut -d: -f1); e=$(printf '%s\n' "$L" | grep -n '^export PATH=' | cut -d: -f1); r=$(printf '%s\n' "$L" | grep -n '^nice -n 10 sh -c' | cut -d: -f1)
+  [ -n "$k" ] && [ "$k" -lt "${e:-0}" ] && [ "$k" -lt "${r:-0}" ]; ok $? "mbp: ...a trava nasce ANTES do PATH explícito (usa o caffeinate do host) e antes do comando (k=${k:-?} e=${e:-?} r=${r:-?})"
+  printf '%s\n' "$L" | grep 'caffeinate -i -s -w' | grep -q 'ausente'; ok $? "mbp: ...e sem caffeinate no host o lançador diz que a sessão NÃO segura o sono (aviso, não silêncio)"
+  pv --dry-run start w-1 < <(req "claude --x"); ! jq -r '.launcher[]' "$T/out" | grep -q 'caffeinate'; ok $? "mbp: o host que NÃO dorme não leva a trava de sono (o servidor Linux não muda)"
   pv --dry-run start w-remote-zz-1 < <(req "claude"); [ $RC = 1 ] && has "$T/err" "'zz'" && nossh; ok $? "mbp: nome que pede um host que a config não tem recusa dizendo qual, sem ssh"
   GC_SSH_HOST=a pv --dry-run start w-remote-m-1 < <(req "claude"); [ "$(jq -r .host "$T/out")" = a ]; ok $? "mbp: \$GC_SSH_HOST (decisão explícita de quem opera) vale mais que o nome"
   # --- /Users/ no home do próprio host: o do MBP vale, o de outro usuário não ---
@@ -630,6 +638,24 @@ g_mbp() {
   [ "$(cat "$T/zd.out" 2>/dev/null)" = "$RR/zdot $RR/zdot/env.sh" ]; ok $? "mbp: a sessão leva ZDOTDIR=<raiz>/zdot e CLAUDE_ENV_FILE=<raiz>/zdot/env.sh"
   case "$(tmux -L "${SOCK}m" show-environment -g PATH 2>&1)" in "PATH=$T/extra:"*) true;; *) false;; esac; ok $? "mbp: o PATH do HOST (tmux, ps, renice) segue começando pelo path_extra (Homebrew do MBP)"
   pv stop w-remote-m-5 </dev/null
+  # ga-sb2oyz0 (execução): com um `caffeinate` no PATH do host, a sessão o chama preso a um pid VIVO enquanto ela roda, e ele some quando a sessão acaba (o sono volta a ser do sistema). O falso registra os argumentos e espera o pid de -w.
+  mkdir -p "$T/home/.local/bin"; : > "$T/caff.log"
+  cat > "$T/home/.local/bin/caffeinate" <<EOF2
+#!/bin/sh
+echo "caffeinate \$*" >> "$T/caff.log"
+while [ \$# -gt 0 ]; do [ "\$1" = -w ] && { w=\$2; break; }; shift; done
+[ -n "\$w" ] || exit 2
+while kill -0 "\$w" 2>/dev/null; do sleep 0.2; done
+EOF2
+  chmod +x "$T/home/.local/bin/caffeinate"
+  mode livre; pv start w-remote-m-11 < <(req "sh -c 'exec sleep 300' sh $MSET"); ok $RC "mbp: (preparo) sessão com a trava de sono (rc=$RC $(head -c 150 "$T/err"))"
+  for i in $(seq 1 40); do [ -s "$T/caff.log" ] && break; sleep 0.25; done
+  wp=$(sed -n 's/^caffeinate -i -s -w \([0-9][0-9]*\)$/\1/p' "$T/caff.log" | head -1)
+  [ -n "$wp" ] && kill -0 "$wp" 2>/dev/null; ok $? "mbp: a sessão em curso chama caffeinate -i -s -w <pid vivo> (log: $(head -c 120 "$T/caff.log" | tr '\n' '|'))"
+  pv stop w-remote-m-11 </dev/null
+  for i in $(seq 1 40); do pgrep -f "$T/home/.local/bin/caffeinate" >/dev/null || break; sleep 0.25; done
+  ! pgrep -f "$T/home/.local/bin/caffeinate" >/dev/null && { [ -z "$wp" ] || ! kill -0 "$wp" 2>/dev/null; }; ok $? "mbp: sessão encerrada → a trava de sono termina junto (o MBP volta a poder dormir; nenhum caffeinate sobrou desta bateria)"
+  rm -f "$T/home/.local/bin/caffeinate"
   # --- vigia: o Athos volta (ou pausa) com a sessão rodando → a árvore cai para prioridade de fundo, uma vez, e a sessão NÃO é morta ---
   # `renice`/`taskpolicy` falsos no PATH do "host" só registram o pid: o nice real não serve de prova aqui (quem roda o teste pode já
   # estar em prioridade de fundo — o `ps` do mini mostra 20 até para `nice -n 10`); o que vale é QUEM foi rebaixado e QUANDO.
