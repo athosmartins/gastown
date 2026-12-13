@@ -120,8 +120,8 @@ class TestFontes(Mundo):
     def test_contagens_do_dia_com_as_tres_formas_de_despacho_e_o_que_fica_de_fora(self):
         h = self.dia(self.rel(), "2026-12-06")
         v = {k: h[k]["valor"] for k in ("mergeadas", "revisadas", "despachadas", "enviadas", "fila", "aprovacao_1a", "no_ar_2h")}
-        # dry-run, SKIPPED, o gate_run repetido e a linha com «Dispatch complete» no meio do texto não contam; o remerge é mergeada mas não é revisada nem 1ª tentativa
-        self.assertEqual(v, {"mergeadas": 3, "revisadas": 3, "despachadas": 3, "enviadas": 2, "fila": 20.0, "aprovacao_1a": 50.0, "no_ar_2h": 50.0})
+        # dry-run, SKIPPED, o gate_run repetido e a linha com «Dispatch complete» no meio do texto não contam; o remerge é mergeada mas não é revisada nem 1ª tentativa. revisadas conta BEADS (ga-a FAIL e depois PASS é uma bead e 1 reenvio, decisão do Athos 13/12, ga-qzosno7)
+        self.assertEqual(v, {"mergeadas": 3, "revisadas": 2, "despachadas": 3, "enviadas": 2, "fila": 20.0, "aprovacao_1a": 50.0, "no_ar_2h": 50.0})
         self.assertEqual((h["aprovacao_1a"]["n"], h["no_ar_2h"]["n"]), (2, 2))  # n<5: o % aparece mas sem status
         self.assertEqual((h["aprovacao_1a"]["status"], h["no_ar_2h"]["status"]), (None, None))
 
@@ -171,7 +171,8 @@ class TestFontes(Mundo):
         # r1: FAIL 3x e depois PASS; r2: PASS e depois FAIL (gate_run que reaparece no log de verdade): o merge nunca some, a linha repetida não conta de novo
         h = self.gate_com(*[V("2026-12-06T14:00:00Z", "ga-j", "FAIL", "r1")] * 3, V("2026-12-06T15:00:00Z", "ga-j", "PASS", "r1"),
                           V("2026-12-06T15:10:00Z", "ga-k", "PASS", "r2"), V("2026-12-06T15:20:00Z", "ga-k", "FAIL", "r2"))
-        self.assertEqual((h["mergeadas"]["valor"], h["revisadas"]["valor"]), (2, 4))
+        # 4 vereditos de 2 beads: revisadas conta as 2 beads e os outros 2 vão em `reenvios` (ga-qzosno7); a linha repetida (r1 FAIL 3x) segue valendo um veredito só
+        self.assertEqual((h["mergeadas"]["valor"], h["revisadas"]["valor"], h["revisadas"]["reenvios"]), (2, 2, 2))
 
     def test_linha_de_veredito_torta_nao_derruba_o_relatorio_e_nao_some_da_conta(self):
         tortas = (J("2026-12-06T15:00:00Z", "dispatcher_complete", bead=["x"], result="PASS", gate_run="r1", dry_run="0", remerge="0", rig="gascity"),
@@ -466,7 +467,7 @@ class TestCli(Mundo):
         p = self.roda()
         self.assertEqual(p.returncode, 0)
         self.assertEqual(p.stdout.count("\n"), 1)
-        for pedaco in ("Funil 06/12 19:14", "merge 3/160 🔴", "desp 3/200", "gate 2/200", "rev 3/200", "1ª tentativa 50%/80% ⚪", "no ar≤2h 50%/95% ⚪", "fila 20/20 🟢", "vagas 75%/80% 🟡 (1 de 5 máquinas)"):
+        for pedaco in ("Funil 06/12 19:14", "merge 3/160 🔴", "desp 3/200", "gate 2/200", "rev 2/200", "1ª tentativa 50%/80% ⚪", "no ar≤2h 50%/95% ⚪", "fila 20/20 🟢", "vagas 75%/80% 🟡 (1 de 5 máquinas)"):
             self.assertIn(pedaco, p.stdout)
         self.assertNotIn("entregas lidas", p.stdout)
         rel = json.loads(self.roda("--json", "--dias", "2", "--horas", "5").stdout)

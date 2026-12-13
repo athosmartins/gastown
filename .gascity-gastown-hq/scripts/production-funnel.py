@@ -11,6 +11,7 @@ USO  production-funnel.py [--city DIR] [--agora ISO|epoch] [--dias N=7] [--horas
 OS 8 INDICADORES  mergeadas 160/dia · despachadas 200 · enviadas ao gate 200 · revisadas 200 · aprovação na 1ª tentativa 80% · mergeadas no ar em ≤ 2 h 95% · fila despachável ≥ 20 · vagas ocupadas ≥ 80% por máquina.
   De onde vem cada um, a definição e o que fica de fora: docs/runbooks/production-funnel.md.
 CONSERTO RARO  (ga-dnap4dj.2, decisão do Athos 11/12) a bead mergeada com rótulo `raro-de:*` conta À PARTE, fora da meta de 160: a célula `mergeadas` traz `valor` = as que NÃO são conserto raro (é ele que a meta compara), `raros` = os consertos raro-de:* ("+M") e `rotulo_ilegivel` = as mergeadas cujo rótulo não deu para ler (bead que o `bd` não devolveu, `labels` que não é lista de texto, veredito sem id de bead legível). Três estados: ilegível NÃO entra no `valor` (não vira «não é raro») e NÃO some (tem linha própria); bead SEM a chave `labels` é bead sem rótulo (o `bd` a omite quando não há), não ilegível. Nenhuma lida = `valor` null. Campos ADITIVOS: `versao` segue 1.
+UNIDADE  (ga-qzosno7, decisão do Athos 13/12) `enviadas` e `revisadas` contam BEADS DIFERENTES na janela (a meta de 200 compara o `valor`); `reenvios` = os eventos que repetem bead já contada, `bead_ilegivel` = os sem id legível (fora das duas contas, mas não somem). `revisadas` traz `abortadas` (spawn_abort), `superseded` e `sem_veredito`; `despachadas` traz `outro_caminho` = enviadas na janela que o Pilot não despachou nela (a chave some, nunca vira 0, se algum despacho não traz bead legível ou uma fonte não cobre a janela). Campos ADITIVOS: `versao` segue 1.
 ERRO × VAZIO  cada célula é um valor medido (0 medido incluso) ou null com a `nota` do motivo. Fonte que não abre, que não cobre a janela inteira (log girado), que falha ou que não distingue zero de «não respondeu» (lista vazia de notebook: o provider cala o que não responde) dá null: nunca 0.
   Entrega lida só em parte (o gc ou o bd falhou): a célula do indicador 6 traz `merges` e `sem_leitura` com a `nota`, a linha do placar diz «(entregas lidas X de Y)», e com mais de 10% sem leitura a célula perde o status.
 RECURSOS  `recursos` (wa-l2qcy7.1, campo ADITIVO: o contrato `versao` 1 não muda): média e pico de CPU% e RAM% de cada máquina NO DIA local (e a média por hora), lidos de .gc/host-resources.jsonl, que o
@@ -41,6 +42,7 @@ BD_BIN, GC_BIN = os.environ.get("BD_BIN", "bd"), os.environ.get("GC_BIN", "gc")
 SEMAFORO = {"verde": "🟢", "amarelo": "🟡", "vermelho": "🔴", None: "⚪"}
 PILOT_TS = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] ")
 DESPACHO = re.compile(r"\[pilot-dispatcher\] +Dispatch complete(?: \([a-z-]+\))?: ")  # as 3 formas (sling, node, rig-native) são exclusivas por despacho
+DESP_BEAD = re.compile(r"(?:sling_bead|bead)=(\S+)")  # o id da bead que o Pilot despachou: `sling_bead=<id>` (forma sling) ou `bead=<id>` (node e rig-native); o 1º que aparece depois do «Dispatch complete» (ga-qzosno7)
 FILA = re.compile(r"Emitted dispatchable queue .*\(count=(\d+),")
 FILA_MAX_DIGITOS, CAP_MAX = 9, 10_000  # FILA_MAX_DIGITOS: um `count=` com mais dígitos não é tamanho de fila · CAP_MAX: um `cap` de host acima dele não é vaga de sessão (hoje são 3 a 10). Os dois vêm de arquivo editável à mão e, sem teto, um número gigante virava OverflowError/ValueError que derrubava o funil inteiro (wa-v24hdn)
 RAM_PICO_ALTO, LOCAL_HOST = 90.0, "mini64"  # RAM com pico a partir daqui acende `pico_alto` (decisão técnica do wa-l2qcy7, 10/12) · nome do mini local nos registros do amostrador
@@ -122,7 +124,7 @@ class Fonte:
 
 
 def ler_pilot(path):
-    """pilot-dispatcher.log (hora local): despachos (`Dispatch complete`) e amostras da fila despachável (`Emitted dispatchable queue … count=N`)."""
+    """pilot-dispatcher.log (hora local): despachos (`Dispatch complete`, com o id da bead ou None) e amostras da fila despachável (`Emitted dispatchable queue … count=N`)."""
     f, ult = Fonte("pilot_log"), None
     # vazio → ok sem eventos (0 medido nas janelas que o log cobre); falhou/ilegível → ausente (ENOENT) / ilegivel (outro erro) e nenhum evento: as janelas saem null
     try:
@@ -134,12 +136,17 @@ def ler_pilot(path):
                 if f.desde is None:
                     f.desde = _local(ln[1:20])
                 m = FILA.search(ln) if "dispatchable queue" in ln else None
-                if not m and not ("Dispatch complete" in ln and DESPACHO.search(ln)):
+                dm = DESPACHO.search(ln) if not m and "Dispatch complete" in ln else None
+                if not m and not dm:
                     continue
                 t = _local(ln[1:20])
-                # despacho não traz número (vale 1); `count=` com mais de FILA_MAX_DIGITOS dígitos não é tamanho de fila (o `int()` recusa 4301+ e a média estoura o float com 309+) → n = None: a linha entra em `ilegiveis` e não vira amostra
-                n = (int(m.group(1)) if len(m.group(1)) <= FILA_MAX_DIGITOS else None) if m else 1
-                if t is None or n is None:
+                # despacho vale 1 e carrega o id da bead; vazio → None (despacho sem `bead=` que o bd aceite: conta como despacho, mas a conta de «outro caminho» deixa de ser possível, ver `outro_caminho`); `count=` com mais de FILA_MAX_DIGITOS dígitos não é tamanho de fila (o `int()` recusa 4301+ e a média estoura o float com 309+) → n = None: a linha entra em `ilegiveis` e não vira amostra
+                if m:
+                    n = int(m.group(1)) if len(m.group(1)) <= FILA_MAX_DIGITOS else None
+                else:
+                    b = DESP_BEAD.search(ln, dm.end())
+                    n = b.group(1) if b and ID_OK.fullmatch(b.group(1)) else None
+                if t is None or (m and n is None):
                     f.ilegiveis += 1
                 else:
                     f.ev.append((t, "fila" if m else "despacho", n))
@@ -152,7 +159,7 @@ def ler_pilot(path):
 
 
 def ler_gate(path):
-    """quality-gate.jsonl (UTC): `guard_queued` = enviada ao gate; `dispatcher_complete` PASS|FAIL fora do dry-run = veredito (um por gate_run e resultado)."""
+    """quality-gate.jsonl (UTC): `guard_queued` = enviada ao gate; `dispatcher_complete` PASS|FAIL fora do dry-run = veredito (um por gate_run e resultado); `spawn_abort` = revisão abortada no spawn; `dispatcher_superseded` = revisão substituída; qualquer outro `dispatcher_complete` fora do dry-run (ex. SKIPPED_BEAD_CLOSED) = `fecho`: encerra o envio sem ser veredito (ga-qzosno7)."""
     f, runs = Fonte("gate_jsonl"), set()
     # vazio → ok sem eventos (0 medido nas janelas que o arquivo cobre); falhou/ilegível → ausente/ilegivel e nenhum evento; linha com palavra-chave que não é JSON com ts → ilegiveis, nunca omitida; veredito PASS|FAIL com `dry_run` que o gate não grava (lista/objeto, `true`/`false`, decimal) → ilegiveis e fora dos indicadores: não dá para saber se é ensaio, então não vira merge (wa-0ggd8s, wa-2dd69l)
     try:
@@ -161,7 +168,7 @@ def ler_gate(path):
                 if f.desde is None:
                     d0 = _json(ln)
                     f.desde = _utc(d0.get("ts")) if d0 else None
-                if '"guard_queued"' not in ln and '"dispatcher_complete"' not in ln:
+                if '"guard_queued"' not in ln and '"dispatcher_complete"' not in ln and '"spawn_abort"' not in ln and '"dispatcher_superseded"' not in ln:
                     continue
                 d = _json(ln)
                 t = _utc(d.get("ts")) if d else None
@@ -171,6 +178,12 @@ def ler_gate(path):
                 f.ate = t
                 if d.get("event") == "guard_queued":
                     f.ev.append((t, "enviada", d))
+                elif d.get("event") == "spawn_abort":
+                    f.ev.append((t, "abortada", d))
+                elif d.get("event") == "dispatcher_superseded":
+                    f.ev.append((t, "superseded", d))
+                elif d.get("event") == "dispatcher_complete" and d.get("result") not in ("PASS", "FAIL") and _marca(d.get("dry_run")) not in (None, "1"):
+                    f.ev.append((t, "fecho", d))
                 elif d.get("event") == "dispatcher_complete" and d.get("result") in ("PASS", "FAIL"):
                     dry = _marca(d.get("dry_run"))
                     if dry is None:
@@ -421,15 +434,15 @@ def grupos(f, jans, tp, evs=None):
     return out
 
 
-def celula(k, valor, dur, full, nota=None, n=None, sem=None, raros=None, ileg=None):
-    """Uma célula do relatório: valor (null = não medido), meta do DIA, status por ritmo (taxa) ou por valor (pct, nivel). sem = (merges sem leitura, merges da janela) quando a população é lida por partes: o valor sai com a contagem e, com mais de MAX_SEM sem leitura, sem status. raros = os consertos de achado raro que ficaram FORA do valor e da meta; ileg = (mergeadas de rótulo ilegível, mergeadas da janela): sai como `rotulo_ilegivel` e, com mais de MAX_SEM ilegíveis, a célula também fica sem status (ga-dnap4dj.2)."""
+def celula(k, valor, dur, full, nota=None, n=None, sem=None, raros=None, ileg=None, extra=None, mudo=False):
+    """Uma célula do relatório: valor (null = não medido), meta do DIA, status por ritmo (taxa) ou por valor (pct, nivel). sem = (merges sem leitura, merges da janela) quando a população é lida por partes: o valor sai com a contagem e, com mais de MAX_SEM sem leitura, sem status. raros = os consertos de achado raro que ficaram FORA do valor e da meta; ileg = (mergeadas de rótulo ilegível, mergeadas da janela): sai como `rotulo_ilegivel` e, com mais de MAX_SEM ilegíveis, a célula também fica sem status (ga-dnap4dj.2). extra = {campo: valor} do que fica FORA da conta ou a explica (`reenvios`, `abortadas`, `outro_caminho`…, ga-qzosno7): campo None não sai, 0 medido sai; mudo = tira o status (eventos de bead ilegível demais)."""
     meta, tp, st = METAS[k], tipo(k), None
     esp = meta * dur / 86400.0 if tp == "taxa" else float(meta)
-    if valor is not None and dur / full >= MIN_FRAC and (n is None or n >= MIN_N) and not (sem and sem[0] > MAX_SEM * sem[1]) and not (ileg and ileg[0] > MAX_SEM * ileg[1]):
+    if valor is not None and dur / full >= MIN_FRAC and (n is None or n >= MIN_N) and not (sem and sem[0] > MAX_SEM * sem[1]) and not (ileg and ileg[0] > MAX_SEM * ileg[1]) and not mudo:
         r = valor / esp
         st = "verde" if r >= 1 else "amarelo" if r >= PISO[tp] else "vermelho"
     c = {"valor": valor, "meta": meta, "status": st}
-    for nome, v in (("esperado", round(esp, 1) if tp == "taxa" else None), ("n", n), ("nota", nota), ("merges", sem and sem[1]), ("sem_leitura", sem and sem[0]), ("raros", raros), ("rotulo_ilegivel", ileg and ileg[0])):
+    for nome, v in (("esperado", round(esp, 1) if tp == "taxa" else None), ("n", n), ("nota", nota), ("merges", sem and sem[1]), ("sem_leitura", sem and sem[0]), ("raros", raros), ("rotulo_ilegivel", ileg and ileg[0])) + tuple((extra or {}).items()):
         if v is not None:
             c[nome] = v
     return c
@@ -459,6 +472,56 @@ def pct(ok, n):
     return round(100.0 * ok / n, 1) if n else None
 
 
+def bead_de(d):
+    """O id de bead de um evento do gate, se for um que o bd aceita (ausente, em branco, não-texto e com lixo valem None: ilegível)."""
+    b = d.get("bead")
+    return b if isinstance(b, str) and ID_OK.fullmatch(b) else None
+
+
+def beads(g):
+    """(beads DISTINTAS, reenvios, eventos sem id de bead legível) dos eventos `g`; None quando g é None (fonte que não cobre a janela). Reenvio = o evento que repete uma bead já contada na janela: a bead conta UMA vez na meta e o resto vai à parte (decisão do Athos 13/12, ga-qzosno7)."""
+    if g is None:
+        return None
+    ok = [b for b in map(bead_de, g) if b]
+    return len(set(ok)), len(ok) - len(set(ok)), len(g) - len(ok)
+
+
+def ultimos(f, jans):
+    """Por janela, {bead: carimbo do ÚLTIMO envio} das `enviada` dela (bead de id ilegível fica fora); None quando a fonte não cobre a janela."""
+    starts, out = [j[1] for j in jans], [{} if f.cobre(j[1]) else None for j in jans]
+    for t, k, d in f.ev:
+        i, b = bisect.bisect_right(starts, t) - 1, bead_de(d) if k == "enviada" else None
+        if b and 0 <= i and out[i] is not None and t >= out[i].get(b, t):
+            out[i][b] = t
+    return out
+
+
+def fechos(f):
+    """{bead: [carimbos, em ordem]} de tudo que encerra um envio: veredito, `dispatcher_superseded` e outro `dispatcher_complete` (fecho). A revisão ABORTADA no spawn não encerra: a bead volta à fila."""
+    out = {}
+    for t, k, d in sorted((e for e in f.ev if e[1] in ("veredito", "superseded", "fecho")), key=lambda e: e[0]):
+        b = bead_de(d)
+        if b:
+            out.setdefault(b, []).append(t)
+    return out
+
+
+def sem_veredito(ult, fecho):
+    """Quantas das beads de `ult` (o último envio de cada uma na janela) não têm NENHUM fecho depois dele, até agora. Empate de segundo não fecha: sem prova de que o fecho veio depois, a bead segue contada (ga-qzosno7)."""
+    return sum(1 for b, t in ult.items() if bisect.bisect_right(fecho.get(b, ()), t) == len(fecho.get(b, ())))
+
+
+def outro_caminho(desp, env):
+    """Os campos de `despachadas` sobre o que o Pilot NÃO despachou: `outro_caminho` = beads distintas enviadas ao gate na janela sem despacho do Pilot na janela. Despacho sem id de bead legível → NÃO dá para dizer (sai `despacho_sem_bead` com a contagem, nunca um número chutado); fonte que não cobre a janela → {}."""
+    # vazio → outro_caminho 0 medido (todas as enviadas passaram pelo Pilot); falhou/ilegível → {} ou só `despacho_sem_bead`: a chave `outro_caminho` some, nunca vira 0
+    if desp is None or env is None:
+        return {}
+    sem = desp.count(None)
+    if sem:
+        return {"despacho_sem_bead": sem}
+    return {"outro_caminho": len({b for b in map(bead_de, env) if b} - set(desp))}
+
+
 def estado_rotulo(d, rot):
     """raro | normal | ilegivel do veredito PASS `d`: o rótulo da bead que ele mergeou. Veredito sem id de bead que o bd aceite, ou bead de que não houve leitura, é `ilegivel`: nunca «normal» (ga-dnap4dj.2)."""
     b = d.get("bead")
@@ -470,6 +533,7 @@ def tabela(jans, agora, pil, gate, ent, rotulos=None):
     rotulos = rotulos or {}  # (`rot` é o rótulo da janela no laço abaixo: outro nome)
     ver, env, prim = grupos(gate, jans, "veredito"), grupos(gate, jans, "enviada"), grupos(gate, jans, "prim", primeiras(gate))
     desp, fila, entg = grupos(pil, jans, "despacho"), grupos(pil, jans, "fila"), grupos(gate, jans, "ent", ent)
+    abo, sup, ult, fecho = grupos(gate, jans, "abortada"), grupos(gate, jans, "superseded"), ultimos(gate, jans), fechos(gate)
     rows = []
     for i, (rot, ini, fim) in enumerate(jans):
         dur, full = max(min(fim, agora) - ini, 0.0), fim - ini
@@ -478,15 +542,23 @@ def tabela(jans, agora, pil, gate, ent, rotulos=None):
         def cel(k, v, fonte, vazio, n=None, sem=None, **ex):  # v None = sem valor: o motivo é a fonte que não cobre a janela, ou `vazio` (a fonte cobre e não há o que medir); sem = (merges sem leitura, merges da janela): a nota diz quantas foram lidas, com ou sem valor; ex = raros/ileg da célula `mergeadas`
             nota = "entregas lidas %d de %d merges da janela" % (sem[1] - sem[0], sem[1]) if sem and sem[0] else None
             r[k] = celula(k, v, dur, full, nota or (None if v is not None else (fonte.motivo() if not fonte.cobre(ini) else vazio)), n, sem, **ex)
+        def por_bead(k, b, fonte, **extra):  # b = beads(...): o `valor` conta BEADS DIFERENTES (é ele que a meta de 200 compara), `reenvios` o que repete bead já contada e `bead_ilegivel` os eventos sem id legível, que não entram em nenhum dos dois e não somem: valor + reenvios + bead_ilegivel = os eventos da janela. Nenhum evento com id legível → valor None («não medido», nunca 0); com mais de MAX_SEM ilegíveis a célula perde o status
+            if b is None:
+                return cel(k, None, fonte, "")
+            dist, rep, sem_id = b
+            nada = sem_id > 0 and dist + rep == 0
+            cel(k, None if nada else dist, fonte, "nenhum dos %d eventos da janela traz id de bead legível" % sem_id if nada else "", extra=dict(extra, reenvios=None if nada else rep, bead_ilegivel=sem_id or None), mudo=sem_id > MAX_SEM * (dist + rep + sem_id))
         # mergeadas = só as que NÃO são conserto de achado raro (a meta de 160 compara o `valor`); os raros (+M) e os de rótulo ilegível (K) saem à parte e nenhuma PASS some: valor + raros + rotulo_ilegivel = as PASS da janela. Fonte que não cobre a janela (ver[i] None) → tudo None. Nenhuma PASS com rótulo lido (todas ilegíveis) → valor None («não medido», nunca 0 nem «todas normais»)
         pas = None if ver[i] is None else [estado_rotulo(d, rotulos) for d in ver[i] if d.get("result") == "PASS"]
         norm, raro, ileg = (None,) * 3 if pas is None else (pas.count("normal"), pas.count("raro"), pas.count("ilegivel"))
         nada_lido = bool(pas) and ileg == len(pas)
         cel("mergeadas", None if pas is None or nada_lido else norm, gate, "rótulo ilegível em todas as %d mergeadas da janela: nenhuma foi separada em conserto raro ou não" % ileg if nada_lido else "", raros=raro, ileg=None if pas is None else (ileg, len(pas)))
         # vazio/ilegível (campo `reviewers` ausente ou não numérico) → conta como revisada: não dá para saber e o gate sempre o grava; ficam fora o 0 numérico (a faixa rápida e o remerge rodam com 0 revisores) e a linha marcada remerge
-        cel("revisadas", cnt(ver[i], lambda d: not remerge(d) and d.get("reviewers") != 0), gate, "")
-        cel("despachadas", cnt(desp[i]), pil, "")
-        cel("enviadas", cnt(env[i]), gate, "")
+        # revisadas/enviadas contam BEADS DIFERENTES (decisão do Athos 13/12): `reenvios` = a FAIL que voltou e a revisão repetida, `abortadas`/`superseded` = o que não virou veredito, `sem_veredito` = beads enviadas na janela que nenhum veredito, superseded ou fecho encerrou até agora; `outro_caminho` = enviadas na janela que o Pilot não despachou nela (ga-qzosno7)
+        por_bead("revisadas", beads(None if ver[i] is None else [d for d in ver[i] if not remerge(d) and d.get("reviewers") != 0]), gate,
+                 abortadas=cnt(abo[i]), superseded=cnt(sup[i]), sem_veredito=None if ult[i] is None else sem_veredito(ult[i], fecho))
+        cel("despachadas", cnt(desp[i]), pil, "", extra=outro_caminho(desp[i], env[i]))
+        por_bead("enviadas", beads(env[i]), gate)
         cel("fila", round(sum(fila[i]) / len(fila[i]), 1) if fila[i] else None, pil, "nenhuma amostra da fila nesta janela")
         p = prim[i] or []
         cel("aprovacao_1a", pct(sum(p), len(p)), gate, "nenhum 1º veredito nesta janela", len(p) or None)
@@ -545,10 +617,13 @@ def linha_placar(rel):
         c, suf = hoje[k], "%" if tipo(k) == "pct" else ""
         v = "n/m" if c["valor"] is None else "%g%s" % (c["valor"], suf)
         lidas = " (entregas lidas %d de %d)" % (c["merges"] - c["sem_leitura"], c["merges"]) if c.get("sem_leitura") else ""  # a cobertura que a célula traz (só o indicador 6): a linha diz quantas entregas foram lidas, em vez de dar a cor como se todas tivessem sido
-        raros = " (+%d consertos de achado raro)" % c["raros"] if c.get("raros") else ""  # o «+M» fica fora da meta: só o `valor` dela é comparado com os 160 (ga-dnap4dj.2)
-        partes.append("%s %s/%d%s %s%s%s" % (rot, v, c["meta"], suf, SEMAFORO[c["status"]], raros, lidas))
-        if c.get("rotulo_ilegivel"):
-            partes.append("rótulo ilegível: %d" % c["rotulo_ilegivel"])  # mergeadas de que o rótulo não deu para ler: nem no valor nem nos raros, e não somem
+        # o «+M» fica fora da meta: só o `valor` dela é comparado (ga-dnap4dj.2); idem os reenvios, abortadas, superseded e sem veredito, e o «outro caminho» (ga-qzosno7)
+        ext = [txt % c[ch] for ch, txt in (("raros", "+%d consertos de achado raro"), ("reenvios", "+%d reenvios"), ("abortadas", "+%d abortadas"), ("superseded", "%d superseded"), ("sem_veredito", "%d sem veredito"),
+                                           ("outro_caminho", "%d enviadas vieram de outro caminho")) if c.get(ch)]
+        partes.append("%s %s/%d%s %s%s%s" % (rot, v, c["meta"], suf, SEMAFORO[c["status"]], " (%s)" % ", ".join(ext) if ext else "", lidas))
+        for ch, txt in (("rotulo_ilegivel", "rótulo ilegível: %d"), ("bead_ilegivel", "%s sem id de bead legível: %%d" % rot), ("despacho_sem_bead", "despacho sem bead legível: %d")):
+            if c.get(ch):
+                partes.append(txt % c[ch])  # mergeadas de que o rótulo não deu para ler / eventos sem id de bead / despachos sem bead: não entram no valor e não somem
     a = rel["agora"]
     v = "n/m" if a["vagas_pior_pct"] is None else "%g%%" % a["vagas_pior_pct"]
     partes.append("vagas %s/%d%% %s%s" % (v, METAS["vagas"], SEMAFORO[a["vagas_status"]], "" if a["vagas_medidas"] == a["vagas_total"] else " (%d de %d máquinas)" % (a["vagas_medidas"], a["vagas_total"])))
