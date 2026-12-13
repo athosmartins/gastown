@@ -138,59 +138,108 @@ wh5 = W.who_holds(None, "", "com.x: could not read; com.y: unknown")
 check("who_holds: sem prova de restart não vira 'segura'", "segura" not in wh5 and "com.x" in wh5, wh5)
 
 # ── classify_merged: a medida diária ─────────────────────────────────────────────
+# "No ar" exige PROVA de entrega (bead fechada). Bead aberta sem rótulo conhecido NÃO é prova (gate ga-3c4pezp: wa-zyl168 aberta há 6,6 h, delivery:failed,
+# contada como no ar). O status é SEMPRE explícito nas fixtures: um default "open" foi o que escondeu isto.
 M = NOW - 20 * H
 def ev(kind, after):  # evento do rótulo, `after` segundos depois do merge
     return (kind, M + after)
-def cur(labels=(), status="open", closed_at=None):
+def cur(status, labels=(), closed_at=None):
     return {"status": status, "closed_at": closed_at, "labels": set(labels)}
+def done(after, labels=()):  # fechada `after` segundos depois do merge
+    return cur("closed", labels, closed_at=iso(20 * H - after))
 for name, evs, c, now, want in [
-    ("nunca ficou presa -> no ar", [], cur(), NOW, "on_time"),
-    ("presa e solta em 1 h -> no ar em 2 h", [ev("add", 60), ev("rm", 1 * H)], cur(), NOW, "on_time"),
-    ("solta em EXATAMENTE 2 h -> no ar (<=)", [ev("add", 60), ev("rm", 2 * H)], cur(), NOW, "on_time"),
-    ("solta 2 h + 1 s depois -> atrasada", [ev("add", 60), ev("rm", 2 * H + 1)], cur(), NOW, "late"),
-    ("solta em 10 h -> atrasada", [ev("add", 60), ev("rm", 10 * H)], cur(), NOW, "late"),
-    ("ainda presa, merge há 20 h -> NÃO no ar", [ev("add", 60)], cur(["delivery:pending-restart"]), NOW, "not_on_air"),
-    ("ainda presa, merge há 1 h -> ainda em prazo (fora da conta)", [ev("add", 60)], cur(["delivery:pending-restart"]), M + 1 * H, "open_within_2h"),
-    ("ainda presa, merge há EXATAMENTE 2 h -> ainda em prazo", [ev("add", 60)], cur(["delivery:pending-restart"]), M + 2 * H, "open_within_2h"),
-    ("ainda presa, merge há 2 h + 1 s -> não no ar", [ev("add", 60)], cur(["delivery:pending-restart"]), M + 2 * H + 1, "not_on_air"),
-    ("presa, fechada à mão sem tirar o rótulo, em 1 h -> no ar", [ev("add", 60)], cur(status="closed", closed_at=iso(19 * H)), NOW, "on_time"),
-    ("presa, fechada sem closed_at legível -> desconhecida", [ev("add", 60)], cur(status="closed", closed_at=None), NOW, "unknown"),
-    ("delivery:partial -> não no ar (passou de 2 h)", [], cur(["delivery:partial"]), NOW, "not_on_air"),
-    ("delivery:pending-vm -> não no ar (passou de 2 h)", [], cur(["delivery:pending-vm"]), NOW, "not_on_air"),
-    ("delivery:partial com merge há 1 h -> em prazo", [], cur(["delivery:partial"]), M + 1 * H, "open_within_2h"),
-    ("delivery:partial com merge há EXATAMENTE 2 h -> ainda em prazo", [], cur(["delivery:partial"]), M + 2 * H, "open_within_2h"),
-    ("delivery:partial com merge há 2 h + 1 s -> não no ar", [], cur(["delivery:partial"]), M + 2 * H + 1, "not_on_air"),
-    ("close-retry-exhausted: código no ar, só o fecho falha -> à parte", [], cur(["delivery:close-retry-exhausted"]), NOW, "close_retry_exhausted"),
-    ("close-retry-exhausted + presa -> à parte (o rótulo de fecho manda)", [ev("add", 60)], cur(["delivery:close-retry-exhausted", "delivery:pending-restart"]), NOW, "close_retry_exhausted"),
+    # ── fechada = prova de entrega
+    ("fechada 1 min depois do merge, nunca presa -> no ar", [], done(60), NOW, "on_time"),
+    ("fechada em EXATAMENTE 2 h, nunca presa -> no ar (<=)", [], done(2 * H), NOW, "on_time"),
+    ("fechada 2 h + 1 s depois, nunca presa -> no ar (o fecho tardio é latência da varredura, não da entrega)", [], done(2 * H + 1), NOW, "on_time"),
+    ("fechada 10 h depois, nunca presa -> no ar", [], done(10 * H), NOW, "on_time"),
+    ("fechada sem closed_at legível, nunca presa -> desconhecida (não 'no ar')", [], cur("closed"), NOW, "unknown"),
+    ("fechada ANTES do merge (fecho de outra rodada) -> desconhecida", [], done(-1 * H), NOW, "unknown"),
+    ("fechada 100 s ANTES do merge (folga de relógio) -> no ar", [], done(-100), NOW, "on_time"),
+    ("presa e solta em 1 h, fechada -> no ar em 2 h", [ev("add", 60), ev("rm", 1 * H)], done(3 * H), NOW, "on_time"),
+    ("solta em EXATAMENTE 2 h, fechada -> no ar (<=)", [ev("add", 60), ev("rm", 2 * H)], done(3 * H), NOW, "on_time"),
+    ("solta 2 h + 1 s depois, fechada -> atrasada", [ev("add", 60), ev("rm", 2 * H + 1)], done(3 * H), NOW, "late"),
+    ("solta em 10 h, fechada -> atrasada", [ev("add", 60), ev("rm", 10 * H)], done(11 * H), NOW, "late"),
+    ("presa, fechada à mão sem tirar o rótulo, em 1 h -> no ar", [ev("add", 60)], done(1 * H, ["delivery:pending-restart"]), NOW, "on_time"),
+    ("presa, fechada sem closed_at legível -> desconhecida", [ev("add", 60)], cur("closed"), NOW, "unknown"),
+    ("evento de ANTES do merge não conta (merge anterior da mesma bead), fechada em 1 h -> no ar pelo fecho", [("add", M - 5 * H), ("rm", M - 4 * H)], done(1 * H), NOW, "on_time"),
+    ("evento de ANTES do merge não conta: não ficou presa NESTA entrega, fechada tarde -> no ar", [("add", M - 5 * H), ("rm", M - 4 * H)], done(9 * H), NOW, "on_time"),
+    ("add 10 s ANTES do merge (mesmo segundo, relógio) + fechada em 3 h -> ficou presa -> atrasada", [("add", M - 10)], done(3 * H), NOW, "late"),
+    ("add 1 h ANTES do merge + fechada em 3 h -> não é desta entrega -> no ar", [("add", M - 1 * H)], done(3 * H), NOW, "on_time"),
+    ("rm de ANTES do merge (entrega anterior) + add desta entrega, fechada em 5 h -> o rm velho não prova nada: atrasada", [("rm", M - 4 * H), ev("add", 60)], done(5 * H), NOW, "late"),
+    ("presa (add), sem rm, fechada em 3 h -> atrasada pelo fecho", [ev("add", 60)], done(3 * H), NOW, "late"),
+    ("presa (add), sem rm, fechada em 1 h -> no ar pelo fecho", [ev("add", 60)], done(1 * H), NOW, "on_time"),
+    ("rótulo ligado, sem evento, fechada em 3 h -> atrasada pelo fecho", [], done(3 * H, ["delivery:pending-restart"]), NOW, "late"),
+    ("rótulo ligado, sem evento, bead fechada há 1 h do merge -> no ar", [], done(1 * H, ["delivery:pending-restart"]), NOW, "on_time"),
+    # ── NÃO fechada: sem prova -> nunca "no ar" (o caso do gate)
+    ("ABERTA, sem rótulo nenhum, merge há 20 h -> NÃO no ar (wa-zyl168: delivery:failed fora da consulta)", [], cur("open"), NOW, "not_on_air"),
+    ("EM ANDAMENTO, sem rótulo, merge há 20 h -> NÃO no ar", [], cur("in_progress"), NOW, "not_on_air"),
+    ("aberta, sem rótulo, merge há 9 min (o rótulo ainda não apareceu: até ~13 min) -> em prazo", [], cur("in_progress"), M + 9 * 60, "open_within_2h"),
+    ("aberta, sem rótulo, merge há EXATAMENTE 2 h -> ainda em prazo", [], cur("open"), M + 2 * H, "open_within_2h"),
+    ("aberta, sem rótulo, merge há 2 h + 1 s -> não no ar", [], cur("open"), M + 2 * H + 1, "not_on_air"),
+    ("status ilegível (None ou vazio) sem rótulo -> desconhecida (não li se fechou: nem 'no ar' nem 'não no ar')", [], cur(None), NOW, "unknown"),
+    ("status vazio -> desconhecida", [], cur(""), NOW, "unknown"),
+    ("status ilegível MAS delivery:partial -> não no ar (o rótulo basta)", [], cur(None, ["delivery:partial"]), NOW, "not_on_air"),
+    ("aberta, rótulo solto há 1 h (rm) mas nunca fechada -> NÃO no ar (o rm não prova: pode ter ido para delivery:failed)", [ev("add", 60), ev("rm", 1 * H)], cur("open"), NOW, "not_on_air"),
+    ("aberta, rótulo solto, merge há 1 h -> em prazo", [ev("add", 60), ev("rm", 30 * 60)], cur("open"), M + 1 * H, "open_within_2h"),
+    ("ainda presa, merge há 20 h -> NÃO no ar", [ev("add", 60)], cur("open", ["delivery:pending-restart"]), NOW, "not_on_air"),
+    ("ainda presa, merge há 1 h -> ainda em prazo (fora da conta)", [ev("add", 60)], cur("open", ["delivery:pending-restart"]), M + 1 * H, "open_within_2h"),
+    ("ainda presa, merge há EXATAMENTE 2 h -> ainda em prazo", [ev("add", 60)], cur("open", ["delivery:pending-restart"]), M + 2 * H, "open_within_2h"),
+    ("ainda presa, merge há 2 h + 1 s -> não no ar", [ev("add", 60)], cur("open", ["delivery:pending-restart"]), M + 2 * H + 1, "not_on_air"),
+    ("rótulo ligado e NENHUM evento na tabela -> ainda presa (o rótulo manda)", [], cur("open", ["delivery:pending-restart"]), NOW, "not_on_air"),
+    ("rótulo ligado, sem evento, merge há 1 h -> em prazo", [], cur("open", ["delivery:pending-restart"]), M + 1 * H, "open_within_2h"),
+    # ── rótulos de "não no ar"
+    ("delivery:partial -> não no ar (passou de 2 h)", [], cur("open", ["delivery:partial"]), NOW, "not_on_air"),
+    ("delivery:pending-vm -> não no ar (passou de 2 h)", [], cur("open", ["delivery:pending-vm"]), NOW, "not_on_air"),
+    ("delivery:partial com merge há 1 h -> em prazo", [], cur("open", ["delivery:partial"]), M + 1 * H, "open_within_2h"),
+    ("delivery:partial com merge há EXATAMENTE 2 h -> ainda em prazo", [], cur("open", ["delivery:partial"]), M + 2 * H, "open_within_2h"),
+    ("delivery:partial com merge há 2 h + 1 s -> não no ar", [], cur("open", ["delivery:partial"]), M + 2 * H + 1, "not_on_air"),
+    ("delivery:partial mesmo FECHADA -> não no ar (o rótulo diz que entregou em parte)", [], done(1 * H, ["delivery:partial"]), NOW, "not_on_air"),
+    # ── fecho falho: à parte, mas só quando o código está provado no ar
+    ("close-retry-exhausted: código no ar, só o fecho falha -> à parte", [], cur("open", ["delivery:close-retry-exhausted"]), NOW, "close_retry_exhausted"),
+    ("close-retry-exhausted + pending-restart ligado -> NÃO no ar (o código não está provado; o fecho falho não o tira da conta)", [ev("add", 60)], cur("open", ["delivery:close-retry-exhausted", "delivery:pending-restart"]), NOW, "not_on_air"),
+    ("close-retry-exhausted + pending-restart, merge há 1 h -> em prazo", [ev("add", 60)], cur("open", ["delivery:close-retry-exhausted", "delivery:pending-restart"]), M + 1 * H, "open_within_2h"),
+    ("close-retry-exhausted + delivery:partial -> NÃO no ar", [], cur("open", ["delivery:close-retry-exhausted", "delivery:partial"]), NOW, "not_on_air"),
+    # ── não li
     ("estado atual ilegível (None) -> desconhecida, NUNCA no ar", [], None, NOW, "unknown"),
-    ("evento de ANTES do merge não conta (merge anterior da mesma bead)", [("add", M - 5 * H), ("rm", M - 4 * H)], cur(), NOW, "on_time"),
-    ("add de ANTES do merge sem rm, rótulo já fora -> no ar (o add não é desta entrega)", [("add", M - 5 * H)], cur(), NOW, "on_time"),
-    ("rótulo ligado e NENHUM evento na tabela -> ainda presa (o rótulo manda)", [], cur(["delivery:pending-restart"]), NOW, "not_on_air"),
-    ("rótulo ligado, sem evento, merge há 1 h -> em prazo", [], cur(["delivery:pending-restart"]), M + 1 * H, "open_within_2h"),
-    ("rótulo ligado, sem evento, bead fechada há 1 h do merge -> no ar", [], cur(["delivery:pending-restart"], status="closed", closed_at=iso(19 * H)), NOW, "on_time"),
 ]:
     got = W.classify_merged(M, evs, c, now)
     check("classify: " + name, got == want, "got %r" % (got,))
 
 # ── day_metric ────────────────────────────────────────────────────────────────────
-merged = {"wa-1": M, "wa-2": M, "wa-3": M, "wa-4": M, "wa-5": M, "wa-6": M}
+merged = {"wa-1": M, "wa-2": M, "wa-3": M, "wa-4": M, "wa-5": M, "wa-6": M, "wa-7": M}
 evs_by = {"wa-2": [ev("add", 60), ev("rm", 1 * H)], "wa-3": [ev("add", 60), ev("rm", 10 * H)], "wa-4": [ev("add", 60)]}
-cur_by = {"wa-1": cur(), "wa-2": cur(), "wa-3": cur(), "wa-4": cur(["delivery:pending-restart"]), "wa-5": cur(["delivery:close-retry-exhausted"]), "wa-6": None}
+cur_by = {"wa-1": done(60), "wa-2": done(3 * H), "wa-3": done(11 * H), "wa-4": cur("open", ["delivery:pending-restart"]),
+          "wa-5": cur("open", ["delivery:close-retry-exhausted"]), "wa-6": None, "wa-7": cur("open")}
 dm = W.day_metric("2026-12-11", merged, evs_by, cur_by, NOW)
-check("day_metric: contagens", dm["merged"] == 6 and dm["on_time"] == 2 and dm["late"] == 1 and dm["not_on_air"] == 1 and
+check("day_metric: contagens", dm["merged"] == 7 and dm["on_time"] == 2 and dm["late"] == 1 and dm["not_on_air"] == 2 and
       dm["close_retry_exhausted"] == 1 and dm["unknown"] == 1 and dm["open_within_2h"] == 0, json.dumps(dm, sort_keys=True))
-check("day_metric: taxa = no ar / (no ar + atrasada + não no ar) — fecho e desconhecida ficam fora", dm["rate_pct"] == 50.0, str(dm.get("rate_pct")))
+check("day_metric: taxa = no ar / (no ar + atrasada + não no ar) — fecho e desconhecida ficam fora", dm["rate_pct"] == 40.0, str(dm.get("rate_pct")))
 check("day_metric: meta >=95 -> False aqui", dm["meta_ok"] is False)
-dm2 = W.day_metric("2026-12-11", {"wa-1": M}, {}, {"wa-1": cur()}, NOW)
-check("day_metric: 1 de 1 no ar = 100% e meta_ok", dm2["rate_pct"] == 100.0 and dm2["meta_ok"] is True)
-dm3 = W.day_metric("2026-12-11", {"wa-5": M}, {}, {"wa-5": cur(["delivery:close-retry-exhausted"])}, NOW)
+dm2 = W.day_metric("2026-12-11", {"wa-1": M}, {}, {"wa-1": done(60)}, NOW)
+check("day_metric: 1 de 1 FECHADA no prazo = 100% e meta_ok", dm2["rate_pct"] == 100.0 and dm2["meta_ok"] is True)
+dm2b = W.day_metric("2026-12-11", {"wa-1": M}, {}, {"wa-1": cur("open")}, NOW)
+check("day_metric: 1 bead ABERTA sem rótulo há 20 h = 0% e meta NÃO (nunca 100%)", dm2b["rate_pct"] == 0.0 and dm2b["meta_ok"] is False and dm2b["not_on_air"] == 1, str(dm2b))
+dm3 = W.day_metric("2026-12-11", {"wa-5": M}, {}, {"wa-5": cur("open", ["delivery:close-retry-exhausted"])}, NOW)
 check("day_metric: sem denominador -> rate None e meta_ok None (não 0%, não 100%)", dm3["rate_pct"] is None and dm3["meta_ok"] is None, str(dm3))
 dm4 = W.day_metric("2026-12-11", {}, {}, {}, NOW)
 check("day_metric: dia sem merge -> merged 0, rate None", dm4["merged"] == 0 and dm4["rate_pct"] is None)
 exact95 = dict(("wa-%d" % i, M) for i in range(20))
-cur95 = dict(("wa-%d" % i, cur()) for i in range(20))
+cur95 = dict(("wa-%d" % i, done(60)) for i in range(20))
+cur95["wa-0"] = done(10 * H)
 evs95 = {"wa-0": [ev("add", 60), ev("rm", 10 * H)]}
 check("day_metric: 19/20 = 95% -> meta_ok (>=)", W.day_metric("d", exact95, evs95, cur95, NOW)["meta_ok"] is True)
+# a meta decide pela razão EXATA, não pela taxa arredondada para mostrar: 113/119 = 94,958% mostra 95.0 e NÃO bate 95%
+m119 = dict(("wa-%d" % i, M) for i in range(119))
+c119 = dict(("wa-%d" % i, done(60) if i < 113 else done(10 * H)) for i in range(119))
+late_ev = [ev("add", 60), ev("rm", 10 * H)]
+e119 = dict(("wa-%d" % i, late_ev) for i in range(113, 119))
+d119 = W.day_metric("d", m119, e119, c119, NOW)
+check("day_metric: 113/119 mostra 95.0 mas meta_ok é False (não decide pelo arredondado)", d119["rate_pct"] == 95.0 and d119["meta_ok"] is False, str(d119))
+m120 = dict(("wa-%d" % i, M) for i in range(120))
+c120 = dict(("wa-%d" % i, done(60) if i < 114 else done(10 * H)) for i in range(120))
+e120 = dict(("wa-%d" % i, late_ev) for i in range(114, 120))
+check("day_metric: 114/120 = 95% exato -> meta_ok", W.day_metric("d", m120, e120, c120, NOW)["meta_ok"] is True)
 
 # ── local_day_bounds ───────────────────────────────────────────────────────────────
 s, e = W.local_day_bounds(NOW)
@@ -580,6 +629,79 @@ for what, kw in [("issues", dict(missues=(1, ""))), ("labels", dict(mlabels=(1, 
     W._run = World(**base)
     W.run_cycle(NOW)
     check("medida: %s ilegível -> nenhuma linha gravada" % what, not os.path.exists(W.DAILY_PATH))
+# o falso "no ar" do gate (wa-zyl168): bead ABERTA, sem rótulo que a consulta conheça, mergeada há 7 h, NÃO pode contar como no ar de ponta a ponta
+fresh()
+mrg_z = (0, json.dumps([{"issue_id": "wa-1", "at": iso(2 * H)}, {"issue_id": "wa-z", "at": iso(7 * H)}, {"issue_id": "wa-y", "at": iso(9 * 60)}]))
+miss_z = (0, json.dumps([{"id": "wa-1", "status": "closed", "closed_at": iso(1 * H)}, {"id": "wa-z", "status": "open", "closed_at": None},
+                         {"id": "wa-y", "status": "in_progress", "closed_at": None}]))
+W._run = World(list=(0, "[]"), merges=mrg_z, mevents=(0, "[]"), missues=miss_z, mlabels=(0, "[]"))
+W.run_cycle(NOW)
+zr = [r for r in (json.loads(l) for l in open(W.DAILY_PATH)) if r["day"] == today]
+check("medida (wa-zyl168): aberta sem rótulo há 7 h = NÃO no ar; em andamento há 9 min = em prazo; fechada = no ar",
+      zr and zr[0]["merged"] == 3 and zr[0]["on_time"] == 1 and zr[0]["not_on_air"] == 1 and zr[0]["open_within_2h"] == 1 and zr[0]["meta_ok"] is False, str(zr))
+
+# medida cega: a linha antiga fica no arquivo e parece viva; o log diz há quanto tempo ela está parada (não é só um WARN solto)
+def run_logged(world, now):
+    out, orig = [], W._log
+    W._log = lambda m: out.append(m)
+    try:
+        W._run = world
+        W.run_cycle(now)
+    finally:
+        W._log = orig
+    return "\n".join(out)
+good = dict(list=(0, "[]"), merges=mrg, mevents=mev, missues=miss, mlabels=mlab)
+bad = dict(list=(0, "[]"), merges=(1, ""), mevents=(1, ""), missues=(1, ""), mlabels=(1, ""))
+fresh()
+run_logged(World(**good), NOW)
+lg = run_logged(World(**bad), NOW + 600)
+check("medida cega: leitura falhou 10 min depois da última boa -> dentro da tolerância, sem 'MEDIDA CEGA'", "dentro da tolerância" in lg and "MEDIDA CEGA" not in lg, lg)
+lg = run_logged(World(**bad), NOW + 5 * H)
+check("medida cega: leitura falha há 5 h -> 'MEDIDA CEGA' com a idade da linha", "MEDIDA CEGA" in lg and "parada há 5.0 h" in lg, lg)
+fresh()
+lg = run_logged(World(**bad), NOW)
+check("medida cega: sem linha do dia no arquivo -> 'MEDIDA CEGA ... não tem linha'", "MEDIDA CEGA" in lg and "não tem linha" in lg, lg)
+fresh()
+os.makedirs(W.DAILY_PATH)
+lg = run_logged(World(**bad), NOW)
+os.rmdir(W.DAILY_PATH)
+check("medida cega: arquivo diário ilegível -> 'MEDIDA CEGA ... não consegui ler' (não vira 'nada de errado')", "MEDIDA CEGA" in lg and "não consegui ler" in lg, lg)
+fresh()
+with open(W.DAILY_PATH, "w") as f:
+    f.write(json.dumps({"day": today, "merged": 1}) + "\n")  # linha do dia sem o campo "at"
+lg = run_logged(World(**bad), NOW)
+check("medida cega: linha do dia sem horário legível -> 'MEDIDA CEGA' (não sei quão velha)", "MEDIDA CEGA" in lg and "não lê" in lg, lg)
+fresh()
+lg = run_logged(World(**good), NOW)
+check("medida lida com sucesso -> nenhum 'MEDIDA CEGA'", "MEDIDA CEGA" not in lg and "MEDIDA " in lg, lg)
+
+# "ontem": now - 86400 erra o dia local quando ele tem 23 h (troca de horário). TZ por regra POSIX (não depende do banco de fusos).
+_tz0 = os.environ.get("TZ")
+try:
+    os.environ["TZ"] = "BRT3BRST,M11.1.0/0,M2.3.0/0"  # verão começa no 1º domingo de novembro à 0 h: 04/11/2018 tem 23 h
+    time.tzset()
+    now_dst = time.mktime((2018, 11, 5, 0, 30, 0, 0, 0, -1))
+    check("ontem/DST: pré-condição — o dia 04/11/2018 tem 23 h neste fuso", W.parse_iso(W.local_day_bounds(now_dst - 3600)[1]) - W.parse_iso(W.local_day_bounds(now_dst - 3600)[0]) == 23 * H)
+    check("ontem/DST: o jeito antigo (now - 86400) cai em 03/11 — o bug", W._day_label(now_dst - 86400) == "2018-11-03", W._day_label(now_dst - 86400))
+    check("ontem/DST: _yesterday_ref cai em 04/11 (o dia certo)", W._day_label(W._yesterday_ref(now_dst)) == "2018-11-04", W._day_label(W._yesterday_ref(now_dst)))
+    fresh()
+    run_logged(World(**good), now_dst)
+    days_dst = sorted(json.loads(l)["day"] for l in open(W.DAILY_PATH))
+    check("ontem/DST: a rodada de verdade grava 04/11 e 05/11 (não 03/11)", days_dst == ["2018-11-04", "2018-11-05"], str(days_dst))
+    now_normal = time.mktime((2018, 3, 15, 0, 5, 0, 0, 0, -1))
+    check("ontem: dia normal -> véspera", W._day_label(W._yesterday_ref(now_normal)) == "2018-03-14")
+    now_mes = time.mktime((2018, 12, 1, 0, 5, 0, 0, 0, -1))
+    check("ontem: virada de mês -> último dia do mês anterior", W._day_label(W._yesterday_ref(now_mes)) == "2018-11-30", W._day_label(W._yesterday_ref(now_mes)))
+    now_ano = time.mktime((2019, 1, 1, 0, 5, 0, 0, 0, -1))
+    check("ontem: virada de ano -> 31/12", W._day_label(W._yesterday_ref(now_ano)) == "2018-12-31", W._day_label(W._yesterday_ref(now_ano)))
+finally:
+    if _tz0 is None:
+        os.environ.pop("TZ", None)
+    else:
+        os.environ["TZ"] = _tz0
+    time.tzset()
+fresh()
+
 # id vindo do store entra em SQL: o id torto nem é contado, e não aparece em nenhuma consulta
 fresh()
 evil = "x'; DROP TABLE issues;--"

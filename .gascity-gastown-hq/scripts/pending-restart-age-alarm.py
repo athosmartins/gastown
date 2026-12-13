@@ -54,6 +54,7 @@ UNKNOWN_REPEAT = int(os.environ.get("PRA_UNKNOWN_REPEAT", str(12 * LIMIT_SEC))) 
 SKEW_SEC = int(os.environ.get("PRA_SKEW_SEC", "300"))               # âncora no futuro além desta folga de relógio = lixo (idade DESCONHECIDA), não "idade zero"
 META_PCT = float(os.environ.get("PRA_META_PCT", "95"))
 BLIND_AFTER = int(os.environ.get("PRA_BLIND_AFTER", "3"))           # rodadas seguidas sem ler o store -> avisa o Mayor
+METRIC_STALE_SEC = int(os.environ.get("PRA_METRIC_STALE_SEC", "3600"))  # linha do dia sem leitura boa há mais que isto + leitura falhando = "MEDIDA CEGA" no log
 MAX_DETAIL = int(os.environ.get("PRA_MAX_DETAIL", "12"))            # beads por rodada com comentários lidos (1 chamada de bd cada)
 MAX_LINES = int(os.environ.get("PRA_MAX_LINES", "10"))              # linhas de bead no nudge
 BD_TIMEOUT = int(os.environ.get("PRA_BD_TIMEOUT", "45"))
@@ -138,6 +139,12 @@ def local_day_bounds(now):
 
 def _day_label(now):
     return time.strftime("%Y-%m-%d", time.localtime(now))
+
+
+def _yesterday_ref(now):
+    """Um instante (meio-dia) dentro do dia LOCAL anterior ao de `now`. `now - 86400` erra o dia quando ele tem 23 ou 25 h (troca de horário de verão)."""
+    lt = time.localtime(now)
+    return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday - 1, 12, 0, 0, 0, 0, -1))
 
 
 # ── idade e faixas: funções puras ───────────────────────────────────────────────
@@ -273,27 +280,40 @@ def _read_log_tail():
 # ── a medida diária: funções puras ───────────────────────────────────────────────
 def classify_merged(merged_at, events, cur, now):
     """Uma bead mergeada → on_time | late | not_on_air | open_within_2h | close_retry_exhausted | unknown.
-    events: [(add|rm, epoch)] do rótulo pending-restart; cur: {status, closed_at, labels} ou None (estado atual ilegível)."""
+    events: [(add|rm, epoch)] do rótulo pending-restart; cur: {status, closed_at, labels} ou None (estado atual ilegível).
+    "No ar" exige PROVA de entrega: a bead FECHADA (o story-delivery só fecha depois de verificar o merge e, se houve hold de restart, de soltá-lo com prova).
+    Não achar rótulo de entrega que eu conheço NÃO é prova: a consulta só olha 4 rótulos, e o rótulo de uma bead recém-mergeada demora minutos (até ~13 min) para aparecer.
+    Limite conhecido: outros estados de entrega (deploy-pending, failed...) só são vistos enquanto a bead não fecha; ver o runbook."""
     if cur is None:
         return "unknown"  # não li o estado atual: jamais "no ar"
     labels = cur["labels"]
-    if CLOSE_RETRY in labels:
-        return CLOSE_RETRY.replace("delivery:", "").replace("-", "_")  # código no ar; só o fecho falha: conta à parte
     age = now - merged_at
-    evs = sorted(e for e in events if e[1] >= merged_at)
-    held = any(k == "add" for k, _ in evs)
+    still_off_air = any(l in labels for l in (LABEL,) + NOT_ON_AIR)  # a própria bead diz que o código ainda NÃO está no ar
+    if CLOSE_RETRY in labels and not still_off_air:  # o story-delivery só tenta fechar depois de soltar o pending-restart; se ele voltou, o código não está provado
+        return CLOSE_RETRY.replace("delivery:", "").replace("-", "_")  # código no ar; só o fecho falha: conta à parte
     if any(l in labels for l in NOT_ON_AIR):
         return "not_on_air" if age > LIMIT_SEC else "open_within_2h"
-    closed = cur.get("status") == "closed"
-    label_on = LABEL in labels
-    if label_on and not closed:  # o rótulo atual manda: um evento que falta na tabela não torna a bead "nunca presa"
+    status = cur.get("status")
+    if not isinstance(status, str) or not status:
+        return "unknown"  # não li o status: nem "fechada" nem "não fechada"
+    if status != "closed":
+        # aberta/em andamento, rótulo ligado OU nenhum rótulo conhecido: sem prova de entrega. Em prazo (<= 2 h) fica fora da conta; depois disso, não no ar.
+        # (um "rm" do rótulo sem a bead fechada também não prova: a bead pode ter ido para outro estado de entrega, como delivery:failed)
         return "not_on_air" if age > LIMIT_SEC else "open_within_2h"
-    if not held and not label_on:
-        return "on_time"  # nunca ficou presa: o gate a viu atualizada no mesmo passo do merge
-    rms = [t for k, t in evs if k == "rm"]
-    delivered = max(rms) if rms else (parse_iso(cur.get("closed_at")) if closed else None)
-    if delivered is None:
-        return "unknown"
+    rms = [t for k, t in events if k == "rm" and t >= merged_at]
+    # "ficou presa nesta entrega": o rótulo está ligado, ou há add dele a partir do merge (com folga de relógio: add no mesmo segundo do comentário do merge vem "antes"), ou um rm
+    held = LABEL in labels or bool(rms) or any(k == "add" and t >= merged_at - SKEW_SEC for k, t in events)
+    closed_at = parse_iso(cur.get("closed_at"))
+    if rms:
+        delivered = max(rms)
+    elif closed_at is None or closed_at < merged_at - SKEW_SEC:
+        return "unknown"  # fechada sem data legível, ou fechada ANTES deste merge: não é prova desta entrega
+    elif not held:
+        # sem hold de restart nesta entrega: nada esperou restart de daemon, então o fecho não mede a chegada ao ar. Ele vem na varredura do reconciler, que roda horas depois
+        # (medido em 12/12: 10 beads sem hold fechadas 2-3 h depois do merge); latência de fecho não é latência de entrega.
+        return "on_time"
+    else:
+        delivered = closed_at
     return "on_time" if delivered - merged_at <= LIMIT_SEC else "late"
 
 
@@ -303,11 +323,11 @@ def day_metric(day, merged, events_by, cur_by, now):
     for bid, m in merged.items():
         c[classify_merged(m, events_by.get(bid, []), cur_by.get(bid), now)] += 1
     den = c["on_time"] + c["late"] + c["not_on_air"]
-    rate = round(100.0 * c["on_time"] / den, 1) if den else None
+    rate = round(100.0 * c["on_time"] / den, 1) if den else None  # só para mostrar: arredondada, ela NÃO decide a meta
     out = {"day": day, "merged": len(merged)}
     out.update(c)
     out["rate_pct"] = rate
-    out["meta_ok"] = None if rate is None else rate >= META_PCT
+    out["meta_ok"] = None if not den else 100 * c["on_time"] >= META_PCT * den  # exato: 113/119 = 94,96% mostra 95,0 e NÃO bate a meta
     return out
 
 
@@ -644,13 +664,53 @@ def _upsert_daily(row):
     return True
 
 
+def _daily_row_at(day):
+    """(estado, epoch): ("ok", quando a linha do dia foi gravada | None se o campo "at" não lê) | ("none", None) o arquivo não tem a linha do dia | ("err", None) não li o arquivo."""
+    try:
+        # vazio/ausente → ("none", None) (nunca medido neste dia); falhou/ilegível → ("err", None) (não sei há quanto tempo)
+        with open(DAILY_PATH) as f:
+            lines = f.read().split("\n")
+    except FileNotFoundError:
+        return "none", None
+    except OSError:
+        return "err", None
+    found = None
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and d.get("day") == day:
+            found = d
+    if found is None:
+        return "none", None
+    return "ok", parse_iso(found.get("at"))
+
+
+def _warn_blind_metric(day, now):
+    """A leitura do dia falhou (ou a gravação): a linha antiga fica no arquivo e parece viva. Diz há quanto tempo ela não é atualizada — a falha deixa de ser só um WARN solto."""
+    st, at = _daily_row_at(day)
+    if st == "ok" and at is not None and 0 <= now - at <= METRIC_STALE_SEC:
+        _log("WARN: medida de %s: leitura falhou agora; a linha do dia tem %s (dentro da tolerância de %s)" % (day, _h(now - at), _h(METRIC_STALE_SEC)))
+    elif st == "ok" and at is not None:
+        _log("WARN: MEDIDA CEGA %s: a linha do dia está parada há %s (última leitura boa %s) — o número no arquivo está VELHO" % (day, _h(max(0, now - at)), _iso(at)))
+    elif st == "ok":
+        _log("WARN: MEDIDA CEGA %s: a linha do dia existe mas o horário dela não lê — não sei quão velha está" % day)
+    elif st == "none":
+        _log("WARN: MEDIDA CEGA %s: leitura falhou e o arquivo diário não tem linha deste dia" % day)
+    else:
+        _log("WARN: MEDIDA CEGA %s: leitura falhou e não consegui ler %s para ver a idade da linha do dia" % (day, DAILY_PATH))
+
+
 def _metric_part(now):
-    for t in (now - 86400, now):  # ontem (ainda muda: beads soltas depois da meia-noite) e hoje
+    for t in (_yesterday_ref(now), now):  # ontem (ainda muda: beads soltas depois da meia-noite) e hoje
         m = _measure_day(t, now)
         if m is not None and _upsert_daily(m):
             _log("MEDIDA %s merged=%d no_ar=%d atrasada=%d nao_no_ar=%d em_prazo=%d fecho_falho=%d desconhecida=%d taxa=%s meta_ok=%s" % (
                 m["day"], m["merged"], m["on_time"], m["late"], m["not_on_air"], m["open_within_2h"], m["close_retry_exhausted"], m["unknown"],
                 "-" if m["rate_pct"] is None else "%.1f%%" % m["rate_pct"], m["meta_ok"]))
+        else:
+            _warn_blind_metric(_day_label(t), now)
 
 
 def run_cycle(now=None):
