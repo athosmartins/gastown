@@ -78,7 +78,7 @@ def sh_says(reply, seen=None):
     def fake_sh(args, timeout=20, stdin=None):
         if any(isinstance(a, str) and "gate-run:" in a for a in args):
             return FakeCompleted("[]")
-        if list(args[:3]) == ["gc", "session", "list"]:
+        if list(args[:3]) == ["gc", "session", "list"] or any("gc-session-list-cached.sh" in str(x) for x in args):   # ga-7vhjr3m: the read goes through the cache shim
             if seen is not None: seen["timeout"] = timeout
             return reply
         raise AssertionError("unexpected subprocess: %r" % (args,))

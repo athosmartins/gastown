@@ -78,6 +78,12 @@ gc() {
   return 0
 }
 GC_CITY="/fake/hq"
+# ga-7vhjr3m: author_is_alive reads the list through the cache shim (a separate bash process, so the gc() function above is out of its reach).
+# The shim here is a stub that answers with the same mock — the contract the real one keeps: JSON on stdout, rc 0.
+export MOCK_SESS_JSON
+GATE_SESSION_LIST_SHIM="$(mktemp "${TMPDIR:-/tmp}/gsl-shim.XXXXXX")"
+printf '%s\n' '#!/bin/bash' 'printf "%s\n" "$MOCK_SESS_JSON"' > "$GATE_SESSION_LIST_SHIM"
+trap 'rm -f "$GATE_SESSION_LIST_SHIM"' EXIT
 
 # ── 1. THE bug: live author in session_name form → alive ─────────────────────
 # Exact shape from ga-ipf6's positive control (peter-wa-ga2gnr). Pre-fix, the

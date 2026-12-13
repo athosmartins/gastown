@@ -5257,6 +5257,13 @@ gc_json_or_unknown() {
   return 0
 }
 
+# ga-7vhjr3m: AUTHOR liveness reads the session list through the shared single-flight cache (scripts/gc-session-list-cached.sh), not straight from
+# `gc session list --json` (45-79 s on the mini today; 5+ watchers asked it at once — Dolt "connection went away" ~1600/h). Fresh ≤ 60 s is served as is;
+# up to 120 s old is served while ONE detached refresh runs; older / never published = the shim exits non-zero with no stdout → gc_json_or_unknown
+# fails → UNKNOWN, which both readers below already answer inertly. The reads that decide on REVIEWERS this gate spawned seconds ago (Phase C roster, orphan-reap/headroom
+# count, ack-retry state, the two admission-cap counts) stay live on purpose: a list up to 2 min old would make them over-spawn or reap a booting reviewer.
+# GATE_SESSION_LIST_SHIM overrides the path (a selftest points it at a stub); the default is resolved at each call, so a harness that extracts only the function works.
+
 author_is_alive() {
   local author="${1:-}"
   local sessions_json
@@ -5268,7 +5275,8 @@ author_is_alive() {
   # same branch and destroyed the same epic twice in one night. A false
   # "alive" only costs one extra sweep before a truly-dead author's claim is
   # cleared — far cheaper than a double-dispatch.
-  if ! sessions_json=$(gc_json_or_unknown gc --city "$GC_CITY" session list --json); then
+  # vazio ({"sessions":[]}) → nobody is alive; falhou/ilegível (gc failed, the cache says unknown, not JSON, ok:false) → ALIVE, per the paragraph above
+  if ! sessions_json=$(gc_json_or_unknown env GC_SESSION_CACHE_TTL=60 GC_SESSION_CACHE_MAX_AGE=120 bash "${GATE_SESSION_LIST_SHIM:-$GC_CITY/scripts/gc-session-list-cached.sh}"); then
     printf '1'
     return 0
   fi
@@ -8791,7 +8799,9 @@ gate_dead_author_conflict_handoff() {
   case "$GATE_DEAD_HANDOFF_MAX" in ""|*[!0-9]*) GATE_DEAD_HANDOFF_RESULT="inert:bad-cap-setting"; return 0 ;; esac
   if [ -z "${1:-}" ]; then GATE_DEAD_HANDOFF_RESULT="inert:author-unresolved"; return 0; fi
   # vazio ({"sessions":[]}, nobody is alive) → every candidate is dead and the hand-off goes on; falhou/ilegível (gc failed, printed nothing, not JSON, ok:false) → inert:author-read-failed, a failed read is never "dead"
-  if ! _sj=$(gc_json_or_unknown gc --city "$GC_CITY" session list --json); then GATE_DEAD_HANDOFF_RESULT="inert:author-read-failed"; return 0; fi
+  # ga-7vhjr3m: still a FRESH read (--fresh: the shim goes live and refreshes the cache for the others), and a failed one never falls back to an old cache: MAX_AGE=1 makes
+  # any cache older than a second "unknown" — this is the irreversible step, so "dead" must come from a list read now, not from the 2-minute-old one author_is_alive used.
+  if ! _sj=$(gc_json_or_unknown env GC_SESSION_CACHE_MAX_AGE=1 bash "${GATE_SESSION_LIST_SHIM:-$GC_CITY/scripts/gc-session-list-cached.sh}" --fresh); then GATE_DEAD_HANDOFF_RESULT="inert:author-read-failed"; return 0; fi
   for _c in "$@"; do
     if [ "$(session_matches_author "$_c" "$_sj")" = "1" ]; then GATE_DEAD_HANDOFF_RESULT="inert:author-alive"; return 0; fi
   done

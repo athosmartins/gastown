@@ -127,13 +127,18 @@ for line in sys.stdin.read().splitlines():
 print(json.dumps({"sessions": out}))' > "$T/fake/sessions.json"
 }
 pane() { printf '%s' "$2" > "$T/fake/pane.$1"; }
+# ga-7vhjr3m: the alarm reads the roster through the cache shim; the selftest uses the real shim with the cache OFF (an inline live read through the fake gc: deterministic, no detached refresh)
+SESSION_LIST_SHIM_REAL="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../../.." && pwd)/scripts/gc-session-list-cached.sh"
+# (a fresh cache dir per pass: the shim publishes every live read, and a later pass whose read FAILS would otherwise be served the earlier pass's last-good list — the unreadable-list cases below are about a pass that has NO list)
 # run_at <now> [KEY=VAL ...]: one pass of the alarm at fake time <now>; extra args are env for this run only
 run_at() {
   local at="$1"; shift
   write_sessions
   env FAKE_DIR="$T/fake" FAKE_CALLS="$T/calls" GC="$T/fake/gc" BD="$T/fake/bd" GC_CITY_PATH="$CITYDIR" \
       POOL_STUCK_STATE_ROOT="$T/state" POOL_STUCK_LOG="$T/log" POOL_STUCK_LOCK="$T/lock" POOL_STUCK_NOW="$at" \
-      POOL_STUCK_CALL_TIMEOUT=10 POOL_STUCK_PEEK_TIMEOUT=10 "$@" "$BASH_RUN" "$SCRIPT_UNDER_TEST" > "$T/stdout" 2>&1
+      POOL_STUCK_CALL_TIMEOUT=10 POOL_STUCK_PEEK_TIMEOUT=10 \
+      POOL_STUCK_SESSION_LIST_SHIM="$SESSION_LIST_SHIM_REAL" GC_SESSION_CACHE_OFF=1 GC_SESSION_CACHE_DIR="$(mktemp -d "$T/sesscache.XXXXXX")" \
+      "$@" "$BASH_RUN" "$SCRIPT_UNDER_TEST" > "$T/stdout" 2>&1
   return 0
 }
 pass1() { run_at "$NOW0" "$@"; }                                   # first sighting: the pane clock starts
@@ -195,7 +200,9 @@ echo "K. detection only"
 code="$(grep -v '^[[:space:]]*#' "$SCRIPT")"
 # every gc / bd INVOCATION in the code (the suggested commands inside the mail text are not invocations)
 gc_calls="$(printf '%s' "$code" | grep -oE '"\$GC" +[a-z]+ +[a-z]+' | sed 's/"\$GC" //' | sort -u | tr '\n' ',')"
-if [ "$gc_calls" = "mail send,rig list,session list,session peek," ]; then ok "the only gc calls are: session list, session peek, rig list, mail send"; else bad "unexpected gc call set: [$gc_calls] — detection-only means list/peek/rig list/mail send and nothing else"; fi
+# ga-7vhjr3m: the roster is read through the cache shim (GC_SESSION_GC_BIN="$GC" bash "$SESSION_LIST_SHIM"), so `session list` is no longer a direct "$GC" call in the code
+if [ "$gc_calls" = "mail send,rig list,session peek," ]; then ok "the only direct gc calls are: session peek, rig list, mail send"; else bad "unexpected gc call set: [$gc_calls] — detection-only means list/peek/rig list/mail send and nothing else"; fi
+if printf '%s' "$code" | grep -qE 'GC_SESSION_GC_BIN="\$GC" .*bash "\$SESSION_LIST_SHIM"'; then ok "the roster ('session list') is read through the cache shim, with the same gc binary"; else bad "the roster is not read through the cache shim"; fi
 bd_calls="$(printf '%s' "$code" | grep -oE '"\$BD" +-C +"\$db" +[a-z]+' | sed 's/.*"\$db" //' | sort -u | tr '\n' ',')"
 if [ "$bd_calls" = "list,query," ]; then ok "the only bd calls are read-only: list, query"; else bad "unexpected bd call set: [$bd_calls]"; fi
 if printf '%s' "$code" | grep -qE '\$NOTIFY|notify -t'; then bad "alarm code pages (NOTIFY)"; else ok "alarm code does not page anyone — its only outward act is the mail"; fi
@@ -300,7 +307,7 @@ baseline; SESS_LINES=""; sess gastown.dog-1 gastown.dog active true; episode;   
 baseline; SESS_LINES=""; sess gastown.dog-1 gastown.dog asleep; episode;                expect "session not active (asleep)" 0
 baseline; pass1; pass2 FAKE_LIST_FAIL=1;                                                expect "session list unreadable -> skip pass" 0
 baseline; pass1; printf 'this is not json' > "$T/fake/sessions.raw"; pass2;             expect "session list is not JSON -> skip pass" 0
-said "...and says so" 'could not be parsed'
+said "...and says so (through the shim a non-JSON body is an unknown list: empty/failed, same inert skip)" 'empty/failed session list'
 baseline; pass1; printf '{"error":"boom"}' > "$T/fake/sessions.raw"; pass2;             expect "session list is an error envelope (no 'sessions') -> skip pass" 0
 check "session name that would escape the state dir is skipped as UNKNOWN, counted"    sc_unsafe_name
 

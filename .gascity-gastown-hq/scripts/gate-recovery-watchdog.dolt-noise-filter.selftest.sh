@@ -221,7 +221,7 @@ def make_fake_sh(calls, mayor_id="mayor-sess-1", audit_bead_id="ga-audit-fake1",
     def fake_sh(args, timeout=20, stdin=None):
         calls.append(list(args))
         a = list(args)
-        if a[:3] == ["gc", "session", "list"]:
+        if a[:3] == ["gc", "session", "list"] or any("gc-session-list-cached.sh" in str(x) for x in a):   # ga-7vhjr3m: the roster read goes through the cache shim
             sessions = ([{"id": mayor_id, "template": "gastown.mayor", "closed": False}]
                         if mayor_present else [])
             return FakeCompleted(0, json.dumps({"sessions": sessions}))

@@ -114,7 +114,13 @@ if [ ! -d "$SESS_STATE" ] || [ ! -w "$SESS_STATE" ]; then
   log "STATE-ERROR: state dir $SESS_STATE is missing or not writable — no clock can start, so NO alarm can fire this pass"
 fi
 
-SESS_JSON="$(timeout "$CALL_TIMEOUT" "$GC" session list --json 2>/dev/null || true)"
+# ga-7vhjr3m: the roster comes through the shared single-flight cache (scripts/gc-session-list-cached.sh), not straight from `gc session list --json`
+# (35-79 s today; 5+ watchers asked it in parallel — Dolt "connection went away" ~1600/h). The alarm only mails, and a pane must stand still STUCK_SEC (20 min)
+# before it fires, so a roster up to 2 min old changes nothing it decides. Fresh ≤ 60 s is served; ≤ 120 s old is served while one detached refresh runs;
+# older / never published = the shim exits non-zero with no stdout.
+SESSION_LIST_SHIM="${POOL_STUCK_SESSION_LIST_SHIM:-$CITY/scripts/gc-session-list-cached.sh}"
+# vazio (a read list with nobody in it is {"sessions":[]}, not empty) → n/a; falhou/ilegível (the cache says unknown, gc failed or timed out → "") → skip the pass below (UNKNOWN, no action)
+SESS_JSON="$(GC_SESSION_GC_BIN="$GC" GC_SESSION_CACHE_TTL=60 GC_SESSION_CACHE_MAX_AGE=120 timeout "$CALL_TIMEOUT" bash "$SESSION_LIST_SHIM" 2>/dev/null || true)"
 if [ -z "$SESS_JSON" ]; then log "WARN: empty/failed session list — skipping pass (UNKNOWN, no action)"; exit 0; fi
 
 # Candidates, one per line: name|id|alias|session_name|template|work_dir

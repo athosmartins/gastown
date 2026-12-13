@@ -27,8 +27,13 @@
 #     through (identical to calling gc directly — the shim is never worse than no shim).
 #   * NEVER publishes a cache unless it validated as JSON containing a "sessions" list.
 #   * Atomic publish (temp + mv) so a reader never sees a half-written file.
-#   * Single-refresher (mkdir lock, portable on darwin where flock is absent; stale lock
-#     is stolen after LOCK_STALE_SEC so a dead refresher can't wedge the shim).
+#   * Single-refresher (mkdir lock, portable on darwin where flock is absent). The lock records
+#     the refresher's pid; a lock whose holder is STILL ALIVE is never stolen (ga-7vhjr3m: a
+#     refresh takes 50-79 s on the mini, longer than LOCK_STALE_SEC, and the age-only steal made
+#     2-3 refreshers run at once — the shim multiplied the load it exists to cut). A lock is
+#     stolen when its holder is gone and it is older than LOCK_STALE_SEC, or when it is older
+#     than LOCK_HARD_SEC whatever the pid says (pid reuse / a wedged refresher). The live read
+#     itself is bounded (LIVE_TIMEOUT_SEC < LOCK_HARD_SEC), so a refresher cannot outlive its lock.
 #
 # Env knobs:
 #   GC_SESSION_CACHE_TTL     seconds a cache entry stays fresh     (default 8)
@@ -49,6 +54,24 @@
 #                            the cache mtime against its own 90 s limit). A reaper or anything
 #                            that acts on "not in the list" must NOT set it.
 #
+#   GC_SESSION_CACHE_MAX_AGE OPT-IN, per caller (ga-7vhjr3m; default 0 = off, behaviour unchanged:
+#                            fail-open serves a cache of ANY age). With N > 0 the cache is a
+#                            stand-in for the live list only while it is at most N seconds old:
+#                            older = UNKNOWN — no stdout, exit non-zero, and NO uncoordinated live
+#                            call (a lock loser waits LOCK_WAIT_SEC for the refresher's publish,
+#                            then gives up). N > 0 is also "watcher mode": the process that wins the
+#                            lock NEVER carries the 50-79 s refresh itself — it starts it DETACHED
+#                            (its own process, so a caller killed by its own timeout cannot leave a
+#                            half-run refresh behind) and answers at once: the cache if it is within
+#                            N, else UNKNOWN. So the call returns in ~LOCK_WAIT_SEC at worst, whatever
+#                            gc costs. For the periodic watchers, whose rule is "cannot tell → do
+#                            nothing", never "empty list → every session is gone". A caller must test
+#                            the exit code.
+#   GC_SESSION_LIVE_TIMEOUT_SEC  bound on the live `gc session list` (default 120; 0 = none). Must
+#                            stay below GC_SESSION_LOCK_HARD_SEC.
+#   GC_SESSION_LOCK_HARD_SEC a lock older than this is stolen even if its pid is alive (default 180).
+#   GC_SESSION_GC_BIN        the gc binary to ask (default `gc` on PATH).
+#
 # Usage:
 #   gc-session-list-cached.sh            # cached `gc session list --json`
 #   gc-session-list-cached.sh --fresh    # force a live read (bypass + refresh the cache)
@@ -60,7 +83,14 @@ CITY="${GC_CITY:-$HOME/gt/.gascity-gastown-hq}"
 CACHE_DIR="${GC_SESSION_CACHE_DIR:-$CITY/.gc/cache}"
 CACHE="$CACHE_DIR/session-list.json"
 LOCKDIR="$CACHE_DIR/session-list.refresh.lock.d"
-LOCK_STALE_SEC="${GC_SESSION_LOCK_STALE_SEC:-30}"   # steal a lock older than this (dead refresher)
+LOCK_STALE_SEC="${GC_SESSION_LOCK_STALE_SEC:-30}"   # steal a lock older than this IF its holder is gone
+LOCK_HARD_SEC="${GC_SESSION_LOCK_HARD_SEC:-180}"    # steal a lock older than this whatever the pid says (> LIVE_TIMEOUT_SEC)
+LIVE_TIMEOUT_SEC="${GC_SESSION_LIVE_TIMEOUT_SEC:-120}"
+GC_BIN="${GC_SESSION_GC_BIN:-gc}"   # the gc to ask; a caller that runs its own gc (LCJ_GC, a test shim) passes it here
+# vazio → o padrão acima; falhou/ilegível (não é inteiro) → o padrão também (nunca "sem limite", nunca "limite 0")
+case "$LOCK_STALE_SEC"    in ''|*[!0-9]*) LOCK_STALE_SEC=30 ;; esac
+case "$LOCK_HARD_SEC"     in ''|*[!0-9]*) LOCK_HARD_SEC=180 ;; esac
+case "$LIVE_TIMEOUT_SEC"  in ''|*[!0-9]*) LIVE_TIMEOUT_SEC=120 ;; esac
 # Brief wait for an in-flight peer refresh to publish before we fall back to our
 # own live call (see _wait_for_peer_publish). Deliberately INDEPENDENT of TTL:
 # TTL is a cache-freshness window (how stale is acceptable to serve), not a safe
@@ -71,6 +101,10 @@ LOCK_WAIT_SEC="${GC_SESSION_LOCK_WAIT_SEC:-2}"
 # old behaviour), never "serve anything".
 STALE_OK_SEC="${GC_SESSION_STALE_OK_SEC:-0}"
 case "$STALE_OK_SEC" in ''|*[!0-9]*) STALE_OK_SEC=0 ;; esac
+# ga-7vhjr3m: the age ceiling. vazio → 0 (off, the old fail-open of any age); falhou/ilegível (não é inteiro) → 0 também: o
+# desligado é o comportamento de sempre, nunca um teto inventado.
+MAX_AGE="${GC_SESSION_CACHE_MAX_AGE:-0}"
+case "$MAX_AGE" in ''|*[!0-9]*) MAX_AGE=0 ;; esac
 BG_LOG="$CACHE_DIR/session-list.bg-refresh.log"
 
 _mtime() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0; }
@@ -94,7 +128,15 @@ except Exception:
 # ga-9m8pn3b.3: GC_NO_API=1 forces the direct read. With the API route (engine >= #8712/#8713, a city under a supervisor) the rows carry no
 # command/session_key/resume_* (upstream docs/guides/using-json-from-gc.md), and this cache would hand those thin rows to every consumer.
 # On today's gc the answer is the same with or without it (measured 05/12 on the live city: 34 rows, the same fields, 32 with session_key).
-_live() { GC_NO_API=1 gc session list --json 2>/dev/null; }
+# ga-7vhjr3m: bounded, so a refresher cannot outlive the lock it holds (a live read of 50-79 s is normal today; > LIVE_TIMEOUT_SEC is a hang).
+_live() {
+  local t=""
+  if [ "$LIVE_TIMEOUT_SEC" -gt 0 ]; then
+    t="$(command -v timeout || command -v gtimeout || { [ -x /opt/homebrew/bin/timeout ] && echo /opt/homebrew/bin/timeout; } || true)"
+  fi
+  if [ -n "$t" ]; then GC_NO_API=1 "$t" -k 5 "$LIVE_TIMEOUT_SEC" "$GC_BIN" session list --json 2>/dev/null
+  else GC_NO_API=1 "$GC_BIN" session list --json 2>/dev/null; fi
+}
 
 # Cheap structural sanity for the serving boundary — no python tax on the hot cache-hit
 # path. `gc session list --json` emits `{"sessions":[...]}`, so a valid cache starts with
@@ -114,6 +156,20 @@ _serve_cache() {
   return 1
 }
 
+# ga-7vhjr3m: may this cache stand in for the live list? MAX_AGE off → any cache that exists (the old fail-open);
+# MAX_AGE on → only one at most MAX_AGE seconds old. vazio (no file) → no; falhou/ilegível (mtime unreadable → age ≈ now) → no.
+_cache_usable() {
+  [ -f "$CACHE" ] || return 1
+  [ "$MAX_AGE" -eq 0 ] && return 0
+  [ "$(_cache_age)" -le "$MAX_AGE" ]
+}
+
+# MAX_AGE on and nothing usable: UNKNOWN. No stdout (an empty/old list must never be read as "no sessions"), non-zero exit.
+_unknown() {
+  echo "gc-session-list-cached: unknown — $1 (max-age ${MAX_AGE}s); no list served" >&2
+  exit "${2:-1}"
+}
+
 # Publish $1 to the cache atomically iff it validates. Returns 0 if published.
 _publish() {
   local out="$1" tmp
@@ -131,21 +187,33 @@ _refresh_and_emit() {
   if [ $rc -eq 0 ] && _publish "$out"; then
     printf '%s\n' "$out"; exit 0
   fi
-  [ -f "$CACHE" ] && _serve_cache            # fail-open: last-good beats empty
+  _cache_usable && _serve_cache              # fail-open: last-good beats empty (within MAX_AGE when the caller set one)
+  if [ "$MAX_AGE" -gt 0 ]; then _unknown "live read failed (rc=$rc) and the cache is absent or too old" "$([ "$rc" -ne 0 ] && echo "$rc" || echo 1)"; fi
   printf '%s\n' "$out"; exit $rc             # no cache → behave exactly like gc
 }
 
+# ga-7vhjr3m: the holder's pid lives in $LOCKDIR/pid. Steal only when the holder is GONE (no pid file / pid dead) and the lock is older
+# than LOCK_STALE_SEC, or when the lock is older than LOCK_HARD_SEC whatever the pid says. A live refresher keeps its lock.
+_lock_take() { mkdir "$LOCKDIR" 2>/dev/null || return 1; printf '%s' "$$" > "$LOCKDIR/pid" 2>/dev/null; return 0; }
+_lock_drop() { rm -f "$LOCKDIR/pid" 2>/dev/null; rmdir "$LOCKDIR" 2>/dev/null || true; }
 _try_lock() {
-  if mkdir "$LOCKDIR" 2>/dev/null; then return 0; fi
-  # lock held — steal it if the holder looks dead (older than LOCK_STALE_SEC)
-  local age; age=$(( $(_now) - $(_mtime "$LOCKDIR") ))
-  if [ "$age" -ge "$LOCK_STALE_SEC" ]; then
-    rmdir "$LOCKDIR" 2>/dev/null || true
-    mkdir "$LOCKDIR" 2>/dev/null && return 0
+  if _lock_take; then return 0; fi
+  local age holder; age=$(( $(_now) - $(_mtime "$LOCKDIR") ))
+  # vazio (no pid file: an old-format lock, or a holder that died between mkdir and the write) → holder gone;
+  # falhou/ilegível (not a pid) → holder gone too, the age rules below still apply
+  holder="$(cat "$LOCKDIR/pid" 2>/dev/null || true)"
+  case "$holder" in ''|*[!0-9]*) holder="" ;; esac
+  if [ "$age" -ge "$LOCK_HARD_SEC" ] || { [ "$age" -ge "$LOCK_STALE_SEC" ] && { [ -z "$holder" ] || ! kill -0 "$holder" 2>/dev/null; }; }; then
+    _lock_drop
+    _lock_take && return 0
   fi
   return 1
 }
-_unlock() { rmdir "$LOCKDIR" 2>/dev/null || true; }
+# release only a lock that is ours (a refresher whose lock was stolen at the hard ceiling must not drop its successor's)
+_unlock() {
+  local holder; holder="$(cat "$LOCKDIR/pid" 2>/dev/null || true)"
+  if [ -z "$holder" ] || [ "$holder" = "$$" ]; then _lock_drop; fi
+}
 
 # Another process holds the refresh lock. Wait briefly for its publish (serving
 # the moment a valid cache appears — exits via _serve_cache); if nothing shows up
@@ -167,7 +235,7 @@ _wait_for_peer_publish() {
   local i=0
   while [ "$i" -lt $(( LOCK_WAIT_SEC * 4 )) ]; do
     sleep 0.25; i=$(( i + 1 ))
-    [ -f "$CACHE" ] && _serve_cache
+    _cache_usable && _serve_cache
   done
   return 1
 }
@@ -250,6 +318,27 @@ if [ "${1:-}" = "--selftest" ]; then
   else
     bad "wait did not short-circuit on publish (rc=$rc, ${elapsed}s)"
   fi
+  # ga-7vhjr3m: a lock whose holder is alive is not stolen by age alone; a dead holder's is; the hard ceiling beats a live pid
+  _unlock; rm -f "$CACHE"
+  LOCK_STALE_SEC=2; LOCK_HARD_SEC=100
+  _try_lock || bad "lock not acquired for the pid cases"
+  touch -t "$(date -v-10S +%Y%m%d%H%M.%S 2>/dev/null || date -d '-10 sec' +%Y%m%d%H%M.%S)" "$LOCKDIR" 2>/dev/null
+  ( _try_lock ) && bad "lock of a LIVE holder stolen by age alone" || ok "lock of a live holder (older than LOCK_STALE_SEC) is kept"
+  sleep 60 & _dead=$!; kill "$_dead" 2>/dev/null; wait "$_dead" 2>/dev/null
+  printf '%s' "$_dead" > "$LOCKDIR/pid"
+  ( _try_lock ) && ok "lock of a dead holder (older than LOCK_STALE_SEC) is stolen" || bad "dead holder's lock not stolen"
+  _unlock
+  _try_lock; printf '%s' "$$" > "$LOCKDIR/pid"; LOCK_HARD_SEC=5
+  touch -t "$(date -v-10S +%Y%m%d%H%M.%S 2>/dev/null || date -d '-10 sec' +%Y%m%d%H%M.%S)" "$LOCKDIR" 2>/dev/null
+  ( _try_lock ) && ok "lock older than LOCK_HARD_SEC is stolen even with a live pid" || bad "hard ceiling did not free the lock"
+  _unlock; LOCK_STALE_SEC=30; LOCK_HARD_SEC=180
+  # ga-7vhjr3m: MAX_AGE — old cache is not a stand-in; recent is; off = any age
+  _publish '{"sessions":[{"id":"m"}]}'
+  touch -t 202001010000 "$CACHE"
+  MAX_AGE=60; _cache_usable && bad "cache from 2020 usable under MAX_AGE=60" || ok "MAX_AGE: an old cache is not usable"
+  MAX_AGE=0;  _cache_usable && ok "MAX_AGE off: any cache is usable (as before)" || bad "MAX_AGE off refused a cache"
+  MAX_AGE=60; touch "$CACHE"; _cache_usable && ok "MAX_AGE: a fresh cache is usable" || bad "fresh cache refused under MAX_AGE"
+  MAX_AGE=0
   rm -f "$CACHE"
   rm -rf "$TMP"
   echo "gc-session-list-cached selftest: PASS=$pass FAIL=$fail"
@@ -266,6 +355,7 @@ mkdir -p "$CACHE_DIR" 2>/dev/null || true
 # refresh keeps the last-good cache, whose growing age is what the painel already judges.
 if [ "${1:-}" = "--bg-refresh" ]; then
   trap '_unlock' EXIT
+  printf '%s' "$$" > "$LOCKDIR/pid" 2>/dev/null   # the lock is ours now (the caller that started us has exited)
   _t0=$(_now); _bout="$(_live)"; _brc=$?
   if [ "$_brc" -eq 0 ] && _publish "$_bout"; then
     echo "$(date '+%F %T') bg-refresh ok ($(( $(_now) - _t0 )) s)"
@@ -291,12 +381,21 @@ if _try_lock; then
   # re-check under lock: a refresher just ahead of us may have published
   _age="$(_cache_age)"
   if [ "$_age" -lt "$TTL" ]; then _serve_cache; fi
+  # ga-7vhjr3m (MAX_AGE = watcher mode): the refresh is ALWAYS detached; the caller gets the cache if it is within MAX_AGE, else UNKNOWN.
+  if [ "$MAX_AGE" -gt 0 ]; then
+    trap - EXIT
+    nohup bash "$0" --bg-refresh </dev/null >>"$BG_LOG" 2>&1 &
+    printf '%s' "$!" > "$LOCKDIR/pid" 2>/dev/null
+    _cache_usable && _serve_cache
+    _unknown "no cache within the ceiling; a detached refresh is running"
+  fi
   # ga-9m8pn3b.2 (opt-in): stale but within the caller's limit → serve now, refresh detached.
   # The detached child INHERITS the lock (we drop our EXIT trap) and releases it itself.
   if [ "$STALE_OK_SEC" -gt 0 ] && [ "$_age" -le "$STALE_OK_SEC" ] && _cache_looks_valid; then
     if _out="$(cat "$CACHE" 2>/dev/null)" && [ -n "$_out" ]; then
       trap - EXIT
       nohup bash "$0" --bg-refresh </dev/null >>"$BG_LOG" 2>&1 &
+      printf '%s' "$!" > "$LOCKDIR/pid" 2>/dev/null   # hand the lock to the child's pid before this process exits
       printf '%s\n' "$_out"; exit 0
     fi
   fi
@@ -304,7 +403,9 @@ if _try_lock; then
 else
   # another process is refreshing. Serve current cache if we have one (a hair stale is
   # fine + fail-open); else wait briefly for the publish, then serve or go live.
-  [ -f "$CACHE" ] && _serve_cache
+  _cache_usable && _serve_cache
   _wait_for_peer_publish
+  # ga-7vhjr3m: a caller that set MAX_AGE never makes an uncoordinated live call (that is the storm): no usable cache and no publish = unknown.
+  if [ "$MAX_AGE" -gt 0 ]; then _unknown "another process is refreshing and nothing usable was published within ${LOCK_WAIT_SEC}s"; fi
   _live                                       # last resort: refresher never produced
 fi

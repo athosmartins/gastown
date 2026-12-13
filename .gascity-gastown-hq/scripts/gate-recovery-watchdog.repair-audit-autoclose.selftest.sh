@@ -495,7 +495,7 @@ def stuck(lines, active=0):
         saved = (m.DISPATCH_LOG, m.sh)
         m.DISPATCH_LOG = path
         m.sh = lambda args, timeout=20, stdin=None: CP(json.dumps({"sessions": [{"template": "gate-reviewer", "state": "active"}] * active})
-                                                        if "session" in args else "[]")
+                                                        if ("session" in args or any("gc-session-list-cached.sh" in str(x) for x in args)) else "[]")   # ga-7vhjr3m: the roster is read through the cache shim
         try:
             return m.stuck_dispatching_detail(), m.stuck_dispatching()
         finally:

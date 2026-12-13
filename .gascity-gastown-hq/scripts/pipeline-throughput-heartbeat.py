@@ -641,19 +641,30 @@ def durable_landing_fail(now=None):
 
 
 # ── CHECK D: per-session rot (blind spot c) ───────────────────────────────────
+# ga-7vhjr3m: `gc session list --json` is 45-79 s on the mini today; read it through the shared single-flight cache, not directly (one of 5+ watchers
+# that asked it in parallel: Dolt "connection went away" ~1600/h). Fresh ≤ 60 s is served as is; up to 180 s old (a 60 s window plus the worst 79 s
+# refresh, with margin) is served while ONE detached refresh runs; older / never published = UNKNOWN (rc≠0, no stdout).
+SESSION_LIST_SHIM = os.path.join(CITY, "scripts", "gc-session-list-cached.sh")
+SESSION_LIST_ARGV = ["env", "GC_SESSION_CACHE_TTL=60", "GC_SESSION_CACHE_MAX_AGE=180", "bash", SESSION_LIST_SHIM]
+
+
 def session_list():
-    """Runtime session list (NOT Dolt). Tolerates both the bare-array and {sessions:[]}
-    JSON shapes."""
-    r = sh(["gc", "session", "list", "--json"])
-    if not r or r.returncode != 0:
-        return []
+    """Runtime session list (NOT Dolt), through the cache. Tolerates both the bare-array and {sessions:[]}
+    JSON shapes. Three answers: a non-empty list (who is up), [] (the list was read and nobody is up) and
+    None (UNKNOWN: the cache has nothing within its age ceiling, gc failed, or the body is not a session list).
+    None is never [] — run_tick reads "nobody is up" as "no repair dog alive, nothing rotting"."""
+    # vazio (rc 0 but no stdout) → None; falhou/ilegível (rc≠0, incl. the cache's "unknown"; or not JSON; or no sessions list) → None
+    r = sh(SESSION_LIST_ARGV)
+    if not r or r.returncode != 0 or not (r.stdout or "").strip():
+        return None
     try:
         data = json.loads(r.stdout)
     except Exception:
-        return []
+        return None
     if isinstance(data, dict):
-        return data.get("sessions", [])
-    return data if isinstance(data, list) else []
+        v = data.get("sessions")
+        return v if isinstance(v, list) else None
+    return data if isinstance(data, list) else None
 
 
 def live_repair_dogs(sessions, tracked_ids):
@@ -700,6 +711,8 @@ def rotting_sessions(now=None, self_name=None, sessions=None):
     self_name = self_name or os.environ.get("GC_SESSION_NAME") or os.environ.get("GC_ALIAS")
     out = []
     sessions = sessions if sessions is not None else session_list()
+    if sessions is None:
+        return []   # unknown list → nothing is judged frozen this tick (not "everything is fine": run_tick says so in its log)
     for s in sessions:
         if s.get("closed") or s.get("attached"):
             continue
@@ -905,21 +918,31 @@ def run_tick(now, state, last_global_spawn, tracked=None):
     if tracked is None:
         tracked = set()
     sessions = session_list()
-    findings = detect(now, sessions)
+    # ga-7vhjr3m: sessions is None = the list is UNKNOWN this tick (not "nobody is up"). Then: no session-rot verdict, the tracked repair dogs are
+    # kept as they are (not pruned to zero), and NO repair dog is spawned — "at most 1 alive" cannot be confirmed without the list.
+    sessions_known = sessions is not None
+    findings = detect(now, sessions if sessions_known else [])
     fired = {k for k, _ in findings}
+    if not sessions_known:
+        print("[heartbeat] session list unknown this tick (cache stale/unreadable) — no session-rot verdict, no repair-dog spawn", flush=True)
 
     # Prune the tracked set to repair dogs still alive, and learn the full live set
     # (tracked ids + title-signature, restart-resilient). One live sibling suppresses ALL
     # new spawns this tick — the hard guarantee of "at most 1 recovery-dog alive" (AC2)
     # and the durable break in the load-amplifying feedback loop (AC3).
-    live = live_repair_dogs(sessions, tracked)
-    tracked.clear()
-    tracked.update(live)
+    if sessions_known:
+        live = live_repair_dogs(sessions, tracked)
+        tracked.clear()
+        tracked.update(live)
+    else:
+        live = list(tracked)
 
     # recovery: a kind that previously alerted OR was mid-confirmation but is now clear
     # resets both counters. A kind that recovers before confirming never spawned — exactly
     # the historical flapping case (detected at tick T, recovered at T+1).
     for kind, st in state.items():
+        if kind == "session-rot" and not sessions_known:
+            continue   # not evaluated this tick: neither "recovered" nor "still rotting"
         if kind not in fired and (st["cycles"] > 0 or st["pending"] > 0):
             if st["cycles"] > 0:
                 print("[heartbeat] %s recovered — resetting" % kind, flush=True)
@@ -940,6 +963,10 @@ def run_tick(now, state, last_global_spawn, tracked=None):
         if st["pending"] < CONFIRM_TICKS:
             print("[heartbeat] %s detected (%d/%d) — awaiting confirmation: %s"
                   % (kind, st["pending"], CONFIRM_TICKS, reason), flush=True)
+            continue
+        # ga-7vhjr3m: without the session list the live-sibling guard below cannot be checked — wait for a tick that knows.
+        if not sessions_known:
+            print("[heartbeat] %s confirmed but the session list is unknown — spawn deferred to a tick that can check for a live repair dog" % kind, flush=True)
             continue
         # Live-sibling guard (AC2/AC3): never run two repair dogs at once.
         if live:

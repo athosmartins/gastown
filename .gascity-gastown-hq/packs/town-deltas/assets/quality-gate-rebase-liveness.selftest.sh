@@ -826,10 +826,15 @@ gc() {
   fi
   return 1
 }
+# ga-7vhjr3m: author_is_alive reads through the cache shim (a separate bash process): scope a stub shim answering "no sessions" to this one call too
+_GSL_SHIM_SAVED="${GATE_SESSION_LIST_SHIM-__unset__}"
+GATE_SESSION_LIST_SHIM="$(mktemp "${TMPDIR:-/tmp}/gsl-shim.XXXXXX")"
+printf '%s\n' '#!/bin/bash' "printf '{\"sessions\":[]}'" > "$GATE_SESSION_LIST_SHIM"
 eq "AC1: author_is_alive() itself is unchanged — still 0 for the virtual slot label when no live session matches it (proves the FIX is the early intercept, not a liveness-predicate change)" \
   "$(author_is_alive "wa-worker-1")" \
   "0"
 unset -f gc
+rm -f "$GATE_SESSION_LIST_SHIM"; if [ "$_GSL_SHIM_SAVED" = "__unset__" ]; then unset GATE_SESSION_LIST_SHIM; else GATE_SESSION_LIST_SHIM="$_GSL_SHIM_SAVED"; fi
 
 echo "── 13c. drift-guard: the pool intercept is wired in AND positioned before every circuit-break/bounce decision ──"
 grep -qF 'REBASE_AUTHOR_IS_POOL=$(rebase_author_is_pool "$REBASE_AUTHOR")' "$DISPATCHER" \

@@ -90,6 +90,12 @@ gc() {
   return 0
 }
 GC_CITY="/fake/hq"
+# ga-7vhjr3m: author_is_alive reads the list through the cache shim (a separate bash process, so the gc() function above is out of its reach).
+# The shim here is a stub that answers with the CURRENT mock — the contract the real one keeps: JSON on stdout, rc 0.
+export _MOCK_SESS_JSON_CURRENT
+GATE_SESSION_LIST_SHIM="$(mktemp "${TMPDIR:-/tmp}/gsl-shim.XXXXXX")"
+printf '%s\n' '#!/bin/bash' 'printf "%s\n" "$_MOCK_SESS_JSON_CURRENT"' > "$GATE_SESSION_LIST_SHIM"
+trap 'rm -f "$GATE_SESSION_LIST_SHIM"' EXIT
 
 # Mock 1 — AT SUBMIT TIME: batista-wa's session is batista-wa-gawispc8tmbq,
 # STILL LIVE (matches the bug's own marker evidence for what was live when

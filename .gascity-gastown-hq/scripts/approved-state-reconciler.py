@@ -149,6 +149,22 @@ QPOS_ABSENT = "absent"
 QPOS_UNREADABLE = "unreadable"
 NOTIFY_BIN = os.environ.get("NOTIFY_BIN", "/Users/athos/.local/bin/notify")
 GC_BIN = os.environ.get("GC_BIN", "gc")
+# ga-7vhjr3m: `gc session list --json` takes 45-79 s on the mini today and this sweep asked it directly, twice per sweep, on top of 4 other
+# watchers doing the same (Dolt "connection went away" at ~1600/h). It reads the list through the shared single-flight cache instead.
+# Fresh ≤ 60 s is served as is; older (≤ the ceiling) is served at once while ONE detached refresh runs; older than the ceiling, or no list
+# at all, is UNKNOWN — rc≠0 and no stdout — which both callers below already treat as "cannot tell" (capacity: conservative alarm; liveness:
+# None → nothing is touched). 120 s: the 60 s window plus a worst-case 79 s refresh is ~139 s, so now and then the answer is "unknown" —
+# deliberately: this reader authorizes an ASSIGN, and unknown is the safe direction (no assign) where an old list is not.
+SESSION_LIST_SHIM = os.path.join(CITY, "scripts", "gc-session-list-cached.sh")
+SESSION_LIST_TTL_SEC = 60
+SESSION_LIST_MAX_AGE_SEC = 120
+
+
+def _session_list_argv():
+    """argv of `gc session list --json` read through the cache (see SESSION_LIST_SHIM above). The knobs travel as `env` words so the call
+    needs no extra argument of _sh()."""
+    return ["env", "GC_SESSION_CACHE_TTL=%d" % SESSION_LIST_TTL_SEC, "GC_SESSION_CACHE_MAX_AGE=%d" % SESSION_LIST_MAX_AGE_SEC,
+            "bash", SESSION_LIST_SHIM]
 BD_BIN = os.environ.get("BD_BIN", "bd")
 BD_LIST_CACHED = os.path.join(CITY, "scripts/bd-list-cached.sh")  # ga-xwza2: read-cache shim (ga-48xcv) — drop-in ["bash", BD_LIST_CACHED] prefix replaces BD_BIN at read-only (list/show/query) call sites; only-list/show/query safety boundary lives in the shim itself, so a write accidentally routed through it still passes straight to the real bd, unaffected
 FLOW_AUTHORITY_FILE = os.environ.get(
@@ -2048,7 +2064,9 @@ def _pool_has_capacity(rig_root, now):
         return True, "capacity unknown — %s pool cap unreadable: %s (conservative alarm)" % (
             template, cap_note)
 
-    proc = _sh([GC_BIN, "session", "list", "--json"], timeout=15)
+    # vazio (rc 0, no stdout) → "capacity unknown", the conservative alarm; falhou/ilegível (rc≠0: the cache says "unknown" — too old, or no
+    # refresh published) → the same note. Never a count of 0 active sessions.
+    proc = _sh(_session_list_argv(), timeout=15)
     if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
         return True, "capacity unknown — gc session list failed (conservative alarm)"
     try:
@@ -2484,8 +2502,8 @@ def _live_session_identifiers():
     if _gc_live_sessions is not None:
         return _gc_live_sessions()
     # vazio ({"sessions": []}) → empty frozenset, the author is not live so nothing is assigned;
-    # falhou/ilegível → None, nothing is touched
-    proc = _sh([GC_BIN, "session", "list", "--json"], timeout=15)
+    # falhou/ilegível (rc≠0 — incl. the cache's "unknown": too old / never published — or an unparseable body) → None, nothing is touched
+    proc = _sh(_session_list_argv(), timeout=15)
     if proc is None or proc.returncode != 0:
         return None
     return _parse_live_session_identifiers(proc.stdout)
@@ -6461,7 +6479,7 @@ def _selftest():
         payload = json.dumps({"sessions": [{"template": template, "state": "active"}] * n})
 
         def _fake(args, timeout=20):
-            if list(args[:3]) == [GC_BIN, "session", "list"]:
+            if SESSION_LIST_SHIM in list(args):
                 return subprocess.CompletedProcess(args=args, returncode=0, stdout=payload,
                                                    stderr="")
             if real_bash and list(args[:2]) == ["bash", "-c"] and list(args[3:4]) == ["engine-cap"]:
@@ -9743,7 +9761,7 @@ def _selftest():
         makes of it depends on the cap it can READ: with the selftest's unreadable Pilot
         plist (the suite default, ga-zowwdz) it says "capacity unknown" and the alarm
         stays conservative (g); with a throwaway plist of WA=2 it says "saturated" (g2)."""
-        if list(args[:3]) == [GC_BIN, "session", "list"]:
+        if SESSION_LIST_SHIM in list(args):
             return subprocess.CompletedProcess(
                 args=args, returncode=0, stderr="",
                 stdout=json.dumps({"sessions": [

@@ -65,6 +65,16 @@ bd() { # bd -C <city> <sub> <id> ...
   return 0
 }
 gc() { printf '%s\n' "$*" >> "$W/gc.log"; case "$*" in *"session list"*) case "$SESS_MODE" in fail) return 1 ;; garbage) echo "boom" ;; empty) ;; notok) echo '{"ok":false,"error":"x"}' ;; *) cat "$W/sessions.json" ;; esac ;; esac; return 0; }
+# ga-7vhjr3m: the dead-author read goes through the cache shim (a separate bash process, out of reach of the gc() function above): a stub that
+# keeps the shim's contract (JSON on stdout / rc≠0 and nothing on stdout for "unknown") and logs the read as "session list" like the function did.
+export SESS_MODE W
+GATE_SESSION_LIST_SHIM="$W/shim-stub.sh"
+cat > "$GATE_SESSION_LIST_SHIM" <<'STUB'
+#!/bin/bash
+printf 'session list (shim %s)\n' "$*" >> "$W/gc.log"
+case "$SESS_MODE" in fail) exit 1 ;; garbage) echo "boom" ;; empty) ;; notok) echo '{"ok":false,"error":"x"}' ;; *) cat "$W/sessions.json" ;; esac
+exit 0
+STUB
 set_gate_status() { printf 'type:quality-gate-marker\ngate-status:%s\n' "$2" > "$W/m.labels"; return 0; }
 warn() { echo "$*" >> "$W/warns"; return 0; }
 log() { return 0; }

@@ -632,6 +632,13 @@ LIVE_REVIEWER_STATES = frozenset({"active", "awake"})
 # dispatcher, GATE_SESSION_LIST_TIMEOUT_SECS, which measured 7-10 s) and 40 s (pool-stuck-prompt-alarm), and crew-no-session-alarm
 # MEASURED 5-37 s at load 50-80 — so sh()'s default of 20 s could cut a call that was still going to answer.
 SESSION_LIST_TIMEOUT_SEC = 45
+# ga-7vhjr3m: `gc session list --json` is 45-79 s on the mini today — longer than the 45 s above, and 5+ watchers asked it in parallel (Dolt "connection
+# went away" ~1600/h). Both reads below go through the shared single-flight cache instead: fresh ≤ 60 s is served as is; up to 120 s old is served while ONE
+# detached refresh runs; older / never published = UNKNOWN (rc≠0, no stdout) → (None, why) from _session_roster(), which every caller already treats as
+# "I could not look" (never as "nobody is up"). 120 s: a 60 s window plus the worst 79 s refresh is ~139 s, so now and then the answer is unknown — the safe
+# side for the verdicts that act on "no reviewer is alive".
+SESSION_LIST_SHIM = os.path.join(CITY, "scripts", "gc-session-list-cached.sh")
+SESSION_LIST_ARGV = ["env", "GC_SESSION_CACHE_TTL=60", "GC_SESSION_CACHE_MAX_AGE=120", "bash", SESSION_LIST_SHIM]
 
 
 def _session_roster():
@@ -644,7 +651,7 @@ def _session_roster():
     list with an entry that is not an object (it may be the very session being looked for). Same contract as the dispatcher's
     _gate_variable_session_count and the Hetzner scripts' read_sessions."""
     # vazio → ([], None), a roster that was read and has nobody in it; falhou/ilegível → (None, why), the caller does nothing on it
-    rs = sh(["gc", "session", "list", "--json"], timeout=SESSION_LIST_TIMEOUT_SEC)
+    rs = sh(SESSION_LIST_ARGV, timeout=SESSION_LIST_TIMEOUT_SEC)
     if rs is None:
         return (None, "gc did not answer within %ds (timeout, or it could not be run)" % SESSION_LIST_TIMEOUT_SEC)
     if rs.returncode != 0:
@@ -1523,15 +1530,14 @@ def supervisor_init_failure():
 
 
 def mayor_session():
-    rs = sh(["gc", "session", "list", "--json"])
-    if not rs or rs.returncode != 0:
+    # ga-7vhjr3m: the same cached, three-state read as the roster (one parse, one contract). vazio (a roster with no Mayor in it) → None, the
+    # fallback cannot wake anybody; falhou/ilegível (roster None: unknown / unreadable) → None as well — this function never claimed more.
+    roster, _why = _session_roster()
+    if roster is None:
         return None
-    try:
-        for s in json.loads(rs.stdout).get("sessions", []):
-            if s.get("template") == "gastown.mayor":
-                return s.get("id")
-    except Exception:
-        return None
+    for s in roster:
+        if s.get("template") == "gastown.mayor":
+            return s.get("id")
     return None
 
 

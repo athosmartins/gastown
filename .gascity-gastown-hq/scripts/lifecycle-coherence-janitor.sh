@@ -334,9 +334,15 @@ $(printf '%s' "$resolved" | jq -r '
 # candidate beads R4 walks across all stores.
 LCJ_RECLAIM_LIB="${LCJ_RECLAIM_LIB:-/Users/athos/gt/.gascity-gastown-hq/scripts}"
 _SESSIONS_JSON=""
+# ga-7vhjr3m: the roster comes through the shared single-flight cache (scripts/gc-session-list-cached.sh), not straight from `gc session list --json`
+# (45-79 s on the mini today; 5+ watchers asked it in parallel — Dolt "connection went away" ~1600/h). Fresh ≤ 60 s is served as is; up to 120 s old is
+# served while ONE detached refresh runs; older / never published = the shim exits non-zero with no stdout (UNKNOWN).
+LCJ_SESSION_LIST_SHIM="${LCJ_SESSION_LIST_SHIM:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)/gc-session-list-cached.sh}"
 _sessions_json() {
   [ -n "$_SESSIONS_JSON" ] && { printf '%s' "$_SESSIONS_JSON"; return 0; }
-  _SESSIONS_JSON=$("$GC" session list --json 2>/dev/null)
+  # vazio/falhou/ilegível (the cache says unknown, gc failed, nothing printed) → "{}": a roster with NO sessions in it, which claimant_provably_dead()
+  # answers "not provably dead" (an empty/None roster proves nothing) — R4 leaves the bead alone. Never a roster that looks complete.
+  _SESSIONS_JSON=$(GC_SESSION_GC_BIN="$GC" GC_SESSION_CACHE_TTL=60 GC_SESSION_CACHE_MAX_AGE=120 bash "$LCJ_SESSION_LIST_SHIM" 2>/dev/null)
   [ -n "$_SESSIONS_JSON" ] || _SESSIONS_JSON="{}"
   printf '%s' "$_SESSIONS_JSON"
 }
@@ -347,6 +353,9 @@ _sessions_json() {
 _provably_dead() {
   local assignee="$1"
   [ -n "$assignee" ] || return 1
+  # `_sessions_json | python3` runs the left side in a subshell, so its memo would be lost and every candidate bead would read the roster again:
+  # fill the memo here, in the main shell, first (a no-op once filled).
+  [ -n "$_SESSIONS_JSON" ] || _sessions_json >/dev/null
   _sessions_json | python3 -c '
 import sys, json
 sys.path.insert(0, "'"$LCJ_RECLAIM_LIB"'")
@@ -1680,6 +1689,8 @@ GITSHIM
   # bead" assertions fail on an untouched HEAD (observed 2026-10-09, load ~76, 211 s selftest).
   LIFECYCLE_LOCK_TTL=3600
   BD="$TMP/bd"; GC="$TMP/gc"; LCJ_STORES="$TMP"; LOG="$TMP/log"; LCJ_DRY_RUN=0; LCJ_ENABLED=1
+  # ga-7vhjr3m: the roster read goes through the cache shim; the selftest asks its fake gc live (kill switch) into a throwaway cache dir
+  export GC_SESSION_CACHE_OFF=1 GC_SESSION_CACHE_DIR="$TMP/sesscache"
   LCJ_NOTIFY="$TMP/notify"; LCJ_GIT="$TMP/git"
   LCJ_GATE_CITY="$TMP"  # ga-ibz0: route _gate_active_beads() through the same shim
   LIFECYCLE_LOCK_DIR="$TMP/.lifecycle-lock"
