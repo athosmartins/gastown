@@ -98,7 +98,7 @@ peek_unit() {
     echo 'VERDICT_BEAD_IDS=(); SESSION_IDS=(); BRANCH=b; BRANCH_SHA=abc; REQUIRED_REVIEWERS=2; SESSION_JSON="{}"; _vb_assign_verified=1'
     cat "$FNS" "$BLK_ACK" "$pb"
     echo 'deliver_slot() {'
-    echo '  i="$1"; SESSION_ID="S$1"; REVIEW_TASK="task$1"; VERDICT_BEAD_ID="vb$1"; _task_emb=1; _ptr_ok=1'
+    echo '  i="$1"; SESSION_ID="S$1"; REVIEW_TASK="task$1"; VERDICT_BEAD_ID="vb$1"; _task_emb=1; _ptr_ok="${PTR_OK:-1}"'
     echo '  VERDICT_BEAD_IDS+=("vb$1"); SESSION_IDS+=("S$1")'
     cat "$region"
     echo '}'
@@ -130,15 +130,20 @@ for SH in "$B3" "$B5"; do
   eq "P2 arquivo .gc/gate-ack-skip.off: peek antes do nudge" "$(calls)" "peek S1,nudge S1"
   rm -f "$ROOT/city/.gc/gate-ack-skip.off"
 
-  OUT="$(peek_unit "$SH" "$BLK_PB" "$REGION" 'deliver_slot 1; show after-deliver; gate_peek_baseline_fill; show after-fill' FAKE_REFUSE_NUDGE=S1 FAKE_REFUSE_SUBMIT=S1)"
+  OUT="$(peek_unit "$SH" "$BLK_PB" "$REGION" 'deliver_slot 1; show after-deliver; gate_peek_baseline_fill; show after-fill' PTR_OK=0 FAKE_REFUSE_NUDGE=S1 FAKE_REFUSE_SUBMIT=S1)"
   eq "P3 nudge e submit recusados: o peek vem DEPOIS da tentativa, uma vez" "$(calls)" "nudge S1,submit S1,peek S1"
   case "$OUT" in *"after-deliver sent=0 base: [0]="*"after-fill sent=0 base: [0]=$QUIET_CKS"*) ok "P3 ($TAG): entrega recusada → baseline vazio na entrega, preenchido (não vazio) pelo fill" ;; *) bad "P3 ($TAG): saída inesperada: $OUT" ;; esac
 
-  OUT="$(peek_unit "$SH" "$BLK_PB" "$REGION" 'deliver_slot 1; deliver_slot 2; gate_peek_baseline_fill; show after-fill' FAKE_REFUSE_NUDGE=S2 FAKE_REFUSE_SUBMIT=S2)"
+  # P3b (ga-j63lcqf): nudge recusado mas o canal durável PROVADO (PTR_OK=1, o padrão do harness) → o laço de ACK não roda, então o fill não tira peek: o baseline fica vazio e ninguém o lê
+  OUT="$(peek_unit "$SH" "$BLK_PB" "$REGION" 'deliver_slot 1; show after-deliver; gate_peek_baseline_fill; show after-fill' FAKE_REFUSE_NUDGE=S1 FAKE_REFUSE_SUBMIT=S1)"
+  eq "P3b nudge recusado + canal durável provado: nenhum peek (o laço que o lê não roda)" "$(calls)" "nudge S1,submit S1"
+  case "$OUT" in *"after-deliver sent=0 base: [0]="*"after-fill sent=0 base: [0]="*) ok "P3b ($TAG): recusado (sent=0) mas provado → baseline segue vazio depois do fill" ;; *) bad "P3b ($TAG): saída inesperada: $OUT" ;; esac
+
+  OUT="$(peek_unit "$SH" "$BLK_PB" "$REGION" 'deliver_slot 1; deliver_slot 2; gate_peek_baseline_fill; show after-fill' PTR_OK=0 FAKE_REFUSE_NUDGE=S2 FAKE_REFUSE_SUBMIT=S2)"
   eq "P4 rodada mista: o fill cobre os dois slots, cada um com o peek da sua sessão" "$(calls)" "nudge S1,nudge S2,submit S2,peek S1,peek S2"
   case "$OUT" in *"base: [0]=$QUIET_CKS [1]=$QUIET_CKS"*) ok "P4 ($TAG): nenhum slot fica com baseline vazio quando o laço pode rodar (um baseline vazio daria ACK imediato)" ;; *) bad "P4 ($TAG): baseline vazio sobrando: $OUT" ;; esac
 
-  OUT="$(peek_unit "$SH" "$BLK_PB" "$REGION" 'deliver_slot 1; REVIEWER_PEEK_BASELINE[0]=preset; gate_peek_baseline_fill; show after-fill' FAKE_REFUSE_NUDGE=S1 FAKE_REFUSE_SUBMIT=S1)"
+  OUT="$(peek_unit "$SH" "$BLK_PB" "$REGION" 'deliver_slot 1; REVIEWER_PEEK_BASELINE[0]=preset; gate_peek_baseline_fill; show after-fill' PTR_OK=0 FAKE_REFUSE_NUDGE=S1 FAKE_REFUSE_SUBMIT=S1)"
   case "$OUT" in *"base: [0]=preset"*) ok "P5 ($TAG): baseline que já existe não é sobrescrito" ;; *) bad "P5 ($TAG): baseline existente foi trocado: $OUT" ;; esac
   eq "P5 ($TAG): ...e não custa peek" "$(grep -c '^peek ' "$GCLOG" || true)" "0"
 
@@ -312,13 +317,16 @@ sc_peek() { # <pb> <region> → rc 0 só se P1, P2, P3, P4, P5 todos valem no 3.
   [ "$(peeks)" = "0" ] || return 1
   out="$(peek_unit "$B3" "$pb" "$rg" 'deliver_slot 1; gate_peek_baseline_fill' GATE_ACK_SKIP=0)" || return 9
   [ "$(calls)" = "peek S1,nudge S1" ] || return 2
-  out="$(peek_unit "$B3" "$pb" "$rg" 'deliver_slot 1; gate_peek_baseline_fill; show x' FAKE_REFUSE_NUDGE=S1 FAKE_REFUSE_SUBMIT=S1)" || return 9
+  out="$(peek_unit "$B3" "$pb" "$rg" 'deliver_slot 1; gate_peek_baseline_fill; show x' PTR_OK=0 FAKE_REFUSE_NUDGE=S1 FAKE_REFUSE_SUBMIT=S1)" || return 9
   [ "$(calls)" = "nudge S1,submit S1,peek S1" ] || return 3
   case "$out" in *"[0]=$QUIET_CKS"*) ;; *) return 3 ;; esac
-  out="$(peek_unit "$B3" "$pb" "$rg" 'deliver_slot 1; deliver_slot 2; gate_peek_baseline_fill' FAKE_REFUSE_NUDGE=S2 FAKE_REFUSE_SUBMIT=S2)" || return 9
+  out="$(peek_unit "$B3" "$pb" "$rg" 'deliver_slot 1; deliver_slot 2; gate_peek_baseline_fill' PTR_OK=0 FAKE_REFUSE_NUDGE=S2 FAKE_REFUSE_SUBMIT=S2)" || return 9
   [ "$(calls)" = "nudge S1,nudge S2,submit S2,peek S1,peek S2" ] || return 4
-  out="$(peek_unit "$B3" "$pb" "$rg" 'deliver_slot 1; REVIEWER_PEEK_BASELINE[0]=preset; gate_peek_baseline_fill; show x' FAKE_REFUSE_NUDGE=S1 FAKE_REFUSE_SUBMIT=S1)" || return 9
+  out="$(peek_unit "$B3" "$pb" "$rg" 'deliver_slot 1; REVIEWER_PEEK_BASELINE[0]=preset; gate_peek_baseline_fill; show x' PTR_OK=0 FAKE_REFUSE_NUDGE=S1 FAKE_REFUSE_SUBMIT=S1)" || return 9
   case "$out" in *"[0]=preset"*) ;; *) return 5 ;; esac
+  # ga-j63lcqf: refused + durable channel proven (PTR_OK=1, the harness default) → no peek
+  out="$(peek_unit "$B3" "$pb" "$rg" 'deliver_slot 1; gate_peek_baseline_fill' FAKE_REFUSE_NUDGE=S1 FAKE_REFUSE_SUBMIT=S1)" || return 9
+  [ "$(calls)" = "nudge S1,submit S1" ] || return 6
   return 0
 }
 sc_peek "$BLK_PB" "$REGION" && ok "controle: os cenários P passam no texto real (a base dos mutantes)" || bad "controle: os cenários P falham no texto real (rc $?)"

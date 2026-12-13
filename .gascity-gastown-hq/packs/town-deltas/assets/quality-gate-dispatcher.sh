@@ -547,11 +547,21 @@ gate_deliver_review_task() {
 # the largest single segment of it, while admissions stayed at ~7-8/h. Waiting decides nothing: a reviewer that never consumes its task is caught by
 # Phase C (primary session confirmed closed → re-queue, ga-peb71d), by the run's verdict timeout (anchored on task-sent-at, not on this loop) and by
 # gate-recovery-watchdog — none of them reads the ACK flag.
-# A slot is "done" only when its flag is EXACTLY "1". 0, unset (a slot nobody filled in) or junk = the first send was refused or nobody can say, the
-# loop CAN re-queue it, so it runs exactly as before. A slot already ACKed needs nothing, whatever its nudge flag says.
+# A slot is "done" when its nudge flag is EXACTLY "1" (or, ga-j63lcqf below, its durable channel is proven). 0, unset (a slot nobody filled in) or junk = the
+# first send was refused or nobody can say, the loop CAN re-queue it, so it runs exactly as before unless the durable channel is proven. A slot already ACKed
+# needs nothing, whatever its flags say.
 # Kill switch: the file $GC_CITY/.gc/gate-ack-skip.off (read on every admission: no redeploy, no plist reload) or GATE_ACK_SKIP=0 in the dispatcher's
 # environment (the launchd plist: it needs a reload) → the loop always runs. Unset, 1 or a
 # typo = the skip stays ON: only a literal 0 (or the file) brings the old loop back, so a mistyped value cannot silently disable the optimisation.
+# ga-j63lcqf: the OTHER case, the one the 13/12 16:48-16:57 log measured: the slot's first nudge was REFUSED because its session was still `creating`
+# (REVIEWER_NUDGE_SENT=0). The loop then re-sent into the same `creating` session, "Re-fila NÃO entregue" 4 times, ~4 min of the ~8.5 min round under the
+# gate lock → 5-6 admissions/h against a need of 8-9/h. A refused nudge costs the reviewer nothing when the slot's DURABLE channel is proven
+# (REVIEWER_POINTER_OK[k]=1: the verdict bead is verified-assigned to that session AND the task was read back embedded on it, ga-67hae): the
+# reviewer's startup protocol polls exactly that bead (primary channel, every 15 s, from the moment IT starts — not from the spawn), the nudge is only the
+# fast-path, and the loop's only effect on such a slot was one more copy of the same nudge plus a warning (it never aborted or re-spawned anything).
+# So such a slot is "done" too. A slot whose channel is NOT proven (flag 0, unset, empty, junk, any value but a literal "1") keeps the loop: there the
+# re-sent nudge may be the only way the reviewer ever sees the task. A reviewer that never starts is caught by Phase C / the verdict timeout /
+# gate-recovery-watchdog exactly as before — none of them reads the ACK flag, and the loop never retired a slot either.
 # SELFTEST-EXTRACT gate-ack-loop-needed-fn: BEGIN
 gate_ack_loop_needed() {
   local _k
@@ -565,8 +575,12 @@ gate_ack_loop_needed() {
   [ "${#VERDICT_BEAD_IDS[@]}" -gt 0 ] || return 0
   for _k in "${!VERDICT_BEAD_IDS[@]}"; do
     [ "${REVIEWER_ACKED[$_k]:-0}" = "1" ] && continue
-    # vazio (unset) / falhou (anything but "1") → the slot can still be re-queued: the loop runs.
-    [ "${REVIEWER_NUDGE_SENT[$_k]:-0}" = "1" ] || return 0
+    # vazio (unset) / falhou (anything but a literal "1") → not "accepted": look at the durable channel next, never at "done".
+    [ "${REVIEWER_NUDGE_SENT[$_k]:-0}" = "1" ] && continue
+    # ga-j63lcqf. vazio (unset / empty) / falhou (0, junk, an undeclared array: anything but a literal "1") → the durable channel is NOT proven, the slot
+    # can still be re-queued and that may be its only road: the loop runs — the old behaviour is the inert state.
+    [ "${REVIEWER_POINTER_OK[$_k]:-0}" = "1" ] && continue
+    return 0
   done
   return 1
 }
@@ -581,7 +595,7 @@ gate_ack_loop_needed() {
 #     its soft ACK needs the snapshot as it was BEFORE the task went in → taken before the delivery, exactly as before. Decided by asking gate_ack_loop_needed
 #     itself about a slot whose nudge WAS accepted (the one question that differs only by the kill switch), so the two can never disagree about it.
 #   • otherwise the snapshot waits: gate_peek_baseline_fill runs once after the spawn loop and takes it only if gate_ack_loop_needed says the loop will run
-#     (a slot whose first send was refused, or a slot nobody filled in), for the slots that have no baseline yet. For such a slot nothing was consumed, so
+#     (a slot whose first send was refused and whose durable channel is not proven — ga-j63lcqf — or a slot nobody filled in), for the slots that have no baseline yet. For such a slot nothing was consumed, so
 #     the baseline is still "before the task"; for a slot the queue accepted in a mixed run it is the weaker "after the delivery" — its nudge is never re-sent
 #     (rc 10, ga-g3m45n), so the only effect is a later soft ACK, never a false one: an EMPTY baseline would ACK at once on any output, which is why a fill that sees
 #     the loop needed leaves no slot without a baseline (a peek that fails still yields cksum-of-nothing, a non-empty fingerprint, as the inline version did).
@@ -22103,7 +22117,14 @@ This bead ID will be delivered to the reviewer session via nudge with exact comm
   case "$_dl_rc" in
     0) log "  Review task QUEUED to session $SESSION_ID (reviewer $i, ${GATE_LAST_NUDGE_CHARS} chars) — ACK pending (Step 7b)" ;;
     2) log "  Review task SUBMITTED to session $SESSION_ID (reviewer $i, ${GATE_LAST_NUDGE_CHARS} chars) — ACK pending (Step 7b)" ;;
-    *) warn "  Initial queue/submit to session $SESSION_ID failed — Step 7b will retry (reviewer $i)" ;;
+    *)
+      # ga-j63lcqf: a slot whose durable channel is proven (vazio/unset/0/junk → NOT proven → the old text) no longer holds the round in Step 7b on its own:
+      # its reviewer pulls the task from the assigned verdict bead. Step 7b still re-sends the nudge when its loop runs anyway (kill switch, an unproven sibling slot).
+      if [ "${REVIEWER_POINTER_OK[$((i-1))]:-0}" = "1" ]; then
+        warn "  Initial queue/submit to session $SESSION_ID failed — reviewer $i pulls its task from verdict bead $VERDICT_BEAD_ID (durable channel proven); Step 7b does not wait on this slot alone (ga-j63lcqf)"
+      else
+        warn "  Initial queue/submit to session $SESSION_ID failed — Step 7b will retry (reviewer $i)"
+      fi ;;
   esac
   # ga-ufskhy 07/10: the verdict budget clock starts when the FIRST reviewer has its task, not when the
   # run bead was created (median 153 s, p90 350 s earlier). Phase C reads this label; missing → created.
@@ -22195,13 +22216,26 @@ ACK_WAIT_SECS="${ACK_WAIT_SECS:-20}"
 # ── ga-86aie91: do not hold the lock for a wait that cannot change anything ───────────────────────────────────────
 # When the queue already ACCEPTED every slot's task nudge, a retry is dismissed (rc 10, ga-g3m45n) and this loop can only poll, sleep and log: a
 # median 152 s per admission with the gate lock held (measured, see gate_ack_loop_needed), during which the next marker waits. Then the loop is not
-# run and the round goes straight on. Any slot the loop COULD still re-queue (first send refused, slot not filled in) keeps the loop exactly as it
-# was, wait included. The skipped loop was also the one safe point after admission where deferred finished runs get collected once the last queued
+# run and the round goes straight on. ga-j63lcqf: the same when the nudge was refused but the slot's durable channel is proven (the reviewer pulls the
+# task from its assigned verdict bead). Any slot the loop COULD still re-queue with nothing else to carry the task (first send refused AND the durable
+# channel not proven, slot not filled in) keeps the loop exactly as it was, wait included. The skipped loop was also the one safe point after admission where deferred finished runs get collected once the last queued
 # marker is admitted (ga-yjrg7n6), so that call is made once below, under its own label.
 ACK_LOOP_SKIPPED=0
 if ! gate_ack_loop_needed; then
   ACK_LOOP_SKIPPED=1
-  log "Step 7b (ga-86aie91): the task nudge was accepted for all ${#VERDICT_BEAD_IDS[@]} reviewer slot(s) — a retry would be dismissed (ga-g3m45n), so the ACK loop has nothing to act on and is NOT run (it held the lock ~150 s per admission). A reviewer that never consumes its task is caught by Phase C / the verdict timeout / gate-recovery-watchdog, as before."
+  # ga-j63lcqf: how many not-yet-ACKed slots are skipped on their DURABLE channel alone (nudge not accepted, task embedded on the assigned verdict bead).
+  # Only reached when gate_ack_loop_needed said "skip", so every not-yet-ACKed slot counted here has REVIEWER_POINTER_OK exactly "1" — the count only names
+  # a slot the decision already cleared. vazio (none: every nudge accepted) → 0 = the ga-86aie91 wording; it feeds a log line and nothing else.
+  _ack_dur=0
+  for k in "${!VERDICT_BEAD_IDS[@]}"; do
+    [ "${REVIEWER_ACKED[$k]:-0}" = "1" ] && continue
+    [ "${REVIEWER_NUDGE_SENT[$k]:-0}" = "1" ] || _ack_dur=$((_ack_dur + 1))
+  done
+  if [ "$_ack_dur" -gt 0 ]; then
+    log "Step 7b (ga-j63lcqf): ${_ack_dur} of ${#VERDICT_BEAD_IDS[@]} reviewer slot(s) have no accepted task nudge yet (session still creating, or the queue refused it), but their task is on the assigned verdict bead (durable pull, ga-67hae: assignment verified, task read back) — the reviewer finds it by its own poll the moment it starts, so the ACK loop (up to ${ACK_MAX_RETRIES} x ${ACK_WAIT_SECS} s under the gate lock) is NOT run and the round goes on to the next admission. A reviewer that never starts is caught by Phase C / the verdict timeout / gate-recovery-watchdog, as before."
+  else
+    log "Step 7b (ga-86aie91): the task nudge was accepted for all ${#VERDICT_BEAD_IDS[@]} reviewer slot(s) — a retry would be dismissed (ga-g3m45n), so the ACK loop has nothing to act on and is NOT run (it held the lock ~150 s per admission). A reviewer that never consumes its task is caught by Phase C / the verdict timeout / gate-recovery-watchdog, as before."
+  fi
 fi
 for _ack_attempt in $(seq 1 "$ACK_MAX_RETRIES"); do
   [ "$ACK_LOOP_SKIPPED" != "1" ] || break

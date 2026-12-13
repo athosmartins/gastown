@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # gate-ack-skip.selftest.sh — ga-86aie91: the Step 7b ACK loop is not run when it has nothing to act on, so the gate lock is not held ~150 s per admission.
+# (ga-j63lcqf widened "nothing to act on" to a refused nudge whose durable channel is proven: gate-ack-durable-skip.selftest.sh. The slots below set no
+#  REVIEWER_POINTER_OK, i.e. "not proven", so every refused/unset slot here still runs the loop.)
 #
 # WHAT IT PROVES (each guard has a mutation that must turn it red — section 6):
 #   1. gate_ack_loop_needed (the REAL function, extracted by its SELFTEST-EXTRACT markers): rc 1 ("skip") only when every slot not yet ACKed has
@@ -271,15 +273,17 @@ mk_mut() {  # mk_mut <name> <which: fn|blk> <old> <new> → sets MFN / MBLK
 m_rc() { local rc=0; "$@" || rc=$?; echo "$rc"; }
 
 # M1 the function always says "skip": a refused slot is no longer re-queued
-if mk_mut m1 fn '    [ "${REVIEWER_NUDGE_SENT[$_k]:-0}" = "1" ] || return 0' '    :'; then catch "always skip (a refused slot is never re-queued)" "$(m_rc sc_loop_runs "$MFN" "$MBLK" m1 "$S_REF" "" 0)"; fi
+if mk_mut m1 fn '    return 0
+  done' '    :
+  done'; then catch "always skip (a refused slot is never re-queued)" "$(m_rc sc_loop_runs "$MFN" "$MBLK" m1 "$S_REF" "" 0)"; fi
 # M2 the function never says "skip": the wait is back
 if mk_mut m2 fn '  return 1
 }' '  return 0
 }'; then catch "never skip (the 150 s wait is back)" "$(m_rc sc_skip_all_accepted "$MFN" "$MBLK" m2)"; fi
 # M3 an unset flag counts as accepted
-if mk_mut m3 fn '"${REVIEWER_NUDGE_SENT[$_k]:-0}" = "1" ] || return 0' '"${REVIEWER_NUDGE_SENT[$_k]:-1}" = "1" ] || return 0'; then catch "unset flag read as accepted (E5-like slot loses its retry)" "$(m_rc sc_loop_runs "$MFN" "$MBLK" m3 "$S_UNS" "" 0)"; fi
+if mk_mut m3 fn '"${REVIEWER_NUDGE_SENT[$_k]:-0}" = "1" ] && continue' '"${REVIEWER_NUDGE_SENT[$_k]:-1}" = "1" ] && continue'; then catch "unset flag read as accepted (E5-like slot loses its retry)" "$(m_rc sc_loop_runs "$MFN" "$MBLK" m3 "$S_UNS" "" 0)"; fi
 # M4 any non-empty flag counts as accepted
-if mk_mut m4 fn '"${REVIEWER_NUDGE_SENT[$_k]:-0}" = "1" ] || return 0' '"${REVIEWER_NUDGE_SENT[$_k]:-0}" != "0" ] || return 0'; then catch "junk flag read as accepted" "$(m_rc sc_loop_runs "$MFN" "$MBLK" m4 "$S_JNK" "" 0)"; fi
+if mk_mut m4 fn '"${REVIEWER_NUDGE_SENT[$_k]:-0}" = "1" ] && continue' '"${REVIEWER_NUDGE_SENT[$_k]:-0}" != "0" ] && continue'; then catch "junk flag read as accepted" "$(m_rc sc_loop_runs "$MFN" "$MBLK" m4 "$S_JNK" "" 0)"; fi
 # M5 the env kill switch is ignored
 if mk_mut m5 fn '  case "${GATE_ACK_SKIP:-1}" in 0) return 0 ;; esac' '  :'; then catch "GATE_ACK_SKIP=0 ignored (checked where only the switch can bring the loop back)" "$(m_rc sc_old_loop_all_accepted "$MFN" "$MBLK" m5 "export GATE_ACK_SKIP=0")"; fi
 # M6 the off-file is ignored (checked with every nudge accepted, where only the switch can bring the loop back)
