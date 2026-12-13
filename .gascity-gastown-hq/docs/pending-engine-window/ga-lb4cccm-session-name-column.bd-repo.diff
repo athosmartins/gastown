@@ -1,0 +1,459 @@
+diff --git a/internal/storage/issueops/count.go b/internal/storage/issueops/count.go
+index d880f5ca1e..5d3adcd5fc 100644
+--- a/internal/storage/issueops/count.go
++++ b/internal/storage/issueops/count.go
+@@ -162,6 +162,7 @@ func countGroupForTablesInTx(ctx context.Context, tx DBTX, filter types.IssueFil
+ 
+ // countTableInTx runs SELECT COUNT(*) FROM <table> WHERE <query+filter>.
+ func countTableInTx(ctx context.Context, tx DBTX, query string, filter types.IssueFilter, tables FilterTables) (int, error) {
++	tables = withSessionNameColumn(ctx, tx, filter, tables)
+ 	clauses, args, err := BuildIssueFilterClauses(query, filter, tables)
+ 	if err != nil {
+ 		return 0, err
+diff --git a/internal/storage/issueops/search.go b/internal/storage/issueops/search.go
+index 4496545923..528800a777 100644
+--- a/internal/storage/issueops/search.go
++++ b/internal/storage/issueops/search.go
+@@ -305,6 +305,9 @@ func searchTableInTxT[T any](ctx context.Context, tx DBTX, query string, filter
+ 		return searchTablePatternBT(ctx, tx, query, filter, tables, proj)
+ 	}
+ 
++	// After the Pattern B branch on purpose: its id-only inner search comes
++	// back through here, so the schema probe runs once per table, not twice.
++	tables = withSessionNameColumn(ctx, tx, filter, tables)
+ 	plan := sqlbuild.BuildLabelDrivenSearch(filter, tables)
+ 	whereClauses, args, err := BuildIssueFilterClauses(query, plan.Filter, tables)
+ 	if err != nil {
+diff --git a/internal/storage/issueops/session_name_column.go b/internal/storage/issueops/session_name_column.go
+new file mode 100644
+index 0000000000..575d1c8409
+--- /dev/null
++++ b/internal/storage/issueops/session_name_column.go
+@@ -0,0 +1,49 @@
++package issueops
++
++import (
++	"context"
++
++	"github.com/steveyegge/beads/internal/storage/sqlbuild"
++	"github.com/steveyegge/beads/internal/types"
++)
++
++// withSessionNameColumn returns tables with SessionNameColumn set when — and
++// only when — the filter looks up the session_name metadata key AND the
++// database in tx has the indexed column on tables.Main (ga-lb4cccm).
++//
++// The lookup is decided per call, never cached: SHOW COLUMNS costs ~2 ms
++// (INFORMATION_SCHEMA ~45 ms, measured on Dolt 2.3.1), it only runs for
++// session_name lookups that would otherwise scan every row for seconds, and a
++// cache would have to be invalidated by the very ops DDL that adds or drops the
++// column. The probe runs in the same transaction as the search, so both see the
++// same schema.
++func withSessionNameColumn(ctx context.Context, tx DBTX, filter types.IssueFilter, tables FilterTables) FilterTables {
++	if _, ok := filter.MetadataFields[sqlbuild.SessionNameMetadataKey]; !ok {
++		return tables
++	}
++	tables.SessionNameColumn = sessionNameColumnPresent(ctx, tx, tables.Main)
++	return tables
++}
++
++// sessionNameColumnPresent reports whether table has the gc_session_name column.
++//
++// vazio → no such column, false (JSON lookup, same rows, just slow);
++// falhou/ilegível → any error (SHOW COLUMNS unsupported on the backend, table
++// missing, connection trouble) is also false: "could not tell" must land in
++// the inert state, because the JSON lookup is always correct and a column
++// predicate against a column that is not there is a hard SQL error.
++func sessionNameColumnPresent(ctx context.Context, tx DBTX, table string) bool {
++	if table != "issues" && table != "wisps" {
++		return false
++	}
++	//nolint:gosec // G202: table is checked against the two literals above
++	rows, err := tx.QueryContext(ctx, "SHOW COLUMNS FROM `"+table+"` LIKE '"+sqlbuild.SessionNameColumnName+"'")
++	if err != nil {
++		return false
++	}
++	defer func() { _ = rows.Close() }()
++	if !rows.Next() {
++		return false
++	}
++	return rows.Err() == nil
++}
+diff --git a/internal/storage/issueops/session_name_column_inert_test.go b/internal/storage/issueops/session_name_column_inert_test.go
+new file mode 100644
+index 0000000000..2e09b02ae1
+--- /dev/null
++++ b/internal/storage/issueops/session_name_column_inert_test.go
+@@ -0,0 +1,89 @@
++package issueops
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"github.com/DATA-DOG/go-sqlmock"
++	"github.com/steveyegge/beads/internal/types"
++)
++
++// The column is optional ops DDL (ga-lb4cccm). Every way of not knowing about
++// it must fall back to the plain JSON lookup, which returns the same rows.
++func TestSearchIssueIDsInTx_SessionNameFallsBackToJSONLookup(t *testing.T) {
++	t.Parallel()
++
++	const name = "wa-worker-adhoc-000042"
++	const probe = "SHOW COLUMNS FROM `issues` LIKE 'gc_session_name'"
++	// Only the JSON predicate: the search SQL must not mention the column.
++	const jsonOnly = `^SELECT issues\.id FROM issues WHERE JSON_UNQUOTE\(JSON_EXTRACT\(metadata, \?\)\) = \? ORDER BY`
++
++	cases := []struct {
++		name  string
++		setup func(m sqlmock.Sqlmock)
++	}{
++		{"column absent", func(m sqlmock.Sqlmock) {
++			m.ExpectQuery(probe).WillReturnRows(sqlmock.NewRows([]string{"Field", "Type", "Null", "Key", "Default", "Extra"}))
++		}},
++		{"probe fails", func(m sqlmock.Sqlmock) {
++			m.ExpectQuery(probe).WillReturnError(errors.New("unsupported"))
++		}},
++	}
++	for _, tc := range cases {
++		tc := tc
++		t.Run(tc.name, func(t *testing.T) {
++			t.Parallel()
++			_, mock, tx := beginMockTx(t)
++			tc.setup(mock)
++			mock.ExpectQuery(jsonOnly).
++				WithArgs(`$."session_name"`, name).
++				WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("ga-42"))
++
++			got, err := SearchIssueIDsInTx(context.Background(), tx, "", types.IssueFilter{
++				MetadataFields: map[string]string{"session_name": name},
++				SkipWisps:      true,
++			})
++			if err != nil {
++				t.Fatalf("SearchIssueIDsInTx: %v", err)
++			}
++			if len(got) != 1 || got[0] != "ga-42" {
++				t.Fatalf("ids = %v, want [ga-42]", got)
++			}
++			if err := mock.ExpectationsWereMet(); err != nil {
++				t.Fatalf("unmet expectations: %v", err)
++			}
++		})
++	}
++}
++
++// Lookups that do not involve session_name must not pay for the schema probe:
++// an unexpected SHOW COLUMNS would fail the mock.
++func TestSearchIssueIDsInTx_OtherMetadataKeysSkipTheSchemaProbe(t *testing.T) {
++	t.Parallel()
++
++	_, mock, tx := beginMockTx(t)
++	mock.ExpectQuery(`^SELECT issues\.id FROM issues WHERE JSON_UNQUOTE\(JSON_EXTRACT\(metadata, \?\)\) = \? ORDER BY`).
++		WithArgs(`$."gc.routed_to"`, "gastown.dog").
++		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("ga-1"))
++
++	if _, err := SearchIssueIDsInTx(context.Background(), tx, "", types.IssueFilter{
++		MetadataFields: map[string]string{"gc.routed_to": "gastown.dog"},
++		SkipWisps:      true,
++	}); err != nil {
++		t.Fatalf("SearchIssueIDsInTx: %v", err)
++	}
++	if err := mock.ExpectationsWereMet(); err != nil {
++		t.Fatalf("unmet expectations: %v", err)
++	}
++}
++
++func TestSessionNameColumnPresent_OnlyIssuesAndWisps(t *testing.T) {
++	t.Parallel()
++	_, _, tx := beginMockTx(t)
++	// No expectation registered: a table outside the two literals must not even
++	// reach the database.
++	if sessionNameColumnPresent(context.Background(), tx, "issues; DROP TABLE x") {
++		t.Fatal("unexpected table name must be inert")
++	}
++}
+diff --git a/internal/storage/issueops/session_name_column_test.go b/internal/storage/issueops/session_name_column_test.go
+new file mode 100644
+index 0000000000..c2dbd633a9
+--- /dev/null
++++ b/internal/storage/issueops/session_name_column_test.go
+@@ -0,0 +1,52 @@
++package issueops
++
++import (
++	"context"
++	"testing"
++
++	"github.com/DATA-DOG/go-sqlmock"
++	"github.com/steveyegge/beads/internal/types"
++)
++
++// TestSearchIssueIDsInTx_SessionNameUsesIndexedColumn reproduces ga-lb4cccm.
++//
++// A session_name metadata lookup used to compile to
++//
++//	JSON_UNQUOTE(JSON_EXTRACT(metadata, '$."session_name"')) = ?
++//
++// alone, which Dolt can only answer by reading every row of issues (62k rows,
++// ~8 s) and of wisps (~2 s). When the database carries the generated, indexed
++// column gc_session_name (ops DDL, see docs/pending-engine-window/
++// ga-lb4cccm-*.README.md) the lookup has to put `gc_session_name = ?` in the
++// WHERE so the planner picks IndexedTableAccess. The original JSON predicate
++// stays next to it: the column is VARCHAR(255) (values are truncated), so the
++// JSON predicate keeps the match exact.
++func TestSearchIssueIDsInTx_SessionNameUsesIndexedColumn(t *testing.T) {
++	t.Parallel()
++
++	_, mock, tx := beginMockTx(t)
++	const name = "wa-worker-adhoc-000042"
++
++	// The search asks the database whether the column exists before using it.
++	mock.ExpectQuery("SHOW COLUMNS FROM `issues` LIKE 'gc_session_name'").
++		WillReturnRows(sqlmock.NewRows([]string{"Field", "Type", "Null", "Key", "Default", "Extra"}).
++			AddRow("gc_session_name", "varchar(255)", "YES", "MUL", nil, ""))
++	// Then the lookup goes through the column AND keeps the exact JSON match.
++	mock.ExpectQuery(`(?s)SELECT\s+(?:issues\.)?id\s+FROM\s+issues.*gc_session_name\s*=\s*\?.*JSON_UNQUOTE\(JSON_EXTRACT\(metadata,\s*\?\)\)\s*=\s*\?`).
++		WithArgs(name, `$."session_name"`, name).
++		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("ga-42"))
++
++	got, err := SearchIssueIDsInTx(context.Background(), tx, "", types.IssueFilter{
++		MetadataFields: map[string]string{"session_name": name},
++		SkipWisps:      true,
++	})
++	if err != nil {
++		t.Fatalf("SearchIssueIDsInTx: %v", err)
++	}
++	if len(got) != 1 || got[0] != "ga-42" {
++		t.Fatalf("ids = %v, want [ga-42]", got)
++	}
++	if err := mock.ExpectationsWereMet(); err != nil {
++		t.Fatalf("session_name lookup did not go through the indexed column: %v", err)
++	}
++}
+diff --git a/internal/storage/sqlbuild/filter.go b/internal/storage/sqlbuild/filter.go
+index 37e7adf2f3..32367a63bc 100644
+--- a/internal/storage/sqlbuild/filter.go
++++ b/internal/storage/sqlbuild/filter.go
+@@ -291,7 +291,7 @@ func BuildIssueFilterClauses(query string, filter types.IssueFilter, tables Filt
+ 	}
+ 
+ 	var err error
+-	whereClauses, args, err = AppendMetadataClauses(whereClauses, args, filter.HasMetadataKey, filter.MetadataFields)
++	whereClauses, args, err = AppendMetadataClausesFor(whereClauses, args, filter.HasMetadataKey, filter.MetadataFields, tables.SessionNameColumn)
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
+@@ -302,6 +302,20 @@ func BuildIssueFilterClauses(query string, filter types.IssueFilter, tables Filt
+ // AppendMetadataClauses appends JSON metadata predicates (has-key and exact
+ // field matches, keys in sorted order) to an existing clause/arg list.
+ func AppendMetadataClauses(where []string, args []any, hasKey string, fields map[string]string) ([]string, []any, error) {
++	return AppendMetadataClausesFor(where, args, hasKey, fields, false)
++}
++
++// AppendMetadataClausesFor is AppendMetadataClauses plus the ga-lb4cccm
++// accelerator: with sessionNameColumn true, an equality on the session_name
++// key ALSO emits `gc_session_name = ?` so Dolt answers it with an index range
++// instead of a scan of every row. The JSON predicate is kept right after it,
++// unchanged, so the row set is exactly what it was without the column: the
++// column only narrows (it is VARCHAR(255), so long values are truncated and
++// can collide; the JSON predicate removes the collisions).
++//
++// vazio → sessionNameColumn false, nothing changes; falhou/ilegível → the
++// caller could not tell whether the column exists and passes false.
++func AppendMetadataClausesFor(where []string, args []any, hasKey string, fields map[string]string, sessionNameColumn bool) ([]string, []any, error) {
+ 	if hasKey != "" {
+ 		if err := storage.ValidateMetadataKey(hasKey); err != nil {
+ 			return nil, nil, err
+@@ -319,6 +333,10 @@ func AppendMetadataClauses(where []string, args []any, hasKey string, fields map
+ 			if err := storage.ValidateMetadataKey(k); err != nil {
+ 				return nil, nil, err
+ 			}
++			if sessionNameColumn && k == SessionNameMetadataKey {
++				where = append(where, SessionNameColumnName+" = ?")
++				args = append(args, truncateRunes(fields[k], SessionNameColumnWidth))
++			}
+ 			where = append(where, "JSON_UNQUOTE(JSON_EXTRACT(metadata, ?)) = ?")
+ 			args = append(args, storage.JSONMetadataPath(k), fields[k])
+ 		}
+@@ -365,3 +383,19 @@ func LooksLikeIssueID(query string) bool {
+ 	}
+ 	return true
+ }
++
++// truncateRunes returns the first n characters (not bytes) of s, matching the
++// LEFT(value, n) that bounds the generated column.
++func truncateRunes(s string, n int) string {
++	if len(s) <= n { // fewer bytes than n implies fewer characters
++		return s
++	}
++	i := 0
++	for pos := range s {
++		if i == n {
++			return s[:pos]
++		}
++		i++
++	}
++	return s
++}
+diff --git a/internal/storage/sqlbuild/session_name_column_test.go b/internal/storage/sqlbuild/session_name_column_test.go
+new file mode 100644
+index 0000000000..1496011390
+--- /dev/null
++++ b/internal/storage/sqlbuild/session_name_column_test.go
+@@ -0,0 +1,118 @@
++package sqlbuild
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++
++	"github.com/steveyegge/beads/internal/types"
++)
++
++func TestAppendMetadataClausesFor_SessionNameColumn(t *testing.T) {
++	t.Parallel()
++
++	const json = "JSON_UNQUOTE(JSON_EXTRACT(metadata, ?)) = ?"
++	long := strings.Repeat("é", 300) // 600 bytes, 300 characters
++	cases := []struct {
++		name     string
++		hasKey   string
++		fields   map[string]string
++		column   bool
++		wantSQL  []string
++		wantArgs []any
++	}{
++		{
++			name:     "column absent keeps the JSON lookup only",
++			fields:   map[string]string{"session_name": "s1"},
++			wantSQL:  []string{json},
++			wantArgs: []any{`$."session_name"`, "s1"},
++		},
++		{
++			name:     "column present narrows with the column and keeps the JSON predicate",
++			fields:   map[string]string{"session_name": "s1"},
++			column:   true,
++			wantSQL:  []string{"gc_session_name = ?", json},
++			wantArgs: []any{"s1", `$."session_name"`, "s1"},
++		},
++		{
++			name:     "other keys never use the column",
++			fields:   map[string]string{"gc.routed_to": "gastown.dog"},
++			column:   true,
++			wantSQL:  []string{json},
++			wantArgs: []any{`$."gc.routed_to"`, "gastown.dog"},
++		},
++		{
++			name:     "keys are sorted and only session_name gets the column",
++			fields:   map[string]string{"session_name": "s1", "gc.routed_to": "x"},
++			column:   true,
++			wantSQL:  []string{json, "gc_session_name = ?", json},
++			wantArgs: []any{`$."gc.routed_to"`, "x", "s1", `$."session_name"`, "s1"},
++		},
++		{
++			name:     "the column bound is cut to 255 characters, the JSON bound is not",
++			fields:   map[string]string{"session_name": long},
++			column:   true,
++			wantSQL:  []string{"gc_session_name = ?", json},
++			wantArgs: []any{strings.Repeat("é", 255), `$."session_name"`, long},
++		},
++		{
++			name:     "has-key predicate is untouched",
++			hasKey:   "session_name",
++			column:   true,
++			wantSQL:  []string{"JSON_EXTRACT(metadata, ?) IS NOT NULL"},
++			wantArgs: []any{`$."session_name"`},
++		},
++	}
++	for _, tc := range cases {
++		tc := tc
++		t.Run(tc.name, func(t *testing.T) {
++			t.Parallel()
++			gotSQL, gotArgs, err := AppendMetadataClausesFor(nil, nil, tc.hasKey, tc.fields, tc.column)
++			if err != nil {
++				t.Fatalf("AppendMetadataClausesFor: %v", err)
++			}
++			if !reflect.DeepEqual(gotSQL, tc.wantSQL) {
++				t.Errorf("clauses = %q, want %q", gotSQL, tc.wantSQL)
++			}
++			if !reflect.DeepEqual(gotArgs, tc.wantArgs) {
++				t.Errorf("args = %q, want %q", gotArgs, tc.wantArgs)
++			}
++		})
++	}
++}
++
++// The original entry point must keep producing exactly the pre-ga-lb4cccm SQL.
++func TestAppendMetadataClauses_NeverUsesTheColumn(t *testing.T) {
++	t.Parallel()
++	gotSQL, _, err := AppendMetadataClauses(nil, nil, "", map[string]string{"session_name": "s1"})
++	if err != nil {
++		t.Fatalf("AppendMetadataClauses: %v", err)
++	}
++	if len(gotSQL) != 1 || strings.Contains(gotSQL[0], SessionNameColumnName) {
++		t.Fatalf("clauses = %q, want the single JSON predicate", gotSQL)
++	}
++}
++
++// BuildIssueFilterClauses only uses the column when the executor said it exists.
++func TestBuildIssueFilterClauses_SessionNameColumnFollowsTables(t *testing.T) {
++	t.Parallel()
++	filter := types.IssueFilter{MetadataFields: map[string]string{"session_name": "s1"}}
++
++	off, _, err := BuildIssueFilterClauses("", filter, IssuesFilterTables)
++	if err != nil {
++		t.Fatalf("off: %v", err)
++	}
++	if strings.Contains(strings.Join(off, " "), SessionNameColumnName) {
++		t.Fatalf("package-level tables must stay inert, got %q", off)
++	}
++
++	tables := IssuesFilterTables
++	tables.SessionNameColumn = true
++	on, _, err := BuildIssueFilterClauses("", filter, tables)
++	if err != nil {
++		t.Fatalf("on: %v", err)
++	}
++	if !strings.Contains(strings.Join(on, " "), SessionNameColumnName+" = ?") {
++		t.Fatalf("tables.SessionNameColumn=true must use the column, got %q", on)
++	}
++}
+diff --git a/internal/storage/sqlbuild/sqlbuild.go b/internal/storage/sqlbuild/sqlbuild.go
+index 4e42d1c402..687f99ad40 100644
+--- a/internal/storage/sqlbuild/sqlbuild.go
++++ b/internal/storage/sqlbuild/sqlbuild.go
+@@ -20,8 +20,31 @@ type FilterTables struct {
+ 	Labels       string // "labels" or "wisp_labels"
+ 	Dependencies string // "dependencies" or "wisp_dependencies"
+ 	Comments     string // "comments" or "wisp_comments"
++
++	// SessionNameColumn is true when THIS database carries the generated,
++	// indexed column SessionNameColumnName on Main (ga-lb4cccm). It is decided
++	// per database and per call by the executor (issueops probes the schema);
++	// the package-level IssuesFilterTables/WispsFilterTables leave it false, so
++	// every caller that does not probe keeps the plain JSON_EXTRACT lookup.
++	SessionNameColumn bool
+ }
+ 
++// SessionNameMetadataKey is the metadata key whose equality lookups the
++// SessionNameColumnName column accelerates.
++const SessionNameMetadataKey = "session_name"
++
++// SessionNameColumnName is the VIRTUAL generated column over
++// LEFT(JSON_UNQUOTE(JSON_EXTRACT(metadata,'$."session_name"')), 255), VARCHAR(255)
++// with an index, created by ops DDL (docs/pending-engine-window/
++// ga-lb4cccm-*.README.md), NOT by a numbered beads migration. Dolt does not use
++// an index on a generated column when the query repeats the JSON expression;
++// it does when the query compares the column itself.
++const SessionNameColumnName = "gc_session_name"
++
++// SessionNameColumnWidth is the VARCHAR width of SessionNameColumnName; the
++// column holds the first SessionNameColumnWidth characters of the value.
++const SessionNameColumnWidth = 255
++
+ var (
+ 	IssuesFilterTables = FilterTables{Main: "issues", Labels: "labels", Dependencies: "dependencies", Comments: "comments"}
+ 	WispsFilterTables  = FilterTables{Main: "wisps", Labels: "wisp_labels", Dependencies: "wisp_dependencies", Comments: "wisp_comments"}
