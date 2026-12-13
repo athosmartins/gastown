@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
-"""mbp-down-alarm.py — o MBP saiu da rede com sessão nossa registrada nele? UM nudge ao Mayor por episódio (ga-srhemd7). Só detecta.
+"""mbp-down-alarm.py — o MBP saiu da rede com sessão nossa registrada nele? UM nudge ao Mayor por episódio (ga-srhemd7). Só detecta: não toca sessão nem bead.
 
 Contents
-  Regra · Três estados · Estado · Env
+  Regra · Três estados · Estado e env
+
+REGRA  Arma com sessão registrada no mini: <estado>/<host>/running/ (o registro do gc-session-ssh) não vazio OU ilegível. Armado, sonda a porta 22 dos dois nomes do mbp-host.sh (Tailscale e .local): algum aceita = no ar;
+  nenhum aceita e todos falharam por rede = fora. Sem resposta há MBP_DOWN_AFTER_S (600 s) = UM `gc session nudge mayor/` por episódio, com as sessões registradas, a última resposta que o job viu e as beads
+  in_progress de dono wa-worker-remote-mbp-1..9; qualquer resposta do MBP fecha o episódio. Sem sessão registrada o MBP fora é normal: quieto, nem sonda. Como ligar e os limites: docs/runbooks/mbp-down-alarm.md.
+TRÊS ESTADOS  Registro, bd ou lista de endereços ilegíveis nunca viram "sem sessão", "nenhuma bead" nem "no ar": o aviso diz "NÃO consegui ler", e a sonda cega por 600 s avisa UMA vez que não sabe. Estado do próprio job
+  ilegível = nada é enviado e o arquivo vai para .corrupt; estado que não grava = nada é enviado (o nudge não se desfaz); nudge sem outcome delivered ou queued = o episódio segue "não avisado" e tenta de novo.
+ESTADO E ENV  <cidade>/.gc/state/mbp-down-alarm.json (relido depois de gravar), instância única por flock. MBP_DOWN_ENABLED=0 desliga; MBP_DOWN_DRY_RUN (só "0" envia); MBP_DOWN_AFTER_S (60 a 86400); MBP_DOWN_HOST (mbp);
+  MBP_DOWN_ADDRS (padrão: MBP_TS_HOST e MBP_LAN_HOST do mbp-host.sh); MBP_DOWN_STORES (lojas de bead, por vírgula); MBP_DOWN_MAYOR (mayor/); GC_EXEC_STATE_DIR; GC_CITY_PATH. rc 0 ok; 1 estado que não leu nem gravou, ou sem lock.
 """
 import errno
 import fcntl
@@ -118,7 +126,7 @@ def save_state(st):
 
 
 def _sh(argv, timeout):
-    """(rc, saída, erro), ou None quando o comando não rodou ou passou do prazo (o grupo de processos inteiro morre: subprocess.run esperaria o neto soltar o pipe). Nunca levanta."""
+    """(rc, saída, erro), ou None quando o comando não rodou ou passou do prazo (o grupo de processos inteiro morre: subprocess.run esperaria o neto soltar o pipe). Não levanta por causa do comando."""
     if _run is not None:
         return _run(argv, timeout)
     try:
@@ -227,8 +235,8 @@ def format_alarm(kind, st, now, reg, detail, holders):
         return ("[mbp-down-alarm] NÃO SEI se o MBP está no ar: a sonda não conseguiu decidir há %d min (%s). %s. Não é «tudo bem» nem «caiu»: é um vigia cego. Só detecto. Um aviso por episódio."
                 % ((now - st["blind_since"]) // 60, _clean(detail), sess))
     last = "última resposta vista às %s" % _hm(st["last_ok"]) if st["last_ok"] is not None else "nenhuma resposta vista antes por este vigia"
-    return ("[mbp-down-alarm] O MBP está sem resposta há %d min (desde %s; %s). %s. Sonda TCP/22: %s. %s. O reclaim guard SEGURA essas beads enquanto o roster tiver a sessão e só avisa em 6 h; "
-            "ninguém mais olha. Só detecto: não toquei em sessão nem bead; decida você. Um aviso por episódio." % ((now - st["down_since"]) // 60, _hm(st["down_since"]), last, sess, _clean(detail), beads))
+    return ("[mbp-down-alarm] O MBP está sem resposta há pelo menos %d min (desde %s; %s). %s. Sonda TCP/22: %s. %s. O reclaim guard SEGURA essas beads enquanto o roster tiver a sessão e só avisa depois do teto de 6 h (padrão). "
+            "Só detecto: não toquei em sessão nem bead; decida você. Um aviso por episódio." % ((now - st["down_since"]) // 60, _hm(st["down_since"]), last, sess, _clean(detail), beads))
 
 
 def run_cycle(now=None):
@@ -269,7 +277,7 @@ def run_cycle(now=None):
 
 
 def main():
-    _log("start enabled=%s dry_run=%s after=%ds host=%s" % (ENABLED, DRY_RUN, AFTER_S, HOST))  # loga SEMPRE primeiro: o daemon-presence-watchdog lê o .out como batimento
+    _log("start enabled=%s dry_run=%s after=%ds host=%s" % (ENABLED, DRY_RUN, AFTER_S, HOST))  # loga SEMPRE primeiro: o .out ganha uma linha por rodada, o batimento que o daemon-presence-watchdog lerá quando o job for registrado lá
     if not ENABLED:
         _log("kill-switch MBP_DOWN_ENABLED=0: no-op")
         return 0

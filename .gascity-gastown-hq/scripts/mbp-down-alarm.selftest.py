@@ -36,7 +36,7 @@ print("== mbp-down-alarm selftest ==")
 # ── parse_addr: [usuário@]host[:porta]; o que não é isso é None (a sonda fica cega, nunca "no ar") ──
 for s, want in [("athos@athoss-macbook-pro", ("athoss-macbook-pro", 22)), ("mbp.local", ("mbp.local", 22)), ("u@h:2222", ("h", 2222)), ("127.0.0.1:65000", ("127.0.0.1", 65000)), ("h:1", ("h", 1)), ("h:65535", ("h", 65535))]:
     check("parse_addr(%r)" % s, W.parse_addr(s) == want, str(W.parse_addr(s)))
-for s in ("", " ", "-oProxyCommand=x", "a b", "h:0", "h:99999", "h:abc", "u@", "@h", "h;rm", None, 5):
+for s in ("", " ", "-oProxyCommand=x", "-h", ".h", "a b", "h:0", "h:99999", "h:abc", "u@", "@h", "h;rm", None, 5):
     check("parse_addr(%r) -> None" % (s,), W.parse_addr(s) is None)
 
 # ── a configuração por ambiente: erro de digitação nunca cala nem dispara; só "0" envia; os nomes são os do mbp-host.sh ──
@@ -64,6 +64,7 @@ for raw, want in [(None, True), ("1", True), ("0", False), ("", False)]:
 m = load_with()
 check("padrões: host, endereços (os do mbp-host.sh), loja do WA, Mayor", (m.HOST, m.ADDR_LIST, m.STORES, m.MAYOR) == ("mbp", "athos@athoss-macbook-pro,athos@athoss-macbook-pro.local", ["/Users/athos/gt/whatsapp_automation"], "mayor/"))
 check("MBP_TS_HOST vale; MBP_LAN_HOST vazio volta ao padrão (como no mbp-host.sh)", load_with(MBP_TS_HOST="x@ts", MBP_LAN_HOST="").ADDR_LIST == "x@ts,athos@athoss-macbook-pro.local")
+check("MBP_TS_HOST vazio volta ao padrão e MBP_LAN_HOST vale", load_with(MBP_TS_HOST="", MBP_LAN_HOST="y@lan").ADDR_LIST == "athos@athoss-macbook-pro,y@lan")
 check("MBP_DOWN_ADDRS vence os dois", load_with(MBP_DOWN_ADDRS="u@h:22", MBP_TS_HOST="x").ADDR_LIST == "u@h:22")
 check("MBP_DOWN_STORES: lista por vírgula, sem vazios", load_with(MBP_DOWN_STORES="/a,,/b").STORES == ["/a", "/b"])
 m = load_with(GC_CITY_PATH="/c")
@@ -90,6 +91,7 @@ for name, st, verdict, armed, want_st, want_act in [
     ("cego abre o relógio de cegueira, sem aviso", S(last_ok=7), "blind", True, S(last_ok=7, blind_since=NOW), None),
     ("cego há A s: avisa que não sabe", S(blind_since=NOW - A), "blind", True, S(blind_since=NOW - A), "blind"),
     ("cego já avisado: não repete", S(blind_since=NOW - 9999, blind_alerted=NOW - 5), "blind", True, S(blind_since=NOW - 9999, blind_alerted=NOW - 5), None),
+    ("cego com relógio que recuou: recomeça a conta", S(blind_since=NOW + 500), "blind", True, S(blind_since=NOW), None),
     ("cego não fecha nem abre queda", S(down_since=NOW - 100, alerted=NOW - 50), "blind", True, S(down_since=NOW - 100, alerted=NOW - 50, blind_since=NOW), None),
     ("veredito desconhecido vale cego, nunca no ar", S(last_ok=7, down_since=NOW - 9), "lixo", True, S(last_ok=7, down_since=NOW - 9, blind_since=NOW), None),
     ("resposta (mesmo sem resposta do MBP) zera a cegueira", S(blind_since=NOW - 9999, blind_alerted=NOW - 5), "down", True, S(down_since=NOW), None),
@@ -161,8 +163,11 @@ W.STATE_PATH = w_path
 # ── _sh: o grupo de processos inteiro morre no prazo (subprocess.run esperaria o neto soltar o pipe) ──
 check("_sh: devolve (rc, saída, erro)", W._sh([sys.executable, "-c", "import sys; print('oi'); sys.stderr.write('x'); sys.exit(3)"], 20) == (3, "oi\n", "x"))
 check("_sh: comando que não existe = None", W._sh(["/nonexistent/mbp-down-alarm-bin"], 5) is None)
-t0 = time.time()
-check("_sh: prazo estourado (neto segurando o pipe) = None, sem esperar o neto", W._sh(["sh", "-c", "sleep 30 & wait"], 1) is None and time.time() - t0 < 4, "%.1fs" % (time.time() - t0))
+flag, t0 = os.path.join(TMP, "neto-vivo"), time.time()
+r = W._sh(["sh", "-c", "(sleep 2; echo vivo > '%s') & sleep 30 & wait" % flag], 1)
+took = time.time() - t0
+time.sleep(2.5)
+check("_sh: prazo estourado (netos segurando o pipe) = None, sem esperar os netos, e os netos MORREM com o grupo", r is None and took < 4 and not os.path.exists(flag), "%.1fs flag=%s" % (took, os.path.exists(flag)))
 
 # ── probe: algum endereço aceita = no ar; todos falham por rede = fora; erro NOSSO = cego (nunca "fora" nem "no ar") ──
 DIAL = []
@@ -378,6 +383,11 @@ W.DRY_RUN = True
 go(0)
 check("dry-run: o relógio do episódio é guardado (o ensaio chega ao A s)", W.load_state()["down_since"] == NOW)
 
+fresh(names=(), plan=UP)
+real_registry, W.read_registry = W.read_registry, lambda: ("ilegivel", "")
+go(0)
+W.read_registry = real_registry
+check("registro ilegível arma mesmo com o motivo vazio (a regra não depende do texto)", len(DIAL) == 2, str(DIAL))
 fresh(names=(), state=S(down_since=NOW - 3600))
 unreadable_registry()
 check("registro ilegível + MBP fora: AVISA dizendo que não sabe das sessões", go(0) == 0 and len(SENT) == 1 and "NÃO consegui ler o registro" in SENT[0], str(SENT))
