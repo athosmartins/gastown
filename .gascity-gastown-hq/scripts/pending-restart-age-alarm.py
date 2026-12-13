@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-pending-restart-age-alarm.py — bead do WA mergeada que espera restart há mais de 2 h (ga-ultd2lp.1.1; fatia 1 de 3 da ga-ultd2lp.1).
+pending-restart-age-alarm.py — bead do WA mergeada que espera restart há mais de 2 h (ga-ultd2lp.1.1 e .1.2; fatias 1 e 2 de 3 da ga-ultd2lp.1).
 
 PROBLEMA (medido 12/12, ga-ultd2lp): 9 beads mergeadas esperavam restart de daemon (delivery:pending-restart) por até 42 h. Nenhum detector
 media a IDADE desse rótulo: gate-recovery-watchdog, false-executing-watchdog, approved-state-reconciler e merged-bead-janitor só SUPRIMEM
@@ -11,7 +11,9 @@ SÓ DETECTA: nenhuma bead é alterada (nem comentário: mexeria em updated_at, q
 da tabela events; se faltar, o comentário de hold do gate). Se nem um nem outro der para ler (ou o horário está no futuro), a idade é DESCONHECIDA: a bead alarma assim
 mesmo, dizendo isso, num lugar PRÓPRIO do estado ("unknown"), separado das faixas: nunca vira "idade zero" e nunca gasta a faixa >2 h, então quando
 a idade passar a ser legível e passar de 2 h o alarme conhecido sai. Passou de 2 h: UM nudge ao Mayor + UM notify, agregados, 1 vez por bead por FAIXA
-(>2 h, >6 h, >24 h, >72 h), citando bead e idade; idade desconhecida repete a cada 24 h enquanto durar. (QUAL daemon segura: fatia 2, ga-ultd2lp.1.2. A medida diária "no ar em <= 2 h": fatia 3, ga-ultd2lp.1.3.)
+(>2 h, >6 h, >24 h, >72 h), citando bead, idade e QUAL daemon segura (fatia 2, ga-ultd2lp.1.2: o motivo que o reconciler do story-delivery.log registrou
+é a PROVA; a lista do comentário de hold é só o que o gate suspeitava no merge, e nunca é chamada de "segura"); idade desconhecida repete a cada 24 h
+enquanto durar. (A medida diária "no ar em <= 2 h": fatia 3, ga-ultd2lp.1.3.)
 
 TRÊS ESTADOS em toda leitura: tem / não tem / não consegui ler. `bd list` ilegível NÃO é "nenhuma presa": rc 1, nada enviado, estado intacto, e na
 3ª rodada seguinte cega o Mayor é avisado (um detector cego em silêncio é o defeito que este script existe para fechar).
@@ -36,6 +38,7 @@ NOTIFY_BIN = os.environ.get("PRA_NOTIFY", "notify")
 MAYOR = os.environ.get("PRA_MAYOR", "mayor/")
 STATE_PATH = os.environ.get("PRA_STATE", os.path.join(CITY, ".gc", "state", "pending-restart-age-alarm.json"))
 LOCK_PATH = os.environ.get("PRA_LOCK", os.path.join(CITY, ".gc", "pending-restart-age-alarm.lock"))
+DELIVERY_LOG = os.environ.get("PRA_DELIVERY_LOG", os.path.join(CITY, ".gc", "logs", "story-delivery.log"))
 
 ENABLED = os.environ.get("PRA_ENABLED", "1") == "1"
 DRY_RUN = os.environ.get("PRA_DRY_RUN", "0") != "0"                # só "0" envia: "true", "yes", vazio ou erro de digitação ficam no lado inerte (dry-run)
@@ -44,9 +47,11 @@ BANDS = (LIMIT_SEC, 3 * LIMIT_SEC, 12 * LIMIT_SEC, 36 * LIMIT_SEC)  # >2 h, >6 h
 UNKNOWN_REPEAT = int(os.environ.get("PRA_UNKNOWN_REPEAT", str(12 * LIMIT_SEC)))  # idade desconhecida: re-alarma a cada 24 h (sem isto, um único aviso e nunca mais)
 SKEW_SEC = int(os.environ.get("PRA_SKEW_SEC", "300"))               # âncora no futuro além desta folga de relógio = lixo (idade DESCONHECIDA), não "idade zero"
 BLIND_AFTER = int(os.environ.get("PRA_BLIND_AFTER", "3"))           # rodadas seguidas sem ler o store -> avisa o Mayor
+MAX_DETAIL = int(os.environ.get("PRA_MAX_DETAIL", "12"))            # beads por rodada com comentários lidos (1 chamada de bd cada)
 MAX_LINES = int(os.environ.get("PRA_MAX_LINES", "10"))              # linhas de bead no nudge
 BD_TIMEOUT = int(os.environ.get("PRA_BD_TIMEOUT", "45"))
 CALL_TIMEOUT = int(os.environ.get("PRA_CALL_TIMEOUT", "40"))
+LOG_TAIL_BYTES = 4 * 1024 * 1024
 LABEL = "delivery:pending-restart"
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -162,6 +167,84 @@ def reconcile_state(state, held_ids, sent, store_ok, now):
     return out
 
 
+# ── quem segura ──────────────────────────────────────────────────────────────────
+_HOLD_HEAD = re.compile(r"^Quality gate PASSED and branch \S+ merged to [^/\s]+/\S+ \(sha=[0-9a-f]{40}\)"
+                        r"(?: \(pre_merge_main=[0-9a-f]{40}\))? — but NOT closing \(ga-l7n3v\): daemon verification [A-Z_]+(?: |$)")
+
+
+def kv_of_comments(comments):
+    """KEY=VALUE (coluna 0) do ÚLTIMO comentário de hold do gate. Sem comentário de hold, ou JSON que não é lista → None ("não li")."""
+    if not isinstance(comments, list):
+        return None
+    hold = None
+    for c in comments:
+        t = c.get("text") if isinstance(c, dict) else None
+        if isinstance(t, str) and _HOLD_HEAD.match(t.split("\n")[0]):
+            hold = t
+    if hold is None:
+        return None
+    kv = {}
+    for line in hold.split("\n"):
+        m = re.match(r"^([A-Z_]+)=(.*)$", line)
+        if m:
+            kv[m.group(1)] = m.group(2).strip()
+    return kv
+
+
+def holders_from_kv(kv):
+    """Daemons que provavelmente seguram a bead: o confirmado por símbolo, depois os GUARDED; sem eles, os AFFECTED que rodam. None → não li."""
+    if kv is None:
+        return None
+    first = kv.get("GUARDED_SYMBOL_CONFIRMED", "").split() + kv.get("GUARDED", "").split()
+    if first:
+        seen, out = set(), []
+        for x in first:
+            if x not in seen:
+                seen.add(x)
+                out.append(x)
+        return out
+    skip = set(kv.get("AFFECTED_NOT_RUNNING", "").split())
+    return [x for x in kv.get("AFFECTED", "").split() if x not in skip]
+
+
+def reconciler_why(log_text, bead_id):
+    """Último motivo que o story-delivery registrou para esta bead ("com.x: process started ... still running pre-merge code"), ou None."""
+    if not isinstance(log_text, str) or not log_text:
+        return None
+    needle = "Task reconciler: %s has " % bead_id
+    marker = "not proven restarted after the merge (ga-kqdrpdz): "
+    for line in reversed(log_text.split("\n")):
+        if needle in line and marker in line:
+            why = line.split(marker, 1)[1].split(" — NOT closing")[0].strip()
+            if why.startswith("hold|"):
+                why = why[5:]
+            return why or None
+    return None
+
+
+def stale_from_why(why):
+    """Do motivo do reconciler → (provados, sem_prova): daemons PROVADOS com código velho ("still running pre-merge code") e os que ele
+    não conseguiu provar nem desmentir. Motivo que não nomeia daemon ("hold #1 is 'JOB_NOT_INSTALLED'") → ([], [])."""
+    proved, other = [], []
+    for piece in (why or "").split("; "):
+        m = re.match(r"^(?:hold\|)?([A-Za-z0-9][\w.-]*): ", piece.strip())
+        if m:
+            (proved if "still running pre-merge code" in piece else other).append(m.group(1))
+    return proved, other
+
+
+def _read_log_tail():
+    # vazio → "" (log existe sem texto: sem motivo do reconciler); falhou/ausente/ilegível → None (o alarme diz que não leu o log)
+    try:
+        with open(DELIVERY_LOG, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            n = f.tell()
+            f.seek(max(0, n - LOG_TAIL_BYTES))
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
 # ── leituras do store ────────────────────────────────────────────────────────────
 def _ids_sql(ids):
     ok = sorted(set(i for i in ids if isinstance(i, str) and _ID_RE.match(i)))
@@ -215,18 +298,53 @@ def _anchors(ids):
     return out
 
 
+def _holders(bead_id):
+    """(lista de daemons | None, nota). Falhou/ilegível → (None, 'não consegui ler os comentários'); sem hold → (None, 'sem comentário de hold do gate')."""
+    # vazio/sem hold → (None, "sem comentário de hold do gate"); falhou/ilegível/não é lista → (None, "não consegui ler os comentários"): o texto só não nomeia daemon
+    r = _sh([BD_BIN, "-C", STORE, "comments", bead_id, "--json"], BD_TIMEOUT)
+    d = _loads(r[1]) if r and r[0] == 0 else None
+    if not isinstance(d, list):
+        return None, "não consegui ler os comentários"
+    kv = kv_of_comments(d)
+    if kv is None:
+        return None, "sem comentário de hold do gate"
+    h = holders_from_kv(kv)
+    return (h, "") if h else (None, "o hold não nomeia daemon")
+
+
 # ── texto e envio ────────────────────────────────────────────────────────────────
 def _h(sec):
     return "%.1f h" % (sec / 3600.0)
 
 
-def _line(i):
+def _names(xs, n=4):
+    return ", ".join(xs[:n]) + (" +%d" % (len(xs) - n) if len(xs) > n else "")
+
+
+def who_holds(holders, note, why):
+    """Texto de QUEM segura. A prova é o motivo do reconciler (leu o processo vivo na última varredura que citou a bead); a lista do comentário de hold é só o que o gate
+    SUSPEITAVA no merge — vários já reiniciaram desde então —, então ela nunca é chamada de "segura"."""
+    proved, other = stale_from_why(why)
+    if proved:
+        return "segura (provado pelo reconciler): %s%s" % (_names(proved), "; sem prova: " + _names(other) if other else "")
+    if other:
+        return "reconciler não provou o restart de: %s" % _names(other)
+    if why:
+        return "reconciler: %s" % (why if len(why) <= 220 else why[:217] + "...")
+    if holders:
+        return "o reconciler não registrou motivo; nomeados no hold do merge (podem já ter reiniciado): %s" % _names(holders, 3)
+    return "daemon: %s" % note
+
+
+def _line(i, holders, note, why):
     if i["unknown"]:
-        return "- %s — idade DESCONHECIDA (não consegui ler quando ficou presa; pode ou não passar de %s)" % (i["id"], _h(LIMIT_SEC))
-    return "- %s — %s [faixa >%s]" % (i["id"], _h(i["age"]), _h(BANDS[i["band"]]))
+        head = "- %s — idade DESCONHECIDA (não consegui ler quando ficou presa; pode ou não passar de %s)" % (i["id"], _h(LIMIT_SEC))
+    else:
+        head = "- %s — %s [faixa >%s]" % (i["id"], _h(i["age"]), _h(BANDS[i["band"]]))
+    return "%s — %s" % (head, who_holds(holders, note, why))
 
 
-def format_alarm(items):
+def format_alarm(items, details, log_note):
     nk = sum(1 for i in items if not i["unknown"])
     head = []
     if nk:
@@ -235,9 +353,12 @@ def format_alarm(items):
         head.append("%d bead(s) com idade DESCONHECIDA (não sei se passou de %s)" % (len(items) - nk, _h(LIMIT_SEC)))
     out = ["[pending-restart-age-alarm] %s. SÓ DETECÇÃO, nada foi alterado." % "; ".join(head)]
     for i in items[:MAX_LINES]:
-        out.append(_line(i))
+        holders, note, why = details.get(i["id"], (None, "detalhe não lido nesta rodada", None))
+        out.append(_line(i, holders, note, why))
     if len(items) > MAX_LINES:
         out.append("  +%d" % (len(items) - MAX_LINES))
+    if log_note:
+        out.append("(%s)" % log_note)
     out.append("Lista: bd -C %s list --label %s --limit 0. Quem decide o restart é o Mayor: daemon que ENVIA a cliente pede restart guardado (ga-ultd2lp)." % (STORE, LABEL))
     return "\n".join(out)
 
@@ -356,9 +477,16 @@ def _alarm_part(now):
     items = plan_alarms(held, state, now)
     sent = []
     if items:
+        log_text = _read_log_tail()
+        log_note = None if log_text is not None else "o story-delivery.log não pôde ser lido: sem o motivo do reconciler"
+        details = {}
+        for i in items[:MAX_DETAIL]:
+            hs, note = _holders(i["id"])
+            details[i["id"]] = (hs, note, reconciler_why(log_text, i["id"]))
         for i in items:
-            _log("ALERT %s idade=%s faixa=%d" % (i["id"], "desconhecida" if i["unknown"] else _h(i["age"]), i["band"]))
-        long_msg = format_alarm(items)
+            hs, note, why = details.get(i["id"], (None, "detalhe não lido nesta rodada", None))
+            _log("ALERT %s idade=%s faixa=%d %s" % (i["id"], "desconhecida" if i["unknown"] else _h(i["age"]), i["band"], who_holds(hs, note, why)))
+        long_msg = format_alarm(items, details, log_note)
         short = _short(items)
         if DRY_RUN:
             _log("DRY_RUN: não envia nem grava estado (%d bead(s) alarmariam)" % len(items))

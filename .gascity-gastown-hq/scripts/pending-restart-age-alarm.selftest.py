@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pending-restart-age-alarm.selftest.py — selftest do pending-restart-age-alarm.py (ga-ultd2lp.1.1, fatia do alarme: idade + faixas + nudge/notify; "quem segura" e a medida diária vêm em .1.2 e .1.3).
+"""pending-restart-age-alarm.selftest.py — selftest do pending-restart-age-alarm.py (ga-ultd2lp.1.1 e .1.2: idade + faixas + nudge/notify + QUEM segura; a medida diária vem em .1.3).
 
 Funções puras em tabela; run_cycle por um mundo falso (a seam `_run`) cujo `bd`/`gc`/`notify` FALHAM de todo jeito; e o
 script de verdade como subprocesso (kill-switch e instância única). "Não consegui ler" jamais vira "nenhuma bead presa",
@@ -20,6 +20,7 @@ NOW = 1_790_000_000
 OK, BAD = [0], []
 TMP = tempfile.mkdtemp(prefix="pra-selftest-")
 W.STATE_PATH = os.path.join(TMP, "state.json")
+W.DELIVERY_LOG = os.path.join(TMP, "story-delivery.log")  # nunca o log real da cidade (85 MB)
 W.BD_BIN, W.GC_BIN, W.NOTIFY_BIN, W.STORE, W.CITY = "bd", "gc", "notify", "/wa", "/c"
 W.DRY_RUN = False
 
@@ -99,10 +100,46 @@ check("reconcile: desconhecida que saiu do pending-restart some (loja legível)"
 nf = W.reconcile_state({"alarmed": {"wa-a": 0}, "unknown": {"wa-gone": 5}}, {"wa-a"}, [], False, NOW)
 check("reconcile: loja só em parte legível não esquece ninguém (nem desconhecida)", nf["alarmed"] == {"wa-a": 0} and nf["unknown"] == {"wa-gone": 5}, str(nf))
 
+# ── quem segura: GUARDED_SYMBOL_CONFIRMED > GUARDED > AFFECTED(rodando) ────────────
+kv1 = {"GUARDED_SYMBOL_CONFIRMED": "com.whatsapp.clientes-dashboard", "GUARDED": "com.a com.b", "AFFECTED": "com.a com.z"}
+check("holders: o confirmado por símbolo vem primeiro", W.holders_from_kv(kv1)[0] == "com.whatsapp.clientes-dashboard", str(W.holders_from_kv(kv1)))
+check("holders: sem símbolo, os GUARDED", W.holders_from_kv({"GUARDED_SYMBOL_CONFIRMED": "", "GUARDED": " com.a com.b"}) == ["com.a", "com.b"])
+check("holders: sem GUARDED, AFFECTED menos os que nem rodam", W.holders_from_kv({"AFFECTED": "com.a com.z", "AFFECTED_NOT_RUNNING": "com.z"}) == ["com.a"])
+check("holders: kv vazio -> [] e kv None -> None (distintos)", W.holders_from_kv({}) == [] and W.holders_from_kv(None) is None)
+HOLD = ("Quality gate PASSED and branch fix/x merged to whatsapp_automation/main (sha=%s) (pre_merge_main=%s) — but NOT closing (ga-l7n3v): "
+        "daemon verification NEEDS_GUARDED_RESTART — foo\n\nlixo\nVERDICT=NEEDS_GUARDED_RESTART\nGUARDED_SYMBOL_CONFIRMED=com.whatsapp.clientes-dashboard\n"
+        "GUARDED=com.a com.b\n[daemon-refresh] GUARDED=com.fake.log\nAFFECTED=com.a\n" % ("a" * 40, "b" * 40))
+check("kv_of_comments: só as linhas KEY=VALUE da coluna 0 do ÚLTIMO comentário de hold",
+      W.kv_of_comments([{"text": "nota\nGUARDED=com.nao"}, {"text": HOLD}]) ==
+      {"VERDICT": "NEEDS_GUARDED_RESTART", "GUARDED_SYMBOL_CONFIRMED": "com.whatsapp.clientes-dashboard", "GUARDED": "com.a com.b", "AFFECTED": "com.a"})
+check("kv_of_comments: com dois comentários de hold vale o ÚLTIMO (o gate reavalia)", W.kv_of_comments([{"text": HOLD.replace("com.a com.b", "com.velho")}, {"text": HOLD}])["GUARDED"] == "com.a com.b")
+check("kv_of_comments: sem hold -> None (não li), nunca {}; JSON que não é lista -> None",
+      W.kv_of_comments([{"text": "oi"}]) is None and W.kv_of_comments({"x": 1}) is None and W.kv_of_comments(None) is None)
+REC = "Task reconciler: %s has delivery:pending-restart (daemon verification withheld closure, ga-l7n3v) and the daemons are not proven restarted after the merge (ga-kqdrpdz): %s — NOT closing; checking next candidate.\n"
+LOG = ("[x] Task reconciler: wa-jkmaaa has delivery:pending-restart — this sweep already re-checked 6 held bead(s)\n"
+       + REC % ("wa-civymy", "hold|com.whatsapp.OLD-daemon: process started 2026-12-11 — still running pre-merge code")
+       + REC % ("wa-civymy", "com.whatsapp.procob-api: process started 2026-12-12 — still running pre-merge code"))
+why = W.reconciler_why(LOG, "wa-civymy")
+check("reconciler_why: a ÚLTIMA linha da bead vence e o motivo vem sem o rabo", why is not None and why.startswith("com.whatsapp.procob-api: process started") and "OLD" not in why and "NOT closing" not in why, str(why))
+check("reconciler_why: linha de teto sem motivo, prefixo de outra bead, log vazio/None -> None",
+      W.reconciler_why(LOG, "wa-jkmaaa") is None and W.reconciler_why(LOG, "wa-civym") is None and W.reconciler_why("", "wa-civymy") is None and W.reconciler_why(None, "wa-civymy") is None)
+check("stale_from_why: separa provados de sem-prova (e tira o prefixo hold|)",
+      W.stale_from_why("com.a: process started 1 — still running pre-merge code; com.b: started at epoch 2, git could not compare; hold|com.x: p — still running pre-merge code") == (["com.a", "com.x"], ["com.b"]))
+check("stale_from_why: motivo sem daemon, None e vazio -> ([], [])", W.stale_from_why("hold #1 is 'JOB_NOT_INSTALLED', not NEEDS_GUARDED_RESTART — x") == ([], []) and W.stale_from_why(None) == ([], []) == W.stale_from_why(""))
+wh = W.who_holds(["com.a", "com.b"], "", "com.whatsapp.frota-dashboard: process started X — still running pre-merge code")
+check("who_holds: com prova do reconciler diz 'segura' e cita só o provado", "segura" in wh and "frota-dashboard" in wh and "com.a" not in wh, wh)
+wh2 = W.who_holds(["com.a", "com.b"], "", None)
+check("who_holds: só a lista do hold NUNCA vira 'segura'", "segura" not in wh2 and "podem já ter reiniciado" in wh2 and "com.a" in wh2, wh2)
+check("who_holds: sem nada, diz a razão", "sem comentário de hold do gate" in W.who_holds(None, "sem comentário de hold do gate", None))
+wh4 = W.who_holds(["com.a"], "", "hold #1 is 'JOB_NOT_INSTALLED', not NEEDS_GUARDED_RESTART — só manual")
+check("who_holds: motivo sem daemon é citado (não é restart)", "JOB_NOT_INSTALLED" in wh4 and "segura" not in wh4, wh4)
+wh5 = W.who_holds(None, "", "com.x: could not read; com.y: unknown")
+check("who_holds: sem prova de restart não vira 'segura'", "segura" not in wh5 and "com.x" in wh5, wh5)
+
 # ── run_cycle: mundo falso ─────────────────────────────────────────────────────────
 class World:
     def __init__(self, **kw):
-        self.d = dict(list=(0, "[]"), anchors=(0, "[]"), holds=(0, "[]"),
+        self.d = dict(list=(0, "[]"), anchors=(0, "[]"), holds=(0, "[]"), comments=(0, "[]"),
                       nudge=(0, json.dumps({"ok": True, "outcome": "delivered"})), notify=(0, ""))
         self.d.update(kw)
         self.calls = []
@@ -112,6 +149,8 @@ class World:
         j = " ".join(argv)
         if argv[0] == W.BD_BIN and "list" in argv:
             return self.d["list"]
+        if argv[0] == W.BD_BIN and "comments" in argv:
+            return self.d["comments"]
         if argv[0] == W.BD_BIN and "sql" in argv:
             q = argv[-1]
             if "FROM events" in q and "MAX(created_at)" in q:
@@ -130,7 +169,7 @@ class World:
 
 
 def fresh():
-    for p in (W.STATE_PATH,):
+    for p in (W.STATE_PATH, W.DELIVERY_LOG):
         for q in (p, p + ".corrupt", p + ".tmp"):
             if os.path.exists(q):
                 os.remove(q)
@@ -163,6 +202,53 @@ check("ciclo1: o nudge cita as beads velhas e a idade", "wa-a" in text and "wa-c
 check("ciclo1: o nudge NÃO cita a bead de 1 h", "wa-b" not in text, text[:300])
 check("ciclo1: o nudge cita a faixa", "faixa >2.0 h" in text and "faixa >24.0 h" in text, text[:400])
 check("ciclo1: estado grava as faixas enviadas", state()["alarmed"] == {"wa-a": 0, "wa-c": 2}, str(state()))
+check("ciclo1: sem hold nos comentários, cada linha diz por que não nomeia daemon", text.count("daemon: sem comentário de hold do gate") == 2, text[:500])
+check("ciclo1: sem o log, o texto diz que não leu o motivo do reconciler", "story-delivery.log" in text, text[-400:])
+# 1b) hold lido + log do reconciler: o daemon PROVADO aparece como quem segura; o log lido não gera aviso de falta
+fresh()
+with open(W.DELIVERY_LOG, "w") as f:
+    f.write(LOG)
+w1b = World(list=beadlist("wa-civymy"), anchors=anchors(**{"wa-civymy": 9 * H}), comments=(0, json.dumps([{"text": HOLD}])))
+W._run = w1b
+W.run_cycle(NOW)
+t1b = " ".join([c for c in w1b.sent() if "nudge" in c][0]) if w1b.sent() else ""
+check("ciclo1b: o nudge cita o daemon provado pelo reconciler", "segura (provado pelo reconciler): com.whatsapp.procob-api" in t1b, t1b[:500])
+check("ciclo1b: com o log lido, não diz que ele faltou", "story-delivery.log" not in t1b)
+# 1c) hold lido, log lido mas sem motivo para a bead: o hold aparece COMO suspeito, nunca como 'segura'
+fresh()
+with open(W.DELIVERY_LOG, "w") as f:
+    f.write(LOG)
+w1c = World(list=beadlist("wa-nolog"), anchors=anchors(**{"wa-nolog": 9 * H}), comments=(0, json.dumps([{"text": HOLD}])))
+W._run = w1c
+W.run_cycle(NOW)
+t1c = " ".join([c for c in w1c.sent() if "nudge" in c][0]) if w1c.sent() else ""
+check("ciclo1c: sem motivo do reconciler, o hold é citado como suspeito, não como 'segura'", "com.whatsapp.clientes-dashboard" in t1c and "podem já ter reiniciado" in t1c and "segura (provado" not in t1c, t1c[:500])
+check("ciclo1c: a consulta de comentários é da bead e usa o store WA", [c for c in w1c.calls if "comments" in c] == [["bd", "-C", "/wa", "comments", "wa-nolog", "--json"]], str(w1c.calls))
+# 1d) bd comments falha / não é lista: é "não consegui ler", NUNCA "sem comentário de hold"
+for lbl, res in [("rc!=0", (1, "")), ("lixo", (0, "not json")), ("timeout", None), ("objeto, não lista", (0, '{"a":1}'))]:
+    fresh()
+    wc = World(list=beadlist("wa-c1"), anchors=anchors(**{"wa-c1": 9 * H}), comments=res)
+    W._run = wc
+    W.run_cycle(NOW)
+    tc = " ".join([c for c in wc.sent() if "nudge" in c][0]) if wc.sent() else ""
+    check("comments ilegível (%s): alarma e diz 'não consegui ler os comentários'" % lbl, "wa-c1" in tc and "não consegui ler os comentários" in tc and "sem comentário de hold" not in tc, tc[:400])
+# 1d2) hold lido que não nomeia daemon nenhum: a linha diz isso, não deixa o campo vazio
+fresh()
+nohold = HOLD.replace("GUARDED_SYMBOL_CONFIRMED=com.whatsapp.clientes-dashboard\n", "").replace("GUARDED=com.a com.b\n", "").replace("AFFECTED=com.a\n", "")
+wn = World(list=beadlist("wa-n1"), anchors=anchors(**{"wa-n1": 9 * H}), comments=(0, json.dumps([{"text": nohold}])))
+W._run = wn
+W.run_cycle(NOW)
+tn1 = " ".join([c for c in wn.sent() if "nudge" in c][0]) if wn.sent() else ""
+check("hold sem daemon nomeado: 'o hold não nomeia daemon'", "daemon: o hold não nomeia daemon" in tn1, tn1[:400])
+# 1e) mais beads que MAX_DETAIL: a de fora do detalhe diz isso, e o alarme sai inteiro
+fresh()
+W.MAX_DETAIL = 1
+w1e = World(list=beadlist("wa-d1", "wa-d2"), anchors=anchors(**{"wa-d1": 9 * H, "wa-d2": 8 * H}))
+W._run = w1e
+W.run_cycle(NOW)
+t1e = " ".join([c for c in w1e.sent() if "nudge" in c][0]) if w1e.sent() else ""
+check("MAX_DETAIL: lê os comentários de 1 bead só; a outra diz 'detalhe não lido nesta rodada'", len([c for c in w1e.calls if "comments" in c]) == 1 and "detalhe não lido nesta rodada" in t1e and "wa-d2" in t1e, t1e[:400])
+W.MAX_DETAIL = 12
 fresh()
 # 2) mesma foto -> silêncio (1 vez por bead por faixa)
 w = World(list=beadlist("wa-a", "wa-b", "wa-c"), anchors=anchors(**{"wa-a": 3 * H, "wa-b": 1 * H, "wa-c": 30 * H}))
@@ -410,6 +496,36 @@ for q in (st_dir, st_dir + ".corrupt"):
     if os.path.isdir(q):
         os.rmdir(q)
 W.STATE_PATH = os.path.join(TMP, "state.json")
+
+# 16) log do reconciler ilegível (o caminho é um DIRETÓRIO: open() levanta IsADirectoryError): None, e o alarme diz que não leu
+fresh()
+dl_dir = os.path.join(TMP, "log-is-a-dir")
+os.mkdir(dl_dir)
+W.DELIVERY_LOG = dl_dir
+try:
+    open(dl_dir, "rb")
+    raised = None
+except IsADirectoryError as e:
+    raised = e
+check("log do reconciler: a leitura realmente falha com IsADirectoryError", raised is not None)
+check("log do reconciler ilegível -> None (não '' e não texto inventado)", W._read_log_tail() is None)
+W.DELIVERY_LOG = os.path.join(TMP, "nonexistent-dir", "story-delivery.log")
+check("log do reconciler ausente -> None", W._read_log_tail() is None)
+W.DELIVERY_LOG = dl_dir
+w16 = World(list=beadlist("wa-a"), anchors=anchors(**{"wa-a": 3 * H}))
+W._run = w16
+W.run_cycle(NOW)
+t16 = " ".join([c for c in w16.sent() if "nudge" in c][0]) if w16.sent() else ""
+check("log ilegível: o alarme sai e diz que não leu o motivo do reconciler", "story-delivery.log" in t16 and "wa-a" in t16, t16[-300:])
+os.rmdir(dl_dir)
+W.DELIVERY_LOG = os.path.join(TMP, "story-delivery.log")
+with open(W.DELIVERY_LOG, "w") as f:
+    pass
+check("log do reconciler existe e está vazio -> '' (não None)", W._read_log_tail() == "")
+with open(W.DELIVERY_LOG, "w") as f:
+    f.write("x" * (W.LOG_TAIL_BYTES + 10) + "\n" + LOG)
+check("log maior que o teto: lê só o rabo, e o motivo recente ainda está nele", W.reconciler_why(W._read_log_tail(), "wa-civymy") is not None and len(W._read_log_tail()) <= W.LOG_TAIL_BYTES)
+fresh()
 
 # ── processo de verdade: kill-switch e instância única ─────────────────────────────
 def spawn(env_extra):
