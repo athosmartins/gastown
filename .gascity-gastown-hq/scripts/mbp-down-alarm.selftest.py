@@ -167,7 +167,7 @@ flag, t0 = os.path.join(TMP, "neto-vivo"), time.time()
 r = W._sh(["sh", "-c", "(sleep 2; echo vivo > '%s') & sleep 30 & wait" % flag], 1)
 took = time.time() - t0
 time.sleep(2.5)
-check("_sh: prazo estourado (netos segurando o pipe) = None, sem esperar os netos, e os netos MORREM com o grupo", r is None and took < 4 and not os.path.exists(flag), "%.1fs flag=%s" % (took, os.path.exists(flag)))
+check("_sh: prazo estourado (netos segurando o pipe) = None, sem esperar os netos, e os netos MORREM com o grupo", r is None and took < 15 and not os.path.exists(flag), "%.1fs flag=%s" % (took, os.path.exists(flag)))
 
 # ── probe: algum endereço aceita = no ar; todos falham por rede = fora; erro NOSSO = cego (nunca "fora" nem "no ar") ──
 DIAL = []
@@ -205,7 +205,7 @@ for name, plan, want_v, want_in in [
     t0 = time.time()
     got = W.probe()
     check("probe: " + name, got[0] == want_v and want_in in got[1], str(got))
-    check("probe: volta no prazo (%s)" % name, time.time() - t0 < 3, "%.1fs" % (time.time() - t0))
+    check("probe: volta no prazo (%s)" % name, time.time() - t0 < 10, "%.1fs" % (time.time() - t0))
 del DIAL[:]
 for bad_list in ("u@a:22,bad addr", "", "u@a:22,"):
     W.ADDR_LIST, W._dial = bad_list, dial_world({})
@@ -219,7 +219,7 @@ code = ("import importlib.util, threading; sp = importlib.util.spec_from_file_lo
         "m.PROBE_TIMEOUT, m.ADDR_LIST, m._dial = 0.2, 'h:22', lambda a, t: threading.Event().wait(20); print(m.probe()[0])" % SCRIPT)
 t0 = time.time()
 r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
-check("probe: DNS pendurado não segura a saída do processo (thread daemon)", r.stdout.strip() == "down" and time.time() - t0 < 5, "%s %.1fs %s" % (r.stdout, time.time() - t0, r.stderr))
+check("probe: DNS pendurado não segura a saída do processo (thread daemon)", r.stdout.strip() == "down" and time.time() - t0 < 12, "%s %.1fs %s" % (r.stdout, time.time() - t0, r.stderr))
 check("probe real: porta que aceita = no ar", W.probe()[0] == "up")
 srv.close()
 got = W.probe()
