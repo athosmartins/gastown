@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.gascity.mbp-down-alarm</string>
+
+  <!-- MBP Down Alarm (ga-srhemd7): com sessao nossa registrada no MBP (ESTADO/mbp/running/ nao vazio, ou ilegivel) e o MBP sem aceitar conexao na porta 22 por 10 min,
+       manda UM nudge ao Mayor por episodio (sessoes registradas, ultima resposta vista, beads de alias do MBP). DETECCAO APENAS: nao toca sessao nem bead.
+       Kill-switch MBP_DOWN_ENABLED=0. MBP_DOWN_DRY_RUN=1 loga o que avisaria sem enviar. MBP_DOWN_AFTER_S ajusta os 10 min (minimo 60).
+       StartInterval 67 (fora das faixas de 60 s dos outros jobs): a rodada normal leva 1 a 5 s (a sonda espera 3 s no maximo); a rodada que avisa pode levar ~90 s (bd e nudge),
+       uma vez por episodio, e nem o launchd nem o flock do script deixam duas rodadas ao mesmo tempo. Sem RunAtLoad: a 1a rodada vem em ate 67 s.
+       NAO ESTA CARREGADO AO MERGEAR ESTE ARQUIVO (fica em scripts/ DE PROPOSITO: o deploy so instala plist de packs/town-deltas/assets/). Carregar: docs/runbooks/mbp-down-alarm.md. -->
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/athos/gt/.gascity-gastown-hq/scripts/mbp-down-alarm.py</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq</string>
+
+  <key>StartInterval</key><integer>67</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/mbp-down-alarm.out</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/mbp-down-alarm.err</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/athos/go/bin:/Users/athos/.local/bin</string>
+    <key>HOME</key>
+    <string>/Users/athos</string>
+    <key>GC_CITY_PATH</key>
+    <string>/Users/athos/gt/.gascity-gastown-hq</string>
+    <key>MBP_DOWN_ENABLED</key>
+    <string>1</string>
+    <key>MBP_DOWN_DRY_RUN</key>
+    <string>0</string>
+    <key>BEADS_DOLT_AUTO_START</key>
+    <string>0</string>
+  </dict>
+</dict>
+</plist>
