@@ -348,6 +348,7 @@ def cmd_start(args):
         print("DESLIGADA: %s existe. Encerre a rodada em silêncio." % OFF)
         return 3
     est, erro = ler_estado()
+    aviso_estado = erro  # None se o estado leu; senão o motivo vai ao fim da saída do start, que é o que o dog recebe (o log fica no disco)
     if est is None:
         log("ALARME %s — start segue sem a memória do último início" % erro)
         est = {k: 0 for k in CAMPOS}
@@ -389,6 +390,8 @@ def cmd_start(args):
     print("TETO   %d beads nesta rodada; uma chamada ao bd por vez. Peça: lote travadas 18 · lote suavez 6 · lote triagem 6 (sempre com --rodada %d)." % (LOTE_MAX, t))
     if anterior:
         print("AVISO  a rodada anterior (início %d) não fechou: ficou sem relatório." % anterior)
+    if aviso_estado:  # só aqui, depois de gravar: o texto diz que o arquivo foi regravado
+        print("AVISO  %s — esta rodada seguiu sem a memória do último início (o intervalo mínimo entre rodadas não foi conferido) e regravou o arquivo." % aviso_estado)
     return 0
 
 
@@ -406,7 +409,7 @@ def rodada_aberta(op, t):
 def cmd_lote(args):
     pos, op = opcoes(args, com_valor=("--rodada",))
     t = agora()
-    if not pos or pos[0] not in ("travadas", "suavez", "triagem") or len(pos) > 2 or (len(pos) == 2 and not pos[1].isdigit()):
+    if not pos or pos[0] not in ("travadas", "suavez", "triagem") or len(pos) > 2 or (len(pos) == 2 and not (pos[1].isascii() and pos[1].isdigit())):  # «²».isdigit() é True e o int() abaixo estoura: dígito que não é ASCII é erro de uso (64), não exceção (70)
         raise Uso("coluna")
     info, rc = rodada_aberta(op, t)
     if info is None:
