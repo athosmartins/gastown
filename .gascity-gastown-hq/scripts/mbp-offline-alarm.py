@@ -8,16 +8,17 @@ Contents
 PROBLEMA  Tampa fechada, wifi trocando ou o MBP dormindo: o ssh do provider falha e o inflight-reclaim-guard SEGURA a bead do alias (wa-worker-remote-mbp-1..9), porque a sessão pode estar viva no notebook.
 Segurar é certo, mas o único aviso é o `[MBP-HOLD]` dele, só depois de 6 h (RECLAIM_MBP_HOLD_ALERT_SECS): o trabalho do MBP fica parado em silêncio por horas.
 
-REGRA  Por rodada (launchd, 331 s), de pé ao mesmo tempo: (1) o MBP não responde na porta 22 em NENHUM dos dois nomes do mbp-host.sh (Tailscale e .local: o .local sozinho já deu falso «inalcançável» com o MBP de pé);
+REGRA  Por rodada (launchd, 331 s), de pé ao mesmo tempo: (1) o MBP não responde na porta 22 NO NOME QUE O PROVIDER USA (hosts.mbp.ssh do .gc/session-ssh.json, o Tailscale; o gc-session-ssh não tem rota .local nem proxy: se só o .local responde, o
+provider não conecta e o guard segura a bead). O .local só entra no aviso, como contexto («o notebook está de pé, o caminho do provider não»), e só quando o do provider está mudo;
 (2) o roster (`gc session list --json`, sem `closed`) ainda lista >= 1 sessão `-remote-mbp` (menos closed/archived/failed-create) E há trabalho em jogo: uma sessão que não está `asleep`, ou bead in_progress segurada por alias
 do MBP (bd ilegível conta como em jogo). `asleep` sozinha, sem bead, não alarma: não há o que perder. Por >= MOA_MIN_SECS (600) SEGUIDOS (relógio no estado; lacuna > 1500 s entre rodadas decisivas recomeça): UM nudge ao
 Mayor com as sessões e as beads, de novo em 1 h, 6 h e 24 h; o notify cobre o nudge que não entrega. O fim do episódio loga a duração e as beads daquela hora (item 2 da bead: cada rodada já loga sessões e beads).
 
-TRÊS ESTADOS  Roster, sondas e bd têm tem / não tem / não consegui ler. Ilegível NUNCA vira «MBP de pé» nem «sem sessão»: a rodada é CEGA (nada sai, o episódio aberto fica como está) e a 3ª seguida avisa «DETECTOR CEGO».
+TRÊS ESTADOS  Roster, sondas e bd têm tem / não tem / não consegui ler. Ilegível NUNCA vira «MBP de pé» nem «sem sessão»: a rodada é CEGA (nada sai, o episódio aberto fica como está) e a 3ª seguida avisa «DETECTOR CEGO». Exceção: sonda do provider respondendo = MBP de pé, isso decide sozinho (o episódio fecha, mesmo com o roster ilegível).
 Estado que não grava (ou ilegível) = nada é enviado: o aviso não se desfaz, e sem estado gravável sairia a cada rodada (ga-v0r8pbl).
 
 SÓ DETECTA  Não toca bead, sessão, worktree nem o MBP: lê, avisa e grava o próprio estado (.gc/state/mbp-offline-alarm.json). Mergeado ≠ vivo: o plist fica em scripts/, não carregado. Env: MOA_ENABLED (só "0" desliga),
-MOA_DRY_RUN (só "0" envia), MOA_MIN_SECS (>= 60), MOA_PROBE_S; MOA_PORT, MOA_GC, MOA_BD e MOA_NOTIFY existem para os testes. Detalhe: docs/runbooks/mbp-offline-alarm.md.
+MOA_DRY_RUN (só "0" envia), MOA_MIN_SECS (>= 60), MOA_PROBE_S; GC_SSH_CONFIG (o arquivo do provider, só leitura); MOA_PORT, MOA_GC, MOA_BD e MOA_NOTIFY existem para os testes. Detalhe: docs/runbooks/mbp-offline-alarm.md.
 """
 import errno
 import fcntl
@@ -72,6 +73,21 @@ def _hosts(env=None):
             for label, key, dflt in (("tailscale", "MBP_TS_HOST", "athos@athoss-macbook-pro"), ("lan", "MBP_LAN_HOST", "athos@athoss-macbook-pro.local"))]
 
 HOSTS = _hosts()
+
+def _provider_host():
+    """(host, 'config'|'fallback'): o alvo do ssh do PROVIDER, lido do mesmo arquivo que o gc-session-ssh lê ($GC_SSH_CONFIG ou <cidade>/.gc/session-ssh.json, hosts.mbp.ssh, user@ cai)."""
+    path = os.environ.get("GC_SSH_CONFIG") or os.path.join(CITY, ".gc", "session-ssh.json")
+    # vazio → o nome do Tailscale (sem host mbp, sem ssh ou ssh que não é texto), DITO no log a cada rodada; falhou/ilegível → o mesmo fallback, dito igual (arquivo ausente, lixo, forma errada): o runbook do MBP afirma que o ssh do provider é o Tailscale
+    try:
+        with open(path) as f:
+            ssh = json.load(f)["hosts"]["mbp"]["ssh"]
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        ssh = None
+    host = ssh.split("@", 1)[-1] if isinstance(ssh, str) else ""
+    if host:
+        return host, "config"
+    _log("WARN: hosts.mbp.ssh ilegível ou ausente em %s — o alvo da sonda é o nome do Tailscale (%s), o que o runbook diz que o provider usa" % (path, HOSTS[0][1]))
+    return HOSTS[0][1], "fallback"
 
 def _log(msg):
     print("[mbp-offline] %s" % msg, flush=True)
@@ -131,13 +147,12 @@ def _tcp_probe(host):
 _probe = _tcp_probe  # seam de teste: host -> estado
 
 def _reach():
-    return [(label, host, _probe(host)) for label, host in HOSTS]
-
-def reach_of(states):
-    """up se algum nome responde; down só com TODOS sem resposta; o resto (algum não se leu, ou nenhum nome) é unknown."""
-    if "up" in states:
-        return "up"
-    return "down" if states and all(s == "down" for s in states) else "unknown"
+    """[(rótulo, host, estado)]: o 1º é o alvo do PROVIDER e é o único que DECIDE (o provider não tem outra rota); o .local entra só como contexto do aviso, e só com o do provider mudo."""
+    host, src = _provider_host()
+    out = [("provider" if src == "config" else "provider-fallback", host, _probe(host))]
+    if out[0][2] == "down":
+        out.append(("lan", HOSTS[1][1], _probe(HOSTS[1][1])))
+    return out
 
 def _roster():
     # lista de linhas; falhou/ilegível/VAZIA → None (cidade viva nunca tem 0 sessões: «ninguém» seria um veredito inventado); nenhuma chave de identidade em texto em NENHUMA linha (formato que não conheço) → None também:
@@ -179,15 +194,18 @@ def _fmt_beads(b):
 
 def format_alarm(age, band, probes, live, beads):
     """(texto do nudge, texto curto do notify)."""
-    hosts = " e ".join("%s (%s)" % (label, host) for label, host, _ in probes) or "os nomes do MBP"
+    (label, host, _), lan = probes[0], next(((h, s) for l, h, s in probes[1:] if l == "lan"), None)
+    hosts = "%s, o alvo do ssh do provider%s" % (host, "" if label == "provider" else " (NÃO li hosts.mbp.ssh do .gc/session-ssh.json: é o nome do Tailscale)")
+    # a LAN é contexto, nunca veredito (o provider não tem rota .local)
+    ctx = "" if lan is None else " LAN (%s): %s." % (lan[0], "RESPONDE: o notebook está de pé, só o caminho do provider (Tailscale) caiu" if lan[1] == "up" else "também sem resposta" if lan[1] == "down" else "não consegui saber")
     if beads is None:
         held = "NÃO consegui ler as beads in_progress do WA (o bd falhou): confira com `bd -C %s list --status in_progress`" % STORE
     else:
         held = ("beads in_progress seguradas por alias do MBP: " + ", ".join("%s (%s)" % b for b in beads)) if beads else "nenhuma bead in_progress segurada por alias do MBP"
-    long_msg = ("MBP FORA DA REDE com sessão da cidade nele há %s (faixa %d): a porta 22 não responde em %s, e o engine ainda lista %d sessão(ões) do MBP: %s. %s. "
+    long_msg = ("MBP FORA DA REDE com sessão da cidade nele há %s (faixa %d): a porta 22 não responde em %s, e o engine ainda lista %d sessão(ões) do MBP: %s. %s.%s "
                 "O inflight-reclaim-guard SEGURA essas beads (não as reclama no mini: a sessão pode estar viva no notebook) e só avisa depois de 6 h. Só detecta: nada foi alterado. "
                 "Decida: esperar o notebook voltar, ou soltar a bead à mão com `mbp-node-dispatch.sh release <bead>` DEPOIS de conferir que a sessão não existe mais lá (docs/runbooks/mbp-wa-node.md, corte 3)."
-                % (_h(age), band, hosts, len(live), ", ".join("%s (%s)" % s for s in live), held))
+                % (_h(age), band, hosts, len(live), ", ".join("%s (%s)" % s for s in live), held, ctx))
     short = "MBP fora da rede há %s com %d sessão(ões) listada(s) no engine; beads: %s" % (_h(age), len(live), _fmt_beads(beads))
     return long_msg, short
 
@@ -279,17 +297,17 @@ def run_cycle(now=None):
         _log("STATE-ERROR: %s ilegível — sem deduplicação nada é enviado agora; arquivo posto de lado, a próxima rodada recomeça limpa" % STATE_PATH)
         return 0
     rows, probes = _roster(), _reach()
-    mbp = reach_of([p[2] for p in probes])
-    tcp = ",".join("%s:%s" % (p[0], p[2]) for p in probes)
-    if rows is None or mbp == "unknown":
-        return _blind(st, "o roster do engine" if rows is None else "as sondas da porta %d" % PORT, tcp)
-    live = mbp_sessions(rows)
+    mbp, tcp = probes[0][2], ",".join("%s:%s" % (p[0], p[2]) for p in probes)     # só a sonda do provider decide
+    # o MBP provadamente de pé fecha o episódio com ou sem roster (o roster só importa com ele mudo); ilegível com o MBP mudo ou sem saber = CEGA
+    if mbp == "unknown" or (rows is None and mbp != "up"):
+        return _blind(st, "o roster do engine" if rows is None else "a sonda da porta %d" % PORT, tcp)
+    live = mbp_sessions(rows) if rows is not None else None      # None só com o MBP de pé: nunca «0 sessões»
     down = mbp == "down" and bool(live)
     was_open = st["since"] is not None
     held = _beads() if (down or was_open) else "n/a"       # só lê o bd com o MBP mudo e sessão listada, ou com episódio aberto: a rodada normal (MBP de pé) não custa um bd
     # em jogo: sessão que pode estar trabalhando (qualquer uma menos asleep) ou bead segurada; bd ilegível (None) conta (o lado que avisa). Só asleep e nenhuma bead: nada a perder, e alarmaria toda noite de tampa fechada
     cond = down and (held is None or bool(held) or any(s != "asleep" for _, s in live))
-    _log("mbp=%s tcp=%s sessoes=%d [%s] beads=%s" % (mbp, tcp, len(live), ",".join("%s:%s" % s for s in live), _fmt_beads(held)))
+    _log("mbp=%s tcp=%s sessoes=%s [%s] beads=%s" % (mbp, tcp, "?" if live is None else len(live), ",".join("%s:%s" % s for s in live or ()), _fmt_beads(held)))
     band, age = -1, 0
     if cond:
         if not was_open or not 0 <= now - st["last"] <= GAP_SECS:   # sem continuidade provada (1ª vista, lacuna, relógio que voltou) o relógio recomeça: nunca uma idade inflada

@@ -19,6 +19,10 @@ NOW, ROUND = 1_790_000_000, 331  # ROUND = o StartInterval do plist
 W.STATE_PATH, W.LOCK_PATH = os.path.join(TMP, "state.json"), os.path.join(TMP, "lock")
 W.GC_BIN, W.BD_BIN, W.NOTIFY_BIN, W.STORE, W.MAYOR, W.DRY_RUN = "gc", "bd", "notify", "/wa", "mayor/", False
 BLOCK = W.STATE_PATH + ".tmp"
+CFG = os.path.join(TMP, "session-ssh.json")       # o arquivo do PROVIDER (hosts.mbp.ssh): o mundo falso tem o mesmo nome do Tailscale que o mbp-host.sh
+with open(CFG, "w") as f:
+    json.dump({"hosts": {"mbp": {"ssh": "athos@ts.h"}, "hetzner": {"ssh": "hetzner-teste"}}}, f)
+os.environ["GC_SSH_CONFIG"] = CFG
 MBP1, MBP2 = "wa-worker-remote-mbp-1", "wa-worker-remote-mbp-2"
 DELIVERED, QUEUED = (0, '{"ok": true, "outcome": "delivered"}'), (0, '{"ok": true, "outcome": "queued"}')
 STATE0 = dict(since=None, last=None, band=-1, blind=0, blind_notified=False)
@@ -144,9 +148,7 @@ def g_pure():
     for age, want in [(-5, -1), (0, -1), (599, -1), (600, 0), (3599, 0), (3600, 1), (21599, 1), (21600, 2), (86399, 2), (86400, 3), (10 ** 9, 3)]:
         check("band_of(%d) = %d" % (age, want), W.band_of(age) == want, str(W.band_of(age)))
     check("os limites do plano: 10 min, 1 h, 6 h, 24 h", tuple(W.BANDS) == (600, 3600, 21600, 86400), str(W.BANDS))
-    for st, want in [(("up", "up"), "up"), (("down", "up"), "up"), (("up", "down"), "up"), (("unknown", "up"), "up"), (("down", "down"), "down"), (("unknown", "down"), "unknown"),
-                     (("down", "unknown"), "unknown"), (("unknown", "unknown"), "unknown"), ((), "unknown")]:
-        check("reach_of%s = %s" % (st, want), W.reach_of(st) == want, W.reach_of(st))
+    check("o veredito não é mais «qualquer nome responde»: reach_of não existe (a sonda do provider decide sozinha)", not hasattr(W, "reach_of"))
     for sec, want in [(662, "11 min"), (3599, "59 min"), (3600, "1.0 h"), (3700, "1.0 h"), (90000, "25.0 h")]:
         check("_h(%d) = %s" % (sec, want), W._h(sec) == want, W._h(sec))
     os.environ.pop("MOA_X", None)
@@ -159,6 +161,39 @@ def g_pure():
     check("_hosts: os padrões são os do mbp-host.sh (os mesmos nomes que o provider e o mbp-run.sh falam)", W._hosts({}) == [("tailscale", ts), ("lan", lan)], str(W._hosts({})))
     got = W._hosts({"MBP_TS_HOST": "u@a.b", "MBP_LAN_HOST": ""})
     check("_hosts: variável do ambiente vence, user@ cai, vazio volta ao padrão", got == [("tailscale", "a.b"), ("lan", lan)], str(got))
+    fb, p2 = (W.HOSTS[0][1], "fallback"), os.path.join(TMP, "p2.json")
+
+    def prov(body, path=p2):
+        os.environ["GC_SSH_CONFIG"] = path
+        if body is not None:
+            with open(path, "wb" if isinstance(body, bytes) else "w") as f:
+                f.write(body) if isinstance(body, (str, bytes)) else json.dump(body, f)
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            return W._provider_host(), buf.getvalue()
+    for d, body, want in [("hosts.mbp.ssh, user@ cai (o do provider, não o nome do mbp-host.sh)", {"hosts": {"mbp": {"ssh": "athos@prov.h"}, "x": {"ssh": "o@outro"}}}, ("prov.h", "config")), ("sem user@", {"hosts": {"mbp": {"ssh": "prov.h"}}}, ("prov.h", "config")),
+                          ("sem o host mbp", {"hosts": {"hetzner": {"ssh": "hetzner-teste"}}}, fb), ("ssh que não é texto", {"hosts": {"mbp": {"ssh": 5}}}, fb), ("ssh vazio", {"hosts": {"mbp": {"ssh": ""}}}, fb),
+                          ("ssh «user@» sem host", {"hosts": {"mbp": {"ssh": "athos@"}}}, fb), ("hosts que não é objeto", {"hosts": [1]}, fb), ("raiz que é lista", [1], fb), ("lixo", "{not json", fb),
+                          ("bytes que não decodificam", b"\xff\xfe\x00{", fb), ("aninhamento que estoura a recursão", b"[" * 200000, fb)]:
+        got, log = prov(body)
+        check("_provider_host: %s" % d, got == want and ("WARN" in log) == (want[1] == "fallback"), "%s %s" % (got, log))
+    got, log = prov(None, os.path.join(TMP, "naoexiste.json"))
+    check("_provider_host: arquivo ausente = fallback no Tailscale, dito no log (nunca «MBP de pé» nem alvo inventado)", got == fb and "WARN" in log and W.HOSTS[0][1] in log, "%s %s" % (got, log))
+    os.mkdir(os.path.join(TMP, "dir.json"))
+    got, log = prov(None, os.path.join(TMP, "dir.json"))
+    check("_provider_host: um diretório no lugar do arquivo (OSError) = fallback, dito no log", got == fb and "WARN" in log, "%s %s" % (got, log))
+    city2 = os.path.join(TMP, "city2")
+    os.makedirs(os.path.join(city2, ".gc"))
+    with open(os.path.join(city2, ".gc", "session-ssh.json"), "w") as f:
+        json.dump({"hosts": {"mbp": {"ssh": "athos@viaCidade.h"}}}, f)
+    keep_city, W.CITY, os.environ["GC_SSH_CONFIG"] = W.CITY, city2, ""
+    got = W._provider_host()
+    W.CITY = keep_city
+    check("_provider_host: sem GC_SSH_CONFIG (ou vazio) lê <cidade>/.gc/session-ssh.json, o caminho padrão do provider", got == ("viaCidade.h", "config"), str(got))
+    os.environ["GC_SSH_CONFIG"] = CFG
+    prov_src = open(os.path.join(HERE, "gc-session-ssh")).read()
+    check("o arquivo, a chave e a variável são os que o gc-session-ssh lê (hosts.<host>.ssh em GC_SSH_CONFIG ou .gc/session-ssh.json), e o ssh dele termina no cfg.ssh sem proxy nem .local",
+          'os.environ.get("GC_SSH_CONFIG") or os.path.join(city, ".gc", "session-ssh.json")' in prov_src and 'self.ssh = self.need(h, "ssh", HOST_RE)' in prov_src and "cfg.ssh_opts + [cfg.ssh]" in prov_src
+          and "ProxyJump" not in prov_src and "macbook-pro" not in prov_src, "o provider mudou: reconfira a regra «o provider usa só hosts.mbp.ssh»")
     for d, raw, want in [("objeto", '{"a": 1}', {"a": 1}), ("aviso antes", 'WARN x\nWARN y\n{"a": 1}\n', {"a": 1}), ("aviso que parece lista antes", '[warn] cache frio\n{"a": 1}', {"a": 1}),
                          ("resumo depois", '[1, 2]\nresumo: 2 beads', [1, 2]), ("JSON indentado", '  {"a": 1}', {"a": 1}), ("aninhamento que estoura a recursão", "[" * 200000, None), ("vazio", "", None),
                          ("só espaço", "  \n", None), ("None", None, None), ("cortado", '{"a": ', None), ("lixo", "garbage", None), ("número solto não é lista nem objeto", "3", None)]:
@@ -273,11 +308,16 @@ def g_reads():
 
 @group
 def g_message():
-    FA = lambda age=700, band=0, bd=[], probes=[]: W.format_alarm(age, band, probes, [(MBP1, "active")], bd)
-    long_msg, short = W.format_alarm(662, 0, [("tailscale", "ts.h", "down"), ("lan", "lan.h", "down")], [(MBP1, "asleep"), (MBP2, "active")], [("wa-b1", MBP1)])
-    for d, frag in [("título", "MBP FORA DA REDE"), ("idade", "11 min"), ("porta", "a porta 22 não responde"), ("os dois nomes", "ts.h"), ("o outro nome", "lan.h"), ("sessão com estado", MBP1 + " (asleep)"),
+    PD = [("provider", "ts.h", "down")]
+    FA = lambda age=700, band=0, bd=[], probes=PD: W.format_alarm(age, band, probes, [(MBP1, "active")], bd)
+    long_msg, short = W.format_alarm(662, 0, PD + [("lan", "lan.h", "down")], [(MBP1, "asleep"), (MBP2, "active")], [("wa-b1", MBP1)])
+    for d, frag in [("título", "MBP FORA DA REDE"), ("idade", "11 min"), ("porta", "a porta 22 não responde"), ("o nome que o provider usa", "ts.h, o alvo do ssh do provider"), ("LAN muda, só contexto", "LAN (lan.h): também sem resposta"), ("sessão com estado", MBP1 + " (asleep)"),
                     ("a outra sessão", MBP2 + " (active)"), ("a bead segurada", "wa-b1"), ("o que fazer", "mbp-node-dispatch.sh release"), ("o guard só avisa em 6 h", "6 h"), ("só detecta", "nada foi alterado")]:
         check("format_alarm: " + d, frag in long_msg, long_msg)
+    for d, probes, frag, nofrag in [("LAN responde: diz que o notebook está de pé e só o caminho do provider caiu", PD + [("lan", "lan.h", "up")], "LAN (lan.h): RESPONDE: o notebook está de pé, só o caminho do provider (Tailscale) caiu", "NÃO li"),
+                                    ("LAN ilegível: diz que não sabe, nunca «responde» nem «sem resposta»", PD + [("lan", "lan.h", "unknown")], "LAN (lan.h): não consegui saber", "RESPONDE"),
+                                    ("sem sonda da LAN: nenhuma frase de LAN", PD, "ts.h", "LAN"), ("alvo do fallback: diz que NÃO leu o hosts.mbp.ssh", [("provider-fallback", "ts.h", "down")], "NÃO li hosts.mbp.ssh", "LAN")]:
+        check("format_alarm: " + d, frag in FA(probes=probes)[0] and nofrag not in FA(probes=probes)[0], FA(probes=probes)[0])
     check("format_alarm: o curto traz MBP, a idade, quantas sessões e as beads", all(x in short for x in ("MBP", "11 min", "2 sessão(ões)", "beads: wa-b1")) and len(short) < 200, short)
     check("format_alarm: o curto diz «?» para bead ilegível e «-» para nenhuma", "beads: ?" in FA(bd=None)[1] and "beads: -" in FA()[1])
     check("format_alarm: lista vazia diz «nenhuma»; ilegível (None) diz que não leu, nunca «nenhuma»", "nenhuma bead" in FA()[0] and "NÃO consegui ler" in FA(bd=None)[0] and "nenhuma bead" not in FA(bd=None)[0])
@@ -299,13 +339,19 @@ def g_timeline():
 
 @group
 def g_condition():
-    for d, why, kw in [("só um nome mudo (.local fora, Tailscale de pé)", "mbp-de-pe", dict(probe={"ts.h": "up", "lan.h": "down"})), ("só o outro", "mbp-de-pe", dict(probe={"ts.h": "down", "lan.h": "up"})),
+    for d, why, kw in [("só o .local mudo (o provider conecta pelo Tailscale)", "mbp-de-pe", dict(probe={"ts.h": "up", "lan.h": "down"})),
                        ("MBP de pé", "mbp-de-pe", dict(probe="up")), ("mudo, mas o roster não tem sessão dele", "sem-sessao", dict(rows=[row("wa-worker-remote-1"), row(MBP1, "closed"), row(MBP1, "failed-create", closed=True)])),
                        ("mudo, roster só com Hetzner e crew", "sem-sessao", dict(rows=[row("thies-wa"), row("dog-remote-gawispa4dr67")])),
                        ("mudo, só sessão asleep e nenhuma bead segurada: nada a perder", "nada-em-jogo", dict(rows=[row(MBP1, "asleep")], bd=beads()))]:
         w, rc, log = once(0, **kw)
         check("sem alarme: %s — o episódio fecha, dizendo por quê" % d, w.out() == (0, 0) and rc == 0 and state()["since"] is None and state()["band"] == -1 and "por=" + why in log, str(state()) + log)
     check("controle: o mesmo estado, com a condição de pé, avisa (os 'sem alarme' acima não passam de graça)", once(0)[0].out() == (1, 0))
+    w, _, log = once(0, probe={"ts.h": "down", "lan.h": "up"})
+    check("alarma: o Tailscale (o caminho do provider) mudo com o .local respondendo — o caso do gate; o aviso diz que o notebook está de pé e a bead segurada", w.out() == (1, 0) and "LAN (lan.h): RESPONDE" in txt(w) and "mbp=down" in log and "provider:down,lan:up" in log, txt(w) + log)
+    w, _, _ = once(0, probe={"ts.h": "down", "lan.h": "unknown"})
+    check("alarma: Tailscale mudo e .local que não se leu — o .local nunca decide", w.out() == (1, 0) and "LAN (lan.h): não consegui saber" in txt(w), txt(w))
+    w, _, log = once(0, probe="up")
+    check("MBP de pé: a LAN nem é sondada (só entra como contexto, com o provider mudo)", "tcp=provider:up " in log and "lan:" not in log, log)
     for d, kw in [("só asleep MAS com bead segurada (o engine lendo o ssh caído)", dict(rows=[row(MBP1, "asleep")])), ("só asleep e bd ilegível: não dá para provar que não há nada a perder", dict(rows=[row(MBP1, "asleep")], bd=(1, ""))),
                   ("sessão active sem nenhuma bead", dict(rows=[row(MBP2)], bd=beads()))]:
         check("alarma: " + d, once(0, **kw)[0].out() == (1, 0))
@@ -335,7 +381,15 @@ def g_blind():
               w.out() == (0, 0) and (s["since"], s["last"], s["band"], s["blind"]) == (NOW - 700, NOW - ROUND, -1, 1) and "CEGA" in log and "mbp=up" not in log, "%s %s" % (s, log))
     fresh()
     w, _, _ = once(0, st=None, probe={"ts.h": "unknown", "lan.h": "up"})
-    check("uma sonda sem saber e outra respondendo = o MBP está de pé (decide, não é cega)", state()["blind"] == 0 and w.out() == (0, 0))
+    check("o provider sem saber e o .local respondendo = CEGA (o .local nunca decide: não é «MBP de pé»)", state()["blind"] == 1 and w.out() == (0, 0), str(state()))
+    for d, kw in [("roster ilegível", dict(rows=(1, ""))), ("roster que não rodou", dict(rows=None))]:
+        w, rc, log = once(0, **kw, probe="up")
+        s = state()
+        check("MBP provadamente de pé com %s: decide sem o roster — episódio FECHADO, não é rodada cega, o log diz o fim por mbp-de-pe e sessoes=?" % d,
+              w.out() == (0, 0) and rc == 0 and (s["since"], s["last"], s["band"], s["blind"]) == (None, None, -1, 0) and "por=mbp-de-pe" in log and "sessoes=?" in log and "CEGA" not in log, "%s %s" % (s, log))
+    once(1, st=dict(since=NOW - 700 - ROUND, last=NOW - ROUND), rows=(1, ""), probe="up")
+    w, _, _ = once(2, st=None, probe="down")
+    check("a repro do gate: roster ilegível com o MBP de pé ENTRE duas quedas — a 3ª rodada abre episódio NOVO (since=agora), nunca «há 16 min» herdado", state()["since"] == NOW + 2 * ROUND and w.out() == (0, 0), "%s %s" % (state(), w.out()))
     fresh()
     ws = [once(k, st=None, rows=(1, ""))[0] for k in range(1, 6)]
     check("3 rodadas cegas seguidas: 1 aviso (nudge) na 3ª, nenhum na 4ª e 5ª", [x.out() for x in ws] == [(0, 0), (0, 0), (1, 0), (0, 0), (0, 0)], str([x.out() for x in ws]))
@@ -471,7 +525,9 @@ def g_process():
     port = s.getsockname()[1]
     s.close()
     env = {"MOA_GC": os.path.join(TMP, "gc"), "MOA_BD": os.path.join(TMP, "bd"), "MOA_NOTIFY": os.path.join(TMP, "notify"), "STUB_LOG": log, "STUB_ROSTER": ros,
-           "MOA_DRY_RUN": "0", "MOA_PORT": str(port), "MOA_PROBE_S": "1", "MBP_TS_HOST": "u@127.0.0.1", "MBP_LAN_HOST": "u@127.0.0.1"}
+           "MOA_DRY_RUN": "0", "MOA_PORT": str(port), "MOA_PROBE_S": "1", "MBP_TS_HOST": "u@127.0.0.1", "MBP_LAN_HOST": "u@127.0.0.1", "GC_SSH_CONFIG": os.path.join(TMP, "e2e-ssh.json")}
+    with open(env["GC_SSH_CONFIG"], "w") as f:
+        json.dump({"hosts": {"mbp": {"ssh": "u@127.0.0.1"}}}, f)
     t = int(time.time())
 
     def arm():
@@ -488,6 +544,19 @@ def g_process():
     check("ponta a ponta: o processo real lê o roster, vê a porta muda e manda UM nudge ao mayor/ com a bead", rc == 0 and nudges() == 1 and "MBP FORA DA REDE" in text and "wa-e2e" in text, "%s\n%s\n%s" % (out, err, text))
     rc, out, _ = proc(env, cdir)
     check("ponta a ponta: a rodada seguinte não repete e o estado ficou na faixa 0", rc == 0 and nudges() == 1 and json.load(open(sp))["band"] == 0, out)
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    arm()
+    before = nudges()
+    rc, out, _ = proc(dict(env, MOA_PORT=str(srv.getsockname()[1]), MBP_TS_HOST="u@nao-resolve.invalid", MBP_LAN_HOST="u@nao-resolve.invalid"), cdir)
+    check("ponta a ponta: o alvo vem do hosts.mbp.ssh do arquivo (e não dos nomes do mbp-host.sh): porta do provider respondendo = MBP de pé, episódio fechado, nenhum nudge",
+          rc == 0 and nudges() == before and "tcp=provider:up" in out and "EPISODIO-FIM" in out and json.load(open(sp))["since"] is None, out)
+    srv.close()
+    arm()
+    rc, out, _ = proc(dict(env, GC_SSH_CONFIG=os.path.join(TMP, "naoexiste.json")), cdir)
+    check("ponta a ponta: sem o arquivo do provider cai no nome do Tailscale (MBP_TS_HOST), diz WARN no log e o aviso diz que NÃO leu o hosts.mbp.ssh", rc == 0 and nudges() == before + 1 and "WARN: hosts.mbp.ssh" in out and "tcp=provider-fallback:down" in out
+          and "NÃO li hosts.mbp.ssh" in open(log).read(), out)
     for d, extra in [("MOA_DRY_RUN ausente", None), ("MOA_DRY_RUN=false (erro de digitação)", "false"), ("MOA_DRY_RUN vazio", "")]:
         arm()
         before = nudges()

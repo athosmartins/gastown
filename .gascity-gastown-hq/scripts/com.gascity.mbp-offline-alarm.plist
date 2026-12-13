@@ -4,8 +4,8 @@
 <dict>
   <key>Label</key><string>com.gascity.mbp-offline-alarm</string>
 
-  <!-- MBP Offline Alarm (2026-12-13, ga-h0kb7dg): o MBP nao responde na porta 22 (Tailscale e .local) e o engine ainda lista sessao da cidade nele com trabalho em jogo.
-       Por rodada: le o roster (gc session list), sonda os dois nomes e, com isso de pe por 10 min seguidos, manda UM nudge ao Mayor (de novo em 1 h, 6 h e 24 h; o notify
+  <!-- MBP Offline Alarm (2026-12-13, ga-h0kb7dg): o MBP nao responde na porta 22 no nome que o provider usa (hosts.mbp.ssh, o Tailscale) e o engine ainda lista sessao da cidade nele com trabalho em jogo.
+       Por rodada: le o roster (gc session list), sonda o nome do provider (so com ele mudo, sonda tambem o .local, como contexto do aviso) e, com isso de pe por 10 min seguidos, manda UM nudge ao Mayor (de novo em 1 h, 6 h e 24 h; o notify
        cobre o nudge que nao entregou). DETECCAO APENAS: nenhuma bead, sessao ou arquivo da cidade e alterado. KILL-SWITCH MOA_ENABLED=0. MOA_DRY_RUN=1 loga o que avisaria sem enviar.
        StartInterval 331: a duracao de um run NAO foi medida (o mini nao e alcancavel do no que escreveu isto). Pior caso pela soma dos tetos de cada chamada: roster 150 s, duas
        sondas de 6 s, bd 60 s, nudge 40 s, notify 40 s = 302 s, menos que 331 (o selftest confere a soma); o flock do script ainda impede dois runs ao mesmo tempo (ga-y0g5x).
