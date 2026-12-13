@@ -20,6 +20,9 @@ CITY = os.environ.get("GC_CITY_PATH", "/Users/athos/gt/.gascity-gastown-hq")
 HOST = os.environ.get("MBP_DOWN_HOST", "mbp")  # o nome do host na config do gc-session-ssh: o registro de sessões mora em <estado>/<host>/running/
 STATE_DIR = os.environ.get("GC_EXEC_STATE_DIR") or os.path.join(CITY, ".gc", "runtime", "session-ssh")  # a mesma regra do provider
 STATE_PATH = os.path.join(CITY, ".gc", "state", "mbp-down-alarm.json")
+LOCK_PATH = os.path.join(CITY, ".gc", "mbp-down-alarm.lock")
+ENABLED = os.environ.get("MBP_DOWN_ENABLED", "1") == "1"
+DRY_RUN = os.environ.get("MBP_DOWN_DRY_RUN", "0") != "0"  # só "0" envia: "1", "true", vazio ou erro de digitação ficam no lado inerte (dry-run)
 KEYS = ("last_ok", "down_since", "alerted", "blind_since", "blind_alerted")
 _ADDR_RE = re.compile(r"(?:[A-Za-z0-9._-]+@)?([A-Za-z0-9][A-Za-z0-9._-]*)(?::([0-9]{1,5}))?")
 
@@ -229,3 +232,62 @@ def format_alarm(kind, st, now, reg, detail, holders):
     last = "última resposta vista às %s" % _hm(st["last_ok"]) if st["last_ok"] is not None else "nenhuma resposta vista antes por este vigia"
     return ("[mbp-down-alarm] O MBP está sem resposta há %d min (desde %s; %s). %s. Sonda TCP/22: %s. %s. O reclaim guard SEGURA essas beads enquanto o roster tiver a sessão e só avisa em 6 h; "
             "ninguém mais olha. Só detecto: não toquei em sessão nem bead; decida você. Um aviso por episódio." % ((now - st["down_since"]) // 60, _hm(st["down_since"]), last, sess, _clean(detail), beads))
+
+
+def run_cycle(now=None):
+    """0 normal; 1 quando o estado não pôde ser lido nem posto de lado, ou não gravou."""
+    now = int(time.time()) if now is None else now
+    st = load_state()
+    if st is None:  # sem estado não há como deduplicar: nada é enviado nesta rodada
+        try:
+            os.replace(STATE_PATH, STATE_PATH + ".corrupt")
+        except OSError as e:
+            _log("STATE-ERROR: %s ilegível e não consigo pô-lo de lado (%r): nada é enviado, a cada rodada, até alguém olhar" % (STATE_PATH, e))
+            return 1
+        _log("STATE-ERROR: %s ilegível: posto de lado em .corrupt, nada enviado agora; a próxima rodada recomeça limpa" % STATE_PATH)
+        return 0
+    reg = read_registry()
+    armed = reg[0] == "ilegivel" or bool(reg[1])
+    verdict, detail = probe() if armed else (None, "")
+    if armed:
+        _log("armado: %s; sonda=%s (%s)" % ("%d sessão(ões) registrada(s)" % len(reg[1]) if reg[0] == "ok" else "registro ilegível: " + _clean(reg[1]), verdict, _clean(detail)))
+    else:
+        _log("quieto: nenhuma sessão registrada no MBP")
+    new, action = step(st, verdict, now, armed)
+    if action is None:
+        return 0 if new == st or save_state(new) else 1
+    if not save_state(new):  # sem estado gravável o mesmo aviso sairia a cada rodada, e o nudge não se desfaz: nada é enviado
+        _log("STATE-ERROR: o estado não grava: nada é enviado nesta rodada (aviso '%s' pendente)" % action)
+        return 1
+    text = format_alarm(action, new, now, reg, detail, read_holders())
+    if DRY_RUN:
+        _log("DRY_RUN: avisaria (%s): %s" % (action, text))
+        return 0
+    if not nudge(text):
+        _log("WARN: o nudge não foi entregue: o episódio segue 'não avisado' e entra na próxima rodada")
+        return 0
+    new["alerted" if action == "down" else "blind_alerted"] = now
+    _log("ALERT enviado (%s): %s" % (action, text))
+    return 0 if save_state(new) else 1
+
+
+def main():
+    _log("start enabled=%s dry_run=%s after=%ds host=%s" % (ENABLED, DRY_RUN, AFTER_S, HOST))  # loga SEMPRE primeiro: o daemon-presence-watchdog lê o .out como batimento
+    if not ENABLED:
+        _log("kill-switch MBP_DOWN_ENABLED=0: no-op")
+        return 0
+    try:
+        os.makedirs(os.path.dirname(LOCK_PATH), exist_ok=True)
+        lock = open(LOCK_PATH, "w")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        _log("outra instância segura o lock: saindo")
+        return 0
+    except OSError as e:
+        _log("WARN: sem lock (%r): NÃO roda sem a trava de instância única" % e)
+        return 1
+    return run_cycle()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

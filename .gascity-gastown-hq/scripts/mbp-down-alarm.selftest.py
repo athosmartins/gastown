@@ -5,7 +5,7 @@ Funções puras em tabela; run_cycle por um mundo falso (seams `_run` e `_dial`)
 que o script cita (mbp-host.sh, inflight-reclaim-guard.py, mbp-node-capacity.py, o plist). "Não consegui ler" jamais vira "sem sessão", "MBP no ar" nem "alarme enviado".
 Uso:  python3 mbp-down-alarm.selftest.py     (rc 0 = verde; MBPDOWN_UNDER_TEST=<copia> roda um mutante)
 """
-import errno, importlib.util, json, os, socket, subprocess, sys, tempfile, threading, time
+import errno, fcntl, importlib.util, json, os, plistlib, re, socket, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.environ.get("MBPDOWN_UNDER_TEST", os.path.join(HERE, "mbp-down-alarm.py"))
@@ -229,6 +229,199 @@ check("aviso: uma linha, sem controle nem marca bidi vindos de nome de arquivo/b
 check("aviso: nomes demais viram '+N'", "+4" in W.format_alarm("down", ST, NOW, ("ok", ["s%d" % i for i in range(12)]), "x", ([], [])))
 mb = W.format_alarm("blind", S(blind_since=NOW - 660), NOW, REG, "RuntimeError: boom", ([], []))
 check("aviso cego: diz que NÃO sabe e não diz que o MBP caiu", "NÃO SEI" in mb and "11 min" in mb and "RuntimeError: boom" in mb and "sem resposta" not in mb, mb)
+
+# ── run_cycle: mundo falso (registro no disco; sonda, gc e bd por seam). Cada rodada tem hora própria (NOW + t) ──
+GCOK, BDOK = (0, json.dumps({"ok": True, "outcome": "delivered"}), ""), (0, json.dumps([bead("wa-77", "wa-worker-remote-mbp-1")]), "")
+GCR, BDR, SENT = [GCOK], [BDOK], []
+UP, DOWN = {TS: "ok", LAN: "ok"}, {TS: socket.timeout(), LAN: ConnectionRefusedError()}
+RUN_D = os.path.join(W.STATE_DIR, "mbp", "running")
+
+
+def run(argv, timeout):
+    if "nudge" in argv:
+        SENT.append(argv[4])
+        return GCR[0]
+    return BDR[0]
+
+
+def fresh(names=("wa-worker-remote-mbp-1", "wa-worker-remote-mbp-2"), plan=DOWN, state=None):
+    for p in (W.STATE_PATH, W.STATE_PATH + ".corrupt", RUN_D):
+        if os.path.isfile(p):
+            os.unlink(p)
+    os.makedirs(RUN_D, exist_ok=True)
+    for f in os.listdir(RUN_D):
+        os.unlink(os.path.join(RUN_D, f))
+    for n in names:
+        open(os.path.join(RUN_D, n), "a").close()
+    del SENT[:], LOG[:], DIAL[:]
+    GCR[0], BDR[0], W.DRY_RUN, W._run, W.ADDR_LIST, W._dial, W.STORES = GCOK, BDOK, False, run, "u@a:22,u@b:22", dial_world(plan), ["/wa"]
+    if state:
+        W.save_state(state)
+
+
+def go(t, plan=None):
+    if plan is not None:
+        W._dial = dial_world(plan)
+    return W.run_cycle(NOW + t)
+
+
+def unreadable_registry():
+    os.rmdir(RUN_D)
+    open(RUN_D, "w").close()  # um arquivo no lugar da pasta
+
+
+fresh(names=())
+check("quieto: sem sessão registrada não sonda, não grava, não envia", go(0) == 0 and not DIAL and not SENT and not os.path.exists(W.STATE_PATH) and any("quieto" in x for x in LOG), str(LOG))
+fresh(plan=UP)
+check("armado e no ar: last_ok = agora, sem aviso", go(0) == 0 and W.load_state()["last_ok"] == NOW and not SENT)
+fresh()
+go(0), go(599)
+check("queda: a 1ª leitura e 599 s não avisam", not SENT and W.load_state()["down_since"] == NOW)
+go(600)
+check("queda: 600 s avisa UMA vez, com sessões, beads e a sonda", len(SENT) == 1 and all(p in SENT[0] for p in ("wa-worker-remote-mbp-2", "wa-77 (wa-worker-remote-mbp-1)", "a:22 prazo", "b:22 recusou", "10 min")), str(SENT))
+check("queda: o estado guarda o aviso", W.load_state()["alerted"] == NOW + 600)
+go(667), go(1200)
+check("queda: não repete no mesmo episódio", len(SENT) == 1)
+go(1300, UP)
+check("volta: episódio zerado, last_ok guardado", W.load_state() == S(last_ok=NOW + 1300))
+go(1400, DOWN), go(2000)
+check("outra queda = outro episódio = outro aviso", len(SENT) == 2 and W.load_state()["alerted"] == NOW + 2000)
+
+fresh(state=S(down_since=NOW - 3600))
+GCR[0] = (1, "", "boom")  # gc que sai 1
+rc1, a1 = go(0), W.load_state()["alerted"]
+go(67)
+check("nudge que falha: rc 0, não marca, tenta de novo a cada rodada", rc1 == 0 and a1 is None and len(SENT) == 2)
+GCR[0] = GCOK
+go(134), go(201)
+check("nudge que volta a funcionar: marca e para", W.load_state()["alerted"] == NOW + 134 and len(SENT) == 3)
+
+fresh(state=S(down_since=NOW - 3600))
+real_save, W.save_state = W.save_state, lambda st: False
+rc = go(0)
+W.save_state = real_save
+check("estado que não grava: NADA é enviado (nudge não se desfaz) e rc 1", rc == 1 and not SENT, str(SENT))
+fresh(state=S(down_since=NOW - 3600))
+tries = []
+W.save_state = lambda st: tries.append(1) or len(tries) == 1  # grava a 1ª vez (antes de enviar) e falha a 2ª (a marca do aviso)
+rc = go(0)
+W.save_state = real_save
+check("marca do aviso que não grava: o aviso já saiu, rc 1", rc == 1 and len(SENT) == 1)
+
+fresh()
+open(W.STATE_PATH, "w").write("{not json")
+check("estado ilegível: nada enviado, posto de lado, rc 0", go(0) == 0 and not SENT and os.path.exists(W.STATE_PATH + ".corrupt") and not os.path.exists(W.STATE_PATH))
+check("... e a rodada seguinte recomeça limpa", go(67) == 0 and W.load_state()["down_since"] == NOW + 67)
+fresh()
+open(W.STATE_PATH, "w").write("{not json")
+
+
+def deny(a, b):
+    raise PermissionError("negado")
+
+
+real_replace, W.os.replace = W.os.replace, deny
+rc = go(0)
+W.os.replace = real_replace
+check("estado ilegível que não dá para pôr de lado: rc 1 e nada enviado", rc == 1 and not SENT)
+
+fresh(state=S(down_since=NOW - 3600))
+W.DRY_RUN = True
+check("dry-run: loga o que avisaria, não envia, não marca", go(0) == 0 and not SENT and W.load_state()["alerted"] is None and any("DRY_RUN" in x for x in LOG), str(LOG))
+fresh()
+W.DRY_RUN = True
+go(0)
+check("dry-run: o relógio do episódio é guardado (o ensaio chega ao A s)", W.load_state()["down_since"] == NOW)
+
+fresh(names=(), state=S(down_since=NOW - 3600))
+unreadable_registry()
+check("registro ilegível + MBP fora: AVISA dizendo que não sabe das sessões", go(0) == 0 and len(SENT) == 1 and "NÃO consegui ler o registro" in SENT[0], str(SENT))
+fresh(names=(), plan=UP)
+unreadable_registry()
+check("registro ilegível + MBP no ar: sem aviso e o log diz que não sabe", go(0) == 0 and not SENT and any("registro ilegível" in x for x in LOG), str(LOG))
+
+fresh(names=("s1",))
+W.ADDR_LIST = "lixo torto"
+go(0), go(600), go(667)
+check("sonda cega por A s: UM aviso 'NÃO SEI', e só um", len(SENT) == 1 and "NÃO SEI" in SENT[0], str(SENT))
+W.ADDR_LIST = "u@a:22,u@b:22"
+go(700, UP)
+check("sonda volta a enxergar: cegueira zerada", W.load_state()["blind_since"] is None and W.load_state()["last_ok"] == NOW + 700)
+
+fresh(state=S(down_since=NOW - 3600))
+BDR[0] = (1, "", "dolt fora")
+go(0)
+check("bd que falha não cala o aviso: ele sai dizendo que não leu", len(SENT) == 1 and "NÃO consegui ler" in SENT[0] and "dolt fora" in SENT[0], str(SENT))
+fresh(state=S(down_since=NOW + 5000))
+check("relógio recuou: sem aviso e a conta recomeça", go(0) == 0 and not SENT and W.load_state()["down_since"] == NOW)
+fresh(names=(), state=S(last_ok=NOW - 5, down_since=NOW - 3600, alerted=NOW - 100))
+go(0)
+check("registro esvaziou: o episódio zera e last_ok fica", W.load_state() == S(last_ok=NOW - 5))
+
+# ── o script de verdade, como subprocesso (gc e bd falsos no PATH): UM aviso por episódio, kill-switch, instância única ──
+BIN, CITY, GCLOG = os.path.join(TMP, "bin"), os.path.join(TMP, "city"), os.path.join(TMP, "gc.log")
+os.makedirs(BIN)
+os.makedirs(os.path.join(CITY, ".gc", "state"))
+for nm, body in (("gc", "echo \"$@\" >> '%s'\necho '{\"ok\":true,\"outcome\":\"delivered\"}'\n" % GCLOG), ("bd", "echo '[{\"id\":\"wa-77\",\"assignee\":\"wa-worker-remote-mbp-1\"}]'\n")):
+    open(os.path.join(BIN, nm), "w").write("#!/bin/sh\n" + body)
+    os.chmod(os.path.join(BIN, nm), 0o755)
+srv = socket.socket()
+srv.bind(("127.0.0.1", 0))
+dead = srv.getsockname()[1]
+srv.close()  # porta fechada: recusa na hora
+ENV = dict(os.environ, GC_CITY_PATH=CITY, GC_EXEC_STATE_DIR=os.path.join(TMP, "e2e-ss"), GC_BIN=os.path.join(BIN, "gc"), BD_BIN=os.path.join(BIN, "bd"), MBP_DOWN_ADDRS="127.0.0.1:%d" % dead,
+           MBP_DOWN_STORES="/wa", MBP_DOWN_AFTER_S="60", MBP_DOWN_ENABLED="1", MBP_DOWN_DRY_RUN="0")
+os.makedirs(os.path.join(TMP, "e2e-ss", "mbp", "running"))
+open(os.path.join(TMP, "e2e-ss", "mbp", "running", "wa-worker-remote-mbp-1"), "a").close()
+json.dump({"down_since": int(time.time()) - 3600}, open(os.path.join(CITY, ".gc", "state", "mbp-down-alarm.json"), "w"))
+
+
+def spawn(**extra):
+    p = subprocess.run([sys.executable, SCRIPT], env=dict(ENV, **extra), capture_output=True, text=True, timeout=60)
+    return p.returncode, p.stdout + p.stderr
+
+
+rc, out = spawn()
+g = open(GCLOG).read()
+check("e2e: queda antiga com sessão registrada = UM nudge ao Mayor, rc 0", rc == 0 and g.count("session nudge mayor/") == 1 and "--delivery wait-idle" in g and "wa-77" in g and "wa-worker-remote-mbp-1" in g, out + g)
+check("e2e: a 1ª linha do .out é o batimento", out.startswith("[mbp-down-alarm] start"), out)
+rc, out = spawn()
+check("e2e: a rodada seguinte não repete", rc == 0 and open(GCLOG).read().count("session nudge") == 1, out)
+rc, out = spawn(MBP_DOWN_ENABLED="0")
+check("e2e: kill-switch = no-op", rc == 0 and "kill-switch" in out and open(GCLOG).read().count("session nudge") == 1, out)
+lock = open(os.path.join(CITY, ".gc", "mbp-down-alarm.lock"), "w")
+fcntl.flock(lock, fcntl.LOCK_EX)
+rc, out = spawn()
+check("e2e: instância única (outra segura o lock)", rc == 0 and "outra instância" in out, out)
+lock.close()
+
+# ── os artefatos que o script cita: se o provider, o mbp-host.sh ou o guard mudarem, aqui quebra (a fonte não é o que roda) ──
+def rd(rel):
+    return open(os.path.join(HERE, rel), encoding="utf-8").read()
+
+
+src, host_sh, guard_py, prov = rd(os.path.basename(SCRIPT)), rd("mbp-host.sh"), rd("inflight-reclaim-guard.py"), rd("gc-session-ssh")
+ts, lan = re.search(r"MBP_TS_HOST=\$\{MBP_TS_HOST:-([^}]+)\}", host_sh), re.search(r"MBP_LAN_HOST=\$\{MBP_LAN_HOST:-([^}]+)\}", host_sh)
+check("endereços padrão = os do mbp-host.sh", bool(ts and lan) and (ts.group(1), lan.group(1)) == (W.DEFAULT_TS, W.DEFAULT_LAN))
+g = re.search(r'MBP_NODE_ALIAS_RE = re\.compile\(r"([^"]+)"\)', guard_py)
+check("alias do MBP = o do inflight-reclaim-guard", bool(g) and all((re.match(g.group(1), x) is not None) == (W.ALIAS_RE.fullmatch(x) is not None) for x in (
+    "wa-worker-remote-mbp-1", "wa-worker-remote-mbp-9", "wa-worker-remote-mbp-0", "wa-worker-remote-mbp-10", "wa-worker-remote-4", "dog-remote-1", "x-wa-worker-remote-mbp-1")))
+cap_host, own_host = re.search(r'^HOST = "([^"]+)"', rd("mbp-node-capacity.py"), re.M), re.search(r'"MBP_DOWN_HOST", "([^"]+)"', src)
+check("host padrão = o HOST do mbp-node-capacity.py (e não o 'm' que a bead escreveu)", bool(cap_host and own_host) and cap_host.group(1) == own_host.group(1) == "mbp")
+check("o registro mora onde o provider o grava: <estado>/<host>/running, estado = GC_EXEC_STATE_DIR ou <cidade>/.gc/runtime/session-ssh", 'os.path.join(self.state, "running")' in prov and 'os.environ.get("GC_EXEC_STATE_DIR")' in prov
+      and 'os.path.join(self.city_guess, ".gc", "runtime", "session-ssh")' in prov and 'os.path.join(STATE_DIR, HOST, "running")' in src and 'os.path.join(CITY, ".gc", "runtime", "session-ssh")' in src)
+PLIST = os.path.join(HERE, "com.gascity.mbp-down-alarm.plist")
+pl = plistlib.load(open(PLIST, "rb"))
+env = pl["EnvironmentVariables"]
+check("plist: label, script e o python3 do sistema", pl["Label"] == "com.gascity.mbp-down-alarm" and pl["ProgramArguments"] == ["/usr/bin/python3", "/Users/athos/gt/.gascity-gastown-hq/scripts/mbp-down-alarm.py"])
+check("plist: bd sem Dolt próprio, cidade, armado, sem RunAtLoad", env["BEADS_DOLT_AUTO_START"] == "0" and env["GC_CITY_PATH"] == "/Users/athos/gt/.gascity-gastown-hq" and env["MBP_DOWN_DRY_RUN"] == "0" and "RunAtLoad" not in pl)
+check("plist: StartInterval fora das faixas redondas dos outros jobs e menor que A s", pl["StartInterval"] not in (60, 120, 180, 240, 300, 600, 900) and pl["StartInterval"] < W.AFTER_S)
+check("plist: o .out é onde o script escreve o batimento", pl["StandardOutPath"].endswith("/.gc/logs/mbp-down-alarm.out"))
+for lint in ("plist-comment-lint.py", "plist-bd-env-lint.py"):
+    r = subprocess.run([sys.executable, os.path.join(HERE, lint), PLIST], capture_output=True, text=True)
+    check("plist: %s rc 0" % lint, r.returncode == 0, r.stdout + r.stderr)
+rb = rd("../docs/runbooks/mbp-down-alarm.md")
+check("runbook: ## Contents, a receita de carregar e o desligar", "## Contents" in rb and "launchctl bootstrap" in rb and "MBP_DOWN_ENABLED=0" in rb)
 
 print("mbp-down-alarm selftest: %d ok, %d falhas" % (OK[0], len(BAD)))
 sys.exit(1 if BAD else 0)
