@@ -112,7 +112,7 @@ fresh() { # fresh [json mesclado na wa-t1]
   printf '{"wa-t1":{"id":"wa-t1","title":"t","status":"open","assignee":"","metadata":{}},"wa-t2":{"id":"wa-t2","title":"t2","status":"open","assignee":"","metadata":{}},"ps-t1":{"id":"ps-t1","title":"t","status":"open","assignee":"","metadata":{}},"ga-x":{"id":"ga-x","title":"t","status":"open","assignee":"","metadata":{}}}' > "$STATE"
   if [ -n "${1:-}" ]; then jq -c --argjson m "$1" '."wa-t1" += $m' "$STATE" > "$STATE.n" && mv "$STATE.n" "$STATE"; fi
   : > "$CALLS"; : > "$GCCALLS"; rm -f "$CITY/.gc/mbp-node-route.jsonl" "$CITY/.gc/wa-node-route.jsonl"; echo '{"ok":true,"sessions":[]}' > "$SESS"; cls "$NODE_TEXT" 0; cap "$CAP_NODE" 0; gate "$GATE_OK" 0
-  unset STUB_FAIL_SHOW STUB_FAIL_LIST STUB_BLOCKED MBP_NODE_SLOTS MBP_NODE_DISPATCH MBP_NODE_GATE_CMD MBP_NODE_SESSIONS_CMD
+  unset STUB_FAIL_SHOW STUB_FAIL_LIST STUB_BLOCKED MBP_NODE_SLOTS MBP_NODE_DISPATCH MBP_NODE_GATE_CMD MBP_NODE_HOST_SESSIONS_CMD
   unset WA_NODE_ALIAS WA_NODE_ROUTE_TEMPLATE WA_NODE_CLASSIFY WA_NODE_LOG WA_NODE_SELF WA_NODE_STORY WA_NODE_SPAWN WA_NODE_SLOTS WA_NODE_ALIAS_PREFIX WA_NODE_CAPACITY
   export MBP_NODE_CAPACITY="$T/cap.py"
 }
@@ -269,7 +269,14 @@ fresh '{"assignee":"wa-worker-remote-mbp-1","status":"in_progress","metadata":{"
 expect_rc "release: dono do MBP mas rota de outro pool -> 12 sem escrita" 12 w0
 
 # ---- ponta a ponta com o ORÁCULO REAL (sem MBP_NODE_CAPACITY): gate-stub + sessões-stub
-e2e() { fresh; unset MBP_NODE_CAPACITY; export MBP_NODE_GATE_CMD="[\"$T/gate.sh\"]" MBP_NODE_SESSIONS_CMD="[\"$T/gc\",\"--city\",\"x\",\"session\",\"list\",\"--json\"]"; }
+# O oráculo conta as sessões do MBP pelo host (`gc-session-ssh list-running`, ga-kx08xop), não pela lista global do engine: o stub abaixo faz as vezes do host a partir do MESMO arquivo de sessões que o `gc` de mentira
+# devolve ao despachante (as vivas do template do MBP, um nome por linha; arquivo que não é JSON = rc ≠ 0 = o host não respondeu)
+cat > "$T/host-list.sh" <<'SHEOF'
+#!/bin/sh
+jq -r '.sessions[] | select(.template == "wa-worker-remote-mbp" and .closed != true and ((.state // "") | test("closed|stopped|archived|drained|asleep") | not)) | (.session_name // .alias // "mbp-sem-nome")' "$STUB_SESS"
+SHEOF
+chmod +x "$T/host-list.sh"
+e2e() { fresh; unset MBP_NODE_CAPACITY; export MBP_NODE_GATE_CMD="[\"$T/gate.sh\"]" MBP_NODE_HOST_SESSIONS_CMD="[\"$T/host-list.sh\"]"; }
 e2e; d apply wa-t1; expect_rc "oráculo real: gate libera (Athos fora, slot_cap 3, cap 2) -> 0" 0
 [ "$(bead '."wa-t1".assignee')" = wa-worker-remote-mbp-1 ] && ok "oráculo real: dono wa-worker-remote-mbp-1" || bad "oráculo real: $(jq -c '."wa-t1"' "$STATE")"
 e2e; gate "$GATE_NO" 1; d apply wa-t1; expect_rc "oráculo real: gate RECUSA (Athos está no MBP) -> 12 sem escrita" 12 w0
@@ -308,7 +315,7 @@ dyn_case "queda, antes: Athos fora, 52% livres, 2 no ar -> -mbp-3" "$GATE_M52" 0
 dyn_case "queda, depois: o Athos volta, 3 no ar -> 12 sem escrita" "$GATE_USO90" 1 3 12 -
 e2e_up "$GATE_M52" 0 2; MBP_NODE_SLOTS=2 d apply wa-t1; expect_rc "Athos fora, 52% livres e MBP_NODE_SLOTS=2 (canário): 2 no ar -> 12 sem escrita (a casca baixa o teto)" 12 w0
 e2e_up "$GATE_M52" 0 3; MBP_NODE_SLOTS=3 d apply wa-t1; expect_rc "MBP_NODE_SLOTS=3: 3 no ar -> 12 sem escrita (o 4º não abre)" 12 w0
-unset MBP_NODE_GATE_CMD MBP_NODE_SESSIONS_CMD
+unset MBP_NODE_GATE_CMD MBP_NODE_HOST_SESSIONS_CMD
 # ---- o classificador REAL do WA, ponta a ponta (sem MBP_NODE_CLASSIFY): o padrão da casca aponta para scripts/wa-node-classify.py
 fresh '{"description":"Em lib/foo_parser.py a funcao quebra com string vazia. Teste em tests/test_foo_parser.py."}'
 REAL_CLS_SAVED="$MBP_NODE_CLASSIFY"; unset MBP_NODE_CLASSIFY; d check wa-t1; expect_rc "classificador real: código + teste citados -> node (0)" 0 w0

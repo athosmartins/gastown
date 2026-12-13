@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
-# mbp-node-capacity.selftest.sh — hermético: o `gc-session-ssh gate mbp` e o `gc session list` são stubs (arquivos com a saída e o rc); o oráculo é o REAL. (ga-w7qwl1.2.1)
+# mbp-node-capacity.selftest.sh — hermético: o `gc-session-ssh gate mbp` e o `gc-session-ssh list-running` (as sessões que existem no MBP, uma por linha) são stubs (arquivos com a saída e o rc); o oráculo é o REAL, numa cópia
+# ao lado de um gc-session-ssh de mentira (o teste nunca fala com o MBP de verdade). (ga-w7qwl1.2.1; a contagem pelo host, ga-kx08xop)
 #
 # Contents
 #   Casos · Controle negativo · Como rodar
 #
 # CASOS: gate libera (vaga = min(cap, slot_cap, teto da memória) − sessões do MBP vivas; teto da memória = 4 com leitura positiva de memória livre >= 35%, 2 sem ela, ga-ixr6fh4) · gate RECUSA (o motivo passa adiante; a lista nem é esperada;
 #   o Athos de volta = nenhuma sessão nova, com qualquer memória) · gate ilegível/incoerente/sem teto/de outro host/prazo NUNCA vira node ·
-#   só as sessões do MBP contam (fechada ou dormindo não ocupa; estado ausente ou desconhecido ocupa) · lista ilegível = unknown · config de teste ilegível = unknown · prazo mata o GRUPO · saída é UM objeto JSON.
+#   toda sessão que o host lista ocupa vaga, de qualquer papel (worker, revisor de gate, dog); host sem sessão = 0 vivas · lista que falha, pendura ou vem ilegível = unknown · o comando PADRÃO da lista é o
+#   `GC_SSH_HOST=mbp gc-session-ssh list-running ""` e nunca a lista global do engine (a que levou 47 s no Dolt lento) · config de teste ilegível = unknown · prazo mata o GRUPO · saída é UM objeto JSON.
+#   O teste que REPRODUZ o ga-kx08xop (a lista global pendurada com o host respondendo) mora, travado, em mbp-node-capacity.hostlist.selftest.sh.
 # CONTROLE NEGATIVO: cada mutante troca UMA linha do oráculo numa cópia e o caso designado tem de reprovar; mutante que sobrevive reprova esta bateria.
 # COMO RODAR: bash scripts/mbp-node-capacity.selftest.sh   (macOS /bin/bash 3.2 e Linux; precisa de jq e python3)
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
-REAL="$HERE/mbp-node-capacity.py"
 T=$(mktemp -d "${TMPDIR:-/tmp}/mbp-node-cap.XXXXXX")
+REAL="$T/mbp-node-capacity.py"   # cópia: o oráculo acha o gc-session-ssh pelo próprio diretório, e aqui ele é o de mentira (abaixo), nunca o que fala com o MBP
+cp "$HERE/mbp-node-capacity.py" "$REAL"
 trap 'pkill -f "sleep 37.31" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null' EXIT
 fails=0; n=0
 ok()  { n=$((n+1)); echo "ok   $1"; }
@@ -28,19 +32,29 @@ cat > "$T/sess.sh" <<'SHEOF'
 #!/bin/sh
 cat "$STUB_SESSOUT"; exit "$(cat "$STUB_SESSRC")"
 SHEOF
+cat > "$T/gc-session-ssh" <<'SHEOF'
+#!/bin/sh
+# o provider de mentira que o oráculo acha pelo diretório (só `list-running ""` com GC_SSH_HOST=mbp responde; qualquer outra chamada é recusada com rc 64)
+[ "${GC_SSH_HOST:-}" = mbp ] && [ "$#" = 2 ] && [ "$1" = list-running ] && [ -z "$2" ] || { echo "uso errado: GC_SSH_HOST=${GC_SSH_HOST:-} args=$*" >&2; exit 64; }
+cat "$STUB_SESSOUT"; exit "$(cat "$STUB_SESSRC")"
+SHEOF
 cat > "$T/hang.sh" <<'SHEOF'
 #!/bin/sh
 sleep 37.31 &
 wait
 SHEOF
-chmod +x "$T/gate.sh" "$T/sess.sh" "$T/hang.sh"
+chmod +x "$T/gate.sh" "$T/sess.sh" "$T/hang.sh" "$T/gc-session-ssh"
 export STUB_GATEOUT="$GATEOUT" STUB_GATERC="$GATERC" STUB_SESSOUT="$SESSOUT" STUB_SESSRC="$SESSRC"
 
 GATE_OK='{"cap":2,"host":"mbp","ok":true,"reason":"Athos fora e MBP saudável","slot_cap":3}'
-SESS_NONE='{"sessions":[]}'
+SESS_NONE=''   # host sem sessão nossa: rc 0 e nada impresso
 gate() { printf '%s' "$1" > "$GATEOUT"; printf '%s' "${2:-0}" > "$GATERC"; }
 sess() { printf '%s' "$1" > "$SESSOUT"; printf '%s' "${2:-0}" > "$SESSRC"; }
-reset() { gate "$GATE_OK" 0; sess "$SESS_NONE" 0; unset MBP_NODE_GATE_CMD MBP_NODE_SESSIONS_CMD MBP_NODE_GATE_TIMEOUT_S MBP_NODE_SESSIONS_TIMEOUT_S; export MBP_NODE_GATE_CMD="[\"$T/gate.sh\"]" MBP_NODE_SESSIONS_CMD="[\"$T/sess.sh\"]"; }
+sessn() { # sessn <n>: o host lista n sessões (nomes de papéis diferentes, um por linha: todas ocupam)
+  local i=1 names="" roles="wa-worker-remote-mbp gate-reviewer-remote-mbp dog-remote-mbp"; local r; while [ "$i" -le "$1" ]; do r=$(printf '%s' "$roles" | cut -d' ' -f$(( (i-1) % 3 + 1 ))); names="$names$r-ga$i"$'\n'; i=$((i+1)); done
+  sess "$names"
+}
+reset() { gate "$GATE_OK" 0; sess "$SESS_NONE" 0; unset MBP_NODE_GATE_CMD MBP_NODE_HOST_SESSIONS_CMD MBP_NODE_GATE_TIMEOUT_S MBP_NODE_HOST_SESSIONS_TIMEOUT_S MBP_NODE_SESSIONS_CMD MBP_NODE_SESSIONS_TIMEOUT_S; export MBP_NODE_GATE_CMD="[\"$T/gate.sh\"]" MBP_NODE_HOST_SESSIONS_CMD="[\"$T/sess.sh\"]"; }
 OUT=""; RC=0; STDERR_F="$T/stderr"
 run_oracle() { OUT=$(python3 -I "$1" "${@:2}" 2>"$STDERR_F"); RC=$?; }
 jget() { printf '%s' "$OUT" | jq -r ".$1 // \"\"" 2>/dev/null; }
@@ -60,18 +74,14 @@ reset; verd; expect "gate libera, sem sessões: node, free 2 (cap 2, slot_cap 3)
 [ "$(jget effective)" = 2 ] && [ "$(jget host_cap)" = 2 ] && [ "$(jget slot_cap)" = 3 ] && [ "$(jget live)" = 0 ] && ok "o JSON diz cap, slot_cap, efetivo e vivas" || bad "campos do JSON: $OUT"
 reset; gate '{"cap":2,"host":"mbp","ok":true,"reason":"x","slot_cap":1}'; verd; expect "slot_cap 1 (RAM) < cap 2: free 1" 0 node ok 1
 reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; verd; expect "cap 1 < slot_cap 3: free 1" 0 node ok 1
-reset; sess '{"sessions":[{"template":"wa-worker-remote-mbp","alias":"wa-worker-remote-mbp-1","session_name":"wa-worker-remote-mbp-gax1","state":"active","closed":false}]}'; verd
+reset; sessn 1; verd
 expect "1 sessão do MBP viva: free 1" 0 node ok 1
-reset; sess '{"sessions":[{"template":"wa-worker-remote-mbp","state":"active"},{"template":"wa-worker-remote-mbp","state":"active"}]}'; verd
+reset; sessn 2; verd
 expect "2 sessões do MBP vivas (teto 2): local sem_vaga, free 0" 1 local sem_vaga 0
-reset; sess '{"sessions":[{"template":"wa-worker-remote-mbp","state":"active"},{"template":"wa-worker-remote-mbp","state":"active"},{"template":"wa-worker-remote-mbp","state":"active"}]}'; verd
+reset; sessn 3; verd
 expect "3 sessões vivas (acima do teto): local sem_vaga, free 0 (nunca negativo)" 1 local sem_vaga 0
 
 # ---- o teto DINÂMICO (ga-ixr6fh4): leitura POSITIVA de memória livre >= 35% (memory_pressure, que o gate repassa) -> teto 4; menos, ausente ou ilegível -> 2, o teto de antes. O cap do host e o slot_cap só baixam.
-sessn() { # sessn <n>: n sessões vivas do MBP (template do agente, ativas, alias -mbp-1..n)
-  local i=1 rows=""; while [ "$i" -le "$1" ]; do rows="$rows${rows:+,}{\"template\":\"wa-worker-remote-mbp\",\"alias\":\"wa-worker-remote-mbp-$i\",\"state\":\"active\"}"; i=$((i+1)); done
-  sess "{\"sessions\":[$rows]}"
-}
 gate_mem() { # gate_mem <cap> <slot_cap> <mem_free_pct em JSON: 52, null, "abc" (com aspas), true...>: o gate libera com esse campo
   gate "{\"cap\":$1,\"host\":\"mbp\",\"ok\":true,\"reason\":\"Athos fora e MBP saudável\",\"slot_cap\":$2,\"mem_free_pct\":$3}"
 }
@@ -131,8 +141,8 @@ for why in "Athos está no MBP (presença=uso, motivo=input_recente)" "pausa do 
   [ "$(jget detail)" = "$why" ] && ok "  o motivo do provider chega no detail" || bad "  detail=$(jget detail)"
 done
 reset; gate '{"cap":2,"host":"mbp","ok":false,"reason":"","slot_cap":null}' 1; verd; expect "gate recusa sem motivo -> local (diz que não disse)" 1 local gate
-reset; gate '{"cap":2,"host":"mbp","ok":false,"reason":"Athos no MBP","slot_cap":null}' 1; sess 'lixo' 1; verd; expect "gate recusa + lista de sessões ilegível -> local (a lista nem importa)" 1 local gate
-reset; gate '{"cap":2,"host":"mbp","ok":false,"reason":"Athos no MBP","slot_cap":null}' 1; export MBP_NODE_SESSIONS_CMD="[\"$T/hang.sh\"]" MBP_NODE_SESSIONS_TIMEOUT_S=20
+reset; gate '{"cap":2,"host":"mbp","ok":false,"reason":"Athos no MBP","slot_cap":null}' 1; sess 'erro: host fora do ar' 1; verd; expect "gate recusa + lista de sessões que falha -> local (a lista nem importa)" 1 local gate
+reset; gate '{"cap":2,"host":"mbp","ok":false,"reason":"Athos no MBP","slot_cap":null}' 1; export MBP_NODE_HOST_SESSIONS_CMD="[\"$T/hang.sh\"]" MBP_NODE_HOST_SESSIONS_TIMEOUT_S=20
 t0=$SECONDS; verd; dt=$((SECONDS-t0)); expect "gate recusa + lista de sessões PENDURADA -> local" 1 local gate
 [ "$dt" -lt 10 ] && ok "  e não esperou a lista pendurada (${dt}s)" || bad "  esperou a lista pendurada (${dt}s)"
 pkill -f "sleep 37.31" 2>/dev/null
@@ -160,49 +170,47 @@ t0=$SECONDS; verd; dt=$((SECONDS-t0)); expect "gate pendurado -> unknown gate_pr
 [ "$dt" -lt 12 ] && ok "  no prazo (${dt}s)" || bad "  demorou ${dt}s com prazo de 1s"
 sleep 1; if pgrep -f "sleep 37.31" >/dev/null 2>&1; then bad "  o processo filho do gate pendurado ficou órfão"; pkill -f "sleep 37.31"; else ok "  o grupo de processos foi morto (sem filho órfão)"; fi
 
-# ---- as sessões: só as do MBP contam
-reset; sess '{"sessions":[{"template":"wa-worker-remote","state":"active","session_name":"wa-worker-remote-gawisp1","alias":"wa-worker-remote-1"},{"template":"wa-worker","state":"active","session_name":"wa-worker-gax"},{"template":"dog-remote","state":"active","session_name":"dog-remote-gab"}]}'; verd
-expect "sessões do Hetzner e do mini NÃO contam: free 2" 0 node ok 2
-reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; sess '{"sessions":[{"template":"","session_name":"wa-worker-remote-mbp-gaxyz","state":"active"}]}'; verd
-expect "sessão só pelo NOME (-remote-mbp-) conta" 1 local sem_vaga
-reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; sess '{"sessions":[{"alias":"wa-worker-remote-mbp-1","state":"active"}]}'; verd
-expect "sessão só pelo ALIAS (-remote-mbp-1) conta" 1 local sem_vaga
-reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; sess '{"sessions":[{"template":"dog-remote","session_name":"dog-remote-mbp-1","state":"active"}]}'; verd
-expect "outro papel no MBP (dog-remote-mbp-1) também ocupa o teto do host" 1 local sem_vaga
-reset; sess '{"sessions":[{"template":"wa-worker-remote","session_name":"wa-worker-remote-gambp","state":"active"},{"template":"wa-worker-remote","session_name":"wa-worker-remote-mbpx-1","state":"active"}]}'; verd
-expect "nome que só contém 'mbp' sem o pedido de host (-remote-mbp-) NÃO conta" 0 node ok 2
-reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; sess '{"sessions":[{"template":"wa-worker-remote-mbp","state":"active","closed":true}]}'; verd
-expect "sessão fechada (closed true) não ocupa" 0 node ok 1
-for st in closed stopped archived drained asleep; do
-  reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; sess "{\"sessions\":[{\"template\":\"wa-worker-remote-mbp\",\"state\":\"$st\"}]}"; verd
-  expect "sessão em estado '$st' não ocupa" 0 node ok 1
+# ---- as sessões: o que o host lista é o que ocupa (a lista vem do próprio MBP, por GC_SSH_HOST=mbp: nada de outro host entra)
+reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; sess $'wa-worker-remote-mbp-gaxyz\n'; verd
+expect "1 sessão do worker no host (cap 1): local sem_vaga" 1 local sem_vaga 0
+for nm in gate-reviewer-remote-mbp-adhoc-abc123 dog-remote-mbp-1 wa-worker-remote-mbp-2 qualquer-nome-no-host; do
+  reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; sess "$nm"$'\n'; verd
+  expect "sessão '$nm' no host ocupa a vaga (qualquer papel: o MBP é um só)" 1 local sem_vaga 0
 done
-reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; sess '{"sessions":[{"template":"wa-worker-remote-mbp"}]}'; verd
-expect "sessão SEM estado ocupa (não sei = ocupada)" 1 local sem_vaga
-reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; sess '{"sessions":[{"template":"wa-worker-remote-mbp","state":"creating"}]}'; verd
-expect "sessão em estado desconhecido (creating) ocupa" 1 local sem_vaga
-reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; sess '{"sessions":[{"template":"wa-worker-remote-mbp","state":7}]}'; verd
-expect "estado que não é texto ocupa" 1 local sem_vaga
+reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; sess 'wa-worker-remote-mbp-gaxyz'; verd
+expect "nome sem quebra de linha no fim (uma só linha) também conta" 1 local sem_vaga 0
+reset; gate_mem 4 8 52; sess $'\n  wa-worker-remote-mbp-1  \n\n\twa-worker-remote-mbp-2\n\n'; verd
+expect "linhas em branco e espaços ao redor não são sessões: 2 vivas, free 2" 0 node ok 2
+[ "$(jget live)" = 2 ] && [ "$(jget live_source)" = host ] && ok "  o JSON diz 2 vivas e que a fonte é o host" || bad "  live=$(jget live) live_source=$(jget live_source)"
+reset; gate_mem 4 8 52; sess "" 0; verd; expect "host sem sessão (rc 0, nada impresso): 0 vivas, node, free 4 (vazio NÃO é unknown)" 0 node ok 4
 
 # ---- lista de sessões que não se lê = unknown (nunca '0 vivas')
-reset; sess '{"sessions":[]}' 1; verd; expect "gc session list sai com rc 1 e JSON bom -> unknown" 2 unknown sessoes_falhou
-reset; sess 'não é json' 0; verd; expect "lista que não é JSON -> unknown" 2 unknown sessoes_ilegiveis
-reset; sess '[]' 0; verd; expect "lista que é array solto -> unknown" 2 unknown sessoes_ilegiveis
-reset; sess '{"ok":true}' 0; verd; expect "sem a chave sessions -> unknown" 2 unknown sessoes_ilegiveis
-reset; sess '{"sessions":null}' 0; verd; expect "sessions nulo -> unknown" 2 unknown sessoes_ilegiveis
-reset; sess '{"sessions":{}}' 0; verd; expect "sessions que não é lista -> unknown" 2 unknown sessoes_ilegiveis
-reset; sess '{"sessions":["wa-worker-remote-mbp-1"]}' 0; verd; expect "item que não é objeto -> unknown" 2 unknown sessoes_ilegiveis
-reset; sess '{"sessions":[{"template":5,"state":"active"}]}' 0; verd; expect "template que não é texto -> unknown" 2 unknown sessoes_ilegiveis
-reset; sess '' 0; verd; expect "saída vazia -> unknown (não é '0 sessões')" 2 unknown sessoes_ilegiveis
-reset; export MBP_NODE_SESSIONS_CMD="[\"$T/nao-existe.sh\"]"; verd; expect "gc que não roda -> unknown" 2 unknown sessoes_nao_roda
-reset; export MBP_NODE_SESSIONS_CMD="[\"$T/hang.sh\"]" MBP_NODE_SESSIONS_TIMEOUT_S=1; verd; expect "lista pendurada -> unknown sessoes_prazo" 2 unknown sessoes_prazo
+reset; sess '' 1; verd; expect "list-running sai com rc 1 e nada impresso (host não respondeu) -> unknown, não '0 vivas'" 2 unknown sessoes_falhou
+reset; sess $'wa-worker-remote-mbp-1\n' 1; verd; expect "list-running sai com rc 1 mesmo com nomes impressos -> unknown (lista parcial)" 2 unknown sessoes_falhou
+reset; sess 'erro: host mbp não responde' 0; verd; expect "texto solto (não é nome de sessão) com rc 0 -> unknown ilegível" 2 unknown sessoes_ilegiveis
+reset; sess $'wa-worker-remote-mbp-1\nsegunda linha com texto\n' 0; verd; expect "uma linha ilegível no meio dos nomes -> unknown (não conta só as boas)" 2 unknown sessoes_ilegiveis
+reset; sess '{"sessions":[]}' 0; verd; expect "JSON do engine no lugar dos nomes (alguém religou a lista global) -> unknown ilegível, nunca '0 vivas'" 2 unknown sessoes_ilegiveis
+reset; export MBP_NODE_HOST_SESSIONS_CMD="[\"$T/nao-existe.sh\"]"; verd; expect "provider que não roda -> unknown" 2 unknown sessoes_nao_roda
+t0=$SECONDS; reset; export MBP_NODE_HOST_SESSIONS_CMD="[\"$T/hang.sh\"]" MBP_NODE_HOST_SESSIONS_TIMEOUT_S=1; verd; dt=$((SECONDS-t0)); expect "lista pendurada -> unknown sessoes_prazo" 2 unknown sessoes_prazo
+[ "$dt" -lt 12 ] && ok "  no prazo do host (${dt}s), não nos 25 s do padrão" || bad "  demorou ${dt}s com prazo de 1s (MBP_NODE_HOST_SESSIONS_TIMEOUT_S ignorado?)"
 sleep 1; pkill -f "sleep 37.31" 2>/dev/null
+# a lista GLOBAL do engine não é lida: variáveis do código de antes não mandam em nada, e o gc nem é chamado (o gc de mentira no PATH registra a chamada)
+mkdir -p "$T/bin"; printf '#!/bin/sh\necho chamado >> "%s/gc.called"\nsleep 37.31\n' "$T" > "$T/bin/gc"; chmod +x "$T/bin/gc"
+reset; gate_mem 4 8 52; export MBP_NODE_SESSIONS_CMD="[\"$T/hang.sh\"]" MBP_NODE_SESSIONS_TIMEOUT_S=20; t0=$SECONDS; OUT=$(PATH="$T/bin:$PATH" python3 -I "$REAL" --json verdict 2>/dev/null); RC=$?; dt=$((SECONDS-t0))
+expect "variáveis da lista GLOBAL (MBP_NODE_SESSIONS_*) não valem mais: node, free 4" 0 node ok 4
+[ "$dt" -lt 15 ] && [ ! -e "$T/gc.called" ] && ok "  e o gc (a lista global do Dolt) nem foi chamado (${dt}s)" || bad "  gc chamado ou esperou a lista global (${dt}s, chamado=$([ -e "$T/gc.called" ] && echo sim || echo não))"
+pkill -f "sleep 37.31" 2>/dev/null
+
+# ---- o comando PADRÃO da lista (sem MBP_NODE_HOST_SESSIONS_CMD): `GC_SSH_HOST=mbp gc-session-ssh list-running ""`, achado pelo diretório do oráculo (aqui, o provider de mentira, que recusa qualquer outra forma com rc 64)
+reset; unset MBP_NODE_HOST_SESSIONS_CMD; gate_mem 4 8 52; sessn 3; verd; expect "comando padrão da lista: o provider do diretório, list-running, host mbp -> 3 vivas, free 1" 0 node ok 1
+[ "$(jget live)" = 3 ] && ok "  e as 3 vivas vêm do provider (o JSON diz live 3)" || bad "  live=$(jget live)"
 
 # ---- config de teste ilegível = unknown (o padrão NÃO volta calado)
 reset; export MBP_NODE_GATE_CMD='isto não é json'; verd; expect "MBP_NODE_GATE_CMD que não é JSON -> unknown config (não o gate real)" 2 unknown config
 reset; export MBP_NODE_GATE_CMD='[]'; verd; expect "MBP_NODE_GATE_CMD lista vazia -> unknown config" 2 unknown config
-reset; export MBP_NODE_SESSIONS_CMD='[1,2]'; verd; expect "MBP_NODE_SESSIONS_CMD com item que não é texto -> unknown config" 2 unknown config
-reset; export MBP_NODE_SESSIONS_CMD='{"a":1}'; verd; expect "MBP_NODE_SESSIONS_CMD objeto, não lista -> unknown config" 2 unknown config
+reset; export MBP_NODE_HOST_SESSIONS_CMD='[1,2]'; verd; expect "MBP_NODE_HOST_SESSIONS_CMD com item que não é texto -> unknown config" 2 unknown config
+reset; export MBP_NODE_HOST_SESSIONS_CMD='{"a":1}'; verd; expect "MBP_NODE_HOST_SESSIONS_CMD objeto, não lista -> unknown config" 2 unknown config
+reset; export MBP_NODE_HOST_SESSIONS_CMD='não é json'; verd; expect "MBP_NODE_HOST_SESSIONS_CMD que não é JSON -> unknown config (não o provider real)" 2 unknown config
 # prazos: valor ilegível volta ao padrão, e nunca passa de 40 s (o despachante dá 45)
 for pair in "abc:25" "0:25" "99:25" "-1:25" "1.5:25" ":25" "7:7" "40:40" "41:25"; do
   v="${pair%%:*}"; want="${pair##*:}"
@@ -213,6 +221,13 @@ print(m.timeout_s("MBP_NODE_GATE_TIMEOUT_S", 25))
 EOF
 )
   [ "$got" = "$want" ] && ok "prazo '$v' -> $want s" || bad "prazo '$v' -> $got s (esperado $want)"
+  got=$(MBP_NODE_HOST_SESSIONS_TIMEOUT_S="$v" python3 -I - "$REAL" <<'EOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("cap", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+print(m.timeout_s("MBP_NODE_HOST_SESSIONS_TIMEOUT_S", 25))
+EOF
+)
+  [ "$got" = "$want" ] && ok "  o prazo da lista do host '$v' -> $want s" || bad "  prazo da lista do host '$v' -> $got s (esperado $want)"
 done
 
 # ---- a linha de comando e a saída
@@ -250,20 +265,19 @@ sc_zero()    { reset; gate '{"cap":2,"host":"mbp","ok":true,"reason":"x","slot_c
 sc_rc1ok()   { reset; gate "$GATE_OK" 1; }
 sc_rc0no()   { reset; gate '{"cap":2,"host":"mbp","ok":false,"reason":"x","slot_cap":null}' 0; }
 sc_hetz()    { reset; gate '{"cap":2,"host":"hetzner","ok":true,"reason":"x","slot_cap":3}' 0; }
-sc_max()     { reset; sess '{"sessions":[{"template":"wa-worker-remote-mbp","state":"active"},{"template":"wa-worker-remote-mbp","state":"active"}]}'; }
-sc_full()    { reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; sess '{"sessions":[{"template":"wa-worker-remote-mbp","state":"active"}]}'; }
-sc_asleep()  { reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; sess '{"sessions":[{"template":"wa-worker-remote-mbp","state":"asleep"}]}'; }
-sc_nostate() { reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; sess '{"sessions":[{"template":"wa-worker-remote-mbp"}]}'; }
-sc_byname()  { reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; sess '{"sessions":[{"template":"","session_name":"wa-worker-remote-mbp-gaxyz","state":"active"}]}'; }
-sc_hz()      { reset; sess '{"sessions":[{"template":"wa-worker-remote","state":"active","session_name":"wa-worker-remote-gawisp1"},{"template":"wa-worker","state":"active"}]}'; }
-sc_closed()  { reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; sess '{"sessions":[{"template":"wa-worker-remote-mbp","state":"active","closed":true}]}'; }
-sc_srcrc()   { reset; sess '{"sessions":[]}' 1; }
+sc_max()     { reset; sessn 2; }
+sc_full()    { reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; sessn 1; }
+sc_otherrole() { reset; gate '{"cap":1,"host":"mbp","ok":true,"reason":"x","slot_cap":3}'; sess $'gate-reviewer-remote-mbp-adhoc-abc123\n'; }
+sc_blank()   { reset; gate_mem 4 8 52; sess $'\n  wa-worker-remote-mbp-1  \n\n\twa-worker-remote-mbp-2\n\n'; }
+sc_empty()   { reset; gate_mem 4 8 52; sess '' 0; }
+sc_loose()   { reset; sess 'erro: host mbp não responde' 0; }
+sc_default() { reset; unset MBP_NODE_HOST_SESSIONS_CMD; gate_mem 4 8 52; sessn 3; }
+sc_srcrc()   { reset; sess '' 1; }
 sc_badcfg()  { reset; export MBP_NODE_GATE_CMD='isto não é json'; }
 sc_hang()    { reset; export MBP_NODE_GATE_CMD="[\"$T/hang.sh\"]" MBP_NODE_GATE_TIMEOUT_S=1; }
 sc_refuse()  { reset; gate '{"cap":2,"host":"mbp","ok":false,"reason":"Athos no MBP","slot_cap":null}' 1; }
-sc_refuse_hang() { sc_refuse; export MBP_NODE_SESSIONS_CMD="[\"$T/hang.sh\"]" MBP_NODE_SESSIONS_TIMEOUT_S=20; }
+sc_refuse_hang() { sc_refuse; export MBP_NODE_HOST_SESSIONS_CMD="[\"$T/hang.sh\"]" MBP_NODE_HOST_SESSIONS_TIMEOUT_S=20; }
 sc_nokeys()  { reset; gate '{"host":"mbp","ok":true,"reason":"x","slot_cap":3}' 0; }
-sc_item()    { reset; sess '{"sessions":["x"]}' 0; }
 mutant slot-booleano-vale     'if not isinstance(v, int) or isinstance(v, bool) or v < 1:'                  'if not isinstance(v, int) or v < 1:'                       sc_bool 2 gate_sem_teto
 mutant slot-nulo-passa        'for nm, v in (("cap", cap), ("slot_cap", slot)):'                            'for nm, v in (("cap", cap),):'                             sc_null 2 gate_sem_teto
 mutant slot-zero-passa        'or v < 1:'                                                                   'or v < 0:'                                                 sc_zero 2 gate_sem_teto
@@ -273,17 +287,17 @@ mutant rc0-com-ok-false-recusa 'if rc == 1 and ok is False:'                    
 mutant host-errado-passa      'if doc.get("host") != HOST:'                                                 'if False:'                                                 sc_hetz 2 gate_outro_host
 mutant vaga-pelo-maior        'effective = min(cap, slot, mcap)'                                            'effective = max(cap, slot, mcap)'                          sc_max 1 sem_vaga
 mutant vaga-zero-passa        'if free < 1:'                                                                'if free < 0:'                                              sc_full 1 sem_vaga
-mutant dormindo-ocupa         'closed|stopped|archived|drained|asleep'                                      'closed|stopped|archived|drained'                           sc_asleep 0 ok
-mutant sem-estado-nao-ocupa   'if s.get("closed") is True or DEAD_STATE_RE.search(state):'                 'if s.get("closed") is True or not state or DEAD_STATE_RE.search(state):' sc_nostate 1 sem_vaga
-mutant nome-nao-conta         'if tpl != TEMPLATE and not any(n and MBP_NAME_RE.search(n) for n in rest):'  'if tpl != TEMPLATE:'                                       sc_byname 1 sem_vaga
-mutant conta-todas            'if tpl != TEMPLATE and not any(n and MBP_NAME_RE.search(n) for n in rest):'  'if False:'                                                 sc_hz 0 ok
-mutant fechada-ocupa          'if s.get("closed") is True or DEAD_STATE_RE.search(state):'                  'if DEAD_STATE_RE.search(state):'                           sc_closed 0 ok
-mutant rc-da-lista-ignorado   'if rc != 0:
-        return ("unknown", "sessoes_falhou"'                                                                'if False:
+mutant lista-sem-rc-vira-vazia   'if rc != 0:
+        return ("unknown", "sessoes_falhou"'                                                                  'if False:
         return ("unknown", "sessoes_falhou"'                                                                                                                    sc_srcrc 2 sessoes_falhou
-mutant item-nao-objeto-ok     'if not isinstance(s, dict):
-            return ("unknown", "sessoes_ilegiveis", "um item de sessions não é objeto")'                    'if False:
-            return ("unknown", "sessoes_ilegiveis", "um item de sessions não é objeto")'                                                                          sc_item 2 sessoes_ilegiveis
+mutant linha-solta-vira-sessao   'if not SESSION_NAME_RE.fullmatch(ln):'                                    'if False:'                                                 sc_loose 2 sessoes_ilegiveis
+mutant vazio-vira-unknown        'return ("ok", len(names))'                                                  'return ("ok", len(names)) if names else ("unknown", "sessoes_ilegiveis", "vazio")' sc_empty 0 ok
+mutant linha-em-branco-conta     'names = [ln.strip() for ln in out.splitlines() if ln.strip()]'              'names = [ln.strip() for ln in out.splitlines()]'           sc_blank 0 ok
+mutant so-conta-o-worker         'return ("ok", len(names))'                                                  'return ("ok", len([x for x in names if x.startswith("wa-worker-remote-mbp-")]))' sc_otherrole 1 sem_vaga
+mutant lista-do-host-errado      'f"GC_SSH_HOST={HOST}"'                                                      'f"GC_SSH_HOST=hetzner"'                                    sc_default 0 ok
+mutant subcomando-errado         '"list-running", ""'                                                         '"list-sessions", ""'                                       sc_default 0 ok
+mutant prefixo-do-provider-some  '"list-running", ""'                                                         '"list-running"'                                            sc_default 0 ok
+mutant lista-global-volta        '["env", f"GC_SSH_HOST={HOST}", os.path.join(HERE, "gc-session-ssh"), "list-running", ""]' '["gc", "session", "list", "--json"]' sc_default 0 ok
 mutant config-ruim-vira-padrao 'raise ValueError(f"{name} não é JSON ({e})")'                               'return default'                                            sc_badcfg 2 config
 mutant prazo-sem-matar-o-grupo 'os.killpg(p.pid, signal.SIGKILL)'                                           'p.kill()'                                                  sc_hang 2 gate_prazo v_noorphan
 mutant gate-recusa-espera-a-lista 'if g[0] == "local":'                                                     'if g[0] == "local" and sess.wait()[0] != "x":'              sc_refuse_hang 1 gate v_fast

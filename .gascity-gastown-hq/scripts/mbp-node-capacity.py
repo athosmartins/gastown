@@ -11,16 +11,19 @@ CONTRATO  O wa-node-dispatch.sh (modo pilot) roda `python3 -I mbp-node-capacity.
   Qualquer outra coisa (prazo, traceback, JSON ruim, `free` que não é número >= 1 num `node`) o despachante também lê como "não sei". Só exit 0 + `node` autoriza.
 
 O QUE DECIDE  Duas leituras, em paralelo (cabem no prazo de 45 s do despachante): (1) `gc-session-ssh gate mbp`, o MESMO veredito que o start do provider aplica (bandeira, pausa do Athos, presença, saúde, slot_cap): este oráculo
-  não tem regra de presença própria, para não haver duas regras que discordem; (2) `gc session list --json`, as sessões do MBP que o engine vê (template wa-worker-remote-mbp, ou nome/alias com `-remote-mbp-`).
+  não tem regra de presença própria, para não haver duas regras que discordem; (2) `GC_SSH_HOST=mbp gc-session-ssh list-running ""`, as sessões que EXISTEM no próprio MBP (uma por linha, de qualquer papel: worker, revisor de gate...).
+  A contagem NÃO passa pela lista global do engine (`gc session list --json`, lida no Dolt): com o mini sobrecarregado ela levou 47 s, o oráculo estourava o prazo, dizia `unknown` e o MBP ocioso recusava bead (ga-kx08xop).
   Vagas = teto − vivas, com o teto DINÂMICO (ga-ixr6fh4) = min(cap do host, slot_cap, teto da memória): o teto da memória é SESSIONS_MAX (4) com leitura positiva de memória livre >= 35% (`mem_free_pct`, o
   memory_pressure do MBP que o gate repassa) e SESSIONS_BASE (2, o teto de antes) sem ela; cap e slot_cap só baixam. Athos usando = o gate recusa = nenhuma sessão nova (o "1 quando ele usa" do aceite fica mais protetor: nada novo abre).
-  Fechada ou dormindo não ocupa e estado que não conheço conta como VIVA (o lado inerte). O teto do mini e o do Hetzner não entram na conta. A memória que caiu NÃO derruba sessão viva: só segura a PRÓXIMA.
+  O host só lista sessão que existe (fechada ou dormindo já não aparece); linha que não é nome de sessão = unknown (o lado inerte), nunca 0 vivas. O teto do mini e o do Hetzner não entram na conta. A memória que caiu NÃO derruba sessão viva: só segura a PRÓXIMA.
+  Limite conhecido: uma sessão em abertura só aparece no host uns 10 s depois da marca do provider (ga-jfk74u7), então a leitura pode perder a que está abrindo. Quem segura nesse intervalo é o resto da cadeia: o despachante só dá bead a
+  um alias -mbp-1..4 sem bead em andamento, e o start do provider recusa acima do cap do host (recusa inerte).
 
 TRÊS ESTADOS  tem / não tem / não consegui saber: cada leitura abaixo diz, em comentário, o que o código faz no vazio e no que falhou, e falhou NUNCA vira `node`. Gate que RECUSA (ok false) → local, sem esperar a lista.
   A memória livre tem os três (`mem_state` no JSON: ok · ausente · ilegivel): só `ok` com >= 35% sobe o teto a 4; ausente e ilegível decidem igual (o teto de antes), e o estado fica no JSON para quem investiga.
 
-Env (teste): MBP_NODE_GATE_CMD e MBP_NODE_SESSIONS_CMD (lista JSON de argv que troca o gc-session-ssh / o `gc session list`; texto não-JSON ou lista vazia = unknown, nunca o padrão),
-  MBP_NODE_GATE_TIMEOUT_S (25) e MBP_NODE_SESSIONS_TIMEOUT_S (35): inteiro de 1 a 40; outro valor volta ao padrão (nunca a um prazo maior que o do despachante). GC_CITY: a cidade.
+Env (teste): MBP_NODE_GATE_CMD e MBP_NODE_HOST_SESSIONS_CMD (lista JSON de argv que troca o `gc-session-ssh gate` / o `gc-session-ssh list-running`; texto não-JSON ou lista vazia = unknown, nunca o padrão),
+  MBP_NODE_GATE_TIMEOUT_S (25) e MBP_NODE_HOST_SESSIONS_TIMEOUT_S (25): inteiro de 1 a 40; outro valor volta ao padrão (nunca a um prazo maior que o do despachante).
 """
 import argparse
 import json
@@ -32,17 +35,14 @@ import sys
 import threading
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-CITY = os.environ.get("GC_CITY") or os.path.dirname(HERE)
 HOST = "mbp"
-TEMPLATE = "wa-worker-remote-mbp"
+SESSION_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")        # o NAME_RE do gc-session-ssh: o provider só imprime no list-running nomes deste conjunto (o mesmo que o tmux local aceita)
 # O teto DINÂMICO de sessões do MBP (ga-ixr6fh4). SESSIONS_MAX é o max_active_sessions do agente wa-worker-remote-mbp (e o padrão do MBP_NODE_SLOTS na casca): é o que o MBP leva com o Athos fora
 # E leitura POSITIVA de memória livre >= MEM_FREE_FOR_MAX_PCT (o `memory_pressure` do MBP, que o gate repassa). SESSIONS_BASE é o teto de ANTES desta mudança (2): vale sempre que essa leitura não é positiva
 # (memória abaixo do limiar, ausente ou ilegível), porque o teto maior só sobe com evidência, nunca por falta dela. O SESSIONS_MAX (4) tem que ser o mesmo número do agente, da casca e do Pilot (o selftest da casca confere os quatro arquivos).
 SESSIONS_MAX = 4
 SESSIONS_BASE = 2
 MEM_FREE_FOR_MAX_PCT = 35
-MBP_NAME_RE = re.compile(r"(^|-)remote-mbp-")        # o mesmo pedido de host que o provider lê no nome da sessão (host_of)
-DEAD_STATE_RE = re.compile(r"closed|stopped|archived|drained|asleep")   # o mesmo corte do wa-node-dispatch.sh (+ asleep: o modo pilot não conta dormindo)
 
 
 def timeout_s(name: str, default: int) -> int:
@@ -164,46 +164,30 @@ def judge_gate(res):
 
 
 def judge_sessions(res):
-    """('ok', vivas) | ('unknown', código, detalhe)."""
+    """('ok', vivas) | ('unknown', código, detalhe). `res` é a saída do `gc-session-ssh list-running` do MBP: um nome de sessão por linha."""
     if res[0] == "unknown":
         return res
     _, rc, out, err = res
+    # falhou (rc ≠ 0: host que não responde, config ilegível, ssh que não roda) → unknown, nunca "0 vivas": o provider trata host que não responde como ERRO, não como lista vazia
     if rc != 0:
-        return ("unknown", "sessoes_falhou", f"gc session list saiu com {rc} ({one_line(err) or 'sem mensagem'})")
-    # vazio ({"sessions": []}) → 0 vivas, vagas cheias; falhou/ilegível (não é JSON, sem a chave sessions, sessions que não é lista, item que não é objeto) → unknown, nunca "0 vivas"
-    try:
-        doc = json.loads(out)
-    except ValueError:
-        doc = None
-    rows = doc.get("sessions") if isinstance(doc, dict) else None
-    if not isinstance(rows, list):
-        return ("unknown", "sessoes_ilegiveis", "gc session list não devolveu {\"sessions\": [...]}")
-    live = 0
-    for s in rows:
-        if not isinstance(s, dict):
-            return ("unknown", "sessoes_ilegiveis", "um item de sessions não é objeto")
-        names = [s.get(k) for k in ("template", "session_name", "name", "alias")]
-        if not all(n is None or isinstance(n, str) for n in names):
-            return ("unknown", "sessoes_ilegiveis", "template/nome/alias de sessão que não é texto")
-        tpl, rest = names[0] or "", names[1:]
-        if tpl != TEMPLATE and not any(n and MBP_NAME_RE.search(n) for n in rest):
-            continue                                         # não é do MBP
-        state = s.get("state") if isinstance(s.get("state"), str) else ""   # estado ausente ou ilegível → "" → não bate no corte → VIVA (o inerte)
-        if s.get("closed") is True or DEAD_STATE_RE.search(state):
-            continue
-        live += 1
-    return ("ok", live)
+        return ("unknown", "sessoes_falhou", f"gc-session-ssh list-running saiu com {rc} ({one_line(err) or 'sem mensagem'})")
+    # vazio (rc 0 e nada impresso) → 0 vivas, vagas cheias: o host respondeu e não tem sessão nossa; ilegível (linha que não é um nome de sessão: texto solto, JSON, mensagem de erro) → unknown, nunca "0 vivas"
+    names = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    for ln in names:
+        if not SESSION_NAME_RE.fullmatch(ln):
+            return ("unknown", "sessoes_ilegiveis", f"list-running devolveu uma linha que não é nome de sessão ({one_line(ln, 80)})")
+    return ("ok", len(names))   # cada linha é uma sessão que existe no host (o tmux só lista as vivas)
 
 
 def verdict() -> tuple:
     """(exit code, documento). Gate primeiro: se ele recusa ou não se sabe, a lista de sessões nem é olhada."""
     try:
         gate_cmd = cmd_from_env("MBP_NODE_GATE_CMD", [os.path.join(HERE, "gc-session-ssh"), "gate", HOST])
-        sess_cmd = cmd_from_env("MBP_NODE_SESSIONS_CMD", ["gc", "--city", CITY, "session", "list", "--json"])
+        sess_cmd = cmd_from_env("MBP_NODE_HOST_SESSIONS_CMD", ["env", f"GC_SSH_HOST={HOST}", os.path.join(HERE, "gc-session-ssh"), "list-running", ""])
     except ValueError as e:
         return 2, {"verdict": "unknown", "reason": "config", "detail": str(e), "free": None}
     gate = Job("gate", gate_cmd, timeout_s("MBP_NODE_GATE_TIMEOUT_S", 25))
-    sess = Job("sessoes", sess_cmd, timeout_s("MBP_NODE_SESSIONS_TIMEOUT_S", 35))
+    sess = Job("sessoes", sess_cmd, timeout_s("MBP_NODE_HOST_SESSIONS_TIMEOUT_S", 25))
     gate.start()
     sess.start()
     try:
@@ -221,9 +205,9 @@ def verdict() -> tuple:
         effective = min(cap, slot, mcap)
         free = effective - s[1]
         mem_txt = f"{mem}% livre" if mem_state == "ok" else mem_state
-        base = {"host_cap": cap, "slot_cap": slot, "mem_free_pct": mem, "mem_state": mem_state, "mem_cap": mcap, "effective": effective, "live": s[1], "free": max(free, 0)}
+        base = {"host_cap": cap, "slot_cap": slot, "mem_free_pct": mem, "mem_state": mem_state, "mem_cap": mcap, "effective": effective, "live": s[1], "live_source": "host", "free": max(free, 0)}
         if free < 1:
-            return 1, dict(base, verdict="local", reason="sem_vaga", detail=f"teto {effective} (cap {cap}, slot_cap {slot}, memória {mem_txt} → {mcap}) e {s[1]} sessão(ões) do MBP viva(s)")
+            return 1, dict(base, verdict="local", reason="sem_vaga", detail=f"teto {effective} (cap {cap}, slot_cap {slot}, memória {mem_txt} → {mcap}) e {s[1]} sessão(ões) do MBP viva(s) no host")
         return 0, dict(base, verdict="node", reason="ok", detail=f"Athos fora e MBP saudável; {free} vaga(s) de {effective} (memória {mem_txt} → teto {mcap})")
     finally:
         gate.kill()
