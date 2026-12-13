@@ -5,14 +5,14 @@ Contents
   Uso · Os 8 indicadores · Três estados · Saída
 
 USO  production-funnel.py [--city DIR] [--agora ISO|epoch] [--dias N=7] [--horas N=24] [--json]
-  Sem --json imprime UMA linha (o placar); com --json, o relatório (contrato do cartão do painel). Só lê: não grava nada seu (o provider das vagas guarda o próprio cache de 10 s), não escreve em bead, não manda aviso. As vagas leem o provider em modo leitura: `list-running` e, só no host com 0 sessões, `gate <host>` (o veredito do freio de admissão, wa-6dc94z).
+  Sem --json imprime UMA linha (o placar); com --json, o relatório (contrato do cartão do painel). Só lê: não grava nada seu (o provider das vagas guarda o próprio cache de 10 s), não escreve em bead, não manda aviso. As vagas leem o provider em modo leitura: `list-running` e `gate <host>` (o veredito de abertura do host): no host comum só quando há 0 sessões, para saber se «0 de N» é ociosidade ou freio fechado (wa-6dc94z); no notebook do Athos (`presence_gate`) SEMPRE, porque é o veredito que diz se ele está fora e o MBP conta (a regra é presença, não relógio: ga-z7wcapj).
   Dia e hora são os LOCAIS da máquina (os logs de texto carimbam hora local; os JSONL, UTC).
 
 OS 8 INDICADORES  mergeadas 160/dia · despachadas 200 · enviadas ao gate 200 · revisadas 200 · aprovação na 1ª tentativa 80% · mergeadas no ar em ≤ 2 h 95% · fila despachável ≥ 20 · vagas ocupadas ≥ 80% por máquina.
   De onde vem cada um, a definição e o que fica de fora: docs/runbooks/production-funnel.md.
 CONSERTO RARO  (ga-dnap4dj.2, decisão do Athos 11/12) a bead mergeada com rótulo `raro-de:*` conta À PARTE, fora da meta de 160: a célula `mergeadas` traz `valor` = as que NÃO são conserto raro (é ele que a meta compara), `raros` = os consertos raro-de:* ("+M") e `rotulo_ilegivel` = as mergeadas cujo rótulo não deu para ler (bead que o `bd` não devolveu, `labels` que não é lista de texto, veredito sem id de bead legível). Três estados: ilegível NÃO entra no `valor` (não vira «não é raro») e NÃO some (tem linha própria); bead SEM a chave `labels` é bead sem rótulo (o `bd` a omite quando não há), não ilegível. Nenhuma lida = `valor` null. Campos ADITIVOS: `versao` segue 1.
 UNIDADE  (ga-qzosno7, decisão do Athos 13/12) `enviadas` e `revisadas` contam BEADS DIFERENTES na janela (a meta de 200 compara o `valor`); `reenvios` = os eventos que repetem bead já contada, `bead_ilegivel` = os sem id legível (fora das duas contas, mas não somem). `revisadas` traz `abortadas` (spawn_abort), `superseded` e `sem_veredito`; `despachadas` traz `outro_caminho` = enviadas na janela que o Pilot não despachou nela (a chave some, nunca vira 0, se algum despacho não traz bead legível ou uma fonte não cobre a janela). Campos ADITIVOS: `versao` segue 1.
-ERRO × VAZIO  cada célula é um valor medido (0 medido incluso) ou null com a `nota` do motivo. Fonte que não abre, que não cobre a janela inteira (log girado), que falha ou que não distingue zero de «não respondeu» (lista vazia de notebook: o provider cala o que não responde) dá null: nunca 0.
+ERRO × VAZIO  cada célula é um valor medido (0 medido incluso) ou null com a `nota` do motivo. Fonte que não abre, que não cobre a janela inteira (log girado), que falha ou que não distingue zero de «não respondeu» (lista vazia de um host que dorme, sem o veredito de presença: o provider cala o que não responde) dá null: nunca 0.
   Entrega lida só em parte (o gc ou o bd falhou): a célula do indicador 6 traz `merges` e `sem_leitura` com a `nota`, a linha do placar diz «(entregas lidas X de Y)», e com mais de 10% sem leitura a célula perde o status.
 RECURSOS  `recursos` (wa-l2qcy7.1, campo ADITIVO: o contrato `versao` 1 não muda): média e pico de CPU% e RAM% de cada máquina NO DIA local (e a média por hora), lidos de .gc/host-resources.jsonl, que o
   host-resources-sampler.py grava a cada 5 min. Host que não respondeu (o MBP dorme) é `sem_leitura`, nunca 0%; `amostras` × `tentativas` dizem quantas leituras sustentam o número; RAM com pico ≥ 90% acende `pico_alto`.
@@ -37,7 +37,11 @@ META_ATE = "2026-12-20"
 METAS = {"mergeadas": 160, "despachadas": 200, "enviadas": 200, "revisadas": 200, "aprovacao_1a": 80, "no_ar_2h": 95, "fila": 20, "vagas": 80}
 TIPO = {"aprovacao_1a": "pct", "no_ar_2h": "pct", "vagas": "pct", "fila": "nivel"}  # o resto é "taxa": a meta é POR DIA e o esperado cresce com o relógio
 PISO = {"taxa": 0.7, "nivel": 0.7, "pct": 0.9}  # amarelo a partir de PISO × esperado; abaixo disso, vermelho
-MIN_FRAC, MIN_N, MAX_SEM, NO_AR_S, RIGS_S, NOITE = 0.1, 5, 0.1, 7200, 120, (20, 8)  # sem status: janela com <10% decorrido, % com n<5 e indicador 6 com >10% das merges sem leitura · NO_AR_S: prazo do indicador 6 · RIGS_S: prazo do `gc rig list` (21–46 s medidos pelo gate) · NOITE: o MBP só conta nas vagas das 20 às 08 h
+MIN_FRAC, MIN_N, MAX_SEM, NO_AR_S, RIGS_S = 0.1, 5, 0.1, 7200, 120  # sem status: janela com <10% decorrido, % com n<5 e indicador 6 com >10% das merges sem leitura · NO_AR_S: prazo do indicador 6 · RIGS_S: prazo do `gc rig list` (21–46 s medidos pelo gate)
+# As recusas do `gate` do provider que são EVIDÊNCIA POSITIVA de «o notebook está fora do jogo de propósito»: o Athos está nele, pausou ou desligou o uso (ga-z7wcapj). São as frases de `gate_check`
+# em scripts/gc-session-ssh; `test_production_funnel_presenca_notebook_extras.py` confere que cada uma ainda existe lá, para o texto do provider não mudar sem este tuple mudar junto.
+# Qualquer outra recusa (sem saúde, fora do ar, veto de saúde, teto ilegível, motivo que não se lê) NÃO é escolha do Athos: o notebook segue na conta como `nao_medido`, nunca some.
+MOTIVOS_DO_ATHOS = ("Athos está no MBP", "pausa do Athos ativa", "MBP desligado ou pausado", "bandeira mbp-offload desligada")
 BD_BIN, GC_BIN = os.environ.get("BD_BIN", "bd"), os.environ.get("GC_BIN", "gc")
 SEMAFORO = {"verde": "🟢", "amarelo": "🟡", "vermelho": "🔴", None: "⚪"}
 PILOT_TS = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] ")
@@ -266,13 +270,8 @@ def ler_entrega_e_rotulos(city, merges, agora):
     return res, nota, rot
 
 
-def noite(agora):
-    h = time.localtime(agora).tm_hour
-    return h >= NOITE[0] or h < NOITE[1]
-
-
 def ler_freio(city, h):
-    """O veredito de abrir sessão NOVA no host (`gc-session-ssh gate <host>`: só lê, JSON; exit 0 libera, 1 recusa, 2 não consultou) -> (True|False|None, motivo). Só com 0 sessões vivas: é ele que diz se «0 de N» é ociosidade ou host fechado (wa-6dc94z)."""
+    """O veredito de abrir sessão NOVA no host (`gc-session-ssh gate <host>`: só lê, JSON; exit 0 libera, 1 recusa, 2 não consultou) -> (True|False|None, motivo). No host comum só com 0 sessões vivas: é ele que diz se «0 de N» é ociosidade ou host fechado (wa-6dc94z); no notebook (`presence_gate`) sempre, porque é ele que diz se o Athos está fora (`ler_notebook`, ga-z7wcapj)."""
     # vazio → saída em branco = veredito não lido (None), nunca «aberto»; falhou/ilegível (não rodou, prazo, exit fora de 0/1, não é um objeto JSON nem fundo demais pro decodificador, `ok` que não é booleano, exit que contradiz o `ok`) → (None, motivo): o inerte é não decidir; `reason` lista/objeto não vazio (vazio vale «sem motivo», como todo `reason` falso) → o veredito segue lido e só o motivo vira «motivo ilegível» (wa-0ggd8s)
     rc, out = run([os.path.join(city, "scripts", "gc-session-ssh"), "gate", h], 60, dict(os.environ, GC_SSH_HOST=h))
     try:
@@ -285,8 +284,35 @@ def ler_freio(city, h):
     return v["ok"], " ".join(("motivo ilegível" if motivo is None else motivo).split())[:160]
 
 
+def ler_vivas(city, h):
+    """(rc, vivas) de `gc-session-ssh list-running` no host: as linhas não vazias são as sessões vivas; rc None = não rodou ou estourou o prazo."""
+    rc, lista = run([os.path.join(city, "scripts", "gc-session-ssh"), "list-running", ""], 40, dict(os.environ, GC_SSH_HOST=h))
+    return rc, sum(1 for x in lista.splitlines() if x.strip())
+
+
+def ler_notebook(city, h, cap):
+    """A entrada de vagas de um host de presença (`presence_gate`: o MBP, o notebook do Athos). A regra é a PRESENÇA dele, não o relógio (ga-z7wcapj): de dia, com ele fora, o MBP é capacidade que
+    deveria estar ocupada; à noite, com ele usando, não é capacidade nossa. Quem diz é o `gate <host>` do provider, a MESMA regra que decide abrir sessão no MBP (bandeira, pausa, presença, saúde):
+    aberto = o Athos está fora e o notebook respondeu o ssh agora, então ele está de pé e conta; recusa por evidência positiva de «o Athos está nele / pausou / desligou» (`MOTIVOS_DO_ATHOS`) =
+    `fora_da_janela` (o nome do estado fica por compatibilidade com o cartão do painel: a janela agora é a ausência dele); qualquer outra recusa ou veredito ilegível = `nao_medido`, que conta no total."""
+    # vazio → o veredito sempre traz `ok`: saída em branco é «não li» (None), nunca «aberto»; falhou/ilegível (gate não rodou, prazo, rc fora de 0/1, JSON torto, `ok` contraditório) → nao_medido com o motivo, nunca «livre» nem «em uso»
+    aberto, motivo = ler_freio(city, h)
+    if aberto is None:
+        return {"estado": "nao_medido", "cap": cap, "nota": "notebook: não li o veredito de presença (%s): não sei se o Athos está nele nem se o MBP está de pé" % motivo}
+    if not aberto:
+        if motivo.startswith(MOTIVOS_DO_ATHOS):
+            return {"estado": "fora_da_janela", "cap": cap, "nota": "notebook: fora das vagas enquanto o Athos o usa ou o uso está pausado ou desligado (%s)" % motivo}
+        return {"estado": "nao_medido", "cap": cap, "nota": "notebook: fechado para sessão nova por motivo que não é a presença do Athos (%s): não medido" % motivo}
+    # vazio → 0 vivas MEDIDO: o `gate` que abriu acabou de falar com o MBP por ssh e leu a presença «livre», então a lista vazia de um notebook não é «fora do ar» e sim ociosidade real (o que a bead
+    # quer ver no cartão); falhou (rc ≠ 0, prazo) → nao_medido, nunca 0 vivas
+    rc, vivas = ler_vivas(city, h)
+    if rc != 0:
+        return {"estado": "nao_medido", "cap": cap, "nota": "list-running falhou (rc %s)" % rc}
+    return {"estado": "ok", "vivas": vivas, "cap": cap, "pct": round(100.0 * vivas / cap, 1)}
+
+
 def ler_vagas(city, agora):
-    """{host: {vivas, cap, pct, estado}} do INSTANTE da execução (o `--agora` só decide a janela da noite): sessões vivas (`gc-session-ssh list-running`, uma por linha) ÷ `cap` do host. Notebook (`sleeps`) com lista vazia = nao_medido. Host com 0 sessões só vale «0%» se o freio de admissão (`gate`) o diz ABERTO: fechado = `fechada`, veredito não lido = nao_medido (wa-6dc94z)."""
+    """{host: {vivas, cap, pct, estado}} do INSTANTE da execução (`agora` não entra mais na conta: o relógio deixou de decidir, ver `ler_notebook`): sessões vivas (`gc-session-ssh list-running`, uma por linha) ÷ `cap` do host. Notebook (`presence_gate`) = `ler_notebook`, pela presença do Athos. Host comum com 0 sessões só vale «0%» se o freio de admissão (`gate`) o diz ABERTO: fechado = `fechada`, veredito não lido = nao_medido (wa-6dc94z)."""
     cfg = os.environ.get("GC_SSH_CONFIG") or os.path.join(city, ".gc", "session-ssh.json")
     # vazio → config sem a chave `hosts` = {} (nada a medir); falhou/ilegível (não abre, não é JSON ou é fundo demais, `hosts` não é objeto) → nao_medido com o motivo, nunca 0 vagas ocupadas
     try:
@@ -301,12 +327,11 @@ def ler_vagas(city, agora):
         cap = c.get("cap") if isinstance(c, dict) else None
         if not isinstance(cap, int) or isinstance(cap, bool) or not 1 <= cap <= CAP_MAX:
             out[h] = {"estado": "nao_medido", "nota": "host sem cap válido"}
-        elif c.get("presence_gate") and not noite(agora):
-            out[h] = {"estado": "fora_da_janela", "cap": cap, "nota": "notebook: só conta das %02d às %02d h" % NOITE}
+        elif c.get("presence_gate"):
+            out[h] = ler_notebook(city, h, cap)
         else:
-            # vazio → host que NÃO dorme respondeu e não tem sessão: 0 vivas medido (se não respondesse, o provider daria erro); host que DORME (`sleeps`, o notebook) → nao_medido: o provider o tira da lista em silêncio (rc 0, sem stdout nem stderr) quando não responde e não há sessão nossa registrada, e «ligado sem sessão» sai igual; falhou/ilegível (rc ≠ 0, prazo) → nao_medido, nunca 0 vivas
-            rc, lista = run([os.path.join(city, "scripts", "gc-session-ssh"), "list-running", ""], 40, dict(os.environ, GC_SSH_HOST=h))
-            vivas = sum(1 for x in lista.splitlines() if x.strip())
+            # vazio → host que NÃO dorme respondeu e não tem sessão: 0 vivas medido (se não respondesse, o provider daria erro); host que DORME (`sleeps`) sem o veredito de presença → nao_medido: o provider o tira da lista em silêncio (rc 0, sem stdout nem stderr) quando não responde e não há sessão nossa registrada, e «ligado sem sessão» sai igual (o notebook de verdade tem `presence_gate` e cai em `ler_notebook`, que tem o veredito); falhou/ilegível (rc ≠ 0, prazo) → nao_medido, nunca 0 vivas
+            rc, vivas = ler_vivas(city, h)
             if rc != 0:
                 out[h] = {"estado": "nao_medido", "cap": cap, "nota": "list-running falhou (rc %s)" % rc}
             elif not vivas and c.get("sleeps"):
