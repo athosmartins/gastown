@@ -211,10 +211,14 @@ def _open_children(bd, root, bead_id):
 def _epoch_sql(ids):
     """Epoch seconds of the NEWEST `label_added` event of LABEL per bead. The session time zone is SYSTEM (UTC-3)
     while created_at is UTC, so a bare UNIX_TIMESTAMP(created_at) is 10800 s too large (a 25 h label would read as
-    22 h): the skew UNIX_TIMESTAMP(UTC_TIMESTAMP()) - UNIX_TIMESTAMP(NOW()) is taken out inside the statement."""
+    22 h): the skew UNIX_TIMESTAMP(UTC_TIMESTAMP()) - UNIX_TIMESTAMP(NOW()) is taken out inside the statement.
+    That skew is NOT a whole number: UTC_TIMESTAMP() has microseconds, NOW() has none (10800.89, 10800.42... — the part
+    after the point is the moment inside the second, so it changes on every call and a ROUND to the second would flip
+    between 10800 and 10801). A zone offset is a multiple of 15 minutes, so the skew is rounded to the nearest 900 s:
+    the result is 10800 whatever the fraction, and the stamp below no longer depends on the clock's precision."""
     in_list = ",".join("'%s'" % i for i in ids)          # every id passed _SAFE_TOKEN: no bind parameters in bd sql
     return ("SELECT issue_id, MAX(UNIX_TIMESTAMP(created_at) - "
-            "(UNIX_TIMESTAMP(UTC_TIMESTAMP()) - UNIX_TIMESTAMP(NOW()))) AS ts "
+            "ROUND((UNIX_TIMESTAMP(UTC_TIMESTAMP()) - UNIX_TIMESTAMP(NOW())) / 900) * 900) AS ts "
             "FROM events WHERE event_type='label_added' AND comment='Added label: %s' "
             "AND issue_id IN (%s) GROUP BY issue_id" % (LABEL, in_list))
 
@@ -278,6 +282,26 @@ def _return_to_pool(bd, root, bead_id, age_h):
     return True, _write_ok(posted)
 
 
+def _stamp(label_ts):
+    """The dedup stamp of a parking: the epoch second of the label that is on the bead now."""
+    return str(int(label_ts))
+
+
+# Stamps written before ga-l59yjxw are ONE second lower: the skew then had a sub-second part (10800.12) and int() cut the
+# extra second. A bead already asked under the old stamp must not be asked again when the query turns exact.
+_LEGACY_STAMP_SHIFT = 1
+
+
+def _already_asked(meta, label_ts):
+    """True when the bead's metadata holds the stamp of THIS parking (today's, or the one-second-lower pre-ga-l59yjxw one).
+    vazio (sem metadata / sem a chave) → False: ainda não perguntada; metadata que não é dict (ilegível) → False também,
+    como já era: a bead é perguntada de novo (uma cópia a mais da pergunta, nunca silêncio)."""
+    if not isinstance(meta, dict):
+        return False
+    stored = str(meta.get(ESCALATED_KEY, ""))
+    return stored in (_stamp(label_ts), str(int(label_ts) - _LEGACY_STAMP_SHIFT))
+
+
 def _ask_mayor(bd, root, bead_id, age_h, why, label_ts):
     """(b). True when the question is posted, next-action:mayor is on the bead and the dedup stamp is written."""
     # falhou em qualquer escrita → False. O comentário vai PRIMEIRO: se ele falha nada mais é escrito e a próxima passada
@@ -292,7 +316,7 @@ def _ask_mayor(bd, root, bead_id, age_h, why, label_ts):
                              % (LABEL, age_h, why, LABEL)])
     if not _write_ok(posted):
         return False
-    stamp = str(int(label_ts))
+    stamp = _stamp(label_ts)
     if not _write_ok(_run(bd, root, ["update", bead_id, "--add-label", "next-action:mayor",
                                      "--set-metadata", "%s=%s" % (ESCALATED_KEY, stamp)])):
         return False
@@ -397,6 +421,8 @@ def sweep(rig_roots, bd, now=None, dry_run=False, log=None, max_fixes=DEFAULT_MA
                 f_labels = _labels(fresh)
                 f_assignee = _assignee(fresh)
                 f_status = fresh.get("status")
+                if not isinstance(f_status, str) or not f_status:
+                    raise _Unreadable("status")        # sem status legível não é corrida: é NÃO VERIFICADO
                 f_why = why_not_code_work(fresh, f_labels)
             except _Unreadable as exc:
                 _note_unverified(c, bid, log, "releitura falhou: %s" % exc)
@@ -429,7 +455,7 @@ def sweep(rig_roots, bd, now=None, dry_run=False, log=None, max_fixes=DEFAULT_MA
 
             # path b — asked once per parking (the stamp is the epoch of the label that is on the bead now)
             meta = fresh.get("metadata")
-            if isinstance(meta, dict) and str(meta.get(ESCALATED_KEY, "")) == str(int(ts)):
+            if _already_asked(meta, ts):
                 c["already_escalated"] += 1
                 continue
             if dry_run:

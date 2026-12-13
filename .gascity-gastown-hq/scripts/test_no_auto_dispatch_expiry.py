@@ -165,6 +165,23 @@ def test_open_children_ask_the_mayor_closed_children_do_not():
     assert run(fake2)["returned"] == 1
 
 
+@pytest.mark.parametrize("shift,asked_again", [(-1, False), (0, False), (-2, True), (1, True)])
+def test_a_stamp_written_before_ga_l59yjxw_is_one_second_lower_and_still_counts_as_asked(shift, asked_again):
+    # the old query kept a sub-second part in the skew, so the stamps already on beads are label epoch - 1; a stamp two
+    # seconds off (or ahead) is another parking
+    fake = aged(bead("ga-lg", issue_type="epic"), 30)
+    fake.beads["ga-lg"]["metadata"][nade.ESCALATED_KEY] = str(int(NOW - 30 * H) + shift)
+    c = run(fake)
+    assert (c["escalated"] == 1) is asked_again and (c["already_escalated"] == 1) is (not asked_again)
+    assert len(fake.comments) == (1 if asked_again else 0)
+
+
+@pytest.mark.parametrize("meta", [None, "x", ["a"], {}, {nade.ESCALATED_KEY: ""}])
+def test_without_a_readable_stamp_the_bead_counts_as_not_asked(meta):
+    # vazio e ilegível dão o mesmo resultado AQUI de propósito: uma cópia a mais da pergunta, nunca silêncio
+    assert nade._already_asked(meta, NOW - 30 * H) is False
+
+
 def test_the_question_is_asked_once_per_parking_not_every_cycle():
     fake = aged(bead("ga-d", issue_type="epic"), 30)
     assert run(fake)["escalated"] == 1

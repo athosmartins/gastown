@@ -31,7 +31,11 @@ Código: `scripts/no_auto_dispatch_expiry.py`.
 - Bead com assignee não é tocada (67 de 110 em 12/12).
 - Devolver ao pool pode ressuscitar uma bead estacionada de propósito sem o vocabulário: ela volta estacionada e o relógio
   recomeça (no máximo uma volta por 24 h por bead).
-- O fuso do SQL é `SYSTEM` (UTC-3) e `created_at` é UTC: o desvio sai dentro da própria consulta.
+- O fuso do SQL é `SYSTEM` (UTC-3) e `created_at` é UTC: o desvio sai dentro da própria consulta, arredondado ao
+  múltiplo de 900 s (o desvio medido tem fração de segundo que muda a cada chamada: 10800,89 / 10800,42; ROUND ao segundo
+  oscilaria entre 10800 e 10801). O carimbo `pilot.noauto_expiry_escalated_for` não depende mais dessa fração; carimbo
+  gravado antes (ga-l59yjxw) é 1 s menor e continua valendo como «já perguntada».
+- A releitura sem `status` legível (ausente, nulo, vazio ou não-texto) conta `nao_verificado`, não `race_skipped`.
 - O teto por ciclo conta tentativas, também as que falham: 10 beads (ou mais) cuja escrita falha sempre, no começo da
   lista, adiam as outras a cada ciclo (aparece como `write_failed` e `deferred` na linha do log).
 - Raiz de rig que não é pasta neste nó é pulada sem entrar em `stores_unreadable` (igual ao passo de tipo de fatia).
