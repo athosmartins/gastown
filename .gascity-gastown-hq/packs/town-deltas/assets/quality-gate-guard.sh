@@ -6904,7 +6904,10 @@ fi
 # companion-liveness (see the block above) — without the flag it
 # undercounts the same way a query FAILURE does, except silently, with
 # GATE_RUNS_QUERY_OK=1 masking that anything was missed.
-if GATE_RUNS_JSON=$(bd -C "$GC_CITY" list --json --all --include-infra \
+# Mayor 13/12 (gate preso): --all sem --status lia todo gate-run FECHADO do histórico e passava de 30 s
+# (o Dolt corta em 30 s), a consulta falhava toda varredura e 10 marcadores ficavam presos em claimed.
+# Run em running/claimed que conta como irmão vivo é run ABERTO; -n 0 porque o --json corta em 50.
+if GATE_RUNS_JSON=$(bd -C "$GC_CITY" list --json --all --include-infra --status open,in_progress -n 0 \
     -l type:quality-gate-run \
     --label-any gate-status:running \
     --label-any gate-status:claimed \
