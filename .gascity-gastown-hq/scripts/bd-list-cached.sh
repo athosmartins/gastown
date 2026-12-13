@@ -66,6 +66,58 @@ BD_BIN="${BD_BIN:-bd}"
 _mtime() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0; }
 _now()   { date +%s; }
 
+# ── ga-vt8x2xu: `bd -C <hq> show <wa-/ps-/… id>` does not route by prefix ─────────────────────────────────────────
+# bd misses in HQ, then runs its partial-id fallback (`LIKE '%<suffix>%'` over ALL ~62k HQ issues: 20-33 s under load,
+# 3-6 at once in the hq PROCESSLIST) and still answers rc=1 — the bead lives in its rig store. Every daemon behind this
+# shim that asks HQ about a source bead of a rig paid the scan and read nothing.
+#
+# _home_store_of <bead_id> — print the absolute directory of the store <bead_id> LIVES in, from the authoritative
+# prefix → store map $CITY/.beads/routes.jsonl (the same map the Pilot's _pilot_bead_home_store reads).
+# vazio → the home is unknown (no id/prefix, no routes file, prefix not listed, directory gone): print nothing and the
+# caller leaves the call untouched; falhou/ilegível → the same: a routes file the sed cannot read matches nothing, never a
+# guessed store. Always exit 0.
+_home_store_of() {
+  local id="${1:-}" prefix rel dir
+  prefix="${id%%-*}"
+  [ -n "$id" ] && [ -n "$prefix" ] && [ "$prefix" != "$id" ] || return 0
+  case "$prefix" in *[!a-z0-9]*) return 0 ;; esac
+  [ -r "$CITY/.beads/routes.jsonl" ] || return 0
+  rel=$(sed -n 's/^[[:space:]]*{[[:space:]]*"prefix"[[:space:]]*:[[:space:]]*"'"$prefix"'"[[:space:]]*,[[:space:]]*"path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CITY/.beads/routes.jsonl" 2>/dev/null | head -n 1) || rel=""
+  [ -n "$rel" ] || return 0
+  case "$rel" in /*) dir="$rel" ;; *) dir="$CITY/$rel" ;; esac
+  [ -d "$dir" ] || return 0
+  (cd -P "$dir" 2>/dev/null && pwd -P) || true
+  return 0
+}
+
+# _route_show_args <argv…> — sets ROUTED_ARGV to the argv, with ONE change: a `show` of exactly one id, asked of HQ
+# (-C/--city names $CITY), whose prefix routes.jsonl lists at a store other than HQ, is asked of that store. Everything
+# else is the argv as it came — list/query, ga- ids, a prefix not listed, a -C that is not HQ (a rig keeps its own),
+# several ids at once, a leading flag this shim does not know. vazio/falhou/ilegível (no -C, no routes, a store that
+# cannot be resolved) → the argv untouched: the old call, never a guessed one.
+ROUTED_ARGV=()
+_route_show_args() {
+  ROUTED_ARGV=("$@")
+  local i=1 n=$# a sub="" id="" nids=0 cidx=0 cdir="" city_n cdir_n home
+  while [ "$i" -le "$n" ]; do
+    a="${!i}"
+    case "$a" in
+      -C|--city) cidx=$((i + 1)); [ "$cidx" -le "$n" ] || return 0; cdir="${!cidx}"; i=$((i + 2)); continue ;;
+      -*) [ -n "$sub" ] || return 0 ;;
+      *) if [ -z "$sub" ]; then sub="$a"; else id="$a"; nids=$((nids + 1)); fi ;;
+    esac
+    i=$((i + 1))
+  done
+  [ "$sub" = "show" ] && [ "$nids" -eq 1 ] && [ "$cidx" -gt 0 ] && [ -n "$cdir" ] || return 0
+  city_n=$(cd -P "$CITY" 2>/dev/null && pwd -P) || city_n=""
+  cdir_n=$(cd -P "$cdir" 2>/dev/null && pwd -P) || cdir_n=""
+  [ -n "$city_n" ] && [ "$cdir_n" = "$city_n" ] || return 0
+  home=$(_home_store_of "$id")
+  [ -n "$home" ] && [ "$home" != "$city_n" ] || return 0
+  ROUTED_ARGV[$((cidx - 1))]="$home"
+  return 0
+}
+
 # Only list|show|query are read-only+cacheable. Scans argv for the first
 # non-flag token; -C/--city are the only recognized flags that consume a
 # following value (matches every real call site in this codebase). Any other
@@ -264,6 +316,10 @@ fi
 
 # ── main ───────────────────────────────────────────────────────────────────────
 mkdir -p "$CACHE_DIR" 2>/dev/null || true
+
+# ga-vt8x2xu: a foreign-prefix `show` asked of HQ goes to the id's home store (before the cache key, so the key follows the call)
+_route_show_args "$@"
+set -- "${ROUTED_ARGV[@]}"
 
 if ! _cacheable_subcommand "$@"; then
   # Not list/show/query (or an unrecognized leading flag) — never cache a

@@ -84,13 +84,41 @@ def count(path):
         return 0
 
 
+def _bead_home_store(bead):
+    """ga-vt8x2xu: the directory of the store <bead> LIVES in, from the prefix -> store map
+    $GC_CITY/.beads/routes.jsonl (cwd when GC_CITY is unset) — or "" when it is HQ or unknown.
+    `bd show` does not route by prefix: a wa-/ps-/... id asked of HQ misses and runs bd's partial-id
+    fallback (LIKE '%suffix%' over ALL ~62k HQ issues, 20-33 s, several at once) before answering empty.
+    vazio (no id/prefix, no routes file, prefix not listed, listed directory gone, the prefix IS HQ) -> "":
+    the caller asks as it always did; falhou/ilegivel (routes file unreadable) -> "" too — never a guessed store."""
+    prefix = bead.split("-", 1)[0] if "-" in bead else ""
+    if not prefix:
+        return ""
+    city = os.path.realpath(os.environ.get("GC_CITY") or os.getcwd())
+    try:
+        with open(os.path.join(city, ".beads", "routes.jsonl")) as fh:
+            for line in fh:
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(row, dict) and row.get("prefix") == prefix and isinstance(row.get("path"), str):
+                    home = os.path.realpath(os.path.join(city, row["path"]))
+                    return home if os.path.isdir(home) and home != city else ""
+    except Exception:
+        return ""
+    return ""
+
+
 def still_queued(bead):
     """True only if the bead is CURRENTLY a genuinely-stuck gate marker
     (gate-status:queued = accepted but not picked up by the dispatcher). If it's
     dispatching (actively under review, verdicts coming), passed/failed/superseded/
     terminal, or absent -> NOT a wedge. Unknown -> False (don't alert)."""
     try:
-        out = subprocess.run(["gc", "bd", "show", bead], capture_output=True,
+        home = _bead_home_store(bead)
+        argv = ["bd", "-C", home, "show", bead] if home else ["gc", "bd", "show", bead]
+        out = subprocess.run(argv, capture_output=True,
                              text=True, timeout=15).stdout.lower()
     except Exception:
         return False

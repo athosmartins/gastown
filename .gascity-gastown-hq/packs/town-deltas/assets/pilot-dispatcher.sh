@@ -2124,6 +2124,27 @@ _pilot_bead_home_store() {
   return 0
 }
 
+# _pilot_show_store <store> <bead_id> — ga-vt8x2xu: the store a `bd -C <store> show|label|comment <bead_id>` must ask. `bd show` does not
+# route by prefix: asked of HQ for a wa-/ps-/… id it misses, runs bd's partial-id fallback (`LIKE '%<suffix>%'` over ALL ~62k HQ issues, 20-33 s,
+# 3-6 at once in the hq PROCESSLIST) and answers empty anyway — the bead lives in its rig store. Only HQ is swapped, and only for an id whose
+# prefix routes.jsonl lists at ANOTHER store; a <store> that is already a rig, a ga- id, an unlisted prefix all keep the store they came with.
+# vazio → <store> as it came (no id, no routes file, prefix not listed, directory gone, <store> is not HQ); falhou/ilegível → the same: a routes
+# file jq cannot parse never yields a guessed store, so the caller asks exactly what it asked before. Always exit 0.
+_pilot_show_store() {
+  local _st="${1:-}" _id="${2:-}" _home _hq _stn
+  _home=$(_pilot_bead_home_store "$_id")
+  if [ -n "$_home" ] && [ -n "$_st" ] && [ -n "${GC_CITY:-}" ]; then
+    _hq=$(cd -P "$GC_CITY" 2>/dev/null && pwd -P) || _hq=""
+    _stn=$(cd -P "$_st" 2>/dev/null && pwd -P) || _stn=""
+    if [ -n "$_hq" ] && [ "$_stn" = "$_hq" ] && [ "$_home" != "$_hq" ]; then
+      printf '%s' "$_home"
+      return 0
+    fi
+  fi
+  printf '%s' "$_st"
+  return 0
+}
+
 # _pilot_node_remote_rollback <alias> <id> <loja> <sessao_tocada 0|1> <chave_da_marca> [<chave_da_sessao>] — desfaz o despacho ao nó: fecha a sessão (se chegou a tocar nela), solta a bead e CONFIRMA lendo. Devolve 0 SÓ quando a releitura
 # mostra a bead livre (sem dono, sem a marca, open); 1 quando não dá para confirmar (a bead pode ainda estar com o alias, com outro dono, ou ilegível).
 # 6º argumento (ga-dzexg3i.1, opcional): a chave onde o Pilot guardou o id da sessão que abriu (PILOT_NODE_SESSION_KEY). Com ele a MESMA escrita guardada também a tira, e a releitura só confirma com os DOIS ausentes (o id de uma sessão morta
@@ -8802,12 +8823,15 @@ _beadid_needs_remerge_branch() {
 # must not leak a byte into _OWN_REASON/_RP_OWN_REASON.
 # Test seam: PILOT_TEST_NOOP_ORPHAN_FLAG=1 skips all bd I/O (selftest hermeticity).
 _ownership_guard_flag_orphan_branch() {
-  local _bid="${1:-}" _city="${2:-$GC_CITY}" _detail="${3:-}" _repo _ref _age _cur_labels
+  local _bid="${1:-}" _city="${2:-$GC_CITY}" _detail="${3:-}" _repo _ref _age _cur_labels _rs=""
   [ -n "$_bid" ] || return 0
   [ "${PILOT_TEST_NOOP_ORPHAN_FLAG:-0}" = "1" ] && return 0
   command -v bd >/dev/null 2>&1 || return 0
   _repo="${_detail%%$'\t'*}"; _detail="${_detail#*$'\t'}"
   _ref="${_detail%%$'\t'*}"; _age="${_detail#*$'\t'}"
+  # ga-vt8x2xu: _filter_built hands this the HQ city for a wa-/ps- candidate; show, label and comment all went to HQ — a 62k-bead LIKE scan each, answered empty, so the flag never landed (the filter still logged "flagged"). Ask the store the id lives in.
+  # vazio (helper ausente neste corte, sem rota, prefixo fora da lista) → a cidade como veio; falhou/ilegível (helper devolve ≠ 0 ou nada) → a mesma: nunca um store inventado
+  _rs=$(_pilot_show_store "$_city" "$_bid" 2>/dev/null) && [ -n "$_rs" ] && _city="$_rs"
   # ga-uqjepsu: a `bd show` that does not answer (Dolt read i/o timeout under load — the Mayor's `bd create` died of one on 13/12) used to read as "no labels", so this wrote the label and a NEW
   # comment on wa-y1t4ia.6.12/.13 on every sweep it happened. The read is now told apart from "answered, label absent": the jq prints an "L:" marker only for a row that has an id.
   # vazio (bd sem resposta, JSON sem a linha do bead) → não escreve; falhou/ilegível (bd ou jq ≠ 0) → não escreve: sem a leitura não se sabe se já está marcada, e a próxima varredura tenta de novo
@@ -11558,12 +11582,21 @@ _pilot_topup_spawn() {
 # looking only where top-up itself looks: HQ, then the rig store(s) <pool> serves. Prints nothing and exits 1
 # when it cannot be found (not there, or every `bd show` failed) — "cannot tell", never a guess.
 _topup_pending_store() {
-  local _pool="${1:-}" _id="${2:-}" _cands _c
+  local _pool="${1:-}" _id="${2:-}" _cands _c _home="" _hq="" _cn=""
   [ -n "$_id" ] || return 1
+  # ga-vt8x2xu: HQ was asked FIRST for every id, a wa-/ps- one included — a 62k-bead LIKE scan (20-33 s) per id per sweep, answered empty. An id whose prefix routes.jsonl lists at ANOTHER store is asked of that store only.
+  # vazio (ga- id, sem rota, prefixo fora da lista, pasta sumida) → _home vazio: a caminhada de sempre, HQ primeiro; falhou/ilegível (routes que o jq não lê) → o mesmo, nunca um store inventado
+  _home=$(_pilot_bead_home_store "$_id" 2>/dev/null) || _home=""
+  _hq=$(cd -P "$GC_CITY" 2>/dev/null && pwd -P) || _hq=""
+  if [ -n "$_home" ] && [ "$_home" = "$_hq" ]; then _home=""; fi
   _cands="$GC_CITY
 ${_TOPUP_RIG_PATHS:-}"
   while IFS= read -r _c; do
     [ -n "$_c" ] && [ -d "$_c" ] || continue
+    if [ -n "$_home" ]; then
+      _cn=$(cd -P "$_c" 2>/dev/null && pwd -P) || _cn=""
+      [ "$_cn" = "$_home" ] || continue
+    fi
     if [ "$_c" != "$GC_CITY" ] && ! _topup_rig_serves_pool "$_c" "$_pool"; then
       continue
     fi
