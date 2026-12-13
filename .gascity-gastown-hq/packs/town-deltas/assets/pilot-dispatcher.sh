@@ -1020,7 +1020,7 @@ PILOT_USED_BUILDERS=""
 # Matches path/keyword signals across title + description + criteria + labels
 # (case-insensitive). First match wins; order is most-specific-first.
 bead_domain() {
-  local bead="$1" hay dom_override hex_title
+  local bead="$1" hay dom_override hex_title hex_title_rc
   # ga-cfc6wd: explicit label override, read FIRST, ahead of every keyword
   # check below — lets a misclassification be corrected (domain:<name>, e.g.
   # domain:data or domain:warming) without touching the regexes here. First
@@ -1086,8 +1086,12 @@ bead_domain() {
     echo "hex"; return 0
   fi
   if printf '%s' "$hay" | grep -iE 'hex[ -]?notebook|notebook.{0,10}\bhex\b|c(é|É|e)lula.{0,15}\bhex\b' >/dev/null; then
-    # vazio → hex_title is "" and nothing corroborates the mention, so no hex (normal pool rotation); falhou/ilegível → the same inert answer: a doubt never pins a bead to the persistent owner
-    hex_title=$(echo "$bead" | jq -r '(.title // "")' 2>/dev/null || echo "")
+    # vazio → hex_title is "" and nothing corroborates the mention, so no hex (normal pool rotation), silently: an empty or missing title is a normal answer; falhou/ilegível → the same answer as an empty title (the title never corroborates on a doubt, so a doubt never pins a bead to the persistent owner; the no-git phrases in the text still can) PLUS one WARN line on stderr, so "could not read the title" is told apart from "the title does not name Hex" (ga-t8d8akf). stderr, never stdout: callers capture stdout as the domain
+    hex_title=$(echo "$bead" | jq -r '(.title // "")' 2>/dev/null) || {
+      hex_title_rc=$?
+      hex_title=""
+      echo "[$(date '+%Y-%m-%d %H:%M:%S')] [pilot-dispatcher] WARN: bead_domain: não consegui ler o título de $(echo "$bead" | jq -r '.id // "?"' 2>/dev/null || echo '?') (jq rc=$hex_title_rc) — a menção a notebook Hex segue sem o título para corroborar (só as frases «sem diff de git»/«sem cópia no repo» ainda contam); o título ilegível nunca fixa a bead na dona persistente (ga-t8d8akf)" >&2
+    }
     if printf '%s' "$hex_title" | grep -iE '\bhex\b' >/dev/null \
        || printf '%s' "$hay" | grep -iE 'cloud-side|sem diff de git|no git diff|(n(ã|Ã|a)o h(á|Á|a)|sem) c(ó|Ó|o)pia no repo' >/dev/null; then
       echo "hex"; return 0
