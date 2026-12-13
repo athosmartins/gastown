@@ -70,6 +70,7 @@ com.gascity.live-conversation-capture	1	captura de sessão
 com.gascity.login-rc-restore	1	crews
 com.gascity.machine-health-hourly	1	saúde horária das máquinas (login do claude, versão, sessão que nasce): alarma e veta host
 com.gascity.machine-utilization-sampler	1	amostrador local
+com.gascity.mbp-offline-alarm	1	guarda do motor (le o roster do engine e o store do WA pelo bd: precisa do Dolt da camada 0)
 com.gascity.merged-bead-janitor	1	faxina de beads
 com.gascity.nightly-	1	checagens noturnas locais
 com.gascity.node-ghost-release	1	guarda do motor

@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.gascity.mbp-offline-alarm</string>
+
+  <!-- MBP Offline Alarm (2026-12-13, ga-h0kb7dg): o MBP nao responde na porta 22 (Tailscale e .local) e o engine ainda lista sessao da cidade nele com trabalho em jogo.
+       Por rodada: le o roster (gc session list), sonda os dois nomes e, com isso de pe por 10 min seguidos, manda UM nudge ao Mayor (de novo em 1 h, 6 h e 24 h; o notify
+       cobre o nudge que nao entregou). DETECCAO APENAS: nenhuma bead, sessao ou arquivo da cidade e alterado. KILL-SWITCH MOA_ENABLED=0. MOA_DRY_RUN=1 loga o que avisaria sem enviar.
+       StartInterval 331: a duracao de um run NAO foi medida (o mini nao e alcancavel do no que escreveu isto). Pior caso pela soma dos tetos de cada chamada: roster 150 s, duas
+       sondas de 6 s, bd 60 s, nudge 40 s, notify 40 s = 302 s, menos que 331 (o selftest confere a soma); o flock do script ainda impede dois runs ao mesmo tempo (ga-y0g5x).
+       331 fica fora dos StartInterval dos outros jobs (297/300/307/311/318/600).
+       NAO ESTA CARREGADO AO MERGEAR ESTE ARQUIVO (fica em scripts/ DE PROPOSITO: o deploy so instala plist de packs/town-deltas/assets/).
+       Carregar e registrar no daemon-presence-watchdog: docs/runbooks/mbp-offline-alarm.md. -->
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/athos/gt/.gascity-gastown-hq/scripts/mbp-offline-alarm.py</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq</string>
+
+  <key>StartInterval</key><integer>331</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/mbp-offline-alarm.out</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/mbp-offline-alarm.err</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/athos/go/bin:/Users/athos/.local/bin</string>
+    <key>HOME</key>
+    <string>/Users/athos</string>
+    <key>GC_CITY_PATH</key>
+    <string>/Users/athos/gt/.gascity-gastown-hq</string>
+    <key>MOA_ENABLED</key>
+    <string>1</string>
+    <key>MOA_DRY_RUN</key>
+    <string>0</string>
+    <key>BEADS_DOLT_AUTO_START</key>
+    <string>0</string>
+  </dict>
+</dict>
+</plist>
