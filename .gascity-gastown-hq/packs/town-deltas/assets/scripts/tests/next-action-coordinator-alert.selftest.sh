@@ -174,6 +174,14 @@ cp "$WORK/store2-list.full" "$STORE2/list-open,in_progress.json"
 run_guard >/dev/null
 if [ "$(mail_count)" = "$BEFORE" ]; then ok "store2 readable again: ga-alertw not re-alerted"; else bad "store2 came back and ga-alertw alerted again"; fi
 
+echo "── 10. a list that ANSWERS but has no bead at all ('[]' rc 0, which a Dolt hiccup may give) says nothing about the label: the ledger stays ──"
+printf '[]' > "$STORE2/list-open,in_progress.json"
+run_guard >/dev/null
+if jq -e 'keys | map(select(endswith("|ga-alertw|mayor"))) | length == 1' "$WORK/seen.json" >/dev/null; then ok "an empty list: ga-alertw stays in the ledger"; else bad "an empty list wiped ga-alertw from the ledger (empty read as 'no label anywhere')"; fi
+cp "$WORK/store2-list.full" "$STORE2/list-open,in_progress.json"
+run_guard >/dev/null
+if [ "$(mail_count)" = "$BEFORE" ]; then ok "store2 back with its beads: ga-alertw not re-alerted"; else bad "store2 came back after an empty list and ga-alertw alerted again"; fi
+
 echo ""
 echo "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

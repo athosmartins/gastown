@@ -4,7 +4,7 @@
 athos.contexto (1 line), athos.pergunta (1 line, ends in ?), athos.opcoes (JSON [{opcao, efeito}], 2-4, the 1st is the recommendation, each efeito says what he gains and what he loses), athos.pergunta_em, athos.resposta, athos.resposta_em.
 ask     records a question: metadata, a "Pergunta:" comment, the labels aguarda:athos + next-action:mayor where the node allows (the relay repeats the nudge from them), and a nudge to the Mayor at once (not repeated for the same question).
 list    reads every store: the ready questions, the most unblocking first; --json carries the AskUserQuestion payload. A bead that waits for the Athos WITHOUT a ready question is a DEFECT of the unblocker, never a question for him.
-answer  (the Mayor or a terminal ONLY, any other identity is refused: nobody else speaks for the Athos, rule Nº 4) writes his answer verbatim with the date, removes the labels one per call, checks, wakes the worker.
+answer  (the Mayor or a terminal ONLY: a terminal has no GC_TEMPLATE/GC_AGENT/GC_ALIAS and no GC_SESSION_*/GC_INSTANCE_TOKEN, every other session, a nameless one too, is refused: nobody else speaks for the Athos, rule Nº 4) writes his answer verbatim with the date, removes the labels one per call, checks, wakes the worker. A write that got no reply may have landed: the SAME answer again resumes what is left, a different one is refused.
 STATES  every read has three (found / not found / could not read); a store that cannot be read is NÃO CONFERI (exit 1), never "no questions". EXIT 0 done · 1 not done or not read · 2 refused or usage. Runbook: docs/runbooks/athos-questions.md"""
 import argparse
 import calendar
@@ -21,6 +21,7 @@ WAIT = LABELS + ("story:needs-approval", "blocked-reason:decision")  # + any nex
 GONE = LABELS + ("blocked-reason:decision",)  # what an answer lifts (+ next-action:athos*); story:needs-approval and exec:manual are other states: list keeps showing them
 CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]")  # the node shim's own set: what it refuses to type into another session
 GAIN, LOSS = re.compile(r"\bganha\b", re.I), re.compile(r"\bperde\b", re.I)
+SESSION_VAR = re.compile(r"GC_SESSION_\w+|GC_INSTANCE_TOKEN")  # only a gc session has these, named or not (the node does not forward the token: absent in the session that wrote this); a terminal has none of them
 
 
 class Cfg:
@@ -135,8 +136,14 @@ def cmd_ask(io, cfg, a):
         print("pergunta já registrada em %s (igual à gravada e ainda sem resposta): metadata e comentário ficam como estão" % a.bead)
     else:
         new.update({"athos.pergunta_em": iso(io.now()), "athos.resposta": "", "athos.resposta_em": ""})
-        if not ok(io.run(bd + ["update", a.bead] + [x for k, v in new.items() for x in ("--set-metadata", "%s=%s" % (k, v))], cfg.call_t)):
-            return say(1, "a escrita da metadata em %s FALHOU: nada foi gravado, repita" % a.bead)
+        r = io.run(bd + ["update", a.bead] + [x for k, v in new.items() for x in ("--set-metadata", "%s=%s" % (k, v))], cfg.call_t)
+        if r is not None and r[0] != 0:  # the bd said no: nothing was written
+            return say(1, "a escrita da metadata em %s FALHOU (rc %d): nada foi gravado, repita" % (a.bead, r[0]))
+        if r is None:  # no reply (timeout): it MAY have written. vazio → n/a; falhou/ilegível (a releitura não leu, ou mostra a metadata velha) → exit 1 sem afirmar que nada foi gravado; só a pergunta já lá deixa seguir
+            _, nb = read_bead(io, cfg, a.bead, a.store)
+            nmd = (nb or {}).get("metadata")
+            if not (isinstance(nmd, dict) and all(nmd.get(k) == v for k, v in new.items() if v)):
+                return say(1, "NÃO sei se a metadata de %s foi gravada (o bd não respondeu em %ds e a releitura não a mostra): confira com bd show %s e repita; nada mais foi feito" % (a.bead, cfg.call_t, a.bead))
         lines = ["Pergunta: %s %s" % (new["athos.contexto"], new["athos.pergunta"])] + ["%d) %s%s — %s" % (i, o["opcao"], " (recomendada)" if i == 1 else "", o["efeito"]) for i, o in enumerate(ops, 1)]
         lines.append("[athos-questions ask, %s: o Mayor leva esta pergunta ao Athos por AskUserQuestion e grava a resposta aqui; técnico não vira pergunta]" % new["athos.pergunta_em"])
         if not ok(io.run(bd + ["comment", a.bead, "\n".join(lines)], cfg.call_t)):
@@ -273,9 +280,12 @@ def cmd_list(io, cfg, a):
 
 
 def who_am_i(env):
-    # vazio (nenhuma GC_*: terminal, o próprio Athos) → "" e pode responder; qualquer nome que não seja o Mayor (pool, crew, deacon, um papel que nenhuma lista cita) → NÃO: é lista de permissão, porque sob dúvida fica o estado inerte (regra Nº 4); o 1º de TEMPLATE/AGENT/ALIAS manda
-    who = (env.get("GC_TEMPLATE") or env.get("GC_AGENT") or env.get("GC_ALIAS") or "").rsplit("/", 1)[-1]
-    return who[len("gastown."):] if who.startswith("gastown.") else who
+    # vazio (nenhuma GC_* de nome nem de sessão: terminal, o próprio Athos) → "" e pode responder; qualquer nome que não seja o Mayor (pool, crew, deacon, um papel que nenhuma lista cita) → NÃO: é lista de permissão, porque sob dúvida fica o estado inerte (regra Nº 4); o 1º de TEMPLATE/AGENT/ALIAS manda
+    # falhou/ilegível (um nome que a limpeza esvazia, como «gastown.», ou GC_SESSION_*/GC_INSTANCE_TOKEN sem nome nenhum) → «?»: sessão sem nome legível não é terminal, e o answer a recusa
+    raw = env.get("GC_TEMPLATE") or env.get("GC_AGENT") or env.get("GC_ALIAS") or ""
+    who = raw.rstrip("/").rsplit("/", 1)[-1]
+    who = who[len("gastown."):] if who.startswith("gastown.") else who
+    return who or ("?" if raw or any(v and SESSION_VAR.fullmatch(k) for k, v in env.items()) else "")
 
 
 def pick(arg, ops):
@@ -285,6 +295,17 @@ def pick(arg, ops):
         if hit is not None:
             return hit
     return int(arg) - 1 if arg.isdecimal() and 1 <= int(arg) <= len(ops) else None  # isdecimal, not isdigit: "²" is a digit that int() refuses
+
+
+def choose(a, ops):
+    """(answer, what, option index | None, None) | (None, None, None, why not): what the Mayor asked to record"""
+    if a.texto is not None:
+        ans = a.texto.strip()
+        return (ans, "texto livre, verbatim", None, None) if ans else (None, None, None, "--texto vazio: nenhuma escrita feita")
+    i = pick(a.opcao, ops)
+    if i is None:
+        return None, None, None, "opção %r não existe em %s: %s. Nenhuma escrita feita" % (a.opcao, a.bead, "; ".join("%d) %s" % (n, o["opcao"]) for n, o in enumerate(ops, 1)) or "a bead não tem pergunta pronta, registre a resposta com --texto")
+    return ops[i]["opcao"], "opção %d" % (i + 1), i, None
 
 
 def find_bead(io, cfg, bead, store):
@@ -302,35 +323,38 @@ def find_bead(io, cfg, bead, store):
 def cmd_answer(io, cfg, a):
     me = who_am_i(cfg.env)
     if me not in ("", "mayor"):
-        return say(2, "answer RECUSADO: a resposta do Athos só entra pelo Mayor (ou por um terminal sem identidade GC_*); esta sessão é «%s» e ninguém mais fala pelo Athos (regra Nº 4). Nenhuma escrita feita" % me[:60])
+        return say(2, "answer RECUSADO: a resposta do Athos só entra pelo Mayor (ou por um terminal sem nome nem sessão GC_*); esta sessão é «%s» («?» = sem nome legível) e ninguém mais fala pelo Athos (regra Nº 4). Nenhuma escrita feita" % me[:60])
     store, b, unread = find_bead(io, cfg, a.bead, a.store)
     if b is None:
         return say(1, ("não achei %s nas lojas que li e NÃO consegui ler: %s. Nenhuma escrita feita" % (a.bead, ", ".join(unread))) if unread else "a bead %s não existe em nenhuma loja: nenhuma escrita feita" % a.bead)
     md = b.get("metadata") if isinstance(b.get("metadata"), dict) else {}
     kind, q = qstate(b)
+    # vazio (athos.resposta em branco) → a pergunta aberta de sempre; falhou/ilegível (a pergunta de antes da resposta não lê) → ops vazias: só --texto pode repetir a MESMA resposta
+    old = str(md.get("athos.resposta") or "").strip() if kind == "answered" else ""
+    if old:  # an answer is stored: read the question as it stood before it, so --opcao can name the same option again
+        kind, q = qstate({**b, "metadata": {**md, "athos.resposta": ""}})
     ops = q["opcoes"] if kind == "ready" else []
-    if kind == "answered":
-        return say(2, "bead %s já respondida (athos.resposta = %r): a resposta anterior vale e nada foi escrito; pergunta nova = ask" % (a.bead, md.get("athos.resposta")))
+    ans, what, i, err = choose(a, ops)
+    if old and ans != old:  # a different answer (or none that can be read) never replaces the first one; the same one resumes what is left
+        return say(2, "bead %s já respondida (athos.resposta = %r): a resposta anterior vale e nada foi escrito; pergunta nova = ask" % (a.bead, old))
     if a.visto and kind == "ready" and a.visto != q["desde"]:
         return say(2, "a pergunta de %s MUDOU desde que você a viu (visto %s, agora %s): releia com list e responda a atual. Nenhuma escrita feita" % (a.bead, a.visto, q["desde"] or "sem carimbo"))
-    i = None
-    if a.texto is not None:
-        ans, what = a.texto.strip(), "texto livre, verbatim"
-        if not ans:
-            return say(2, "--texto vazio: nenhuma escrita feita")
-    else:
-        i = pick(a.opcao, ops)
-        if i is None:
-            return say(2, "opção %r não existe em %s: %s. Nenhuma escrita feita" % (a.opcao, a.bead, "; ".join("%d) %s" % (n, o["opcao"]) for n, o in enumerate(ops, 1)) or "a bead não tem pergunta pronta, registre a resposta com --texto"))
-        ans, what = ops[i]["opcao"], "opção %d" % (i + 1)
-    when, bd = iso(io.now()), cfg.bd_at(store)
+    if err:
+        return say(2, err)
+    # vazio (sem carimbo gravado) → agora; o que estiver gravado entra como está: na retomada o carimbo só enfeita o comentário-prova
+    when = (str(md.get("athos.resposta_em") or "").strip() if old else "") or iso(io.now())
+    bd = cfg.bd_at(store)
+    what += " — RETOMADA: a gravação anterior não foi confirmada" if old else ""
     lines = ["Resposta do Athos (AskUserQuestion no chat do Mayor, %s): %s — «%s»." % (when, what, ans)]
     lines += ["Pergunta: %s %s" % (q["contexto"], q["pergunta"])] if kind == "ready" else []
     lines += ["Efeito escolhido: " + ops[i]["efeito"]] if i is not None else []
     lines.append("[athos-questions answer: prova citável da Regra Nº 4; quem retomar esta bead segue esta resposta]")
-    # metadata FIRST: if it fails nothing was written and a repeat cannot duplicate the proof comment; if the comment fails after it, the answer stands and the rest still runs
-    if not ok(io.run(bd + ["update", a.bead, "--set-metadata", "athos.resposta=" + ans, "--set-metadata", "athos.resposta_em=" + when], cfg.call_t)):
-        return say(1, "gravar athos.resposta FALHOU: nada foi escrito, repita o comando")
+    # metadata FIRST: if the bd refuses it nothing was written and a repeat cannot duplicate the proof comment; if it gets no reply it may have landed, and the same answer again resumes (old, above); if the comment fails after it, the answer stands and the rest still runs
+    if not old:
+        r = io.run(bd + ["update", a.bead, "--set-metadata", "athos.resposta=" + ans, "--set-metadata", "athos.resposta_em=" + when], cfg.call_t)
+        if not ok(r):
+            return say(1, ("gravar athos.resposta FALHOU (rc %d): nada foi escrito, repita o comando" % r[0]) if r is not None else
+                       ("NÃO sei se athos.resposta foi gravada (o bd não respondeu em %ds): confira com bd show %s e repita o MESMO comando: se a resposta entrou, ele retoma o que falta (comentário-prova, rótulos, aviso ao worker) sem regravá-la" % (cfg.call_t, a.bead)))
     note = "" if ok(io.run(bd + ["comment", a.bead, "\n".join(lines)], cfg.call_t)) else " O comentário-prova da resposta FALHOU: grave à mão com bd comment %s (a regra Nº 4 pede a citação)." % a.bead
     mine = [x for x in (b.get("labels") or []) if x in GONE or x.startswith("next-action:athos")]
     for lab in mine:  # ONE per call, checked below: a multi-label `bd label remove` has been silent before (ga-btu250l)
@@ -351,7 +375,7 @@ def cmd_answer(io, cfg, a):
 def parser():
     ap = argparse.ArgumentParser(prog="athos-questions.py", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("answer", help="apply the Athos's answer on the bead (the Mayor or a crew only)")
+    s = sub.add_parser("answer", help="apply the Athos's answer on the bead (the Mayor or a terminal without GC_* identity only; any other session is refused)")
     s.add_argument("bead")
     g = s.add_mutually_exclusive_group(required=True)
     g.add_argument("--opcao", help="the option number (1 = the recommendation) or its label")

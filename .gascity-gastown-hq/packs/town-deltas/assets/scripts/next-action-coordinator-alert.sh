@@ -101,8 +101,9 @@ due_for_alert() {
 # forget_gone STORE PRESENT: the episode of a bead ends when its label goes (or the bead leaves the open/in_progress list
 # this script reads), so a NEW question on the same bead alerts again. Drops this store's ledger keys that are not in
 # PRESENT (newline-separated keys seen WITH the label in this read).
-# Only called for a store whose list and label filter were both read fine: vazio (nenhuma bead com o rótulo) → apaga as chaves da
-# loja; falhou/ilegível → nunca é chamada e o ledger fica como está (erro não é «sem rótulo»), e se o jq do próprio corte falha o ledger segue intacto
+# Only called for a store whose list and label filter were both read fine: vazio (a lista TEM beads e nenhuma leva o rótulo) → apaga as
+# chaves da loja; falhou/ilegível (o bd ou o jq falhou, ou a lista inteira veio [] ou não é lista: o '[]' rc 0 pode ser o «unexpected empty results» do Dolt e não diz nada do rótulo) →
+# nunca é chamada e o ledger fica como está (erro e lista vazia não são «sem rótulo»), e se o jq do próprio corte falha o ledger segue intacto
 forget_gone() {
     local store="$1" present="$2" kept
     kept=$(printf '%s' "$SEEN_JSON" | jq --arg s "$store|" --arg p "$present" \
@@ -147,7 +148,9 @@ for store in $STORES; do
     beads_json=$("$BD_BIN" -C "$store" list --status open,in_progress --json --limit 0 2>/dev/null) || continue
     [ -n "$beads_json" ] || continue
 
-    present=""; store_ok=1   # keys seen WITH the label in this read; store_ok=0 = a label filter could not be read (nothing is forgotten)
+    present=""; store_ok=1   # keys seen WITH the label in this read; store_ok=0 = the list came back empty/unusable or a label filter could not be read (nothing is forgotten)
+    # vazio (a lista da loja tem beads) → store_ok segue 1; falhou/ilegível (a lista inteira é [] ou não é lista: um '[]' rc 0 pode ser o «unexpected empty results» do Dolt, e não diz nada do rótulo) → store_ok=0: o ledger desta loja não é tocado
+    printf '%s' "$beads_json" | jq -e 'type == "array" and length > 0' >/dev/null 2>&1 || store_ok=0
     for target in mayor deacon; do
         label="next-action:$target"
         # vazio (nenhuma bead com o rótulo) → segue, e a loja pode esquecer as chaves dela; falhou/ilegível (o jq não leu a lista) → store_ok=0: o ledger desta loja não é tocado
