@@ -9,7 +9,8 @@ O QUE FAZ  A cada 60 s (launchd) lê o pane (tmux -L gascity) do Mayor e de cada
   pela NOSSA digitação = UM Esc). Desconectada há RCR_ALARM_S (30 min) sem voltar: UM `notify -p 3` por passe. Nunca mata: só list-sessions, capture-pane e send-keys.
 TRÊS ESTADOS  Leitura que não respondeu (lista do tmux, pane, agents/, estado) nunca vira «conectada», «ociosa», «sem sessão» nem «sem episódio»: não digita e o episódio fica como estava (lista: exit 3;
   o resto conta em `nao-sei`). Estado ilegível cega UM passe (avisa, regrava o estado) e o seguinte digita. Episódio só acaba com PROVA de que o RC voltou (ou com a sessão): a linha da queda que rola para fora da janela
-  não o encerra, e um «is active» a mais com a sessão caída de novo é OUTRA desconexão. Digitação que estourou o prazo é desconhecida: a marca é desfeita e o passe seguinte lê a caixa (texto nosso = só o Enter; vazia = digita).
+  não o encerra, e um «is active» a mais com a sessão caída de novo é OUTRA desconexão; uma linha de queda a mais, RCR_ALARM_S depois da digitação, também (AGAIN; antes disso é a MESMA: a tentativa que falhou a reimprime).
+  Digitação que estourou o prazo é desconhecida: a marca é desfeita e o passe seguinte lê a caixa (texto nosso = só o Enter; vazia = digita).
 USO  rc-reconnect.py [--dry-run] (lê tudo; não digita, não grava, não avisa). Log: .gc/logs/rc-reconnect.log. Desliga: RCR_ENABLED=0 ou .gc/rc-reconnect.off. Saída 0 avaliou · 2 uso · 3 tmux ilegível ou trava
   (.gc/rc-reconnect.lock) que não abriu · 4 outra instância. Botões, instalação e o que NÃO está provado: docs/runbooks/rc-reconnect.md.
 """
@@ -210,9 +211,9 @@ def load_eps(path):
     eps = {}
     for k, v in raw.items():
         if isinstance(v, dict) and all(isinstance(v.get(f), (int, float)) for f in ("first", "typed", "alarm", "alarm_try")):
-            # estado de antes de reason/ups/gone: reason vazio não digita (inerte) e ups «infinito» só dura até o 1º passe baixá-lo
+            # estado de antes de reason/ups/downs/gone: reason vazio não digita (inerte) e ups/downs «infinitos» só duram até o 1º passe baixá-los (sem contagem anterior, nenhuma linha é «a mais»)
             eps[k] = dict(v, name=str(v.get("name") or k.rpartition("@")[0]), why=str(v.get("why") or ""), reason=str(v.get("reason") or ""),
-                          ups=v["ups"] if isinstance(v.get("ups"), int) else 10**9, gone=int(bool(v.get("gone"))))
+                          ups=v["ups"] if isinstance(v.get("ups"), int) else 10**9, downs=v["downs"] if isinstance(v.get("downs"), int) else 10**9, gone=int(bool(v.get("gone"))))
     return eps, None
 
 def save_state(path, state):
@@ -268,11 +269,16 @@ def run_pass(job):
             job.log("UNKNOWN %s: capture-pane não respondeu: nada digitado e o episódio fica como estava" % name)
             continue
         st, reason = rc_state(lines)
-        ep, ups = eps.get(key), sum(1 for x in lines if ACTIVE_RE.match(x))
+        ep, ups, downs = eps.get(key), sum(1 for x in lines if ACTIVE_RE.match(x)), sum(1 for x in lines if DISC_RE.match(x))
         if ep is not None and (st == "connected" or st == "disconnected" and ups > ep["ups"]):  # voltou; ou voltou e caiu de novo sem passe nenhum ver (um «is active» novo na tela): o episódio acabou
             del eps[key]
             job.log("CONFIRMED %s: o Remote Control voltou (digitei às %s)" % (name, hhmm(ep["typed"])) if ep["typed"] else "RECOVERED %s: o Remote Control voltou sozinho" % name)
             c["confirmou"] += 1 if ep["typed"] else 0
+            ep = None
+        if ep is not None and ep["typed"] and downs > ep["downs"] and now - ep["typed"] >= job.alarm_s:
+            # uma linha de queda a mais (sem ela à vista a contagem é 0), passada a janela da digitação (dentro dela, a tentativa que falhou reimprime a linha: a MESMA desconexão): o episódio velho nunca viu o RC voltar e engoliria
+            # a queda nova (sem digitar, sem log, sem aviso); sem ele o `DOWN` abaixo abre o novo (a linha à vista a mais garante `disconnected`)
+            job.log("AGAIN %s: linha de queda nova na tela, %d min depois de eu digitar (às %s) sem o Remote Control voltar: é outra desconexão, episódio novo" % (name, (now - ep["typed"]) // 60, hhmm(ep["typed"])))
             ep = None
         if ep is not None and st == "none":  # a linha da queda saiu da janela (saída longa, tela limpa) e nada diz que o RC voltou: segue desconectada até haver prova
             st, reason = "disconnected", ep["reason"]  # vazio (estado antigo, sem o motivo) não casa a troca de conta: não digita
@@ -285,7 +291,7 @@ def run_pass(job):
         if ep is None:
             ep = eps[key] = {"name": name, "first": now, "typed": 0, "alarm": 0, "alarm_try": 0, "why": "", "gone": 0}
             job.log("DOWN %s: Remote Control desconectado — %s" % (name, reason[:140]))
-        ep["ups"], ep["reason"] = ups, reason[:200]  # a base de «voltou» é o que a tela mostra agora (o que rolar para fora depois não vira «volta»); o motivo fica para quando a queda rolar para fora
+        ep["ups"], ep["downs"], ep["reason"] = ups, downs, reason[:200]  # a base de «voltou» e de «queda a mais» é o que a tela mostra agora (o que rolar para fora depois não vira «volta»); o motivo fica para quando a queda rolar para fora
         down.append(key)
         tag, msg = ep["why"], None
         if not REASON_RE.search(reason):
