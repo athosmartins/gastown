@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pending-restart-age-alarm.selftest.py — selftest do pending-restart-age-alarm.py (ga-ultd2lp.1.1 e .1.2: idade + faixas + nudge/notify + QUEM segura; a medida diária vem em .1.3).
+"""pending-restart-age-alarm.selftest.py — selftest do pending-restart-age-alarm.py (ga-ultd2lp.1.1, .1.2 e .1.3: idade + faixas + nudge/notify + QUEM segura + a medida diária "no ar em <= 2 h").
 
 Funções puras em tabela; run_cycle por um mundo falso (a seam `_run`) cujo `bd`/`gc`/`notify` FALHAM de todo jeito; e o
 script de verdade como subprocesso (kill-switch e instância única). "Não consegui ler" jamais vira "nenhuma bead presa",
@@ -21,6 +21,7 @@ OK, BAD = [0], []
 TMP = tempfile.mkdtemp(prefix="pra-selftest-")
 W.STATE_PATH = os.path.join(TMP, "state.json")
 W.DELIVERY_LOG = os.path.join(TMP, "story-delivery.log")  # nunca o log real da cidade (85 MB)
+W.DAILY_PATH = os.path.join(TMP, "daily.jsonl")  # nunca o arquivo diário real da cidade
 W.BD_BIN, W.GC_BIN, W.NOTIFY_BIN, W.STORE, W.CITY = "bd", "gc", "notify", "/wa", "/c"
 W.DRY_RUN = False
 
@@ -136,10 +137,71 @@ check("who_holds: motivo sem daemon é citado (não é restart)", "JOB_NOT_INSTA
 wh5 = W.who_holds(None, "", "com.x: could not read; com.y: unknown")
 check("who_holds: sem prova de restart não vira 'segura'", "segura" not in wh5 and "com.x" in wh5, wh5)
 
+# ── classify_merged: a medida diária ─────────────────────────────────────────────
+M = NOW - 20 * H
+def ev(kind, after):  # evento do rótulo, `after` segundos depois do merge
+    return (kind, M + after)
+def cur(labels=(), status="open", closed_at=None):
+    return {"status": status, "closed_at": closed_at, "labels": set(labels)}
+for name, evs, c, now, want in [
+    ("nunca ficou presa -> no ar", [], cur(), NOW, "on_time"),
+    ("presa e solta em 1 h -> no ar em 2 h", [ev("add", 60), ev("rm", 1 * H)], cur(), NOW, "on_time"),
+    ("solta em EXATAMENTE 2 h -> no ar (<=)", [ev("add", 60), ev("rm", 2 * H)], cur(), NOW, "on_time"),
+    ("solta 2 h + 1 s depois -> atrasada", [ev("add", 60), ev("rm", 2 * H + 1)], cur(), NOW, "late"),
+    ("solta em 10 h -> atrasada", [ev("add", 60), ev("rm", 10 * H)], cur(), NOW, "late"),
+    ("ainda presa, merge há 20 h -> NÃO no ar", [ev("add", 60)], cur(["delivery:pending-restart"]), NOW, "not_on_air"),
+    ("ainda presa, merge há 1 h -> ainda em prazo (fora da conta)", [ev("add", 60)], cur(["delivery:pending-restart"]), M + 1 * H, "open_within_2h"),
+    ("ainda presa, merge há EXATAMENTE 2 h -> ainda em prazo", [ev("add", 60)], cur(["delivery:pending-restart"]), M + 2 * H, "open_within_2h"),
+    ("ainda presa, merge há 2 h + 1 s -> não no ar", [ev("add", 60)], cur(["delivery:pending-restart"]), M + 2 * H + 1, "not_on_air"),
+    ("presa, fechada à mão sem tirar o rótulo, em 1 h -> no ar", [ev("add", 60)], cur(status="closed", closed_at=iso(19 * H)), NOW, "on_time"),
+    ("presa, fechada sem closed_at legível -> desconhecida", [ev("add", 60)], cur(status="closed", closed_at=None), NOW, "unknown"),
+    ("delivery:partial -> não no ar (passou de 2 h)", [], cur(["delivery:partial"]), NOW, "not_on_air"),
+    ("delivery:pending-vm -> não no ar (passou de 2 h)", [], cur(["delivery:pending-vm"]), NOW, "not_on_air"),
+    ("delivery:partial com merge há 1 h -> em prazo", [], cur(["delivery:partial"]), M + 1 * H, "open_within_2h"),
+    ("delivery:partial com merge há EXATAMENTE 2 h -> ainda em prazo", [], cur(["delivery:partial"]), M + 2 * H, "open_within_2h"),
+    ("delivery:partial com merge há 2 h + 1 s -> não no ar", [], cur(["delivery:partial"]), M + 2 * H + 1, "not_on_air"),
+    ("close-retry-exhausted: código no ar, só o fecho falha -> à parte", [], cur(["delivery:close-retry-exhausted"]), NOW, "close_retry_exhausted"),
+    ("close-retry-exhausted + presa -> à parte (o rótulo de fecho manda)", [ev("add", 60)], cur(["delivery:close-retry-exhausted", "delivery:pending-restart"]), NOW, "close_retry_exhausted"),
+    ("estado atual ilegível (None) -> desconhecida, NUNCA no ar", [], None, NOW, "unknown"),
+    ("evento de ANTES do merge não conta (merge anterior da mesma bead)", [("add", M - 5 * H), ("rm", M - 4 * H)], cur(), NOW, "on_time"),
+    ("add de ANTES do merge sem rm, rótulo já fora -> no ar (o add não é desta entrega)", [("add", M - 5 * H)], cur(), NOW, "on_time"),
+    ("rótulo ligado e NENHUM evento na tabela -> ainda presa (o rótulo manda)", [], cur(["delivery:pending-restart"]), NOW, "not_on_air"),
+    ("rótulo ligado, sem evento, merge há 1 h -> em prazo", [], cur(["delivery:pending-restart"]), M + 1 * H, "open_within_2h"),
+    ("rótulo ligado, sem evento, bead fechada há 1 h do merge -> no ar", [], cur(["delivery:pending-restart"], status="closed", closed_at=iso(19 * H)), NOW, "on_time"),
+]:
+    got = W.classify_merged(M, evs, c, now)
+    check("classify: " + name, got == want, "got %r" % (got,))
+
+# ── day_metric ────────────────────────────────────────────────────────────────────
+merged = {"wa-1": M, "wa-2": M, "wa-3": M, "wa-4": M, "wa-5": M, "wa-6": M}
+evs_by = {"wa-2": [ev("add", 60), ev("rm", 1 * H)], "wa-3": [ev("add", 60), ev("rm", 10 * H)], "wa-4": [ev("add", 60)]}
+cur_by = {"wa-1": cur(), "wa-2": cur(), "wa-3": cur(), "wa-4": cur(["delivery:pending-restart"]), "wa-5": cur(["delivery:close-retry-exhausted"]), "wa-6": None}
+dm = W.day_metric("2026-12-11", merged, evs_by, cur_by, NOW)
+check("day_metric: contagens", dm["merged"] == 6 and dm["on_time"] == 2 and dm["late"] == 1 and dm["not_on_air"] == 1 and
+      dm["close_retry_exhausted"] == 1 and dm["unknown"] == 1 and dm["open_within_2h"] == 0, json.dumps(dm, sort_keys=True))
+check("day_metric: taxa = no ar / (no ar + atrasada + não no ar) — fecho e desconhecida ficam fora", dm["rate_pct"] == 50.0, str(dm.get("rate_pct")))
+check("day_metric: meta >=95 -> False aqui", dm["meta_ok"] is False)
+dm2 = W.day_metric("2026-12-11", {"wa-1": M}, {}, {"wa-1": cur()}, NOW)
+check("day_metric: 1 de 1 no ar = 100% e meta_ok", dm2["rate_pct"] == 100.0 and dm2["meta_ok"] is True)
+dm3 = W.day_metric("2026-12-11", {"wa-5": M}, {}, {"wa-5": cur(["delivery:close-retry-exhausted"])}, NOW)
+check("day_metric: sem denominador -> rate None e meta_ok None (não 0%, não 100%)", dm3["rate_pct"] is None and dm3["meta_ok"] is None, str(dm3))
+dm4 = W.day_metric("2026-12-11", {}, {}, {}, NOW)
+check("day_metric: dia sem merge -> merged 0, rate None", dm4["merged"] == 0 and dm4["rate_pct"] is None)
+exact95 = dict(("wa-%d" % i, M) for i in range(20))
+cur95 = dict(("wa-%d" % i, cur()) for i in range(20))
+evs95 = {"wa-0": [ev("add", 60), ev("rm", 10 * H)]}
+check("day_metric: 19/20 = 95% -> meta_ok (>=)", W.day_metric("d", exact95, evs95, cur95, NOW)["meta_ok"] is True)
+
+# ── local_day_bounds ───────────────────────────────────────────────────────────────
+s, e = W.local_day_bounds(NOW)
+check("local_day_bounds: 24 h entre início e fim (ou 23/25 em troca de horário)", 23 * H <= (W.parse_iso(e) - W.parse_iso(s)) <= 25 * H, "%s %s" % (s, e))
+check("local_day_bounds: NOW cai dentro", W.parse_iso(s) <= NOW < W.parse_iso(e))
+
 # ── run_cycle: mundo falso ─────────────────────────────────────────────────────────
 class World:
     def __init__(self, **kw):
-        self.d = dict(list=(0, "[]"), anchors=(0, "[]"), holds=(0, "[]"), comments=(0, "[]"),
+        self.d = dict(list=(0, "[]"), anchors=(0, "[]"), holds=(0, "[]"), merges=(0, "[]"), mevents=(0, "[]"), missues=(0, "[]"),
+                      mlabels=(0, "[]"), comments=(0, "[]"),
                       nudge=(0, json.dumps({"ok": True, "outcome": "delivered"})), notify=(0, ""))
         self.d.update(kw)
         self.calls = []
@@ -157,6 +219,14 @@ class World:
                 return self.d["anchors"]
             if "FROM comments" in q and "NOT closing" in q:
                 return self.d["holds"]
+            if "FROM comments" in q and "merged to" in q:
+                return self.d["merges"]
+            if "FROM events" in q:
+                return self.d["mevents"]
+            if "FROM issues" in q:
+                return self.d["missues"]
+            if "FROM labels" in q:
+                return self.d["mlabels"]
             return None
         if argv[0] == W.GC_BIN and "nudge" in argv:
             return self.d["nudge"]
@@ -169,7 +239,7 @@ class World:
 
 
 def fresh():
-    for p in (W.STATE_PATH, W.DELIVERY_LOG):
+    for p in (W.STATE_PATH, W.DAILY_PATH, W.DELIVERY_LOG):
         for q in (p, p + ".corrupt", p + ".tmp"):
             if os.path.exists(q):
                 os.remove(q)
@@ -448,6 +518,90 @@ for badstate in ('{"alarmed": [], "blind": 0}', '{"alarmed": {"wa-a": "x"}, "bli
     W.run_cycle(NOW)
     check("estado de forma errada %s: nada enviado" % badstate, wz.sent() == [], str(wz.sent()))
 
+for badstate in ('{"alarmed": [], "blind": 0}', '{"alarmed": {"wa-a": "x"}, "blind": 0}', '{"alarmed": {}, "blind": "z"}', "[]"):
+    fresh()
+    with open(W.STATE_PATH, "w") as f:
+        f.write(badstate)
+    wz = World(list=beadlist("wa-a"), anchors=anchors(**{"wa-a": 3 * H}))
+    W._run = wz
+    W.run_cycle(NOW)
+    check("estado de forma errada %s: nada enviado" % badstate, wz.sent() == [], str(wz.sent()))
+
+# 11) a medida diária: grava 1 linha por dia, atualiza (não duplica), e não escreve ZERO quando a leitura falhou
+fresh()
+mrg = (0, json.dumps([{"issue_id": "wa-1", "at": iso(2 * H)}, {"issue_id": "wa-2", "at": iso(2 * H)}]))
+mev = (0, json.dumps([{"issue_id": "wa-2", "comment": "Added label: delivery:pending-restart", "created_at": iso(2 * H - 60)}]))
+miss = (0, json.dumps([{"id": "wa-1", "status": "closed", "closed_at": iso(1 * H)}, {"id": "wa-2", "status": "open", "closed_at": None}]))
+mlab = (0, json.dumps([{"issue_id": "wa-2", "label": "delivery:pending-restart"}]))
+w11 = World(list=(0, "[]"), merges=mrg, mevents=mev, missues=miss, mlabels=mlab)
+W._run = w11
+W.run_cycle(NOW)
+rows = [json.loads(l) for l in open(W.DAILY_PATH)]
+today = time.strftime("%Y-%m-%d", time.localtime(NOW))
+tr = [r for r in rows if r["day"] == today]
+check("medida: 1 linha para hoje", len(tr) == 1, str(rows))
+check("medida: contagem (wa-1 no ar, wa-2 presa ainda em prazo)", tr and tr[0]["merged"] == 2 and tr[0]["on_time"] == 1 and tr[0]["open_within_2h"] == 1, str(tr))
+W._run = World(list=(0, "[]"), merges=mrg, mevents=mev, missues=miss, mlabels=mlab)
+W.run_cycle(NOW + 120)
+rows = [json.loads(l) for l in open(W.DAILY_PATH)]
+check("medida: segunda rodada atualiza a linha do dia, não duplica", len([r for r in rows if r["day"] == today]) == 1, str(rows))
+before = open(W.DAILY_PATH).read()
+W._run = World(list=(0, "[]"), merges=(1, ""), mevents=(1, ""), missues=(1, ""), mlabels=(1, ""))
+W.run_cycle(NOW + 240)
+check("medida: leitura dos merges FALHOU -> o arquivo não muda (nunca grava '0 merges')", open(W.DAILY_PATH).read() == before)
+W._run = World(list=(0, "[]"), merges=mrg, mevents=(1, ""), missues=miss, mlabels=mlab)
+W.run_cycle(NOW + 300)
+rows = [json.loads(l) for l in open(W.DAILY_PATH)]
+check("medida: eventos ilegíveis -> não grava linha 'no ar' inventada (arquivo intocado)", open(W.DAILY_PATH).read() == before, str(rows))
+W.METRIC = False
+W._run = World(list=(0, "[]"), merges=mrg, mevents=mev, missues=miss, mlabels=mlab)
+os.remove(W.DAILY_PATH)
+W.run_cycle(NOW + 360)
+check("medida: PRA_METRIC=0 não escreve", not os.path.exists(W.DAILY_PATH))
+W.METRIC = True
+# medida roda mesmo em dry-run (é só leitura + arquivo de medida)
+fresh()
+W.DRY_RUN = True
+W._run = World(list=(0, "[]"), merges=mrg, mevents=mev, missues=miss, mlabels=mlab)
+W.run_cycle(NOW)
+W.DRY_RUN = False
+check("medida: dry-run ainda grava a medida (não alarma, só mede)", os.path.exists(W.DAILY_PATH))
+# ontem E hoje: duas linhas, de dias diferentes (a bead solta depois da meia-noite muda o dia anterior)
+fresh()
+W._run = World(list=(0, "[]"), merges=mrg, mevents=mev, missues=miss, mlabels=mlab)
+W.run_cycle(NOW)
+days = sorted(json.loads(l)["day"] for l in open(W.DAILY_PATH))
+check("medida: grava ontem e hoje (2 dias distintos)", len(days) == 2 and days[0] < days[1] and days[1] == time.strftime("%Y-%m-%d", time.localtime(NOW)), str(days))
+# estado das beads e rótulos ilegíveis: também NÃO grava (cada leitura falha sozinha)
+for what, kw in [("issues", dict(missues=(1, ""))), ("labels", dict(mlabels=(1, "")))]:
+    fresh()
+    base = dict(list=(0, "[]"), merges=mrg, mevents=mev, missues=miss, mlabels=mlab)
+    base.update(kw)
+    W._run = World(**base)
+    W.run_cycle(NOW)
+    check("medida: %s ilegível -> nenhuma linha gravada" % what, not os.path.exists(W.DAILY_PATH))
+# id vindo do store entra em SQL: o id torto nem é contado, e não aparece em nenhuma consulta
+fresh()
+evil = "x'; DROP TABLE issues;--"
+mrg_evil = (0, json.dumps([{"issue_id": "wa-1", "at": iso(2 * H)}, {"issue_id": evil, "at": iso(2 * H)}]))
+wev = World(list=(0, "[]"), merges=mrg_evil, mevents=mev, missues=miss, mlabels=mlab)
+W._run = wev
+W.run_cycle(NOW)
+today_rows = [r for r in (json.loads(l) for l in open(W.DAILY_PATH)) if r["day"] == time.strftime("%Y-%m-%d", time.localtime(NOW))]
+check("medida: id torto não é contado como bead mergeada", len(today_rows) == 1 and today_rows[0]["merged"] == 1, str(today_rows))
+check("medida: id torto não entra em nenhuma consulta SQL", not any("DROP" in " ".join(c) for c in wev.calls))
+# a medida quebrar não derruba o alarme: o nudge ainda sai e o rc é 0
+fresh()
+_orig_md = W._measure_day
+def _boom(*a, **k):
+    raise RuntimeError("medida quebrou")
+W._measure_day = _boom
+wbm = World(list=beadlist("wa-a"), anchors=anchors(**{"wa-a": 3 * H}))
+W._run = wbm
+rcb = W.run_cycle(NOW)
+W._measure_day = _orig_md
+check("medida que levanta exceção: o alarme sai (nudge+notify) e rc 0", rcb == 0 and len(wbm.sent()) == 2, "rc=%s sent=%s" % (rcb, len(wbm.sent())))
+
 # 12) ids vindos do store entram em SQL: só caracteres de id
 fresh()
 w12 = World(list=(0, json.dumps([{"id": "wa-ok1", "labels": ["delivery:pending-restart"]}, {"id": "x'; DROP TABLE issues;--", "labels": ["delivery:pending-restart"]}])),
@@ -527,9 +681,49 @@ with open(W.DELIVERY_LOG, "w") as f:
 check("log maior que o teto: lê só o rabo, e o motivo recente ainda está nele", W.reconciler_why(W._read_log_tail(), "wa-civymy") is not None and len(W._read_log_tail()) <= W.LOG_TAIL_BYTES)
 fresh()
 
+dy_dir = os.path.join(TMP, "daily-is-a-dir")
+os.mkdir(dy_dir)
+W.DAILY_PATH = dy_dir
+try:
+    open(dy_dir)
+    raised = None
+except IsADirectoryError as e:
+    raised = e
+check("medida: a leitura do arquivo diário realmente falha com IsADirectoryError", raised is not None)
+check("medida: arquivo diário ilegível -> a linha NÃO é gravada (não apaga o histórico)", W._upsert_daily({"day": "2026-12-12", "merged": 1}) is False)
+os.rmdir(dy_dir)
+W.DAILY_PATH = os.path.join(TMP, "daily.jsonl")
+# arquivo diário existe, o diretório é gravável, mas o arquivo não pode ser lido (chmod 000): o histórico NÃO pode ser reescrito sem ele
+hist = json.dumps({"day": "2026-12-10", "merged": 3, "rate_pct": 100.0}) + "\n"
+with open(W.DAILY_PATH, "w") as f:
+    f.write(hist)
+os.chmod(W.DAILY_PATH, 0)
+try:
+    try:
+        open(W.DAILY_PATH).close()
+        unreadable = False
+    except PermissionError:
+        unreadable = True
+    if unreadable:  # root lê tudo: aí o caso não se reproduz e fica de fora, dito
+        check("medida: arquivo diário sem permissão de leitura -> a linha NÃO é gravada", W._upsert_daily({"day": "2026-12-12", "merged": 1}) is False)
+    else:
+        print("  (AMBIENTE: chmod 000 não impede a leitura aqui — caso do arquivo ilegível num diretório gravável pulado)")
+finally:
+    os.chmod(W.DAILY_PATH, 0o600)
+check("medida: o histórico do arquivo ilegível ficou intacto", open(W.DAILY_PATH).read() == hist)
+os.remove(W.DAILY_PATH)
+# linha corrompida (JSON ruim) no meio do arquivo diário: é MANTIDA (não some o histórico) e a linha do dia ainda entra, sem duplicar
+with open(W.DAILY_PATH, "w") as f:
+    f.write(json.dumps({"day": "2026-12-10", "merged": 3}) + "\n{lixo sem fechar\n" + json.dumps({"day": "2026-12-12", "merged": 1}) + "\n")
+check("medida: arquivo diário com linha corrompida -> grava a linha do dia", W._upsert_daily({"day": "2026-12-12", "merged": 9}) is True)
+lines = open(W.DAILY_PATH).read().splitlines()
+check("medida: linha corrompida mantida, dia antigo mantido, dia novo sem duplicar",
+      "{lixo sem fechar" in lines and sum(1 for l in lines if '"day": "2026-12-12"' in l) == 1 and any('"2026-12-10"' in l for l in lines) and '"merged": 9' in " ".join(lines), str(lines))
+os.remove(W.DAILY_PATH)
+
 # ── processo de verdade: kill-switch e instância única ─────────────────────────────
 def spawn(env_extra):
-    env = dict(os.environ, PRA_STATE=os.path.join(TMP, "s2.json"), PRA_LOCK=os.path.join(TMP, "l2.lock"),
+    env = dict(os.environ, PRA_STATE=os.path.join(TMP, "s2.json"), PRA_DAILY=os.path.join(TMP, "d2.jsonl"), PRA_LOCK=os.path.join(TMP, "l2.lock"),
                PRA_BD=os.path.join(TMP, "nobd"), PRA_GC=os.path.join(TMP, "nogc"), PRA_NOTIFY=os.path.join(TMP, "nonotify"))
     env.update(env_extra)
     return subprocess.run([sys.executable, SCRIPT], capture_output=True, text=True, timeout=60, env=env)

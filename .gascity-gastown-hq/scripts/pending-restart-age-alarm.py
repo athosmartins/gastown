@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-pending-restart-age-alarm.py — bead do WA mergeada que espera restart há mais de 2 h (ga-ultd2lp.1.1 e .1.2; fatias 1 e 2 de 3 da ga-ultd2lp.1).
+pending-restart-age-alarm.py — bead do WA mergeada que espera restart há mais de 2 h, e a medida diária "no ar em <= 2 h" (ga-ultd2lp.1.1, .1.2 e .1.3; fatias 1, 2 e 3 de 3 da ga-ultd2lp.1).
 
 PROBLEMA (medido 12/12, ga-ultd2lp): 9 beads mergeadas esperavam restart de daemon (delivery:pending-restart) por até 42 h. Nenhum detector
 media a IDADE desse rótulo: gate-recovery-watchdog, false-executing-watchdog, approved-state-reconciler e merged-bead-janitor só SUPRIMEM
@@ -13,12 +13,16 @@ mesmo, dizendo isso, num lugar PRÓPRIO do estado ("unknown"), separado das faix
 a idade passar a ser legível e passar de 2 h o alarme conhecido sai. Passou de 2 h: UM nudge ao Mayor + UM notify, agregados, 1 vez por bead por FAIXA
 (>2 h, >6 h, >24 h, >72 h), citando bead, idade e QUAL daemon segura (fatia 2, ga-ultd2lp.1.2: o motivo que o reconciler do story-delivery.log registrou
 é a PROVA; a lista do comentário de hold é só o que o gate suspeitava no merge, e nunca é chamada de "segura"); idade desconhecida repete a cada 24 h
-enquanto durar. (A medida diária "no ar em <= 2 h": fatia 3, ga-ultd2lp.1.3.)
+enquanto durar.
+
+MEDIDA (fatia 3, ga-ultd2lp.1.3): por dia (hoje e ontem, hora local), das beads mergeadas no dia, quantas chegaram ao ar em <= 2 h (meta >= 95%).
+Separa delivery:close-retry-exhausted (código no ar, só o fecho falha) de "não no ar". Uma linha por dia em .gc/state/pending-restart-delivery-daily.jsonl.
+Leitura ilegível NÃO grava linha (nunca "0 merges"). A medida só LÊ o store: roda também em PRA_DRY_RUN.
 
 TRÊS ESTADOS em toda leitura: tem / não tem / não consegui ler. `bd list` ilegível NÃO é "nenhuma presa": rc 1, nada enviado, estado intacto, e na
 3ª rodada seguinte cega o Mayor é avisado (um detector cego em silêncio é o defeito que este script existe para fechar).
 
-PRA_ENABLED=0 → no-op. PRA_DRY_RUN=1 → loga o que alarmaria, não envia nem grava o estado do alarme. Instância única (flock). Estado:
+PRA_ENABLED=0 → no-op. PRA_DRY_RUN=1 → loga o que alarmaria, não envia nem grava o estado do alarme. PRA_METRIC=0 desliga a medida. Instância única (flock). Estado:
 .gc/state/pending-restart-age-alarm.json (ilegível → posto de lado, nada enviado naquela rodada).
 """
 import calendar
@@ -37,15 +41,18 @@ GC_BIN = os.environ.get("PRA_GC", "gc")
 NOTIFY_BIN = os.environ.get("PRA_NOTIFY", "notify")
 MAYOR = os.environ.get("PRA_MAYOR", "mayor/")
 STATE_PATH = os.environ.get("PRA_STATE", os.path.join(CITY, ".gc", "state", "pending-restart-age-alarm.json"))
+DAILY_PATH = os.environ.get("PRA_DAILY", os.path.join(CITY, ".gc", "state", "pending-restart-delivery-daily.jsonl"))
 LOCK_PATH = os.environ.get("PRA_LOCK", os.path.join(CITY, ".gc", "pending-restart-age-alarm.lock"))
 DELIVERY_LOG = os.environ.get("PRA_DELIVERY_LOG", os.path.join(CITY, ".gc", "logs", "story-delivery.log"))
 
 ENABLED = os.environ.get("PRA_ENABLED", "1") == "1"
 DRY_RUN = os.environ.get("PRA_DRY_RUN", "0") != "0"                # só "0" envia: "true", "yes", vazio ou erro de digitação ficam no lado inerte (dry-run)
+METRIC = os.environ.get("PRA_METRIC", "1") == "1"
 LIMIT_SEC = int(os.environ.get("PRA_LIMIT_SEC", "7200"))            # a meta: no ar em até 2 h
 BANDS = (LIMIT_SEC, 3 * LIMIT_SEC, 12 * LIMIT_SEC, 36 * LIMIT_SEC)  # >2 h, >6 h, >24 h, >72 h: 1 alarme por bead por faixa
 UNKNOWN_REPEAT = int(os.environ.get("PRA_UNKNOWN_REPEAT", str(12 * LIMIT_SEC)))  # idade desconhecida: re-alarma a cada 24 h (sem isto, um único aviso e nunca mais)
 SKEW_SEC = int(os.environ.get("PRA_SKEW_SEC", "300"))               # âncora no futuro além desta folga de relógio = lixo (idade DESCONHECIDA), não "idade zero"
+META_PCT = float(os.environ.get("PRA_META_PCT", "95"))
 BLIND_AFTER = int(os.environ.get("PRA_BLIND_AFTER", "3"))           # rodadas seguidas sem ler o store -> avisa o Mayor
 MAX_DETAIL = int(os.environ.get("PRA_MAX_DETAIL", "12"))            # beads por rodada com comentários lidos (1 chamada de bd cada)
 MAX_LINES = int(os.environ.get("PRA_MAX_LINES", "10"))              # linhas de bead no nudge
@@ -53,6 +60,8 @@ BD_TIMEOUT = int(os.environ.get("PRA_BD_TIMEOUT", "45"))
 CALL_TIMEOUT = int(os.environ.get("PRA_CALL_TIMEOUT", "40"))
 LOG_TAIL_BYTES = 4 * 1024 * 1024
 LABEL = "delivery:pending-restart"
+NOT_ON_AIR = ("delivery:partial", "delivery:pending-vm")
+CLOSE_RETRY = "delivery:close-retry-exhausted"
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 _run = None  # seam de teste: (argv, timeout) -> (rc, stdout) | None
@@ -113,6 +122,22 @@ def parse_iso(s):
         sign = 1 if tz[0] == "+" else -1
         t -= sign * (int(tz[1:3]) * 3600 + int(tz[4:6]) * 60)
     return t
+
+
+def _iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def local_day_bounds(now):
+    """(início, fim) do dia LOCAL que contém `now`, em ISO UTC — o fim é exclusivo."""
+    lt = time.localtime(now)
+    start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    end = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + 1, 0, 0, 0, 0, 0, -1))
+    return _iso(start), _iso(end)
+
+
+def _day_label(now):
+    return time.strftime("%Y-%m-%d", time.localtime(now))
 
 
 # ── idade e faixas: funções puras ───────────────────────────────────────────────
@@ -243,6 +268,47 @@ def _read_log_tail():
             return f.read().decode("utf-8", "replace")
     except OSError:
         return None
+
+
+# ── a medida diária: funções puras ───────────────────────────────────────────────
+def classify_merged(merged_at, events, cur, now):
+    """Uma bead mergeada → on_time | late | not_on_air | open_within_2h | close_retry_exhausted | unknown.
+    events: [(add|rm, epoch)] do rótulo pending-restart; cur: {status, closed_at, labels} ou None (estado atual ilegível)."""
+    if cur is None:
+        return "unknown"  # não li o estado atual: jamais "no ar"
+    labels = cur["labels"]
+    if CLOSE_RETRY in labels:
+        return CLOSE_RETRY.replace("delivery:", "").replace("-", "_")  # código no ar; só o fecho falha: conta à parte
+    age = now - merged_at
+    evs = sorted(e for e in events if e[1] >= merged_at)
+    held = any(k == "add" for k, _ in evs)
+    if any(l in labels for l in NOT_ON_AIR):
+        return "not_on_air" if age > LIMIT_SEC else "open_within_2h"
+    closed = cur.get("status") == "closed"
+    label_on = LABEL in labels
+    if label_on and not closed:  # o rótulo atual manda: um evento que falta na tabela não torna a bead "nunca presa"
+        return "not_on_air" if age > LIMIT_SEC else "open_within_2h"
+    if not held and not label_on:
+        return "on_time"  # nunca ficou presa: o gate a viu atualizada no mesmo passo do merge
+    rms = [t for k, t in evs if k == "rm"]
+    delivered = max(rms) if rms else (parse_iso(cur.get("closed_at")) if closed else None)
+    if delivered is None:
+        return "unknown"
+    return "on_time" if delivered - merged_at <= LIMIT_SEC else "late"
+
+
+def day_metric(day, merged, events_by, cur_by, now):
+    """merged: {bead: epoch do merge}. A taxa exclui o que ainda está em prazo, o fecho falho e o desconhecido; sem denominador = None."""
+    c = dict((k, 0) for k in ("on_time", "late", "not_on_air", "open_within_2h", "close_retry_exhausted", "unknown"))
+    for bid, m in merged.items():
+        c[classify_merged(m, events_by.get(bid, []), cur_by.get(bid), now)] += 1
+    den = c["on_time"] + c["late"] + c["not_on_air"]
+    rate = round(100.0 * c["on_time"] / den, 1) if den else None
+    out = {"day": day, "merged": len(merged)}
+    out.update(c)
+    out["rate_pct"] = rate
+    out["meta_ok"] = None if rate is None else rate >= META_PCT
+    return out
 
 
 # ── leituras do store ────────────────────────────────────────────────────────────
@@ -501,14 +567,106 @@ def _alarm_part(now):
     return 0 if _save_state(reconcile_state(state, set(held_ids), sent, unreadable == 0, now)) else 1
 
 
+# ── a rodada: medida diária ──────────────────────────────────────────────────────
+def _measure_day(now_for_day, now):
+    start, end = local_day_bounds(now_for_day)
+    # vazio → [] (dia sem merge: grava merged=0); falhou/ilegível → None (a linha do dia NÃO é gravada, nunca "0 merges")
+    merges = _sql("SELECT issue_id, MIN(created_at) AS at FROM comments WHERE text LIKE 'Quality gate PASSED. Branch %%merged to %%' "
+                  "AND created_at >= '%s' AND created_at < '%s' GROUP BY issue_id" % (start, end))
+    if merges is None:
+        _log("WARN: medida de %s: merges ilegíveis — linha do dia NÃO é gravada (nunca '0 merges')" % _day_label(now_for_day))
+        return None
+    merged = {}
+    for r in merges:
+        t = parse_iso(r.get("at"))
+        if isinstance(r.get("issue_id"), str) and _ID_RE.match(r["issue_id"]) and t is not None:
+            merged[r["issue_id"]] = t
+    events_by, cur_by = {}, {}
+    ids = sorted(merged)
+    for k in range(0, len(ids), 150):
+        lst, _ok = _ids_sql(ids[k:k + 150])
+        # vazio → bead sem evento do rótulo (nunca presa); falhou/ilegível → None em evs/iss/lab: a linha do dia NÃO é gravada
+        evs = _sql("SELECT issue_id, comment, created_at FROM events WHERE comment IN ('Added label: %s','Removed label: %s') AND issue_id IN (%s) "
+                   "ORDER BY created_at" % (LABEL, LABEL, lst))
+        iss = _sql("SELECT id, status, closed_at FROM issues WHERE id IN (%s)" % lst)
+        lab = _sql("SELECT issue_id, label FROM labels WHERE issue_id IN (%s) AND label IN ('%s','%s','%s','%s')"
+                   % (lst, LABEL, NOT_ON_AIR[0], NOT_ON_AIR[1], CLOSE_RETRY))
+        if evs is None or iss is None or lab is None:
+            _log("WARN: medida de %s: eventos/estado ilegíveis — linha do dia NÃO é gravada" % _day_label(now_for_day))
+            return None
+        for r in evs:
+            t = parse_iso(r.get("created_at"))
+            c = r.get("comment")
+            if t is not None and isinstance(c, str) and c.startswith(("Added label", "Removed label")):
+                events_by.setdefault(r.get("issue_id"), []).append(("add" if c.startswith("Added") else "rm", t))
+        lbl = {}
+        for r in lab:
+            lbl.setdefault(r.get("issue_id"), set()).add(r.get("label"))
+        for r in iss:
+            if isinstance(r.get("id"), str):
+                cur_by[r["id"]] = {"status": r.get("status"), "closed_at": r.get("closed_at"), "labels": lbl.get(r["id"], set())}
+    m = day_metric(_day_label(now_for_day), merged, events_by, cur_by, now)
+    m["at"] = _iso(now)
+    return m
+
+
+def _upsert_daily(row):
+    """Uma linha por dia; relê o arquivo, troca a linha do dia, mantém as outras (inclusive as que não consegue ler)."""
+    keep = []
+    try:
+        # vazio/ausente → só a linha nova; falhou/ilegível → a linha do dia NÃO é gravada (não apaga o histórico)
+        with open(DAILY_PATH) as f:
+            for line in f:
+                line = line.rstrip("\n")
+                try:
+                    d = json.loads(line)
+                    if isinstance(d, dict) and d.get("day") == row["day"]:
+                        continue
+                except ValueError:
+                    pass
+                if line.strip():
+                    keep.append(line)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        _log("WARN: não consegui ler %s (%r) — a linha de %s NÃO é gravada para não apagar o histórico" % (DAILY_PATH, e, row["day"]))
+        return False
+    keep.append(json.dumps(row, sort_keys=True))
+    tmp = DAILY_PATH + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(DAILY_PATH), exist_ok=True)
+        with open(tmp, "w") as f:
+            f.write("\n".join(keep) + "\n")
+        os.replace(tmp, DAILY_PATH)
+    except OSError as e:
+        _log("WARN: não consegui gravar %s: %r" % (DAILY_PATH, e))
+        return False
+    return True
+
+
+def _metric_part(now):
+    for t in (now - 86400, now):  # ontem (ainda muda: beads soltas depois da meia-noite) e hoje
+        m = _measure_day(t, now)
+        if m is not None and _upsert_daily(m):
+            _log("MEDIDA %s merged=%d no_ar=%d atrasada=%d nao_no_ar=%d em_prazo=%d fecho_falho=%d desconhecida=%d taxa=%s meta_ok=%s" % (
+                m["day"], m["merged"], m["on_time"], m["late"], m["not_on_air"], m["open_within_2h"], m["close_retry_exhausted"], m["unknown"],
+                "-" if m["rate_pct"] is None else "%.1f%%" % m["rate_pct"], m["meta_ok"]))
+
+
 def run_cycle(now=None):
     now = time.time() if now is None else now
-    return _alarm_part(now)
+    rc = _alarm_part(now)
+    if METRIC:
+        try:
+            _metric_part(now)
+        except Exception as e:  # a medida não derruba o alarme, e o erro aparece no log
+            _log("WARN: a medida diária falhou: %r" % (e,))
+    return rc
 
 
 def main():
     # loga SEMPRE primeiro: o daemon-presence-watchdog lê o .out como batimento
-    _log("start enabled=%s dry_run=%s limite=%ds store=%s" % (ENABLED, DRY_RUN, LIMIT_SEC, STORE))
+    _log("start enabled=%s dry_run=%s metric=%s limite=%ds store=%s" % (ENABLED, DRY_RUN, METRIC, LIMIT_SEC, STORE))
     if not ENABLED:
         _log("kill-switch PRA_ENABLED=0 — no-op")
         return 0
