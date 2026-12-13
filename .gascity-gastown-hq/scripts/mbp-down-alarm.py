@@ -235,7 +235,7 @@ def format_alarm(kind, st, now, reg, detail, holders):
         return ("[mbp-down-alarm] NÃO SEI se o MBP está no ar: a sonda não conseguiu decidir há %d min (%s). %s. Não é «tudo bem» nem «caiu»: é um vigia cego. Só detecto. Um aviso por episódio."
                 % ((now - st["blind_since"]) // 60, _clean(detail), sess))
     last = "última resposta vista às %s" % _hm(st["last_ok"]) if st["last_ok"] is not None else "nenhuma resposta vista antes por este vigia"
-    return ("[mbp-down-alarm] O MBP está sem resposta há pelo menos %d min (desde %s; %s). %s. Sonda TCP/22: %s. %s. O reclaim guard SEGURA essas beads enquanto o roster tiver a sessão e só avisa depois do teto de 6 h (padrão). "
+    return ("[mbp-down-alarm] O MBP está sem resposta há pelo menos %d min (desde %s; %s). %s. Sonda TCP: %s; %s. O reclaim guard SEGURA essas beads enquanto o roster tiver a sessão e só avisa depois do teto de 6 h (padrão). "
             "Só detecto: não toquei em sessão nem bead; decida você. Um aviso por episódio." % ((now - st["down_since"]) // 60, _hm(st["down_since"]), last, sess, _clean(detail), beads))
 
 
