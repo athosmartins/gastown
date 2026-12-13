@@ -5872,6 +5872,19 @@ _delivery_branch_local_ref() {
   _first=$(git -C "$_repo" for-each-ref --count=1 --format='%(refname)' "${_pats[@]}" 2>/dev/null </dev/null) || _rc=$?
   [ "$_rc" -eq 0 ] || return 2
   [ -n "$_first" ] || return 1
+  # ga-uqjepsu: something matched, so ONE more listing of the same patterns (every ref they name, not just the first) and the pick in memory — _delivery_branch_listed_ref gives the answer
+  # the glob walk below gives (same priority, same path-wise match; see its header and filter-built-batch.selftest §2d) — instead of up to 14 `for-each-ref` (0.2-1.5 s each at load ~100).
+  # vazio (a lista voltou vazia) / falhou/ilegível (git ≠ 0, ou o ajudante dá rc 2 / não existe) → o passeio por glob de antes, o mesmo veredito, só mais lento
+  if type _delivery_branch_listed_ref >/dev/null 2>&1; then
+    _rc=0
+    _refs=$(git -C "$_repo" for-each-ref --format='%(refname)' "${_pats[@]}" 2>/dev/null </dev/null) || _rc=$?
+    if [ "$_rc" -eq 0 ] && [ -n "$_refs" ]; then
+      _rc=0
+      _line=$(_delivery_branch_listed_ref "$_bid" <<< "$_refs") || _rc=$?
+      if [ "$_rc" -eq 0 ] && [ -n "$_line" ]; then printf '%s' "$_line"; return 0; fi
+      [ "$_rc" -ne 1 ] || return 1
+    fi
+  fi
   while IFS= read -r _g; do
     [ -n "$_g" ] || continue
     _rc=0
@@ -5986,7 +5999,7 @@ _delivery_branch_remote_hit() {
 _filter_built() {
   local repos arr id r built_ids="" ingate_ids="" _bounced _glabel
   local built_reasons="" ingate_reasons="" _matched_ref _out _kept_sp _bid _breason
-  local _bf_json _bf_signal _bf_rc _bf_id_unk _bf_found _bf_unverified=0
+  local _bf_json _bf_signal _bf_rt _bf_rc _bf_id_unk _bf_found _bf_unverified=0
   local _fb_named _fb_open_tried="" _fb_open_ok=0 _fb_open_src="" _fb_arts _fb_nl=$'\n'
   local _bf_tab=$'\t' _bf_pre_on=0 _bf_pref="" _bf_ids="" _bf_refs _bf_hits _bf_idsp
   local _bf_mem _bf_x _bf_lines _rb_repo _rb_ref _rb_age _rb_ahead
@@ -6204,7 +6217,14 @@ _filter_built() {
             # miss (no git, no match via the independent _beadid_matched_crew_branch_ref
             # lookup, etc.) fails toward the old behavior, never toward a new one.
             _bf_json=$(printf '%s' "$arr" | jq -c --arg i "$id" '.[] | select(.id == $i)' 2>/dev/null | head -1)
-            _bf_signal="$(_beadid_branch_signal "$id" "$_bf_json")"
+            # ga-uqjepsu: the ref was matched above (repo $r, full refname) — hand it to the signal in the short form it would resolve to (heads/X → X, origin ref → origin/X) so it does not
+            # list every repo's refs again. vazio (um refname que o resolvedor nunca produz) → sem 3º argumento, o sinal resolve sozinho como antes
+            _bf_rt=""
+            case "$_matched_ref" in
+              refs/heads/?*)          _bf_rt="${r}"$'\t'"${_matched_ref#refs/heads/}" ;;
+              refs/remotes/origin/?*) _bf_rt="${r}"$'\t'"origin/${_matched_ref#refs/remotes/origin/}" ;;
+            esac
+            _bf_signal="$(_beadid_branch_signal "$id" "$_bf_json" "$_bf_rt")"
             if [ "${_bf_signal%%$'\t'*}" = "orphan" ]; then
               _ownership_guard_flag_orphan_branch "$id" "$GC_CITY" "${_bf_signal#*$'\t'}"
               built_reasons="${built_reasons}${id}"$'\t'"branch $_matched_ref orphaned (unmerged+stale+unassigned) — not vetoing, flagged pilot:orphan-branch"$'\n'
@@ -8376,6 +8396,12 @@ _beadid_matched_crew_branch_ref() {
   _ownership_guard_repos >/dev/null
   _repos="${_OWNERSHIP_GUARD_REPOS:-}"
   [ -n "$_repos" ] || return 1
+  # ga-uqjepsu: TWO passes, local first. The loop used to ask origin (`git ls-remote`, 1-2 s a repo at load ~100, up to 8 s) for EVERY repo that
+  # came before the one holding the branch, so a bead on the last rig paid ~7 s of network for a branch the next repo's local refs name — and this
+  # runs per candidate, in several filters, every sweep (measured 11-14 s a call: the 78-234 s a candidate in _filter_built). The network is now
+  # asked only when NO repo has the ref locally. A ref found locally still wins over a remote-only hit in an earlier repo: both mean "a branch exists"
+  # and the local one is the richer (the signal can classify it).
+  # vazio (nenhuma ref local em nenhum repo) → segunda passada pergunta à origin; falhou/ilegível (rc ≠ 0/1 de um repo) → _unk=1, nunca "nenhum"
   while IFS= read -r _repo; do
     [ -n "$_repo" ] && [ -d "$_repo" ] || continue
     # ga-8w22n: the old 3-stage pipe here (for-each-ref | grep | head -1) could SIGPIPE
@@ -8399,6 +8425,9 @@ _beadid_matched_crew_branch_ref() {
     elif [ "$_rc" -ne 1 ]; then
       _unk=1   # could not tell (rc 2), or an rc 0 with no ref: never "none"
     fi
+  done <<< "$_repos"
+  while IFS= read -r _repo; do
+    [ -n "$_repo" ] && [ -d "$_repo" ] || continue
     _rc=0
     _delivery_branch_remote_hit "$_repo" "$_bid" >/dev/null || _rc=$?
     if [ "$_rc" -eq 0 ]; then
@@ -8482,6 +8511,7 @@ _beadid_matched_crew_branch_ref() {
 #                                           branch whose commits all shipped under rewritten shas (the gate rebases),
 #                                           and any git answer this cannot read, stay `block`: only a POSITIVE proof of
 #                                           unshipped work frees the veto.
+# $3 (optional, ga-uqjepsu): "<repo>TAB<short ref>" the caller already matched — skips the repo-wide lookup (see the comment at the call).
 # Test seams (space-lists of bead ids, hermetic — consulted only when the
 # underlying branch match already succeeded via PILOT_TEST_CREW_BRANCH_BEADS):
 #   PILOT_TEST_BRANCH_MERGED_BEADS  — force the "merged" classification.
@@ -8490,7 +8520,14 @@ _beadid_branch_signal() {
   local _bid="${1:-}" _json="${2:-}" _repo _ref _rt _mrc
   [ -n "$_bid" ] || return 1
   _mrc=0
-  _rt="$(_beadid_matched_crew_branch_ref "$_bid")" || _mrc=$?
+  # ga-uqjepsu: a caller that has ALREADY matched the ref (_filter_built reads it off the ref listing it holds) hands it in as $3 (<repo>TAB<short ref>, the shape
+  # _beadid_matched_crew_branch_ref prints) and the lookup — one `for-each-ref` per repo plus the glob walk, ~4-12 s a call at load ~100, per candidate, per filter — is not repeated.
+  # vazio (sem $3) → resolve como antes; falhou/ilegível ($3 sem ref) → resolve como antes; o seam de teste PILOT_TEST_CREW_BRANCH_BEADS ligado também resolve como antes
+  if [ -n "${3:-}" ] && [ -n "${3#*$'\t'}" ] && [ -z "${PILOT_TEST_CREW_BRANCH_BEADS+x}" ]; then
+    _rt="$3"
+  else
+    _rt="$(_beadid_matched_crew_branch_ref "$_bid")" || _mrc=$?
+  fi
   [ "$_mrc" -eq 0 ] || return "$_mrc"   # 1 = none, 2 = could not tell (ga-3ebneo)
   _repo="${_rt%%$'\t'*}"
   _ref="${_rt#*$'\t'}"
@@ -8771,9 +8808,13 @@ _ownership_guard_flag_orphan_branch() {
   command -v bd >/dev/null 2>&1 || return 0
   _repo="${_detail%%$'\t'*}"; _detail="${_detail#*$'\t'}"
   _ref="${_detail%%$'\t'*}"; _age="${_detail#*$'\t'}"
+  # ga-uqjepsu: a `bd show` that does not answer (Dolt read i/o timeout under load — the Mayor's `bd create` died of one on 13/12) used to read as "no labels", so this wrote the label and a NEW
+  # comment on wa-y1t4ia.6.12/.13 on every sweep it happened. The read is now told apart from "answered, label absent": the jq prints an "L:" marker only for a row that has an id.
+  # vazio (bd sem resposta, JSON sem a linha do bead) → não escreve; falhou/ilegível (bd ou jq ≠ 0) → não escreve: sem a leitura não se sabe se já está marcada, e a próxima varredura tenta de novo
   _cur_labels=$(bd -C "$_city" show "$_bid" --json 2>/dev/null \
-    | jq -r 'if type=="array" then .[0] else . end | (.labels // []) | join(",")' 2>/dev/null || echo "")
-  case ",$_cur_labels," in
+    | jq -r 'if type=="array" then .[0] else . end | if ((.id // "") == "") then empty else "L:" + ((.labels // []) | join(",")) end' 2>/dev/null) || _cur_labels=""
+  case "$_cur_labels" in L:*) ;; *) return 0 ;; esac
+  case ",${_cur_labels#L:}," in
     *,pilot:orphan-branch,*) return 0 ;;   # already flagged — idempotent, no repeat comment
   esac
   bd -C "$_city" label add "$_bid" "pilot:orphan-branch" -q >/dev/null 2>&1 || true
