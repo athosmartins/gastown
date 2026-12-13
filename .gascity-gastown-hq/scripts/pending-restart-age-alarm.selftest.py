@@ -3,7 +3,8 @@
 
 Funções puras em tabela; run_cycle por um mundo falso (a seam `_run`) cujo `bd`/`gc`/`notify` FALHAM de todo jeito; e o
 script de verdade como subprocesso (kill-switch e instância única). "Não consegui ler" jamais vira "nenhuma bead presa",
-"idade zero" nem "alarme enviado".
+"idade zero" nem "alarme enviado". A resposta do nudge cláusula a cláusula e o aviso cego que não sai (ga-v0r8pbl) estão aqui; o estado que NÃO
+grava (o alarme não repete a cada rodada) fica em pending-restart-age-alarm.savefail.selftest.py.
 Uso:  python3 pending-restart-age-alarm.selftest.py     (rc 0 = verde; PRA_UNDER_TEST=<copia> roda um mutante)
 """
 import fcntl, importlib.util, json, os, subprocess, sys, tempfile, time
@@ -438,6 +439,16 @@ wb = World(list=beadlist("wa-a"), anchors=anchors(**{"wa-a": 3 * H}))
 W._run = wb
 W.run_cycle(NOW + 400)
 check("detector cego: leitura boa zera o contador", state()["blind"] == 0, str(state()))
+# 6a) o aviso de detector cego que NÃO sai (nudge e notify falham) não vira "já avisei": a próxima rodada cega tenta de novo (ga-v0r8pbl)
+fresh()
+for i in range(3):
+    W._run = World(list=(1, ""), nudge=(1, ""), notify=(1, ""))
+    W.run_cycle(NOW + i * 60)
+check("detector cego: nudge e notify falham na 3ª rodada -> blind_notified segue False", state()["blind_notified"] is False and state()["blind"] == 3, str(state()))
+wbn = World(list=(1, ""))
+W._run = wbn
+W.run_cycle(NOW + 240)
+check("detector cego: a rodada seguinte tenta o aviso de novo e marca", len([c for c in wbn.sent() if "nudge" in c]) == 1 and state()["blind_notified"] is True, str(state()))
 
 # 6b) dry-run com o store ilegível: nem o contador de rodadas cegas é gravado
 fresh()
@@ -449,6 +460,21 @@ for i in range(4):
     check("dry-run cego %d: nada enviado" % i, wd.sent() == [], str(wd.sent()))
 W.DRY_RUN = False
 check("dry-run cego: estado não gravado", not os.path.exists(W.STATE_PATH))
+# 6c) dry-run com o contador cego JÁ em 2 no arquivo (como o deixariam 2 rodadas cegas de verdade): a 3ª, em dry-run, não envia o aviso e não muda o arquivo (ga-v0r8pbl)
+fresh()
+with open(W.STATE_PATH, "w") as f:
+    json.dump({"alarmed": {}, "unknown": {}, "blind": 2, "blind_notified": False}, f, sort_keys=True)
+with open(W.STATE_PATH) as f:
+    before = f.read()
+W.DRY_RUN = True
+wdc = World(list=(1, ""))
+W._run = wdc
+W.run_cycle(NOW)
+W.DRY_RUN = False
+with open(W.STATE_PATH) as f:
+    after = f.read()
+check("dry-run cego com o contador no limite: nada enviado", wdc.sent() == [], str(wdc.sent()))
+check("dry-run cego com o contador no limite: o arquivo de estado não muda", after == before, after)
 
 # 7) âncora ilegível (sql falha) -> alarma como "idade desconhecida", nunca "recente"
 fresh()
@@ -560,6 +586,48 @@ w8d = World(list=beadlist("wa-a"), anchors=anchors(**{"wa-a": 3 * H}), nudge=(0,
 W._run = w8d
 W.run_cycle(NOW)
 check("nudge ilegível + notify falho: não marca", state()["alarmed"] == {}, str(state()))
+# 8b) a resposta do nudge decide SOZINHA (o notify falha): só ok:true E outcome delivered/queued marca; o resto é "não entregue" (ga-v0r8pbl, RARO do gate em ga-ultd2lp.1.1)
+for lbl, reply, want in [
+        ("outcome queued (enfileirado)", (0, json.dumps({"ok": True, "outcome": "queued"})), True),
+        ("ok:false com outcome delivered", (0, json.dumps({"ok": False, "outcome": "delivered"})), False),
+        ("ok:true com outcome desconhecido (dropped)", (0, json.dumps({"ok": True, "outcome": "dropped"})), False),
+        ("ok:true sem outcome", (0, json.dumps({"ok": True})), False),
+        ("ok como texto 'true'", (0, json.dumps({"ok": "true", "outcome": "delivered"})), False),
+        ("ok como número 1", (0, json.dumps({"ok": 1, "outcome": "delivered"})), False),
+        ("lista em vez de objeto", (0, json.dumps([{"ok": True, "outcome": "delivered"}])), False),
+        ("objeto vazio", (0, "{}"), False),
+        ("null", (0, "null"), False),
+        ("rc 1 com corpo de entregue", (1, json.dumps({"ok": True, "outcome": "delivered"})), False),
+        ("nudge que não rodou (timeout)", None, False)]:
+    fresh()
+    w8e = World(list=beadlist("wa-a"), anchors=anchors(**{"wa-a": 3 * H}), nudge=reply, notify=(1, ""))
+    W._run = w8e
+    W.run_cycle(NOW)
+    marked = state()["alarmed"] == {"wa-a": 0}
+    check("nudge %s: %s" % (lbl, "marca" if want else "NÃO marca"), marked == want and len(w8e.sent()) == 2, "marcou=%s enviou=%d %s" % (marked, len(w8e.sent()), state()))
+# basta UM canal, qualquer um: o nudge falha e o notify entrega -> marca (o espelho do caso "só o notify falha")
+fresh()
+w8f = World(list=beadlist("wa-a"), anchors=anchors(**{"wa-a": 3 * H}), nudge=(1, ""), notify=(0, ""))
+W._run = w8f
+W.run_cycle(NOW)
+check("só o nudge falha: marca (o notify entregou)", state()["alarmed"] == {"wa-a": 0} and len(w8f.sent()) == 2, str(state()))
+# 8c) a rodada que MORRE no meio do envio (ga-v0r8pbl): o estado gravado ANTES do envio não esquece ninguém (loja só em parte legível) nem dá a bead nova por avisada
+class CrashOnSend(World):
+    def __call__(self, argv, timeout):
+        if (argv[0] == W.GC_BIN and "nudge" in argv) or argv[0] == W.NOTIFY_BIN:
+            raise RuntimeError("morreu no meio do envio")
+        return World.__call__(self, argv, timeout)
+fresh()
+with open(W.STATE_PATH, "w") as f:
+    json.dump({"alarmed": {"wa-keep": 1}, "unknown": {}, "blind": 0, "blind_notified": False}, f, sort_keys=True)
+W._run = CrashOnSend(list=(0, json.dumps([{"id": "wa-a"}, {}])), anchors=anchors(**{"wa-a": 3 * H}))
+try:
+    W.run_cycle(NOW)
+    died = False
+except RuntimeError:
+    died = True
+check("rodada que morre no envio: o dublê interrompeu a rodada de verdade", died)
+check("rodada que morre no envio: o estado em disco guarda quem já foi avisado e NÃO dá a bead nova por avisada", state()["alarmed"] == {"wa-keep": 1}, str(state()))
 
 # 9) dry-run: não envia, não grava estado de alarme
 fresh()

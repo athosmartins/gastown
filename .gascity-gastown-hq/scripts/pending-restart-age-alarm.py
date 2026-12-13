@@ -23,7 +23,8 @@ TRÊS ESTADOS em toda leitura: tem / não tem / não consegui ler. `bd list` ile
 3ª rodada seguinte cega o Mayor é avisado (um detector cego em silêncio é o defeito que este script existe para fechar).
 
 PRA_ENABLED=0 → no-op. PRA_DRY_RUN=1 → loga o que alarmaria, não envia nem grava o estado do alarme. PRA_METRIC=0 desliga a medida. Instância única (flock). Estado:
-.gc/state/pending-restart-age-alarm.json (ilegível → posto de lado, nada enviado naquela rodada).
+.gc/state/pending-restart-age-alarm.json (ilegível → posto de lado, nada enviado naquela rodada; que NÃO grava → nada é enviado: nudge e notify não
+se desfazem, e sem estado gravável o mesmo alarme sairia a cada rodada. ga-v0r8pbl).
 """
 import calendar
 import fcntl
@@ -555,7 +556,10 @@ def _alarm_part(now):
         if state["blind"] >= BLIND_AFTER and not state["blind_notified"] and not DRY_RUN:
             msg = ("[pending-restart-age-alarm] DETECTOR CEGO: não consegui ler o store do WA (%s) em %d rodadas seguidas — beads presas em "
                    "delivery:pending-restart NÃO estão sendo medidas. Veja .gc/logs/pending-restart-age-alarm.out." % (STORE, state["blind"]))
-            if _send("Detector de restart cego", msg, msg, 4):
+            # falhou → o aviso NÃO sai nesta rodada: ele não se desfaz, e sem estado gravável sairia a cada rodada cega (ga-v0r8pbl); a próxima rodada cega tenta de novo
+            if not _save_state(state):
+                _log("STATE-ERROR: o estado não grava — nada é enviado: o aviso de detector cego fica para a próxima rodada")
+            elif _send("Detector de restart cego", msg, msg, 4):
                 state["blind_notified"] = True
         if not DRY_RUN:
             _save_state(state)
@@ -582,6 +586,9 @@ def _alarm_part(now):
         short = _short(items)
         if DRY_RUN:
             _log("DRY_RUN: não envia nem grava estado (%d bead(s) alarmariam)" % len(items))
+        elif not _save_state(reconcile_state(state, set(held_ids), [], unreadable == 0, now)):
+            # falhou → nada é enviado: nudge e notify não se desfazem, e sem estado gravável o mesmo agregado sairia a cada rodada (ga-v0r8pbl); a gravação final abaixo dá o rc
+            _log("STATE-ERROR: o estado não grava — nada é enviado nesta rodada (%d bead(s) alarmariam); as beads seguem 'não avisadas'" % len(items))
         elif _send("Entrega WA parada", long_msg, short, 4 if any(i["band"] >= 2 for i in items) else 3):
             sent = items
         else:
