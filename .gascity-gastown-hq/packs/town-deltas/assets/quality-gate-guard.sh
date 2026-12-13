@@ -6947,10 +6947,12 @@ log "Step 0: Vector A reclaim — stuck transient markers (TTL=${CLAIM_TTL_MINUT
 # THIS reclaim step — the one mechanism ga-tmug Vector A relies on to
 # unstick it — so it strands forever exactly the way the comment above
 # describes for a crashed dispatcher, just via a different root cause.
-DISP_JSON=$(bd -C "$GC_CITY" list --json --all --include-infra \
+# Mayor 13/12 (ga-mqbv4h9): sem --status, as duas leituras varriam todo marcador FECHADO (8 s, >30 s sob carga:
+# o Dolt corta, o `|| echo "[]"` vira "nada preso" e o Vector A não via os 11 claimed). Marcador preso é marcador aberto.
+DISP_JSON=$(bd -C "$GC_CITY" list --json --all --include-infra --status open,in_progress -n 0 \
   -l type:quality-gate-marker -l gate-status:dispatching \
   2>/dev/null || echo "[]")
-CLAIM_JSON_V=$(bd -C "$GC_CITY" list --json --all --include-infra \
+CLAIM_JSON_V=$(bd -C "$GC_CITY" list --json --all --include-infra --status open,in_progress -n 0 \
   -l type:quality-gate-marker -l gate-status:claimed \
   2>/dev/null || echo "[]")
 TRANSIENT_JSON=$(printf '%s\n%s' "$DISP_JSON" "$CLAIM_JSON_V" \
