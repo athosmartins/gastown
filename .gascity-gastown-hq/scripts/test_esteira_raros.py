@@ -36,7 +36,8 @@ class TestDiscoReal(Base):
         with open(pasta, "w"):
             pass
         rc, out, _ = self.w.main("start")
-        self.assertEqual(rc, 2, out)
+        self.assertEqual(rc, 4, out)  # exit 4 da main para lease que não deu para tomar; o texto é «LEASE ILEGÍVEL», nunca «outra rodada ativa»
+        self.assertIn("LEASE ILEGÍVEL", out)
         self.assertNotIn("OUTRA RODADA ATIVA", out)
         self.assertIn("Not a directory", out)
 

@@ -83,7 +83,8 @@ class TestErroDeDiscoNaLease(Base):
         w = self.w
         with injeta("mkdir", w.lease, OSError(errno.ENOSPC, "No space left on device", w.lease)):
             rc, out, _ = w.main("start")
-        self.assertEqual(rc, 2, out)  # o estado da rodada não pôde ser criado: o exit 2 de «estado não gravável», não o 4
+        self.assertEqual(rc, 4, out)  # a main (ga-yswd1os) devolve «LEASE ILEGÍVEL» no mesmo exit 4 da lease que não deu para tomar; o que importa é o texto não dizer «outra rodada ativa»
+        self.assertIn("LEASE ILEGÍVEL", out)
         self.assertNotIn("OUTRA RODADA ATIVA", out)
         self.assertIn("No space left on device", out)
         self.assertIn("No space left on device", w.log())
@@ -94,7 +95,8 @@ class TestErroDeDiscoNaLease(Base):
         w.lease_com(6000)  # morta (> LEASE_S): o start tenta roubá-la
         with injeta("rename", w.lease, PermissionError(errno.EACCES, "Permission denied", w.lease)):
             rc, out, _ = w.main("start")
-        self.assertEqual(rc, 2, out)
+        self.assertEqual(rc, 4, out)
+        self.assertIn("LEASE ILEGÍVEL", out)
         self.assertNotIn("OUTRA RODADA ATIVA", out)
         self.assertIn("Permission denied", w.log())
         self.assertTrue(os.path.isdir(w.lease))  # inerte: a lease morta ficou como estava
@@ -104,7 +106,8 @@ class TestErroDeDiscoNaLease(Base):
         w.lease_com(6000)
         with injeta("mkdir", w.lease, OSError(errno.ENOSPC, "No space left on device", w.lease), a_partir_da=2):  # a 1ª chamada é o mkdir que dá FileExistsError; a 2ª, depois do rename e do rmtree
             rc, out, _ = w.main("start")
-        self.assertEqual(rc, 2, out)
+        self.assertEqual(rc, 4, out)
+        self.assertIn("LEASE ILEGÍVEL", out)
         self.assertNotIn("OUTRA RODADA ATIVA", out)
         self.assertIn("No space left on device", w.log())
         self.assertEqual(w.main("start")[0], 0)  # sem o erro, a lease que ficou livre é tomada
