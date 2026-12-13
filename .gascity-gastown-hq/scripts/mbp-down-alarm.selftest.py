@@ -5,7 +5,7 @@ Funções puras em tabela; run_cycle por um mundo falso (seams `_run` e `_dial`)
 que o script cita (mbp-host.sh, inflight-reclaim-guard.py, mbp-node-capacity.py, o plist). "Não consegui ler" jamais vira "sem sessão", "MBP no ar" nem "alarme enviado".
 Uso:  python3 mbp-down-alarm.selftest.py     (rc 0 = verde; MBPDOWN_UNDER_TEST=<copia> roda um mutante)
 """
-import importlib.util, json, os, socket, subprocess, sys, tempfile, threading
+import errno, importlib.util, json, os, socket, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.environ.get("MBPDOWN_UNDER_TEST", os.path.join(HERE, "mbp-down-alarm.py"))
@@ -118,6 +118,117 @@ open(os.path.join(TMP, "afile"), "w").close()
 w_path, W.STATE_PATH = W.STATE_PATH, os.path.join(TMP, "afile", "sub", "s.json")  # o pai é um arquivo: não dá para gravar
 check("estado: pasta não gravável = False (nada é enviado depois)", W.save_state(good) is False)
 W.STATE_PATH = w_path
+
+# ── _sh: o grupo de processos inteiro morre no prazo (subprocess.run esperaria o neto soltar o pipe) ──
+check("_sh: devolve (rc, saída, erro)", W._sh([sys.executable, "-c", "import sys; print('oi'); sys.stderr.write('x'); sys.exit(3)"], 20) == (3, "oi\n", "x"))
+check("_sh: comando que não existe = None", W._sh(["/nonexistent/mbp-down-alarm-bin"], 5) is None)
+t0 = time.time()
+check("_sh: prazo estourado (neto segurando o pipe) = None, sem esperar o neto", W._sh(["sh", "-c", "sleep 30 & wait"], 1) is None and time.time() - t0 < 10, "%.1fs" % (time.time() - t0))
+
+# ── probe: algum endereço aceita = no ar; todos falham por rede = fora; erro NOSSO = cego (nunca "fora" nem "no ar") ──
+DIAL = []
+
+
+class Sock:
+    def close(self):
+        pass
+
+
+def dial_world(plan):
+    def dial(addr, timeout):
+        DIAL.append(addr)
+        what = plan[addr]
+        if what == "hang":
+            threading.Event().wait(5)  # um getaddrinfo pendurado: o prazo da sonda não pode depender dele
+        elif isinstance(what, BaseException):
+            raise what
+        return Sock()
+    return dial
+
+
+W.PROBE_TIMEOUT, W.ADDR_LIST = 0.3, "u@a:22,u@b:22"
+TS, LAN = ("a", 22), ("b", 22)
+for name, plan, want_v, want_in in [
+    ("um endereço aceita = no ar", {TS: "ok", LAN: socket.timeout()}, "up", ""),
+    ("só o 2º aceita = no ar", {TS: ConnectionRefusedError(), LAN: "ok"}, "up", ""),
+    ("os dois falham por rede = fora, com o motivo de cada um", {TS: socket.timeout(), LAN: ConnectionRefusedError()}, "down", "a:22 prazo; b:22 recusou"),
+    ("nome que não resolve e sem rota = fora", {TS: socket.gaierror(8, "x"), LAN: OSError(errno.EHOSTUNREACH, "No route")}, "down", "não resolve; b:22 EHOSTUNREACH"),
+    ("DNS pendurado = fora por prazo", {TS: "hang", LAN: "hang"}, "down", "a:22 prazo; b:22 prazo"),
+    ("erro nosso (não é de rede) = cego", {TS: RuntimeError("boom"), LAN: socket.timeout()}, "blind", "RuntimeError"),
+    ("erro nosso, mas outro endereço aceita = no ar", {TS: RuntimeError("boom"), LAN: "ok"}, "up", ""),
+]:
+    W._dial = dial_world(plan)
+    t0 = time.time()
+    got = W.probe()
+    check("probe: " + name, got[0] == want_v and want_in in got[1], str(got))
+    check("probe: volta no prazo (%s)" % name, time.time() - t0 < 3, "%.1fs" % (time.time() - t0))
+del DIAL[:]
+for bad_list in ("u@a:22,bad addr", "", "u@a:22,"):
+    W.ADDR_LIST, W._dial = bad_list, dial_world({})
+    got = W.probe()
+    check("probe: lista de endereços torta (%r) = cego, sem discar" % bad_list, got[0] == "blind" and not DIAL, str((got, DIAL)))
+srv = socket.socket()
+srv.bind(("127.0.0.1", 0))
+srv.listen(1)
+W._dial, W.ADDR_LIST = socket.create_connection, "127.0.0.1:%d" % srv.getsockname()[1]
+check("probe real: porta que aceita = no ar", W.probe()[0] == "up")
+srv.close()
+got = W.probe()
+check("probe real: porta fechada = fora (recusou)", got[0] == "down" and "recusou" in got[1], str(got))
+
+# ── read_holders: beads in_progress de alias do MBP; loja que não li vira NOTA, nunca "nenhuma bead" ──
+def world(script):
+    calls = []
+
+    def run(argv, timeout):
+        calls.append(argv)
+        for key, resp in script.items():
+            if key in argv:
+                return resp
+        raise AssertionError("chamada inesperada: %r" % (argv,))
+    W._run = run
+    return calls
+
+
+def bead(i, a):
+    return {"id": i, "assignee": a, "status": "in_progress"}
+
+
+W.STORES = ["/s%d" % i for i in range(1, 8)]
+calls = world({"/s1": (0, json.dumps([bead("wa-1", "wa-worker-remote-mbp-1"), bead("wa-2", "dog-remote-1"), bead("wa-3", "wa-worker-remote-mbp-2"), bead("wa-4", "wa-worker-remote-mbp-10"),
+                                      bead("wa-5", None), {"id": "wa-6"}]), ""),
+               "/s2": (0, "[]", ""), "/s3": (1, "", "boom: dolt fora"), "/s4": (0, "{lixo", ""), "/s5": None, "/s6": (0, json.dumps(["x"]), ""), "/s7": (0, json.dumps({"a": 1}), "")})
+rows, notes = W.read_holders()
+check("holders: só alias do MBP 1..9, das lojas lidas", rows == [("wa-1", "wa-worker-remote-mbp-1"), ("wa-3", "wa-worker-remote-mbp-2")], str(rows))
+check("holders: loja [] sem nota; as 5 ilegíveis com nota e motivo", len(notes) == 5 and any("/s3" in n and "rc 1" in n and "dolt fora" in n for n in notes) and not any("/s2" in n for n in notes), str(notes))
+check("holders: argv do bd (loja, só in_progress, --limit 0)", calls[0] == [W.BD_BIN, "-C", "/s1", "list", "--status", "in_progress", "--json", "--limit", "0"], str(calls[0]))
+
+# ── nudge: só vale com o gc declarando entregue/enfileirado; qualquer outra coisa = NÃO enviado ──
+calls = world({"nudge": (0, json.dumps({"ok": True, "outcome": "delivered"}), "")})
+check("nudge: delivered = True, com o argv certo", W.nudge("oi") is True and calls[0] == [W.GC_BIN, "session", "nudge", W.MAYOR, "oi", "--delivery", "wait-idle", "--json"], str(calls))
+for name, resp, want in [("queued", (0, json.dumps({"ok": True, "outcome": "queued"}), ""), True), ("outcome desconhecido", (0, json.dumps({"ok": True, "outcome": "refused"}), ""), False),
+                         ("sem outcome", (0, json.dumps({"ok": True}), ""), False), ("ok false", (0, json.dumps({"ok": False, "outcome": "delivered"}), ""), False),
+                         ("rc 1 com corpo bom", (1, json.dumps({"ok": True, "outcome": "delivered"}), ""), False), ("prazo/não roda", None, False), ("saída vazia", (0, "", ""), False),
+                         ("lixo", (0, "{garbage", ""), False), ("lista", (0, "[]", ""), False)]:
+    world({"nudge": resp})
+    check("nudge: %s = %s" % (name, want), W.nudge("oi") is want)
+
+# ── format_alarm: um texto de UMA linha; o que não li aparece como "NÃO consegui ler", nunca como "nenhuma" ──
+ST = S(last_ok=NOW - 900, down_since=NOW - 720)
+REG = ("ok", ["wa-worker-remote-mbp-1", "wa-worker-remote-mbp-2"])
+msg = W.format_alarm("down", ST, NOW, REG, "a:22 prazo", ([("wa-1", "wa-worker-remote-mbp-1")], []))
+for part in ("12 min", "wa-worker-remote-mbp-2", "a:22 prazo", "wa-1 (wa-worker-remote-mbp-1)", "6 h", "Só detecto", "última resposta"):
+    check("aviso diz %r" % part, part in msg, msg)
+check("aviso: sem última resposta vista diz isso", "nenhuma" in W.format_alarm("down", S(down_since=NOW - 720), NOW, REG, "x", ([], [])))
+check("aviso: registro ilegível NÃO diz '0 sessões'", "NÃO consegui ler o registro" in (m := W.format_alarm("down", ST, NOW, ("ilegivel", "PermissionError: x"), "x", ([], []))) and "0 sess" not in m, m)
+check("aviso: loja ilegível aparece como nota", "NÃO consegui ler" in W.format_alarm("down", ST, NOW, REG, "x", ([], ["loja /s3: rc 1"])) and "loja /s3: rc 1" in W.format_alarm("down", ST, NOW, REG, "x", ([], ["loja /s3: rc 1"])))
+check("aviso: beads lidas e vazias = 'nenhuma'", "nenhuma bead" in W.format_alarm("down", ST, NOW, REG, "x", ([], [])))
+dirty = "wa-" + chr(10) + "x" + chr(27) + "[31m" + chr(0x202e)
+m = W.format_alarm("down", ST, NOW, ("ok", [dirty]), dirty, ([("wa-9", dirty)], [dirty]))
+check("aviso: uma linha, sem controle nem marca bidi vindos de nome de arquivo/bd", "\n" not in m and chr(27) not in m and chr(0x202e) not in m, repr(m))
+check("aviso: nomes demais viram '+N'", "+4" in W.format_alarm("down", ST, NOW, ("ok", ["s%d" % i for i in range(12)]), "x", ([], [])))
+mb = W.format_alarm("blind", S(blind_since=NOW - 660), NOW, REG, "RuntimeError: boom", ([], []))
+check("aviso cego: diz que NÃO sabe e não diz que o MBP caiu", "NÃO SEI" in mb and "11 min" in mb and "RuntimeError: boom" in mb and "sem resposta" not in mb, mb)
 
 print("mbp-down-alarm selftest: %d ok, %d falhas" % (OK[0], len(BAD)))
 sys.exit(1 if BAD else 0)

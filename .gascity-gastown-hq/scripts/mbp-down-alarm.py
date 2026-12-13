@@ -31,6 +31,14 @@ def _int_env(name, default, lo, hi):
 
 
 AFTER_S = _int_env("MBP_DOWN_AFTER_S", 600, 60, 86400)  # quanto tempo sem resposta, com sessão registrada, antes do aviso (10 min: recomendação da bead)
+PROBE_TIMEOUT, BD_TIMEOUT, CALL_TIMEOUT = 3, 45, 40
+GC_BIN, BD_BIN, MAYOR = os.environ.get("GC_BIN", "gc"), os.environ.get("BD_BIN", "bd"), os.environ.get("MBP_DOWN_MAYOR", "mayor/")
+STORES = [s for s in os.environ.get("MBP_DOWN_STORES", "/Users/athos/gt/whatsapp_automation").split(",") if s]  # lojas de bead onde o pool wa-worker-remote-mbp guarda as beads
+DEFAULT_TS, DEFAULT_LAN = "athos@athoss-macbook-pro", "athos@athoss-macbook-pro.local"  # os mesmos nomes do mbp-host.sh (que aceita MBP_TS_HOST e MBP_LAN_HOST)
+ADDR_LIST = os.environ.get("MBP_DOWN_ADDRS") or "%s,%s" % (os.environ.get("MBP_TS_HOST") or DEFAULT_TS, os.environ.get("MBP_LAN_HOST") or DEFAULT_LAN)
+ALIAS_RE = re.compile(r"wa-worker-remote-mbp-[1-9]")  # o alias que o mbp-node-dispatch.sh grava como dono da bead (MBP_NODE_ALIAS_RE do inflight-reclaim-guard.py)
+_run = None  # seam de teste: (argv, prazo) -> (rc, saída, erro) | None
+_dial = socket.create_connection  # seam de teste: (endereço, prazo) -> socket
 
 
 def _log(msg):
@@ -104,3 +112,120 @@ def save_state(st):
         _log("STATE-ERROR: %s não confere na releitura" % STATE_PATH)
         return False
     return True
+
+
+def _sh(argv, timeout):
+    """(rc, saída, erro), ou None quando o comando não rodou ou passou do prazo (o grupo de processos inteiro morre: subprocess.run esperaria o neto soltar o pipe). Nunca levanta."""
+    if _run is not None:
+        return _run(argv, timeout)
+    try:
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, errors="replace", start_new_session=True)
+    except OSError:
+        return None
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            p.communicate(timeout=5)
+        except Exception:
+            pass
+        return None
+    return p.returncode, out, err
+
+
+def _dial_one(addr, timeout, out):
+    try:
+        _dial(addr, timeout).close()
+        out[addr] = ("up", "ok")
+    except ConnectionRefusedError:
+        out[addr] = ("down", "recusou")  # a máquina respondeu na rede; é o ssh que não escuta
+    except socket.gaierror:
+        out[addr] = ("down", "nome não resolve")
+    except socket.timeout:
+        out[addr] = ("down", "prazo")
+    except OSError as e:
+        out[addr] = ("down", errno.errorcode.get(e.errno, type(e).__name__))
+    except Exception as e:  # defeito nosso, não da rede
+        out[addr] = ("blind", type(e).__name__)
+
+
+def probe():
+    """(veredito, detalhe): 'up' (algum endereço aceitou a conexão TCP) | 'down' (nenhum aceitou e todos falharam por rede) | 'blind' (lista de endereços torta ou erro nosso)."""
+    # vazio (nenhum endereço) e ilegível (endereço torto) → blind: config torta nunca vira "no ar" nem "fora"
+    addrs = [parse_addr(a.strip()) for a in ADDR_LIST.split(",")]
+    if None in addrs:
+        return "blind", "lista de endereços ilegível (%r)" % ADDR_LIST
+    res = {}
+    threads = [threading.Thread(target=_dial_one, args=(a, PROBE_TIMEOUT, res), daemon=True) for a in addrs]
+    for t in threads:
+        t.start()
+    end = time.monotonic() + PROBE_TIMEOUT + 0.5
+    for t in threads:
+        t.join(max(0.0, end - time.monotonic()))
+    got = [(a, res.get(a, ("down", "prazo"))) for a in addrs]  # a thread que não voltou (getaddrinfo pendurado) é "sem resposta no prazo"
+    states = [r[0] for _a, r in got]
+    return "up" if "up" in states else "blind" if "blind" in states else "down", "; ".join("%s:%d %s" % (a[0], a[1], r[1]) for a, r in got)
+
+
+def read_holders():
+    """([(id, dono)], [notas]): as beads in_progress cujo dono é um alias do MBP, nas lojas de STORES. Só leitura. Loja que não li vira nota (o aviso diz), nunca "nenhuma bead"."""
+    rows, notes = [], []
+    for store in STORES:
+        # vazio (lista []) → nenhuma bead nessa loja; falhou/ilegível (bd que não roda, prazo, rc ≠ 0, JSON torto, forma errada) → nota: a loja NÃO vira "nenhuma bead"
+        r = _sh([BD_BIN, "-C", store, "list", "--status", "in_progress", "--json", "--limit", "0"], BD_TIMEOUT)
+        if r is None or r[0] != 0:
+            notes.append("loja %s: %s" % (store, "bd não rodou ou passou do prazo" if r is None else "rc %d (%s)" % (r[0], " ".join(r[2].split())[:80])))
+            continue
+        try:
+            lst = json.loads(r[1])
+        except ValueError:
+            lst = None
+        if not isinstance(lst, list) or not all(isinstance(b, dict) for b in lst):
+            notes.append("loja %s: resposta do bd ilegível" % store)
+            continue
+        rows += [(b["id"], b["assignee"]) for b in lst if isinstance(b.get("id"), str) and isinstance(b.get("assignee"), str) and ALIAS_RE.fullmatch(b["assignee"])]
+    return rows, notes
+
+
+def nudge(msg):
+    """True só quando o gc declara o outcome entregue ou enfileirado."""
+    # vazio/ilegível/outcome desconhecido → False (não entregue: o episódio segue "não avisado"); falhou (rc ≠ 0, prazo, gc que não roda) → False
+    r = _sh([GC_BIN, "session", "nudge", MAYOR, msg, "--delivery", "wait-idle", "--json"], CALL_TIMEOUT)
+    if r is None or r[0] != 0:
+        return False
+    try:
+        d = json.loads(r[1])
+    except ValueError:
+        return False
+    return isinstance(d, dict) and d.get("ok") is True and d.get("outcome") in ("delivered", "queued")
+
+
+def _clean(s):
+    return "".join(c if c.isprintable() else "?" for c in str(s))  # nome de arquivo ou texto do bd nunca leva controle ou marca bidi ao terminal do Mayor
+
+
+def _hm(t):
+    return time.strftime("%H:%MZ", time.gmtime(t))
+
+
+def _lst(items, n=8):
+    return ", ".join(_clean(i) for i in items[:n]) + (" +%d" % (len(items) - n) if len(items) > n else "")
+
+
+def format_alarm(kind, st, now, reg, detail, holders):
+    """O texto do nudge, de UMA linha. kind: 'down' | 'blind'. reg = o que read_registry devolveu; holders = o que read_holders devolveu."""
+    sess = ("%d sessão(ões) registrada(s) no mini: %s" % (len(reg[1]), _lst(reg[1]))) if reg[0] == "ok" else "NÃO consegui ler o registro de sessões (%s): não sei se há sessão nele" % _clean(reg[1])
+    rows, notes = holders
+    beads = "beads in_progress com dono alias do MBP: " + _lst(["%s (%s)" % r for r in rows]) if rows else "beads com dono alias do MBP: não sei" if notes else "nenhuma bead in_progress com dono alias do MBP"
+    if notes:
+        beads += "; NÃO consegui ler: " + _lst(notes)
+    if kind == "blind":
+        return ("[mbp-down-alarm] NÃO SEI se o MBP está no ar: a sonda não conseguiu decidir há %d min (%s). %s. Não é «tudo bem» nem «caiu»: é um vigia cego. Só detecto. Um aviso por episódio."
+                % ((now - st["blind_since"]) // 60, _clean(detail), sess))
+    last = "última resposta vista às %s" % _hm(st["last_ok"]) if st["last_ok"] is not None else "nenhuma resposta vista antes por este vigia"
+    return ("[mbp-down-alarm] O MBP está sem resposta há %d min (desde %s; %s). %s. Sonda TCP/22: %s. %s. O reclaim guard SEGURA essas beads enquanto o roster tiver a sessão e só avisa em 6 h; "
+            "ninguém mais olha. Só detecto: não toquei em sessão nem bead; decida você. Um aviso por episódio." % ((now - st["down_since"]) // 60, _hm(st["down_since"]), last, sess, _clean(detail), beads))
