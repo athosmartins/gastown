@@ -177,8 +177,8 @@ def estado_lease(t):
 
 
 def ler_fila(t):
-    """-> (n, None) | (None, motivo). O arquivo que o Pilot escreve a cada varredura: {generated_at, ttl_seconds, count, items}."""
-    # vazio → 0 SÓ quando o arquivo é fresco e diz count 0 (fila vazia de verdade); ausente/velho/fora do contrato → (None, motivo): «não sei» nunca vira 0, que dispararia uma rodada à toa
+    """-> (n, None) | (None, motivo). O arquivo que o Pilot escreve a cada varredura: {generated_at, ttl_seconds, count, items}, com count = len(items)."""
+    # vazio → 0 SÓ quando o arquivo é fresco, diz count 0 e traz 0 itens (fila vazia de verdade); ausente/velho/fora do contrato → (None, motivo): «não sei» nunca vira 0, que dispararia uma rodada à toa. count e len(items) discordando (arquivo mexido à mão, ou o `|| echo "0"` do jq que falhou em _pilot_emit_dispatchable) é fora do contrato: nenhum dos dois números vale
     d, erro = ler_json(PILOT_FILE)
     if erro or d is None:
         return None, erro or "arquivo da fila ausente"
@@ -187,7 +187,7 @@ def ler_fila(t):
         ger = calendar.timegm(time.strptime(d["generated_at"][:19], "%Y-%m-%dT%H:%M:%S"))
     except (KeyError, TypeError, ValueError):
         return None, "arquivo da fila fora do contrato"
-    if not inteiro(n) or n >= 10 ** 9 or not isinstance(items, list) or isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or (isinstance(ttl, float) and not math.isfinite(ttl)) or ttl <= 0:  # json lê NaN e Infinity; com eles `t - ger > ttl` nunca vale e um arquivo velho passaria por fresco para sempre
+    if not inteiro(n) or n >= 10 ** 9 or not isinstance(items, list) or n != len(items) or isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or (isinstance(ttl, float) and not math.isfinite(ttl)) or ttl <= 0:  # json lê NaN e Infinity; com eles `t - ger > ttl` nunca vale e um arquivo velho passaria por fresco para sempre
         return None, "arquivo da fila fora do contrato"
     if t - ger > ttl or ger - t > 300:
         return None, "arquivo da fila fora do prazo (gerado há %d s, ttl %d s)" % (t - ger, ttl)

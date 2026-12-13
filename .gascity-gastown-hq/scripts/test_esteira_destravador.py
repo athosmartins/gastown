@@ -89,7 +89,8 @@ class World:
                                "rig_health": rh or {}, "restaurado_de": restaurado, "refreshed_at": hora or time.strftime("%Y-%m-%d %H:%M", time.gmtime(self.now - 3 * 3600 - 30))}
 
     def fila(self, count, idade=120, ttl=1800, **cru):
-        d = dict({"generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now - idade)), "ttl_seconds": ttl, "count": count, "items": []}, **cru)
+        itens = [{"id": "ga-%d" % i} for i in range(count)] if isinstance(count, int) and 0 <= count <= 1000 else []  # o Pilot grava count = len(items), e o arquivo de mentira também; count negativo ou acima de 1000 (os casos de count torto) fica sem itens, nunca uma lista gigante
+        d = dict({"generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now - idade)), "ttl_seconds": ttl, "count": count, "items": itens}, **cru)
         self.escreve(os.path.join(self.home, ".gc", "pilot-dispatchable.json"), json.dumps(d))
 
     def estado(self, **kw):
@@ -165,7 +166,9 @@ class TestPuras(Base):
         m = self.w.mod()
         for rotulo, kw, esperado in (("fresco com 14", dict(count=14), 14), ("fresco com 0", dict(count=0), 0), ("no limite do ttl", dict(count=3, idade=1800), 3), ("um segundo além do ttl", dict(count=3, idade=1801), None),
                                      ("do futuro", dict(count=3, idade=-301), None), ("bool", dict(count=True), None), ("negativo", dict(count=-1), None), ("tamanho absurdo", dict(count=10 ** 9), None),
-                                     ("sem itens", dict(count=3, items="x"), None), ("ttl zero", dict(count=3, ttl=0), None), ("ttl bool", dict(count=3, ttl=True), None)):
+                                     ("sem itens", dict(count=3, items="x"), None), ("ttl zero", dict(count=3, ttl=0), None), ("ttl bool", dict(count=3, ttl=True), None),
+                                     ("count maior que os itens", dict(count=3, items=[{}] * 2), None), ("count menor que os itens", dict(count=2, items=[{}] * 3), None), ("count 0 com um item", dict(count=0, items=[{}]), None),
+                                     ("itens nulo", dict(count=3, items=None), None)):  # count e len(items) discordando: nenhum dos dois vale; e o tipo de items se olha ANTES de contar (len(None) levantaria)
             with self.subTest(rotulo):
                 self.w.fila(**kw)
                 self.assertEqual(m.ler_fila(self.w.now)[0], esperado)
@@ -211,7 +214,7 @@ class TestGatilho(Base):
     def test_dispara_so_quando_deve(self):
         w = lambda: self.w  # noqa: E731
         for rotulo, prepara, n_gc in (
-                ("fila 14", lambda: w().fila(14), 1), ("fila 20", lambda: w().fila(20), 0), ("sem arquivo da fila", lambda: None, 0), ("arquivo velho", lambda: w().fila(3, idade=1801), 0),
+                ("fila 14", lambda: w().fila(14), 1), ("fila 20", lambda: w().fila(20), 0), ("sem arquivo da fila", lambda: None, 0), ("arquivo velho", lambda: w().fila(3, idade=1801), 0), ("count que não bate com os itens", lambda: w().fila(3, items=[]), 0),
                 ("rodada ativa", lambda: (w().fila(3), w().lease_velha(1, 10)), 0), ("lease morta", lambda: (w().fila(3), w().lease_velha(1, 5401)), 1),
                 ("rodada recente", lambda: (w().fila(3), w().estado(last_start=w().now - 3599)), 0), ("tentativa recente", lambda: (w().fila(3), w().estado(last_try=w().now - 899)), 0),
                 ("desligada", lambda: (w().fila(3), w().escreve(w().off, "")), 0), ("trava do gatilho fresca", lambda: (w().fila(3), os.makedirs(os.path.join(w().estado_dir, "gatilho.lock"))), 0),
@@ -267,6 +270,16 @@ class TestRodada(Base):
         for trecho in ("RODADA=%d gatilho=tempo" % self.w.now, "ANTES  aprovadas=12 travadas=214 triagem=40 suavez=9  (painel ", "TETO   30 beads"):
             self.assertIn(trecho, out)
         self.assertEqual((os.path.isdir(self.w.lease), self.w.le_estado()["last_start"]), (True, self.w.now))
+
+    def test_start_mostra_a_fila_do_pilot_ou_diz_que_nao_sabe(self):
+        for rotulo, prepara, linha, gravada in (("fila 14", lambda: self.w.fila(14), "FILA   pilot=14 (meta >= 20)", 14), ("sem arquivo", lambda: None, "FILA   pilot=? (meta >= 20)", None),
+                                                ("count que não bate com os itens", lambda: self.w.fila(30, items=[]), "FILA   pilot=? (meta >= 20)", None)):
+            with self.subTest(rotulo):
+                self.novo()
+                prepara()
+                rc, out, _ = self.w.run("start")
+                with open(os.path.join(self.w.lease, "info.json")) as f:
+                    self.assertEqual((rc, linha in out, json.load(f)["fila"]), (0, True, gravada))  # a linha do dog e o que o relatório da rodada repete: «não sei» nunca vira número
 
     def test_start_recusas_e_o_que_nao_deixam_para_tras(self):
         w = lambda: self.w  # noqa: E731
