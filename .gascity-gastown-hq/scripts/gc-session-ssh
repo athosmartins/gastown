@@ -957,6 +957,10 @@ def launcher(cfg: Cfg, name: str, p: dict, secrets: dict | None = None) -> str:
         out.append(f'{f"(PATH={q(cfg.spath)}; {look})" if cfg.spath else look} || {{ echo "comando não encontrado: "{q(first)} >{q(exitf)}; exit 127; }}')
     if cfg.gate:  # o vigia nasce ANTES do PATH explícito: usa o do host (ps/renice/taskpolicy), não o da sessão
         out.append(f"bash -c {q(WATCH)} _ {q(cfg.plib)} $$ {cfg.watch_s} </dev/null >/dev/null 2>&1 &")
+    if cfg.sleeps:  # ga-sb2oyz0: o MBP liberado dormiu de madrugada com sessão nossa nele (ssh/ping fora, mDNS ainda anunciando). A trava segura o sistema acordado enquanto ESTE lançador viver: -w $$ prende ao pid dele, então some junto com a sessão (nada a soltar à mão) e o MBP volta a poder dormir.
+        # -i = sem sono por ociosidade (vale na bateria); -s = sem sono do sistema (só na tomada, é o que o caffeinate faz). Tampa fechada na bateria o macOS dorme de qualquer jeito: a trava não promete isso.
+        # vazio (`command -v` não acha `caffeinate` no host) → AVISA no pane (stderr), nunca fica calado: a sessão abre sem a trava e quem olha o pane sabe por quê; o `caffeinate` que acha mas morre logo não é visto daqui (segue sem a trava). Nasce antes do PATH explícito (usa o caffeinate do host, /usr/bin).
+        out.append('command -v caffeinate >/dev/null 2>&1 && { caffeinate -i -s -w $$ </dev/null >/dev/null 2>&1 & } || echo "gc-session-ssh: caffeinate ausente neste host: esta sessão NÃO segura o sono do sistema" >&2')
     if cfg.spath:
         out += [f"export ZDOTDIR={q(cfg.zdot)}", f"export CLAUDE_ENV_FILE={q(cfg.zdot + '/env.sh')}", f"export PATH={q(cfg.spath)}"]
     assign = "".join(f"{k}={q(v)} " for k, v in (secrets or {}).items())  # prefixo do comando final, não `export`: só o claude herda a chave (nem o vigia nem o resto do lançador a têm), e ela nunca vai para argv
