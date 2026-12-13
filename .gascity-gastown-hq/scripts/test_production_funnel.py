@@ -67,7 +67,7 @@ GCRIGS = "print(json.dumps({'rigs': [{'name': 'gascity', 'hq': True, 'path': %r}
 # mbp sai 0 sem imprimir nada: a forma que o gc-session-ssh de verdade dá ao notebook (`sleeps`) que não respondeu e não tem sessão nossa registrada (medido com o provider e um ssh que sai 255); caido sai ≠ 0, como o host comum que não responde
 SSH = "case \"$GC_SSH_HOST\" in mini16) printf 'a\\nb\\nc\\n';; mbp) ;; capbool) printf 'a\\n';; *) exit 3;; esac\n"
 HOSTS = {"hosts": {"mini16": {"cap": 4}, "mbp": {"cap": 6, "presence_gate": True, "sleeps": True}, "caido": {"cap": 2}, "semcap": {}, "capbool": {"cap": True}}}
-NOITE_T = M._utc("2026-12-07T01:00:00Z")  # 22:00 locais: o MBP conta nas vagas
+NOITE_T = M._utc("2026-12-07T01:00:00Z")  # 22:00 locais. A hora NÃO decide mais se o MBP conta (a presença dele decide, ga-z7wcapj): os testes de vagas usam esta e a das 14 h para provar que o relógio não mexe no resultado
 
 
 def W(path, txt, mode=None):
@@ -350,28 +350,30 @@ class TestEntrega(Mundo):
 
 
 class TestVagas(Mundo):
-    def test_pct_por_host_cap_invalido_provider_que_falha_e_notebook_de_dia(self):
-        v = M.ler_vagas(self.city, T)   # 19:14 locais: o notebook (presence_gate) só conta à noite
+    def test_pct_por_host_cap_invalido_provider_que_falha_e_notebook_sem_veredito(self):
+        v = M.ler_vagas(self.city, T)   # 19:14 locais; o provider falso não responde `gate`, então o notebook (presence_gate) fica sem veredito de presença (o relógio não decide mais)
         self.assertEqual(v["mini16"], {"estado": "ok", "vivas": 3, "cap": 4, "pct": 75.0})
-        self.assertEqual(v["mbp"]["estado"], "fora_da_janela")
+        self.assertEqual(v["mbp"]["estado"], "nao_medido")
         self.assertEqual(v["caido"]["estado"], "nao_medido")   # o provider saiu 3: nunca «0 vivas»
         self.assertIn("rc 3", v["caido"]["nota"])              # e o motivo vai na nota
         self.assertEqual((v["semcap"]["estado"], v["capbool"]["estado"]), ("nao_medido", "nao_medido"))   # `true` não é um cap de 1
 
-    def test_notebook_a_noite_com_lista_vazia_nao_e_medido_porque_vazio_nao_distingue_ligado_de_fora_do_ar(self):
-        v = M.ler_vagas(self.city, NOITE_T)   # SSH falso: o mbp sai 0 sem nada, igual ao notebook desligado
-        self.assertEqual((v["mbp"]["estado"], v["mbp"]["cap"]), ("nao_medido", 6))
-        self.assertIn("fora do ar", v["mbp"]["nota"])
-        self.assertNotIn("pct", v["mbp"])   # nunca «0%»
+    def test_notebook_sem_veredito_de_presenca_nao_e_medido_porque_vazio_nao_distingue_ligado_de_fora_do_ar(self):
+        for quando in (T, NOITE_T):   # a hora não muda nada
+            v = M.ler_vagas(self.city, quando)["mbp"]   # SSH falso: o mbp sai 0 sem nada (nem lista, nem veredito), igual ao notebook que não respondeu
+            self.assertEqual((v["estado"], v["cap"]), ("nao_medido", 6))
+            self.assertIn("não li o veredito de presença", v["nota"])
+            self.assertNotIn("pct", v)   # nunca «0%»
 
-    def test_so_o_host_que_dorme_tem_lista_vazia_ambigua_e_o_notebook_com_sessao_e_medido(self):
-        W(self.city + "/.gc/session-ssh.json", json.dumps({"hosts": {"mbp": {"cap": 4, "presence_gate": True, "sleeps": True}, "so_gate": {"cap": 4, "presence_gate": True}, "srv": {"cap": 4}}}))
-        self.prov("case \"$1\" in gate) printf '{\"ok\": true, \"reason\": \"host com folga\"}\\n';; *) printf '\\n  \\n';; esac\n")   # os três respondem 0 e só linhas em branco: nenhuma sessão; o freio dos que não dormem diz «livre» (wa-6dc94z)
+    def test_lista_vazia_de_host_que_dorme_sem_veredito_de_presenca_segue_ambigua_e_o_notebook_com_veredito_e_medido(self):
+        W(self.city + "/.gc/session-ssh.json", json.dumps({"hosts": {"mbp": {"cap": 4, "presence_gate": True, "sleeps": True}, "so_gate": {"cap": 4, "presence_gate": True}, "srv": {"cap": 4}, "dorme": {"cap": 4, "sleeps": True}}}))
+        self.prov("case \"$1\" in gate) printf '{\"ok\": true, \"reason\": \"host com folga\"}\\n';; *) printf '\\n  \\n';; esac\n")   # os quatro respondem 0 e só linhas em branco: nenhuma sessão; o veredito de abertura diz «livre» (wa-6dc94z)
         v = M.ler_vagas(self.city, NOITE_T)
-        self.assertEqual(v["mbp"]["estado"], "nao_medido")
-        # sem `sleeps` o provider dá erro (≠ 0) no host que não responde: vazio com rc 0 é host que respondeu, o freio o diz aberto e ele não tem sessão: 0 medido
-        self.assertEqual((v["so_gate"], v["srv"]), ({"estado": "ok", "vivas": 0, "cap": 4, "pct": 0.0},) * 2)
-        self.prov("printf 'a\\n\\n  \\nb\\n'\n")   # o mesmo notebook com 2 sessões (e linhas em branco no meio): respondeu
+        # `dorme` (sleeps sem presence_gate: a config que o provider recusa) não tem veredito de presença: o provider cala o que não responde, então a lista vazia dele segue ambígua
+        self.assertEqual(v["dorme"]["estado"], "nao_medido")
+        # o notebook de verdade (presence_gate) tem o veredito, que prova o MBP de pé: vazio é ociosidade real, 0 medido (ga-z7wcapj); sem `sleeps` o provider dá erro (≠ 0) no host que não responde, então vazio com rc 0 também é host de pé
+        self.assertEqual((v["mbp"], v["so_gate"], v["srv"]), ({"estado": "ok", "vivas": 0, "cap": 4, "pct": 0.0},) * 3)
+        self.prov("case \"$1\" in gate) printf '{\"ok\": true, \"reason\": \"host com folga\"}\\n';; *) printf 'a\\n\\n  \\nb\\n';; esac\n")   # o mesmo notebook com 2 sessões (e linhas em branco no meio)
         self.assertEqual(M.ler_vagas(self.city, NOITE_T)["mbp"], {"estado": "ok", "vivas": 2, "cap": 4, "pct": 50.0})
 
     def cfg_hosts(self, hosts):
@@ -427,9 +429,11 @@ class TestVagas(Mundo):
             self.assertEqual(M.ler_vagas(self.city, T)["srv"]["vivas"], 1)
         self.assertEqual([c.args[0][1] for c in r.call_args_list], ["list-running"])   # nem um `gate`: host com sessão viva tem ocupação real, aberto ou fechado
 
-    def test_a_noite_vai_das_20_as_8_h_locais(self):
-        # 19:59 · 20:00 · 07:59 · 08:00 locais (UTC-3)
-        self.assertEqual([M.noite(M._utc(x)) for x in ("2026-12-06T22:59:00Z", "2026-12-06T23:00:00Z", "2026-12-07T10:59:00Z", "2026-12-07T11:00:00Z")], [False, True, True, False])
+    def test_as_fronteiras_antigas_das_20_e_das_8_h_nao_mudam_nada_a_presenca_decide(self):
+        # 19:59 · 20:00 · 07:59 · 08:00 locais (UTC-3): as fronteiras do relógio antigo (ga-z7wcapj). Com o MESMO veredito de presença, o resultado é o mesmo nas quatro
+        self.prov("case \"$1\" in gate) printf '{\"ok\": true, \"reason\": \"Athos fora e MBP saudável\"}\\n';; *) printf 'a\\nb\\n';; esac\n")
+        r = [M.ler_vagas(self.city, M._utc(x))["mbp"] for x in ("2026-12-06T22:59:00Z", "2026-12-06T23:00:00Z", "2026-12-07T10:59:00Z", "2026-12-07T11:00:00Z")]
+        self.assertEqual(r, [{"estado": "ok", "vivas": 2, "cap": 6, "pct": 33.3}] * 4)
 
     def test_o_placar_nao_puxa_o_pior_para_zero_por_notebook_que_nao_se_sabe_se_esta_ligado(self):
         W(self.city + "/.gc/session-ssh.json", json.dumps({"hosts": {"mbp": {"cap": 4, "presence_gate": True, "sleeps": True}, "srv": {"cap": 4}, "srv2": {"cap": 4}}}))
@@ -454,7 +458,8 @@ class TestVagas(Mundo):
 
     def test_a_maquina_local_aparece_como_nao_medida_e_a_linha_diz_quantas(self):
         a = self.rel()["agora"]
-        self.assertEqual((a["vagas_pior_pct"], a["vagas_status"], a["vagas_medidas"], a["vagas_total"]), (75.0, "amarelo", 1, 5))
+        # medida só o mini16; contam no total, sem medida, o mbp (o provider falso não traz o veredito de presença: não sei se o Athos está nele), o caido, o semcap, o capbool e a máquina local
+        self.assertEqual((a["vagas_pior_pct"], a["vagas_status"], a["vagas_medidas"], a["vagas_total"]), (75.0, "amarelo", 1, 6))
         self.assertEqual(a["vagas"]["local"]["estado"], "nao_medido")
 
 
@@ -467,7 +472,7 @@ class TestCli(Mundo):
         p = self.roda()
         self.assertEqual(p.returncode, 0)
         self.assertEqual(p.stdout.count("\n"), 1)
-        for pedaco in ("Funil 06/12 19:14", "merge 3/160 🔴", "desp 3/200", "gate 2/200", "rev 2/200", "1ª tentativa 50%/80% ⚪", "no ar≤2h 50%/95% ⚪", "fila 20/20 🟢", "vagas 75%/80% 🟡 (1 de 5 máquinas)"):
+        for pedaco in ("Funil 06/12 19:14", "merge 3/160 🔴", "desp 3/200", "gate 2/200", "rev 2/200", "1ª tentativa 50%/80% ⚪", "no ar≤2h 50%/95% ⚪", "fila 20/20 🟢", "vagas 75%/80% 🟡 (1 de 6 máquinas)"):
             self.assertIn(pedaco, p.stdout)
         self.assertNotIn("entregas lidas", p.stdout)
         rel = json.loads(self.roda("--json", "--dias", "2", "--horas", "5").stdout)
