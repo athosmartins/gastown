@@ -68,6 +68,22 @@
 #     agora"). Reading a stale leftover as "parked NOW" could release + kill a session that
 #     is legitimately mid-work. A bead with only athos.acao therefore keeps the session
 #     (has_assigned_bead).
+#   * DELIVERED-BEAD EXCEPTION to the lock above (ga-6su6lvl): a session in state DRAINING
+#     — one the controller has already decided to stop, whose runtime the peek above has
+#     CONFIRMED gone ("session not found") — is reaped when EVERY non-closed bead the lock
+#     finds, in EVERY store, is already at the gate: a label gate:queued, gate:reviewing or
+#     gate:passed AND none of gate:needs-fix, gate:needs-rebase, gate:failed or
+#     gate:fix-attempt:* (the gate gave it back, so it is the builder's again). Such a bead
+#     is past hand-off: the gate owns it until the merge, which can take an hour, and the
+#     draining ghost held a pool slot the whole time (measured 14/12: three wa-worker
+#     sessions, 46-60 min, no tmux behind them, worker cap 7 with only 2 builders working).
+#     The beads are NOT touched (no assignee change, no status change): the gate owns them
+#     and the session is simply closed. The exception is narrow on purpose — asleep is the
+#     resumable state and keeps the lock; a bead with no gate label (or whose labels cannot
+#     be read) is NOT "delivered"; a MIX of delivered and any other bead (parked included)
+#     KEEPS; and everything upstream is unchanged (age floor, attached, peek veto, lookup
+#     failure → keep). The age floor still applies, so a ghost is reaped on the first sweep
+#     after it is MIN_AGE old, not sooner.
 #   * Kill switch ADHOC_REAPER_ENABLED=0 → census/log only, no closes, no bead releases.
 # The two mutations are `gc session close` on eligible adhoc sessions, and — ONLY for the
 # parked-bead exception above — `bd update` to release a bead parked on an Athos decision.
@@ -308,8 +324,11 @@ for s in d["sessions"]:
 ' 2>/dev/null
 }
 
-# worker_bead_lock <id> <name> <alias> <session_name> → ONE line on stdout (ga-jn82py),
-# except the held_parked verdict below which is one line PER bead:
+# worker_bead_lock <delivered_ok 0|1> <id> <name> <alias> <session_name> → ONE line on stdout
+# (ga-jn82py), except the held_parked verdict below which is one line PER bead.
+# delivered_ok=1 (the caller passes it only for a DRAINING session, ga-6su6lvl) lets the lock
+# answer held_delivered; with 0 a bead at the gate is an ordinary held bead, exactly as before
+# that exception existed — same verdicts, same early exit, same number of bd queries:
 #   clear <n>/<m>              every store that exists answered and NONE holds a non-closed
 #                              bead assigned to any identity of this session (n = stores
 #                              queried, m = routes; a route whose .beads is DEFINITIVELY
@@ -336,9 +355,20 @@ for s in d["sessions"]:
 #                              first NOT-parked held bead in any store still exits
 #                              immediately as plain "held", at the same cost as before this
 #                              exception existed.
+#   held_delivered <store>:<bead>(<type>)[,...][,+N]
+#                              (ga-6su6lvl) EVERY non-closed bead held by this session, in
+#                              EVERY store, is at the gate (see is_delivered) and none is
+#                              parked or still in the builder's hands. Log-only list, same
+#                              shape as "held". The caller reaps ONLY a draining session on
+#                              this (nothing is released); for any other state it is a plain
+#                              "held". Like held_parked it costs every store being read, but
+#                              only while every bead seen so far is delivered — the first
+#                              bead that is neither delivered nor parked still exits as
+#                              plain "held" at once.
 #   unknown <reason>           anything else → KEEP
-# The caller reaps on "clear " directly, or on "held_parked " after releasing every listed
-# bead — "held " or anything else never reaps on its own.
+# The caller reaps on "clear " directly, on "held_parked " after releasing every listed
+# bead, or on "held_delivered " for a draining session — "held " or anything else never
+# reaps on its own.
 # One query per store: bd -C <store> query "(assignee=A OR assignee=B ...) AND NOT status=closed".
 # Equality on assignee is fast on every store, while a status-only scan of HQ's wisps table
 # times out under load (measured 2026-09-19), and `bd query` — unlike a plain `bd list` —
@@ -347,10 +377,11 @@ for s in d["sessions"]:
 # this runs inside the census read loop and must not consume its input. Each identity must
 # be a plain token, because it is spliced into the query expression.
 worker_bead_lock() {
+  local delivered_ok="$1"; shift
   python3 -c '
 import json, os, re, subprocess, sys
-bd, tmo_s, routes, city = sys.argv[1:5]
-raw = sys.argv[5:]
+bd, tmo_s, routes, city, delivered_ok = sys.argv[1:6]
+raw = sys.argv[6:]
 
 def out(line):
     print(line)
@@ -376,6 +407,30 @@ def is_human_parked(b):
         if l == "next-action:athos" or l.startswith("next-action:athos-") or l.startswith("next-action:athos:"):
             return True
         if l == "story:needs-approval":
+            return True
+    return False
+
+def is_delivered(b):
+    # ga-6su6lvl: the bead is past hand-off, the gate owns it. Needs a live gate label
+    # (queued, reviewing or passed) AND no sign that the gate gave it back (needs-fix,
+    # needs-rebase, failed, or a fix-attempt counter) - a returned bead is the builder
+    # again, so it keeps the session. Three states, only "has" counts: a bead with no
+    # labels key (bd omits it when there is none), labels null, or labels that is not a
+    # list is NOT delivered (non-string entries inside a list are ignored). This is a
+    # DESTRUCTIVE verdict (the session is closed), so doubt reads as "not delivered" and
+    # the session is kept.
+    # NOTE: this block sits inside a single-quoted python3 -c string, so it must never
+    # contain a single quote (apostrophe).
+    # vazio (no labels key / empty list) -> not delivered; falhou/ilegivel (null, not a list) -> not delivered
+    labels = b.get("labels")
+    if not isinstance(labels, list):
+        return False
+    labels = [l for l in labels if isinstance(l, str)]
+    for l in labels:
+        if l in ("gate:needs-fix", "gate:needs-rebase", "gate:failed") or l.startswith("gate:fix-attempt"):
+            return False
+    for l in labels:
+        if l in ("gate:queued", "gate:reviewing", "gate:passed"):
             return True
     return False
 
@@ -441,25 +496,47 @@ for st in stores:
         out("unknown malformed_element:" + tag)
     checked += 1
     if d:
-        not_parked = [b for b in d if not is_human_parked(b)]
-        if not_parked:
-            # same verdict, same cost as before this fix: exit at the first store that
-            # proves NOT every held bead is parked on an Athos decision.
+        # parked: a decision only Athos can make (ga-v4l16y). delivered: at the gate
+        # (ga-6su6lvl), only counted when the caller allows it (a draining session).
+        # Everything else - including a delivered bead when the caller did not allow it -
+        # is an ordinary held bead.
+        kinds = []
+        for b in d:
+            if is_human_parked(b):
+                kinds.append("parked")
+            elif delivered_ok == "1" and is_delivered(b):
+                kinds.append("delivered")
+            else:
+                kinds.append("other")
+        if "other" in kinds:
+            # same verdict, same cost as before these exceptions: exit at the first store
+            # that proves NOT every held bead is parked (or delivered).
             shown = ["%s(%s)" % (b["id"], b.get("issue_type") or "?") for b in d[:5]]
             if len(d) > 5:
                 shown.append("+%d" % (len(d) - 5))
             out("held " + tag + ":" + ",".join(shown))
-        held_accum.extend((st, b) for b in d)
+        held_accum.extend((st, b, k) for b, k in zip(d, kinds))
 if checked == 0:
     out("unknown no_store_checked")
 if held_accum:
-    # every non-empty store seen was fully parked — ALL of it, not just the first hit.
-    lines = ["held_parked %d" % len(held_accum)]
-    for hst, hb in held_accum:
-        lines.append("%s\t%s\t%s" % (hst, hb["id"], hb.get("assignee") or ""))
-    out("\n".join(lines))
+    # every non-empty store seen held only parked / delivered beads — ALL of it, not just
+    # the first hit.
+    ks = set(k for _, _, k in held_accum)
+    if ks == set(["parked"]):
+        lines = ["held_parked %d" % len(held_accum)]
+        for hst, hb, _k in held_accum:
+            lines.append("%s\t%s\t%s" % (hst, hb["id"], hb.get("assignee") or ""))
+        out("\n".join(lines))
+    shown = ["%s:%s(%s)" % (os.path.basename(hst), hb["id"], hb.get("issue_type") or "?") for hst, hb, _k in held_accum[:5]]
+    if len(held_accum) > 5:
+        shown.append("+%d" % (len(held_accum) - 5))
+    if ks == set(["delivered"]):
+        out("held_delivered " + ",".join(shown))
+    # a MIX of parked and delivered beads: nothing here is both released and left alone,
+    # so keep the session (the plain held verdict, as before).
+    out("held " + ",".join(shown))
 out("clear %d/%d" % (checked, len(stores)))
-' "$BD_BIN" "$BD_TIMEOUT_SEC" "$ROUTES_FILE" "$CITY" "$@" </dev/null 2>/dev/null
+' "$BD_BIN" "$BD_TIMEOUT_SEC" "$ROUTES_FILE" "$CITY" "$delivered_ok" "$@" </dev/null 2>/dev/null
 }
 
 # release_parked_beads <held_parked payload> → 0 if every listed bead was released, 1 if
@@ -681,9 +758,12 @@ while IFS=$'\t' read -r id name state closed created last_active attached alias 
     if [ "$bead_lookup_failures" -ge "$BEAD_LOOKUP_MAX_FAILURES" ]; then
       lock_verdict="unknown circuit_open"
     else
-      lock_verdict="$(worker_bead_lock "$id" "$name" "$alias" "$session_name")"
+      # ga-6su6lvl: only a DRAINING session may be reaped over beads that are at the gate
+      # (asleep is resumable, active is working), so only then does the lock look for them.
+      delivered_ok=0; [ "$state" = "draining" ] && delivered_ok=1
+      lock_verdict="$(worker_bead_lock "$delivered_ok" "$id" "$name" "$alias" "$session_name")"
       case "$lock_verdict" in
-        "clear "*|"held "*|"held_parked "*) bead_lookup_failures=0 ;;
+        "clear "*|"held "*|"held_parked "*|"held_delivered "*) bead_lookup_failures=0 ;;
         *) bead_lookup_failures=$((bead_lookup_failures+1)) ;;
       esac
     fi
@@ -697,6 +777,19 @@ while IFS=$'\t' read -r id name state closed created last_active attached alias 
         # keeping the slot wedged on a decision that can take days.
         pending_bead_release="$lock_verdict"
         decision_log="$(printf '{"ts":"%s","event":"reap_parked_bead","id":"%s","name":"%s","state":"%s","age_min":%s}' "$(ts)" "$id" "$name" "$state" "$age")"
+        ;;
+      "held_delivered "*)
+        # ga-6su6lvl: a draining session whose every bead is at the gate — nothing to
+        # release, the gate owns the beads; the reap goes on and the beads are left exactly
+        # as they are. The bead list rides in the log. The lock only answers this when it
+        # was asked with delivered_ok=1 (draining), and the state is checked again here:
+        # any other state keeps, as a plain held bead.
+        if [ "$state" != "draining" ]; then
+          kept_has_bead=$((kept_has_bead+1))
+          log "$(printf '{"ts":"%s","event":"keep","reason":"has_assigned_bead","id":"%s","name":"%s","state":"%s","detail":"%s"}' "$(ts)" "$id" "$name" "$state" "held ${lock_detail#held_delivered }")"
+          continue
+        fi
+        decision_log="$(printf '{"ts":"%s","event":"reap_delivered_bead","id":"%s","name":"%s","state":"%s","age_min":%s,"detail":"%s"}' "$(ts)" "$id" "$name" "$state" "$age" "$lock_detail")"
         ;;
       "held "*)
         kept_has_bead=$((kept_has_bead+1))
