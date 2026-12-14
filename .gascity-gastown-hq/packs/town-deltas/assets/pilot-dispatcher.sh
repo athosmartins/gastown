@@ -2145,7 +2145,7 @@ _pilot_bead_home_store() {
   fi
   if [ ! -r "$_rf" ]; then _pilot_routes_unreadable_note "$_id" "exists but cannot be read"; return 0; fi
   # vazio-de-verdade (0 bytes) não é «prefixo fora da lista»: um routes.jsonl truncado à mão lê como lista vazia e todo id cai na caminhada lenta — mesma linha
-  if [ ! -s "$_rf" ] && [ ! -L "$_rf" ]; then _pilot_routes_unreadable_note "$_id" "is empty (0 bytes — truncated?)"; return 0; fi
+  if [ ! -s "$_rf" ]; then _pilot_routes_unreadable_note "$_id" "is empty (0 bytes — truncated?)"; return 0; fi
   _rel=$(jq -rn --arg p "$_prefix" 'first(inputs | select(.prefix == $p) | .path) // empty' "$_rf" 2>/dev/null) \
     || { _pilot_routes_unreadable_note "$_id" "jq could not parse it"; return 0; }
   [ -n "$_rel" ] || return 0

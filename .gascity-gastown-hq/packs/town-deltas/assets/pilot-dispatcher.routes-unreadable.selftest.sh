@@ -148,6 +148,10 @@ check "A3  no routes file at all (single-store city): quiet, nothing printed"   
 reset; : > "$ROUTES"
 GOT="$(PATH="$SP" _pilot_bead_home_store wa-x 2>"$ERR")"
 check "A3b routes.jsonl truncated to 0 bytes: nothing on stdout, ONE line (not read as 'prefix not listed')" "|1" "$GOT|$(err_lines)"
+reset; : > "$T/empty.jsonl"; rm -f "$ROUTES"; ln -s "$T/empty.jsonl" "$ROUTES"
+GOT="$(PATH="$SP" _pilot_bead_home_store wa-x 2>"$ERR")"
+check "A3b2 routes.jsonl is a symlink to a 0-byte file: same ONE line"           "|1" "$GOT|$(err_lines)"
+rm -f "$ROUTES"
 reset
 if [ "$(id -u)" = "0" ]; then
   echo "  note: A3c skipped (root searches a mode-000 directory)"
