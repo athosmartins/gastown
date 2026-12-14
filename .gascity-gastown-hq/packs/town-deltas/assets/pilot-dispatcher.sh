@@ -426,7 +426,7 @@ case "$PILOT_NODE_NUDGE_TIMEOUT" in ''|*[!0-9]*|?????*) PILOT_NODE_NUDGE_TIMEOUT
 # ga-h3027mt: o DISJUNTOR do nó. Uma tentativa ao nó que estoura (sessão 150 s + aviso 60 s + fechar 20 s ≈ 230 s) custava a varredura inteira: em 14/12 o 16 e depois o Hetzner pagaram ~230 s PARA A MESMA bead e a bead seguinte
 # tentava de novo (varreduras de 17–27 min, 0 de 17 tentativas levadas desde 13/12, 0–1 despacho com 11 vagas livres e 47 na fila). Duas regras: (1) UMA falha do nó por varredura encerra as tentativas ao nó daquela varredura — o dog do
 # nó primeiro (o Hetzner depois do 16 e as consultas aos oráculos incluídos), a passada de WA no nó e todo gancho que abre sessão no nó (_pilot_node_remote_open: Hetzner, PS, MBP, o 16); a faixa Kimi NÃO entra (mesma doutrina de «uma sessão lenta por varredura»); (2) PILOT_NODE_BREAKER_FAILS varreduras seguidas com falha abrem o disjuntor por PILOT_NODE_BREAKER_OPEN_SECS: nenhuma tentativa ao nó, as beads seguem o caminho do mini, que tem os
-# próprios pisos de RAM/disco. Passado o prazo deixa UMA tentativa passar (meia-abertura): sucesso zera, falha reabre. PILOT_NODE_BREAKER=off desliga. O estado é o arquivo PILOT_NODE_BREAKER_FILE (<tempo>\t<falhas>\t<aberto-até>).
+# próprios pisos de RAM/disco. Passado o prazo deixa UMA tentativa passar (meia-abertura): sucesso zera, falha reabre. PILOT_NODE_BREAKER=off desliga DE VERDADE (nem abre, nem marca a varredura: a passada de WA segue). O estado é o arquivo PILOT_NODE_BREAKER_FILE (<tempo>\t<falhas>\t<aberto-até>).
 # Valores ilegíveis caem no padrão nas funções (_pilot_node_breaker_*); aqui só os nomes e padrões, para o selftest e o runbook acharem.
 PILOT_NODE_BREAKER="${PILOT_NODE_BREAKER:-on}"
 PILOT_NODE_BREAKER_FAILS="${PILOT_NODE_BREAKER_FAILS:-2}"
@@ -2714,7 +2714,7 @@ _pilot_session_roster() {
   fi
   _PSR_JSON=""; _PSR_AT=""
   # vazio/falhou/ilegível (rc≠0, sem saída, não JSON, ok:false) → rc 1 e nada guardado; quem chama decide (o fail-closed dos portões fica onde estava)
-  # a idade da memória conta de quando a leitura FOI PEDIDA (uma leitura de 90 s traz uma lista de 90 s atrás), não de quando voltou
+  # a idade da memória conta de quando a leitura FOI PEDIDA (uma leitura de 90 s traz uma lista de 90 s atrás), não de quando voltou — e, se a lista veio do cache, ainda menos a idade máxima do cache (bloco abaixo)
   _psr_t0=$SECONDS
   # ga-h3027mt (gate 14/12): a lista do cache já nasce com até PILOT_SESSION_CACHE_MAX_AGE s — a memória conta a idade do PIOR caso (o pedido menos essa idade), senão uma lista de 90 s ainda valeria os 120 s do TTL inteiros (210 s de idade).
   # vazio/ilegível (PILOT_SESSION_CACHE_MAX_AGE torto) → 90, o valor do leitor; lista viva (ou quem extrai só esta função) → 0, a conta de sempre. A pergunta é feita ANTES da leitura (a leitura não muda a resposta).
@@ -11641,6 +11641,7 @@ EOF_BO
 # _pilot_node_breaker_fail <o-que> — registra UMA falha do nó (sessão que não abriu, aviso que estoura ou falha): encerra as tentativas ao nó desta varredura e conta mais uma falha seguida no arquivo; ao chegar em
 # PILOT_NODE_BREAKER_FAILS (padrão 2) abre por PILOT_NODE_BREAKER_OPEN_SECS (padrão 1800). Número ilegível (vazio, letra, 0, dígitos demais) → o padrão. Arquivo ilegível → a conta recomeça de 0 e o arquivo é reescrito.
 # Gravação por arquivo temporário + mv; se não gravar, AVISA e segue (a varredura já ficou fechada pela marca em memória). Sempre devolve 0.
+# PILOT_NODE_BREAKER=off → não faz NADA: não grava e não marca a varredura (a passada de WA só pára em _PNB_SWEEP_FAILED=1, e com o disjuntor desligado ela segue como antes do conserto).
 _pilot_node_breaker_fail() {
   local _bf_what="${1:-?}" _bf_f="${PILOT_NODE_BREAKER_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-node-breaker.state}" _bf_max="${PILOT_NODE_BREAKER_FAILS:-2}" _bf_open="${PILOT_NODE_BREAKER_OPEN_SECS:-1800}"
   local _bf_n=0 _bf_u=0 _bf_now=0 _bf_tmp=""
