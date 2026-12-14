@@ -1025,6 +1025,152 @@ else
   nope "(v11b) self-heal sweep: closed=$(closed_count) update_calls=$(bd_update_calls) log_tail=$(tail -2 "$AHR_BD_UPDATE_LOG")"
 fi
 
+# ---- ga-6su6lvl: draining worker whose beads are ALL already at the gate ---------------
+# Measured 14/12: three wa-worker sessions sat `draining` for 46-60 min with no tmux
+# runtime behind them, each one holding a pool slot. The reaper had already confirmed the
+# runtime gone (peek "session not found"), but the assigned-bead lock KEPT every one: the
+# bead they had built was queued/under review at the gate (gate:queued + gate:reviewing,
+# still non-closed until the merge), so "has_assigned_bead" held the slot until the gate
+# let go of the bead. A draining session is one the controller already decided to stop; a
+# bead that is past hand-off (the gate owns it) is not being built by it. The lock keeps its
+# job for everything else: asleep sessions (resumable), a bead still in the builder's hands,
+# a bead the gate sent back (needs-fix / needs-rebase / failed), a peek that does not
+# confirm the runtime gone, and any lookup that cannot be read.
+# The beads are NOT touched (no release): the gate owns them, the session is just closed.
+
+GATED='"gate:queued","gate:reviewing"'
+
+# (g1) THE BUG ITSELF: draining wa-worker, runtime confirmed gone (peek dead), holding ONE
+#      bead that is at the gate → REAPED, bead left exactly as it is (no bd update).
+bd_reset; AHR_FIXTURE="$STUBDIR/g1.json"
+bdfx wa '[{"id":"wa-g1bead","status":"in_progress","assignee":"wa-worker-adhoc-g1","issue_type":"feature","labels":["ctx:ready",'"$GATED"',"story:approved"]}]'
+put_sessions "$(mk_sess ga-wisp-g1 wa-worker-adhoc-g1 draining "$OLD" "$ZERO" "Pool top-up wa-g1bead" false)"
+run_reaper 1 dead
+if [ "$(closed_count)" = "1" ] && closed_has "ga-wisp-g1" && [ "$(bd_update_calls)" = "0" ] \
+   && log_has '"event":"reap_delivered_bead","id":"ga-wisp-g1"'; then
+  ok "(g1) ga-6su6lvl: draining worker whose only bead is at the gate → REAPED, bead untouched (no bd update)"
+else
+  nope "(g1) draining worker with a gated bead was not reaped: closed=$(closed_count) reason='$(keep_reason_for wa-worker-adhoc-g1)' bd_update_calls=$(bd_update_calls)"
+fi
+
+# (g2) the SAME bead on an ASLEEP session stays KEPT: asleep is the resumable state, only
+#      draining means the controller has already given up on the session.
+bd_reset; AHR_FIXTURE="$STUBDIR/g2.json"
+bdfx wa '[{"id":"wa-g2bead","status":"in_progress","assignee":"wa-worker-adhoc-g2","issue_type":"feature","labels":['"$GATED"']}]'
+put_sessions "$(mk_sess ga-wisp-g2 wa-worker-adhoc-g2 asleep "$OLD" "$ZERO" "Pool top-up x" false)"
+run_reaper 1 dead
+if [ "$(closed_count)" = "0" ] && [ "$(keep_reason_for wa-worker-adhoc-g2)" = "has_assigned_bead" ] && [ "$(bd_update_calls)" = "0" ]; then
+  ok "(g2) asleep worker holding a gated bead → KEPT (has_assigned_bead): the exception is draining-only"
+else
+  nope "(g2) asleep worker with a gated bead was touched: closed=$(closed_count) reason='$(keep_reason_for wa-worker-adhoc-g2)'"
+fi
+
+# (g3) a MIX — one gated bead, one bead still in the builder's hands (no gate label) → KEPT.
+bd_reset; AHR_FIXTURE="$STUBDIR/g3.json"
+bdfx wa '[{"id":"wa-g3a","status":"in_progress","assignee":"wa-worker-adhoc-g3","issue_type":"feature","labels":['"$GATED"']},{"id":"wa-g3b","status":"in_progress","assignee":"wa-worker-adhoc-g3","issue_type":"task","labels":["story:in-flight"]}]'
+put_sessions "$(mk_sess ga-wisp-g3 wa-worker-adhoc-g3 draining "$OLD" "$ZERO" "Pool top-up x" false)"
+run_reaper 1 dead
+if [ "$(closed_count)" = "0" ] && [ "$(keep_reason_for wa-worker-adhoc-g3)" = "has_assigned_bead" ]; then
+  ok "(g3) gated bead + a bead still being built → KEPT (one un-delivered bead anywhere wins)"
+else
+  nope "(g3) mixed gated/un-gated beads mishandled: closed=$(closed_count) reason='$(keep_reason_for wa-worker-adhoc-g3)'"
+fi
+
+# (g4) the gate SENT THE BEAD BACK (gate:needs-fix beside the old gate:queued) → it is the
+#      builder's again → KEPT. Same for needs-rebase and failed.
+for lbl in gate:needs-fix gate:needs-rebase gate:failed; do
+  tag="g4-${lbl#gate:}"; sname="wa-worker-adhoc-${tag}"
+  bd_reset; AHR_FIXTURE="$STUBDIR/$tag.json"
+  bdfx wa '[{"id":"wa-'"$tag"'","status":"in_progress","assignee":"'"$sname"'","issue_type":"bug","labels":['"$GATED"',"'"$lbl"'"]}]'
+  put_sessions "$(mk_sess "ga-wisp-$tag" "$sname" draining "$OLD" "$ZERO" "Pool top-up x" false)"
+  run_reaper 1 dead
+  if [ "$(closed_count)" = "0" ] && [ "$(keep_reason_for "$sname")" = "has_assigned_bead" ]; then
+    ok "(g4) gated bead that also carries $lbl → KEPT (the gate gave it back)"
+  else
+    nope "(g4) $lbl bead was treated as delivered: closed=$(closed_count) reason='$(keep_reason_for "$sname")'"
+  fi
+done
+
+# (g5) peek ALIVE (scrollback comes back) → the existing veto still wins, nothing closed.
+bd_reset; AHR_FIXTURE="$STUBDIR/g5.json"
+bdfx wa '[{"id":"wa-g5bead","status":"in_progress","assignee":"wa-worker-adhoc-g5","issue_type":"feature","labels":['"$GATED"']}]'
+put_sessions "$(mk_sess ga-wisp-g5 wa-worker-adhoc-g5 draining "$OLD" "$ZERO" "Pool top-up x" false)"
+run_reaper 1 alive
+if [ "$(closed_count)" = "0" ] && [ "$(keep_reason_for wa-worker-adhoc-g5)" = "peek_alive" ]; then
+  ok "(g5) draining + gated bead but the peek is ALIVE → KEPT (peek_alive veto unchanged)"
+else
+  nope "(g5) peek veto bypassed: closed=$(closed_count) reason='$(keep_reason_for wa-worker-adhoc-g5)'"
+fi
+
+# (g6) kill switch OFF: dry run only — would_reap logged, nothing closed, nothing written.
+bd_reset; AHR_FIXTURE="$STUBDIR/g6.json"
+bdfx wa '[{"id":"wa-g6bead","status":"in_progress","assignee":"wa-worker-adhoc-g6","issue_type":"feature","labels":['"$GATED"']}]'
+put_sessions "$(mk_sess ga-wisp-g6 wa-worker-adhoc-g6 draining "$OLD" "$ZERO" "Pool top-up x" false)"
+run_reaper 0 dead
+if [ "$(closed_count)" = "0" ] && [ "$(bd_update_calls)" = "0" ] && log_has '"event":"would_reap","id":"ga-wisp-g6"'; then
+  ok "(g6) ENABLED=0: gated draining worker → would_reap logged, NOT closed"
+else
+  nope "(g6) dry run mutated: closed=$(closed_count) bd_update_calls=$(bd_update_calls)"
+fi
+
+# (g7) the gated bead lives in the LAST store: every store is read before "all delivered" is
+#      claimed (same cross-store discipline as (v8)); gate:passed counts as delivered too.
+bd_reset; AHR_FIXTURE="$STUBDIR/g7.json"
+bdfx ps '[{"id":"ps-g7bead","status":"in_progress","assignee":"wa-worker-adhoc-g7","issue_type":"task","labels":["gate:passed"]}]'
+put_sessions "$(mk_sess ga-wisp-g7 wa-worker-adhoc-g7 draining "$OLD" "$ZERO" "Pool top-up x" false)"
+run_reaper 1 dead
+if [ "$(closed_count)" = "1" ] && closed_has "ga-wisp-g7" && [ "$(bd_calls)" = "3" ] && [ "$(bd_update_calls)" = "0" ]; then
+  ok "(g7) gate:passed bead in the LAST store → all 3 stores scanned, then REAPED, bead untouched"
+else
+  nope "(g7) cross-store delivered check: closed=$(closed_count) bd_calls=$(bd_calls) reason='$(keep_reason_for wa-worker-adhoc-g7)'"
+fi
+
+# (g8) gated beads in TWO stores, plus the ps-worker class → both classes reaped.
+bd_reset; AHR_FIXTURE="$STUBDIR/g8.json"
+bdfx wa '[{"id":"wa-g8a","status":"in_progress","assignee":"ps-worker-adhoc-g8","issue_type":"task","labels":['"$GATED"']}]'
+bdfx ps '[{"id":"ps-g8b","status":"in_progress","assignee":"ps-worker-adhoc-g8","issue_type":"task","labels":["gate:queued"]}]'
+put_sessions "$(mk_sess ga-wisp-g8 ps-worker-adhoc-g8 draining "$OLD" "$ZERO" "Pool top-up x" false)"
+run_reaper 1 dead
+if [ "$(closed_count)" = "1" ] && closed_has "ga-wisp-g8" && [ "$(bd_update_calls)" = "0" ]; then
+  ok "(g8) ps-worker draining, gated beads in two stores → REAPED, nothing written"
+else
+  nope "(g8) two-store gated ps-worker: closed=$(closed_count) reason='$(keep_reason_for ps-worker-adhoc-g8)'"
+fi
+
+# (g9) a bead whose labels cannot be read (key absent / null) is NOT "delivered": the bd
+#      query omits `labels` for a bead that has none, and "no gate label" must never read
+#      as "at the gate" — three states: has / has-not / cannot-tell, only has reaps.
+bd_reset; AHR_FIXTURE="$STUBDIR/g9.json"
+bdfx wa '[{"id":"wa-g9bead","status":"in_progress","assignee":"wa-worker-adhoc-g9","issue_type":"task"}]'
+put_sessions "$(mk_sess ga-wisp-g9 wa-worker-adhoc-g9 draining "$OLD" "$ZERO" "Pool top-up x" false)"
+run_reaper 1 dead
+if [ "$(closed_count)" = "0" ] && [ "$(keep_reason_for wa-worker-adhoc-g9)" = "has_assigned_bead" ]; then
+  ok "(g9) draining + bead with no labels key → KEPT (absence of a gate label is not delivery)"
+else
+  nope "(g9) unlabeled bead read as delivered: closed=$(closed_count) reason='$(keep_reason_for wa-worker-adhoc-g9)'"
+fi
+bd_reset; AHR_FIXTURE="$STUBDIR/g9b.json"
+bdfx wa '[{"id":"wa-g9bbead","status":"in_progress","assignee":"wa-worker-adhoc-g9b","issue_type":"task","labels":null}]'
+put_sessions "$(mk_sess ga-wisp-g9b wa-worker-adhoc-g9b draining "$OLD" "$ZERO" "Pool top-up x" false)"
+run_reaper 1 dead
+if [ "$(closed_count)" = "0" ] && [ "$(keep_reason_for wa-worker-adhoc-g9b)" = "has_assigned_bead" ]; then
+  ok "(g9b) draining + bead with labels:null → KEPT"
+else
+  nope "(g9b) null labels read as delivered: closed=$(closed_count) reason='$(keep_reason_for wa-worker-adhoc-g9b)'"
+fi
+
+# (g10) a lookup that fails (bd error in one store) stays KEPT as bead_lookup_failed — the
+#       new exception never turns "could not read" into "delivered".
+bd_reset; AHR_FIXTURE="$STUBDIR/g10.json"; AHR_BD_FAIL="wa"
+bdfx ps '[{"id":"ps-g10bead","status":"in_progress","assignee":"wa-worker-adhoc-g10","issue_type":"task","labels":['"$GATED"']}]'
+put_sessions "$(mk_sess ga-wisp-g10 wa-worker-adhoc-g10 draining "$OLD" "$ZERO" "Pool top-up x" false)"
+run_reaper 1 dead
+if [ "$(closed_count)" = "0" ] && [ "$(keep_reason_for wa-worker-adhoc-g10)" = "bead_lookup_failed" ]; then
+  ok "(g10) a store that cannot be read → KEPT (bead_lookup_failed), never 'delivered'"
+else
+  nope "(g10) unreadable store treated as delivered: closed=$(closed_count) reason='$(keep_reason_for wa-worker-adhoc-g10)'"
+fi
+
 rm -rf "$STUBDIR" /tmp/_ahr_gc_stub_unit 2>/dev/null
 echo
 echo "selftest: $PASS passed, $FAIL failed"
