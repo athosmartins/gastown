@@ -6,7 +6,6 @@
 # Hermético: bd/gc são shims dirigidos por fixture.
 #
 # Mutantes do lastro (hq-mutants) que NÃO mudam o comportamento do helper (ga-h2x774v); os demais sobreviventes ganharam caso próprio (bloco «fronteiras»):
-# EQUIVALENT 97348cf799: L48 `|| exit 2` dropped after the EXISTING jq: that jq reads the same list through the same `.labels`/`.metadata` filter as the N_ALVO jq on L56, which sees a superset of its elements (it has no status filter), so every input that makes L48 fail makes L57 fail too, with the same rc 2 and no output; a created_at it cannot parse never fails L48 (the `// null` swallows it and L51 answers rc 2).
 # EQUIVALENT 3d1d8bb72f 894f6c06c4: `|| exit 2` dropped after the N_ALVO (L57) / N_OPEN (L61) jq: a failed jq leaves the answer empty and the `case ... ''|*[!0-9]*) exit 2` on the very next line (L58 / L62) turns the empty answer into the same rc 2; and the L61 jq reads the same `.labels` the L57 jq already read, with `.status ==` that cannot error on an object, so it never fails there at all.
 # EQUIVALENT 864934cba9 a4ca8c0f44 44f1c33c1b: the `exit 2` of the numeric guard `case "$N_ALVO"/"$N_OPEN" in ''|*[!0-9]*)` (L58, L62) turned into `exit 0` (and the L61 `|| exit 2` into `|| exit 0`): `jq -r '... | length'` prints a number or exits non-zero, and the `|| exit 2` before each case already leaves the script on the non-zero exit, so at the case N_ALVO/N_OPEN are always digits and its branch has no input left to run (the L61 jq cannot fail once the L57 jq on the same labels has passed).
 set -uo pipefail
@@ -79,6 +78,9 @@ setup a "[$(printf "$TRIAGE_AT" "${OLD2D%Z}+00:00")]"; OUT="$(ensure env)"; RC=$
 [ "$RC" -eq 1 ] && [ "$OUT" = "velha ga-tri9" ] && ok "created_at com «+00:00» no lugar do «Z» também é lido: «velha»" || bad "+00:00 deveria ser lido" "rc=$RC out=$OUT"
 setup a "[$(printf "$TRIAGE_AT" "ontem")]"; OUT="$(ensure env)"; RC=$?
 [ "$RC" -eq 2 ] && [ ! -s "$FX/created.log" ] && ok "created_at que o jq não lê: rc 2 («não sei», o Mayor), não finge que a triagem está fresca" || bad "data ilegível deveria dar rc 2" "rc=$RC out=$OUT"
+# created_at que NÃO é texto (o jq falha ao tirar a fração de segundo; o «?» do fromdateiso8601 não cobre o sub): a leitura da triagem aberta falha → rc 2, nunca «sem triagem aberta» (criaria uma duplicada).
+setup a "[$(printf '{"id":"ga-tri9","status":"open","labels":["triagem-tecnica"],"created_at":12345,"metadata":{"triagem.alvo":"ga-alvo"}}')]"; OUT="$(ensure env)"; RC=$?
+[ "$RC" -eq 2 ] && [ ! -s "$FX/created.log" ] && ok "created_at numérico (o jq da triagem aberta falha): rc 2, NÃO cria uma triagem duplicada" || bad "created_at numérico deveria dar rc 2 sem criar" "rc=$RC out=$OUT created=$(head -c 200 "$FX/created.log")"
 setup a "[$(printf "$TRI" open ga-outro)]"; OUT="$(ensure env ET_OPEN_MAX=1)"; RC=$?
 [ "$RC" -eq 1 ] && [ "$OUT" = "teto" ] && [ ! -s "$FX/created.log" ] && ok "teto de triagens abertas (ET_OPEN_MAX): «teto», rc 1, não cria" || bad "deveria recusar no teto" "rc=$RC out=$OUT"
 setup a "[$(printf "$TRI" closed ga-alvo),$(printf "$TRI" closed ga-alvo),$(printf "$TRI" closed ga-alvo)]"; OUT="$(ensure env)"; RC=$?
