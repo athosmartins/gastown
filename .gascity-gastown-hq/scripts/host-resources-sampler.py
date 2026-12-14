@@ -6,7 +6,7 @@ Contents
 
 USO  host-resources-sampler.py [--city DIR] [--agora ISO|epoch] [--out ARQUIVO]
   Roda por launchd (com.gascity.host-resources-sampler, StartInterval 300). Mede o mini local (`mini64`) e cada host de .gc/session-ssh.json (hetzner, mbp, mini16…) por UM ssh cada, em paralelo,
-  e acrescenta UMA linha a .gc/host-resources.jsonl: {"v":1,"ts":<epoch>,"hosts":{"mini64":{"cpu":14.0,"ram":59.0},"mbp":{"erro":"ssh 255 …"}}}. Só lê as máquinas: não abre sessão, não escreve nelas.
+  e acrescenta UMA linha a .gc/host-resources.jsonl: {"v":1,"ts":<epoch>,"hosts":{"mini64":{"cpu":14.0,"ram":59.0,"disco":481.2},"mbp":{"erro":"ssh 255 …"}}}. `disco` = GB livres do $HOME (`df -Pk`, a MESMA leitura do freio do gc-session-ssh); df que não leu = `disco_erro`, nunca 0. Só lê as máquinas: não abre sessão, não escreve nelas.
   O production-funnel.py lê esse arquivo e dá a média e o pico do dia local (campo `recursos` do JSON do funil).
 O QUE MEDE  CPU% = 100 − ocioso (macOS: `iostat -c 2 -w 1`, a 2ª linha é o delta de 1 s; Linux: delta de /proc/stat em 1 s, ocioso = idle + iowait). RAM% = memória em uso (macOS: 100 − «System-wide memory free
   percentage» do `memory_pressure`, a MESMA leitura do freio de admissão do gc-session-ssh; Linux: 100 × (1 − MemAvailable/MemTotal)). O `top` NÃO serve: com o mini a load 100+ ele leva ~10 s por chamada.
@@ -55,6 +55,7 @@ Linux)
   printf 'mem_avail=%s\n' "$(sed -n 's/^MemAvailable: *\([0-9]*\) kB.*/\1/p' /proc/meminfo)"
   ;;
 esac
+printf 'disk_kb=%s\n' "$(df -Pk "$HOME" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4 }')"
 """
 
 
@@ -113,6 +114,19 @@ def interpretar(bruto):
     return {"erro": "saída sem sistema reconhecido: %r" % (bruto or "")[:60]}
 
 
+def interpretar_disco(bruto):
+    """A saída crua do SCRIPT_SH -> {"disco": GB livres (1 casa)} | {"disco_erro": motivo} | {} (o sh não imprimiu a linha `disk_kb`: nada a dizer, o campo some). ga-3wq6wom: o Mini 16 ficou dias abaixo do piso de 15 GB sem que ninguém visse."""
+    # vazio → linha `disk_kb=` sem número (o df não leu o $HOME): {"disco_erro"}, NUNCA «disco 0» nem «cheio de folga»; falhou/ilegível (texto, sinal, zeros demais) → {"disco_erro"}; linha ausente → {} (leitura que não houve)
+    for ln in (bruto or "").splitlines():
+        k, sep, v = ln.partition("=")
+        if sep and k == "disk_kb":
+            v = v.strip()
+            if not INTEIRO.fullmatch(v) or len(v) > 15:
+                return {"disco_erro": "df ilegível: %r" % v[:30]}
+            return {"disco": round(int(v) / 1048576.0, 1)}
+    return {}
+
+
 def rodar_real(argv, entrada, prazo):
     """-> (rc, stdout, stderr); (None, "", motivo) quando não rodou ou estourou o prazo."""
     # vazio → (rc, "", ""): rodou e não imprimiu nada; falhou → (None, "", motivo): quem chama lê «sem leitura», nunca resposta vazia
@@ -132,7 +146,10 @@ def medir_host(argv, prazo, rodar):
         return {"erro": err or "não rodou"}
     if rc != 0:
         return {"erro": ("rc %s: %s" % (rc, " ".join((err or "sem mensagem").split())))[:160]}
-    return interpretar(out)
+    r = interpretar(out)
+    if "erro" not in r:  # host que não mediu cpu/ram fica só com o erro (o vigia do disco lê a falta de `disco` como «não sei», nunca como folga)
+        r.update(interpretar_disco(out))
+    return r
 
 
 def argv_host(nome, cfg):
