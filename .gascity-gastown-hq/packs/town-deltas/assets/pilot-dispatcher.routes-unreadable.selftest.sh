@@ -13,7 +13,9 @@
 #  2. FOREIGN PREFIXES THAT LIVE IN HQ. ~9 open agent beads live in HQ with another rig's prefix (ps-property_scrapers-crew-*, lx-lexbh-*).
 #     routes.jsonl says `ps` -> the ps rig, so `_topup_pending_store` asked ONLY the ps store, missed, and gave up: "cannot find" for a
 #     bead that exists. No caller asks for them today; a future one would get a wrong answer. FIX: when the HOME store was asked and gave a
-#     CLEAN miss (rc 1 + bd's "no issues found" answer), ask HQ once. A home store that FAILED (timeout, Dolt error) is "cannot tell":
+#     CLEAN miss, ask HQ once. The real bd (1.1.0) prints the SAME stdout (rc 1 + {"error":"no issues found matching the provided IDs"}) for a
+#     clean miss AND for a resolve/Dolt error (i/o timeout, ambiguous id); ONLY stderr tells them apart: 'Error fetching <id>: no issue found
+#     matching "<id>"' = miss, anything else (or no stderr text at all) = cannot tell. A home store that FAILED is "cannot tell":
 #     HQ is NOT asked — a scan on top of a store that is already struggling is the load amplifier ga-vt8x2xu removed.
 #
 # Parts:  A  _pilot_bead_home_store observability (corrupt / unreadable fail loudly; no file / unlisted / healthy stay quiet).
@@ -68,12 +70,22 @@ case "$sub" in
   show)
     echo "show|$dir|$id" >> "$BD_CALLS"
     if [ -f "$dir/.fail" ]; then echo "scan|$dir|$id" >> "$BD_CALLS"; exit "$(cat "$dir/.fail")"; fi
+    # ga-vucnwf3 (gate ga-dcu9wg3, blocking 2): the failure the real bd 1.1.0 actually produces — a resolve/Dolt error prints the SAME stdout as a
+    # clean miss (rc 1 + the "no issues found" JSON); only stderr tells them apart ('Error fetching <id>: <text>'). `.failerr` holds <text>; an EMPTY
+    # file = rc 1 + the clean-miss JSON and NO stderr line at all (the third state: nothing to tell the two apart by).
+    if [ -f "$dir/.failerr" ]; then
+      echo "scan|$dir|$id" >> "$BD_CALLS"
+      printf '{\n  "error": "no issues found matching the provided IDs",\n  "schema_version": 1\n}\n'
+      [ -s "$dir/.failerr" ] && echo "Error fetching $id: $(cat "$dir/.failerr")" >&2
+      exit 1
+    fi
     if [ -f "$dir/issues/$id" ]; then
       printf '[{"id":"%s","labels":[%s]}]\n' "$id" "$(awk 'BEGIN{ORS=""} NF{ if (n++) print ","; printf "\"%s\"", $0 }' "$dir/issues/$id")"
       exit 0
     fi
     echo "scan|$dir|$id" >> "$BD_CALLS"
     printf '{\n  "error": "no issues found matching the provided IDs",\n  "schema_version": 1\n}\n'
+    echo "Error fetching $id: no issue found matching \"$id\"" >&2     # the real bd's clean-miss line (measured 14/12, bd 1.1.0)
     exit 1 ;;
   label)
     echo "label|$dir|$id" >> "$BD_CALLS"
@@ -108,7 +120,7 @@ DETAIL=$'/some/repo\tcrew/x/wa-x\t9'
 ERR="$T/stderr.txt"
 FOREIGN="ps-property_scrapers-crew-x"     # an agent bead: prefix `ps`, but it lives in HQ
 
-reset() { : > "$CALLS"; : > "$ERR"; rm -f "$CITY"/comments.log "$WA"/comments.log "$PS"/comments.log "$CITY"/.fail "$WA"/.fail "$PS"/.fail
+reset() { : > "$CALLS"; : > "$ERR"; rm -f "$CITY"/comments.log "$WA"/comments.log "$PS"/comments.log "$CITY"/.fail "$WA"/.fail "$PS"/.fail "$CITY"/.failerr "$WA"/.failerr "$PS"/.failerr
           rm -f "$CITY"/issues/* "$WA"/issues/* "$PS"/issues/*; write_routes; }
 issue() { : > "$1/issues/$2"; echo open > "$1/issues/$2"; }     # issue <store> <id>
 n_calls() { grep -c -E "$1" "$CALLS" 2>/dev/null || true; }
@@ -133,6 +145,18 @@ fi
 reset; rm -f "$ROUTES"
 GOT="$(PATH="$SP" _pilot_bead_home_store wa-x 2>"$ERR")"
 check "A3  no routes file at all (single-store city): quiet, nothing printed"   "|0" "$GOT|$(err_lines)"
+reset; : > "$ROUTES"
+GOT="$(PATH="$SP" _pilot_bead_home_store wa-x 2>"$ERR")"
+check "A3b routes.jsonl truncated to 0 bytes: nothing on stdout, ONE line (not read as 'prefix not listed')" "|1" "$GOT|$(err_lines)"
+reset
+if [ "$(id -u)" = "0" ]; then
+  echo "  note: A3c skipped (root searches a mode-000 directory)"
+else
+  chmod 000 "$CITY/.beads"
+  GOT="$(PATH="$SP" _pilot_bead_home_store wa-x 2>"$ERR")"
+  check "A3c .beads not searchable (routes.jsonl cannot even be looked up): nothing on stdout, ONE line" "|1" "$GOT|$(err_lines)"
+  chmod 755 "$CITY/.beads"
+fi
 reset
 GOT="$(PATH="$SP" _pilot_bead_home_store zz-q 2>"$ERR")"
 check "A4  prefix not listed: quiet, nothing printed"                            "|0" "$GOT|$(err_lines)"
@@ -162,6 +186,16 @@ reset; issue "$CITY" "$FOREIGN"; echo 124 > "$PS/.fail"
 GOT="$(PATH="$SP" _topup_pending_store wa-worker "$FOREIGN" 2>"$ERR"; echo "rc=$?")"
 check "C2  home store FAILED (timeout): cannot tell, rc 1"                       "rc=1" "${GOT##*$'\n'}"
 check "C2b home store FAILED: HQ is NOT asked (no scan on top of a struggling store)" "0" "$(n_calls "\|$CITY\|$FOREIGN")"
+# C2c-C2e: the failures the real bd produces (rc 1 + the SAME clean-miss JSON on stdout; only stderr differs). Each one must be "cannot tell": rc 1, HQ not asked.
+reset; issue "$CITY" "$FOREIGN"; printf '%s' 'get issue: dolt read: i/o timeout' > "$PS/.failerr"
+GOT="$(PATH="$SP" _topup_pending_store wa-worker "$FOREIGN" 2>"$ERR"; echo "rc=$?")"
+check "C2c home store i/o timeout (rc 1 + clean-miss JSON, error only on stderr): rc 1, HQ NOT asked" "rc=1|0" "${GOT##*$'\n'}|$(n_calls "\|$CITY\|$FOREIGN")"
+reset; issue "$CITY" "$FOREIGN"; printf '%s' "ambiguous issue ID: \"$FOREIGN\" matches 2 issues: [a b]" > "$PS/.failerr"
+GOT="$(PATH="$SP" _topup_pending_store wa-worker "$FOREIGN" 2>"$ERR"; echo "rc=$?")"
+check "C2d home store resolve error (ambiguous id): rc 1, HQ NOT asked"          "rc=1|0" "${GOT##*$'\n'}|$(n_calls "\|$CITY\|$FOREIGN")"
+reset; issue "$CITY" "$FOREIGN"; : > "$PS/.failerr"
+GOT="$(PATH="$SP" _topup_pending_store wa-worker "$FOREIGN" 2>"$ERR"; echo "rc=$?")"
+check "C2e rc 1 + clean-miss JSON but NO stderr text (cannot tell): rc 1, HQ NOT asked" "rc=1|0" "${GOT##*$'\n'}|$(n_calls "\|$CITY\|$FOREIGN")"
 reset
 GOT="$(PATH="$SP" _topup_pending_store wa-worker ps-nowhere 2>"$ERR"; echo "rc=$?")"
 check "C3  absent everywhere: rc 1"                                              "rc=1" "${GOT##*$'\n'}"

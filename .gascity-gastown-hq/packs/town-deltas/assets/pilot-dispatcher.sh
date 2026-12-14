@@ -2116,8 +2116,8 @@ _pilot_selfheal_expired_slings() {
 # _pilot_routes_unreadable_note <bead_id> <why> — ga-vucnwf3 (RARO do gate em ga-vt8x2xu): the ONE line a failed read of routes.jsonl leaves.
 # Before it, a hand-edited / corrupt / unreadable routes.jsonl made every routing helper fall back silently to the pre-routing walk (HQ
 # asked first: the 20-33 s scan, empty answer) and nothing said so. It goes to STDERR, never stdout: the caller captures stdout as the store.
-# One line per failed lookup, not per sweep (a `$(...)` cannot remember it already spoke); the scan it announces costs 20-33 s each, so the
-# line is never the expensive part. Always exit 0 — it is a note, not a verdict.
+# One line per FAILED LOOKUP, not per sweep: a sweep that places N beads while the file is unreadable prints N lines (a `$(...)` cannot remember
+# it already spoke); the scan it announces costs 20-33 s each, so the line is never the expensive part. Always exit 0 — it is a note, not a verdict.
 _pilot_routes_unreadable_note() {
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] [pilot-dispatcher] WARN: ga-vucnwf3: routes unreadable (${GC_CITY:-?}/.beads/routes.jsonl ${2:-?}) — no store resolved for ${1:-?}; the caller keeps its fail-open path (HQ asked first, the 20-33 s scan, or an unknown-store verdict)" >&2
   return 0
@@ -2129,7 +2129,8 @@ _pilot_routes_unreadable_note() {
 # by prefix, and story.rig names the rig a bead is ABOUT, not the one it is stored in — only the id is reliable.
 # vazio → the bead's store is unknown to the caller (no id, no routes file, prefix not listed, directory missing):
 # the verdict becomes "unknown" and nothing is dispatched or queued on it; falhou/ilegível → the same RESULT (a routes
-# file jq cannot parse, or one that exists but cannot be read, prints nothing — never a guessed store) but NOT the same
+# file jq cannot parse, one that exists but cannot be read, a 0-byte one (truncated), or a .beads directory that cannot be searched,
+# prints nothing — never a guessed store) but NOT the same
 # silence (ga-vucnwf3): the failed read leaves ONE line on stderr through _pilot_routes_unreadable_note. "No routes file"
 # and "prefix not listed" are answers, not failures: they stay quiet. A caller must not 2>/dev/null this call, or the line dies.
 # Always exit 0.
@@ -2137,8 +2138,14 @@ _pilot_bead_home_store() {
   local _id="${1:-}" _prefix _rel _dir _rf="${GC_CITY:-}/.beads/routes.jsonl"
   _prefix="${_id%%-*}"
   [ -n "$_id" ] && [ -n "$_prefix" ] && [ "$_prefix" != "$_id" ] || return 0
-  [ -e "$_rf" ] || [ -L "$_rf" ] || return 0
+  if [ ! -e "$_rf" ] && [ ! -L "$_rf" ]; then
+    # vazio (sem .beads, ou .beads sem routes.jsonl → cidade de um store só) → resposta, calado; falhou (.beads existe mas não dá para entrar nele: o -e acima é falso por EACCES, não por falta de arquivo) → a mesma linha
+    if [ -d "${GC_CITY:-}/.beads" ] && [ ! -x "${GC_CITY:-}/.beads" ]; then _pilot_routes_unreadable_note "$_id" "cannot be looked up (.beads is not searchable)"; fi
+    return 0
+  fi
   if [ ! -r "$_rf" ]; then _pilot_routes_unreadable_note "$_id" "exists but cannot be read"; return 0; fi
+  # vazio-de-verdade (0 bytes) não é «prefixo fora da lista»: um routes.jsonl truncado à mão lê como lista vazia e todo id cai na caminhada lenta — mesma linha
+  if [ ! -s "$_rf" ] && [ ! -L "$_rf" ]; then _pilot_routes_unreadable_note "$_id" "is empty (0 bytes — truncated?)"; return 0; fi
   _rel=$(jq -rn --arg p "$_prefix" 'first(inputs | select(.prefix == $p) | .path) // empty' "$_rf" 2>/dev/null) \
     || { _pilot_routes_unreadable_note "$_id" "jq could not parse it"; return 0; }
   [ -n "$_rel" ] || return 0
@@ -11870,23 +11877,34 @@ ${_TOPUP_RIG_PATHS:-}"
       continue
     fi
     # ga-vucnwf3: the answer is kept (not piped straight into jq) so a CLEAN miss of the home store can be told from a store that did not answer.
-    # vazio (rc 1 + «no issues found», ou o bead não está lá) → ainda não achou; falhou/ilegível (timeout 124, erro do Dolt, JSON ilegível) → ainda não achou e NÃO conta como «o home não tem»
+    # bd 1.1.0 (measured 14/12 on lexbh) prints the SAME stdout — rc 1 + {"error":"no issues found matching the provided IDs"} — for a clean miss AND for any resolve/Dolt error
+    # (i/o timeout at bd's own 10 s read deadline, ambiguous id): stdout cannot tell them apart. ONLY stderr can: `Error fetching <id>: no issue found matching "<id>"` is a miss, any other text is an error.
+    # So the home ask keeps its stderr in a scratch file, and the miss is that exact line, nothing looser.
+    # vazio (rc 1 + stdout «no issues found» + a linha de miss no stderr) → ainda não achou, e o home não tem; falhou/ilegível (timeout 124, erro do Dolt, JSON ilegível, stderr com outro texto, sem texto nenhum, ou sem como guardar o stderr) → ainda não achou e NÃO conta como «o home não tem»
     # (set -e is on in this file: the rc is taken with `&& … || …`, never as a bare `; _tp_rc=$?`, which would abort the sweep on a miss)
-    _tp_out=$(timeout 15 bd -C "$_c" show "$_id" --json 2>/dev/null) && _tp_rc=0 || _tp_rc=$?
+    _tp_errf=""
+    [ -z "$_home" ] || _tp_errf=$(mktemp "${TMPDIR:-/tmp}/pilot-topup-show-err.XXXXXX" 2>/dev/null) || _tp_errf=""
+    _tp_out=$(timeout 15 bd -C "$_c" show "$_id" --json 2>"${_tp_errf:-/dev/null}") && _tp_rc=0 || _tp_rc=$?
+    _tp_err=""
+    if [ -n "$_tp_errf" ]; then
+      { _tp_err=$(<"$_tp_errf"); } 2>/dev/null || _tp_err=""
+      rm -f "$_tp_errf"
+    fi
     if printf '%s' "$_tp_out" | jq -e --arg id "$_id" 'if type == "array" then .[0] else . end | (.id // "") == $id' >/dev/null 2>&1; then
       printf '%s' "$_c"
       return 0
     fi
     if [ -n "$_home" ] && [ "$_tp_rc" -eq 1 ] \
-       && printf '%s' "$_tp_out" | jq -e 'if type == "object" then (.error // "") else "" end | test("no issues? found")' >/dev/null 2>&1; then
+       && printf '%s' "$_tp_out" | jq -e 'if type == "object" then (.error // "") else "" end | test("no issues? found")' >/dev/null 2>&1 \
+       && printf '%s\n' "$_tp_err" | grep -Fxq -- "Error fetching ${_id}: no issue found matching \"${_id}\""; then
       _home_missed=1
     fi
   done <<EOF_TOPUP_CANDS
 $_cands
 EOF_TOPUP_CANDS
   # ga-vucnwf3: ~9 open agent beads live in HQ under a FOREIGN prefix (ps-property_scrapers-crew-*, lx-lexbh-*): routes.jsonl sends their id to the rig store, which misses. Only after the
-  # home store ANSWERED "no issues found" (a clean miss) is HQ asked — once. vazio (home store not among the pool's stores, so nobody was asked) → no fallback, as before;
-  # falhou/ilegível (home store timed out or errored) → NO fallback: a 20-33 s HQ scan on top of a store that is already struggling is the amplifier ga-vt8x2xu removed; "cannot tell" stays rc 1.
+  # home store ANSWERED with bd's clean-miss line on stderr (see the ask above: stdout alone is not proof) is HQ asked — once. vazio (home store not among the pool's stores, so nobody was asked) → no fallback, as before;
+  # falhou/ilegível (home store timed out, errored, answered with any other stderr text or none, or its stderr could not be kept) → NO fallback: a 20-33 s HQ scan on top of a store that is already struggling is the amplifier ga-vt8x2xu removed; "cannot tell" stays rc 1.
   if [ "$_home_missed" = "1" ] && [ -d "$GC_CITY" ]; then
     _tp_out=$(timeout 15 bd -C "$GC_CITY" show "$_id" --json 2>/dev/null) || _tp_out=""
     if printf '%s' "$_tp_out" | jq -e --arg id "$_id" 'if type == "array" then .[0] else . end | (.id // "") == $id' >/dev/null 2>&1; then
