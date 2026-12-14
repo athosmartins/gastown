@@ -289,6 +289,7 @@ def ler_freio(city, h):
 
 def ler_vivas(city, h):
     """(rc, vivas) de `gc-session-ssh list-running` no host: as linhas não vazias são as sessões vivas; rc None = não rodou ou estourou o prazo."""
+    # vazio → rc 0 e 0 vivas (o host respondeu e não tem sessão: quem chama decide se é 0 medido); falhou (rc None, ou rc ≠ 0) → o rc vai junto e quem chama lê «não medido», nunca «0 vivas»
     rc, lista = run([os.path.join(city, "scripts", "gc-session-ssh"), "list-running", ""], 40, dict(os.environ, GC_SSH_HOST=h))
     return rc, sum(1 for x in lista.splitlines() if x.strip())
 
