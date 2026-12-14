@@ -2,9 +2,9 @@
 
 ## Contents
 
-• O que é · Quando bloqueia · Escapes (o turno encerra sem bloqueio) · Declarar espera (escape c)
-• Três estados · Rollout · Chaves · Log e como ler o número · Ativar e prova ao vivo
-• Limites conhecidos
+• O que é · A soltura do `crew-idle-wake` (ga-tnd1fg2) · Quando bloqueia
+• Escapes (o turno encerra sem bloqueio) · Declarar espera (escape c) · Três estados · Rollout
+• Chaves · Log e como ler o número · Ativar e prova ao vivo · Limites conhecidos
 
 ## O que é
 Hook `Stop` do Claude Code (`scripts/crew-stop-gate.py`). Quando uma sessão de crew (ou o Mayor) tenta encerrar o turno **tendo bead
