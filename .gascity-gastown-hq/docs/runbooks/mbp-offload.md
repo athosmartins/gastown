@@ -3,7 +3,7 @@
 ## Contents
 
 • Por quê e resultado medido (11/10/2026) · Como ligar e desligar · **Presença do Athos: o MBP é o notebook dele (ga-77c1qg)** · Como usar
-• Sessões de pool no MBP (ga-w7qwl1) · Revisor do gate (ga-xm1jfl) · **Atalho do pytest dos workers e crews (ga-fl2nek)** · **Nó Linux de testes (Hetzner, ga-zri39b)** · REA pesado: `rea-run.sh` (ga-szz40p) · **Go no MBP (ga-edkfip)** · Host do MBP: Tailscale por padrão (ga-bmmxka) · Códigos de saída · O que mora no MBP (`~/gt-remote`) · Manutenção
+• Sessões de pool no MBP (ga-w7qwl1) · **Trava de sono entre sessões (ga-z7wcapj)** · Revisor do gate (ga-xm1jfl) · **Atalho do pytest dos workers e crews (ga-fl2nek)** · **Nó Linux de testes (Hetzner, ga-zri39b)** · REA pesado: `rea-run.sh` (ga-szz40p) · **Go no MBP (ga-edkfip)** · Host do MBP: Tailscale por padrão (ga-bmmxka) · Códigos de saída · O que mora no MBP (`~/gt-remote`) · Manutenção
 • Limites conhecidos
 
 ## Por quê e resultado medido (11/10/2026)
@@ -28,9 +28,10 @@ scripts/mbp-offload.sh status    # MODO agora e por quê, o que roda no MBP, tot
 scripts/mbp-offload.sh status --json   # insumo do botão do painel (bead própria, mockup antes): mode, mode_why, presence, idle_s, slot_cap, paused{local,mbp}, tasks[], today, healthy, health, recent
 scripts/mbp-offload.sh counts    # só a contagem de execuções e recusas por motivo das últimas 72 h (não fala com o MBP)
 scripts/mbp-offload.sh today     # só o total de hoje: "N execuções, M min no MBP (livre: a, em uso: b)" (não fala com o MBP)
-scripts/mbp-offload.sh install-mbp   # copia o `gascity-mbp` e a biblioteca de presença para ~/gt-remote/bin/ no MBP (idempotente)
+scripts/mbp-offload.sh install-mbp   # copia o `gascity-mbp`, a biblioteca de presença e o `mbp-keepawake.sh` para ~/gt-remote/bin/ no MBP (idempotente; NÃO carrega o LaunchAgent)
+scripts/mbp-offload.sh keepawake lease|install|uninstall|status   # a trava de sono entre sessões (ver a seção própria abaixo)
 ```
-Sem daemon; o único launchd é o reseed noturno (ver Manutenção), que respeita esta chave e a pausa. O botão do painel só chama este script.
+Sem daemon; os launchd são o reseed noturno (ver Manutenção), que respeita esta chave e a pausa, e, só depois de carregado à mão, o `com.gascity.mbp-keepawake-lease` (a autorização de sono do MBP, ga-z7wcapj). O botão do painel só chama este script.
 
 ## Presença do Athos: o MBP é o notebook dele (ga-77c1qg)
 Decisão do Athos (12/10, resposta ao Mayor, no comentário de ga-sokx7u): *"usar o MBP não é indiscriminado. O Mini é dedicado como servidor e construtor / gas city e o MBP é o que uso pra trabalhar. a) quando MBP estiver idle, queremos usar 100% de sua capacidade [...] sempre que o MBP for travado, a gente detecta como idle e joga uma carga alta pra ele; b) quando eu estiver exigindo muito do MBP, nosso framework não pode de forma alguma sobrecarregá-lo mais ainda; c) manualmente eu devo poder habilitar / cancelar o uso do MBP [...] e deve ficar claro se está sendo usado ou não, e como."* Vale para toda fatia do épico (gate, workers, REA/APK, reseed).
@@ -71,6 +72,9 @@ Ou seja: com ele fora, `nice 10` é aceitável; com ele presente, só prioridade
 
 ## Sessões de pool no MBP (ga-w7qwl1)
 **Estado:** o provider `scripts/gc-session-ssh` já aceita o MBP como host sob esta MESMA regra de presença; nada está vivo (falta o patch do híbrido no engine, o bundle e os atalhos `bd`/`gc` no MBP, o clone do rig e o pool/roteamento do Pilot). Um `start` só abre com evidência positiva de "Athos fora e MBP saudável" — a checagem é o `mbp-run.sh --check` deste runbook (bandeira, pausa, presença, saúde, `slot_cap`) — e o teto de sessões do host é o menor entre o `cap` da config e o `slot_cap`. A sessão nasce em `nice 10` e, se ele voltar ou pausar, um vigia rebaixa a árvore para prioridade de fundo (a sessão não é morta). Detalhes, config e o que falta: `docs/runbooks/gc-session-ssh.md`, seção "O MBP como host". Placar por host e por noite: `scripts/session-host-scoreboard.py`.
+
+## Trava de sono entre sessões (ga-z7wcapj)
+**Estado:** código e testes prontos; NADA está vivo até o MBP voltar à rede e alguém rodar `mbp-offload.sh keepawake install` e carregar o job do mini. A trava da ga-sb2oyz0 só segura o sono ENQUANTO há sessão da cidade no MBP; em 13/12 ele saiu do Tailscale às ~03:20 e ficou fora o dia inteiro, entre sessões, com o Athos longe e o offload ligado. A regra nova mora NO MBP (`scripts/mbp-keepawake.sh`, num LaunchAgent): segura o `caffeinate -i -s` quando o mini autorizou (a bandeira desta chave, replicada com prazo de 30 min), o Athos não pausou, ele está fora (a regra de presença desta página) e o MBP está na tomada; solta quando ele volta. O funil conta o MBP pela mesma presença, não pelo relógio das 20 às 08 h. **Regra, peças, passos para ligar na ordem, como desligar, a prova da noite e do dia e o que NÃO está provado (tampa fechada, a causa de 13/12): `docs/runbooks/mbp-keepawake.md`.**
 
 ## Como usar
 ```bash
