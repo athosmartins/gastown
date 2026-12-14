@@ -62,7 +62,6 @@ got=$( (
 # ── a partir daqui precisa das funções novas: sem elas o arquivo se recusa a começar ─────────────────────────────────────────────────────────────
 FUNC_LABEL="$(need_fn _pilot_raro_label_state)"
 FUNC_TETO="$(need_fn _pilot_raro_teto)"
-FUNC_PMAX="$(need_fn _pilot_raro_pool_max)"
 FUNC_ACT="$(need_fn _pilot_raro_active_count)"; FUNC_ACTT="$(need_fn _pilot_raro_active_templates)"
 FUNC_POT="$(need_fn _pilot_raro_pool_of_target)"
 FUNC_POB="$(need_fn _pilot_raro_pool_of_bead)"
@@ -107,7 +106,7 @@ run_rc() {
     warn() { echo "WARN $*" >> "$WORK/lines.txt"; }
     GC_CITY="$WORK/city"; DRY_RUN=0
     PILOT_RARO_STATE_DIR="$WORK/state"; export PILOT_RARO_STATE_DIR
-    unset PILOT_RARO_CAP PILOT_RARO_CAP_DIV PILOT_DOG_POOL_MAX PILOT_TEST_RARO_IN_FLIGHT_COUNT
+    unset PILOT_RARO_CAP PILOT_RARO_CAP_DIV PILOT_TEST_RARO_IN_FLIGHT_COUNT
     # ga-dnap4dj.3: o teto vem das sessões ATIVAS (semente; RC_ACTIVE vazio-mas-definido = leitura que não veio), não das vagas configuradas
     PILOT_TEST_RARO_ACTIVE_SESSIONS=4; [ "${RC_ACTIVE+x}" = x ] && PILOT_TEST_RARO_ACTIVE_SESSIONS="$RC_ACTIVE"
     [ "${RC_OFF+x}" = x ] && PILOT_RARO_CAP="$RC_OFF"
@@ -116,7 +115,7 @@ $WORK/rig-ps"
     _TOPUP_RIG_PATHS_JSON='{"rigs":[]}'
     [ "${RC_RIGS_JSON:-}" = none ] && _TOPUP_RIG_PATHS_JSON=""
     eval "$RARO_INIT"; _PRARO_T0=1
-    eval "$FUNC_LABEL"; eval "$FUNC_TETO"; eval "$FUNC_PMAX"; eval "$FUNC_ACT"; eval "$FUNC_ACTT"; eval "$FUNC_POT"; eval "$FUNC_POB"; eval "$FUNC_COUNT"; eval "$FUNC_ADMIT"; eval "$FUNC_FULL"; eval "$FUNC_SAY"; eval "$FUNC_STAGE"; eval "$FUNC_NOTE"
+    eval "$FUNC_LABEL"; eval "$FUNC_TETO"; eval "$FUNC_ACT"; eval "$FUNC_ACTT"; eval "$FUNC_POT"; eval "$FUNC_POB"; eval "$FUNC_COUNT"; eval "$FUNC_ADMIT"; eval "$FUNC_FULL"; eval "$FUNC_SAY"; eval "$FUNC_STAGE"; eval "$FUNC_NOTE"
     # o que o resto do Pilot dá a estas funções: só o ponto de decisão "presa ao dog sem crew", controlado por arquivo, e a busca do store de uma bead pendente
     _pilot_priority_pool_bound_pre() { [ -f "$WORK/dogbound.yes" ]; }
     _topup_pending_store() { local s; for s in "$WORK/city" "$WORK/rig-wa" "$WORK/rig-ps"; do [ -f "$s/show-$2.json" ] && { printf '%s' "$s"; return 0; }; done; return 1; }

@@ -2,17 +2,16 @@
 # pilot-dispatcher.raro-cap-node.selftest.sh — ga-5lb1rct (seguimento da ga-dnap4dj.1; decisão do Mayor 12/12 na ga-hp76k0f, opção 1)
 #
 # O teto de conserto raro (no máximo 1 de cada 4 vagas) só valia para as vagas do MINI: a raro que o nó levava (PILOT_NODE_FIRST=on, veredito node) não passava por ele, e a contagem ignorava sessão
-# -remote-. Medido em 11/12: 40 beads «foram ao nó» contra 81 spawns locais. A decisão: o nó entra no MESMO teto — a raro em curso em sessão -remote- conta no pool dela, as vagas do nó
-# (agents/<pool>-remote*/agent.toml) entram na conta, e o teto roda ANTES de a bead ir ao nó.
+# -remote-. Medido em 11/12: 40 beads «foram ao nó» contra 81 spawns locais. A decisão: o nó entra no MESMO teto — a raro em curso em sessão -remote- conta no pool dela, e o teto roda ANTES de a bead ir ao nó.
+# (As vagas do nó, agents/<pool>-remote*/agent.toml, deixaram a conta na ga-dnap4dj.3: o denominador é a contagem de sessões ATIVAS. A leitura delas saiu na ga-u69jmnr; os casos dela, na ga-dnap4dj.3.)
 #
 # Contents
 #   O que prova · Como roda · Controle negativo
 #
 # O QUE PROVA: (A) a raro em sessão do nó conta para o pool DELA e só para ele (dog-remote*, wa-worker-remote*, ps-worker-remote*), na forma REAL (dono, sem rota, pilot.sling_bead = ela mesma: nenhuma
-#   sling lida); o que não é nó de pool nenhum (kimi, revisor) segue de fora · (B) vagas = mini + soma dos max_active_sessions dos agent.toml do nó: sem agent.toml = só o mini; comentário não é lido; o
-#   que existe e não se lê (sem número, 2 chaves, 5 dígitos, texto, pasta, elo quebrado) SEGURA como NÃO SEI e nunca vira 0 vaga · (C) em dispatch_one o teto vem ANTES de qualquer entrega ao nó e não
+#   sling lida); o que não é nó de pool nenhum (kimi, revisor) segue de fora · (C) em dispatch_one o teto vem ANTES de qualquer entrega ao nó e não
 #   depende de _PNF_RESULT (a faixa Kimi fica de fora, como era).
-# COMO RODA: as funções saem VERBATIM do dispatcher (awk) e rodam num shell filho com `bd` falso num PATH sem o de verdade; o agent.toml do nó é arquivo de verdade sob $GC_CITY/agents. Contra o dispatcher
+# COMO RODA: as funções saem VERBATIM do dispatcher (awk) e rodam num shell filho com `bd` falso num PATH sem o de verdade. Contra o dispatcher
 #   da ga-dnap4dj.1 (sem o nó na conta) este arquivo reprova. CONTROLE NEGATIVO: cada guarda desligada numa cópia do dispatcher tem que reprovar este arquivo (RNODE_NO_MUTANTS=1 pula).
 # Variáveis: PILOT_DISPATCHER_PATH · RNODE_NO_MUTANTS=1
 set -uo pipefail
@@ -32,10 +31,9 @@ trap 'chmod -R u+rwX "$WORK" 2>/dev/null; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/city" "$WORK/rig-wa" "$WORK/rig-ps" "$WORK/state"
 sandbox_path_init "$WORK" jq timeout mkdir dirname cat date grep sed mv rm wc tr head || exit 2
 
-FUNC_LABEL="$(need_fn _pilot_raro_label_state)"; FUNC_TETO="$(need_fn _pilot_raro_teto)"; FUNC_PMAX="$(need_fn _pilot_raro_pool_max)"; FUNC_ACT="$(need_fn _pilot_raro_active_count)"; FUNC_ACTT="$(need_fn _pilot_raro_active_templates)"
+FUNC_LABEL="$(need_fn _pilot_raro_label_state)"; FUNC_TETO="$(need_fn _pilot_raro_teto)"; FUNC_ACT="$(need_fn _pilot_raro_active_count)"; FUNC_ACTT="$(need_fn _pilot_raro_active_templates)"
 FUNC_POT="$(need_fn _pilot_raro_pool_of_target)"; FUNC_POB="$(need_fn _pilot_raro_pool_of_bead)"; FUNC_COUNT="$(need_fn _pilot_raro_in_flight_count)"
 FUNC_ADMIT="$(need_fn _pilot_raro_admit)"; FUNC_FULL="$(need_fn _pilot_raro_cap_full_for)"; FUNC_SAY="$(need_fn _pilot_raro_hold_say)"
-FUNC_NODE="$(fn_src _pilot_raro_node_slots)"
 RARO_INIT="$(grep -E '^_PRARO_(T0|N|POOL|ACTIVE|TETO|WHY)=' "$DISPATCHER")"
 [ "$(printf '%s\n' "$RARO_INIT" | grep -c .)" = 6 ] || { echo "FATAL: _PRARO_* initialisers not found in $DISPATCHER" >&2; exit 2; }
 
@@ -61,12 +59,6 @@ put() { printf '%s\n' "$3" > "$WORK/$1/$2.json"; }   # put <store> <inprog|infli
 nbead() { jq -cn --arg id "$1" --arg a "$2" --argjson x "${3:-[]}" '{id:$id, status:"in_progress", priority:3, issue_type:"bug", assignee:$a,
   labels: (["raro-de:ga-src","story:approved","story:in-flight"] + $x), metadata: {"gc.session_name":"dog-remote-x","gc.work_dir":"/w/x","pilot.dispatched_at":"1797089604","pilot.sling_bead":$id}}'; }
 arr() { jq -cs '.' ; }
-# agent <pool> [linha(s) da chave] — o agent.toml com a forma REAL: o cabeçalho de comentário CITA max_active_sessions (inclusive numa linha só de comentário: não vale), depois a chave e o resto
-agent() { mkdir -p "$WORK/city/agents/$1"; printf '# %s: pool do no. Por que max_active_sessions = 99 (so comentario, nao vale)\n# max_active_sessions = 99\nwork_dir = ".gc/agents/%s"\nmin_active_sessions = 0\n%s\nidle_timeout = "15m"\n' "$1" "$1" "${2-max_active_sessions = 5}" > "$WORK/city/agents/$1/agent.toml"; }
-# nodes_real — os 6 pools do nó (5+3, 8+4+3, 1) e os agentes da cidade que NÃO são nó (o wa-worker do mini com 10, ps-worker, kimi, revisor): um glob largo demais soma o que não devia
-nodes_real() { agent dog-remote 'max_active_sessions = 5'; agent dog-remote-mini16 'max_active_sessions = 3  # trecho de comentario no fim da linha'; agent wa-worker-remote 'max_active_sessions = 8'
-  agent wa-worker-remote-mbp 'max_active_sessions = 4'; agent wa-worker-remote-mini16 'max_active_sessions = 3'; agent ps-worker-remote 'max_active_sessions = 1'
-  agent wa-worker 'max_active_sessions = 10'; agent ps-worker 'max_active_sessions = 1'; agent kimi-worker-remote 'max_active_sessions = 1'; agent gate-reviewer-remote 'max_active_sessions = 7'; }
 
 # run_rc '<código>' — roda o código num filho sob `set -uo pipefail`, depois das definições. Env do teste: RC_WA_MAX / RC_PS_MAX / RC_DOG_MAX (vazio-mas-definido = vazio)
 run_rc() {
@@ -77,17 +69,16 @@ run_rc() {
     warn() { echo "WARN $*" >> "$WORK/lines.txt"; }
     GC_CITY="$WORK/city"; DRY_RUN=0
     PILOT_RARO_STATE_DIR="$WORK/state"; export PILOT_RARO_STATE_DIR
-    unset PILOT_RARO_CAP PILOT_RARO_CAP_DIV PILOT_DOG_POOL_MAX PILOT_TEST_RARO_IN_FLIGHT_COUNT
+    unset PILOT_RARO_CAP PILOT_RARO_CAP_DIV PILOT_TEST_RARO_IN_FLIGHT_COUNT
     PILOT_WA_WORKER_MAX=4; PILOT_PS_WORKER_MAX=2
     [ "${RC_WA_MAX+x}" = x ] && PILOT_WA_WORKER_MAX="$RC_WA_MAX"
     [ "${RC_PS_MAX+x}" = x ] && PILOT_PS_WORKER_MAX="$RC_PS_MAX"
-    [ "${RC_DOG_MAX+x}" = x ] && PILOT_DOG_POOL_MAX="$RC_DOG_MAX"
     PILOT_TEST_RARO_ACTIVE_SESSIONS="${RC_DOG_MAX:-${RC_WA_MAX:-${RC_PS_MAX:-4}}}"   # ga-dnap4dj.3: o teto vem das sessões ATIVAS (semente), não das vagas; RC_*_MAX segue como o número do teste
     _TOPUP_RIG_PATHS="$WORK/rig-wa
 $WORK/rig-ps"
     _TOPUP_RIG_PATHS_JSON='{"rigs":[]}'
     eval "$RARO_INIT"; _PRARO_T0=1
-    eval "$FUNC_LABEL"; eval "$FUNC_TETO"; eval "$FUNC_PMAX"; eval "$FUNC_ACT"; eval "$FUNC_ACTT"; eval "$FUNC_POT"; eval "$FUNC_POB"; eval "$FUNC_COUNT"; eval "$FUNC_ADMIT"; eval "$FUNC_FULL"; eval "$FUNC_SAY"; eval "$FUNC_NODE"
+    eval "$FUNC_LABEL"; eval "$FUNC_TETO"; eval "$FUNC_ACT"; eval "$FUNC_ACTT"; eval "$FUNC_POT"; eval "$FUNC_POB"; eval "$FUNC_COUNT"; eval "$FUNC_ADMIT"; eval "$FUNC_FULL"; eval "$FUNC_SAY"
     _pilot_priority_pool_bound_pre() { return 1; }
     eval "$1"
   ) 2>&1 | tail -"${RC_TAIL:-1}"
@@ -96,9 +87,6 @@ NEW='{"id":"ga-r-new","labels":["raro-de:ga-src","story:approved"],"metadata":{}
 cf() { printf '_pilot_raro_cap_full_for "$JS" %s; echo "rc=$? n=[$_PRARO_N] max=[$_PRARO_ACTIVE] teto=[$_PRARO_TETO] kind=[${_PRARO_KIND:-}]"' "$1"; }
 # ask <pool> — a pergunta do Pilot para o raro novo; imprime «rc=… n=[…] max=[…] teto=[…] kind=[…]»
 ask() { JS="$NEW" run_rc "$(cf "$1")"; }
-
-echo "── (0) o leitor das vagas do nó existe"
-[ -n "$FUNC_NODE" ] && ok "_pilot_raro_node_slots() está no dispatcher" || bad "_pilot_raro_node_slots() não existe no dispatcher: as vagas do nó não entram na conta (ga-5lb1rct não aplicado)"
 
 echo "── (A) a raro em sessão do nó conta para o pool dela (forma real: dono, sem rota, sling = ela mesma)"
 reset; put city inflight "$(nbead ga-r-n1 dog-remote-1 | arr)"

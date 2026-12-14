@@ -12291,77 +12291,6 @@ EOF_RARO_TPL
   return 0
 }
 
-# SEM CHAMADOR EM PRODUÇÃO desde ga-dnap4dj.3 (o teto agora é max(1, ATIVAS/4); vagas configuradas não entram na conta): só os selftests a leem. Remoção + dos testes dela: bead de follow-up.
-# _pilot_raro_dog_max_from_city — imprime o max_active_sessions do pool gastown.dog em $GC_CITY/city.toml (bloco [[patches.agent]] com name = "gastown.dog": o guarda de janela
-# eval-window-concurrency-guard reescreve esse valor no lugar, então ele é o teto REAL do dog e acompanha a janela). O dog não tem agents/gastown.dog/agent.toml.
-# vazio (sem city.toml, sem bloco do dog ou sem a chave) → nada e rc 0; falhou/ilegível (city.toml que existe e não é arquivo legível, dois valores DIFERENTES em blocos do dog, valor da chave que não é
-# número, awk que falhou: não dá para dizer qual vale) → nada e rc 1. Quem chama NÃO trata o rc 1 como «sem bloco»: o «não sei» não vira o teto do motor (ga-0nwdkb9).
-_pilot_raro_dog_max_from_city() {
-  local _f="${GC_CITY:-/nonexistent}/city.toml" _o
-  # vazio (o arquivo não existe) → nada, rc 0; falhou/ilegível (existe e não é arquivo legível: pasta, sem permissão) → nada, rc 1
-  [ -e "$_f" ] || return 0
-  { [ -f "$_f" ] && [ -r "$_f" ]; } || return 1
-  # vazio (sem bloco do dog ou sem a chave) → nada, rc 0; falhou/ilegível (awk falhou, dois valores diferentes, chave do dog com valor que não é número: exit 3) → rc 1. Só comandos simples no awk (o do mini é o BSD).
-  _o=$(awk '
-    function flush() { if (inb && isdog && mv != "") seen[mv] = 1; if (inb && isdog && bk) bad = 1; inb = 0; isdog = 0; mv = ""; bk = 0 }
-    /^\[\[/ { flush(); inb = ($0 ~ /^\[\[patches\.agent\]\][ \t]*(#.*)?$/); next }
-    /^\[/ { flush(); next }
-    inb && /^name[ \t]*=[ \t]*"gastown\.dog"[ \t]*(#.*)?$/ { isdog = 1; next }
-    inb && /^max_active_sessions[ \t]*=[ \t]*[0-9]+[ \t]*(#.*)?$/ { v = $0; sub(/^max_active_sessions[ \t]*=[ \t]*/, "", v); sub(/[ \t]*(#.*)?$/, "", v); mv = v; next }
-    inb && /^max_active_sessions[ \t]*=/ { bk = 1; next }
-    END { flush(); n = 0; for (k in seen) { n++; val = k } if (bad || n > 1) exit 3; if (n == 1) printf "%s", val }
-  ' "$_f" 2>/dev/null) || return 1
-  printf '%s' "$_o"
-  return 0
-}
-
-# SEM CHAMADOR EM PRODUÇÃO desde ga-dnap4dj.3 (o teto agora é max(1, ATIVAS/4); vagas configuradas não entram na conta): só os selftests a leem. Remoção + dos testes dela: bead de follow-up.
-# _pilot_raro_pool_max <pool> — imprime as vagas REAIS do pool NO MINI (as do nó somam em _pilot_raro_cap_full_for), ou nada (rc 0), ou nada com rc 1 quando o city.toml do dog não se leu. wa-worker/ps-worker: o teto que o Pilot já usa (PILOT_*_WORKER_MAX, depois do clamp ao motor e da rampa).
-# gastown.dog: PILOT_DOG_POOL_MAX, senão o max_active_sessions do city.toml (acima), senão o teto efetivo do motor (pool_ceiling_engine_cap); nenhum dos três → nada (→ "não sei").
-# O teto do motor só entra no lugar de um bloco que NÃO EXISTE, nunca de um que não se entendeu (ambíguo, ilegível): o rc 1 do leitor sai daqui como rc 1 e nada impresso (ga-0nwdkb9).
-_pilot_raro_pool_max() {
-  local _d
-  case "${1:-}" in
-    wa-worker) printf '%s' "${PILOT_WA_WORKER_MAX:-}" ;;
-    ps-worker) printf '%s' "${PILOT_PS_WORKER_MAX:-}" ;;
-    gastown.dog)
-      if [ -n "${PILOT_DOG_POOL_MAX:-}" ]; then printf '%s' "$PILOT_DOG_POOL_MAX"; return 0; fi
-      _d=""
-      # vazio (rc 0, nada impresso) → o teto do motor logo abaixo; falhou/ilegível (rc 1 do leitor) → rc 1 e nada impresso, sem consultar o motor
-      if declare -F _pilot_raro_dog_max_from_city >/dev/null 2>&1; then _d=$(_pilot_raro_dog_max_from_city) || return 1; fi
-      if [ -n "$_d" ]; then printf '%s' "$_d"
-      elif declare -F pool_ceiling_engine_cap >/dev/null 2>&1; then pool_ceiling_engine_cap gastown.dog 2>/dev/null || true
-      fi ;;
-  esac
-  return 0
-}
-
-# SEM CHAMADOR EM PRODUÇÃO desde ga-dnap4dj.3 (o teto agora é max(1, ATIVAS/4); vagas configuradas não entram na conta): só os selftests a leem. Remoção + dos testes dela: bead de follow-up.
-# _pilot_raro_node_slots <pool> — imprime as vagas do NÓ que servem <pool> (ga-5lb1rct; decisão do Mayor, ga-hp76k0f: o nó entra no mesmo teto): a soma do max_active_sessions de
-# $GC_CITY/agents/<prefixo>*/agent.toml — wa-worker → wa-worker-remote{,-mbp,-mini16}; ps-worker → ps-worker-remote; gastown.dog → dog-remote{,-mini16} —, lida do arquivo, nunca um número escrito aqui.
-# vazio (pool que o nó não serve, ou nenhum agent.toml do nó na cidade) → 0 e rc 0; falhou/ilegível (agent.toml que existe e não é arquivo legível, elo quebrado, sem a chave, valor que não é um inteiro
-# de 1 a 4 dígitos, duas chaves) → nada e rc 1: quem chama SEGURA o raro (NÃO SEI) e nunca soma «0 vaga do nó». O sed é o do pool-ceiling.sh (âncora no começo da linha: comentário que cita a chave não vale).
-_pilot_raro_node_slots() {
-  local _pfx="" _f _v _sum=0 _re='s/^max_active_sessions[[:space:]]*=[[:space:]]*\([0-9][0-9]*\)[[:space:]]*\(#.*\)\{0,1\}$/\1/p'
-  case "${1:-}" in
-    wa-worker) _pfx="wa-worker-remote" ;;
-    ps-worker) _pfx="ps-worker-remote" ;;
-    gastown.dog) _pfx="dog-remote" ;;
-  esac
-  [ -n "$_pfx" ] || { printf '0'; return 0; }
-  for _f in "${GC_CITY:-/nonexistent}/agents/$_pfx"*/agent.toml; do
-    # vazio (o glob não casou: sem pool do nó nesta cidade) → pula; falhou/ilegível (elo quebrado, pasta, sem permissão) → não sei, rc 1
-    if [ ! -e "$_f" ]; then [ ! -L "$_f" ] || return 1; continue; fi
-    [ -f "$_f" ] && [ -r "$_f" ] || return 1
-    # vazio (sem a chave) e falhou (sed) → rc 1; valor que não é só 1 a 4 dígitos (inclusive duas chaves: o sed imprime duas linhas) → rc 1
-    _v=$(sed -n "$_re" "$_f" 2>/dev/null) || return 1
-    case "$_v" in ''|*[!0-9]*|?????*) return 1 ;; esac
-    _sum=$((_sum + 10#$_v))
-  done
-  printf '%s' "$_sum"
-  return 0
-}
-
 # _pilot_raro_pool_of_target <alvo> — wa-worker | ps-worker | gastown.dog para o alvo de dispatch do Pilot (slot wa-worker-N, template, dog-N); NADA para o resto, inclusive os
 # alvos -remote (só nascem DEPOIS da entrega ao nó, que o teto antecede: ga-5lb1rct) e crews nomeadas (sessão persistente, sem vaga de pool).
 _pilot_raro_pool_of_target() {
@@ -12489,7 +12418,7 @@ _pilot_raro_admit() {
   return 0
 }
 
-# _pilot_raro_cap_full_for <bead-json> [<pool>] — rc 0 = SEGURA a bead (não abre sessão); rc 1 = segue. Em rc 0 deixa _PRARO_POOL/_PRARO_MAX/_PRARO_TETO/_PRARO_N/_PRARO_WHY e _PRARO_KIND (full | unread).
+# _pilot_raro_cap_full_for <bead-json> [<pool>] — rc 0 = SEGURA a bead (não abre sessão); rc 1 = segue. Em rc 0 deixa _PRARO_POOL/_PRARO_ACTIVE (as sessões ATIVAS contadas, o denominador do teto)/_PRARO_TETO/_PRARO_N/_PRARO_WHY e _PRARO_KIND (full | unread).
 # <pool> vazio → o pool a que a bead já está presa (_pilot_raro_pool_of_bead); sem pool conhecido → rc 1 (dispatch_one decide depois, com o alvo de verdade).
 _pilot_raro_cap_full_for() {
   local _b="${1:-}" _pool="${2:-}" _st _active _teto _bid
