@@ -113,12 +113,12 @@ class TestFormasDoPilot(Bordas):
         pilot = ["[2026-12-06 10:05:00] [pilot-dispatcher] Dispatch complete (node): bead=ga-a alias=a (x)",
                  "[2026-12-06 10:25:00] [pilot-dispatcher] Dispatch complete (node): bead=ga-a alias=b (x)"]
         cel = self.com([Q("13:00", "ga-a")], pilot)["despachadas"]
-        self.assertEqual((cel["valor"], cel["outro_caminho"]), (2, 0))
+        self.assertEqual((cel["valor"], cel["reenvios"], cel["outro_caminho"]), (1, 1, 0))  # ga-z03ze0m: despachadas conta BEADS; a 2ª vez de ga-a é reenvio, não despacho a mais
 
     def test_bead_do_despacho_que_o_bd_nao_aceitaria_apaga_o_outro_caminho(self):
         pilot = ["[2026-12-06 10:05:00] [pilot-dispatcher] Dispatch complete: sling_bead=Ga_X!! target=dog slot=dog-1"]
         cel = self.com([Q("13:00", "ga-a")], pilot)["despachadas"]
-        self.assertEqual(cel["valor"], 1)
+        self.assertIsNone(cel["valor"])  # ga-z03ze0m: o único despacho não traz bead legível, então nenhuma bead foi contada: «não medido», nunca 0 nem 1
         self.assertNotIn("outro_caminho", cel)
         self.assertEqual(cel["despacho_sem_bead"], 1)
 

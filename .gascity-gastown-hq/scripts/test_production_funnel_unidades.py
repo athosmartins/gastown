@@ -131,7 +131,7 @@ class TestDespachadasEOutroCaminho(Unidades):
             "[2026-12-06 11:00:00] [pilot-dispatcher] Dispatch complete: target=dog slot=dog-1 reuse=0 session_state=none",
         ]) + "\n")
         cel = self.dia06()["despachadas"]
-        self.assertEqual(cel["valor"], 3)  # a linha continua contando como despacho
+        self.assertEqual(cel["valor"], 2)  # ga-z03ze0m: despachadas conta BEADS; a linha sem bead legível não é bead contada e não some (`despacho_sem_bead`)
         self.assertNotIn("outro_caminho", cel)  # mas não dá para saber de que bead era: não existe «3», nem «2», nem «0»
         self.assertEqual(cel.get("despacho_sem_bead"), 1)
 

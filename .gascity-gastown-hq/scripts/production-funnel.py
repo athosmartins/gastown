@@ -11,7 +11,7 @@ USO  production-funnel.py [--city DIR] [--agora ISO|epoch] [--dias N=7] [--horas
 OS 8 INDICADORES  mergeadas 160/dia · despachadas 200 · enviadas ao gate 200 · revisadas 200 · aprovação na 1ª tentativa 80% · mergeadas no ar em ≤ 2 h 95% · fila despachável ≥ 20 · vagas ocupadas ≥ 80% por máquina.
   De onde vem cada um, a definição e o que fica de fora: docs/runbooks/production-funnel.md.
 CONSERTO RARO  (ga-dnap4dj.2, decisão do Athos 11/12) a bead mergeada com rótulo `raro-de:*` conta À PARTE, fora da meta de 160: a célula `mergeadas` traz `valor` = as que NÃO são conserto raro (é ele que a meta compara), `raros` = os consertos raro-de:* ("+M") e `rotulo_ilegivel` = as mergeadas cujo rótulo não deu para ler (bead que o `bd` não devolveu, `labels` que não é lista de texto, veredito sem id de bead legível). Três estados: ilegível NÃO entra no `valor` (não vira «não é raro») e NÃO some (tem linha própria); bead SEM a chave `labels` é bead sem rótulo (o `bd` a omite quando não há), não ilegível. Nenhuma lida = `valor` null. Campos ADITIVOS: `versao` segue 1.
-UNIDADE  (ga-qzosno7, decisão do Athos 13/12) `enviadas` e `revisadas` contam BEADS DIFERENTES na janela (a meta de 200 compara o `valor`); `reenvios` = os eventos que repetem bead já contada, `bead_ilegivel` = os sem id legível (fora das duas contas, mas não somem). `revisadas` traz `abortadas` (spawn_abort), `superseded` e `sem_veredito`; `despachadas` traz `outro_caminho` = enviadas na janela que o Pilot não despachou nela (a chave some, nunca vira 0, se algum despacho não traz bead legível ou uma fonte não cobre a janela). Campos ADITIVOS: `versao` segue 1.
+UNIDADE  (ga-qzosno7, decisão do Athos 13/12) `enviadas` e `revisadas` contam BEADS DIFERENTES na janela (a meta de 200 compara o `valor`); `reenvios` = os eventos que repetem bead já contada, `bead_ilegivel` = os sem id legível (fora das duas contas, mas não somem). `revisadas` traz `abortadas` (spawn_abort), `superseded` e `sem_veredito`; `despachadas` (ga-z03ze0m) conta BEADS DIFERENTES despachadas pelo Pilot (`Dispatch complete` + a sessão que o top-up do pool abriu), manda `unidade: "beads"`, `reenvios` e `despacho_sem_bead`, e traz `outro_caminho` = enviadas na janela que o Pilot não despachou nela (a chave some, nunca vira 0, se algum despacho não traz bead legível ou uma fonte não cobre a janela). Campos ADITIVOS: `versao` segue 1.
 ERRO × VAZIO  cada célula é um valor medido (0 medido incluso) ou null com a `nota` do motivo. Fonte que não abre, que não cobre a janela inteira (log girado), que falha ou que não distingue zero de «não respondeu» (lista vazia de notebook: o provider cala o que não responde) dá null: nunca 0.
   Entrega lida só em parte (o gc ou o bd falhou): a célula do indicador 6 traz `merges` e `sem_leitura` com a `nota`, a linha do placar diz «(entregas lidas X de Y)», e com mais de 10% sem leitura a célula perde o status.
 RECURSOS  `recursos` (wa-l2qcy7.1, campo ADITIVO: o contrato `versao` 1 não muda): média e pico de CPU% e RAM% de cada máquina NO DIA local (e a média por hora), lidos de .gc/host-resources.jsonl, que o
@@ -43,6 +43,8 @@ SEMAFORO = {"verde": "🟢", "amarelo": "🟡", "vermelho": "🔴", None: "⚪"}
 PILOT_TS = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] ")
 DESPACHO = re.compile(r"\[pilot-dispatcher\] +Dispatch complete(?: \([a-z-]+\))?: ")  # as 3 formas (sling, node, rig-native) são exclusivas por despacho
 DESP_BEAD = re.compile(r"(?:sling_bead|bead)=(\S+)")  # o id da bead que o Pilot despachou: `sling_bead=<id>` (forma sling) ou `bead=<id>` (node e rig-native); o 1º que aparece depois do «Dispatch complete» (ga-qzosno7)
+TOPUP = re.compile(r"\[pilot-dispatcher\] +ga-93yxc: pool top-up — \S+ session spawned for ")  # o top-up do pool (ga-93yxc) que ABRIU a sessão: a linha de sucesso, `… session spawned for <bead>. [ga-oa004t …]`. A de tentativa (`… — spawning.`) NÃO conta: o spawn pode falhar (13/12: 66 tentativas, 54 sessões abertas) (ga-z03ze0m)
+TOPUP_BEAD = re.compile(r"(\S+?)\.(?:\s|$)")  # o id que vem depois de «session spawned for »: o ponto final da frase não faz parte dele (`wa-x.4.2.` → `wa-x.4.2`)
 FILA = re.compile(r"Emitted dispatchable queue .*\(count=(\d+),")
 FILA_MAX_DIGITOS, CAP_MAX = 9, 10_000  # FILA_MAX_DIGITOS: um `count=` com mais dígitos não é tamanho de fila · CAP_MAX: um `cap` de host acima dele não é vaga de sessão (hoje são 3 a 10). Os dois vêm de arquivo editável à mão e, sem teto, um número gigante virava OverflowError/ValueError que derrubava o funil inteiro (wa-v24hdn)
 RAM_PICO_ALTO, LOCAL_HOST = 90.0, "mini64"  # RAM com pico a partir daqui acende `pico_alto` (decisão técnica do wa-l2qcy7, 10/12) · nome do mini local nos registros do amostrador
@@ -124,7 +126,7 @@ class Fonte:
 
 
 def ler_pilot(path):
-    """pilot-dispatcher.log (hora local): despachos (`Dispatch complete`, com o id da bead ou None) e amostras da fila despachável (`Emitted dispatchable queue … count=N`)."""
+    """pilot-dispatcher.log (hora local): despachos (`Dispatch complete` e a sessão que o top-up do pool abriu, `ga-93yxc: pool top-up — … session spawned for <bead>.`, com o id da bead ou None) e amostras da fila despachável (`Emitted dispatchable queue … count=N`)."""
     f, ult = Fonte("pilot_log"), None
     # vazio → ok sem eventos (0 medido nas janelas que o log cobre); falhou/ilegível → ausente (ENOENT) / ilegivel (outro erro) e nenhum evento: as janelas saem null
     try:
@@ -137,14 +139,15 @@ def ler_pilot(path):
                     f.desde = _local(ln[1:20])
                 m = FILA.search(ln) if "dispatchable queue" in ln else None
                 dm = DESPACHO.search(ln) if not m and "Dispatch complete" in ln else None
-                if not m and not dm:
+                tm = TOPUP.search(ln) if not m and not dm and "session spawned for " in ln else None
+                if not m and not dm and not tm:
                     continue
                 t = _local(ln[1:20])
-                # despacho vale 1 e carrega o id da bead; vazio → None (despacho sem `bead=` que o bd aceite: conta como despacho, mas a conta de «outro caminho» deixa de ser possível, ver `outro_caminho`); `count=` com mais de FILA_MAX_DIGITOS dígitos não é tamanho de fila (o `int()` recusa 4301+ e a média estoura o float com 309+) → n = None: a linha entra em `ilegiveis` e não vira amostra
+                # despacho vale 1 e carrega o id da bead; vazio/ilegível → None (despacho sem `bead=` ou sem o id depois de «session spawned for » que o bd aceite: NÃO conta como bead e vai a `despacho_sem_bead`, e a conta de «outro caminho» deixa de ser possível, ver `despachos` e `outro_caminho`); `count=` com mais de FILA_MAX_DIGITOS dígitos não é tamanho de fila (o `int()` recusa 4301+ e a média estoura o float com 309+) → n = None: a linha entra em `ilegiveis` e não vira amostra
                 if m:
                     n = int(m.group(1)) if len(m.group(1)) <= FILA_MAX_DIGITOS else None
                 else:
-                    b = DESP_BEAD.search(ln, dm.end())
+                    b = DESP_BEAD.search(ln, dm.end()) if dm else TOPUP_BEAD.match(ln, tm.end())  # despacho do Pilot (`Dispatch complete`) ou top-up do pool (ga-z03ze0m): os dois viram o MESMO evento `despacho`, e a bead que passa pelos dois conta uma vez
                     n = b.group(1) if b and ID_OK.fullmatch(b.group(1)) else None
                 if t is None or (m and n is None):
                     f.ilegiveis += 1
@@ -486,6 +489,14 @@ def beads(g):
     return len(set(ok)), len(ok) - len(set(ok)), len(g) - len(ok)
 
 
+def despachos(g):
+    """(beads DISTINTAS, repetidos, despachos sem id de bead legível) dos despachos `g` (ids de bead ou None, como `ler_pilot` os guarda); None quando g é None (o Pilot não cobre a janela). Igual ao `beads` do gate: a bead conta UMA vez, o evento que a repete vai a `reenvios` e o sem id legível a `despacho_sem_bead`, que não entram no valor e não somem (ga-z03ze0m)."""
+    if g is None:
+        return None
+    ok = [b for b in g if b]
+    return len(set(ok)), len(ok) - len(set(ok)), len(g) - len(ok)
+
+
 def ultimos(f, jans):
     """Por janela, {bead: carimbo do ÚLTIMO envio} das `enviada` dela (bead de id ilegível fica fora); None quando a fonte não cobre a janela."""
     starts, out = [j[1] for j in jans], [{} if f.cobre(j[1]) else None for j in jans]
@@ -512,7 +523,7 @@ def sem_veredito(ult, fecho):
 
 
 def outro_caminho(desp, env):
-    """Os campos de `despachadas` sobre o que o Pilot NÃO despachou: `outro_caminho` = beads distintas enviadas ao gate na janela sem despacho do Pilot na janela. Despacho sem id de bead legível → NÃO dá para dizer (sai `despacho_sem_bead` com a contagem, nunca um número chutado); fonte que não cobre a janela → {}."""
+    """Os campos de `despachadas` sobre o que o Pilot NÃO despachou: `outro_caminho` = beads distintas enviadas ao gate na janela sem despacho do Pilot (`Dispatch complete` ou top-up do pool) na janela. Despacho sem id de bead legível → NÃO dá para dizer (sai `despacho_sem_bead` com a contagem, nunca um número chutado); fonte que não cobre a janela → {}."""
     # vazio → outro_caminho 0 medido (todas as enviadas passaram pelo Pilot); falhou/ilegível → {} ou só `despacho_sem_bead`: a chave `outro_caminho` some, nunca vira 0
     if desp is None or env is None:
         return {}
@@ -557,7 +568,13 @@ def tabela(jans, agora, pil, gate, ent, rotulos=None):
         # revisadas/enviadas contam BEADS DIFERENTES (decisão do Athos 13/12): `reenvios` = a FAIL que voltou e a revisão repetida, `abortadas`/`superseded` = o que não virou veredito, `sem_veredito` = beads enviadas na janela que nenhum veredito, superseded ou fecho encerrou até agora; `outro_caminho` = enviadas na janela que o Pilot não despachou nela (ga-qzosno7)
         por_bead("revisadas", beads(None if ver[i] is None else [d for d in ver[i] if not remerge(d) and d.get("reviewers") != 0]), gate,
                  abortadas=cnt(abo[i]), superseded=cnt(sup[i]), sem_veredito=None if ult[i] is None else sem_veredito(ult[i], fecho))
-        cel("despachadas", cnt(desp[i]), pil, "", extra=outro_caminho(desp[i], env[i]))
+        # despachadas conta BEADS DIFERENTES (Dispatch complete + top-up do pool, ga-z03ze0m) e manda a unidade; o evento sem id legível NÃO entra no valor e NÃO some (`despacho_sem_bead`); só ilegíveis → valor None («não medido», nunca 0); com mais de MAX_SEM ilegíveis a célula perde o status
+        dd = despachos(desp[i])
+        dist, rep, sem_id = dd or (None, None, 0)
+        nada = dd is not None and sem_id > 0 and dist + rep == 0
+        cel("despachadas", None if dd is None or nada else dist, pil, "nenhum dos %d despachos da janela traz id de bead legível" % sem_id if nada else "",
+            extra=dict(outro_caminho(desp[i], env[i]), unidade="beads", reenvios=None if dd is None or nada else rep, despacho_sem_bead=sem_id or None),
+            mudo=dd is not None and sem_id > MAX_SEM * (dist + rep + sem_id))
         por_bead("enviadas", beads(env[i]), gate)
         cel("fila", round(sum(fila[i]) / len(fila[i]), 1) if fila[i] else None, pil, "nenhuma amostra da fila nesta janela")
         p = prim[i] or []
