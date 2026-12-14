@@ -140,7 +140,7 @@ r=$(run_ny "echo \"dog=\$(pre '$J_DOG') rig=\$(pre '$J_RIG') wa=\$(pre '$J_WA') 
 [ "$r" = "dog=0 rig=0 wa=1 ps=1 veto=1 lixo=1 semid=1" ] && ok "dog roteado e rig→dog: isentam · wa-worker, ps-worker, veto, JSON que não se lê e JSON sem id: cedem — $r" || bad "invólucro pré-claim decidiu errado: $r"
 
 echo "── os pontos de chamada no dispatcher"
-L_PRE=$(grep -n '_pilot_priority_yield_for "\$pick" && ! _pilot_priority_node_exempt_pre "\$pick"' "$DISPATCHER" | head -1 | cut -d: -f1)
+L_PRE=$(grep -n '_pilot_priority_yield_for "\$pick"[^&]*&& ! _pilot_priority_node_exempt_pre "\$pick"' "$DISPATCHER" | head -1 | cut -d: -f1)   # ga-09sqcl2: a pool argument may sit between the bead and the && 
 L_POST=$(grep -n 'if _pilot_priority_node_exempt "\$STORY_ID" "\$_PYS_TARGET" "\$_PYS_NATIVE" "\$STORY_LABELS"; then' "$DISPATCHER" | head -1 | cut -d: -f1)
 L_RESET=$(grep -n '^  _PNY_EXEMPT_THIS=0$' "$DISPATCHER" | head -1 | cut -d: -f1)
 L_HOOK=$(grep -n '_pilot_node_first_dispatch "\$STORY_ID" "\$STORY_BEAD_CITY" "\$STORY_TITLE"' "$DISPATCHER" | head -1 | cut -d: -f1)

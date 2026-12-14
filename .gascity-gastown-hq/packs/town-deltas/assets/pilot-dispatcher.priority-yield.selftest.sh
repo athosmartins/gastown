@@ -3,10 +3,13 @@
 #
 # Athos, 2026-10-12: "Por que diabos estamos entregando beads p2 e p3 enquanto temos dezenas de p0 e p1 pra trabalharmos?"
 # The city-wide order (priority > type > age) only ranked beads INSIDE one pool; nothing compared a PS bead with a WA bead. The rule
-# under test: while a P0/P1 bead waits behind a pool that is at its session cap, no P2/P3/P4 bead opens a NEW session in any pool.
+# under test: while a P0/P1 bead waits behind a pool that is at its session cap, no P2/P3/P4 bead opens a NEW session in THAT pool
+# (ga-09sqcl2: the first version said "in any pool" and held idle pools behind a P1 stuck at another pool's cap — now only the capacity the waiter
+# waits for is held; see pilot-dispatcher.priority-yield-cross-pool.selftest.sh for the cross-pool matrix, and the 'PRIORITY ACROSS RIGS' block).
 #
 # The bead's own selftest spec, in the order it wrote it — these are the CONTROLS, and each one is its own scenario below:
-#   C1  P0 of WA waiting + P2 of PS ready                  -> the PS bead cedes (no claim, no session)            [part C]
+#   C1  P0 of WA waiting + P2 of WA ready                  -> the WA bead cedes (no claim, no session)            [part C]
+#       (ga-09sqcl2: it used to say "P2 of PS" — a P2 of ANOTHER pool no longer cedes; that matrix is in pilot-dispatcher.priority-yield-cross-pool.selftest.sh)
 #   C2  no P0/P1 waiting + P2 of PS ready                  -> the PS bead dispatches, exactly as before             [part C]
 #   C3  the WA reading FAILS + P2 of PS ready              -> the PS bead dispatches, the sweep says it was blind   [part C]
 # Without C2 and C3 a rule that cedes EVERYTHING would pass C1: the controls are what keep it honest.
@@ -225,9 +228,12 @@ out="$(run_py "$(scan_with "$POP2")")"
 # ── C: the three controls from the bead ──────────────────────────────────────────────────────────────────────────────
 echo "C. the bead's controls — the decision for a P2 bead of PS"
 P2PS="$(bead ps-p2 2 ps-worker ps)"
+P2WA="$(bead wa-p2 2 wa-worker wa)"
 reset; cap wa-worker 2 2; cap ps-worker 0 1
-out="$(run_py "$(scan_with "$POP"); _pilot_priority_yield_for '$P2PS' && echo \"CEDES class=\$_PY_CAND_CLASS\" || echo DISPATCHES")"
-echo "$out" | grep -qx "CEDES class=2" && ok "C1 P0 of WA waiting + P2 of PS ready → the PS bead CEDES" || bad "C1: $out"
+out="$(run_py "$(scan_with "$POP"); _pilot_priority_yield_for '$P2WA' && echo \"CEDES class=\$_PY_CAND_CLASS\" || echo DISPATCHES")"
+echo "$out" | grep -qx "CEDES class=2" && ok "C1 P0 of WA waiting at wa-worker's cap + P2 of WA ready → the WA bead CEDES" || bad "C1: $out"
+out="$(run_py "$(scan_with "$POP"); _pilot_priority_yield_for '$P2PS' && echo CEDES || echo DISPATCHES")"
+[ "$(echo "$out" | tail -1)" = "DISPATCHES" ] && ok "C1b ga-09sqcl2: the same P0 of WA + a P2 of PS (ps-worker has room) → the PS bead DISPATCHES (it never takes the slot the P0 waits for)" || bad "C1b: $out"
 reset; cap wa-worker 1 2; cap ps-worker 0 1
 out="$(run_py "$(scan_with "$POP"); _pilot_priority_yield_for '$P2PS' && echo CEDES || echo DISPATCHES")"
 echo "$out" | grep -qx "DISPATCHES" && ok "C2 (control) no P0/P1 waiting + P2 of PS ready → the PS bead DISPATCHES as before" || bad "C2: $out"
@@ -242,7 +248,7 @@ SET="$(scan_with "$POP")"
 for spec in "P2:2:CEDES" "P3:3:CEDES" "P4:4:CEDES" "P1:1:KEEPS" "P0:0:KEEPS" "unreadable:-:KEEPS" "string-priority:str:KEEPS"; do
   reset; cap wa-worker 2 2; cap ps-worker 0 1
   lbl="${spec%%:*}"; rest="${spec#*:}"; pr="${rest%%:*}"; want="${rest##*:}"
-  out="$(run_py "$SET >/dev/null; _pilot_priority_yield_for '$(bead cand "$pr" ps-worker ps)' && echo CEDES || echo KEEPS")"
+  out="$(run_py "$SET >/dev/null; _pilot_priority_yield_for '$(bead cand "$pr" wa-worker wa)' && echo CEDES || echo KEEPS")"
   [ "$(echo "$out" | tail -1)" = "$want" ] && ok "D $lbl bead → $want" || bad "D $lbl bead: wanted $want, got '$(echo "$out" | tail -1)'"
 done
 reset; cap wa-worker 2 2
@@ -256,13 +262,13 @@ out="$(run_py "$SET >/dev/null; PILOT_PRIORITY_YIELD=0; _pilot_priority_yield_fo
 [ "$(echo "$out" | tail -1)" = "KEEPS" ] && ok "D switching the rule off mid-sweep stops ceding at once" || bad "D off: $out"
 reset; cap wa-worker 2 2
 out="$(run_py "$SET >/dev/null; _pilot_priority_yield_for '$(bead dog-p2 2 gastown.dog hq)' && echo CEDES || echo KEEPS")"
-[ "$(echo "$out" | tail -1)" = "CEDES" ] && ok "D a P2 destined to the dog pool cedes too (the rule is for ANY pool)" || bad "D dog: $out"
+[ "$(echo "$out" | tail -1)" = "KEEPS" ] && ok "D a P2 destined to the dog pool does NOT cede to a waiter at wa-worker's cap (ga-09sqcl2: another pool; the dog pool shares nothing with it)" || bad "D dog: $out"
 
 # ── E: a waiter learned during dispatch ──────────────────────────────────────────────────────────────────────────────
 echo "E. a P0/P1 that ends QUEUED during the sweep's own dispatch becomes a waiter"
 reset
-out="$(run_py "_pilot_priority_waiter_note '$(bead new1 1 - wa)' wa-worker 2 2; echo \"WAIT=\${_PY_WAIT_ID:-} POOL=\${_PY_WAIT_POOL:-}\"; _pilot_priority_yield_for '$P2PS' && echo CEDES || echo KEEPS")"
-echo "$out" | grep -qx "WAIT=new1 POOL=wa-worker" && echo "$out" | grep -qx "CEDES" && ok "E1 first-sight P1 queued behind wa-worker → waiter; the P2 of PS cedes from then on" || bad "E1: $out"
+out="$(run_py "_pilot_priority_waiter_note '$(bead new1 1 - wa)' wa-worker 2 2; echo \"WAIT=\${_PY_WAIT_ID:-} POOL=\${_PY_WAIT_POOL:-} KIND=\${_PY_WAIT_KIND:-}\"; _pilot_priority_yield_for '$P2WA' && echo CEDES || echo KEEPS")"
+echo "$out" | grep -qx "WAIT=new1 POOL=wa-worker KIND=pool" && echo "$out" | grep -qx "CEDES" && ok "E1 first-sight P1 queued behind wa-worker → waiter (kind pool); the P2 of WA cedes from then on" || bad "E1: $out"
 reset
 out="$(run_py "_pilot_priority_waiter_note '$P2PS' ps-worker 1 1; echo \"WAIT=[\${_PY_WAIT_ID:-}]\"")"
 [ "$out" = "WAIT=[]" ] && ok "E2 a P2 that queues is NOT a waiter (only P0/P1 make others cede)" || bad "E2: $out"
@@ -273,12 +279,12 @@ out="$(run_py "$SET >/dev/null; _pilot_priority_waiter_note '$(bead later 1 - ps
 # ── F: the pool top-up asks by id ────────────────────────────────────────────────────────────────────────────────────
 echo "F. the top-up holds an id, not a bead"
 reset; cap wa-worker 2 2
-out="$(run_py "$SET >/dev/null; _pilot_priority_project_emit '$(arr "$(bead wa-p0 0 wa-worker wa)" "$(bead ps-p2 2 ps-worker ps)" "$(bead ps-p1 1 ps-worker ps)")'; _PY_WAIT_ID=wa-p0; _pilot_priority_yield_for_id ps-worker ps-p2 && echo CEDES || echo KEEPS")"
-[ "$(echo "$out" | tail -1)" = "CEDES" ] && ok "F1 the class comes from the emit's map: ps-p2 cedes" || bad "F1: $out"
-out="$(run_py "_pilot_priority_project_emit '$(arr "$(bead wa-p0 0 wa-worker wa)" "$(bead ps-p1 1 ps-worker ps)")'; _PY_WAIT_ID=wa-p0; _pilot_priority_yield_for_id ps-worker ps-p1 && echo CEDES || echo KEEPS")"
+out="$(run_py "$SET >/dev/null; _pilot_priority_project_emit '$(arr "$(bead wa-p0 0 wa-worker wa)" "$(bead wa-p2 2 wa-worker wa)" "$(bead ps-p1 1 ps-worker ps)")'; _PY_WAIT_ID=wa-p0; _pilot_priority_yield_for_id wa-worker wa-p2 && echo CEDES || echo KEEPS")"
+[ "$(echo "$out" | tail -1)" = "CEDES" ] && ok "F1 the class comes from the emit's map: wa-p2 cedes (top-up of the waiter's own pool)" || bad "F1: $out"
+out="$(run_py "_pilot_priority_project_emit '$(arr "$(bead wa-p0 0 wa-worker wa)" "$(bead ps-p1 1 ps-worker ps)")'; _PY_WAIT_ID=wa-p0; _PY_WAIT_KIND=pool; _PY_WAIT_POOL=wa-worker; _pilot_priority_yield_for_id wa-worker ps-p1 && echo CEDES || echo KEEPS")"
 [ "$out" = "KEEPS" ] && ok "F2 a P1 in the top-up never cedes" || bad "F2: $out"
-reset; touch "$WORK/store.ok"; bead ghost 3 ps-worker ps > "$WORK/show.ghost.json"
-out="$(run_py "_PY_WAIT_ID=wa-p0; _PY_WAIT_PRIO=0; _pilot_priority_yield_for_id ps-worker ghost && echo CEDES || echo KEEPS")"
+reset; touch "$WORK/store.ok"; bead ghost 3 wa-worker wa > "$WORK/show.ghost.json"
+out="$(run_py "_PY_WAIT_ID=wa-p0; _PY_WAIT_PRIO=0; _PY_WAIT_KIND=pool; _PY_WAIT_POOL=wa-worker; _pilot_priority_yield_for_id wa-worker ghost && echo CEDES || echo KEEPS")"
 [ "$out" = "CEDES" ] && ok "F3 a bead the emit did not carry is read from its own store (P3 → cedes)" || bad "F3: $out"
 reset; rm -f "$WORK/store.ok"
 out="$(run_py "_PY_WAIT_ID=wa-p0; _pilot_priority_yield_for_id ps-worker ghost && echo CEDES || echo KEEPS; echo \"BLIND=\$PRIORITY_YIELD_BLIND_TOPUP\"")"
@@ -327,7 +333,7 @@ out="$(run_py "_pilot_priority_pool_bound_pre '$(bead x 2 - wa | jq -c '.metadat
 # is never handed a session, so it must not make a gate-rejected fix (the work focus mode exists to let through) cede.
 echo "J. waiters the sweep itself could never dispatch (gate focus ON, respawn brake)"
 FIXLBL="gate:needs-fix"
-P2FIX="$(bead ps-fix 2 ps-worker ps task "$FIXLBL")"
+P2FIX="$(bead wa-fix 2 wa-worker wa task "$FIXLBL")"
 POPJ="$(arr "$(bead wa-new0 0 wa-worker wa task story:approved)" "$(bead ps-p1fix 1 ps-worker ps task "$FIXLBL")")"
 reset; cap wa-worker 2 2; cap ps-worker 0 1
 out="$(run_py "PILOT_GATE_FOCUS=1; $(scan_with "$(arr "$(bead wa-new0 0 wa-worker wa task story:approved)")"); _pilot_priority_yield_for '$P2FIX' && echo CEDES || echo DISPATCHES")"
@@ -372,7 +378,6 @@ P_PROJ="$(pred "$PROJECT_SRC")"; P_FILT="$(pred "$(fn_src _filter_candidates)")"
 echo "K. a P0/P1 the target pool's probe refuses (ga-qmfm8r)"
 LBL_PR="delivery:pending-restart"
 P0PR="$(bead wa-p0 0 wa-worker wa task "gate:needs-fix,$LBL_PR")"
-P2WA="$(bead wa-p2 2 wa-worker wa)"
 reset; cap wa-worker 2 2
 out="$(run_py "$(scan_with "$(arr "$P0PR")"); _pilot_priority_yield_for '$P2WA' && echo CEDES || echo DISPATCHES")"
 echo "$out" | grep -qx "WAIT= BLIND=0" && echo "$out" | grep -qx "DISPATCHES" \
@@ -523,7 +528,7 @@ grep -qF -- "--set-metadata gc.session_name=$SESS_A" "$WORK/bd.writes" && grep -
   && ok "L1c ...with the same gc.session_name / gc.work_dir a real claim writes (the reclaim guard heals from them)" || bad "L1c: $(cat "$WORK/bd.writes" 2>/dev/null)"
 logged "wa-p1" && logged "$SESS_A" && logged "NOT counted as waiting" && ok "L1d the log says which bead, which session, and that it is not counted as waiting" || bad "L1d: $(cat "$WORK/log.txt")"
 reset; : > "$WORK/store.ok"; cap wa-worker 2 2; claim_state wa-p1 open ""; sessions "$(sess wa-worker-adhoc-zzz 'pool top-up: wa-other')"
-out="$(run_py "$(scan_with "$POPL"); _pilot_priority_yield_for '$P2PS' && echo CEDES || echo DISPATCHES")"
+out="$(run_py "$(scan_with "$POPL"); _pilot_priority_yield_for '$P2WA' && echo CEDES || echo DISPATCHES")"
 echo "$out" | grep -qx "WAIT=wa-p1 BLIND=0" && echo "$out" | grep -qx "CEDES" && [ "$(writes)" = "0" ] \
   && ok "L2 (control) the same P1 with NO session on it (only one for another bead) → still the head waiter, the P2 cedes, nothing is written — as today" || bad "L2: $out writes=$(writes)"
 reset; : > "$WORK/store.ok"; cap wa-worker 2 2; claim_state wa-p1 open ""; sessions "$(sess wa-worker-adhoc-wa-p1x 'pool top-up: wa-p1.2')"
@@ -607,8 +612,8 @@ reset; : > "$WORK/store.ok"; claim_state wa-p1 open ""; : > "$WORK/sessions.fail
 out="$(run_py "_pilot_priority_waiter_note '$(bead wa-p1 1 wa-worker wa)' wa-worker 2 2; echo \"WAIT=[\${_PY_WAIT_ID:-}] BLIND=\${_PY_BLIND}\"")"
 [ "$out" = "WAIT=[] BLIND=1" ] && ok "L11c the roster cannot be read → not recorded, BLIND=1" || bad "L11c: $out"
 reset; : > "$WORK/store.ok"; claim_state new1 open ""; sessions "$(sess "$SESS_A" 'pool top-up: new1')"
-out="$(run_py "_pilot_priority_waiter_note '$(bead new1 1 - wa)' '' 2 2; echo \"WAIT=[\${_PY_WAIT_ID:-}]\"")"
-[ "$out" = "WAIT=[new1]" ] && ok "L11d a bead with no route and no pool argument (first sight) keeps the old behaviour: no pool, no top-up session to look for" || bad "L11d: $out"
+out="$(run_py "_pilot_priority_waiter_note '$(bead new1 1 - wa)' '' 2 2; echo \"WAIT=[\${_PY_WAIT_ID:-}] BLIND=\${_PY_BLIND}\"")"
+[ "$out" = "WAIT=[] BLIND=1" ] && ok "L11d (ga-09sqcl2) a bead with no pool and no kind (first sight, unknown queue) → cannot tell which capacity it waits for: not recorded, BLIND=1, nothing cedes on a guess" || bad "L11d: $out"
 
 # L12 — the claim is written AT SPAWN, before the worker boots (the cause, not just the repair): the session then resumes it in Step 1a.
 reset; : > "$WORK/store.ok"; claim_state wa-p1 open ""; sessions "$(sess "$SESS_A" 'pool top-up: wa-p1')"
@@ -726,6 +731,59 @@ L_Y1M="$(grep -n -m1 'ga-y1m40: dispatched=0 with free slots' "$DISPATCHER" | cu
 L_DONE="$(grep -n 'log "=== Pilot sweep complete: dispatched=' "$DISPATCHER" | tail -1 | cut -d: -f1)"   # the last one: the end of the sweep
 { [ -n "$L_STALL" ] && [ -n "$L_Y1M" ] && [ -n "$L_DONE" ] && [ "$L_Y1M" -lt "$L_STALL" ] && [ "$L_STALL" -lt "$L_DONE" ]; } \
   && ok "I11 the yield-stall alarm runs once per sweep, after Step 5's own streak and before the sweep-complete line" || bad "I11 y1m40=$L_Y1M stall=$L_STALL done=$L_DONE"
+# ga-09sqcl2: the decision needs the CANDIDATE's pool — a call site that forgets to pass it (or passes the wrong one) silently restores the bug.
+L_YLANE_POOL="$(grep -c '_pilot_priority_yield_for "\$pick" "\$(_pilot_priority_pool_of_pre "\$pick")"' "$DISPATCHER")"
+L_YONE_POOL="$(grep -c '_pilot_priority_yield_for "\$STORY" "\$_PYS_TARGET"' "$DISPATCHER")"
+{ [ "${L_YLANE_POOL:-0}" = "1" ] && [ "${L_YONE_POOL:-0}" = "1" ]; } \
+  && ok "I12 both yield call sites hand over the pool the bead goes to (the pre-claim skip: its route or the dog pool; dispatch_one: the chosen target)" || bad "I12 lane=$L_YLANE_POOL one=$L_YONE_POOL"
+L_NOTE_POOL="$(grep -c '_pilot_priority_waiter_note "\$pick" "\$_PCAP_POOL" "\$_PCAP_LIVE" "\$_PCAP_MAX" pool$' "$DISPATCHER")"
+L_NOTE_KIND="$(grep -c '_pilot_priority_waiter_note "\$pick" "\$_py_wp" "" "" "\$_py_wk"' "$DISPATCHER")"
+L_KIND_G="$(grep -c 'rig_native_global_session_cap_queued) _py_wk="global"' "$DISPATCHER")"
+L_KIND_P="$(grep -c 'rig_native_pool_session_cap_queued)   _py_wk="pool"' "$DISPATCHER")"
+{ [ "${L_NOTE_POOL:-0}" = "1" ] && [ "${L_NOTE_KIND:-0}" = "1" ] && [ "${L_KIND_G:-0}" = "1" ] && [ "${L_KIND_P:-0}" = "1" ]; } \
+  && ok "I13 both queued-notes say WHICH capacity: the pre-claim cap skip 'pool'; the post-dispatch one reads it from DISPATCHER's own result (global / pool; anything else → empty = cannot tell)" || bad "I13 pool=$L_NOTE_POOL kind=$L_NOTE_KIND g=$L_KIND_G p=$L_KIND_P"
+
+# ── M: the same-capacity decision itself (ga-09sqcl2) — the helpers, in isolation ───────────────────────────────────────
+echo "M. which pool competes for which capacity"
+out="$(run_py 'for n in wa-worker wa-worker-remote ps-worker ps-worker-remote gastown.dog gastown.dog-3 oracle-wa "" wa-workers; do printf "[%s]" "$(_pilot_priority_pool_family "$n")"; done')"
+[ "$out" = "[wa][wa][ps][ps][dog][dog][][][]" ] && ok "M1 pool families: wa-worker*/ps-worker*/gastown.dog* map to wa/ps/dog; a crew name, empty and a near-miss ('wa-workers') map to nothing" || bad "M1: $out"
+reset; builders_hq() { printf 'gastown.dog' > "$WORK/builders.hq"; }; builders_hq
+out="$(run_py "_pilot_priority_pool_of_pre '$(bead a 2 wa-worker wa)'; echo; _pilot_priority_pool_of_pre '$(bead b 2 - hq | jq -c '.metadata["story.rig"]="hq"')'; echo; _pilot_priority_pool_of_pre '$(bead c 2 ps-worker ps)'")"
+[ "$out" = "$(printf 'wa-worker\ngastown.dog\nps-worker')" ] && ok "M2 pool of a bead the pre-claim skip accepted: its pool route, or the dog pool (the rig-resolved case)" || bad "M2: $out"
+# the matrix: kind x waiter pool x candidate -> rc (0 cede, 1 dispatch, 2 cannot tell)
+mx() { # <kind> <waiter-pool> <candidate> <want-rc>
+  local _o
+  _o="$(run_py "_PY_WAIT_ID=w; _PY_WAIT_KIND='$1'; _PY_WAIT_POOL='$2'; _pilot_priority_shares_capacity '$3'; echo \"rc=\$?\"")"
+  [ "$_o" = "rc=$4" ] && ok "M3 shares_capacity kind=${1:-∅} waiter=${2:-∅} candidate=${3:-∅} → rc $4" || bad "M3 kind=$1 waiter=$2 cand=$3: wanted rc=$4, got '$_o'"
+}
+mx pool wa-worker wa-worker 0
+mx pool wa-worker wa-worker-remote 0
+mx pool wa-worker ps-worker 1
+mx pool wa-worker gastown.dog 1
+mx pool ps-worker wa-worker 1
+mx pool ps-worker ps-worker 0
+mx global wa-worker wa-worker 0
+mx global wa-worker ps-worker 0
+mx global ps-worker gastown.dog 1
+mx pool wa-worker "" 2
+mx pool wa-worker oracle-wa 2
+mx pool "" wa-worker 2
+mx pool oracle-wa wa-worker 2
+mx "" wa-worker wa-worker 2
+mx weird wa-worker wa-worker 2
+reset; cap wa-worker 2 2
+out="$(run_py "$(scan_with "$POP"); _pilot_priority_yield_for '$(bead nopool 2 - wa)' && echo CEDES || echo DISPATCHES; echo \"BLIND=\$_PY_BLIND\"")"
+echo "$out" | grep -qx "DISPATCHES" && echo "$out" | grep -qx "BLIND=1" && warned "CANNOT TELL whether a session of '?'" \
+  && ok "M4 a P2 with neither a pool argument nor a route → cannot tell which pool it would take: not ceded, the sweep is counted blind, the log says so" || bad "M4: $out / $(cat "$WORK/log.txt")"
+reset; cap wa-worker 2 2
+out="$(run_py "$(scan_with "$POP"); _pilot_priority_yield_for '$(bead nopool 2 - wa)' ps-worker && echo CEDES || echo DISPATCHES; _pilot_priority_yield_for '$(bead nopool 2 - wa)' wa-worker && echo CEDES || echo DISPATCHES")"
+[ "$(echo "$out" | tail -2 | tr '\n' ' ')" = "DISPATCHES CEDES " ] && ok "M5 the pool argument wins over (and does not need) the bead's own route: a first-sight bead bound for ps-worker dispatches, one bound for wa-worker cedes" || bad "M5: $out"
+reset
+out="$(run_py "_pilot_priority_waiter_note '$(bead g1 1 - wa)' wa-worker '' '' global; echo \"KIND=\${_PY_WAIT_KIND} POOL=\${_PY_WAIT_POOL}\"; _pilot_priority_waiter_note '$(bead g2 1 - wa)' ps-worker 1 1 pool; echo \"WAIT=\${_PY_WAIT_ID}\"")"
+echo "$out" | grep -qx "KIND=global POOL=global" && echo "$out" | grep -qx "WAIT=g1" && ok "M6 a global waiter keeps 'global' as its capacity name (the log's 'waits behind global') and a later note does not displace it" || bad "M6: $out"
+reset
+out="$(run_py "_pilot_priority_waiter_note '$(bead g1 1 - wa)' oracle-wa 1 1 pool; echo \"WAIT=[\${_PY_WAIT_ID:-}] BLIND=\${_PY_BLIND}\"")"
+[ "$out" = "WAIT=[] BLIND=1" ] && ok "M7 a 'pool' waiter whose pool name is not a known pool (a crew) → cannot compare it with any candidate: not recorded, BLIND=1" || bad "M7: $out"
 
 echo
 echo "pilot-dispatcher.priority-yield.selftest: $PASS passed, $FAIL failed"

@@ -12530,8 +12530,9 @@ _pilot_raro_note_open() {
 # sessions hold is what keeps the WA cap down. The city-wide work order (priority > type > age, scripts/work-order.sh) only ever
 # ranked beads INSIDE one pool; nothing compared a PS bead with a WA bead.
 #
-# THE RULE. While ANY P0/P1 bead is waiting behind a pool that is at its session cap, no P2/P3/P4 bead opens a NEW session in
-# ANY pool (wa-worker, ps-worker, gastown.dog) — not through dispatch (dispatch_lane/dispatch_one), not through the pool top-up.
+# THE RULE. While ANY P0/P1 bead is waiting behind a pool that is at its session cap, no P2/P3/P4 bead opens a NEW session in a
+# pool that competes for the capacity that P0/P1 waits for (ga-09sqcl2, below) — not through dispatch (dispatch_lane/dispatch_one),
+# not through the pool top-up.
 #   * WAITING = a dispatchable P0/P1 bead that is already committed to wa-worker|ps-worker (gc.routed_to) whose pool is POSITIVELY
 #     at its cap — the very test (_pilot_pool_cap_full_for) the pre-claim queue skip uses, so "waiting" means one thing in the
 #     file. "Dispatchable" is judged for THIS sweep: with gate focus ON only a fix counts (a non-fix would never get the slot),
@@ -12544,6 +12545,18 @@ _pilot_raro_note_open() {
 #     decided on 06/10 (a P0 bug labelled impacto:dano-ao-vivo goes first) needs no code here: it is P0, it never cedes, and
 #     among the waiters the library's own order already puts it first. A priority the library cannot read (class 5) never
 #     cedes either: "I cannot tell" does not hold work back.
+#   * ga-09sqcl2 (14/12) — ONLY THE SAME CAPACITY CEDES. The first version held every pool behind any waiter ("in ANY pool"). Measured
+#     14/12: 'cedida a P0/P1' 10-23x/h; 13:34 four P2 of WA were ceded to the P1 ps-q66h.13, which waited for ps-worker (1 active >= 1 max)
+#     while wa-worker had live=3 < 10 and the global count was 13/19 — a P1 stuck at the cap of ITS pool can never use a slot of another
+#     pool, so holding that pool back bought it nothing and idled it. The head waiter now carries WHICH capacity it waits for
+#     (_PY_WAIT_KIND) and a candidate cedes only when it would take that very capacity (_pilot_priority_shares_capacity):
+#       - kind pool   (the waiter's pool is at its own cap): only candidates of THAT pool cede (wa-worker* / ps-worker* / gastown.dog*);
+#       - kind global (the waiter was queued behind the combined ga-jezvn cap, wa-worker + ps-worker + gate-reviewer): candidates of
+#         wa-worker and ps-worker cede, they take the same global slot; gastown.dog is outside that cap (ga-jezvn) and does not cede;
+#       - the capacity cannot be told (a first-sight waiter whose queue was neither a pool cap nor the global cap, a pool name the
+#         library does not know): the waiter is NOT recorded and the sweep is counted blind — nothing cedes on a guess.
+#     This narrows the cross-pool scope of Athos' 12/10 rule on purpose (bead owner: the Mayor); what keeps total load bounded across
+#     pools is the global cap above and pool-ceiling (machine pressure), not this yield.
 #   * Persistent crews are not pools: a bead that goes to a named crew adds no session, so it is never held back here.
 #   * A ceded bead is NOT claimed and nothing is written for it (the same zero-write skip as the pool-cap queue) — except the
 #     post-claim path, which releases the claim and stamps the route of a wa/ps-worker target as the cap queue does (a dog
@@ -12561,6 +12574,7 @@ PILOT_PRIORITY_YIELD="${PILOT_PRIORITY_YIELD:-1}"
 _PY_SCANNED=0         # 1 once _pilot_priority_waiting_scan ran this sweep
 _PY_BLIND=0           # 1 iff this sweep could not tell who waits (fail-open: nothing cedes on it; the sweep event counts it)
 _PY_WAIT_ID=""; _PY_WAIT_PRIO=""; _PY_WAIT_RIG=""; _PY_WAIT_POOL=""; _PY_WAIT_LIVE=""; _PY_WAIT_MAX=""   # the head waiter ("" = none known)
+_PY_WAIT_KIND=""      # ga-09sqcl2: WHICH capacity the head waiter waits for — "pool" (_PY_WAIT_POOL is at its own cap) | "global" (the ga-jezvn combined cap)
 _PY_CAND_CLASS=""     # out-param of _pilot_priority_yield_for / _for_id: the ceding bead's priority class
 PRIORITY_YIELDED=0    # beads ceded this sweep (dispatch + top-up) — read by the sweep event and the saturation predicate
 PRIORITY_YIELD_BLIND_TOPUP=0   # top-up gates that could not read the pending bead's priority (counted, never blocking)
@@ -12584,6 +12598,63 @@ _pilot_priority_class_of() {
 _pilot_priority_target_is_pool() {
   case "${1:-}" in
     wa-worker|wa-worker-*|ps-worker|ps-worker-*|gastown.dog|gastown.dog-*) return 0 ;;
+  esac
+  return 1
+}
+
+# _pilot_priority_pool_family <pool> — ga-09sqcl2: print wa | ps | dog for a pool/target name (the same names _pilot_priority_target_is_pool
+# accepts, including the -suffixed ones), or NOTHING for any other name. Exit 0 always: "unknown name" is the empty output, never an error value.
+_pilot_priority_pool_family() {
+  case "${1:-}" in
+    wa-worker|wa-worker-*) printf 'wa' ;;
+    ps-worker|ps-worker-*) printf 'ps' ;;
+    gastown.dog|gastown.dog-*) printf 'dog' ;;
+  esac
+  return 0
+}
+
+# _pilot_priority_pool_of_pre <bead-json> — ga-09sqcl2: the pool a bead that _pilot_priority_pool_bound_pre accepted goes to: its gc.routed_to when that
+# is a pool, else the dog pool (the only other way pool_bound_pre returns 0: the explicit story.rig resolves to gastown.dog with no persistent crew).
+# Only meaningful AFTER pool_bound_pre returned 0. A bead that is not an object prints the dog pool as well, which is harmless: the caller's own
+# pool_bound_pre test already ran and this value only feeds the same-capacity check.
+_pilot_priority_pool_of_pre() {
+  local _routed
+  _routed=$(printf '%s' "${1:-}" | jq -r '.metadata["gc.routed_to"] // ""' 2>/dev/null) || _routed=""
+  case "$_routed" in wa-worker|ps-worker|gastown.dog) printf '%s' "$_routed"; return 0 ;; esac
+  printf 'gastown.dog'
+  return 0
+}
+
+# _pilot_priority_shares_capacity <candidate-pool> — ga-09sqcl2: does a session opened in <candidate-pool> take the capacity the head waiter waits for?
+# rc 0 = yes (it cedes) · rc 1 = no (it dispatches) · rc 2 = CANNOT TELL (candidate pool or waiter pool not a name the library knows, or the waiter
+# carries no kind): the caller does not cede and counts the sweep blind. Three states, as everywhere in this rule. Reads only the head waiter's state.
+_pilot_priority_shares_capacity() {
+  local _cf _wf
+  _cf=$(_pilot_priority_pool_family "${1:-}")
+  [ -n "$_cf" ] || return 2
+  case "${_PY_WAIT_KIND:-}" in
+    global)
+      # the combined cap counts wa-worker + ps-worker + gate-reviewer; gastown.dog is outside it (ga-jezvn header).
+      case "$_cf" in wa|ps) return 0 ;; *) return 1 ;; esac ;;
+    pool)
+      _wf=$(_pilot_priority_pool_family "${_PY_WAIT_POOL:-}")
+      [ -n "$_wf" ] || return 2
+      if [ "$_cf" = "$_wf" ]; then return 0; fi
+      return 1 ;;
+  esac
+  return 2
+}
+
+# _pilot_priority_shares_or_blind <candidate-pool> <bead-id> — ga-09sqcl2: _pilot_priority_shares_capacity for the two yield predicates. rc 0 = cede;
+# rc 1 = do not cede — including "cannot tell", which is then ALSO logged (warn) and counted in _PY_BLIND, so the sweep event says it was blind.
+_pilot_priority_shares_or_blind() {
+  local _sc=0
+  _pilot_priority_shares_capacity "${1:-}" || _sc=$?
+  case "$_sc" in
+    0) return 0 ;;
+    2) _PY_SCANNED=1; _PY_BLIND=1
+       warn "ga-09sqcl2: CANNOT TELL whether a session of '${1:-?}' (for ${2:-?}) competes for the capacity the head waiter ${_PY_WAIT_ID:-?} waits for (waiter kind '${_PY_WAIT_KIND:-?}', pool '${_PY_WAIT_POOL:-?}') — not ceded on a guess (fail-open, counted as priority_yield_blind in the sweep event)."
+       return 1 ;;
   esac
   return 1
 }
@@ -12954,7 +13025,7 @@ _pilot_priority_topup_building() {
 _pilot_priority_waiting_scan() {
   local _rows _id _prio _rig _pool _why _story _seen=" " _key _skipped=0 _skip_first="" _unread=0 _tb _built=0 _built_first="" _tbblind=0
   _PY_SCANNED=1; _PY_BLIND=0
-  _PY_WAIT_ID=""; _PY_WAIT_PRIO=""; _PY_WAIT_RIG=""; _PY_WAIT_POOL=""; _PY_WAIT_LIVE=""; _PY_WAIT_MAX=""
+  _PY_WAIT_ID=""; _PY_WAIT_PRIO=""; _PY_WAIT_RIG=""; _PY_WAIT_POOL=""; _PY_WAIT_LIVE=""; _PY_WAIT_MAX=""; _PY_WAIT_KIND=""
   if ! _pilot_priority_yield_enabled; then
     # OFF is not "looked and could tell": the sweep event reads _PY_SCANNED=0 as null (no scan), never as priority_yield_blind=0.
     _PY_SCANNED=0
@@ -12996,6 +13067,7 @@ _pilot_priority_waiting_scan() {
       esac
       _PY_WAIT_ID="$_id"; _PY_WAIT_PRIO="$_prio"; _PY_WAIT_RIG="$_rig"
       _PY_WAIT_POOL="$_PCAP_POOL"; _PY_WAIT_LIVE="$_PCAP_LIVE"; _PY_WAIT_MAX="$_PCAP_MAX"
+      _PY_WAIT_KIND="pool"   # ga-09sqcl2: _pilot_pool_cap_full_for said "this POOL is at ITS cap" — only that pool's candidates compete for the slot it waits for
       break
     fi
     if [ -n "${_PCAP_COUNT_UNREADABLE:-}" ]; then
@@ -13032,17 +13104,32 @@ EOF_PYSCAN
   return 0
 }
 
-# _pilot_priority_waiter_note <bead-json> [pool live max] — a P0/P1 candidate just ended QUEUED behind a full pool during this
+# _pilot_priority_waiter_note <bead-json> [pool live max [kind]] — a P0/P1 candidate just ended QUEUED behind a full pool during this
 # sweep's own dispatch (the pre-claim cap skip, or dispatch_one's cap branches): it is a waiter, whether or not the scan knew it.
 # Only the FIRST one is kept (the pool is walked in work order, so the first is the best). Always exit 0.
+# ga-09sqcl2: <kind> says WHICH capacity it queued behind — "pool" (<pool> is at its own cap; the default when a pool is given and no kind) or
+# "global" (the combined ga-jezvn cap; <pool> is then the pool it was bound for). Anything else, or no pool and no kind, is "cannot tell which
+# capacity": the bead is NOT recorded as the waiter and the sweep is counted blind — a wrong guess would hold back pools that never compete for it.
 _pilot_priority_waiter_note() {
-  local _b="${1:-}" _cls _id _rig _ref _wpool _tb
+  local _b="${1:-}" _cls _id _rig _ref _wpool _tb _kind="${5:-}"
   [ -z "${_PY_WAIT_ID:-}" ] || return 0
   _pilot_priority_yield_enabled || return 0
   _cls=$(_pilot_priority_class_of "$_b")
   case "$_cls" in 0|1) ;; *) return 0 ;; esac
   _id=$(printf '%s' "$_b" | jq -r '.id // ""' 2>/dev/null) || _id=""
   [ -n "$_id" ] || return 0
+  # ga-09sqcl2: which capacity? vazio (no kind, no pool) / ilegível (a kind that is neither) → cannot tell: not recorded, blind, nothing cedes on it.
+  [ -n "$_kind" ] || { [ -z "${2:-}" ] || _kind="pool"; }
+  case "$_kind" in
+    pool) [ -n "$(_pilot_priority_pool_family "${2:-}")" ] || _kind="" ;;   # a pool the library does not know cannot be compared with a candidate's
+    global) ;;
+    *) _kind="" ;;
+  esac
+  if [ -z "$_kind" ]; then
+    _PY_SCANNED=1; _PY_BLIND=1
+    warn "ga-09sqcl2: CANNOT TELL which capacity $_id (P$_cls) queued behind (kind '${5:-}', pool '${2:-}') — a P0/P1 whose queue was not a known pool's cap or the global cap is NOT recorded as the waiter; no P2+ bead is ceded on a guess (fail-open, counted as priority_yield_blind in the sweep event)."
+    return 0
+  fi
   # ga-qmfm8r: the same refusal filter as the scan, at the second entry point — a first-sight P0/P1 that queued behind a full pool but
   # whose pool probe refuses it would starve every P2+ just as the scan's row did.
   if ! _ref=$(_pilot_priority_refusal_of "$_b"); then
@@ -13068,21 +13155,33 @@ _pilot_priority_waiter_note() {
   _rig=$(printf '%s' "$_b" | jq -r '.metadata["story.rig"] // ""' 2>/dev/null) || _rig=""
   _PY_SCANNED=1
   _PY_WAIT_ID="$_id"; _PY_WAIT_PRIO="$_cls"; _PY_WAIT_RIG="${_rig:-?}"
+  _PY_WAIT_KIND="$_kind"
   _PY_WAIT_POOL="${2:-?}"; _PY_WAIT_LIVE="${3:-?}"; _PY_WAIT_MAX="${4:-?}"
-  log "ga-5fn5p3: P$_cls $_id (rig $_PY_WAIT_RIG) was queued behind a full pool this sweep — from here on no P2+ bead opens a pool session until it has a slot."
+  if [ "$_kind" = "global" ]; then
+    # the pool field of the log line names the capacity ("waits behind global ?/?"); the pool it was bound for is only used above, for the top-up lookup.
+    _PY_WAIT_POOL="global"
+    log "ga-5fn5p3: P$_cls $_id (rig $_PY_WAIT_RIG, bound for ${_wpool:-?}) was queued behind the GLOBAL session cap this sweep (ga-jezvn: wa-worker + ps-worker + gate-reviewer) — from here on no P2+ bead of wa-worker or ps-worker opens a session until it has a slot; gastown.dog is outside that cap and is not held (ga-09sqcl2)."
+  else
+    log "ga-5fn5p3: P$_cls $_id (rig $_PY_WAIT_RIG) was queued behind a full pool this sweep — from here on no P2+ bead of $_PY_WAIT_POOL opens a session until it has a slot (other pools do not compete for it: ga-09sqcl2)."
+  fi
   return 0
 }
 
-# _pilot_priority_yield_for <bead-json> — exit 0 iff this bead must cede NOW: a head waiter is known, the rule is on, and the bead
-# is P2..P4 (class 2..4 — an unreadable class never cedes) and is not the waiter itself. Sets _PY_CAND_CLASS. Always a clean 0/1.
+# _pilot_priority_yield_for <bead-json> [pool] — exit 0 iff this bead must cede NOW: a head waiter is known, the rule is on, and the bead
+# is P2..P4 (class 2..4 — an unreadable class never cedes), is not the waiter itself, and would take the capacity the waiter waits for.
+# ga-09sqcl2: [pool] is the pool the bead goes to (dispatch_one passes its chosen target, the pre-claim skip passes _pilot_priority_pool_of_pre);
+# without it the bead's own gc.routed_to is read, and a bead with neither is "cannot tell" (no cede, counted blind). Sets _PY_CAND_CLASS. Always a clean 0/1.
 _pilot_priority_yield_for() {
-  local _b="${1:-}" _cls _id
+  local _b="${1:-}" _pool="${2:-}" _cls _id
   [ -n "${_PY_WAIT_ID:-}" ] || return 1
   _pilot_priority_yield_enabled || return 1
   _cls=$(_pilot_priority_class_of "$_b")
   case "$_cls" in 2|3|4) ;; *) return 1 ;; esac
   _id=$(printf '%s' "$_b" | jq -r '.id // ""' 2>/dev/null) || _id=""
   [ "$_id" != "$_PY_WAIT_ID" ] || return 1
+  # vazio (no [pool], no gc.routed_to) / ilegível (jq failed) → both land in "" → _pilot_priority_shares_or_blind says cannot tell: inert, counted.
+  [ -n "$_pool" ] || _pool=$(printf '%s' "$_b" | jq -r '.metadata["gc.routed_to"] // ""' 2>/dev/null) || _pool=""
+  _pilot_priority_shares_or_blind "$_pool" "$_id" || return 1
   _PY_CAND_CLASS="$_cls"
   return 0
 }
@@ -13113,6 +13212,8 @@ _pilot_priority_yield_for_id() {
       return 1 ;;
   esac
   [ "$_id" != "$_PY_WAIT_ID" ] || return 1
+  # ga-09sqcl2: the top-up of <pool> competes with the waiter only when it takes the capacity the waiter waits for.
+  _pilot_priority_shares_or_blind "$_pool" "$_id" || return 1
   _PY_CAND_CLASS="$_cls"
   return 0
 }
@@ -18919,7 +19020,7 @@ LIVESEC
       DISPATCH_RESULT="disk_floor_node_only"
       return 1
     fi
-  elif _pilot_priority_target_is_pool "$_PYS_TARGET" && _pilot_priority_yield_for "$STORY"; then
+  elif _pilot_priority_target_is_pool "$_PYS_TARGET" && _pilot_priority_yield_for "$STORY" "$_PYS_TARGET"; then
     # ga-2hd02v.1.19: a bead de dog do HQ que o nó quer não cede — a vaga do nó não é a que a P0/P1 espera. Se o nó não ficar com ela, o fim do bloco do nó (abaixo) a faz ceder.
     if _pilot_priority_node_exempt "$STORY_ID" "$_PYS_TARGET" "$_PYS_NATIVE" "$STORY_LABELS"; then
       _PNY_EXEMPT_THIS=1
@@ -20873,7 +20974,7 @@ dispatch_lane() {
     # never NONQUEUE_FAILS. A bead whose pool cannot be told before the claim (a first-sight WA/PS bead) is decided in
     # dispatch_one(), once the builder is chosen. See the "PRIORITY ACROSS RIGS" block above _pilot_pool_topup.
     # ga-2hd02v.1.19: a bead de dog do HQ que o oráculo do nó quer (PILOT_NODE_FIRST=on, veredito node com vaga) não cede aqui — vai à claim, e dispatch_one repete a pergunta com o alvo e a cidade de verdade.
-    if [ "$_mbp_pass" != 1 ] && _pilot_priority_pool_bound_pre "$pick" && _pilot_priority_yield_for "$pick" && ! _pilot_priority_node_exempt_pre "$pick"; then
+    if [ "$_mbp_pass" != 1 ] && _pilot_priority_pool_bound_pre "$pick" && _pilot_priority_yield_for "$pick" "$(_pilot_priority_pool_of_pre "$pick")" && ! _pilot_priority_node_exempt_pre "$pick"; then
       _pilot_priority_yield_say "$pick_id" "not claimed, no writes this sweep; stays story:approved and is re-evaluated every sweep."
       _pilot_sweep_note "$pick_id" 1 "priority_yield"
       PRIORITY_YIELDED=$((PRIORITY_YIELDED + 1))
@@ -20900,7 +21001,7 @@ dispatch_lane() {
 
     if [ "$_mbp_pass" != 1 ] && _pilot_pool_cap_full_for "$pick"; then
       # ga-5fn5p3: a P0/P1 queued behind a full pool IS a waiter, whether or not the sweep-start scan already knew it.
-      _pilot_priority_waiter_note "$pick" "$_PCAP_POOL" "$_PCAP_LIVE" "$_PCAP_MAX"
+      _pilot_priority_waiter_note "$pick" "$_PCAP_POOL" "$_PCAP_LIVE" "$_PCAP_MAX" pool
       if _pilot_note_pool_cap_queued "$pick_id"; then
         log "ga-in9ebr: $pick_id QUEUED — routed to $_PCAP_POOL, pool at session cap ($_PCAP_LIVE active/creating >= $_PCAP_MAX max); not claimed, no writes this sweep (the ga-93yxc pool top-up opens a session once a slot frees)."
       fi
@@ -20983,7 +21084,15 @@ dispatch_lane() {
         NONQUEUE_FAILS=$((NONQUEUE_FAILS + 1))
       else
         # ga-5fn5p3: a capacity queue (per-pool or global cap) of a P0/P1 makes it a waiter from here on in this sweep.
-        _pilot_priority_waiter_note "$pick"
+        # ga-09sqcl2: and WHICH capacity it queued behind decides who must cede to it — DISPATCH_RESULT names it (the in-arm pool cap →
+        # the pool dispatch_one chose, BUILDER_TARGET; the combined cap → global); any other queue (raro cap, a crew's local cap) is not a
+        # pool capacity and reaches the note as "cannot tell" (empty kind, empty pool): not recorded, counted blind.
+        _py_wk=""; _py_wp=""
+        case "${DISPATCH_RESULT:-}" in
+          rig_native_global_session_cap_queued) _py_wk="global"; _py_wp="${BUILDER_TARGET:-}" ;;
+          rig_native_pool_session_cap_queued)   _py_wk="pool";   _py_wp="${BUILDER_TARGET:-}" ;;
+        esac
+        _pilot_priority_waiter_note "$pick" "$_py_wp" "" "" "$_py_wk"
       fi
       # ga-5je3zv: dispatch_one() reached its fail-closed count gate and could not READ the session count
       # (first-sight candidate: the pre-claim probe only covers beads already committed to a pool). The claim
