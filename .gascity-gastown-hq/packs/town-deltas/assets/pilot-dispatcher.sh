@@ -2113,19 +2113,34 @@ _pilot_selfheal_expired_slings() {
 # a vigia no fim do fluxo não rodava nas varreduras de 00h-08h nem na do «sem candidatas» (o caso comum), e a bead do nó presa num failed-create ficava até o TTL de 25 min. Mover só a chamada não basta: quem ela chama
 # tem de estar definido antes. Os três blocos abaixo foram MOVIDOS sem mudar de corpo (exceto onde a seção diz o contrário): _pilot_bead_home_store, _pilot_node_remote_rollback e a vigia com o resfriamento.
 
+# _pilot_routes_unreadable_note <bead_id> <why> — ga-vucnwf3 (RARO do gate em ga-vt8x2xu): the ONE line a failed read of routes.jsonl leaves.
+# Before it, a hand-edited / corrupt / unreadable routes.jsonl made every routing helper fall back silently to the pre-routing walk (HQ
+# asked first: the 20-33 s scan, empty answer) and nothing said so. It goes to STDERR, never stdout: the caller captures stdout as the store.
+# One line per failed lookup, not per sweep (a `$(...)` cannot remember it already spoke); the scan it announces costs 20-33 s each, so the
+# line is never the expensive part. Always exit 0 — it is a note, not a verdict.
+_pilot_routes_unreadable_note() {
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] [pilot-dispatcher] WARN: ga-vucnwf3: routes unreadable (${GC_CITY:-?}/.beads/routes.jsonl ${2:-?}) — no store resolved for ${1:-?}; the caller keeps its fail-open path (HQ asked first, the 20-33 s scan, or an unknown-store verdict)" >&2
+  return 0
+}
+
 # _pilot_bead_home_store <bead_id> — print the absolute directory of the store <bead_id> LIVES in, from the
 # authoritative prefix -> store map $GC_CITY/.beads/routes.jsonl (ga -> HQ, wa -> whatsapp_automation, ...). A
 # relative path is relative to $GC_CITY, the directory holding .beads. `bd -C <rig> show <ga-id>` does not route
 # by prefix, and story.rig names the rig a bead is ABOUT, not the one it is stored in — only the id is reliable.
 # vazio → the bead's store is unknown to the caller (no id, no routes file, prefix not listed, directory missing):
-# the verdict becomes "unknown" and nothing is dispatched or queued on it; falhou/ilegível → the same: a routes
-# file jq cannot parse prints nothing, never a guessed store. Always exit 0.
+# the verdict becomes "unknown" and nothing is dispatched or queued on it; falhou/ilegível → the same RESULT (a routes
+# file jq cannot parse, or one that exists but cannot be read, prints nothing — never a guessed store) but NOT the same
+# silence (ga-vucnwf3): the failed read leaves ONE line on stderr through _pilot_routes_unreadable_note. "No routes file"
+# and "prefix not listed" are answers, not failures: they stay quiet. A caller must not 2>/dev/null this call, or the line dies.
+# Always exit 0.
 _pilot_bead_home_store() {
-  local _id="${1:-}" _prefix _rel _dir
+  local _id="${1:-}" _prefix _rel _dir _rf="${GC_CITY:-}/.beads/routes.jsonl"
   _prefix="${_id%%-*}"
   [ -n "$_id" ] && [ -n "$_prefix" ] && [ "$_prefix" != "$_id" ] || return 0
-  [ -r "$GC_CITY/.beads/routes.jsonl" ] || return 0
-  _rel=$(jq -rn --arg p "$_prefix" 'first(inputs | select(.prefix == $p) | .path) // empty' "$GC_CITY/.beads/routes.jsonl" 2>/dev/null) || _rel=""
+  [ -e "$_rf" ] || [ -L "$_rf" ] || return 0
+  if [ ! -r "$_rf" ]; then _pilot_routes_unreadable_note "$_id" "exists but cannot be read"; return 0; fi
+  _rel=$(jq -rn --arg p "$_prefix" 'first(inputs | select(.prefix == $p) | .path) // empty' "$_rf" 2>/dev/null) \
+    || { _pilot_routes_unreadable_note "$_id" "jq could not parse it"; return 0; }
   [ -n "$_rel" ] || return 0
   case "$_rel" in /*) _dir="$_rel" ;; *) _dir="$GC_CITY/$_rel" ;; esac
   [ -d "$_dir" ] || return 0
@@ -2138,7 +2153,10 @@ _pilot_bead_home_store() {
 # 3-6 at once in the hq PROCESSLIST) and answers empty anyway — the bead lives in its rig store. Only HQ is swapped, and only for an id whose
 # prefix routes.jsonl lists at ANOTHER store; a <store> that is already a rig, a ga- id, an unlisted prefix all keep the store they came with.
 # vazio → <store> as it came (no id, no routes file, prefix not listed, directory gone, <store> is not HQ); falhou/ilegível → the same: a routes
-# file jq cannot parse never yields a guessed store, so the caller asks exactly what it asked before. Always exit 0.
+# file jq cannot parse never yields a guessed store, so the caller asks exactly what it asked before (and _pilot_bead_home_store leaves its stderr line).
+# ga-vucnwf3: this swap is for WORK beads. An agent bead with a foreign prefix lives in HQ (ps-property_scrapers-crew-*, lx-lexbh-*, ~9 open): swapped to the
+# rig store it would miss. This function cannot know — it never asks. Its one caller (_ownership_guard_flag_orphan_branch) only gets story candidates; a caller
+# that may hand it an agent bead must retry HQ after a CLEAN miss, as _topup_pending_store does. Always exit 0.
 _pilot_show_store() {
   local _st="${1:-}" _id="${2:-}" _home _hq _stn
   _home=$(_pilot_bead_home_store "$_id")
@@ -8979,7 +8997,7 @@ _ownership_guard_flag_orphan_branch() {
   _ref="${_detail%%$'\t'*}"; _age="${_detail#*$'\t'}"
   # ga-vt8x2xu: _filter_built hands this the HQ city for a wa-/ps- candidate; show, label and comment all went to HQ — a 62k-bead LIKE scan each, answered empty, so the flag never landed (the filter still logged "flagged"). Ask the store the id lives in.
   # vazio (helper ausente neste corte, sem rota, prefixo fora da lista) → a cidade como veio; falhou/ilegível (helper devolve ≠ 0 ou nada) → a mesma: nunca um store inventado
-  _rs=$(_pilot_show_store "$_city" "$_bid" 2>/dev/null) && [ -n "$_rs" ] && _city="$_rs"
+  _rs=$(_pilot_show_store "$_city" "$_bid") && [ -n "$_rs" ] && _city="$_rs"
   # ga-uqjepsu: a `bd show` that does not answer (Dolt read i/o timeout under load — the Mayor's `bd create` died of one on 13/12) used to read as "no labels", so this wrote the label and a NEW
   # comment on wa-y1t4ia.6.12/.13 on every sweep it happened. The read is now told apart from "answered, label absent": the jq prints an "L:" marker only for a row that has an id.
   # vazio (bd sem resposta, JSON sem a linha do bead) → não escreve; falhou/ilegível (bd ou jq ≠ 0) → não escreve: sem a leitura não se sabe se já está marcada, e a próxima varredura tenta de novo
@@ -11833,11 +11851,11 @@ _pilot_topup_spawn() {
 # looking only where top-up itself looks: HQ, then the rig store(s) <pool> serves. Prints nothing and exits 1
 # when it cannot be found (not there, or every `bd show` failed) — "cannot tell", never a guess.
 _topup_pending_store() {
-  local _pool="${1:-}" _id="${2:-}" _cands _c _home="" _hq="" _cn=""
+  local _pool="${1:-}" _id="${2:-}" _cands _c _home="" _hq="" _cn="" _tp_out="" _tp_rc=0 _home_missed=0
   [ -n "$_id" ] || return 1
   # ga-vt8x2xu: HQ was asked FIRST for every id, a wa-/ps- one included — a 62k-bead LIKE scan (20-33 s) per id per sweep, answered empty. An id whose prefix routes.jsonl lists at ANOTHER store is asked of that store only.
-  # vazio (ga- id, sem rota, prefixo fora da lista, pasta sumida) → _home vazio: a caminhada de sempre, HQ primeiro; falhou/ilegível (routes que o jq não lê) → o mesmo, nunca um store inventado
-  _home=$(_pilot_bead_home_store "$_id" 2>/dev/null) || _home=""
+  # vazio (ga- id, sem rota, prefixo fora da lista, pasta sumida) → _home vazio: a caminhada de sempre, HQ primeiro; falhou/ilegível (routes que o jq não lê) → o mesmo, nunca um store inventado — e com UMA linha no stderr (ga-vucnwf3: sem `2>/dev/null` aqui, ela morreria)
+  _home=$(_pilot_bead_home_store "$_id") || _home=""
   _hq=$(cd -P "$GC_CITY" 2>/dev/null && pwd -P) || _hq=""
   if [ -n "$_home" ] && [ "$_home" = "$_hq" ]; then _home=""; fi
   _cands="$GC_CITY
@@ -11851,14 +11869,31 @@ ${_TOPUP_RIG_PATHS:-}"
     if [ "$_c" != "$GC_CITY" ] && ! _topup_rig_serves_pool "$_c" "$_pool"; then
       continue
     fi
-    if timeout 15 bd -C "$_c" show "$_id" --json 2>/dev/null \
-         | jq -e --arg id "$_id" 'if type == "array" then .[0] else . end | (.id // "") == $id' >/dev/null 2>&1; then
+    # ga-vucnwf3: the answer is kept (not piped straight into jq) so a CLEAN miss of the home store can be told from a store that did not answer.
+    # vazio (rc 1 + «no issues found», ou o bead não está lá) → ainda não achou; falhou/ilegível (timeout 124, erro do Dolt, JSON ilegível) → ainda não achou e NÃO conta como «o home não tem»
+    # (set -e is on in this file: the rc is taken with `&& … || …`, never as a bare `; _tp_rc=$?`, which would abort the sweep on a miss)
+    _tp_out=$(timeout 15 bd -C "$_c" show "$_id" --json 2>/dev/null) && _tp_rc=0 || _tp_rc=$?
+    if printf '%s' "$_tp_out" | jq -e --arg id "$_id" 'if type == "array" then .[0] else . end | (.id // "") == $id' >/dev/null 2>&1; then
       printf '%s' "$_c"
       return 0
+    fi
+    if [ -n "$_home" ] && [ "$_tp_rc" -eq 1 ] \
+       && printf '%s' "$_tp_out" | jq -e 'if type == "object" then (.error // "") else "" end | test("no issues? found")' >/dev/null 2>&1; then
+      _home_missed=1
     fi
   done <<EOF_TOPUP_CANDS
 $_cands
 EOF_TOPUP_CANDS
+  # ga-vucnwf3: ~9 open agent beads live in HQ under a FOREIGN prefix (ps-property_scrapers-crew-*, lx-lexbh-*): routes.jsonl sends their id to the rig store, which misses. Only after the
+  # home store ANSWERED "no issues found" (a clean miss) is HQ asked — once. vazio (home store not among the pool's stores, so nobody was asked) → no fallback, as before;
+  # falhou/ilegível (home store timed out or errored) → NO fallback: a 20-33 s HQ scan on top of a store that is already struggling is the amplifier ga-vt8x2xu removed; "cannot tell" stays rc 1.
+  if [ "$_home_missed" = "1" ] && [ -d "$GC_CITY" ]; then
+    _tp_out=$(timeout 15 bd -C "$GC_CITY" show "$_id" --json 2>/dev/null) || _tp_out=""
+    if printf '%s' "$_tp_out" | jq -e --arg id "$_id" 'if type == "array" then .[0] else . end | (.id // "") == $id' >/dev/null 2>&1; then
+      printf '%s' "$GC_CITY"
+      return 0
+    fi
+  fi
   return 1
 }
 
