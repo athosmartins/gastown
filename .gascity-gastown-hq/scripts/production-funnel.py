@@ -11,7 +11,7 @@ USO  production-funnel.py [--city DIR] [--agora ISO|epoch] [--dias N=7] [--horas
 OS 8 INDICADORES  mergeadas 160/dia · despachadas 200 · enviadas ao gate 200 · revisadas 200 · aprovação na 1ª tentativa 80% · mergeadas no ar em ≤ 2 h 95% · fila despachável ≥ 20 · vagas ocupadas ≥ 80% por máquina.
   De onde vem cada um, a definição e o que fica de fora: docs/runbooks/production-funnel.md.
 CONSERTO RARO  (ga-dnap4dj.2, decisão do Athos 11/12) a bead mergeada com rótulo `raro-de:*` conta À PARTE, fora da meta de 160: a célula `mergeadas` traz `valor` = as que NÃO são conserto raro (é ele que a meta compara), `raros` = os consertos raro-de:* ("+M") e `rotulo_ilegivel` = as mergeadas cujo rótulo não deu para ler (bead que o `bd` não devolveu, `labels` que não é lista de texto, veredito sem id de bead legível). Três estados: ilegível NÃO entra no `valor` (não vira «não é raro») e NÃO some (tem linha própria); bead SEM a chave `labels` é bead sem rótulo (o `bd` a omite quando não há), não ilegível. Nenhuma lida = `valor` null. Campos ADITIVOS: `versao` segue 1.
-UNIDADE  (ga-qzosno7, decisão do Athos 13/12) `enviadas` e `revisadas` contam BEADS DIFERENTES na janela (a meta de 200 compara o `valor`); `reenvios` = os eventos que repetem bead já contada, `bead_ilegivel` = os sem id legível (fora das duas contas, mas não somem). `revisadas` traz `abortadas` (spawn_abort), `superseded` e `sem_veredito`; `despachadas` (ga-z03ze0m) conta BEADS DIFERENTES despachadas pelo Pilot (`Dispatch complete` + a sessão que o top-up do pool abriu), manda `unidade: "beads"`, `reenvios` e `despacho_sem_bead`, e traz `outro_caminho` = enviadas na janela que o Pilot não despachou nela (a chave some, nunca vira 0, se algum despacho não traz bead legível ou uma fonte não cobre a janela). Campos ADITIVOS: `versao` segue 1.
+UNIDADE  (ga-qzosno7, decisão do Athos 13/12) `enviadas` e `revisadas` contam BEADS DIFERENTES na janela (a meta de 200 compara o `valor`); `reenvios` = os eventos que repetem bead já contada, `bead_ilegivel` = os sem id legível (fora das duas contas, mas não somem). `revisadas` traz `abortadas` (spawn_abort), `superseded` e `sem_veredito`; `despachadas` (ga-z03ze0m) conta BEADS DIFERENTES despachadas pelo Pilot (`Dispatch complete` + a sessão que o top-up do pool abriu), manda `unidade: "beads"`, `reenvios` e `despacho_sem_bead`, e traz `outro_caminho` = enviadas na janela que o Pilot não despachou nela (a chave some, nunca vira 0, se algum despacho não traz bead legível ou uma fonte não cobre a janela; com o Pilot medido e o gate sem cobrir a janela, sai `outro_caminho_nao_medido: true` no lugar dela, ga-dcjlx94). Campos ADITIVOS: `versao` segue 1.
 ERRO × VAZIO  cada célula é um valor medido (0 medido incluso) ou null com a `nota` do motivo. Fonte que não abre, que não cobre a janela inteira (log girado), que falha ou que não distingue zero de «não respondeu» (lista vazia de um host que dorme, sem o veredito de presença: o provider cala o que não responde) dá null: nunca 0.
   Entrega lida só em parte (o gc ou o bd falhou): a célula do indicador 6 traz `merges` e `sem_leitura` com a `nota`, a linha do placar diz «(entregas lidas X de Y)», e com mais de 10% sem leitura a célula perde o status.
 RECURSOS  `recursos` (wa-l2qcy7.1, campo ADITIVO: o contrato `versao` 1 não muda): média e pico de CPU% e RAM% de cada máquina NO DIA local (e a média por hora), lidos de .gc/host-resources.jsonl, que o
@@ -554,13 +554,15 @@ def sem_veredito(ult, fecho):
 
 
 def outro_caminho(desp, env):
-    """Os campos de `despachadas` sobre o que o Pilot NÃO despachou: `outro_caminho` = beads distintas enviadas ao gate na janela sem despacho do Pilot (`Dispatch complete` ou top-up do pool) na janela. Despacho sem id de bead legível → NÃO dá para dizer (sai `despacho_sem_bead` com a contagem, nunca um número chutado); fonte que não cobre a janela → {}."""
-    # vazio → outro_caminho 0 medido (todas as enviadas passaram pelo Pilot); falhou/ilegível → {} ou só `despacho_sem_bead`: a chave `outro_caminho` some, nunca vira 0
-    if desp is None or env is None:
+    """Os campos de `despachadas` sobre o que o Pilot NÃO despachou: `outro_caminho` = beads distintas enviadas ao gate na janela sem despacho do Pilot (`Dispatch complete` ou top-up do pool) na janela. Despacho sem id de bead legível → NÃO dá para dizer (sai `despacho_sem_bead` com a contagem, nunca um número chutado); Pilot que não cobre a janela → {} (`despachadas` sai sem valor: já é «não medido»); gate que não cobre a janela (as enviadas não se contam) → `outro_caminho_nao_medido: True` e a chave `outro_caminho` ausente, porque `despachadas` segue medida e sem o marcador o cartão desenharia a lista do que ficou de fora vazia, igual a «0 de outro caminho» (ga-dcjlx94)."""
+    # vazio → outro_caminho 0 medido (todas as enviadas passaram pelo Pilot); falhou/ilegível → a chave `outro_caminho` some, nunca vira 0, e quem lê é avisado: `despacho_sem_bead` (despacho sem bead) ou `outro_caminho_nao_medido` (gate sem cobrir a janela); só o Pilot sem cobrir fica sem aviso, e aí a célula inteira já é «não medido»
+    if desp is None:
         return {}
     sem = desp.count(None)
     if sem:
         return {"despacho_sem_bead": sem}
+    if env is None:
+        return {"outro_caminho_nao_medido": True}
     return {"outro_caminho": len({b for b in map(bead_de, env) if b} - set(desp))}
 
 
@@ -672,6 +674,8 @@ def linha_placar(rel):
         for ch, txt in (("rotulo_ilegivel", "rótulo ilegível: %d"), ("bead_ilegivel", "%s sem id de bead legível: %%d" % rot), ("despacho_sem_bead", "despacho sem bead legível: %d")):
             if c.get(ch):
                 partes.append(txt % c[ch])  # mergeadas de que o rótulo não deu para ler / eventos sem id de bead / despachos sem bead: não entram no valor e não somem
+        if c.get("outro_caminho_nao_medido"):
+            partes.append("outro caminho: não medido")  # o gate não cobre a janela: sem esta linha a ausência do «N enviadas vieram de outro caminho» lê como «0» (ga-dcjlx94)
     a = rel["agora"]
     v = "n/m" if a["vagas_pior_pct"] is None else "%g%%" % a["vagas_pior_pct"]
     partes.append("vagas %s/%d%% %s%s" % (v, METAS["vagas"], SEMAFORO[a["vagas_status"]], "" if a["vagas_medidas"] == a["vagas_total"] else " (%d de %d máquinas)" % (a["vagas_medidas"], a["vagas_total"])))
