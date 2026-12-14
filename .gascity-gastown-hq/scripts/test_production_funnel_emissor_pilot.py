@@ -8,7 +8,7 @@ Os outros testes do funil alimentam a regex com linhas ESCRITAS À MÃO neste la
 - as 3 linhas `Dispatch complete` (sling, node, rig-native) contam, cada uma com o id da bead;
 - o número de instruções emissoras é fixo (1 sucesso, 1 tentativa, 3 `Dispatch complete`): reescrever UMA das três sem mexer nas outras deixaria as outras passando, e o contador cobre isso. Achou 0 ou 2+ → o teste REPROVA (nunca pula) e diz o que atualizar.
   Um 4º emissor legítimo também reprova: é uma forma nova de despacho, e quem a escreve decide se a `DESPACHO` a cobre.
-- o dispatcher ilegível, sem o `log()` ou com a linha que não roda no bash → reprova (vazio e falhou não podem dar o mesmo resultado que «conta»).
+- o dispatcher ilegível, vazio, sem o `log()` ou com a linha que não roda no bash → reprova (vazio e falhou não podem dar o mesmo resultado que «conta»); `TestFalhaDoProprioLevantamento` prova cada um desses estados.
 
 Variável de ambiente `PILOT_DISPATCHER_SH` troca o dispatcher lido (é como se prova que o teste pega a reescrita: mutante do dispatcher).
 Rode: `python3 -I .gascity-gastown-hq/scripts/test_production_funnel_emissor_pilot.py`.
@@ -44,13 +44,13 @@ EMISSORES = (
 TOTAL_DISPATCH = 3
 
 
-def _ler_dispatcher():
+def _ler_dispatcher(path):
     # vazio → arquivo sem linhas: os achados abaixo dão 0 emissores e REPROVAM; falhou/ilegível → devolve o erro, e todo teste reprova com ele (nunca pula, nunca conta como «nada a conferir»)
     try:
-        with open(DISPATCHER, encoding="utf-8", errors="replace") as fh:
+        with open(path, encoding="utf-8", errors="replace") as fh:
             return fh.read().split("\n"), None
     except OSError as e:
-        return [], "não consegui ler o dispatcher %s: %s" % (DISPATCHER, e)
+        return [], "não consegui ler o dispatcher %s: %s" % (path, e)
 
 
 def _instrucoes_log(linhas):
@@ -67,6 +67,33 @@ def _renderizar(def_log, instrucao):
     return p.returncode, p.stdout, p.stderr
 
 
+def _levantar(path):
+    """Acha, roda e confere as instruções emissoras do dispatcher em `path`. Devolve (erro, {nome: linha que o dispatcher escreve no log}); erro = None só se TUDO foi achado e rodou limpo."""
+    linhas = {}
+    corpo, err = _ler_dispatcher(path)
+    if err:
+        return err, linhas
+    instrs = _instrucoes_log(corpo)
+    defs = [t for t in (ln.strip() for ln in corpo) if re.match(r"log\(\)\s*\{.*\}$", t)]
+    if len(defs) != 1:
+        return "achei %d definições de `log()` de uma linha no dispatcher (esperava 1): o teste não sabe mais como a linha do log nasce — atualize-o" % len(defs), linhas
+    for nome, acha, qtd in EMISSORES:
+        achadas = [t for t in instrs if acha(t)]
+        if len(achadas) != qtd:
+            return ("emissor «%s»: achei %d instruções `log \"…\"` no dispatcher, esperava %d. Se alguém reescreveu a linha: a regex `%s` do production-funnel.py (e este teste) precisam acompanhar, "
+                    "senão `despachadas` cai em silêncio. Achadas: %r" % (nome, len(achadas), qtd, "TOPUP" if nome in ("sucesso", "tentativa") else "DESPACHO", achadas)), linhas
+        rc, out, serr = _renderizar(defs[0], achadas[0])
+        saida = out.rstrip("\n").split("\n") if out else []
+        if rc != 0 or len(saida) != 1 or not saida[0].startswith("[%s] [pilot-dispatcher] " % CARIMBO):
+            return "emissor «%s»: a instrução não rodou limpa no bash com o `log()` do dispatcher (rc=%s, stdout=%r, stderr=%r): %s" % (nome, rc, out, serr, achadas[0]), linhas
+        linhas[nome] = saida[0]
+    total = [t for t in instrs if t.startswith("log \"Dispatch complete")]
+    if len(total) != TOTAL_DISPATCH:
+        return ("achei %d instruções `log \"Dispatch complete…` no dispatcher, esperava %d (sling, node, rig-native). Forma nova de despacho, ou uma das três reescrita? A `DESPACHO` do production-funnel.py "
+                "tem de cobri-la. Achadas: %r" % (len(total), TOTAL_DISPATCH, total)), linhas
+    return None, linhas
+
+
 class Emissor(Mundo):
     pilot = [CABECA]
     erro = None
@@ -75,32 +102,7 @@ class Emissor(Mundo):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls.erro, cls.linhas = None, {}
-        corpo, err = _ler_dispatcher()
-        if err:
-            cls.erro = err
-            return
-        instrs = _instrucoes_log(corpo)
-        defs = [t for t in (ln.strip() for ln in corpo) if re.match(r"log\(\)\s*\{.*\}$", t)]
-        if len(defs) != 1:
-            cls.erro = "achei %d definições de `log()` de uma linha no dispatcher (esperava 1): o teste não sabe mais como a linha do log nasce — atualize-o" % len(defs)
-            return
-        for nome, acha, qtd in EMISSORES:
-            achadas = [t for t in instrs if acha(t)]
-            if len(achadas) != qtd:
-                cls.erro = ("emissor «%s»: achei %d instruções `log \"…\"` no dispatcher, esperava %d. Se alguém reescreveu a linha: a regex `%s` do production-funnel.py (e este teste) precisam acompanhar, "
-                            "senão `despachadas` cai em silêncio. Achadas: %r" % (nome, len(achadas), qtd, "TOPUP" if nome in ("sucesso", "tentativa") else "DESPACHO", achadas))
-                return
-            rc, out, err = _renderizar(defs[0], achadas[0])
-            saida = out.rstrip("\n").split("\n") if out else []
-            if rc != 0 or len(saida) != 1 or not saida[0].startswith("[%s] [pilot-dispatcher] " % CARIMBO):
-                cls.erro = "emissor «%s»: a instrução não rodou limpa no bash com o `log()` do dispatcher (rc=%s, stdout=%r, stderr=%r): %s" % (nome, rc, out, err, achadas[0])
-                return
-            cls.linhas[nome] = saida[0]
-        total = [t for t in instrs if t.startswith("log \"Dispatch complete")]
-        if len(total) != TOTAL_DISPATCH:
-            cls.erro = ("achei %d instruções `log \"Dispatch complete…` no dispatcher, esperava %d (sling, node, rig-native). Forma nova de despacho, ou uma das três reescrita? A `DESPACHO` do production-funnel.py "
-                        "tem de cobri-la. Achadas: %r" % (len(total), TOTAL_DISPATCH, total))
+        cls.erro, cls.linhas = _levantar(DISPATCHER)
 
     def setUp(self):
         if self.erro:
@@ -139,6 +141,45 @@ class TestCelulaDespachadas(Emissor):
         # 4 despachos (3 formas de Dispatch complete + o sucesso do top-up) sobre 3 beads (ga-st1 vem por duas formas: node e rig-native) → valor 3, reenvios 1; a tentativa não entra
         self.assertEqual((cel["valor"], cel["reenvios"], cel.get("unidade")), (3, 1, "beads"), "linhas emitidas: %r" % self.linhas)
         self.assertFalse(cel.get("despacho_sem_bead"), "alguma linha do dispatcher perdeu o id da bead: %r" % cel)
+
+
+class TestFalhaDoProprioLevantamento(unittest.TestCase):
+    """Os três estados da leitura do dispatcher: achou / não achou / não consegui ler. Os dois últimos têm de dar ERRO, nunca o mesmo resultado de «achou»."""
+
+    def escreve(self, texto):
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = tmp.name + "/d.sh"
+        W(p, texto)
+        return p
+
+    def test_dispatcher_que_nao_existe_e_erro_e_nao_zero_emissores_achados(self):
+        erro, linhas = _levantar("/nao/existe/pilot-dispatcher.sh")
+        self.assertIn("não consegui ler o dispatcher", erro or "")
+        self.assertEqual(linhas, {})
+
+    def test_dispatcher_ilegivel_por_ser_diretorio_e_erro(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            erro, linhas = _levantar(d)
+        self.assertIn("não consegui ler o dispatcher", erro or "")
+        self.assertEqual(linhas, {})
+
+    def test_dispatcher_vazio_reprova_em_vez_de_nada_a_conferir(self):
+        erro, linhas = _levantar(self.escreve(""))
+        self.assertIn("definições de `log()`", erro or "")
+        self.assertEqual(linhas, {})
+
+    def test_dispatcher_com_log_mas_sem_os_emissores_reprova(self):
+        erro, linhas = _levantar(self.escreve("log()  { echo \"[$(date '+%Y-%m-%d %H:%M:%S')] [pilot-dispatcher] $*\"; }\n"))
+        self.assertIn("emissor «sucesso»: achei 0", erro or "")
+        self.assertEqual(linhas, {})
+
+    def test_dispatcher_de_verdade_levanta_sem_erro(self):
+        erro, linhas = _levantar(DISPATCHER)
+        self.assertIsNone(erro)
+        self.assertEqual(sorted(linhas), sorted(n for n, _a, _q in EMISSORES))
 
 
 if __name__ == "__main__":
