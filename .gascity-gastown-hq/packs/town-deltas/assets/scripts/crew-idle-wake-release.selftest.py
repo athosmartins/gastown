@@ -12,11 +12,16 @@ O que prova (runner falso: sem tmux, sem bd, sem relógio; o bd falso guarda o e
   G  gate da ga-tnd1fg2 (tentativa 2): o rc do pilot-manual-reclaim.sh nunca é descartado e a releitura exige a ausência das marcas do Pilot — reclaim que solta a bead e sai 1 com marcas = «encalhada»
      (sem «Volta ao pool», mail na hora, segunda rodada que cura); reclaim que estoura o prazo; marcas com rc 0; rc 1 sem mudar nada; comentário que falha vai ao log; nota rc 5 não é repetida;
      `pilot:no-auto-dispatch` nunca é solta; P0 antes de P1; mail que falhou é repetido; releitura sem etiquetas = não sei.
-  I  gate da ga-tnd1fg2 (tentativa 3, 2º gate): a lista de veto é a cadeia INTEIRA de exclusão do Pilot (`_filter_candidates`, lida do pilot-dispatcher.sh pela guarda) MAIS o park canônico (scripts/park_labels.py, carregado
-     em tempo de execução): um teste por rótulo, open e in_progress; canônico que não carrega = nada é solto; as marcas do trabalho da própria crew nunca vetam.
+  I  gate da ga-tnd1fg2 (tentativa 3, 2º gate): a camada de RÓTULO do veto. Os rótulos que o Pilot recusa e a guarda lê do pilot-dispatcher.sh (`_filter_candidates`) são um PISO — cada um tem de estar vetado aqui, mas a lista
+     NÃO é a cadeia inteira do Pilot (a regra é a da seção L). Mais o park canônico (scripts/park_labels.py, carregado em tempo de execução): um teste por rótulo, open e in_progress; canônico que não carrega = nada
+     é solto; as marcas do trabalho da própria crew nunca vetam.
   H  gate da ga-tnd1fg2 (tentativa 3): a lista de retenção é a do PILOT (um teste por rótulo, bead open E in_progress; e a guarda que compara com o texto do pilot-dispatcher.sh); o Mayor nunca é esvaziado; a bead é
      RELIDA depois da nota e antes do reclaim (mudou = «adiada», nada tocado, sem mail); retenção que aparece depois do reclaim = «retida»; «contexto NÃO extraído» dito no log e no comentário; depois de uma soltura
      a passada para (as beads lidas no começo estão defasadas).
+  L  gate da ga-tnd1fg2 (ga-8347ueg): a soltura FALHA FECHADA — só solta o que reconhece como seguro (veta_bead). Um caso por item que o revisor reproduziu como liberável (🚨 na descrição, título DECISAO, «só o Athos
+     decide», story:epic-split, depends-on:*, pilot:text-veto:*, metadata pilot.sling_for, issue_type decision) e por campo ausente/ilegível/de tipo errado; controle: a bead limpa P0/P1 task/bug/feature é solta;
+     o log diz o motivo uma vez por bead; as marcas da própria crew e pilot:reclaim-count abaixo do teto não vetam.
+  M  tela que não se leu (tmux sem resposta) grava ult_estado='desconhecida': o intervalo até a próxima observação ociosa não soma em ocioso_acum.
 
 Uso: python3 crew-idle-wake-release.selftest.py   (exit 0 = passou)
 """
@@ -193,7 +198,9 @@ def correr(r, ate_seg=4 * 3600, dry=False):
     return r
 
 
-BASE = {"id": "wa-uyrplx", "assignee": "oracle-wa", "labels": ["exec:auto"], "updated_at": "2026-12-03T10:00:00Z", "metadata": {}, "priority": 0}
+# uma bead LIMPA do jeito que o bd a devolve (list e show trazem issue_type, title, description e metadata): a soltura só reconhece como segura a bead que mostra tudo isso (seção L)
+BASE = {"id": "wa-uyrplx", "assignee": "oracle-wa", "labels": ["exec:auto"], "updated_at": "2026-12-03T10:00:00Z", "metadata": {}, "priority": 0,
+        "issue_type": "task", "title": "Corrigir o cálculo do saldo na tela de pagamentos", "description": "O saldo soma a parcela duas vezes.\n\nAceite: o saldo da fixture 12 bate com o extrato."}
 ABERTA = dict(BASE, status="open")
 ANDAMENTO = dict(BASE, status="in_progress")
 
@@ -496,11 +503,12 @@ log_limpo()
 r = correr(Runner([ANDAMENTO], reclaim="noop"), ate_seg=3 * 3600)
 check("a bead segue com a crew" in log_texto(), "G14 «nao-solta» (lease vivo): continua dizendo que segue com a crew")
 
-print("=== I: a cadeia INTEIRA do Pilot + o park canônico (gate ga-v6va80l) ===")
+print("=== I: os rótulos do Pilot que o vigia conhece (um piso) + o park canônico (gate ga-v6va80l) ===")
 PK = ciw.park_labels()
 check(PK is not None, "I0 o park_labels.py canônico carregou neste ambiente de teste")
 
-# I1: a guarda das duas listas, ANCORADA na cadeia de _filter_candidates (não só no bloco de _pilot_hold): lê o pilot-dispatcher.sh e confere cada rótulo
+# I1: a guarda dos rótulos conhecidos, ANCORADA na cadeia de _filter_candidates (não só no bloco de _pilot_hold): lê o pilot-dispatcher.sh e confere que cada rótulo que ele recusa está vetado aqui. É um PISO: rótulo novo
+# do Pilot que a guarda ainda não lê cai nas famílias não reconhecidas (seção L), e o que o vigia não entende não é solto
 pt = (AQUI.parent / "pilot-dispatcher.sh").read_text(encoding="utf-8")
 f0 = pt.find("_filter_candidates()")
 c0 = pt.find('startswith("gate:needs-human")', f0)
@@ -510,7 +518,7 @@ lit_exatos = set(re.findall(r'\. == "([^"]+)"', cadeia))
 lit_prefixos = set(re.findall(r'startswith\("([^"]+)"\)', cadeia))
 quero = {"on-device", "pinned", "gt:message", "framework:engine", "story:awaiting-external-merge", "story:needs-device", "engine-window:pending", "pilot:no-auto-dispatch", "no-auto-dispatch", "story:needs-human", "story:needs-approval"}
 check(quero <= lit_exatos and {"gate:needs-human", "needs-human", "pool:refused", "pilot:refused-reason:"} <= lit_prefixos,
-      "I1 a guarda leu a cadeia de _filter_candidates (inclui on-device, pinned, gt:message, pool:refused, pilot:refused-reason:…)", f"{sorted(lit_exatos)} {sorted(lit_prefixos)}")
+      "I1 a guarda leu os rótulos de _filter_candidates (inclui on-device, pinned, gt:message, pool:refused, pilot:refused-reason:…)", f"{sorted(lit_exatos)} {sorted(lit_prefixos)}")
 for rot in sorted(lit_exatos):
     check(bool(ciw.veta_soltura([rot])), f"I1 o rótulo «{rot}» que o Pilot recusa está vetado aqui")
 for pre in sorted(lit_prefixos):
@@ -569,7 +577,7 @@ for rot in NAO_DESPACHAR:
 for rot in RETENCAO + NAO_DESPACHAR:
     check(not ciw.liberavel(dict(ABERTA, labels=["exec:auto", rot])), f"H1 liberavel() recusa {rot}")
 
-# H2: a guarda das «duas listas»: todo rótulo que o Pilot trata como «não despache» (pilot-dispatcher.sh) está classificado aqui
+# H2: todo rótulo que o Pilot trata como «não despache» (pilot-dispatcher.sh) está classificado aqui (um piso: a regra da soltura é a da seção L)
 pilot_txt = (AQUI.parent / "pilot-dispatcher.sh").read_text(encoding="utf-8") if (AQUI.parent / "pilot-dispatcher.sh").exists() else ""
 check(bool(pilot_txt), "H2 o pilot-dispatcher.sh está ao lado do vigia (a guarda das duas listas precisa dele)")
 i0 = pilot_txt.find('. == "pilot:no-auto-dispatch"')
@@ -652,6 +660,101 @@ log_limpo()
 r = correr(Runner([dict(ABERTA, metadata={"wait.until": "amanhã cedo", "wait.reason": "espera o Athos"})]), ate_seg=3 * 3600)
 check("espera declarada ilegível" in log_texto() and "wait.until='amanhã cedo'" in log_texto(), "K2 wait.until ilegível: não vira escudo e a linha de log nomeia a bead e o valor torto", log_texto()[-300:])
 check(ciw.espera_declarada(dict(ABERTA, metadata={"wait.until": "amanhã cedo", "wait.reason": "x"}), T0) is False, "K3 wait.until ilegível → False (a ordem continua valendo)")
+
+print("=== L: a soltura FALHA FECHADA — só solta o que reconhece como seguro (gate ga-8347ueg; a lista de recusa do Pilot não é espelhada, cada gate achava mais um item) ===")
+# controle: a bead limpa (P0 e P1, task/bug/feature, exec:auto) É solta; sem este controle «nada solta» passaria por acerto
+for tipo in ("task", "bug", "feature"):
+    for prio in (0, 1):
+        check(ciw.liberavel(dict(ABERTA, issue_type=tipo, priority=prio)) is True, f"L0 controle: P{prio} {tipo} exec:auto limpa é liberável")
+r = correr(Runner([ABERTA]), ate_seg=4 * 3600)
+check(r.nomes() == ["nota", "update"] and len(r.comentarios) == 1, "L0 controle de ponta a ponta: a bead limpa é solta (nota, dono tirado, comentário)", str(r.chamadas))
+# cada item que o revisor reproduziu como liberavel=True, e os que o Pilot recusa pelo texto/tipo/metadata (nada disto está num rótulo de park)
+VETADAS = [
+    ("🚨 na descrição", dict(description="🚨 PORTÃO DE COMPLIANCE — LGPD: não despachar sem o jurídico.\n\nAceite: x")),
+    ("🚨 no título", dict(title="🚨 revisar o consentimento")),
+    ("título DECISAO", dict(title="DECISAO (Athos): classificação deve pagar conexões")),
+    ("título DECISÃO acentuado", dict(title="  Decisão: qual provedor")),
+    ("título DECISION", dict(title="DECISION: which vendor")),
+    ("«so o Athos decide» na descrição", dict(description="Escolher o provedor — so o Athos decide.")),
+    ("«só o Athos decide» acentuado", dict(description="Escolher o provedor — SÓ O ATHOS DECIDE isso.")),
+    ("label story:epic-split", dict(labels=["exec:auto", "story:epic-split"])),
+    ("label depends-on:ga-abc", dict(labels=["exec:auto", "depends-on:ga-abc"])),
+    ("label pilot:text-veto:x", dict(labels=["exec:auto", "pilot:text-veto:x"])),
+    ("metadata pilot.sling_for", dict(metadata={"pilot.sling_for": "ga-pai"})),
+    ("issue_type decision", dict(issue_type="decision")),
+    ("issue_type Decision (caixa)", dict(issue_type="Decision")),
+    ("issue_type epic", dict(issue_type="epic")),
+    ("issue_type chore (fora de task/bug/feature)", dict(issue_type="chore")),
+    ("issue_type ausente", dict(issue_type=None)),
+    ("issue_type que não é texto", dict(issue_type=5)),
+    ("metadata gc.root_bead_id (passo de fórmula)", dict(metadata={"gc.root_bead_id": "ga-wf1"})),
+    ("metadata gc.formula_contract", dict(metadata={"gc.formula_contract": "v2"})),
+    ("metadata pilot.qualquer-coisa-nova", dict(metadata={"pilot.novo_campo": "x"})),
+    ("metadata que não é objeto", dict(metadata=["pilot.sling_for"])),
+    ("rótulo gate:qualquer-coisa-nova", dict(labels=["exec:auto", "gate:novo-estado"])),
+    ("rótulo pilot:qualquer-coisa-nova", dict(labels=["exec:auto", "pilot:novo-veto"])),
+    ("rótulo needs-qualquer-coisa-nova", dict(labels=["exec:auto", "needs-novidade"])),
+    ("rótulo needs:novidade", dict(labels=["exec:auto", "needs:novidade"])),
+    ("texto «só diagnóstico»", dict(description="Levantar o que acontece — só diagnóstico, sem consertar.")),
+    ("texto «não propõe implementação»", dict(description="Esta bead não propõe implementação, só o relato.")),
+    ("texto pede rebuild do gascity", dict(description="Precisa de rebuild do gascity e swap do binário.")),
+    ("texto «decisão de arquitetura»", dict(title="Qual é a decisão de arquitetura do cache")),
+    ("descrição vazia", dict(description="")),
+    ("descrição só espaços", dict(description="  \n ")),
+    ("descrição ausente", dict(description=None)),
+    ("descrição que não é texto", dict(description=["x"])),
+    ("título ausente", dict(title=None)),
+    ("metadata ausente", dict(metadata=None)),
+]
+for nome, mud in VETADAS:
+    bead = dict(ABERTA, **mud)
+    check(ciw.liberavel(bead) is False, f"L1 {nome}: liberavel() = False")
+for nome, mud in VETADAS:
+    for base in (ABERTA, ANDAMENTO):
+        log_limpo()
+        r = correr(Runner([dict(base, **mud)]), ate_seg=4 * 3600)
+        check(r.chamadas == [] and r.comentarios == [], f"L2 {nome} ({base['status']}): nada solto (nem nota, nem reclaim, nem dono tirado, nem comentário)", f"{r.chamadas} {r.comentarios}")
+# os 8 do revisor seguem recebendo as ordens (a crew é quem faz; o que muda é que o vigia não a tira) e o log diz por que não soltou
+for nome, mud in VETADAS[:12]:
+    log_limpo()
+    r = correr(Runner([dict(ABERTA, **mud)]), ate_seg=4 * 3600)
+    check(len(r.ordens()) >= 2, f"L3 {nome}: a crew continua recebendo as ordens", str(len(r.ordens())))
+    check("não solta" in log_texto() and "wa-uyrplx" in log_texto(), f"L3 {nome}: o log diz que NÃO soltou e por quê (uma linha, a bead nomeada)", log_texto()[-250:])
+# o log do veto é UMA linha por bead e por motivo, não uma por passada (a passada roda a cada 2 min)
+log_limpo()
+r = correr(Runner([dict(ABERTA, issue_type="decision")]), ate_seg=6 * 3600)
+check(log_texto().count("não solta") == 1, "L4 o aviso de «não solta» sai UMA vez por bead e motivo", str(log_texto().count("não solta")))
+# as marcas do trabalho da PRÓPRIA crew e o contador de reclaim abaixo do teto NÃO vetam (o reclaim as tira); o resto da família pilot:* sim
+check(ciw.liberavel(dict(ABERTA, labels=["exec:auto", "pilot:dispatched", "pilot:dispatching", "story:in-flight", "story:approved", "ctx:ready"], metadata={"pilot.dispatched_at": "2026-12-03T09:00:00Z"})) is True,
+      "L5 pilot:dispatched/dispatching, story:in-flight e metadata pilot.dispatched_at (as marcas da própria crew) não vetam")
+check(ciw.liberavel(dict(ABERTA, labels=["exec:auto", "pilot:reclaim-count:1"])) is True and ciw.liberavel(dict(ABERTA, labels=["exec:auto", "pilot:reclaim-count:3"])) is False,
+      "L5 pilot:reclaim-count abaixo do teto não veta; no teto veta")
+# a bead que não é dict / não tem nada é «não sei»: nunca levanta e nunca solta
+for estranha in (None, [], "x", {}):
+    try:
+        res = ciw.liberavel(estranha)
+    except Exception as exc:  # noqa: BLE001
+        res = f"levantou {type(exc).__name__}"
+    check(res is False, f"L6 liberavel({estranha!r}) = False sem levantar", str(res))
+
+print("=== M: tela que não se leu NÃO soma ociosidade (gate ga-8347ueg, item 3) ===")
+limpa()
+r = Runner([ANDAMENTO], reclaim="noop")
+sig = ciw.assinatura(OCIOSA)
+PROG = "2026-12-03T10:00:00Z"
+ciw.gravar_estado(SESS, {"prog": PROG, "parcial": False, "avisado": False, "sig": sig, "desde": T0 - 1500, "tentativas": 1, "ocioso_acum": 1000, "ult_obs": T0, "ult_estado": "ociosa", "ult_ordem": T0 - 1400})
+r.tela_ok = False
+ciw.passada(run=r, agora=T0 + 600)           # a tela não veio: «não sei», não é ociosa
+st = ciw.ler_estado(SESS)
+check(st.get("ult_estado") == "desconhecida" and st.get("ult_obs") == T0 + 600, "M1 tela ilegível: ult_estado='desconhecida' e ult_obs=agora gravados", str(st))
+check(st.get("ocioso_acum") == 1000, "M1 ...e nada foi somado na passada cega", str(st.get("ocioso_acum")))
+r.tela_ok = True
+ciw.passada(run=r, agora=T0 + 600 + 120)     # a tela voltou, ociosa: o intervalo (cego → ocioso) NÃO soma
+st = ciw.ler_estado(SESS)
+check(st.get("ocioso_acum") == 1000 and st.get("ult_estado") == "ociosa", "M2 o intervalo entre a passada cega e a seguinte não soma ociosidade (não sei ≠ ociosa)", str(st))
+ciw.passada(run=r, agora=T0 + 600 + 240)     # duas observações ociosas seguidas: agora soma
+st = ciw.ler_estado(SESS)
+check(st.get("ocioso_acum") == 1120, "M3 duas observações ociosas seguidas voltam a somar (120 s)", str(st.get("ocioso_acum")))
 
 print(f"\n{ok} ok, {bad} FAIL")
 sys.exit(0 if bad == 0 else 1)
