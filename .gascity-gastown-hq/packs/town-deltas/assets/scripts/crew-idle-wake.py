@@ -27,10 +27,11 @@ Bead open P2+ não conta. NÃO conta: bead que espera outra pessoa ou o gate (`n
 `gate:queued|reviewing|merging|passed`) nem bead com ESPERA DECLARADA vigente (metadata `wait.until` no futuro + `wait.reason`, a mesma regra do crew-stop-gate).
 `pilot:no-auto-dispatch` (e o alias `no-auto-dispatch`) CONTA como pendente (é o caso do Peter: a crew recebe a ordem), mas NUNCA é solta: o Pilot está proibido de despachá-la, e soltar só a deixaria sem dono.
 A soltura vale só para CREW: o Mayor segue recebendo as ordens de sempre e nunca é esvaziado.
-Épico (issue_type ou título «EPIC:») e os rótulos de espera/retenção acima também tiram da conta a bead in_progress. O veto da soltura é a cadeia INTEIRA de exclusão de candidata do PILOT (`_filter_candidates`: gate:needs-human*, needs-human*, pool:refused*, pilot:refused-reason:*, story:needs-human, story:needs-approval, story:needs-device, on-device,
-engine-window:pending, needs:engine-window, framework:engine, story:awaiting-external-merge, story:blocked, pinned, gt:message) MAIS o park canônico (scripts/park_labels.py, carregado em tempo de execução; ausente = nada é solto),
-não a lista do crew-stop-gate (que só exclui gate:queued|reviewing|merging|passed e os prefixos): é o Pilot que receberia a bead solta, e o gate MANTÉM a crew-autora como dona da gate:needs-human. As marcas do trabalho da
-própria crew (story:in-flight, pilot:dispatched, pilot:dispatching) nunca vetam. `pilot:no-auto-dispatch`/`no-auto-dispatch` conta como pendente mas nunca é solta.
+Épico (issue_type ou título «EPIC:») e os rótulos de espera/retenção acima também tiram da conta a bead in_progress. A soltura FALHA FECHADA (gate ga-8347ueg): só solta o que reconhece como seguro (veta_bead: issue_type task/bug/feature; título e descrição em texto, a descrição não vazia e sem 🚨, DECISAO, «só o Athos decide», rebuild,
+diagnóstico; metadata sem `pilot.*` (fora a marca da própria crew) nem gc.root_bead_id/gc.formula_contract/gc.kind; nenhum rótulo das famílias pilot:*, gate:*, depends-on:*, needs*, story:epic-split nem do park canônico
+(scripts/park_labels.py, carregado em tempo de execução; ausente = nada é solto)). O vigia NÃO copia a lista de recusa do Pilot: o que ele não entende é dúvida, e dúvida = a bead segue com a crew (o log diz o motivo,
+uma vez por bead). Não vale a lista do crew-stop-gate (que só exclui gate:queued|reviewing|merging|passed e os prefixos): é o Pilot que receberia a bead solta, e o gate MANTÉM a crew-autora como dona da gate:needs-human.
+As marcas do trabalho da própria crew (story:in-flight, pilot:dispatched, pilot:dispatching) e o contador pilot:reclaim-count abaixo do teto nunca vetam. `pilot:no-auto-dispatch`/`no-auto-dispatch` conta como pendente mas nunca é solta.
 
 O que faz: escreve a ordem no pane (`tmux send-keys -l` + Enter em outra chamada) — vira um turno de verdade. Conta as
 tentativas; 3 seguidas sem a bead andar (updated_at) → mail ao Mayor (uma vez por episódio) e para de insistir até ela
@@ -75,10 +76,10 @@ BLIND_ALARM_PASSES = 5
 # gate ga-d0n3664: lista POSITIVA — o vigia só digita no pane do Mayor e das crews nomeadas de load_crews() (a regra da
 # camada 1). Pool, dog, reviewer ou sessão de nome que ninguém cadastrou: fora, e contada na linha final da passada.
 AGENTS_DIR = Path(os.environ.get("CREW_IDLE_WAKE_AGENTS", CITY / "agents"))
-# gate ga-vf585df / ga-ff2…: a lista dos rótulos que PARAM a bead (decisão humana, dispositivo, janela do engine, recusa do pool…) é a do PILOT, não uma própria: «dois guichês com listas diferentes» foi o defeito do ga-bwtrrf, e
-# cada gate achou mais um subconjunto parcial. Três fontes, nesta ordem de força:
-#   1. a cadeia de exclusão de candidata do Pilot (`_filter_candidates`, pilot-dispatcher.sh ~4286-4355, e `_pilot_hold_or_escalate` ~3511-3520; `needs:engine-window` das varreduras `--exclude-label` ~6144/12471) —
-#      copiada AQUI; o selftest LÊ essas cadeias no pilot-dispatcher.sh e confere cada rótulo contra `veta_soltura()` (a guarda das duas listas);
+# gate ga-vf585df / ga-ff2… / ga-8347ueg: a soltura só solta o que RECONHECE como seguro (veta_bead, mais abaixo); as listas daqui são a camada de RÓTULO, e nenhuma delas pretende ser a lista de recusa do Pilot
+# («dois guichês com listas diferentes» foi o defeito do ga-bwtrrf, e cada gate achou mais um item que a cópia não tinha: o espelho foi trocado por uma regra que falha fechada). Três fontes de veto por rótulo:
+#   1. os rótulos que o Pilot recusa e que este vigia CONHECE (PILOT_VETO_*: `_filter_candidates`, `_pilot_hold_or_escalate`, `needs:engine-window`) — um PISO, não a cadeia inteira: o selftest (seção I) confere que cada um
+#      deles está vetado, mas rótulo do Pilot que não está aqui cai nas famílias não reconhecidas (pilot:*, gate:*, depends-on:*, needs*, story:epic-split) ou no texto/tipo/metadata de veta_bead();
 #   2. as listas CANÔNICAS de park (scripts/park_labels.py: PARK_LABELS + GATE_PARK_LABELS + story:done, e o teto de reclaim), carregadas em tempo de execução: rótulo novo no canônico passa a valer aqui sem mexer neste arquivo.
 #      Canônico que não carrega (arquivo ausente/ilegível) = NÃO sei = nada é solto (as ordens seguem);
 #   3. as marcas do trabalho da PRÓPRIA crew (story:in-flight, pilot:dispatched, pilot:dispatching) NUNCA vetam: o reclaim as tira.
@@ -340,7 +341,7 @@ def _veta_pelo_pilot(l: str) -> bool:
 
 
 def retencao_humana(labels) -> list:
-    """Rótulos que PARAM a bead (não é trabalho pendente e nunca é solta): a cadeia do Pilot e as famílias canônicas de human/dispositivo/blocked/não-pronta. `pilot:no-auto-dispatch` e o retry de gate
+    """Rótulos que PARAM a bead (não é trabalho pendente e nunca é solta): os rótulos de retenção do Pilot que o vigia conhece e as famílias canônicas de human/dispositivo/blocked/não-pronta. `pilot:no-auto-dispatch` e o retry de gate
     NÃO entram (contam como pendentes: ver PENDENTE_MAS_NAO_SOLTA)."""
     ls = set(labels or [])
     achados = {l for l in ls if _veta_pelo_pilot(l) and l not in NAO_DESPACHAR_EXATOS}
@@ -352,11 +353,33 @@ def retencao_humana(labels) -> list:
     return sorted(achados)
 
 
+# gate ga-8347ueg (6º gate da mesma classe): a soltura NÃO espelha a lista de recusa do Pilot — cada gate achava «mais uma» recusa que a cópia não tinha, e a bead solta ficava sem dono e fora do pool.
+# A regra é a contrária: SÓ SOLTA O QUE RECONHECE COMO SEGURO. Tudo o que o vigia não entende (tipo, texto, metadata, família de rótulo) é dúvida, e dúvida = a bead segue com a crew.
+TIPOS_SEGUROS = frozenset({"task", "bug", "feature"})            # issue_type exato (o bd devolve minúsculo); decision/epic/chore/ausente/ilegível: dúvida
+# famílias de rótulo que o vigia não conhece a fundo: qualquer uma presente = dúvida (o Pilot e o gate as usam para reter, e rótulo novo nasce nelas). As marcas da PRÓPRIA crew e o contador de
+# reclaim (o teto é do park canônico) ficam de fora: o reclaim as tira / o contador não retém
+FAMILIAS_NAO_RECONHECIDAS = ("pilot:", "gate:", "gate-", "depends-on:", "needs")
+ROTULOS_NAO_RECONHECIDOS = frozenset({"story:epic-split"})
+CONTADOR_RECLAIM_RE = re.compile(r"^pilot:reclaim-count:\d+$")
+# metadata do Pilot/da fórmula que tira a bead da varredura (passo/raiz de fórmula graph.v2, wrapper de sling): `pilot.*` (menos a marca da própria crew) e os três `gc.*` abaixo, com valor não vazio
+METADATA_GC_NAO_SEGURA = ("gc.root_bead_id", "gc.formula_contract", "gc.kind")
+# texto: o que o Pilot recusa por título/descrição, aqui de forma PROPOSITALMENTE mais larga (um superconjunto só tira soltura, nunca a dá: nada para manter em dia com o pilot-dispatcher.sh)
+TEXTO_DECISAO_TITULO_RE = re.compile(r"^\s*(DECIS[ÃA]O|DECISION)\b", re.I)
+TEXTO_NAO_SEGURO_RE = re.compile(r"🚨|s[óo] o athos decide|rebuild|\bswap\b|bin[áa]rio|\bbinary\b|town bounce|engine[ -]window|diagn[óo]stico|n[ãa]o prop[õo]e implementa|decis[ãa]o de arquitetura", re.I)
+
+
+def _rotulo_nao_reconhecido(l: str) -> bool:
+    if l in MARCAS_PILOT or CONTADOR_RECLAIM_RE.match(l):
+        return False
+    return l in ROTULOS_NAO_RECONHECIDOS or l.startswith(FAMILIAS_NAO_RECONHECIDAS)
+
+
 def veta_soltura(labels) -> list:
-    """Tudo o que impede a soltura ao pool: a cadeia do Pilot, TODO o canônico de park (PARK_LABELS + GATE_PARK_LABELS + story:done + teto de reclaim) e «não despache». As marcas do trabalho da PRÓPRIA crew
-    nunca vetam. Canônico que não carrega → um veto «park_labels.py indisponível» (sob dúvida, nada é solto)."""
-    ls = set(labels or [])
-    achados = {l for l in ls if _veta_pelo_pilot(l)}
+    """Veto por RÓTULO: os rótulos do Pilot que o vigia conhece (um piso, não a cadeia dele), TODO o canônico de park (PARK_LABELS + GATE_PARK_LABELS + story:done + teto de reclaim), «não despache» e as famílias que não reconhece
+    (pilot:*, gate:*, depends-on:*, needs*, story:epic-split). As marcas do trabalho da PRÓPRIA crew nunca vetam. Canônico que não carrega → um veto «park_labels.py indisponível» (sob dúvida, nada é solto).
+    Isto é UMA das camadas de veta_bead(), que olha a bead inteira; etiquetas que não são texto não passam por aqui (veta_bead as recusa antes)."""
+    ls = {l for l in (labels or []) if isinstance(l, str)}
+    achados = {l for l in ls if _veta_pelo_pilot(l) or _rotulo_nao_reconhecido(l)}
     pk = park_labels()
     if pk is None:
         achados.add("park_labels.py indisponível")
@@ -368,10 +391,50 @@ def veta_soltura(labels) -> list:
     return sorted(achados)
 
 
+def veta_bead(bead) -> list:
+    """Os motivos pelos quais a bead NÃO é solta ao pool; lista vazia = o vigia a reconhece como segura. FALHA FECHADA: o que não está lá, não é do tipo esperado ou não se entende vira motivo
+    (campo ausente/ilegível ≠ campo vazio ≠ campo limpo). Exige, ao mesmo tempo: issue_type em TIPOS_SEGUROS; título e descrição em texto, a descrição não vazia (o Pilot não despacha descrição vazia) e
+    sem 🚨 / DECISAO / «só o Athos decide» / rebuild / diagnóstico…; metadata objeto, sem `pilot.*` (fora a marca da própria crew) nem gc.root_bead_id/gc.formula_contract/gc.kind; etiquetas em texto e
+    sem o veto de rótulo de veta_soltura()."""
+    # cada leitura abaixo: vazio (descrição em branco, metadata {}) → motivo próprio ou segue, conforme a regra; falhou/ilegível (campo ausente, tipo errado) → SEMPRE motivo de veto, nunca «limpo»
+    if not isinstance(bead, dict):
+        return ["bead ilegível"]
+    labels = bead.get("labels")
+    if not isinstance(labels, list) or not all(isinstance(l, str) for l in labels):
+        return ["etiquetas ilegíveis"]
+    achados = list(veta_soltura(labels))
+    tipo = bead.get("issue_type")
+    if not isinstance(tipo, str) or tipo not in TIPOS_SEGUROS:
+        achados.append(f"issue_type:{tipo!r} (só {'/'.join(sorted(TIPOS_SEGUROS))})")
+    titulo, desc = bead.get("title"), bead.get("description")
+    if not isinstance(titulo, str):
+        achados.append("título ilegível")
+    if not isinstance(desc, str):
+        achados.append("descrição ilegível")
+    elif not desc.strip():
+        achados.append("descrição vazia (o Pilot não despacha)")
+    if isinstance(titulo, str) and TEXTO_DECISAO_TITULO_RE.search(titulo):
+        achados.append("título de DECISAO")
+    texto = f"{titulo if isinstance(titulo, str) else ''} {desc if isinstance(desc, str) else ''}"
+    achou = TEXTO_NAO_SEGURO_RE.search(texto)
+    if achou:
+        achados.append(f"texto: «{achou.group(0).strip()[:30]}»")
+    meta = bead.get("metadata")
+    if not isinstance(meta, dict):
+        achados.append("metadata ilegível")
+    else:
+        achados += [f"metadata {k}" for k in sorted(meta) if str(k).startswith("pilot.") and k != MARCA_PILOT_META]
+        achados += [f"metadata {k}" for k in METADATA_GC_NAO_SEGURA if str(meta.get(k) or "").strip()]
+    return achados
+
+
 def liberavel(bead: dict) -> bool:
-    """Só P0/P1 exec:auto vai ao pool (o pool só pega o que é exec:auto; P2 fica com a crew) e SEM rótulo que o Pilot não despacha nem park canônico (ver veta_soltura): soltá-la a deixaria sem dono,
-    sem next-action e vetada ao pool, e o comentário «Volta ao pool» seria falso (gates ga-vf585df e ga-v6va80l)."""
-    return p01_exec_auto(bead) and not veta_soltura(bead.get("labels"))
+    """Só P0/P1 exec:auto vai ao pool (o pool só pega o que é exec:auto; P2 fica com a crew) e SÓ SE o vigia reconhece a bead inteira como segura (veta_bead: tipo, texto, metadata e rótulos): soltá-la
+    a deixaria sem dono, sem next-action e fora do pool, e o comentário «Volta ao pool» seria falso (gates ga-vf585df, ga-v6va80l e ga-8347ueg). Qualquer dúvida ou leitura ruim = False."""
+    try:
+        return p01_exec_auto(bead) and not veta_bead(bead)
+    except (AttributeError, TypeError, ValueError):   # bead de formato que nem p01_exec_auto lê: dúvida = não solta
+        return False
 
 
 def marcas_do_pilot(bead: dict) -> list:
@@ -506,7 +569,7 @@ def soltar(sess: str, bead: dict, store: str, ordens: int, parado_min: int, dry:
     mudou = atual.get("status") != bead.get("status") or str(atual.get("assignee") or "").strip() != str(bead.get("assignee") or "").strip()
     if mudou or not pendente(atual) or not liberavel(atual):
         return "adiada", ("a bead mudou depois da nota (dono ou status diferentes)" if mudou else
-                          f"a bead deixou de ser solta depois da nota (retenção/espera/next-action: {','.join(veta_soltura(atual.get('labels'))) or 'espera ou next-action'})")
+                          f"a bead deixou de ser solta depois da nota (retenção/espera/next-action: {'; '.join(veta_bead(atual)) or 'espera ou next-action'})")
     if atual.get("status") == "open" and not marcas_do_pilot(atual):
         # bead JÁ open e sem as marcas do Pilot: o reclaim não tem lease para soltar e o script SOMARIA +1 em pilot:reclaim-count (no MAX_RECLAIMS=3 do inflight-reclaim-guard a bead vira gate:needs-human):
         # só tira o dono (--if-assignee, abaixo), sem gastar uma «greve» de reclaim à toa (gate ga-v6va80l, não bloqueante)
@@ -542,10 +605,11 @@ def soltar(sess: str, bead: dict, store: str, ordens: int, parado_min: int, dry:
             return "encalhada", (f"a bead saiu da crew e está open sem dono, mas ainda leva {','.join(marcas)}: o Pilot não a vê"
                                  + (f" ({problema})" if problema else "") + f" — rode à mão: bash {RECLAIM_SCRIPT} {bid} {store}")
         problema, depois = _rodada_reclaim(bid, store, run)
-    # a bead saiu da crew: ainda leva retenção humana / «não despache»? (apareceu entre a releitura e o reclaim) → sem dono e vetada ao pool: NÃO é «solta ao pool», e o comentário «Volta ao pool» seria falso
-    veto = veta_soltura(depois.get("labels"))
+    # a bead saiu da crew: ainda é algo que o vigia reconhece como seguro? (retenção, «não despache», tipo, texto ou metadata podem ter aparecido entre a releitura e o reclaim) → sem dono e fora do pool:
+    # NÃO é «solta ao pool», e o comentário «Volta ao pool» seria falso
+    veto = veta_bead(depois)
     if veto:
-        return "retida", f"a bead saiu da crew mas leva {','.join(veto)}: está sem dono e o Pilot não a despacha — decida à mão (devolva a dono ou tire a retenção)"
+        return "retida", f"a bead saiu da crew mas leva {'; '.join(veto)}: está sem dono e o vigia não a reconhece como segura para o pool — decida à mão (devolva a dono ou tire a retenção)"
     rc_c, _, err_c = run(["bd", "-C", store, "comment", bid,
                           f"saiu do crew {sess} por ociosidade: {ordens} ordem(ns) sem efeito, ociosa há ~{parado_min} min (acumulados); {desc_nota}. Volta ao pool."], timeout=60)
     avisos = []
@@ -573,7 +637,7 @@ def avisar_falha_de_soltura(sess: str, st: dict, ocioso_min: int, dry: bool, run
     situacao = {"encalhada": "A bead JÁ saiu da crew e ficou open sem dono com marcas do Pilot (ele não a vê): limpe à mão com pilot-manual-reclaim.sh.",
                 "nao-sei": "Não sei em que estado a bead ficou: confira com bd show antes de qualquer coisa.",
                 "nota-incerta": "A nota de contexto pode ter entrado ou não: confira a bead antes de soltar à mão.",
-                "retida": "A bead JÁ saiu da crew e está sem dono com rótulo de retenção humana / «não despache»: o Pilot não a despacha. Devolva a um dono ou tire a retenção."}.get(
+                "retida": "A bead JÁ saiu da crew e está sem dono, mas leva algo que o vigia não reconhece como seguro para o pool (retenção humana, «não despache», tipo, texto ou metadata): o motivo vem acima. Devolva a um dono ou tire o que a retém."}.get(
         est, "A bead segue com a crew; decida: soltar à mão (pilot-manual-reclaim.sh) ou acordar a crew.")
     if mail_mayor(f"crew-idle-wake: não consegui soltar {bid} de {sess}",
                   f"{bid} está presa com {sess}, ociosa há {ocioso_min} min (acumulados) depois de {st.get('tentativas', 0)} ordens, e a soltura ao pool não confirmou ({est}: {why}). {situacao}", dry, run):
@@ -637,6 +701,11 @@ def passada(dry: bool = False, run=rodar, agora=None) -> int:
             continue
         texto = tela(sess, run)
         if texto is None:
+            # vazio (tela sem texto) cai em «desconhecida» mais abaixo; falhou (tmux sem resposta) → «não sei»: registra a passada cega como observação DESCONHECIDA, para que o intervalo até a próxima
+            # observação ociosa não entre em `ocioso_acum` (não sei ≠ ociosa). As ordens e a soltura seguem inertes nesta passada. Sem estado gravado (sem episódio) não há observação anterior a proteger
+            if st:
+                st["ult_obs"], st["ult_estado"] = agora, "desconhecida"
+                gravar_estado(sess, st)
             log(f"{sess}: não li a tela — sem veredito")
             continue
         estado = estado_da_tela(texto)
@@ -665,7 +734,7 @@ def passada(dry: bool = False, run=rodar, agora=None) -> int:
         if estado == "ociosa" and st.get("ult_estado") == "ociosa":   # só o intervalo entre DUAS observações ociosas: a 1ª depois de uma atividade não herda o tempo em que ela trabalhava
             st["ocioso_acum"] = st.get("ocioso_acum", 0) + max(0, min(agora - ult, OCIOSO_PASSO_MAX_S))
         elif estado in ("ocupada", "pergunta", "digitando") and agora - st.get("ult_ordem", -1e18) > ATIVIDADE_GRACA_S:
-            st.update({"ocioso_acum": 0, "tentativas": 0, "avisado": False, "solt_falhas": {}, "solt_avisado": False})
+            st.update({"ocioso_acum": 0, "tentativas": 0, "avisado": False, "solt_falhas": {}, "solt_avisado": False, "solt_vetos": {}})
         st["ult_obs"], st["ult_estado"] = agora, estado
         gravar_estado(sess, st)
         if estado != "ociosa" or st.get("sig") != sig:
@@ -679,6 +748,17 @@ def passada(dry: bool = False, run=rodar, agora=None) -> int:
         # só CRIAÇÃO de crew solta bead (decisão do Athos 03/12 fala em «crew»): o Mayor fica ocioso por desenho enquanto o Athos está fora; as ordens de sempre valem para ele, a soltura não
         if st.get("tentativas", 0) >= RELEASE_MIN_KICKS and st.get("ocioso_acum", 0) >= RELEASE_AFTER_SEC and sess not in MAYORS:
             avisar_falha_de_soltura(sess, st, ocioso_min_atual(st), dry, run)    # o mail da falha que não saiu da vez anterior volta a ser tentado
+            # a soltura estaria na vez, mas o vigia não reconhece a bead como segura: a crew segue com ela, e o log diz por quê UMA vez por bead e motivo (a passada roda a cada 2 min)
+            # vazio (nenhum motivo) → candidata; falhou/ilegível (campo ausente, tipo errado) → é motivo de veto, nunca candidata
+            vetos_vistos = st.get("solt_vetos") if isinstance(st.get("solt_vetos"), dict) else {}
+            for b in minhas:
+                if b["id"] in trabalho and p01_exec_auto(b):
+                    motivos = "; ".join(veta_bead(b))
+                    if motivos and vetos_vistos.get(b["id"]) != motivos:
+                        log(f"{sess}: {b['id']} (P{b.get('priority')}) não solta ao pool: {motivos} — o vigia só solta o que reconhece como seguro; a bead segue com a crew")
+                        vetos_vistos[b["id"]] = motivos
+                        st["solt_vetos"] = vetos_vistos
+                        gravar_estado(sess, st)
             # P0 antes de P1 (a ordem das listas é in_progress antes de open, não prioridade)
             candidatas = sorted((b for b in minhas if b["id"] in trabalho and liberavel(b) and st.get("solt_falhas", {}).get(b["id"], 0) < RELEASE_FAILS_MAX),
                                 key=lambda b: b.get("priority"))
