@@ -68,6 +68,10 @@ SEEN_FILE="${NEXT_ACTION_ALERT_SEEN_FILE:-$STATE_DIR/next-action-coordinator-ale
 # Mayor "Decisão pendente" again and again for beads he already knew about; the bead counts ~400 mails/day to him in all).
 # N>0 brings the re-fire back, every N seconds, as an opt-in.
 COOLDOWN_SEC="${NEXT_ACTION_ALERT_COOLDOWN_S:-0}"
+# ga-eoic236: next-action:mayor TÉCNICO (sem pergunta de produto, sem dano ao vivo, sem janela de motor) vira bead de TRIAGEM para um
+# dog (escalacao-tecnica.sh) em vez de mail ao Mayor, que recebia ~400 «Decisão pendente»/dia sem leitor. 0 desliga: volta ao mail de sempre.
+TRIAGEM_ON="${NEXT_ACTION_ALERT_TRIAGEM:-1}"
+ET_BIN="${NEXT_ACTION_ALERT_ET:-$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)/escalacao-tecnica.sh}"
 MAYOR_ADDR="${MAYOR_ADDR:-mayor}"
 DEACON_ADDR="${DEACON_ADDR:-deacon}"
 NOW=$(date +%s)
@@ -135,6 +139,35 @@ latest_pergunta() {
         | .text // empty' 2>/dev/null
 }
 
+# triagem_tecnica STORE ID BEADS_JSON — rc0 = o Mayor NÃO precisa do mail: há triagem de dog aberta para a bead (nova ou já existente);
+# rc1 = segue o caminho antigo (mail ao Mayor).
+# vazio (nenhuma label/metadado que prenda a bead ao Mayor) → técnica, abre a triagem; falhou/ilegível (jq não leu as labels, helper
+# ausente, o helper disse teto/esgotada/«não sei», o comentário no bead falhou) → rc1: o mail de sempre, nunca silêncio.
+triagem_tecnica() {
+    local store="$1" id="$2" json="$3" why out tid
+    [ "$TRIAGEM_ON" = "1" ] && [ -x "$ET_BIN" ] || return 1
+    printf '%s' "$json" | jq -e --arg id "$id" '
+        [.[] | select(.id == $id)] | first
+        | (.status == "open")
+          and (((.metadata // {})["athos.acao"]) == null)
+          and (((.labels // []) | map(select(. == "aguarda:athos" or . == "impacto:dano-ao-vivo" or . == "needs:engine-window"
+                or . == "needs-human" or startswith("next-action:athos") or startswith("pilot:park-reason:")
+                or startswith("gate:needs-human:product") or startswith("gate:needs-human:refused") or startswith("gate:needs-human:on-device"))) | length) == 0)' \
+        >/dev/null 2>&1 || return 1
+    why="$(latest_pergunta "$store" "$id" 2>/dev/null)" || why=""
+    out="$(BD="$BD_BIN" ET_CITY="${ET_CITY:-$CITY_DEFAULT}" "$ET_BIN" ensure "$store" "$id" next-action "${why:0:600}" 2>/dev/null)" || return 1
+    tid="${out#* }"
+    case "$out" in
+        "novo "*)
+            "$BD_BIN" -C "$store" comment "$id" "next-action-coordinator-alert (ga-eoic236): next-action:mayor técnico sem dono — abri a triagem $tid para um dog (fecha, redespacha com UM comentário ou fatia). O Mayor não recebeu mail." \
+                >/dev/null 2>&1 || return 1 ;;
+        "aberta "*) : ;;
+        *) return 1 ;;
+    esac
+    echo "next-action-coordinator-alert: triagem $tid para $id (next-action:mayor técnico) — sem mail ao Mayor"
+    return 0
+}
+
 total_found=0
 total_alerted=0
 
@@ -164,6 +197,10 @@ for store in $STORES; do
             key="$store|$id|$target"
             present="$present$key"$'\n'
             due_for_alert "$key" || continue
+
+            if [ "$target" = "mayor" ] && triagem_tecnica "$store" "$id" "$beads_json"; then
+                mark_alerted "$key"; total_alerted=$((total_alerted + 1)); continue
+            fi
 
             addr="$MAYOR_ADDR"
             [ "$target" = "deacon" ] && addr="$DEACON_ADDR"
