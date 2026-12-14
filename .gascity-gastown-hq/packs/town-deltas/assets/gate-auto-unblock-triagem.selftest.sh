@@ -66,14 +66,15 @@ echo "gate-auto-unblock triagem técnica (ga-eoic236) selftest"
 setup ga-tec '["gate:needs-human:technical","gate:fix-attempt:3","story:approved"]'
 OUT="$(run)"
 CREATED="$(cat "$FX/created.log")"; COMMENTS="$(cut -f2 "$FX/comments.log")"
+# here-string, não «printf | grep -q»: sob pipefail o grep -q que sai no 1º match faz o printf levar SIGPIPE (rc 141) e a asserção oscila (ga-eoic236)
 N_CREATED="$(cat "$FX/n_created" 2>/dev/null || echo 0)"
-if [ "$N_CREATED" -eq 1 ] && printf '%s' "$CREATED" | grep -q 'gc.routed_to' \
-   && printf '%s' "$CREATED" | grep -q 'gastown.dog' && printf '%s' "$CREATED" | grep -q 'ga-tec'; then
+if [ "$N_CREATED" -eq 1 ] && grep -q 'gc.routed_to' <<<"$CREATED" \
+   && grep -q 'gastown.dog' <<<"$CREATED" && grep -q 'ga-tec' <<<"$CREATED"; then
   ok "R5 técnico sem dono: abre UMA bead de triagem roteada a gastown.dog, ligada à bead travada"
 else
   bad "R5 técnico sem dono: deveria abrir UMA triagem (gc.routed_to=gastown.dog, alvo ga-tec); só comentava ao Mayor" "created=[$CREATED] out=$OUT"
 fi
-if printf '%s' "$COMMENTS" | grep -q 'ga-tri1' && ! printf '%s' "$COMMENTS" | grep -q 'Escalando ao Mayor'; then
+if grep -q 'ga-tri1' <<<"$COMMENTS" && ! grep -q 'Escalando ao Mayor' <<<"$COMMENTS"; then
   ok "R5 técnico sem dono: a bead travada recebe UM aviso apontando a triagem, sem «Escalando ao Mayor»"
 else
   bad "R5 técnico sem dono: o comentário deveria apontar a triagem ga-tri1 e NÃO escalar ao Mayor" "comments=[$COMMENTS]"
@@ -84,7 +85,7 @@ OPEN='{"id":"ga-tri9","status":"open","labels":["triagem-tecnica"],"metadata":{"
 setup ga-tec '["gate:needs-human:technical","gate:fix-attempt:3","story:approved"]' ",$OPEN"
 OUT="$(run)"
 CREATED="$(cat "$FX/created.log")"; COMMENTS="$(cut -f2 "$FX/comments.log")"
-if [ -z "$CREATED" ] && ! printf '%s' "$COMMENTS" | grep -q 'Escalando ao Mayor'; then
+if [ -z "$CREATED" ] && ! grep -q 'Escalando ao Mayor' <<<"$COMMENTS"; then
   ok "triagem já aberta para o alvo: não abre outra e não reescala ao Mayor"
 else
   bad "triagem já aberta (ga-tri9) para ga-tec: deveria ficar quieto (idempotente), não criar outra nem reescalar" "created=[$CREATED] comments=[$COMMENTS]"

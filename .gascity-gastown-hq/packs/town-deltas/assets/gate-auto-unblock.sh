@@ -238,7 +238,7 @@ R5_ALERT_COOLDOWN="${GATE_AUTO_UNBLOCK_R5_COOLDOWN:-21600}"  # 6h, matches gate-
 # depois disso (a triagem não resolveu) volta ao caminho antigo, o comentário ao Mayor. 0 desliga a triagem.
 R5_TRIAGE_MAX="${GATE_AUTO_UNBLOCK_TRIAGE_MAX:-3}"
 case "$R5_TRIAGE_MAX" in ''|*[!0-9]*) R5_TRIAGE_MAX=0 ;; esac   # vazio/torto → 0 = triagem desligada: o caminho antigo, nunca uma triagem às cegas
-ET_BIN="${GATE_AUTO_UNBLOCK_ET:-$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/escalacao-tecnica.sh}"
+ET_BIN="${GATE_AUTO_UNBLOCK_ET:-}"   # vazio → resolvido em r5_triagem (depois do flock: nenhum fork a mais antes da trava de instância única)
 
 # R4 idempotency guard (ga-dv2gk) — see the R4 rule comment above for why
 # this exists. Keyed by branch tip epoch, not by time: fire again only
@@ -687,6 +687,7 @@ r5_triagem() {
   local rig="$1" id="$2" count="$3" why="$4" out rc tid
   [ "$R5_TRIAGE_MAX" -gt 0 ] && [ "$count" -le "$R5_TRIAGE_MAX" ] || return 1
   [ "$DRY_RUN" = "1" ] && return 1
+  [ -n "$ET_BIN" ] || ET_BIN="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/escalacao-tecnica.sh"
   [ -x "$ET_BIN" ] || return 1
   out="$(BD="$BD" ET_CITY="$CITY" "$ET_BIN" ensure "$rig" "$id" r5 "${why//$'\n'/ }" 2>/dev/null)"; rc=$?
   [ "$rc" -eq 0 ] || return 1
