@@ -53,21 +53,21 @@ class Bordas(unittest.TestCase):
         return dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
 
     def test_a_fronteira_do_prazo_padrao_de_1800_s(self):
-        self.lease(1790)
+        self.lease(1700)   # 100 s de folga de cada lado: o relógio é o de verdade e uma máquina carregada leva segundos por `check` (load 100+ em 14/12)
         self.assertEqual(self.check()["hold"], "on")
-        self.lease(1810)
+        self.lease(1900)
         r = self.check()
         self.assertEqual((r["hold"], r["why"]), ("off", "lease_vencido"))
 
     def test_o_prazo_configurado_vale(self):
         self.lease(100)
-        self.assertEqual(self.check(KEEPAWAKE_LEASE_TTL_S="120")["hold"], "on")
-        self.lease(140)
-        self.assertEqual(self.check(KEEPAWAKE_LEASE_TTL_S="120")["hold"], "off")
-        self.assertEqual(self.check(KEEPAWAKE_LEASE_TTL_S="120")["lease_ttl_s"], "120")
+        self.assertEqual(self.check(KEEPAWAKE_LEASE_TTL_S="600")["hold"], "on")
+        self.lease(900)
+        self.assertEqual(self.check(KEEPAWAKE_LEASE_TTL_S="600")["hold"], "off")
+        self.assertEqual(self.check(KEEPAWAKE_LEASE_TTL_S="600")["lease_ttl_s"], "600")
 
     def test_prazo_com_lixo_ou_curto_demais_volta_ao_padrao_e_nunca_a_zero(self):
-        self.lease(1700)
+        self.lease(600)   # abaixo do padrão (1800) com folga: sete `check` seguidos numa máquina carregada não vencem a autorização; um prazo de 0/5/59 a venceria
         for lixo in ("abc", "", "-5", "1.5", "5", "0", "59"):   # menos de 60 s também volta ao padrão: um prazo de 0 soltaria o sono a cada batida
             r = self.check(KEEPAWAKE_LEASE_TTL_S=lixo)
             self.assertEqual((r["hold"], r["lease_ttl_s"]), ("on", "1800"), repr(lixo))
@@ -104,7 +104,7 @@ class Bordas(unittest.TestCase):
         for chave in ("hold", "why", "lease_age_s", "lease_ttl_s", "power", "presence", "presence_why", "paused"):
             self.assertIn(chave, r)
         self.assertEqual((r["power"], r["presence"], r["presence_why"], r["paused"]), ("ac", "livre", "bloqueada", "0"))
-        self.assertIn(r["lease_age_s"], ("60", "61", "62"))
+        self.assertTrue(r["lease_age_s"].isdigit() and 60 <= int(r["lease_age_s"]) <= 300, r["lease_age_s"])   # ~60 s mais o que a máquina levou para rodar o `check`
 
     def test_o_motivo_segue_a_ordem_pausa_antes_de_autorizacao_antes_de_presenca_antes_de_tomada(self):
         # tudo falhando de uma vez: o 1º motivo da ordem é o que o operador lê
