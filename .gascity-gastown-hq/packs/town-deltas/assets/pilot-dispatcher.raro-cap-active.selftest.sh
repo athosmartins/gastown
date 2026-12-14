@@ -15,6 +15,8 @@
 #   (R7-R9, ga-u69jmnr: a cobertura que o veredito do gate ga-5qsdmht deu por perdida quando a seção (B) do raro-cap-node saiu) · (R7) pasta do nó que não se lê (elo quebrado, agent.toml que é pasta) →
 #   NÃO SEI, segura, nunca «só o mini»; pasta -remote sem agent.toml não é pool do nó e não segura · (R8) 0 sessões ativas é leitura VÁLIDA: teto 1 (nunca «não sei») · (R9) o cache da varredura (active.n):
 #   a mesma varredura não relê o gc; chave de OUTRA varredura não vale.
+#   (R10, ga-u69jmnr) o código morto do teto antigo saiu: _pilot_raro_pool_max, _pilot_raro_dog_max_from_city, _pilot_raro_node_slots e o botão PILOT_DOG_POOL_MAX não existem mais no dispatcher (reprova no
+#   dispatcher de antes da remoção, onde as três funções ainda estão).
 # COMO RODA: as funções saem VERBATIM do dispatcher (awk) e rodam num shell filho; `bd` e `gc` são executáveis falsos num PATH sem os de verdade (selftest-sandbox-path.lib.sh).
 # Variáveis: PILOT_DISPATCHER_PATH · ACT_MUTANT=1 (para no 1º ✗: a bancada de mutantes, pilot-dispatcher.raro-cap-active.mutants.selftest.sh)
 set -uo pipefail
@@ -172,6 +174,15 @@ case "$r1" in "rc=0 kind=full "*) case "$r2" in "rc=0 kind=full "*"teto=1") ok "
 reset; roster wa-worker:active:4; printf '999.1 50\n' > "$WORK/state/active.n"
 r=$(JS="$CAND" run "$ASK")
 case "$r" in "rc=1 "*"teto=1") ok "active.n de OUTRA varredura (chave 999.1, 50 ativas) é ignorado: relê o gc e dá 4 ativas → teto 1 — $r" ;; *) bad "o cache de outra varredura valeu (50 ativas → teto 12) ou a leitura quebrou: $r" ;; esac
+
+echo "── (R10) o código morto do teto antigo saiu: as 3 funções das vagas configuradas e o botão PILOT_DOG_POOL_MAX não existem mais"; CELL=R10
+# vazio (grep rc 1: nenhuma sobra) → saiu, passa; achou (rc 0) → reprova e mostra a linha; falhou/ilegível (rc 2) → reprova também, nunca «saiu»
+left=$(grep -nE '^(_pilot_raro_pool_max|_pilot_raro_dog_max_from_city|_pilot_raro_node_slots)\(\)|PILOT_DOG_POOL_MAX' "$DISPATCHER" 2>&1); grc=$?
+case "$grc" in
+  1) ok "nenhuma das 3 funções nem PILOT_DOG_POOL_MAX sobrou no dispatcher" ;;
+  0) bad "o código morto ainda está no dispatcher: $(printf '%s' "$left" | head -2 | cut -c1-120 | tr '\n' ' ')" ;;
+  *) bad "não consegui ler o dispatcher para conferir a remoção (grep rc=$grc): $left" ;;
+esac
 
 echo "RESULT $FAIL falhas / $((PASS+FAIL)) casos"
 [ "$FAIL" = 0 ]
