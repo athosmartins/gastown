@@ -234,6 +234,11 @@ LOCK_FILE="${GATE_AUTO_UNBLOCK_LOCK:-$CITY/.gc/runtime/gate-auto-unblock.lock}"
 # stamp file per bead, cooldown gates re-alerts.
 R5_ALERT_DIR="${GATE_AUTO_UNBLOCK_R5_ALERT_DIR:-$CITY/.gc/runtime/gate-auto-unblock-r5-alerted}"
 R5_ALERT_COOLDOWN="${GATE_AUTO_UNBLOCK_R5_COOLDOWN:-21600}"  # 6h, matches gate-merge-survival-sweep.sh
+# ga-eoic236: R5 técnico sem dono vira bead de TRIAGEM para um dog (escalacao-tecnica.sh) nas primeiras R5_TRIAGE_MAX tentativas;
+# depois disso (a triagem não resolveu) volta ao caminho antigo, o comentário ao Mayor. 0 desliga a triagem.
+R5_TRIAGE_MAX="${GATE_AUTO_UNBLOCK_TRIAGE_MAX:-3}"
+case "$R5_TRIAGE_MAX" in ''|*[!0-9]*) R5_TRIAGE_MAX=0 ;; esac   # vazio/torto → 0 = triagem desligada: o caminho antigo, nunca uma triagem às cegas
+ET_BIN="${GATE_AUTO_UNBLOCK_ET:-$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/escalacao-tecnica.sh}"
 
 # R4 idempotency guard (ga-dv2gk) — see the R4 rule comment above for why
 # this exists. Keyed by branch tip epoch, not by time: fire again only
@@ -673,6 +678,30 @@ mark_r5_alerted() {
   printf '%s %s' "$(date -u +%s)" "$count" > "$stamp" 2>/dev/null
 }
 
+# r5_triagem <rig> <bead> <count> <why> — ga-eoic236: em vez do 6h-comentário ao Mayor que ninguém lê, abre UMA bead de triagem
+# roteada ao pool dog e avisa a bead travada UMA vez. rc0 = tratado (triagem aberta agora ou já aberta; carimbo gravado);
+# rc1 = quem chama usa o caminho antigo (Mayor).
+# vazio (triagem desligada, DRY_RUN, tentativas esgotadas) → rc1; falhou/ilegível (helper ausente, rc != 0/1 = «não sei»,
+# bd comment falhou) → rc1 também: «não consegui abrir a triagem» cai no Mayor, o estado antigo, nunca em silêncio.
+r5_triagem() {
+  local rig="$1" id="$2" count="$3" why="$4" out rc tid
+  [ "$R5_TRIAGE_MAX" -gt 0 ] && [ "$count" -le "$R5_TRIAGE_MAX" ] || return 1
+  [ "$DRY_RUN" = "1" ] && return 1
+  [ -x "$ET_BIN" ] || return 1
+  out="$(BD="$BD" ET_CITY="$CITY" "$ET_BIN" ensure "$rig" "$id" r5 "${why//$'\n'/ }" 2>/dev/null)"; rc=$?
+  [ "$rc" -eq 0 ] || return 1
+  tid="${out#* }"
+  case "$out" in
+    "aberta "*)  # já há triagem aberta: fica quieto e renova o cooldown SEM subir o contador
+      mark_r5_alerted "$id" "$((count - 1))"; say "R5 $id — triagem $tid já aberta; sem nova escalação (tentativa #$count não consumida)"; return 0 ;;
+    "novo "*)
+      note "$rig" "$id" "AUTO-DESTRAVE R5 (ga-eoic236): trava técnica sem dono — $why. Abri a triagem $tid para um dog (lê todas as tentativas e fecha, redespacha com UM comentário e disjuntor zerado, ou fatia). Não reescalo ao Mayor enquanto ela estiver aberta." \
+        || return 1
+      mark_r5_alerted "$id" "$count"; say "R5 $id — triagem $tid aberta para o pool dog (tentativa #$count): $why"; return 0 ;;
+  esac
+  return 1
+}
+
 # r4_already_acted <bead_id> <tip_epoch> → rc0 iff R4 already stripped
 # the lock for this bead at this EXACT branch tip (ga-dv2gk). READ-ONLY —
 # mirrors r5_alert_eligible's split from its own mark function (ga-9e0j8):
@@ -1056,7 +1085,9 @@ main() {
         R5)
           local r5_count r5_rc
           r5_count="$(r5_alert_eligible "$id")"; r5_rc=$?
-          if [ "$r5_rc" -ne 0 ]; then
+          if [ "$r5_rc" -eq 0 ] && r5_triagem "$rig" "$id" "$r5_count" "$why"; then
+            :   # ga-eoic236: tratado pela triagem (dog); nada ao Mayor
+          elif [ "$r5_rc" -ne 0 ]; then
             say "R5 $id — escalação suprimida (cooldown ${R5_ALERT_COOLDOWN}s não decorrido desde a tentativa #$r5_count; mesmo motivo, nada mudou) — $why"
           elif note "$rig" "$id" "AUTO-DESTRAVE R5 (ga-stu930): nenhuma regra decidiu — $why. Escalando ao Mayor COM o motivo, que é o que a trava antiga não fazia. (tentativa #$r5_count — próxima re-escalação só após ${R5_ALERT_COOLDOWN}s se ainda não resolvido; ga-9e0j8)"; then
             mark_r5_alerted "$id" "$r5_count"
