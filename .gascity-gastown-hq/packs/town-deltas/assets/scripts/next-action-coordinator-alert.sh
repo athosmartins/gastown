@@ -23,7 +23,11 @@
 # for real escalations). ONE alert per bead per episode (ga-ow5rrme): the
 # ledger forgets a bead when its label goes, and re-fires only if
 # NEXT_ACTION_ALERT_COOLDOWN_S>0. Never labels, never reassigns, never closes
-# anything.
+# anything. One exception (ga-eoic236): a TECHNICAL next-action:mayor opens ONE triage
+# bead for a dog (escalacao-tecnica.sh) instead of the mail; only the MAIL marks the
+# episode as alerted (the "<key>" entry), the triage writes a separate "<key>#triagem"
+# stamp and is re-checked every NEXT_ACTION_ALERT_TRIAGEM_RECHECK_S
+# (docs/runbooks/escalacao-tecnica.md).
 #
 # Dedup is FILE-based (SEEN_FILE), not in-process memory — learned from
 # wa-khond: an in-memory-only ledger dies on every daemon/order-runner
@@ -71,6 +75,11 @@ COOLDOWN_SEC="${NEXT_ACTION_ALERT_COOLDOWN_S:-0}"
 # ga-eoic236: next-action:mayor TÉCNICO (sem pergunta de produto, sem dano ao vivo, sem janela de motor) vira bead de TRIAGEM para um
 # dog (escalacao-tecnica.sh) em vez de mail ao Mayor, que recebia ~400 «Decisão pendente»/dia sem leitor. 0 desliga: volta ao mail de sempre.
 TRIAGEM_ON="${NEXT_ACTION_ALERT_TRIAGEM:-1}"
+# «Um dog tem a bead» NÃO é «o Mayor foi avisado»: só o MAIL marca o episódio como alertado (a chave que due_for_alert lê). A triagem grava um carimbo à parte («<chave>#triagem»)
+# e o alerta fica quieto por TRIAGEM_RECHECK_S (6 h, o ritmo do cooldown do R5); passada a janela o helper é perguntado de novo e decide:
+# «aberta» renova o carimbo; velha (> 24 h), teto, esgotada e «não sei» devolvem a bead ao mail do Mayor.
+TRIAGEM_RECHECK_S="${NEXT_ACTION_ALERT_TRIAGEM_RECHECK_S:-21600}"
+case "$TRIAGEM_RECHECK_S" in ''|*[!0-9]*) TRIAGEM_RECHECK_S=21600 ;; esac   # vazio/torto → 6 h: nunca «não reconsulta mais»
 ET_BIN="${NEXT_ACTION_ALERT_ET:-$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)/escalacao-tecnica.sh}"
 MAYOR_ADDR="${MAYOR_ADDR:-mayor}"
 DEACON_ADDR="${DEACON_ADDR:-deacon}"
@@ -139,12 +148,25 @@ latest_pergunta() {
         | .text // empty' 2>/dev/null
 }
 
+# triagem_em_dia KEY — rc0 = a triagem de um dog segura esta bead e a janela de reconsulta não passou: o alerta fica quieto; rc1 = pergunte ao helper.
+# vazio (sem carimbo, ou triagem desligada) → rc1; falhou/ilegível (ledger ilegível, valor torto, carimbo no futuro) → rc1 também: no máximo uma consulta a mais, nunca silêncio
+triagem_em_dia() {
+    local last
+    [ "$TRIAGEM_ON" = "1" ] || return 1
+    last=$(printf '%s' "$SEEN_JSON" | jq -r --arg k "$1#triagem" '.[$k] // 0' 2>/dev/null || echo 0)
+    case "$last" in ''|*[!0-9]*|0) return 1 ;; esac
+    [ "$NOW" -ge "$last" ] && [ $(( NOW - last )) -lt "$TRIAGEM_RECHECK_S" ]
+}
+
 # triagem_tecnica STORE ID BEADS_JSON — rc0 = o Mayor NÃO precisa do mail: há triagem de dog aberta para a bead (nova ou já existente);
 # rc1 = segue o caminho antigo (mail ao Mayor).
 # vazio (nenhuma label/metadado que prenda a bead ao Mayor) → técnica, abre a triagem; falhou/ilegível (jq não leu as labels, helper
-# ausente, o helper disse teto/esgotada/«não sei», o comentário no bead falhou) → rc1: o mail de sempre, nunca silêncio.
+# ausente) → rc1 sem log, o mail de sempre; o helper dizer teto/velha/esgotada/«não sei», ou o comentário na bead falhar → rc1 COM uma linha de log
+# do motivo: o mail de sempre, nunca silêncio.
+# ET_PER_ALVO_MAX=1: UMA triagem por episódio. Fechada com o rótulo ainda lá, ela não resolveu e o helper devolve «esgotada» (mail);
+# com o padrão 3, até três dogs leriam a mesma pergunta em ~18 h.
 triagem_tecnica() {
-    local store="$1" id="$2" json="$3" why out tid
+    local store="$1" id="$2" json="$3" why out rc tid
     [ "$TRIAGEM_ON" = "1" ] && [ -x "$ET_BIN" ] || return 1
     printf '%s' "$json" | jq -e --arg id "$id" '
         [.[] | select(.id == $id)] | first
@@ -155,14 +177,18 @@ triagem_tecnica() {
                 or startswith("gate:needs-human:product") or startswith("gate:needs-human:refused") or startswith("gate:needs-human:on-device"))) | length) == 0)' \
         >/dev/null 2>&1 || return 1
     why="$(latest_pergunta "$store" "$id" 2>/dev/null)" || why=""
-    out="$(BD="$BD_BIN" ET_CITY="${ET_CITY:-$CITY_DEFAULT}" "$ET_BIN" ensure "$store" "$id" next-action "${why:0:600}" 2>/dev/null)" || return 1
+    out="$(BD="$BD_BIN" ET_CITY="${ET_CITY:-$CITY_DEFAULT}" ET_PER_ALVO_MAX=1 "$ET_BIN" ensure "$store" "$id" next-action "${why:0:600}" 2>/dev/null)"; rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "next-action-coordinator-alert: triagem de $id não segura a bead (${out:-sem resposta do helper, rc $rc}) — mail ao Mayor"
+        return 1
+    fi
     tid="${out#* }"
     case "$out" in
         "novo "*)
-            "$BD_BIN" -C "$store" comment "$id" "next-action-coordinator-alert (ga-eoic236): next-action:mayor técnico sem dono — abri a triagem $tid para um dog (fecha, redespacha com UM comentário ou fatia). O Mayor não recebeu mail." \
-                >/dev/null 2>&1 || return 1 ;;
+            "$BD_BIN" -C "$store" comment "$id" "next-action-coordinator-alert (ga-eoic236): next-action:mayor técnico sem dono — abri a triagem $tid para um dog (fecha, redespacha com UM comentário ou fatia). Se ela passar de 24 h aberta, fechar com este rótulo ainda aqui ou não puder ser conferida, o Mayor recebe o mail." \
+                >/dev/null 2>&1 || { echo "next-action-coordinator-alert: triagem $tid aberta para $id, mas o comentário na bead falhou — mail ao Mayor"; return 1; } ;;
         "aberta "*) : ;;
-        *) return 1 ;;
+        *) echo "next-action-coordinator-alert: triagem de $id não segura a bead (saída inesperada do helper: $out) — mail ao Mayor"; return 1 ;;
     esac
     echo "next-action-coordinator-alert: triagem $tid para $id (next-action:mayor técnico) — sem mail ao Mayor"
     return 0
@@ -195,11 +221,14 @@ for store in $STORES; do
             [ -n "$id" ] || continue
             total_found=$((total_found + 1))
             key="$store|$id|$target"
-            present="$present$key"$'\n'
+            present="$present$key"$'\n'"$key#triagem"$'\n'   # o carimbo da triagem acompanha o episódio: sai junto com o rótulo
             due_for_alert "$key" || continue
 
-            if [ "$target" = "mayor" ] && triagem_tecnica "$store" "$id" "$beads_json"; then
-                mark_alerted "$key"; total_alerted=$((total_alerted + 1)); continue
+            if [ "$target" = "mayor" ]; then
+                triagem_em_dia "$key" && continue
+                if triagem_tecnica "$store" "$id" "$beads_json"; then
+                    mark_alerted "$key#triagem"; total_alerted=$((total_alerted + 1)); continue   # o carimbo da triagem, NÃO a chave do mail
+                fi
             fi
 
             addr="$MAYOR_ADDR"
