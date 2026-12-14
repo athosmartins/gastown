@@ -10,7 +10,7 @@
 #
 # REGRA — segura (`hold=on`) só com as QUATRO coisas juntas; qualquer uma que falhe ou não se leia solta (o sono volta a ser do macOS):
 #   1. o mini autorizou: ~/gt-remote/OFFLOAD_LEASE existe e foi renovado há <= KEEPAWAKE_LEASE_TTL_S (1800 s). É a bandeira de offload do mini replicada COM PRAZO (quem renova é
-#      `mbp-offload.sh keepawake lease`, a cada 4 min): mini fora do ar, ou offload desligado com o MBP fora do alcance, e a autorização vence sozinha em vez de segurar o notebook para sempre;
+#      `mbp-offload.sh keepawake lease`, a cada 4 min, entregue na fatia ga-z7wcapj.3: sem ele ninguém concede e a trava fica solta): mini fora do ar, ou offload desligado com o MBP fora do alcance, e a autorização vence sozinha em vez de segurar o notebook para sempre;
 #   2. o Athos não pausou (~/gt-remote/PAUSE, o `gascity-mbp pausar`);
 #   3. o Athos está fora: a MESMA regra do offload (mbp-presence.sh: tela bloqueada, ou 10 min sem teclado/mouse e nenhum app segurando a tela). Quando ele volta, solta em até KEEPAWAKE_TICK_S;
 #   4. o MBP está na tomada: o `caffeinate -s` só vale nela, e segurar o sono na bateria esgotaria o notebook dele.
