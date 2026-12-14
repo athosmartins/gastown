@@ -769,7 +769,7 @@ nudge_author_with_fallback() {
   _nf=$(mktemp "${TMPDIR:-/tmp}/gate-nudge-out.XXXXXX" 2>/dev/null) || _nf=""
   for _candidate in $_candidates; do
     # vazio (rc 0 sem JSON legível) → outcome desconhecido, tratado abaixo como enfileirado; falhou (rc≠0) → próximo candidato
-    if gc --city "$GC_CITY" session nudge "$_candidate" "$_message" --delivery wait-idle --json >"${_nf:-/dev/null}" 2>/dev/null; then
+    if ${GATE_NUDGE_TIMEOUT:-} gc --city "$GC_CITY" session nudge "$_candidate" "$_message" --delivery wait-idle --json >"${_nf:-/dev/null}" 2>/dev/null; then
       _notified="$_candidate"
       if [ -n "$_nf" ]; then _noc=$(jq -er 'select(.ok == true) | .outcome' "$_nf" 2>/dev/null) || _noc=""; fi
       break
@@ -830,7 +830,7 @@ gate_rebase_nudge() {
   [ -n "$_target" ] || return 1
   # The JSON goes to a FILE, not $(...): the call must stay in THIS shell (the selftests' gc stubs record it in variables).
   _nf=$(mktemp "${TMPDIR:-/tmp}/gate-nudge-out.XXXXXX" 2>/dev/null) || _nf=""
-  gc --city "$GC_CITY" session nudge "$_target" "$_message" --delivery wait-idle --json >"${_nf:-/dev/null}" 2>/dev/null || _rc=$?
+  ${GATE_NUDGE_TIMEOUT:-} gc --city "$GC_CITY" session nudge "$_target" "$_message" --delivery wait-idle --json >"${_nf:-/dev/null}" 2>/dev/null || _rc=$?
   # vazio (rc 0 sem JSON legível) → outcome desconhecido, tratado como enfileirado; falhou (rc≠0) → não aceito, o chamador avisa
   if [ "$_rc" = "0" ] && [ -n "$_nf" ]; then _noc=$(jq -er 'select(.ok == true) | .outcome' "$_nf" 2>/dev/null) || _noc=""; fi
   [ -z "$_nf" ] || rm -f "$_nf" 2>/dev/null || true
@@ -12166,7 +12166,7 @@ PYEOF
             DR_UNATTRIB=$(echo "$DR_OUT" | grep '^UNATTRIBUTED_JOB_GAP=' | head -1 | sed 's/^UNATTRIBUTED_JOB_GAP=//' || true)
             log "ga-l7n3v daemon-refresh: rig=$RIG runtime=$DR_RUNTIME_DIR verdict=$DR_VERDICT proof=$DR_PROOF reason=$DR_REASON${DR_UNATTRIB:+ unattributed_job_gap=$DR_UNATTRIB}"
             if [ -n "$DR_UNATTRIB" ] && [ "$DRY_RUN" != "1" ]; then
-              gc --city "$GC_CITY" session nudge mayor \
+              ${GATE_NUDGE_TIMEOUT:-} gc --city "$GC_CITY" session nudge mayor \
                 "Daemon refresh found an unattributed scheduled-job gap for rig $RIG ($DR_UNATTRIB) — NOT caused by $BEAD_ID (ga-agracx), whose own merge (sha=$MERGE_SHA) didn't touch it; an earlier commit still needs the job installed/loaded." \
                 2>/dev/null || true
             fi
@@ -20430,7 +20430,7 @@ if [ "$BRANCH_IS_CURRENT" != "1" ]; then
         if declare -F gate_rebase_nudge >/dev/null 2>&1; then
           gate_rebase_nudge "$BEAD_ID" "$REBASE_AUTHOR" "$_RN_MSG" "rebase nudge: behind-envelope bounce" || warn "Could not nudge author $REBASE_AUTHOR for rebase"
         else
-          gc --city "$GC_CITY" session nudge "$REBASE_AUTHOR" "$_RN_MSG" --delivery wait-idle 2>/dev/null || warn "Could not nudge author $REBASE_AUTHOR for rebase"
+          ${GATE_NUDGE_TIMEOUT:-} gc --city "$GC_CITY" session nudge "$REBASE_AUTHOR" "$_RN_MSG" --delivery wait-idle 2>/dev/null || warn "Could not nudge author $REBASE_AUTHOR for rebase"
         fi
         REBASE_EVENT="dispatcher_needs_rebase_behind_envelope"
         REBASE_VERDICT="NEEDS_REBASE (main delta > envelope, author live, bounced)"
@@ -20479,7 +20479,7 @@ if [ "$BRANCH_IS_CURRENT" != "1" ]; then
         if declare -F gate_rebase_nudge >/dev/null 2>&1; then
           gate_rebase_nudge "$BEAD_ID" "$OWNER" "$_RN_MSG" "rebase nudge: behind-envelope bounce (owner fallback)" || warn "Could not nudge owner $OWNER for rebase"
         else
-          gc --city "$GC_CITY" session nudge "$OWNER" "$_RN_MSG" --delivery wait-idle 2>/dev/null || warn "Could not nudge owner $OWNER for rebase"
+          ${GATE_NUDGE_TIMEOUT:-} gc --city "$GC_CITY" session nudge "$OWNER" "$_RN_MSG" --delivery wait-idle 2>/dev/null || warn "Could not nudge owner $OWNER for rebase"
         fi
         REBASE_EVENT="dispatcher_needs_rebase_behind_envelope_owner_fallback"
         REBASE_VERDICT="NEEDS_REBASE (main delta > envelope, rebase author dead, owner $OWNER live, bounced — ga-ivzbuz)"
@@ -20551,7 +20551,7 @@ Action required: ${_REBASE_ACTION_ADVICE}." 2>/dev/null || true
         if declare -F gate_rebase_nudge >/dev/null 2>&1; then
           gate_rebase_nudge "$BEAD_ID" "$REBASE_AUTHOR" "$_RN_MSG" "rebase nudge: genuine merge conflict" || warn "Could not nudge author $REBASE_AUTHOR for rebase"
         else
-          gc --city "$GC_CITY" session nudge "$REBASE_AUTHOR" "$_RN_MSG" --delivery wait-idle 2>/dev/null || warn "Could not nudge author $REBASE_AUTHOR for rebase"
+          ${GATE_NUDGE_TIMEOUT:-} gc --city "$GC_CITY" session nudge "$REBASE_AUTHOR" "$_RN_MSG" --delivery wait-idle 2>/dev/null || warn "Could not nudge author $REBASE_AUTHOR for rebase"
         fi
         REBASE_EVENT="dispatcher_needs_rebase"
         REBASE_VERDICT="NEEDS_REBASE (genuine merge conflict, author live, bounced)"
@@ -20638,11 +20638,11 @@ Action required: ${_REBASE_ACTION_ADVICE}." 2>/dev/null || true
           # majority of transient retries) keep the original, correct "no
           # action needed" wording unchanged.
           if [ "$BRANCH_HAS_MERGE_IN_RANGE" = "1" ]; then
-            gc --city "$GC_CITY" session nudge "$REBASE_AUTHOR" \
+            ${GATE_NUDGE_TIMEOUT:-} gc --city "$GC_CITY" session nudge "$REBASE_AUTHOR" \
               "Gate auto-retry for branch $BRANCH (${BEAD_ID:-unknown}): auto-merge hit a transient failure (attempt $NEXT_ATTEMPT/$MAX_REBASE_ATTEMPTS) — re-queued for next sweep. Your branch already contains a merge commit not yet on $DEFAULT_BRANCH (ga-kyxih), so if this keeps failing after $MAX_REBASE_ATTEMPTS attempts, don't wait: run 'git merge origin/$DEFAULT_BRANCH' into $BRANCH yourself and push." \
               --delivery wait-idle 2>/dev/null || true
           else
-            gc --city "$GC_CITY" session nudge "$REBASE_AUTHOR" \
+            ${GATE_NUDGE_TIMEOUT:-} gc --city "$GC_CITY" session nudge "$REBASE_AUTHOR" \
               "Gate auto-retry for branch $BRANCH (${BEAD_ID:-unknown}): transient rebase push race detected (attempt $NEXT_ATTEMPT/$MAX_REBASE_ATTEMPTS) — re-queued for next sweep. No action needed unless this keeps retrying." \
               --delivery wait-idle 2>/dev/null || true
           fi
@@ -20675,7 +20675,7 @@ Action required: ${_REBASE_ACTION_ADVICE}." 2>/dev/null || true
           if declare -F gate_rebase_nudge >/dev/null 2>&1; then
             gate_rebase_nudge "$BEAD_ID" "$REBASE_AUTHOR" "$_RN_MSG" "rebase nudge: persistent transient auto-rebase failures" || true
           else
-            gc --city "$GC_CITY" session nudge "$REBASE_AUTHOR" "$_RN_MSG" --delivery wait-idle 2>/dev/null || true
+            ${GATE_NUDGE_TIMEOUT:-} gc --city "$GC_CITY" session nudge "$REBASE_AUTHOR" "$_RN_MSG" --delivery wait-idle 2>/dev/null || true
           fi
           gc --city "$GC_CITY" mail send mayor \
             -s "Gate escalation: $BRANCH transient rebase race (live author, $MAX_REBASE_ATTEMPTS attempts)" \
