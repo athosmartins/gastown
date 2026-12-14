@@ -518,7 +518,9 @@ gate_deliver_review_task() {
   _ptr="${REVIEWER_POINTER_OK[$_slot]:-0}"
   # ga-2hd02v.1.9: o atalho do nó não devolve corpo de comentário, então um ponteiro deixaria o revisor do nó sem tarefa: slot
   # remoto (do nó Hetzner, do mini 16, ga-o3jae1a, ou do MBP, ga-2wsr0pn) leva sempre a tarefa inteira. Template vazio (slot que ninguém preencheu) = local, como antes.
-  if [ "$_ptr" = "1" ] && { [ "${REVIEWER_TEMPLATE[$_slot]:-}" = "${GATE_REMOTE_TEMPLATE:-gate-reviewer-remote}" ] || [ "${REVIEWER_TEMPLATE[$_slot]:-}" = "${GATE_REMOTE_MINI16_TEMPLATE:-gate-reviewer-remote-mini16}" ] || [ "${REVIEWER_TEMPLATE[$_slot]:-}" = "${GATE_REMOTE_MBP_TEMPLATE:-gate-reviewer-remote-mbp}" ]; }; then
+  # ga-ga16cn9: o teste "o slot é remoto?" é gate_slot_is_remote — o MESMO que gate_ack_loop_needed e o aviso da entrega inicial usam para decidir se o canal durável
+  # vale para o slot (decidir e agir pela mesma variável).
+  if [ "$_ptr" = "1" ] && gate_slot_is_remote "$_slot"; then
     _ptr=0
   fi
   # vazio → n/a (a função devolve sempre texto); falhou → a tarefa inteira, nunca uma mensagem vazia
@@ -557,12 +559,29 @@ gate_deliver_review_task() {
 # (REVIEWER_NUDGE_SENT=0). The loop then re-sent into the same `creating` session, "Re-fila NÃO entregue" 4 times, ~4 min of the ~8.5 min round under the
 # gate lock → 5-6 admissions/h against a need of 8-9/h. A refused nudge costs the reviewer nothing when the slot's DURABLE channel is proven
 # (REVIEWER_POINTER_OK[k]=1: the verdict bead is verified-assigned to that session AND the task was read back embedded on it, ga-67hae): the
-# reviewer's startup protocol polls exactly that bead (primary channel, every 15 s, from the moment IT starts — not from the spawn), the nudge is only the
+# LOCAL reviewer's startup protocol polls exactly that bead (primary channel, every 15 s, from the moment IT starts — not from the spawn), the nudge is only the
 # fast-path, and the loop's only effect on such a slot was one more copy of the same nudge plus a warning (it never aborted or re-spawned anything).
 # So such a slot is "done" too. A slot whose channel is NOT proven (flag 0, unset, empty, junk, any value but a literal "1") keeps the loop: there the
 # re-sent nudge may be the only way the reviewer ever sees the task. A reviewer that never starts is caught by Phase C / the verdict timeout /
 # gate-recovery-watchdog exactly as before — none of them reads the ACK flag, and the loop never retired a slot either.
+# ga-ga16cn9: a REMOTE slot (REVIEWER_TEMPLATE = a gate-reviewer-remote* template, gate_slot_is_remote) is NOT "proven" even with the flag at 1. The flag is
+# set template-independently, but gate_deliver_review_task forces the pointer off for a node reviewer (the node shortcut returns no comment body), so for
+# it the nudge is the ONLY carrier of the task and a refused first nudge is exactly the case the loop exists for. The decision here reads the same
+# variable the action reads. Not armed while remote reviewers are off (the gate-remote-* flag files of the city's .gc are absent); armed the day they are re-enabled.
 # SELFTEST-EXTRACT gate-ack-loop-needed-fn: BEGIN
+# gate_slot_is_remote <slot0> — rc 0 iff the slot's reviewer runs on a node: REVIEWER_TEMPLATE[slot] is one of the three remote templates (Hetzner node,
+# mini 16, MBP; the names follow GATE_REMOTE_*_TEMPLATE like the spawn does). The ONE "is this slot's reviewer on a node?" test: gate_deliver_review_task
+# (pointer or whole task), gate_ack_loop_needed and the initial-delivery warning (does the bead carry the task for it?) and respawn_reviewer_slot (replace it
+# locally) all ask it, so the decision and the action cannot read different variables.
+# vazio (unset slot / empty template / the array not declared) → rc 1 = local, as gate_deliver_review_task always read it (an initial local spawn writes no
+# template at all; a local respawn writes "gate-reviewer"); falhou/ilegível (a name that merely resembles a remote template) → rc 1 too: only an exact
+# match is remote.
+gate_slot_is_remote() {
+  local _t="${REVIEWER_TEMPLATE[${1:-0}]:-}"
+  [ -n "$_t" ] || return 1
+  # the rc of this last chain is the function's rc: 0 on an exact match with one of the three, 1 otherwise
+  [ "$_t" = "${GATE_REMOTE_TEMPLATE:-gate-reviewer-remote}" ] || [ "$_t" = "${GATE_REMOTE_MINI16_TEMPLATE:-gate-reviewer-remote-mini16}" ] || [ "$_t" = "${GATE_REMOTE_MBP_TEMPLATE:-gate-reviewer-remote-mbp}" ]
+}
 gate_ack_loop_needed() {
   local _k
   # vazio (unset) → the skip is ON; falhou/ilegível (a typo) → ON too: only a literal 0 gives the old loop back.
@@ -579,7 +598,10 @@ gate_ack_loop_needed() {
     [ "${REVIEWER_NUDGE_SENT[$_k]:-0}" = "1" ] && continue
     # ga-j63lcqf. vazio (unset / empty) / falhou (0, junk, an undeclared array: anything but a literal "1") → the durable channel is NOT proven, the slot
     # can still be re-queued and that may be its only road: the loop runs — the old behaviour is the inert state.
-    [ "${REVIEWER_POINTER_OK[$_k]:-0}" = "1" ] && continue
+    # ga-ga16cn9. vazio (no template: an initial local spawn writes none) / falhou (an unreadable or unknown template name) → the slot reads as
+    # LOCAL and the flag alone decides, exactly as before (the 30 assertions of gate-ack-durable-skip.selftest.sh set no template). Only an EXACT remote template
+    # (gate_slot_is_remote) flips it: the pointer is forced off for that slot, so the flag proves nothing there and the loop runs.
+    if [ "${REVIEWER_POINTER_OK[$_k]:-0}" = "1" ] && ! gate_slot_is_remote "$_k"; then continue; fi
     return 0
   done
   return 1
@@ -1461,7 +1483,7 @@ respawn_reviewer_slot() {
   # ga-2hd02v.1.9: a slot whose reviewer died on the node is replaced LOCALLY (what killed it is the likeliest reason the verdict
   # is late); a local slot is offered to the node like a fresh spawn. One node attempt; any failure falls to the unchanged local spawn.
   if [ "${GATE_REMOTE_LIB_OK:-0}" = "1" ]; then
-    if [ "${REVIEWER_TEMPLATE[$_idx]:-}" = "${GATE_REMOTE_TEMPLATE:-gate-reviewer-remote}" ] || [ "${REVIEWER_TEMPLATE[$_idx]:-}" = "${GATE_REMOTE_MINI16_TEMPLATE:-gate-reviewer-remote-mini16}" ] || [ "${REVIEWER_TEMPLATE[$_idx]:-}" = "${GATE_REMOTE_MBP_TEMPLATE:-gate-reviewer-remote-mbp}" ]; then
+    if gate_slot_is_remote "$_idx"; then
       log "  Re-convene: slot ${_idx} ran on the node and died - replacement goes to the local reviewer (ga-2hd02v.1.9)."
     else
       gate_remote_pick_template || true
@@ -22130,7 +22152,9 @@ This bead ID will be delivered to the reviewer session via nudge with exact comm
     *)
       # ga-j63lcqf: a slot whose durable channel is proven (vazio/unset/0/junk → NOT proven → the old text) no longer holds the round in Step 7b on its own:
       # its reviewer pulls the task from the assigned verdict bead. Step 7b still re-sends the nudge when its loop runs anyway (kill switch, an unproven sibling slot).
-      if [ "${REVIEWER_POINTER_OK[$((i-1))]:-0}" = "1" ]; then
+      # ga-ga16cn9: only a LOCAL reviewer pulls from the bead — a node reviewer (gate_slot_is_remote) gets its task from the nudge alone, so for it the text
+      # must not say "pulls its task": it takes the "will retry" branch, which is what gate_ack_loop_needed now does for it. Same test as the loop's.
+      if [ "${REVIEWER_POINTER_OK[$((i-1))]:-0}" = "1" ] && ! gate_slot_is_remote "$((i-1))"; then
         warn "  Initial queue/submit to session $SESSION_ID failed — reviewer $i pulls its task from verdict bead $VERDICT_BEAD_ID (durable channel proven); Step 7b does not wait on this slot alone (ga-j63lcqf)"
       else
         warn "  Initial queue/submit to session $SESSION_ID failed — Step 7b will retry (reviewer $i)"
