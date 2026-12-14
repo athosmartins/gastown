@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.gascity.mbp-keepawake-lease</string>
+
+  <!-- Autorizacao de sono do MBP (2026-12-13, ga-z7wcapj): a cada 4 min o mini diz ao MBP se ele pode ser mantido acordado. Roda `mbp-offload.sh keepawake lease`: com a bandeira
+       de offload ligada, sem a pausa do Athos e sem o arquivo .gc/mbp-keepawake.off, renova ~/gt-remote/OFFLOAD_LEASE no MBP (a bandeira daqui, replicada COM PRAZO de 30 min); senao a
+       revoga. Quem segura o sono e o mbp-keepawake.sh, num LaunchAgent no MBP, e so enquanto o Athos esta fora e o notebook esta na tomada. Sem esta renovacao a autorizacao vence sozinha:
+       mini fora do ar, ou offload desligado com o MBP fora do alcance, nunca deixam o notebook preso acordado.
+       Cada rodada escreve UMA linha no .out (keepawake lease: grant|revoke rc=N): e o batimento. MBP fora da rede e rc=98 e sai 0 (e o estado normal do notebook, nao uma falha do job).
+       StartInterval 243: fora dos outros valores em uso (240, 297, 300, 307, 311, 318, 331). O launchd nao empilha duas rodadas do mesmo job. Uma rodada normal leva de 2 a 8 s (a sonda do nome
+       do MBP de 2 s e o ssh com ConnectTimeout de 5 s); um MBP que aceita a conexao e trava depois pode segurar a rodada ate cerca de 60 s (ServerAlive de 15 s vezes 4). Nao foi medida ao vivo.
+       NAO ESTA CARREGADO AO MERGEAR ESTE ARQUIVO (fica em scripts/ DE PROPOSITO: o deploy so instala plist de packs/town-deltas/assets/). Tambem nada vale no MBP antes de
+       `mbp-offload.sh keepawake install` rodar la, e isso so quando o MBP voltar a rede.
+       Carregar e registrar no daemon-presence-watchdog: docs/runbooks/mbp-keepawake.md. Desligar sem deploy: touch .gc/mbp-keepawake.off (o proximo lease revoga). -->
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/athos/gt/.gascity-gastown-hq/scripts/mbp-offload.sh</string>
+    <string>keepawake</string>
+    <string>lease</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq</string>
+
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>243</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/mbp-keepawake-lease.out</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/mbp-keepawake-lease.err</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/Users/athos</string>
+    <key>GC_CITY_PATH</key>
+    <string>/Users/athos/gt/.gascity-gastown-hq</string>
+    <key>BEADS_DOLT_AUTO_START</key>
+    <string>0</string>
+  </dict>
+</dict>
+</plist>

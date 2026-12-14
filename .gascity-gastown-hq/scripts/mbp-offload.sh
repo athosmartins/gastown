@@ -15,6 +15,10 @@
 #                            Alias: liberar
 #   mbp-offload.sh install-mbp   copia o `gascity-mbp` (pausar/liberar/status/barra de menu) e a biblioteca de presença para
 #                            ~/gt-remote/bin/ no MBP
+#   mbp-offload.sh keepawake lease|install|uninstall|status   a TRAVA DE SONO do MBP entre sessões (ga-z7wcapj; docs/runbooks/mbp-keepawake.md): com o offload ligado e o Athos fora, o MBP
+#                            fica acordado e na rede mesmo sem sessão da cidade nele. `lease` (o launchd do mini o roda a cada 4 min) renova a autorização no MBP se a bandeira está ligada,
+#                            sem pausa e sem `.gc/mbp-keepawake.off`; senão a revoga. `install` copia o script e carrega o LaunchAgent NO MBP (explícito: é o único passo que toca fora de ~/gt-remote);
+#                            `uninstall` o tira; `status` diz o que o mini fará e o que o MBP responde
 #   mbp-offload.sh status    modo agora (desligado | pausado | LIVRE | EM USO) e POR QUÊ, o que está rodando no MBP (repo, teste, há
 #                            quanto tempo), o total do dia, saúde do MBP (RAM livre, pressão de memória, swap e seu crescimento,
 #                            tomada/bateria, load) + últimas 5 linhas do log + a contagem de recusas por motivo nas últimas 72 h
@@ -42,6 +46,7 @@ FLAG="$CITY/.gc/mbp-offload.on"
 PAUSE="$CITY/.gc/mbp-offload.pause"
 LOG="$CITY/.gc/logs/mbp-run.jsonl"
 NODEFLAG="$CITY/.gc/hetzner-node.on"
+KA_OFF="$CITY/.gc/mbp-keepawake.off"   # a chave de desligar a trava de sono SEM deploy: com o arquivo aí, o `keepawake lease` revoga em vez de renovar
 RUN="${MBP_OFFLOAD_RUN:-$(cd "$(dirname "$0")" && pwd)/mbp-run.sh}"
 
 # Contagem das últimas 72 h: "<N> execuções; recusas: <motivo>=<n> ..." ou "...; recusas: nenhuma".
@@ -168,6 +173,14 @@ node_state_text() {
   else echo "DESLIGADO (liga: mbp-offload.sh node on) — as baterias seguem a cadeia de sempre"; fi
 }
 
+# o que o mini quer do sono do MBP agora: "grant|<porquê>" ou "revoke|<porquê>". Só a bandeira ligada, sem a pausa daqui e sem a chave de desligar autoriza (o resto é estado inerte).
+ka_want() {
+  if [ ! -f "$FLAG" ]; then echo "revoke|offload desligado (falta $FLAG)"
+  elif [ -e "$PAUSE" ]; then echo "revoke|pausado ($PAUSE)"
+  elif [ -e "$KA_OFF" ]; then echo "revoke|chave de desligar a trava de sono ($KA_OFF)"
+  else echo "grant|offload ligado, sem pausa"; fi
+}
+
 cmd=${1:-status}
 case "$cmd" in
   on)  mkdir -p "$(dirname "$FLAG")" && date -u +%Y-%m-%dT%H:%M:%SZ > "$FLAG" && echo "MBP offload: LIGADO" ;;
@@ -187,6 +200,23 @@ case "$cmd" in
       exit 1
     fi ;;
   install-mbp) "$RUN" --install-tools ;;
+  keepawake)
+    case "${2:-status}" in
+      lease)
+        # vazio → n/a (sempre sai grant ou revoke); falhou (MBP inalcançável, rc 98) → exit 0: é o estado normal do notebook fora da rede, e a autorização vence sozinha pelo prazo; só rc fora de 0/98/99 é erro
+        w=$(ka_want); want=${w%%|*}
+        out=$("$RUN" --keepawake "$want" 2>&1); rc=$?
+        printf '%s keepawake lease: %s rc=%s (%s) %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$want" "$rc" "${w#*|}" "$(printf '%s\n' "$out" | tail -n 1)"
+        case "$rc" in 0|98|99) exit 0 ;; *) exit 1 ;; esac ;;
+      install) "$RUN" --keepawake install ;;
+      uninstall) "$RUN" --keepawake uninstall ;;
+      status)
+        w=$(ka_want)
+        if [ "${w%%|*}" = grant ]; then echo "Trava de sono do MBP: o mini RENOVA a autorização a cada 4 min (${w#*|}); o MBP segura o sono quando o Athos está fora e ele está na tomada"
+        else echo "Trava de sono do MBP: o mini REVOGA a autorização (${w#*|}); o MBP solta o sono"; fi
+        "$RUN" --keepawake status ;;
+      *) echo "uso: $0 keepawake lease|install|uninstall|status" >&2; exit 2 ;;
+    esac ;;
   node)
     case "${2:-status}" in
       on)
@@ -251,5 +281,5 @@ case "$cmd" in
   counts) recent_counts ;;
   today) today_counts ;;
   -h|--help|help) sed -n '2,/^[^#]/{/^#/p;}' "$0" | sed 's/^# \{0,1\}//' ;;
-  *) echo "uso: $0 on|off|pause|resume [--local-only]|install-mbp|node on|off|status|status [--json]|counts|today" >&2; exit 2 ;;
+  *) echo "uso: $0 on|off|pause|resume [--local-only]|install-mbp|keepawake lease|install|uninstall|status|node on|off|status|status [--json]|counts|today" >&2; exit 2 ;;
 esac
