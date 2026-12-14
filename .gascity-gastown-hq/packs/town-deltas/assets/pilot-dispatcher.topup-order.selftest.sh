@@ -880,7 +880,10 @@ killed() { # killed <name> <what the mutant did> <got> <the right answer>
 }
 
 clear_stores; write_store city "$BIG_WA"
-if mutate window '--json --limit 0 2>/dev/null' '--json --limit=20 2>/dev/null' 2; then
+# The text is anchored on the exclude-labels array that precedes it in BOTH top-up queries: the bare
+# '--json --limit 0 2>/dev/null' also occurs in unrelated calls (e.g. the node's has-metadata-key list), so
+# counting it loose broke this control every time another such call was added to the dispatcher.
+if mutate window '"${_TOPUP_WORKER_EXCLUDE_LABELS[@]}" --json --limit 0 2>/dev/null' '"${_TOPUP_WORKER_EXCLUDE_LABELS[@]}" --json --limit=20 2>/dev/null' 2; then
   DISP="$WORK/mut/window.sh"; killed window "the window of 20 is back (both queries)" "$(run_topup wa-worker bd)" "wa-p0-oldfeat"; DISP="$DISPATCHER"
 fi
 if mutate noorder 'work_order_sort --age "$_age")' 'cat)'; then
