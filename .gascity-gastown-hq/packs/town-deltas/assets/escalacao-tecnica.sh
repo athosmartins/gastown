@@ -28,9 +28,10 @@ PER_ALVO_MAX="${ET_PER_ALVO_MAX:-3}"
 case "$PER_ALVO_MAX" in ''|*[!0-9]*) PER_ALVO_MAX=3 ;; esac
 
 [ "${1:-}" = "ensure" ] && [ $# -ge 5 ] || { echo "uso: escalacao-tecnica.sh ensure <rig-dir> <bead> <origem> <motivo>" >&2; exit 64; }
-RIG="$2"; ID="$3"; ORIGEM="$4"; WHY="${5//$'\n'/ }"   # uma linha só: vira título
+RIG="$2"; ID="$3"; ORIGEM="$4"; WHY="${5//$'\n'/ }"   # uma linha só (vai à descrição)
 WHY="${WHY//</‹}"; WHY="${WHY//>/›}"   # o motivo é texto de bead (DADO): sem «<» e «>» ele não fecha o <conteudo_externo> da descrição
 case "$ID" in ''|*[!A-Za-z0-9._-]*) echo "bead inválida: $ID" >&2; exit 64 ;; esac
+case "$ORIGEM" in ''|*[!A-Za-z0-9._-]*) echo "origem inválida: $ORIGEM" >&2; exit 64 ;; esac   # o título só leva campos validados (id e origem)
 
 # 1. Triagens do projeto (todas as situações, para contar as já feitas). vazio ([]) → nenhuma, cria; falhou/ilegível (bd saiu !=0, ou a resposta não é lista) → rc 2:
 #    «não consegui olhar» NUNCA vira «não há» (criaria triagem duplicada a cada varredura).
@@ -68,7 +69,8 @@ case "$PRIO" in 0|1|2|3|4) ;; *) PRIO=2 ;; esac
 
 # 3. Abre a triagem. O protocolo vai INLINE na descrição: o papel dog roda com skills em «off».
 RIGNAME="$(basename "$RIG")"
-TITLE="Triagem técnica: $ID — ${WHY:0:70}"
+# título só com campos validados: o motivo é texto de bead (DADO) e fica só no bloco <conteudo_externo> da descrição
+TITLE="Triagem técnica: $ID ($ORIGEM)"
 META="$(jq -cn --arg a "$ID" --arg r "$RIG" --arg o "$ORIGEM" \
   '{"gc.routed_to":"gastown.dog","triagem.alvo":$a,"triagem.rig":$r,"triagem.origem":$o}' 2>/dev/null)" || exit 2
 DESC="Escalação técnica sem dono (ga-eoic236). Alvo: $ID (loja $RIGNAME, caminho $RIG). Origem: $ORIGEM.

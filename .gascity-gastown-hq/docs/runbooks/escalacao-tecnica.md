@@ -10,7 +10,7 @@ Bead presa no disjuntor do gate (`gate:needs-human:technical`, 3 reprovações) 
 ## Peças
 | Peça | Onde | Papel |
 |---|---|---|
-| helper | `packs/town-deltas/assets/escalacao-tecnica.sh` | `ensure <rig> <bead> <origem> <motivo>`: abre UMA bead de triagem (label `triagem-tecnica`, metadata `gc.routed_to=gastown.dog`, `triagem.alvo`, `triagem.rig`, `triagem.origem`), com o protocolo INLINE na descrição (dog roda com skills em «off») |
+| helper | `packs/town-deltas/assets/escalacao-tecnica.sh` | `ensure <rig> <bead> <origem> <motivo>`: abre UMA bead de triagem (label `triagem-tecnica`, metadata `gc.routed_to=gastown.dog`, `triagem.alvo`, `triagem.rig`, `triagem.origem`), com o protocolo INLINE na descrição (dog roda com skills em «off»); o título leva só o id e a origem, e o motivo (texto de bead, DADO) vai à descrição entre `<conteudo_externo>` |
 | R5 | `gate-auto-unblock.sh` (`r5_triagem`) | a trava técnica sem regra que decida abre a triagem em vez do comentário ao Mayor; a varredura roda a cada 20 min (launchd) |
 | alerta | `scripts/next-action-coordinator-alert.sh` (`triagem_tecnica`, `triagem_em_dia`) | `next-action:mayor` técnico novo abre a triagem em vez do mail (roda a cada 15 min; reconsulta o helper a cada 6 h) |
 | testes | `gate-auto-unblock-triagem.selftest.sh` (o bug, travado), `escalacao-tecnica.selftest.sh` (helper e fallbacks) | herméticos |
