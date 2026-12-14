@@ -14,7 +14,8 @@
 #   2. o Athos não pausou (~/gt-remote/PAUSE, o `gascity-mbp pausar`);
 #   3. o Athos está fora: a MESMA regra do offload (mbp-presence.sh: tela bloqueada, ou 10 min sem teclado/mouse e nenhum app segurando a tela). Quando ele volta, solta em até KEEPAWAKE_TICK_S;
 #   4. o MBP está na tomada: o `caffeinate -s` só vale nela, e segurar o sono na bateria esgotaria o notebook dele.
-#   Três estados em cada leitura (sei que sim / sei que não / não consegui saber): o terceiro cai em «não segura», nunca em «segura».
+#   Três estados em cada leitura (sei que sim / sei que não / não consegui saber): o terceiro cai em «não segura», nunca em «segura». O mesmo vale para o caffeinate DO PRÓPRIO laço: o `ps` que não
+#   responde sobre ele é «não consegui ler», NÃO «morreu» — o laço então não sobe um 2º (perderia o pid do 1º, que seguiria segurando o sono com o Athos de volta) e, se a regra manda soltar, solta pelo pid que tem.
 #   O que NÃO promete: tampa fechada na bateria o macOS dorme igual; tampa fechada na tomada depende de o macOS honrar o `caffeinate -s` (NÃO medido: o log registra tomada e tampa a cada
 #   batida para a primeira noite mostrar); e se o Athos fecha a tampa ANTES de a tela bloquear ou de 10 min ociosos, o MBP dorme como sempre dormiu (a trava não existia ainda).
 #
@@ -30,13 +31,14 @@
 #   ~/gt-remote/logs/keepawake.log   uma linha por mudança de estado + batida a cada KEEPAWAKE_HEARTBEAT_S (300 s); gira em KEEPAWAKE_LOG_MAX_BYTES (262144), guarda um .1
 #   ~/gt-remote/run/keepawake.lock   a instância única (pasta com o pid)
 #   KEEPAWAKE_HOME (padrão ~/gt-remote) · KEEPAWAKE_LEASE_TTL_S (>= 60) · KEEPAWAKE_TICK_S (decimal > 0; teste) · KEEPAWAKE_HEARTBEAT_S · KEEPAWAKE_MAX_ROUNDS (teste: o laço sai depois de N)
+#   KEEPAWAKE_LOCK_GRACE_S (decimal >= 0, padrão 1: quanto esperar um lock sem pid antes de chamá-lo de órfão)
 #
 # EVIDÊNCIA NO LOG (a causa de 13/12 NÃO está provada: sono, tampa ou Tailscale fora com o notebook acordado): cada batida traz `power=` (tomada/bateria), `lid=` (open|closed), `ts=` (a 1ª linha de
 #   `tailscale status`) e o hold. Lacuna no log = o laço não rodou (o sistema dormiu, ou o laço caiu: confira `launchctl print gui/<uid>/com.gascity.mbp-keepawake` e ~/gt-remote/logs/keepawake.err);
 #   linhas contínuas com `ts=Logged out`/`stopped` = ficou acordado e fora do Tailscale (outra causa, e esta trava não a cura).
 #
-# SEGURANÇA: só lê ioreg/pmset/plutil (pela biblioteca de presença), a data de dois arquivos, `ps` e a 1ª linha de `tailscale status` (esta só para o log); escreve só o log, o lock e um temporário do
-#   status, tudo em ~/gt-remote (`check` não escreve nada). O `caffeinate` filho morre junto com o laço (`-w`), mesmo que o laço seja morto à força. Nunca toca em tela, teclado, app ou dado do usuário. Compatível com o bash 3.2 do macOS.
+# SEGURANÇA: só lê ioreg/pmset/plutil (pela biblioteca de presença), a data de dois arquivos, `ps`, `kill -0` (só sobre o caffeinate do próprio laço e o dono do lock) e a 1ª linha de `tailscale status`
+#   (esta só para o log); escreve só o log, o lock e, na batida do `run`, um temporário do `tailscale status`, tudo em ~/gt-remote (`check` não escreve nada). O `caffeinate` filho morre junto com o laço (`-w`), mesmo que o laço seja morto à força. Nunca toca em tela, teclado, app ou dado do usuário. Compatível com o bash 3.2 do macOS.
 set -o pipefail
 
 SELF="${BASH_SOURCE[0]:-$0}"
@@ -46,13 +48,15 @@ GT="${KEEPAWAKE_HOME:-$HOME/gt-remote}"
 LEASE="$GT/OFFLOAD_LEASE"
 LOGDIR="$GT/logs"; LOG="$LOGDIR/keepawake.log"
 RUN_DIR="$GT/run"; LOCK="$RUN_DIR/keepawake.lock"
-CAFFEINATE=${KEEPAWAKE_CAFFEINATE_BIN:-caffeinate}   # só o teste troca (para simular o host sem caffeinate); o holder_alive reconhece o processo pelo nome «caffeinate»
+CAFFEINATE=${KEEPAWAKE_CAFFEINATE_BIN:-caffeinate}   # só o teste troca (para simular o host sem caffeinate); o holder_state reconhece o processo pelo nome «caffeinate»
 
 num_or() { case "$1" in ''|*[!0-9]*) echo "$2" ;; *) echo "$((10#$1))" ;; esac; }   # inteiro sem sinal, ou o padrão
 LEASE_TTL_S=$(num_or "${KEEPAWAKE_LEASE_TTL_S:-}" 1800); [ "$LEASE_TTL_S" -ge 60 ] || LEASE_TTL_S=1800
 HEARTBEAT_S=$(num_or "${KEEPAWAKE_HEARTBEAT_S:-}" 300); [ "$HEARTBEAT_S" -ge 1 ] || HEARTBEAT_S=300
 LOG_MAX_BYTES=$(num_or "${KEEPAWAKE_LOG_MAX_BYTES:-}" 262144); [ "$LOG_MAX_BYTES" -ge 1024 ] || LOG_MAX_BYTES=262144
 MAX_ROUNDS=$(num_or "${KEEPAWAKE_MAX_ROUNDS:-}" 0)
+LOCK_GRACE_S=${KEEPAWAKE_LOCK_GRACE_S:-1}   # decimal >= 0; inválido volta a 1
+case "$LOCK_GRACE_S" in ''|.|*[!0-9.]*|*.*.*) LOCK_GRACE_S=1 ;; esac
 # o intervalo do laço: decimal > 0 (decimal só para o teste correr rápido); inválido ou zero volta a 30
 TICK_S=${KEEPAWAKE_TICK_S:-30}
 case "$TICK_S" in ''|.|*[!0-9.]*|*.*.*) TICK_S=30 ;; esac
@@ -101,13 +105,15 @@ lid_state() {
   v=$(ioreg -r -k AppleClamshellState -d 4 2>/dev/null | awk -F= '/AppleClamshellState/ { gsub(/[ "]/, "", $2); print $2; exit }')
   case "$v" in Yes) echo closed ;; No) echo open ;; *) echo "?" ;; esac
 }
-# vazio (o status não imprimiu nada) → «vazio»; falhou/ilegível (sem CLI → «sem-cli», estourou os 5 s → o que tiver saído até lá) → o texto que veio, numa linha. Só evidência para o log: nunca decide
+# vazio (o status não imprimiu nada) → «vazio»; falhou/ilegível (sem CLI → «sem-cli», não consegui gravar o temporário → «sem-temporario», estourou os 5 s → o que tiver saído até lá) → o texto que veio, numa linha.
+# Só evidência para o log: nunca decide
 # relógio de parede de 5 s (o macOS não tem `timeout`), uma linha, sem espaços nas pontas
 tailscale_line() {
   local bin f pid wd out
   bin=${KEEPAWAKE_TAILSCALE_BIN:-$(command -v tailscale 2>/dev/null)}; [ -n "$bin" ] || bin=/Applications/Tailscale.app/Contents/MacOS/Tailscale   # KEEPAWAKE_TAILSCALE_BIN: o teste aponta para um falso (ou para um caminho que não existe)
   [ -x "$bin" ] || { echo "sem-cli"; return 0; }
-  mkdir -p "$RUN_DIR" 2>/dev/null; f="$RUN_DIR/ts.$$"
+  f="$RUN_DIR/ts.$$"
+  { mkdir -p "$RUN_DIR" && : > "$f"; } 2>/dev/null || { echo "sem-temporario"; return 0; }   # sem onde gravar não é «o status não imprimiu nada»: o log diz qual dos dois foi
   "$bin" status > "$f" 2>&1 < /dev/null & pid=$!
   ( sleep 5; kill "$pid" 2>/dev/null ) > /dev/null 2>&1 & wd=$!
   wait "$pid" 2>/dev/null
@@ -148,15 +154,23 @@ print_decision() {
 
 # ---- o laço ------------------------------------------------------------------------------------------------------------------------------------
 HOLDER_PID=""
-# vivo = o pid existe, não é zumbi e o comando dele é o caffeinate (pid reaproveitado por outro processo não conta)
-holder_alive() {
+# O caffeinate do laço, em TRÊS estados (return): 0 = vivo · 1 = morto (sem pid, pid que não existe, zumbi, ou pid reaproveitado por outro programa) · 2 = NÃO CONSEGUI SABER.
+# vazio → o pid não existe (o `kill -0` do próprio bash diz, sem `ps`): MORTO. Com o pid existindo, `ps` vazio ou que falha (ausente, quebrado, sem permissão) → NÃO CONSEGUI SABER (2), nunca «morto»:
+# quem chama não sobe outro caffeinate (o 1º perderia a alça e seguiria segurando o sono) e, se a regra manda soltar, solta mesmo assim. Zumbi ou comando que não é o caffeinate (pid reaproveitado) → MORTO.
+holder_state() {
   local st
   [ -n "$HOLDER_PID" ] || return 1
-  # vazio → o pid não existe: MORTO; falhou/ilegível (ps ausente ou quebrado) → também MORTO: o pior caso é subir um 2º caffeinate preso ao mesmo laço, que não faz mal (os dois morrem com ele)
-  st=$(ps -o stat=,command= -p "$HOLDER_PID" 2>/dev/null)
+  kill -0 "$HOLDER_PID" 2>/dev/null || return 1
+  st=$(ps -o stat=,command= -p "$HOLDER_PID" 2>/dev/null) || return 2
   st=${st#"${st%%[![:space:]]*}"}   # tira o espaço da frente (o `ps` de alguns sistemas alinha a coluna)
-  case "$st" in "") return 1 ;; Z*) return 1 ;; esac
+  case "$st" in "") return 2 ;; Z*) return 1 ;; esac
   case "$st" in *caffeinate*) return 0 ;; *) return 1 ;; esac
+}
+# o que a batida mostra: o pid (vivo), «?» (não consegui saber) ou «-» (morto/nenhum)
+holder_label() {
+  local s
+  holder_state; s=$?
+  case "$s" in 0) echo "$HOLDER_PID" ;; 2) echo "?" ;; *) echo - ;; esac
 }
 start_holder() {
   if ! command -v "$CAFFEINATE" > /dev/null 2>&1; then
@@ -168,33 +182,56 @@ start_holder() {
   HOLDER_PID=$!
   log "hold=on why=$WHY caffeinate_pid=$HOLDER_PID power=$POWER lease_age_s=$LEASE_AGE"
 }
+# soltar é a direção inerte: só NÃO mata quando sabe que o pid não é mais o caffeinate (morto, ou reaproveitado por outro programa); não consegui saber → mata (o pid foi filho deste laço agora há pouco)
 stop_holder() {
+  local s
   [ -n "$HOLDER_PID" ] || return 0
-  kill "$HOLDER_PID" 2>/dev/null; wait "$HOLDER_PID" 2>/dev/null
+  holder_state; s=$?
+  [ "$s" = 1 ] || kill "$HOLDER_PID" 2>/dev/null
+  wait "$HOLDER_PID" 2>/dev/null
   HOLDER_PID=""
 }
 apply() {
+  local s pid
+  holder_state; s=$?
+  pid=$HOLDER_PID
   if [ "$HOLD" = on ]; then
-    if ! holder_alive; then
-      if [ -n "$HOLDER_PID" ]; then log "caffeinate pid=$HOLDER_PID morreu sozinho: subindo outro"; HOLDER_PID=""; fi
-      start_holder
-    fi
-  elif holder_alive; then
-    stop_holder; log "hold=off why=$WHY power=$POWER presence=$PR_MODE/$PR_WHY"
+    case "$s" in
+      0) UNSURE_LOGGED=0 ;;
+      2) # não consegui ler: o caffeinate pode estar vivo. Subir outro perderia o pid dele; fica como está e a próxima rodada tenta ler de novo. Uma linha por sequência, não uma por rodada
+         if [ "$UNSURE_LOGGED" != 1 ]; then UNSURE_LOGGED=1; log "não consegui ler o estado do caffeinate pid=$pid (ps): mantenho como está, sem subir outro"; fi ;;
+      *) UNSURE_LOGGED=0
+         if [ -n "$pid" ]; then log "caffeinate pid=$pid morreu sozinho: subindo outro"; HOLDER_PID=""; fi
+         start_holder ;;
+    esac
+  else
+    UNSURE_LOGGED=0
+    case "$s" in
+      0) stop_holder; log "hold=off why=$WHY power=$POWER presence=$PR_MODE/$PR_WHY" ;;
+      2) stop_holder; log "hold=off why=$WHY power=$POWER presence=$PR_MODE/$PR_WHY (não consegui ler o caffeinate pid=$pid no ps: soltei por precaução)" ;;
+      *) HOLDER_PID="" ;;   # morto ou pid reaproveitado: larga a alça (um caffeinate ALHEIO que ganhasse esse número seria lido como o nosso)
+    esac
   fi
 }
 heartbeat() {
-  log "batida hold=$HOLD why=$WHY holder=$(holder_alive && echo "$HOLDER_PID" || echo -) power=${POWER:-?} lid=$(lid_state) presence=$PR_MODE/$PR_WHY lease_age_s=${LEASE_AGE:--} ts=$(tailscale_line)"
+  log "batida hold=$HOLD why=$WHY holder=$(holder_label) power=${POWER:-?} lid=$(lid_state) presence=$PR_MODE/$PR_WHY lease_age_s=${LEASE_AGE:--} ts=$(tailscale_line)"
 }
 
-# a instância única: pasta + pid. 0 = este laço é o dono · 1 = outro laço VIVO é o dono · 2 = não consegui criar a pasta (erro de verdade). Dono morto (lock órfão) → toma o lugar.
+# a instância única: pasta + pid. 0 = este laço é o dono · 1 = outro laço VIVO (ou que não consegui conferir) é o dono · 2 = não consegui criar a pasta (erro de verdade). Dono morto (lock órfão) → toma o lugar.
 acquire_lock() {
-  local p
+  local p c
   mkdir -p "$RUN_DIR" 2>/dev/null || return 2
   if mkdir "$LOCK" 2>/dev/null; then { echo $$ > "$LOCK/pid"; } 2>/dev/null; return 0; fi
-  # vazio → lock sem pid (o dono morreu entre o mkdir e a gravação): dono MORTO, toma o lugar; falhou/ilegível (pid que não é número, processo que não existe ou não é este script) → também dono morto
+  # vazio → lock sem pid: o dono pode estar ENTRE o mkdir e a gravação do pid (vivo, só não gravou ainda): espera LOCK_GRACE_S e relê antes de chamá-lo de órfão; falhou/ilegível (pid que não é número) → idem
   p=$(cat "$LOCK/pid" 2>/dev/null)
-  if isnum "$p" && ps -o command= -p "$p" 2>/dev/null | grep -q 'mbp-keepawake'; then return 1; fi
+  if ! isnum "$p"; then sleep "$LOCK_GRACE_S"; p=$(cat "$LOCK/pid" 2>/dev/null); fi
+  # pid que é o DESTE laço (lock órfão que guarda o número que este laço recebeu: `ps -p $$` mostraria este mesmo script) → dono morto. pid que não existe (`kill -0`, sem `ps`) → dono morto
+  if isnum "$p" && [ "$p" != "$$" ] && kill -0 "$p" 2>/dev/null; then
+    # o pid existe: vazio → não consegui conferir o comando (`ps` que falha ou sem saída): NÃO é «dono morto» — não rouba o lock de um laço que pode estar vivo (sem laço nenhum o hold fica off, o lado inerte);
+    # outro comando (pid reaproveitado por outro programa) → dono morto
+    c=$(ps -o command= -p "$p" 2>/dev/null)
+    case "$c" in ""|*mbp-keepawake*) return 1 ;; esac
+  fi
   rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null
   mkdir "$LOCK" 2>/dev/null || return 1   # outro laço tomou o lock entre a conferência e aqui: ele é o dono
   { echo $$ > "$LOCK/pid"; } 2>/dev/null
@@ -214,7 +251,7 @@ changed_on_disk() {
 
 run_loop() {
   local rounds=0 last_hb=0 prev_hold="" prev_why="" t rc standby=0
-  NOCAF_LOGGED=0; STARTED=0
+  NOCAF_LOGGED=0; STARTED=0; UNSURE_LOGGED=0
   trap on_exit EXIT
   trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP
   # Só um laço roda por vez. Quem acha outro laço vivo fica de RESERVA e assume quando ele sair (não sai 0: com KeepAlive/SuccessfulExit=false o launchd não relançaria um exit 0, e o

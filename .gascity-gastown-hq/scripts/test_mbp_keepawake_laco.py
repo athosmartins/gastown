@@ -47,12 +47,29 @@ w=""; while [ $# -gt 0 ]; do [ "$1" = "-w" ] && w=$2; shift; done
 while kill -0 "$w" 2>/dev/null; do sleep 0.1; done
 echo "watch-exit" >> "$STUB_LOG"
 """
+# ps falso (ga-z7wcapj.2, gate-fix 1/3): enquanto o arquivo $STUB_PS_FAIL EXISTE, o ps falha (rc 1, nenhuma saída = «não consegui ler») e anota a chamada nele; sem ele, é o ps de verdade
+PS_CEGO = """#!/bin/sh
+if [ -n "${STUB_PS_FAIL:-}" ] && [ -e "$STUB_PS_FAIL" ]; then echo x >> "$STUB_PS_FAIL"; exit 1; fi
+exec /bin/ps "$@"
+"""
 TAILSCALE = "#!/usr/bin/env bash\necho '100.64.0.7 athoss-macbook-pro athos@ macOS -'\n"
 
 
-def esperar(cond, prazo=15.0):
+# A máquina de teste vive com load 50-150 (o gate de 14/12 viu 8 testes reprovarem só por prazo fixo de 15-20 s, sem separar load de defeito): todo prazo cresce com o load por núcleo
+# (até 6x) e nunca encolhe. Ler o load que falhar → 1 (o prazo de sempre), nunca zero.
+try:
+    ESCALA = min(6.0, max(1.0, os.getloadavg()[0] / (os.cpu_count() or 1)))
+except (OSError, AttributeError):
+    ESCALA = 1.0
+
+
+def prazo(s):
+    return s * ESCALA
+
+
+def esperar(cond, limite=15.0):
     """Espera `cond()` ficar verdadeira, em passos curtos (nunca um sleep fixo: a máquina de teste pode estar com load alto). Devolve o último valor."""
-    fim = time.time() + prazo
+    fim = time.time() + prazo(limite)
     v = cond()
     while not v and time.time() < fim:
         time.sleep(0.05)
@@ -85,7 +102,7 @@ class Laco(unittest.TestCase):
         for nome in ("mbp-keepawake.sh", "mbp-presence.sh"):
             shutil.copy(os.path.join(HERE, nome), self.bin)
         self.script = os.path.join(self.bin, "mbp-keepawake.sh")
-        for nome, corpo in (("ioreg", IOREG), ("plutil", PLUTIL), ("pmset", PMSET), ("caffeinate", CAFFEINATE), ("tailscale", TAILSCALE)):
+        for nome, corpo in (("ioreg", IOREG), ("plutil", PLUTIL), ("pmset", PMSET), ("caffeinate", CAFFEINATE), ("tailscale", TAILSCALE), ("ps", PS_CEGO)):
             p = os.path.join(self.fake, nome)
             with open(p, "w", encoding="utf-8") as f:
                 f.write(corpo)
@@ -102,7 +119,7 @@ class Laco(unittest.TestCase):
                 p.terminate()
         for p in self.procs:
             try:
-                p.wait(timeout=5)
+                p.wait(timeout=prazo(5))
             except subprocess.TimeoutExpired:
                 p.kill()
                 p.wait()
@@ -220,6 +237,106 @@ class Laco(unittest.TestCase):
         self.assertTrue(any("morreu sozinho" in l for l in self.keeplog()))
         self.assertTrue(viva(self.holder(2)))
 
+    # ---- «não consegui ler» não é «morto» (gate-fix 1/3, ga-z7wcapj.2; root-class error-vs-empty) -------------------------------------------------------
+    def cego(self):
+        """O arquivo que liga o ps falso: criado, o ps passa a falhar (rc 1, sem saída) e anota uma linha por chamada."""
+        return os.path.join(self.d, "ps-cego")
+
+    def chamadas_ps(self, arq):
+        return len(self.linhas(arq))
+
+    def test_ps_cego_com_o_caffeinate_vivo_nao_sobe_outro_e_o_athos_voltando_solta_o_unico(self):
+        # O achado do gate: o `ps` falhou uma vez, o laço leu «não sei» como «morreu», subiu um 2º caffeinate e PERDEU o pid do 1º — que ficava segurando o sono com o Athos de volta.
+        cego = self.cego()
+        self.laco(STUB_PS_FAIL=cego)
+        self.assertTrue(esperar(lambda: len(self.largadas()) == 1))
+        h1 = self.holder(1)
+        with open(cego, "w", encoding="utf-8"):
+            pass   # daqui em diante o ps está cego, com o caffeinate VIVO
+        self.assertTrue(esperar(lambda: self.chamadas_ps(cego) >= 6), "o laço não voltou a consultar o ps: %r" % self.keeplog())   # evidência de que houve rodadas com o ps cego, não um sleep
+        self.assertEqual(len(self.largadas()), 1, "o laço subiu outro caffeinate só porque o ps não respondeu: %r" % self.keeplog())
+        self.assertEqual(self.holders(), [h1])
+        self.assertTrue(viva(h1))
+        self.assertFalse(any("morreu sozinho" in l for l in self.keeplog()), "o laço chamou de «morreu» um caffeinate vivo: %r" % self.keeplog())
+        self.assertTrue(any("não consegui ler" in l and str(h1) in l for l in self.keeplog()), self.keeplog())
+        self.assertEqual(len([l for l in self.keeplog() if "não consegui ler o estado do caffeinate" in l]), 1)   # uma linha por sequência, não uma por rodada
+        self.estado(locked=0, idle_s=5)   # o Athos volta, com o ps AINDA cego
+        self.assertTrue(esperar(lambda: not viva(h1), 20), "o caffeinate seguiu segurando o sono com o Athos de volta (ps cego)")
+        self.assertTrue(esperar(lambda: any("hold=off why=em_uso:input_recente" in l for l in self.keeplog())), self.keeplog())
+        self.assertEqual(len(self.largadas()), 1)
+
+    def test_ps_cego_desde_a_largada_sobe_um_caffeinate_so_e_nao_um_por_rodada(self):
+        cego = self.cego()
+        with open(cego, "w", encoding="utf-8"):
+            pass
+        self.laco(STUB_PS_FAIL=cego)
+        self.assertTrue(esperar(lambda: len(self.largadas()) >= 1, 40), "o laço não subiu nenhum caffeinate: %r" % self.keeplog())
+        h1 = self.holder(1)
+        self.assertTrue(esperar(lambda: self.chamadas_ps(cego) >= 4, 60), "o laço não voltou a consultar o ps (rodadas com o ps cego): %r" % self.keeplog())
+        self.assertEqual(len(self.largadas()), 1, self.keeplog())
+        self.assertEqual(self.holders(), [h1], self.keeplog())
+        self.assertTrue(viva(h1), "o caffeinate sumiu: %r" % self.keeplog())
+
+    def test_ps_cego_com_o_caffeinate_morto_de_verdade_ainda_o_recria(self):
+        # o outro lado: NÃO saber não pode virar «nunca recria». Morto de verdade (o kill -0 do próprio laço sabe, sem o ps) recria mesmo com o ps cego.
+        cego = self.cego()
+        self.laco(STUB_PS_FAIL=cego)
+        self.assertTrue(esperar(lambda: len(self.largadas()) == 1))
+        h1 = self.holder(1)
+        with open(cego, "w", encoding="utf-8"):
+            pass
+        os.kill(h1, signal.SIGKILL)
+        self.assertTrue(esperar(lambda: len(self.largadas()) == 2), self.keeplog())
+        self.assertTrue(viva(self.holder(2)))
+
+    def test_lock_velho_com_o_pid_do_proprio_laco_nao_e_outro_laco_vivo(self):
+        # `ps -p $$` mostra ESTE script: um lock órfão que (depois de um reboot) guarda o pid que o laço novo recebeu fazia o laço ficar de reserva dele mesmo para sempre
+        lock = os.path.join(self.gt, "run", "keepawake.lock")
+        os.makedirs(lock)
+        p = subprocess.Popen([BASH, "-c", 'echo $$ > "$1/pid"; exec "$2" "$3" run', "x", lock, BASH, self.script], env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.procs.append(p)
+        self.assertTrue(esperar(self.largadas), "o laço ficou de reserva de si mesmo: %r %r" % (self.keeplog(), p.poll()))
+        self.assertEqual(self.largadas()[0], "start -i -s -w %d" % p.pid)
+
+    def test_dono_vivo_do_lock_com_o_ps_cego_nao_perde_o_lock_para_a_reserva(self):
+        # sibling do mesmo erro: o `ps` que confere se o dono do lock vive também falhava → «dono morto» → o lock era roubado de um laço VIVO (dois laços, dois caffeinates)
+        cego = self.cego()
+        p1 = self.laco(STUB_PS_FAIL=cego)
+        self.assertTrue(esperar(lambda: len(self.largadas()) == 1))
+        with open(cego, "w", encoding="utf-8"):
+            pass
+        p2 = self.laco(STUB_PS_FAIL=cego)
+        n0 = self.chamadas_ps(cego)
+        self.assertTrue(esperar(lambda: self.chamadas_ps(cego) >= n0 + 10))
+        self.assertIsNone(p2.poll(), "a 2ª instância saiu em vez de ficar de reserva")
+        self.assertEqual(len(self.largadas()), 1, "a reserva roubou o lock de um laço vivo: %r" % self.keeplog())
+        self.assertEqual(len([l for l in self.keeplog() if " largou " in l]), 1)
+        self.assertIsNone(p1.poll())
+        p2.terminate()
+        _, err = p2.communicate(timeout=prazo(15))
+        self.assertIn("fico de reserva", err)
+
+    def acquire(self, dono_pid, grace_s):
+        """Roda só o `acquire_lock` do script (incluído com `. script check`) numa pasta de lock VAZIA e devolve «rc=N». A 1ª leitura do pid vem vazia (o dono fez o mkdir e ainda não gravou) e logo depois o dono
+        grava `dono_pid` (nada, se for None: lock órfão de verdade). A ordem é POR CONSTRUÇÃO — um `cat` trocado por função —, não por relógio: sob load 120 um `sleep` de teste corria na frente do script."""
+        os.makedirs(os.path.join(self.gt, "run", "keepawake.lock"))
+        prog = ('. "$1" check > /dev/null 2>&1; DONO="$2"; MARCA="$GT/.lido"\n'
+                'cat() { if [ ! -e "$MARCA" ]; then : > "$MARCA"; [ -z "$DONO" ] || ( sleep 0.1; echo "$DONO" > "$LOCK/pid" ) > /dev/null 2>&1 & return 0; fi; command cat "$@"; }\n'
+                'acquire_lock; echo "rc=$?"')
+        r = subprocess.run([BASH, "-c", prog, "x", self.script, str(dono_pid or "")], env=self.env(KEEPAWAKE_LOCK_GRACE_S=str(grace_s)), capture_output=True, text=True, timeout=prazo(60))
+        return r.stdout.strip()
+
+    def test_lock_sem_pid_no_meio_da_gravacao_do_dono_vivo_nao_e_tomado(self):
+        # o dono fez o mkdir e ainda não gravou o pid: «sem pid» é «não sei», não «dono morto». A reserva espera um instante e relê (rc 1 = há outro laço vivo).
+        dono = subprocess.Popen([BASH, "-c", "exec -a mbp-keepawake-teste sleep 60"])
+        self.addCleanup(lambda: (dono.kill(), dono.wait()))
+        esperar(lambda: "mbp-keepawake-teste" in subprocess.run(["ps", "-o", "command=", "-p", str(dono.pid)], capture_output=True, text=True).stdout)   # o `exec -a` já trocou o nome
+        self.assertEqual(self.acquire(dono.pid, 1), "rc=1")
+
+    def test_lock_sem_pid_que_ninguem_grava_depois_da_espera_e_de_dono_morto_e_e_tomado(self):
+        # o outro lado: lock órfão de verdade (o dono morreu entre o mkdir e a gravação) não pode travar o laço novo para sempre
+        self.assertEqual(self.acquire(None, 0.5), "rc=0")
+
     def test_so_uma_instancia_a_segunda_fica_de_reserva_e_assume_quando_a_primeira_sai(self):
         # Por que a reserva e não «sai 0»: o LaunchAgent usa KeepAlive/SuccessfulExit=false, e o launchd NÃO relança um exit 0. Com o laço velho morrendo (bootout, cópia nova no disco) e o novo largando
         # antes de o lock ser solto, «sai 0» deixava o MBP sem nenhum laço (achado pelo teste de instalar duas vezes).
@@ -231,18 +348,18 @@ class Laco(unittest.TestCase):
         self.assertEqual(len(self.largadas()), 1)   # nenhum 2º caffeinate com o 1º laço vivo
         self.assertIsNone(p1.poll())
         p1.terminate()
-        p1.wait(timeout=15)
+        p1.wait(timeout=prazo(15))
         self.assertTrue(esperar(lambda: len(self.largadas()) == 2), "a reserva não assumiu depois que o 1º laço saiu: %r" % self.keeplog())
         self.assertEqual(self.largadas()[1], "start -i -s -w %d" % p2.pid)   # o caffeinate novo está preso ao pid da reserva
         p2.terminate()
-        _, err = p2.communicate(timeout=15)
+        _, err = p2.communicate(timeout=prazo(15))
         self.assertIn("fico de reserva", err)
 
     def test_nao_conseguir_criar_o_lock_e_erro_de_verdade_sai_1_para_o_launchd_tentar_de_novo(self):
         with open(os.path.join(self.gt, "run"), "w", encoding="utf-8") as f:   # um ARQUIVO onde devia haver a pasta do lock
             f.write("x")
         p = self.laco()
-        _, err = p.communicate(timeout=20)
+        _, err = p.communicate(timeout=prazo(20))
         self.assertEqual(p.returncode, 1)
         self.assertIn("não consegui criar", err)
         self.assertEqual(self.largadas(), [])
@@ -269,7 +386,7 @@ class Laco(unittest.TestCase):
         self.assertTrue(esperar(lambda: len(self.largadas()) == 1))
         h = self.holder(1)
         p.terminate()
-        p.wait(timeout=15)
+        p.wait(timeout=prazo(15))
         self.assertEqual(p.returncode, 143)
         self.assertFalse(viva(h))
         self.assertFalse(os.path.exists(os.path.join(self.gt, "run", "keepawake.lock")))
@@ -281,14 +398,14 @@ class Laco(unittest.TestCase):
         h = self.holder(1)
         t = time.time() + 5
         os.utime(self.script, (t, t))   # o install-mbp/reseed trocou o arquivo
-        p.wait(timeout=20)
+        p.wait(timeout=prazo(20))
         self.assertEqual(p.returncode, 75)
         self.assertFalse(viva(h))
 
     def test_sem_caffeinate_no_host_loga_o_erro_uma_vez_e_o_laco_segue(self):
         # o PATH do teste ainda tem o /usr/bin (e o caffeinate de verdade): o override aponta o binário para um caminho que não existe
         p = self.laco(KEEPAWAKE_MAX_ROUNDS="4", KEEPAWAKE_CAFFEINATE_BIN=os.path.join(self.d, "nao-existe", "caffeinate"))
-        p.wait(timeout=20)
+        p.wait(timeout=prazo(20))
         self.assertEqual(p.returncode, 0)
         self.assertEqual(len([l for l in self.keeplog() if "ERRO caffeinate ausente" in l]), 1)
         self.assertEqual(self.largadas(), [])
@@ -296,13 +413,13 @@ class Laco(unittest.TestCase):
     def test_biblioteca_de_presenca_ausente_nao_segura(self):
         os.remove(os.path.join(self.bin, "mbp-presence.sh"))
         p = self.laco(KEEPAWAKE_MAX_ROUNDS="3")
-        p.wait(timeout=20)
+        p.wait(timeout=prazo(20))
         self.assertEqual(self.largadas(), [])
         self.assertTrue(any("sem_biblioteca_de_presenca" in l for l in self.keeplog()), self.keeplog())
 
     def test_a_batida_do_log_traz_tomada_tampa_tailscale_e_o_hold(self):
         p = self.laco(KEEPAWAKE_MAX_ROUNDS="3")
-        p.wait(timeout=20)
+        p.wait(timeout=prazo(20))
         b = [l for l in self.keeplog() if " batida " in l]
         self.assertTrue(b, self.keeplog())
         for pedaco in ("hold=on", "why=livre:bloqueada", "power=ac", "lid=open", "presence=livre/bloqueada", "ts=100.64.0.7 athoss-macbook-pro"):
@@ -311,12 +428,12 @@ class Laco(unittest.TestCase):
         self.assertEqual(self.check()["hold"], "off")
 
     def check(self):
-        r = subprocess.run([BASH, self.script, "check"], env=self.env(), capture_output=True, text=True, timeout=60)
+        r = subprocess.run([BASH, self.script, "check"], env=self.env(), capture_output=True, text=True, timeout=prazo(60))
         return dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)
 
     def test_o_log_gira_e_guarda_so_um_arquivo_antigo(self):
         p = self.laco(KEEPAWAKE_MAX_ROUNDS="60", KEEPAWAKE_LOG_MAX_BYTES="1024", KEEPAWAKE_HEARTBEAT_S="1", KEEPAWAKE_TICK_S="0.1")
-        p.wait(timeout=60)
+        p.wait(timeout=prazo(200))   # 60 rodadas: o relógio é o custo de uma rodada (uns 10 processos), que com o host em load 100+ passa de 5 s; 200 s sem load é folga, não espera
         log = os.path.join(self.gt, "logs", "keepawake.log")
         self.assertTrue(os.path.exists(log + ".1"), os.listdir(os.path.join(self.gt, "logs")))
         self.assertFalse(os.path.exists(log + ".2"))
@@ -325,16 +442,16 @@ class Laco(unittest.TestCase):
     def test_status_diz_o_que_o_laco_esta_fazendo(self):
         p = self.laco()
         self.assertTrue(esperar(lambda: len(self.largadas()) == 1))
-        r = subprocess.run([BASH, self.script, "status"], env=self.env(), capture_output=True, text=True, timeout=60)
+        r = subprocess.run([BASH, self.script, "status"], env=self.env(), capture_output=True, text=True, timeout=prazo(60))
         self.assertIn("hold=on (livre:bloqueada)", r.stdout)
         self.assertIn("laço: rodando (pid %d)" % p.pid, r.stdout)
         p.terminate()
-        p.wait(timeout=15)
-        r = subprocess.run([BASH, self.script, "status"], env=self.env(), capture_output=True, text=True, timeout=60)
+        p.wait(timeout=prazo(15))
+        r = subprocess.run([BASH, self.script, "status"], env=self.env(), capture_output=True, text=True, timeout=prazo(60))
         self.assertIn("NÃO está rodando", r.stdout)
 
     def test_uso_errado_sai_2(self):
-        r = subprocess.run([BASH, self.script, "bogus"], env=self.env(), capture_output=True, text=True, timeout=60)
+        r = subprocess.run([BASH, self.script, "bogus"], env=self.env(), capture_output=True, text=True, timeout=prazo(60))
         self.assertEqual(r.returncode, 2)
 
 
