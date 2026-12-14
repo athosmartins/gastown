@@ -68,7 +68,8 @@ class OutroCaminhoNaoMedido(Mundo):
 
     def test_a_linha_do_placar_nao_diz_nao_medido_quando_o_gate_cobre(self):
         self.com(self.cobrindo_o_dia(), [DESPACHO])
-        self.assertNotIn("não medido", M.linha_placar(self.rel(dias=2, horas=3)).split("desp", 1)[1].split("·")[0])
+        # a linha INTEIRA, não uma fatia: o marcador entra como parte própria depois de « · », então qualquer corte no primeiro «·» o deixa de fora e o teste nunca falharia (gate ga-yhgkm6r)
+        self.assertNotIn("outro caminho: não medido", M.linha_placar(self.rel(dias=2, horas=3)))
 
 
 if __name__ == "__main__":
