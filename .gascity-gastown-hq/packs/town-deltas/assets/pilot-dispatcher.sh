@@ -423,6 +423,15 @@ PILOT_NODE_FIRST_LOG="${PILOT_NODE_FIRST_LOG:-$GC_CITY/.gc/logs/node-first-shado
 # Os pontos de uso repetem `:-60` para quem carrega só um pedaço do script (os selftests extraem as funções).
 PILOT_NODE_NUDGE_TIMEOUT="${PILOT_NODE_NUDGE_TIMEOUT:-60}"
 case "$PILOT_NODE_NUDGE_TIMEOUT" in ''|*[!0-9]*|?????*) PILOT_NODE_NUDGE_TIMEOUT=60 ;; *) [ "$((10#$PILOT_NODE_NUDGE_TIMEOUT))" -ge 1 ] || PILOT_NODE_NUDGE_TIMEOUT=60 ;; esac
+# ga-h3027mt: o DISJUNTOR do nó. Uma tentativa ao nó que estoura (sessão 150 s + aviso 60 s + fechar 20 s ≈ 230 s) custava a varredura inteira: em 14/12 o 16 e depois o Hetzner pagaram ~230 s PARA A MESMA bead e a bead seguinte
+# tentava de novo (varreduras de 17–27 min, 0 de 17 tentativas levadas desde 13/12, 0–1 despacho com 11 vagas livres e 47 na fila). Duas regras: (1) UMA falha do nó por varredura encerra as tentativas ao nó daquela varredura — o dog do
+# nó primeiro (o Hetzner depois do 16 e as consultas aos oráculos incluídos), a passada de WA no nó e todo gancho que abre sessão no nó (_pilot_node_remote_open: Hetzner, PS, MBP, o 16); a faixa Kimi NÃO entra (mesma doutrina de «uma sessão lenta por varredura»); (2) PILOT_NODE_BREAKER_FAILS varreduras seguidas com falha abrem o disjuntor por PILOT_NODE_BREAKER_OPEN_SECS: nenhuma tentativa ao nó, as beads seguem o caminho do mini, que tem os
+# próprios pisos de RAM/disco. Passado o prazo deixa UMA tentativa passar (meia-abertura): sucesso zera, falha reabre. PILOT_NODE_BREAKER=off desliga. O estado é o arquivo PILOT_NODE_BREAKER_FILE (<tempo>\t<falhas>\t<aberto-até>).
+# Valores ilegíveis caem no padrão nas funções (_pilot_node_breaker_*); aqui só os nomes e padrões, para o selftest e o runbook acharem.
+PILOT_NODE_BREAKER="${PILOT_NODE_BREAKER:-on}"
+PILOT_NODE_BREAKER_FAILS="${PILOT_NODE_BREAKER_FAILS:-2}"
+PILOT_NODE_BREAKER_OPEN_SECS="${PILOT_NODE_BREAKER_OPEN_SECS:-1800}"
+PILOT_NODE_BREAKER_FILE="${PILOT_NODE_BREAKER_FILE:-$GC_CITY/.gc/pilot-node-breaker.state}"
 # ga-do1ixn.3: a faixa Kimi (teste do Athos 26/10: Claude Code com o Kimi por baixo). Desde 09/11 (ga-fd2ec2h), o Kimi pode ver o mesmo conteúdo dos workers Claude: a triagem por termo e a leitura
 # de comentários caíram; os vetos por rótulo e a validação de texto seguem. Bead com o rótulo lane:kimi vai SÓ ao template Kimi do próprio rig (kimi-worker-remote no HQ ou kimi-worker-wa-remote na WA;
 # Hetzner, perfil Kimi do scripts/gc-session-ssh), e cada template só recebe lane:kimi. Sem a bandeira (ou com o nó desligado, a vaga compartilhada ocupada, prefixo fora de ga/wa) a bead ESPERA: o Pilot não a manda a pool Claude (a sondagem dos dogs, que é do
@@ -2707,7 +2716,12 @@ _pilot_session_roster() {
   # vazio/falhou/ilegível (rc≠0, sem saída, não JSON, ok:false) → rc 1 e nada guardado; quem chama decide (o fail-closed dos portões fica onde estava)
   # a idade da memória conta de quando a leitura FOI PEDIDA (uma leitura de 90 s traz uma lista de 90 s atrás), não de quando voltou
   _psr_t0=$SECONDS
-  if ! _psr_new=$(gc_json_or_unknown timeout "${PILOT_SESSION_LIST_TIMEOUT_SECS:-30}" gc --city "$GC_CITY" session list --json); then
+  # ga-h3027mt: pelo cache em voo único quando ele existe (ver _pilot_session_list_json); quem extrai só esta função lê vivo, como antes
+  if declare -F _pilot_session_list_json >/dev/null 2>&1; then
+    if ! _psr_new=$(_pilot_session_list_json); then
+      return 1
+    fi
+  elif ! _psr_new=$(gc_json_or_unknown timeout "${PILOT_SESSION_LIST_TIMEOUT_SECS:-30}" gc --city "$GC_CITY" session list --json); then
     return 1
   fi
   # sem o array .sessions → rc 1 e nada guardado: `.sessions[]?` sobre um não-array daria "zero sessões", a leitura errada que o fail-closed existe para evitar
@@ -2720,7 +2734,41 @@ _pilot_session_roster() {
 # _pilot_session_roster_drop — forget the memo: the next _pilot_session_roster reads the roster again. Always 0.
 _pilot_session_roster_drop() {
   _PSR_JSON=""; _PSR_AT=""
+  # ga-h3027mt: o Pilot abriu (ou tentou abrir) uma sessão — a lista do cache NÃO a tem. Daqui até o fim da varredura toda leitura é VIVA (a sessão nova tem de aparecer na contagem dos tetos): o cache só serve as leituras de ANTES do primeiro spawn.
+  _PSR_FRESH=1
   return 0
+}
+
+# _pilot_session_list_json — ga-h3027mt: UMA leitura da lista de sessões para o despacho. Imprime o JSON e devolve 0, ou devolve 1 sem imprimir nada (não leu: prazo, JSON ruim, ok:false, cache desconhecido). Via $(...) à vontade.
+# Por que existe: `gc session list --json` leva 35–79 s com a caixa saturada (ga-8iup13o; load 100 em 14/12) e o prazo vivo do despacho é PILOT_SESSION_LIST_TIMEOUT_SECS=30: a leitura estourava, a contagem ficava «não lida» e o
+# despacho parava («dispatch phase HALTED», 14/12 00:2x) com 11 vagas livres e 47 na fila — e cada leitura viva a mais empilhava carga na mesma caixa. Os vigias já leem pelo gc-session-list-cached.sh (04f8ba396, ga-7vhjr3m): um
+# único `gc session list` em voo para todos, o resto lê o cache. Aqui o mesmo, em modo vigia (GC_SESSION_CACHE_MAX_AGE): cache de até PILOT_SESSION_CACHE_MAX_AGE s (padrão 90) serve; mais velho = DESCONHECIDO — o shim sai ≠ 0 e
+# a leitura espera, de PILOT_SESSION_LIST_POLL_SECS em PILOT_SESSION_LIST_POLL_SECS (padrão 5), até PILOT_SESSION_LIST_CACHE_WAIT_SECS (padrão 90) que o refresh em voo publique. Cache desconhecido NUNCA vira «zero sessões» nem cai
+# numa leitura viva a mais: devolve 1 e o portão de contagem faz o que já faz com «não lida» (fail-closed).
+# Vivo (como antes, prazo <segundos> ou PILOT_SESSION_LIST_TIMEOUT_SECS; 0 = sem prazo) quando: PILOT_SESSION_LIST_CACHE=off · o shim não existe (cidade de teste) · o Pilot já abriu uma sessão nesta varredura
+# (_PSR_FRESH, ver _pilot_session_roster_drop). vazio (nenhuma sessão) → {"sessions":[]} válido, devolvido como veio; falhou/ilegível → rc 1, nada impresso.
+_PSR_FRESH=0   # 1 iff o Pilot abriu (ou tentou abrir) uma sessão nesta varredura: as leituras que seguem são vivas
+_pilot_session_list_json() {
+  local _sl_live="${1:-${PILOT_SESSION_LIST_TIMEOUT_SECS:-30}}" _sl_wait="${PILOT_SESSION_LIST_CACHE_WAIT_SECS:-90}" _sl_poll="${PILOT_SESSION_LIST_POLL_SECS:-5}" _sl_ttl="${PILOT_SESSION_CACHE_TTL:-60}" _sl_max="${PILOT_SESSION_CACHE_MAX_AGE:-90}"
+  local _sl_shim="${PILOT_SESSION_LIST_SHIM:-${GC_CITY:-/nonexistent}/scripts/gc-session-list-cached.sh}" _sl_t0=$SECONDS _sl_out=""
+  case "$_sl_live" in ''|*[!0-9]*) _sl_live=30 ;; esac
+  case "$_sl_wait" in ''|*[!0-9]*) _sl_wait=90 ;; esac
+  case "$_sl_poll" in ''|*[!0-9]*|0) _sl_poll=5 ;; esac
+  case "$_sl_ttl" in ''|*[!0-9]*) _sl_ttl=60 ;; esac
+  case "$_sl_max" in ''|*[!0-9]*|0) _sl_max=90 ;; esac
+  if [ "${PILOT_SESSION_LIST_CACHE:-on}" != off ] && [ "${_PSR_FRESH:-0}" != 1 ] && [ -f "$_sl_shim" ]; then
+    while :; do
+      # vazio/falhou/ilegível (shim que sai ≠ 0 = cache desconhecido, JSON ruim, ok:false) → nada impresso e outra tentativa até o prazo; o refresh em voo publica e a próxima leitura o acha.
+      # GC_CITY vai exportado: o shim acha a pasta do cache e a cidade por ele (aqui GC_CITY é variável do script, não do ambiente — com PILOT_CITY_OVERRIDE o shim leria o cache da cidade de verdade). `bash <shim>` como o gate faz: não depende do bit de execução.
+      if _sl_out=$( export GC_CITY GC_SESSION_CACHE_TTL="$_sl_ttl" GC_SESSION_CACHE_MAX_AGE="$_sl_max"; gc_json_or_unknown bash "$_sl_shim" ); then
+        printf '%s' "$_sl_out"
+        return 0
+      fi
+      [ $(( SECONDS - _sl_t0 )) -lt "$_sl_wait" ] || return 1
+      sleep "$_sl_poll"
+    done
+  fi
+  gc_json_or_unknown timeout "$_sl_live" gc --city "$GC_CITY" session list --json
 }
 
 # ── ga-oa004t: fail-CLOSED live-session count for every SPAWN gate ────────────
@@ -7313,7 +7361,8 @@ IN_FLIGHT_RAW_TOTAL=$(echo "$IN_FLIGHT_RAW_JSON" | jq 'length' 2>/dev/null || ec
 # fail-safe (disable the dead-worker check) is unchanged; only the failure
 # DETECTION itself moves off an incidental shape heuristic onto the
 # authoritative exit-code+envelope signal.
-_SESSIONS_JSON=$(gc_json_or_unknown gc --city "$GC_CITY" session list --json) || true
+# ga-h3027mt: pelo cache em voo único (uma leitura viva de 35–79 s a menos por varredura na caixa saturada); sem o cache a leitura é a de sempre, sem prazo (0)
+_SESSIONS_JSON=$(_pilot_session_list_json 0) || true
 # Newline-delimited identifiers of every session that is NOT closed. A sling
 # bead's assignee is a session_name, but index every name field so any form of
 # the id resolves. `unique` keeps the membership grep cheap.
@@ -11427,6 +11476,92 @@ _pilot_slow_spawn_budget_spent() {
   [ "${_PILOT_SLOW_SPAWN_SEEN:-0}" = "1" ]
 }
 
+# ── ga-h3027mt: o disjuntor do nó (ver PILOT_NODE_BREAKER no cabeçalho de configuração) ─────────────────────────────────────────────
+# _PNB_SWEEP_FAILED = 1 iff uma tentativa ao nó FALHOU nesta varredura: vale o resto dela (uma falha do nó por varredura), sem arquivo. _PNB_WHY = por que o nó está fechado agora (saída de _pilot_node_breaker_open).
+_PNB_SWEEP_FAILED=0
+_PNB_WHY=""
+
+# _pilot_node_breaker_open — exit 0 iff NENHUMA tentativa ao nó deve ser feita agora (deixa o porquê em _PNB_WHY); exit 1 = o nó pode ser tentado. NUNCA via $(...) (grava _PNB_WHY/_PNB_N/_PNB_UNTIL e lê _PNB_SWEEP_FAILED).
+# É também o ÚNICO leitor do arquivo (<tempo>\t<falhas>\t<aberto-até>, tudo inteiro): deixa em _PNB_N as falhas seguidas gravadas e em _PNB_UNTIL o aberto-até (0 = nenhum), para _pilot_node_breaker_fail contar em cima.
+# Disjuntor ABERTO (= o nó NÃO é tentado, exit 0): PILOT_NODE_BREAKER=off nunca abre · uma falha do nó já aconteceu NESTA varredura · o arquivo diz aberto-até no futuro. vazio (sem arquivo) → 0 falhas e disjuntor FECHADO (o nó pode ser tentado);
+# falhou/ilegível (existe e não abre, não tem os 3 campos inteiros, número com dígitos demais) → 0 falhas e disjuntor FECHADO também, com aviso: ele só tira custo, nunca o nó (um arquivo torto não pode desligá-lo para sempre; a próxima falha o
+# reescreve). Passado o aberto-até o disjuntor está meio-aberto: deixa passar, e a falha seguinte (a contagem ainda é a das falhas seguidas) o reabre na hora.
+_PNB_N=0        # saída de _pilot_node_breaker_open: falhas seguidas gravadas no arquivo (0 = nenhuma, ou arquivo ilegível)
+_PNB_UNTIL=0    # saída de _pilot_node_breaker_open: aberto-até gravado (epoch; 0 = nunca abriu)
+_pilot_node_breaker_open() {
+  local _bo_f="${PILOT_NODE_BREAKER_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-node-breaker.state}" _bo_line="" _bo_t="" _bo_n="" _bo_u="" _bo_x="" _bo_ok=1 _bo_now=0
+  _PNB_WHY=""; _PNB_N=0; _PNB_UNTIL=0
+  [ "${PILOT_NODE_BREAKER:-on}" != off ] || return 1
+  if [ -e "$_bo_f" ] || [ -L "$_bo_f" ]; then
+    _bo_ok=0
+    if IFS= read -r _bo_line < "$_bo_f" 2>/dev/null || [ -n "$_bo_line" ]; then
+      _bo_ok=1
+      IFS=$'\t' read -r _bo_t _bo_n _bo_u _bo_x <<EOF_BO
+$_bo_line
+EOF_BO
+      [ -z "$_bo_x" ] || _bo_ok=0
+      case "$_bo_t" in ''|*[!0-9]*) _bo_ok=0 ;; esac
+      case "$_bo_n" in ''|*[!0-9]*) _bo_ok=0 ;; esac
+      case "$_bo_u" in ''|*[!0-9]*) _bo_ok=0 ;; esac
+      { [ "${#_bo_t}" -le 12 ] && [ "${#_bo_n}" -le 9 ] && [ "${#_bo_u}" -le 12 ]; } || _bo_ok=0
+    fi
+    if [ "$_bo_ok" = 1 ]; then
+      _PNB_N=$(( 10#$_bo_n )); _PNB_UNTIL=$(( 10#$_bo_u ))
+    else
+      warn "ga-h3027mt: o arquivo do disjuntor do nó ($_bo_f) existe e não se lê — trato o disjuntor como FECHADO (o nó pode ser tentado); a próxima falha do nó o reescreve"
+    fi
+  fi
+  if [ "${_PNB_SWEEP_FAILED:-0}" = 1 ]; then
+    _PNB_WHY="uma tentativa ao nó já falhou nesta varredura — o disjuntor do nó fica fechado até a próxima (uma falha do nó por varredura, ga-h3027mt)"
+    return 0
+  fi
+  _bo_now=$(date +%s 2>/dev/null) || _bo_now=0
+  case "$_bo_now" in ''|*[!0-9]*) return 1 ;; esac
+  if [ "$_PNB_UNTIL" -gt "$_bo_now" ]; then
+    _PNB_WHY="disjuntor do nó ABERTO por mais $(( _PNB_UNTIL - _bo_now ))s ($_PNB_N falhas seguidas do nó: sessão/aviso que estoura) — as beads seguem o caminho do mini, sem tocar no nó (ga-h3027mt)"
+    return 0
+  fi
+  return 1
+}
+
+# _pilot_node_breaker_fail <o-que> — registra UMA falha do nó (sessão que não abriu, aviso que estoura ou falha): encerra as tentativas ao nó desta varredura e conta mais uma falha seguida no arquivo; ao chegar em
+# PILOT_NODE_BREAKER_FAILS (padrão 2) abre por PILOT_NODE_BREAKER_OPEN_SECS (padrão 1800). Número ilegível (vazio, letra, 0, dígitos demais) → o padrão. Arquivo ilegível → a conta recomeça de 0 e o arquivo é reescrito.
+# Gravação por arquivo temporário + mv; se não gravar, AVISA e segue (a varredura já ficou fechada pela marca em memória). Sempre devolve 0.
+_pilot_node_breaker_fail() {
+  local _bf_what="${1:-?}" _bf_f="${PILOT_NODE_BREAKER_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-node-breaker.state}" _bf_max="${PILOT_NODE_BREAKER_FAILS:-2}" _bf_open="${PILOT_NODE_BREAKER_OPEN_SECS:-1800}"
+  local _bf_n=0 _bf_u=0 _bf_now=0 _bf_tmp=""
+  [ "${PILOT_NODE_BREAKER:-on}" != off ] || { _PNB_SWEEP_FAILED=1; return 0; }
+  # carrega _PNB_N do arquivo (vazio → 0; ilegível → 0 e o aviso do leitor) ANTES de marcar a varredura; o rc de «aberto» não interessa aqui
+  _pilot_node_breaker_open || true
+  _PNB_SWEEP_FAILED=1
+  case "$_bf_max" in ''|*[!0-9]*|0) _bf_max=2 ;; esac
+  case "$_bf_open" in ''|*[!0-9]*|0) _bf_open=1800 ;; esac
+  [ "${#_bf_max}" -le 4 ] || _bf_max=2
+  [ "${#_bf_open}" -le 7 ] || _bf_open=1800
+  _bf_now=$(date +%s 2>/dev/null) || _bf_now=""
+  case "$_bf_now" in ''|*[!0-9]*) warn "ga-h3027mt: não consegui ler o relógio — a falha do nó ($_bf_what) vale só para esta varredura"; return 0 ;; esac
+  _bf_n=$(( ${_PNB_N:-0} + 1 ))
+  if [ "$_bf_n" -ge "$(( 10#$_bf_max ))" ]; then
+    _bf_u=$(( _bf_now + 10#$_bf_open ))
+    warn "ga-h3027mt: o nó falhou pela ${_bf_n}ª vez seguida ($_bf_what) — disjuntor ABERTO por ${_bf_open}s: nenhuma tentativa ao nó até lá, as beads seguem o caminho do mini (PILOT_NODE_BREAKER=off desliga; apague $_bf_f para fechar já)"
+  else
+    warn "ga-h3027mt: o nó falhou ($_bf_what) — falha $_bf_n de $(( 10#$_bf_max )) antes de abrir o disjuntor; nenhuma outra tentativa ao nó nesta varredura"
+  fi
+  _bf_tmp="$_bf_f.tmp.$$"
+  { mkdir -p "$(dirname "$_bf_f")" 2>/dev/null && printf '%s\t%s\t%s\n' "$_bf_now" "$_bf_n" "$_bf_u" > "$_bf_tmp" 2>/dev/null && mv -f "$_bf_tmp" "$_bf_f" 2>/dev/null; } \
+    || { rm -f "$_bf_tmp" 2>/dev/null; warn "ga-h3027mt: não consegui gravar o estado do disjuntor do nó em $_bf_f — a falha vale só para esta varredura"; }
+  return 0
+}
+
+# _pilot_node_breaker_ok — o nó levou uma bead: zera a contagem de falhas seguidas (tira o arquivo). Sem arquivo não faz nada (o caminho quente não escreve). Sempre devolve 0; se não conseguir tirar, AVISA.
+_pilot_node_breaker_ok() {
+  local _bk_f="${PILOT_NODE_BREAKER_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-node-breaker.state}"
+  [ "${PILOT_NODE_BREAKER:-on}" != off ] || return 0
+  { [ -e "$_bk_f" ] || [ -L "$_bk_f" ]; } || return 0
+  rm -f "$_bk_f" 2>/dev/null || warn "ga-h3027mt: o nó levou a bead mas não consegui zerar o disjuntor ($_bk_f) — a contagem de falhas seguidas continua"
+  return 0
+}
+
 # _pilot_note_spawn_timing <rc> <t0> — call right after a `gc session new` attempt; <t0> is $SECONDS taken
 # just before it. Flags the sweep as spent on exit 124 (killed at the budget — slow by definition) or when
 # the attempt ran >= PILOT_SLOW_SPAWN_SECS, whatever its exit code (a spawn that fails after 100 s is as slow
@@ -14928,6 +15063,12 @@ _pilot_node_first_shadow() {
     return 0
   fi
   if [ "$_nf_target" != "gastown.dog" ] || [ "$_nf_native" != "0" ]; then return 0; fi
+  # ga-h3027mt: o nó fechado (uma falha nesta varredura, ou o disjuntor aberto) não é consultado: cada oráculo custa até 40 s por bead de dog e o veredito não levaria a lugar nenhum. Só em `on`: o shadow só registra e não
+  # tenta o nó. Sem registro no node-first-shadow.jsonl de propósito (a pergunta não foi feita; o veredito fica vazio e a bead segue o caminho do mini).
+  if [ "$PILOT_NODE_FIRST" = "on" ] && declare -F _pilot_node_breaker_open >/dev/null 2>&1 && _pilot_node_breaker_open; then
+    log "  node-first (on): $_nf_id fica no mini — $_PNB_WHY"
+    return 0
+  fi
   _nf_l=$(_pilot_node_first_veto "$_nf_labels")
   if [ -n "$_nf_l" ]; then _nf_v="local"; _nf_why="veto:$_nf_l"; fi
   # ga-svly3kb.2.2.2: o 16 primeiro (só em `on`, e só com a bandeira .gc/pilot-remote-mini16.on): o oráculo dele diz node com vaga → o veredito é node, host mini16, e o do Hetzner nem é consultado. Qualquer outra resposta
@@ -14987,7 +15128,9 @@ _pilot_node_pick_alias() {
   case "$_pk_eff" in ''|*[!0-9]*|0*) return 1 ;; esac
   [ "${#_pk_eff}" -le 3 ] || return 1
   # vazio/falhou (rc≠0, sem saída, não JSON, ok:false) → sem alias: lista que não deu para ler NÃO é "sem sessões" — seria escolher dog-remote-1 às cegas, por cima de uma sessão que talvez já o ocupe
-  _pk_json=$(gc_json_or_unknown timeout "${PILOT_SESSION_LIST_TIMEOUT_SECS:-30}" gc --city "$GC_CITY" session list --json) || return 1
+  # ga-h3027mt: pelo cache em voo único quando a função existe (a caixa saturada leva 35–79 s e o prazo vivo é 30); quem extrai só esta função lê vivo, como antes
+  if declare -F _pilot_session_list_json >/dev/null 2>&1; then _pk_json=$(_pilot_session_list_json) || return 1
+  else _pk_json=$(gc_json_or_unknown timeout "${PILOT_SESSION_LIST_TIMEOUT_SECS:-30}" gc --city "$GC_CITY" session list --json) || return 1; fi
   # sem o array .sessions (ou não-array) → sem alias: `.sessions[]?` sobre um não-array dá "zero sessões", que é exatamente a leitura errada acima
   printf '%s' "$_pk_json" | jq -e '.sessions | type == "array"' >/dev/null 2>&1 || return 1
   # vazio = nenhum alias livre dentro do teto (→ sem alias); jq que falha → sem alias
@@ -15099,6 +15242,12 @@ _pilot_node_first_dispatch() {
     log "  node-first (on): $_nd_id fica no mini — uma sessão lenta já gastou o orçamento de spawn deste sweep (uma por sweep)"
     return 0
   fi
+  # ga-h3027mt: o disjuntor do nó. Uma falha do nó nesta varredura, ou duas varreduras seguidas com falha, fecham as tentativas (cada uma custava ~230 s); a bead segue no mini sem escrever nada. O `declare -F` é a convenção
+  # desta casa para quem extrai só algumas funções: sem a função não há disjuntor e vale o de antes.
+  if declare -F _pilot_node_breaker_open >/dev/null 2>&1 && _pilot_node_breaker_open; then
+    log "  node-first (on): $_nd_id fica no mini — $_PNB_WHY"
+    return 0
+  fi
   # ga-l5rikzn: o host do nó tem que estar DE PÉ antes de a bead ser escrita. Em 12/12 a ga-iup6ppx (P0) foi atribuída a dog-remote-2 com o Hetzner fora (ssh `Operation timed out`) e ficou 52 min
   # sem dono que a pegasse, até o inflight-reclaim-guard. Só "up" (resposta recente do provider, nenhum "fora" visto depois) segue; "down" e "unknown" ficam no mini SEM escrever nada — "não sei" é local,
   # nunca nó. O host é o do veredito: mini16 (PILOT_NODE_HOST_MINI16) com _PNF_HOST=mini16, senão o Hetzner (PILOT_NODE_HOST_HETZNER). Fica ANTES do alias: sem host de pé não há o que escolher.
@@ -15141,6 +15290,8 @@ _pilot_node_first_dispatch() {
   fi
   if [ -n "$_nd_step" ]; then
     warn "ga-2hd02v.1.14: node-first (on): $_nd_id → $_nd_alias: $_nd_step — desfaço o despacho e a bead segue no mini"
+    # ga-h3027mt: falha da SESSÃO ou do AVISO (o nó) conta no disjuntor; a atribuição que falhou (Dolt, _nd_sess=0) não é do nó. O rollback segue igual.
+    if [ "$_nd_sess" = 1 ] && declare -F _pilot_node_breaker_fail >/dev/null 2>&1; then _pilot_node_breaker_fail "$_nd_id → $_nd_alias: $_nd_step"; fi
     if _pilot_node_first_rollback "$_nd_id" "$_nd_city" "$_nd_alias" "$_nd_sess"; then
       _PNF_RESULT="mini"; _PNF_ALIAS=""
     else
@@ -15149,6 +15300,7 @@ _pilot_node_first_dispatch() {
     return 0
   fi
   _PNF_RESULT="node"; _PNF_ALIAS="$_nd_alias"
+  if declare -F _pilot_node_breaker_ok >/dev/null 2>&1; then _pilot_node_breaker_ok; fi   # ga-h3027mt: o nó levou uma bead — zera as falhas seguidas
   log "  node-first (on): $_nd_id foi ao nó — alias $_nd_alias (${_nd_state}, effective=$_nd_eff)"
   return 0
 }
@@ -15158,6 +15310,11 @@ _pilot_node_first_dispatch() {
 # Sempre devolve 0 e deixa o resultado onde o despacho deixa (_PNF_RESULT node | mini | stuck). vazio (oráculo sem saída) → fica no mini; falhou/ilegível (prazo, rc fora do contrato, JSON ruim, node sem effective) → fica no mini, nunca «node».
 _pilot_node_first_hetzner_retry() {
   local _hr_out="" _hr_rc=0 _hr_v="" _hr_eff=""
+  # ga-h3027mt: o 16 que FALHOU (sessão/aviso estourou) fechou o nó nesta varredura: o Hetzner não é perguntado nem tentado (em 14/12 a 2ª tentativa custou ~230 s e também estourou). O 16 que só não teve vaga (nada falhou) segue para o Hetzner.
+  if declare -F _pilot_node_breaker_open >/dev/null 2>&1 && _pilot_node_breaker_open; then
+    log "  node-first (on): o 16 não ficou com $1 e o nó está fechado — $_PNB_WHY — segue no mini"
+    return 0
+  fi
   _hr_out=$(timeout 40 python3 -I "$PILOT_NODE_CAPACITY_BIN" --json verdict 2>/dev/null </dev/null) || _hr_rc=$?
   _hr_v=$(printf '%s' "$_hr_out" | jq -r '.verdict // ""' 2>/dev/null) || _hr_v=""
   if [ "$_hr_v:$_hr_rc" != "node:0" ]; then
@@ -15190,7 +15347,9 @@ _pilot_kimi_pick_alias() {
   local _kp_json="" _kp_pick="" _kp_template="${1:-$PILOT_KIMI_TEMPLATE}"
   _PKL_ALIAS=""; _PKL_ALIAS_STATE=""; _PKL_PICK_UNREAD=0
   # vazio/falhou (rc≠0, sem saída, não JSON, ok:false) → sem vaga: lista que não se leu NÃO é "sem sessões"; devolve 1 como a vaga ocupada (nada é escrito), mas _PKL_PICK_UNREAD=1 diz que foi leitura que não rendeu, para o chamador não a contar como espera calma
-  _kp_json=$(gc_json_or_unknown timeout "${PILOT_SESSION_LIST_TIMEOUT_SECS:-30}" gc --city "$GC_CITY" session list --json) || { _PKL_PICK_UNREAD=1; return 1; }
+  # ga-h3027mt: idem _pilot_node_pick_alias (cache em voo único quando a função existe)
+  if declare -F _pilot_session_list_json >/dev/null 2>&1; then _kp_json=$(_pilot_session_list_json) || { _PKL_PICK_UNREAD=1; return 1; }
+  else _kp_json=$(gc_json_or_unknown timeout "${PILOT_SESSION_LIST_TIMEOUT_SECS:-30}" gc --city "$GC_CITY" session list --json) || { _PKL_PICK_UNREAD=1; return 1; }; fi
   printf '%s' "$_kp_json" | jq -e '.sessions | type == "array"' >/dev/null 2>&1 || { _PKL_PICK_UNREAD=1; return 1; }
   # UMA vaga Kimi cobre os dois rigs; o alias acordado/aberto é só o do template pedido. vazio = vaga ocupada (→ 1); jq que falha → 1
   _kp_pick=$(printf '%s' "$_kp_json" | jq -r --arg kt "$PILOT_KIMI_TEMPLATE" --arg kw "$PILOT_KIMI_WA_TEMPLATE" --arg want "$_kp_template" '
@@ -15716,14 +15875,22 @@ _pilot_node_idle_secs() {
 # vazio (resposta sem session_id) → nada guardado, avisa: sem a vigia desta bead, vale o TTL de antes; falhou/ilegível (resposta que não é UM objeto JSON, id fora de [A-Za-z0-9._-], escrita que não pegou) → o mesmo, NUNCA um id chutado.
 # Só o ramo `session new` guarda: o wake e o ramo ocioso não criam sessão (a bead da sessão que já existia não é do failed-create deste despacho).
 _pilot_node_remote_open() {
-  local _ro_tpl="$1" _ro_alias="$2" _ro_id="$3" _ro_store="$4" _ro_title="$5" _ro_key="$6" _ro_idle="${7:-}" _ro_rig="${8:-}" _ro_sj="" _ro_st="" _ro_rc=0 _ro_t0=0 _ro_step="" _ro_sess=0 _ro_msg="" _ro_out="" _ro_oc="" _ro_how="" _ro_new="" _ro_sid="" _ro_sk="" _ro_skset=""
+  local _ro_tpl="$1" _ro_alias="$2" _ro_id="$3" _ro_store="$4" _ro_title="$5" _ro_key="$6" _ro_idle="${7:-}" _ro_rig="${8:-}" _ro_sj="" _ro_st="" _ro_rc=0 _ro_t0=0 _ro_step="" _ro_sess=0 _ro_msg="" _ro_out="" _ro_oc="" _ro_how="" _ro_new="" _ro_sid="" _ro_sk="" _ro_skset="" _ro_nf=0
   case "$_ro_idle" in ''|*[!0-9]*) _ro_idle=-1 ;; esac
   # ga-2hd02v.3.26: o QUE falhou, para quem chama decidir se vale outro alias. vazio (abriu, ou ainda não falhou) → "" e alias ""; falhou → "busy" (o alias tinha sessão viva: SÓ este é do alias) ou "other" (lista ilegível,
   # decisão que não saiu, sessão que não abriu, aviso que falhou: nada disso é do alias, outro alias não conserta). Zerado na entrada: ler o que sobrou de outra chamada nunca vira "busy".
   _PNR_FAIL=""; _PNR_FAIL_ALIAS=""
   [ -n "$_ro_rig" ] || _ro_rig="$_ro_store"
-  _ro_sj=$(gc_json_or_unknown timeout "${PILOT_SESSION_LIST_TIMEOUT_SECS:-30}" gc --city "$GC_CITY" session list --json) || _ro_sj=""
-  if ! printf '%s' "$_ro_sj" | jq -e '.sessions | type == "array"' >/dev/null 2>&1; then
+  # ga-h3027mt: o nó FECHADO (disjuntor aberto, ou uma falha do nó já aconteceu nesta varredura) não recebe sessão nem aviso, seja qual for o chamador (Hetzner, PS, MBP, o 16): cada tentativa estourada custava ~230 s. O mesmo
+  # caminho de falha desfaz a escrita do apply (o rollback relê a bead e só devolve 1 se confirmar) e a bead segue no mini; _ro_nf fica 0 — fechado por decisão não é falha nova do nó e não conta no disjuntor. O `declare -F` é a convenção para quem extrai só algumas funções.
+  if declare -F _pilot_node_breaker_open >/dev/null 2>&1 && _pilot_node_breaker_open; then
+    _ro_step="o nó está fechado — $_PNB_WHY"
+  # ga-h3027mt: idem _pilot_node_pick_alias (cache em voo único quando a função existe)
+  elif declare -F _pilot_session_list_json >/dev/null 2>&1; then _ro_sj=$(_pilot_session_list_json) || _ro_sj=""
+  else _ro_sj=$(gc_json_or_unknown timeout "${PILOT_SESSION_LIST_TIMEOUT_SECS:-30}" gc --city "$GC_CITY" session list --json) || _ro_sj=""; fi
+  if [ -n "$_ro_step" ]; then
+    :   # nó fechado (acima): nada a ler nem a decidir; segue direto para o desfazer
+  elif ! printf '%s' "$_ro_sj" | jq -e '.sessions | type == "array"' >/dev/null 2>&1; then
     _ro_step="não consegui ler a lista de sessões"
   else
     _ro_st=$(printf '%s' "$_ro_sj" | jq -r --arg a "$_ro_alias" --arg t "$_ro_tpl" --argjson now "$(date +%s)" --argjson idle "$_ro_idle" '
@@ -15757,7 +15924,7 @@ _pilot_node_remote_open() {
     fi
     _pilot_note_spawn_timing "$_ro_rc" "$_ro_t0"
     if [ "$_ro_rc" -ne 0 ]; then
-      _ro_step="a sessão ($_ro_st) não abriu (rc=$_ro_rc)"
+      _ro_step="a sessão ($_ro_st) não abriu (rc=$_ro_rc)"; _ro_nf=1   # ga-h3027mt: sessão que não abre é falha do NÓ (conta no disjuntor)
       if [ "$_ro_rc" = "124" ]; then _ro_step="$_ro_step — estourou o prazo: ela pode ter nascido"; fi
     elif [ "$_ro_st" = new ]; then
       # ga-dzexg3i.1: guarda o id da sessão na bead, antes do aviso (a vigia do failed-create precisa dele desde o 1º instante).
@@ -15787,14 +15954,18 @@ _pilot_node_remote_open() {
         # vazio (sem .outcome) → não entregue; ilegível (JSON que o jq não lê, ok≠true, outcome ≠ delivered, incl. queued) → não entregue: desfaz, nunca "avisada"
         _ro_oc=$(printf '%s' "$_ro_out" | jq -er 'select(.ok == true) | .outcome' 2>/dev/null) || _ro_oc=""
         [ "$_ro_oc" = delivered ] || _ro_step="o aviso à sessão ociosa não foi entregue (outcome='${_ro_oc:-ilegível}'; só \"delivered\" vale)"
+        [ -z "$_ro_step" ] || _ro_nf=1   # ga-h3027mt: aviso não entregue é falha do NÓ (linha à parte: os mutantes do gancho ancoram na de cima)
         [ -n "$_ro_step" ] || _ro_how=", entregue (digitada)"
       fi
     else
       timeout "${PILOT_NODE_NUDGE_TIMEOUT:-60}" gc --city "$GC_CITY" session nudge "$_ro_alias" "$_ro_msg" >/dev/null 2>&1 || _ro_rc=$?
     fi
     [ "$_ro_rc" -eq 0 ] || _ro_step="o aviso falhou (rc=$_ro_rc)"
+    [ "$_ro_rc" -eq 0 ] || _ro_nf=1   # ga-h3027mt: aviso que falha/estoura é falha do NÓ (linha à parte: os mutantes do gancho ancoram na de cima)
   fi
   if [ -n "$_ro_step" ]; then
+    # ga-h3027mt: só a falha da sessão ou do aviso (o nó) conta; alias ocupado, lista ilegível e decisão que não saiu não são do nó. O `declare -F` é a convenção para quem extrai só algumas funções.
+    if [ "$_ro_nf" = 1 ] && declare -F _pilot_node_breaker_fail >/dev/null 2>&1; then _pilot_node_breaker_fail "$_ro_id → $_ro_alias: $_ro_step"; fi
     _PNR_FAIL=other; _PNR_FAIL_ALIAS="$_ro_alias"
     if [ "$_ro_st" = busy ]; then _PNR_FAIL=busy; fi
     warn "ga-2hd02v.3: nó ($_ro_tpl): $_ro_id → $_ro_alias: $_ro_step — desfaço a escrita e a bead segue no mini"
@@ -15802,6 +15973,7 @@ _pilot_node_remote_open() {
     return 2
   fi
   log "  ga-2hd02v.3: $_ro_id foi ao nó — alias $_ro_alias (sessão $_ro_st${_ro_skset:+ $_ro_sid}), avisada$_ro_how"
+  if declare -F _pilot_node_breaker_ok >/dev/null 2>&1; then _pilot_node_breaker_ok; fi   # ga-h3027mt: o nó levou uma bead — zera as falhas seguidas
   return 0
 }
 
@@ -17075,6 +17247,13 @@ _pilot_wa_node_pass() {
     esac
     return 0
   fi
+  # ga-h3027mt: com o nó FECHADO (disjuntor aberto ou uma falha do nó nesta varredura) a passada em modo on não roda: cada candidata que ela leva ao nó custava ~230 s para estourar (14/12: varreduras de 17–27 min) e as
+  # beads de WA esperavam o nó que não levava ninguém. As candidatas seguem o caminho normal das pistas (o mini, com os pisos de RAM/disco e os tetos dos pools dele). O shadow não tenta o nó e segue.
+  if [ "$_PWP_MODE" = on ] && declare -F _pilot_node_breaker_open >/dev/null 2>&1 && _pilot_node_breaker_open; then
+    log "ga-h3027mt: passada de WA no nó PULADA nesta varredura (modo=on) — $_PNB_WHY"
+    _PWP_LAST_STOP="node-breaker"
+    return 0
+  fi
   # ga-31u0zl7: o que fazer com o unknown que é só falta de prova nesta passada (off | shadow | on). Só o 3º argumento do check muda; o resto da passada não sabe da diferença até o veredito voltar.
   _pilot_wa_node_pass_u2n_mode
   if [ "$_PWP_U2N" != off ]; then _pw_acc=sem-prova; fi
@@ -17279,6 +17458,8 @@ _pilot_wa_node_pass() {
           # ga-2hd02v.3.25: rc do apply fora da tabela = a escrita pode ter acontecido e o estado desta bead NÃO se sabe: ela entra no conjunto e fica fora do MBP nesta varredura (mesma regra de id legível)
           *)  if [ "$_pw_isw" = 1 ]; then _pw_wv=blind; fi; case "$_pw_id" in *[!A-Za-z0-9._-]*) ;; *) _PWP_NODE_BOUND="$_PWP_NODE_BOUND $_pw_id" ;; esac; _pw_stop="hook-held"; break ;;
         esac
+        # ga-h3027mt: a falha do NÓ (sessão que não abriu, aviso que estourou) encerra a passada: a próxima candidata pagaria os mesmos ~230 s. O que o `case` já memorizou fica; o disjuntor foi contado em _pilot_node_remote_open.
+        if [ "${_PNB_SWEEP_FAILED:-0}" = 1 ]; then _pw_stop="node-breaker"; break; fi
       fi
     done
     if [ "$_PWP_MODE" = on ]; then
