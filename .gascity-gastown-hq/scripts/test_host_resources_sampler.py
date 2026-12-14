@@ -555,5 +555,52 @@ class TestMontarTrazRecursos(Recursos):
         self.assertNotIn("recurso", M.linha_placar(self.rel()).lower())
 
 
+class TestDisco(Recursos):
+    """ga-3wq6wom: o amostrador também lê o disco livre de cada máquina (o Mini 16 ficou dias abaixo do piso sem ninguém ver). Três estados: leu / df não leu / sh não imprimiu a linha."""
+    arquivo = [amostra("2026-12-06T10:00:00Z", mini64={"cpu": 10.0, "ram": 50.0, "disco": 481.2}, hetzner={"cpu": 20.0, "ram": 40.0, "disco_erro": "df ilegível: ''"})]
+
+    def test_df_em_kb_vira_gb_com_uma_casa(self):
+        self.assertEqual(S.interpretar_disco("os=Darwin\ndisk_kb=20971520\n"), {"disco": 20.0})
+        self.assertEqual(S.interpretar_disco("disk_kb=3250585\n"), {"disco": 3.1})
+
+    def test_df_que_nao_leu_e_erro_e_nunca_zero(self):
+        for nome, bruto in (("vazio", "disk_kb=\n"), ("texto", "disk_kb=cheio\n"), ("sinal", "disk_kb=-5\n"), ("decimal", "disk_kb=1.5\n"), ("zeros demais", "disk_kb=" + "9" * 16 + "\n")):
+            r = S.interpretar_disco(bruto)
+            self.assertIn("disco_erro", r, nome)
+            self.assertNotIn("disco", r, nome)
+
+    def test_linha_ausente_nao_diz_nada(self):
+        self.assertEqual(S.interpretar_disco(MAC), {})
+        self.assertEqual(S.interpretar_disco(""), {})
+        self.assertEqual(S.interpretar_disco(None), {})
+
+    def test_zero_kb_e_leitura_valida_de_disco_cheio(self):
+        self.assertEqual(S.interpretar_disco("disk_kb=0\n"), {"disco": 0.0})  # disco cheio É um número: o vigia precisa dele
+
+    def test_medir_host_junta_o_disco_ao_cpu_ram(self):
+        r = S.medir_host(["sh"], 10, lambda a, i, t: (0, MAC + "disk_kb=20971520\n", ""))
+        self.assertEqual(r, {"cpu": 14.0, "ram": 59.0, "disco": 20.0})
+        r = S.medir_host(["sh"], 10, lambda a, i, t: (0, LINUX + "disk_kb=\n", ""))
+        self.assertEqual(set(r), {"cpu", "ram", "disco_erro"})  # cpu/ram seguem valendo: o disco ilegível não derruba a leitura
+
+    def test_host_sem_cpu_ram_nao_leva_disco(self):
+        r = S.medir_host(["sh"], 10, lambda a, i, t: (0, "os=Darwin\niostat= x\nmemfree=41\ndisk_kb=20971520\n", ""))
+        self.assertIn("erro", r)
+        self.assertNotIn("disco", r)
+
+    def test_o_sh_real_imprime_a_linha_do_disco(self):
+        self.assertIn("disk_kb", S.SCRIPT_SH)
+        p = subprocess.run(["sh", "-s"], input=S.SCRIPT_SH, capture_output=True, text=True, timeout=60)
+        d = S.interpretar_disco(p.stdout)
+        self.assertTrue("disco" in d and d["disco"] > 0 or "disco_erro" in d, p.stdout)  # neste host o df lê: o número é positivo
+
+    def test_funil_ignora_os_campos_novos(self):
+        # o campo `recursos` do funil segue só com cpu e ram: `disco` e `disco_erro` não entram nem derrubam a leitura do host
+        r = self.r()
+        self.assertEqual(r["hosts"]["mini64"]["cpu"], {"media": 10.0, "pico": 10.0})
+        self.assertNotIn("disco", r["hosts"]["mini64"])
+        self.assertEqual(r["hosts"]["hetzner"]["cpu"], {"media": 20.0, "pico": 20.0})
+
+
 if __name__ == "__main__":
     unittest.main()
