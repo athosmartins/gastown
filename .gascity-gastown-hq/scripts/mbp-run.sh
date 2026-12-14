@@ -114,6 +114,7 @@ PAUSEFILE="$CITY/.gc/mbp-offload.pause"
 LOG="$CITY/.gc/logs/mbp-run.jsonl"
 PRESENCE_LIB="$HERE/mbp-presence.sh"
 CONTROLE="$HERE/mbp-controle.sh"
+KEEPAWAKE_SH="$HERE/mbp-keepawake.sh"           # a trava de sono do MBP entre sessões (ga-z7wcapj): roda NO MBP, num LaunchAgent
 MIN_AVAIL_MB=${MBP_MIN_AVAIL_MB:-3072}
 MAX_SWAP_MB=${MBP_MAX_SWAP_MB:-8192}               # TETO absoluto do swap usado; sozinho não decide mais (era 5120, ga-9e2rjh)
 MAX_SWAP_MB_LIVRE=${MBP_MAX_SWAP_MB_LIVRE:-16384}  # teto com o MBP LIVRE (bloqueado/ocioso): swap parado de dias antes recusava o dia todo (31/10: 8.784 MB, pressão normal, 51% livre)
@@ -204,7 +205,7 @@ say() { printf 'mbp-run: %s\n' "$*" >&2; }
 usage() { sed -n '2,/^[^#]/{/^#/p;}' "$0" | sed 's/^# \{0,1\}//' >&2; }   # só o bloco de comentário do topo (o limite fixo 2,36 vazava código quando o cabeçalho mudava)
 
 repo=""; dir="$PWD"; mode=pytest; seed_repo=""
-pause_arg=""; host_sel=auto
+pause_arg=""; ka_arg=""; host_sel=auto
 pushes=(); pulls=(); envs=(); keep=0; audit_dirs=(); golang=0; nodefirst=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -216,6 +217,7 @@ while [ $# -gt 0 ]; do
     --check) mode=check; shift ;;
     --remote-pause) mode=remote_pause; pause_arg="${2:-}"; shift $(( $# > 1 ? 2 : 1 )) ;;
     --install-tools) mode=install_tools; shift ;;
+    --keepawake) mode=keepawake; ka_arg="${2:-}"; shift $(( $# > 1 ? 2 : 1 )) ;;
     --audit-node) mode=audit_node; audit_dirs+=("${2:-}"); shift $(( $# > 1 ? 2 : 1 )) ;;
     --push) pushes+=("${2:-}"); shift $(( $# > 1 ? 2 : 1 )) ;;
     --pull) pulls+=("${2:-}"); shift $(( $# > 1 ? 2 : 1 )) ;;
@@ -1040,9 +1042,9 @@ seed_node() {
 
 # ---- seed / check -----------------------------------------------------------------------------------------------
 # --host linux fixa o nó nos modos que olham UM host (--check, --seed); sem --host, esses modos continuam sendo do MBP como sempre foram.
-case "$host_sel:$mode" in linux:remote_pause|linux:install_tools) say "--host linux não vale para --$(echo "$mode" | tr _ -): a pausa e as ferramentas são do MBP"; exit 97 ;; esac
+case "$host_sel:$mode" in linux:remote_pause|linux:install_tools|linux:keepawake) say "--host linux não vale para --$(echo "$mode" | tr _ -): a pausa, as ferramentas e a trava de sono são do MBP"; exit 97 ;; esac
 # Os modos que falam com o MBP sem passar por mac_gates/attempt_pytest resolvem o host aqui (os outros chamam use_host mbp no seu ponto).
-if [ "$host_sel" = linux ]; then use_host linux; else case "$mode" in check|seed|remote_pause|install_tools) use_host mbp ;; esac; fi
+if [ "$host_sel" = linux ]; then use_host linux; else case "$mode" in check|seed|remote_pause|install_tools|keepawake) use_host mbp ;; esac; fi
 if [ "$mode" = check ]; then
   preflight; rc=$?
   printf '%s\n' "${PF:-}"; echo "offload_flag=$([ -f "$FLAG" ] && echo on || echo off)"
@@ -1093,15 +1095,153 @@ fi
 # ---- instala no MBP o que o Athos usa de lá: o comando `gascity-mbp` (pausar/liberar/status/barra de menu) e a biblioteca de presença
 # Também roda ao fim de cada --seed (o reseed noturno): "mergeado ≠ vivo" — a cópia que mora no MBP acompanha o repositório em até um dia.
 install_tools() {
-  [ -r "$PRESENCE_LIB" ] && [ -r "$CONTROLE" ] || { say "faltam $PRESENCE_LIB ou $CONTROLE"; return 97; }
+  [ -r "$PRESENCE_LIB" ] && [ -r "$CONTROLE" ] && [ -r "$KEEPAWAKE_SH" ] || { say "faltam $PRESENCE_LIB, $CONTROLE ou $KEEPAWAKE_SH"; return 97; }
   "$SSH_BIN" $SSH_OPTS "$MBP_HOST" "mkdir -p gt-remote/bin" || { say "MBP inalcançável"; return 98; }
   "$RSYNC_BIN" -a -e "$SSH_BIN $SSH_OPTS" "$PRESENCE_LIB" "$MBP_HOST:gt-remote/bin/mbp-presence.sh" || { say "rsync de mbp-presence.sh falhou"; return 98; }
   "$RSYNC_BIN" -a -e "$SSH_BIN $SSH_OPTS" "$CONTROLE" "$MBP_HOST:gt-remote/bin/gascity-mbp" || { say "rsync de gascity-mbp falhou"; return 98; }
-  "$SSH_BIN" $SSH_OPTS "$MBP_HOST" "chmod 755 gt-remote/bin/mbp-presence.sh gt-remote/bin/gascity-mbp" || { say "chmod falhou"; return 98; }
+  "$RSYNC_BIN" -a -e "$SSH_BIN $SSH_OPTS" "$KEEPAWAKE_SH" "$MBP_HOST:gt-remote/bin/mbp-keepawake.sh" || { say "rsync de mbp-keepawake.sh falhou"; return 98; }
+  "$SSH_BIN" $SSH_OPTS "$MBP_HOST" "chmod 755 gt-remote/bin/mbp-presence.sh gt-remote/bin/gascity-mbp gt-remote/bin/mbp-keepawake.sh" || { say "chmod falhou"; return 98; }
 }
 if [ "$mode" = install_tools ]; then
   install_tools || exit $?
-  say "instalado: ~/gt-remote/bin/gascity-mbp (pausar | liberar | status | menubar) e mbp-presence.sh"; exit 0
+  say "instalado: ~/gt-remote/bin/gascity-mbp (pausar | liberar | status | menubar), mbp-presence.sh e mbp-keepawake.sh (este só roda se o LaunchAgent estiver carregado: mbp-offload.sh keepawake install)"; exit 0
+fi
+
+# ---- a trava de sono do MBP ENTRE sessões (ga-z7wcapj). O que segura o sono roda NO MBP (scripts/mbp-keepawake.sh, num LaunchAgent: ver o cabeçalho dele). Daqui só se concede e revoga a
+# autorização, se instala e se olha. Quem chama no dia a dia é `mbp-offload.sh keepawake` (o `lease`, a cada 4 min, pelo launchd do mini).
+#   --keepawake grant      renova ~/gt-remote/OFFLOAD_LEASE no MBP: a bandeira de offload daqui, replicada COM PRAZO (o mtime é a hora da renovação; o MBP a lê pelo relógio dele).
+#                          Recusa (99) sem a bandeira ou com a pausa daqui: ninguém concede o sono do notebook dele à mão enquanto o offload está desligado ou pausado.
+#   --keepawake revoke     apaga a autorização (o MBP solta o sono em até um batimento do laço, 30 s); MBP inalcançável = 98 e a autorização vence sozinha pelo prazo
+#   --keepawake install    copia o script e a biblioteca (como --install-tools), escreve o LaunchAgent no MBP e o carrega; idempotente. É o único passo que toca fora de ~/gt-remote
+#                          (~/Library/LaunchAgents/com.gascity.mbp-keepawake.plist): por isso é um comando explícito, nunca feito por --install-tools nem pelo reseed
+#   --keepawake uninstall  descarrega e apaga o LaunchAgent e revoga a autorização (o script fica em ~/gt-remote/bin)
+#   --keepawake status     o que o MBP diz: hold e por quê, autorização, laço, LaunchAgent
+# Códigos: 0 ok · 97 uso errado ou arquivo faltando aqui · 98 MBP inalcançável ou o passo falhou lá (a mensagem diz qual) · 99 só no grant: offload desligado ou pausado
+ka_install_remote() { # roda NO MBP (o rótulo do LaunchAgent, com.gascity.mbp-keepawake, mora nos três scripts remotos abaixo: heredoc literal, sem variável do mini); a última linha da saída é o veredito (CARREGADO pid=N | SEM-SCRIPT | SEM-PASTA | PLIST-INVALIDO | SEM-GRAVAR | BOOTSTRAP-FALHOU | CARREGADO-SEM-LACO)
+  rssh <<'REMOTE'
+set -u
+LABEL=com.gascity.mbp-keepawake
+DIR="$HOME/Library/LaunchAgents"; PLIST="$DIR/$LABEL.plist"; BIN="$HOME/gt-remote/bin/mbp-keepawake.sh"
+[ -r "$BIN" ] && [ -r "$HOME/gt-remote/bin/mbp-presence.sh" ] || { echo "SEM-SCRIPT"; exit 10; }
+mkdir -p "$DIR" "$HOME/gt-remote/logs" "$HOME/gt-remote/run" || { echo "SEM-PASTA"; exit 10; }
+# KeepAlive só no exit ≠ 0: o 75 do script (cópia nova no disco) e uma queda relançam; o TERM do bootout e o exit 0 não. (Um 2º laço com o 1º vivo NÃO sai: fica de reserva e assume, ver o script.)
+cat > "$PLIST.new" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>$BIN</string>
+    <string>run</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key><false/>
+  </dict>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string>$HOME/gt-remote/logs/keepawake.out</string>
+  <key>StandardErrorPath</key><string>$HOME/gt-remote/logs/keepawake.err</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin:/Applications/Tailscale.app/Contents/MacOS</string>
+    <key>HOME</key><string>$HOME</string>
+  </dict>
+</dict>
+</plist>
+PL
+plutil -lint "$PLIST.new" >/dev/null 2>&1 || { rm -f "$PLIST.new"; echo "PLIST-INVALIDO"; exit 11; }
+mv -f "$PLIST.new" "$PLIST" || { echo "SEM-GRAVAR"; exit 11; }
+GUI="gui/$(id -u)"
+LOCKPID="$HOME/gt-remote/run/keepawake.lock/pid"
+# vazio → não havia laço antes (instalação nova): qualquer pid novo vale como «largou»; falhou/ilegível → também vazio, o mesmo (o pior caso é aceitar um pid que já era o do laço novo)
+OLD=$(cat "$LOCKPID" 2>/dev/null)   # o laço de antes (reinstalação): o novo só vale como «largou» quando o lock mudar de dono
+launchctl bootout "$GUI/$LABEL" >/dev/null 2>&1
+n=0; ok=0
+while [ "$n" -lt 5 ]; do   # o bootout termina de forma assíncrona: o bootstrap logo depois pode voltar «Input/output error»
+  if launchctl bootstrap "$GUI" "$PLIST" >/dev/null 2>&1; then ok=1; break; fi
+  n=$((n + 1)); sleep 1
+done
+[ "$ok" = 1 ] || { echo "BOOTSTRAP-FALHOU"; exit 12; }
+n=0
+while [ "$n" -lt 20 ]; do   # o laço largou? (o lock dele é a prova; o job carregado sem o laço não segura nada; o laço velho ainda dono do lock não conta)
+  # vazio → o laço ainda não largou: segue esperando e, esgotados os 20 s, diz CARREGADO-SEM-LACO (nunca «carregado»); falhou/ilegível → também vazio, o mesmo
+  NEW=$(cat "$LOCKPID" 2>/dev/null)
+  if [ -n "$NEW" ] && [ "$NEW" != "$OLD" ]; then echo "CARREGADO pid=$NEW"; exit 0; fi
+  n=$((n + 1)); sleep 1
+done
+echo "CARREGADO-SEM-LACO"; exit 13
+REMOTE
+}
+ka_uninstall_remote() { # roda NO MBP; última linha: REMOVIDO | LACO-AINDA-VIVO | PLIST-FICOU
+  rssh <<'REMOTE'
+set -u
+LABEL=com.gascity.mbp-keepawake; PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"; GUI="gui/$(id -u)"
+launchctl bootout "$GUI/$LABEL" >/dev/null 2>&1
+rm -f "$PLIST" "$HOME/gt-remote/OFFLOAD_LEASE"
+n=0
+while [ "$n" -lt 10 ]; do [ -d "$HOME/gt-remote/run/keepawake.lock" ] || break; n=$((n + 1)); sleep 1; done
+[ ! -d "$HOME/gt-remote/run/keepawake.lock" ] || { echo "LACO-AINDA-VIVO"; exit 14; }
+[ ! -e "$PLIST" ] || { echo "PLIST-FICOU"; exit 14; }
+echo "REMOVIDO"
+REMOTE
+}
+ka_status_remote() {
+  rssh <<'REMOTE'
+set -u
+LABEL=com.gascity.mbp-keepawake; GUI="gui/$(id -u)"; BIN="$HOME/gt-remote/bin/mbp-keepawake.sh"
+if [ -r "$BIN" ]; then /bin/bash "$BIN" status; else echo "mbp-keepawake.sh NÃO está instalado em $BIN: rode mbp-offload.sh keepawake install"; fi
+echo "LaunchAgent $LABEL:"
+if [ -e "$HOME/Library/LaunchAgents/$LABEL.plist" ]; then echo "  plist: presente"; else echo "  plist: AUSENTE"; fi
+# vazio → job não carregado: não imprime nada (a linha «plist:» acima já diz se o arquivo existe); falhou/ilegível (launchctl recusa, formato novo) → também nada. Só informativo: nunca vira «tudo bem»
+launchctl print "$GUI/$LABEL" 2>&1 | grep -E 'state =|pid =|last exit code' | sed 's/^[[:space:]]*/  /'
+exit 0
+REMOTE
+}
+if [ "$mode" = keepawake ]; then
+  case "$ka_arg" in
+    grant)
+      [ -f "$FLAG" ] || { say "offload desligado (falta $FLAG): não concedo a autorização de sono ao MBP"; exit 99; }
+      [ ! -e "$PAUSEFILE" ] || { say "pausado pelo Athos ($PAUSEFILE): não concedo a autorização de sono ao MBP"; exit 99; }
+      line="origem=mini desde=$(date +%Y-%m-%dT%H:%M:%S%z)"
+      "$SSH_BIN" $SSH_OPTS "$MBP_HOST" "mkdir -p gt-remote && printf '%s\n' '$line' > gt-remote/OFFLOAD_LEASE" || { say "MBP inalcançável: a autorização de sono NÃO foi concedida"; exit 98; }
+      say "autorização de sono concedida ao MBP ($line)"; exit 0 ;;
+    revoke)
+      # vazio → sem resposta do MBP: cai no «*)» e diz 98 (não sei se saiu); falhou (ssh ≠ 0) → 98 e a autorização vence sozinha pelo prazo; só REMOVED e ABSENT valem 0, STILL é 98
+      out=$("$SSH_BIN" $SSH_OPTS "$MBP_HOST" 'if [ -e gt-remote/OFFLOAD_LEASE ]; then rm -f gt-remote/OFFLOAD_LEASE; if [ -e gt-remote/OFFLOAD_LEASE ]; then echo STILL; else echo REMOVED; fi; else echo ABSENT; fi' 2>/dev/null) || { say "MBP inalcançável: não sei se a autorização de sono foi revogada (ela vence sozinha pelo prazo)"; exit 98; }
+      case "$out" in
+        REMOVED) say "autorização de sono revogada no MBP"; exit 0 ;;
+        ABSENT) say "o MBP não tinha autorização de sono"; exit 0 ;;
+        *) say "a autorização de sono do MBP NÃO saiu (${out:-sem resposta})"; exit 98 ;;
+      esac ;;
+    install)
+      install_tools || exit $?
+      # vazio → o ssh não respondeu: a última linha vazia cai no «*)» (não sei se instalou); falhou → idem; só «CARREGADO pid=N» vale instalado, e nunca por exit 0 do ssh sozinho
+      out=$(ka_install_remote 2>/dev/null) || true
+      case "$(printf '%s\n' "$out" | tail -n 1)" in
+        CARREGADO\ pid=*) say "trava de sono instalada e rodando no MBP ($(printf '%s\n' "$out" | tail -n 1)); a autorização vem do \`mbp-offload.sh keepawake lease\`"; exit 0 ;;
+        SEM-SCRIPT|SEM-PASTA) say "não consegui preparar ~/gt-remote no MBP (${out:-sem resposta})"; exit 98 ;;
+        PLIST-INVALIDO|SEM-GRAVAR) say "o LaunchAgent não foi gravado no MBP ($(printf '%s\n' "$out" | tail -n 1))"; exit 98 ;;
+        BOOTSTRAP-FALHOU) say "o launchd do MBP não carregou o LaunchAgent (sem sessão gráfica do Athos?): o plist ficou em ~/Library/LaunchAgents e carrega no próximo login dele; NADA está segurando o sono agora"; exit 98 ;;
+        CARREGADO-SEM-LACO) say "o LaunchAgent carregou mas o laço não largou em 20 s: veja ~/gt-remote/logs/keepawake.err no MBP; NADA está segurando o sono agora"; exit 98 ;;
+        *) say "MBP inalcançável ou resposta que não entendo (${out:-sem resposta}): não sei se a trava de sono foi instalada"; exit 98 ;;
+      esac ;;
+    uninstall)
+      # vazio → o ssh não respondeu: cai no «*)» e diz 98 (não sei se saiu); falhou → idem; só a última linha «REMOVIDO» vale removido
+      out=$(ka_uninstall_remote 2>/dev/null) || true
+      case "$(printf '%s\n' "$out" | tail -n 1)" in
+        REMOVIDO) say "trava de sono removida do MBP (LaunchAgent descarregado e apagado, autorização revogada)"; exit 0 ;;
+        LACO-AINDA-VIVO|PLIST-FICOU) say "a remoção NÃO terminou no MBP ($(printf '%s\n' "$out" | tail -n 1))"; exit 98 ;;
+        *) say "MBP inalcançável ou resposta que não entendo (${out:-sem resposta}): não sei se a trava de sono saiu"; exit 98 ;;
+      esac ;;
+    status)
+      ka_status_remote || { say "MBP inalcançável"; exit 98; }
+      exit 0 ;;
+    *) say "uso: --keepawake grant|revoke|install|uninstall|status"; exit 97 ;;
+  esac
 fi
 # fim de cada seed: atualiza as ferramentas do MBP sem nunca falhar a semeadura por causa delas (a base é o que importa à noite)
 refresh_tools() { install_tools >/dev/null 2>&1 || say "AVISO: não atualizei ~/gt-remote/bin no MBP (gascity-mbp); rode: mbp-offload.sh install-mbp"; }
