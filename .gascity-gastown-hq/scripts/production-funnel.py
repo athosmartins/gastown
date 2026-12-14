@@ -166,9 +166,9 @@ def ler_pilot(path):
 
 
 def ler_gate(path):
-    """quality-gate.jsonl (UTC): `guard_queued` = enviada ao gate; `dispatcher_complete` PASS|FAIL fora do dry-run = veredito (um por gate_run e resultado); `spawn_abort` = revisão abortada no spawn; `dispatcher_superseded` = revisão substituída; qualquer outro `dispatcher_complete` fora do dry-run (ex. SKIPPED_BEAD_CLOSED) = `fecho`: encerra o envio sem ser veredito (ga-qzosno7)."""
+    """quality-gate.jsonl (UTC): `guard_queued` = enviada ao gate; `dispatcher_complete` PASS|FAIL fora do dry-run = veredito (um por gate_run e resultado); `spawn_abort` = revisão abortada no spawn; `dispatcher_superseded` = revisão substituída; qualquer outro `dispatcher_complete` fora do dry-run (ex. SKIPPED_BEAD_CLOSED) = `fecho`: encerra o envio sem ser veredito (ga-qzosno7); o mesmo com `dry_run` ilegível não é `fecho` e vai a `ilegiveis` (ga-rmb4fe5)."""
     f, runs = Fonte("gate_jsonl"), set()
-    # vazio → ok sem eventos (0 medido nas janelas que o arquivo cobre); falhou/ilegível → ausente/ilegivel e nenhum evento; linha com palavra-chave que não é JSON com ts → ilegiveis, nunca omitida; veredito PASS|FAIL com `dry_run` que o gate não grava (lista/objeto, `true`/`false`, decimal) → ilegiveis e fora dos indicadores: não dá para saber se é ensaio, então não vira merge (wa-0ggd8s, wa-2dd69l)
+    # vazio → ok sem eventos (0 medido nas janelas que o arquivo cobre); falhou/ilegível → ausente/ilegivel e nenhum evento; linha com palavra-chave que não é JSON com ts → ilegiveis, nunca omitida; veredito PASS|FAIL com `dry_run` que o gate não grava (lista/objeto, `true`/`false`, decimal) → ilegiveis e fora dos indicadores: não dá para saber se é ensaio, então não vira merge (wa-0ggd8s, wa-2dd69l); o mesmo valor numa linha que não é veredito (`fecho`) → ilegiveis e não fecha o envio (ga-rmb4fe5)
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             for ln in fh:
@@ -189,8 +189,13 @@ def ler_gate(path):
                     f.ev.append((t, "abortada", d))
                 elif d.get("event") == "dispatcher_superseded":
                     f.ev.append((t, "superseded", d))
-                elif d.get("event") == "dispatcher_complete" and d.get("result") not in ("PASS", "FAIL") and _marca(d.get("dry_run")) not in (None, "1"):
-                    f.ev.append((t, "fecho", d))
+                elif d.get("event") == "dispatcher_complete" and d.get("result") not in ("PASS", "FAIL"):
+                    # `dry_run` ilegível (booleano, decimal, lista, objeto: o gate nunca grava) → `ilegiveis`, como no PASS|FAIL abaixo: não dá para saber se é ensaio, então a linha não fecha o envio por palpite e também não some (ga-rmb4fe5); «1» é ensaio e fica de fora; o resto (ausente, nulo, «0», outro texto) é rodada de verdade e fecha
+                    dry = _marca(d.get("dry_run"))
+                    if dry is None:
+                        f.ilegiveis += 1
+                    elif dry != "1":
+                        f.ev.append((t, "fecho", d))
                 elif d.get("event") == "dispatcher_complete" and d.get("result") in ("PASS", "FAIL"):
                     dry = _marca(d.get("dry_run"))
                     if dry is None:

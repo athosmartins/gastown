@@ -80,11 +80,11 @@ class TestNaoEscalarNuncaChegaAoStr(Mundo):
             f = M.ler_gate(path)
         self.assertEqual((f.estado, f.ilegiveis, [(k, d["bead"]) for _, k, d in f.ev]), ("ok", 1, [("veredito", "ga-b")]))
 
-    def test_dry_run_nao_escalar_numa_linha_que_nao_e_veredito_nao_e_contado(self):
+    def test_dry_run_nao_escalar_numa_linha_que_nao_e_veredito_e_ilegivel_e_nao_fecha(self):
         path = self.gate_jsonl(GATE[0], V("2026-12-06T15:00:00Z", "ga-d", "SKIPPED_BEAD_CLOSED", "r5", dry=BOMBA))
         with valor_bomba():
             f = M.ler_gate(path)
-        self.assertEqual((f.estado, f.ilegiveis, f.ev), ("ok", 0, []))
+        self.assertEqual((f.estado, f.ilegiveis, f.ev), ("ok", 1, []))  # ga-rmb4fe5: antes 0 (a linha sumia); desde o ga-qzosno7 ela fecha envio, então ilegível não pode ficar calado
 
     def test_dry_run_escalar_segue_como_antes(self):
         # 1 (inteiro) é ensaio como "1"; nulo e "0" não são, e o veredito conta; nenhum deles é ilegível. O decimal (0.5) estava aqui como «veredito que conta» e mudou no wa-2dd69l: decimal e booleano são ilegíveis (test_production_funnel_dry_run_booleano_decimal.py)

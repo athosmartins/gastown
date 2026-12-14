@@ -8,7 +8,7 @@ Contrato (o mesmo dos irmãos do wa-0ggd8s):
   · `dry_run` BOOLEANO ou DECIMAL numa linha PASS|FAIL → não dá para saber se é ensaio: a linha NÃO vira veredito (não inventa merge) e entra em `ilegiveis`, nunca some;
   · fora disso nada muda, e o que o dispatcher entende como ensaio é só o texto exato «1» (`[ "$DRY_RUN" = "1" ]`): o inteiro 1 vale como «1»; «0», 0, nulo e QUALQUER OUTRO TEXTO («true» inclusive) são rodada de verdade
     e seguem contando. Isto trava o conserto largo demais: tornar ilegível todo texto que não seja «0»/«1» jogaria fora o merge real de um `DRY_RUN=true`, que o dispatcher roda e mergeia;
-  · linha que não é veredito (`SKIPPED_*`...) com `dry_run` assim não é contada nem ilegível, como antes.
+  · linha que não é veredito (`SKIPPED_*`...) com `dry_run` assim NÃO vira `fecho` e entra em `ilegiveis` (ga-rmb4fe5 trocou o «nem contada nem ilegível» daqui: desde o ga-qzosno7 essa linha fecha envio, e o silêncio deixou de ser inofensivo).
 
 Testes da reprodução (travados por repro-lock): rode `python3 -I .gascity-gastown-hq/scripts/test_production_funnel_dry_run_booleano_decimal.py`. Casos extras vão em OUTRO arquivo.
 """
@@ -44,10 +44,10 @@ class TestDryRunBooleanoEDecimal(Mundo):
         f = M.ler_gate(path)
         self.assertEqual((f.ilegiveis, self.vereditos(f)), (1, ["ga-b"]))
 
-    def test_dry_run_booleano_numa_linha_que_nao_e_veredito_nao_e_contado(self):
+    def test_dry_run_booleano_numa_linha_que_nao_e_veredito_e_ilegivel_e_nao_fecha(self):
         path = self.gate_jsonl(GATE[0], V("2026-12-06T15:00:00Z", "ga-d", "SKIPPED_BEAD_CLOSED", "r5", dry=True), V("2026-12-06T15:05:00Z", "ga-e", "SKIPPED_BEAD_CLOSED", "r6", dry=0.5))
         f = M.ler_gate(path)
-        self.assertEqual((f.estado, f.ilegiveis, f.ev), ("ok", 0, []))
+        self.assertEqual((f.estado, f.ilegiveis, f.ev), ("ok", 2, []))
 
     def test_dry_run_texto_ou_inteiro_segue_como_o_dispatcher_le(self):
         # só o «1» (texto ou inteiro) é ensaio e fica de fora, sem ser ilegível; «0», 0, nulo e outro texto («true» de um DRY_RUN=true que roda e mergeia) são veredito de verdade
