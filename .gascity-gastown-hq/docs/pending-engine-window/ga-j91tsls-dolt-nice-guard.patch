@@ -1,0 +1,592 @@
+diff --git a/cmd/gc/bd_env.go b/cmd/gc/bd_env.go
+index 327b1c42b6..6bfa484e10 100644
+--- a/cmd/gc/bd_env.go
++++ b/cmd/gc/bd_env.go
+@@ -1185,7 +1185,13 @@ func bdCommandRunnerWithManagedRetryErr(cityPath string, envFn func(dir string)
+ 		if !bdTransportRetryableError(cityPath, dir, env, err) {
+ 			return out, err
+ 		}
+-		if bdTransportRecoverableError(cityPath, dir, env, err) {
++		// A niced caller (every agent session is born at nice 15) does not
++		// recover the managed Dolt (ga-j91tsls): the Dolt it started would
++		// inherit that nice, and lowering it back needs root. The controller
++		// tick and the launchd guards run at nice 0 and recover it; this call
++		// still gets its plain retry below. Checked before every gate, so the
++		// refusal spends neither the cooldown stamp nor the saturation read.
++		if bdTransportRecoverableError(cityPath, dir, env, err) && !managedDoltNiceRefusesRecovery() {
+ 			// ga-a1xsn: gate the fork itself, not just the destructive
+ 			// action inside it — see recoverManagedBDCommandAllowed.
+ 			// Check saturation-not-down FIRST (cheap, no side effects) so
+diff --git a/cmd/gc/beads_provider_lifecycle.go b/cmd/gc/beads_provider_lifecycle.go
+index 0de98d8345..81dfbfa437 100644
+--- a/cmd/gc/beads_provider_lifecycle.go
++++ b/cmd/gc/beads_provider_lifecycle.go
+@@ -1095,6 +1095,13 @@ func healthBeadsProvider(cityPath string) error {
+ 				if hold := readManagedDoltHold(cityPath); hold.Blocks() {
+ 					return fmt.Errorf("%w: %s; health check failed (%w); not recovering", errManagedDoltHeld, hold.Describe(), err)
+ 				}
++				// Called from a niced process (ga-j91tsls): a Dolt recovered here
++				// would inherit the nice and stay slow for good. Leave it to the
++				// nice-0 actors (controller tick, launchd guards). Also before the
++				// cooldown stamp, so the refusal spends nothing they will need.
++				if blocks, detail := managedDoltNiceBlocks(); blocks {
++					return fmt.Errorf("%w; health check failed (%w); not recovering", managedDoltNicedError(detail), err)
++				}
+ 				// Recover backoff: refuse a 2nd recover within
+ 				// providerRecoverCooldown of the prior one, keyed per
+ 				// city. This alone breaks the low-RSS restart-loop where
+@@ -2155,6 +2162,18 @@ func runProviderOpWithEnv(script string, environ []string, args ...string) error
+ 	if len(args) > 0 {
+ 		op = args[0]
+ 	}
++	// A recover stops the running managed Dolt and starts a new one as a child of
++	// this process, which inherits its nice (ga-j91tsls). Every route that
++	// recovers ends here, so this is the last line of defence behind the
++	// call-site checks in healthBeadsProvider and the bd retry. The refusal is
++	// an error, never exit 2 ("not needed" reads as success to the caller).
++	if op == "recover" {
++		if blocks, detail := managedDoltNiceBlocks(); blocks {
++			nicedErr := managedDoltNicedError(detail)
++			noteManagedDoltNiced(os.Stderr, nicedErr)
++			return nicedErr
++		}
++	}
+ 	ctx, cancel := providerLifecycleContext(context.Background(), providerOpTimeout(op))
+ 	defer cancel()
+ 
+diff --git a/cmd/gc/dolt_nice_guard.go b/cmd/gc/dolt_nice_guard.go
+new file mode 100644
+index 0000000000..b3e3143d93
+--- /dev/null
++++ b/cmd/gc/dolt_nice_guard.go
+@@ -0,0 +1,111 @@
++package main
++
++import (
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"runtime"
++	"strings"
++	"sync"
++	"syscall"
++	"time"
++)
++
++// ga-j91tsls: a process that runs at nice > 0 must never stop or start the
++// managed Dolt.
++//
++// Whatever Dolt such a process spawns is its child and inherits the nice, and
++// lowering it back needs root (setpriority: Permission denied), so the server
++// stays slow for as long as it lives. Every agent session is born at nice 15
++// (claude-lowprio.sh, ga-rj7b1a), and a `bd`/`gc` call inside one reaches the
++// managed-Dolt recovery by two doors: the reactive bd-failure retry
++// (bdCommandRunnerWithManagedRetryErr) and the env-setup health check
++// (healthBeadsProvider). 14/12 12:45: one of them stopped a healthy-but-saturated
++// 16 h Dolt and brought up three replacements, all nice 15, with the load at ~100.
++//
++// The recovery is not lost: the controller tick, the launchd jobs and the city
++// watchdogs run at nice 0 and walk the same recover/start doors, so a niced
++// caller leaves it to them (the plain bd retry still happens).
++//
++// Three states, never collapsed (the destructive default under doubt is inert):
++//   - nice <= 0, or the override set: recovery allowed;
++//   - nice > 0:                       refused;
++//   - nice unreadable:                refused, with a message that says so.
++
++// managedDoltAllowNicedEnv is the escape hatch for the day no nice-0 actor is
++// alive to recover the Dolt: set it to exactly "1" in the shell that runs the
++// recovery. Anything else (empty, "true", "0") leaves the guard on.
++const managedDoltAllowNicedEnv = "GC_MANAGED_DOLT_ALLOW_NICED"
++
++// errManagedDoltNiced is the error a refused lifecycle action returns.
++var errManagedDoltNiced = errors.New("managed dolt recovery refused from a low-priority process")
++
++// managedDoltCallerNiceFn reads the nice value of this process. Stubbable for
++// tests.
++var managedDoltCallerNiceFn = readOwnNice
++
++// readOwnNice returns the nice of this process through getpriority(2).
++func readOwnNice() (int, error) {
++	raw, err := syscall.Getpriority(syscall.PRIO_PROCESS, 0)
++	if err != nil {
++		return 0, err
++	}
++	if runtime.GOOS == "linux" {
++		// The raw Linux syscall returns 20-nice (1..40) so that the result is
++		// never negative; the BSDs, macOS included, return the nice itself.
++		return 20 - raw, nil
++	}
++	return raw, nil
++}
++
++// managedDoltNiceBlocks reports whether this process must not recover or start
++// the managed Dolt, and says why. detail is empty when it may.
++func managedDoltNiceBlocks() (blocks bool, detail string) {
++	if strings.TrimSpace(os.Getenv(managedDoltAllowNicedEnv)) == "1" {
++		return false, ""
++	}
++	nice, err := managedDoltCallerNiceFn()
++	if err != nil {
++		return true, fmt.Sprintf("could not read the nice of this process (%v)", err)
++	}
++	if nice > 0 {
++		return true, fmt.Sprintf("this process runs at nice %d", nice)
++	}
++	return false, ""
++}
++
++// managedDoltNiceRefusesRecovery is managedDoltNiceBlocks for the call sites
++// that skip the recovery silently (the plain bd retry still runs).
++func managedDoltNiceRefusesRecovery() bool {
++	blocks, _ := managedDoltNiceBlocks()
++	return blocks
++}
++
++// managedDoltNicedError is the error a refused recovery returns.
++func managedDoltNicedError(detail string) error {
++	return fmt.Errorf("%w: %s; a Dolt started here would inherit that priority and cannot be lowered back without root. "+
++		"The controller tick and the launchd guards (nice 0) recover it; to override from a deliberate shell set %s=1",
++		errManagedDoltNiced, detail, managedDoltAllowNicedEnv)
++}
++
++// managedDoltNicedNoticeInterval limits how often a repeated, expected refusal
++// is written to stderr. A long-lived process refused on every tick (a niced
++// supervisor) must say so, but not on every tick.
++var managedDoltNicedNoticeInterval = 10 * time.Minute
++
++var managedDoltNicedNoticeMu sync.Mutex
++var managedDoltNicedNoticeLast time.Time
++
++// noteManagedDoltNiced writes the refusal at most once per
++// managedDoltNicedNoticeInterval in this process.
++func noteManagedDoltNiced(stderr io.Writer, err error) {
++	managedDoltNicedNoticeMu.Lock()
++	defer managedDoltNicedNoticeMu.Unlock()
++	now := time.Now()
++	if !managedDoltNicedNoticeLast.IsZero() && now.Sub(managedDoltNicedNoticeLast) < managedDoltNicedNoticeInterval {
++		return
++	}
++	managedDoltNicedNoticeLast = now
++	fmt.Fprintf(stderr, "gc: %v\n", err) //nolint:errcheck // best-effort notice
++}
+diff --git a/cmd/gc/dolt_nice_guard_test.go b/cmd/gc/dolt_nice_guard_test.go
+new file mode 100644
+index 0000000000..2b74460316
+--- /dev/null
++++ b/cmd/gc/dolt_nice_guard_test.go
+@@ -0,0 +1,171 @@
++package main
++
++import (
++	"fmt"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"sync/atomic"
++	"syscall"
++	"testing"
++
++	"github.com/gastownhall/gascity/internal/beads"
++)
++
++// ga-j91tsls: a process that runs at nice > 0 must never stop or start the
++// managed Dolt. Whatever Dolt it spawns is its child and inherits the nice, and
++// a lowering back to 0 needs root (setpriority: Permission denied), so the
++// server would stay slow for as long as it lives. 14/12 12:45: a `bd` call from
++// a nice-15 agent session hit the reactive recovery, which stopped a 16 h Dolt
++// and brought up three new ones, all nice 15, while the load was ~100.
++//
++// These tests use real nice, not a stub: each re-executes this test binary as
++// a child that raises its own nice to 15 (permitted without root; it is how
++// claude-lowprio.sh births every pool session) and drives the recovery doors
++// from inside it. The assertions live in the child. The unit tests with a
++// stubbed nice are in dolt_nice_guard_unit_test.go.
++
++const (
++	nicedChildEnv  = "GC_TEST_NICED_CHILD"
++	nicedChildNice = 15
++)
++
++func inNicedChild() bool { return os.Getenv(nicedChildEnv) == "1" }
++
++// runNicedChild re-runs the calling test (by name) in a child process.
++func runNicedChild(t *testing.T, testName string) {
++	t.Helper()
++	cmd := exec.Command(os.Args[0], "-test.run=^"+testName+"$", "-test.count=1", "-test.timeout=120s")
++	cmd.Env = append(os.Environ(), nicedChildEnv+"=1")
++	out, err := cmd.CombinedOutput()
++	if err != nil {
++		t.Fatalf("%s failed inside the nice-%d child: %v\n%s", testName, nicedChildNice, err, out)
++	}
++}
++
++// becomeNiced lowers this (child) process to nice 15 and proves it through
++// `ps`, which is independent of the code under test. Not niced => the test
++// would pass for the wrong reason, so that is a failure, not a skip.
++func becomeNiced(t *testing.T) {
++	t.Helper()
++	if err := syscall.Setpriority(syscall.PRIO_PROCESS, 0, nicedChildNice); err != nil {
++		t.Fatalf("setpriority(%d): %v", nicedChildNice, err)
++	}
++	out, err := exec.Command("ps", "-o", "ni=", "-p", strconv.Itoa(os.Getpid())).Output()
++	if err != nil {
++		t.Fatalf("ps -o ni=: %v", err)
++	}
++	if got := strings.TrimSpace(string(out)); got != strconv.Itoa(nicedChildNice) {
++		t.Fatalf("child nice per ps = %q, want %d", got, nicedChildNice)
++	}
++}
++
++// The funnel every provider recover goes through: the script must not run.
++// A health probe from the same niced process still runs (read-only).
++func TestNicedProcessDoesNotRunProviderRecover(t *testing.T) {
++	if !inNicedChild() {
++		runNicedChild(t, "TestNicedProcessDoesNotRunProviderRecover")
++		return
++	}
++	becomeNiced(t)
++
++	dir := t.TempDir()
++	marker := filepath.Join(dir, "ops.log")
++	script := filepath.Join(dir, "provider.sh")
++	body := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$1\" >> %q\nexit 0\n", marker)
++	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
++		t.Fatal(err)
++	}
++
++	err := runProviderOpWithEnv(script, os.Environ(), "recover")
++	if got, readErr := os.ReadFile(marker); readErr == nil {
++		t.Fatalf("provider recover ran from a nice-%d process (ops=%q): the Dolt it spawns inherits that nice", nicedChildNice, got)
++	}
++	if err == nil {
++		t.Fatal("recover from a niced process returned nil: a refusal must be an error, never 'done'")
++	}
++
++	if err := runProviderOpWithEnv(script, os.Environ(), "health"); err != nil {
++		t.Fatalf("health from a niced process: %v (only recover is refused)", err)
++	}
++	got, readErr := os.ReadFile(marker)
++	if readErr != nil || strings.TrimSpace(string(got)) != "health" {
++		t.Fatalf("provider ops = %q (read err %v), want exactly [health]", got, readErr)
++	}
++}
++
++// Door 1: the reactive bd-failure retry. The caller is the agent session
++// itself, so this is the path that produced the nice-15 Dolt on 14/12.
++func TestNicedProcessBdRetryDoesNotRecoverButStillRetries(t *testing.T) {
++	if !inNicedChild() {
++		runNicedChild(t, "TestNicedProcessBdRetryDoesNotRecoverButStillRetries")
++		return
++	}
++	becomeNiced(t)
++	t.Setenv("GC_BEADS", "bd")
++
++	origRunner := beadsExecCommandRunnerWithEnv
++	origRecover := recoverManagedBDCommand
++	t.Cleanup(func() {
++		beadsExecCommandRunnerWithEnv = origRunner
++		recoverManagedBDCommand = origRecover
++	})
++	var recoverCalls, runCalls int32
++	recoverManagedBDCommand = func(string) error {
++		atomic.AddInt32(&recoverCalls, 1)
++		return nil
++	}
++	beadsExecCommandRunnerWithEnv = func(map[string]string) beads.CommandRunner {
++		return func(string, string, ...string) ([]byte, error) {
++			atomic.AddInt32(&runCalls, 1)
++			return nil, fmt.Errorf("connection refused")
++		}
++	}
++
++	cityPath, _ := holdTestCity(t)
++	runner := bdCommandRunnerWithManagedRetry(cityPath, func(string) map[string]string {
++		return map[string]string{"GC_DOLT_PORT": "3307"}
++	})
++	if _, err := runner(t.TempDir(), "bd", "list", "--json"); err == nil {
++		t.Fatal("runner returned nil error although every bd attempt failed")
++	}
++	if got := atomic.LoadInt32(&recoverCalls); got != 0 {
++		t.Fatalf("recoverManagedBDCommand called %d times from a nice-%d process, want 0", got, nicedChildNice)
++	}
++	if got := atomic.LoadInt32(&runCalls); got != 2 {
++		t.Fatalf("bd ran %d times, want 2 (the plain retry still happens, it just does not recover)", got)
++	}
++}
++
++// Door 2: the env-setup / controller-tick path (healthBeadsProvider). Run from
++// a niced process it must leave the recover to a nice-0 actor, and must not
++// spend the cooldown stamp a real recovery will need.
++func TestNicedProcessHealthBeadsProviderDoesNotRecover(t *testing.T) {
++	if !inNicedChild() {
++		runNicedChild(t, "TestNicedProcessHealthBeadsProviderDoesNotRecover")
++		return
++	}
++	becomeNiced(t)
++
++	cityPath, _ := holdTestCity(t)
++	writeMinimalCityToml(t, cityPath)
++	opsFile := writeBreakerAwarePreflightFakes(t, cityPath, "unhealthy")
++	cityKey := normalizePathForCompare(cityPath)
++	t.Cleanup(func() { lastBeadsProviderRecover.Delete(cityKey) })
++
++	if err := healthBeadsProvider(cityPath); err == nil {
++		t.Fatal("healthBeadsProvider() = nil although the provider is unhealthy and the recover was refused")
++	}
++	ops, readErr := os.ReadFile(opsFile)
++	if readErr != nil {
++		t.Fatalf("read provider ops: %v", readErr)
++	}
++	if got := strings.Fields(strings.TrimSpace(string(ops))); len(got) != 1 || got[0] != "health" {
++		t.Fatalf("provider ops = %v, want only [health] (recover must not run from a nice-%d process)", got, nicedChildNice)
++	}
++	if _, loaded := lastBeadsProviderRecover.Load(cityKey); loaded {
++		t.Fatal("a refused recover stamped lastBeadsProviderRecover: the cooldown would block the nice-0 recovery")
++	}
++}
+diff --git a/cmd/gc/dolt_nice_guard_unit_test.go b/cmd/gc/dolt_nice_guard_unit_test.go
+new file mode 100644
+index 0000000000..08208e951f
+--- /dev/null
++++ b/cmd/gc/dolt_nice_guard_unit_test.go
+@@ -0,0 +1,236 @@
++package main
++
++import (
++	"errors"
++	"fmt"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"sync/atomic"
++	"testing"
++
++	"github.com/gastownhall/gascity/internal/beads"
++)
++
++// The rest of the suite must not depend on the nice of whoever runs it (the
++// mini runs tests from nice-15 agent sessions). The nice-15 children of
++// dolt_nice_guard_test.go keep the real reader.
++func init() {
++	if !inNicedChild() {
++		managedDoltCallerNiceFn = func() (int, error) { return 0, nil }
++	}
++}
++
++func stubCallerNice(t *testing.T, nice int, err error) {
++	t.Helper()
++	orig := managedDoltCallerNiceFn
++	t.Cleanup(func() { managedDoltCallerNiceFn = orig })
++	managedDoltCallerNiceFn = func() (int, error) { return nice, err }
++}
++
++func TestManagedDoltNiceBlocks(t *testing.T) {
++	cases := []struct {
++		name       string
++		nice       int
++		readErr    error
++		override   string
++		wantBlock  bool
++		wantDetail string
++	}{
++		{name: "nice 0 may recover", nice: 0},
++		{name: "negative nice may recover", nice: -5},
++		{name: "nice 15 is refused", nice: 15, wantBlock: true, wantDetail: "nice 15"},
++		{name: "nice 1 is refused", nice: 1, wantBlock: true, wantDetail: "nice 1"},
++		{name: "unreadable is refused, and says so", readErr: errors.New("boom"), wantBlock: true, wantDetail: "could not read"},
++		{name: "override 1 lets nice 15 through", nice: 15, override: "1"},
++		{name: "override 1 with spaces", nice: 15, override: " 1 "},
++		{name: "override beats an unreadable nice", readErr: errors.New("boom"), override: "1"},
++		{name: "override true is not 1", nice: 15, override: "true", wantBlock: true, wantDetail: "nice 15"},
++		{name: "override 0 is not 1", nice: 15, override: "0", wantBlock: true, wantDetail: "nice 15"},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			t.Setenv(managedDoltAllowNicedEnv, tc.override)
++			stubCallerNice(t, tc.nice, tc.readErr)
++			blocks, detail := managedDoltNiceBlocks()
++			if blocks != tc.wantBlock {
++				t.Fatalf("managedDoltNiceBlocks() blocks = %v (detail %q), want %v", blocks, detail, tc.wantBlock)
++			}
++			if tc.wantBlock && !strings.Contains(detail, tc.wantDetail) {
++				t.Fatalf("detail = %q, want it to contain %q", detail, tc.wantDetail)
++			}
++			if !tc.wantBlock && detail != "" {
++				t.Fatalf("detail = %q for an allowed process, want empty", detail)
++			}
++		})
++	}
++}
++
++func TestManagedDoltNicedErrorNamesTheWayOut(t *testing.T) {
++	err := managedDoltNicedError("this process runs at nice 15")
++	if !errors.Is(err, errManagedDoltNiced) {
++		t.Fatalf("error %v does not wrap errManagedDoltNiced", err)
++	}
++	for _, want := range []string{"nice 15", managedDoltAllowNicedEnv, "nice 0"} {
++		if !strings.Contains(err.Error(), want) {
++			t.Fatalf("error %q does not mention %q", err, want)
++		}
++	}
++}
++
++// getpriority(2) is read through syscall.Getpriority, whose Linux flavour is
++// biased (20-nice). Cross-check against ps, which is what the detectors use.
++func TestReadOwnNiceMatchesPS(t *testing.T) {
++	got, err := readOwnNice()
++	if err != nil {
++		t.Fatalf("readOwnNice(): %v", err)
++	}
++	out, err := exec.Command("ps", "-o", "ni=", "-p", strconv.Itoa(os.Getpid())).Output()
++	if err != nil {
++		t.Skipf("ps -o ni=: %v", err)
++	}
++	want, err := strconv.Atoi(strings.TrimSpace(string(out)))
++	if err != nil {
++		t.Skipf("ps printed %q: %v", out, err)
++	}
++	if got != want {
++		t.Fatalf("readOwnNice() = %d, ps says %d", got, want)
++	}
++}
++
++func nicedProviderScript(t *testing.T) (script, opsFile string) {
++	t.Helper()
++	dir := t.TempDir()
++	opsFile = filepath.Join(dir, "ops.log")
++	script = filepath.Join(dir, "provider.sh")
++	body := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$1\" >> %q\nexit 0\n", opsFile)
++	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	return script, opsFile
++}
++
++func readOps(t *testing.T, opsFile string) []string {
++	t.Helper()
++	raw, err := os.ReadFile(opsFile)
++	if errors.Is(err, os.ErrNotExist) {
++		return nil
++	}
++	if err != nil {
++		t.Fatalf("read provider ops: %v", err)
++	}
++	return strings.Fields(string(raw))
++}
++
++// Only recover is gated: start/stop/health keep their meaning (they have their
++// own doors, and a read-only health probe must work from every session).
++func TestRunProviderOpGatesOnlyRecover(t *testing.T) {
++	t.Setenv(managedDoltAllowNicedEnv, "")
++	script, opsFile := nicedProviderScript(t)
++
++	stubCallerNice(t, 15, nil)
++	err := runProviderOpWithEnv(script, os.Environ(), "recover")
++	if !errors.Is(err, errManagedDoltNiced) {
++		t.Fatalf("recover at nice 15: err = %v, want errManagedDoltNiced", err)
++	}
++	for _, op := range []string{"health", "start", "stop"} {
++		if err := runProviderOpWithEnv(script, os.Environ(), op); err != nil {
++			t.Fatalf("%s at nice 15: %v (only recover is gated)", op, err)
++		}
++	}
++	if got := readOps(t, opsFile); strings.Join(got, ",") != "health,start,stop" {
++		t.Fatalf("provider ops at nice 15 = %v, want [health start stop]", got)
++	}
++
++	stubCallerNice(t, 0, nil)
++	if err := runProviderOpWithEnv(script, os.Environ(), "recover"); err != nil {
++		t.Fatalf("recover at nice 0: %v", err)
++	}
++	t.Setenv(managedDoltAllowNicedEnv, "1")
++	stubCallerNice(t, 15, nil)
++	if err := runProviderOpWithEnv(script, os.Environ(), "recover"); err != nil {
++		t.Fatalf("recover at nice 15 with %s=1: %v", managedDoltAllowNicedEnv, err)
++	}
++	if got := readOps(t, opsFile); strings.Join(got, ",") != "health,start,stop,recover,recover" {
++		t.Fatalf("provider ops = %v, want the two permitted recovers at the end", got)
++	}
++}
++
++func TestHealthBeadsProviderRefusesRecoverWhenNiced(t *testing.T) {
++	t.Setenv(managedDoltAllowNicedEnv, "")
++	cityPath, _ := holdTestCity(t)
++	writeMinimalCityToml(t, cityPath)
++	opsFile := writeBreakerAwarePreflightFakes(t, cityPath, "unhealthy")
++	cityKey := normalizePathForCompare(cityPath)
++	t.Cleanup(func() { lastBeadsProviderRecover.Delete(cityKey) })
++
++	stubCallerNice(t, 15, nil)
++	err := healthBeadsProvider(cityPath)
++	if !errors.Is(err, errManagedDoltNiced) {
++		t.Fatalf("healthBeadsProvider() error = %v, want errManagedDoltNiced", err)
++	}
++	if !strings.Contains(err.Error(), "unhealthy") {
++		t.Fatalf("error %q hides the underlying health failure", err)
++	}
++	if got := readOps(t, opsFile); strings.Join(got, ",") != "health" {
++		t.Fatalf("provider ops = %v, want only [health]", got)
++	}
++	if _, loaded := lastBeadsProviderRecover.Load(cityKey); loaded {
++		t.Fatal("a refused recover stamped lastBeadsProviderRecover: the cooldown would block the nice-0 recovery")
++	}
++
++	// The nice-0 actor that comes next recovers at once.
++	stubCallerNice(t, 0, nil)
++	_ = healthBeadsProvider(cityPath)
++	got := readOps(t, opsFile)
++	if _, r := countOps(got, "health", "recover"); r != 1 {
++		t.Fatalf("provider ops = %v, want exactly one recover at nice 0", got)
++	}
++}
++
++// The refused attempt must not spend the cooldown stamp of
++// recoverManagedBDCommandAllowed: the nice-0 recovery that follows would be
++// denied for 30 s, in the middle of the outage.
++func TestBdRetryNicedRefusalSpendsNoCooldown(t *testing.T) {
++	t.Setenv("GC_BEADS", "bd")
++	t.Setenv(managedDoltAllowNicedEnv, "")
++
++	origRunner := beadsExecCommandRunnerWithEnv
++	origRecover := recoverManagedBDCommand
++	t.Cleanup(func() {
++		beadsExecCommandRunnerWithEnv = origRunner
++		recoverManagedBDCommand = origRecover
++	})
++	var recoverCalls, runCalls int32
++	recoverManagedBDCommand = func(string) error {
++		atomic.AddInt32(&recoverCalls, 1)
++		return nil
++	}
++	beadsExecCommandRunnerWithEnv = func(map[string]string) beads.CommandRunner {
++		return func(string, string, ...string) ([]byte, error) {
++			atomic.AddInt32(&runCalls, 1)
++			return nil, fmt.Errorf("connection refused")
++		}
++	}
++	cityPath, _ := holdTestCity(t)
++	runner := bdCommandRunnerWithManagedRetry(cityPath, func(string) map[string]string {
++		return map[string]string{"GC_DOLT_PORT": "3307"}
++	})
++
++	stubCallerNice(t, 15, nil)
++	_, _ = runner(t.TempDir(), "bd", "list", "--json")
++	if got := atomic.LoadInt32(&recoverCalls); got != 0 {
++		t.Fatalf("recover called %d times at nice 15, want 0", got)
++	}
++	if got := atomic.LoadInt32(&runCalls); got != 2 {
++		t.Fatalf("bd ran %d times at nice 15, want 2 (the plain retry still happens)", got)
++	}
++
++	stubCallerNice(t, 0, nil)
++	_, _ = runner(t.TempDir(), "bd", "list", "--json")
++	if got := atomic.LoadInt32(&recoverCalls); got != 1 {
++		t.Fatalf("recover called %d times at nice 0 right after the refusal, want 1 (the refusal must not spend the cooldown)", got)
++	}
++}
