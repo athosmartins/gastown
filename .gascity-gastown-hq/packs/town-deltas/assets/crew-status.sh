@@ -20,6 +20,10 @@
 # old cache and never makes 1 call per 5 s tick. A mail count older than 2×TTL
 # (gc failing, or the refresh not back yet) is shown as '📬 N?'. With no count at all, '📬 ?' says the last attempt failed or its refresher
 # died (ga-nppi7iv); a cache/stamp dated in the future (clock stepped back) is never "fresh", and a cache so dated also gets the '?'.
+#
+# FORK BUDGET (ga-5md71do.1): a hot tick (caches fresh) execs only date + 2 stat + 2 tmux + 2 git (+1 iconv when the shown text has a byte outside
+# plain ASCII) = 7, was 21; everything else is shell builtins (read/case/parameter expansion), and crew-status-ga-5md71do-forks.selftest.sh locks
+# the ceiling and the list of commands that must NOT come back (cut, cat, wc, sed, awk, head, mkdir, rm). Before adding a command here, read it.
 
 SESSION="$1" AGENT="$2" CONFIGDIR="$3"
 [ -z "$AGENT" ] && exit 0
@@ -33,23 +37,38 @@ to() {
   elif command -v gtimeout >/dev/null 2>&1; then gtimeout -k 5 "$@"
   else return 127; fi
 }
-# mtime of a file in seconds. GNU first (there `stat -f` is "filesystem" and prints junk); BSD/macOS (the mini) has no -c and answers `-f %m`.
-# vazio/falhou/ilegível (nenhuma forma do stat respondeu com número) → '' e cada chamador diz o que '' vale
-mtime() { _mt=$(stat -c %Y "$1" 2>/dev/null) || _mt=$(stat -f %m "$1" 2>/dev/null) || _mt=""; case "$_mt" in ''|*[!0-9]*) _mt="" ;; esac; printf '%s' "$_mt"; }
+# mtime of a file in seconds, left in $MT (no $(...): that was a subshell fork per call). Two stat flavours: GNU (`-c %Y`; there `stat -f` is
+# "filesystem" and prints junk) and BSD/macOS (the mini: no -c, answers `-f %m`). ga-5md71do.1: the flavour that answered is remembered in
+# $STATF, so the next call asks the right one first (before: on the mini every call forked a `stat -c` that always failed, then `stat -f`).
+# bash (the mini's sh) sets OSTYPE, so there the first try is already BSD; elsewhere the first try is GNU, as before. A flavour that answers
+# junk (a GNU stat run as `-f %m`) is not a number: it falls through to the other one.
+# vazio/falhou/ilegível (nenhuma forma do stat respondeu com número) → MT='' e cada chamador diz o que '' vale
+STATF=""; case "${OSTYPE:-}" in darwin*) STATF=bsd ;; esac
+mtime() {
+  MT=""
+  if [ "$STATF" = bsd ]; then
+    MT=$(stat -f %m "$1" 2>/dev/null) || MT=""
+    case "$MT" in ''|*[!0-9]*) MT=$(stat -c %Y "$1" 2>/dev/null) || MT=""; case "$MT" in ''|*[!0-9]*) MT="" ;; *) STATF=gnu ;; esac ;; esac
+  else
+    MT=$(stat -c %Y "$1" 2>/dev/null) || MT=""
+    case "$MT" in ''|*[!0-9]*) MT=$(stat -f %m "$1" 2>/dev/null) || MT=""; case "$MT" in ''|*[!0-9]*) MT="" ;; *) STATF=bsd ;; esac ;; esac
+  fi
+}
 
 base="${AGENT##*.}"   # ga-iklv818: nome inteiro (batista-ma/-wa/-ps dividiam a chave "batista" e trocavam o número entre si)
 # ga-iklv818: cache privado do usuário (era /tmp compartilhado: outro usuário poderia plantar link/arquivo); dono conferido.
 CACHE="${GC_FOOTER_CACHE:-${HOME:-/nonexistent}/.cache/gc-footer-cache}"
-(umask 077; mkdir -p "$CACHE") 2>/dev/null
+# ga-5md71do.1: o diretório já existe em 99,9% das voltas; o subshell + mkdir só rodam quando falta (vazio → cria; falhou → o teste abaixo sai 0)
+[ -d "$CACHE" ] || (umask 077; mkdir -p "$CACHE") 2>/dev/null
 { [ -d "$CACHE" ] && [ ! -L "$CACHE" ] && [ -O "$CACHE" ]; } || exit 0
 now=$(date +%s)
 MAIL_TTL=300   # correio: consulta no máximo 1x a cada 5 min, tenha dado certo ou não (a tentativa conta: $cf.tried)
 LOCK_MAX=90    # trinco de refresher mais velho que isto é de refresher morto (o refresh mais longo é o gc: 60 s + 5 s do -k); o carimbo .tried sem cache e sem trinco vale o mesmo
-# Build "…" and "—" from explicit bytes — appending a literal multibyte char
-# directly after a $var expansion is mis-parsed by /bin/sh under some locales
-# (C.UTF-8), which silently mangles the whole string. Octal printf is locale-proof.
-ELL=$(printf '\342\200\246')   # …
-DASH=$(printf '\342\200\224')  # —
+# "…" and "—": standalone single-quoted assignments (a literal multibyte char appended directly after a $var expansion is mis-parsed by /bin/sh
+# under some locales (C.UTF-8) and mangles the whole string; here no expansion touches them, and they are only ever concatenated as WHOLE variables).
+# ga-5md71do.1: was `$(printf '\342\200\246')`, a subshell fork each, every tick.
+ELL='…'
+DASH='—'
 
 # --- stale-while-revalidate: read cache now; refresh in background if stale ---
 # maybe_refresh <key> <ttl_sec> <cmd...>  (cmd's stdout becomes the new value)
@@ -60,12 +79,13 @@ DASH=$(printf '\342\200\224')  # —
 maybe_refresh() {
   key="$1"; ttl="$2"; shift 2
   cf="$CACHE/$key"; lock="$CACHE/$key.lock"; ff="$CACHE/$key.fail"
+  CFMT=""   # ga-5md71do.1: o mtime do cache lido logo abaixo fica aqui para a barra não pedir o mesmo stat de novo
   # Drop a stale lock (a refresher that died mid-run) older than $LOCK_MAX s: o refresh mais longo é o gc, 60 s + 5 s do -k (ga-iklv818, ga-z4oexn5).
   # ga-nppi7iv: trinco datado mais de $LOCK_MAX s À FRENTE (o relógio voltou, o refresher morreu) também cai: idade negativa não é «recente», senão o
   # trinco travava todo refresh até o relógio alcançá-lo. Avanço pequeno (acerto de relógio) fica: pode ser de um refresher vivo.
   if [ -d "$lock" ]; then
     # vazio/ilegível → lm=$now (idade 0: o trinco fica e a próxima volta tenta de novo)
-    lm=$(mtime "$lock"); lm=${lm:-$now}
+    mtime "$lock"; lm=${MT:-$now}
     { [ $(( now - lm )) -gt "$LOCK_MAX" ] || [ $(( lm - now )) -gt "$LOCK_MAX" ]; } && rmdir "$lock" 2>/dev/null
   fi
   fresh=0
@@ -73,7 +93,7 @@ maybe_refresh() {
   # regrava o carimbo com a data de agora (e o cache, se der certo) e, para o cache assim datado, a barra põe '?' na contagem enquanto isso (abaixo).
   if [ -f "$cf" ]; then
     # vazio/ilegível → m=0 (velho: refaz)
-    m=$(mtime "$cf"); m=${m:-0}
+    mtime "$cf"; CFMT=$MT; m=${MT:-0}
     [ $(( now - m )) -ge 0 ] && [ $(( now - m )) -lt "$ttl" ] && fresh=1
   fi
   # ga-iklv818 (10/12 13h): a TENTATIVA também conta para o TTL ($cf.tried), não só o acerto. Antes, consulta que falhava ou
@@ -81,7 +101,7 @@ maybe_refresh() {
   # crew, abandonos no Dolt 306 -> 641/h das 10h às 13h. Falhou: o número em cache fica (sem cache, 0) e a próxima tentativa espera o TTL.
   if [ "$fresh" -eq 0 ] && [ -f "$cf.tried" ]; then
     # vazio/ilegível → tm=$now (tentativa recém-feita: espera, não martela o Dolt)
-    tm=$(mtime "$cf.tried"); tm=${tm:-$now}
+    mtime "$cf.tried"; tm=${MT:-$now}
     [ $(( now - tm )) -ge 0 ] && [ $(( now - tm )) -lt "$ttl" ] && fresh=1
   fi
   if [ "$fresh" -eq 0 ] && mkdir "$lock" 2>/dev/null; then
@@ -125,24 +145,56 @@ fetch_mail()  {
 # --- crew color (local file, no Dolt) — re-read for the alert flip ---
 CONF="$CONFIGDIR/assets/crew-theme.conf"
 tbase="${base%%-*}"   # o tema (crew-theme.conf, crew-theme.sh) usa o nome CURTO: batista-wa → batista (gate ga-2isfytj); a chave do cache segue com o nome inteiro
-cline=$(awk -F'|' -v a="$tbase" '/^#/{next} tolower($1)==tolower(a){print; exit}' "$CONF" 2>/dev/null)
-bg=$(printf '%s' "$cline" | cut -d'|' -f3); fg=$(printf '%s' "$cline" | cut -d'|' -f4)
+# ga-5md71do.1: era awk + 2x (printf | cut) = 7 processos por volta. Agora o tema é lido com `read` (zero processos). O `tolower` do awk só muda o
+# resultado se algum nome (do tema ou da crew) tem letra que não é [a-z0-9._-]; nesse caso, e só nele, vale o awk de antes, exatamente.
+# vazio (sem linha da crew no tema) → cores padrão; falhou/ilegível (tema que não abre) → cores padrão
+SAFE='abcdefghijklmnopqrstuvwxyz0123456789._-'
+# ASCII que o corte de 46 bytes nunca deixa pela metade (lista explícita, sem faixa [a-z]: faixa depende do locale); o '-' fica por último de propósito
+ASCII_OK='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,:;()/_~+=?!#@&%-'
+bg=""; fg=""; _hit=0; _plain=1
+case "$tbase" in *[!"$SAFE"]*) _plain=0 ;; esac
+if [ "$_plain" = 1 ] && [ -r "$CONF" ]; then
+  while IFS='|' read -r _n _e _b _f _x || [ -n "$_n" ]; do
+    case "$_n" in '#'*) continue ;; esac
+    case "$_n" in *[!"$SAFE"]*) _plain=0; break ;; esac
+    if [ "$_hit" = 0 ] && [ "$_n" = "$tbase" ]; then _hit=1; bg=$_b; fg=$_f; fi
+  done < "$CONF"
+fi
+if [ "$_plain" = 0 ]; then
+  cline=$(awk -F'|' -v a="$tbase" '/^#/{next} tolower($1)==tolower(a){print $3 "|" $4; exit}' "$CONF" 2>/dev/null)
+  bg=${cline%%|*}; fg=${cline#*|}; [ -n "$cline" ] || { bg=""; fg=""; }
+fi
 [ -z "$bg" ] && { bg="#4a5568"; fg="#e0e0e0"; }
 
 # --- work_dir = pane cwd (local tmux query, no Dolt) ---
-wd=$(gcmux display-message -p -t "$SESSION" '#{pane_current_path}' 2>/dev/null)
+# ga-5md71do.1: tmux direto, sem a função gcmux: `$(gcmux …)` forkava um subshell só para a função chamar o tmux
+wd=$(tmux ${GC_TMUX_SOCKET:+-L "$GC_TMUX_SOCKET"} display-message -p -t "$SESSION" '#{pane_current_path}' 2>/dev/null)
 
 # --- active bead from branch name (custo zero, sem Dolt) ---
 bead=""; title=""
 if [ -n "$wd" ]; then
   branch=$(git -C "$wd" branch --show-current 2>/dev/null)
-  bead=$(printf '%s' "$branch" | sed -n 's#.*/\([a-z][a-z]*-[a-z0-9][a-z0-9]*\)$#\1#p')
+  # ga-5md71do.1: era `printf | sed -n 's#.*/\([a-z][a-z]*-[a-z0-9][a-z0-9]*\)$#\1#p'` (2 processos). Mesma regra em case: o id é o que vem depois da
+  # última '/' (a classe não tem '/'), com UM hífen: letras minúsculas, '-', minúsculas ou dígitos. Vazio (sem branch, detached, sem id) → sem bead.
+  case "$branch" in
+    */*)
+      _id=${branch##*/}
+      case "$_id" in
+        *-*)
+          _w=${_id%%-*}; _r=${_id#*-}
+          case "$_w" in ''|*[!abcdefghijklmnopqrstuvwxyz]*) ;; *)
+            case "$_r" in ''|*[!abcdefghijklmnopqrstuvwxyz0123456789]*) ;; *) bead=$_id ;; esac ;;
+          esac ;;
+      esac ;;
+  esac
 fi
 
 # --- title: read cache instantly; refresh in bg (TTL 120s) ---
 if [ -n "$bead" ]; then
   maybe_refresh "title-$bead" 120 fetch_title "$bead"
-  title=$(cat "$CACHE/title-$bead" 2>/dev/null)
+  # ga-5md71do.1: era `$(cat …)`. vazio (arquivo sem texto) → título vazio, a barra só mostra o id; falhou/ilegível (não abre) → o mesmo, título vazio.
+  # Só a 1ª linha (o refresher grava uma): `read -r` com IFS vazio não corta espaço nem barra invertida.
+  title=""; IFS= read -r title 2>/dev/null < "$CACHE/title-$bead" || true
 fi
 
 # --- mail: read cache instantly; refresh in bg (MAIL_TTL 300s; ga-iklv818: 25 s fazia ~20 gc mail check/min com 8 crews) ---
@@ -155,22 +207,29 @@ maybe_refresh "mail-$base" "$MAIL_TTL" fetch_mail "$AGENT"
 mf="$CACHE/mail-$base"; m=0; unk=0
 if [ -f "$mf" ]; then
   # vazio (arquivo sem texto) → m=0 e '?'; falhou/ilegível (cat falhou, texto que não é número) → m=0 e '?': nunca vale "sem correio"
-  m=$(cat "$mf" 2>/dev/null)
+  # ga-5md71do.1: era `$(cat …)`; agora `read` (sem processo). Texto depois da 1ª linha (cache com mais de uma linha; linhas em branco no fim não
+  # contam, como no `$(cat)`) deixa o valor fora de [0-9]: '?', como antes, nunca um número aceito só por ser a 1ª linha.
+  m=""; _x=""
+  { IFS= read -r m || true; while IFS= read -r _l || [ -n "$_l" ]; do _x="$_x$_l"; done; } 2>/dev/null < "$mf"
+  [ -n "$_x" ] && m="$m+"
   case "$m" in ''|*[!0-9]*) m=0; unk=1 ;; esac
-  # vazio/ilegível (mtime não lido) → idade desconhecida, '?'
-  cm=$(mtime "$mf")
+  # vazio/ilegível (mtime não lido) → idade desconhecida, '?'. O mtime do cache já foi lido no maybe_refresh (CFMT, o mesmo arquivo): só
+  # se ele não leu (o refresher criou o arquivo entre a leitura e agora) pede de novo, e aí o '' vale '?' como antes.
+  cm=$CFMT; [ -n "$cm" ] || { mtime "$mf"; cm=$MT; }
   if [ -z "$cm" ] || [ $(( now - cm )) -gt $(( 2 * MAIL_TTL )) ] || [ $(( now - cm )) -lt 0 ]; then unk=1; fi
 elif [ -f "$mf.fail" ]; then unk=1
 elif [ -f "$mf.tried" ] && [ ! -d "$mf.lock" ]; then
   # vazio/ilegível (mtime do carimbo não lido) → não dá para dizer que o refresher está vivo: '?'; idade negativa também é desconhecida: '?'
-  tt=$(mtime "$mf.tried")
+  mtime "$mf.tried"; tt=$MT
   if [ -z "$tt" ] || [ $(( now - tt )) -gt "$LOCK_MAX" ] || [ $(( now - tt )) -lt 0 ]; then unk=1; fi
 fi
 
 # --- dirty branch (local git, no Dolt) ---
 dirty=""
-if [ -n "$wd" ] && [ -n "$(git -C "$wd" status --porcelain 2>/dev/null | head -1)" ]; then
-  dirty=" · ✎"
+# ga-5md71do.1: sem `| head -1` (um processo a menos): a saída do status vai para uma variável; vazio → limpo; falhou (git sai ≠ 0 sem texto) → limpo, como antes
+if [ -n "$wd" ]; then
+  _st=$(git -C "$wd" status --porcelain 2>/dev/null)
+  [ -n "$_st" ] && dirty=" · ✎"
 fi
 
 # --- alert flip: whole bar -> alert red while mail is pending (a contagem velha > 0 mantém o alerta: o '?' diz que pode estar desatualizada) ---
@@ -186,8 +245,12 @@ out=""
 if [ -n "$bead" ]; then
   out="$out$bead"
   if [ -n "$title" ]; then
-    short=$(printf '%.46s' "$title" | iconv -f UTF-8 -t UTF-8 -c 2>/dev/null)
-    [ "$(printf '%s' "$title" | wc -c)" -gt 46 ] && short="$short$ELL"
+    # ga-5md71do.1: era `printf | iconv` + `printf | wc -c` (3 processos). O corte em 46 BYTES é o mesmo printf (builtin); título mais longo que 46 bytes é
+    # o que difere do corte (era `wc -c > 46`); o iconv só roda se o corte tem byte fora do ASCII seguro (um corte no meio de uma letra acentuada).
+    short=$(printf '%.46s' "$title")
+    [ "$short" != "$title" ] && _cut=1 || _cut=0
+    case "$short" in *[!"$ASCII_OK"]*) short=$(printf '%s' "$short" | iconv -f UTF-8 -t UTF-8 -c 2>/dev/null) ;; esac
+    [ "$_cut" = 1 ] && short="$short$ELL"
     out="$out · $short"
   fi
 else
