@@ -2704,7 +2704,7 @@ _PSR_JSON=""   # the last GOOD roster of this sweep ("" = none: never read, drop
 _PSR_AT=""     # $SECONDS when _PSR_JSON was read
 _PSR_OUT=""    # out-param of _pilot_session_roster
 _pilot_session_roster() {
-  local _psr_ttl="${PILOT_SESSION_ROSTER_TTL_SECS:-120}" _psr_new _psr_t0
+  local _psr_ttl="${PILOT_SESSION_ROSTER_TTL_SECS:-120}" _psr_new _psr_t0 _psr_age0=0 _psr_max="${PILOT_SESSION_CACHE_MAX_AGE:-90}"
   _PSR_OUT=""
   # vazio (variável ausente ou vazia) → 120 pelo :- acima; falhou/ilegível (não é inteiro) → 0, sem memória
   case "$_psr_ttl" in *[!0-9]*) _psr_ttl=0 ;; esac
@@ -2716,6 +2716,13 @@ _pilot_session_roster() {
   # vazio/falhou/ilegível (rc≠0, sem saída, não JSON, ok:false) → rc 1 e nada guardado; quem chama decide (o fail-closed dos portões fica onde estava)
   # a idade da memória conta de quando a leitura FOI PEDIDA (uma leitura de 90 s traz uma lista de 90 s atrás), não de quando voltou
   _psr_t0=$SECONDS
+  # ga-h3027mt (gate 14/12): a lista do cache já nasce com até PILOT_SESSION_CACHE_MAX_AGE s — a memória conta a idade do PIOR caso (o pedido menos essa idade), senão uma lista de 90 s ainda valeria os 120 s do TTL inteiros (210 s de idade).
+  # vazio/ilegível (PILOT_SESSION_CACHE_MAX_AGE torto) → 90, o valor do leitor; lista viva (ou quem extrai só esta função) → 0, a conta de sempre. A pergunta é feita ANTES da leitura (a leitura não muda a resposta).
+  if declare -F _pilot_session_list_uses_cache >/dev/null 2>&1 && _pilot_session_list_uses_cache; then
+    case "$_psr_max" in ''|*[!0-9]*|0) _psr_max=90 ;; esac
+    [ "${#_psr_max}" -le 6 ] || _psr_max=90
+    _psr_age0=$(( 10#$_psr_max ))
+  fi
   # ga-h3027mt: pelo cache em voo único quando ele existe (ver _pilot_session_list_json); quem extrai só esta função lê vivo, como antes
   if declare -F _pilot_session_list_json >/dev/null 2>&1; then
     if ! _psr_new=$(_pilot_session_list_json); then
@@ -2727,7 +2734,7 @@ _pilot_session_roster() {
   # sem o array .sessions → rc 1 e nada guardado: `.sessions[]?` sobre um não-array daria "zero sessões", a leitura errada que o fail-closed existe para evitar
   printf '%s' "$_psr_new" | jq -e '.sessions | type == "array"' >/dev/null 2>&1 || return 1
   _PSR_OUT="$_psr_new"
-  if [ "$_psr_ttl" -gt 0 ]; then _PSR_JSON="$_psr_new"; _PSR_AT=$_psr_t0; fi
+  if [ "$_psr_ttl" -gt 0 ]; then _PSR_JSON="$_psr_new"; _PSR_AT=$(( _psr_t0 - _psr_age0 )); fi
   return 0
 }
 
@@ -2748,6 +2755,47 @@ _pilot_session_roster_drop() {
 # Vivo (como antes, prazo <segundos> ou PILOT_SESSION_LIST_TIMEOUT_SECS; 0 = sem prazo) quando: PILOT_SESSION_LIST_CACHE=off · o shim não existe (cidade de teste) · o Pilot já abriu uma sessão nesta varredura
 # (_PSR_FRESH, ver _pilot_session_roster_drop). vazio (nenhuma sessão) → {"sessions":[]} válido, devolvido como veio; falhou/ilegível → rc 1, nada impresso.
 _PSR_FRESH=0   # 1 iff o Pilot abriu (ou tentou abrir) uma sessão nesta varredura: as leituras que seguem são vivas
+
+# _pilot_session_list_uses_cache — exit 0 iff uma chamada de _pilot_session_list_json AGORA lê pelo cache do shim (e não ao vivo): cache não desligado, o Pilot ainda sem sessão aberta nesta varredura (_PSR_FRESH), shim presente.
+# Uma regra só: o leitor e a guarda de lista-velha (_pilot_roster_note_source) perguntam a mesma coisa. vazio (variável ausente) → o padrão (cache ligado); falhou/ilegível (valor ≠ off) → ligado também, como o leitor sempre leu.
+_pilot_session_list_uses_cache() {
+  local _uc_shim="${PILOT_SESSION_LIST_SHIM:-${GC_CITY:-/nonexistent}/scripts/gc-session-list-cached.sh}"
+  [ "${PILOT_SESSION_LIST_CACHE:-on}" != off ] && [ "${_PSR_FRESH:-0}" != 1 ] && [ -f "$_uc_shim" ]
+}
+
+# _pilot_session_list_budget_left <espera-por-chamada> — imprime quantos segundos ESTA chamada ainda pode esperar o cache (≤ a espera por chamada): PILOT_SESSION_LIST_SWEEP_WAIT_SECS (padrão 90) menos o já gasto por TODAS as chamadas desta varredura.
+# O gasto fica num arquivo dentro da pasta do lock da varredura (PILOT_SESSION_LIST_BUDGET_FILE o troca; some junto com o lock): as chamadas são via $(...), uma variável não passa de uma para outra. Sem a pasta (teste, ou lock ausente) → sem orçamento, a espera por chamada de sempre.
+# vazio (sem arquivo: ninguém esperou ainda) → nada gasto; falhou/ilegível (existe e não é um inteiro curto) → orçamento GASTO: o que custa tempo é a espera, na dúvida não se espera (uma tentativa só, como a leitura que já falhou).
+_pilot_session_list_budget_left() {
+  local _bl_wait="${1:-90}" _bl_sweep="${PILOT_SESSION_LIST_SWEEP_WAIT_SECS:-90}" _bl_f="${PILOT_SESSION_LIST_BUDGET_FILE-${PILOT_LOCK_DIR:+$PILOT_LOCK_DIR/session-list-wait}}" _bl_spent=0
+  case "$_bl_sweep" in ''|*[!0-9]*) _bl_sweep=90 ;; esac
+  [ "${#_bl_sweep}" -le 6 ] || _bl_sweep=90
+  if [ -n "$_bl_f" ] && [ -d "${_bl_f%/*}" ] && { [ -e "$_bl_f" ] || [ -L "$_bl_f" ]; }; then
+    IFS= read -r _bl_spent < "$_bl_f" 2>/dev/null || true
+    case "$_bl_spent" in ''|*[!0-9]*) _bl_spent=$_bl_sweep ;; esac
+    [ "${#_bl_spent}" -le 6 ] || _bl_spent=$_bl_sweep
+    _bl_spent=$(( 10#$_bl_spent ))
+  fi
+  _bl_sweep=$(( 10#$_bl_sweep - _bl_spent )); [ "$_bl_sweep" -ge 0 ] || _bl_sweep=0
+  [ "$_bl_sweep" -lt "$_bl_wait" ] || _bl_sweep=$_bl_wait
+  printf '%s' "$_bl_sweep"
+}
+
+# _pilot_session_list_budget_add <segundos> — soma o que esta chamada esperou ao gasto da varredura. Sempre devolve 0; se não gravar, AVISA (o orçamento deixa de valer e cada chamada espera o seu prazo, como antes).
+_pilot_session_list_budget_add() {
+  local _ba_secs="${1:-0}" _ba_f="${PILOT_SESSION_LIST_BUDGET_FILE-${PILOT_LOCK_DIR:+$PILOT_LOCK_DIR/session-list-wait}}" _ba_prev=0
+  [ "$_ba_secs" -gt 0 ] 2>/dev/null || return 0
+  { [ -n "$_ba_f" ] && [ -d "${_ba_f%/*}" ]; } || return 0
+  if [ -e "$_ba_f" ] || [ -L "$_ba_f" ]; then
+    IFS= read -r _ba_prev < "$_ba_f" 2>/dev/null || true
+    case "$_ba_prev" in ''|*[!0-9]*) _ba_prev=999999 ;; esac
+    [ "${#_ba_prev}" -le 6 ] || _ba_prev=999999
+  fi
+  { printf '%s\n' $(( 10#$_ba_prev + _ba_secs )) > "$_ba_f.tmp.$$" 2>/dev/null && mv -f "$_ba_f.tmp.$$" "$_ba_f" 2>/dev/null; } \
+    || { rm -f "$_ba_f.tmp.$$" 2>/dev/null; warn "ga-h3027mt: não consegui gravar o gasto de espera da lista de sessões em $_ba_f — cada leitura espera o seu prazo nesta varredura"; }
+  return 0
+}
+
 _pilot_session_list_json() {
   local _sl_live="${1:-${PILOT_SESSION_LIST_TIMEOUT_SECS:-30}}" _sl_wait="${PILOT_SESSION_LIST_CACHE_WAIT_SECS:-90}" _sl_poll="${PILOT_SESSION_LIST_POLL_SECS:-5}" _sl_ttl="${PILOT_SESSION_CACHE_TTL:-60}" _sl_max="${PILOT_SESSION_CACHE_MAX_AGE:-90}"
   local _sl_shim="${PILOT_SESSION_LIST_SHIM:-${GC_CITY:-/nonexistent}/scripts/gc-session-list-cached.sh}" _sl_t0=$SECONDS _sl_out=""
@@ -2756,19 +2804,58 @@ _pilot_session_list_json() {
   case "$_sl_poll" in ''|*[!0-9]*|0) _sl_poll=5 ;; esac
   case "$_sl_ttl" in ''|*[!0-9]*) _sl_ttl=60 ;; esac
   case "$_sl_max" in ''|*[!0-9]*|0) _sl_max=90 ;; esac
-  if [ "${PILOT_SESSION_LIST_CACHE:-on}" != off ] && [ "${_PSR_FRESH:-0}" != 1 ] && [ -f "$_sl_shim" ]; then
+  if _pilot_session_list_uses_cache; then
+    # a espera por esta chamada é o que sobra do orçamento da VARREDURA (a lista desconhecida era esperada de novo a cada bead: ~90 s por chamada, 3 chamadores por bead); esgotado → uma tentativa só, sem esperar
+    _sl_wait=$(_pilot_session_list_budget_left "$_sl_wait")
     while :; do
       # vazio/falhou/ilegível (shim que sai ≠ 0 = cache desconhecido, JSON ruim, ok:false) → nada impresso e outra tentativa até o prazo; o refresh em voo publica e a próxima leitura o acha.
       # GC_CITY vai exportado: o shim acha a pasta do cache e a cidade por ele (aqui GC_CITY é variável do script, não do ambiente — com PILOT_CITY_OVERRIDE o shim leria o cache da cidade de verdade). `bash <shim>` como o gate faz: não depende do bit de execução.
       if _sl_out=$( export GC_CITY GC_SESSION_CACHE_TTL="$_sl_ttl" GC_SESSION_CACHE_MAX_AGE="$_sl_max"; gc_json_or_unknown bash "$_sl_shim" ); then
+        _pilot_session_list_budget_add $(( SECONDS - _sl_t0 ))
         printf '%s' "$_sl_out"
         return 0
       fi
-      [ $(( SECONDS - _sl_t0 )) -lt "$_sl_wait" ] || return 1
+      if [ $(( SECONDS - _sl_t0 )) -ge "$_sl_wait" ]; then
+        _pilot_session_list_budget_add $(( SECONDS - _sl_t0 ))
+        return 1
+      fi
       sleep "$_sl_poll"
     done
   fi
   gc_json_or_unknown timeout "$_sl_live" gc --city "$GC_CITY" session list --json
+}
+
+# ── ga-h3027mt (gate 14/12, achado médio): a lista do cache pode ter até PILOT_SESSION_CACHE_MAX_AGE s. Quem lê «ausente da lista» como «morto» (o worker dono de uma bead em voo, a bead nunca iniciada, a escalada da bead presa)
+# enxergava a lista VIVA do começo da varredura; agora uma sessão aberta nos últimos ~2 min pode faltar nela e o slot dela seria liberado (over-dispatch de alguns). _PILOT_ROSTER_BLIND_SINCE = o epoch a partir do qual uma sessão
+# pode estar fora da lista da varredura ("" = a lista é viva: a ausência prova o que sempre provou). A claim com updated_at a partir dele não tem a morte do dono provada — ver _pilot_roster_claim_unseen.
+_PILOT_ROSTER_BLIND_SINCE=""
+# _pilot_roster_note_source — chamar logo depois da leitura de _SESSIONS_JSON do começo da varredura. Sempre devolve 0.
+# vazio (lista viva, ou cache desligado/sem shim) → "" (nada muda); falhou/ilegível (PILOT_SESSION_CACHE_MAX_AGE torto → 90 como o leitor; `date` que não responde → 0 = «qualquer claim pode estar fora da lista»: o inerte, e AVISA).
+_pilot_roster_note_source() {
+  local _rn_max="${PILOT_SESSION_CACHE_MAX_AGE:-90}" _rn_now=""
+  _PILOT_ROSTER_BLIND_SINCE=""
+  _pilot_session_list_uses_cache || return 0
+  case "$_rn_max" in ''|*[!0-9]*|0) _rn_max=90 ;; esac
+  [ "${#_rn_max}" -le 6 ] || _rn_max=90
+  _rn_now=$(date +%s 2>/dev/null) || _rn_now=""
+  case "$_rn_now" in
+    ''|*[!0-9]*) _PILOT_ROSTER_BLIND_SINCE=0; warn "ga-h3027mt: não consegui ler o relógio — a lista de sessões veio do cache e NENHUMA claim terá o dono dado como morto nesta varredura" ;;
+    *) _PILOT_ROSTER_BLIND_SINCE=$(( _rn_now - 10#$_rn_max - 30 )) ;;   # idade máxima do cache + 30 s de folga (refresh em voo, relógio)
+  esac
+  return 0
+}
+
+# _pilot_roster_claim_unseen <updated_at> — exit 0 iff o dono de uma claim tocada em <updated_at> pode existir e faltar em $_SESSIONS_JSON (lista do cache): a morte dele NÃO está provada, quem chama o mantém (a escolha inerte: contar o slot a mais por
+# uns minutos, nunca liberar o de quem está vivo). exit 1 = a lista é viva, ou a claim é mais velha que a lista (uma sessão aberta antes dela estaria nela): a ausência prova o que sempre provou.
+# vazio (sem data) → não provada (0); falhou/ilegível (data que não é ISO-Z, jq que falha) → não provada (0). O bd grava `...Z` com ou sem fração; offset ≠ Z cai no ilegível.
+_pilot_roster_claim_unseen() {
+  local _cu_upd="${1:-}" _cu_since="${_PILOT_ROSTER_BLIND_SINCE:-}" _cu_ts=""
+  [ -n "$_cu_since" ] || return 1
+  case "$_cu_since" in *[!0-9]*) return 0 ;; esac
+  [ -n "$_cu_upd" ] || return 0
+  _cu_ts=$(printf '%s' "$_cu_upd" | jq -Rr 'sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch empty' 2>/dev/null) || _cu_ts=""
+  case "$_cu_ts" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$_cu_ts" -ge "$_cu_since" ]
 }
 
 # ── ga-oa004t: fail-CLOSED live-session count for every SPAWN gate ────────────
@@ -7363,6 +7450,11 @@ IN_FLIGHT_RAW_TOTAL=$(echo "$IN_FLIGHT_RAW_JSON" | jq 'length' 2>/dev/null || ec
 # authoritative exit-code+envelope signal.
 # ga-h3027mt: pelo cache em voo único (uma leitura viva de 35–79 s a menos por varredura na caixa saturada); sem o cache a leitura é a de sempre, sem prazo (0)
 _SESSIONS_JSON=$(_pilot_session_list_json 0) || true
+# ga-h3027mt (gate 14/12): de onde veio a lista decide se «ausente» prova «morto» (ver _pilot_roster_claim_unseen)
+_pilot_roster_note_source
+if [ -n "$_PILOT_ROSTER_BLIND_SINCE" ]; then
+  log "ga-h3027mt: a lista de sessões desta varredura veio do cache (até ${PILOT_SESSION_CACHE_MAX_AGE:-90}s de idade): uma claim tocada nos últimos ~$(( ${PILOT_SESSION_CACHE_MAX_AGE:-90} + 30 ))s não tem o dono dado como morto por faltar nela (o slot dela segue contado)"
+fi
 # Newline-delimited identifiers of every session that is NOT closed. A sling
 # bead's assignee is a session_name, but index every name field so any form of
 # the id resolves. `unique` keeps the membership grep cheap.
@@ -7567,6 +7659,13 @@ _session_is_asleep() {
 _session_is_live_builder() {
   [ -n "${1:-}" ] || return 1
   local _slb_asg="$1" _slb_upd="${2:-}"
+
+  # ga-h3027mt (gate 14/12): com a lista do cache (até PILOT_SESSION_CACHE_MAX_AGE s de idade) um worker aberto há pouco pode faltar nela, e «ausente» soltaria o slot (ou a bead) de quem está vivo. Uma claim tocada depois do ponto cego da lista
+  # (_PILOT_ROSTER_BLIND_SINCE) não tem a morte do dono provada: fica como viva e quem chama a mantém por mais uns minutos (o inerte: um slot contado a mais, nunca um a menos). Lista viva (a variável vazia) → nada muda, e nenhum processo é aberto.
+  # vazio/ilegível em $2 (sem data da claim, data que não se lê) → não provada: mantém; o `declare -F` é a convenção de quem extrai só esta função nos selftests (sem a guarda o resultado é o de antes).
+  if [ -n "${_PILOT_ROSTER_BLIND_SINCE:-}" ] && declare -F _pilot_roster_claim_unseen >/dev/null 2>&1 && _pilot_roster_claim_unseen "$_slb_upd"; then
+    return 0
+  fi
 
   local _slb_bsp _slb_sd
   _slb_bsp="${PILOT_BEAD_STATE_PY_OVERRIDE:-}"
@@ -11480,6 +11579,7 @@ _pilot_slow_spawn_budget_spent() {
 # _PNB_SWEEP_FAILED = 1 iff uma tentativa ao nó FALHOU nesta varredura: vale o resto dela (uma falha do nó por varredura), sem arquivo. _PNB_WHY = por que o nó está fechado agora (saída de _pilot_node_breaker_open).
 _PNB_SWEEP_FAILED=0
 _PNB_WHY=""
+_PNB_WARNED=""   # avisos de _pilot_node_breaker_open já dados nesta varredura (" file ", " clock "): uma vez cada, não uma por bead candidata
 
 # _pilot_node_breaker_open — exit 0 iff NENHUMA tentativa ao nó deve ser feita agora (deixa o porquê em _PNB_WHY); exit 1 = o nó pode ser tentado. NUNCA via $(...) (grava _PNB_WHY/_PNB_N/_PNB_UNTIL e lê _PNB_SWEEP_FAILED).
 # É também o ÚNICO leitor do arquivo (<tempo>\t<falhas>\t<aberto-até>, tudo inteiro): deixa em _PNB_N as falhas seguidas gravadas e em _PNB_UNTIL o aberto-até (0 = nenhum), para _pilot_node_breaker_fail contar em cima.
@@ -11508,15 +11608,29 @@ EOF_BO
     if [ "$_bo_ok" = 1 ]; then
       _PNB_N=$(( 10#$_bo_n )); _PNB_UNTIL=$(( 10#$_bo_u ))
     else
-      warn "ga-h3027mt: o arquivo do disjuntor do nó ($_bo_f) existe e não se lê — trato o disjuntor como FECHADO (o nó pode ser tentado); a próxima falha do nó o reescreve"
+      # uma vez por varredura: esta função roda a cada bead candidata e o arquivo ruim fica até a próxima falha do nó o reescrever
+      case "${_PNB_WARNED:-}" in
+        *" file "*) ;;
+        *) _PNB_WARNED="${_PNB_WARNED:-} file "
+           warn "ga-h3027mt: o arquivo do disjuntor do nó ($_bo_f) existe e não se lê — trato o disjuntor como FECHADO (o nó pode ser tentado); a próxima falha do nó o reescreve" ;;
+      esac
     fi
   fi
   if [ "${_PNB_SWEEP_FAILED:-0}" = 1 ]; then
     _PNB_WHY="uma tentativa ao nó já falhou nesta varredura — o disjuntor do nó fica fechado até a próxima (uma falha do nó por varredura, ga-h3027mt)"
     return 0
   fi
-  _bo_now=$(date +%s 2>/dev/null) || _bo_now=0
-  case "$_bo_now" in ''|*[!0-9]*) return 1 ;; esac
+  # vazio/falhou (o relógio não responde) → sem hora para comparar com o aberto-até: FECHADO (o nó pode ser tentado), como o arquivo ilegível, e AVISA (uma vez por varredura) — o disjuntor só tira custo, nunca o nó
+  _bo_now=$(date +%s 2>/dev/null) || _bo_now=""
+  case "$_bo_now" in
+    ''|*[!0-9]*)
+      case "${_PNB_WARNED:-}" in
+        *" clock "*) ;;
+        *) _PNB_WARNED="${_PNB_WARNED:-} clock "
+           warn "ga-h3027mt: não consegui ler o relógio — não sei se o disjuntor do nó está aberto; trato como FECHADO (o nó pode ser tentado)" ;;
+      esac
+      return 1 ;;
+  esac
   if [ "$_PNB_UNTIL" -gt "$_bo_now" ]; then
     _PNB_WHY="disjuntor do nó ABERTO por mais $(( _PNB_UNTIL - _bo_now ))s ($_PNB_N falhas seguidas do nó: sessão/aviso que estoura) — as beads seguem o caminho do mini, sem tocar no nó (ga-h3027mt)"
     return 0
@@ -11530,7 +11644,8 @@ EOF_BO
 _pilot_node_breaker_fail() {
   local _bf_what="${1:-?}" _bf_f="${PILOT_NODE_BREAKER_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-node-breaker.state}" _bf_max="${PILOT_NODE_BREAKER_FAILS:-2}" _bf_open="${PILOT_NODE_BREAKER_OPEN_SECS:-1800}"
   local _bf_n=0 _bf_u=0 _bf_now=0 _bf_tmp=""
-  [ "${PILOT_NODE_BREAKER:-on}" != off ] || { _PNB_SWEEP_FAILED=1; return 0; }
+  # off → nada: não grava, e NÃO marca a varredura (a passada de WA pára em _PNB_SWEEP_FAILED=1: com o disjuntor desligado ela segue como antes do conserto)
+  [ "${PILOT_NODE_BREAKER:-on}" != off ] || return 0
   # carrega _PNB_N do arquivo (vazio → 0; ilegível → 0 e o aviso do leitor) ANTES de marcar a varredura; o rc de «aberto» não interessa aqui
   _pilot_node_breaker_open || true
   _PNB_SWEEP_FAILED=1

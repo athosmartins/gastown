@@ -36,7 +36,7 @@ for f in gc_json_or_unknown _pilot_slow_spawn_budget_spent _pilot_note_spawn_tim
 $src"
 done
 # as que só o conserto cria: ausentes → ficam de fora e os casos reprovam pelo sintoma
-for f in _pilot_node_breaker_open _pilot_node_breaker_fail _pilot_node_breaker_ok _pilot_session_list_json; do
+for f in _pilot_node_breaker_open _pilot_node_breaker_fail _pilot_node_breaker_ok _pilot_session_list_uses_cache _pilot_session_list_budget_left _pilot_session_list_budget_add _pilot_session_list_json; do
   src="$(fn_src "$f")"
   [ -z "$src" ] || FUNCS="$FUNCS
 $src"
