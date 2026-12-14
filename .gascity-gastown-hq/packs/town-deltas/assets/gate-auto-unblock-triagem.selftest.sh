@@ -37,7 +37,8 @@ case "${3:-}" in
   label)   [ "${4:-}" = "remove" ] && printf '%s %s\n' "${5:-}" "${6:-}" >> "$FX/removed.log"; exit 0 ;;
   comment) printf '%s\t%s\n' "${4:-}" "${@: -1}" >> "$FX/comments.log"; exit 0 ;;
   create)  [ -f "$FX/create_fail" ] && exit 1
-           printf '%s\n' "$*" >> "$FX/created.log"; echo "ga-tri$(wc -l < "$FX/created.log" | tr -d ' ')"; exit 0 ;;
+           N="$(( $(cat "$FX/n_created" 2>/dev/null || echo 0) + 1 ))"; echo "$N" > "$FX/n_created"
+           printf '%s\n' "$*" >> "$FX/created.log"; echo "ga-tri$N"; exit 0 ;;
 esac
 exit 0
 SH
@@ -65,7 +66,7 @@ echo "gate-auto-unblock triagem técnica (ga-eoic236) selftest"
 setup ga-tec '["gate:needs-human:technical","gate:fix-attempt:3","story:approved"]'
 OUT="$(run)"
 CREATED="$(cat "$FX/created.log")"; COMMENTS="$(cut -f2 "$FX/comments.log")"
-N_CREATED="$(grep -c . "$FX/created.log")"
+N_CREATED="$(cat "$FX/n_created" 2>/dev/null || echo 0)"
 if [ "$N_CREATED" -eq 1 ] && printf '%s' "$CREATED" | grep -q 'gc.routed_to' \
    && printf '%s' "$CREATED" | grep -q 'gastown.dog' && printf '%s' "$CREATED" | grep -q 'ga-tec'; then
   ok "R5 técnico sem dono: abre UMA bead de triagem roteada a gastown.dog, ligada à bead travada"
