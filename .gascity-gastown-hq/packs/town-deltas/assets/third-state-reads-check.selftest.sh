@@ -10,7 +10,9 @@
 #      B5        what the check cannot read (unrecognised files, other languages, a non-default diff prefix, a corrupt arms row) is said, never ok
 #   C. modes     conf absent / off / warn / enforce / invalid, kill switches, enforce_pct arms (first assignment wins, unreadable arms file = rc 2)
 #   D. controls  sixteen mutants of the checker, each of which one case above must catch (a check that cannot fail proves nothing)
+#   D2. ballast  the cases that pin what each mutant the hq-mutants ballast found surviving changed (ga-h2x774v): the pure functions in one python process, then the CLI
 #   E. wiring    step 2e of the gate formula extracted and run (bash 3.2 and zsh) against fixture worktrees; gate-done.md and its template copy, in parity
+# EQUIVALENT e0e8593402: parse_diff's initial `ln = 0` -> 1: ln is only read by a '+' line while `hunk` is True, and `hunk` starts False, is reset by every `diff --git` line and turns True only in the `@@` branch, which assigns ln first, so the initial value is never read.
 # Hermetic: scratch dir only, throw-away git repos, needs python3 and git. Env: TSR_HQ (city root, default: three levels up), TSR_KEEP=1. bash 3.2 safe.
 set -uo pipefail
 
@@ -286,6 +288,142 @@ R="$W/repo-b26"; pmutate prefix '"--src-prefix=a/", "--dst-prefix=b/", ' '' && {
 R="$W/repo-c1"; conf enforce_pct=50; printf '{"bead": "ga-cx", "arm": "holdou\n' > "$STATE/third-state-reads-arms.jsonl"
 pmutate armcorrupt 'if json.dumps(bead) in line:' 'if False:' && { CHKX="$W/mut-armcorrupt.py" chk --bead ga-cx; [ "$RC" != 2 ] && ok "control: a corrupt arms line silently skipped (a redraw) is caught (case C: rc 2 wanted)" || bad "mutant 'armcorrupt' still said 2"; }
 rm -f "$STATE/third-state-reads-arms.jsonl"; conf mode=enforce
+
+echo "== D2. survivors of the hq-mutants ballast (ga-h2x774v): cases that pin what each surviving mutant changed =="
+# D2a: the pure functions, in ONE python process (no git repos). Every line it prints is "ok   <what>" or "FAIL <what> :: got X, want Y"; a crash inside a check is a wrong answer.
+cat > "$W/unit.py" <<'PYEOF'
+import argparse, contextlib, errno, importlib.util, io, os, runpy, subprocess, sys, tempfile
+chk = sys.argv[1]
+spec = importlib.util.spec_from_file_location("tsr", chk); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+
+def t(name, fn, want):
+    try:
+        got = fn()
+    except BaseException as e:
+        got = "EXC %s: %s" % (type(e).__name__, e)
+    print(("ok   %s" % name) if got == want else ("FAIL %s :: got %r, want %r" % (name, got, want)))
+
+# strip_comments: where a comment starts
+t("strip_comments: a # inside quotes, after a space, is not a comment", lambda: m.strip_comments('v = "a #b"; r = open(p).read()'), 'v = "a #b"; r = open(p).read()')
+t("strip_comments: an escaped quote does not end the string, so the # after it is still inside", lambda: m.strip_comments('v = "a\\" #b"; r = open(p).read()'), 'v = "a\\" #b"; r = open(p).read()')
+t("strip_comments: a trailing comment after a CLOSED string is cut", lambda: m.strip_comments('v = "a"  # open(p).read()'), 'v = "a"  ')
+t("strip_comments: a # glued to code (no space before it) is not a comment", lambda: m.strip_comments('x = y#z'), 'x = y#z')
+# call_args: the top-level arguments of a call
+t("call_args: the ) of a nested call does not end the outer call", lambda: m.call_args('open(os.path.join(d, "x"), "w")', 5), ['os.path.join(d, "x")', '"w"'])
+t("call_args: an escaped quote stays inside its string, and only it is skipped", lambda: m.call_args('open("a\\"b", "w")', 5), ['"a\\"b"', '"w"'])
+t("call_args: a call that never closes is None", lambda: m.call_args('open(p,', 5), None)
+t("file_not_read: read_text() is a read", lambda: m.file_not_read("x = Path(p).read_text()", "x = Path(p).read_text()"), False)
+t("file_not_read: control, open(p, 'w') alone writes", lambda: m.file_not_read('open(p, "w")', 'open(p, "w")'), True)
+# parse_diff -> ({path: [(lineno, text)]}, unparsed)
+t("parse_diff: no diff, no files, nothing unparsed", lambda: m.parse_diff(""), ({}, 0))
+t("parse_diff: a bare unified diff (no 'diff --git' line) is read too", lambda: m.parse_diff("--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+a\n"), ({"x": [(1, "a")]}, 0))
+t("parse_diff: a deleted file (+++ /dev/null) is no file and no unparsed line", lambda: m.parse_diff("diff --git a/x b/x\ndeleted file mode 100644\n--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n"), ({}, 0))
+t("parse_diff: a +++ header with an unknown prefix is exactly ONE unparsed line", lambda: m.parse_diff("diff --git a/x b/x\n--- a/x\n+++ w/x\n"), ({}, 1))
+t("parse_diff: a malformed @@ header counts one unparsed line and numbers from 0", lambda: m.parse_diff("diff --git a/x b/x\n+++ b/x\n@@ garbage\n+a\n"), ({"x": [(0, "a")]}, 1))
+t("parse_diff: a '-' line inside a hunk is not an added line", lambda: m.parse_diff("diff --git a/x b/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n"), ({"x": [(1, "new")]}, 0))
+t("parse_diff: an added line outside any known file is exactly ONE unparsed line", lambda: m.parse_diff("@@ -0,0 +1 @@\n+a\n"), ({}, 1))
+# lang_of: py / sh / "" by extension, a NEW extensionless file by its shebang on line 1
+t("lang_of: an extensionless file with only deleted lines has no language (and no crash)", lambda: m.lang_of("Makefile", []), "")
+t("lang_of: a .md file with only deleted lines has no language (and no crash)", lambda: m.lang_of("README.md", []), "")
+t("lang_of: a shebang does not give a language to a file WITH an unknown extension", lambda: m.lang_of("notes.txt", [(1, "#!/bin/bash")]), "")
+t("lang_of: a new extensionless file with a bash shebang on line 1 is sh", lambda: m.lang_of("bin/tool", [(1, "#!/bin/bash")]), "sh")
+t("lang_of: ...and a python3 one is py", lambda: m.lang_of("bin/tool", [(1, "#!/usr/bin/env python3")]), "py")
+t("lang_of: a shebang that is not on line 1 does not count", lambda: m.lang_of("bin/tool", [(2, "#!/bin/bash")]), "")
+# waiver_of: the reason, without the marker
+t("waiver_of: the text is the reason alone", lambda: m.waiver_of("x = open(p)  # third-state-waiver: reads a packaged constant", ""), "reads a packaged constant")
+t("waiver_of: a waiver on the line above counts", lambda: m.waiver_of("x = open(p)", "# third-state-waiver: cannot fail at all"), "cannot fail at all")
+t("waiver_of: no waiver is the empty string", lambda: m.waiver_of("x = open(p)", ""), "")
+# git_diff: bounded in time, and its error text is cut
+def git_diff_with(rc, err):
+    seen, real = {}, subprocess.run
+    def fake(cmd, **kw):
+        seen.update(kw)
+        return subprocess.CompletedProcess(cmd, rc, stdout=b"", stderr=err)
+    subprocess.run = fake
+    try:
+        try:
+            m.git_diff(".", "a", "b"); msg = ""
+        except m.Cant as e:
+            msg = str(e)
+    finally:
+        subprocess.run = real
+    return seen.get("timeout"), msg
+t("git_diff: the call is bounded to 120 s", lambda: git_diff_with(0, b"")[0], 120)
+t("git_diff: a failed diff keeps the first 200 characters of git's stderr, no more", lambda: len(git_diff_with(128, b"x" * 300)[1].split("): ", 1)[1]), 200)
+# load_conf
+st = tempfile.mkdtemp()
+def conf(*lines):
+    with open(os.path.join(st, m.CONF), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return m.load_conf(st)
+t("load_conf: a trailing comment on a key line is dropped", lambda: conf("mode=warn   # temporary"), ("ok", "warn", 100))
+t("load_conf: a comment line between keys is skipped", lambda: conf("# header", "mode=warn", "enforce_pct=50"), ("ok", "warn", 50))
+t("load_conf: enforce_pct=1 is the lowest valid value", lambda: conf("enforce_pct=1"), ("ok", "enforce", 1))
+t("load_conf: enforce_pct=0 is invalid", lambda: conf("enforce_pct=0")[0], "invalid:enforce_pct=0")
+t("load_conf: enforce_pct= with no number is invalid, not a crash", lambda: conf("enforce_pct=")[0], "invalid:enforce_pct=")
+# arm_of: the draw is int(sha256("third-state-reads:<bead>")[:8 hex digits], 16) % 100, and the arm is "enforce" only when that is BELOW the pct
+draw = {"ga-a": 25, "ga-c": 14, "ga-d": 67, "ga-e": 86, "ga-f": 15, "ga-g": 79, "ga-h": 13}
+empty = tempfile.mkdtemp()
+for b, h in sorted(draw.items()):
+    t("arm_of: %s draws %d, so pct=%d is a holdout (the draw is not below it)" % (b, h, h), lambda b=b, h=h: m.arm_of(empty, b, h, False), ("holdout", ""))
+    t("arm_of: %s draws %d, so pct=%d is enforce" % (b, h, h + 1), lambda b=b, h=h: m.arm_of(empty, b, h + 1, False), ("enforce", ""))
+dirstate = tempfile.mkdtemp(); os.mkdir(os.path.join(dirstate, m.ARMS))
+t("arm_of: an arms path that is a directory is unreadable, said with the OS's own text", lambda: m.arm_of(dirstate, "ga-q", 50, False), (None, "arms file unreadable (%s)" % os.strerror(errno.EISDIR)))
+# the crash handler: an uncaught exception in main() is 'could not tell' (2), said as an internal error
+def crash():
+    real = argparse.ArgumentParser.parse_args
+    def boom(self, *a, **k):
+        raise RuntimeError("boom")
+    argparse.ArgumentParser.parse_args = boom
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            runpy.run_path(chk, run_name="__main__")
+    except SystemExit as e:
+        return e.code, "internal error: RuntimeError: boom" in buf.getvalue()
+    finally:
+        argparse.ArgumentParser.parse_args = real
+    return None, False
+t("main: an uncaught exception ends as exit 2 and says 'internal error'", crash, (2, True))
+PYEOF
+UOUT="$("$PY" -I "$W/unit.py" "$CHK" 2>&1)"; URC=$?
+while IFS= read -r l; do case "$l" in "ok   "*) ok "${l#ok   }" ;; "") ;; *) bad "$l" ;; esac; done <<< "$UOUT"
+[ "$URC" = 0 ] || bad "D2a unit block exited $URC"
+
+# D2b: through the CLI, on throw-away repos
+conf mode=enforce
+newrepo f1; fx file prod | put lib/gone.py; commit old; git -C "$R" update-ref refs/remotes/origin/main HEAD; git -C "$R" rm -q lib/gone.py; commit gone
+chk; want 0 "a branch that only DELETES a file (+++ /dev/null) is ok, not 'could not tell'" "0 recognised new read"
+newrepo f2; fx file prod | put lib/old.py; commit old; git -C "$R" update-ref refs/remotes/origin/main HEAD; printf 'def load(p):\n    return None\n' | put lib/old.py; commit drop
+chk; want 0 "replacing a read with other code removes a read: the '-' line of the diff is not a new read" "0 recognised new read"
+newrepo f3; printf 'package x\nfunc a() { os.ReadFile("a") }\nfunc b() { os.ReadFile("b") }\nfunc c() { os.ReadFile("c") }\nfunc d() { os.ReadFile("d") }\nfunc e() { os.ReadFile("e") }\n' | put pkg/x.go; commit r
+chk; want 2 "unsupported language with 5 read-looking lines: could not tell" "no rules for"
+N="$(printf '%s\n' "$OUT" | grep -c 'is code in a language this check has no rules for')"
+[ "$N" = 3 ] && ok "...and it names at most 3 of them (not 2, not 4, not all five)" || bad "unsupported-language lines named: $N, want 3"
+newrepo f4; printf '%s\n' 'def w(c):' '    c.execute(' '        # one' '        # two' '        # three' '        "INSERT INTO t VALUES (1)"' '    )' | put lib/w.py; commit r
+chk; want 1 "a write 4 added lines below its execute( is outside the probe (3 lines): the call is a read" "lib/w.py:2 "
+newrepo f5; printf '%s\n' 'def w(c):' '    c.execute(' '        # one' '        # two' '        "INSERT INTO t VALUES (1)"' '    )' | put lib/w.py; commit r
+chk; want 0 "control: a write 3 added lines below its execute( is inside the probe: not a read" "0 recognised new read"
+chk --help; want 0 "--help prints the one-line description taken from the docstring" "refuses a NEW failable read"
+newrepo f6; fx file prod | put lib/m_file.py; commit r
+cityrun() { OUT="$(env -u THIRD_STATE_READS_STATE_DIR -u GC_CITY -u GC_CITY_PATH "$@" "$PY" -I "$CHK" --repo "$R" --no-record 2>&1)"; RC=$?; }
+cityrun GC_CITY="$W/cityA"; want 0 "state dir from GC_CITY alone: the conf is looked for in its .gc/" "no $W/cityA/\.gc/third-state-reads\.conf"
+cityrun GC_CITY_PATH="$W/cityB"; want 0 "state dir from GC_CITY_PATH alone" "no $W/cityB/\.gc/third-state-reads\.conf"
+cityrun GC_CITY="$W/cityA" GC_CITY_PATH="$W/cityB"; want 0 "GC_CITY wins over GC_CITY_PATH when both are set" "no $W/cityA/\.gc/third-state-reads\.conf"
+conf mode=enforce; chk --base no-such-ref; want 2 "a diff that could not be taken says reads=0 on the verdict line" "verdict=nao-sei mode=enforce arm=enforce reads=0 "
+conf mode=warn; chk; want 0 "warn: the AVISO line names the mode" "AVISO \(mode warn, does not refuse\)"
+conf enforce_pct=50; chk --bead ga-d --no-record; want 0 "holdout arm (ga-d draws 67, not below 50): the AVISO line names the arm" "AVISO \(mode holdout, does not refuse\)"
+chk --bead ga-a --no-record; want 1 "enforce arm (ga-a draws 25, below 50) is refused" "REFUSED"
+conf mode=enforce
+newrepo f8; LONG="$(printf 'a%.0s' $(seq 1 150))"; printf 'def f(p):\n    return open("%s").read()\n' "$LONG" | put lib/long.py; commit r
+chk; want 1 "a long read line is shown cut at exactly 110 characters" "lib/long\.py:2  \[file\]  .{110}$"
+newrepo f9; for i in 1 2 3 4 5; do printf 'a = 1\n' | put "cfg/a$i.toml"; done; commit r
+chk; want 0 "5 files with no rules: all five are named, no '...'" "NOT analysed .*: cfg/a1\.toml, cfg/a2\.toml, cfg/a3\.toml, cfg/a4\.toml, cfg/a5\.toml$"
+newrepo f10; for i in 1 2 3 4 5 6; do printf 'a = 1\n' | put "cfg/a$i.toml"; done; commit r
+chk; want 0 "6 files with no rules: the first five are named, then ' ...'" "NOT analysed .*: cfg/a1\.toml, cfg/a2\.toml, cfg/a3\.toml, cfg/a4\.toml, cfg/a5\.toml \.\.\.$"
+rm -f "$STATE/third-state-reads-arms.jsonl"; chk --bead ga-pct
+grep -q '"pct": 100' "$STATE/third-state-reads-arms.jsonl" && ok "no enforce_pct in the conf: the arm row records pct 100" || bad "arm row pct: $(cat "$STATE/third-state-reads-arms.jsonl" 2>/dev/null)"
+rm -f "$STATE/third-state-reads-arms.jsonl"
 
 echo "== E. wiring: step 2e of the gate formula, extracted and run; gate-done.md =="
 STEP="$W/step2e.sh"
