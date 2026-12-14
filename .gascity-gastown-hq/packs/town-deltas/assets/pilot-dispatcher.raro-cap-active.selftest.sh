@@ -12,14 +12,18 @@
 #   (R4) a conta é de TODOS os workers: o raro em curso do dog (HQ) conta contra o raro do wa-worker (4 ativas somando dog + wa-worker, 1 raro → segura);
 #   (R5) a sessão do NÓ conta como ativa (wa-worker-remote-mini16) e a faixa Kimi não: 3 do mini + 5 do nó = 8 ativas → teto 2 → cabe; a kimi ativa não sobe o teto;
 #   (R6) roster que não se leu (gc falha) → NÃO SEI: segura (kind=unread), nunca solta e nunca "0 sessões".
+#   (R7-R9, ga-u69jmnr: a cobertura que o veredito do gate ga-5qsdmht deu por perdida quando a seção (B) do raro-cap-node saiu) · (R7) pasta do nó que não se lê (elo quebrado, agent.toml que é pasta) →
+#   NÃO SEI, segura, nunca «só o mini»; pasta -remote sem agent.toml não é pool do nó e não segura · (R8) 0 sessões ativas é leitura VÁLIDA: teto 1 (nunca «não sei») · (R9) o cache da varredura (active.n):
+#   a mesma varredura não relê o gc; chave de OUTRA varredura não vale.
 # COMO RODA: as funções saem VERBATIM do dispatcher (awk) e rodam num shell filho; `bd` e `gc` são executáveis falsos num PATH sem os de verdade (selftest-sandbox-path.lib.sh).
-# Variáveis: PILOT_DISPATCHER_PATH
+# Variáveis: PILOT_DISPATCHER_PATH · ACT_MUTANT=1 (para no 1º ✗: a bancada de mutantes, pilot-dispatcher.raro-cap-active.mutants.selftest.sh)
 set -uo pipefail
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DISPATCHER="${PILOT_DISPATCHER_PATH:-$SELF_DIR/pilot-dispatcher.sh}"
 PASS=0; FAIL=0
-ok()  { PASS=$((PASS+1)); echo "  ✓ $*"; }
-bad() { FAIL=$((FAIL+1)); echo "  ✗ $*"; }
+CELL=""
+ok()  { PASS=$((PASS+1)); [ -n "${ACT_MUTANT:-}" ] || echo "  ✓ $CELL $*"; }
+bad() { FAIL=$((FAIL+1)); echo "  ✗ $CELL $*"; [ -z "${ACT_MUTANT:-}" ] || { echo "RESULT $FAIL falhas / $((PASS+FAIL)) casos"; exit 1; }; }
 [ -f "$DISPATCHER" ] || { echo "FATAL: dispatcher not found at $DISPATCHER" >&2; exit 2; }
 . "$SELF_DIR/selftest-sandbox-path.lib.sh" || { echo "FATAL: cannot source $SELF_DIR/selftest-sandbox-path.lib.sh" >&2; exit 2; }
 
@@ -84,7 +88,7 @@ run() {
     PILOT_RARO_STATE_DIR="$WORK/state"; export PILOT_RARO_STATE_DIR
     unset PILOT_RARO_CAP PILOT_RARO_CAP_DIV PILOT_TEST_RARO_IN_FLIGHT_COUNT
     # as vagas CONFIGURADAS do mini (o dado do incidente: mini 10 + nó 15 = 25)
-    PILOT_WA_WORKER_MAX=10; PILOT_PS_WORKER_MAX=2; PILOT_DOG_POOL_MAX=3
+    PILOT_WA_WORKER_MAX=10; PILOT_PS_WORKER_MAX=2
     PILOT_SESSION_ROSTER_TTL_SECS=0
     _TOPUP_RIG_PATHS="$WORK/rig-wa
 $WORK/rig-ps"
@@ -98,45 +102,76 @@ $WORK/rig-ps"
 CAND='{"id":"ga-cand","labels":["raro-de:ga-src","story:approved"],"metadata":{"gc.routed_to":"wa-worker"}}'
 ASK='_pilot_raro_cap_full_for "$JS" wa-worker; echo "rc=$? kind=${_PRARO_KIND:-} n=${_PRARO_N:-} teto=${_PRARO_TETO:-}"'
 
-echo "── (R1) o incidente: 25 vagas configuradas, 4 sessões ativas, 1 raro em curso → o 2º raro é segurado"
+echo "── (R1) o incidente: 25 vagas configuradas, 4 sessões ativas, 1 raro em curso → o 2º raro é segurado"; CELL=R1
 reset; node_agent wa-worker-remote-mini16 15
 roster wa-worker:active:3 gastown.dog:active:1 wa-worker:asleep:14 ps-worker:asleep:13
 put rig-wa inprog "[$(raro_bead ga-run wa-worker-1 wa-worker)]"
 r=$(JS="$CAND" run "$ASK")
 case "$r" in "rc=0 kind=full "*) ok "4 ativas (14+13 dormindo não contam), 1 raro em curso: SEGURA (cheio) — $r" ;; *) bad "devia segurar (teto = max(1, 4 ativas/4) = 1; o Pilot usou as 25 vagas → teto 6): $r" ;; esac
 
-echo "── (R2) o teto sobe com as sessões ativas"
+echo "── (R2) o teto sobe com as sessões ativas"; CELL=R2
 reset; node_agent wa-worker-remote-mini16 15
 roster wa-worker:active:6 gastown.dog:active:2 wa-worker:asleep:14
 put rig-wa inprog "[$(raro_bead ga-run wa-worker-1 wa-worker)]"
 r=$(JS="$CAND" run "$ASK")
 case "$r" in "rc=1 "*"teto=2") ok "8 ativas, 1 raro em curso: CABE (teto 2) — $r" ;; *) bad "8 ativas → teto 2, 1 em curso devia caber: $r" ;; esac
 
-echo "── (R3) piso 1: com poucas sessões o raro ainda roda"
+echo "── (R3) piso 1: com poucas sessões o raro ainda roda"; CELL=R3
 reset; node_agent wa-worker-remote-mini16 15
 roster wa-worker:active:2 gastown.dog:active:1
 r=$(JS="$CAND" run "$ASK")
 case "$r" in "rc=1 "*"teto=1") ok "3 ativas, nenhum raro em curso: CABE (piso 1) — $r" ;; *) bad "3 ativas e 0 raro devia caber com teto 1: $r" ;; esac
 
-echo "── (R4) a conta soma todos os workers: o raro do dog (HQ) conta contra o raro do wa-worker"
+echo "── (R4) a conta soma todos os workers: o raro do dog (HQ) conta contra o raro do wa-worker"; CELL=R4
 reset; node_agent wa-worker-remote-mini16 15
 roster wa-worker:active:3 gastown.dog:active:1
 put city inprog "[$(raro_bead ga-dogrun gastown.dog-1 gastown.dog)]"
 r=$(JS="$CAND" run "$ASK")
 case "$r" in "rc=0 kind=full "*) ok "4 ativas somando dog + wa-worker, 1 raro no dog: o raro do wa-worker é SEGURADO — $r" ;; *) bad "o raro em curso do dog devia contar (4 ativas → teto 1): $r" ;; esac
 
-echo "── (R5) a sessão do nó conta como ativa; a faixa Kimi não"
+echo "── (R5) a sessão do nó conta como ativa; a faixa Kimi não"; CELL=R5
 reset; node_agent wa-worker-remote-mini16 15
 roster wa-worker:active:3 wa-worker-remote-mini16:active:5 kimi-worker-remote:active:6
 put rig-wa inprog "[$(raro_bead ga-run wa-worker-1 wa-worker)]"
 r=$(JS="$CAND" run "$ASK")
 case "$r" in "rc=1 "*"teto=2") ok "3 do mini + 5 do nó = 8 ativas (6 da kimi fora): CABE com teto 2 — $r" ;; *) bad "sessões do nó devem contar (8 → teto 2) e as da kimi não (14 → teto 3): $r" ;; esac
 
-echo "── (R6) roster que não se leu → NÃO SEI: segura, nunca solta"
+echo "── (R6) roster que não se leu → NÃO SEI: segura, nunca solta"; CELL=R6
 reset; node_agent wa-worker-remote-mini16 15
 roster wa-worker:active:8; : > "$WORK/gc.fail"
 r=$(JS="$CAND" run "$ASK")
 case "$r" in "rc=0 kind=unread "*) ok "gc session list falhou: SEGURA como não-li (kind=unread) — $r" ;; *) bad "roster ilegível devia SEGURAR (kind=unread): $r" ;; esac
+
+echo "── (R7) pasta do nó que não se lê → NÃO SEI: segura, nunca «só o mini»; pasta sem agent.toml não é pool do nó"; CELL=R7
+ASKW='_pilot_raro_cap_full_for "$JS" wa-worker; echo "rc=$? kind=${_PRARO_KIND:-} teto=${_PRARO_TETO:-} why=[${_PRARO_WHY:-}]"'
+reset; roster wa-worker:active:8; mkdir -p "$WORK/city/agents/dog-remote"; ln -s "$WORK/nao-existe/agent.toml" "$WORK/city/agents/dog-remote/agent.toml"
+r=$(JS="$CAND" run "$ASKW")
+case "$r" in "rc=0 kind=unread "*"agents/*-remote*"*) ok "agent.toml do nó é elo quebrado: SEGURA como não-li (e não conta «8 do mini → cabe») — $r" ;; *) bad "elo quebrado devia SEGURAR (kind=unread, motivo agents/*-remote*): $r" ;; esac
+reset; roster wa-worker:active:8; mkdir -p "$WORK/city/agents/dog-remote/agent.toml"
+r=$(JS="$CAND" run "$ASKW")
+case "$r" in "rc=0 kind=unread "*"agents/*-remote*"*) ok "agent.toml do nó que existe e é pasta (não é arquivo legível): SEGURA como não-li — $r" ;; *) bad "agent.toml que é pasta devia SEGURAR (kind=unread): $r" ;; esac
+reset; roster wa-worker:active:8; mkdir -p "$WORK/city/agents/dog-remote-mini16"
+r=$(JS="$CAND" run "$ASKW")
+case "$r" in "rc=1 "*"teto=2 "*) ok "pasta -remote SEM agent.toml não é pool do nó: pula, conta só o que há (8 ativas → teto 2, cabe) — $r" ;; *) bad "pasta sem agent.toml devia ser pulada (rc=1, teto 2), não segurar: $r" ;; esac
+
+echo "── (R8) 0 sessões ativas é leitura válida → teto 1, nunca «não sei»"; CELL=R8
+reset; roster wa-worker:asleep:5 gastown.dog:asleep:2
+r=$(JS="$CAND" run "$ASK")
+case "$r" in "rc=1 "*"teto=1") ok "0 ativas (7 dormindo) e nenhum raro em curso: CABE com teto 1 — $r" ;; *) bad "0 ativas é leitura válida (piso 1, cabe), não kind=unread: $r" ;; esac
+reset; roster wa-worker:asleep:5 gastown.dog:asleep:2
+put rig-wa inprog "[$(raro_bead ga-run wa-worker-1 wa-worker)]"
+r=$(JS="$CAND" run "$ASK")
+case "$r" in "rc=0 kind=full "*"teto=1") ok "0 ativas e 1 raro em curso: SEGURA como cheio (n 1 >= teto 1), não como não-li — $r" ;; *) bad "0 ativas + 1 raro devia dar kind=full teto=1: $r" ;; esac
+
+echo "── (R9) o cache da varredura (active.n): a mesma varredura não relê o gc; a chave de OUTRA varredura não vale"; CELL=R9
+reset; roster wa-worker:active:4
+put rig-wa inprog "[$(raro_bead ga-run wa-worker-1 wa-worker)]"
+r1=$(JS="$CAND" run "$ASK"); : > "$WORK/gc.fail"
+r2=$(JS="$CAND" run "$ASK")
+case "$r1" in "rc=0 kind=full "*) case "$r2" in "rc=0 kind=full "*"teto=1") ok "a 2ª pergunta da MESMA varredura usa o active.n (o gc já falha e ela não vira kind=unread) — $r2" ;; *) bad "a 2ª pergunta releu o gc em vez do cache da varredura: 1ª [$r1] 2ª [$r2]" ;; esac ;; *) bad "a 1ª pergunta devia segurar (4 ativas, 1 raro): $r1" ;; esac
+reset; roster wa-worker:active:4; printf '999.1 50\n' > "$WORK/state/active.n"
+r=$(JS="$CAND" run "$ASK")
+case "$r" in "rc=1 "*"teto=1") ok "active.n de OUTRA varredura (chave 999.1, 50 ativas) é ignorado: relê o gc e dá 4 ativas → teto 1 — $r" ;; *) bad "o cache de outra varredura valeu (50 ativas → teto 12) ou a leitura quebrou: $r" ;; esac
 
 echo "RESULT $FAIL falhas / $((PASS+FAIL)) casos"
 [ "$FAIL" = 0 ]

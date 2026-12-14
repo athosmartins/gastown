@@ -36,7 +36,7 @@ trap 'chmod -R u+rwX "$WORK" 2>/dev/null; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/city" "$WORK/rig-wa" "$WORK/rig-ps" "$WORK/state"
 sandbox_path_init "$WORK" jq timeout mkdir dirname cat date grep sed mv rm wc tr head || exit 2
 
-FUNC_LABEL="$(need_fn _pilot_raro_label_state)"; FUNC_TETO="$(need_fn _pilot_raro_teto)"; FUNC_PMAX="$(need_fn _pilot_raro_pool_max)"; FUNC_ACT="$(need_fn _pilot_raro_active_count)"; FUNC_ACTT="$(need_fn _pilot_raro_active_templates)"
+FUNC_LABEL="$(need_fn _pilot_raro_label_state)"; FUNC_TETO="$(need_fn _pilot_raro_teto)"; FUNC_ACT="$(need_fn _pilot_raro_active_count)"; FUNC_ACTT="$(need_fn _pilot_raro_active_templates)"
 FUNC_POT="$(need_fn _pilot_raro_pool_of_target)"; FUNC_POB="$(need_fn _pilot_raro_pool_of_bead)"; FUNC_COUNT="$(need_fn _pilot_raro_in_flight_count)"
 FUNC_ADMIT="$(need_fn _pilot_raro_admit)"; FUNC_FULL="$(need_fn _pilot_raro_cap_full_for)"; FUNC_SAY="$(need_fn _pilot_raro_hold_say)"
 FUNC_STAGE="$(need_fn _topup_exclude_raro_capped)"; FUNC_NOTE="$(need_fn _pilot_raro_note_open)"; FUNC_EMIT="$(need_fn _pilot_sweep_emit)"
@@ -90,10 +90,9 @@ run_rc() {
     warn() { echo "WARN $*" >> "$WORK/lines.txt"; }
     GC_CITY="$WORK/city"; DRY_RUN=0
     PILOT_RARO_STATE_DIR="$WORK/state"; export PILOT_RARO_STATE_DIR
-    unset PILOT_RARO_CAP PILOT_RARO_CAP_DIV PILOT_DOG_POOL_MAX PILOT_TEST_RARO_IN_FLIGHT_COUNT
+    unset PILOT_RARO_CAP PILOT_RARO_CAP_DIV PILOT_TEST_RARO_IN_FLIGHT_COUNT
     PILOT_WA_WORKER_MAX=4; PILOT_PS_WORKER_MAX=2
     [ "${RC_WA_MAX+x}" = x ] && PILOT_WA_WORKER_MAX="$RC_WA_MAX"
-    [ "${RC_DOG_MAX+x}" = x ] && PILOT_DOG_POOL_MAX="$RC_DOG_MAX"
     PILOT_TEST_RARO_ACTIVE_SESSIONS=4; [ "${RC_DOG_MAX+x}" = x ] && PILOT_TEST_RARO_ACTIVE_SESSIONS="$RC_DOG_MAX"   # ga-dnap4dj.3: o teto vem das sessões ATIVAS (semente), não das vagas; RC_DOG_MAX segue como o número do teste
     _TOPUP_RIG_PATHS="$WORK/rig-wa
 $WORK/rig-ps"
@@ -102,7 +101,7 @@ $RC_EXTRA_RIG"
     _TOPUP_RIG_PATHS_JSON='{"rigs":[]}'
     [ "${RC_RIGS_RAW+x}" = x ] && _TOPUP_RIG_PATHS_JSON="$RC_RIGS_RAW"
     eval "$RARO_INIT"; _PRARO_T0=1
-    eval "$FUNC_LABEL"; eval "$FUNC_TETO"; eval "$FUNC_PMAX"; eval "$FUNC_ACT"; eval "$FUNC_ACTT"; eval "$FUNC_POT"; eval "$FUNC_POB"; eval "$FUNC_COUNT"; eval "$FUNC_ADMIT"; eval "$FUNC_FULL"; eval "$FUNC_SAY"; eval "$FUNC_STAGE"; eval "$FUNC_NOTE"
+    eval "$FUNC_LABEL"; eval "$FUNC_TETO"; eval "$FUNC_ACT"; eval "$FUNC_ACTT"; eval "$FUNC_POT"; eval "$FUNC_POB"; eval "$FUNC_COUNT"; eval "$FUNC_ADMIT"; eval "$FUNC_FULL"; eval "$FUNC_SAY"; eval "$FUNC_STAGE"; eval "$FUNC_NOTE"
     _pilot_priority_pool_bound_pre() { return 1; }
     eval "$1"
   ) 2>&1 | tail -"${RC_TAIL:-1}"

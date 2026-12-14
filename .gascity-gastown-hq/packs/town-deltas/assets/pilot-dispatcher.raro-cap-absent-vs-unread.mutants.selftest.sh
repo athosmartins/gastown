@@ -39,11 +39,6 @@ M = [
     ("fechada-vira-viva", 'elif ($sl[$c.sling].status == "closed") or ($sl[$c.sling].status == "done") then "no"', 'elif false then "no"', "S4"),
     ("rota-propria-perde-para-ausente", 'if mine($c.routed; $c.assignee) then "yes"', 'if mine($c.routed; $c.assignee) and (($c.sling == "") or ($sl[$c.sling] != null)) then "yes"', "S5"),
     ("ids-do-motivo-sem-sanear", 'gsub("[^A-Za-z0-9._-]"; "?") | ', '', "S7"),
-    ("leitor-ambiguo-rc0", 'if (bad || n > 1) exit 3;', 'if (bad) exit 3;', "C1"),
-    ("awk-que-falha-calado", "' \"$_f\" 2>/dev/null) || return 1", "' \"$_f\" 2>/dev/null) || true", "C1"),
-    ("arquivo-ilegivel-vira-vazio", '{ [ -f "$_f" ] && [ -r "$_f" ]; } || return 1', '{ [ -f "$_f" ] && [ -r "$_f" ]; } || return 0', "C2"),
-    ("chave-do-dog-torta-calada", r'inb && /^max_active_sessions[ \t]*=/ { bk = 1; next }', 'inb && 0 { next }', "C4"),
-    ("pool-max-cai-no-motor", '_d=$(_pilot_raro_dog_max_from_city) || return 1', '_d=$(_pilot_raro_dog_max_from_city) || true', "C5"),
 ]
 src = open(dispatcher, encoding='utf-8').read()
 for name, a, b, cell in M:
