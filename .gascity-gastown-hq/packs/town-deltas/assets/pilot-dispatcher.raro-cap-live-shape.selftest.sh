@@ -36,11 +36,11 @@ trap 'chmod -R u+rwX "$WORK" 2>/dev/null; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/city" "$WORK/rig-wa" "$WORK/rig-ps" "$WORK/state"
 sandbox_path_init "$WORK" jq timeout mkdir dirname cat date grep sed mv rm wc tr head || exit 2
 
-FUNC_LABEL="$(need_fn _pilot_raro_label_state)"; FUNC_TETO="$(need_fn _pilot_raro_teto)"; FUNC_PMAX="$(need_fn _pilot_raro_pool_max)"
+FUNC_LABEL="$(need_fn _pilot_raro_label_state)"; FUNC_TETO="$(need_fn _pilot_raro_teto)"; FUNC_PMAX="$(need_fn _pilot_raro_pool_max)"; FUNC_ACT="$(need_fn _pilot_raro_active_count)"; FUNC_ACTT="$(need_fn _pilot_raro_active_templates)"
 FUNC_POT="$(need_fn _pilot_raro_pool_of_target)"; FUNC_POB="$(need_fn _pilot_raro_pool_of_bead)"; FUNC_COUNT="$(need_fn _pilot_raro_in_flight_count)"
 FUNC_ADMIT="$(need_fn _pilot_raro_admit)"; FUNC_FULL="$(need_fn _pilot_raro_cap_full_for)"; FUNC_SAY="$(need_fn _pilot_raro_hold_say)"
 FUNC_STAGE="$(need_fn _topup_exclude_raro_capped)"; FUNC_NOTE="$(need_fn _pilot_raro_note_open)"; FUNC_EMIT="$(need_fn _pilot_sweep_emit)"
-RARO_INIT="$(grep -E '^_PRARO_(T0|N|POOL|MAX|TETO|WHY)=' "$DISPATCHER")"
+RARO_INIT="$(grep -E '^_PRARO_(T0|N|POOL|ACTIVE|TETO|WHY)=' "$DISPATCHER")"
 [ "$(printf '%s\n' "$RARO_INIT" | grep -c .)" = 6 ] || { echo "FATAL: _PRARO_* initialisers not found in $DISPATCHER" >&2; exit 2; }
 
 # bd falso (executável de verdade): lê os arquivos do próprio store. inprog.json / inflight.json = as duas listas por store; all.json = TODAS as beads do store, de qualquer status, de onde `list --id`
@@ -94,6 +94,7 @@ run_rc() {
     PILOT_WA_WORKER_MAX=4; PILOT_PS_WORKER_MAX=2
     [ "${RC_WA_MAX+x}" = x ] && PILOT_WA_WORKER_MAX="$RC_WA_MAX"
     [ "${RC_DOG_MAX+x}" = x ] && PILOT_DOG_POOL_MAX="$RC_DOG_MAX"
+    PILOT_TEST_RARO_ACTIVE_SESSIONS=4; [ "${RC_DOG_MAX+x}" = x ] && PILOT_TEST_RARO_ACTIVE_SESSIONS="$RC_DOG_MAX"   # ga-dnap4dj.3: o teto vem das sessões ATIVAS (semente), não das vagas; RC_DOG_MAX segue como o número do teste
     _TOPUP_RIG_PATHS="$WORK/rig-wa
 $WORK/rig-ps"
     [ -n "${RC_EXTRA_RIG:-}" ] && _TOPUP_RIG_PATHS="$_TOPUP_RIG_PATHS
@@ -101,7 +102,7 @@ $RC_EXTRA_RIG"
     _TOPUP_RIG_PATHS_JSON='{"rigs":[]}'
     [ "${RC_RIGS_RAW+x}" = x ] && _TOPUP_RIG_PATHS_JSON="$RC_RIGS_RAW"
     eval "$RARO_INIT"; _PRARO_T0=1
-    eval "$FUNC_LABEL"; eval "$FUNC_TETO"; eval "$FUNC_PMAX"; eval "$FUNC_POT"; eval "$FUNC_POB"; eval "$FUNC_COUNT"; eval "$FUNC_ADMIT"; eval "$FUNC_FULL"; eval "$FUNC_SAY"; eval "$FUNC_STAGE"; eval "$FUNC_NOTE"
+    eval "$FUNC_LABEL"; eval "$FUNC_TETO"; eval "$FUNC_PMAX"; eval "$FUNC_ACT"; eval "$FUNC_ACTT"; eval "$FUNC_POT"; eval "$FUNC_POB"; eval "$FUNC_COUNT"; eval "$FUNC_ADMIT"; eval "$FUNC_FULL"; eval "$FUNC_SAY"; eval "$FUNC_STAGE"; eval "$FUNC_NOTE"
     _pilot_priority_pool_bound_pre() { return 1; }
     eval "$1"
   ) 2>&1 | tail -"${RC_TAIL:-1}"
@@ -135,7 +136,10 @@ r=$(JS="$NEW" RC_DOG_MAX=8 run_rc "$DOG"); n=$(bdcalls); ids=$(grep -c 'list --j
 [ "$n" = 7 ] && [ "$ids" = 1 ] && ok "as 3 slings se leem numa chamada só (bd list --id ga-s1,ga-s2,ga-s3): 6 listas dos stores + 1 = 7 chamadas" || bad "chamadas ao bd: $n (esperado 7), com a lista das slings: $ids"
 reset; hq_put "$(story ga-r-wa ga-s-wa)" "$(sling ga-s-wa ga-r-wa in_progress wa-worker-1 wa-worker)"
 r=$(JS="$NEW" RC_DOG_MAX=4 run_rc "$DOG"); w=$(JS="$(story ga-r-new2 '')" run_rc '_pilot_raro_cap_full_for "$JS" wa-worker; echo "rc=$? n=$_PRARO_N"')
-[ "$r" = "rc=1 n=0 teto=1 kind=" ] && [ "$w" = "rc=0 n=1" ] && ok "sling viva roteada ao wa-worker: não conta para o dog e conta para o wa-worker" || bad "atribuição por pool da sling: dog=[$r] wa=[$w]"
+[ "$r" = "rc=0 n=1 teto=1 kind=full" ] && [ "$w" = "rc=0 n=1" ] && ok "sling viva roteada ao wa-worker: a conta é uma só (ga-dnap4dj.3) — conta para o dog e para o wa-worker" || bad "atribuição da sling na conta única: dog=[$r] wa=[$w]"
+reset; hq_put "$(story ga-r-kimi ga-s-kimi)" "$(sling ga-s-kimi ga-r-kimi in_progress kimi-worker-1 kimi-worker)"
+r=$(JS="$NEW" RC_DOG_MAX=4 run_rc "$DOG")
+[ "$r" = "rc=1 n=0 teto=1 kind=" ] && ok "sling viva roteada a quem não é worker dos 3 pools (kimi-worker): não conta" || bad "sling de fora dos 3 pools contou: $r"
 reset; hq_put "$(jq -cn '{id:"ga-r-node",status:"in_progress",priority:3,issue_type:"bug",assignee:"dog-remote-1",labels:["raro-de:ga-src","story:approved","story:in-flight"],metadata:{"pilot.sling_bead":"ga-r-node","pilot.dispatched_at":"1796998332"}}')"
 r=$(JS="$NEW" RC_DOG_MAX=4 run_rc "$DOG"); n=$(bdcalls)
 [ "$r" = "rc=0 n=1 teto=1 kind=full" ] && [ "$n" = 6 ] && ok "raro do nó (assignee dog-remote-1, sling = ela mesma): CONTA no dog (o nó entra no teto, ga-5lb1rct) e sem ler sling nenhuma (6 chamadas)" || bad "raro do nó: $r, chamadas=$n"
@@ -168,7 +172,7 @@ case "$r" in "rc=0 kind=unread why=[contagem de raro em curso"*"diretorio"*) ok 
 echo "── (C) a varredura seguinte vê o raro que a anterior despachou (o teto é de raro EM CURSO, não por varredura)"
 reset
 r=$(JS="$NEW" RC_DOG_MAX=4 run_rc '
-  if _pilot_raro_cap_full_for "$JS" gastown.dog; then echo "varredura 1: segura"; else _pilot_raro_admit gastown.dog; read -r k n < "$PILOT_RARO_STATE_DIR/gastown.dog.n"; echo "v1 admite (n=$n)"; fi')
+  if _pilot_raro_cap_full_for "$JS" gastown.dog; then echo "varredura 1: segura"; else _pilot_raro_admit gastown.dog; read -r k n < "$PILOT_RARO_STATE_DIR/all.n"; echo "v1 admite (n=$n)"; fi')
 [ "$r" = "v1 admite (n=1)" ] && ok "varredura 1: nada em curso, a primeira raro é admitida" || bad "varredura 1: $r"
 # o Pilot despachou: a story ganhou story:in-flight e a sling nasceu aberta e roteada ao dog; na varredura seguinte (outra chave) a contagem começa do zero e tem de achá-la
 hq_put "$(story ga-r-new ga-s-new)" "$(sling ga-s-new ga-r-new open '' gastown.dog)"
@@ -250,8 +254,8 @@ M = [
     ("rota-da-propria-bead-perdida", 'if mine($c.routed; $c.assignee) then "yes"', 'if false then "yes"'),
     ("sem-unique-por-id", '[ .[] | select(.v == "yes") | .id ] | unique | length', '[ .[] | select(.v == "yes") | .id ] | length'),
     ("sling-sem-status-nao-e-ilegivel", '((.status | type) != "string")', 'false'),
-    ("kind-vagas-vira-full", 'if ! _teto=$(_pilot_raro_teto "$_max"); then\n    _PRARO_KIND="unread"', 'if ! _teto=$(_pilot_raro_teto "$_max"); then\n    _PRARO_KIND="full"'),
-    ("kind-contagem-vira-full", 'if ! _pilot_raro_in_flight_count "$_pool"; then\n    _PRARO_KIND="unread"', 'if ! _pilot_raro_in_flight_count "$_pool"; then\n    _PRARO_KIND="full"'),
+    ("kind-ativas-vira-full", 'if ! _pilot_raro_active_count; then\n    _PRARO_KIND="unread"', 'if ! _pilot_raro_active_count; then\n    _PRARO_KIND="full"'),
+    ("kind-contagem-vira-full", 'if ! _pilot_raro_in_flight_count; then\n    _PRARO_KIND="unread"', 'if ! _pilot_raro_in_flight_count; then\n    _PRARO_KIND="full"'),
     ("lane-unread-vira-fila", 'if [ "${_PRARO_KIND:-}" = "unread" ]; then\n        _pilot_raro_hold_say "$pick_id"', 'if false; then\n        _pilot_raro_hold_say "$pick_id"'),
     ("one-unread-vira-fila", 'if [ "${_PRARO_KIND:-}" = "unread" ]; then\n        if [ "$DRY_RUN" = "1" ]; then', 'if false; then\n        if [ "$DRY_RUN" = "1" ]; then'),
     ("rotulo-ilegivel-calado", 'log "ga-dnap4dj.1: ${_bid:-?} tem rotulos', ': "ga-dnap4dj.1: ${_bid:-?} tem rotulos'),

@@ -44,8 +44,6 @@ M = [
     ("arquivo-ilegivel-vira-vazio", '{ [ -f "$_f" ] && [ -r "$_f" ]; } || return 1', '{ [ -f "$_f" ] && [ -r "$_f" ]; } || return 0', "C2"),
     ("chave-do-dog-torta-calada", r'inb && /^max_active_sessions[ \t]*=/ { bk = 1; next }', 'inb && 0 { next }', "C4"),
     ("pool-max-cai-no-motor", '_d=$(_pilot_raro_dog_max_from_city) || return 1', '_d=$(_pilot_raro_dog_max_from_city) || true', "C5"),
-    ("motivo-sem-o-city-toml", '[ "$_mrc" = 0 ] || _PRARO_WHY=', '[ "$_mrc" = 0 ] && _PRARO_WHY=', "C7"),
-    ("rc-do-teto-perdido", '_max=$(_pilot_raro_pool_max "$_pool") || _mrc=$?', '_max=$(_pilot_raro_pool_max "$_pool") || true', "C7"),
 ]
 src = open(dispatcher, encoding='utf-8').read()
 for name, a, b, cell in M:

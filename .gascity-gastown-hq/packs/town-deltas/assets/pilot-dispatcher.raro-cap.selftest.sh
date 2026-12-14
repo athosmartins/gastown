@@ -63,6 +63,7 @@ got=$( (
 FUNC_LABEL="$(need_fn _pilot_raro_label_state)"
 FUNC_TETO="$(need_fn _pilot_raro_teto)"
 FUNC_PMAX="$(need_fn _pilot_raro_pool_max)"
+FUNC_ACT="$(need_fn _pilot_raro_active_count)"; FUNC_ACTT="$(need_fn _pilot_raro_active_templates)"
 FUNC_POT="$(need_fn _pilot_raro_pool_of_target)"
 FUNC_POB="$(need_fn _pilot_raro_pool_of_bead)"
 FUNC_COUNT="$(need_fn _pilot_raro_in_flight_count)"
@@ -71,7 +72,7 @@ FUNC_FULL="$(need_fn _pilot_raro_cap_full_for)"
 FUNC_SAY="$(need_fn _pilot_raro_hold_say)"
 FUNC_STAGE="$(need_fn _topup_exclude_raro_capped)"
 FUNC_NOTE="$(need_fn _pilot_raro_note_open)"
-RARO_INIT="$(grep -E '^_PRARO_(T0|N|POOL|MAX|TETO|WHY)=' "$DISPATCHER")"
+RARO_INIT="$(grep -E '^_PRARO_(T0|N|POOL|ACTIVE|TETO|WHY)=' "$DISPATCHER")"
 [ "$(printf '%s\n' "$RARO_INIT" | grep -c .)" = 6 ] || { echo "FATAL: _PRARO_* initialisers (T0, N, POOL, MAX, TETO, WHY) not found in $DISPATCHER" >&2; exit 2; }
 
 # bd falso (executável de verdade): lê os arquivos do próprio store. $store/bd.fail → falha; $store/bd.junk → responde algo que não é JSON; inprog.json / inflight.json → as duas listas.
@@ -107,17 +108,15 @@ run_rc() {
     GC_CITY="$WORK/city"; DRY_RUN=0
     PILOT_RARO_STATE_DIR="$WORK/state"; export PILOT_RARO_STATE_DIR
     unset PILOT_RARO_CAP PILOT_RARO_CAP_DIV PILOT_DOG_POOL_MAX PILOT_TEST_RARO_IN_FLIGHT_COUNT
-    PILOT_WA_WORKER_MAX=4; PILOT_PS_WORKER_MAX=2
-    [ "${RC_WA_MAX+x}" = x ] && PILOT_WA_WORKER_MAX="$RC_WA_MAX"
-    [ "${RC_PS_MAX+x}" = x ] && PILOT_PS_WORKER_MAX="$RC_PS_MAX"
-    [ "${RC_DOG_MAX+x}" = x ] && PILOT_DOG_POOL_MAX="$RC_DOG_MAX"
+    # ga-dnap4dj.3: o teto vem das sessões ATIVAS (semente; RC_ACTIVE vazio-mas-definido = leitura que não veio), não das vagas configuradas
+    PILOT_TEST_RARO_ACTIVE_SESSIONS=4; [ "${RC_ACTIVE+x}" = x ] && PILOT_TEST_RARO_ACTIVE_SESSIONS="$RC_ACTIVE"
     [ "${RC_OFF+x}" = x ] && PILOT_RARO_CAP="$RC_OFF"
     _TOPUP_RIG_PATHS="$WORK/rig-wa
 $WORK/rig-ps"
     _TOPUP_RIG_PATHS_JSON='{"rigs":[]}'
     [ "${RC_RIGS_JSON:-}" = none ] && _TOPUP_RIG_PATHS_JSON=""
     eval "$RARO_INIT"; _PRARO_T0=1
-    eval "$FUNC_LABEL"; eval "$FUNC_TETO"; eval "$FUNC_PMAX"; eval "$FUNC_POT"; eval "$FUNC_POB"; eval "$FUNC_COUNT"; eval "$FUNC_ADMIT"; eval "$FUNC_FULL"; eval "$FUNC_SAY"; eval "$FUNC_STAGE"; eval "$FUNC_NOTE"
+    eval "$FUNC_LABEL"; eval "$FUNC_TETO"; eval "$FUNC_PMAX"; eval "$FUNC_ACT"; eval "$FUNC_ACTT"; eval "$FUNC_POT"; eval "$FUNC_POB"; eval "$FUNC_COUNT"; eval "$FUNC_ADMIT"; eval "$FUNC_FULL"; eval "$FUNC_SAY"; eval "$FUNC_STAGE"; eval "$FUNC_NOTE"
     # o que o resto do Pilot dá a estas funções: só o ponto de decisão "presa ao dog sem crew", controlado por arquivo, e a busca do store de uma bead pendente
     _pilot_priority_pool_bound_pre() { [ -f "$WORK/dogbound.yes" ]; }
     _topup_pending_store() { local s; for s in "$WORK/city" "$WORK/rig-wa" "$WORK/rig-ps"; do [ -f "$s/show-$2.json" ] && { printf '%s' "$s"; return 0; }; done; return 1; }
@@ -185,16 +184,16 @@ r=$(JS="$(bead ga-r1 "$RARO" '' wa-worker)" run_rc '_pilot_raro_cap_full_for "$J
 [ "$r" = "rc=0 n=1" ] && ok "raro só com story:in-flight (rota wa-worker, sem dono) conta: segura" || bad "story:in-flight não contou: $r"
 # (D4) o mesmo raro nas duas listas e em dois stores conta UMA vez (unique por id)
 reset; b="$(bead ga-run "$RARO" wa-worker-1 wa-worker)"; jq -cn --argjson b "$b" '[$b]' > "$WORK/rig-wa/inprog.json"; jq -cn --argjson b "$b" '[$b]' > "$WORK/rig-wa/inflight.json"
-r=$(JS="$(bead ga-r1 "$RARO" '' wa-worker)" RC_WA_MAX=8 run_rc '_pilot_raro_cap_full_for "$JS" wa-worker; echo "rc=$? n=$_PRARO_N teto=$_PRARO_TETO"')
-[ "$r" = "rc=1 n=1 teto=2" ] && ok "a mesma bead nas duas listas conta 1; 8 vagas → teto 2: cabe" || bad "contagem duplicada: $r"
-# (D5) raro de OUTRO pool não conta (nem o da sessão -remote- dele; a do nó do PRÓPRIO pool conta: pilot-dispatcher.raro-cap-node.selftest.sh); bead que não é raro não conta
+r=$(JS="$(bead ga-r1 "$RARO" '' wa-worker)" RC_ACTIVE=8 run_rc '_pilot_raro_cap_full_for "$JS" wa-worker; echo "rc=$? n=$_PRARO_N teto=$_PRARO_TETO"')
+[ "$r" = "rc=1 n=1 teto=2" ] && ok "a mesma bead nas duas listas conta 1; 8 sessões ativas → teto 2: cabe" || bad "contagem duplicada: $r"
+# (D5) ga-dnap4dj.3: o raro dos TRÊS pools soma numa contagem só (a sessão -remote- do dog também); bead que não é raro não conta
 reset; jq -cn --argjson a "$(bead ga-ps "$RARO" ps-worker-1 ps-worker)" --argjson b "$(bead ga-rem "$RARO" dog-remote-1 '')" --argjson c "$(bead ga-feat '["story:approved"]' wa-worker-2 wa-worker)" --argjson d "$(bead ga-dog "$RARO" gastown.dog-1 gastown.dog)" '[$a,$b,$c,$d]' > "$WORK/rig-wa/inprog.json"
 r=$(JS="$(bead ga-r1 "$RARO" '' wa-worker)" run_rc '_pilot_raro_cap_full_for "$JS" wa-worker; echo "rc=$? n=$_PRARO_N"')
-[ "$r" = "rc=1 n=0" ] && ok "raro de ps-worker e de dog (inclusive a de sessão dog-remote-1) e feature em curso NÃO contam para o wa-worker" || bad "contou o que não devia: $r"
+[ "$r" = "rc=0 n=3" ] && ok "raro de ps-worker e de dog (inclusive a de sessão dog-remote-1) contam junto com o wa-worker (n=3 ≥ teto 1: segura); a feature em curso NÃO conta" || bad "contagem dos três pools: $r"
 # (D6) o raro em curso no HQ (outro store) conta
 reset; jq -cn --argjson b "$(bead ga-run "$RARO" gastown.dog-3 gastown.dog)" '[$b]' > "$WORK/city/inprog.json"
-r=$(JS="$(bead ga-r1 "$RARO" '' gastown.dog)" RC_DOG_MAX=3 run_rc '_pilot_raro_cap_full_for "$JS" gastown.dog; echo "rc=$? n=$_PRARO_N teto=$_PRARO_TETO"')
-[ "$r" = "rc=0 n=1 teto=1" ] && ok "dog com 3 vagas (PILOT_DOG_POOL_MAX), 1 raro em curso no HQ: segura" || bad "dog: $r"
+r=$(JS="$(bead ga-r1 "$RARO" '' gastown.dog)" run_rc '_pilot_raro_cap_full_for "$JS" gastown.dog; echo "rc=$? n=$_PRARO_N teto=$_PRARO_TETO"')
+[ "$r" = "rc=0 n=1 teto=1" ] && ok "dog, 1 raro em curso no HQ, teto 1: segura" || bad "dog: $r"
 # (D7) "4 vagas e 3 raro na fila → só 1 despachada" — a mesma varredura (cache + admit)
 reset
 r=$(RC_TAIL=1 run_rc '
@@ -230,17 +229,14 @@ r=$(JS="$(bead ga-r1 "$RARO" '' wa-worker)" run_rc '_pilot_raro_cap_full_for "$J
 reset
 r=$(JS="$(bead ga-r1 "$RARO" '' wa-worker)" RC_RIGS_JSON=none run_rc '_pilot_raro_cap_full_for "$JS" wa-worker; echo "rc=$?"')
 [ "$r" = "rc=0" ] && ok "lista de rigs que não veio (contagem só do HQ seria incompleta): SEGURA" || bad "sem lista de rigs liberou o raro: $r"
-for mx in "" abc 0; do
+for mx in "" abc; do
   reset
-  r=$(JS="$(bead ga-r1 "$RARO" '' wa-worker)" RC_WA_MAX="$mx" run_rc '_pilot_raro_cap_full_for "$JS" wa-worker; echo "rc=$? why=[$_PRARO_WHY]"')
-  case "$r" in "rc=0 why=[vagas de wa-worker ilegiveis"*) ok "vagas do pool '$mx': SEGURA — $r" ;; *) bad "vagas '$mx' liberaram o raro: $r" ;; esac
+  r=$(JS="$(bead ga-r1 "$RARO" '' wa-worker)" RC_ACTIVE="$mx" run_rc '_pilot_raro_cap_full_for "$JS" wa-worker; echo "rc=$? why=[$_PRARO_WHY]"')
+  case "$r" in "rc=0 why=[sessoes ativas dos workers nao se leram"*) ok "sessões ativas '$mx' ilegíveis: SEGURA — $r" ;; *) bad "sessões ativas '$mx' liberaram o raro: $r" ;; esac
 done
 reset
-r=$(JS="$(bead ga-r1 "$RARO" '' gastown.dog)" run_rc '_pilot_raro_cap_full_for "$JS" gastown.dog; echo "rc=$? why=[$_PRARO_WHY]"')
-case "$r" in "rc=0 why=[vagas de gastown.dog ilegiveis"*) ok "dog sem PILOT_DOG_POOL_MAX e sem teto do motor: SEGURA (sem vagas lidas não há como dizer que cabe)" ;; *) bad "dog sem vagas liberou o raro: $r" ;; esac
-reset
-r=$(JS="$(bead ga-f1 '["story:approved"]' '' wa-worker)" RC_WA_MAX=abc run_rc '_pilot_raro_cap_full_for "$JS" wa-worker; echo "rc=$?"')
-[ "$r" = "rc=1" ] && ok "vagas ilegíveis também não tocam numa feature" || bad "feature segurada por vagas ilegíveis: $r"
+r=$(JS="$(bead ga-f1 '["story:approved"]' '' wa-worker)" RC_ACTIVE=abc run_rc '_pilot_raro_cap_full_for "$JS" wa-worker; echo "rc=$?"')
+[ "$r" = "rc=1" ] && ok "sessões ilegíveis também não tocam numa feature" || bad "feature segurada por sessões ilegíveis: $r"
 reset
 r=$(JS='{"id":"ga-x","labels":null}' run_rc '_pilot_raro_cap_full_for "$JS" wa-worker; echo "rc=$?"')
 [ "$r" = "rc=1" ] && ok "bead com rótulos ilegíveis: não é tratada como raro (como o work-order.sh: sem rótulo legível não segura)" || bad "rótulo ilegível segurou a bead: $r"
@@ -250,7 +246,7 @@ reset
 r=$(JS="$(bead ga-r1 "$RARO" '' '')" run_rc '_pilot_raro_cap_full_for "$JS"; echo "rc=$? pool=[$_PRARO_POOL]"')
 [ "$r" = "rc=1 pool=[]" ] && ok "raro de primeira vista (sem rota, sem rig→dog): a pré-claim não decide (rc 1); dispatch_one decide com o alvo" || bad "raro sem pool foi decidido na pré-claim: $r"
 touch "$WORK/dogbound.yes"
-r=$(JS="$(bead ga-r1 "$RARO" '' '')" RC_DOG_MAX=3 run_rc '_pilot_raro_cap_full_for "$JS"; echo "rc=$? pool=[$_PRARO_POOL]"')
+r=$(JS="$(bead ga-r1 "$RARO" '' '')" run_rc '_pilot_raro_cap_full_for "$JS"; echo "rc=$? pool=[$_PRARO_POOL]"')
 [ "$r" = "rc=1 pool=[gastown.dog]" ] && ok "raro presa ao dog por rig (sem rota): o pool vem de _pilot_priority_pool_bound_pre" || bad "pool do dog por rig: $r"
 rm -f "$WORK/dogbound.yes"
 reset; jq -cn --argjson b "$(bead ga-run "$RARO" wa-worker-1 wa-worker)" '[$b]' > "$WORK/rig-wa/inprog.json"
@@ -285,7 +281,7 @@ r=$(IN='{"ok":false,"error":"boom"}' run_rc 'printf "%s" "$IN" | _topup_exclude_
 reset; jq -cn --argjson b "$(bead ga-raro-p2 "$RARO" '' wa-worker)" '$b' > "$WORK/rig-wa/show-ga-raro-p2.json"; jq -cn --argjson b "$(bead ga-feat-p3 '["story:approved"]' '' wa-worker)" '$b' > "$WORK/rig-wa/show-ga-feat-p3.json"
 r=$(run_rc '
   _pilot_raro_cap_full_for "{\"id\":\"ga-q\",\"labels\":[\"raro-de:z\"],\"metadata\":{\"gc.routed_to\":\"wa-worker\"}}" wa-worker || true
-  _pilot_raro_note_open wa-worker ga-feat-p3; a=$(cat "$PILOT_RARO_STATE_DIR/wa-worker.n"); _pilot_raro_note_open wa-worker ga-raro-p2; b=$(cat "$PILOT_RARO_STATE_DIR/wa-worker.n")
+  _pilot_raro_note_open wa-worker ga-feat-p3; a=$(cat "$PILOT_RARO_STATE_DIR/all.n"); _pilot_raro_note_open wa-worker ga-raro-p2; b=$(cat "$PILOT_RARO_STATE_DIR/all.n")
   echo "depois_da_feature=[${a#* }] depois_da_raro=[${b#* }]"')
 [ "$r" = "depois_da_feature=[0] depois_da_raro=[1]" ] && ok "spawn de top-up para uma raro soma 1 na contagem da varredura; para uma feature não soma" || bad "nota de spawn: $r"
 
@@ -308,14 +304,14 @@ PY
     if RCAP_MUTANT=1 PILOT_DISPATCHER_PATH="$copy" bash "$0" >/dev/null 2>&1; then bad "mutante '$name' NÃO foi pego (o teste passou com a guarda desligada)"; else ok "mutante '$name' reprovado, como deve"; fi
   }
   mutate teto-ignorado       '[ "$_PRARO_N" -ge "$_teto" ]'                                         '[ "$_PRARO_N" -ge 999999 ]'
-  mutate contagem-ilegivel   'if ! _pilot_raro_in_flight_count "$_pool"; then'                       'if false; then'
-  mutate vagas-ilegiveis     'if ! _teto=$(_pilot_raro_teto "$_max"); then'                           'if false; then'
+  mutate contagem-ilegivel   'if ! _pilot_raro_in_flight_count; then'                                 'if false; then'
+  mutate sessoes-ilegiveis   'elif ! _teto=$(_pilot_raro_teto "$_active"); then'                           'elif false; then'
   mutate pulo-lane-removido  'if [ "$_mbp_pass" != 1 ] && _pilot_raro_cap_full_for "$pick"; then'    'if false; then'
   mutate gate-one-removido   'if [ -n "$_raro_pool" ] && _pilot_raro_cap_full_for "$STORY" "$_raro_pool"; then' 'if false; then'
   mutate filtro-topup-mudo   'if _pilot_raro_cap_full_for "$_b" "$_pool"; then'                      'if false; then'
   mutate feature-segurada    'any(startswith("raro-de:"))'                                            'any(startswith(""))'
-  mutate outro-pool-contado  '($o == $pool or ($o | startswith($pool + "-")))'                        'true'
-  mutate cache-sem-chave     '[ "$_k" = "$_key" ]'                                                    'true'
+  mutate so-um-pool-contado  'any(["wa-worker", "ps-worker", "gastown.dog"][]; one(.; $r; $o))'      'any(["wa-worker"][]; one(.; $r; $o))'
+  mutate cache-sem-chave     'if [ "$_k" = "$_key" ]; then _PRARO_N="$_n"; return 0; fi'              'if true; then _PRARO_N="$_n"; return 0; fi'
 fi
 [ "$FAIL" = 0 ] || { echo "FALHOU"; exit 1; }
 echo "OK"

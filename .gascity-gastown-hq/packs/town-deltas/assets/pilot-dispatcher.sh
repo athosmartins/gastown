@@ -11845,22 +11845,24 @@ _pilot_pool_cap_full_for() {
   return 0
 }
 
-# ── ga-dnap4dj.1 (fatia 2 da ga-dnap4dj; decisão do Athos 11/12 ~03h): conserto de achado raro usa NO MÁXIMO 1 de cada 4 vagas de worker, por pool ──
+# ── ga-dnap4dj.1 (fatia 2 da ga-dnap4dj; decisão do Athos 11/12 ~03h): conserto de achado raro usa NO MÁXIMO 1 de cada 4 sessões de worker ATIVAS, somando os três pools (ga-dnap4dj.3) ──
 # MEDIDO (Mayor, 11/12): 57 de 69 aprovadas eram conserto raro (bead com rótulo raro-de:<fonte>, aberta por quality-gate-guard.sh, regra ga-5taq701), 77% das aprovadas
 # de 00-03h: os consertos de achado raro comiam a fila inteira e as features esperavam. A ORDEM já está certa (work-order.sh: bug = classe 1 atrás de feature = classe 0 na
 # mesma prioridade, e o rótulo nasce em P3; pilot-dispatcher.raro-cap.selftest.sh trava isso). O que faltava era o TETO: nenhum ponto do Pilot sabia que "raro" é uma classe.
 #
-# A REGRA. Uma bead com rótulo raro-de:* NÃO abre sessão de um pool (wa-worker, ps-worker, gastown.dog) quando já há raro em curso nesse pool em número >= teto, onde
-# teto = max(1, vagas/4) (PILOT_RARO_CAP_DIV, padrão 4; o piso 1 evita que um pool de 2 vagas — ps-worker — nunca rode um raro). "Vagas" = as REAIS do pool, lidas na hora:
-# PILOT_WA_WORKER_MAX / PILOT_PS_WORKER_MAX (já limitadas ao teto do motor e à rampa dinâmica) e, para o dog, PILOT_DOG_POOL_MAX ou o teto efetivo do motor
-# (pool_ceiling_engine_cap), MAIS as do nó que servem o pool (agents/<pool>-remote*/agent.toml, somadas por _pilot_raro_node_slots: ga-5lb1rct) — nunca um 4 escrito aqui. "Em curso" = bead raro com status in_progress OU rótulo story:in-flight que o worker AINDA tem — fora do gate (gate:queued/
-# reviewing/passed = já entregue, não ocupa vaga; o Pilot já exclui esses três rótulos das candidatas a despacho) — e que é do pool por uma de duas formas: (a) a PRÓPRIA bead traz a rota
+# A REGRA (o denominador foi corrigido em ga-dnap4dj.3). Uma bead com rótulo raro-de:* NÃO abre sessão de um pool (wa-worker, ps-worker, gastown.dog) quando já há raro em curso, SOMANDO os três pools, em número >= teto,
+# onde teto = max(1, ativas/4) (PILOT_RARO_CAP_DIV, padrão 4; o piso 1 evita que uma cidade quase parada nunca rode um raro). "Ativas" = as sessões que ESTÃO trabalhando nesta varredura (active + creating + start-pending, a
+# leitura de _pilot_live_session_count) dos três pools, mini + nó (templates wa-worker, ps-worker, gastown.dog e o nome de cada pasta agents/{wa-worker-remote,ps-worker-remote,dog-remote}*/ que tem agent.toml, lido da
+# cidade por _pilot_raro_active_templates) — NÃO o teto configurado: em 13/12 as vagas configuradas eram 25 (mini 10 + nó 15 → teto 6) e só ~4 sessões trabalhavam, então 6 raros em curso eram a maior parte do trabalho real
+# (23 raros fechados x 17 features no dia). A conta é UMA só, de todos os workers: o raro que o dog (HQ) tem em curso conta contra o raro do wa-worker (a regra do Athos é «1 de cada 4» do trabalho, não 1 de cada 4 POR pool).
+# A faixa Kimi fica de fora (limite iv, abaixo). "Em curso" = bead raro com status in_progress OU rótulo story:in-flight que o worker AINDA tem — fora do gate (gate:queued/
+# reviewing/passed = já entregue, não ocupa vaga; o Pilot já exclui esses três rótulos das candidatas a despacho) — e que é de um dos três pools por uma de duas formas: (a) a PRÓPRIA bead traz a rota
 # (gc.routed_to) ou o dono <pool>-N (rig-native; e a que o gate devolve e o worker pega); (b) a rota mora numa SLING (1º despacho HQ→dog por `gc sling`: a story não tem assignee nem
-# gc.routed_to, só pilot.sling_bead=<sling>): conta enquanto a sling está VIVA (não fechada: o /gate-done do dog a fecha) e roteada ou de dono do pool. A sessão -remote- do nó conta no pool DELA (dog-remote* → gastown.dog, wa-worker-remote* → wa-worker, ps-worker-remote* → ps-worker) e só nele (ga-5lb1rct).
+# gc.routed_to, só pilot.sling_bead=<sling>): conta enquanto a sling está VIVA (não fechada: o /gate-done do dog a fecha) e roteada ou de dono de um dos três pools. A sessão -remote- do nó conta no pool DELA (dog-remote* → gastown.dog, wa-worker-remote* → wa-worker, ps-worker-remote* → ps-worker) e só nele (ga-5lb1rct).
 # Em TODO store (HQ + rigs). MEDIDO em 11/12 (revisor do gate, ga-i5qszi6): 4 raro do HQ com assignee e gc.routed_to nulos; contar só a forma (a) lia "0 em curso" no dog.
 #
 # TRÊS ESTADOS, nunca dois. Cabe (contagem < teto): segue. Cheio (contagem >= teto): SEGURA, a bead fica story:approved na fila (como _pilot_pool_cap_full_for; zero escrita só no pulo pré-claim).
-# NÃO SEI — vagas que não são número (o city.toml do dog ambíguo ou ilegível é uma delas: não cai no teto do motor; um agent.toml do nó que não se lê, outra: não vira 0 vaga), contagem que não se leu (um store falhou ou não é diretório, a lista de rigs não
+# NÃO SEI — sessões ativas que não se leram (o gc session list falhou, não é JSON ou vem sem .sessions; uma pasta agents/*-remote* com elo quebrado ou agent.toml ilegível, que não deixa saber quais templates contar: não vira «só o mini»), contagem que não se leu (um store falhou ou não é diretório, a lista de rigs não
 # veio ou veio sem .rigs, a sling de uma raro em curso não se leu, está viva sem rota nem dono ou o store da cidade não a tem — nem viva nem fechada —, bd devolveu lixo): SEGURA TAMBÉM. "Nunca libera tudo": ilegível não é "0 em curso" nem "pool vazio" (Athos: ilegível = não despacha raro). A bead raro de pool
 # que não leu o teto só espera na fila; não vira erro da bead. Mas NÃO é fila de capacidade: o resultado é raro_cap_unread (_PRARO_KIND=unread), que cai em failed_other e em NONQUEUE_FAILS como a
 # contagem de sessões ilegível (ga-oa004t: "a dead session list is not a busy pool"); só raro_cap_queued (_PRARO_KIND=full, teto cheio) conta em queued_pool_cap e em POOL_CAP_QUEUED.
@@ -11876,20 +11878,20 @@ _pilot_pool_cap_full_for() {
 # (quality-gate-dispatcher.sh: reprovou, needs-rebase, mão-morta), a bead que reprovou — raro incluída: é o conserto do que o gate já rejeitou, não bead nova, e a vaga que ela
 # ocupou já foi contada quando abriu; um raro assim pode, de passagem, ficar 1 acima do teto; (iii) pilot-missing-route-watchdog.sh (HQ, só P0/P1) e o empréstimo de dog
 # (_pilot_dog_lend_veto: só P0/P1) não tocam raro enquanto ele nascer P3 (fatia 1 da ga-dnap4dj); (iv) a faixa Kimi (_PILOT_KIMI_PASS: kimi-worker-remote, kimi-worker-wa-remote) não passa
-# por este teto: a sessão dela não conta e as vagas dela não entram na conta (a decisão do Mayor, ga-5lb1rct, cobre o dog, o wa-worker e o ps-worker do nó); estendê-la é decisão de capacidade à parte.
+# por este teto: a sessão dela não conta e as sessões ativas dela não entram na contagem (a decisão do Mayor, ga-5lb1rct, cobre o dog, o wa-worker e o ps-worker do nó); estendê-la é decisão de capacidade à parte.
 #
 # CONTAGEM POR VARREDURA. Ler a contagem custa 2 `bd list` por store; com ~23 raro despacháveis isso seria 23 × (2 × ~7 stores) por varredura. Por isso a leitura vale UMA vez
-# por pool por varredura (arquivo $PILOT_RARO_STATE_DIR/<pool>.n, chave = pid do Pilot + hora de início — sobrevive aos subshells dos pipelines do top-up, que não
-# compartilham variável) e _pilot_raro_admit soma 1 quando uma raro é ADMITIDA (4 vagas e 3 raro na fila → só 1 despachada, na mesma varredura). Admitida que depois falha em
+# por varredura, para os três pools juntos (arquivos $PILOT_RARO_STATE_DIR/all.n = raro em curso e active.n = sessões ativas; chave = pid do Pilot + hora de início — sobrevive aos subshells dos pipelines do top-up, que não
+# compartilham variável) e _pilot_raro_admit soma 1 quando uma raro é ADMITIDA (4 sessões ativas e 3 raro na fila → só 1 despachada, na mesma varredura). Admitida que depois falha em
 # abrir sessão fica contada até a varredura acabar: o erro cai no lado inerte (segura a mais, nunca a menos). Arquivo que não grava/lê → relê o bd a cada pergunta (lento, certo).
 # PILOT_RARO_CAP=off|0 desliga a regra inteira (botão do operador, como PILOT_POOL_CAP_PRECLAIM_SKIP=0).
 _PRARO_T0="$(date +%s 2>/dev/null || echo 0)"
 _PRARO_N=""      # saída de _pilot_raro_in_flight_count (valida só após rc 0)
-_PRARO_POOL=""   # saídas de _pilot_raro_cap_full_for (valem após rc 0): pool, vagas, teto, contagem e o motivo em uma frase
-_PRARO_MAX=""
+_PRARO_POOL=""   # saídas de _pilot_raro_cap_full_for (valem após rc 0): pool, sessões ativas, teto, contagem e o motivo em uma frase
+_PRARO_ACTIVE=""  # as sessões ATIVAS dos três pools nesta varredura: o denominador do teto (ga-dnap4dj.3)
 _PRARO_TETO=""
 _PRARO_WHY=""
-_PRARO_KIND=""    # saída de _pilot_raro_cap_full_for (vale após rc 0): full = teto cheio (fila de capacidade) | unread = não li vagas/contagem (leitura que falhou; não é fila)
+_PRARO_KIND=""    # saída de _pilot_raro_cap_full_for (vale após rc 0): full = teto cheio (fila de capacidade) | unread = não li as sessões ativas ou a contagem (leitura que falhou; não é fila)
 _PRARO_UNREAD=""  # saída de _pilot_raro_in_flight_count (vale após rc 1): por que a contagem não se leu, em uma frase
 
 # _pilot_raro_label_state <bead-json (objeto ou array de 1)> — imprime yes | no | unreadable. Sempre rc 0.
@@ -11908,8 +11910,8 @@ _pilot_raro_label_state() {
   return 0
 }
 
-# _pilot_raro_teto <vagas> — imprime o teto de raro do pool: max(1, vagas / PILOT_RARO_CAP_DIV). rc 1 e NADA impresso quando as vagas não são um inteiro de 1 a 4 dígitos
-# >= 1 (vazio, texto, 0, negativo, enorme): quem chama trata como "não sei" e segura. O divisor é um botão (inteiro 1-99); valor que não é isso volta ao 4 da decisão do Athos.
+# _pilot_raro_teto <ativas> — imprime o teto de raro: max(1, ativas / PILOT_RARO_CAP_DIV). rc 1 e NADA impresso quando <ativas> não é um inteiro de 1 a 4 dígitos
+# >= 1 (vazio, texto, 0, negativo, enorme): quem chama trata como "não sei" e segura — salvo o 0, que para as sessões ativas é leitura válida (cidade parada) e quem chama resolve com o piso 1 sem passar por aqui. O divisor é um botão (inteiro 1-99); valor que não é isso volta ao 4 da decisão do Athos.
 _pilot_raro_teto() {
   local _m="${1:-}" _d="${PILOT_RARO_CAP_DIV:-4}" _t
   case "$_m" in ''|*[!0-9]*) return 1 ;; esac
@@ -11925,6 +11927,67 @@ _pilot_raro_teto() {
   return 0
 }
 
+# _pilot_raro_active_templates — imprime, um por linha, os templates cujas sessões o teto de raro conta como «trabalhando» (ga-dnap4dj.3): os três pools do mini (wa-worker, ps-worker, gastown.dog) e o nome de cada
+# pasta $GC_CITY/agents/{wa-worker-remote,ps-worker-remote,dog-remote}* que tem agent.toml (wa-worker-remote{,-mbp,-mini16}, ps-worker-remote, dog-remote{,-mini16}; o template da sessão do nó é o nome da pasta, medido no
+# roster de 13/12) — lidos da cidade, nunca uma lista escrita aqui. Kimi e revisor remoto ficam de fora (limite iv do cabeçalho do bloco).
+# vazio (nenhuma pasta -remote na cidade, ou pasta sem agent.toml: não é pool do nó) → só os três do mini, rc 0; falhou/ilegível (elo quebrado, agent.toml que existe e não é arquivo legível) → rc 1: quem chama SEGURA o raro e nunca conta «só o mini».
+_pilot_raro_active_templates() {
+  local _d _f
+  printf '%s\n' wa-worker ps-worker gastown.dog
+  for _d in "${GC_CITY:-/nonexistent}"/agents/wa-worker-remote* "${GC_CITY:-/nonexistent}"/agents/ps-worker-remote* "${GC_CITY:-/nonexistent}"/agents/dog-remote*; do
+    _f="$_d/agent.toml"
+    # vazio (o glob não casou, ou a pasta não tem agent.toml) → pula; falhou/ilegível (elo quebrado: a pasta ou o agent.toml é um symlink que não resolve) → rc 1
+    if [ ! -e "$_f" ]; then
+      if [ -L "$_f" ] || { [ -L "$_d" ] && [ ! -e "$_d" ]; }; then return 1; fi
+      continue
+    fi
+    [ -f "$_f" ] && [ -r "$_f" ] || return 1
+    printf '%s\n' "${_d##*/}"
+  done
+  return 0
+}
+
+# _pilot_raro_active_count — define _PRARO_ACTIVE (as sessões ativas — active + creating + start-pending — dos três pools, mini + nó) e devolve 0 só se a contagem for um inteiro LIDO; 1 = não consegui ler (nunca «0 sessões»),
+# e o porquê fica em _PRARO_UNREAD. Lida UMA vez por varredura (arquivo $PILOT_RARO_STATE_DIR/active.n, mesma chave do raro em curso). NÃO sobe quando uma raro é admitida: a sessão que ela vai abrir só entra na varredura
+# seguinte, e contar a menos aperta o teto (cai no lado inerte). NUNCA via $(...) no chamador que quer o cache na própria shell (a gravação do arquivo vale nos dois casos; _PRARO_ACTIVE e o sinalizador sticky de
+# _pilot_live_session_count se perdem). Semente de teste: PILOT_TEST_RARO_ACTIVE_SESSIONS (inteiro; nunca definida em produção).
+_pilot_raro_active_count() {
+  local _dir _f _key _k="" _n="" _tpl _t _tmp _arr=()
+  _PRARO_ACTIVE=""; _PRARO_UNREAD=""
+  if [ -n "${PILOT_TEST_RARO_ACTIVE_SESSIONS:-}" ]; then
+    case "$PILOT_TEST_RARO_ACTIVE_SESSIONS" in *[!0-9]*) _PRARO_UNREAD="semente de teste que nao e numero"; return 1 ;; esac
+    _PRARO_ACTIVE="$PILOT_TEST_RARO_ACTIVE_SESSIONS"
+    return 0
+  fi
+  _dir="${PILOT_RARO_STATE_DIR:-${GC_CITY:-/nonexistent}/.gc/pilot-raro}"
+  _f="$_dir/active.n"
+  _key="$$.${_PRARO_T0:-0}"
+  # vazio (sem arquivo: primeira pergunta da varredura) → lê o gc; falhou/ilegível (chave de outra varredura, número que não é número) → lê o gc
+  if [ -r "$_f" ]; then
+    read -r _k _n < "$_f" 2>/dev/null || true
+    case "$_n" in ''|*[!0-9]*) ;; *) if [ "$_k" = "$_key" ]; then _PRARO_ACTIVE="$_n"; return 0; fi ;; esac
+  fi
+  # vazio (nenhuma pasta -remote: só os 3 templates do mini) → segue; falhou/ilegível (elo quebrado, agent.toml que não se lê) → "não sei", nunca «só o mini»
+  _tpl=$(_pilot_raro_active_templates) || { _PRARO_UNREAD="agents/*-remote* da cidade nao se leem (elo quebrado ou agent.toml ilegivel)"; return 1; }
+  while IFS= read -r _t; do
+    if [ -n "$_t" ]; then _arr+=("$_t"); fi
+  done <<EOF_RARO_TPL
+$_tpl
+EOF_RARO_TPL
+  [ "${#_arr[@]}" -gt 0 ] || { _PRARO_UNREAD="nenhum template de worker para contar"; return 1; }
+  declare -F _pilot_live_session_count >/dev/null 2>&1 || { _PRARO_UNREAD="_pilot_live_session_count ausente"; return 1; }
+  # vazio (nenhuma sessão viva dos workers → 0, leitura válida: a cidade está parada) → 0; falhou/ilegível (gc session list falhou, não é JSON ou vem sem .sessions) → "não sei", nunca «0 sessões»
+  _pilot_live_session_count "${_arr[@]}" || { _PRARO_UNREAD="gc session list nao se leu (falhou, JSON ilegivel ou sem .sessions)"; return 1; }
+  case "$_PLSC_N" in ''|*[!0-9]*) _PRARO_UNREAD="contagem de sessoes ativas nao e numero"; return 1 ;; esac
+  _PRARO_ACTIVE="$_PLSC_N"
+  # grava o cache da varredura (melhor esforço: sem ele a próxima pergunta relê o gc — mais lento, igualmente certo)
+  mkdir -p "$_dir" 2>/dev/null || return 0
+  _tmp="$_f.$$.tmp"
+  { printf '%s %s\n' "$_key" "$_PRARO_ACTIVE" > "$_tmp" && mv -f "$_tmp" "$_f"; } 2>/dev/null || rm -f "$_tmp" 2>/dev/null || true
+  return 0
+}
+
+# SEM CHAMADOR EM PRODUÇÃO desde ga-dnap4dj.3 (o teto agora é max(1, ATIVAS/4); vagas configuradas não entram na conta): só os selftests a leem. Remoção + dos testes dela: bead de follow-up.
 # _pilot_raro_dog_max_from_city — imprime o max_active_sessions do pool gastown.dog em $GC_CITY/city.toml (bloco [[patches.agent]] com name = "gastown.dog": o guarda de janela
 # eval-window-concurrency-guard reescreve esse valor no lugar, então ele é o teto REAL do dog e acompanha a janela). O dog não tem agents/gastown.dog/agent.toml.
 # vazio (sem city.toml, sem bloco do dog ou sem a chave) → nada e rc 0; falhou/ilegível (city.toml que existe e não é arquivo legível, dois valores DIFERENTES em blocos do dog, valor da chave que não é
@@ -11948,6 +12011,7 @@ _pilot_raro_dog_max_from_city() {
   return 0
 }
 
+# SEM CHAMADOR EM PRODUÇÃO desde ga-dnap4dj.3 (o teto agora é max(1, ATIVAS/4); vagas configuradas não entram na conta): só os selftests a leem. Remoção + dos testes dela: bead de follow-up.
 # _pilot_raro_pool_max <pool> — imprime as vagas REAIS do pool NO MINI (as do nó somam em _pilot_raro_cap_full_for), ou nada (rc 0), ou nada com rc 1 quando o city.toml do dog não se leu. wa-worker/ps-worker: o teto que o Pilot já usa (PILOT_*_WORKER_MAX, depois do clamp ao motor e da rampa).
 # gastown.dog: PILOT_DOG_POOL_MAX, senão o max_active_sessions do city.toml (acima), senão o teto efetivo do motor (pool_ceiling_engine_cap); nenhum dos três → nada (→ "não sei").
 # O teto do motor só entra no lugar de um bloco que NÃO EXISTE, nunca de um que não se entendeu (ambíguo, ilegível): o rc 1 do leitor sai daqui como rc 1 e nada impresso (ga-0nwdkb9).
@@ -11968,6 +12032,7 @@ _pilot_raro_pool_max() {
   return 0
 }
 
+# SEM CHAMADOR EM PRODUÇÃO desde ga-dnap4dj.3 (o teto agora é max(1, ATIVAS/4); vagas configuradas não entram na conta): só os selftests a leem. Remoção + dos testes dela: bead de follow-up.
 # _pilot_raro_node_slots <pool> — imprime as vagas do NÓ que servem <pool> (ga-5lb1rct; decisão do Mayor, ga-hp76k0f: o nó entra no mesmo teto): a soma do max_active_sessions de
 # $GC_CITY/agents/<prefixo>*/agent.toml — wa-worker → wa-worker-remote{,-mbp,-mini16}; ps-worker → ps-worker-remote; gastown.dog → dog-remote{,-mini16} —, lida do arquivo, nunca um número escrito aqui.
 # vazio (pool que o nó não serve, ou nenhum agent.toml do nó na cidade) → 0 e rc 0; falhou/ilegível (agent.toml que existe e não é arquivo legível, elo quebrado, sem a chave, valor que não é um inteiro
@@ -12015,20 +12080,19 @@ _pilot_raro_pool_of_bead() {
   return 0
 }
 
-# _pilot_raro_in_flight_count <pool> — define _PRARO_N e devolve 0 só se a contagem for um inteiro LIDO; 1 = não consegui ler (nunca "0"), e o porquê fica em _PRARO_UNREAD. NUNCA via $(...) no chamador
+# _pilot_raro_in_flight_count — conta o raro em curso dos TRÊS pools JUNTOS (ga-dnap4dj.3: o teto é de todos os workers); define _PRARO_N e devolve 0 só se a contagem for um inteiro LIDO; 1 = não consegui ler (nunca "0"), e o porquê fica em _PRARO_UNREAD. NUNCA via $(...) no chamador
 # que quer o cache na própria shell (a gravação do arquivo vale nos dois casos; só _PRARO_N se perde). Quem conta e quem não conta: "Em curso" no cabeçalho do bloco.
 # Semente de teste: PILOT_TEST_RARO_IN_FLIGHT_COUNT (inteiro; nunca definida em produção).
 _pilot_raro_in_flight_count() {
-  local _pool="${1:-}" _dir _f _key _k="" _n="" _stores _st _cands="" _a _b _rows _total=0 _tmp _sl="[]" _flat _sids
+  local _dir _f _key _k="" _n="" _stores _st _cands="" _a _b _rows _total=0 _tmp _sl="[]" _flat _sids
   _PRARO_N=""; _PRARO_UNREAD=""
-  [ -n "$_pool" ] || { _PRARO_UNREAD="pool vazio"; return 1; }
   if [ -n "${PILOT_TEST_RARO_IN_FLIGHT_COUNT:-}" ]; then
     case "$PILOT_TEST_RARO_IN_FLIGHT_COUNT" in *[!0-9]*) _PRARO_UNREAD="semente de teste que nao e numero"; return 1 ;; esac
     _PRARO_N="$PILOT_TEST_RARO_IN_FLIGHT_COUNT"
     return 0
   fi
   _dir="${PILOT_RARO_STATE_DIR:-${GC_CITY:-/nonexistent}/.gc/pilot-raro}"
-  _f="$_dir/$_pool.n"
+  _f="$_dir/all.n"
   _key="$$.${_PRARO_T0:-0}"
   # vazio (sem arquivo: primeira pergunta da varredura) → lê o bd; falhou/ilegível (chave de outra varredura, número que não é número) → lê o bd
   if [ -r "$_f" ]; then
@@ -12072,8 +12136,9 @@ EOF_RARO_STORES
   fi
   # sling fechada (closed/done) = não ocupa vaga → "no". Sling que a leitura não devolveu = AUSENTE (o store não a tem ou não respondeu): não dá para dizer se está fechada → "ausente" → não sei, com os ids (saneados: vêm de
   # metadado de bead e vão para uma linha de log). Sling VIVA sem rota nem dono não diz de que pool é → "sem-rota" → não sei. O resto conta por id (unique).
-  _total=$(printf '%s' "$_sl" | jq -r --arg pool "$_pool" --argjson cands "$_flat" '
-    def mine($r; $o): ($r == $pool) or ($o == $pool or ($o | startswith($pool + "-"))) or (($pool == "gastown.dog") and ($o == "dog-remote" or ($o | startswith("dog-remote-"))));
+  _total=$(printf '%s' "$_sl" | jq -r --argjson cands "$_flat" '
+    def one($p; $r; $o): ($r == $p) or ($o == $p or ($o | startswith($p + "-"))) or (($p == "gastown.dog") and ($o == "dog-remote" or ($o | startswith("dog-remote-"))));
+    def mine($r; $o): any(["wa-worker", "ps-worker", "gastown.dog"][]; one(.; $r; $o));
     def safe: tostring | gsub("[^A-Za-z0-9._-]"; "?") | .[0:60];
     if (type != "array") or any(.[]; type != "object") or any(.[]; ((.id | type) != "string") or ((.status | type) != "string")) then "sling-ilegivel"
     else
@@ -12104,13 +12169,13 @@ EOF_RARO_STORES
   return 0
 }
 
-# _pilot_raro_admit <pool> — uma raro foi ADMITIDA a abrir sessão no pool: soma 1 na contagem da varredura (só se ela já está no arquivo desta varredura; sem ela a
+# _pilot_raro_admit <pool> — uma raro foi ADMITIDA a abrir sessão num dos três pools (a contagem é uma só, all.n; o <pool> só diz que a bead é de um worker): soma 1 na contagem da varredura (só se ela já está no arquivo desta varredura; sem ela a
 # próxima pergunta relê o bd, que já vê a bead em curso). Sempre rc 0.
 _pilot_raro_admit() {
   local _pool="${1:-}" _dir _f _k="" _n="" _tmp
   [ -n "$_pool" ] || return 0
   _dir="${PILOT_RARO_STATE_DIR:-${GC_CITY:-/nonexistent}/.gc/pilot-raro}"
-  _f="$_dir/$_pool.n"
+  _f="$_dir/all.n"
   [ -r "$_f" ] || return 0
   read -r _k _n < "$_f" 2>/dev/null || return 0
   [ "$_k" = "$$.${_PRARO_T0:-0}" ] || return 0
@@ -12123,8 +12188,8 @@ _pilot_raro_admit() {
 # _pilot_raro_cap_full_for <bead-json> [<pool>] — rc 0 = SEGURA a bead (não abre sessão); rc 1 = segue. Em rc 0 deixa _PRARO_POOL/_PRARO_MAX/_PRARO_TETO/_PRARO_N/_PRARO_WHY e _PRARO_KIND (full | unread).
 # <pool> vazio → o pool a que a bead já está presa (_pilot_raro_pool_of_bead); sem pool conhecido → rc 1 (dispatch_one decide depois, com o alvo de verdade).
 _pilot_raro_cap_full_for() {
-  local _b="${1:-}" _pool="${2:-}" _st _max _teto _bid _mrc=0 _nrc=0 _nd=0 _mini
-  _PRARO_POOL=""; _PRARO_MAX=""; _PRARO_TETO=""; _PRARO_N=""; _PRARO_WHY=""; _PRARO_KIND=""; _PRARO_UNREAD=""
+  local _b="${1:-}" _pool="${2:-}" _st _active _teto _bid
+  _PRARO_POOL=""; _PRARO_ACTIVE=""; _PRARO_TETO=""; _PRARO_N=""; _PRARO_WHY=""; _PRARO_KIND=""; _PRARO_UNREAD=""
   case "${PILOT_RARO_CAP:-on}" in off|0) return 1 ;; esac
   _st=$(_pilot_raro_label_state "$_b")
   # rótulo ilegível → a bead segue SEM teto, como no work-order.sh (sem rótulo legível não promove nem segura), mas não em silêncio: uma linha no log com o id
@@ -12137,34 +12202,30 @@ _pilot_raro_cap_full_for() {
   [ -n "$_pool" ] || _pool=$(_pilot_raro_pool_of_bead "$_b")
   [ -n "$_pool" ] || return 1
   _PRARO_POOL="$_pool"
-  # vazio (nada impresso, rc 0) → "vagas ilegiveis" logo abaixo; falhou/ilegível (rc 1: o city.toml do dog não se leu) → o mesmo "vagas ilegiveis", dizendo por quê. O `||` mantém o set -e do Pilot de fora.
-  _max=$(_pilot_raro_pool_max "$_pool") || _mrc=$?
-  _mini="$_max"
-  # ga-5lb1rct: as vagas do nó somam às do mini, e só sobre vaga do mini que é número (o resto já cai em "ilegiveis" abaixo). vazio (função ausente: nada soma; nenhum agent.toml do nó → 0) → só o mini;
-  # falhou/ilegível (rc 1: algum agent.toml do nó não se leu) → _max vazio: o mesmo "vagas ilegiveis" abaixo, dizendo por quê, e nunca «as vagas do mini sozinhas».
-  case "$_max" in ''|*[!0-9]*|?????*) ;; *)
-    if declare -F _pilot_raro_node_slots >/dev/null 2>&1; then
-      _nd=$(_pilot_raro_node_slots "$_pool") || _nrc=$?
-      if [ "$_nrc" = 0 ]; then _max=$((10#$_max + 10#$_nd)); else _max=""; fi
-    fi ;;
-  esac
-  _PRARO_MAX="$_max"
-  if ! _teto=$(_pilot_raro_teto "$_max"); then
+  # ga-dnap4dj.3: o denominador são as sessões ATIVAS dos três pools (mini + nó), não as vagas configuradas. vazio (nenhuma sessão ativa: 0, leitura válida) → piso 1 logo abaixo; falhou/ilegível (gc, JSON, pasta do nó que não se lê) → «não sei»: SEGURA
+  if ! _pilot_raro_active_count; then
     _PRARO_KIND="unread"
-    _PRARO_WHY="vagas de $_pool ilegiveis (max='$_max'): sem teto nao ha como dizer que cabe"
-    [ "$_mrc" = 0 ] || _PRARO_WHY="vagas de $_pool ilegiveis (o max_active_sessions do bloco gastown.dog no city.toml e ambiguo ou nao se le): sem teto nao ha como dizer que cabe"
-    [ "$_nrc" = 0 ] || _PRARO_WHY="vagas de $_pool ilegiveis (um agent.toml de pool -remote nao se leu ou nao traz um max_active_sessions numerico): sem teto nao ha como dizer que cabe"
+    _PRARO_WHY="sessoes ativas dos workers nao se leram (${_PRARO_UNREAD:-motivo nao registrado}): sem o denominador nao ha como dizer que cabe"
+    return 0
+  fi
+  _active="$_PRARO_ACTIVE"
+  # 0 ativa é leitura válida e dá o piso 1; _pilot_raro_teto recusa 0 (para vagas configuradas, 0 era «não sei»), então o 0 é tratado aqui
+  if [ "$_active" = 0 ]; then
+    _teto=1
+  elif ! _teto=$(_pilot_raro_teto "$_active"); then
+    _PRARO_KIND="unread"
+    _PRARO_WHY="sessoes ativas dos workers ilegiveis (ativas='$_active'): sem teto nao ha como dizer que cabe"
     return 0
   fi
   _PRARO_TETO="$_teto"
-  if ! _pilot_raro_in_flight_count "$_pool"; then
+  if ! _pilot_raro_in_flight_count; then
     _PRARO_KIND="unread"
-    _PRARO_WHY="contagem de raro em curso no $_pool nao se leu (${_PRARO_UNREAD:-motivo nao registrado}): nao ha como dizer que cabe"
+    _PRARO_WHY="contagem de raro em curso (wa-worker + ps-worker + dog) nao se leu (${_PRARO_UNREAD:-motivo nao registrado}): nao ha como dizer que cabe"
     return 0
   fi
   if [ "$_PRARO_N" -ge "$_teto" ]; then
     _PRARO_KIND="full"
-    _PRARO_WHY="$_PRARO_N raro em curso >= teto $_teto (= max(1, $_max vagas / ${PILOT_RARO_CAP_DIV:-4}); mini $_mini + node $_nd)"
+    _PRARO_WHY="$_PRARO_N raro em curso (wa-worker + ps-worker + dog) >= teto $_teto (= max(1, $_active sessoes ativas / ${PILOT_RARO_CAP_DIV:-4}))"
     return 0
   fi
   return 1
@@ -12177,7 +12238,7 @@ _pilot_raro_hold_say() {
 
 # _topup_exclude_raro_capped <pool> — stdin: array de candidatas do top-up; stdout: o mesmo array SEM as raro que o teto segura no <pool>. Faz o que _topup_exclude_braked faz: TIRA a
 # bead da lista em vez de parar o top-up, para uma raro P2 presa não bloquear a feature P3 atrás dela. Só pergunta ao bd quando há raro na lista (sem raro, nenhuma leitura). Entrada que
-# não é array passa sem toque (o jq final já a trata como "nada pendente", inerte). Contagem/vagas ilegíveis → toda raro da lista sai (cai no lado inerte). Sempre rc 0.
+# não é array passa sem toque (o jq final já a trata como "nada pendente", inerte). Contagem/sessões ativas ilegíveis → toda raro da lista sai (cai no lado inerte). Sempre rc 0.
 _topup_exclude_raro_capped() {
   local _pool="${1:-}" _in _ids _id _b _out
   _in=$(cat)
@@ -19048,12 +19109,12 @@ TASK
     return 1
   fi
 
-  # ── ga-dnap4dj.1: teto de conserto de achado raro (raro-de:*): no maximo 1 de cada 4 vagas do pool, MINI + NO — ANTES de qualquer entrega ao no e de carimbar gc.routed_to nos bracos de pool abaixo ──
+  # ── ga-dnap4dj.1: teto de conserto de achado raro (raro-de:*): no maximo 1 de cada 4 sessoes ativas dos workers (os 3 pools somados, MINI + NO) — ANTES de qualquer entrega ao no e de carimbar gc.routed_to nos bracos de pool abaixo ──
   # ga-5lb1rct (decisao do Mayor, ga-hp76k0f, 12/12): o no entra no mesmo teto. A raro que o no-primeiro (PILOT_NODE_FIRST=on) levaria nao escapa mais: o teto fala ANTES de _pilot_node_first_dispatch, a contagem inclui a
   # sessao -remote- do pool e as vagas do no (agents/<pool>-remote*/agent.toml) entram nas vagas. Os ramos de PS/WA/MBP mais abaixo ja vinham depois deste ponto. Fica DEPOIS das guardas acima (a que recusa a bead tem que
   # falar antes) e ANTES de a bead ser atribuida ao no. A faixa Kimi (_PILOT_KIMI_PASS) fica de fora, como era: nao e segurada nem contada aqui (limite dito no runbook). A bead de primeira vista so conhece o pool agora
   # (o alvo); segurar ANTES do carimbo e o que mantem a raro invisivel a sonda propria dos workers (que a pegariam por fora do Pilot). Cheio: solta a claim sem carimbar rota (claim + soltura, ~5 escritas: o preco da
-  # primeira vista) e conta como fila de capacidade. Sem como ler vagas/contagem (raro_cap_unread): solta do mesmo jeito, mas como a contagem de sessoes ilegivel (ga-oa004t): NAO e fila de capacidade (NONQUEUE_FAILS e
+  # primeira vista) e conta como fila de capacidade. Sem como ler sessoes ativas/contagem (raro_cap_unread): solta do mesmo jeito, mas como a contagem de sessoes ilegivel (ga-oa004t): NAO e fila de capacidade (NONQUEUE_FAILS e
   # failed_other, sem POOL-SATURATED nem crew-release suprimido). Crew nomeada nao tem pool aqui (_pilot_raro_pool_of_target vazio) e segue como antes.
   if [ "${_PILOT_KIMI_PASS:-0}" != "1" ]; then
     local _raro_pool
@@ -20522,7 +20583,7 @@ dispatch_lane() {
       continue
     fi
 
-    # ── ga-dnap4dj.1: conserto de achado raro (raro-de:*) preso a um pool que ja tem raro em curso no teto (1 em 4 vagas) — pulado ANTES da claim, zero escrita ──
+    # ── ga-dnap4dj.1: conserto de achado raro (raro-de:*) preso a um pool que ja tem raro em curso no teto (1 em 4 sessoes ativas) — pulado ANTES da claim, zero escrita ──
     # Mesma forma do pulo do teto do pool logo abaixo, e o teto CHEIO conta como fila de capacidade (nao e parada: a bead segue story:approved e e reavaliada na proxima varredura).
     # A bead de primeira vista (sem rota) nao tem pool conhecido aqui: dispatch_one decide, com o alvo de verdade, antes de carimbar a rota.
     if [ "$_mbp_pass" != 1 ] && _pilot_raro_cap_full_for "$pick"; then

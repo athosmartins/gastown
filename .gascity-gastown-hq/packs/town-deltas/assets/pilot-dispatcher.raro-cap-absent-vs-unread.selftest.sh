@@ -37,10 +37,10 @@ trap 'chmod -R u+rwX "$WORK" 2>/dev/null; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/city" "$WORK/rig-wa" "$WORK/state"
 sandbox_path_init "$WORK" jq timeout mkdir dirname cat date grep sed mv rm wc tr head awk || exit 2
 
-FUNC_LABEL="$(need_fn _pilot_raro_label_state)"; FUNC_TETO="$(need_fn _pilot_raro_teto)"; FUNC_PMAX="$(need_fn _pilot_raro_pool_max)"; FUNC_READER="$(need_fn _pilot_raro_dog_max_from_city)"
+FUNC_LABEL="$(need_fn _pilot_raro_label_state)"; FUNC_TETO="$(need_fn _pilot_raro_teto)"; FUNC_PMAX="$(need_fn _pilot_raro_pool_max)"; FUNC_ACT="$(need_fn _pilot_raro_active_count)"; FUNC_ACTT="$(need_fn _pilot_raro_active_templates)"; FUNC_READER="$(need_fn _pilot_raro_dog_max_from_city)"
 FUNC_POT="$(need_fn _pilot_raro_pool_of_target)"; FUNC_POB="$(need_fn _pilot_raro_pool_of_bead)"; FUNC_COUNT="$(need_fn _pilot_raro_in_flight_count)"
 FUNC_ADMIT="$(need_fn _pilot_raro_admit)"; FUNC_FULL="$(need_fn _pilot_raro_cap_full_for)"; FUNC_SAY="$(need_fn _pilot_raro_hold_say)"
-RARO_INIT="$(grep -E '^_PRARO_(T0|N|POOL|MAX|TETO|WHY)=' "$DISPATCHER")"
+RARO_INIT="$(grep -E '^_PRARO_(T0|N|POOL|ACTIVE|TETO|WHY)=' "$DISPATCHER")"
 [ "$(printf '%s\n' "$RARO_INIT" | grep -c .)" = 6 ] || { echo "FATAL: _PRARO_* initialisers not found in $DISPATCHER" >&2; exit 2; }
 
 # bd falso (executável de verdade) que imita o bd REAL: `list --id` só devolve as NÃO fechadas, e com --all devolve também as fechadas. all.json = todas as beads do store, de qualquer status;
@@ -93,10 +93,11 @@ run_rc() {
     unset PILOT_RARO_CAP PILOT_RARO_CAP_DIV PILOT_DOG_POOL_MAX PILOT_TEST_RARO_IN_FLIGHT_COUNT
     PILOT_WA_WORKER_MAX=4; PILOT_PS_WORKER_MAX=2
     [ "${RC_DOG_MAX+x}" = x ] && PILOT_DOG_POOL_MAX="$RC_DOG_MAX"
+    PILOT_TEST_RARO_ACTIVE_SESSIONS=4; [ "${RC_DOG_MAX+x}" = x ] && PILOT_TEST_RARO_ACTIVE_SESSIONS="$RC_DOG_MAX"   # ga-dnap4dj.3: o teto vem das sessões ATIVAS (semente), não das vagas; RC_DOG_MAX segue como o número do teste
     [ "${RC_ENGINE+x}" = x ] && pool_ceiling_engine_cap() { printf '%s' "$RC_ENGINE"; }
     _TOPUP_RIG_PATHS="$WORK/rig-wa"; _TOPUP_RIG_PATHS_JSON='{"rigs":[]}'
     eval "$RARO_INIT"; _PRARO_T0=1
-    eval "$FUNC_LABEL"; eval "$FUNC_TETO"; eval "$FUNC_PMAX"; eval "$FUNC_READER"; eval "$FUNC_POT"; eval "$FUNC_POB"; eval "$FUNC_COUNT"; eval "$FUNC_ADMIT"; eval "$FUNC_FULL"; eval "$FUNC_SAY"
+    eval "$FUNC_LABEL"; eval "$FUNC_TETO"; eval "$FUNC_PMAX"; eval "$FUNC_ACT"; eval "$FUNC_ACTT"; eval "$FUNC_READER"; eval "$FUNC_POT"; eval "$FUNC_POB"; eval "$FUNC_COUNT"; eval "$FUNC_ADMIT"; eval "$FUNC_FULL"; eval "$FUNC_SAY"
     _pilot_priority_pool_bound_pre() { return 1; }
     eval "$1"
   ) 2>&1 | tail -1
@@ -173,18 +174,7 @@ EOF
 r=$(RC_ENGINE=8 run_rc "$PM"); [ "$r" = "[]" ] && ok C5 "teto do dog com city.toml ambíguo: nada impresso (as vagas ilegíveis seguram), NÃO o 8 do motor" || bad C5 "city.toml ambíguo caiu no teto do motor: $r"
 notoml; mkdir "$WORK/city/city.toml"
 r=$(RC_ENGINE=8 run_rc "$PM"); [ "$r" = "[]" ] && ok C6 "teto do dog com city.toml que não se lê: nada impresso, NÃO o 8 do motor" || bad C6 "city.toml ilegível caiu no teto do motor: $r"
-toml <<'EOF'
-[[patches.agent]]
-name = "gastown.dog"
-max_active_sessions = 3
-
-[[patches.agent]]
-name = "gastown.dog"
-max_active_sessions = 6
-EOF
-reset
-r=$(JS="$NEW" RC_ENGINE=8 run_rc "$DOG")
-has_all "$r" "rc=0 n=[]" "kind=unread" "city.toml" && ok C7 "raro do dog com o city.toml ambíguo e nada em curso: SEGURA (kind=unread) e o motivo diz city.toml; com o teto do motor entrando (8 vagas → teto 2) ela cabia — $r" || bad C7 "o dog com city.toml ambíguo liberou o raro pelo teto do motor: $r"
+# C7 saiu (ga-dnap4dj.3): o teto não lê mais as vagas do dog no city.toml; o «não li» das sessões ATIVAS é o R6 de pilot-dispatcher.raro-cap-active.selftest.sh
 
 echo "── (C) controles: o que NÃO é «não sei» continua como era"
 notoml
