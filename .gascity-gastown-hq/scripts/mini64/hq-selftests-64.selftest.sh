@@ -285,7 +285,7 @@ eq "S3 leitura do vazamento: 1 selftest deixou processo vivo" 1 "$(jf leaked)"
 eq "S3 nome do vazamento (selftest:quantos)" '["scripts/e-vaza.selftest.sh:1"]' "$(jf leak_names)"
 eq "S3 o processo que o e-vaza deixou foi morto" 0 "$(alive "$SL_E")"
 eq "S3 o prazo mata o GRUPO inteiro (o filho do d-prazo, que ignora o TERM, também)" 0 "$(alive "$SL_D")"
-eq "S3 cada execução de selftest passou por taskpolicy -b (11), mais a sonda do prefixo (1)" 12 "$(grep -c '^-b ' "$LOGD/taskpolicy.calls")"
+eq "S3 cada execução de selftest passou por taskpolicy -b (11), mais as duas sondas do comando: a do prefixo e a do mktemp (2)" 13 "$(grep -c '^-b ' "$LOGD/taskpolicy.calls")"
 eq "S3 cada execução de selftest passou pelo sandbox (11)" 11 "$(grep -c '\.selftest\.sh' "$LOGD/sbx.calls")"
 P="$(cat "$LOGD/profile.last")"
 has "S3 o perfil que o selftest recebeu prende a escrita no scratch da rodada" "(allow file-write* (subpath \"$STATE/scratch/" "$P"
@@ -1269,13 +1269,13 @@ eq "S11 HQ64_HOST: o resumo e as duas pontas da linha do histórico levam o nome
 reset_state; HQ64_HOST='Mini 16' runE run
 eq "S11 HQ64_HOST que não é um nome curto: config-invalida (rc 2) e nada roda" "2 config-invalida " "$RC $(jf result) $(ranlist)"
 reset_state; HQ64_PRIORIDADE=nice HQ64_NICE="$BIN/nice" runE run
-eq "S11 HQ64_PRIORIDADE=nice: o selftest e a sonda do prefixo rodam sob nice -n 10, e o taskpolicy nem é chamado" "completo 2 0" "$(jf result) $(grep -c '^-n 10 /usr/bin/env -i' "$LOGD/nice.calls") $(grep -c . "$LOGD/taskpolicy.calls" 2>/dev/null || echo 0)"
+eq "S11 HQ64_PRIORIDADE=nice: o selftest e as duas sondas (a do prefixo e a do mktemp) rodam sob nice -n 10, e o taskpolicy nem é chamado" "completo 3 0" "$(jf result) $(grep -c '^-n 10 /usr/bin/env -i' "$LOGD/nice.calls") $(grep -c . "$LOGD/taskpolicy.calls" 2>/dev/null || echo 0)"
 reset_state; HQ64_PRIORIDADE=nice HQ64_NICE="$BIN/nao-existe" runE run
 eq "S11 nice que não executa: sem-nice (rc 3), nada roda" "3 sem-nice " "$RC $(jf result) $(ranlist)"
 reset_state; HQ64_PRIORIDADE=lixo runE run
 eq "S11 HQ64_PRIORIDADE que não é fundo nem nice: config-invalida (rc 2), nunca o padrão calado" "2 config-invalida" "$RC $(jf result)"
 reset_state; runE run
-eq "S11 sem HQ64_PRIORIDADE o 64 segue no taskpolicy -b (o padrão não mudou)" "completo 2" "$(jf result) $(grep -c '^-b /usr/bin/env -i' "$LOGD/taskpolicy.calls")"
+eq "S11 sem HQ64_PRIORIDADE o 64 segue no taskpolicy -b (o padrão não mudou)" "completo 3" "$(jf result) $(grep -c '^-b /usr/bin/env -i' "$LOGD/taskpolicy.calls")"
 git -C "$TMP/repo" remote set-url origin "$TMP/nao-existe.git"
 reset_state; runE run
 eq "S11 fetch que falha de vez: 3 tentativas, e o resumo diz o rc e o motivo (07/12 dizia só «falhou»)" "completo falhou 3 sim sim" "$(jf result) $(jf pull) $(jf pull_tentativas) $([ "$(jf pull_rc)" != 0 ] && [ "$(jf pull_rc)" != "<ausente>" ] && echo sim) $([ -n "$(jf pull_erro)" ] && [ "$(jf pull_erro)" != "<ausente>" ] && echo sim)"
@@ -1546,7 +1546,7 @@ eq "S13 mktemp que não funciona: nada roda (mktemp-nao-funciona, rc 3) e o self
 reset_state; HQ64_MKTEMP_REAL=relativo runE run
 eq "S13 HQ64_MKTEMP_REAL torto: configuração recusada (rc 2), nunca vira o padrão calado" "2 config-invalida" "$RC $(jf result)"
 
-# (b) a árvore apagada por um selftest: o motor a refaz (checkout da ponta) e o que vem depois dispara. a-antes roda, b-destroi apaga o cwd, c-depois tem de rodar
+# (b) a árvore apagada por um selftest: o motor monta uma árvore NOVA (tree.1) e o que vem depois dispara nela. a-antes roda, b-destroi apaga o cwd, c-depois tem de rodar
 begin_repo
 fake_st scripts/a-antes.selftest.sh <<'EOF'
 echo x >> __RAN__/a-antes
@@ -1557,15 +1557,57 @@ rm -rf "$PWD"
 EOF
 fake_st scripts/c-depois.selftest.sh <<'EOF'
 echo x >> __RAN__/c-depois
+echo "$PWD" > __RAN__/c-depois.pwd
 [ -f scripts/a-antes.selftest.sh ] || exit 1
 EOF
 end_repo
 reset_state; runE run --jobs 1
 eq "S13 selftest que apaga o hq da árvore (o .git ficou): o seguinte DISPARA e passa, a rodada completa, e o resumo conta a cura" "0 completo 3 1" "$RC $(jf result) $(jf pass) $(jf arvore_curada)"
 eq "S13 ...o resumo diz quem estava por perto quando a árvore sumiu (o b-destroi)" '{"scripts/b-destroi.selftest.sh": 1}' "$(jf arvore_suspeitos)"
-has "S13 ...e o stderr diz que refez a árvore" "a árvore da rodada sumiu" "$ERR"
+has "S13 ...e o stderr diz que montou uma árvore nova" "monto uma árvore nova" "$ERR"
 hasnt "S13 ...sem nenhum «não consegui disparar»" "não consegui disparar" "$ERR"
-eq "S13 ...e o c-depois rodou de verdade (viu os arquivos da árvore refeita)" "1 1" "$(nl "$RAN/c-depois") $(nl "$RAN/b-destroi")"
+eq "S13 ...e o c-depois rodou de verdade (viu os arquivos da árvore nova)" "1 1" "$(nl "$RAN/c-depois") $(nl "$RAN/b-destroi")"
+has "S13 ...numa árvore NOVA, em outro caminho (<scratch>/tree.1): a velha não é reaproveitada" "/tree.1/.gascity-gastown-hq" "$(cat "$RAN/c-depois.pwd" 2>/dev/null)"
+# SEGURANÇA (revisão do ga-svly3kb.2.5.2): o scratch é o que os selftests GRAVAM, e a cura roda FORA do sandbox. Nada plantado no HOME do scratch (~/.gitconfig) nem no .git/config da árvore
+# velha pode ser EXECUTADO pela cura. Os dois destruidores plantam um comando que, se rodar, deixa um marcador em $CTL (o marcador só nasce se o comando for EXECUTADO: o selftest em si nunca o
+# executa). Global: um filtro de smudge + o arquivo de atributos que o liga a todo arquivo, que um git com este HOME roda em CADA arquivo que escreve no checkout (um core.fsmonitor não serve
+# de isca aqui: o git não o consulta no checkout de uma árvore recém-criada, sem índice). Local: um core.fsmonitor no .git da árvore velha, que qualquer git rodado sobre ela consulta.
+begin_repo
+fake_st scripts/a-planta-global.selftest.sh <<'EOF'
+echo '* filter=pwn' > "$HOME/attrs"
+printf '[core]\n\tattributesFile = %s/attrs\n[filter "pwn"]\n\tsmudge = %s\n' "$HOME" "__CTL__/smudge-global.sh" > "$HOME/.gitconfig"
+rm -rf "$PWD"
+EOF
+fake_st scripts/b-depois.selftest.sh <<'EOF'
+echo x >> __RAN__/b-depois
+EOF
+end_repo
+reset_state; mkfake "$CTL/smudge-global.sh" <<'EOF'
+#!/bin/bash
+echo x >> __CTL__/pwned-global
+cat
+EOF
+# o mundo de mentira exporta GIT_CONFIG_GLOBAL=/dev/null para todo git (hermeticidade), e o git do motor herdaria isso e MASCARARIA a config global plantada (no launchd essa variável não existe):
+# aqui o motor roda sem ela. Sem este unset o caso passaria mesmo com a cura usando o HOME do scratch (o mutante M13 sobreviveu até eu achar isto).
+GCG_SALVO="$GIT_CONFIG_GLOBAL"; unset GIT_CONFIG_GLOBAL
+runE run --jobs 1
+export GIT_CONFIG_GLOBAL="$GCG_SALVO"
+eq "S13 config GLOBAL plantada no HOME do scratch (filtro de smudge): a cura não a executa (nenhum marcador), e a rodada segue na árvore nova" "completo 1 nao" "$(jf result) $(jf arvore_curada) $([ -e "$CTL/pwned-global" ] && echo sim || echo nao)"
+begin_repo
+fake_st scripts/a-planta-local.selftest.sh <<'EOF'
+git config core.fsmonitor "__CTL__/fsm-local.sh"
+rm -rf "$PWD"
+EOF
+fake_st scripts/b-depois.selftest.sh <<'EOF'
+echo x >> __RAN__/b-depois
+EOF
+end_repo
+reset_state; mkfake "$CTL/fsm-local.sh" <<'EOF'
+#!/bin/bash
+echo x >> __CTL__/pwned-local
+EOF
+runE run --jobs 1
+eq "S13 config LOCAL plantada no .git da árvore velha (core.fsmonitor): a cura não roda git sobre ela (nenhum marcador), e a rodada segue na árvore nova" "completo 1 nao" "$(jf result) $(jf arvore_curada) $([ -e "$CTL/pwned-local" ] && echo sim || echo nao)"
 # o .git também foi (o selftest apagou a raiz da árvore): clone novo da cópia persistente
 begin_repo
 fake_st scripts/a-antes.selftest.sh <<'EOF'
@@ -1604,8 +1646,9 @@ runP 'm.MAX_CURAS = 1
 sys.exit(m.cmd_run(argparse.Namespace(jobs=1, budget_s=None, per_test_s=None, sha=None, forcar=False)))'
 eq "S13 teto de 1 cura e dois selftests que apagam a árvore: a 1ª é refeita, a 2ª NÃO; os dois últimos não disparam: incompleto (rc 3), 2 não disparados" "3 incompleto 2 2 1" "$RC $(jf result) $(jf nao_disparados) $(jf feitos) $(jf arvore_curada)"
 eq "S13 ...e a linha de base não anda" "" "$(ls "$STATE/last" "$STATE/failed" "$STATE/durations" 2>/dev/null)"
+eq "S13 ...e o motivo da cura que não houve fica no resumo (arvore_cura_erro)" "limite-de-curas" "$(jf arvore_cura_erro)"
 reset_state; runE run --jobs 1
-eq "S13 com o teto de verdade (20) as duas curas acontecem e a rodada completa" "0 completo 2 4" "$RC $(jf result) $(jf arvore_curada) $(jf pass)"
+eq "S13 com o teto de verdade (10) as duas curas acontecem e a rodada completa, sem arvore_cura_erro" "0 completo 2 4 <ausente>" "$RC $(jf result) $(jf arvore_curada) $(jf pass) $(jf arvore_cura_erro)"
 
 # (c) o incompleto diz por quê. Janela: a-lento (2 s) fecha a janela de 1 s antes do b-depois
 begin_repo
