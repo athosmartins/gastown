@@ -169,7 +169,8 @@
 #     the oldest from 10/11); a manual purge of 616 on 11/12 had been undone by ~440/day. The summary read expired:0.
 #     New step 2c, expire_nudge_wisps, independent of ISSUE_STEPS and never touching `issues`: status 'open' + label
 #     gc:nudge + an expires_at that parses and is older than GC_REAPER_NUDGE_WISP_GRACE_S (1 h) -> status 'closed',
-#     closed_at NOW() (a flip like step 1's: reversible, wisps have no Dolt history). A wisp with no expires_at has no
+#     closed_at NOW() (a flip like step 1's: nothing is deleted here and the status can be set back — but only until
+#     step 2 purges it, as it does any closed wisp that is not mail, GC_REAPER_PURGE_AGE, 48 h). A wisp with no expires_at has no
 #     TTL and is left alone; one whose expires_at is there but unreadable is skipped and flagged (an anomaly, mailed
 #     once per dedupe TTL because the text carries no count). Bounded:
 #     GC_REAPER_NUDGE_WISP_BATCH (200) per UPDATE, _MAX_PER_RUN (1000) and _BUDGET_S (60) per database, so a backlog
@@ -177,7 +178,13 @@
 #     FAILED closes nothing and is nudge_wisps_unknown + an anomaly (never "0 expired"); a CLOSE that failed stops that
 #     database's loop (batches already closed stay closed) and is also nudge_wisps_unknown; expired nudges left by
 #     the cap or the budget are nudge_wisps_capped; GC_REAPER_NUDGE_WISP_EXPIRY=0 switches it off and the summary
-#     says expired_nudge_wisps:off. Selftest: reaper-nudge-wisps.selftest.sh (N1-N7).
+#     says expired_nudge_wisps:off (would_expire_nudge_wisps:off in a dry run). All six GC_REAPER_NUDGE_WISP_* knobs
+#     are validated ONCE at the top of the script, like their siblings (validate_num; a number of seconds for _PAUSE_S;
+#     0|1 for _EXPIRY): a bad value becomes its default AND one mailed anomaly — never a silent default, and never an
+#     abort in the middle of the loop (the first version lost the anomaly in a subshell and died on `sleep abc` after
+#     closing its first batch; gate review 15/12). Selftests: reaper-nudge-wisps.selftest.sh (N1-N7, real Dolt, locked
+#     by the repro-lock) and reaper-nudge-wisps-config.selftest.sh (B0, K1-K8: knob validation, the abort, failure
+#     and cap accounting; no Dolt, so a node without a Dolt CLI can run it).
 set -euo pipefail
 
 # Trace bd invocations to $GC_BD_TRACE when set (no-op otherwise).
@@ -219,6 +226,7 @@ ORPHAN_BUDGET_S="${GC_REAPER_ORPHAN_BUDGET_S:-180}"            # wall-clock budg
 ORPHAN_ALERT="${GC_REAPER_ORPHAN_ALERT:-5000}"                 # sweeping more than this in one run is an anomaly
 ORPHAN_PAUSE_S="${GC_REAPER_ORPHAN_PAUSE_S:-0.2}"              # breather between rounds (Dolt is hot)
 # ga-byzxcno.2 (header note 9): expired gc:nudge WISPS are closed by their own step, always on (not behind ISSUE_STEPS).
+# All six are validated further down (validate_num + the two case blocks after ORPHAN_PAUSE_S): a bad value is its default AND an anomaly.
 NUDGE_WISP_EXPIRY="${GC_REAPER_NUDGE_WISP_EXPIRY:-1}"          # 0 switches the step off (the summary then says `off`, never 0)
 NUDGE_WISP_GRACE_S="${GC_REAPER_NUDGE_WISP_GRACE_S:-3600}"     # a nudge counts as expired only this long AFTER its expires_at
 NUDGE_WISP_BATCH="${GC_REAPER_NUDGE_WISP_BATCH:-200}"          # wisps per UPDATE statement
@@ -450,6 +458,14 @@ validate_num ORPHAN_COUNT_ALERT 1000 1
 validate_num ORPHAN_COUNT_BUDGET_S 90 1
 validate_num SUMMARY_LOG_MAX_BYTES 262144 1024
 validate_num SUMMARY_LOG_KEEP 3 1
+# ga-byzxcno.2 (header note 9): the six GC_REAPER_NUDGE_WISP_* knobs are validated HERE — once per run, in THIS shell,
+# like every knob above. A validator called as $(...) records its anomaly in a subshell and loses it: the first version
+# of the step did that, and a typo in any of these became the default in silence.
+# vazio → o default do topo (o `:-` de cima); ilegível (não é número inteiro, ou abaixo do mínimo) → o default E uma anomalia (vai no mail ao mayor, uma vez por TTL do dedupe)
+validate_num NUDGE_WISP_GRACE_S 3600 0      # 0 = a nudge counts as expired the moment its expires_at passes
+validate_num NUDGE_WISP_BATCH 200 1
+validate_num NUDGE_WISP_MAX_PER_RUN 1000 1
+validate_num NUDGE_WISP_BUDGET_S 60 1
 case "$ORPHAN_SWEEP" in
     0|1) ;;
     *)
@@ -469,6 +485,26 @@ case "$ORPHAN_PAUSE_S" in
     ''|.|*[!0-9.]*|*.*.*)
         record_anomaly "config" "GC_REAPER_ORPHAN_PAUSE_S='$ORPHAN_PAUSE_S' is not a number of seconds; using the default 0.2"
         ORPHAN_PAUSE_S=0.2
+        ;;
+esac
+# ga-byzxcno.2: the nudge step's switch is 0|1 like ORPHAN_SWEEP / ORPHAN_COUNT above. Without this check any other
+# value (`off`, `false`) meant "on": the step kept running, in silence, for an operator who meant to switch it off.
+# vazio → o default 1 (o `:-` do topo); ilegível (nem 0 nem 1) → o default 1 E uma anomalia (vai no mail ao mayor, uma vez por TTL do dedupe)
+case "$NUDGE_WISP_EXPIRY" in
+    0|1) ;;
+    *)
+        record_anomaly "config" "GC_REAPER_NUDGE_WISP_EXPIRY='$NUDGE_WISP_EXPIRY' is not 0 or 1; using the default 1"
+        NUDGE_WISP_EXPIRY=1
+        ;;
+esac
+# ga-byzxcno.2: the nudge step's breather between batches, validated like ORPHAN_PAUSE_S above. Unvalidated, `sleep abc`
+# failed under `set -e` in the MIDDLE of the loop — after its first batch was already closed — and the whole run died
+# (rc=1, no summary, no anomaly mail, the other databases and the session prune skipped).
+# vazio → o default 0.2 (o `:-` do topo); ilegível (não é número de segundos) → o default 0.2 E uma anomalia (vai no mail ao mayor, uma vez por TTL do dedupe)
+case "$NUDGE_WISP_PAUSE_S" in
+    ''|.|*[!0-9.]*|*.*.*)
+        record_anomaly "config" "GC_REAPER_NUDGE_WISP_PAUSE_S='$NUDGE_WISP_PAUSE_S' is not a number of seconds; using the default 0.2"
+        NUDGE_WISP_PAUSE_S=0.2
         ;;
 esac
 
@@ -1289,29 +1325,17 @@ sweep_orphan_children() {  # sweep_orphan_children <db>
 # The old "expired nudge bead" step (step 3, issue steps) never saw them: it is off by default and it reads `issues`
 # JOIN `labels`, while the nudges live in `wisps` JOIN `wisp_labels` (live hq 15/12: 0 vs 1760, 1524 of them expired,
 # the oldest from 10/11, summary "expired:0"). This step is independent of GC_REAPER_ISSUE_STEPS and never touches
-# `issues`: a nudge wisp is ephemeral, and closing is a status flip like step 1's (reversible, no history).
+# `issues`: a nudge wisp is ephemeral, and closing is a status flip like step 1's — nothing is deleted here and the
+# status can be set back, but only until step 2 purges it, as it does any closed wisp that is not mail
+# (GC_REAPER_PURGE_AGE, 48 h by default).
 #   - only status 'open', only label gc:nudge, only an expires_at that parses AND is older than the grace;
 #   - a missing expires_at is "no TTL" (left alone); one that is there but unreadable is skipped and flagged;
 #   - bounded: batches, a per-run cap and a wall-clock budget per database (the backlog drains over several runs);
 #   - three states: a read that FAILED closes nothing (the inert outcome) and is nudge_wisps_unknown + an anomaly,
 #     never "zero expired"; a close that FAILED stops the loop for that database (earlier batches stay closed) and
-#     is counted the same way.
-nudge_num() {  # nudge_num <name> <value> <default> <min> — a whole number >= min, else the default (and an anomaly)
-    case "$2" in
-        ''|*[!0-9]*)
-            record_anomaly "city" "GC_REAPER_NUDGE_WISP_$1 is not a whole number; the default $3 is used"
-            printf '%s' "$3"
-            return 0
-            ;;
-    esac
-    if [ "$2" -lt "$4" ]; then
-        record_anomaly "city" "GC_REAPER_NUDGE_WISP_$1 is below $4; the default $3 is used"
-        printf '%s' "$3"
-        return 0
-    fi
-    printf '%s' "$2"
-}
-
+#     is counted the same way;
+#   - the six GC_REAPER_NUDGE_WISP_* knobs were validated at the top of the script (header note 9), once per run and in
+#     the parent shell: in here they are already whole numbers, a number of seconds (PAUSE_S) or 0|1 (EXPIRY).
 expire_nudge_wisps() {  # expire_nudge_wisps <db>
     local db="$1"
     local grace batch max_run budget
@@ -1321,10 +1345,10 @@ expire_nudge_wisps() {  # expire_nudge_wisps <db>
     if [ "$NUDGE_WISP_EXPIRY" = "0" ]; then
         return 0
     fi
-    grace=$(nudge_num GRACE_S "$NUDGE_WISP_GRACE_S" 3600 0)
-    batch=$(nudge_num BATCH "$NUDGE_WISP_BATCH" 200 1)
-    max_run=$(nudge_num MAX_PER_RUN "$NUDGE_WISP_MAX_PER_RUN" 1000 1)
-    budget=$(nudge_num BUDGET_S "$NUDGE_WISP_BUDGET_S" 60 1)
+    grace="$NUDGE_WISP_GRACE_S"
+    batch="$NUDGE_WISP_BATCH"
+    max_run="$NUDGE_WISP_MAX_PER_RUN"
+    budget="$NUDGE_WISP_BUDGET_S"
 
     # The JSON path is written the way the other steps write it (`$.` is not a shell expansion).
     ex="JSON_UNQUOTE(JSON_EXTRACT(w.metadata, '$.expires_at'))"
@@ -1335,7 +1359,8 @@ expire_nudge_wisps() {  # expire_nudge_wisps <db>
     expired="$ex IS NOT NULL AND $ex <> '' AND $parsed < DATE_SUB(UTC_TIMESTAMP(), INTERVAL $grace SECOND)"
 
     # vazio → nenhum expires_at ilegível (nada a avisar); falhou → o que sobra é DESCONHECIDO: conta em
-    # nudge_wisps_unknown e nada é fechado (o estado inerte) — nunca "zero vencidos"
+    # nudge_wisps_unknown e nada é fechado (o estado inerte) — nunca "zero vencidos". O diagnóstico vem antes e segura
+    # o fechamento DE PROPÓSITO: banco que não consegue responder um COUNT simples não recebe escrita nesta rodada.
     get_sql_count "$db" "gc:nudge wisp with an unreadable expires_at" "SELECT COUNT(*) /* nudge_wisp_expiry */ $base AND $ex IS NOT NULL AND $ex <> '' AND $parsed IS NULL"
     if [ "$SQL_COUNT_FAILED" -eq 1 ]; then
         NUDGE_WISPS_UNKNOWN=$((NUDGE_WISPS_UNKNOWN + 1))
@@ -1900,9 +1925,14 @@ fi
 
 ISSUE_STEPS_STATE="off"
 [ -n "$ISSUE_STEPS" ] && ISSUE_STEPS_STATE="on"
-# ga-byzxcno.2: `off` when the step is switched off — never a 0 that reads as "nothing was expired".
+# ga-byzxcno.2: `off` when the step is switched off — never a 0 that reads as "nothing was expired". The dry-run field
+# says `off` too: a would_expire_nudge_wisps:0 for a step that is off reads as "nothing to expire".
 NUDGE_WISPS_TEXT="$TOTAL_NUDGE_WISPS_CLOSED"
-[ "$NUDGE_WISP_EXPIRY" = "0" ] && NUDGE_WISPS_TEXT="off"
+WOULD_NUDGE_WISPS_TEXT="$TOTAL_WOULD_EXPIRE_NUDGE_WISPS"
+if [ "$NUDGE_WISP_EXPIRY" = "0" ]; then
+    NUDGE_WISPS_TEXT="off"
+    WOULD_NUDGE_WISPS_TEXT="off"
+fi
 # ga-x2fj8h: the new counters go BEFORE issue_steps so the tail of the line is unchanged. A chunk
 # that failed for good, and a sweep that failed or ran out of budget, are numbers here — the
 # 19/09 failure ("error on line 6 ... wisp_events") was only ever in the mail.
@@ -1910,7 +1940,7 @@ NUDGE_WISPS_TEXT="$TOTAL_NUDGE_WISPS_CLOSED"
 # they could not be counted; header note 7b) go there too, right after orphan_halted_dbs.
 SUMMARY="reaper — stale_wisps:$TOTAL_STALE_WISPS, closed_wisps:$TOTAL_CLOSED_WISPS, purged:$TOTAL_PURGED, sessions-pruned:$TOTAL_SESSIONS_PRUNED, closed:$TOTAL_ISSUES_CLOSED, expired:$TOTAL_EXPIRED_ISSUES_CLOSED, expired_skipped:$TOTAL_EXPIRED_ISSUES_SKIPPED, skipped_non_city_issues:$TOTAL_STALE_ISSUES_SKIPPED, mail_wisps:$TOTAL_MAIL_WISPS, purge_age_h:$PURGE_AGE_H, purge_batches:$PURGE_BATCHES, purge_capped_dbs:$PURGE_CAPPED_DBS, purge_failed_chunks:$PURGE_FAILED_CHUNKS, purge_child_rows:$PURGE_CHILD_ROWS, orphan_swept:$ORPHAN_SWEPT, orphan_capped_dbs:$ORPHAN_CAPPED_DBS, orphan_failed_dbs:$ORPHAN_FAILED, orphan_halted_dbs:$ORPHAN_HALTED_DBS, orphan_tail_dbs:$ORPHAN_TAIL_DBS, orphan_count:$ORPHAN_COUNT_TEXT, orphan_count_unknown:$ORPHAN_COUNT_UNKNOWN, orphan_count_over_dbs:$ORPHAN_COUNT_OVER_DBS, schema_skipped_dbs:$SCHEMA_SKIPPED_DBS, expired_nudge_wisps:$NUDGE_WISPS_TEXT, nudge_wisps_capped:$NUDGE_WISPS_CAPPED, nudge_wisps_unknown:$NUDGE_WISPS_UNKNOWN, issue_steps:$ISSUE_STEPS_STATE, anomalies:$ANOMALY_COUNT"
 if [ -n "$DRY_RUN" ]; then
-    SUMMARY="$SUMMARY, would_expire_nudge_wisps:$TOTAL_WOULD_EXPIRE_NUDGE_WISPS, would_close_wisps:$TOTAL_WOULD_CLOSE_WISPS, would_expire:$TOTAL_WOULD_EXPIRE, would_purge:$TOTAL_WOULD_PURGE, would_sweep:$TOTAL_WOULD_SWEEP (dry run)"
+    SUMMARY="$SUMMARY, would_expire_nudge_wisps:$WOULD_NUDGE_WISPS_TEXT, would_close_wisps:$TOTAL_WOULD_CLOSE_WISPS, would_expire:$TOTAL_WOULD_EXPIRE, would_purge:$TOTAL_WOULD_PURGE, would_sweep:$TOTAL_WOULD_SWEEP (dry run)"
 fi
 # The cause, when a statement gave up for good (short, comma-free; the mail carries the full text).
 if [ -n "$PURGE_LAST_ERROR" ]; then
