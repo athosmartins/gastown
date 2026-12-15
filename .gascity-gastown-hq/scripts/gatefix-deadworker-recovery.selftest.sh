@@ -379,6 +379,9 @@ sq() { SQ_MODE="$1" SQ_TMP="$SQ_TMP" PATH="$SQ_BIN:$PATH" HQ="$SQ_TMP" bash -c "
 [ "$(sq open)" = "open" ] && ok "SQL path: open row → open" || bad "SQL path open verdict wrong"
 [ "$(sq empty)" = "none" ] && [ ! -f "$SQ_TMP/bd.calls" ] && ok "SQL path: probe only → none (empty answer is not a failure)" || bad "SQL empty answer misread"
 [ "$(sq noprobe)" = "closed" ] && [ -f "$SQ_TMP/bd.calls" ] && ok "no probe row ({}) → falls back to bd" || bad "missing probe did not fall back to bd"
+bad_name=$'w1\n\' OR 1=1 --'
+r="$(SQ_MODE=closed SQ_TMP="$SQ_TMP" PATH="$SQ_BIN:$PATH" HQ="$SQ_TMP" bash -c "$(sed -n '/^gatefix_session_proof()/,/^}/p' "$J")"'; gatefix_session_proof "$1"' _ "$bad_name")"
+[ -f "$SQ_TMP/bd.calls" ] && ok "name with a newline never reaches SQL (bd fallback)" || bad "multi-line name went to the SQL path (injection)"
 rm -rf "$SQ_TMP"
 
 echo "── RESULTS: $PASS passed, $FAIL failed ──"

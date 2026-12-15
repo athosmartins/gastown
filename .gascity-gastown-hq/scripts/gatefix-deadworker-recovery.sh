@@ -145,7 +145,7 @@ gatefix_session_proof() {
   # The generated+indexed column gc_session_name (ga-lb4cccm DDL) answers the same rows in <1 s.
   # Any answer that is not {"rows":[...]} (no column, gc missing, error) falls back to bd below,
   # so the verdict logic is unchanged. GATEFIX_SESSION_SQL=0 skips it.
-  if [ "${GATEFIX_SESSION_SQL:-1}" != "0" ] && printf '%s' "$name" | grep -Eq '^[A-Za-z0-9._-]{1,200}$'; then
+  if [ "${GATEFIX_SESSION_SQL:-1}" != "0" ] && [[ "$name" =~ ^[A-Za-z0-9._-]{1,200}$ ]]; then
     # one query per table: a UNION of the two drops the index (11 s measured); each table + a
     # probe row stays indexed (<1 s). The probe proves the query ran: Dolt answers {} for an
     # empty result, the same thing a stub or an error envelope would print.
