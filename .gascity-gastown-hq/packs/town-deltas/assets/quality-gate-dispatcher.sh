@@ -10360,7 +10360,7 @@ fi
 # (AC4). This branch is mutually exclusive with the PASS/FAIL paths below.
 # SELFTEST-EXTRACT infra-requeue-block: BEGIN
 if [ "${QUOTA_REQUEUE:-0}" = "1" ]; then
-  if [ "${REQUEUE_REASON:-quota}" = "dead-reviewer" ] || [ "${REQUEUE_REASON:-quota}" = "no-eval" ]; then
+  if [ "${REQUEUE_REASON:-quota}" = "dead-reviewer" ] || [ "${REQUEUE_REASON:-quota}" = "no-eval" ] || [ "${REQUEUE_REASON:-quota}" = "start-refused" ]; then
     # ga-5w2gpw (a): REQUEUE_REASON=no-eval shares this branch's MECHANISM (verdict beads
     # parked REQUEUED, marker back to queued through gate_requeue_respecting_external,
     # gate-run superseded, gate:reviewing cleared) — only the WORDS differ, because "the
@@ -10379,6 +10379,21 @@ if [ "${QUOTA_REQUEUE:-0}" = "1" ]; then
       _RQ_CLOSE_KIND="no-eval re-queue (ga-5w2gpw)"
       _RQ_NOTIFY_TITLE="⏸️ Gate re-enfileirado: revisor sem veredito"
       _RQ_NOTIFY_BODY="Gate $BRANCH re-enfileirado — o revisor não entregou veredito (timeout / sem veredito): ninguém avaliou o código, não é FAIL (ga-5w2gpw)."
+    elif [ "${REQUEUE_REASON:-quota}" = "start-refused" ]; then
+      # ga-is8j8xp.1: the reviewer session never OPENED — the host refused its start and Phase C closed it. «died mid-review» would be false (nobody started a review).
+      # PC_START_REFUSED_SID/WHY come from gate_phase_c_all_pending_closed (same process, set only by a CONFIRMED close); the supervisor's reason is quoted so the operator can tell «host at its ceiling» from «host unhealthy».
+      _RQ_WHY_START="${PC_START_REFUSED_WHY:-no reason recorded}"
+      _RQ_TAG="ga-is8j8xp.1"
+      _RQ_KIND="START-REFUSED re-queue (ga-is8j8xp.1)"
+      _RQ_LOG_CAUSE="reviewer session ${PC_START_REFUSED_SID:-?} never started — the host refused its start (${_RQ_WHY_START}); nobody reviewed the code, not a code FAIL."
+      _RQ_VB_CAUSE="the reviewer session never started — the host refused the start (${_RQ_WHY_START}) (infra, NOT a code FAIL)."
+      _RQ_MK_CAUSE="the reviewer session never started — the host refused the start (${_RQ_WHY_START}) (nobody reviewed the code, NOT a code FAIL)"
+      _RQ_MK_OK_CAUSE="the reviewer session ${PC_START_REFUSED_SID:-?} never started — the host refused the start (${_RQ_WHY_START}) and the gate closed it instead of waiting out the lease; nobody reviewed the code, so this is NOT a code FAIL."
+      _RQ_RUN_KIND="start-refused re-queue, ga-is8j8xp.1"
+      _RQ_RUN_CAUSE="the reviewer session never started (the host refused the start)"
+      _RQ_CLOSE_KIND="start-refused re-queue (ga-is8j8xp.1)"
+      _RQ_NOTIFY_TITLE="⏸️ Gate re-enfileirado: host recusou o start do revisor"
+      _RQ_NOTIFY_BODY="Gate $BRANCH re-enfileirado — o host recusou o start da sessão do revisor (ela nunca abriu): ninguém avaliou o código, não é FAIL (ga-is8j8xp.1)."
     else
       _RQ_TAG="ga-eqjo"
       _RQ_KIND="INFRA re-queue (ga-eqjo)"
@@ -15191,6 +15206,118 @@ reviewer_session_bead_state() {
   fi
 }
 
+# ga-is8j8xp.1 (fatia A+C de ga-is8j8xp): um revisor REMOTO cujo START o host recusou nunca abre, e a Fase C o tratava como «listado = não confirmado morto»:
+# a sessão ficava start-pending/creating até o lease vencer (mediana 14,2 min, máx 25,1, 20 admissões em 24 h) e só então o reconciler a fechava e a rodada era
+# re-enfileirada. Estas duas funções provam «nunca foi active + start recusado» e fecham a sessão na hora; o texto da re-fila deixa de dizer «died mid-review».
+#
+# gate_phase_c_start_refused <sessão> <roster-json> → UMA linha: `refused:<outcome>\n<motivo do supervisor>` | `no` | `unknown:<porquê>`. Só `refused` autoriza fechar.
+#   TRÊS estados, sob dúvida INERTE (esperar como antes, nunca fechar): `no` = li tudo e a sessão não é um start recusado; `unknown` = não consegui ler (roster, idade, log do supervisor).
+#   `refused` exige, juntos: nome gate-reviewer-remote* (o host recusa por gc-session-ssh; revisor local tem o boot de até 20 min, ga-hmagfdk); UMA linha no roster, state
+#   start-pending ou creating e closed != true; idade (created_at) >= GATE_START_REFUSED_AFTER_SECS (120); no ~/.gc/supervisor.log (cauda de GATE_START_REFUSED_LOG_BYTES, 4 MB)
+#   NENHUM `op=start ... outcome=success` da sessão (já esteve active uma vez = não é «nunca foi active»: ex. fde559148f acordou depois de dormir e foi recusada) e o ÚLTIMO
+#   `op=start` dela é provider_error ou deferred_by_wake_budget (um start_enqueued depois = retentativa em voo, stale_async_start = não sei: nenhum dos dois é recusa provada).
+#   Desliga com GATE_START_REFUSED=0 ou o arquivo $GC_CITY/.gc/gate-start-refused.off. O relógio de teste é GATE_START_REFUSED_NOW (epoch).
+gate_phase_c_start_refused() {
+  local _sr_sid="${1:-}" _sr_json="${2:-}" _sr_after="${GATE_START_REFUSED_AFTER_SECS:-120}" _sr_bytes="${GATE_START_REFUSED_LOG_BYTES:-4194304}"
+  local _sr_off="${GATE_START_REFUSED_OFF_FILE:-${GC_CITY:-}/.gc/gate-start-refused.off}" _sr_log _sr_row _sr_state _sr_closed _sr_created _sr_ts _sr_now _sr_age _sr_tail _sr_res _sr_ok _sr_last _sr_err
+  case "$_sr_sid" in
+    ''|*[!A-Za-z0-9_.-]*) echo "unknown:the reviewer name is empty or has characters outside [A-Za-z0-9_.-]"; return 0 ;;
+    gate-reviewer-remote*) : ;;
+    *) echo no; return 0 ;;
+  esac
+  { [ "${GATE_START_REFUSED:-1}" = "0" ] || [ -e "$_sr_off" ]; } && { echo no; return 0; }
+  # vazio/falhou/ilegível: sem prazo numérico (ou 0) cai no padrão 120, nunca num prazo que age na hora
+  case "$_sr_after" in ''|*[!0-9]*) _sr_after=120 ;; *) _sr_after=$(( 10#$_sr_after )); [ "$_sr_after" -gt 0 ] || _sr_after=120 ;; esac
+  case "$_sr_bytes" in ''|*[!0-9]*) _sr_bytes=4194304 ;; *) _sr_bytes=$(( 10#$_sr_bytes )); [ "$_sr_bytes" -gt 0 ] || _sr_bytes=4194304 ;; esac
+  # a linha da sessão no roster: vazio (nenhuma linha) → `n=0`, a sessão não está listada e isto não é um start parado; falhou/ilegível (jq falhou) → "" e o motivo diz
+  _sr_row=$(printf '%s' "$_sr_json" | jq -r --arg a "$_sr_sid" \
+    '[(if type=="array" then . else (.sessions // []) end)[]
+      | select((.session_name==$a) or (.name==$a) or (.alias==$a) or (.id==$a) or (.agent_name==$a))] as $r
+     | if ($r | length) == 1 then ($r[0] | [(.state // ""), ((.closed // false) | tostring), (.created_at // "")] | join("|"))
+       else "n=" + ($r | length | tostring) end' 2>/dev/null) || _sr_row=""
+  case "$_sr_row" in
+    '') echo "unknown:the session roster could not be read for $_sr_sid"; return 0 ;;
+    n=0) echo no; return 0 ;;
+    n=*) echo "unknown:$_sr_sid appears ${_sr_row#n=} times in the roster"; return 0 ;;
+  esac
+  _sr_state="${_sr_row%%|*}"; _sr_row="${_sr_row#*|}"; _sr_closed="${_sr_row%%|*}"; _sr_created="${_sr_row#*|}"
+  case "$_sr_state" in start-pending|creating) : ;; *) echo no; return 0 ;; esac
+  [ "$_sr_closed" = "true" ] && { echo no; return 0; }
+  # a idade: created_at vira epoch pelo jq (só «...Z»; fração descartada); formato que não é esse, ou o carimbo zero do Go (ano 1), é ilegível e NUNCA «velha o bastante»
+  _sr_ts=$(printf '%s' "$_sr_created" | jq -R -r 'sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 | floor | tostring' 2>/dev/null) || _sr_ts=""
+  case "$_sr_ts" in ''|*[!0-9]*) echo "unknown:the creation time of $_sr_sid is unreadable ('$_sr_created')"; return 0 ;; esac
+  [ "$_sr_ts" -gt 1000000000 ] || { echo "unknown:the creation time of $_sr_sid is not a plausible time ('$_sr_created')"; return 0; }
+  _sr_now="${GATE_START_REFUSED_NOW:-$(date +%s 2>/dev/null)}" || _sr_now=""
+  case "$_sr_now" in ''|*[!0-9]*) echo "unknown:the clock did not answer"; return 0 ;; esac
+  _sr_age=$(( _sr_now - _sr_ts ))
+  [ "$_sr_age" -ge "$_sr_after" ] || { echo no; return 0; }
+  # vazio (o log não tem linha desta sessão) → `no`; falhou/ilegível (sem arquivo, sem leitura, tail ou awk falharam) → unknown e o motivo diz
+  _sr_log="${GATE_SUPERVISOR_LOG:-${GC_SUPERVISOR_LOG:-${HOME:-}/.gc/supervisor.log}}"
+  { [ -f "$_sr_log" ] && [ -r "$_sr_log" ]; } || { echo "unknown:the supervisor log is not a readable file ($_sr_log)"; return 0; }
+  _sr_tail=$(tail -c "$_sr_bytes" "$_sr_log" 2>/dev/null) || { echo "unknown:the supervisor log could not be read ($_sr_log)"; return 0; }
+  # o nome casa INTEIRO (« session=<nome> »: o espaço depois impede que aaa1 case com aaa10). Linhas: 1 = já houve success (0|1), 2 = outcome do ÚLTIMO op=start, 3 = o erro dele (só o que vem depois de «gc-session-ssh start: »)
+  _sr_res=$(printf '%s\n' "$_sr_tail" | awk -v s=" session=${_sr_sid} " '
+    index($0, "op=start ") > 0 && index($0, s) > 0 {
+      n = $0
+      if (index(n, " outcome=") > 0) { sub(/.* outcome=/, "", n); sub(/[ ].*$/, "", n) } else { n = "?" }
+      if (n == "success") ok = 1
+      last = n
+      e = ""
+      if (index($0, " err=") > 0) { e = $0; sub(/.* err=/, "", e); k = split(e, p, "gc-session-ssh start: "); e = p[k]; e = substr(e, 1, 160) }
+      err = e
+    }
+    END { printf "%d\n%s\n%s\n", (ok ? 1 : 0), last, err }' 2>/dev/null) || _sr_res=""
+  [ -n "$_sr_res" ] || { echo "unknown:the supervisor log could not be scanned ($_sr_log)"; return 0; }
+  _sr_ok="${_sr_res%%$'\n'*}"; _sr_res="${_sr_res#*$'\n'}"; _sr_last="${_sr_res%%$'\n'*}"; _sr_err="${_sr_res#*$'\n'}"
+  [ "$_sr_ok" = "1" ] && { echo no; return 0; }
+  case "$_sr_last" in
+    provider_error|deferred_by_wake_budget) printf 'refused:%s\n%s\n' "$_sr_last" "$(printf '%s' "$_sr_err" | tr -cd '[:print:]')"; return 0 ;;
+  esac
+  echo no
+  return 0
+}
+
+# gate_phase_c_close_start_refused <bead-de-veredito> <sessão> <outcome> — fecha a sessão de um start recusado e CONFIRMA o fechamento. rc 0 = confirmado (a Fase C pode re-enfileirar); rc 1 = não
+#   confirmado (a Fase C continua esperando, como antes; a próxima varredura reavalia). Seta PC_START_REFUSED_WHY (o motivo do supervisor) quando rc 0.
+#   Ordem, cada passo INERTE se falhar: (1) RELÊ o roster (a memória da varredura pode ter 120 s) e reavalia gate_phase_c_start_refused com ele: se a sessão subiu, mudou ou o roster não lê, NADA é fechado
+#   (revisor duplicado, ou sessão viva morta, é pior que a espera); (2) `gc session close` sob timeout; (3) RELÊ o roster de novo: a sessão tem de estar ausente (uma sessão fechada sai da lista) ou closed=true;
+#   ainda listada e aberta, ou roster ilegível → rc 1. Descarta a memória do roster (gate_phase_c_roster) para as próximas leituras desta varredura não verem a sessão que acabou de sair.
+gate_phase_c_close_start_refused() {
+  local _cs_vb="${1:-}" _cs_sid="${2:-}" _cs_out="${3:-}" _cs_tmo="${GATE_START_REFUSED_CLOSE_TMO:-30}" _cs_fresh _cs_re _cs_after _cs_left
+  case "$_cs_tmo" in ''|*[!0-9]*) _cs_tmo=30 ;; *) [ "$_cs_tmo" -gt 0 ] || _cs_tmo=30 ;; esac
+  # vazio/falhou/ilegível → rc 1 e o aviso diz (nada é fechado)
+  if ! _cs_fresh=$(gc_json_or_unknown gc --city "$GC_CITY" session list --json); then
+    warn "  Phase C: gate-run ${GATE_RUN_ID:-?}: $_cs_sid looks like a refused start ($_cs_out) but 'gc session list' could not be re-read just before closing it — NOT closing; run keeps waiting (root-class:error-vs-empty, ga-is8j8xp.1)."
+    return 1
+  fi
+  _cs_re=$(gate_phase_c_start_refused "$_cs_sid" "$_cs_fresh") || _cs_re=""
+  case "$_cs_re" in
+    refused:*) PC_START_REFUSED_WHY="${_cs_re#*$'\n'}" ;;
+    *)
+      log "  Phase C: gate-run ${GATE_RUN_ID:-?}: $_cs_sid looked like a refused start ($_cs_out) but the fresh roster read no longer says so (${_cs_re%%$'\n'*}) — NOT closing; run keeps waiting (ga-is8j8xp.1)."
+      return 1 ;;
+  esac
+  if ! timeout -k 5 "$_cs_tmo" gc --city "$GC_CITY" session close "$_cs_sid" >/dev/null 2>&1; then
+    warn "  Phase C: gate-run ${GATE_RUN_ID:-?}: 'gc session close $_cs_sid' (refused start: $_cs_out) failed or timed out after ${_cs_tmo}s — run keeps waiting; the next sweep tries again (ga-is8j8xp.1)."
+    return 1
+  fi
+  _GPCR_JSON=""; _GPCR_AT=""
+  if ! _cs_after=$(gc_json_or_unknown gc --city "$GC_CITY" session list --json); then
+    warn "  Phase C: gate-run ${GATE_RUN_ID:-?}: closed $_cs_sid (refused start: $_cs_out) but 'gc session list' could not be re-read to CONFIRM it — run keeps waiting; the next sweep sees the session closed or gone (root-class:error-vs-empty, ga-is8j8xp.1)."
+    return 1
+  fi
+  # vazio (a sessão saiu da lista) → confirmado; falhou/ilegível (jq falhou) → "" e NÃO confirma
+  _cs_left=$(printf '%s' "$_cs_after" | jq -r --arg a "$_cs_sid" \
+    '[(if type=="array" then . else (.sessions // []) end)[]
+      | select((.session_name==$a) or (.name==$a) or (.alias==$a) or (.id==$a) or (.agent_name==$a))
+      | select((.closed // false) != true)] | length' 2>/dev/null) || _cs_left=""
+  if [ "$_cs_left" = "0" ]; then
+    return 0
+  fi
+  warn "  Phase C: gate-run ${GATE_RUN_ID:-?}: closed $_cs_sid (refused start: $_cs_out) but the roster still lists it open (or could not be read: '${_cs_left:-unreadable}') — NOT confirmed; run keeps waiting (ga-is8j8xp.1)."
+  return 1
+}
+
 # gate_phase_c_all_pending_closed — true (exit 0) iff this run can no longer reach REQUIRED_REVIEWERS
 # because a still-pending PRIMARY verdict slot (one whose bead does not carry the e5-extra label) has
 # a reviewer session CONFIRMED CLOSED: either PRESENT in the roster with .closed==true
@@ -15242,7 +15369,9 @@ reviewer_session_bead_state() {
 # minutes, 3 runs in 1h — see this bead's body). A session bead closed=true can never reopen, so THIS
 # check carries no such tradeoff and can safely run every sweep, independent of elapsed time.
 gate_phase_c_all_pending_closed() {
-  local _pcc_sess_json _pcc_any_pending=0 _pcc_primary_pending=0 _pcc_skipped=0 _pcc_j _pcc_vb _pcc_vb_json _pcc_vb_st _pcc_sid _pcc_hours _pcc_bst _pcc_lstate _pcc_kind _pcc_how
+  local _pcc_sess_json _pcc_any_pending=0 _pcc_primary_pending=0 _pcc_skipped=0 _pcc_j _pcc_vb _pcc_vb_json _pcc_vb_st _pcc_sid _pcc_hours _pcc_bst _pcc_lstate _pcc_kind _pcc_how _pcc_sr _pcc_sr_why
+  # ga-is8j8xp.1: out-params, zeroed on every call so a start-refused verdict about ONE run never leaks into the next (the caller reads them right after a rc 0)
+  PC_START_REFUSED_SID=""; PC_START_REFUSED_WHY=""
   # ga-p41xpzt: one roster per Phase C pass (see gate_phase_c_roster); a harness that extracts only this block has no memo and reads fresh, as before
   # vazio/falhou/ilegível → "" e o aviso abaixo (nenhum revisor é confirmado morto; a execução segue esperando)
   if declare -F gate_phase_c_roster >/dev/null 2>&1; then
@@ -15331,7 +15460,23 @@ gate_phase_c_all_pending_closed() {
           *,failed-create,*) if declare -F gate_remote_mini16_note_start_failure >/dev/null 2>&1; then gate_remote_mini16_note_start_failure "$_pcc_vb" "$_pcc_sid" "$_pcc_sess_json" || true; fi ;;
         esac
         # SELFTEST-EXTRACT phase-c-startfail-note: END
-        log "  Phase C: gate-run ${GATE_RUN_ID:-?}: verdict bead $_pcc_vb's reviewer $_pcc_sid is in 'gc session list' with state '${_pcc_lstate:-unreadable}' and is not confirmed dead by this check (it reads .closed only; a listed session in a dead state is classified at the run timeout) — run keeps waiting (ga-uk0km5)."
+        # ga-is8j8xp.1: a REMOTE reviewer still start-pending/creating whose start the host already REFUSED (supervisor log) never opens: close it now and re-queue, instead of waiting the lease out
+        # (14 min median). `refused` only with «never active» proven (gate_phase_c_start_refused); `unknown` says why and waits; `no` is silent. The close is confirmed by a fresh roster read, else we wait.
+        # vazio (a sessão não é um start recusado) → `no`, segue a espera de sempre; falhou/ilegível (roster, idade ou log do supervisor) → `unknown:<porquê>`, o aviso diz e a espera segue (INERTE)
+        _pcc_sr=$(gate_phase_c_start_refused "$_pcc_sid" "$_pcc_sess_json") || _pcc_sr="unknown:gate_phase_c_start_refused failed"
+        case "$_pcc_sr" in
+          refused:*)
+            _pcc_sr_why="${_pcc_sr%%$'\n'*}"; _pcc_sr_why="${_pcc_sr_why#refused:}"
+            if gate_phase_c_close_start_refused "$_pcc_vb" "$_pcc_sid" "$_pcc_sr_why"; then
+              PC_START_REFUSED_SID="$_pcc_sid"
+              _pcc_how="never started — the host refused the start (${_pcc_sr_why}${PC_START_REFUSED_WHY:+: $PC_START_REFUSED_WHY}) and the gate closed the session (ga-is8j8xp.1)"
+            fi ;;
+          unknown:*)
+            warn "  Phase C: gate-run ${GATE_RUN_ID:-?}: verdict bead $_pcc_vb's reviewer $_pcc_sid is ${_pcc_lstate:-unreadable} in the roster but a refused start could not be ruled in or out (${_pcc_sr#unknown:}) — not closing it; run keeps waiting (root-class:error-vs-empty, ga-is8j8xp.1)." ;;
+        esac
+        if [ -z "$_pcc_how" ]; then
+          log "  Phase C: gate-run ${GATE_RUN_ID:-?}: verdict bead $_pcc_vb's reviewer $_pcc_sid is in 'gc session list' with state '${_pcc_lstate:-unreadable}' and is not confirmed dead by this check (it reads .closed only; a listed session in a dead state is classified at the run timeout) — run keeps waiting (ga-uk0km5)."
+        fi
       fi
     fi
     if [ -n "$_pcc_how" ]; then
@@ -16551,6 +16696,8 @@ if [ "${GATE_PHASE_C_ENABLED:-1}" = "1" ] && [ "${GATE_LIGHT_OK:-0}" != "1" ]; t
         # (the function's header says why); a dead E5 extra never gets here, the E5 hook retires it.
         QUOTA_REQUEUE=1
         REQUEUE_REASON="dead-reviewer"
+        # ga-is8j8xp.1: the session never opened — the host refused its start and the gate closed it; the re-queue says so (not «died mid-review»). PC_START_REFUSED_SID is set only by a CONFIRMED close of a proven refused start.
+        if [ -n "${PC_START_REFUSED_SID:-}" ]; then REQUEUE_REASON="start-refused"; fi
         warn "Phase C: gate-run $GATE_RUN_ID (branch=$BRANCH) has a PRIMARY reviewer session CONFIRMED CLOSED — re-queuing now instead of waiting out the ${PC_TIMEOUT_MIN}m timeout, whatever its other slots do (ga-s4potx, ga-peb71d)."
         gate_finalize_run
       elif [ "$PC_ELAPSED" -gt "$PC_TIMEOUT_SECS" ]; then
