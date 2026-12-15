@@ -5282,8 +5282,10 @@ gc_json_or_unknown() {
 # ga-7vhjr3m: AUTHOR liveness reads the session list through the shared single-flight cache (scripts/gc-session-list-cached.sh), not straight from
 # `gc session list --json` (45-79 s on the mini today; 5+ watchers asked it at once — Dolt "connection went away" ~1600/h). Fresh ≤ 60 s is served as is;
 # up to 120 s old is served while ONE detached refresh runs; older / never published = the shim exits non-zero with no stdout → gc_json_or_unknown
-# fails → UNKNOWN, which both readers below already answer inertly. The reads that decide on REVIEWERS this gate spawned seconds ago (Phase C roster, orphan-reap/headroom
-# count, ack-retry state, the two admission-cap counts) stay live on purpose: a list up to 2 min old would make them over-spawn or reap a booting reviewer.
+# fails → UNKNOWN, which both readers below already answer inertly. The reads that decide on REVIEWERS this gate spawned seconds ago (orphan-reap/headroom
+# count, ack-retry state, the timeout-path classification) stay live on purpose: a list up to 2 min old would make them over-spawn or reap a booting reviewer.
+# (ga-byzxcno.1: the global-cap count and the Phase C roster are NOT in that list any more — the cap reads tmux for what is alive and the cache only for the
+# sessions still pending; the Phase C roster reads the cache at most 60 s old. See _gate_variable_session_count_tmux and gate_phase_c_roster.)
 # GATE_SESSION_LIST_SHIM overrides the path (a selftest points it at a stub); the default is resolved at each call, so a harness that extracts only the function works.
 
 author_is_alive() {
@@ -6720,10 +6722,85 @@ gc_variable_session_count() {
 # Reports through an out-param, never via $(...) — same contract as the Pilot's helper. Unlike
 # the Pilot there is no sticky per-sweep "unreadable" flag: the gate reads this ONCE per
 # process (each re-exec round is a fresh process), so a hung list can cost at most one budget.
+# ── ga-byzxcno.1: the DEFAULT count reads tmux + the shared cache, not a direct `gc session list` ──────────────────────────────
+# MEASURED 15/12 01:50 (load 77-90): `gc session list --json` costs 13-15 s whatever the number of sessions (CPU ~1.2 s; ~90% of it is waiting on Dolt)
+# and 45-75 s at its worst, so the 30 s budget above was blown 3x in one hour and the gate failed CLOSED each time (queue 12 → 15, no reviewer opened).
+# What the cap protects is MEMORY, and only a process holds it: a tmux session on the city's own server. `tmux -L gascity list-sessions` answers in ~8 ms
+# with no Dolt and matches the list for the three templates (wa-worker `wa-worker-adhoc-*`, ps-worker `ps-worker-<wisp>`, gate-reviewer `gate-reviewer-adhoc-*`;
+# the remote templates `gate-reviewer-remote-*` / `wa-worker-remote*` are OTHER templates, outside the cap, and are excluded by name).
+# The one thing tmux cannot show is a session the controller accepted and has not started (state creating / start-pending): it WILL become a process and may
+# sit 8-60 min with no tmux (ga-cteherb), so counting it stays on purpose (ga-z4jhda). Those come from the shared single-flight cache of the list
+# (scripts/gc-session-list-cached.sh) in WATCHER mode (GC_SESSION_CACHE_MAX_AGE > 0): this process never WAITS on a Dolt read — the shim answers from the cache within
+# ~2 s and, when the cache is stale, starts ONE detached single-flight refresh shared with every other watcher. The cache is served while it is at most
+# GATE_CAP_CACHE_MAX_AGE_SECS old (default 120), otherwise the shim says UNKNOWN. Three states, never collapsed into 0:
+#   has N     tmux answered (rc 0, with or without variable sessions) AND the cache gave a session list → N = tmux sessions + pending sessions NOT already in tmux
+#   has none  the same, with nothing live → 0 is a real answer
+#   cannot tell  tmux does not answer (no server, socket, timeout) OR no cache inside the accepted age / the answer is not a session list → rc 1, the caller fails CLOSED
+# A pending session whose tmux session already exists is counted ONCE (by name); a pending session with no name cannot be matched and counts (over-counting only
+# delays an admission). A session listed "active" with no tmux session holds no process, so it no longer counts (the old read counted it).
+# Residual gap, by design: a session pending for less than the cache's age is not in the cache yet — at most GATE_MAX_ADMITS_PER_SWEEP x GATE_REVIEWERS_PER_RUN
+# reviewers this gate itself just spawned, until their tmux session appears. The cap is "a guard against peak swap, not a hard invariant" (ga-jezvn): one round of
+# over-admission is tolerated, a sustained under-count is not, and a pending session stays in the cache for as long as it is pending.
+# Rollback: GATE_VARIABLE_COUNT_VIA_TMUX unset or exactly 1 = this path; anything else (0, off, empty) = the direct read above, as before ga-byzxcno.1.
+# GATE_TMUX_SOCKET (default gascity) names the server; GATE_CAP_TMUX_TIMEOUT_SECS (default 10) bounds the `list-sessions`.
 _GVSC_N=""
+_GVSC_DETAIL=""       # "tmux=<a> pending-without-tmux=<b>" of the last tmux-path count, for the log line; "" on the other paths
+_GVSC_TMUX_NAMES=""   # out-param of _gate_tmux_variable_names
+
+# _gate_tmux_variable_names — sets _GVSC_TMUX_NAMES to the names (one per line) of the live tmux sessions of the three capped templates and returns 0;
+# returns 1 with the out-param empty when tmux cannot be READ. "" with rc 0 is a real answer: tmux is up and none of its sessions is a variable one.
+_gate_tmux_variable_names() {
+  local _gtvn_out _gtvn_to="${GATE_CAP_TMUX_TIMEOUT_SECS:-10}"
+  _GVSC_TMUX_NAMES=""
+  case "$_gtvn_to" in ''|*[!0-9]*) _gtvn_to=10 ;; esac
+  [ "$_gtvn_to" -gt 0 ] || _gtvn_to=10   # `timeout 0` means "no limit"
+  command -v tmux >/dev/null 2>&1 || return 1
+  # vazio → rc 0 and no variable name = tmux is up with nothing of ours live (0, a real answer); falhou/ilegível → rc ≠ 0 (no server, socket unreachable, timeout) = return 1 → the caller fails CLOSED
+  if ! _gtvn_out=$(timeout "$_gtvn_to" tmux -L "${GATE_TMUX_SOCKET:-gascity}" list-sessions -F '#{session_name}' 2>/dev/null); then
+    return 1
+  fi
+  _GVSC_TMUX_NAMES=$(printf '%s\n' "$_gtvn_out" | grep -E '^(wa-worker|ps-worker|gate-reviewer)-' | grep -vE -- '-remote($|-)' || true)
+  return 0
+}
+
+# _gate_variable_session_count_tmux — the default path of _gate_variable_session_count (see the ga-byzxcno.1 block above). Sets _GVSC_N / _GVSC_DETAIL, rc 0; rc 1 = cannot tell.
+_gate_variable_session_count_tmux() {
+  local _gvt_json _gvt_pair _gvt_a="" _gvt_b="" _gvt_max="${GATE_CAP_CACHE_MAX_AGE_SECS:-120}" _gvt_to="${GATE_SESSION_LIST_TIMEOUT_SECS:-30}"
+  _GVSC_N=""; _GVSC_DETAIL=""
+  case "$_gvt_max" in ''|*[!0-9]*) _gvt_max=120 ;; esac
+  [ "$_gvt_max" -gt 0 ] || _gvt_max=120   # 0 would turn the shim's watcher mode OFF (a cache of any age, then a live read of our own): never pass it
+  case "$_gvt_to" in ''|*[!0-9]*) _gvt_to=30 ;; esac
+  [ "$_gvt_to" -gt 0 ] || _gvt_to=30
+  _gate_tmux_variable_names || return 1
+  # vazio → a session list with no pending session (the cache served {"sessions":[]} or none of ours pending) adds 0; falhou/ilegível → the shim's non-zero exit (no cache inside ${_gvt_max}s, a refresh in flight and nothing published, not JSON, ok:false) = return 1, fail CLOSED
+  if ! _gvt_json=$(gc_json_or_unknown timeout "$_gvt_to" env GC_CITY="$GC_CITY" GC_SESSION_CACHE_TTL=30 GC_SESSION_CACHE_MAX_AGE="$_gvt_max" bash "${GATE_SESSION_LIST_SHIM:-$GC_CITY/scripts/gc-session-list-cached.sh}"); then
+    return 1
+  fi
+  # vazio → "<n> 0"; falhou/ilegível → jq error or no .sessions array → empty output → return 1 (never "0 pending")
+  if ! _gvt_pair=$(printf '%s' "$_gvt_json" | jq -r --arg names "$_GVSC_TMUX_NAMES" \
+    '($names | split("\n") | map(select(length > 0))) as $t
+     | if (.sessions | type) == "array"
+       then ([.sessions[]
+              | select(.template=="wa-worker" or .template=="ps-worker" or .template=="gate-reviewer")
+              | select(.state=="creating" or .state=="start-pending")
+              | (.session_name // .name // "")]) as $p
+            | ([$p[] | select(. != "") | select(. as $n | ($t | any(. == $n)) | not)] | unique | length) as $named
+            | ([$p[] | select(. == "")] | length) as $anon
+            | "\($t | length) \($named + $anon)"
+       else empty end' 2>/dev/null); then
+    return 1
+  fi
+  read -r _gvt_a _gvt_b <<< "$_gvt_pair" || true
+  case "$_gvt_a" in ''|*[!0-9]*) return 1 ;; esac
+  case "$_gvt_b" in ''|*[!0-9]*) return 1 ;; esac
+  _GVSC_N=$(( _gvt_a + _gvt_b ))
+  _GVSC_DETAIL="tmux=$_gvt_a pending-without-tmux=$_gvt_b"
+  return 0
+}
+
 _gate_variable_session_count() {
   local _gvsc_json
-  _GVSC_N=""
+  _GVSC_N=""; _GVSC_DETAIL=""
   if [ -n "${GC_VARIABLE_SESSION_COUNT_OVERRIDE:-}" ]; then
     case "$GC_VARIABLE_SESSION_COUNT_OVERRIDE" in
       *[!0-9]*) return 1 ;;
@@ -6731,6 +6808,10 @@ _gate_variable_session_count() {
     _GVSC_N="$GC_VARIABLE_SESSION_COUNT_OVERRIDE"
     return 0
   fi
+  # unset or exactly 1 → tmux + cache (ga-byzxcno.1, the default); anything else → the direct read below (the rollback)
+  case "${GATE_VARIABLE_COUNT_VIA_TMUX-1}" in
+    1) if _gate_variable_session_count_tmux; then return 0; fi; return 1 ;;
+  esac
   if ! _gvsc_json=$(gc_json_or_unknown timeout "${GATE_SESSION_LIST_TIMEOUT_SECS:-30}" gc --city "$GC_CITY" session list --json); then
     return 1
   fi
@@ -14962,14 +15043,27 @@ gate_collect_verdicts() {
 # Why a stale roster is safe HERE and nowhere else: the caller only ever CONFIRMS a reviewer dead from a session
 # that is closed, and a closed session never reopens (see gate_phase_c_all_pending_closed). A stale roster can only
 # make the check say "still alive / keep waiting" for one more pass, the conservative answer. It is NOT used for the
-# decisions that act on "the reviewer is gone" at the run timeout (PC_SESS_JSON below) nor by the admission gates
-# (_gate_variable_session_count), which read fresh.
+# decisions that act on "the reviewer is gone" at the run timeout (PC_SESS_JSON below) nor for the orphan-reap / headroom read
+# (REVIEWER_SESSIONS_RAW: it CLOSES sessions by their listed state, so a stale state could close a live one), which read live.
+# ga-byzxcno.1: the read itself goes through the shared single-flight cache of the list (scripts/gc-session-list-cached.sh, watcher mode:
+# GC_SESSION_CACHE_MAX_AGE > 0, so this process never waits on a Dolt read: at most it starts the one shared, detached refresh). It was a direct `gc session list` with no timeout,
+# 13-75 s with a hot Dolt, and "unreadable this sweep" 7x in one hour (15/12 00h-01h). A cache older than GATE_PHASE_C_ROSTER_CACHE_MAX_AGE_SECS
+# (default 60) or none at all is UNKNOWN: rc 1, nothing kept, Phase C confirms nobody dead this pass (the inert answer above). The memo age
+# below counts from the ask, so a roster can now be up to TTL + cache age old (default 120 + 60 s) — still only ever "keep waiting" for the
+# dead-check. The remote re-delivery that shares this roster reads state/last_active from it, so a stale row can make it send a remote reviewer
+# the task prompt once more (a reviewer that went busy after the snapshot looks idle); before it acts it re-reads the session bead's
+# last_woke_at / last_nudge_delivered_at fresh (bd show), which is what stops a re-send to an incarnation that already received the task.
+# GATE_PHASE_C_ROSTER_VIA_CACHE: unset or exactly 1 = the cache; anything else (0, off, empty) = the direct read of before (the rollback).
+# The direct read is also what runs when the shim script is not readable (a harness that extracts only this function).
 # SELFTEST-EXTRACT phase-c-roster-memo-fn: BEGIN
 _GPCR_JSON=""   # the last GOOD roster of this process ("" = none: never read or expired)
 _GPCR_AT=""     # $SECONDS when _GPCR_JSON was read
 _GPCR_OUT=""    # out-param of gate_phase_c_roster
 gate_phase_c_roster() {
   local _gpcr_ttl="${GATE_PHASE_C_ROSTER_TTL_SECS:-120}" _gpcr_new _gpcr_t0
+  local _gpcr_shim="${GATE_SESSION_LIST_SHIM:-${GC_CITY:-}/scripts/gc-session-list-cached.sh}" _gpcr_cmax="${GATE_PHASE_C_ROSTER_CACHE_MAX_AGE_SECS:-60}"
+  case "$_gpcr_cmax" in ''|*[!0-9]*) _gpcr_cmax=60 ;; esac
+  [ "$_gpcr_cmax" -gt 0 ] || _gpcr_cmax=60   # 0 would turn the shim's watcher mode OFF (any-age cache, then a live read of our own): never pass it
   _GPCR_OUT=""
   # vazio (variável ausente ou vazia) → 120 pelo :- acima; falhou/ilegível (não é inteiro) → 0, sem memória
   case "$_gpcr_ttl" in *[!0-9]*) _gpcr_ttl=0 ;; esac
@@ -14981,7 +15075,12 @@ gate_phase_c_roster() {
   # vazio/falhou/ilegível (rc≠0, sem saída, não JSON, ok:false) → rc 1 e nada guardado; quem chama não confirma nenhum revisor morto e a execução segue esperando
   # a idade da memória conta de quando a leitura FOI PEDIDA (esta leitura não tem timeout: uma de 90 s traz uma lista de 90 s atrás), não de quando voltou
   _gpcr_t0=$SECONDS
-  if ! _gpcr_new=$(gc_json_or_unknown gc --city "$GC_CITY" session list --json); then
+  if [ "${GATE_PHASE_C_ROSTER_VIA_CACHE-1}" = "1" ] && [ -r "$_gpcr_shim" ]; then
+    # vazio/falhou/ilegível: a shim that answers with no cache inside ${_gpcr_cmax}s, a failed refresh, or something that is not a session list exits non-zero with no stdout → rc 1, nothing kept
+    if ! _gpcr_new=$(gc_json_or_unknown timeout 30 env GC_CITY="$GC_CITY" GC_SESSION_CACHE_TTL=20 GC_SESSION_CACHE_MAX_AGE="$_gpcr_cmax" bash "$_gpcr_shim"); then
+      return 1
+    fi
+  elif ! _gpcr_new=$(gc_json_or_unknown gc --city "$GC_CITY" session list --json); then
     return 1
   fi
   _GPCR_OUT="$_gpcr_new"
@@ -17556,12 +17655,12 @@ fi
 # self-correcting one-round overshoot is a much smaller risk than changing an
 # already-complex, well-tested function's input semantics for this bead.
 if ! _gate_variable_session_count; then
-  log "cannot read the global variable-session count (gc session list failed, timed out after ${GATE_SESSION_LIST_TIMEOUT_SECS:-30}s, or returned no .sessions array) — fail CLOSED: QUEUED, leaving $COUNT marker(s) queued, retried next sweep (ga-z4jhda)."
+  log "cannot read the global variable-session count (tmux server '${GATE_TMUX_SOCKET:-gascity}' did not answer, or no session-list cache within ${GATE_CAP_CACHE_MAX_AGE_SECS:-120}s for the pending sessions, or no .sessions array; with GATE_VARIABLE_COUNT_VIA_TMUX=0: gc session list failed or timed out after ${GATE_SESSION_LIST_TIMEOUT_SECS:-30}s) — fail CLOSED: QUEUED, leaving $COUNT marker(s) queued, retried next sweep (ga-z4jhda, ga-byzxcno.1)."
   exit 0
 fi
 _gc_variable_count="$_GVSC_N"
 if [ "${_gc_variable_count:-0}" -ge "$GC_VARIABLE_SESSION_MAX" ] 2>/dev/null; then
-  log "GLOBAL variable-session cap hit ($_gc_variable_count/$GC_VARIABLE_SESSION_MAX: wa-worker+ps-worker+gate-reviewer combined) — QUEUED, leaving $COUNT marker(s) queued, retried next sweep (ga-jezvn)."
+  log "GLOBAL variable-session cap hit ($_gc_variable_count/$GC_VARIABLE_SESSION_MAX: wa-worker+ps-worker+gate-reviewer combined${_GVSC_DETAIL:+; $_GVSC_DETAIL}) — QUEUED, leaving $COUNT marker(s) queued, retried next sweep (ga-jezvn)."
   exit 0
 fi
 
