@@ -17,6 +17,10 @@
 # O QUE NÃO PROVA: o launchd e o bash da Apple (o selftest roda no GNU bash 5 e, quando há, no 3.2.57); a ORDEM em que o dispatcher chama o bloco (antes do banner) é do repro A; a corrida com MAIS de 2
 #   admissões e as duas instâncias reais varrendo a mesma fila foram medidas à mão, não estão aqui.
 set -u
+# ga-9r7febl: o despachante ganhou esperas de verdade nas leituras que falham: a contagem global de sessões ilegível (GATE_VARIABLE_COUNT_WAIT_SECS, até 90 s por varredura) e a releitura do marker no claim
+# (GATE_CLAIM_READ_RETRY_SLEEP, 2 x 8 s). Este teste roda o despachante real numa cidade de rascunho, sem o tmux `gascity` e com bd falso: essas leituras falham o tempo todo e cada varredura dormiria.
+# A espera não é o objeto daqui: 0 = o fail-closed imediato de antes na contagem, e as releituras do claim continuam, sem o sono (quem testa a espera são gate-9r7febl-transient-reads*.selftest.sh).
+export GATE_VARIABLE_COUNT_WAIT_SECS=0 GATE_CLAIM_READ_RETRY_SLEEP=0
 unset GATE_ADMIT_INSTANCE GATE_ROLE GATE_ADMIT_DECLARED_FILE GATE_ADMIT_DECLARED_TTL GATE_CLAIM_LATCH_DIR GATE_CLAIM_LATCH_TTL GATE_PHASE_C_ONLY GATE_ADMIT_INSTANCE_EFF GATE_ROLE_EFF
 HERE="$(cd "$(dirname "$0")" && pwd)"
 DISP="${DISPATCHER:-$HERE/quality-gate-dispatcher.sh}"

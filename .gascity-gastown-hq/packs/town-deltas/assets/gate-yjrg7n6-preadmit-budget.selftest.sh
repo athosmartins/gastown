@@ -36,6 +36,10 @@
 # Test seam: QG_YJRG7N6_DISPATCHER points the checks at another dispatcher file. Run on the previous HEAD's dispatcher this FAILS
 # (the functions do not exist there, and its Phase C checks all four runs).
 set -uo pipefail
+# ga-9r7febl: o despachante ganhou esperas de verdade nas leituras que falham: a contagem global de sessões ilegível (GATE_VARIABLE_COUNT_WAIT_SECS, até 90 s por varredura) e a releitura do marker no claim
+# (GATE_CLAIM_READ_RETRY_SLEEP, 2 x 8 s). Este teste roda o despachante real numa cidade de rascunho, sem o tmux `gascity` e com bd falso: essas leituras falham o tempo todo e cada varredura dormiria.
+# A espera não é o objeto daqui: 0 = o fail-closed imediato de antes na contagem, e as releituras do claim continuam, sem o sono (quem testa a espera são gate-9r7febl-transient-reads*.selftest.sh).
+export GATE_VARIABLE_COUNT_WAIT_SECS=0 GATE_CLAIM_READ_RETRY_SLEEP=0
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DISPATCHER="${QG_YJRG7N6_DISPATCHER:-$SELF_DIR/quality-gate-dispatcher.sh}"

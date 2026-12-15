@@ -22,6 +22,10 @@
 # WVFJ70R_ONLY=A|P roda só uma das partes (a bancada de mutantes usa P: leva menos de 1 s; A leva ~20 s). Vazio = as duas.
 # Última linha: RESULTADO falhas=N de M: <ids vermelhos> (o repro-lock casa o conjunto exato).
 set -u
+# ga-9r7febl: o despachante ganhou esperas de verdade nas leituras que falham: a contagem global de sessões ilegível (GATE_VARIABLE_COUNT_WAIT_SECS, até 90 s por varredura) e a releitura do marker no claim
+# (GATE_CLAIM_READ_RETRY_SLEEP, 2 x 8 s). Este teste roda o despachante real numa cidade de rascunho, sem o tmux `gascity` e com bd falso: essas leituras falham o tempo todo e cada varredura dormiria.
+# A espera não é o objeto daqui: 0 = o fail-closed imediato de antes na contagem, e as releituras do claim continuam, sem o sono (quem testa a espera são gate-9r7febl-transient-reads*.selftest.sh).
+export GATE_VARIABLE_COUNT_WAIT_SECS=0 GATE_CLAIM_READ_RETRY_SLEEP=0
 # o que o chamador tem no ambiente não pode mudar o cenário: as variáveis do dispatcher que mudariam o resultado (a lista abaixo) saem daqui; cada cenário põe só as que escolhe
 unset GATE_ADMIT_INSTANCE GATE_ROLE GATE_ADMIT_DECLARED_FILE GATE_ADMIT_DECLARED_TTL GATE_CLAIM_LATCH_DIR GATE_CLAIM_LATCH_TTL GATE_PHASE_C_ONLY GATE_LOCK_ENABLED GATE_ADMIT_ROUND
 ONLY="${WVFJ70R_ONLY:-}"
