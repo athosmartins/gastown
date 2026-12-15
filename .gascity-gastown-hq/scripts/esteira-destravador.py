@@ -118,6 +118,18 @@ def ler_estado():
     return dict({k: 0 for k in CAMPOS}, **d), None
 
 
+def resumo_saida(saida, limite=300):
+    """Saída de um filho para o log, com a CAUSA à vista (ga-ov8i33a): descarta as linhas `warning:` do gc (o aviso do pack dolt são ~700 caracteres no stderr, sempre antes do erro) e, do que sobra, guarda o FIM, onde o gc põe o erro. Só avisos = «(só avisos…)», nunca o vazio de uma saída sem erro; o rc é registrado à parte pelo chamador."""
+    linhas = [l.strip() for l in (saida or "").splitlines() if l.strip()]
+    avisos = [l for l in linhas if l.lower().startswith("warning:")]
+    resto = " | ".join(l for l in linhas if not l.lower().startswith("warning:"))
+    if len(resto) > limite:
+        resto = "…" + resto[-limite:]
+    if avisos and not resto:
+        return "(só avisos do gc, %d linha(s) descartada(s): a saída não traz a causa)" % len(avisos)
+    return resto + (" (+%d aviso(s) do gc descartado(s))" % len(avisos) if avisos else "")
+
+
 def rodar(argv, prazo):
     """-> (rc, saída) | (None, motivo): binário ausente ou prazo estourado é falha, nunca «rodou e não disse nada»."""
     try:
@@ -303,11 +315,11 @@ def cmd_gatilho(args):
         est["last_try"], est["por"] = t, "relogio" if porque.startswith("relógio") else "fila"  # `por` só rotula a rodada que este disparo abrir (o relatório diz gatilho: relogio); não decide nada
         gravar_json(STATE_FILE, est)  # antes de disparar: um crash no meio não vira tempestade de disparos
         rc, saida = rodar([GC, "--city", CITY, "order", "run", ORDER], CALL_TIMEOUT)
-        log("gc order run %s: rc=%s %s" % (ORDER, rc, (saida or "")[:300]))  # primeiro: o que aconteceu com o disparo fica registrado seja qual for o destino do estado
+        log("gc order run %s: rc=%s %s" % (ORDER, rc, resumo_saida(saida)))  # primeiro: o que aconteceu com o disparo fica registrado seja qual for o destino do estado
         if rc is None:
             log("ALARME gc order run sem resposta (%s): o wisp PODE ter sido criado; a tentativa vale e last_fire não é gravado — o relógio repete em %d min, e o start (45 min entre rodadas + lease) limita a 1 sessão a mais" % (saida, RETRY_S // 60))
         if rc != 0:
-            return 1
+            return 1  # decisão (ga-ov8i33a): rc≠0 NÃO grava last_fire, mesmo que o wisp possa ter nascido (3 dos 8 rc=1 de 15/12 criaram) — não há prova de que o disparo aconteceu, e gravar travaria o relógio por 2 h quando nada nasceu; o preço é no máximo 1 sessão a mais (last_try segura a nova tentativa por RETRY_S, e o start exige 45 min entre rodadas + lease). A causa do rc≠0 fica à vista no log acima (resumo_saida)
         try:
             gravar_campos(est, last_fire=t)  # só este campo, sobre o arquivo de AGORA: um start que gravou last_start durante o `gc order run` não é desfeito
         except OSError as e:
@@ -482,8 +494,8 @@ def cmd_end(args):
             f.write(texto + "\n")
     except OSError:
         arquivo = "(não salvo)"
-    log("end: bd comment %s FALHOU (rc=%s): %s — texto em %s" % (EPIC, rc, (saida or "")[:200], arquivo))
-    print("NÃO POSTADO em %s (%s). Texto salvo em %s: ponha-o no motivo de fechamento." % (EPIC, (saida or "?")[:120], arquivo))
+    log("end: bd comment %s FALHOU (rc=%s): %s — texto em %s" % (EPIC, rc, resumo_saida(saida, 200), arquivo))
+    print("NÃO POSTADO em %s (%s). Texto salvo em %s: ponha-o no motivo de fechamento." % (EPIC, resumo_saida(saida, 120) or "?", arquivo))
     return 7
 
 
