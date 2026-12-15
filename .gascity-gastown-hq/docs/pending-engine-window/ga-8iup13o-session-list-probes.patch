@@ -1,0 +1,381 @@
+From f39cb5f1378d82101f16c5737d2a010f486206b4 Mon Sep 17 00:00:00 2001
+From: "gastown.dog-3" <dog-3@gastown.local>
+Date: Tue, 15 Dec 2026 06:04:07 -0300
+Subject: [PATCH 1/2] test(ga-8iup13o): reproduz o bug antes do conserto (trava
+ de teste)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+gc session list sem --state leva 35-79 s com ~65 sessões; com --state active, 3,5 s.
+Três travas em ListFullFromBeads:
+- sessão que não está active não pergunta nada ao runtime (hoje transportForBead
+  chama IsRunning e joga a resposta fora: 1 ssh por sessão remota no exec/hybrid);
+- sessões active são consultadas em paralelo (hoje uma depois da outra);
+- ordem e estados do resultado não mudam.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ internal/session/list_probe_test.go | 199 ++++++++++++++++++++++++++++
+ 1 file changed, 199 insertions(+)
+ create mode 100644 internal/session/list_probe_test.go
+
+diff --git a/internal/session/list_probe_test.go b/internal/session/list_probe_test.go
+new file mode 100644
+index 0000000000..0cb6f58903
+--- /dev/null
++++ b/internal/session/list_probe_test.go
+@@ -0,0 +1,199 @@
++package session
++
++import (
++	"context"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/gastownhall/gascity/internal/beads"
++	"github.com/gastownhall/gascity/internal/runtime"
++)
++
++// ga-8iup13o: `gc session list` (no --state) took 35-79 s with ~65 sessions
++// while `--state active` took 3,5 s. The default listing runs infoFromBead on
++// every non-closed bead, and transportForBead used to end with an
++// `m.sp.IsRunning(name)` whose result was thrown away (both branches returned
++// "", false). On the hybrid/exec provider that is one ssh round trip per remote
++// session; on tmux it is a StateCache lookup that re-fetches the whole process
++// table when the 2 s TTL has lapsed. A session that is not marked active has
++// nothing to ask the runtime.
++
++// newProbeListBead creates a session bead without transport metadata, the
++// shape every bead in the production fleet has.
++func newProbeListBead(t *testing.T, store beads.Store, name, state string) beads.Bead {
++	t.Helper()
++	b, err := store.Create(beads.Bead{
++		Title:  name,
++		Type:   BeadType,
++		Labels: []string{LabelSession},
++		Metadata: map[string]string{
++			"template":     "helper",
++			"state":        state,
++			"session_name": name,
++		},
++	})
++	if err != nil {
++		t.Fatalf("create session bead %s: %v", name, err)
++	}
++	return b
++}
++
++func TestListFullFromBeadsDoesNotProbeRuntimeForInactiveSessions(t *testing.T) {
++	store := beads.NewMemStore()
++	sp := runtime.NewFake()
++	mgr := NewManager(store, sp)
++
++	asleep := []beads.Bead{
++		newProbeListBead(t, store, "probe-asleep-1", "asleep"),
++		newProbeListBead(t, store, "probe-asleep-2", "asleep"),
++		newProbeListBead(t, store, "probe-asleep-3", "asleep"),
++	}
++	alive := newProbeListBead(t, store, "probe-active-alive", "active")
++	stale := newProbeListBead(t, store, "probe-active-stale", "active")
++	if err := sp.Start(context.Background(), "probe-active-alive", runtime.Config{}); err != nil {
++		t.Fatalf("start fake runtime session: %v", err)
++	}
++
++	all := append(append([]beads.Bead{}, asleep...), alive, stale)
++	result := mgr.ListFullFromBeads(all, "", "")
++
++	states := make(map[string]State, len(result.Sessions))
++	for _, info := range result.Sessions {
++		states[info.SessionName] = info.State
++	}
++	for _, b := range asleep {
++		name := b.Metadata["session_name"]
++		if got := states[name]; got != StateAsleep {
++			t.Errorf("%s state = %q, want asleep", name, got)
++		}
++		if n := sp.CountCalls("IsRunning", name); n != 0 {
++			t.Errorf("%s: IsRunning called %d times for a session that is not active, want 0 (the answer is discarded; on exec/hybrid each call is a round trip)", name, n)
++		}
++	}
++	if got := states["probe-active-alive"]; got != StateActive {
++		t.Errorf("probe-active-alive state = %q, want active", got)
++	}
++	if got := states["probe-active-stale"]; got != StateAsleep {
++		t.Errorf("probe-active-stale state = %q, want asleep (bead says active, runtime is gone)", got)
++	}
++	// An active bead needs exactly one liveness answer: the one that decides
++	// whether the bead's "active" is still true.
++	for _, name := range []string{"probe-active-alive", "probe-active-stale"} {
++		if n := sp.CountCalls("IsRunning", name); n != 1 {
++			t.Errorf("%s: IsRunning called %d times, want exactly 1", name, n)
++		}
++	}
++}
++
++// overlapProvider records how many GetLastActivity calls are in flight at once
++// and holds each caller until a second one arrives (or the wait lapses), so a
++// serial listing can never observe an overlap while a concurrent one always
++// does — no sleep-and-measure timing, which a loaded host would make flaky.
++type overlapProvider struct {
++	*runtime.Fake
++
++	mu          sync.Mutex
++	inflight    int
++	maxInflight int
++	met         chan struct{}
++	metOnce     sync.Once
++	wait        time.Duration
++}
++
++func newOverlapProvider(wait time.Duration) *overlapProvider {
++	return &overlapProvider{Fake: runtime.NewFake(), met: make(chan struct{}), wait: wait}
++}
++
++func (p *overlapProvider) GetLastActivity(name string) (time.Time, error) {
++	p.mu.Lock()
++	p.inflight++
++	if p.inflight > p.maxInflight {
++		p.maxInflight = p.inflight
++	}
++	if p.inflight >= 2 {
++		p.metOnce.Do(func() { close(p.met) })
++	}
++	p.mu.Unlock()
++
++	select {
++	case <-p.met:
++	case <-time.After(p.wait):
++	}
++
++	p.mu.Lock()
++	p.inflight--
++	p.mu.Unlock()
++	return p.Fake.GetLastActivity(name)
++}
++
++func (p *overlapProvider) observedMax() int {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	return p.maxInflight
++}
++
++func TestListFullFromBeadsProbesActiveSessionsConcurrently(t *testing.T) {
++	store := beads.NewMemStore()
++	sp := newOverlapProvider(500 * time.Millisecond)
++	mgr := NewManager(store, sp)
++
++	var all []beads.Bead
++	for _, name := range []string{"conc-a", "conc-b", "conc-c"} {
++		all = append(all, newProbeListBead(t, store, name, "active"))
++		if err := sp.Start(context.Background(), name, runtime.Config{}); err != nil {
++			t.Fatalf("start fake runtime session %s: %v", name, err)
++		}
++	}
++
++	result := mgr.ListFullFromBeads(all, "", "")
++	if len(result.Sessions) != len(all) {
++		t.Fatalf("listed %d sessions, want %d", len(result.Sessions), len(all))
++	}
++	if got := sp.observedMax(); got < 2 {
++		t.Fatalf("max concurrent runtime probes = %d, want >= 2: the listing asks the runtime about each active session one after the other, so a slow provider (ssh, loaded tmux) costs N x latency", got)
++	}
++}
++
++func TestListFullFromBeadsKeepsBeadOrderAndStates(t *testing.T) {
++	store := beads.NewMemStore()
++	sp := runtime.NewFake()
++	mgr := NewManager(store, sp)
++
++	var all []beads.Bead
++	want := map[string]State{}
++	for i := 0; i < 40; i++ {
++		name := "order-" + string(rune('a'+i%26)) + string(rune('a'+i/26))
++		state := "asleep"
++		switch i % 3 {
++		case 0:
++			state = "active"
++			if err := sp.Start(context.Background(), name, runtime.Config{}); err != nil {
++				t.Fatalf("start fake runtime session %s: %v", name, err)
++			}
++			want[name] = StateActive
++		case 1:
++			state = "active" // bead says active, runtime is gone
++			want[name] = StateAsleep
++		default:
++			want[name] = StateAsleep
++		}
++		all = append(all, newProbeListBead(t, store, name, state))
++	}
++
++	result := mgr.ListFullFromBeads(all, "", "")
++	if len(result.Sessions) != len(all) {
++		t.Fatalf("listed %d sessions, want %d", len(result.Sessions), len(all))
++	}
++	for i, info := range result.Sessions {
++		if info.ID != all[i].ID {
++			t.Fatalf("position %d: got session %s, want %s (listing must keep the order of the beads it was given)", i, info.ID, all[i].ID)
++		}
++		if info.State != want[info.SessionName] {
++			t.Errorf("%s state = %q, want %q", info.SessionName, info.State, want[info.SessionName])
++		}
++	}
++	if len(result.Beads) != len(all) {
++		t.Errorf("result.Beads has %d entries, want the %d beads passed in", len(result.Beads), len(all))
++	}
++}
+-- 
+2.56.1
+
+
+From 71238f6da5d79aa44ca6b44768772a0cba908497 Mon Sep 17 00:00:00 2001
+From: Test <test@example.com>
+Date: Tue, 15 Dec 2026 06:13:02 -0300
+Subject: [PATCH 2/2] =?UTF-8?q?fix(ga-8iup13o):=20'gc=20session=20list'=20?=
+ =?UTF-8?q?deixa=20de=20sondar=20o=20runtime=20a=20toa=20=E2=80=94=20sess?=
+ =?UTF-8?q?=C3=B5es=20n=C3=A3o-ativas=20n=C3=A3o=20pagam=20round=20trip=20?=
+ =?UTF-8?q?e=20as=20ativas=20s=C3=A3o=20consultadas=20em=20paralelo?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+transportForBead terminava com `if m.sp.IsRunning(name) { return "", false };
+return "", false`: os dois ramos devolvem o mesmo valor, então a resposta era
+descartada e cada sessão listada pagava uma ida ao runtime (um ssh por sessão
+remota no provider hybrid/exec; consulta ao StateCache — e refetch da tabela de
+processos a cada 2 s — no tmux), inclusive as dormentes. Medido: ~100 chamadas
+externas por listagem de 66 sessões, 15 delas gc-session-ssh is-running.
+
+ListFullFromBeads agora separa o filtro (barato, em ordem) da montagem do Info
+(IsRunning/IsAttached/GetLastActivity por sessão ativa) e roda a segunda parte
+com até 8 workers, escrevendo por índice (ordem preservada) e repassando panic
+ao chamador. Providers já são chamados em paralelo pelo reconciliador, pela API
+e pela CLI.
+
+Os testes da trava (f39cb5f137) passam a verdes: 0 sondagens para sessões
+dormentes, 1 por ativa, ≥ 2 sondagens simultâneas.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ internal/session/manager.go | 78 ++++++++++++++++++++++++++++++++++---
+ 1 file changed, 72 insertions(+), 6 deletions(-)
+
+diff --git a/internal/session/manager.go b/internal/session/manager.go
+index 0f7aeeeafe..89e097ea58 100644
+--- a/internal/session/manager.go
++++ b/internal/session/manager.go
+@@ -14,6 +14,8 @@ import (
+ 	"fmt"
+ 	"log"
+ 	"strings"
++	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/gastownhall/gascity/internal/beads"
+@@ -215,9 +217,15 @@ func (m *Manager) transportForBead(b beads.Bead, sessName string) (string, bool)
+ 			return transport, true
+ 		}
+ 	}
+-	if m.sp != nil && m.sp.IsRunning(sessName) {
+-		return "", false
+-	}
++	// No metadata, no MCP marker, no pending create and no detector (or the
++	// detector found nothing): the transport is the default one, "". This
++	// used to end with `if m.sp.IsRunning(sessName) { return "", false }` —
++	// both branches returned the same value, so the answer was discarded and
++	// the call cost a runtime round trip per listed session for nothing: one
++	// ssh per remote session on the exec/hybrid provider, a StateCache lookup
++	// (and a process-table re-fetch once its 2 s TTL lapses) on tmux
++	// (ga-8iup13o). Listing liveness is asked once, in infoFromBead, and only
++	// for beads that claim to be active.
+ 	return "", false
+ }
+ 
+@@ -1506,11 +1514,20 @@ func (m *Manager) ListFull(stateFilter string, templateFilter string) (*ListResu
+ 	return m.ListFullFromBeads(all, stateFilter, templateFilter), nil
+ }
+ 
++// listProbeConcurrency bounds how many sessions ListFullFromBeads asks the
++// runtime about at the same time. The per-session questions (is it running, is
++// it attached, when was it last active) are subprocess or network round trips
++// on every real provider (tmux, ssh, k8s), so asking one session after the
++// other makes a listing cost N x latency (ga-8iup13o: 35-79 s for ~65 sessions
++// on a loaded host). The providers are already driven from concurrent API
++// handlers, the reconciler and the CLI, so they are safe to call in parallel.
++const listProbeConcurrency = 8
++
+ // ListFullFromBeads is like ListFull but reuses a caller-supplied slice of
+ // session-labeled beads. Callers that already loaded session beads can avoid
+ // a second store scan by passing the same slice here.
+ func (m *Manager) ListFullFromBeads(all []beads.Bead, stateFilter string, templateFilter string) *ListResult {
+-	result := make([]Info, 0, len(all))
++	selected := make([]beads.Bead, 0, len(all))
+ 	for _, b := range all {
+ 		if !IsSessionBeadOrRepairable(b) {
+ 			continue
+@@ -1549,9 +1566,58 @@ func (m *Manager) ListFullFromBeads(all []beads.Bead, stateFilter string, templa
+ 			continue
+ 		}
+ 
+-		result = append(result, m.infoFromBead(b))
++		selected = append(selected, b)
++	}
++	return &ListResult{Sessions: m.infosFromBeads(selected), Beads: all}
++}
++
++// infosFromBeads builds the Info of every bead, keeping the order of beads.
++// Up to listProbeConcurrency beads are resolved at once; a panic in a worker
++// is re-raised on the calling goroutine so callers that recover (HTTP
++// handlers, the CLI) see it exactly as they did when the loop was serial.
++func (m *Manager) infosFromBeads(selected []beads.Bead) []Info {
++	infos := make([]Info, len(selected))
++	workers := min(listProbeConcurrency, len(selected))
++	if workers <= 1 {
++		for i, b := range selected {
++			infos[i] = m.infoFromBead(b)
++		}
++		return infos
++	}
++
++	var (
++		next     atomic.Int64
++		wg       sync.WaitGroup
++		panicMu  sync.Mutex
++		panicVal any
++	)
++	for w := 0; w < workers; w++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			defer func() {
++				if r := recover(); r != nil {
++					panicMu.Lock()
++					if panicVal == nil {
++						panicVal = r
++					}
++					panicMu.Unlock()
++				}
++			}()
++			for {
++				i := int(next.Add(1)) - 1
++				if i >= len(selected) {
++					return
++				}
++				infos[i] = m.infoFromBead(selected[i])
++			}
++		}()
++	}
++	wg.Wait()
++	if panicVal != nil {
++		panic(panicVal)
+ 	}
+-	return &ListResult{Sessions: result, Beads: all}
++	return infos
+ }
+ 
+ // Peek captures the last N lines of output from the session.
+-- 
+2.56.1
+
