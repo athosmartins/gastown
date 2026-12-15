@@ -8,11 +8,13 @@ set -uo pipefail
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DISPATCHER="${PILOT_DISPATCHER_PATH:-$SELF_DIR/pilot-dispatcher.sh}"
 LOCKED="$SELF_DIR/pilot-dispatcher.topup-node-first.selftest.sh"
+ORDER="$SELF_DIR/pilot-dispatcher.topup-node-first-order.selftest.sh"
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "  ✓ $*"; }
 bad() { FAIL=$((FAIL+1)); echo "  ✗ $*"; }
 [ -f "$DISPATCHER" ] || { echo "FATAL: dispatcher not found at $DISPATCHER" >&2; exit 2; }
 [ -f "$LOCKED" ] || { echo "FATAL: $LOCKED not found" >&2; exit 2; }
+[ -f "$ORDER" ] || { echo "FATAL: $ORDER not found" >&2; exit 2; }
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/pilot-tnf-mut.XXXXXX")"
 trap 'chmod -R u+rwX "$WORK" 2>/dev/null; rm -rf "$WORK"' EXIT
@@ -122,6 +124,71 @@ mutant_u "rc que o gancho não promete deixa a bead sem rota" $'    *)\n      # 
 mutant "teto ilegível liga o nó" $'    *[!0-9]*) printf \'0\' ;;' $'    *[!0-9]*) printf \'6\' ;;'
 mutant "teto vazio desliga o nó" $'    \'\') printf \'6\' ;;' $'    \'\') printf \'0\' ;;'
 mutant_u "o teto lê inteiro com mais de 4 dígitos" $'if [ "${#_v}" -gt 4 ]; then printf \'0\'; else' $'if false; then printf \'0\'; else'
+
+# ── a ORDEM das definições (gate ga-wv26z1u, 15/12): o teste travado inventa as peças do gancho e nunca vê em que ordem o arquivo de verdade as define; quem vê é pilot-dispatcher.topup-node-first-order.selftest.sh.
+# Cada mutante mexe no dispatcher e o teste de ordem, rodando contra a cópia (na camada indicada: static | dynamic | warn), tem que reprovar.
+echo "── o teste de ordem passa contra o dispatcher de verdade (sem isso os mutantes de ordem não provam nada)"
+if PILOT_DISPATCHER_PATH="$DISPATCHER" bash "$ORDER" >"$WORK/order-base.out" 2>&1; then ok "teste de ordem verde contra o dispatcher ($(grep -c '^  ✓' "$WORK/order-base.out") verificações)"; else bad "teste de ordem VERMELHO contra o dispatcher: $(grep '^  ✗' "$WORK/order-base.out" | head -3 | cut -c1-160 | tr '\n' ';')"; fi
+
+# mutant_order <rótulo> <função> <camada> — tira o CÓDIGO da função de onde está e o põe no fim do arquivo (depois da chamada de topo, que é onde ele estava antes do conserto); a cópia continua sendo bash válido
+mutant_order() {
+  nm=$((nm+1)); local m="$WORK/disp.mut$nm.sh"
+  python3 -I -c 'import re, sys
+lines = open(sys.argv[1], encoding="utf-8").read().split("\n")
+pat = re.compile(r"^" + re.escape(sys.argv[2]) + r"\(\) *\{")
+hits = [i for i, l in enumerate(lines) if pat.match(l)]
+if len(hits) != 1: sys.exit(3)
+s = hits[0]
+e = next(i for i in range(s, len(lines)) if lines[i].startswith("}"))
+blk = lines[s:e + 1]
+del lines[s:e + 1]
+lines.append("")
+lines.extend(blk)
+lines.append("")
+open(sys.argv[3], "w", encoding="utf-8").write("\n".join(lines))' "$DISPATCHER" "$2" "$m" 2>/dev/null \
+    || { bad "mutante '$1': a função $2 não está definida exatamente 1 vez no dispatcher"; return; }
+  bash -n "$m" 2>/dev/null || { bad "mutante '$1': a cópia não é bash válido (o mutante está errado, não o teste)"; return; }
+  if PILOT_DISPATCHER_PATH="$m" TNF_ORDER_ONLY="$3" bash "$ORDER" >"$WORK/mut$nm.out" 2>&1; then
+    bad "mutante '$1' [$3] NÃO foi pego (o teste de ordem passou contra a cópia com $2 definida depois da chamada de topo)"
+  else
+    ok "mutante '$1' [$3] pego ($(grep -cE '^  ✗' "$WORK/mut$nm.out") reprovações)"
+  fi
+}
+# mutant_o <rótulo> <âncora> <troca> <camada> — como `mutant`, mas quem tem que reprovar é o teste de ordem na camada indicada
+mutant_o() {
+  nm=$((nm+1)); local m="$WORK/disp.mut$nm.sh"
+  python3 -I -c 'import sys
+s=open(sys.argv[1],encoding="utf-8").read()
+if s.count(sys.argv[2])!=1: sys.exit(3)
+open(sys.argv[4],"w",encoding="utf-8").write(s.replace(sys.argv[2],sys.argv[3]))' "$DISPATCHER" "$2" "$3" "$m" 2>/dev/null \
+    || { bad "mutante '$1': a âncora não casa exatamente 1 vez"; return; }
+  bash -n "$m" 2>/dev/null || { bad "mutante '$1': a cópia não é bash válido (o mutante está errado, não o teste)"; return; }
+  if PILOT_DISPATCHER_PATH="$m" TNF_ORDER_ONLY="$4" bash "$ORDER" >"$WORK/mut$nm.out" 2>&1; then
+    bad "mutante '$1' [$4] NÃO foi pego (o teste de ordem passou contra a cópia quebrada)"
+  else
+    ok "mutante '$1' [$4] pego ($(grep -cE '^  ✗' "$WORK/mut$nm.out") reprovações)"
+  fi
+}
+
+echo "── cada peça do gancho definida DEPOIS da chamada de topo tem que reprovar o teste de ordem (nas duas camadas que a enxergam)"
+for _fn in _pilot_wa_node_unadopt _pilot_wa_node_adopt _pilot_wa_node_decide; do
+  mutant_order "$_fn definida depois da chamada de topo (as três que o laço de declare -F lista)" "$_fn" static
+  mutant_order "$_fn definida depois da chamada de topo (as três que o laço de declare -F lista)" "$_fn" dynamic
+done
+# peças FUNDAS, que o laço de `declare -F` não lista: sem o fechamento de chamadas elas passariam. Chamadas pelo decide (que roda sob `||`, onde o set -e NÃO vale), elas não derrubam o processo: o veto de rótulo ausente deixa
+# `_bv=$(_pilot_node_first_veto …)` sair 127 com _bv vazio e o veto de node:never é IGNORADO em silêncio (a bead que o humano proibiu de ir ao nó iria); o 16 e a abertura da sessão ausentes viram um 127 que o decide lê como «não foi».
+# Só o processo de verdade, cortado na chamada, deixa rastro: a frase «command not found» no log do dispatcher (o stderr dele vai para o próprio log), que o teste de ordem exige limpa em todo cenário.
+for _fn in _pilot_node_first_veto _pilot_mini16_node_try _pilot_node_remote_open _pilot_node_reserved_for; do
+  mutant_order "$_fn (peça funda do gancho) definida depois da chamada de topo" "$_fn" static
+  mutant_order "$_fn (peça funda do gancho) definida depois da chamada de topo" "$_fn" dynamic
+done
+
+echo "── o aviso de peça ausente: cada guarda desligada tem que reprovar a camada warn"
+mutant_o "o aviso de peça ausente sai mudo (a volta de antes: o nó some calado)" $'      warn "ga-r3jqo3p: o top-up NÃO pergunta ao nó — peça(s) do gancho AUSENTE(S)' $'      : "ga-r3jqo3p: o top-up NÃO pergunta ao nó — peça(s) do gancho AUSENTE(S)' warn
+mutant_o "peça ausente não para o laço (sem _TNF_STOP)" $'    fi\n    _TNF_STOP=1\n    return 1\n  fi\n  # disjuntor do nó (ga-h3027mt)' $'    fi\n    return 1\n  fi\n  # disjuntor do nó (ga-h3027mt)' warn
+mutant_o "o aviso sai a cada chamada (sem a trava de uma vez por varredura)" $'    if [ "${_TNF_MISSING_WARNED:-0}" != 1 ]; then' $'    if true; then' warn
+mutant_o "a guarda deixa de olhar o adopt" $'for _f in _topup_pending_store _pilot_wa_node_adopt _pilot_wa_node_unadopt _pilot_wa_node_decide _pilot_node_breaker_open; do\n    declare -F "$_f" >/dev/null 2>&1 || _tnf_missing' $'for _f in _topup_pending_store _pilot_wa_node_unadopt _pilot_wa_node_decide _pilot_node_breaker_open; do\n    declare -F "$_f" >/dev/null 2>&1 || _tnf_missing' warn
+mutant_o "peça ausente cai no top-up de antes SEM aviso nem parada (o ramo calado original)" $'  if [ -n "$_tnf_missing" ]; then\n    if [ "${_TNF_MISSING_WARNED:-0}" != 1 ]; then' $'  if false; then\n    if [ "${_TNF_MISSING_WARNED:-0}" != 1 ]; then' warn
 
 echo "── $PASS ok, $FAIL falhas ($nm mutantes)"
 [ "$FAIL" = 0 ]
