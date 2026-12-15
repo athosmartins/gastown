@@ -36,6 +36,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 HOST = "mini64"
@@ -72,6 +73,7 @@ NICE_PADRAO = "/usr/bin/nice"
 PULL_TENTATIVAS = 3       # o `git fetch origin main` da noite: lock disputada ou rede que pisca passa na 2ª ou 3ª (07/12: pull=falhou sem dizer por quê, ga-8om9rue)
 PULL_ESPERA_S = 10        # a espera antes da 2ª tentativa; antes da 3ª, o dobro
 SHIM_PASTA = "shim"       # <estado>/shim/: a pasta que vai na frente do PATH dos selftests (hoje só o mktemp), FORA do scratch: o selftest lê e executa, o sandbox não deixa gravar
+CURAS_PASTA = "curas"     # <estado>/curas/: onde a cura monta a árvore nova (numa pasta privada, mkdtemp 0700) ANTES de renomeá-la para dentro do scratch; fora do que o selftest escreve
 MKTEMP_PADRAO = "/usr/bin/mktemp"
 MAX_CURAS = 10            # quantas árvores novas por rodada o motor monta quando um selftest apaga a anterior (cada uma é um clone+checkout de segundos e algumas dezenas de MB no scratch); passando disto a árvore fica como está e os disparos falham como antes
 # O mktemp que o selftest enxerga (ga-svly3kb.2.5.2). O /usr/bin/mktemp do macOS IGNORA o TMPDIR quando não recebe um caminho: `mktemp -d` cria em /var/folders/.../T, que o Seatbelt da rodada nega
@@ -781,11 +783,15 @@ def env_git_do_motor(cfg):
 
 
 def curar_arvore(cfg, rod):
-    """A árvore da rodada sumiu (um selftest a apagou): monta uma árvore NOVA, num caminho novo (<scratch>/tree.N), a partir da cópia persistente, e passa a usá-la. Devolve "" ou o motivo. O
-    caso de 12/12 e 15/12 era o hq inteiro sumido com o .git de pé. A velha fica onde está até a limpeza do fim da rodada. Nunca mais de MAX_CURAS por rodada.
+    """A árvore da rodada sumiu (um selftest a apagou): monta uma árvore NOVA a partir da cópia persistente e passa a usá-la, em <scratch>/tree.N. Devolve "" ou o motivo. O caso de 12/12 e 15/12 era
+    o hq inteiro sumido com o .git de pé. A velha fica onde está até a limpeza do fim da rodada. Nunca mais de MAX_CURAS por rodada.
 
     Nada é feito sobre a velha, de propósito: nem git (o .git dela é escrito pelos selftests: ver env_git_do_motor), nem chmod ou rmtree (com outros selftests ainda rodando, um deles poderia trocar
-    uma pasta por um elo entre o teste e a troca de permissão e fazê-la valer fora do scratch). O git da cura lê só a cópia persistente, que o sandbox não deixa gravar, e um HOME vazio do motor."""
+    uma pasta por um elo entre o teste e a troca de permissão e fazê-la valer fora do scratch). O git da cura lê só a cópia persistente, que o sandbox não deixa gravar, e um HOME vazio do motor.
+
+    A árvore nova é MONTADA numa pasta privada do motor (<estado>/curas/arvore-XXXX: mkdtemp, 0700, nome imprevisível, fora do scratch) e só depois RENOMEADA para <scratch>/tree.N. O caminho final é
+    previsível e fica onde os selftests gravam: um deles ainda em voo poderia pré-criar tree.N como elo para uma pasta de fora, e o git da cura (sem sandbox) escreveria através dele. O rename não segue
+    o elo: com um elo, um arquivo ou uma pasta cheia no lugar ele FALHA (a cura falha, e o próximo disparo tenta o N seguinte), e sobre uma pasta vazia plantada ele a substitui."""
     # vazio → n/a (um contador); falhou/ilegível → n/a: o teto é de tentativas, e uma cura que falhou também conta, para um disco que não deixa gravar não virar laço
     if rod.curas >= MAX_CURAS:
         return "limite-de-curas"
@@ -793,15 +799,28 @@ def curar_arvore(cfg, rod):
     env, motivo = env_git_do_motor(cfg)
     if env is None:
         return motivo
+    # vazio → a pasta das curas é criada; falhou/ilegível (sem permissão, disco cheio) → o motivo, e nada é montado
+    try:
+        os.makedirs(os.path.join(cfg.state, CURAS_PASTA), exist_ok=True)
+        privado = tempfile.mkdtemp(prefix="arvore-", dir=os.path.join(cfg.state, CURAS_PASTA))
+    except OSError as e:
+        return "cura-falhou: curas: %s" % e
+    destino = os.path.join(rod.scratch, "tree.%d" % rod.curas)
     velha = (rod.tree_root, rod.tree)
-    rod.tree_root = os.path.join(rod.scratch, "tree.%d" % rod.curas)
-    rod.tree = os.path.join(rod.tree_root, rod.subdir)
+    rod.tree_root, rod.tree = privado, os.path.join(privado, rod.subdir)   # montar_arvore trabalha em rod.tree_root: aponta para a pasta privada enquanto monta
     motivo = montar_arvore(cfg, rod, rod.sha, env)
     if not motivo and not arvore_ok(rod):
         motivo = "cura-falhou: a árvore refeita não tem o hq"
+    if not motivo:
+        try:
+            os.rename(privado, destino)
+        except OSError as e:
+            motivo = "cura-falhou: não consegui pôr a árvore nova no scratch: %s" % e
     if motivo:
         rod.tree_root, rod.tree = velha   # a nova não serviu: tudo continua como estava, e o próximo disparo tenta de novo (se ainda houver curas)
+        shutil.rmtree(privado, ignore_errors=True)   # a pasta privada é do motor: nenhum selftest a alcança, então apagá-la não corre risco de elo
         return motivo
+    rod.tree_root, rod.tree = destino, os.path.join(destino, rod.subdir)
     return ""
 
 
@@ -1168,6 +1187,9 @@ def cmd_run(args):
         sys.stderr.write("hq-selftests-64: não criei %s: %s\n" % (base, e))
         return emitir(cfg, "scratch-ilegivel", 3)
     varrer_sobras(base)
+    # a sobra de uma cura que o motor não terminou (kill -9 no meio da montagem): a pasta é PRIVADA do motor e a trava está na mão, então ninguém a usa. vazio → n/a; falhou/ilegível → fica no disco
+    # (é só espaço, e a próxima rodada tenta de novo)
+    shutil.rmtree(os.path.join(cfg.state, CURAS_PASTA), ignore_errors=True)
     # vazio → n/a (sempre há um número ou não-sei); falhou/ilegível (não li o disco) → disco-ilegivel: na partida, sem leitura, a rodada recusa como o heavy-guard (rc 76); abaixo do piso → disco-baixo
     est_df, livre = livre_mb(cfg)
     if est_df != "tem":
