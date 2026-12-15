@@ -130,7 +130,7 @@ HARNESS
 # run_scn <s6|v|h>   env in: PLAN LISTMODE PRESEED GRI TMPDIR_OVERRIDE GATE_BD_CREATE_TRIES GATE_BD_CREATE_RETRY_SLEEP   out: OUT RC EVT NCREATE GOT NTMP and the file names
 run_scn() {
   local T="$ROOT/run.$RANDOM$RANDOM"; mkdir -p "$T"
-  local TO=""; command -v timeout >/dev/null 2>&1 && TO="timeout 30"   # where `timeout` exists, a runaway retry loop is a red scenario, not a hung test
+  local TO=""; command -v timeout >/dev/null 2>&1 && TO="timeout 90"   # where `timeout` exists, a runaway retry loop is a red scenario, not a hung test; 90 s because at load 70+ (the mini) a 55-bead scenario took >30 s and was killed (gate review, 15/12)
   OUT=$(T="$T" BLK="$ROOT" TMPDIR_OVERRIDE="${TMPDIR_OVERRIDE:-}" SCN="$1" PLAN="${PLAN:-ok}" LISTMODE="${LISTMODE:-ok}" PRESEED="${PRESEED:-}" GRI="${GRI:-R1}" $TO "$BASH_UT" "$ROOT/harness.sh" 2>&1); RC=$?
   EVT=$(tr '\n' ' ' < "$T/events.log" | sed 's/ $//')
   NCREATE=$(grep -c '^create#' "$T/events.log" || true)
@@ -239,8 +239,11 @@ reset_env; PLAN=multiline,ok; run_scn s6
 eq R19 "a stderr of several lines is ONE log line" "$(printf '%s\n' "$OUT" | grep -c 'line1.*line2.*after-tab')" "1"
 nrx R19 "…without control characters" "$OUT" "$(printf '[\001]')"
 reset_env; PLAN=longerr,ok; run_scn s6
-rx  R20 "a long stderr is cut at 300 characters" "$OUT" 'x{300}'
-nrx R20 "…and not a character more" "$OUT" 'x{301}'
+# The stderr is 1000 x's. The longest run of x's in the log is measured with awk length(), not with grep -E 'x{300}':
+# the BSD grep of macOS refuses a repetition above 255 (rc 2), which turned the positive check red and the negative one
+# vacuously green. A measurement that did not happen is NOT 300 (empty/0 -> red), so a failed read cannot pass as "cut right".
+XRUN=$(printf '%s\n' "$OUT" | grep -oE 'x+' | awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }')
+eq R20 "a long stderr is cut at exactly 300 characters (longest run of x in the log)" "$XRUN" "300"
 
 echo "── the helper itself ──"
 reset_env; PLAN=ok; run_scn h
