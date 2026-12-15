@@ -73,7 +73,7 @@ PULL_TENTATIVAS = 3       # o `git fetch origin main` da noite: lock disputada o
 PULL_ESPERA_S = 10        # a espera antes da 2ª tentativa; antes da 3ª, o dobro
 SHIM_PASTA = "shim"       # <estado>/shim/: a pasta que vai na frente do PATH dos selftests (hoje só o mktemp), FORA do scratch: o selftest lê e executa, o sandbox não deixa gravar
 MKTEMP_PADRAO = "/usr/bin/mktemp"
-MAX_CURAS = 20            # quantas vezes por rodada o motor refaz a árvore que um selftest apagou (cada cura é um checkout de segundos); passando disto a árvore fica como está e os disparos falham como antes
+MAX_CURAS = 10            # quantas árvores novas por rodada o motor monta quando um selftest apaga a anterior (cada uma é um clone+checkout de segundos e algumas dezenas de MB no scratch); passando disto a árvore fica como está e os disparos falham como antes
 # O mktemp que o selftest enxerga (ga-svly3kb.2.5.2). O /usr/bin/mktemp do macOS IGNORA o TMPDIR quando não recebe um caminho: `mktemp -d` cria em /var/folders/.../T, que o Seatbelt da rodada nega
 # (só o scratch é gravável), e todo selftest com TMP="$(mktemp -d)" reprovava «só no 64» (~600 chamadas assim no hq); um deles, ao seguir com TMP vazio, apagou a árvore da rodada (487 selftests sem
 # disparar em 12/12, 512 em 15/12). Aqui toda chamada SEM caminho cai sob $TMPDIR, como no mktemp do GNU (o do nó); a chamada COM caminho passa intacta, e qualquer forma que o shim não conhece também.
@@ -707,13 +707,13 @@ def clonar(cfg, repo, rod, sha):
     motivo = preparar_cache(cfg, repo, sha, env)
     if motivo:
         return motivo
-    return montar_arvore(cfg, rod, sha)
+    return montar_arvore(cfg, rod, sha, env)
 
 
-def montar_arvore(cfg, rod, sha):
-    """A árvore da rodada a partir da cópia persistente que JÁ está pronta: clone --shared e checkout da ponta. Devolve "" ou o motivo. É o que `clonar` faz depois de preparar a cópia, e o que a
-    cura (curar_arvore) repete quando um selftest apagou a árvore inteira: nenhum fetch em ~/gt, só a cópia local."""
-    env = env_git(rod.home, cfg.state)
+def montar_arvore(cfg, rod, sha, env):
+    """A árvore da rodada (rod.tree_root) a partir da cópia persistente que JÁ está pronta: clone --shared e checkout da ponta. Devolve "" ou o motivo. É o que `clonar` faz depois de preparar a
+    cópia (com o ambiente do scratch, ainda vazio nessa hora), e o que a cura (curar_arvore) repete numa árvore nova quando um selftest apagou a anterior (com o ambiente do MOTOR, ver
+    env_git_do_motor): nenhum fetch em ~/gt, só a cópia local."""
     cache = os.path.realpath(caminho_cache(cfg))
     rc, _, err = git(cfg, ["-c", "core.hooksPath=/dev/null", "clone", "--shared", "--no-checkout", "--quiet", cache, rod.tree_root], timeout=900, env_extra=env)
     if rc != 0:
@@ -763,35 +763,46 @@ def arvore_ok(rod):
     return os.path.isdir(rod.tree) and os.path.exists(os.path.join(rod.tree_root, ".git"))
 
 
-def apagar_arvore(caminho):
-    """Apaga a árvore (a pasta que ESTA rodada criou, dentro do scratch), devolvendo a permissão antes: um selftest que a deixou sem permissão não pode impedir a cura. Devolve True se sumiu."""
-    for raiz, dirs, _ in os.walk(caminho):
-        for d in dirs + [""]:
-            c = os.path.join(raiz, d)
-            if not os.path.islink(c):   # o chmod SEGUE o elo: um link para uma pasta de FORA não muda a permissão dela
-                tentar(os.chmod, c, 0o700)
-    shutil.rmtree(caminho, ignore_errors=True)
-    return existe(caminho) is False
+def env_git_do_motor(cfg):
+    """O ambiente do git da CURA: HOME e configuração global que são do MOTOR (<estado>/githome, vazia, fora do scratch), nunca os do scratch. Devolve (env, "") | (None, motivo).
+
+    Por quê (revisão de segurança do ga-svly3kb.2.5.2): o scratch é o que os selftests GRAVAM, e o git da cura roda FORA do sandbox. Um `core.fsmonitor`, um filtro ou um `core.worktree` plantado no
+    <scratch>/home/.gitconfig ou no .git/config da árvore velha (de propósito, ou por um `git config` descuidado dentro da árvore) executaria o que o selftest quisesse, fora do Seatbelt, ou
+    escreveria fora do scratch. Antes da cura o motor só rodava git sem sandbox sobre o scratch ANTES de qualquer selftest começar. `GIT_CONFIG_GLOBAL=/dev/null` cobre também o git que ignora o HOME."""
+    home = os.path.join(cfg.state, "githome")
+    # vazio → a pasta é criada; falhou/ilegível (sem permissão, disco cheio) → (None, motivo): a cura NÃO roda git com o HOME do scratch no lugar
+    try:
+        os.makedirs(home, exist_ok=True)
+    except OSError as e:
+        return None, "cura-falhou: githome: %s" % e
+    env = env_git(home, cfg.state)
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    return env, ""
 
 
 def curar_arvore(cfg, rod):
-    """A árvore da rodada sumiu (um selftest a apagou): põe de volta a ponta da rodada. Devolve "" ou o motivo. Primeiro o mais barato, o checkout forçado da ponta sobre a árvore que ficou (o caso de
-    12/12 e 15/12: o .git ficou e o hq inteiro sumiu); se o .git também se foi, ou o checkout não bastou, a árvore inteira de novo a partir da cópia persistente. Nunca mais de MAX_CURAS por rodada."""
+    """A árvore da rodada sumiu (um selftest a apagou): monta uma árvore NOVA, num caminho novo (<scratch>/tree.N), a partir da cópia persistente, e passa a usá-la. Devolve "" ou o motivo. O
+    caso de 12/12 e 15/12 era o hq inteiro sumido com o .git de pé. A velha fica onde está até a limpeza do fim da rodada. Nunca mais de MAX_CURAS por rodada.
+
+    Nada é feito sobre a velha, de propósito: nem git (o .git dela é escrito pelos selftests: ver env_git_do_motor), nem chmod ou rmtree (com outros selftests ainda rodando, um deles poderia trocar
+    uma pasta por um elo entre o teste e a troca de permissão e fazê-la valer fora do scratch). O git da cura lê só a cópia persistente, que o sandbox não deixa gravar, e um HOME vazio do motor."""
     # vazio → n/a (um contador); falhou/ilegível → n/a: o teto é de tentativas, e uma cura que falhou também conta, para um disco que não deixa gravar não virar laço
     if rod.curas >= MAX_CURAS:
         return "limite-de-curas"
     rod.curas += 1
-    env = env_git(rod.home, cfg.state)
-    if os.path.isdir(os.path.join(rod.tree_root, ".git")):
-        rc, _, _ = git(cfg, ["-c", "core.hooksPath=/dev/null", "-C", rod.tree_root, "checkout", "--quiet", "--force", "--detach", rod.sha], timeout=300, env_extra=env)
-        if rc == 0 and arvore_ok(rod):
-            return ""
-    if not apagar_arvore(rod.tree_root):
-        return "cura-falhou: não consegui apagar a árvore que sobrou"
-    motivo = montar_arvore(cfg, rod, rod.sha)
-    if motivo:
+    env, motivo = env_git_do_motor(cfg)
+    if env is None:
         return motivo
-    return "" if arvore_ok(rod) else "cura-falhou: a árvore refeita não tem o hq"
+    velha = (rod.tree_root, rod.tree)
+    rod.tree_root = os.path.join(rod.scratch, "tree.%d" % rod.curas)
+    rod.tree = os.path.join(rod.tree_root, rod.subdir)
+    motivo = montar_arvore(cfg, rod, rod.sha, env)
+    if not motivo and not arvore_ok(rod):
+        motivo = "cura-falhou: a árvore refeita não tem o hq"
+    if motivo:
+        rod.tree_root, rod.tree = velha   # a nova não serviu: tudo continua como estava, e o próximo disparo tenta de novo (se ainda houver curas)
+        return motivo
+    return ""
 
 
 def vigiar_arvore(cfg, rod, rodando, recentes):
@@ -804,7 +815,7 @@ def vigiar_arvore(cfg, rod, rodando, recentes):
     por_perto = [t.rel for t in rodando] + list(recentes)
     for rel in por_perto:
         rod.suspeitos[rel] = rod.suspeitos.get(rel, 0) + 1
-    sys.stderr.write("hq-selftests-64: a árvore da rodada sumiu (%s): refaço o checkout da ponta. Por perto: %s\n" % (rod.tree, ", ".join(por_perto) or "ninguém que eu saiba"))
+    sys.stderr.write("hq-selftests-64: a árvore da rodada sumiu (%s): monto uma árvore nova. Por perto: %s\n" % (rod.tree, ", ".join(por_perto) or "ninguém que eu saiba"))
     motivo = curar_arvore(cfg, rod)
     if motivo:
         rod.cura_erro = motivo
