@@ -6765,10 +6765,10 @@ _gate_tmux_variable_names() {
 
 # _gate_variable_session_count_tmux — the default path of _gate_variable_session_count (see the ga-byzxcno.1 block above). Sets _GVSC_N / _GVSC_DETAIL, rc 0; rc 1 = cannot tell.
 _gate_variable_session_count_tmux() {
-  local _gvt_json _gvt_pair _gvt_a="" _gvt_b="" _gvt_max="${GATE_CAP_CACHE_MAX_AGE_SECS:-120}" _gvt_to="${GATE_SESSION_LIST_TIMEOUT_SECS:-30}"
+  local _gvt_json _gvt_pair _gvt_a="" _gvt_b="" _gvt_max="${GATE_CAP_CACHE_MAX_AGE_SECS:-300}" _gvt_to="${GATE_SESSION_LIST_TIMEOUT_SECS:-30}"
   _GVSC_N=""; _GVSC_DETAIL=""
-  case "$_gvt_max" in ''|*[!0-9]*) _gvt_max=120 ;; esac
-  [ "$_gvt_max" -gt 0 ] || _gvt_max=120   # 0 would turn the shim's watcher mode OFF (a cache of any age, then a live read of our own): never pass it
+  case "$_gvt_max" in ''|*[!0-9]*) _gvt_max=300 ;; esac
+  [ "$_gvt_max" -gt 0 ] || _gvt_max=300   # 0 would turn the shim's watcher mode OFF (a cache of any age, then a live read of our own): never pass it
   case "$_gvt_to" in ''|*[!0-9]*) _gvt_to=30 ;; esac
   [ "$_gvt_to" -gt 0 ] || _gvt_to=30
   _gate_tmux_variable_names || return 1
@@ -17655,7 +17655,7 @@ fi
 # self-correcting one-round overshoot is a much smaller risk than changing an
 # already-complex, well-tested function's input semantics for this bead.
 if ! _gate_variable_session_count; then
-  log "cannot read the global variable-session count (tmux server '${GATE_TMUX_SOCKET:-gascity}' did not answer, or no session-list cache within ${GATE_CAP_CACHE_MAX_AGE_SECS:-120}s for the pending sessions, or no .sessions array; with GATE_VARIABLE_COUNT_VIA_TMUX=0: gc session list failed or timed out after ${GATE_SESSION_LIST_TIMEOUT_SECS:-30}s) — fail CLOSED: QUEUED, leaving $COUNT marker(s) queued, retried next sweep (ga-z4jhda, ga-byzxcno.1)."
+  log "cannot read the global variable-session count (tmux server '${GATE_TMUX_SOCKET:-gascity}' did not answer, or no session-list cache within ${GATE_CAP_CACHE_MAX_AGE_SECS:-300}s for the pending sessions, or no .sessions array; with GATE_VARIABLE_COUNT_VIA_TMUX=0: gc session list failed or timed out after ${GATE_SESSION_LIST_TIMEOUT_SECS:-30}s) — fail CLOSED: QUEUED, leaving $COUNT marker(s) queued, retried next sweep (ga-z4jhda, ga-byzxcno.1)."
   exit 0
 fi
 _gc_variable_count="$_GVSC_N"
