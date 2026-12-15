@@ -162,6 +162,22 @@
 #     orphans: 2000 ids in 0.2-0.5 s under either shape). Applied to the count probe, the sweep's orphan SAMPLE and
 #     the dry-run probe. The sweep's DELETE guard stays NOT EXISTS: it is the safety-critical statement and is bounded
 #     by its IN (list). Selftests C5b and C14 (count), O2 and O9 (sweep).
+#  9. ga-byzxcno.2 — EXPIRED gc:nudge WISPS WERE NEVER CLOSED (umbrella ga-byzxcno, the table every session lookup
+#     scans). Step 3 ("expired nudge bead") (a) only runs with GC_REAPER_ISSUE_STEPS — off by design, step 4 closes
+#     permanent issues — and (b) reads `issues` JOIN `labels`, while the engine's nudges are WISPS: on the live hq
+#     15/12, 0 open gc:nudge rows in issues, 1760 in wisps/wisp_labels, 1524 of them expired (661 by more than 24 h,
+#     the oldest from 10/11); a manual purge of 616 on 11/12 had been undone by ~440/day. The summary read expired:0.
+#     New step 2c, expire_nudge_wisps, independent of ISSUE_STEPS and never touching `issues`: status 'open' + label
+#     gc:nudge + an expires_at that parses and is older than GC_REAPER_NUDGE_WISP_GRACE_S (1 h) -> status 'closed',
+#     closed_at NOW() (a flip like step 1's: reversible, wisps have no Dolt history). A wisp with no expires_at has no
+#     TTL and is left alone; one whose expires_at is there but unreadable is skipped and flagged (an anomaly, mailed
+#     once per dedupe TTL because the text carries no count). Bounded:
+#     GC_REAPER_NUDGE_WISP_BATCH (200) per UPDATE, _MAX_PER_RUN (1000) and _BUDGET_S (60) per database, so a backlog
+#     drains over a few 30-minute runs instead of one long write burst on a hot Dolt. Three states: a READ that
+#     FAILED closes nothing and is nudge_wisps_unknown + an anomaly (never "0 expired"); a CLOSE that failed stops that
+#     database's loop (batches already closed stay closed) and is also nudge_wisps_unknown; expired nudges left by
+#     the cap or the budget are nudge_wisps_capped; GC_REAPER_NUDGE_WISP_EXPIRY=0 switches it off and the summary
+#     says expired_nudge_wisps:off. Selftest: reaper-nudge-wisps.selftest.sh (N1-N7).
 set -euo pipefail
 
 # Trace bd invocations to $GC_BD_TRACE when set (no-op otherwise).
@@ -202,6 +218,13 @@ ORPHAN_SELECT_ROWS="${GC_REAPER_ORPHAN_SELECT_ROWS:-2000}"     # orphan rows sam
 ORPHAN_BUDGET_S="${GC_REAPER_ORPHAN_BUDGET_S:-180}"            # wall-clock budget of the whole sweep, all databases
 ORPHAN_ALERT="${GC_REAPER_ORPHAN_ALERT:-5000}"                 # sweeping more than this in one run is an anomaly
 ORPHAN_PAUSE_S="${GC_REAPER_ORPHAN_PAUSE_S:-0.2}"              # breather between rounds (Dolt is hot)
+# ga-byzxcno.2 (header note 9): expired gc:nudge WISPS are closed by their own step, always on (not behind ISSUE_STEPS).
+NUDGE_WISP_EXPIRY="${GC_REAPER_NUDGE_WISP_EXPIRY:-1}"          # 0 switches the step off (the summary then says `off`, never 0)
+NUDGE_WISP_GRACE_S="${GC_REAPER_NUDGE_WISP_GRACE_S:-3600}"     # a nudge counts as expired only this long AFTER its expires_at
+NUDGE_WISP_BATCH="${GC_REAPER_NUDGE_WISP_BATCH:-200}"          # wisps per UPDATE statement
+NUDGE_WISP_MAX_PER_RUN="${GC_REAPER_NUDGE_WISP_MAX_PER_RUN:-1000}"  # wisps per database per run (the backlog drains over several runs)
+NUDGE_WISP_BUDGET_S="${GC_REAPER_NUDGE_WISP_BUDGET_S:-60}"     # wall-clock budget per database
+NUDGE_WISP_PAUSE_S="${GC_REAPER_NUDGE_WISP_PAUSE_S:-0.2}"      # breather between batches (Dolt is hot)
 # A deleted child row costs ~8 KB of disk on the live hq (measured 19/09; ~3 KB on a small replica)
 # and only a `dolt gc --full` gives it back (header note 6c). So a run is bounded in ROWS as well as
 # in time, and refuses to work below a free-disk floor that sits ABOVE the headroom gate of the GC
@@ -352,6 +375,11 @@ ORPHAN_COUNT_CAPPED=0     # of those, the ones that hit the cap: the real number
 ORPHAN_COUNT_UNKNOWN=0    # probes with NO answer (failed read, or the phase ran out of budget) — never a zero
 ORPHAN_COUNT_OVER_DBS=0   # databases with more than ORPHAN_COUNT_ALERT orphan rows left
 ORPHAN_COUNT_TEXT="unknown"   # what the summary prints for orphan_count (set by count_orphan_children)
+# ga-byzxcno.2 counters (header note 9) — all of them reach the summary
+TOTAL_NUDGE_WISPS_CLOSED=0    # expired gc:nudge wisps closed
+TOTAL_WOULD_EXPIRE_NUDGE_WISPS=0  # dry run: how many would be
+NUDGE_WISPS_CAPPED=0          # databases where expired nudges were LEFT because of the per-run cap or the time budget
+NUDGE_WISPS_UNKNOWN=0         # databases where the nudge read or close FAILED — what is left is unknown, never "zero expired"
 COUNT_DBS=""              # the bead stores (safe name + a wisps table) the main loop met, whatever it then did with them: the ones the count visits
 PURGE_START_EPOCH=$(date +%s)
 ANOMALIES=""
@@ -1257,6 +1285,120 @@ sweep_orphan_children() {  # sweep_orphan_children <db>
     return 0
 }
 
+# ga-byzxcno.2 (header note 9) — close the gc:nudge WISPS whose metadata.expires_at is past.
+# The old "expired nudge bead" step (step 3, issue steps) never saw them: it is off by default and it reads `issues`
+# JOIN `labels`, while the nudges live in `wisps` JOIN `wisp_labels` (live hq 15/12: 0 vs 1760, 1524 of them expired,
+# the oldest from 10/11, summary "expired:0"). This step is independent of GC_REAPER_ISSUE_STEPS and never touches
+# `issues`: a nudge wisp is ephemeral, and closing is a status flip like step 1's (reversible, no history).
+#   - only status 'open', only label gc:nudge, only an expires_at that parses AND is older than the grace;
+#   - a missing expires_at is "no TTL" (left alone); one that is there but unreadable is skipped and flagged;
+#   - bounded: batches, a per-run cap and a wall-clock budget per database (the backlog drains over several runs);
+#   - three states: a read that FAILED closes nothing (the inert outcome) and is nudge_wisps_unknown + an anomaly,
+#     never "zero expired"; a close that FAILED stops the loop for that database (earlier batches stay closed) and
+#     is counted the same way.
+nudge_num() {  # nudge_num <name> <value> <default> <min> — a whole number >= min, else the default (and an anomaly)
+    case "$2" in
+        ''|*[!0-9]*)
+            record_anomaly "city" "GC_REAPER_NUDGE_WISP_$1 is not a whole number; the default $3 is used"
+            printf '%s' "$3"
+            return 0
+            ;;
+    esac
+    if [ "$2" -lt "$4" ]; then
+        record_anomaly "city" "GC_REAPER_NUDGE_WISP_$1 is below $4; the default $3 is used"
+        printf '%s' "$3"
+        return 0
+    fi
+    printf '%s' "$2"
+}
+
+expire_nudge_wisps() {  # expire_nudge_wisps <db>
+    local db="$1"
+    local grace batch max_run budget
+    local ex parsed base expired
+    local total closed=0 want rows started now failed=0 drained=0
+
+    if [ "$NUDGE_WISP_EXPIRY" = "0" ]; then
+        return 0
+    fi
+    grace=$(nudge_num GRACE_S "$NUDGE_WISP_GRACE_S" 3600 0)
+    batch=$(nudge_num BATCH "$NUDGE_WISP_BATCH" 200 1)
+    max_run=$(nudge_num MAX_PER_RUN "$NUDGE_WISP_MAX_PER_RUN" 1000 1)
+    budget=$(nudge_num BUDGET_S "$NUDGE_WISP_BUDGET_S" 60 1)
+
+    # The JSON path is written the way the other steps write it (`$.` is not a shell expansion).
+    ex="JSON_UNQUOTE(JSON_EXTRACT(w.metadata, '$.expires_at'))"
+    parsed="COALESCE(STR_TO_DATE($ex, '%Y-%m-%dT%H:%i:%s.%fZ'), STR_TO_DATE($ex, '%Y-%m-%dT%H:%i:%sZ'), STR_TO_DATE(CONCAT(SUBSTRING_INDEX($ex, '.', 1), 'Z'), '%Y-%m-%dT%H:%i:%sZ'))"
+    base="FROM \`$db\`.wisps w INNER JOIN \`$db\`.wisp_labels l ON l.issue_id = w.id AND l.label = 'gc:nudge' WHERE w.status = 'open'"
+    # The IS NOT NULL / <> '' guard goes BEFORE the parse, as step 3 always had it: STR_TO_DATE on a wisp with no
+    # expires_at makes Dolt fail the whole statement ("invalid type: <nil>"), which would read as a failed read.
+    expired="$ex IS NOT NULL AND $ex <> '' AND $parsed < DATE_SUB(UTC_TIMESTAMP(), INTERVAL $grace SECOND)"
+
+    # vazio → nenhum expires_at ilegível (nada a avisar); falhou → o que sobra é DESCONHECIDO: conta em
+    # nudge_wisps_unknown e nada é fechado (o estado inerte) — nunca "zero vencidos"
+    get_sql_count "$db" "gc:nudge wisp with an unreadable expires_at" "SELECT COUNT(*) /* nudge_wisp_expiry */ $base AND $ex IS NOT NULL AND $ex <> '' AND $parsed IS NULL"
+    if [ "$SQL_COUNT_FAILED" -eq 1 ]; then
+        NUDGE_WISPS_UNKNOWN=$((NUDGE_WISPS_UNKNOWN + 1))
+        return 0
+    fi
+    if [ "$SQL_COUNT_RESULT" -gt 0 ]; then
+        # No count in the text: the mail dedupe sends an unchanged text once per TTL.
+        record_anomaly "$db" "gc:nudge wisps with an unreadable expires_at are skipped by the nudge-expiry step"
+    fi
+
+    # vazio → zero vencidos (a leitura respondeu); falhou → mesmo tratamento acima
+    get_sql_count "$db" "expired gc:nudge wisp" "SELECT COUNT(*) /* nudge_wisp_expiry */ $base AND $expired"
+    if [ "$SQL_COUNT_FAILED" -eq 1 ]; then
+        NUDGE_WISPS_UNKNOWN=$((NUDGE_WISPS_UNKNOWN + 1))
+        return 0
+    fi
+    total="$SQL_COUNT_RESULT"
+    if [ "$total" -eq 0 ]; then
+        return 0
+    fi
+    if [ -n "$DRY_RUN" ]; then
+        TOTAL_WOULD_EXPIRE_NUDGE_WISPS=$((TOTAL_WOULD_EXPIRE_NUDGE_WISPS + total))
+        return 0
+    fi
+
+    started=$(date +%s)
+    while [ "$closed" -lt "$max_run" ]; do
+        want=$((max_run - closed))
+        if [ "$want" -gt "$batch" ]; then
+            want="$batch"
+        fi
+        # The derived table is what lets an UPDATE select from the table it updates.
+        if ! run_sql_change "$db" "closing expired nudge wisps" "UPDATE \`$db\`.wisps SET status = 'closed', closed_at = NOW() /* nudge_wisp_expiry */ WHERE status = 'open' AND id IN (SELECT id FROM (SELECT w.id $base AND $expired ORDER BY w.created_at, w.id LIMIT $want) nudge_wisp_candidates)"; then
+            failed=1
+            break
+        fi
+        rows="$SQL_CHANGE_ROWS_RESULT"
+        if [ "$rows" -le 0 ]; then
+            drained=1   # nothing matched any more (another closer got there first): not a cap
+            break
+        fi
+        closed=$((closed + rows))
+        if [ "$closed" -ge "$total" ]; then
+            break
+        fi
+        now=$(date +%s)
+        if [ $((now - started)) -ge "$budget" ]; then
+            break
+        fi
+        sleep "$NUDGE_WISP_PAUSE_S"
+    done
+
+    TOTAL_NUDGE_WISPS_CLOSED=$((TOTAL_NUDGE_WISPS_CLOSED + closed))
+    DB_MUTATIONS=$((DB_MUTATIONS + closed))
+    if [ "$failed" -eq 1 ]; then
+        NUDGE_WISPS_UNKNOWN=$((NUDGE_WISPS_UNKNOWN + 1))
+    elif [ "$drained" -eq 0 ] && [ "$closed" -lt "$total" ]; then
+        # the per-run cap or the time budget stopped it with expired nudges still open
+        NUDGE_WISPS_CAPPED=$((NUDGE_WISPS_CAPPED + 1))
+    fi
+    return 0
+}
+
 # ga-hpdpij (header note 7b) — COUNT, never delete, the orphan child rows of every bead store the loop below
 # met (a safe name + a `wisps` table), whatever the sweep did (ran, halted by the disk floor or the purge breaker,
 # capped, switched off) and even when the reaper SKIPPED the database for its wisp_dependencies schema.
@@ -1470,6 +1612,9 @@ while IFS= read -r DB; do
 
     # Step 2b (ga-x2fj8h): sweep the child rows whose wisp is already gone (see the function).
     sweep_orphan_children "$DB"
+
+    # Step 2c (ga-byzxcno.2, header note 9): expired gc:nudge WISPS. Not behind ISSUE_STEPS: it never touches `issues`.
+    expire_nudge_wisps "$DB"
 
     # ga-u8nbt9: steps 3 and 4 mutate PERMANENT issues and have not run since the
     # schema split (see the header note). They stay OFF unless GC_REAPER_ISSUE_STEPS
@@ -1755,14 +1900,17 @@ fi
 
 ISSUE_STEPS_STATE="off"
 [ -n "$ISSUE_STEPS" ] && ISSUE_STEPS_STATE="on"
+# ga-byzxcno.2: `off` when the step is switched off — never a 0 that reads as "nothing was expired".
+NUDGE_WISPS_TEXT="$TOTAL_NUDGE_WISPS_CLOSED"
+[ "$NUDGE_WISP_EXPIRY" = "0" ] && NUDGE_WISPS_TEXT="off"
 # ga-x2fj8h: the new counters go BEFORE issue_steps so the tail of the line is unchanged. A chunk
 # that failed for good, and a sweep that failed or ran out of budget, are numbers here — the
 # 19/09 failure ("error on line 6 ... wisp_events") was only ever in the mail.
 # ga-hpdpij: orphan_count* (the orphans LEFT, counted whether or not the sweep ran; "unknown" — never 0 — when
 # they could not be counted; header note 7b) go there too, right after orphan_halted_dbs.
-SUMMARY="reaper — stale_wisps:$TOTAL_STALE_WISPS, closed_wisps:$TOTAL_CLOSED_WISPS, purged:$TOTAL_PURGED, sessions-pruned:$TOTAL_SESSIONS_PRUNED, closed:$TOTAL_ISSUES_CLOSED, expired:$TOTAL_EXPIRED_ISSUES_CLOSED, expired_skipped:$TOTAL_EXPIRED_ISSUES_SKIPPED, skipped_non_city_issues:$TOTAL_STALE_ISSUES_SKIPPED, mail_wisps:$TOTAL_MAIL_WISPS, purge_age_h:$PURGE_AGE_H, purge_batches:$PURGE_BATCHES, purge_capped_dbs:$PURGE_CAPPED_DBS, purge_failed_chunks:$PURGE_FAILED_CHUNKS, purge_child_rows:$PURGE_CHILD_ROWS, orphan_swept:$ORPHAN_SWEPT, orphan_capped_dbs:$ORPHAN_CAPPED_DBS, orphan_failed_dbs:$ORPHAN_FAILED, orphan_halted_dbs:$ORPHAN_HALTED_DBS, orphan_tail_dbs:$ORPHAN_TAIL_DBS, orphan_count:$ORPHAN_COUNT_TEXT, orphan_count_unknown:$ORPHAN_COUNT_UNKNOWN, orphan_count_over_dbs:$ORPHAN_COUNT_OVER_DBS, schema_skipped_dbs:$SCHEMA_SKIPPED_DBS, issue_steps:$ISSUE_STEPS_STATE, anomalies:$ANOMALY_COUNT"
+SUMMARY="reaper — stale_wisps:$TOTAL_STALE_WISPS, closed_wisps:$TOTAL_CLOSED_WISPS, purged:$TOTAL_PURGED, sessions-pruned:$TOTAL_SESSIONS_PRUNED, closed:$TOTAL_ISSUES_CLOSED, expired:$TOTAL_EXPIRED_ISSUES_CLOSED, expired_skipped:$TOTAL_EXPIRED_ISSUES_SKIPPED, skipped_non_city_issues:$TOTAL_STALE_ISSUES_SKIPPED, mail_wisps:$TOTAL_MAIL_WISPS, purge_age_h:$PURGE_AGE_H, purge_batches:$PURGE_BATCHES, purge_capped_dbs:$PURGE_CAPPED_DBS, purge_failed_chunks:$PURGE_FAILED_CHUNKS, purge_child_rows:$PURGE_CHILD_ROWS, orphan_swept:$ORPHAN_SWEPT, orphan_capped_dbs:$ORPHAN_CAPPED_DBS, orphan_failed_dbs:$ORPHAN_FAILED, orphan_halted_dbs:$ORPHAN_HALTED_DBS, orphan_tail_dbs:$ORPHAN_TAIL_DBS, orphan_count:$ORPHAN_COUNT_TEXT, orphan_count_unknown:$ORPHAN_COUNT_UNKNOWN, orphan_count_over_dbs:$ORPHAN_COUNT_OVER_DBS, schema_skipped_dbs:$SCHEMA_SKIPPED_DBS, expired_nudge_wisps:$NUDGE_WISPS_TEXT, nudge_wisps_capped:$NUDGE_WISPS_CAPPED, nudge_wisps_unknown:$NUDGE_WISPS_UNKNOWN, issue_steps:$ISSUE_STEPS_STATE, anomalies:$ANOMALY_COUNT"
 if [ -n "$DRY_RUN" ]; then
-    SUMMARY="$SUMMARY, would_close_wisps:$TOTAL_WOULD_CLOSE_WISPS, would_expire:$TOTAL_WOULD_EXPIRE, would_purge:$TOTAL_WOULD_PURGE, would_sweep:$TOTAL_WOULD_SWEEP (dry run)"
+    SUMMARY="$SUMMARY, would_expire_nudge_wisps:$TOTAL_WOULD_EXPIRE_NUDGE_WISPS, would_close_wisps:$TOTAL_WOULD_CLOSE_WISPS, would_expire:$TOTAL_WOULD_EXPIRE, would_purge:$TOTAL_WOULD_PURGE, would_sweep:$TOTAL_WOULD_SWEEP (dry run)"
 fi
 # The cause, when a statement gave up for good (short, comma-free; the mail carries the full text).
 if [ -n "$PURGE_LAST_ERROR" ]; then
