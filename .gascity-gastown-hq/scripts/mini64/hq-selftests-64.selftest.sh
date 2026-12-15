@@ -1495,5 +1495,136 @@ HQ64_NICE="$BIN/nice" runO run
 eq "S12 a mesma ponta de novo: sem-novidade (rc 0): o estado do 16 sobreviveu e o espelho estava em dia; o histórico do 64 tem as 2 linhas" "0 sem-novidade 2" "$RC $(jf result) $(wc -l < "$STATE/results.jsonl" | tr -d ' ')"
 
 fi
+if quer S13; then
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+# S13 — o mktemp dos selftests, a árvore que um selftest apagou e o diagnóstico da rodada incompleta (ga-svly3kb.2.5.2).
+# (a) o /usr/bin/mktemp do macOS ignora o TMPDIR (cria em /var/folders/.../T, que o Seatbelt nega): o motor põe na frente do PATH um mktemp que, sem caminho, cai sob o TMPDIR do scratch.
+#     O «mktemp do macOS» de mentira (HQ64_MKTEMP_REAL) faz o mesmo que o de verdade, em qualquer sistema: sem caminho cria em $FOLDERS, com caminho respeita o caminho.
+# (b) um selftest que apaga a árvore em que roda (o mol-do-work-shared-root-isolation fazia, com o mktemp falho): o motor refaz a árvore e a rodada segue (487 e 512 selftests ficaram sem
+#     disparar em 12/12 e 15/12).
+# (c) a rodada que não completou diz POR QUÊ (janela, disparo), quanto fez, quanto levou e o que ficou para trás.
+FOLDERS="$TMP/folders-T"; mkdir -p "$FOLDERS"
+mkfake "$BIN/mktemp-macos" <<'EOF'
+#!/bin/bash
+# o /usr/bin/mktemp do macOS: sem caminho ignora o TMPDIR e cria em __FOLDERS__; com caminho respeita o caminho
+tem=0; for a in "$@"; do case "$a" in -*) ;; *) tem=1 ;; esac; done
+[ "$tem" = 1 ] && exec /usr/bin/mktemp "$@"
+exec /usr/bin/mktemp "$@" "__FOLDERS__/tmp.XXXXXXXXXX"
+EOF
+sed -i.bak "s|__FOLDERS__|$FOLDERS|g" "$BIN/mktemp-macos"; rm -f "$BIN/mktemp-macos.bak"
+mkfake "$BIN/mktemp-quebrado" <<'EOF'
+#!/bin/bash
+echo "mktemp: mkdtemp failed: Operation not permitted" >&2; exit 1
+EOF
+comeca_com() { case "$1" in "$2"*) echo sim ;; *) echo nao ;; esac; }   # função, e não um `case` dentro de $( ): o bash 3.2 do macOS fecha o $( no `)` do padrão
+O="$(env -i PATH=/usr/bin:/bin TMPDIR="$TMP" "$BIN/mktemp-macos" -d)"; X="$(env -i PATH=/usr/bin:/bin "$BIN/mktemp-macos" -d "$TMP/x.XXXXXX")"
+eq "S13 controle: o mktemp de mentira ignora o TMPDIR sem caminho (cai em \$FOLDERS) e respeita o caminho" "$FOLDERS|$TMP" "$(dirname "$O")|$(dirname "$X")"
+rmdir "$O" "$X"
+
+# (a) o selftest que chama `mktemp -d` nu ganha uma pasta DENTRO do TMPDIR do scratch, e usa o que o mktemp devolve
+begin_repo
+fake_st scripts/a-mktemp.selftest.sh <<'EOF'
+d="$(mktemp -d)" || { echo "mktemp falhou" > __RAN__/a-mktemp.bad; exit 1; }
+case "$d" in "$TMPDIR"/*) ;; *) echo "fora do TMPDIR: $d" > __RAN__/a-mktemp.bad; exit 1 ;; esac
+f="$(mktemp)" || exit 1
+case "$f" in "$TMPDIR"/*) ;; *) echo "arquivo fora do TMPDIR: $f" > __RAN__/a-mktemp.bad; exit 1 ;; esac
+t="$(mktemp -d -t prefixo)" || exit 1
+case "$t" in "$TMPDIR"/prefixo.*) ;; *) echo "-t fora do TMPDIR: $t" > __RAN__/a-mktemp.bad; exit 1 ;; esac
+e="$(mktemp -d "$TMPDIR/explicito.XXXXXX")" || exit 1
+case "$e" in "$TMPDIR"/explicito.??????) ;; *) echo "caminho explícito alterado: $e" > __RAN__/a-mktemp.bad; exit 1 ;; esac
+echo "$d" > __RAN__/a-mktemp.dir; echo "$PATH" > __RAN__/a-mktemp.path
+exit 0
+EOF
+end_repo
+reset_state; HQ64_MKTEMP_REAL="$BIN/mktemp-macos" runE run
+eq "S13 mktemp nu, mktemp, mktemp -d -t e mktemp com caminho: tudo dentro do TMPDIR do scratch (a rodada completa, 1 passou)" "0 completo 1 0" "$RC $(jf result) $(jf pass) $(nl "$RAN/a-mktemp.bad")"
+eq "S13 o mktemp NÃO criou nada no lugar que o mktemp do macOS escolheria (o \$FOLDERS ficou vazio)" "" "$(ls -A "$FOLDERS")"
+eq "S13 o PATH do selftest começa pela pasta do shim, que mora em <estado>/shim e é executável (755)" "sim|755" "$(comeca_com "$(cat "$RAN/a-mktemp.path")" "$STATE/shim:")|$(modo "$STATE/shim/mktemp")"
+# a sonda: se o mktemp que o selftest enxerga não funciona, NADA roda (como o prefixo que não executa): senão ~600 selftests reprovariam por ambiente e a rodada seria «completa» e vermelha
+reset_state; HQ64_MKTEMP_REAL="$BIN/mktemp-quebrado" runE run
+eq "S13 mktemp que não funciona: nada roda (mktemp-nao-funciona, rc 3) e o selftest não chegou a disparar" "3 mktemp-nao-funciona 0" "$RC $(jf result) $(ls "$RAN" | wc -l | tr -d ' ')"
+reset_state; HQ64_MKTEMP_REAL=relativo runE run
+eq "S13 HQ64_MKTEMP_REAL torto: configuração recusada (rc 2), nunca vira o padrão calado" "2 config-invalida" "$RC $(jf result)"
+
+# (b) a árvore apagada por um selftest: o motor a refaz (checkout da ponta) e o que vem depois dispara. a-antes roda, b-destroi apaga o cwd, c-depois tem de rodar
+begin_repo
+fake_st scripts/a-antes.selftest.sh <<'EOF'
+echo x >> __RAN__/a-antes
+EOF
+fake_st scripts/b-destroi.selftest.sh <<'EOF'
+echo x >> __RAN__/b-destroi
+rm -rf "$PWD"
+EOF
+fake_st scripts/c-depois.selftest.sh <<'EOF'
+echo x >> __RAN__/c-depois
+[ -f scripts/a-antes.selftest.sh ] || exit 1
+EOF
+end_repo
+reset_state; runE run --jobs 1
+eq "S13 selftest que apaga o hq da árvore (o .git ficou): o seguinte DISPARA e passa, a rodada completa, e o resumo conta a cura" "0 completo 3 1" "$RC $(jf result) $(jf pass) $(jf arvore_curada)"
+eq "S13 ...o resumo diz quem estava por perto quando a árvore sumiu (o b-destroi)" '{"scripts/b-destroi.selftest.sh": 1}' "$(jf arvore_suspeitos)"
+has "S13 ...e o stderr diz que refez a árvore" "a árvore da rodada sumiu" "$ERR"
+hasnt "S13 ...sem nenhum «não consegui disparar»" "não consegui disparar" "$ERR"
+eq "S13 ...e o c-depois rodou de verdade (viu os arquivos da árvore refeita)" "1 1" "$(nl "$RAN/c-depois") $(nl "$RAN/b-destroi")"
+# o .git também foi (o selftest apagou a raiz da árvore): clone novo da cópia persistente
+begin_repo
+fake_st scripts/a-antes.selftest.sh <<'EOF'
+echo x >> __RAN__/a-antes
+EOF
+fake_st scripts/b-destroi-tudo.selftest.sh <<'EOF'
+echo x >> __RAN__/b-destroi
+rm -rf "$(cd .. && pwd -P)"
+EOF
+fake_st scripts/c-depois.selftest.sh <<'EOF'
+echo x >> __RAN__/c-depois
+[ -f scripts/a-antes.selftest.sh ] || exit 1
+EOF
+end_repo
+reset_state; runE run --jobs 1
+eq "S13 selftest que apaga a raiz da árvore (o .git também): clone novo da cópia persistente, o seguinte dispara e a rodada completa" "0 completo 3 1" "$RC $(jf result) $(jf pass) $(jf arvore_curada)"
+# o teto de curas: uma árvore que não paro de perder NÃO é refeita para sempre, e o que não disparou nunca vira verde
+begin_repo
+fake_st scripts/a-destroi.selftest.sh <<'EOF'
+echo x >> __RAN__/a-destroi
+rm -rf "$PWD"
+EOF
+fake_st scripts/b-destroi.selftest.sh <<'EOF'
+echo x >> __RAN__/b-destroi
+rm -rf "$PWD"
+EOF
+fake_st scripts/c-depois.selftest.sh <<'EOF'
+echo x >> __RAN__/c-depois
+EOF
+fake_st scripts/d-depois.selftest.sh <<'EOF'
+echo x >> __RAN__/d-depois
+EOF
+end_repo
+reset_state
+runP 'm.MAX_CURAS = 1
+sys.exit(m.cmd_run(argparse.Namespace(jobs=1, budget_s=None, per_test_s=None, sha=None, forcar=False)))'
+eq "S13 teto de 1 cura e dois selftests que apagam a árvore: a 1ª é refeita, a 2ª NÃO; os dois últimos não disparam: incompleto (rc 3), 2 não disparados" "3 incompleto 2 2 1" "$RC $(jf result) $(jf nao_disparados) $(jf feitos) $(jf arvore_curada)"
+eq "S13 ...e a linha de base não anda" "" "$(ls "$STATE/last" "$STATE/failed" "$STATE/durations" 2>/dev/null)"
+reset_state; runE run --jobs 1
+eq "S13 com o teto de verdade (20) as duas curas acontecem e a rodada completa" "0 completo 2 4" "$RC $(jf result) $(jf arvore_curada) $(jf pass)"
+
+# (c) o incompleto diz por quê. Janela: a-lento (2 s) fecha a janela de 1 s antes do b-depois
+begin_repo
+fake_st scripts/a-lento.selftest.sh <<'EOF'
+sleep 2
+EOF
+fake_st scripts/b-depois.selftest.sh <<'EOF'
+echo x >> __RAN__/b-depois
+EOF
+end_repo
+reset_state; runE run --jobs 1 --budget-s 1
+eq "S13 incompleto por janela: por_que, pendentes e o primeiro que não começou" "3 incompleto janela 1 scripts/b-depois.selftest.sh" "$RC $(jf result) $(jf por_que) $(jf pendentes) $(jf primeiro_pendente)"
+eq "S13 ...a janela e o paralelismo que valeram, e o que já passou" "1 1 1" "$(jf janela_s) $(jf jobs) $(jf pass)"
+eq "S13 ...o selftest mais lento (rel:segundos) e a soma do tempo dos selftests" "sim sim" "$(comeca_com "$(jf lentos.0)" "scripts/a-lento.selftest.sh:") $([ "$(jf secs_tests)" -ge 2 ] 2>/dev/null && echo sim || echo nao)"
+eq "S13 ...as leituras de tempo, carga e memória que a rodada completa também traz" "sim sim sim" "$([ "$(jf secs)" != "<ausente>" ] && echo sim || echo nao) $([ "$(jf load1_start)" != "<ausente>" ] && echo sim || echo nao) $([ "$(jf peak_rss_mb)" != "<ausente>" ] && echo sim || echo nao)"
+# disparo: o selftest que não consegui nem disparar (o fork recusado)
+reset_state; HQ64_FALHA_DISPARO=b-depois runE run --jobs 1
+eq "S13 incompleto por disparo: por_que=disparo, 1 não disparado e nenhum pendente de janela" "3 incompleto disparo 1 0" "$RC $(jf result) $(jf por_que) $(jf nao_disparados) $(jf pendentes)"
+
+fi
 printf '== %d ok, %d BAD\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
