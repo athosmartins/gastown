@@ -42,3 +42,11 @@ every create (a full export of ~64k issues at the end of each write would fit 9-
 The cause of the 9-10 s was NOT measured: this change only keeps the evidence and removes the single point of failure. Written and tested on the
 Linux node with a fake `bd` (`gate-l23lwma-bd-create-retry.selftest.sh`, bash 5.2 and 3.2.57, mutants in `...-mutants.selftest.sh`); not run against
 the real Dolt.
+
+**Residual duplicate window.** A create that failed client-side after 26-56 s may still commit on the server AFTER the 5 s nap, when the read-back already
+said "not there". The second create then leaves an orphan pending verdict bead or a second `running` run until Phase C sweeps it (verdict timeout). "No
+duplicate" holds only for the ADOPTED case (the read-back found the bead). When the read itself fails the helper does not create again (`UNKNOWN`), and
+each failed read can cost ~40 s with the gate lock held (the lock heartbeat is refreshed by `log`/`warn`, so it does not go stale).
+
+Also not covered: `quality-gate-guard.sh` (Step 6) still creates its run bead with no stderr kept and no read-back; open a bead if the 56 s seen on 14/12 came from it.
+The selftest also runs on the macOS host (bash 3.2/5.x, BSD grep): R20 measures the 300-character cut with `awk length`, since BSD grep refuses `x{300}`.
