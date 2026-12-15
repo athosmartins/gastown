@@ -117,7 +117,14 @@ fi
 ok "(F0) isolation guard block found in deployed formula"
 
 # ── Build a throwaway origin + shared-root clone to test against ─────────────
-TMP="$(mktemp -d)"
+# ga-svly3kb.2.5.2: sem pasta descartável NADA mais roda e o selftest sai 97 (AMBIENTE: não verificado, nem verde nem vermelho). Antes, `TMP=""` seguia adiante: o `cd` do
+# run_guard falhava, o PWD_AFTER saía o cwd REAL e o `rm -rf "$NEWDIR4"` apagava o hq em que o selftest roda (a rodada noturna dos selftests no mini 64, onde o Seatbelt nega o
+# /var/folders do mktemp nu e o /usr/bin/mktemp do macOS ignora o TMPDIR). Template explícito sob $TMPDIR: é o que funciona dentro e fora do sandbox.
+# O TMPDIR do macOS termina em «/»: sem tirá-la o template vira «T//mdw-…» e as comparações de caminho abaixo ((G), (L), dentro_do_tmp) deixam de casar.
+TMP_BASE="${TMPDIR:-/tmp}"; TMP_BASE="${TMP_BASE%/}"
+# vazio → n/a (o mktemp devolve um caminho ou falha); falhou/ilegível → AMBIENTE (97): nada foi criado nem apagado
+TMP="$(mktemp -d "$TMP_BASE/mdw-isolation.XXXXXX")" || { echo "AMBIENTE: mktemp falhou, não há pasta descartável; não verifiquei nada (nada foi tocado)"; exit 97; }
+[ -n "$TMP" ] && [ -d "$TMP" ] || { echo "AMBIENTE: o mktemp não devolveu uma pasta; não verifiquei nada (nada foi tocado)"; exit 97; }
 trap 'rm -rf "$TMP"' EXIT
 
 # Bound git's upward repo-discovery to $TMP (ga-4frmd8). Without this, a
@@ -130,7 +137,16 @@ trap 'rm -rf "$TMP"' EXIT
 # real repos this script creates below it (their own .git is found on the
 # way down, never requiring a climb past $TMP). Resolve via `pwd -P` first,
 # matching how the guard itself resolves paths (see (F3)).
-export GIT_CEILING_DIRECTORIES="$(cd "$TMP" && pwd -P)"
+# vazio → n/a (cd + pwd devolvem um caminho ou falham); falhou/ilegível → AMBIENTE (97): sem o caminho físico a trava de apagar (dentro_do_tmp) não tem como decidir
+TMP_P="$(cd "$TMP" && pwd -P)" || { echo "AMBIENTE: não consegui resolver $TMP; não verifiquei nada"; exit 97; }
+export GIT_CEILING_DIRECTORIES="$TMP_P"
+
+# dentro_do_tmp <caminho>: 0 só se o caminho está ESTRITAMENTE dentro da pasta descartável (pelo nome lógico ou pelo físico); vazio, o próprio TMP, um «..» ou qualquer outro lugar → 1.
+# É a trava de todo `rm -rf` de um caminho que veio da SAÍDA do guard (ga-svly3kb.2.5.2): o que o guard imprime nunca é prova de que é descartável.
+dentro_do_tmp() {
+  case "$1" in *..*) return 1 ;; esac
+  case "$1" in "$TMP"/?*|"$TMP_P"/?*) return 0 ;; *) return 1 ;; esac
+}
 
 git init -q -b main --bare "$TMP/origin.git"
 git clone -q "$TMP/origin.git" "$TMP/shared-root" 2>/dev/null
@@ -145,9 +161,12 @@ git -C "$TMP/shared-root" push -q origin main
 # block runs (SAFE_NAME, BRANCH). The trailing PWD_AFTER echo only runs if
 # the guard did NOT `exit 1` inside the subshell — its absence from output is
 # itself a signal the guard fatally aborted.
+# ga-svly3kb.2.5.2: o `cd` que falha sai 97 SEM imprimir PWD_AFTER. Antes era `cd && eval; echo`: com o cd falho o echo rodava no cwd de quem chamou, e esse caminho virava «o
+# worktree» que o teste depois apagava.
 run_guard() {
   local dir="$1" bead="$2" agent="$3"
-  ( cd "$dir" && SAFE_NAME="$agent" BRANCH="crew/${agent}/${bead}" \
+  ( cd "$dir" || exit 97
+    SAFE_NAME="$agent" BRANCH="crew/${agent}/${bead}" \
       eval "$GUARD_SRC"; echo "PWD_AFTER=$(pwd)" )
 }
 
@@ -216,7 +235,14 @@ FAILED_ADD=$(printf '%s\n' "$OUT3" | grep -c "already exists" || true)
 # branch — reintroducing the exact hazard ga-xau4z exists to prevent.
 OUT4=$(run_guard "$TMP/shared-root" "tt-bead4" "tester4" 2>&1)
 NEWDIR4=$(printf '%s\n' "$OUT4" | grep '^PWD_AFTER=' | tail -1 | cut -d= -f2-)
-rm -rf "$NEWDIR4"
+# ga-svly3kb.2.5.2: só apaga o que está DENTRO do $TMP. Vazio ou fora dele (o cwd real, se o guard não isolou nada) NUNCA é removido: era este `rm -rf` que apagava o hq da árvore
+# da rodada noturna quando o mktemp falhava. vazio/fora → não apaga, reprova o cenário e sai (sem o worktree descartável o (I) não tem o que exercitar).
+if dentro_do_tmp "$NEWDIR4"; then
+  rm -rf "$NEWDIR4"
+else
+  bad "(I-setup) o worktree do cenário (I) não está dentro de $TMP ('$NEWDIR4'): não apaguei nada e não dá para exercitar a recuperação do ramo órfão"
+  echo; echo "  PASS=$PASS  FAIL=$FAIL"; exit 1
+fi
 
 OUT5=$(run_guard "$TMP/shared-root" "tt-bead4" "tester4" 2>&1)
 NEWDIR5=$(printf '%s\n' "$OUT5" | grep '^PWD_AFTER=' | tail -1 | cut -d= -f2-)
@@ -306,7 +332,9 @@ printf '%s\n' "$OUTH" | grep "ISOLATION GUARD:" >/dev/null \
 # must stay untouched, matching real topology where origin/main advances
 # because other work merged via the gate, not because the shared root
 # committed directly.
-SCRATCH_CLONE="$(mktemp -d)"
+# vazio → n/a (o mktemp devolve um caminho ou falha); falhou/ilegível → AMBIENTE (97): sem pasta descartável o (J) não roda e o `rm -rf` abaixo nunca vê um caminho vazio
+SCRATCH_CLONE="$(mktemp -d "$TMP_BASE/mdw-isolation-clone.XXXXXX")" || { echo "AMBIENTE: mktemp falhou no cenário (J); não verifiquei o resto"; exit 97; }
+[ -n "$SCRATCH_CLONE" ] && [ -d "$SCRATCH_CLONE" ] || { echo "AMBIENTE: o mktemp não devolveu uma pasta no cenário (J); não verifiquei o resto"; exit 97; }
 git clone -q "$TMP/origin.git" "$SCRATCH_CLONE" 2>/dev/null
 git -C "$SCRATCH_CLONE" -c user.email=test@test -c user.name=test commit -q --allow-empty -m "advance origin past tt-bead1's worktree"
 NEW_ORIGIN_TIP="$(git -C "$SCRATCH_CLONE" rev-parse HEAD)"
