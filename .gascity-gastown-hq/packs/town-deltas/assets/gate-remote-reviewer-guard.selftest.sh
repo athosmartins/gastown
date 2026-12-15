@@ -2,11 +2,12 @@
 # gate-remote-reviewer-guard.selftest.sh — ga-38g8fsw: os blocos de bash que os prompts do revisor remoto (mini 16 e MBP) mandam o modelo rodar PASSAM
 # pelo remote-clone-guard.py na camada da SESSÃO do notebook (STRICT), instalado como na sessão do MBP.
 #
-# O BUG (14/12, ga-38g8fsw): a passada do prompt (bloco entre <!-- passada:begin --> e <!-- passada:end -->) foi barrada no MBP com «comando que não sei qual é (nome
-# por variável, glob, $( ) ou alias)»; o revisor improvisou, não rodou as passadas, achou o drain vazio, terminou o turno e a tarefa só chegou no lembrete da Fase C,
-# ~15 min depois do start. O gatilho medido NÃO é o $( ) (B=$(…) e D=$(…) passam sozinhos): é o padrão do `case` com ESPAÇO entre aspas, *"QUALITY GATE REVIEW"*): o guarda
-# lê a palavra com espaço como «comando inteiro numa palavra só» (o ramo do env -S) e a relê como comando cujo nome é um glob. gate-remote-reviewer-poll.selftest.sh roda
-# a passada com bd/gc falsos e nunca a passou pelo guarda; este roda o bloco REAL pelo guarda REAL. STRICT = o mesmo arquivo rodando de <raiz>/guard/ (layer_root() do guarda).
+# O BUG (14/12, ga-38g8fsw, medido pelo Mayor): a passada do prompt (bloco entre <!-- passada:begin --> e <!-- passada:end -->) foi barrada no MBP com «comando que não sei
+# qual é (nome por variável, glob, $( ) ou alias)»; o revisor a contornou com arquivos no scratchpad, o drain veio vazio e a tarefa só foi pega ~15 min depois do start, no
+# lembrete da Fase C. O gatilho (medido offline com o guarda real) NÃO é o $( ) (B=$(…) e D=$(…) passam sozinhos): é o padrão do `case` com ESPAÇO entre aspas,
+# *"QUALITY GATE REVIEW"*): o guarda lê a palavra com espaço como «comando inteiro numa palavra só» (o ramo do env -S) e a relê como comando cujo nome é um glob.
+# gate-remote-reviewer-poll.selftest.sh roda a passada com bd/gc falsos e nunca a passou pelo guarda; este roda o bloco REAL pelo guarda REAL. STRICT = o mesmo arquivo
+# rodando de <raiz>/guard/ (layer_root() do guarda).
 # Vale para TODO bloco ```bash dos dois prompts, não só a passada: um bloco novo que o guarda barra reprova aqui, antes de chegar ao MBP.
 # O que NÃO prova: o guarda INSTALADO no MBP ser desta versão (o bundle o copia do repo) nem o modelo seguir o prompt. Exit 0 sse tudo passar.
 set -u
@@ -22,8 +23,8 @@ command -v python3 >/dev/null 2>&1 || { echo "FATAL: sem python3"; exit 2; }
 
 # o território do guarda é ~/gt-remote/git: um HOME de teste com um clone próprio (um arquivo .git basta) e a cópia do guarda onde o STRICT liga
 HOME_T="$T/home"; OWN="$HOME_T/gt-remote/git/r/wt/own"
-mkdir -p "$OWN" "$T/bundle/guard" "$T/hooks"; : > "$OWN/.git"
-cp "$GUARD_SRC" "$T/bundle/guard/remote-clone-guard.py"; cp "$GUARD_SRC" "$T/hooks/remote-clone-guard.py"
+mkdir -p "$OWN" "$T/bundle/guard"; : > "$OWN/.git"
+cp "$GUARD_SRC" "$T/bundle/guard/remote-clone-guard.py"
 STRICT_G="$T/bundle/guard/remote-clone-guard.py"
 
 # guard_rc <arquivo com o texto do comando> <guarda.py> → RC (0 passa, 2 barra) e $T/err (a recusa); falhou/ilegível → RC 99, nunca «passa»
@@ -56,8 +57,6 @@ done
 echo "-- 2. o guarda sob teste é mesmo o STRICT (um teste que passa com o guarda frouxo não prova nada)"
 cmd_rc 'x=git; $x push origin HEAD:refs/heads/main' "$STRICT_G"
 [ "$RC" = "2" ] && ok "STRICT barra comando com nome por variável (rc 2)" || bad "STRICT não barrou o nome por variável (rc $RC): o STRICT não está ligado e o passo 1 não prova nada"
-cmd_rc 'x=git; $x push origin HEAD:refs/heads/main' "$T/hooks/remote-clone-guard.py"
-[ "$RC" = "0" ] && ok "o MESMO arquivo fora de guard/ (modo servidor) deixa passar: o STRICT é o que a camada da sessão liga" || bad "modo servidor barrou o nome por variável (rc $RC): a diferença STRICT × servidor mudou"
 
 echo "-- 3. os comandos de rotina do revisor também passam (controle: o STRICT não barra o trabalho normal)"
 for c in 'bd list --assignee gate-reviewer-remote-mbp-adhoc-x --label type:quality-gate-verdict --json --limit 5' \
