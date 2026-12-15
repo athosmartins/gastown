@@ -139,8 +139,34 @@ print(" ".join(sorted(out)))
 # --include-infra is load-bearing: pool-worker session beads are wisps and plain `bd list`
 # never returns them, so without it a live worker looks like "no such session".
 gatefix_session_proof() {
-  local name="$1" out
-  out="$(bd -C "$HQ" list --include-infra --metadata-field "session_name=$name" --all --limit 0 --json 2>/dev/null)" || { echo unknown; return 0; }
+  local name="$1" out=""
+  # Indexed lookup first (Mayor 15/12): `bd list --metadata-field session_name=` is a full
+  # JSON_EXTRACT scan of hq.issues (~8 s each under load, one per needs-fix bead, every 10 min).
+  # The generated+indexed column gc_session_name (ga-lb4cccm DDL) answers the same rows in <1 s.
+  # Any answer that is not {"rows":[...]} (no column, gc missing, error) falls back to bd below,
+  # so the verdict logic is unchanged. GATEFIX_SESSION_SQL=0 skips it.
+  if [ "${GATEFIX_SESSION_SQL:-1}" != "0" ] && printf '%s' "$name" | grep -Eq '^[A-Za-z0-9._-]{1,200}$'; then
+    # one query per table: a UNION of the two drops the index (11 s measured); each table + a
+    # probe row stays indexed (<1 s). The probe proves the query ran: Dolt answers {} for an
+    # empty result, the same thing a stub or an error envelope would print.
+    local t rows_all="" rows="" NL=$'\n'
+    for t in issues wisps; do
+      rows="$(gc dolt sql -r json -q "SELECT status, gc_session_name AS session_name FROM hq.$t WHERE gc_session_name='$name' UNION ALL SELECT '__probe__', '__probe__'" 2>/dev/null \
+        | python3 -c '
+import sys, json
+try: d = json.loads(sys.stdin.read(), strict=False)
+except Exception: sys.exit(1)
+rows = d.get("rows") if isinstance(d, dict) else None
+if not isinstance(rows, list) or not any(isinstance(r, dict) and r.get("status") == "__probe__" for r in rows): sys.exit(1)
+print(json.dumps([{"status": r.get("status"), "metadata": {"session_name": r.get("session_name")}} for r in rows if isinstance(r, dict) and r.get("status") != "__probe__"]))
+' 2>/dev/null)" || { rows_all=""; break; }
+      rows_all="${rows_all:+$rows_all$NL}$rows"
+    done
+    [ -n "$rows_all" ] && out="$(printf '%s' "$rows_all" | python3 -c 'import sys,json; print(json.dumps([x for part in sys.stdin.read().splitlines() if part.strip() for x in json.loads(part)]))' 2>/dev/null)" || out=""
+  fi
+  if [ -z "$out" ]; then
+    out="$(bd -C "$HQ" list --include-infra --metadata-field "session_name=$name" --all --limit 0 --json 2>/dev/null)" || { echo unknown; return 0; }
+  fi
   printf '%s' "$out" | python3 -c '
 import sys, json
 name = sys.argv[1]

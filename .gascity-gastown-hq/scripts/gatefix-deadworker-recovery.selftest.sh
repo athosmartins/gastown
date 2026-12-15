@@ -357,5 +357,29 @@ grep -q -- '--include-infra' "$J" && ok "session-bead lookup sees wisps (--inclu
 rm -rf "$FN_TMP"
 
 echo ""
+echo " · indexed session lookup (gc_session_name) with fallback to bd"
+SQ_TMP="$(mktemp -d)"; SQ_BIN="$SQ_TMP/bin"; mkdir -p "$SQ_BIN"
+# fake gc: answers the per-table query; $SQ_MODE picks the shape
+cat > "$SQ_BIN/gc" <<'FAKEGC'
+#!/usr/bin/env bash
+case "$SQ_MODE:$*" in
+  closed:*"hq.wisps"*) echo '{"rows": [{"session_name":"w1","status":"closed"},{"session_name":"__probe__","status":"__probe__"}]}' ;;
+  open:*"hq.wisps"*)   echo '{"rows": [{"session_name":"w1","status":"open"},{"session_name":"__probe__","status":"__probe__"}]}' ;;
+  closed:*|open:*|empty:*) echo '{"rows": [{"session_name":"__probe__","status":"__probe__"}]}' ;;
+  noprobe:*) echo '{}' ;;
+esac
+FAKEGC
+cat > "$SQ_BIN/bd" <<'FAKEBD'
+#!/usr/bin/env bash
+echo bd >> "$SQ_TMP/bd.calls"; echo '[{"status":"closed","metadata":{"session_name":"w1"}}]'
+FAKEBD
+chmod +x "$SQ_BIN"/*
+sq() { SQ_MODE="$1" SQ_TMP="$SQ_TMP" PATH="$SQ_BIN:$PATH" HQ="$SQ_TMP" bash -c "$(sed -n '/^gatefix_session_proof()/,/^}/p' "$J")"'; gatefix_session_proof w1'; }
+[ "$(sq closed)" = "closed" ] && [ ! -f "$SQ_TMP/bd.calls" ] && ok "SQL path: closed wisp row → closed, bd not called" || bad "SQL path closed verdict wrong or bd scanned anyway"
+[ "$(sq open)" = "open" ] && ok "SQL path: open row → open" || bad "SQL path open verdict wrong"
+[ "$(sq empty)" = "none" ] && [ ! -f "$SQ_TMP/bd.calls" ] && ok "SQL path: probe only → none (empty answer is not a failure)" || bad "SQL empty answer misread"
+[ "$(sq noprobe)" = "closed" ] && [ -f "$SQ_TMP/bd.calls" ] && ok "no probe row ({}) → falls back to bd" || bad "missing probe did not fall back to bd"
+rm -rf "$SQ_TMP"
+
 echo "── RESULTS: $PASS passed, $FAIL failed ──"
 [ "$FAIL" -eq 0 ] || exit 1
