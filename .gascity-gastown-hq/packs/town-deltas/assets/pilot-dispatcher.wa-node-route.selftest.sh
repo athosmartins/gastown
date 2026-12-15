@@ -310,7 +310,9 @@ ARM_REMOTE=$(grep -n '^      wa-worker-remote)' "$DISPATCHER" | cut -d: -f1 | he
 ARM_WA=$(grep -n '^      wa-worker\*)' "$DISPATCHER" | cut -d: -f1 | head -1)
 CASE_SPAWN=$(grep -n 'case "\$_SLING_TARGET" in' "$DISPATCHER" | awk -F: -v a="${ARM_REMOTE:-0}" '$1<a{l=$1} END{print l}')
 
-[ "$(grep -c '_pilot_wa_node_decide "' "$DISPATCHER")" = 1 ] && ok "a função é chamada em um lugar só" || fail "chamadas: $(grep -c '_pilot_wa_node_decide "' "$DISPATCHER")"
+# ga-r3jqo3p: dois pontos de chamada, e só dois — o gancho do despacho (dispatch_one, que lê $STORY_ID: é o que CALLSITE e as janelas abaixo medem) e a pergunta do top-up (_topup_node_first_try), que leva ao nó a bead enfileirada no teto do pool antes de o mini abrir sessão.
+TOPUP_CALLS=$(awk '/^_topup_node_first_try\(\) *\{/{f=1} f&&/_pilot_wa_node_decide "/{c++} f&&/^}$/{exit} END{print c+0}' "$DISPATCHER")
+[ "$(grep -c '_pilot_wa_node_decide "\$STORY_ID"' "$DISPATCHER")" = 1 ] && [ "$TOPUP_CALLS" = 1 ] && [ "$(grep -c '_pilot_wa_node_decide "' "$DISPATCHER")" = 2 ] && ok "a função é chamada em dois lugares só: o despacho (dispatch_one) e a pergunta do top-up" || fail "chamadas: $(grep -c '_pilot_wa_node_decide "' "$DISPATCHER") (despacho=$(grep -c '_pilot_wa_node_decide "\$STORY_ID"' "$DISPATCHER") top-up=$TOPUP_CALLS)"
 [ -n "$CALLSITE" ] && [ -n "$POOL_ARM" ] && [ -n "$GUARD" ] && [ -n "$LEAVE" ] && [ "$POOL_ARM" -lt "$GUARD" ] && [ "$GUARD" -lt "$CALLSITE" ] && [ "$CALLSITE" -lt "$LEAVE" ] \
   && ok "o ponto de chamada vem depois do guarda de posse e antes de deixar a bead sem dono" || fail "ordem braço=$POOL_ARM guarda=$GUARD chamada=$CALLSITE deixar=$LEAVE"
 [ -n "$ARM_REMOTE" ] && [ -n "$ARM_WA" ] && [ "$ARM_REMOTE" -lt "$ARM_WA" ] && [ -n "$CASE_SPAWN" ] \
