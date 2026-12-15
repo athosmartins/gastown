@@ -699,7 +699,7 @@ class TestPacote(unittest.TestCase):
         self.assertEqual(re.findall(r"(?<![\w/.:-])/(?:gate-done|refino|destravar-painel|wa-travadas|gc-[a-z]+)\b", texto), [], "token /skill vira skill_mention no boot do worker (ga-7nxfa1)")
 
     def test_plist_de_exemplo(self):
-        with open(os.path.join(HQ, "docs", "runbooks", "esteira-destravador-gatilho.plist.example"), "rb") as f:
+        with open(os.path.join(HQ, "scripts", "com.gascity.esteira-destravador-gatilho.plist"), "rb") as f:
             cru = f.read()
         p = plistlib.loads(cru)
         a = p["ProgramArguments"]

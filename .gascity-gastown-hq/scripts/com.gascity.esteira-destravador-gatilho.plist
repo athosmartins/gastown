@@ -4,7 +4,7 @@
 <dict>
   <key>Label</key><string>com.gascity.esteira-destravador-gatilho</string>
 
-  <!-- Esteira, the wall clock and the low-queue trigger: the fast leg (ga-hh035n2 and ga-yswd1os, epic ga-etjnc38). READY, NOT INSTALLED.
+  <!-- Esteira, the wall clock and the low-queue trigger: the fast leg (ga-hh035n2 and ga-yswd1os, epic ga-etjnc38). Loaded at the mini by ga-yswd1os (reopened 2026-12-15, after 9 rounds in a row came later than this clock allows).
 
        WHAT: runs `esteira-destravador.py gatilho` with the relogio option (the last ProgramArguments string). Two rules, both on local files only (no bd, no panel, no Dolt):
          (1) the clock: no round started or fired for 2 hours or more (ESTEIRA_RELOGIO_S, 7200) and none active -> `gc order run esteira-destravador`, whatever the queue is (full, empty or unknown);
@@ -16,15 +16,14 @@
        and the rotation stretches when Dolt is slow. A "2h" cooldown is a floor, not a period: the real period is a multiple of the rotation (on 2026-12-12 the formula order fired at 15:12 local and its next round only started at 18:43, 3 h 31 min later). This job reads no bead history and no dispatcher state,
        so its period is 2 h plus at most one StartInterval. The same reasoning put jsonl-export and jsonl-hourly-offsite on launchd (ga-ki02nmt); same shape as jsonl-table-age.plist.example.
 
-       WHY IT IS A .example IN docs/runbooks AND NOT IN scripts/: daemon-presence-watchdog.sh alerts (PRESENCE-DRIFT) on any com.gascity.* plist in scripts/ that is not loaded. To install (Mayor):
-         1. cp this file to $HQ/scripts/com.gascity.esteira-destravador-gatilho.plist (git mv it out of docs/runbooks in the same commit) and to ~/Library/LaunchAgents/
+       INSTALL (done once per machine; this file in scripts/ is the source of truth, the copy in ~/Library/LaunchAgents is what launchd loads):
+         1. cp $HQ/scripts/com.gascity.esteira-destravador-gatilho.plist ~/Library/LaunchAgents/
          2. launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gascity.esteira-destravador-gatilho.plist
-         3. register it in scripts/daemon-presence-watchdog.sh like child-priority-janitor: DPW_CRITICAL plus the heartbeat line
-            com.gascity.esteira-destravador-gatilho|$HQ/.gc/logs/esteira-destravador.log|700   (the limit is above 2x StartInterval)
-            The heartbeat file is the script's own log, NOT this plist's .out: the script prints nothing on a normal run, so a .out would age by itself and the watchdog would WEDGE it and kickstart it on every sweep
-            (the same finding as jsonl-export, see the ga-ki02nmt note in the watchdog); the script logs one line on EVERY run. daemon-presence-watchdog.selftest.sh ties the heartbeat file to the plist: run it after the edit.
-         4. check: `launchctl print gui/$(id -u)/com.gascity.esteira-destravador-gatilho | grep -E 'state|last exit'`, then `python3 -I $HQ/scripts/esteira-destravador.py status` (relogio_vence_em_min) and the last lines of $HQ/.gc/logs/esteira-destravador.log.
-         5. prove the clock: two rounds in a row whose report on ga-etjnc38 says "gatilho: relogio", their starts 2 h 0-10 min apart (the dog takes a few minutes to pick the wisp up). A "gatilho: tempo" round is the formula order's own door.
+         3. check: `launchctl print gui/$(id -u)/com.gascity.esteira-destravador-gatilho | grep -E 'state|last exit'`, then `python3 -I $HQ/scripts/esteira-destravador.py status` (relogio_vence_em_min) and the last lines of $HQ/.gc/logs/esteira-destravador.log.
+         4. prove the clock: two rounds in a row started 2 h 0-15 min apart, read from the created_at of the wisps (bd list with the label order-run:esteira-destravador, status closed, json output, limit 20) and from the "gc order run" lines of the gatilho log. Do NOT rely only on the word "relogio" in the round report on ga-etjnc38: the dog only gets that word when it picks the wisp up within PICKUP_S (30 min), and 3 of the 10 pickups measured on 2026-12-14 took 40 to 73 min.
+       WATCHDOG: daemon-presence-watchdog.sh lists this job in DPW_CRITICAL with the heartbeat line com.gascity.esteira-destravador-gatilho|$HQ/.gc/logs/esteira-destravador.log|700 (the limit is above 2x StartInterval).
+         The heartbeat file is the script's own log, NOT this plist's .out: the script prints nothing on a normal run, so a .out would age by itself and the watchdog would WEDGE it and kickstart it on every sweep
+         (the same finding as jsonl-export, see the ga-ki02nmt note in the watchdog); the script logs one line on EVERY run. scripts/test_esteira_relogio_instalado_repro.py ties the heartbeat file, its limit and DPW_CRITICAL to this plist (daemon-presence-watchdog.selftest.sh only covers the other jobs).
        Turn it off without unloading: touch $HQ/.gc/esteira.off (the orders, the trigger and the rounds all honor it).
 
        CADENCE: StartInterval=291, off the 300 s and 600 s tiers so it does not arrive with the other jobs. One run is a file read and a state write, well under 1 s (a gc order run that hangs is cut at 120 s).

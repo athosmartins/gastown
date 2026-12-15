@@ -12,7 +12,7 @@ A esteira (épico ga-etjnc38, pedido do Athos em 12/12) leva beads de Travadas, 
 | order de formula | `packs/town-deltas/orders/esteira-destravador.toml` | o piso do relógio: cooldown 2 h servido pelo despachante (período real = múltiplo do rodízio), `pool = "dog"` (molde do `upstream-triage`) |
 | formula | `packs/town-deltas/formulas/mol-esteira-destravador.toml` | o protocolo, INLINE: o papel dog roda com skills em `off`, sem `destravar-painel` nem `wa-travadas` |
 | order exec | `packs/town-deltas/orders/esteira-destravador-gatilho.toml` | piso do gatilho por fila, SEM `--relogio` (pedida a cada 5 min, servida a cada ~35) |
-| launchd | `docs/runbooks/esteira-destravador-gatilho.plist.example` | o relógio de parede (2 h) e a perna rápida da fila: `gatilho --relogio`, 291 s; pronta, NÃO instalada |
+| launchd | `scripts/com.gascity.esteira-destravador-gatilho.plist` | o relógio de parede (2 h) e a perna rápida da fila: `gatilho --relogio`, 291 s; instalar e provar: cabeçalho do plist (ga-yswd1os) |
 | motor | `scripts/esteira-destravador.py` | `gatilho [--relogio]`, `start`, `lote`, `end`, `status` |
 | teste | `scripts/test_esteira_destravador.py` | `python3 -I scripts/test_esteira_destravador.py` (3.9 e 3.11+; os de TOML pedem 3.11+) |
 

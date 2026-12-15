@@ -46,6 +46,7 @@ com.gascity.bd-metrics-	1	bd
 com.gascity.beads-upstream-pr-watchdog	1	bd
 com.gascity.boot-first-turn	1	primeiro turno do Mayor e das crews depois do boot
 com.gascity.child-priority-janitor	1	faxina de beads
+com.gascity.esteira-destravador-gatilho	1	relógio de parede de 2 h da esteira (gatilho --relogio): dispara a rodada do destravador sem passar pelo rodízio do despachante de orders; só lê arquivos locais e chama gc order run
 com.gascity.chrome-headless-janitor	1	faxina local
 com.gascity.city-health-sentinel	1	guarda do motor
 com.gascity.claude-	1	contas e guardas do Claude
