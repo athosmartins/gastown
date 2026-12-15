@@ -11,7 +11,8 @@
 # CONTRACT asserted here (three states everywhere — has N / has none / cannot tell; "cannot tell" is never 0):
 #   - the count comes from the sessions that are ALIVE in the local tmux server (no Dolt: 8 ms) PLUS the sessions the
 #     controller accepted but has not started (state creating / start-pending: they have no tmux yet) taken from the shared
-#     single-flight cache of `gc session list` (scripts/gc-session-list-cached.sh, watcher mode: never a new Dolt call from here);
+#     single-flight cache of `gc session list` (scripts/gc-session-list-cached.sh, watcher mode: the gate never waits on a Dolt read; at most the
+#     shim starts the one detached refresh every watcher shares);
 #   - a pending session that already has its tmux session is counted ONCE; a pending session with no name is counted (over-count
 #     only delays an admission);
 #   - the remote templates (gate-reviewer-remote-*, wa-worker-remote*) and everything that is not wa-worker / ps-worker /
@@ -95,6 +96,10 @@ chmod +x "$WORK/bin/tmux"
 
 CACHE="$WORK/cache/session-list.json"
 reset() {
+  # the shim starts a DETACHED refresh when it finds no usable cache (watcher mode); it calls the fake gc and publishes AFTER the scenario that
+  # triggered it has ended. Wait for it (its lock dir goes away) before wiping the state, or its call lands in the next scenario's counters.
+  local _w=0
+  while [ -d "$WORK/cache/session-list.refresh.lock.d" ] && [ "$_w" -lt 100 ]; do sleep 0.1; _w=$((_w+1)); done
   rm -f "$WORK"/list.calls "$WORK"/other.calls "$WORK"/tm.calls "$WORK"/tm.names "$WORK"/tm.fail "$WORK"/sl.* \
         "$WORK"/log.txt "$WORK"/reached "$WORK"/block.rc "$WORK"/roster.out "$WORK"/roster.rc "$CACHE"
   rm -rf "$WORK/cache"; mkdir -p "$WORK/cache"

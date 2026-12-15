@@ -120,6 +120,9 @@ run_block() {
     SELFTEST_WORK="$WORK"; export SELFTEST_WORK
     GC_CITY="test-city"; COUNT=3; GC_VARIABLE_SESSION_MAX=6
     unset GC_VARIABLE_SESSION_COUNT_OVERRIDE 2>/dev/null || true
+    # ga-byzxcno.1: the gate now counts from tmux + the shared cache by default (pinned by quality-gate-dispatcher.session-count-tmux.selftest.sh);
+    # THIS file pins the contract of the direct `gc session list` read that the rollback switch GATE_VARIABLE_COUNT_VIA_TMUX=0 keeps alive.
+    GATE_VARIABLE_COUNT_VIA_TMUX=0; export GATE_VARIABLE_COUNT_VIA_TMUX
     [ -n "${T_TIMEOUT_SECS:-}" ] && GATE_SESSION_LIST_TIMEOUT_SECS="$T_TIMEOUT_SECS" && export GATE_SESSION_LIST_TIMEOUT_SECS
     [ -n "${T_OVERRIDE:-}" ] && GC_VARIABLE_SESSION_COUNT_OVERRIDE="$T_OVERRIDE"
     set -euo pipefail
