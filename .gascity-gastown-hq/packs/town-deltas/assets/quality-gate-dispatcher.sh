@@ -6942,6 +6942,98 @@ gate_abort_retire_run() {
 }
 # SELFTEST-EXTRACT spawn-abort-retire-run: END
 
+# ── ga-l23lwma: the gate's own `bd create`s keep their error, tell their time, and are tried once more before the admission is given up ──
+# MEASURED 14/12 17h (Mayor): 9 runs admitted, 0 concluded. `bd -C HQ create --json` took 9-10 s when it worked and 26-56 s when it FAILED, and both
+# creates of an admission (the gate-run bead of Step 6, each verdict bead of Step 7) sent stderr to /dev/null and never tried again: a lost create left
+# no trace of WHY, and at Step 7 it aborted the admission (marker to error, run retired, a round without reviewers).
+#
+# gate_bd_create_id <what> <title> <desc> [<bd create flags>...]   (flags as for `bd create`: -t, -l ...; -d and --json are added here)
+#   Sets GATE_BD_CREATED_ID to the new bead's id ("" = none); returns 0 with an id, 1 without. Not a command substitution on purpose: it logs
+#   to stdout, which is the dispatcher's log.
+#   1. Runs `bd create`, keeping stdout, stderr, the exit code and the seconds it took. An id on stdout counts as created whatever the exit code (the
+#      old `| jq || echo ""` did the same). Without one it logs ONE line, `bd-create FAILED: <what> attempt=n/N rc=.. secs=.. stderr=[..] stdout=[..]`
+#      (each text one line, 300 characters at most); a good create logs `bd-create ok: <what> id=.. secs=..`, so `grep bd-create` on the dispatcher
+#      log is the series of create times and failures the gate lived through (the total as the gate sees it; splitting it into client / server / commit
+#      takes the mini, see docs/runbooks/gate-bd-create.md).
+#   2. A create that returned no id may still have LANDED (the answer lost after the commit), and a second create would leave a second bead behind: an
+#      orphan pending verdict, or a second running run that Phase C keeps sweeping until its timeout (ga-rpegl5m measured that for an orphan run). So,
+#      after GATE_BD_CREATE_RETRY_SLEEP seconds (default 5; only BETWEEN attempts), the
+#      bead is READ BACK by the labels of the create plus a token line the create carried in its description (`create_token: ...`): found → adopted
+#      (`bd-create LANDED`); read fine, not there → the next attempt; read FAILED → unknown, NOT "not there": no second create (`bd-create UNKNOWN`) and
+#      the caller's old outcome follows. The LAST attempt is read back too, so a bead that landed is never left untracked.
+#   3. GATE_BD_CREATE_TRIES attempts (1-5, default 2; anything else is 2); the nap is 0-99 s (default 5; anything else is 5).
+# SELFTEST-EXTRACT gate-bd-create: BEGIN
+GATE_BD_CREATED_ID=""; _GATE_BD_LANDED_ID=""; _GATE_BD_READ_ERR=""
+# <text> → ONE line (no newline, tab or control character), 300 characters at most: what the log gets of bd's stderr and stdout.
+_gate_bd_oneline() { printf '%s' "$1" | tr '\r\n\t' '   ' | tr -d '\000-\010\013\014\016-\037' | cut -c1-300; }
+# _gate_bd_create_landed <token> <label>... — did the create that carried <token> land? Sets _GATE_BD_LANDED_ID (its id; "" = the read answered and it is not there).
+# Returns 0 when the read answered, 1 when it did not (bd failed, the answer is not a JSON list, nothing to look it up by): unknown, never "not there".
+_gate_bd_create_landed() {
+  local tok="${1:-}" l out="" ef="" rc=0
+  local -a la=()
+  shift 2>/dev/null || true
+  _GATE_BD_LANDED_ID=""; _GATE_BD_READ_ERR=""
+  for l in "$@"; do la+=(-l "$l"); done
+  if [ -z "$tok" ] || [ "${#la[@]}" -eq 0 ]; then _GATE_BD_READ_ERR="nothing to look the bead up by (no token or no label)"; return 1; fi
+  ef=$(mktemp "${TMPDIR:-/tmp}/gc-gate-bdcreate-err.XXXXXX" 2>/dev/null) || ef=""
+  # vazio ([]) → ninguém tem o token: _GATE_BD_LANDED_ID="" e quem chamou pode criar de novo; falhou/ilegível (bd falha, a resposta não é uma lista JSON) → return 1: desconhecido, nunca "não está lá"
+  out=$(bd -C "$GC_CITY" list --json --all --include-infra --limit 0 "${la[@]}" 2>"${ef:-/dev/null}") || rc=$?
+  # vazio/falhou (stderr ilegível) → _GATE_BD_READ_ERR="" e a linha abaixo põe "bd list exited rc=N": o log perde só o texto
+  if [ -n "$ef" ]; then _GATE_BD_READ_ERR=$(head -c 2000 "$ef" 2>/dev/null) || true; rm -f "$ef"; fi
+  if [ "$rc" -ne 0 ]; then [ -n "$_GATE_BD_READ_ERR" ] || _GATE_BD_READ_ERR="bd list exited rc=$rc"; return 1; fi
+  _GATE_BD_LANDED_ID=$(printf '%s' "$out" | jq -er --arg t "create_token: $tok" 'if type == "array" then (map(select((.description // "") | split("\n") | map(. == $t) | any)) | (.[0].id // "")) else error("not a list") end' 2>/dev/null) \
+    || { _GATE_BD_LANDED_ID=""; _GATE_BD_READ_ERR="the answer is not a JSON list of beads: $(_gate_bd_oneline "$out")"; return 1; }
+  return 0
+}
+gate_bd_create_id() {
+  local what="${1:-bead}" title="${2:-}" desc="${3:-}" tries="${GATE_BD_CREATE_TRIES:-2}" nap="${GATE_BD_CREATE_RETRY_SLEEP:-5}"
+  local tok="gbc.$$.$(date +%s).$RANDOM" try=0 t0=0 secs=0 rc=0 rb=0 out="" id="" ef="" err="" a prev=""
+  local -a flags=() want=()
+  shift 3 2>/dev/null || shift $#
+  GATE_BD_CREATED_ID=""
+  # attempts: 1-5, anything else (empty, text, negative, 0, 6+) → 2: zero attempts would mean "never create" and a runaway count would hold the gate lock for hours; nap: 0-99 s, anything else → 5
+  case "$tries" in [1-5]) ;; *) tries=2 ;; esac
+  case "$nap" in [0-9]|[0-9][0-9]) ;; *) nap=5 ;; esac
+  for a in "$@"; do
+    flags+=("$a")
+    [ "$prev" != "-l" ] || want+=("$a")
+    prev="$a"
+  done
+  while [ "$try" -lt "$tries" ]; do
+    try=$((try + 1))
+    ef=$(mktemp "${TMPDIR:-/tmp}/gc-gate-bdcreate-err.XXXXXX" 2>/dev/null) || ef=""
+    t0=$SECONDS; rc=0
+    # vazio (nenhum id no stdout) → esta tentativa falhou, lida de volta abaixo; falhou/ilegível (bd sai ≠ 0, ou não imprime JSON) → o mesmo, e rc/stderr/stdout vão para o log; um id no stdout vale mesmo com rc ≠ 0
+    out=$(bd -C "$GC_CITY" create "$title" ${flags[@]+"${flags[@]}"} -d "$desc"$'\n'"create_token: $tok" --json 2>"${ef:-/dev/null}") || rc=$?
+    secs=$((SECONDS - t0))
+    # vazio/falhou (o arquivo de stderr não abre ou não lê) → err="": o log perde só o texto do stderr, nada mais muda
+    err=""
+    if [ -n "$ef" ]; then err=$(head -c 2000 "$ef" 2>/dev/null) || true; rm -f "$ef"; fi
+    id=$(printf '%s' "$out" | jq -r '.id // empty' 2>/dev/null) || id=""
+    if [ -n "$id" ]; then
+      GATE_BD_CREATED_ID="$id"
+      [ "$rc" -eq 0 ] || warn "bd-create: $what — bd exited rc=$rc but printed id $id; the id is taken (attempt $try/$tries)"
+      log "bd-create ok: $what id=$id secs=$secs attempt=$try/$tries"
+      return 0
+    fi
+    warn "bd-create FAILED: $what attempt=$try/$tries rc=$rc secs=$secs stderr=[$(_gate_bd_oneline "$err")] stdout=[$(_gate_bd_oneline "$out")]"
+    if [ "$try" -lt "$tries" ] && [ "$nap" -gt 0 ]; then sleep "$nap" || true; fi
+    rb=0; _gate_bd_create_landed "$tok" ${want[@]+"${want[@]}"} || rb=$?
+    if [ "$rb" -ne 0 ]; then
+      warn "bd-create UNKNOWN: $what — attempt $try/$tries returned no id and the read-back that tells whether it landed FAILED ($(_gate_bd_oneline "$_GATE_BD_READ_ERR")); not creating again: a second bead could duplicate one that exists"
+      break
+    fi
+    if [ -n "$_GATE_BD_LANDED_ID" ]; then
+      GATE_BD_CREATED_ID="$_GATE_BD_LANDED_ID"
+      warn "bd-create LANDED: $what — attempt $try/$tries returned no id but bead $_GATE_BD_LANDED_ID carries its token; adopted, no second create"
+      return 0
+    fi
+  done
+  warn "bd-create GAVE UP: $what after $try attempt(s)"
+  return 1
+}
+# SELFTEST-EXTRACT gate-bd-create: END
+
 # branch_has_merge_in_range <branch_ref> <upstream_ref> — "1" if any commit
 # reachable from <branch_ref> but not from <upstream_ref> is itself a merge
 # commit (has 2+ parents), "0" otherwise — including when either ref cannot
@@ -21603,13 +21695,12 @@ if [ "${GATE_E5_ACTIVE:-0}" = "1" ]; then GATE_E5_RUN_DESC_LINE=$'\n'"e5_arm: ${
 GATE_REMERGE_RUN_DESC_LINE=""
 if [ "${GATE_REMERGE:-0}" = "1" ]; then GATE_REMERGE_RUN_DESC_LINE=$'\n'"remerge: sem nova revisão (approved_sha ${GATE_REMERGE_SHA:-?}, ${GATE_REMERGE_CODE:-?})"; fi
 
-GATE_RUN_ID=$(bd -C "$GC_CITY" create \
+# ga-l23lwma: gate_bd_create_id keeps bd's stderr in the log, says how long the create took, tries once more and adopts a create that landed with its
+# answer lost (see its comment). vazio (nenhum id depois das tentativas) → GATE_RUN_ID="" e o "unknown" logo abaixo, como antes; falhou → o mesmo, a
+# linha `bd-create FAILED` já disse o porquê.
+gate_bd_create_id "gate-run bead" \
   "gate-run: $BRANCH ($BEAD_ID)" \
-  -t chore \
-  -l type:quality-gate-run \
-  -l gate-status:running \
-  -l "source-bead:$BEAD_ID" \
-  -d "Autonomous gate run for $BRANCH.
+  "Autonomous gate run for $BRANCH.
 source_bead: $BEAD_ID
 author: $AUTHOR
 rig: $RIG
@@ -21622,7 +21713,11 @@ branch_sha: $BRANCH_SHA
 marker_id: $MARKER_ID
 started_at: $NOW
 verdict_timeout_minutes: $VERDICT_TIMEOUT_MINUTES${GATE_E5_RUN_DESC_LINE:-}${GATE_REMERGE_RUN_DESC_LINE:-}" \
-  --json 2>/dev/null | jq -r '.id // empty' || echo "")
+  -t chore \
+  -l type:quality-gate-run \
+  -l gate-status:running \
+  -l "source-bead:$BEAD_ID" || true
+GATE_RUN_ID="${GATE_BD_CREATED_ID:-}"
 
 if [ -z "$GATE_RUN_ID" ]; then
   warn "Could not create gate-run tracking bead. Continuing without it."
@@ -21808,20 +21903,22 @@ for i in $(seq 1 $REQUIRED_REVIEWERS); do
   # (ga-vephl root cause). A non-ephemeral verdict bead is found by the exact poll
   # (verified live: ga-moog2). The reviewer closes the bead when done and the wisp
   # reaper sweeps closed gate beads, so dropping --ephemeral does not leak.
-  VERDICT_BEAD_ID=$(bd -C "$GC_CITY" create \
+  # ga-l23lwma: tried once more, read back before the retry, stderr and seconds in the log (gate_bd_create_id). vazio (nenhum id depois das tentativas) →
+  # VERDICT_BEAD_ID="" e o aborto logo abaixo, como antes; falhou → o mesmo, a linha `bd-create FAILED` já disse o porquê.
+  gate_bd_create_id "verdict bead $i/$REQUIRED_REVIEWERS" \
     "reviewer-verdict: $BRANCH (reviewer $i/$REQUIRED_REVIEWERS)" \
-    -t chore \
-    -l type:quality-gate-verdict \
-    -l "gate-run:$GATE_RUN_ID" \
-    -l "reviewer-index:$i" \
-    -l verdict:pending \
-    -d "Verdict bead for reviewer $i of $REQUIRED_REVIEWERS on branch $BRANCH.
+    "Verdict bead for reviewer $i of $REQUIRED_REVIEWERS on branch $BRANCH.
 gate_run: $GATE_RUN_ID
 branch: $BRANCH
 author: $AUTHOR
 lens: $REVIEWER_LENS
 This bead ID will be delivered to the reviewer session via nudge with exact commands." \
-    --json 2>/dev/null | jq -r '.id // empty' || echo "")
+    -t chore \
+    -l type:quality-gate-verdict \
+    -l "gate-run:$GATE_RUN_ID" \
+    -l "reviewer-index:$i" \
+    -l verdict:pending || true
+  VERDICT_BEAD_ID="${GATE_BD_CREATED_ID:-}"
 
   if [ -z "$VERDICT_BEAD_ID" ]; then
     err "Failed to create verdict bead for reviewer $i. Aborting gate."
