@@ -11,8 +11,11 @@ O QUE LÊ  `.gc/host-resources.jsonl` (o host-resources-sampler.py grava a cada 
 ESTADOS  por host, três leituras (nunca duas): ABAIXO = as 3 últimas amostras (15 min) com `disco` < piso · OK = as 3 últimas ≥ piso + 2 GB (histerese: 15 GB que oscila em 14,9/15,1 não abre e fecha incidente a cada rodada) ·
   MEIO = o resto (amostras faltando no meio, ou na faixa entre o piso e piso + 2): não abre, não fecha, não avisa · NÃO SEI = a amostra mais nova não tem `disco` (ssh fora, df ilegível) ou é mais velha que 15 min (o amostrador parou).
   «Não sei» NUNCA vira folga nem piso furado. Host que NÃO dorme e fica cego por 30 min leva UM notify (por episódio). Arquivo ausente, ilegível, vazio ou velho = rodada CEGA: notify (1 a cada 6 h) e exit 1.
-INCIDENTE  ABAIXO sem incidente aberto → UMA bead P0 (`disk-floor:<host>`, `next-action:mayor`, `origem:host-disk-floor-watch`; se já há uma aberta com o rótulo, é ela que vale: o estado perdido não duplica) + UM mail ao Mayor + UM notify P4.
-  Enquanto durar: lembrete (só notify) a cada 6 h. OK de novo → comentário na bead e incidente fechado no estado (a bead quem fecha é gente: fechar sozinho esconderia a causa). O estado é gravado ANTES de cada aviso: se não puder gravar, nada é enviado.
+INCIDENTE  ABAIXO sem incidente aberto → UMA bead P0 (`disk-floor:<host>`, `next-action:mayor`, `origem:host-disk-floor-watch`) + UM mail ao Mayor + UM notify P4. Se já há uma bead aberta com o rótulo, é ela que vale (o estado perdido não duplica a bead),
+  mas o vigia NÃO sabe se alguém foi avisado quando ela nasceu (o save pode ter falhado, o `bd create` pode ter criado e estourado o prazo): então o mail e o notify saem DE NOVO. Mail repetido é barato; alarme P0 perdido é o incidente.
+  Enquanto durar: lembrete (só notify) a cada 6 h. OK de novo → comentário na bead e incidente fechado no estado (a bead quem fecha é gente: fechar sozinho esconderia a causa).
+  GRAVAÇÃO  o estado é gravado ANTES de abrir o incidente e antes do notify de host cego: sem gravar, nada disso sai. O resto (mail_ok / notify_ok / lembretes) é gravado DEPOIS do envio: se o disco não grava, o aviso se REPETE a cada rodada (barulho, nunca silêncio).
+HOSTS  a lista de cada rodada = hosts das 3 últimas amostras ∪ hosts do config ∪ hosts com incidente aberto ou cegueira em curso no estado: host que SUMIU das amostras vira NÃO SEI (host que não dorme leva o notify de 30 min), nunca «nada a dizer».
 NÃO FAZ  não apaga arquivo, não mexe em snapshot, não liga nem desliga job de nenhuma máquina. É detecção pura (ga-3wq6wom, escopo (2) do Mayor): quem libera disco é o guard da máquina ou gente, depois de ler a bead.
 Env: GC_CITY_PATH · HDW_STATE_DIR (estado) · HDW_BD · HDW_GC · HDW_NOTIFY (binários; de teste) · HDW_MAYOR (endereço do mail, padrão `mayor`)
 CÓDIGOS  0 rodou (host abaixo do piso NÃO muda o código: o alarme é a bead, o mail e o notify) · 1 rodada cega ou estado que não grava · 2 uso.
@@ -98,14 +101,16 @@ def ler_amostras(path: str):
 
 def ler_config(path: str):
     """({host: (piso_gb, dorme)}, nota). Config que não se lê = {} + nota: cada host cai no piso padrão (mais cedo ou mais tarde acusa, nunca cala)."""
-    # vazio → config sem `hosts` = {} sem nota; falhou/ilegível (não abre, não é JSON, `hosts` não é objeto) → {} + nota com o motivo
+    # vazio → config sem a chave `hosts` (ou com `hosts` vazio) = {} + nota (o piso de 15 GB do Mini 16 se perderia calado); falhou/ilegível (não abre, não é JSON, `hosts` não é objeto) → {} + nota com o motivo
     try:
         with open(path, encoding="utf-8") as fh:
-            hosts = json.load(fh).get("hosts", {})
+            hosts = json.load(fh).get("hosts")
         if not isinstance(hosts, dict):
             raise ValueError("hosts não é um objeto")
     except (OSError, AttributeError, *JSON_RUIM):
-        return {}, "config dos hosts ilegível (%s): piso padrão de %d GB em todos" % (path, DEFAULT_PISO_GB)
+        return {}, "config dos hosts ilegível ou sem a chave hosts (%s): piso padrão de %d GB em todos" % (path, DEFAULT_PISO_GB)
+    if not hosts:
+        return {}, "config dos hosts sem nenhum host (%s): piso padrão de %d GB em todos" % (path, DEFAULT_PISO_GB)
     out, notas = {}, []
     for h, c in hosts.items():
         if not isinstance(c, dict):
@@ -153,8 +158,8 @@ def avaliar(host: str, amostras: list, piso: float, agora: float):
 # ---------------------------------------------------------------- estado e efeitos
 
 
-def ler_estado(path: str):
-    """dict do estado. Ausente = {} (primeira rodada). Corrompido = {} + o arquivo vai para .corrompido (a bead aberta com o rótulo é quem impede a duplicata)."""
+def ler_estado(path: str, dry: bool = False):
+    """dict do estado. Ausente = {} (primeira rodada). Corrompido = {} + o arquivo vai para .corrompido (a bead aberta com o rótulo é quem impede a duplicata); em --dry-run o arquivo NÃO é movido."""
     try:
         with open(path, encoding="utf-8") as fh:
             d = json.load(fh)
@@ -164,6 +169,9 @@ def ler_estado(path: str):
     except FileNotFoundError:
         return {}
     except (OSError, *JSON_RUIM):
+        if dry:
+            print("host-disk-floor-watch: estado ilegível, recomeço do zero (dry-run: o arquivo %s não foi movido)" % path, file=sys.stderr)
+            return {}
         try:
             os.replace(path, path + ".corrompido")
         except OSError:
@@ -236,7 +244,9 @@ def aplicar(host: str, ver: str, det: dict, piso, st: dict, agora: float, salvar
     if ver == "NAO_SEI":
         desde = st.setdefault("cego_desde", agora)
         if not dorme and agora - desde >= CEGO_S and not st.get("cego_avisado"):
-            if dry or (salvar_st() and notify("Disco de %s: sem leitura" % host, "Sem leitura do disco de %s há %d min (%s). Silêncio aqui NÃO é folga." % (host, (agora - desde) // 60, det.get("motivo", "?")))):
+            if dry:
+                linhas.append("%s: cego %d min (dry-run: avisaria)" % (host, (agora - desde) // 60))
+            elif salvar_st() and notify("Disco de %s: sem leitura" % host, "Sem leitura do disco de %s há %d min (%s). Silêncio aqui NÃO é folga." % (host, (agora - desde) // 60, det.get("motivo", "?"))):
                 st["cego_avisado"] = True
                 linhas.append("%s: cego %d min, avisado" % (host, (agora - desde) // 60))
         if not linhas:
@@ -256,9 +266,10 @@ def aplicar(host: str, ver: str, det: dict, piso, st: dict, agora: float, salvar
                 bid = bead_criar(host, livre, piso, det)
             if bid is None:
                 return ["%s: ABAIXO %g GB < %s GB, mas o bd não criou a bead: repito na rodada seguinte" % (host, livre, piso)], False
-            st.update(aberto=True, bead=bid, desde=agora, mail_ok=adotada, notify_ok=adotada, ultimo_aviso=agora)
+            # bead achada por bead_find = NÃO sei se alguém foi avisado (save que falhou, `bd create` que criou e estourou o prazo): mail_ok/notify_ok ficam False e o aviso sai de novo
+            st.update(aberto=True, bead=bid, desde=agora, mail_ok=False, notify_ok=False, ultimo_aviso=agora)
             if adotada:
-                bead_comment(bid, "vigia reassumiu o incidente (bead já aberta): %g GB livres, piso %s GB." % (livre, piso))
+                bead_comment(bid, "vigia reassumiu o incidente (bead já aberta; não sei se o aviso original saiu, então mail e notify saem de novo): %g GB livres, piso %s GB." % (livre, piso))
             if not salvar_st():
                 return ["%s: ABAIXO e a bead %s existe, mas o estado não gravou: não envio aviso" % (host, bid)], True
         assunto = "Disco de %s abaixo do piso: %g GB livres (piso %s GB)" % (host, livre, piso)
@@ -298,7 +309,7 @@ def cega(motivo: str, st: dict, agora: float, estado_path: str, dry: bool) -> in
 def rodar(city: str, agora: float, dry: bool) -> int:
     amostras = ler_amostras(os.path.join(city, ".gc", "host-resources.jsonl"))
     estado_path = os.path.join(STATE_DIR, "state.json")
-    st = ler_estado(estado_path)
+    st = ler_estado(estado_path, dry)
     if amostras is None:
         return cega("host-resources.jsonl não abre", st, agora, estado_path, dry)
     if not amostras:
@@ -307,7 +318,9 @@ def rodar(city: str, agora: float, dry: bool) -> int:
         return cega("a última amostra tem %d min (o amostrador host-resources-sampler parou)" % ((agora - amostras[-1][0]) // 60), st, agora, estado_path, dry)
     st.pop("_cega_aviso", None)
     cfg, nota = ler_config(os.environ.get("GC_SSH_CONFIG") or os.path.join(city, ".gc", "session-ssh.json"))
-    hosts = sorted({h for _ts, hs in amostras[-K:] for h in hs if isinstance(h, str) and HOST_RE.fullmatch(h)})
+    # vazio → sem host extra do config nem do estado; falhou/ilegível (config {} + nota; estado torto: valor que não é objeto) → aquele host não entra na lista, e a nota (ou o estado recomeçado) diz isso em voz alta
+    cegos = {h for h, v in st.items() if isinstance(v, dict) and (v.get("aberto") or v.get("cego_desde") is not None)}
+    hosts = sorted(h for h in ({h for _ts, hs in amostras[-K:] for h in hs} | set(cfg) | cegos) if isinstance(h, str) and HOST_RE.fullmatch(h))
     resumo, falha_estado = [], False
     for h in hosts:
         piso, dorme = cfg.get(h, (DEFAULT_PISO_GB, False))
@@ -320,7 +333,9 @@ def rodar(city: str, agora: float, dry: bool) -> int:
         falha_estado = falha_estado or err
     if not dry and not salvar(estado_path, st):
         falha_estado = True
-    print("host-disk-floor-watch: %s%s" % (" · ".join(resumo), (" · nota: " + nota) if nota else ""))
+    if nota:
+        print("host-disk-floor-watch: NOTA: %s" % nota, file=sys.stderr)
+    print("host-disk-floor-watch: %s%s" % (("NOTA: " + nota + " · ") if nota else "", " · ".join(resumo)))
     return 1 if falha_estado else 0
 
 
@@ -334,6 +349,8 @@ def main(argv=None) -> int:
         print("uso: host-disk-floor-watch.py [--city DIR] [--agora EPOCH] [--dry-run]", file=sys.stderr)
         return 2
     agora = time.time() if a.agora is None else float(a.agora)
+    if a.dry_run:  # só lê: sem pasta de estado, sem lock, sem nada para trancar
+        return rodar(a.city, agora, True)
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
         with open(os.path.join(STATE_DIR, "lock"), "w") as lk:
@@ -343,8 +360,10 @@ def main(argv=None) -> int:
                 print("host-disk-floor-watch: execução anterior ainda roda; pulei esta rodada")
                 return 0
             return rodar(a.city, agora, a.dry_run)
-    except OSError as e:
+    except Exception as e:  # OSError (pasta/lock) ou um defeito do próprio vigia (estado com tipo torto, bug): em qualquer caso o vigia não vigiou
         print("host-disk-floor-watch: job falhou: %s" % e, file=sys.stderr)
+        # sem pasta de estado ou lock, ou com a rodada quebrada, o vigia não tem como abrir incidente: avisa a CADA rodada (duplicata a cada 10 min é melhor que o silêncio em que o log ninguém lê)
+        notify("Vigia de disco FALHOU", "O vigia de disco não rodou (%s). Nenhum disco está sendo vigiado: silêncio aqui NÃO é folga." % one(e, 200))
         return 1
 
 

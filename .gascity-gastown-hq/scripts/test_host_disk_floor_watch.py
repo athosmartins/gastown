@@ -4,7 +4,11 @@ Regras que os testes travam:
   · três estados por host (ABAIXO / OK / MEIO) mais NÃO SEI; «não sei» (host cego, df ilegível, amostrador parado) NUNCA vira folga nem incidente;
   · incidente só com 3 amostras seguidas abaixo do piso; recuperação só com 3 seguidas em piso + 2 GB (histerese);
   · um incidente = uma bead + um mail + um notify; rodadas seguintes só lembram (notify) a cada 6 h; bd que não lista não cria (duplicata é pior que esperar);
-  · o estado grava ANTES de avisar: sem gravar, nada sai.
+  · o estado grava ANTES de abrir o incidente e antes do notify de host cego (sem gravar, nada disso sai); mail, notify e lembretes gravam DEPOIS de enviar (sem gravar, repetem: barulho, nunca silêncio);
+  · bead aberta achada pelo bd NÃO prova que alguém foi avisado: o mail e o notify saem de novo (save que falhou, `bd create` que criou e estourou o prazo);
+  · host que sumiu das 3 últimas amostras (mas está no config ou tem incidente/cegueira no estado) vira NÃO SEI no resumo, nunca «nada a dizer»;
+  · --dry-run não move estado corrompido, não cria pasta nem lock e não diz «avisado»; pasta de estado/lock que não abre, ou rodada que quebra por dentro = UM notify por rodada, nunca silêncio;
+  · config sem a chave `hosts`, com `hosts` vazio ou com piso torto (float, texto, 0) = nota visível à frente do resumo e no stderr.
 
 Rode: `python3 -I .gascity-gastown-hq/scripts/test_host_disk_floor_watch.py`.
 """
@@ -33,7 +37,7 @@ case "$(basename "$0")" in
   bd)
     case "$*" in
       *" list "*) [ -f "$D/bd-list.rc" ] && exit "$(cat "$D/bd-list.rc")"; cat "$D/bd-list.json" 2>/dev/null || echo '[]' ;;
-      *" create "*) [ -f "$D/bd-create.rc" ] && exit "$(cat "$D/bd-create.rc")"; echo "ga-novabead" ;;
+      *" create "*) if [ -f "$D/bd-create.rc" ]; then [ -f "$D/bd-create.cria" ] && echo '[{"id":"ga-criada"}]' > "$D/bd-list.json"; exit "$(cat "$D/bd-create.rc")"; fi; echo "ga-novabead" ;;
       *" comment "*) [ -f "$D/bd-comment.rc" ] && exit "$(cat "$D/bd-comment.rc")"; exit 0 ;;
     esac ;;
   gc) [ -f "$D/gc.rc" ] && exit "$(cat "$D/gc.rc")"; exit 0 ;;
@@ -259,8 +263,11 @@ class TestIncidente(Base):
         self.assertEqual(self.rodar().returncode, 0)
         self.assertEqual(self.n(" create "), 0)
         self.assertEqual(self.estado()["mini16"]["bead"], "ga-velha")
-        self.assertEqual(self.n("gc mail send"), 0)  # já avisaram quando ela nasceu
+        self.assertEqual(self.n("gc mail send mayor"), 1)  # o vigia NÃO sabe se alguém foi avisado quando ela nasceu: mail duplicado é barato, alarme P0 perdido é o incidente
+        self.assertEqual(self.n("notify -t"), 1)
         self.assertEqual(self.n("bd -C %s comment ga-velha" % self.city), 1)
+        st = self.estado()["mini16"]
+        self.assertTrue(st["mail_ok"] and st["notify_ok"])  # depois de mandar, vale como avisado: a rodada seguinte não repete
 
     def test_create_que_falha_tenta_de_novo_na_rodada_seguinte(self):
         self.abaixo()
@@ -470,6 +477,171 @@ class TestUso(Base):
         self.assertEqual(p.returncode, 0)
         self.assertIn("pulei", p.stdout)
         self.assertEqual(self.calls(), [])
+
+
+class TestAdocaoNaoAssumeAviso(Base):
+    """Bloqueio 1 do gate (ga-6asphb3): bead aberta achada por bead_find NÃO prova que alguém foi avisado."""
+
+    def abaixo(self):
+        self.amostras([{"mini16": ok(3.1)}] * 3)
+
+    def test_estado_que_nao_gravou_depois_de_criar_a_bead_avisa_na_rodada_seguinte(self):
+        self.abaixo()
+        os.makedirs(self.state)
+        os.makedirs(os.path.join(self.state, "state.json.tmp"))  # o save não tem como gravar
+        p1 = self.rodar()
+        self.assertEqual(p1.returncode, 1)
+        self.assertEqual(self.n(" create "), 1)
+        self.assertEqual(self.n("gc mail send"), 0)  # sem estado, nada sai (rodada 1)
+        os.rmdir(os.path.join(self.state, "state.json.tmp"))  # o disco voltou
+        self.resp("bd-list.json", json.dumps([{"id": "ga-novabead"}]))  # a bead da rodada 1 está aberta
+        p2 = self.rodar(T0 + 300)
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertEqual(self.n(" create "), 1)  # não duplica a bead
+        self.assertEqual(self.n("gc mail send mayor"), 1)  # mas o Mayor É avisado: o único rastro antes era a P0
+        self.assertEqual(self.n("notify -t"), 1)
+
+    def test_create_que_cria_e_depois_erra_nao_deixa_o_incidente_mudo(self):
+        self.abaixo()
+        self.resp("bd-create.rc", 1)  # o bd criou a bead e voltou rc 1 / estourou o prazo (Dolt lento sob pressão de disco)
+        self.resp("bd-create.cria", "1")
+        self.rodar()
+        self.assertEqual(self.n("gc mail send"), 0)
+        os.remove(os.path.join(self.bin, "bd-create.rc"))
+        p2 = self.rodar(T0 + 300)
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertEqual(self.n(" create "), 1)  # a rodada 2 adotou a bead criada pela 1
+        self.assertEqual(self.estado()["mini16"]["bead"], "ga-criada")
+        self.assertEqual(self.n("gc mail send mayor"), 1)
+        self.assertEqual(self.n("notify -t"), 1)
+
+    def test_adotada_com_mail_que_falha_repete_so_o_mail(self):
+        self.abaixo()
+        self.resp("bd-list.json", json.dumps([{"id": "ga-velha"}]))
+        self.resp("gc.rc", 1)
+        self.rodar()
+        self.assertFalse(self.estado()["mini16"]["mail_ok"])
+        os.remove(os.path.join(self.bin, "gc.rc"))
+        self.rodar(T0 + 300)
+        self.assertTrue(self.estado()["mini16"]["mail_ok"])
+        self.assertEqual(self.n("notify -t"), 1)
+
+
+class TestHostAusente(Base):
+    """Bloqueio 2 do gate: host fora das 3 últimas amostras NÃO é «nada a dizer»."""
+
+    def sem_mini16(self, k):
+        self.amostras([{"mini64": ok(400.0)}] * 3, fim=T0 + 300 * k - MIN)
+
+    def test_incidente_aberto_de_host_que_sumiu_das_amostras_fala_nao_sei_e_avisa_aos_30_min(self):
+        self.amostras([{"mini16": ok(3.1), "mini64": ok(400.0)}] * 3)
+        self.rodar()
+        self.assertTrue(self.estado()["mini16"]["aberto"])
+        for k in range(1, 9):
+            self.sem_mini16(k)
+            p = self.rodar(T0 + 300 * k)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("mini16: ", p.stdout)  # o host não some do resumo
+        self.assertIn("mini16: NÃO SEI", p.stdout)
+        self.assertEqual(self.n("sem leitura"), 1)  # o mini16 não dorme: 30 min cego = UM notify
+        self.assertIn("mini16", next(c for c in self.calls() if "sem leitura" in c))
+        self.assertTrue(self.estado()["mini16"]["aberto"])  # cego não fecha incidente
+
+    def test_host_do_config_que_nunca_foi_amostrado_nao_e_folga(self):
+        for k in range(8):
+            self.sem_mini16(k)
+            p = self.rodar(T0 + 300 * k)
+            self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("mini16: NÃO SEI", p.stdout)
+        self.assertEqual(self.n("sem leitura"), 1)
+        self.assertEqual(self.n(" create "), 0)  # cego NUNCA abre incidente de disco cheio
+
+    def test_host_que_dorme_ausente_aparece_no_resumo_sem_notify(self):
+        for k in range(8):
+            self.sem_mini16(k)
+            p = self.rodar(T0 + 300 * k)
+        self.assertIn("mbp: NÃO SEI", p.stdout)
+        self.assertNotIn("mbp", " ".join(c for c in self.calls() if "sem leitura" in c))  # o MBP dorme: calado não é defeito
+
+    def test_voltou_a_aparecer_zera_a_cegueira(self):
+        for k in range(3):
+            self.sem_mini16(k)
+            self.rodar(T0 + 300 * k)
+        self.amostras([{"mini16": ok(40.0), "mini64": ok(400.0)}] * 3, fim=T0 + 3000)
+        self.rodar(T0 + 3000 + MIN)
+        self.assertNotIn("cego_desde", self.estado()["mini16"])
+
+
+class TestDryRunNaoMuda(Base):
+    def test_dry_run_nao_renomeia_estado_corrompido(self):
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, "state.json"), "w") as fh:
+            fh.write("{ corrompido")
+        self.amostras([{"mini16": ok(40.0)}] * 3)
+        p = self.rodar(T0, "--dry-run")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.state, "state.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "state.json.corrompido")))
+
+    def test_dry_run_nao_cria_a_pasta_nem_o_lock(self):
+        self.amostras([{"mini16": ok(40.0)}] * 3)
+        self.assertEqual(self.rodar(T0, "--dry-run").returncode, 0)
+        self.assertFalse(os.path.exists(self.state))
+
+    def test_dry_run_nao_diz_avisado_para_host_cego(self):
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, "state.json"), "w") as fh:
+            json.dump({"mini16": {"cego_desde": T0 - 3600}}, fh)
+        self.amostras([{"mini16": {"erro": "ssh 255"}}] * 3)
+        p = self.rodar(T0, "--dry-run")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("avisado", p.stdout.replace("dry-run: avisaria", ""))
+        self.assertIn("dry-run", p.stdout)
+        self.assertEqual(self.calls(), [])
+
+
+class TestEstadoNaoAbre(Base):
+    def test_pasta_de_estado_que_nao_abre_vira_um_notify_por_rodada_nao_silencio(self):
+        self.amostras([{"mini16": ok(3.0)}] * 3)
+        with open(self.state, "w") as fh:  # a «pasta» de estado é um arquivo: makedirs falha
+            fh.write("x")
+        for k in range(2):
+            p = self.rodar(T0 + 300 * k)
+            self.assertEqual(p.returncode, 1)
+        self.assertEqual(self.n("notify -t"), 2)  # um por rodada: duplicata a cada 10 min é melhor que silêncio
+        self.assertIn("FALHOU", next(c for c in self.calls() if "notify -t" in c))
+        self.assertEqual(self.n(" create "), 0)
+
+    def test_rodada_que_quebra_por_dentro_tambem_vira_notify_nao_traceback_mudo(self):
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, "state.json"), "w") as fh:
+            json.dump({"mini16": {"aberto": True, "cego_desde": "ontem"}}, fh)  # tipo torto: a conta de minutos estoura
+        self.amostras([{"mini64": ok(400.0)}] * 3)
+        p = self.rodar()
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(self.n("notify -t"), 1)
+        self.assertIn("FALHOU", next(c for c in self.calls() if "notify -t" in c))
+
+
+class TestConfigNotaVisivel(Base):
+    def test_config_sem_a_chave_hosts_diz_a_nota(self):
+        self.config({"outra": 1})
+        cfg, nota = W.ler_config(os.path.join(self.city, ".gc", "session-ssh.json"))
+        self.assertEqual(cfg, {})
+        self.assertIn("hosts", nota)
+
+    def test_config_com_hosts_vazio_diz_a_nota(self):
+        self.config({"hosts": {}})
+        self.assertIn("hosts", W.ler_config(os.path.join(self.city, ".gc", "session-ssh.json"))[1])
+
+    def test_nota_vem_no_comeco_da_linha_e_no_stderr(self):
+        self.config({"hosts": {"mini16": {"admission": {"disk_min_gb": 12.5}}}})  # o freio do gate só aceita inteiro: 12.5 não vale
+        self.amostras([{"mini16": ok(40.0)}] * 3)
+        p = self.rodar()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        linha = p.stdout.strip()
+        self.assertTrue(linha.startswith("host-disk-floor-watch: NOTA:"), linha)
+        self.assertIn("piso de mini16 ilegível", p.stderr)
 
 
 class TestPlist(unittest.TestCase):
