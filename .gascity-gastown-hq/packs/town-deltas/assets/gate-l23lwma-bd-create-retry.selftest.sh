@@ -28,8 +28,10 @@ ok()  { PASS=$((PASS+1)); echo "  ✓ $1"; }
 bad() { FAIL=$((FAIL+1)); echo "  ✗ $1"; case " $FAILED_IDS " in *" ${1%% *} "*) ;; *) FAILED_IDS="$FAILED_IDS ${1%% *}" ;; esac; }
 eq()  { if [ "$3" = "$4" ]; then ok "$1 $2"; else bad "$1 $2: got [$3] want [$4]"; fi; }
 has() { case "$3" in *"$4"*) ok "$1 $2" ;; *) bad "$1 $2: [$4] is not in the log" ;; esac; }
-nrx() { if printf '%s\n' "$3" | grep -Eq -- "$4"; then bad "$1 $2: /$4/ matches the log"; else ok "$1 $2"; fi; }
-rx()  { if printf '%s\n' "$3" | grep -Eq -- "$4"; then ok "$1 $2"; else bad "$1 $2: /$4/ does not match the log"; fi; }
+# ga-9r7febl: here-string, não `printf | grep -q`. Sob pipefail o grep -q sai no 1º acerto, o printf pode levar SIGPIPE (rc 141) e o pipeline inteiro falha: rx lia um acerto como "não casou" (vermelho falso, visto sob carga ~100) e
+# nrx lia um acerto como "não casou" também (verde FALSO, escondendo o defeito). A here-string não tem pipe, então não há 141.
+nrx() { if grep -Eq -- "$4" <<<"$3"; then bad "$1 $2: /$4/ matches the log"; else ok "$1 $2"; fi; }
+rx()  { if grep -Eq -- "$4" <<<"$3"; then ok "$1 $2"; else bad "$1 $2: /$4/ does not match the log"; fi; }
 
 [ -f "$DISPATCHER" ] || { echo "FATAL: dispatcher not found at $DISPATCHER"; exit 1; }
 command -v jq >/dev/null 2>&1 || { echo "FATAL: jq not found"; exit 1; }

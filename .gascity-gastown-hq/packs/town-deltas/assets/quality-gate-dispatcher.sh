@@ -18322,9 +18322,10 @@ gate_midsweep_collect "step-1" || true   # ga-bk5j8u.1
 # that ANSWERED (queued / "raced away" / "already dispatching") is final and never asked again. GATE_CLAIM_READ_TRIES: 1-5, default 3 (1 = the old single
 # read); GATE_CLAIM_READ_RETRY_SLEEP: 0-60 s between tries, default 8; anything else = the default.
 # Known limit (gate review of 15/12, low): with GATE_ADMIT_INSTANCE declared (the -2 job) this marker's claim latch is held while the loop runs and goes stale at
-# GATE_CLAIM_LATCH_TTL (180 s). With the defaults (3 reads, 2 naps of 8 s) it overshoots once a FAILING `bd show` costs about 55 s or more (3 x 55 + 2 x 8 >= 180; ~40 s was seen
-# in the brown-out of 14/12, docs/runbooks/gate-bd-create.md "Not verified"): another admission can then retake the marker and both claim it. Keep tries x that cost + the naps
-# under the TTL before turning that job on. Single-instance mode (GATE_ADMIT_INSTANCE empty, the plist of the main job) takes no latch, and nothing enforces this in the code.
+# GATE_CLAIM_LATCH_TTL (180 s). With the defaults (3 reads, 2 naps of 8 s) it overshoots once a FAILING `bd show` costs about 55 s or more (3 x 55 + 2 x 8 >= 180). A failed Dolt read cost ~40 s in
+# the brown-out of 14/12 (the create read-back, docs/runbooks/gate-bd-create.md "Not verified"); a failing `bd show` itself was not timed. Past the TTL another admission can retake the marker and
+# both claim it. Keep tries x that cost + the naps under the TTL before turning that job on. Single-instance mode (GATE_ADMIT_INSTANCE empty, the plist of the main job) takes no latch, and
+# nothing enforces this in the code.
 _cr_tries="${GATE_CLAIM_READ_TRIES-3}"; case "$_cr_tries" in [1-5]) ;; *) _cr_tries=3 ;; esac
 _cr_nap="${GATE_CLAIM_READ_RETRY_SLEEP-8}"; case "$_cr_nap" in [0-9]|[1-5][0-9]|60) _cr_nap=$((10#$_cr_nap)) ;; *) _cr_nap=8 ;; esac
 _cr_try=0
