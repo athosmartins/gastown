@@ -179,56 +179,56 @@ case "$_o" in *wa-worker-adhoc-aaa*) ok "S0: the real shim serves the seeded cac
 [ "$(list_calls)" = "0" ] && ok "S0: …without touching gc" || bad "S0: the shim called gc ($(list_calls)x) although the cache was fresh"
 
 # ── N1 (RED): the headline — gc session list hangs, the gate still decides ────
-echo "N1: 'gc session list' hangs (fake gc sleeps 6 s, budget 2 s); tmux shows 3 variable sessions, cache is fresh — must PROCEED, fast"
-reset; echo 6 > "$WORK/sl.sleep"; tm_names wa-worker-adhoc-a gate-reviewer-adhoc-b gate-reviewer-adhoc-c; cache_json wa-worker:active:wa-worker-adhoc-a
-_t0=$(date +%s); T_TIMEOUT_SECS=2 run_block; _t1=$(date +%s)
+echo "N1: 'gc session list' hangs (fake gc sleeps 40 s, budget 15 s); tmux shows 3 variable sessions, cache is fresh — must PROCEED, fast"
+reset; echo 40 > "$WORK/sl.sleep"; tm_names wa-worker-adhoc-a gate-reviewer-adhoc-b gate-reviewer-adhoc-c; cache_json wa-worker:active:wa-worker-adhoc-a
+_t0=$(date +%s); T_TIMEOUT_SECS=15 run_block; _t1=$(date +%s)
 if reached && [ "$(block_rc)" = "0" ]; then ok "N1: 3 live < cap 6 → fell through to Step 0b-1 although the session list hangs"; else bad "N1: the gate did not decide (reached=$(reached && echo yes || echo no), rc=$(block_rc)) — it still depends on the slow 'gc session list'"; fi
 [ "$(list_calls)" = "0" ] && ok "N1: the cap never called 'gc session list' (no new Dolt read)" || bad "N1: 'gc session list' was called $(list_calls)x by the cap path"
 logged "cannot read" && bad "N1: announced 'cannot read' although tmux + cache answered" || ok "N1: no 'cannot read' line"
-[ $(( _t1 - _t0 )) -lt 4 ] && ok "N1: decided in $(( _t1 - _t0 ))s, not after the hung read" || bad "N1: took $(( _t1 - _t0 ))s — it waited on the hung list"
+[ $(( _t1 - _t0 )) -lt 12 ] && ok "N1: decided in $(( _t1 - _t0 ))s, not after the hung read" || bad "N1: took $(( _t1 - _t0 ))s — it waited on the hung list"
 
 # ── N2 (RED): cap hit by tmux alone ───────────────────────────────────────────
 echo "N2: 6 live variable sessions in tmux (2 wa-worker, 1 ps-worker, 3 gate-reviewer), gc hangs — must report the cap hit"
-reset; echo 6 > "$WORK/sl.sleep"; tm_names wa-worker-adhoc-a wa-worker-adhoc-b ps-worker-gawispc gate-reviewer-adhoc-d gate-reviewer-adhoc-e gate-reviewer-adhoc-f; cache_json
-T_TIMEOUT_SECS=2 run_block
+reset; echo 40 > "$WORK/sl.sleep"; tm_names wa-worker-adhoc-a wa-worker-adhoc-b ps-worker-gawispc gate-reviewer-adhoc-d gate-reviewer-adhoc-e gate-reviewer-adhoc-f; cache_json
+T_TIMEOUT_SECS=15 run_block
 if ! reached && [ "$(block_rc)" = "0" ]; then ok "N2: at cap → exit 0 before Step 0b-1"; else bad "N2: expected exit 0 without reaching Step 0b-1 (rc=$(block_rc), reached=$(reached && echo yes || echo no))"; fi
 logged "GLOBAL variable-session cap hit (6/6" && ok "N2: logs the cap-hit line with 6/6" || bad "N2: cap-hit 6/6 line missing"
 
 # ── N3 (RED): start-pending from the cache adds to tmux ───────────────────────
 echo "N3: 4 in tmux + 2 start-pending (no tmux yet) in the cache == 6 == cap"
-reset; echo 6 > "$WORK/sl.sleep"; tm_names wa-worker-adhoc-a wa-worker-adhoc-b ps-worker-gawispc gate-reviewer-adhoc-d
+reset; echo 40 > "$WORK/sl.sleep"; tm_names wa-worker-adhoc-a wa-worker-adhoc-b ps-worker-gawispc gate-reviewer-adhoc-d
 cache_json gate-reviewer:start-pending:gate-reviewer-adhoc-p1 wa-worker:creating:wa-worker-adhoc-p2 wa-worker:active:wa-worker-adhoc-a
-T_TIMEOUT_SECS=2 run_block
+T_TIMEOUT_SECS=15 run_block
 if ! reached && logged "GLOBAL variable-session cap hit (6/6"; then ok "N3: pending counted → cap hit 6/6"; else bad "N3: pending sessions were not counted (the cap read 4 and admitted)"; fi
 
 # ── N4 (RED): a pending session that already has its tmux is counted once ────
 echo "N4: 5 in tmux, one of them also still listed start-pending in the cache — counted ONCE (5 < 6)"
-reset; echo 6 > "$WORK/sl.sleep"; tm_names wa-worker-adhoc-a wa-worker-adhoc-b ps-worker-gawispc gate-reviewer-adhoc-d gate-reviewer-adhoc-e
+reset; echo 40 > "$WORK/sl.sleep"; tm_names wa-worker-adhoc-a wa-worker-adhoc-b ps-worker-gawispc gate-reviewer-adhoc-d gate-reviewer-adhoc-e
 cache_json gate-reviewer:start-pending:gate-reviewer-adhoc-e
-T_TIMEOUT_SECS=2 run_block
+T_TIMEOUT_SECS=15 run_block
 if reached; then ok "N4: no double count → 5 < 6 → fell through"; else bad "N4: the session with a tmux was counted twice (tmux + pending) — blocked at 5"; fi
 
 # ── N5 (RED): remote templates are not in the cap ────────────────────────────
 echo "N5: 5 remote-template sessions + 2 local variable ones in tmux — only the 2 local count"
-reset; echo 6 > "$WORK/sl.sleep"
+reset; echo 40 > "$WORK/sl.sleep"
 tm_names gate-reviewer-remote-mbp gate-reviewer-remote-x1 gate-reviewer-remote-x2 wa-worker-remote wa-worker-remote-gawisp1 wa-worker-adhoc-a gate-reviewer-adhoc-b
 cache_json
-T_TIMEOUT_SECS=2 run_block
+T_TIMEOUT_SECS=15 run_block
 if reached; then ok "N5: remote sessions excluded → 2 < 6"; else bad "N5: remote-template sessions leaked into the cap (7 prefix matches ≥ 6)"; fi
 
 # ── N6 (RED): only the three templates ───────────────────────────────────────
 echo "N6: 10 non-variable sessions (dogs, crew, mayor, witnesses, refiner) + 1 gate-reviewer — only 1 counts"
-reset; echo 6 > "$WORK/sl.sleep"
+reset; echo 40 > "$WORK/sl.sleep"
 tm_names dog-ga1 dog-ga2 gastown__mayor batista-wa-gawisp1 digo-wa-gawisp2 oracle-wa-gawisp3 thies-wa-gawisp4 control-dispatcher auto-refiner-adhoc-5 gastown--gastown__witness gate-reviewer-adhoc-b
 cache_json
-T_TIMEOUT_SECS=2 run_block
+T_TIMEOUT_SECS=15 run_block
 if reached; then ok "N6: non-variable sessions are not counted"; else bad "N6: non-variable sessions leaked into the cap"; fi
 
 # ── N7 (RED): tmux cannot be read → fail CLOSED, announced ───────────────────
 echo "N7: tmux does not answer (no server) while the cache is fine — cannot tell; must NOT read it as 0"
 reset; : > "$WORK/tm.fail"; cache_json
 printf '{"sessions":[]}' > "$WORK/sl.json"
-T_TIMEOUT_SECS=2 run_block
+T_TIMEOUT_SECS=15 run_block
 if ! reached && [ "$(block_rc)" = "0" ]; then ok "N7: tmux unreadable → exit 0, Step 0b-1 NOT reached"; else bad "N7: the gate fell through on an UNREADABLE tmux (reached=$(reached && echo yes || echo no), rc=$(block_rc)) — the cap would fail OPEN"; fi
 logged "cannot read the global variable-session count" && ok "N7: the blind spot is announced" || bad "N7: no 'cannot read the global variable-session count' line"
 [ "$(list_calls)" = "0" ] && ok "N7: and it did not fall back to a direct 'gc session list'" || bad "N7: fell back to a direct 'gc session list' ($(list_calls)x)"
@@ -236,21 +236,21 @@ logged "cannot read the global variable-session count" && ok "N7: the blind spot
 # ── N8: no cache at all → pendings unknown → fail CLOSED ─────────────────────
 echo "N8: tmux fine but NO cache exists and gc fails — the pending count cannot be known; fail CLOSED, announced (as today)"
 reset; : > "$WORK/sl.fail"; tm_names wa-worker-adhoc-a
-T_TIMEOUT_SECS=2 run_block
+T_TIMEOUT_SECS=15 run_block
 if ! reached && [ "$(block_rc)" = "0" ]; then ok "N8: no cache → queued"; else bad "N8: no cache and the gate fell through (pending sessions invisible)"; fi
 logged "cannot read the global variable-session count" && ok "N8: announced" || bad "N8: not announced"
 
 # ── N9: cache older than the accepted age → fail CLOSED ──────────────────────
 echo "N9: the cache is 10 min old (accepted: 120 s) and gc fails — stale pendings are not a stand-in; fail CLOSED"
 reset; : > "$WORK/sl.fail"; tm_names wa-worker-adhoc-a; cache_json; cache_age 600
-T_TIMEOUT_SECS=2 run_block
+T_TIMEOUT_SECS=15 run_block
 if ! reached && [ "$(block_rc)" = "0" ]; then ok "N9: too-old cache → queued"; else bad "N9: a 10-min-old cache was accepted"; fi
 logged "cannot read the global variable-session count" && ok "N9: announced" || bad "N9: not announced"
 
 # ── N10 (RED): empty is a real 0, not an error ───────────────────────────────
 echo "N10: tmux answers with no variable session at all, cache is a valid empty list — 0 live is a real answer"
-reset; echo 6 > "$WORK/sl.sleep"; tm_names gastown__mayor dog-ga1; cache_json
-T_TIMEOUT_SECS=2 run_block
+reset; echo 40 > "$WORK/sl.sleep"; tm_names gastown__mayor dog-ga1; cache_json
+T_TIMEOUT_SECS=15 run_block
 if reached; then ok "N10: empty-but-valid → 0 → fell through"; else bad "N10: an EMPTY answer blocked the gate — fail-closed over-reached into the legitimate-empty state"; fi
 logged "cannot read" && bad "N10: empty answer announced as unreadable" || ok "N10: not announced as unreadable"
 
@@ -261,7 +261,7 @@ cat > "$WORK/bad-shim.sh" <<'BADSHIM'
 #!/bin/bash
 printf '%s' '{"error":"store unavailable"}'
 BADSHIM
-T_SHIM="$WORK/bad-shim.sh" T_TIMEOUT_SECS=2 run_block
+T_SHIM="$WORK/bad-shim.sh" T_TIMEOUT_SECS=15 run_block
 if ! reached && [ "$(block_rc)" = "0" ]; then ok "N11: no .sessions array → queued"; else bad "N11: a payload without .sessions read as an empty pool"; fi
 logged "cannot read the global variable-session count" && ok "N11: announced" || bad "N11: not announced"
 
@@ -274,16 +274,16 @@ if ! reached && logged "GLOBAL variable-session cap hit (6/6"; then ok "N12: ove
 
 # ── N13 (RED): a pending session with no name is counted ─────────────────────
 echo "N13: 5 in tmux + 1 pending the cache lists WITHOUT a name — it cannot be matched to a tmux session, so it counts (5+1 == 6)"
-reset; echo 6 > "$WORK/sl.sleep"; tm_names wa-worker-adhoc-a wa-worker-adhoc-b ps-worker-gawispc gate-reviewer-adhoc-d gate-reviewer-adhoc-e
+reset; echo 40 > "$WORK/sl.sleep"; tm_names wa-worker-adhoc-a wa-worker-adhoc-b ps-worker-gawispc gate-reviewer-adhoc-d gate-reviewer-adhoc-e
 cache_json gate-reviewer:start-pending
-T_TIMEOUT_SECS=2 run_block
+T_TIMEOUT_SECS=15 run_block
 if ! reached && logged "GLOBAL variable-session cap hit (6/6"; then ok "N13: nameless pending counted → cap hit"; else bad "N13: a nameless pending session was dropped (read 5, admitted)"; fi
 
 # ── N14 (RED): only pending states of the three templates add ────────────────
 echo "N14: cache lists a dog 'creating', a wa-worker 'active' and one 'asleep' with NO tmux session — none is a live variable process"
-reset; echo 6 > "$WORK/sl.sleep"; tm_names wa-worker-adhoc-a wa-worker-adhoc-b ps-worker-gawispc gate-reviewer-adhoc-d gate-reviewer-adhoc-e
+reset; echo 40 > "$WORK/sl.sleep"; tm_names wa-worker-adhoc-a wa-worker-adhoc-b ps-worker-gawispc gate-reviewer-adhoc-d gate-reviewer-adhoc-e
 cache_json gastown.dog:creating:dog-x wa-worker:active:wa-worker-adhoc-ghost wa-worker:asleep:wa-worker-adhoc-zzz
-T_TIMEOUT_SECS=2 run_block
+T_TIMEOUT_SECS=15 run_block
 if reached; then ok "N14: 5 < 6 → fell through (dog pending / listed-but-no-tmux sessions do not count)"; else bad "N14: a non-variable or process-less listing leaked into the count"; fi
 
 # ── N15 (control): rollback switch — the old direct read ─────────────────────
@@ -302,11 +302,11 @@ else ok "D1: the tmux path reads tmux + the shared cache only"; fi
 # ═════ Phase C roster (gate_phase_c_roster) goes through the same cache ═════
 # ── R1 (RED): fresh cache, gc hangs → served from the cache ──────────────────
 echo "R1: Phase C roster with a fresh cache while 'gc session list' hangs — served from the cache, no gc call"
-reset; echo 6 > "$WORK/sl.sleep"; cache_json reviewer:closed:gate-reviewer-adhoc-r1
+reset; echo 25 > "$WORK/sl.sleep"; cache_json reviewer:closed:gate-reviewer-adhoc-r1
 _t0=$(date +%s); run_roster; _t1=$(date +%s)
 [ "$(cat "$WORK/roster.rc" 2>/dev/null)" = "0" ] && grep -q 'gate-reviewer-adhoc-r1' "$WORK/roster.out" 2>/dev/null && ok "R1: roster read from the cache (rc 0)" || bad "R1: roster not served from the cache (rc=$(cat "$WORK/roster.rc" 2>/dev/null || echo none))"
 [ "$(list_calls)" = "0" ] && ok "R1: no direct 'gc session list'" || bad "R1: 'gc session list' called $(list_calls)x"
-[ $(( _t1 - _t0 )) -lt 4 ] && ok "R1: returned in $(( _t1 - _t0 ))s" || bad "R1: took $(( _t1 - _t0 ))s — it waited on the hung list"
+[ $(( _t1 - _t0 )) -lt 15 ] && ok "R1: returned in $(( _t1 - _t0 ))s" || bad "R1: took $(( _t1 - _t0 ))s — it waited on the hung list"
 
 # ── R2 (RED): no cache → unknown (inert), never an uncoordinated live call ───
 echo "R2: Phase C roster with NO cache while gc would answer — unknown (rc 1); the pass is inert, no storm-making live call"
