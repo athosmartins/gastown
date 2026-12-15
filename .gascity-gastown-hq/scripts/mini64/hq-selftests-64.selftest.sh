@@ -1608,6 +1608,31 @@ echo x >> __CTL__/pwned-local
 EOF
 runE run --jobs 1
 eq "S13 config LOCAL plantada no .git da árvore velha (core.fsmonitor): a cura não roda git sobre ela (nenhum marcador), e a rodada segue na árvore nova" "completo 1 nao" "$(jf result) $(jf arvore_curada) $([ -e "$CTL/pwned-local" ] && echo sim || echo nao)"
+eq "S13 ...e a pasta privada das curas (<estado>/curas) não deixa sobra: a árvore foi RENOMEADA para o scratch" "" "$(ls -A "$STATE/curas" 2>/dev/null)"
+# o caminho final da árvore nova (<scratch>/tree.N) é PREVISÍVEL e fica onde os selftests gravam: um selftest em voo pode pré-criar tree.1 como elo para uma pasta de FORA do scratch (revisão de
+# segurança). A cura monta numa pasta privada do motor (mkdtemp, fora do scratch) e só então renomeia: o rename NÃO segue o elo (falha: ENOTDIR), então nada é escrito através dele. A 1ª cura
+# falha (e o b-perdido não dispara: incompleto, honesto), a 2ª monta tree.2 e o c-depois roda nela.
+begin_repo
+fake_st scripts/a-planta-elo.selftest.sh <<'EOF'
+S="$(cd "$HOME/.." && pwd -P)"
+mkdir -p "__CTL__/alvo-do-elo"
+ln -s "__CTL__/alvo-do-elo" "$S/tree.1"
+rm -rf "$PWD"
+EOF
+fake_st scripts/b-perdido.selftest.sh <<'EOF'
+echo x >> __RAN__/b-perdido
+EOF
+fake_st scripts/c-depois.selftest.sh <<'EOF'
+echo x >> __RAN__/c-depois
+echo "$PWD" > __RAN__/c-depois.pwd
+EOF
+end_repo
+reset_state; runE run --jobs 1
+eq "S13 elo plantado em tree.1 (o caminho previsível): a 1ª cura falha e o b-perdido não dispara (incompleto), a 2ª monta tree.2 e o c-depois roda" "3 incompleto 1 1 0 1" "$RC $(jf result) $(jf nao_disparados) $(jf arvore_curada) $(nl "$RAN/b-perdido") $(nl "$RAN/c-depois")"
+eq "S13 ...NADA foi escrito através do elo: a pasta de fora do scratch continua vazia" "" "$(ls -A "$CTL/alvo-do-elo" 2>/dev/null)"
+has "S13 ...o c-depois rodou na árvore tree.2, e o motivo da cura que falhou está no resumo" "/tree.2/.gascity-gastown-hq" "$(cat "$RAN/c-depois.pwd" 2>/dev/null)"
+has "S13 ...(arvore_cura_erro diz que não deu para pôr a árvore nova no scratch)" "não consegui pôr a árvore nova no scratch" "$(jf arvore_cura_erro)"
+eq "S13 ...e a árvore que não coube no scratch NÃO deixa sobra na pasta privada das curas" "" "$(ls -A "$STATE/curas" 2>/dev/null)"
 # o .git também foi (o selftest apagou a raiz da árvore): clone novo da cópia persistente
 begin_repo
 fake_st scripts/a-antes.selftest.sh <<'EOF'
