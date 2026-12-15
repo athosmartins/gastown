@@ -6798,6 +6798,38 @@ _gate_variable_session_count_tmux() {
   return 0
 }
 
+# _gate_variable_count_wait_retry — ga-9r7febl. The count could not be READ (rc 1 of _gate_variable_session_count_tmux): wait, bounded, for the
+# session-list refresh that is already in flight and ask again. Measured 14-15/12 on 24 h of the dispatcher log (542 rounds): 28 rounds / 98 min
+# ended on "cannot read the global variable-session count" — the cached list was older than its GATE_CAP_CACHE_MAX_AGE_SECS ceiling (a refresh
+# takes 50-79 s on the mini), the shim answered UNKNOWN in ~2 s and started the very refresh that would have answered ~60 s later; the round
+# ended, and the next sweep paid the whole pre-admission (90-130 s) again before asking the same question.
+#   rc 0 = read (sets _GVSC_N / _GVSC_DETAIL as the tmux path does); rc 1 = still unreadable when the budget is spent = the caller fails CLOSED,
+#   exactly as before (a count that cannot be read is never 0).
+#   GATE_VARIABLE_COUNT_WAIT_SECS: 0-300, default 90 (0 = the old immediate fail-closed; anything else = 90).
+#   GATE_VARIABLE_COUNT_POLL_SECS: 1-60, default 10. The budget is WAIT/POLL polls (9 by default), each one a nap plus a read, so the wait is about WAIT
+#   seconds plus the time the reads themselves take (the shim answers in ~2-3 s: it is in watcher mode). A wall-clock backstop of 3 x WAIT ends the loop
+#   if the reads themselves are slow (tmux GATE_CAP_TMUX_TIMEOUT_SECS + the shim's GATE_SESSION_LIST_TIMEOUT_SECS can each hold a poll for 10-30 s).
+_gate_variable_count_wait_retry() {
+  local _w="${GATE_VARIABLE_COUNT_WAIT_SECS-90}" _p="${GATE_VARIABLE_COUNT_POLL_SECS-10}" _t0=$SECONDS _i=0 _n
+  case "$_w" in [0-9]|[0-9][0-9]|[0-9][0-9][0-9]) _w=$((10#$_w)) ;; *) _w=90 ;; esac
+  [ "$_w" -le 300 ] || _w=90
+  case "$_p" in [0-9]|[0-9][0-9]) _p=$((10#$_p)) ;; *) _p=10 ;; esac
+  { [ "$_p" -ge 1 ] && [ "$_p" -le 60 ]; } || _p=10
+  [ "$_w" -gt 0 ] || return 1
+  log "Variable-session count unreadable — waiting up to ${_w}s (asking again every ${_p}s) for the session-list refresh already in flight before failing CLOSED (ga-9r7febl)."
+  _n=$(( _w / _p ))
+  while [ "$_i" -lt "$_n" ] && [ $(( SECONDS - _t0 )) -lt $(( _w * 3 )) ]; do
+    _i=$(( _i + 1 ))
+    sleep "$_p" || true
+    # vazio → a count of 0 is a real answer (rc 0, _GVSC_N=0); falhou/ilegível → rc 1 = ask again until the budget is spent, then return 1 (the caller fails CLOSED), never a number
+    if _gate_variable_session_count_tmux; then
+      log "Variable-session count read after $(( SECONDS - _t0 ))s of waiting (${_GVSC_DETAIL:-no detail}) (ga-9r7febl)."
+      return 0
+    fi
+  done
+  return 1
+}
+
 _gate_variable_session_count() {
   local _gvsc_json
   _GVSC_N=""; _GVSC_DETAIL=""
@@ -6810,7 +6842,10 @@ _gate_variable_session_count() {
   fi
   # unset or exactly 1 → tmux + cache (ga-byzxcno.1, the default); anything else → the direct read below (the rollback)
   case "${GATE_VARIABLE_COUNT_VIA_TMUX-1}" in
-    1) if _gate_variable_session_count_tmux; then return 0; fi; return 1 ;;
+    1) if _gate_variable_session_count_tmux; then return 0; fi
+       # ga-9r7febl: unreadable is not final — wait (bounded) for the refresh in flight and ask again; still unreadable → return 1, the caller fails CLOSED
+       if _gate_variable_count_wait_retry; then return 0; fi
+       return 1 ;;
   esac
   if ! _gvsc_json=$(gc_json_or_unknown timeout "${GATE_SESSION_LIST_TIMEOUT_SECS:-30}" gc --city "$GC_CITY" session list --json); then
     return 1
@@ -7043,6 +7078,10 @@ gate_abort_retire_run() {
 #      (`bd-create LANDED`); read fine, not there → the next attempt; read FAILED → unknown, NOT "not there": no second create (`bd-create UNKNOWN`) and
 #      the caller's old outcome follows. The LAST attempt is read back too, so a bead that landed is never left untracked.
 #   3. GATE_BD_CREATE_TRIES attempts (1-5, default 2; anything else is 2); the nap is 0-99 s (default 5; anything else is 5).
+#   4. ga-9r7febl: a read-back that cannot answer is asked AGAIN (GATE_BD_READBACK_TRIES reads in all, 1-5, default 3; the same nap between them) before it
+#      counts as UNKNOWN. Measured 14-15/12: 13 admissions aborted ("bd-create GAVE UP ... after 1 attempt(s)") because the read-back failed in the SAME Dolt
+#      brown-out as the create (i/o timeout, or "127.0.0.1:0 can't assign requested address") and the helper stopped at the first unreadable answer. Only an
+#      ANSWERED "not there" lets a second create happen; every read-back unreadable = UNKNOWN, no second create, exactly as before.
 # SELFTEST-EXTRACT gate-bd-create: BEGIN
 GATE_BD_CREATED_ID=""; _GATE_BD_LANDED_ID=""; _GATE_BD_READ_ERR=""
 # <text> → ONE line (no newline, tab or control character), 300 characters at most: what the log gets of bd's stderr and stdout.
@@ -7069,12 +7108,14 @@ _gate_bd_create_landed() {
 gate_bd_create_id() {
   local what="${1:-bead}" title="${2:-}" desc="${3:-}" tries="${GATE_BD_CREATE_TRIES:-2}" nap="${GATE_BD_CREATE_RETRY_SLEEP:-5}"
   local tok="gbc.$$.$(date +%s).$RANDOM" try=0 t0=0 secs=0 rc=0 rb=0 out="" id="" ef="" err="" a prev=""
+  local rbt=1 rbtries="${GATE_BD_READBACK_TRIES:-3}"
   local -a flags=() want=()
   shift 3 2>/dev/null || shift $#
   GATE_BD_CREATED_ID=""
   # attempts: 1-5, anything else (empty, text, negative, 0, 6+) → 2: zero attempts would mean "never create" and a runaway count would hold the gate lock for hours; nap: 0-99 s, anything else → 5
   case "$tries" in [1-5]) ;; *) tries=2 ;; esac
   case "$nap" in [0-9]|[0-9][0-9]) ;; *) nap=5 ;; esac
+  case "$rbtries" in [1-5]) ;; *) rbtries=3 ;; esac   # ga-9r7febl: read-backs per create attempt, 1-5, anything else → 3
   for a in "$@"; do
     flags+=("$a")
     [ "$prev" != "-l" ] || want+=("$a")
@@ -7099,9 +7140,15 @@ gate_bd_create_id() {
     fi
     warn "bd-create FAILED: $what attempt=$try/$tries rc=$rc secs=$secs stderr=[$(_gate_bd_oneline "$err")] stdout=[$(_gate_bd_oneline "$out")]"
     if [ "$try" -lt "$tries" ] && [ "$nap" -gt 0 ]; then sleep "$nap" || true; fi
-    rb=0; _gate_bd_create_landed "$tok" ${want[@]+"${want[@]}"} || rb=$?
+    # vazio ([] → nobody carries the token) → _GATE_BD_LANDED_ID="" and the next attempt may create; falhou/ilegível → asked again up to $rbtries times (ga-9r7febl), then UNKNOWN: no second create
+    rbt=1; rb=0; _gate_bd_create_landed "$tok" ${want[@]+"${want[@]}"} || rb=$?
+    while [ "$rb" -ne 0 ] && [ "$rbt" -lt "$rbtries" ]; do
+      warn "bd-create read-back FAILED: $what attempt $try/$tries read-back $rbt/$rbtries ($(_gate_bd_oneline "$_GATE_BD_READ_ERR")) — asking again in ${nap}s; no second create until it answers (ga-9r7febl)"
+      if [ "$nap" -gt 0 ]; then sleep "$nap" || true; fi
+      rbt=$((rbt + 1)); rb=0; _gate_bd_create_landed "$tok" ${want[@]+"${want[@]}"} || rb=$?
+    done
     if [ "$rb" -ne 0 ]; then
-      warn "bd-create UNKNOWN: $what — attempt $try/$tries returned no id and the read-back that tells whether it landed FAILED ($(_gate_bd_oneline "$_GATE_BD_READ_ERR")); not creating again: a second bead could duplicate one that exists"
+      warn "bd-create UNKNOWN: $what — attempt $try/$tries returned no id and the read-back that tells whether it landed FAILED $rbt time(s) ($(_gate_bd_oneline "$_GATE_BD_READ_ERR")); not creating again: a second bead could duplicate one that exists"
       break
     fi
     if [ -n "$_GATE_BD_LANDED_ID" ]; then
@@ -18264,13 +18311,27 @@ gate_midsweep_collect "step-1" || true   # ga-bk5j8u.1
 # a bead that WAS read and is not queued is a race now; a failed or unreadable answer says so and
 # claims nothing (inert: the marker stays queued, the next sweep reads it again). $VERIFY_JSON is
 # reused below for the author (ga-tkvsa), so it keeps the raw answer.
-# vazio (marker read, no gate-status:queued) → "raced away", exit 0; falhou/ilegível (bd rc != 0, junk, or an answer that is not the marker) → WARN "claim read FAILED", exit 0, nothing claimed
-CLAIM_READ_OK=1
-VERIFY_JSON=$(bd -C "$GC_CITY" show "$MARKER_ID" --json 2>/dev/null) || CLAIM_READ_OK=0
-# rc 0 is not proof of a bead: an error envelope parses as JSON but carries no .id, and `-e` makes "nothing selected" a failure — the same test as the re-reads of this file (ga-n7hu2)
-VERIFY_LABELS=$(printf '%s' "$VERIFY_JSON" | jq -er 'if type=="array" then .[0] else . end | select((.id // "") != "") | (.labels // []) | join(",")' 2>/dev/null) || CLAIM_READ_OK=0
+# ga-9r7febl: a read that FAILED is asked again before the round is given up. Measured 14-15/12 (24 h of the dispatcher log): 24 rounds / 60 min ended right
+# here on one failed `bd show` — a Dolt brown-out of a few seconds — and the next sweep paid the whole pre-admission again to reach this same marker. A read
+# that ANSWERED (queued / "raced away" / "already dispatching") is final and never asked again. GATE_CLAIM_READ_TRIES: 1-5, default 3 (1 = the old single
+# read); GATE_CLAIM_READ_RETRY_SLEEP: 0-60 s between tries, default 8; anything else = the default.
+_cr_tries="${GATE_CLAIM_READ_TRIES-3}"; case "$_cr_tries" in [1-5]) ;; *) _cr_tries=3 ;; esac
+_cr_nap="${GATE_CLAIM_READ_RETRY_SLEEP-8}"; case "$_cr_nap" in [0-9]|[1-5][0-9]|60) _cr_nap=$((10#$_cr_nap)) ;; *) _cr_nap=8 ;; esac
+_cr_try=0
+while :; do
+  _cr_try=$((_cr_try + 1))
+  # vazio (marker read, no gate-status:queued) → "raced away", exit 0; falhou/ilegível (bd rc != 0, junk, or an answer that is not the marker) → asked again up to $_cr_tries times, then WARN "claim read FAILED", exit 0, nothing claimed
+  CLAIM_READ_OK=1
+  VERIFY_JSON=$(bd -C "$GC_CITY" show "$MARKER_ID" --json 2>/dev/null) || CLAIM_READ_OK=0
+  # rc 0 is not proof of a bead: an error envelope parses as JSON but carries no .id, and `-e` makes "nothing selected" a failure — the same test as the re-reads of this file (ga-n7hu2)
+  VERIFY_LABELS=$(printf '%s' "$VERIFY_JSON" | jq -er 'if type=="array" then .[0] else . end | select((.id // "") != "") | (.labels // []) | join(",")' 2>/dev/null) || CLAIM_READ_OK=0
+  [ "$CLAIM_READ_OK" != "1" ] || break
+  [ "$_cr_try" -lt "$_cr_tries" ] || break
+  warn "Marker $MARKER_ID claim read attempt $_cr_try/$_cr_tries could not be read — reading it again in ${_cr_nap}s (ga-9r7febl)."
+  if [ "$_cr_nap" -gt 0 ]; then sleep "$_cr_nap" || true; fi
+done
 if [ "$CLAIM_READ_OK" != "1" ]; then
-  warn "Marker $MARKER_ID claim read FAILED (bd show failed, or its answer is not the marker) — NOT a race: it may well still be queued; claiming nothing this sweep, the next sweep reads it again (root-class:error-vs-empty, ga-g8dmmyf)."
+  warn "Marker $MARKER_ID claim read FAILED (bd show failed, or its answer is not the marker; $_cr_try attempt(s)) — NOT a race: it may well still be queued; claiming nothing this sweep, the next sweep reads it again (root-class:error-vs-empty, ga-g8dmmyf)."
   exit 0
 fi
 

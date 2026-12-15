@@ -143,7 +143,8 @@ FAKE
 
 # run_claim <block-file> <mode> [labels] -> OUT (stdout+stderr of the block, then FELL-THROUGH if it did not exit), RC
 run_claim() {
-  OUT=$(FAKE_MODE="$2" FAKE_LABELS="${3:-}" bash -c '
+  # ga-9r7febl: the claim read is now tried up to 3 times with a nap between; this file pins WHAT a failed read means, so the nap is 0 here
+  OUT=$(GATE_CLAIM_READ_RETRY_SLEEP=0 FAKE_MODE="$2" FAKE_LABELS="${3:-}" bash -c '
     set -euo pipefail
     GC_CITY=/fake/city; MARKER_ID=m-g8dmmyf
     log()  { echo "LOG: $*"; }

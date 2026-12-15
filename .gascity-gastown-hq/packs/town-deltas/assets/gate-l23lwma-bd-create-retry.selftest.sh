@@ -175,7 +175,8 @@ has R3 "the old warning is still there" "$OUT" "Could not create gate-run tracki
 eq R3 "no temp file is left behind" "$NTMP" "0"
 
 reset_env; PLAN=fail,ok; LISTMODE=fail; run_scn s6
-eq R4 "the read-back fails: unknown is not empty, no second create" "$EVT" "create#1 sleep:5 list"
+# ga-9r7febl: a read-back that cannot answer is asked GATE_BD_READBACK_TRIES (3) times, a nap before each, before it counts as unknown; still no second create
+eq R4 "the read-back fails: unknown is not empty, no second create" "$EVT" "create#1 sleep:5 list sleep:5 list sleep:5 list"
 eq R4 "…and the outcome is the old one" "$GOT" "unknown"
 has R4 "the read-back's own stderr is in the log" "$OUT" "dolt unreachable"
 rx R4 "…on a bd-create UNKNOWN line" "$OUT" 'bd-create UNKNOWN'
@@ -183,11 +184,11 @@ has R4 "the first create's stderr is in the log" "$OUT" "(simulated 1)"
 eq R4 "no temp file is left behind (the read-back opens one too)" "$NTMP" "0"
 
 reset_env; PLAN=fail,ok; LISTMODE=garbage; run_scn s6
-eq R10 "the read-back answers a JSON that is not a list: unknown, no second create" "$EVT" "create#1 sleep:5 list"
+eq R10 "the read-back answers a JSON that is not a list: unknown, no second create" "$EVT" "create#1 sleep:5 list sleep:5 list sleep:5 list"
 eq R10 "…run id unknown" "$GOT" "unknown"
 has R10 "…and the log shows what the read-back answered" "$OUT" "boom"
 reset_env; PLAN=fail,ok; LISTMODE=html; run_scn s6
-eq R11 "the read-back answers text that is not JSON: unknown, no second create" "$EVT" "create#1 sleep:5 list"
+eq R11 "the read-back answers text that is not JSON: unknown, no second create" "$EVT" "create#1 sleep:5 list sleep:5 list sleep:5 list"
 has R11 "…and the log shows what the read-back answered" "$OUT" "not json"
 
 reset_env; PLAN=fail,ok; PRESEED="1|$RUNSEED"; run_scn s6
@@ -285,7 +286,7 @@ eq V3 "the create lost its answer but the verdict bead exists: adopted, no abort
 eq V3 "…with ONE create (no orphan pending verdict)" "$EVT" "create#1 sleep:5 list"
 
 reset_env; PLAN=fail,ok; LISTMODE=fail; run_scn v
-eq V4 "the read-back fails: no second create, the abort runs" "$RC/$EVT" "1/create#1 sleep:5 list"
+eq V4 "the read-back fails: no second create, the abort runs" "$RC/$EVT" "1/create#1 sleep:5 list sleep:5 list sleep:5 list"
 has V4 "the read-back's own stderr is in the log" "$OUT" "dolt unreachable"
 eq V4 "…and the abort ran (run retired, then marker to error), it was not a set -e death" "$(tr '\n' '|' < "$ABORT")" "gate_abort_retire_run R1 M1 verdict bead for reviewer 1 could not be created|set_gate_status M1 error|"
 

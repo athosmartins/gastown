@@ -4,6 +4,7 @@
 - [Knobs](#knobs)
 - [Splitting the time of a slow create](#splitting-the-time-of-a-slow-create)
 - [Not verified](#not-verified)
+- [Transient reads that used to end the round (ga-9r7febl)](#transient-reads-that-used-to-end-the-round-ga-9r7febl)
 
 # Gate `bd create`: the error kept, the time told, one more try (ga-l23lwma)
 
@@ -16,7 +17,9 @@ without its tracking bead (Step 6: run id `unknown`). Both creates now go throug
 1. a create that prints no id is read back after `GATE_BD_CREATE_RETRY_SLEEP` s by its labels plus a `create_token:` line in its description: a
    bead that is there is **adopted** (no duplicate: an orphan pending verdict or a second running run is swept by Phase C until its timeout);
 2. read fine and not there: **one more create** (`GATE_BD_CREATE_TRIES`, 2 attempts); read **failed**: unknown is not "not there", so no second
-   create and the old outcome follows (Step 6 `unknown`, Step 7 abort);
+   create and the old outcome follows (Step 6 `unknown`, Step 7 abort) — but only after the read-back was asked `GATE_BD_READBACK_TRIES` times
+   (default 3, a nap before each; ga-9r7febl: 13 admissions in 24 h on 14-15/12 aborted because the read-back failed in the SAME Dolt brown-out as the
+   create and the helper stopped at the first unreadable answer). Only an ANSWERED "not there" ever lets a second create happen;
 3. the last attempt is read back too, so a bead that landed is never left untracked.
 
 ## Reading the log
@@ -31,6 +34,7 @@ Acceptance of the incident: the last 10 `bd-create ok` lines at `secs` ≤ 3 and
 |---|---|---|
 | `GATE_BD_CREATE_TRIES` | 2 | attempts per create, 1-5; anything else = 2 |
 | `GATE_BD_CREATE_RETRY_SLEEP` | 5 | seconds between an attempt and its read-back/retry, 0-99 (0 = no nap); anything else = 5 |
+| `GATE_BD_READBACK_TRIES` | 3 | read-backs per failed create before it counts as `UNKNOWN`, 1-5 (1 = the old single read-back); anything else = 3 |
 
 ## Splitting the time of a slow create
 The log gives the total (`secs`). To split client / server / commit, on the mini, during a slow create: `timeout 5 gc dolt sql -q "SHOW FULL
@@ -50,3 +54,21 @@ each failed read can cost ~40 s with the gate lock held (the lock heartbeat is r
 
 Also not covered: `quality-gate-guard.sh` (Step 6) still creates its run bead with no stderr kept and no read-back; open a bead if the 56 s seen on 14/12 came from it.
 The selftest also runs on the macOS host (bash 3.2/5.x, BSD grep): R20 measures the 300-character cut with `awk length`, since BSD grep refuses `x{300}`.
+
+## Transient reads that used to end the round (ga-9r7febl)
+Census of 24 h of `quality-gate-dispatcher.log` (14/12 09:00 → 15/12 08:58, 542 rounds, 23.9 h of clock): 63% of the clock is rounds that admitted (avg 262 s), 37% is
+rounds that ended WITHOUT admitting, and the next sweep then paid the whole pre-admission (90-130 s) again. Three of those endings were a read that failed once and
+was final. Each is now asked again, bounded; every one still ends in the inert state when it stays unreadable (never a count of 0, never "raced away", never a second create).
+
+| read | log line it used to end on | now | knobs (default; anything outside the range = the default) |
+|---|---|---|---|
+| global variable-session count | `cannot read the global variable-session count` (28 rounds / 98 min) | waits for the session-list refresh in flight and asks again: `GATE_VARIABLE_COUNT_WAIT_SECS`/`GATE_VARIABLE_COUNT_POLL_SECS` = 9 polls; log `Variable-session count unreadable — waiting…` then `…read after Ns` | `GATE_VARIABLE_COUNT_WAIT_SECS` 90 (0-300; 0 = the old immediate fail-closed), `GATE_VARIABLE_COUNT_POLL_SECS` 10 (1-60) |
+| claim `bd show` of the marker | `claim read FAILED` (24 rounds / 60 min) | up to 3 reads, a nap between; an ANSWER ("raced away", "already dispatching") is never re-read | `GATE_CLAIM_READ_TRIES` 3 (1-5; 1 = the old single read), `GATE_CLAIM_READ_RETRY_SLEEP` 8 (0-60) |
+| read-back of a failed create | `bd-create UNKNOWN` → `GAVE UP … after 1 attempt(s)` (13 aborted admissions) | read-back asked up to 3 times | `GATE_BD_READBACK_TRIES` 3 (1-5; 1 = the old single read-back) |
+
+Why the count stalled: the shim `gc-session-list-cached.sh` runs in watcher mode with a 120 s ceiling; when the cached list is older (a `gc session list` refresh takes 50-79 s on the mini)
+it answers UNKNOWN in ~2 s and starts the detached refresh, which publishes ~60 s later — after the round had already ended. Waiting for that publish turns the stall into an admission.
+
+**What this does NOT fix** (each needs its own bead; the per-step seconds are the medians of this census, the 34% is dog-remote-mini16-1's count on the gate-run beads, 13 h, n=121): the admission body itself is ~200 s per round even when light (fetch 15 s, rebase/merge ~27 s, gate-run bead ~15 s,
+verdict bead ~11 s, spawn ~19 s, nudge ~18-32 s — each a CLI call on a mini at load 90-120), and 34% of admissions are thrown away (infra re-queue / abort). Recovering every stall would be worth
+≈ +60% (8.3 → ~13/h, an estimate: 1/0.626); the 20/h target also needs the per-admission cost cut. Measure before/after with the recipe in the comments of ga-9r7febl.

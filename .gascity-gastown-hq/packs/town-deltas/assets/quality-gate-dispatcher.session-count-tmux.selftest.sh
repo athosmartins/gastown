@@ -136,6 +136,9 @@ run_block() {
     export GC_SESSION_CACHE_DIR="$WORK/cache" GC_SESSION_GC_BIN="$WORK/bin/gc" GC_SESSION_LIVE_TIMEOUT_SEC=2
     GATE_SESSION_LIST_SHIM="${T_SHIM:-$SHIM}"; export GATE_SESSION_LIST_SHIM
     unset GC_VARIABLE_SESSION_COUNT_OVERRIDE GATE_VARIABLE_COUNT_VIA_TMUX 2>/dev/null || true
+    # ga-9r7febl: an unreadable count is now awaited (GATE_VARIABLE_COUNT_WAIT_SECS, default 90 s). THIS file pins what "unreadable" means, not how long the
+    # gate waits (gate-9r7febl-transient-reads.selftest.sh does that), so its scenarios run with the wait off = the immediate fail-closed they were written for.
+    GATE_VARIABLE_COUNT_WAIT_SECS="${T_WAIT:-0}"; export GATE_VARIABLE_COUNT_WAIT_SECS
     [ -n "${T_TIMEOUT_SECS:-}" ] && GATE_SESSION_LIST_TIMEOUT_SECS="$T_TIMEOUT_SECS" && export GATE_SESSION_LIST_TIMEOUT_SECS
     [ -n "${T_OVERRIDE:-}" ] && GC_VARIABLE_SESSION_COUNT_OVERRIDE="$T_OVERRIDE"
     [ -n "${T_VIA_TMUX:-}" ] && GATE_VARIABLE_COUNT_VIA_TMUX="$T_VIA_TMUX" && export GATE_VARIABLE_COUNT_VIA_TMUX
