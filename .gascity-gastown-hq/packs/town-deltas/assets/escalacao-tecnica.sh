@@ -9,12 +9,12 @@
 #
 # Uso:  escalacao-tecnica.sh ensure <rig-dir> <bead> <origem> <motivo>
 #   stdout  «novo <id>»   triagem aberta agora        (rc 0)
-#           «aberta <id>» já havia uma aberta         (rc 0)  — em regra UMA aberta por alvo (listar e criar não têm trava: duas
+#           «aberta <id>» já havia uma VIVA           (rc 0)  — viva = qualquer situação do bd menos closed; em regra UMA por alvo (listar e criar não têm trava: duas
 #                                                              varreduras no mesmo instante podem abrir duas: trabalho repetido de dog, não dano)
-#           «teto»        já há ET_OPEN_MAX abertas   (rc 1)  — quem chama usa o caminho antigo (Mayor)
-#           «velha <id>»  a triagem aberta tem > ET_STALE_S (24 h) e ninguém a fechou (rc 1) — Mayor
+#           «teto»        já há ET_OPEN_MAX vivas     (rc 1)  — quem chama usa o caminho antigo (Mayor)
+#           «velha <id>»  a triagem viva tem > ET_STALE_S (24 h) e ninguém a fechou (rc 1) — Mayor
 #           «esgotada»    o alvo já teve ET_PER_ALVO_MAX triagens (abertas+fechadas): a triagem não resolveu (rc 1) — Mayor
-#   rc 2    «não sei»: bd falhou, respondeu ilegível, ou a triagem aberta tem created_at que não se lê (rc 2) — quem chama usa o caminho antigo (Mayor)
+#   rc 2    «não sei»: bd falhou, respondeu ilegível, ou a triagem viva tem created_at que não se lê (rc 2) — quem chama usa o caminho antigo (Mayor)
 # Nunca remove label, nunca fecha bead. Env: BD (bd), ET_CITY (loja HQ, padrão $GC_CITY_PATH), ET_OPEN_MAX (8), ET_PER_ALVO_MAX (3; o alerta passa 1),
 # ET_STALE_S (86400).
 set -uo pipefail
@@ -36,11 +36,11 @@ case "$ID" in ''|*[!A-Za-z0-9._-]*) echo "bead inválida: $ID" >&2; exit 64 ;; e
 #    «não consegui olhar» NUNCA vira «não há» (criaria triagem duplicada a cada varredura).
 LIST="$("$BD" -C "$CITY" list --all --label triagem-tecnica --json --limit 0 2>/dev/null)" || exit 2
 printf '%s' "$LIST" | jq -e 'type == "array"' >/dev/null 2>&1 || exit 2
-# Triagem aberta há mais de ET_STALE_S (24 h) sem dog que a feche (foco do gate ligado, dog caído): «velha», rc 1 → o Mayor volta a ser avisado.
+# Triagem VIVA = qualquer situação do bd menos closed (ga-2solq3t: blocked, deferred, pinned e hooked também seguram o alvo e o teto); sem status ou com situação que o helper não conhece → viva também: o inerte é NÃO duplicar. Viva há mais de ET_STALE_S (24 h) sem dog que a feche (foco do gate ligado, dog caído): «velha», rc 1 → o Mayor volta a ser avisado.
 # vazio (sem created_at) → idade 0, a dedup vale; falhou/ilegível (created_at que o jq não lê, depois de tirar a fração de segundo e de trocar «+00:00» por «Z») →
 # idade «?» → rc 2 «não sei»: o caminho antigo (Mayor), nunca uma triagem que parece fresca para sempre.
 EXISTING="$(printf '%s' "$LIST" | jq -r --arg a "$ID" --argjson now "$(date -u +%s)" '
-  [.[] | select((.labels // []) | index("triagem-tecnica")) | select(.status == "open" or .status == "in_progress")
+  [.[] | select((.labels // []) | index("triagem-tecnica")) | select(.status != "closed")
        | select((.metadata // {})["triagem.alvo"] == $a)] | first // empty
   | (.created_at // "") as $c
   | (if $c == "" then 0
@@ -58,7 +58,7 @@ N_ALVO="$(printf '%s' "$LIST" | jq -r --arg a "$ID" '[.[] | select((.labels // [
 case "$N_ALVO" in ''|*[!0-9]*) exit 2 ;; esac
 if [ "$N_ALVO" -ge "$PER_ALVO_MAX" ]; then echo "esgotada"; exit 1; fi
 N_OPEN="$(printf '%s' "$LIST" | jq -r '[.[] | select((.labels // []) | index("triagem-tecnica"))
-  | select(.status == "open" or .status == "in_progress")] | length' 2>/dev/null)" || exit 2
+  | select(.status != "closed")] | length' 2>/dev/null)" || exit 2
 case "$N_OPEN" in ''|*[!0-9]*) exit 2 ;; esac
 if [ "$N_OPEN" -ge "$OPEN_MAX" ]; then echo "teto"; exit 1; fi
 

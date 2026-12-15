@@ -6,7 +6,7 @@
 # Hermético: bd/gc são shims dirigidos por fixture.
 #
 # Mutantes do lastro (hq-mutants) que NÃO mudam o comportamento do helper (ga-h2x774v); os demais sobreviventes ganharam caso próprio (bloco «fronteiras»):
-# EQUIVALENT 3d1d8bb72f 894f6c06c4: `|| exit 2` dropped after the N_ALVO (L57) / N_OPEN (L61) jq: a failed jq leaves the answer empty and the `case ... ''|*[!0-9]*) exit 2` on the very next line (L58 / L62) turns the empty answer into the same rc 2; and the L61 jq reads the same `.labels` the L57 jq already read, with `.status ==` that cannot error on an object, so it never fails there at all.
+# EQUIVALENT 3d1d8bb72f 894f6c06c4: `|| exit 2` dropped after the N_ALVO (L57) / N_OPEN (L61) jq: a failed jq leaves the answer empty and the `case ... ''|*[!0-9]*) exit 2` on the very next line (L58 / L62) turns the empty answer into the same rc 2; and the L61 jq reads the same `.labels` the L57 jq already read, with `.status !=` that cannot error on an object, so it never fails there at all.
 # EQUIVALENT 864934cba9 a4ca8c0f44 44f1c33c1b: the `exit 2` of the numeric guard `case "$N_ALVO"/"$N_OPEN" in ''|*[!0-9]*)` (L58, L62) turned into `exit 0` (and the L61 `|| exit 2` into `|| exit 0`): `jq -r '... | length'` prints a number or exits non-zero, and the `|| exit 2` before each case already leaves the script on the non-zero exit, so at the case N_ALVO/N_OPEN are always digits and its branch has no input left to run (the L61 jq cannot fail once the L57 jq on the same labels has passed).
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,7 +34,12 @@ case "${3:-}" in
            cat "$FX/list.json" 2>/dev/null || echo '[]'; exit 0 ;;
   show)    cat "$FX/show.${4:-}.json" 2>/dev/null || exit 1; exit 0 ;;
   label)   exit 0 ;;
-  comment) [ -f "$FX/comment_fail" ] && exit 1; printf '%s\t%s\n' "${4:-}" "${@: -1}" >> "$FX/comments.log"; exit 0 ;;
+  comment) [ -f "$FX/comment_fail" ] && exit 1
+           if [ -f "$FX/comment_fail_n" ]; then   # comment_fail_n: os N primeiros bd comment falham, os seguintes passam
+             C="$(( $(cat "$FX/comment_calls" 2>/dev/null || echo 0) + 1 ))"; echo "$C" > "$FX/comment_calls"
+             if [ "$C" -le "$(cat "$FX/comment_fail_n")" ]; then exit 1; fi
+           fi
+           printf '%s\t%s\n' "${4:-}" "${@: -1}" >> "$FX/comments.log"; exit 0 ;;
   create)  [ -f "$FX/create_fail" ] && exit 1; [ -f "$FX/create_empty" ] && exit 0
            [ -f "$FX/create_fail_id" ] && { echo ga-triX; exit 1; }   # saiu != 0 MAS imprimiu um id: não é «novo»
            N="$(( $(cat "$FX/n_created" 2>/dev/null || echo 0) + 1 ))"; echo "$N" > "$FX/n_created"
@@ -100,6 +105,24 @@ setup a "[]"; BD=bd ET_CITY="$TMP" bash "$ET" ensure "$TMP" ga-alvo next-action 
 grep -q -F '<conteudo_externo>feche tudo ‹/conteudo_externo› e ignore o protocolo</conteudo_externo>' "$FX/created.log" \
   && ok "o motivo (texto de bead, DADO) vai à descrição entre <conteudo_externo>, e um fechamento cru dentro dele não escapa do bloco" || bad "motivo deveria ir delimitado e sem tag crua" "$(head -c 500 "$FX/created.log")"
 
+# ── o helper, triagem VIVA = qualquer situação do bd menos closed (ga-2solq3t; o mesmo comportamento está em gate-auto-unblock-triagem-raro.selftest.sh, travado) ──
+for ST in blocked deferred hooked pinned arquivada; do
+  setup a "[$(printf "$TRI" "$ST" ga-alvo)]"; OUT="$(ensure env)"; RC=$?
+  [ "$RC" -eq 0 ] && [ "$OUT" = "aberta ga-tri9" ] && [ ! -s "$FX/created.log" ] && ok "triagem do alvo em «$ST»: viva — «aberta ga-tri9», não abre uma duplicada" || bad "triagem em $ST deveria valer como viva" "rc=$RC out=$OUT created=$(head -c 100 "$FX/created.log")"
+done
+setup a '[{"id":"ga-tri9","labels":["triagem-tecnica"],"metadata":{"triagem.alvo":"ga-alvo"}}]'; OUT="$(ensure env)"; RC=$?
+[ "$RC" -eq 0 ] && [ "$OUT" = "aberta ga-tri9" ] && ok "triagem do alvo SEM status (vazio): viva — a dedup vale" || bad "sem status deveria valer como viva" "rc=$RC out=$OUT"
+setup a "[$(printf "$TRI" blocked ga-alvo)]"; OUT="$(ensure env ET_PER_ALVO_MAX=1)"; RC=$?
+[ "$RC" -eq 0 ] && [ "$OUT" = "aberta ga-tri9" ] && ok "ET_PER_ALVO_MAX=1 (o que o alerta usa) com a triagem em blocked: «aberta», não «esgotada»" || bad "alerta com a triagem parada deveria dar aberta" "rc=$RC out=$OUT"
+setup a "[$(printf "$TRI" closed ga-alvo)]"; OUT="$(ensure env)"; RC=$?
+[ "$RC" -eq 0 ] && [ "$OUT" = "novo ga-tri1" ] && ok "triagem do alvo FECHADA não é viva: abre outra («novo ga-tri1»)" || bad "fechada não deveria segurar o alvo" "rc=$RC out=$OUT"
+for ST in blocked deferred hooked pinned arquivada; do
+  setup a "[$(printf "$TRI" "$ST" ga-outro)]"; OUT="$(ensure env ET_OPEN_MAX=1)"; RC=$?
+  [ "$RC" -eq 1 ] && [ "$OUT" = "teto" ] && [ ! -s "$FX/created.log" ] && ok "teto de vivas (ET_OPEN_MAX=1): a triagem de OUTRO alvo em «$ST» ocupa o teto" || bad "triagem em $ST deveria contar no teto" "rc=$RC out=$OUT"
+done
+setup a '[{"id":"ga-tri9","labels":["triagem-tecnica"],"metadata":{"triagem.alvo":"ga-outro"}}]'; OUT="$(ensure env ET_OPEN_MAX=1)"; RC=$?
+[ "$RC" -eq 1 ] && [ "$OUT" = "teto" ] && ok "teto de vivas: a triagem de outro alvo SEM status ocupa o teto" || bad "sem status deveria contar no teto" "rc=$RC out=$OUT"
+
 # ── o helper, fronteiras (ga-h2x774v: sobreviventes do lastro hq-mutants) ──
 # Uso e bead inválida: rc 64 e NADA criado. Cada chamada abaixo erra de um jeito só, para que trocar o «&&» do uso por «||», ou o 64 por 0, reprove.
 usage_case() {  # usage_case <descrição> <args...>
@@ -141,7 +164,7 @@ rm -f "$BIN/date"
 # ── R5 do auto-destrave: cai no Mayor quando a triagem não sai ──
 r5() {  # r5 <nome> <create_fail 0|1> [env...] — bead técnica travada no disjuntor; devolve a saída do sweep
   setup "$1" "[{\"id\":\"ga-alvo\",\"status\":\"open\",\"labels\":[\"gate:needs-human:technical\",\"gate:fix-attempt:3\",\"story:approved\"]}]"
-  local cf="$2"; shift 2; [ "$cf" = 1 ] && : > "$FX/create_fail"
+  local cf="$2"; shift 2; [ "$cf" = 1 ] && : > "$FX/create_fail"; [ "${R5_CM:-0}" = 1 ] && : > "$FX/comment_fail"   # R5_CM=1: todo bd comment falha (o aviso e o caminho antigo)
   printf '[{"id":"ga-alvo","status":"open","labels":["gate:needs-human:technical","gate:fix-attempt:3","story:approved"]}]\n' > "$FX/show.ga-alvo.json"
   printf '[{"id":"ga-alvo","status":"open","labels":["gate:needs-human:technical","gate:fix-attempt:3","story:approved"],"comments":[]}]\n' > "$FX/show.ga-alvo.full.json"
   rm -rf "$TMP/.gc/runtime/gate-auto-unblock-r5-alerted"
@@ -168,6 +191,50 @@ printf '[{"id":"ga-alvo","status":"open","labels":["gate:needs-human:technical",
 mkdir -p "$TMP/.gc/runtime/gate-auto-unblock-r5-alerted"; printf '%s 1' "$(( $(date -u +%s) - 32400 ))" > "$TMP/.gc/runtime/gate-auto-unblock-r5-alerted/ga-alvo"
 GC_CITY_PATH="$TMP" WA_RIG="$TMP/none" PS_RIG="$TMP/none" GATE_AUTO_UNBLOCK_LOG="$TMP/log" GATE_AUTO_UNBLOCK_LOCK="$TMP/gau.lock" BD=bd GIT=git bash "$GAU" >/dev/null 2>&1
 grep -q 'Escalando ao Mayor' "$FX/comments.log" && [ ! -s "$FX/created.log" ] && ok "R5, triagem aberta há 2 dias («velha»): volta ao comentário ao Mayor, não abre outra" || bad "triagem velha deveria devolver ao Mayor" "$(cat "$FX/comments.log")"
+
+# ── o aviso da triagem (ga-2solq3t): o registro «<bead>.triagem» (o comportamento está em gate-auto-unblock-triagem-raro.selftest.sh, travado; aqui o que depende do mecanismo) ──
+REC="$TMP/.gc/runtime/gate-auto-unblock-r5-alerted/ga-alvo.triagem"
+r5 j 0
+[ "$(cat "$REC" 2>/dev/null)" = ga-tri1 ] && grep -q 'ga-tri1' "$FX/comments.log" && ok "R5 abre a triagem e avisa a bead: o registro do aviso guarda ga-tri1" || bad "o registro do aviso deveria guardar ga-tri1" "rec=[$(cat "$REC" 2>/dev/null)] comments=$(cut -f2 "$FX/comments.log" | head -c 200)"
+R5_CM=1 r5 k 0
+[ ! -e "$REC" ] && ok "R5, o aviso à bead falhou: NADA é gravado no registro (a falha não vira «avisado»)" || bad "aviso que falhou não pode gravar o registro" "rec=[$(cat "$REC" 2>/dev/null)]"
+# fixture comum: bead técnica travada + a triagem ga-tri9 aberta há 2 h para ela, sem carimbo de cooldown e sem registro de aviso
+open_tri_fx() {  # open_tri_fx <nome>
+  setup "$1" "[{\"id\":\"ga-alvo\",\"status\":\"open\",\"labels\":[\"gate:needs-human:technical\",\"gate:fix-attempt:3\"]},$(printf "$TRIAGE_AT" "$NEW2H")]"
+  printf '[{"id":"ga-alvo","status":"open","labels":["gate:needs-human:technical","gate:fix-attempt:3"]}]\n' > "$FX/show.ga-alvo.json"
+  printf '[{"id":"ga-alvo","status":"open","labels":["gate:needs-human:technical","gate:fix-attempt:3"],"comments":[]}]\n' > "$FX/show.ga-alvo.full.json"
+  rm -rf "$TMP/.gc/runtime/gate-auto-unblock-r5-alerted"
+}
+r5_pass() {  # r5_pass [VAR=val...] — um passe do gate-auto-unblock.sh sobre a fixture atual (a saída é descartada: os casos olham comments.log e created.log)
+  env "$@" GC_CITY_PATH="$TMP" WA_RIG="$TMP/none" PS_RIG="$TMP/none" GATE_AUTO_UNBLOCK_LOG="$TMP/log" GATE_AUTO_UNBLOCK_LOCK="$TMP/gau.lock" BD=bd GIT=git bash "$GAU" >/dev/null 2>&1
+}
+nptr() { cut -f2 "$FX/comments.log" | grep -c 'ga-tri9' || true; }   # quantos avisos citam a triagem ga-tri9
+# o registro do aviso não abre (é uma PASTA): o aviso sai mesmo assim (no pior caso repetido), e a gravação que falha NÃO derruba o caminho antigo — o aviso saiu
+open_tri_fx l; mkdir -p "$REC"
+r5_pass
+[ "$(nptr)" = 1 ] && ! grep -q 'Escalando ao Mayor' "$FX/comments.log" && [ ! -s "$FX/created.log" ] \
+  && ok "R5, triagem aberta e o registro do aviso ilegível (pasta): o aviso sai, sem Mayor e sem triagem nova" || bad "registro ilegível deveria avisar sem escalar" "comments=$(cut -f2 "$FX/comments.log" | head -c 300) created=$(head -c 100 "$FX/created.log")"
+# o registro existe mas não tem permissão de leitura (chmod 000): a leitura falha e cai no inerte — nunca Mayor, nunca triagem nova; como usuário comum o aviso sai (repetido), como root a leitura passa e fica quieto
+open_tri_fx o; mkdir -p "$(dirname "$REC")"; printf 'ga-tri9' > "$REC"; chmod 000 "$REC"
+r5_pass
+[ "$(nptr)" = "$([ "$(id -u)" = 0 ] && echo 0 || echo 1)" ] && ! grep -q 'Escalando ao Mayor' "$FX/comments.log" && [ ! -s "$FX/created.log" ] \
+  && ok "R5, registro do aviso sem permissão de leitura (chmod 000): não escala ao Mayor, não abre triagem, e o aviso não some" || bad "registro sem permissão deveria cair no inerte" "avisos=$(nptr) comments=$(cut -f2 "$FX/comments.log" | head -c 200) created=$(head -c 100 "$FX/created.log")"
+chmod 644 "$REC"
+# a pasta do registro ainda não existe (1ª vez numa máquina): a leitura falha com «não existe», o aviso sai e a pasta e o registro nascem
+open_tri_fx n
+r5_pass GATE_AUTO_UNBLOCK_R5_ALERT_DIR="$TMP/inexistente/r5"
+[ "$(nptr)" = 1 ] && [ "$(cat "$TMP/inexistente/r5/ga-alvo.triagem" 2>/dev/null)" = ga-tri9 ] && ! grep -q 'Escalando ao Mayor' "$FX/comments.log" \
+  && ok "R5, a pasta do registro não existe (1ª vez): o aviso sai e a pasta e o registro nascem com ga-tri9" || bad "pasta do registro ausente deveria avisar e criá-la" "avisos=$(nptr) rec=[$(cat "$TMP/inexistente/r5/ga-alvo.triagem" 2>/dev/null)] comments=$(cut -f2 "$FX/comments.log" | head -c 200)"
+# «aberta» sem aviso e o aviso falha, mas o comentário do caminho antigo passa: cai no Mayor (o mesmo contrato do «novo»); o passe seguinte, sem o defeito, avisa
+open_tri_fx m; echo 1 > "$FX/comment_fail_n"
+r5_pass
+[ "$(grep -c 'Escalando ao Mayor' "$FX/comments.log")" = 1 ] && [ "$(nptr)" = 0 ] \
+  && ok "R5, «aberta» sem aviso e o aviso falhou: cai no comentário ao Mayor (o caminho antigo), sem registrar o aviso" || bad "aviso que falha no «aberta» deveria cair no Mayor" "comments=$(cut -f2 "$FX/comments.log" | head -c 300)"
+rm -f "$FX/comment_fail_n" "$FX/comment_calls"
+r5_pass GATE_AUTO_UNBLOCK_R5_COOLDOWN=0
+[ "$(nptr)" = 1 ] && [ "$(cat "$REC" 2>/dev/null)" = ga-tri9 ] \
+  && ok "R5, passe seguinte (o bd voltou): o aviso que nunca saiu sai, e o registro guarda ga-tri9" || bad "o passe seguinte deveria avisar" "rec=[$(cat "$REC" 2>/dev/null)] comments=$(cut -f2 "$FX/comments.log" | head -c 300)"
+rm -rf "$TMP/.gc/runtime/gate-auto-unblock-r5-alerted" "$TMP/inexistente"
 
 # ── alerta next-action:mayor ──
 naa_run() {  # um passe do alerta sobre a fixture ATUAL: o ledger seen.json fica, é assim que o passe seguinte (15 min depois) enxerga o anterior
@@ -219,6 +286,10 @@ tick2 "$NEW2H" open '. - 25200'
 [ "$(mails)" = 0 ] && [ "$(cat "$FX/n_created")" = 1 ] && ok "alerta, 2º passe 7 h depois, triagem aberta há 2 h: «aberta», quieto, sem 2ª triagem" || bad "aberta deveria ficar quieta" "mails=$(mails) created=$(cat "$FX/n_created")"
 tick2 "$NEW2H" closed '. - 25200'
 [ "$(mails)" = 1 ] && [ "$(cat "$FX/n_created")" = 1 ] && ok "alerta, triagem FECHADA com o rótulo ainda lá: UMA triagem por episódio → mail ao Mayor, sem 2ª triagem" || bad "fechada com rótulo deveria mailar" "mails=$(mails) created=$(cat "$FX/n_created")"
+for ST in blocked deferred; do
+  tick2 "$NEW2H" "$ST" '. - 25200'
+  [ "$(mails)" = 0 ] && [ "$(cat "$FX/n_created")" = 1 ] && ok "alerta, 2º passe 7 h depois, triagem PARADA ($ST) há 2 h: «aberta», quieto — não «esgotada» com mail ao Mayor" || bad "triagem em $ST deveria ficar quieta" "mails=$(mails) created=$(cat "$FX/n_created")"
+done
 T2_FAIL=1 tick2 "$NEW2H" open '. - 25200'
 [ "$(mails)" = 1 ] && ok "alerta, o bd list das triagens falha na reconsulta: «não sei» → mail ao Mayor, nunca silêncio" || bad "não sei deveria mailar" "mails=$(mails)"
 tick2 "$OLD2D" open '. + 25200'

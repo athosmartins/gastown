@@ -678,11 +678,39 @@ mark_r5_alerted() {
   printf '%s %s' "$(date -u +%s)" "$count" > "$stamp" 2>/dev/null
 }
 
+# r5_aviso_dito <bead_id> <triagem_id> → rc0 iff o aviso que cita ESTA triagem já saiu na bead travada (ga-2solq3t). READ-ONLY.
+# O aviso é por triagem e não por bead: o carimbo do cooldown só diz que ALGO foi dito à bead (o comentário do caminho antigo, ao Mayor, também o
+# grava), então o ramo «aberta» não pode tomá-lo por prova de que a triagem foi apontada.
+# vazio (nenhum registro: o aviso nunca saiu, ou o registro se perdeu) → rc1: quem chama posta o aviso; falhou/ilegível (arquivo que não abre, ou
+# que guarda o id de OUTRA triagem) → rc1 também: no pior caso UM aviso repetido na bead, nunca uma triagem que a bead não cita.
+r5_aviso_dito() {
+  local id="$1" tid="$2" said=""
+  read -r said 2>/dev/null < "$R5_ALERT_DIR/$id.triagem"
+  [ "$said" = "$tid" ]
+}
+
+# mark_r5_aviso <bead_id> <triagem_id> — grava PARA QUAL triagem o aviso já saiu (um arquivo por bead, ao lado do carimbo do cooldown). Chame SÓ
+# depois que o note() confirmou o aviso (rc0): o mesmo contrato do mark_r5_alerted. Só r5_triagem chega aqui, e ele já recusa o DRY_RUN no começo.
+mark_r5_aviso() {
+  local id="$1" tid="$2"
+  mkdir -p "$R5_ALERT_DIR" 2>/dev/null
+  printf '%s' "$tid" > "$R5_ALERT_DIR/$id.triagem" 2>/dev/null
+}
+
+# r5_avisar <rig> <bead> <triagem_id> <why> — o aviso na bead travada que aponta a triagem, UMA vez por triagem. rc0 só com o bd comment confirmado;
+# falhou → rc1 e nada gravado: o passe seguinte tenta de novo. Se o aviso saiu mas o registro dele não gravou, o custo é UM aviso repetido na próxima janela.
+r5_avisar() {
+  local rig="$1" id="$2" tid="$3" why="$4"
+  note "$rig" "$id" "AUTO-DESTRAVE R5 (ga-eoic236): trava técnica sem dono — $why. A triagem $tid está aberta para um dog (lê todas as tentativas e fecha, redespacha com UM comentário e disjuntor zerado, ou fatia). Não reescalo ao Mayor enquanto ela estiver aberta." \
+    || return 1
+  mark_r5_aviso "$id" "$tid" || true
+}
+
 # r5_triagem <rig> <bead> <count> <why> — ga-eoic236: em vez do 6h-comentário ao Mayor que ninguém lê, abre UMA bead de triagem
-# roteada ao pool dog e avisa a bead travada UMA vez. rc0 = tratado (triagem aberta agora ou já aberta; carimbo gravado);
-# rc1 = quem chama usa o caminho antigo (Mayor).
+# roteada ao pool dog e avisa a bead travada UMA vez por triagem (ga-2solq3t: o ramo «aberta» também avisa, se o aviso dessa triagem nunca saiu).
+# rc0 = tratado (triagem aberta agora ou já aberta, e a bead travada a cita; carimbo gravado); rc1 = quem chama usa o caminho antigo (Mayor).
 # vazio (triagem desligada, DRY_RUN, tentativas esgotadas) → rc1; falhou/ilegível (helper ausente, rc != 0/1 = «não sei»,
-# bd comment falhou) → rc1 também: «não consegui abrir a triagem» cai no Mayor, o estado antigo, nunca em silêncio.
+# bd comment falhou, no ramo «novo» E no «aberta») → rc1 também: «não consegui abrir a triagem» cai no Mayor, o estado antigo, nunca em silêncio.
 r5_triagem() {
   local rig="$1" id="$2" count="$3" why="$4" out rc tid
   [ "$R5_TRIAGE_MAX" -gt 0 ] && [ "$count" -le "$R5_TRIAGE_MAX" ] || return 1
@@ -693,11 +721,14 @@ r5_triagem() {
   [ "$rc" -eq 0 ] || return 1
   tid="${out#* }"
   case "$out" in
-    "aberta "*)  # já há triagem aberta: fica quieto e renova o cooldown SEM subir o contador
+    "aberta "*)  # já há triagem aberta: fica quieto e renova o cooldown SEM subir o contador — mas só depois de a bead travada citar ESTA triagem
+      if ! r5_aviso_dito "$id" "$tid"; then
+        r5_avisar "$rig" "$id" "$tid" "$why" || return 1
+        say "R5 $id — triagem $tid já aberta, mas a bead travada não a citava: aviso postado agora"
+      fi
       mark_r5_alerted "$id" "$((count - 1))"; say "R5 $id — triagem $tid já aberta; sem nova escalação (tentativa #$count não consumida)"; return 0 ;;
     "novo "*)
-      note "$rig" "$id" "AUTO-DESTRAVE R5 (ga-eoic236): trava técnica sem dono — $why. Abri a triagem $tid para um dog (lê todas as tentativas e fecha, redespacha com UM comentário e disjuntor zerado, ou fatia). Não reescalo ao Mayor enquanto ela estiver aberta." \
-        || return 1
+      r5_avisar "$rig" "$id" "$tid" "$why" || return 1
       mark_r5_alerted "$id" "$count"; say "R5 $id — triagem $tid aberta para o pool dog (tentativa #$count): $why"; return 0 ;;
   esac
   return 1
