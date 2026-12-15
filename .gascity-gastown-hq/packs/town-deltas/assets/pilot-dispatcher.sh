@@ -13302,9 +13302,88 @@ _pilot_yield_stall_check() {
 }
 # SELFTEST-EXTRACT pilot-priority-yield: END
 
+# ── ga-r3jqo3p: o top-up do pool wa-worker passa pelo node-first ─────────────────────────────────────────────────────────────────────
+# Medido 15/12 08:41: Hetzner 0/10, mini16 0/3, fila de 84 — e 36 spawns do top-up («ga-93yxc: pool top-up — ... spawning») no mini no mesmo dia, contra 3 decisões «node-first (on)». A bead enfileirada no teto do pool fica com
+# gc.routed_to=wa-worker e quem a leva dali é o Step 2d (_pilot_pool_topup → _pilot_topup_spawn → `gc session new` LOCAL), que nunca perguntava ao nó: o gancho do nó (_pilot_wa_node_decide) só rodava em dispatch_one, para bead nova,
+# e a passada de WA que reaproveitaria a enfileirada fica desligada com PILOT_WA_NODE_EXEMPT=off.
+# _topup_node_first_try faz a pergunta ANTES do spawn local, com o MESMO gancho (o veto de rótulo, a reserva do P0/P1, o mini 16 primeiro e o Hetzner depois e o orçamento de spawn lento são dele; o MBP, com a presença do Athos, NÃO é perguntado aqui: _pilot_mbp_node_decide segue só em dispatch_one); o que esta função
+# acrescenta é só adotar a bead (tirar o carimbo, que o apply recusa), devolver o carimbo quando o nó não fica com ela e, quando fica, gravar o que o despacho normal grava (story:in-flight, pilot:dispatched, pilot.dispatched_at).
+# Devolve 0 = o nó ficou com a bead (o mini NÃO abre sessão) · 1 = nada ficou escrito (ou a rota foi devolvida): o spawn do mini segue como sempre · 2 = não sei se o nó ficou com ela: segura (sem mini, sem devolver a rota; a próxima varredura relê).
+# _TNF_STOP=1 na volta = não pergunte mais ao nó nesta passada (nó cheio, disjuntor aberto, orçamento de spawn lento gasto, modo que não move bead). Roda no shell de quem chama (nunca por $(...)): grava _TNF_STOP e os _PWN_*.
+_TNF_STOP=0
+_topup_node_first_try() {
+  local _pool="${1:-}" _id="${2:-}" _store="" _rc=0 _f
+  _TNF_STOP=0
+  [ "$_pool" = "wa-worker" ] || return 1
+  [[ "$_id" == wa-* ]] || return 1
+  # vazio (variável ausente ou vazia) → o nó NÃO é perguntado, o top-up de antes; falhou/ilegível (off, shadow, qualquer outro texto) → idem, INERTE. Só label e auto movem bead: adotar para o shadow, que só observa, seria escrever à toa.
+  case "${PILOT_WA_NODE_ROUTE-}" in label|auto) ;; *) _TNF_STOP=1; return 1 ;; esac
+  # as peças do gancho; uma que não existe (o harness que extrai só o top-up) → o nó não é perguntado e o top-up segue como sempre
+  for _f in _topup_pending_store _pilot_wa_node_adopt _pilot_wa_node_unadopt _pilot_wa_node_decide _pilot_node_breaker_open; do
+    declare -F "$_f" >/dev/null 2>&1 || { _TNF_STOP=1; return 1; }
+  done
+  # disjuntor do nó (ga-h3027mt): exit 0 = ABERTO, nenhuma tentativa ao nó. vazio (sem arquivo) → fechado, o nó pode ser tentado; falhou/ilegível (arquivo torto, relógio mudo) → a função trata como fechado e avisa, nunca desliga o nó.
+  if _pilot_node_breaker_open; then
+    log "  ga-r3jqo3p: top-up de $_pool NÃO pergunta ao nó para $_id — ${_PNB_WHY:-o disjuntor do nó está aberto}; o mini abre como antes."
+    _TNF_STOP=1
+    return 1
+  fi
+  # orçamento de spawn lento (ga-2hd02v.3), só no modo pilot (a sessão do nó é aberta por ESTE processo). vazio (sem PILOT_WA_NODE_SPAWN) → modo pool, o orçamento não vale para o nó; falhou/ilegível (qualquer valor que não seja
+  # exatamente "pilot") → o mesmo, como em _pilot_wa_node_spawn_mode. Gasto → o gancho nem escreveria; aqui nem adota (o spawn do mini adia pelo mesmo motivo).
+  if [ "${PILOT_WA_NODE_SPAWN-}" = pilot ] && declare -F _pilot_slow_spawn_budget_spent >/dev/null 2>&1 && _pilot_slow_spawn_budget_spent; then
+    _TNF_STOP=1
+    return 1
+  fi
+  # a loja que tem a bead (o top-up lê HQ e as lojas dos rigs). vazio (nenhuma loja a tem) e falhou/ilegível (a leitura não respondeu) → o MESMO aqui, e inerte: sem saber onde a bead mora o nó NÃO é perguntado (adotar seria escrever
+  # numa loja que eu chutei) e o mini abre como antes.
+  _store=$(_topup_pending_store "$_pool" "$_id") || _store=""
+  [ -n "$_store" ] || return 1
+  # o apply do nó só aceita bead SEM rota. vazio (a bead já está sem rota) → segue; falhou/ilegível (leitura que falhou, dono ou rota que apareceram, escrita que não pegou) → 1: a bead não vai ao nó e o mini abre como antes.
+  _pilot_wa_node_adopt "$_id" "$_store" || return 1
+  _pilot_wa_node_decide "$_id" "$_store" wa-worker || _rc=$?
+  case "$_rc" in
+    0)
+      # a bead é do nó e a sessão está aberta. O despacho normal ainda grava story:in-flight + pilot:dispatched + pilot.dispatched_at (o detector de «nunca começou» e a contagem de despachadas leem isso); aqui também, em melhor esforço:
+      # escrita que falha só avisa, porque a bead já é do nó (dono + in_progress) e abrir uma sessão do mini por causa de um rótulo seria o erro de sempre.
+      bd -C "$_store" label add "$_id" "story:in-flight" -q 2>/dev/null || warn "ga-r3jqo3p: não consegui gravar story:in-flight em $_id (foi ao nó; o mini NÃO abre sessão) — o dono do nó e o status in_progress valem."
+      bd -C "$_store" label add "$_id" "pilot:dispatched" -q 2>/dev/null || warn "ga-r3jqo3p: não consegui gravar pilot:dispatched em $_id (foi ao nó)."
+      bd -C "$_store" update "$_id" --set-metadata "pilot.dispatched_at=$(date +%s)" -q 2>/dev/null || warn "ga-r3jqo3p: não consegui gravar pilot.dispatched_at em $_id (foi ao nó)."
+      log "  node-first (top-up): $_id VAI ao nó (wa-worker, top-up do pool) — o mini NÃO abre sessão para ela."
+      return 0 ;;
+    1)
+      # nada escrito pelo gancho e o nó não ficou: devolve o carimbo que a adoção tirou (só se a bead segue como foi deixada) e o mini abre como sempre. Apply rc 12 = nó CHEIO: perguntar de novo nesta passada é gastar escrita à toa.
+      # vazio (_PWN_APPLY_RC vazio: nada chegou ao apply — veto, reserva, leitura) → só esta bead fica no mini, as próximas ainda são perguntadas; falhou/ilegível (qualquer outro valor) → idem, o teto de perguntas da passada limita.
+      _pilot_wa_node_unadopt "$_id" "$_store" || true
+      [ "${_PWN_APPLY_RC:-}" != 12 ] || _TNF_STOP=1
+      return 1 ;;
+    2)
+      warn "ga-r3jqo3p: o nó não soube dizer se ficou com $_id — segura: sem sessão do mini e sem devolver a rota (o nó pode ter a bead); a próxima varredura relê."
+      _TNF_STOP=1
+      return 2 ;;
+    *)
+      # rc que o gancho não promete: nada a confiar; devolve o carimbo (só se a bead segue como foi deixada), para as perguntas desta passada e o mini abre como antes
+      _pilot_wa_node_unadopt "$_id" "$_store" || true
+      _TNF_STOP=1
+      return 1 ;;
+  esac
+}
+
+# _topup_node_first_max — quantas vezes, no máximo, o top-up de UM pool pergunta ao nó numa passada (cada pergunta adota a bead, lê o nó e, se ele recusa, devolve a rota: 2-3 escritas e leituras no Dolt). Imprime um inteiro.
+# vazio (PILOT_TOPUP_NODE_MAX ausente ou vazia) → 6; 0 → desligado (o top-up de antes, o nó nem é adotado); falhou/ilegível (qualquer coisa que não seja inteiro: "abc", "-1", "2.5", " 3", mais de 4 dígitos) → 0 = desligado, INERTE:
+# um erro de digitação nunca vira «pergunte sempre», nem o mesmo 6 do vazio.
+_topup_node_first_max() {
+  local _v="${PILOT_TOPUP_NODE_MAX-}"
+  case "$_v" in
+    '') printf '6' ;;
+    *[!0-9]*) printf '0' ;;
+    *) if [ "${#_v}" -gt 4 ]; then printf '0'; else printf '%s' "$((10#$_v))"; fi ;;
+  esac
+}
+
 _pilot_pool_topup() {
   local _pool="$1" _max="$2"
   local _live _global _pending _mig _spawned_here=" "
+  local _tnf_max=0 _tnf_n=0 _tnf_stop=0 _tnf_rc=0
 
   # ga-2hd02v.1.20: the NODE-ONLY pass (disk floor) opens no pool session, and this is the first gate so nothing below is read or spawned. A pool session runs on the MINI, whose disk is what the pause protects.
   # vazio (variável nunca definida) → varredura normal, o top-up segue; falhou/ilegível (qualquer valor que não seja 1) → idem. O pulo só acontece com o valor 1, que só o gate do disk floor grava (disco CONFIRMADO baixo + on, depois de zerar a variável): uma leitura que falhou nunca vira pulo.
@@ -13372,6 +13451,10 @@ _pilot_pool_topup() {
     log "  ga-kzulj9w: review-first — top-up of $_pool held: global session count ${_global}/${GC_VARIABLE_SESSION_MAX} is inside the ${PILOT_REVIEW_RESERVE} slot(s) kept for the gate's reviewers (marker(s) queued + reviewer slot free)."
     return 0
   fi
+  # ga-r3jqo3p: o teto de perguntas ao nó nesta passada (só o pool wa-worker pergunta). vazio (PILOT_TOPUP_NODE_MAX ausente ou vazia) → 6; falhou/ilegível (a função não imprime inteiro, ou ela não existe: os selftests que extraem só
+  # este top-up) → 0 = desligado, INERTE: o top-up de antes, sem adotar nem perguntar nada.
+  if [ "$_pool" = "wa-worker" ] && declare -F _topup_node_first_max >/dev/null 2>&1; then _tnf_max=$(_topup_node_first_max 2>/dev/null) || _tnf_max=0; fi
+  case "$_tnf_max" in ''|*[!0-9]*) _tnf_max=0 ;; esac
   while [ "$_live" -lt "$_max" ] && [ "$_global" -lt "$GC_VARIABLE_SESSION_MAX" ]; do
     # ga-kzulj9w: the reserve is re-checked every turn — _global grows with each spawn below and may walk into the reserved slots (the loop line itself stays as the
     # local-builder-cap selftest pins it). The first turn never fires here: the check above already passed on the same count.
@@ -13456,6 +13539,19 @@ _pilot_pool_topup() {
         warn "ga-qnarixf: pool top-up NOT opening a second $_pool session for $_pending in this pass — a session was already opened for it and the bead is still unassigned (its claim did not land: see the ga-2lca0l / ga-qnarixf line above); stopping the $_pool top-up for this sweep so one bead cannot take the whole pool. This is NOT 'nothing pending': the next sweep reads again."
         break ;;
     esac
+    # ga-r3jqo3p: node-first ANTES do spawn local — o top-up era o único caminho que abria wa-worker no mini sem perguntar ao nó (Hetzner 0/10 e mini16 0/3 com fila de 84, 36 spawns locais no dia). rc 0 = o nó ficou com a bead: o mini
+    # NÃO abre sessão (nada de _live/_global/bind, a vaga local fica para a próxima da fila); 1 = nada escrito, o spawn local abaixo segue como sempre; 2 = o nó pode ter a bead, segura. Vem ANTES da cessão de prioridade de propósito:
+    # ela protege a RAM do mini, e o nó não gasta RAM do mini (a passada de WA também a dispensa, ga-2hd02v.3.16); a reserva do P0/P1 para o nó é do gancho. DRY_RUN não adota nem pergunta (o WOULD abaixo é o que ele diz).
+    # O teto de perguntas por passada (_tnf_max) e o nó cheio (_TNF_STOP) fecham a conta: o resto da passada é o top-up de antes.
+    if [ "$_tnf_stop" = 0 ] && [ "${DRY_RUN:-0}" != "1" ] && [ "$_tnf_n" -lt "$_tnf_max" ]; then
+      _tnf_n=$((_tnf_n + 1))
+      _tnf_rc=0; _topup_node_first_try "$_pool" "$_pending" || _tnf_rc=$?
+      [ "${_TNF_STOP:-0}" != 1 ] || _tnf_stop=1
+      case "$_tnf_rc" in
+        0) _spawned_here="$_spawned_here$_pending "; continue ;;
+        2) break ;;
+      esac
+    fi
     # ga-5fn5p3: the bead this session would be opened FOR is P2+ and a P0/P1 waits behind a full pool somewhere: no session.
     # `_pending` is the pool's BEST pending bead, so if it cedes every other pending bead of the pool does too. Same inert
     # outcome as every other top-up skip (nothing spawned, nothing written; the next sweep asks again).
