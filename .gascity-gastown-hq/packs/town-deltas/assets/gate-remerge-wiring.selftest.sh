@@ -231,7 +231,7 @@ grep -q 'REASON="remerge_sem_nova_revisao_approved_' "$DISPATCHER" && ok "Step 1
 grep -q -- '--arg remerge "\${GATE_REMERGE:-0}"' "$DISPATCHER" && grep -q 'lane: \$lane, remerge: \$remerge' "$DISPATCHER" && ok "dispatcher_complete carries a remerge field (merged vs merely granted)" || bad "dispatcher_complete has no remerge field"
 grep -q 'GATE_REMERGE_RUN_DESC_LINE:-' "$DISPATCHER" && ok "the gate-run bead's description says 'remerge' for a granted one" || bad "the gate-run bead does not say it was a remerge"
 LN_DEC=$(grep -n 'SELFTEST-EXTRACT remerge-decide: BEGIN' "$DISPATCHER" | head -1 | cut -d: -f1)
-LN_RUNBEAD=$(grep -n '^GATE_RUN_ID=\$(bd -C "\$GC_CITY" create' "$DISPATCHER" | head -1 | cut -d: -f1)
+LN_RUNBEAD=$(grep -n '^gate_bd_create_id "gate-run bead"' "$DISPATCHER" | head -1 | cut -d: -f1)   # ga-l23lwma: the create goes through gate_bd_create_id
 LN_BYPASS=$(grep -n 'SELFTEST-EXTRACT fastlane-bypass: BEGIN' "$DISPATCHER" | head -1 | cut -d: -f1)
 LN_SPAWN=$(grep -n '^# ── Step 7: Create verdict beads' "$DISPATCHER" | head -1 | cut -d: -f1)
 if [ -n "$LN_DEC" ] && [ -n "$LN_BYPASS" ] && [ -n "$LN_SPAWN" ] && [ "$LN_DEC" -lt "$LN_RUNBEAD" ] && [ "$LN_RUNBEAD" -lt "$LN_BYPASS" ] && [ "$LN_BYPASS" -lt "$LN_SPAWN" ]; then

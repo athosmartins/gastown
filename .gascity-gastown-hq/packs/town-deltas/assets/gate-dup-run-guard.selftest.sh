@@ -183,7 +183,7 @@ has "$DISPATCHER" 'live_sibling_run_for_branch "\$BRANCH" "\$RIG"'   "guard reso
 # The guard must sit BEFORE the gate-run bead is created (otherwise a duplicate
 # run is already minted before we check).
 GUARD_LN=$(grep -n 'live_sibling_run_for_branch "\$BRANCH" "\$RIG"' "$DISPATCHER" | grep -v 'live_sibling_run_for_branch()' | head -1 | cut -d: -f1)
-CREATE_LN=$(grep -n 'GATE_RUN_ID=\$(bd -C "\$GC_CITY" create' "$DISPATCHER" | head -1 | cut -d: -f1)
+CREATE_LN=$(grep -n '^gate_bd_create_id "gate-run bead"' "$DISPATCHER" | head -1 | cut -d: -f1)   # ga-l23lwma: the create goes through gate_bd_create_id
 if [ -n "$GUARD_LN" ] && [ -n "$CREATE_LN" ] && [ "$GUARD_LN" -lt "$CREATE_LN" ]; then
   ok "guard (line $GUARD_LN) runs BEFORE gate-run creation (line $CREATE_LN)"
 else
