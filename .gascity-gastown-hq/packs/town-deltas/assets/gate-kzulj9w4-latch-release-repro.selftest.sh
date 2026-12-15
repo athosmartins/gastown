@@ -39,6 +39,9 @@ set -euo pipefail
 case "$(stat -f %m / 2>/dev/null || true)" in ''|*[!0-9]*) stat() { if [ "${1:-}" = "-f" ] && [ "${2:-}" = "%m" ]; then shift 2; command stat -c %Y "$@"; else command stat "$@"; fi; } ;; esac
 GC_CITY=/fake/city; GATE_CLAIM_LATCH_DIR="$L"; MARKER_ORDER_JSON="$ORDER"
 log() { echo "LOG: $*"; }; warn() { echo "WARN: $*"; }; err() { echo "ERR: $*"; }
+# ga-9r7febl: o claim relê o marker que falhou até 3 vezes, com GATE_CLAIM_READ_RETRY_SLEEP s (padrão 8) entre as leituras. Estes cenários só olham a SAÍDA do claim
+# (o trinco solto, o rc), não o cochilo: sem isto cada cenário `fail` dormia 16 s de verdade e o arquivo passou de 1 s para ~50 s. O número de leituras continua o do dispatcher.
+export GATE_CLAIM_READ_RETRY_SLEEP=0
 if [ -n "$INST" ]; then export GATE_ADMIT_INSTANCE="$INST"; else unset GATE_ADMIT_INSTANCE; fi
 bd() {  # o `bd show` do claim-verify; os outros usos do bd não existem neste cenário
   case "${FAKE:-}" in
