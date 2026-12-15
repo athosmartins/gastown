@@ -32,6 +32,30 @@ RECUSAS = {
     "bandeira mbp-offload desligada": True,
     "teto de slots ilegível ou zero na checagem (slot_cap=": False,
 }
+# o que o `gate_check` escreve DEPOIS de «Athos está no MBP (presença=» e o que o funil faz com cada sufixo (ga-mxmisls): True = o Athos está nele (o mbp-presence.sh o LEU, ou o operador forçou `uso`), False = não leu (`ilegivel:*`,
+# `presence=` vazio que o provider escreve «ilegível», motivo que falta, «?»). O `RECUSAS` de cima só traz o trecho estático: sem esta tabela o sufixo «não li» nunca era exercitado.
+SUFIXOS_DA_PRESENCA = {
+    "uso, motivo=input_recente)": True, "uso, motivo=tela_em_uso)": True, "uso, motivo=forcado)": True,
+    "uso, motivo=ilegivel:tela)": False, "uso, motivo=ilegivel:ociosidade)": False, "uso, motivo=ilegivel:presenca)": False,
+    "ilegível, motivo=ilegivel:biblioteca)": False, "ilegível, motivo=?)": False, "uso, motivo=?)": False,
+}
+# todo `presence_why` literal que chega ao `gate_check` (o mbp-presence.sh que o remoto roda e o cabeçalho remoto do mbp-run.sh: a variante `dedicada` e a de reserva `ilegivel:biblioteca`) e o que o funil faz com ele quando o provider o põe na frase de recusa
+# «Athos está no MBP (presença=uso, motivo=<why>)»: True = leitura positiva de «o Athos está nele» (`fora_da_janela`; `forcado` é o operador tirando o MBP do jogo de propósito), False = não leu (`ilegivel:*`),
+# None = o motivo de uma presença `livre` ou da máquina dedicada: o provider nem recusa por presença, e uma frase de recusa que o traga é inconsistente, logo «não sei».
+PRESENCE_WHY = {"input_recente": True, "tela_em_uso": True, "forcado": True,
+                "ilegivel:tela": False, "ilegivel:ociosidade": False, "ilegivel:presenca": False, "ilegivel:biblioteca": False,
+                "bloqueada": None, "ocioso": None, "dedicada": None}
+FONTES_DO_PRESENCE_WHY = [os.path.join(HERE, "mbp-presence.sh"), os.path.join(HERE, "mbp-run.sh")]
+
+
+def presence_why_das_fontes():
+    """Os `presence_why` com valor literal (`PR_WHY=`, `PRES_WHY=`, `presence_why=`) do mbp-presence.sh e do mbp-run.sh: o vocabulário que o `gate_check` pode ler."""
+    # vazio → set() (nenhum valor achado) reprova o teste que compara com a tabela, nunca passa; falhou/ilegível (arquivo ausente ou que não decodifica) → o `open`/`read` levanta e o teste ERRA, nunca lê «sem vocabulário»
+    achados = set()
+    for caminho in FONTES_DO_PRESENCE_WHY:
+        with open(caminho, encoding="utf-8") as f:
+            achados.update(re.findall(r"(?:PR_WHY|PRES_WHY|presence_why)=([a-z_]+(?::[a-z_]+)?)(?![\w$])", f.read()))
+    return achados
 
 
 def recusas_do_provider():
@@ -53,11 +77,28 @@ class TestAntiDerivaDoProvider(unittest.TestCase):
             frase = trecho + ("rc 98)" if trecho.endswith("(rc ") else "uso, motivo=input_recente)" if trecho.endswith("presença=") else "x)" if trecho.endswith(("(", "=")) else "")
             self.assertEqual(frase.startswith(M.MOTIVOS_DO_ATHOS), do_athos, frase)
 
+    def test_a_frase_de_presenca_so_e_do_athos_com_motivo_positivo(self):
+        # o `gate_check` escreve a frase para TODA presença que não é `livre`, também quando a biblioteca NÃO leu (`ilegivel:*`): só o motivo positivo tira o MBP do jogo (ga-mxmisls)
+        for sufixo, do_athos in SUFIXOS_DA_PRESENCA.items():
+            frase = "Athos está no MBP (presença=" + sufixo
+            self.assertEqual(frase.startswith(M.MOTIVOS_DO_ATHOS), do_athos, frase)
+
     def test_so_o_comeco_da_frase_conta_nunca_o_meio(self):
         # um veto de saúde ou um motivo de arquivo que cita o Athos no meio NÃO é escolha dele
         self.assertFalse("saúde: o Athos está no MBP".startswith(M.MOTIVOS_DO_ATHOS))
         self.assertFalse("sem motivo".startswith(M.MOTIVOS_DO_ATHOS))
         self.assertFalse("motivo ilegível".startswith(M.MOTIVOS_DO_ATHOS))
+
+
+class TestAntiDerivaDoVocabularioDaPresenca(unittest.TestCase):
+    def test_todo_presence_why_da_biblioteca_esta_classificado_aqui(self):
+        self.assertEqual(sorted(presence_why_das_fontes()), sorted(PRESENCE_WHY),
+                         "um `presence_why` do mbp-presence.sh/mbp-run.sh mudou ou nasceu: classifique-o em PRESENCE_WHY e, se for leitura positiva de «o Athos está nele», em MOTIVOS_DO_ATHOS do production-funnel.py")
+
+    def test_o_funil_trata_cada_presence_why_como_a_tabela_manda(self):
+        for why, positivo in PRESENCE_WHY.items():
+            frase = "Athos está no MBP (presença=uso, motivo=%s)" % why
+            self.assertEqual(frase.startswith(M.MOTIVOS_DO_ATHOS), positivo is True, frase)
 
 
 class TestLerNotebook(Mundo):
@@ -95,6 +136,19 @@ class TestLerNotebook(Mundo):
         for gate in ({"ok": False}, {"ok": False, "reason": ""}, {"ok": False, "reason": ["Athos está no MBP"]}, {"ok": False, "reason": {"a": 1}}):
             v, _ = self.chamadas([(1, json.dumps(gate))])
             self.assertEqual(v["estado"], "nao_medido", gate)   # lista/objeto/vazio: o motivo não se lê, e «não sei» nunca vira «o Athos está nele»
+
+    def test_presenca_que_nao_se_leu_tem_nota_propria_e_as_outras_recusas_mantem_a_delas(self):
+        # a nota de «não li a presença» NÃO diz «não é a presença do Athos» (a recusa É sobre a presença); a das demais recusas segue a genérica. A frase inteira, para o mutante que só estende o texto não passar
+        casos = [("Athos está no MBP (presença=uso, motivo=ilegivel:tela)", "notebook: presença do Athos não lida com certeza (%s): não sei se ele está nele, não medido"),
+                 ("Athos está no MBP (presença=ilegível, motivo=ilegivel:biblioteca)", "notebook: presença do Athos não lida com certeza (%s): não sei se ele está nele, não medido"),
+                 ("Athos está no MBP (presença=uso, motivo=?)", "notebook: presença do Athos não lida com certeza (%s): não sei se ele está nele, não medido"),
+                 ("MBP sem saúde ou fora do ar (rc 98)", "notebook: fechado para sessão nova por motivo que não é a presença do Athos (%s): não medido"),
+                 # o veto de saúde (`saúde: <texto livre do arquivo>`) pode CITAR a frase da presença: só o começo da recusa conta, nunca o meio (nem para a nota própria, nem para `fora_da_janela`)
+                 ("saúde: Athos está no MBP (presença=uso, motivo=input_recente)", "notebook: fechado para sessão nova por motivo que não é a presença do Athos (%s): não medido")]
+        for motivo, nota in casos:
+            v, subs = self.chamadas([(1, json.dumps({"ok": False, "reason": motivo}))])
+            self.assertEqual(v, {"estado": "nao_medido", "cap": 6, "nota": nota % motivo}, motivo)
+            self.assertEqual(subs, ["gate"], motivo)   # recusado: não há o que listar
 
     def test_o_motivo_vai_na_nota_numa_linha_so(self):
         self.prov(provider(({"host": "mbp", "ok": False, "reason": "MBP sem saúde\n  ou fora do ar (rc 98)", "slot_cap": None}, 1)))

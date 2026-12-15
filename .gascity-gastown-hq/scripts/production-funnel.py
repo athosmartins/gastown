@@ -40,8 +40,14 @@ PISO = {"taxa": 0.7, "nivel": 0.7, "pct": 0.9}  # amarelo a partir de PISO × es
 MIN_FRAC, MIN_N, MAX_SEM, NO_AR_S, RIGS_S = 0.1, 5, 0.1, 7200, 120  # sem status: janela com <10% decorrido, % com n<5 e indicador 6 com >10% das merges sem leitura · NO_AR_S: prazo do indicador 6 · RIGS_S: prazo do `gc rig list` (21–46 s medidos pelo gate)
 # As recusas do `gate` do provider que são EVIDÊNCIA POSITIVA de «o notebook está fora do jogo de propósito»: o Athos está nele, pausou ou desligou o uso (ga-z7wcapj). São as frases de `gate_check`
 # em scripts/gc-session-ssh; `test_production_funnel_presenca_notebook_extras.py` confere que cada uma ainda existe lá, para o texto do provider não mudar sem este tuple mudar junto.
+# A frase de PRESENÇA vai inteira, só com os 3 `presence_why` que dizem «o Athos está nele» (input recente e tela segurada por um app, que o mbp-presence.sh LEU, e `uso` forçado pelo operador): o `gate_check` escreve «Athos está no MBP (presença=…,
+# motivo=…)» para TODA presença que não é `livre`, e a biblioteca cai em `uso` também quando NÃO conseguiu ler (`ilegivel:tela|ociosidade|presenca`; `presence=` vazio com `ilegivel:biblioteca` sai «presença=ilegível»).
+# Isso é «não sei», não «o Athos está nele» (ga-mxmisls): motivo ilegível, ausente ou que este tuple não conhece, e presença que não é `uso`, ficam de fora e caem em `nao_medido`. Um `presence_why` positivo novo na
+# biblioteca precisa entrar aqui: o extras confere que todo `presence_why` do mbp-presence.sh e do mbp-run.sh está classificado, para o vocabulário dela não mudar sem este tuple mudar junto.
 # Qualquer outra recusa (sem saúde, fora do ar, veto de saúde, teto ilegível, motivo que não se lê) NÃO é escolha do Athos: o notebook segue na conta como `nao_medido`, nunca some.
-MOTIVOS_DO_ATHOS = ("Athos está no MBP", "pausa do Athos ativa", "MBP desligado ou pausado", "bandeira mbp-offload desligada")
+MOTIVOS_DO_ATHOS = ("Athos está no MBP (presença=uso, motivo=input_recente)", "Athos está no MBP (presença=uso, motivo=tela_em_uso)", "Athos está no MBP (presença=uso, motivo=forcado)",
+                    "pausa do Athos ativa", "MBP desligado ou pausado", "bandeira mbp-offload desligada")
+PRESENCA_DO_ATHOS = "Athos está no MBP"  # o começo da frase de presença: o que dela não está em MOTIVOS_DO_ATHOS é «não sei» e tem nota própria em `ler_notebook`
 BD_BIN, GC_BIN = os.environ.get("BD_BIN", "bd"), os.environ.get("GC_BIN", "gc")
 SEMAFORO = {"verde": "🟢", "amarelo": "🟡", "vermelho": "🔴", None: "⚪"}
 PILOT_TS = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] ")
@@ -303,7 +309,8 @@ def ler_notebook(city, h, cap):
     """A entrada de vagas de um host de presença (`presence_gate`: o MBP, o notebook do Athos). A regra é a PRESENÇA dele, não o relógio (ga-z7wcapj): de dia, com ele fora, o MBP é capacidade que
     deveria estar ocupada; à noite, com ele usando, não é capacidade nossa. Quem diz é o `gate <host>` do provider, a MESMA regra que decide abrir sessão no MBP (bandeira, pausa, presença, saúde):
     aberto = o Athos está fora e o notebook respondeu o ssh agora, então ele está de pé e conta; recusa por evidência positiva de «o Athos está nele / pausou / desligou» (`MOTIVOS_DO_ATHOS`) =
-    `fora_da_janela` (o nome do estado fica por compatibilidade com o cartão do painel: a janela agora é a ausência dele); qualquer outra recusa ou veredito ilegível = `nao_medido`, que conta no total."""
+    `fora_da_janela` (o nome do estado fica por compatibilidade com o cartão do painel: a janela agora é a ausência dele); qualquer outra recusa, inclusive a de presença que não se leu (`ilegivel:*`, ga-mxmisls),
+    ou veredito ilegível = `nao_medido`, que conta no total."""
     # vazio → o veredito sempre traz `ok`: saída em branco é «não li» (None), nunca «aberto»; falhou/ilegível (gate não rodou, prazo, rc fora de 0/1, JSON torto, `ok` contraditório) → nao_medido com o motivo, nunca «livre» nem «em uso»
     aberto, motivo = ler_freio(city, h)
     if aberto is None:
@@ -311,6 +318,10 @@ def ler_notebook(city, h, cap):
     if not aberto:
         if motivo.startswith(MOTIVOS_DO_ATHOS):
             return {"estado": "fora_da_janela", "cap": cap, "nota": "notebook: fora das vagas enquanto o Athos o usa ou o uso está pausado ou desligado (%s)" % motivo}
+        # vazio → motivo sem frase conhecida cai na recusa genérica abaixo (nao_medido); falhou/ilegível → a frase de PRESENÇA sem leitura positiva (`ilegivel:*`, «presença=ilegível», motivo ausente ou desconhecido, presença que
+        # não é `uso`) = «não sei se o Athos está nele»: nao_medido com nota própria, que conta no total, nunca fora_da_janela (ga-mxmisls)
+        if motivo.startswith(PRESENCA_DO_ATHOS):
+            return {"estado": "nao_medido", "cap": cap, "nota": "notebook: presença do Athos não lida com certeza (%s): não sei se ele está nele, não medido" % motivo}
         return {"estado": "nao_medido", "cap": cap, "nota": "notebook: fechado para sessão nova por motivo que não é a presença do Athos (%s): não medido" % motivo}
     # vazio → 0 vivas MEDIDO: o `gate` que abriu acabou de falar com o MBP por ssh e leu a presença «livre», então a lista vazia de um notebook não é «fora do ar» e sim ociosidade real (o que a bead
     # quer ver no cartão); falhou (rc ≠ 0, prazo) → nao_medido, nunca 0 vivas
