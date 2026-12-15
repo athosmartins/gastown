@@ -17,7 +17,8 @@ ESTADO EM DISCO (<cidade>/.gc/hq-selftests-mini64/): last (a ponta da última ro
 AS LEITURAS: toda leitura do mundo (arquivo de estado, git, ps, df) tem TRÊS respostas — tem · não tem · não consegui saber — e a terceira nunca vira "vazio" nem "zero": a rodada recusa,
   fica cega e DIZ que ficou (df_ilegivel, rss_cego, leaked null), ou não mexe no que não consegue ver. Cada leitura traz, na linha de cima, o que o código faz nos dois casos.
 LEITURA POR SEÇÃO DO CÓDIGO: perfil/sandbox_prende (o Seatbelt) · Config/inteiro_positivo (a configuração) · ler_arquivo/registrar/emitir (o estado) · adquirir_lock · git/achar_repo/resolver_sha/clonar
-  (a ponta) · executar/iniciar/fechar/amostrar (os selftests) · preparar_estado/trocar_estado (a linha de base) · cmd_run · ler_tabela_divergencias/ler_referencia/ler_rodada/cmd_compara · cmd_referencia.
+  (a ponta) · executar/iniciar/fechar/amostrar (os selftests) · preparar_shim/MKTEMP_SHIM (o mktemp que respeita o TMPDIR) · arvore_ok/curar_arvore/vigiar_arvore (a árvore que um selftest apagou) ·
+  diagnostico/estrago_da_arvore (o porquê de uma rodada que não completou) · preparar_estado/trocar_estado (a linha de base) · cmd_run · ler_tabela_divergencias/ler_referencia/ler_rodada/cmd_compara · cmd_referencia.
 
 Python 3.9 de propósito: é o python3 que o macOS traz (Command Line Tools) e o motor roda lá.
 """
@@ -70,6 +71,56 @@ PRIORIDADES = ("fundo", "nice")   # fundo = `taskpolicy -b` (o do 64); nice = `n
 NICE_PADRAO = "/usr/bin/nice"
 PULL_TENTATIVAS = 3       # o `git fetch origin main` da noite: lock disputada ou rede que pisca passa na 2ª ou 3ª (07/12: pull=falhou sem dizer por quê, ga-8om9rue)
 PULL_ESPERA_S = 10        # a espera antes da 2ª tentativa; antes da 3ª, o dobro
+SHIM_PASTA = "shim"       # <estado>/shim/: a pasta que vai na frente do PATH dos selftests (hoje só o mktemp), FORA do scratch: o selftest lê e executa, o sandbox não deixa gravar
+MKTEMP_PADRAO = "/usr/bin/mktemp"
+MAX_CURAS = 20            # quantas vezes por rodada o motor refaz a árvore que um selftest apagou (cada cura é um checkout de segundos); passando disto a árvore fica como está e os disparos falham como antes
+# O mktemp que o selftest enxerga (ga-svly3kb.2.5.2). O /usr/bin/mktemp do macOS IGNORA o TMPDIR quando não recebe um caminho: `mktemp -d` cria em /var/folders/.../T, que o Seatbelt da rodada nega
+# (só o scratch é gravável), e todo selftest com TMP="$(mktemp -d)" reprovava «só no 64» (~600 chamadas assim no hq); um deles, ao seguir com TMP vazio, apagou a árvore da rodada (487 selftests sem
+# disparar em 12/12, 512 em 15/12). Aqui toda chamada SEM caminho cai sob $TMPDIR, como no mktemp do GNU (o do nó); a chamada COM caminho passa intacta, e qualquer forma que o shim não conhece também.
+MKTEMP_SHIM = r'''#!/bin/sh
+# mktemp dos selftests do hq no motor hq-selftests-64 (ga-svly3kb.2.5.2): ver MKTEMP_SHIM em hq-selftests-64.py. Gerado pelo motor a cada rodada; não edite.
+real="__REAL__"
+[ -x "$real" ] || real=/usr/bin/mktemp
+[ -x "$real" ] || real=/bin/mktemp
+[ -x "$real" ] || { echo "mktemp: não achei o mktemp de verdade para repassar" >&2; exit 127; }
+base="${TMPDIR:-}"
+base="${base%/}"
+# sem TMPDIR utilizável (vazio, ou não é uma pasta) → o comportamento de sempre, com o erro de sempre: este mktemp não inventa um lugar
+if [ -z "$base" ] || [ ! -d "$base" ]; then exec "$real" "$@"; fi
+tflag=0; targ=""; npos=0; esperando=0
+for a in "$@"; do
+  if [ "$esperando" = 1 ]; then targ="$a"; esperando=0; continue; fi
+  case "$a" in
+    -d|-q|-u) ;;
+    -t) tflag=$((tflag + 1)); esperando=1 ;;
+    -*) exec "$real" "$@" ;;
+    *) npos=$((npos + 1)) ;;
+  esac
+done
+# -t sem operando, -t repetido ou um caminho explícito: não é a chamada sem caminho que este shim conserta
+[ "$esperando" = 0 ] || exec "$real" "$@"
+if [ "$tflag" -gt 1 ] || [ "$npos" -ne 0 ]; then exec "$real" "$@"; fi
+if [ "$tflag" -eq 1 ]; then
+  # -t <prefixo> (BSD) cria <prefixo>.XXXXXXXXXX sob o TMPDIR; -t <modelo com XXX no fim> (GNU) cria o modelo sob o TMPDIR
+  case "$targ" in
+    */*) exec "$real" "$@" ;;
+    *XXX) modelo="$targ" ;;
+    *) modelo="$targ.XXXXXXXXXX" ;;
+  esac
+else
+  modelo="tmp.XXXXXXXXXX"
+fi
+# tira o -t e o operando dele da lista (gira os argumentos: cada volta tira o 1º e o devolve ao fim, menos o -t e o que vem depois dele)
+cnt=$#
+while [ "$cnt" -gt 0 ]; do
+  a="$1"; shift; cnt=$((cnt - 1))
+  case "$a" in
+    -t) shift; cnt=$((cnt - 1)) ;;
+    *) set -- "$@" "$a" ;;
+  esac
+done
+exec "$real" "$@" "$base/$modelo"
+'''
 
 
 def perfil(scratch, home=""):
@@ -135,6 +186,7 @@ class Config:
         self.host = env.get("HQ64_HOST") or HOST   # o nome que o resumo e o histórico levam: mini64 aqui; mini16 quando o orquestrador (hq-selftests-16.py) roda o motor lá
         self.prio = env.get("HQ64_PRIORIDADE") or "fundo"
         self.nice = env.get("HQ64_NICE") or NICE_PADRAO
+        self.mktemp_real = env.get("HQ64_MKTEMP_REAL") or MKTEMP_PADRAO   # o mktemp «de verdade» para onde o shim repassa (só o selftest troca: ele embute o do macOS que ignora o TMPDIR)
         self.pull_espera_s = PULL_ESPERA_S
         self.extra_fixo = {}   # campos que entram em TODO resumo depois de postos (o diagnóstico do fetch)
         self.run_id = env.get("HQ64_RUN_ID") or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-%d" % os.getpid()   # HQ64_RUN_ID: só o selftest (id previsível para forçar uma falha dentro da pasta da rodada)
@@ -163,6 +215,9 @@ class Config:
             raise ValueError("HQ64_HOST=%r não é um nome curto (a-z, 0-9 e hífen)" % self.host)
         if self.prio not in PRIORIDADES:
             raise ValueError("HQ64_PRIORIDADE=%r não é fundo nem nice" % self.prio)
+        # o caminho vai DENTRO de um script sh entre aspas duplas: só um caminho absoluto simples (sem aspas, cifrão, crase, barra invertida nem espaço) pode entrar nele
+        if not re.fullmatch(r"/[A-Za-z0-9_./+-]{1,200}", self.mktemp_real):
+            raise ValueError("HQ64_MKTEMP_REAL=%r não é um caminho absoluto simples" % self.mktemp_real)
 
 
 def _pedido_de_parar(signum, frame):
@@ -457,6 +512,12 @@ class Rodada:
         self.rss_cego = 0        # amostras de memória que não deu para ler
         self.df_ilegivel = 0     # amostras de disco que não deu para ler
         self.proxima_amostra = 0.0
+        self.shim = ""           # a pasta do mktemp que respeita o TMPDIR (preparar_shim); vazio = nenhuma, o PATH do selftest fica como era
+        self.sha = ""            # a ponta que a árvore tem de ter (a cura a repõe); vazio = rodada sem ponta, nada a curar
+        self.curas = 0           # quantas vezes o motor tentou refazer a árvore que um selftest apagou (o teto é MAX_CURAS)
+        self.curas_ok = 0        # ...e quantas deram certo
+        self.cura_erro = ""      # o motivo da última cura que falhou
+        self.suspeitos = {}      # selftest → quantas vezes estava rodando (ou tinha acabado de terminar) quando a árvore foi achada sumida
         self.ajustar(os.path.join(base, cfg.run_id))
 
     def ajustar(self, scratch):
@@ -646,6 +707,13 @@ def clonar(cfg, repo, rod, sha):
     motivo = preparar_cache(cfg, repo, sha, env)
     if motivo:
         return motivo
+    return montar_arvore(cfg, rod, sha)
+
+
+def montar_arvore(cfg, rod, sha):
+    """A árvore da rodada a partir da cópia persistente que JÁ está pronta: clone --shared e checkout da ponta. Devolve "" ou o motivo. É o que `clonar` faz depois de preparar a cópia, e o que a
+    cura (curar_arvore) repete quando um selftest apagou a árvore inteira: nenhum fetch em ~/gt, só a cópia local."""
+    env = env_git(rod.home, cfg.state)
     cache = os.path.realpath(caminho_cache(cfg))
     rc, _, err = git(cfg, ["-c", "core.hooksPath=/dev/null", "clone", "--shared", "--no-checkout", "--quiet", cache, rod.tree_root], timeout=900, env_extra=env)
     if rc != 0:
@@ -669,9 +737,87 @@ def listar_selftests(arvore):
     return "ok", sorted(achados)
 
 
+def preparar_shim(cfg):
+    """Grava <estado>/shim/mktemp (o mktemp que respeita o TMPDIR: ver MKTEMP_SHIM). Devolve ("ok", pasta) | ("falhou", motivo). A pasta mora FORA do scratch: o selftest lê e executa o shim, o
+    sandbox não o deixa regravar. Gravado por rename, então um selftest que chame o mktemp naquele instante vê o de antes ou o novo, nunca um arquivo pela metade."""
+    pasta = os.path.realpath(os.path.join(cfg.state, SHIM_PASTA))
+    alvo = os.path.join(pasta, "mktemp")
+    tmp = "%s.%d.tmp" % (alvo, os.getpid())
+    # vazio (a pasta ainda não existe) → é criada; falhou/ilegível (sem permissão, disco cheio, o rename que não vale) → "falhou": a rodada diz shim-falhou e NADA roda, porque sem o mktemp certo
+    # centenas de selftests reprovam por ambiente e a rodada sairia «completa» e vermelha
+    try:
+        os.makedirs(pasta, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(MKTEMP_SHIM.replace("__REAL__", cfg.mktemp_real))
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, alvo)
+    except OSError as e:
+        tentar(os.remove, tmp)
+        return "falhou", "shim: %s" % e
+    return "ok", pasta
+
+
+def arvore_ok(rod):
+    """A árvore da rodada está de pé? O hq (o cwd de todo selftest) e o .git dela existem. Só dois stat: é chamada antes de cada disparo. Não diz nada sobre o CONTEÚDO (um arquivo apagado ou editado
+    por um selftest não é achado aqui): é a checagem do estrago que parou a rodada de 12/12 e a de 15/12, o diretório inteiro sumido."""
+    return os.path.isdir(rod.tree) and os.path.exists(os.path.join(rod.tree_root, ".git"))
+
+
+def apagar_arvore(caminho):
+    """Apaga a árvore (a pasta que ESTA rodada criou, dentro do scratch), devolvendo a permissão antes: um selftest que a deixou sem permissão não pode impedir a cura. Devolve True se sumiu."""
+    for raiz, dirs, _ in os.walk(caminho):
+        for d in dirs + [""]:
+            c = os.path.join(raiz, d)
+            if not os.path.islink(c):   # o chmod SEGUE o elo: um link para uma pasta de FORA não muda a permissão dela
+                tentar(os.chmod, c, 0o700)
+    shutil.rmtree(caminho, ignore_errors=True)
+    return existe(caminho) is False
+
+
+def curar_arvore(cfg, rod):
+    """A árvore da rodada sumiu (um selftest a apagou): põe de volta a ponta da rodada. Devolve "" ou o motivo. Primeiro o mais barato, o checkout forçado da ponta sobre a árvore que ficou (o caso de
+    12/12 e 15/12: o .git ficou e o hq inteiro sumiu); se o .git também se foi, ou o checkout não bastou, a árvore inteira de novo a partir da cópia persistente. Nunca mais de MAX_CURAS por rodada."""
+    # vazio → n/a (um contador); falhou/ilegível → n/a: o teto é de tentativas, e uma cura que falhou também conta, para um disco que não deixa gravar não virar laço
+    if rod.curas >= MAX_CURAS:
+        return "limite-de-curas"
+    rod.curas += 1
+    env = env_git(rod.home, cfg.state)
+    if os.path.isdir(os.path.join(rod.tree_root, ".git")):
+        rc, _, _ = git(cfg, ["-c", "core.hooksPath=/dev/null", "-C", rod.tree_root, "checkout", "--quiet", "--force", "--detach", rod.sha], timeout=300, env_extra=env)
+        if rc == 0 and arvore_ok(rod):
+            return ""
+    if not apagar_arvore(rod.tree_root):
+        return "cura-falhou: não consegui apagar a árvore que sobrou"
+    motivo = montar_arvore(cfg, rod, rod.sha)
+    if motivo:
+        return motivo
+    return "" if arvore_ok(rod) else "cura-falhou: a árvore refeita não tem o hq"
+
+
+def vigiar_arvore(cfg, rod, rodando, recentes):
+    """Antes de cada disparo: a árvore está de pé? Devolve True se está (ou se a cura a refez) e False se sumiu e NÃO consegui refazê-la (o disparo falha como antes, e a rodada fica incompleta).
+    Quando acha a árvore sumida anota quem estava por perto: os que rodam agora e os que terminaram desde a última olhada (o que apagou pode já ter saído), e o stderr diz."""
+    if arvore_ok(rod):
+        return True
+    if not rod.sha:   # rodada sem ponta (um teste do motor que chama executar direto): nada a repor
+        return False
+    por_perto = [t.rel for t in rodando] + list(recentes)
+    for rel in por_perto:
+        rod.suspeitos[rel] = rod.suspeitos.get(rel, 0) + 1
+    sys.stderr.write("hq-selftests-64: a árvore da rodada sumiu (%s): refaço o checkout da ponta. Por perto: %s\n" % (rod.tree, ", ".join(por_perto) or "ninguém que eu saiba"))
+    motivo = curar_arvore(cfg, rod)
+    if motivo:
+        rod.cura_erro = motivo
+        sys.stderr.write("hq-selftests-64: não consegui refazer a árvore: %s\n" % motivo)
+        return False
+    rod.curas_ok += 1
+    return True
+
+
 def ambiente_do_selftest(rod, tmpdir):
-    """O ambiente que o selftest vê: `env -i` mais isto. Nada da cidade nem do pai (tokens, GC_*, BEADS_*); HOME e TMPDIR dentro do scratch; identidade git fixa."""
-    pares = ["PATH=" + PATH_DO_SELFTEST, "HOME=" + rod.home, "TMPDIR=" + tmpdir, "LANG=en_US.UTF-8", "SHELL=/bin/bash", "TERM=dumb",
+    """O ambiente que o selftest vê: `env -i` mais isto. Nada da cidade nem do pai (tokens, GC_*, BEADS_*); HOME e TMPDIR dentro do scratch; identidade git fixa; o mktemp que respeita o TMPDIR
+    na frente do PATH (MKTEMP_SHIM)."""
+    pares = ["PATH=" + (rod.shim + ":" if rod.shim else "") + PATH_DO_SELFTEST, "HOME=" + rod.home, "TMPDIR=" + tmpdir, "LANG=en_US.UTF-8", "SHELL=/bin/bash", "TERM=dumb",
              "PYTHONDONTWRITEBYTECODE=1", "CI=1", "NO_COLOR=1", "GIT_CONFIG_NOSYSTEM=1",
              "GIT_AUTHOR_NAME=gt", "GIT_AUTHOR_EMAIL=gt@no", "GIT_COMMITTER_NAME=gt", "GIT_COMMITTER_EMAIL=gt@no"]
     # vazio → sem USER/LOGNAME (a variável some, nunca vira ""); falhou → n/a (só lê o ambiente)
@@ -754,7 +900,18 @@ def prefixo_roda(cfg, rod):
         r = subprocess.run(cmd, cwd=rod.tree, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
     except (OSError, subprocess.SubprocessError) as e:
         return False, "sonda-do-prefixo:%s" % type(e).__name__
-    return (True, "") if r.returncode == 0 else (False, "prefixo-rc-%d" % r.returncode)
+    if r.returncode != 0:
+        return False, "prefixo-rc-%d" % r.returncode
+    # A sonda do mktemp (ga-svly3kb.2.5.2): o MESMO comando completo, com o que ~600 selftests do hq fazem, `mktemp -d` sem caminho. Tem de dar uma pasta que existe DENTRO do TMPDIR do scratch (a
+    # única que o Seatbelt deixa gravar): no macOS o /usr/bin/mktemp cria em /var/folders e o sandbox nega. O script sai 1 para qualquer coisa que não seja uma pasta dentro do TMPDIR (mktemp que falha,
+    # saída vazia, pasta em outro lugar): rc ≠ 0 → mktemp-rc-N e nada roda. Sem ela os selftests reprovam por ambiente, e o que seguia com a pasta vazia podia apagar a árvore.
+    script = 'd="$(mktemp -d)" && [ -d "$d" ] && case "$d" in "$TMPDIR"/*) rmdir "$d" && exit 0 ;; esac; exit 1'
+    try:
+        cmd = prefixo_prio(cfg) + [ENV_BIN, "-i"] + ambiente_do_selftest(rod, tmpdir) + [cfg.sandbox_exec, "-p", rod.profile, rod.bash, "-c", script]
+        r = subprocess.run(cmd, cwd=rod.tree, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, "mktemp-sonda:%s" % type(e).__name__
+    return (True, "") if r.returncode == 0 else (False, "mktemp-rc-%d" % r.returncode)
 
 
 def sinal_no_grupo(pgid, sig):
@@ -813,6 +970,7 @@ def executar(cfg, rod, lista, jobs, fim_rodada):
     Um só fio: sem threads, o preexec_fn é seguro e o estado é só deste laço. Depois de `fim_rodada` nada novo começa; quem está rodando segue até o prazo dele.
     """
     pend, rodando, checar, res, falhas = list(lista), [], [], {}, []
+    recentes = []   # os selftests que terminaram desde a última vez que olhei a árvore: se ela sumiu, quem a apagou pode estar entre eles (vigiar_arvore)
     parando = 0.0
     while rodando or checar or (pend and time.monotonic() < fim_rodada and not _PARAR[0] and not rod.abortar):
         agora = time.monotonic()
@@ -828,6 +986,10 @@ def executar(cfg, rod, lista, jobs, fim_rodada):
             rod.proxima_amostra = agora + cfg.amostra_s
             amostrar(cfg, rod, rodando)
         while pend and len(rodando) < jobs and agora < fim_rodada and not _PARAR[0] and not rod.abortar:
+            # a árvore de pé antes de CADA disparo (ga-svly3kb.2.5.2): um selftest que a apagou deixava todo o resto da fila sem disparar (487 em 12/12, 512 em 15/12). de pé → segue; sumiu e refeita → segue;
+            # sumiu e não consegui refazer → o disparo falha como antes (vai para `falhas`) e a rodada fica incompleta, nunca verde
+            if vigiar_arvore(cfg, rod, rodando, recentes):
+                del recentes[:]
             rel = pend.pop(0)
             t = iniciar(cfg, rod, rel)
             if t is None:
@@ -844,6 +1006,8 @@ def executar(cfg, rod, lista, jobs, fim_rodada):
                     sinal_no_grupo(t.pgid, signal.SIGKILL)
                 continue
             rodando.remove(t)
+            recentes.append(t.rel)
+            del recentes[:-20]   # só os últimos 20: o que importa é quem estava por perto, e uma rodada de 800 não guarda 800 nomes
             t.rc, t.t_fim = rc, agora
             t.checar_em = agora if (t.estourou or t.matar or t.memoria) else agora + cfg.graca_s
             checar.append(t)
@@ -930,6 +1094,34 @@ def carga():
         return None
 
 
+def estrago_da_arvore(rod):
+    """Os campos do resumo sobre a árvore que um selftest apagou (ga-svly3kb.2.5.2): quantas vezes o motor a refez e quem estava por perto (os 10 que mais vezes). arvore_cura_erro só aparece
+    quando uma cura FALHOU: a árvore ficou sumida e o resto da fila não disparou."""
+    d = {"arvore_curada": rod.curas_ok, "arvore_suspeitos": dict(sorted(rod.suspeitos.items(), key=lambda kv: (-kv[1], kv[0]))[:10])}
+    if rod.cura_erro:
+        d["arvore_cura_erro"] = rod.cura_erro[:160]
+    return d
+
+
+def diagnostico(cfg, rod, res, carga0, clone_s, nao_iniciados, falhas, por_que):
+    """O que o resumo de uma rodada que NÃO completou diz sobre o porquê (ga-svly3kb.2.5.2: antes trazia só feitos e nao_disparados, e não dava para saber se foi a janela, a lentidão, a memória ou
+    o disco). Os campos que a rodada completa também tem têm o MESMO nome e o mesmo sentido: secs, secs_tests, load1_start/end, peak_rss_mb, rss_cego, df_ilegivel, clone_s, jobs, pass/fail/timeout/
+    memoria/ambiente (contagens dos que já tiveram veredito). `por_que`: janela (a janela fechou com selftest por começar) · disparo (não consegui disparar) · janela+disparo (os dois) · reteste ·
+    sem-resultado (faltou resultado sem pendente nem disparo que falhou: não devia acontecer). `lentos`: os 8 que mais
+    levaram, rel:segundos. `primeiro_pendente`: onde a fila parou (sem durations a ordem é a alfabética, e uma rodada que nunca completa repete sempre o mesmo começo da lista)."""
+    contagem = {}
+    for r in res.values():
+        contagem[r["kind"]] = contagem.get(r["kind"], 0) + 1
+    lentos = sorted(res.items(), key=lambda kv: (-kv[1]["secs"], kv[0]))[:8]
+    d = {"jobs": cfg.jobs, "janela_s": cfg.budget_s, "per_test_s": cfg.per_test_s, "clone_s": clone_s, "secs": int(time.time() - cfg.t0), "secs_tests": sum(r["secs"] for r in res.values()),
+         "load1_start": carga0, "load1_end": carga(), "peak_rss_mb": rod.pico_mb, "rss_cego": rod.rss_cego, "df_ilegivel": rod.df_ilegivel, "por_que": por_que,
+         "pendentes": len(nao_iniciados), "primeiro_pendente": nao_iniciados[0] if nao_iniciados else None, "lentos": ["%s:%d" % (rel, r["secs"]) for rel, r in lentos]}
+    for k in ("pass", "fail", "timeout", "memoria", "ambiente"):
+        d[k] = contagem.get(k, 0)
+    d.update(estrago_da_arvore(rod))
+    return d
+
+
 def cmd_run(args):
     cfg = Config(args)
     try:
@@ -1013,12 +1205,19 @@ def cmd_run(args):
             sys.stderr.write("hq-selftests-64: o caminho do scratch não serve para o perfil: %s\n" % rod.scratch)
             return emitir(cfg, "scratch-ilegivel", 3, pull=pull, main=sha[:9])
         rod.bash = bash
+        # o mktemp que respeita o TMPDIR (MKTEMP_SHIM): vazio → n/a (o motor o grava); falhou/ilegível → shim-falhou (rc 3) e nada roda
+        est_shim, shim = preparar_shim(cfg)
+        if est_shim != "ok":
+            sys.stderr.write("hq-selftests-64: não consegui montar o mktemp dos selftests (%s): nada roda\n" % shim)
+            return emitir(cfg, "shim-falhou", 3, pull=pull, main=sha[:9], motivo=shim[:160])
+        rod.shim = shim
         t_clone = time.monotonic()
         motivo = clonar(cfg, repo, rod, sha)
         clone_s = int(time.monotonic() - t_clone)
         if motivo:
             sys.stderr.write("hq-selftests-64: %s\n" % motivo)
             return emitir(cfg, motivo.split(":")[0], 3, pull=pull, main=sha[:9], clone_s=clone_s)
+        rod.sha = sha   # só agora a árvore existe: a cura (curar_arvore) a repõe nesta ponta
         if not os.path.isdir(os.path.join(rod.tree, "scripts")):
             sys.stderr.write("hq-selftests-64: a árvore não tem scripts/ em %s\n" % rod.tree)
             return emitir(cfg, "arvore-sem-scripts", 3, pull=pull, main=sha[:9])
@@ -1032,7 +1231,7 @@ def cmd_run(args):
         roda, motivo = prefixo_roda(cfg, rod)
         if not roda:
             sys.stderr.write("hq-selftests-64: o comando de um selftest não executa aqui (%s): nada roda\n" % motivo)
-            return emitir(cfg, "prefixo-nao-roda", 3, pull=pull, main=sha[:9], motivo=motivo)
+            return emitir(cfg, "mktemp-nao-funciona" if motivo.startswith("mktemp") else "prefixo-nao-roda", 3, pull=pull, main=sha[:9], motivo=motivo)
         # vazio ou ilegível (sem durations ainda, ou que não abre) → a ordem alfabética; o que importa é só empacotar melhor os núcleos
         _, durs = ler_arquivo(os.path.join(cfg.state, "durations"))
         ordem = ordem_por_duracao(lista, durs)
@@ -1044,7 +1243,10 @@ def cmd_run(args):
             return rc
         if nao_iniciados or falhas or len(res1) != len(lista):
             sys.stderr.write("hq-selftests-64: incompleto: %d de %d resultados\n" % (len(res1), len(lista)))
-            return emitir(cfg, "incompleto", 3, pull=pull, main=sha[:9], total=len(lista), feitos=len(res1), nao_disparados=len(falhas))
+            # vazio → «sem-resultado» (faltou resultado sem pendente nem falha de disparo: não devia acontecer, e o resumo o diz); nunca um «janela» inventado
+            por_que = "+".join(p for p, c in (("janela", nao_iniciados), ("disparo", falhas)) if c) or "sem-resultado"
+            return emitir(cfg, "incompleto", 3, pull=pull, main=sha[:9], total=len(lista), feitos=len(res1), nao_disparados=len(falhas),
+                          **diagnostico(cfg, rod, res1, carga0, clone_s, nao_iniciados, falhas, por_que))
         # quem reprovou roda UMA vez de novo, com metade do paralelismo: CPU disputada reprova por prazo de teste, e passar na 2ª é flaky, não reprovada. O reteste respeita a MESMA janela da rodada:
         # depois dela nenhum selftest novo começa (o que está rodando termina no prazo dele)
         refazer = [r for r in lista if res1[r]["kind"] == "fail"]
@@ -1057,7 +1259,8 @@ def cmd_run(args):
         sem_reteste = nao_refeitos + falhas2
         if sem_reteste:
             sys.stderr.write("hq-selftests-64: incompleto: %d reprovado(s) sem reteste (a janela fechou ou o disparo falhou)\n" % len(sem_reteste))
-            return emitir(cfg, "incompleto", 3, pull=pull, main=sha[:9], total=len(lista), feitos=len(res1), nao_disparados=len(falhas2), reteste_pendentes=len(sem_reteste), reteste_nomes=sem_reteste[:10])
+            return emitir(cfg, "incompleto", 3, pull=pull, main=sha[:9], total=len(lista), feitos=len(res1), nao_disparados=len(falhas2), reteste_pendentes=len(sem_reteste), reteste_nomes=sem_reteste[:10],
+                          **diagnostico(cfg, rod, res1, carga0, clone_s, nao_refeitos, falhas2, "reteste"))
         kinds = {}
         for rel in lista:
             k = res1[rel]["kind"]
@@ -1084,7 +1287,7 @@ def cmd_run(args):
                       secs=int(time.time() - cfg.t0), secs_tests=sum(res1[r]["secs"] for r in lista), load1_start=carga0, load1_end=carga(),
                       leaked=leaked, leak_names=leak_names, **{"pass": len(nomes["pass"])}, fail=len(nomes["fail"]), flaky=len(nomes["flaky"]),
                       ambiente=len(nomes["ambiente"]), timeout=len(nomes["timeout"]), memoria=len(nomes["memoria"]), memoria_names=nomes["memoria"][:10],
-                      peak_rss_mb=rod.pico_mb, rss_cego=rod.rss_cego, df_ilegivel=rod.df_ilegivel)
+                      peak_rss_mb=rod.pico_mb, rss_cego=rod.rss_cego, df_ilegivel=rod.df_ilegivel, **estrago_da_arvore(rod))
         resumo = montar_resumo(cfg, "completo", campos)
         trocas, erro = preparar_estado(cfg, res1, res2, kinds, lista, resumo, fixado, compare != "indisponivel")
         if erro:
