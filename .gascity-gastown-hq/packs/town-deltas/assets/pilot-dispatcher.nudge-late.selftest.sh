@@ -9,8 +9,8 @@
 #   NÃO é fechada, o disjuntor do nó NÃO recebe falha, e o resultado é «foi ao nó» (aviso atrasado, dito no log). Controles que continuam desfazendo: aviso que FALHA de verdade (rc≠124) numa sessão nova;
 #   e o ramo `idle` do gancho WA (sessão que já existia: o aviso é a única entrega, e nunca se fecha uma sessão ociosa).
 # COMO RODA: as funções saem VERBATIM do dispatcher (awk) e rodam num filho sob `set -euo pipefail`, com `gc` e `bd` FALSOS num PATH sem os reais (selftest-sandbox-path.lib.sh). O aviso falso dorme 4 s e o
-#   prazo é 1 s: o `timeout` o corta. Variáveis: PILOT_DISPATCHER_PATH
-# POR QUE O CONTRATO É ESTE: 69 de 73 «o aviso falhou (rc=124)» do pilot-dispatcher.log eram do dog do nó primeiro; o aviso padrão (wait-idle) espera a sessão nova ficar ociosa (minutos, com o motor
+#   prazo é 1 s: o `timeout` o corta. Os controles de falha REAL (rc=1, o gc falso sai na hora) levam prazo de 30 s (arquivo nudge.timeout da rodada): com o mini a load ~100 um sh falso não sai em 1 s e o corte viraria «aviso atrasado». Variáveis: PILOT_DISPATCHER_PATH
+# POR QUE O CONTRATO É ESTE: 69 dos 87 «o aviso falhou (rc=124)» com desfazer do pilot-dispatcher.log (24 h até 15/12) eram do dog do nó primeiro; o aviso padrão (wait-idle) espera a sessão nova ficar ociosa (minutos, com o motor
 #   atual) e estoura os 60 s em quase toda sessão recém-aberta. Cada estouro desfazia o despacho, fechava a sessão remota e contava no disjuntor (que abre por 1800 s e vale para todos os nós): os nós
 #   ficavam vazios com 80 beads na fila. A bead JÁ está atribuída ao alias antes de a sessão abrir, e o protocolo de início do worker a acha por `bd list --assignee $GC_ALIAS`; o aviso é reforço.
 set -uo pipefail
@@ -90,7 +90,7 @@ IDLE_WA='{"sessions":[{"alias":"wa-worker-remote-1","template":"wa-worker-remote
 
 # prep <tag> <sessions.json> <nudge.sleep> <nudge.rc> <alias da bead> — pasta da rodada, com o host do nó DE PÉ (ga-l5rikzn) e a bead já atribuída (o apply do gancho WA escreve antes)
 prep() {
-  local run="$WORK/run.$1"; rm -rf "$run"; mkdir -p "$run/city/.gc" "$run/ssh-state/hetzner/lr"
+  local run="$WORK/run.$1"; rm -rf "$run"; mkdir -p "$run/city/.gc" "$run/ssh-state/hetzner/lr"; printf '%s' "${NL_TO:-1}" > "$run/nudge.timeout"
   printf '%s' "$2" > "$run/sessions.json"; printf '%s' "$3" > "$run/nudge.sleep"; printf '%s' "$4" > "$run/gc.nudge.rc"; : > "$run/calls.log"; : > "$run/lines.txt"
   printf 'g' > "$run/ssh-state/hetzner/lr/gen"; jq -n --argjson t "$(jq -n 'now - 1')" '{gen:"g", ts:$t, live:[]}' > "$run/ssh-state/hetzner/lr/cache.json"
   if [ -n "${5:-}" ]; then printf '%s' "$5" > "$run/bead.assignee"; echo in_progress > "$run/bead.status"; else echo open > "$run/bead.status"; fi
@@ -100,7 +100,7 @@ base='
   PATH="$SANDBOX_PATH"; NL_RUN="$run"; export NL_RUN
   log()  { echo "LOG $*" >> "$run/lines.txt"; }
   warn() { echo "WARN $*" >> "$run/lines.txt"; }
-  GC_CITY="$run/city"; PILOT_SPAWN_TIMEOUT_SECS=20; PILOT_NODE_NUDGE_TIMEOUT=1; _PILOT_SLOW_SPAWN_SEEN=0; _PSR_JSON=""; _PSR_AT=""; _PSR_FRESH=0
+  GC_CITY="$run/city"; PILOT_SPAWN_TIMEOUT_SECS=20; PILOT_NODE_NUDGE_TIMEOUT="$(cat "$run/nudge.timeout" 2>/dev/null || echo 1)"; _PILOT_SLOW_SPAWN_SEEN=0; _PSR_JSON=""; _PSR_AT=""; _PSR_FRESH=0
   PILOT_NODE_SSH_STATE_DIR="$run/ssh-state"; export PILOT_NODE_SSH_STATE_DIR
   PILOT_KIMI_TEMPLATE="kimi-worker-remote"; PILOT_KIMI_WA_TEMPLATE="kimi-worker-wa-remote"
   eval "$FUNCS"
@@ -145,12 +145,14 @@ check_undone() { # <rótulo> <tag> <res> <res esperado> <bead esperada> <fechar 
   else [ "$(ncalls "$t" 'session close')" = 0 ] && ok "$lbl: a sessão ociosa que já existia NUNCA é fechada" || bad "$lbl: fechou uma sessão que já existia"; fi
 }
 echo "── controles: aviso que FALHA de verdade (rc=1, rápido) numa sessão nova continua desfazendo"
+NL_TO=30
 prep dogF_new "$NEW" 0 1;      r=$(run_dog dogF_new);  check_undone "dog/rc=1" dogF_new "$r" "res=mini alias=" "|open" 1
 [ "$(nbreakfail dogF_new)" = 1 ] && ok "dog/rc=1: a falha real conta UMA vez no disjuntor" || bad "dog/rc=1: falhas no disjuntor = $(nbreakfail dogF_new) (esperava 1)"
 logged dogF_new 'o aviso falhou (rc=1)' && ok "dog/rc=1: o log mantém «o aviso falhou (rc=1)»" || bad "dog/rc=1: o log perdeu «o aviso falhou»"
 prep waF_new "$NEW" 0 1 wa-worker-remote-1; r=$(run_wa waF_new); check_undone "wa/rc=1" waF_new "$r" "rc=1" "|open" 1
 [ "$(nbreakfail waF_new)" = 1 ] && ok "wa/rc=1: a falha real conta UMA vez no disjuntor" || bad "wa/rc=1: falhas no disjuntor = $(nbreakfail waF_new) (esperava 1)"
 prep kimiF_new "$NEW" 0 1;     r=$(run_kimi kimiF_new); check_undone "kimi/rc=1" kimiF_new "$r" "res=mini alias=" "|open" 1
+NL_TO=1
 echo "── controle: sessão ociosa que JÁ existia (ramo idle do WA): o aviso é a única entrega — estourar desfaz, e a sessão nunca é fechada"
 prep waI "$IDLE_WA" 4 0 wa-worker-remote-1; r=$(run_wa waI 60); check_undone "wa/idle estourado" waI "$r" "rc=1" "|open" 0
 [ "$(ncalls waI 'session new')" = 0 ] && [ "$(ncalls waI 'session wake')" = 0 ] && ok "wa/idle: nada foi aberto nem acordado (o cenário é o idle de verdade)" || bad "wa/idle: abriu ou acordou sessão"

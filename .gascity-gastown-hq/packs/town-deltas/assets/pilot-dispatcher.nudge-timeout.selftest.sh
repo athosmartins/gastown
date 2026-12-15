@@ -107,7 +107,8 @@ case "$CFG_LINE" in *':-60}"'*) ok "a linha de configuração diz :-60" ;; *) ba
 # ── (2) nenhum ponto de aviso ficou com prazo fixo ou sem prazo ───────────────────────────────────────────────────────────────────────────────────────────────────
 echo "── todos os pontos de aviso leem a variável"
 # vazio → lista vazia e o teste reprova (a varredura não pode passar vazia); falhou → idem
-SITES="$(grep -nE 'gc --city "\$GC_CITY" session (nudge|submit) ' "$DISPATCHER" | grep -vE '^[0-9]+:[[:space:]]*#')"
+# ga-f69xz88: fora o aviso da devolução de bead da crew (ga-5apvwd3, `timeout "$_nt"`): prazo PRÓPRIO (PILOT_CREW_RELEASE_NUDGE_TIMEOUT, 20 s), não é entrega ao nó, e o arquivo o lia como ponto sem a variável (3 falhas já em main)
+SITES="$(grep -nE 'gc --city "\$GC_CITY" session (nudge|submit) ' "$DISPATCHER" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -vF 'timeout "$_nt" gc --city')"
 NSITES=$(printf '%s\n' "$SITES" | grep -c . || true)
 [ "$NSITES" -ge 6 ] && ok "achei $NSITES pontos de aviso (nudge/submit) no dispatcher" || bad "só achei $NSITES pontos de aviso — a varredura está cega ou um ponto sumiu"
 BADSITES="$(printf '%s\n' "$SITES" | grep -vE 'timeout "\$\{PILOT_NODE_NUDGE_TIMEOUT:-60\}" gc --city' | grep . || true)"
@@ -177,10 +178,12 @@ wait
 r="$(tail -1 "$WORK/run.dflt/out" 2>/dev/null)"
 [ "$r" = "res=node alias=dog-remote-1" ] && [ -f "$WORK/run.dflt/nudge.delivered" ] && ok "padrão (variável ausente → 60) + aviso de 20 s: a bead vai ao nó (dog-remote-1) e o aviso chegou" || bad "padrão + aviso de 20 s: '$r' delivered=$([ -f "$WORK/run.dflt/nudge.delivered" ] && echo sim || echo não) — $(head -c 300 "$WORK/run.dflt/lines.txt" 2>/dev/null | tr '\n' ' ')"
 r="$(tail -1 "$WORK/run.old15/out" 2>/dev/null)"
-[ "$r" = "res=mini alias=" ] && [ ! -f "$WORK/run.old15/nudge.delivered" ] && grep -q 'o aviso falhou (rc=124)' "$WORK/run.old15/lines.txt" 2>/dev/null \
-  && ok "prazo 15 + aviso de 20 s: estoura (rc=124) e a bead segue no mini — o defeito que a bead descreve" || bad "prazo 15 + aviso de 20 s: '$r' (esperava res=mini com 'o aviso falhou (rc=124)')"
+# ga-f69xz88: antes, este aviso cortado (rc=124) numa sessão recém-aberta desfazia o despacho (o defeito de ga-2hd02v.3.24 e depois de ga-f69xz88); agora a sessão é nova, a bead já é do alias e o worker a acha: «aviso atrasado», a bead FICA no nó.
+# O corte em si continua provado: o aviso NÃO foi entregue (sem nudge.delivered) — o prazo 15 é honrado. O contrato completo (3 pontos, sessão nova e acordada, controles) mora em pilot-dispatcher.nudge-late.selftest.sh.
+[ "$r" = "res=node alias=dog-remote-1" ] && [ ! -f "$WORK/run.old15/nudge.delivered" ] && grep -q 'aviso atrasado (rc=124' "$WORK/run.old15/lines.txt" 2>/dev/null \
+  && ok "prazo 15 + aviso de 20 s: o aviso é cortado (rc=124, não entregue) e, com a sessão nova, vira «aviso atrasado»: a bead FICA no nó (ga-f69xz88)" || bad "prazo 15 + aviso de 20 s: '$r' (esperava res=node com 'aviso atrasado (rc=124' e sem entrega)"
 asg="$(cat "$WORK/run.old15/bead.assignee" 2>/dev/null || true)"; st="$(cat "$WORK/run.old15/bead.status" 2>/dev/null || true)"
-[ -z "$asg" ] && [ "$st" = open ] && ok "o despacho desfeito deixa a bead aberta e sem dono (assignee='$asg' status='$st')" || bad "a bead não voltou ao estado de antes (assignee='$asg' status='$st')"
+[ "$asg" = dog-remote-1 ] && [ "$st" = in_progress ] && ok "o despacho de pé deixa a bead atribuída ao alias e em andamento (assignee='$asg' status='$st')" || bad "a bead não ficou com o alias (assignee='$asg' status='$st')"
 r="$(tail -1 "$WORK/run.junk/out" 2>/dev/null)"
 [ "$r" = "res=node alias=dog-remote-1" ] && ok "valor ilegível ('abc') + aviso de 20 s: vale 60 e a bead vai ao nó (não vira 'timeout abc', rc=125 em todo aviso)" || bad "valor ilegível quebrou o aviso: '$r'"
 for ln in $SITE_LINES; do

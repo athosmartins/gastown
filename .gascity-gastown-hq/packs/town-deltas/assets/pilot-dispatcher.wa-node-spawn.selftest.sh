@@ -525,7 +525,8 @@ r=$(O wa-worker-remote-2)
 eq "o aviso (nudge) falhou: a sessão abriu mas ninguém avisou — fecha, solta, confirma, devolve 1" "$r $(ord)$(stt)" "rc=1 gc:list bd:update gc:new gc:nudge gc:close bd:update bd:show $FREE"
 grep -q 'o aviso falhou (rc=1)' "$T/err" && ok "o aviso diz que foi o nudge" || fail "aviso nudge: $(cat "$T/err")"
 reset; cp "$T/b.ap2.json" "$T/state.json"; export FAKE_GC_NUDGE_RC=124
-r=$(O wa-worker-remote-2); eq "nudge com rc 124: desfaz do mesmo jeito (o nudge não é o spawn lento)" "$r $(stt)" "rc=1 $FREE"
+# ga-f69xz88: o aviso estourado (rc 124) numa sessão NOVA não desfaz mais: a bead já é do alias e o worker a acha (a garantia é a atribuição, não o aviso: o corte pode vir antes de ele enfileirar). O nudge continua sem gastar o orçamento de spawn lento (só o `session new|wake` gasta).
+r=$(O wa-worker-remote-2); eq "nudge com rc 124 numa sessão nova: «aviso atrasado» — a bead FICA com o alias e o nudge não gasta o orçamento de spawn lento" "$r $(stt) $(slow)" "rc=0 in_progress,wa-worker-remote-2,wa-worker-remote-2 0"
 reset; cp "$T/b.ap2.json" "$T/state.json"; export FAKE_GC_NEW_RC=1 FAKE_GC_CLOSE_RC=1
 r=$(O wa-worker-remote-2)
 eq "o close também falha: avisa alto e solta a bead mesmo assim — devolve 1" "$r $(stt)" "rc=1 $FREE"
@@ -731,7 +732,8 @@ eq "lista de sessões ilegível: UM apply, desfaz e devolve 1 (outro alias não 
 reset; pilot 3; export FAKE_GC_NUDGE_RC=1 FAKE_BEAD2_SKIP="$T/b.ap3.json"; r=$(D label 0)
 eq "o aviso falhou (rc 1): UM apply, desfaz e devolve 1" "$r $(napply) $(stt)" "rc=1 1 $FREE"
 reset; pilot 3; export FAKE_GC_NUDGE_RC=124 FAKE_BEAD2_SKIP="$T/b.ap3.json"; r=$(D label 0)
-eq "o aviso falhou por prazo (rc 124): UM apply, desfaz e devolve 1" "$r $(napply) $(stt)" "rc=1 1 $FREE"
+# ga-f69xz88: idem acima, pelo caminho do pilot — rc 124 do aviso numa sessão nova: UM apply, a bead FICA com o alias e devolve 0 (rc 1 do aviso, acima, segue desfazendo)
+eq "o aviso atrasou por prazo (rc 124) numa sessão nova: UM apply, a bead FICA com o alias e devolve 0" "$r $(napply) $(stt)" "rc=0 1 in_progress,wa-worker-remote-2,wa-worker-remote-2"
 reset; pilot 3; export FAKE_GC_NEW_RC=1 FAKE_BEAD2_SKIP="$T/b.ap3.json"; r=$(D label 0)
 eq "session new falhou: UM apply, desfaz e devolve 1" "$r $(napply) $(stt)" "rc=1 1 $FREE"
 # desfazer NÃO confirmado = 2 (a bead pode estar com o alias): nunca refaz o apply

@@ -129,7 +129,7 @@ sweep() {
 DSP='_pilot_node_first_dispatch story-1 "$WORK/city" "Título" 3; echo "res=$_PNF_RESULT"'
 
 echo "── 1. uma tentativa lenta ao nó por varredura (o 16 → o Hetzner → a bead seguinte, medido 14/12)"
-reset; setrc gc.nudge.rc 124
+reset; setrc gc.nudge.rc 7
 r=$(sweep '_PNF_HOST=mini16; _pilot_node_first_dispatch story-1 "$WORK/city" "T1" 3; a=$_PNF_RESULT
            _pilot_node_first_hetzner_retry story-1 "$WORK/city" "T1"; b=$_PNF_RESULT
            _PNF_HOST=""; _pilot_node_first_dispatch story-2 "$WORK/city" "T2" 3; echo "r1=$a r2=$b r3=$_PNF_RESULT"')
@@ -139,7 +139,7 @@ n_new=$(ncalls 'session new'); n_orc=$(ncalls '^oracle')
 [ "$n_orc" = 0 ] && ok "o oráculo do Hetzner nem é perguntado depois da falha do nó" || bad "o oráculo do Hetzner foi perguntado $n_orc vez(es) depois de o nó já ter estourado (esperava 0)"
 
 echo "── 2. o disjuntor entre varreduras: 2 falhas seguidas abrem; passado o prazo UMA tentativa; sucesso zera"
-reset; setrc gc.nudge.rc 124
+reset; setrc gc.nudge.rc 7
 sweep "$DSP" >/dev/null; n1=$(ncalls 'session new'); clear_calls
 sweep "$DSP" >/dev/null; n2=$(ncalls 'session new'); clear_calls
 [ "$n1" = 1 ] && [ "$n2" = 1 ] && ok "varreduras 1 e 2: o nó é tentado (o disjuntor ainda está fechado)" || bad "varreduras 1 e 2 tentaram $n1 e $n2 vez(es) (esperava 1 e 1)"
@@ -152,7 +152,7 @@ r=$(BK_OPEN=1800 sweep "$DSP"); n4=$(ncalls 'session new')
 # prazo: o RELÓGIO fica fora do teste (gate 14/12, ga-h3027mt: com load 83-92 uma varredura leva ~9 s e um prazo de 2 s vencia antes da leitura seguinte). O estado entra pelo arquivo, com o
 # aberto-até EXPLÍCITO — uma hora à frente (aberto) e um minuto atrás (vencido) —, e as margens são de minutos, muito além de qualquer varredura lenta.
 now=$(date +%s)
-reset; setrc gc.nudge.rc 124; printf '%s\t2\t%s\n' "$((now - 120))" "$((now + 3600))" > "$WORK/breaker.state"
+reset; setrc gc.nudge.rc 7; printf '%s\t2\t%s\n' "$((now - 120))" "$((now + 3600))" > "$WORK/breaker.state"
 r=$(sweep "$DSP"); n=$(ncalls 'session new')
 [ "$r" = "res=mini" ] && [ "$n" = 0 ] && ok "aberto por mais 1 h (estado escrito): a varredura não tenta o nó" || bad "aberto por mais 1 h mas a varredura deu '$r' com $n \`session new\` (esperava res=mini e 0)"
 # meia-abertura: o aberto-até já passou e as 2 falhas seguidas estão gravadas → deixa UMA tentativa passar
@@ -161,18 +161,18 @@ r=$(sweep "$DSP"); n=$(ncalls 'session new')
 [ "$r" = "res=node" ] && [ "$n" = 1 ] && ok "aberto-até vencido há 1 min: UMA tentativa (meia-abertura) e ela vai ao nó" || bad "depois do prazo deu '$r' com $n \`session new\` (esperava res=node e 1)"
 [ ! -e "$WORK/breaker.state" ] && ok "o sucesso da meia-abertura zerou o estado (arquivo tirado)" || bad "o sucesso da meia-abertura deixou o arquivo do disjuntor: $(head -c 80 "$WORK/breaker.state" | tr '\t\n' '  ')"
 # a falha da meia-abertura REABRE na hora (a contagem ainda é a das falhas seguidas): tenta uma vez e a varredura seguinte não toca o nó
-reset; setrc gc.nudge.rc 124; printf '%s\t2\t%s\n' "$((now - 3600))" "$((now - 60))" > "$WORK/breaker.state"
+reset; setrc gc.nudge.rc 7; printf '%s\t2\t%s\n' "$((now - 3600))" "$((now - 60))" > "$WORK/breaker.state"
 sweep "$DSP" >/dev/null; n=$(ncalls 'session new'); clear_calls
 r=$(sweep "$DSP"); n2=$(ncalls 'session new')
 [ "$n" = 1 ] && [ "$r" = "res=mini" ] && [ "$n2" = 0 ] && ok "a falha da meia-abertura reabre o disjuntor: tentou 1 vez e a varredura seguinte não toca o nó" || bad "meia-abertura que falha: tentativas $n e $n2, depois '$r' (esperava 1, res=mini e 0)"
 # 1 falha seguida (< 2) não abre; e o sucesso zera a contagem (o estado de 1 falha some, a próxima falha volta a ser a 1ª)
-reset; setrc gc.nudge.rc 124
+reset; setrc gc.nudge.rc 7
 sweep "$DSP" >/dev/null; n=$(ncalls 'session new'); clear_calls
 sweep "$DSP" >/dev/null; n2=$(ncalls 'session new')
 [ "$n" = 1 ] && [ "$n2" = 1 ] && ok "1 falha seguida (< 2) não abre o disjuntor: a varredura seguinte ainda tenta" || bad "depois de 1 falha: tentativas $n e $n2 (esperava 1 e 1)"
 reset; setrc gc.nudge.rc 0; printf '%s\t1\t0\n' "$now" > "$WORK/breaker.state"
 sweep "$DSP" >/dev/null; [ ! -e "$WORK/breaker.state" ] && ok "o sucesso ZEROU a contagem (1 falha gravada → arquivo tirado)" || bad "o sucesso não zerou a contagem de 1 falha"
-setrc gc.nudge.rc 124; clear_calls; sweep "$DSP" >/dev/null; n=$(ncalls 'session new'); clear_calls
+setrc gc.nudge.rc 7; clear_calls; sweep "$DSP" >/dev/null; n=$(ncalls 'session new'); clear_calls
 sweep "$DSP" >/dev/null; n2=$(ncalls 'session new')
 [ "$n" = 1 ] && [ "$n2" = 1 ] && ok "depois do sucesso uma falha nova é a 1ª: o disjuntor continua fechado (1 < 2)" || bad "depois do sucesso: tentativas $n e $n2 (esperava 1 e 1)"
 echo "   estado ilegível não fecha o nó para sempre"
@@ -181,19 +181,19 @@ r=$(sweep "$DSP"); n=$(ncalls 'session new')
 [ "$r" = "res=node" ] && [ "$n" = 1 ] && ok "arquivo do disjuntor ilegível: a tentativa passa (o disjuntor só tira custo, nunca o nó)" || bad "arquivo ilegível deu '$r' com $n \`session new\`"
 reset; printf '9999999999\t7\t9999999999\n' > "$WORK/breaker.state"; setrc gc.nudge.rc 0
 r=$(sweep "$DSP"); [ "$r" = "res=mini" ] && ok "estado legível e aberto vale (controle: o arquivo é lido)" || bad "estado aberto no arquivo mas a tentativa passou: '$r'"
-reset; setrc gc.nudge.rc 124; printf 'lixo\n' > "$WORK/breaker.state"; sweep "$DSP" >/dev/null
+reset; setrc gc.nudge.rc 7; printf 'lixo\n' > "$WORK/breaker.state"; sweep "$DSP" >/dev/null
 f=$(head -c 200 "$WORK/breaker.state" 2>/dev/null | tr '\t\n' '  ')
 case "$f" in *lixo*|'') bad "a falha seguinte não reescreveu o arquivo ilegível: '$f'" ;; *) ok "a falha seguinte reescreve o arquivo ilegível (auto-conserto)" ;; esac
 
 echo "── 3. o gancho da WA no nó conta a falha no mesmo disjuntor"
-reset; setrc gc.nudge.rc 124
+reset; setrc gc.nudge.rc 7
 RO='echo "wa-worker-remote-1" > "$WORK/bead.assignee"; echo in_progress > "$WORK/bead.status"
     _pilot_node_remote_open wa-worker-remote wa-worker-remote-1 wa-1 "$WORK/city" "Título" pilot.wa_node_alias "" whatsapp_automation || true
     echo "done"'
 sweep "$RO" >/dev/null; sweep "$RO" >/dev/null
 r=$(sweep 'if declare -F _pilot_node_breaker_open >/dev/null 2>&1; then if _pilot_node_breaker_open; then echo breaker=open; else echo breaker=closed; fi; else echo breaker=ausente; fi')
 [ "$r" = "breaker=open" ] && ok "2 aberturas da WA com o aviso estourando → disjuntor ABERTO" || bad "depois de 2 falhas do gancho da WA o disjuntor está '$r' (esperava breaker=open)"
-reset; setrc gc.nudge.rc 124
+reset; setrc gc.nudge.rc 7
 sweep "$RO" >/dev/null; setrc gc.nudge.rc 0; sweep "$RO" >/dev/null
 r=$(sweep 'if declare -F _pilot_node_breaker_open >/dev/null 2>&1; then if _pilot_node_breaker_open; then echo breaker=open; else echo breaker=closed; fi; else echo breaker=ausente; fi')
 [ "$r" = "breaker=closed" ] && ok "falha + sucesso da WA: o sucesso zera, o disjuntor segue fechado" || bad "falha+sucesso deixou o disjuntor '$r' (esperava breaker=closed)"

@@ -15433,7 +15433,7 @@ _PNF_RESULT=""        # saída: node | mini | stuck
 _PNF_ALIAS=""         # saída: dog-remote-<n> (node/stuck); vazio em mini
 _PNF_ALIAS_STATE=""   # interno de _pilot_node_pick_alias: new | asleep
 _pilot_node_first_dispatch() {
-  local _nd_id="$1" _nd_city="$2" _nd_title="$3" _nd_eff="${4:-}" _nd_alias="" _nd_state="" _nd_rc=0 _nd_t0=0 _nd_msg="" _nd_step="" _nd_sess=0 _nd_tpl="dog-remote" _nd_host=""
+  local _nd_id="$1" _nd_city="$2" _nd_title="$3" _nd_eff="${4:-}" _nd_alias="" _nd_state="" _nd_rc=0 _nd_t0=0 _nd_msg="" _nd_step="" _nd_sess=0 _nd_tpl="dog-remote" _nd_host="" _nd_late=""
   # ga-svly3kb.2.2.2: veredito do 16 → o template da sessão nova é dog-remote-mini16 (o host sai do NOME da sessão); vazio ou outro valor → dog-remote, o de antes
   [ "${_PNF_HOST:-}" != mini16 ] || _nd_tpl="dog-remote-mini16"
   _PNF_RESULT="mini"; _PNF_ALIAS=""
@@ -15485,6 +15485,11 @@ _pilot_node_first_dispatch() {
     _nd_msg="Bead nova para você: $_nd_id — $_nd_title. Ela já está atribuída ao seu alias (GC_ALIAS=$_nd_alias): ache com 'bd list --status in_progress --assignee \"\$GC_ALIAS\" --json --limit 5' e siga o protocolo do dog."
     _nd_rc=0
     timeout "${PILOT_NODE_NUDGE_TIMEOUT:-60}" gc --city "$GC_CITY" session nudge "$_nd_alias" "$_nd_msg" >/dev/null 2>&1 || _nd_rc=$?
+    # ga-f69xz88: o aviso padrão (wait-idle) espera a sessão ficar ociosa, e a que ACABOU de abrir/acordar ainda está subindo (volta do supervisor ~5-7 min, ga-cteherb; causa provável da bead): 69 dos 87 «o aviso falhou (rc=124)»
+    # com desfazer do log (24 h até 15/12) eram este ponto, e cada um desfazia o despacho, fechava a sessão remota e contava no disjuntor (1800 s, de todos os nós): os nós ficavam vazios com a fila cheia. A bead JÁ está atribuída
+    # ao alias (passo 1) e o protocolo de início do dog a acha por `bd list --assignee $GC_ALIAS`; o aviso é reforço, e o corte do `timeout` pode vir antes de ele enfileirar — a garantia é a atribuição, não o aviso. vazio (rc 0) → avisada; estourou (rc 124) com a sessão aberta/acordada NESTA passada (_nd_sess=1: o `session new|wake` do passo 2 deu 0) → «aviso atrasado»: a bead FICA com o alias,
+    # nada é desfeito e o disjuntor não recebe falha (o nó respondeu: abriu a sessão); falhou (rc≠0 e ≠124: o gc recusou ou a sessão sumiu) → «o aviso falhou», desfaz como sempre. Sessão morta de verdade: node-ghost-release / inflight-reclaim-guard.
+    if [ "$_nd_rc" -eq 124 ] && [ "$_nd_sess" = 1 ]; then _nd_late=" — aviso atrasado (rc=124 em ${PILOT_NODE_NUDGE_TIMEOUT:-60}s: a sessão acha a bead pelo alias)"; _nd_rc=0; fi
     [ "$_nd_rc" -eq 0 ] || _nd_step="o aviso falhou (rc=$_nd_rc)"
   fi
   if [ -n "$_nd_step" ]; then
@@ -15500,7 +15505,7 @@ _pilot_node_first_dispatch() {
   fi
   _PNF_RESULT="node"; _PNF_ALIAS="$_nd_alias"
   if declare -F _pilot_node_breaker_ok >/dev/null 2>&1; then _pilot_node_breaker_ok; fi   # ga-h3027mt: o nó levou uma bead — zera as falhas seguidas
-  log "  node-first (on): $_nd_id foi ao nó — alias $_nd_alias (${_nd_state}, effective=$_nd_eff)"
+  log "  node-first (on): $_nd_id foi ao nó — alias $_nd_alias (${_nd_state}, effective=$_nd_eff)$_nd_late"
   return 0
 }
 
@@ -15569,7 +15574,7 @@ _pilot_kimi_pick_alias() {
 # (orçamento de spawn gasto ou vaga ocupada: nada foi tentado), 1 = FALHA: a lista de sessões não se leu (nada foi tentado) ou o nó falhou (a atribuição, a sessão ou o aviso; o desfazer, confirmado ou não, já rodou) — o dispatch_one nomeia
 # a primeira kimi_lane_wait e a segunda kimi_lane_failed, e só a primeira fica de fora da conta de "Pilot estagnado".
 _pilot_kimi_dispatch() {
-  local _kd_id="$1" _kd_city="$2" _kd_title="$3" _kd_alias="" _kd_state="" _kd_rc=0 _kd_t0=0 _kd_msg="" _kd_step="" _kd_sess=0
+  local _kd_id="$1" _kd_city="$2" _kd_title="$3" _kd_alias="" _kd_state="" _kd_rc=0 _kd_t0=0 _kd_msg="" _kd_step="" _kd_sess=0 _kd_late=""
   local _kd_template="$PILOT_KIMI_TEMPLATE" _kd_list='bd list --status in_progress --assignee "$GC_ALIAS" --json --limit 5'
   case "$_kd_id" in
     wa-*) _kd_template="$PILOT_KIMI_WA_TEMPLATE"; _kd_list='bd -C whatsapp_automation list --status in_progress --assignee "$GC_ALIAS" --json --limit 5' ;;
@@ -15610,6 +15615,8 @@ _pilot_kimi_dispatch() {
     _kd_msg="Bead nova para você (faixa Kimi): $_kd_id — $_kd_title. Ela já está atribuída ao seu alias (GC_ALIAS=$_kd_alias): ache com '$_kd_list' e siga o seu protocolo."
     _kd_rc=0
     timeout "${PILOT_NODE_NUDGE_TIMEOUT:-60}" gc --city "$GC_CITY" session nudge "$_kd_alias" "$_kd_msg" >/dev/null 2>&1 || _kd_rc=$?
+    # ga-f69xz88: idem o dog do nó primeiro: rc 124 com a sessão aberta/acordada nesta passada (_kd_sess=1) é «aviso atrasado» — a bead JÁ é do alias e o worker a acha; nada é desfeito. rc≠0 e ≠124 → «o aviso falhou», desfaz.
+    if [ "$_kd_rc" -eq 124 ] && [ "$_kd_sess" = 1 ]; then _kd_late=" — aviso atrasado (rc=124 em ${PILOT_NODE_NUDGE_TIMEOUT:-60}s: a sessão acha a bead pelo alias)"; _kd_rc=0; fi
     [ "$_kd_rc" -eq 0 ] || _kd_step="o aviso falhou (rc=$_kd_rc)"
   fi
   if [ -n "$_kd_step" ]; then
@@ -15623,7 +15630,7 @@ _pilot_kimi_dispatch() {
     return 0
   fi
   _PNF_RESULT="node"; _PNF_ALIAS="$_kd_alias"
-  log "  faixa Kimi: $_kd_id foi ao $_kd_template — alias $_kd_alias ($_kd_state)"
+  log "  faixa Kimi: $_kd_id foi ao $_kd_template — alias $_kd_alias ($_kd_state)$_kd_late"
   return 0
 }
 
@@ -16158,6 +16165,10 @@ _pilot_node_remote_open() {
       fi
     else
       timeout "${PILOT_NODE_NUDGE_TIMEOUT:-60}" gc --city "$GC_CITY" session nudge "$_ro_alias" "$_ro_msg" >/dev/null 2>&1 || _ro_rc=$?
+      # ga-f69xz88: idem o dog do nó primeiro (_pilot_node_first_dispatch): rc 124 com a sessão NOVA/ACORDADA nesta passada (_ro_sess=1; o ramo idle acima não passa por aqui) é «aviso atrasado» — a bead já é do alias e o protocolo
+      # de início do worker a acha por `bd list --assignee $GC_ALIAS`. O aviso padrão enfileira quando não entrega (o 1º prompt da sessão drena a fila, ga-noxbv), mas o corte do `timeout` pode vir antes disso: a garantia é a
+      # atribuição, não o aviso. Nada é desfeito e o disjuntor não recebe falha. Falhou (rc≠0 e ≠124) → «o aviso falhou», desfaz.
+      if [ "$_ro_rc" -eq 124 ] && [ "$_ro_sess" = 1 ]; then _ro_how=", aviso atrasado (rc=124 em ${PILOT_NODE_NUDGE_TIMEOUT:-60}s: a sessão acha a bead pelo alias)"; _ro_rc=0; fi
     fi
     [ "$_ro_rc" -eq 0 ] || _ro_step="o aviso falhou (rc=$_ro_rc)"
     [ "$_ro_rc" -eq 0 ] || _ro_nf=1   # ga-h3027mt: aviso que falha/estoura é falha do NÓ (linha à parte: os mutantes do gancho ancoram na de cima)
