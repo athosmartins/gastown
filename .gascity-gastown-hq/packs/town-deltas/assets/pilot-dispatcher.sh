@@ -12605,7 +12605,7 @@ _pilot_priority_pool_family() {
 # first; one whose class reads but whose route does not ends in _pilot_priority_shares_or_blind's "cannot tell" (logged, the sweep counted blind).
 _pilot_priority_pool_of_pre() {
   local _routed
-  # vazio (no metadata, a null one, or no gc.routed_to) → "" here, and the dog pool below; falhou/ilegível (blank input, jq failed, not an object, a metadata that is not an object) → nothing printed, rc 1 ("cannot tell"): -e makes "no output" a failure, error() makes a non-object one
+  # vazio (no metadata, a null one, or no gc.routed_to) → "" here, and the dog pool below; falhou/ilegível (blank input, jq failed, not an object, a metadata that is a string, a list, a number or a boolean) → nothing printed, rc 1 ("cannot tell"): -e makes "no output" a failure, error() makes a non-object one
   _routed=$(printf '%s' "${1:-}" | jq -er 'if type == "object" then (.metadata["gc.routed_to"] // "") else error("not a bead object") end' 2>/dev/null) || return 1
   case "$_routed" in wa-worker|ps-worker|gastown.dog) printf '%s' "$_routed"; return 0 ;; esac
   printf 'gastown.dog'
