@@ -140,12 +140,14 @@ finalized()   { grep -q "^finalize_called:QUOTA_REQUEUE=1:REQUEUE_REASON=start-r
 any_finalize(){ grep -q "^finalize_called:" "$WORK/case.log"; }
 closed_n()    { grep -c "^gc:.*session close $1\$" "$WORK/case.log" || true; }
 sup_line()    { printf 'session lifecycle: op=start wave=0 session=%s template=gate-reviewer-remote-mbp outcome=%s duration=29s\n' "$1" "$2"; }
+# sup_log <sessão> <outcome> [<sessão> <outcome>]... — várias linhas COM o newline entre elas ($(sup_line)$(sup_line) apaga o \n final de cada uma e cola o log numa linha só)
+sup_log()     { local o="" nl=$'\n'; while [ "$#" -ge 2 ]; do o="${o}$(sup_line "$1" "$2")${nl}"; shift 2; done; printf '%s' "$o"; }
 
 PENDING="$(roster "$(row "$SID" gate-reviewer-remote-mbp start-pending false "$CREATED")")"
 CREATING="$(roster "$(row "$SID" gate-reviewer-remote-mbp creating false "$CREATED")")"
 ACTIVE="$(roster "$(row "$SID" gate-reviewer-remote-mbp active false "$CREATED")")"
 GONE="$(roster "")"      # roster legível e vazio: a sessão sumiu depois do close
-REFUSED_LOG="$(sup_line "$SID" start_enqueued)$(sup_line "$SID" provider_error)"
+REFUSED_LOG="$(sup_log "$SID" start_enqueued "$SID" provider_error)"
 
 # ── 1. O BUG: start recusado (provider_error), sessão presa em start-pending há 300 s → fecha e re-enfileira JÁ ──
 run_case "1. provider_error + start-pending há 300 s → fecha a sessão e re-enfileira (start-refused)" 300 "$REFUSED_LOG" "$PENDING" "$PENDING" "$GONE"
@@ -187,11 +189,11 @@ run_case "7. log sem linha desta sessão → espera" 300 "$(sup_line gate-review
 if any_finalize || [ "$(closed_n "$SID")" != "0" ]; then bad "agiu sem recusa registrada para a sessão"; else ok "sem recusa registrada, não age"; fi
 
 # ── 8. INERTE: já esteve active (op=start success antes) → não é «nunca foi active» ──
-run_case "8. já teve start success → não fecha" 300 "$(sup_line "$SID" start_enqueued)$(sup_line "$SID" success)$(sup_line "$SID" start_enqueued)$(sup_line "$SID" provider_error)" "$PENDING"
+run_case "8. já teve start success → não fecha" 300 "$(sup_log "$SID" start_enqueued "$SID" success "$SID" start_enqueued "$SID" provider_error)" "$PENDING"
 if any_finalize || [ "$(closed_n "$SID")" != "0" ]; then bad "fechou uma sessão que já esteve active"; else ok "sessão que já subiu uma vez não é tratada como start recusado"; fi
 
 # ── 9. INERTE: retentativa em voo (último op=start = start_enqueued) ──
-run_case "9. último op=start é start_enqueued (retentativa em voo) → espera" 300 "$(sup_line "$SID" provider_error)$(sup_line "$SID" start_enqueued)" "$PENDING"
+run_case "9. último op=start é start_enqueued (retentativa em voo) → espera" 300 "$(sup_log "$SID" provider_error "$SID" start_enqueued)" "$PENDING"
 if any_finalize || [ "$(closed_n "$SID")" != "0" ]; then bad "fechou uma sessão com retentativa de start em voo"; else ok "retentativa em voo não é recusa"; fi
 
 # ── 10. INERTE: sessão LOCAL (a fatia é do revisor remoto) ──
