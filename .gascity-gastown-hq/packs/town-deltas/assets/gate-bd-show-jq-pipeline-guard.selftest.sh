@@ -113,16 +113,21 @@ else
   bad "fewer than 2 VB_STATUS pipelines are guarded (count=${VB_GUARDED_COUNT:-0}) — ga-8fx5e"
 fi
 
-# ── 6. Drift-guard: GATE_RUN_ID (gate-run bead creation, Step 6) ─────────────
+# ── 6. Drift-guard: GATE_RUN_ID (gate-run bead creation, Step 6) and the verdict beads (Step 7) ─────────────
 # bd create --json ... | jq -r '.id // empty' — the bd create call can fail
-# (transient Dolt i/o-timeout) and without || guard, pipefail silently kills the
-# dispatcher before the empty-check at line ~2419 can fire.  The fix adds || echo "".
-# Downstream: GATE_RUN_ID="" → guarded by `if [ -z "$GATE_RUN_ID" ]` (warn + set "unknown").
-GATE_RUN_GUARDED=$(grep -c "jq -r '.id // empty' || echo \"\")" "$GATE" 2>/dev/null || echo 0)
-if [ "${GATE_RUN_GUARDED:-0}" -ge 2 ]; then
-  ok "GATE_RUN_ID and VERDICT_BEAD_ID '.id // empty' pipelines both guarded with '|| echo \"\"' (count=$GATE_RUN_GUARDED)"
+# (transient Dolt i/o-timeout) and without a guard, pipefail silently kills the
+# dispatcher before the empty-check can fire.  The fix added || echo "" to both pipelines.
+# Since ga-l23lwma both creates go through gate_bd_create_id (no pipeline at the call sites): the helper parses the id with `|| id=""`
+# and each call ends in `|| true`, so a create that gives no id leaves the id empty and the old downstream checks fire
+# (Step 6: warn + "unknown"; Step 7: abort).  The old form (>= 2 guarded pipelines) still passes.
+GATE_RUN_GUARDED=$(grep -c "jq -r '.id // empty' || echo \"\")" "$GATE" 2>/dev/null || true)
+CREATE_SITES=$(grep -c -E '^[[:space:]]*gate_bd_create_id "(gate-run bead|verdict bead)' "$GATE" 2>/dev/null || true)
+SITE_GUARDS=$(grep -c -E '^[[:space:]]+-l (verdict:pending|"source-bead:\$BEAD_ID") \|\| true$' "$GATE" 2>/dev/null || true)
+HELPER_PARSE=$(grep -c -F "jq -r '.id // empty' 2>/dev/null) || id=\"\"" "$GATE" 2>/dev/null || true)
+if [ "${GATE_RUN_GUARDED:-0}" -ge 2 ] || { [ "${CREATE_SITES:-0}" -ge 2 ] && [ "${SITE_GUARDS:-0}" -ge 2 ] && [ "${HELPER_PARSE:-0}" -ge 1 ]; }; then
+  ok "GATE_RUN_ID and VERDICT_BEAD_ID creates are guarded (old pipelines=$GATE_RUN_GUARDED, helper call sites=$CREATE_SITES, '|| true' on them=$SITE_GUARDS, helper id parse guarded=$HELPER_PARSE)"
 else
-  bad "GATE_RUN_ID or VERDICT_BEAD_ID '.id // empty' pipeline(s) unguarded (count=${GATE_RUN_GUARDED:-0}) — silent-crash on bd create failure kills dispatcher before empty-check guard fires (ga-8fx5e follow-up)"
+  bad "GATE_RUN_ID or VERDICT_BEAD_ID create is unguarded (old pipelines=${GATE_RUN_GUARDED:-0}, helper call sites=${CREATE_SITES:-0}, '|| true' on them=${SITE_GUARDS:-0}, helper id parse guarded=${HELPER_PARSE:-0}) — silent-crash on bd create failure kills dispatcher before empty-check guard fires (ga-8fx5e follow-up)"
 fi
 
 echo

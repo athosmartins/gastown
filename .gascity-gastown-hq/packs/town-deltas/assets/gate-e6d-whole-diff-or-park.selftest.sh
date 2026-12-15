@@ -277,7 +277,7 @@ fi
 # ── 4. wiring in the real file ───────────────────────────────────────────────────────────────────────────
 echo "── 4. wiring: the diff is built once, before the gate-run exists ──"
 L_PARK="$(grep -n '^# SELFTEST-EXTRACT gate-diff-park: BEGIN' "$DISPATCHER" | head -1 | cut -d: -f1)"
-L_RUN="$(grep -n '^GATE_RUN_ID=\$(bd -C "\$GC_CITY" create' "$DISPATCHER" | head -1 | cut -d: -f1)"
+L_RUN="$(grep -n '^gate_bd_create_id "gate-run bead"' "$DISPATCHER" | head -1 | cut -d: -f1)"   # ga-l23lwma: the create goes through gate_bd_create_id
 # The guard runs twice (Step 4b-1, the primary check, long before; Step 5b, the safety net, right before Step 6). Step 5c must
 # follow the LAST one before the gate-run is created — a yielded marker should never pay for a diff it will not review.
 L_SIB="$(grep -n 'live_sibling_run_for_branch "\$BRANCH" "\$RIG" "\$BRANCH_SHA"' "$DISPATCHER" | awk -F: -v r="${L_RUN:-0}" '$1 < r { l = $1 } END { print l }')"

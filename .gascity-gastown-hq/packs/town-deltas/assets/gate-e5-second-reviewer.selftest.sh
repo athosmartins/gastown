@@ -1471,7 +1471,7 @@ case "$OUT" in *"COVERAGE REPORT (required)"*"|Coverage: <"*) ok "gate_e5_task_v
 AFTER5="$(awk '/# SELFTEST-EXTRACT e5-admit-step5: END/ {f=1; next} f && !/^[[:space:]]*#/ && /gate_e5_enabled/ {print NR": "$0}' "$DISPATCHER")"
 [ -z "$AFTER5" ] && ok "after the Step 5 admission the dispatcher never reads the flag again (Phase C's own read is earlier in the file and is about spending, not admission)" || bad "the flag is read again after Step 5:
 $AFTER5"
-N_DESC="$(awk '/^GATE_RUN_ID=\$\(bd -C "\$GC_CITY" create/ {f=1} f && /GATE_E5_RUN_DESC_LINE/ {n++} f && /--json/ {exit} END {print n+0}' "$DISPATCHER")"
+N_DESC="$(awk '/^gate_bd_create_id "gate-run bead"/ {f=1} f && /GATE_E5_RUN_DESC_LINE/ {n++} f && /\|\| true$/ {exit} END {print n+0}' "$DISPATCHER")"   # ga-l23lwma: the call (not the old bd create pipeline) ends in || true
 check "the gate-run bead is created with the run-record line in its description" 1 "$N_DESC"
 
 # ── 13. gate attempt 4, blocking issue 2: a flag that is ON while the E5 is not running must not be silent ──────

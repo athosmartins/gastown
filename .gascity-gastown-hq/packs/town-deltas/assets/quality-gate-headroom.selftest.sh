@@ -383,7 +383,7 @@ DEFER_EXIT_LN=$(awk '
   }
   /Headroom DEFER/ { in_block=1 }
 ' "$DISPATCHER")
-RUN_CREATE_LN=$(grep -n 'GATE_RUN_ID=\$(bd -C "\$GC_CITY" create' "$DISPATCHER" | head -1 | cut -d: -f1 || true)
+RUN_CREATE_LN=$(grep -n '^gate_bd_create_id "gate-run bead"' "$DISPATCHER" | head -1 | cut -d: -f1 || true)   # ga-l23lwma: the create goes through gate_bd_create_id
 if [ -n "$DEFER_EXIT_LN" ] && [ -n "$RUN_CREATE_LN" ] && [ "$DEFER_EXIT_LN" -lt "$RUN_CREATE_LN" ]; then
   ok "DEFER's exit (L$DEFER_EXIT_LN) strictly precedes gate-run creation (L$RUN_CREATE_LN) — no run bead can be created that sweep"
 else
