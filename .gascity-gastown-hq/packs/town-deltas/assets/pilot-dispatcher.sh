@@ -12597,11 +12597,16 @@ _pilot_priority_pool_family() {
 
 # _pilot_priority_pool_of_pre <bead-json> — ga-09sqcl2: the pool a bead that _pilot_priority_pool_bound_pre accepted goes to: its gc.routed_to when that
 # is a pool, else the dog pool (the only other way pool_bound_pre returns 0: the explicit story.rig resolves to gastown.dog with no persistent crew).
-# Only meaningful AFTER pool_bound_pre returned 0. A bead that is not an object prints the dog pool as well, which is harmless: the caller's own
-# pool_bound_pre test already ran and this value only feeds the same-capacity check.
+# Only meaningful AFTER pool_bound_pre returned 0 — that is what makes the dog pool the right answer for a bead that was READ and carries no pool route.
+# What this function owns is the third state (ga-8lvpx7l): a bead that cannot be read as an object (empty or blank input, not JSON, not an object, a
+# metadata that is a string, a list, a number or a boolean) prints NOTHING and returns 1 = "cannot tell". A bead with no metadata, or a null one, WAS read:
+# it carries no route. The dog pool is never the stand-in for "could not read": a bead bound for gastown.dog cedes to a P0/P1 waiting behind the dog pool.
+# The caller hands the empty name on to _pilot_priority_yield_for, which cedes nothing on it: a bead whose priority class cannot be read returns there
+# first; one whose class reads but whose route does not ends in _pilot_priority_shares_or_blind's "cannot tell" (logged, the sweep counted blind).
 _pilot_priority_pool_of_pre() {
   local _routed
-  _routed=$(printf '%s' "${1:-}" | jq -r '.metadata["gc.routed_to"] // ""' 2>/dev/null) || _routed=""
+  # vazio (no metadata, a null one, or no gc.routed_to) → "" here, and the dog pool below; falhou/ilegível (blank input, jq failed, not an object, a metadata that is not an object) → nothing printed, rc 1 ("cannot tell"): -e makes "no output" a failure, error() makes a non-object one
+  _routed=$(printf '%s' "${1:-}" | jq -er 'if type == "object" then (.metadata["gc.routed_to"] // "") else error("not a bead object") end' 2>/dev/null) || return 1
   case "$_routed" in wa-worker|ps-worker|gastown.dog) printf '%s' "$_routed"; return 0 ;; esac
   printf 'gastown.dog'
   return 0
