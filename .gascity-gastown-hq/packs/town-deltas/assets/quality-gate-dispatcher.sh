@@ -6978,9 +6978,9 @@ _gate_bd_create_landed() {
   ef=$(mktemp "${TMPDIR:-/tmp}/gc-gate-bdcreate-err.XXXXXX" 2>/dev/null) || ef=""
   # vazio ([]) → ninguém tem o token: _GATE_BD_LANDED_ID="" e quem chamou pode criar de novo; falhou/ilegível (bd falha, a resposta não é uma lista JSON) → return 1: desconhecido, nunca "não está lá"
   out=$(bd -C "$GC_CITY" list --json --all --include-infra --limit 0 "${la[@]}" 2>"${ef:-/dev/null}") || rc=$?
-  # vazio/falhou (stderr ilegível) → _GATE_BD_READ_ERR="" e a linha abaixo põe "bd list exited rc=N": o log perde só o texto
+  # vazio/falhou (stderr ilegível) → _GATE_BD_READ_ERR="" e a linha abaixo põe "the read-back exited rc=N": o log perde só o texto
   if [ -n "$ef" ]; then _GATE_BD_READ_ERR=$(head -c 2000 "$ef" 2>/dev/null) || true; rm -f "$ef"; fi
-  if [ "$rc" -ne 0 ]; then [ -n "$_GATE_BD_READ_ERR" ] || _GATE_BD_READ_ERR="bd list exited rc=$rc"; return 1; fi
+  if [ "$rc" -ne 0 ]; then [ -n "$_GATE_BD_READ_ERR" ] || _GATE_BD_READ_ERR="the read-back exited rc=$rc"; return 1; fi
   _GATE_BD_LANDED_ID=$(printf '%s' "$out" | jq -er --arg t "create_token: $tok" 'if type == "array" then (map(select((.description // "") | split("\n") | map(. == $t) | any)) | (.[0].id // "")) else error("not a list") end' 2>/dev/null) \
     || { _GATE_BD_LANDED_ID=""; _GATE_BD_READ_ERR="the answer is not a JSON list of beads: $(_gate_bd_oneline "$out")"; return 1; }
   return 0
