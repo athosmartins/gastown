@@ -27,8 +27,8 @@ stderr-dropped@@R1 R3 V2@@--json 2>"${ef:-/dev/null}") || rc=$?@@--json 2>/dev/n
 stderr-not-read@@R1 R3 V2@@    err=""<NL>    if [ -n "$ef" ]; then err=$(head -c 2000 "$ef" 2>/dev/null) || true; rm -f "$ef"; fi@@    err=""<NL>    if [ -n "$ef" ]; then rm -f "$ef"; fi
 stdout-not-logged@@R18@@stdout=[$(_gate_bd_oneline "$out")]"@@stdout=[]"
 id-parse-takes-null@@R18@@jq -r '.id // empty' 2>/dev/null) || id=""@@jq -r '.id' 2>/dev/null) || id=""
-read-back-dropped@@R2 V3 R12 R17 H3@@rb=0; _gate_bd_create_landed "$tok" ${want[@]+"${want[@]}"} || rb=$?@@rb=0; _GATE_BD_LANDED_ID=""
-last-attempt-not-read-back@@R12 R17 R3 V2@@    rb=0; _gate_bd_create_landed "$tok" ${want[@]+"${want[@]}"} || rb=$?@@    rb=0; if [ "$try" -lt "$tries" ]; then _gate_bd_create_landed "$tok" ${want[@]+"${want[@]}"} || rb=$?; fi
+read-back-dropped@@R2 V3 R12 R17 H3@@rbt=1; rb=0; _gate_bd_create_landed "$tok" ${want[@]+"${want[@]}"} || rb=$?@@rbt=1; rb=0; _GATE_BD_LANDED_ID=""
+last-attempt-not-read-back@@R12 R17 R3 V2@@    rbt=1; rb=0; _gate_bd_create_landed "$tok" ${want[@]+"${want[@]}"} || rb=$?@@    rbt=1; rb=0; if [ "$try" -lt "$tries" ]; then _gate_bd_create_landed "$tok" ${want[@]+"${want[@]}"} || rb=$?; fi
 unknown-read-as-not-there@@R4 R10 R11 V4@@if [ "$rb" -ne 0 ]; then@@if false; then
 unknown-then-retries-anyway@@R4 V4@@      break<NL>    fi<NL>    if [ -n "$_GATE_BD_LANDED_ID" ]; then@@      :<NL>    fi<NL>    if [ -n "$_GATE_BD_LANDED_ID" ]; then
 token-not-matched@@R6 V6@@map(. == $t) | any@@map(true) | any
@@ -40,10 +40,15 @@ nonzero-rc-with-id-rejected@@R9@@    if [ -n "$id" ]; then<NL>      GATE_BD_CREA
 json-flag-dropped@@R5 R1 V5@@ --json 2>"${ef:-/dev/null}") || rc=$?@@ 2>"${ef:-/dev/null}") || rc=$?
 title-dropped@@R5 V5@@create "$title" ${flags[@]+"${flags[@]}"}@@create ${flags[@]+"${flags[@]}"}
 seconds-constant@@R8@@    secs=$((SECONDS - t0))@@    secs=0
-nap-removed@@R1 V1 R15@@then sleep "$nap" || true; fi@@then :; fi
-nap-hardcoded@@R15@@sleep "$nap" || true@@sleep 5 || true
+nap-removed@@R1 V1 R15@@if [ "$try" -lt "$tries" ] && [ "$nap" -gt 0 ]; then sleep "$nap" || true; fi@@if [ "$try" -lt "$tries" ] && [ "$nap" -gt 0 ]; then :; fi
+nap-hardcoded@@R15@@if [ "$try" -lt "$tries" ] && [ "$nap" -gt 0 ]; then sleep "$nap" || true@@if [ "$try" -lt "$tries" ] && [ "$nap" -gt 0 ]; then sleep 5 || true
+read-back-not-repeated@@R4 R10 R11 V4@@while [ "$rb" -ne 0 ] && [ "$rbt" -lt "$rbtries" ]; do@@while false; do
+read-back-asked-one-too-many@@R4 R10 R11 V4@@[ "$rbt" -lt "$rbtries" ]; do@@[ "$rbt" -le "$rbtries" ]; do
+read-back-repeated-after-it-answered@@R1@@while [ "$rb" -ne 0 ] && [ "$rbt" -lt "$rbtries" ]; do@@while [ "$rbt" -lt "$rbtries" ]; do
+retried-read-back-without-a-nap@@R4 R10 R11 V4@@      if [ "$nap" -gt 0 ]; then sleep "$nap" || true; fi<NL>      rbt=$((rbt + 1))@@      :<NL>      rbt=$((rbt + 1))
+retry-read-back-dropped@@R4 R10 R11 V4@@      rbt=$((rbt + 1)); rb=0; _gate_bd_create_landed "$tok" ${want[@]+"${want[@]}"} || rb=$?@@      rbt=$((rbt + 1)); rb=0
 nap-after-the-last-attempt@@R3 V2@@if [ "$try" -lt "$tries" ] && [ "$nap" -gt 0 ]; then sleep@@if [ "$nap" -gt 0 ]; then sleep
-read-back-before-the-nap@@R1@@    if [ "$try" -lt "$tries" ] && [ "$nap" -gt 0 ]; then sleep "$nap" || true; fi<NL>    rb=0; _gate_bd_create_landed "$tok" ${want[@]+"${want[@]}"} || rb=$?@@    rb=0; _gate_bd_create_landed "$tok" ${want[@]+"${want[@]}"} || rb=$?<NL>    if [ "$try" -lt "$tries" ] && [ "$nap" -gt 0 ]; then sleep "$nap" || true; fi
+nap-also-after-the-read-back@@R1@@    rbt=1; rb=0; _gate_bd_create_landed "$tok" ${want[@]+"${want[@]}"} || rb=$?@@    rbt=1; rb=0; _gate_bd_create_landed "$tok" ${want[@]+"${want[@]}"} || rb=$?; if [ "$try" -lt "$tries" ] && [ "$nap" -gt 0 ]; then sleep "$nap" || true; fi
 one-attempt-too-many@@R3 V2@@  while [ "$try" -lt "$tries" ]; do@@  while [ "$try" -le "$tries" ]; do
 tries-not-validated@@R14@@  case "$tries" in [1-5]) ;; *) tries=2 ;; esac@@  :
 tries-range-widened@@R14@@case "$tries" in [1-5]) ;;@@case "$tries" in [1-9]) ;;
