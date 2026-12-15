@@ -62,7 +62,7 @@ was final. Each is now asked again, bounded; every one still ends in the inert s
 
 | read | log line it used to end on | now | knobs (default; anything outside the range = the default) |
 |---|---|---|---|
-| global variable-session count | `cannot read the global variable-session count` (28 rounds / 98 min) | waits for the session-list refresh in flight and asks again: `GATE_VARIABLE_COUNT_WAIT_SECS`/`GATE_VARIABLE_COUNT_POLL_SECS` = 9 polls; log `Variable-session count unreadable — waiting…` then `…read after Ns` | `GATE_VARIABLE_COUNT_WAIT_SECS` 90 (0-300; 0 = the old immediate fail-closed), `GATE_VARIABLE_COUNT_POLL_SECS` 10 (1-60) |
+| global variable-session count | `cannot read the global variable-session count` (28 rounds / 98 min) | waits for the session-list refresh in flight and asks again: `GATE_VARIABLE_COUNT_WAIT_SECS`/`GATE_VARIABLE_COUNT_POLL_SECS` = 9 polls; log `Variable-session count unreadable — waiting…`, one `…still unreadable after Ns (poll i/n)` per poll that does not answer (it also re-stamps the heartbeat the watchdog reads), then `…read after Ns` | `GATE_VARIABLE_COUNT_WAIT_SECS` 90 (0-300; 0 = the old immediate fail-closed), `GATE_VARIABLE_COUNT_POLL_SECS` 10 (1-60) |
 | claim `bd show` of the marker | `claim read FAILED` (24 rounds / 60 min) | up to 3 reads, a nap between; an ANSWER ("raced away", "already dispatching") is never re-read | `GATE_CLAIM_READ_TRIES` 3 (1-5; 1 = the old single read), `GATE_CLAIM_READ_RETRY_SLEEP` 8 (0-60) |
 | read-back of a failed create | `bd-create UNKNOWN` → `GAVE UP … after 1 attempt(s)` (13 aborted admissions) | read-back asked up to 3 times | `GATE_BD_READBACK_TRIES` 3 (1-5; 1 = the old single read-back) |
 

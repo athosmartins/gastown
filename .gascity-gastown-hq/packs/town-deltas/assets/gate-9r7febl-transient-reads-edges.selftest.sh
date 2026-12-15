@@ -9,6 +9,8 @@
 # CONTRACT pinned here: a poll is never longer than the whole wait. When POLL > WAIT the poll becomes WAIT, so the wait is ONE honest poll of WAIT seconds
 # and the log says the interval it really uses. A poll that fits (POLL <= WAIT) is untouched, and so are WAIT=0 (the old immediate fail-closed) and a wait
 # whose count is read on the first poll. Still unreadable when the budget is spent = rc 1 = fail CLOSED, never a number.
+# Also pinned: every poll that does not answer logs one `still unreadable after Ns (poll i/n)` line. log() re-stamps the dispatcher heartbeat, and the
+# daemon-presence-watchdog calls the dispatcher wedged after 600 s without it: a WAIT near the top of its 0-300 s range with slow reads would otherwise be silent that long.
 #
 # Usage: bash gate-9r7febl-transient-reads-edges.selftest.sh        GATE_9R7_DISPATCHER=<other copy> bash ...   (A/B)
 # Exit 0 iff every assertion holds. The last line is `RESULTADO falhas=N de M: <ids of the scenarios that failed>`.
@@ -125,6 +127,20 @@ eq E6 "the defaults (90/10): 9 polls of 10 s, as before" "$(sleeps_)/$(slept_)" 
 run 999 0 10
 eq E7 "WAIT=0 is still the old immediate fail-closed: rc 1, no poll" "$(rc_)/$(sleeps_)/$(shim_)" "1/0/1"
 nhas E7 "…and the log stays quiet" "$(log_)" "waiting"
+
+echo "── every poll that does not answer leaves a log line (log() re-stamps the heartbeat the watchdog reads) ──"
+
+run 999 30 10
+eq E8 "WAIT=30, POLL=10, never answers: 3 polls and 3 'still unreadable' lines" "$(sleeps_)/$(grep -c 'still unreadable' "$ROOT/w/log.txt")" "3/3"
+has E8 "…the first line says poll 1/3" "$(log_)" "still unreadable after 10s (poll 1/3)"
+has E8 "…and the last says poll 3/3 after 30s" "$(log_)" "still unreadable after 30s (poll 3/3)"
+
+run 2 30 10
+eq E9 "the count answers on the 2nd poll: rc 0 and ONE 'still unreadable' line" "$(rc_)/$(grep -c 'still unreadable' "$ROOT/w/log.txt")" "0/1"
+has E9 "…then the read, after 20 s" "$(log_)" "read after 20s"
+
+run 999 5 10
+eq E10 "the clamped single poll leaves one line too (poll 1/1)" "$(grep -c 'still unreadable after 5s (poll 1/1)' "$ROOT/w/log.txt")" "1"
 
 echo
 echo "RESULTADO falhas=$FAIL de $((PASS+FAIL)):${FAILED_IDS:- nenhum}"

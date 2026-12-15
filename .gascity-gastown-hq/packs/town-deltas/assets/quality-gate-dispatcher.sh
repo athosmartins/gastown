@@ -6830,6 +6830,8 @@ _gate_variable_count_wait_retry() {
       log "Variable-session count read after $(( SECONDS - _t0 ))s of waiting (${_GVSC_DETAIL:-no detail}) (ga-9r7febl)."
       return 0
     fi
+    # one line per poll that did not answer: log() re-stamps the heartbeat the daemon-presence-watchdog reads (it calls the dispatcher wedged after 600 s without it), which a WAIT near its 300 s top with slow reads would otherwise let go stale
+    log "Variable-session count still unreadable after $(( SECONDS - _t0 ))s (poll $_i/$_n) (ga-9r7febl)."
   done
   return 1
 }
