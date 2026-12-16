@@ -403,16 +403,23 @@ _gate_lr_content_families() {
 # module (a clean first name hides nothing); only the top-level name counts (os.path is os).
 # A line is read by its SHAPE, not parsed, so the shape is strict: a line that has the WORD `import` and is not exactly a plain `import a, b [as c]` or
 # `from x import a, b | * | (` is a line this reader cannot read as an import, and it prints "?" — what it cannot read it does not clear (`x = 1; import os`, an
-# `if x: import os`, a `\` continuation, a trailing comment that says import). A line that is only a comment is skipped: it runs nothing. An `import` inside a
-# string is read too, and a false hit costs one ordinary review.
+# `if x: import os`, a trailing comment that says import), and neither does a line that ends in a `\` continuation (the next line is half of this one) nor a line
+# that starts with `from` and is not the whole of a plain from-import. A line that is only a comment is skipped: it runs nothing. An `import` inside a string is
+# read too, and a false hit costs one ordinary review. (A carriage return, which Python reads as a line break, is refused before this runs: _gate_lr_content_check.)
+# What this is not: a Python parser. Each round of review has found one more way a line-by-line reader and the interpreter can disagree, and each was closed with a
+# test; the closing argument is an `ast` walk over the whole file at base and at head (the imports the diff ADDS, as Python sees them), which needs the file at two
+# commits and a helper script. It is the next hardening, not this one: the gate models a worker's mistake, not a hostile worker, and what catches what slips past
+# is the sample and the switch.
 _gate_lr_bad_import() {
   local text="$1" mods m allow=" json re datetime time html collections itertools functools typing math textwrap string enum dataclasses __future__ calendar "
   # vazio → no import line (nothing printed: clean); falhou/ilegível → rc 1, which the caller reads as "could not tell"
   mods=$(awk '
     /^[[:space:]]*#/ { next }
-    !/(^|[^A-Za-z0-9_])import([^A-Za-z0-9_]|$)/ { next }
+    /\\[[:space:]]*$/ { print "?"; next }
     /^[[:space:]]*import[[:space:]]+[A-Za-z0-9_.,[:space:]]+(#.*)?$/ { s=$0; sub(/^[[:space:]]*import[[:space:]]+/,"",s); sub(/#.*/,"",s); n=split(s, parts, ","); for (i=1; i<=n; i++) { m=parts[i]; gsub(/^[[:space:]]+/,"",m); sub(/[[:space:]].*/,"",m); sub(/\..*/,"",m); print (m=="" ? "." : m) } next }
     /^[[:space:]]*from[[:space:]]+[A-Za-z0-9_.]+[[:space:]]+import[[:space:]]+[A-Za-z0-9_*,()[:space:]]+(#.*)?$/ { s=$0; sub(/^[[:space:]]*from[[:space:]]+/,"",s); sub(/[[:space:]].*/,"",s); sub(/\..*/,"",s); print (s=="" ? "." : s); next }
+    /^[[:space:]]*from[[:space:]]/ { print "?"; next }
+    !/(^|[^A-Za-z0-9_])import([^A-Za-z0-9_]|$)/ { next }
     { print "?" }
   ' <<< "$text") || return 1
   while IFS= read -r m; do
@@ -446,6 +453,11 @@ _gate_lr_content_check() {
     # content, even one that reads "+++ ..." (an added line whose own text starts with "++ " — python reads `++ f(x)` as a unary plus on the call, which RUNS it)
     added=$(printf '%s\n' "$out" | awk '/^diff --git/{h=0; next} /^@@/{h=1; next} h && /^\+/{print substr($0,2)}') || { GATE_LR_CONTENT_RC=2; GATE_LR_CONTENT_WHY="the added lines of $f could not be extracted"; return 0; }
     [ -n "$added" ] || continue
+    # Python ends a line at a carriage return, and git and this reader do not: "# note<CR>import os" is a comment to the reader and a comment plus an import to
+    # Python. A CR anywhere in the added text is a line break the lane does not see, so nothing after it can be cleared (a file with CRLF endings goes to a reviewer)
+    case "$added" in
+      *$'\r'*) GATE_LR_CONTENT_RC=1; GATE_LR_CONTENT_WHY="an added line of $f carries a carriage return — Python reads it as a line break the lane's line-by-line reader does not see — the panel lane is for code it can read as written"; return 0 ;;
+    esac
     while IFS=$'\t' read -r label re; do
       [ -n "$label" ] || continue
       g=0
