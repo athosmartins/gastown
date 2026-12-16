@@ -224,6 +224,16 @@ STARVE_MIN = int(os.environ.get("STARVE_MIN", "20"))
 # as urgent ones. Priority 0/1 keep the base STARVE_MIN (most conservative).
 STARVE_MIN_PRI2 = int(os.environ.get("STARVE_MIN_PRI2", str(STARVE_MIN * 2)))
 STARVE_MIN_PRI3 = int(os.environ.get("STARVE_MIN_PRI3", str(STARVE_MIN * 6)))
+# RARO_STARVE_MIN (ga-blns1af): a fix of a rare finding (label raro-de:*) waits behind the features and takes at most 1 of
+# every 4 worker slots BY DECISION (Athos 11/12, ga-dnap4dj; pilot-dispatcher.sh "ga-dnap4dj.1"), so a long wait is its
+# normal state, not a failing dispatch path: on 15/12 five of them were mailed "dispatch failing" at 1271-1523 min. The
+# starve alarm for one starts at this ceiling (72 h, the Mayor's figure) instead of at the priority grace above; the
+# longer of the two wins, so 0 (or less) turns the exception off.
+# ausente → 4320; ilegível (não é inteiro) → 4320 também: um typo neste env não derruba o import
+try:
+    RARO_STARVE_MIN = int(os.environ.get("ARC_RARO_STARVE_MIN", "4320"))
+except ValueError:      # a typo in this env must not stop the whole reconciler at import
+    RARO_STARVE_MIN = 4320
 # RECLAIM_CAP: mirrors MAX_RECLAIMS in inflight-reclaim-guard.py (scripts/
 # inflight-reclaim-guard.py:106) and _FILTER_RECLAIM_CAP in pilot-dispatcher.sh:1111.
 # No single source of truth yet — keep in sync by hand. (POOL_BY_RIG_BASENAME below had
@@ -694,6 +704,19 @@ def _has_prefix(labels, prefix):
         if lab == prefix or lab.startswith(prefix + ":"):
             return True
     return False
+
+
+def _is_raro_fix(bead):
+    """True iff `bead` is the fix of a rare finding that waits behind the features by design (ga-blns1af): a label that
+    starts with "raro-de:" — the Pilot's own test for what it holds under the 1-in-4 cap (pilot-dispatcher.sh
+    _pilot_raro_label_state: any(startswith("raro-de:"))) — AND priority 2, 3 or 4. The guard opens these at P3
+    (quality-gate-guard.sh), so a P0/P1 one was raised by somebody who wants it now: if the cap holds it, that is news
+    for the Mayor, and it keeps the strict grace like every P0/P1 (see STARVE_MIN_PRI2). Labels are read through
+    _get_labels: a bead whose labels it cannot read has none, and a priority that is missing or is not the number 2, 3
+    or 4 (the string "3" included) is not 2-4 — both land on "not raro", the alarm side, the safe direction for an
+    exception that mutes."""
+    return (any(lab.startswith("raro-de:") for lab in _get_labels(bead))
+            and bead.get("priority") in (2, 3, 4))
 
 
 def _is_epic(bead):
@@ -2977,6 +3000,11 @@ def _alarm_starving(rig_root, bead, age_min, now, state, gate_depth=None, gate_t
                     "bead, but that does not show the pool cap is not the cause: %s. "
                     "Containment by the pool session cap was neither confirmed nor ruled "
                     "out." % (getattr(cap_evidence, "why", "") or _CapEvidence.why))
+    if _is_raro_fix(bead):   # ga-blns1af: past the ceiling, the one line that says what kind of bead this is
+        cap_line += ("\nRaro fix (label raro-de:*): by the Athos's decision of 11/12 (ga-dnap4dj) it waits behind the features "
+                     "and takes at most 1 of every 4 worker slots, so it alarms only after ARC_RARO_STARVE_MIN=%dmin of "
+                     "waiting and this one is past it — check whether the raro lane drains (docs/runbooks/pilot-raro-cap.md), "
+                     "not only the dispatch path." % RARO_STARVE_MIN)
 
     body = (
         "APPROVED-STATE-RECONCILER: buildable bead starving — dispatch path failing\n\n"
@@ -5051,10 +5079,16 @@ def _process_store(rig_root, now, state, pilot_alive, built_ids, blocked_ids,
             STARVE_MIN_PRI2 if priority == 2 else
             STARVE_MIN
         )
+        # ga-blns1af: a raro-de:* fix waits behind the features by the Athos's decision (see RARO_STARVE_MIN above): its
+        # grace is the longer of the raro ceiling and the priority's. Past it the bead goes through every check below like any other.
+        grace_why = "priority=%s" % priority
+        if _is_raro_fix(bead):
+            effective_starve_min = max(effective_starve_min, RARO_STARVE_MIN)
+            grace_why += ", raro-de:* fix: waits behind the features by design, ARC_RARO_STARVE_MIN"
         if starve_age_min < effective_starve_min:
             _log("  %s: no signal, not flowing, first-seen-approved=%.1fmin "
-                 "< STARVE_MIN=%d (priority=%s) — grace" % (
-                 bead_id, starve_age_min, effective_starve_min, priority))
+                 "< STARVE_MIN=%d (%s) — grace" % (
+                 bead_id, starve_age_min, effective_starve_min, grace_why))
             continue
 
         # ga-9lcp7m: a bead that was BLOCKED waits from the release, not from the approval. The clock
@@ -5078,8 +5112,8 @@ def _process_store(rig_root, now, state, pilot_alive, built_ids, blocked_ids,
                 _log("  %s: released from its blocking dependencies by %s — the wait counts from there "
                      "(%.1fmin), not from the approval" % (bead_id, release_what, starve_age_min))
                 if starve_age_min < effective_starve_min:
-                    _log("  %s: no signal, released %.1fmin ago < STARVE_MIN=%d (priority=%s) — grace" % (
-                         bead_id, starve_age_min, effective_starve_min, priority))
+                    _log("  %s: no signal, released %.1fmin ago < STARVE_MIN=%d (%s) — grace" % (
+                         bead_id, starve_age_min, effective_starve_min, grace_why))
                     continue
 
         # pilot:held / pilot:held-until:<epoch> — mirrors pilot-dispatcher.sh's
