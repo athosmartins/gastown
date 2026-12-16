@@ -336,10 +336,13 @@ def tally(log_path, days, now, cities=None):
 
     fast = sum(1 for e in last_decision.values() if e.get("lane") == "fast")
     tr_granted = {m: e for m, e in last_decision.items() if e.get("lane") == "task-rapida"}   # the task-rapida lane's own grants: not fast, not "normal"
-    normal = len(last_decision) - fast - len(tr_granted)
+    # the low-risk lane's grants: zero reviewers like the fast lane, but not the DOC/TEST lane and not a diff that went to the normal gate. They are counted
+    # apart; what that lane saved, and what its sample found, is gate-lane-lowrisk-report.py's to say (it reads the lane's own events), not this tally's
+    lr_granted = {m: e for m, e in last_decision.items() if e.get("lane") == "lowrisk"}
+    normal = len(last_decision) - fast - len(tr_granted) - len(lr_granted)
     buckets, bounced = {}, 0
     for e in last_decision.values():
-        if e.get("lane") in ("fast", "task-rapida"):
+        if e.get("lane") in ("fast", "task-rapida", "lowrisk"):
             continue
         code = e.get("reason_code") or ""
         if not code:
@@ -397,6 +400,7 @@ def tally(log_path, days, now, cities=None):
         "reviewer_runs_saved": saved, "saved_unmatched_assumed_1": unmatched,
         "doc_test_only_bounced_by_check": bounced, "normal_reasons": buckets, "lane_revoked_at_push": revoked,
         "unreadable_lines": bad, "undatable_lines": undatable,
+        "lr_granted": len(lr_granted),
         "tr_granted": len(tr_granted), "tr_refused": sum(tr_refusals.values()), "tr_refusals": tr_refusals,
         "tr_runs": len(first), "tr_first_pass": sum(1 for c in first.values() if c.get("result") == "PASS"),
         "tr_first_fail": sum(1 for c in first.values() if c.get("result") == "FAIL"),
@@ -481,6 +485,8 @@ def render(r):
             out.append(f"    {n:>4}  {name}")
     if r["tr_granted"] or r["tr_refused"]:
         out += _render_tr(r)
+    if r["lr_granted"]:
+        out.append(f"  faixa low-risk: concedida {r['lr_granted']} (sem revisor; a amostra de 1 em 5 e o % de FAIL dela: gate-lane-lowrisk-report.py)")
     if r["unreadable_lines"]:
         out.append(f"  ATENÇÃO: {r['unreadable_lines']} linha(s) do log ilegíveis foram puladas — os números desta apuração podem estar subcontados.")
     if info:
