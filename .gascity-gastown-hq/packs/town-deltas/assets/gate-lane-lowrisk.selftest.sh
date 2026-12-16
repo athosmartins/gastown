@@ -399,6 +399,27 @@ for pair in 'requests.post("http://x", json=d)|requests' 'import subprocess|subp
   newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n'"$line"$'\n'; fin; doneb; B=$BR
   decide "$B" DRV_BEAD="$GOOD"; expect "an added panel line with $what" normal panel-external-call
 done
+# a line ADDED with a content that starts with "++ " is "+++ ..." in the diff, the same three characters as a file header: python reads "++ f(x)" as a unary plus on the
+# call, which RUNS it. The reader must tell a header (before the first hunk) from a line of content (after it), never skip a line by how it looks
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n++ requests.post(x)\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "an added line that looks like a diff header (++ + a call)" normal panel-external-call
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n++ subprocess.run(x)\n-- y\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "…and another one, next to a line that starts like a removal header" normal panel-external-call
+# names that reach the same things without saying them
+for pair in 'importlib.import_module("x")|importlib' 'getattr(a, "b")()|getattr' 'setattr(a, "b", c)|setattr' 'compile(src, "f", "exec")|compile' 'g = globals()|globals' 'import pickle|pickle' 'import ctypes|ctypes'; do
+  line="${pair%|*}"; what="${pair##*|}"
+  newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n'"$line"$'\n'; fin; doneb; B=$BR
+  decide "$B" DRV_BEAD="$GOOD"; expect "an added panel line that reaches code by name: $what" normal panel-external-call
+done
+# a NEW import is a new capability: only a small list of modules that cannot act on the outside may be imported by the panel's diff
+for line in 'import json' 'import re' 'from datetime import datetime' 'import json, re' 'from collections import defaultdict' 'import html as h'; do
+  newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n'"$line"$'\n'; fin; doneb; B=$BR
+  decide "$B" DRV_BEAD="$GOOD"; expect "a new import of a module that cannot act outside: '$line'" lowrisk granted
+done
+for line in 'import os' 'import json, os' 'from os import path' 'import requests' 'from . import helper' 'from .x import y' 'import sqlite3' 'import shutil as s' 'from urllib import request'; do
+  newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n'"$line"$'\n'; fin; doneb; B=$BR
+  decide "$B" DRV_BEAD="$GOOD"; expect "a new import outside the list: '$line'" normal panel-external-call
+done
 newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\nhtml = "<b>Sem tarefas</b>"\nrows.sort(key=lambda r: r.prio)\ncolor = "#336699"\n'; fin; doneb; B=$BR
 decide "$B" DRV_BEAD="$GOOD"; expect "presentation-only lines (a label, a sort, a colour)" lowrisk granted
 newb; app "$PANEL" 3; put docs/runbooks/api.md $'call requests.post(url) from the panel\nuse subprocess.run\n'; fin; doneb; B=$BR
