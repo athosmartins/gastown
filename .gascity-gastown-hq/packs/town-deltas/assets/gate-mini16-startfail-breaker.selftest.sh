@@ -41,6 +41,8 @@ cat > "$C/scripts/gc-session-ssh" <<'SH'
 exit 0
 SH
 chmod +x "$C/scripts/gc-session-ssh"
+# ga-is8j8xp.2: o pick lê a lista de sessões (as pendentes contam contra o teto) antes de dizer `room`; esta cidade não tem sessão pendente
+printf '#!/bin/sh\necho '"'"'{"sessions":[]}'"'"'\n' > "$C/scripts/gc-session-list-cached.sh"
 : > "$C/.gc/gate-remote-mini16.on"
 
 # O roster que `gc session list --json` devolve (uma linha por sessão): o nome do incidente NÃO tem o template dentro.

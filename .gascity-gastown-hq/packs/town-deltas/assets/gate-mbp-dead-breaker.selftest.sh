@@ -53,6 +53,8 @@ case "${GC_SSH_HOST:-}" in mbp) : ;; *) printf 'dog-remote-adhoc-1\n' ;; esac
 exit 0
 SH
   chmod +x "$c/scripts/gc-session-ssh"
+  # ga-is8j8xp.2: o pick lê a lista de sessões (as pendentes contam contra o teto) antes de dizer `room`; esta cidade não tem sessão pendente
+  printf '#!/bin/sh\necho '"'"'{"sessions":[]}'"'"'\n' > "$c/scripts/gc-session-list-cached.sh"
   : > "$c/.gc/gate-remote-reviewers.on"
   : > "$c/.gc/gate-remote-mbp.on"
 }
