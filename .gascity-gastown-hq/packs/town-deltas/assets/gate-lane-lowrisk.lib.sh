@@ -16,7 +16,10 @@
 #               tokens, passwords, .env, keys) — gate_lowrisk_never_class, a list of words tested one by one in the selftest;
 #   * content   the added lines carry no run of 8+ digits and no credential shape (the fast lane's scanner, three passes: the net diff, every commit
 #               and its message, every merge commit's message), and the added lines of a PANEL file make no call that acts on the outside, writes to a
-#               disk or a database, spawns a process or reads a secret (_gate_lr_content_families): "internal panel with no external action";
+#               disk or a database, spawns a process, reaches code by name or reads a secret (_gate_lr_content_families, a denylist), and import only
+#               modules of a short list that cannot act on the outside (_gate_lr_bad_import, the other direction): "internal panel with no external action".
+#               A net, not a proof — the panel is executable code and a determined author can write around a denylist; the sample and the switch are
+#               what catch what it lets through (see WHAT IT IS NOT);
 #   * tests     every changed test that has a runner runs and exits 0 (the fast lane's runner, scrubbed environment); a test with no runner is no grant;
 #   * the draw  the bead is not in the sample: cksum(bead id) mod 5 != 0. Decided LAST, so only a change that was ELIGIBLE can be sampled and the
 #               sample is a fair picture of what the lane lets through (GATE_LOWRISK_SAMPLE_EVERY, 1..10, default 5; 1 would sample everything).
@@ -388,7 +391,30 @@ _gate_lr_content_families() {
     sql-write   'insert[[:space:]]+into|delete[[:space:]]+from|drop[[:space:]]+table|alter[[:space:]]+table|truncate[[:space:]]+table|update[[:space:]]+[^[:space:]]+[[:space:]]+set' \
     file-write  'open\([^)]*,[[:space:]]*(mode[[:space:]]*=[[:space:]]*)?["'"'"'][rbt]*[wax+][rbt+]*["'"'"']|os\.(remove|unlink|rename|replace|makedirs|mkdir|rmdir|chmod)|shutil\.|\.write_text\(|\.write_bytes\(|\.unlink\(' \
     environ     'os\.environ|getenv' \
+    dynamic     'importlib|getattr\(|setattr\(|delattr\(|(^|[^[:alnum:]_.])compile\(|globals\(|locals\(|__builtins__|__subclasses__|pickle|marshal|ctypes' \
     secret      'password|passwd|secret|api_?key|credential|bearer|authorization|private_key|token'
+  return 0
+}
+
+# _gate_lr_bad_import <added_text> — a NEW import is a new capability, so what the panel's diff may import is a small LIST of modules that cannot act on the outside
+# (the denylist above cannot name every way out; this is the other direction, and the one that does not need to). Prints the first module an added `import` /
+# `from ... import` line names that is not on the list ("." for a relative import: it reaches other code of the repo), and nothing when every import is on it or
+# there is none. rc 1 (nothing printed) when the text could not be read: the caller reads that as "could not tell", never as clean. `import a, b` is read per
+# module (a clean first name hides nothing); only the top-level name counts (os.path is os). A line is read by its shape, not parsed: an `import` inside a string
+# is read too, and a false hit costs one ordinary review.
+_gate_lr_bad_import() {
+  local text="$1" mods m allow=" json re datetime time html collections itertools functools typing math textwrap string enum dataclasses __future__ operator calendar "
+  # vazio → no import line (nothing printed: clean); falhou/ilegível → rc 1, which the caller reads as "could not tell"
+  mods=$(awk '
+    /^[[:space:]]*import[[:space:]]+/ { s=$0; sub(/^[[:space:]]*import[[:space:]]+/,"",s); sub(/#.*/,"",s); n=split(s, parts, ","); for (i=1; i<=n; i++) { m=parts[i]; gsub(/^[[:space:]]+/,"",m); sub(/[[:space:]].*/,"",m); sub(/\..*/,"",m); print (m=="" ? "." : m) } next }
+    /^[[:space:]]*from[[:space:]]+/ { s=$0; sub(/^[[:space:]]*from[[:space:]]+/,"",s); sub(/[[:space:]].*/,"",s); sub(/\..*/,"",s); print (s=="" ? "." : s) }
+  ' <<< "$text") || return 1
+  while IFS= read -r m; do
+    [ -n "$m" ] || continue
+    case "$allow" in *" $m "*) ;; *) printf '%s' "$m" | cut -c1-40; return 0 ;; esac
+  done <<EOF
+$mods
+EOF
   return 0
 }
 
@@ -396,7 +422,7 @@ _gate_lr_content_families() {
 # _gate_lr_content_families. Sets GATE_LR_CONTENT_RC (0 clean | 1 a family matched | 2 could not read) and GATE_LR_CONTENT_WHY (the file and the family,
 # NEVER the line). Only added lines are read: removing a call is not adding one. A grep that errors is rc 2, never "no match".
 _gate_lr_content_check() {
-  local git_fn="$1" base="$2" head="$3" files="$4" f out rc added families label re g
+  local git_fn="$1" base="$2" head="$3" files="$4" f out rc added families label re g bad_mod
   GATE_LR_CONTENT_RC=0; GATE_LR_CONTENT_WHY=""
   if [ -z "$files" ]; then return 0; fi
   # vazio → no family (nothing to test against: rc 2, never "clean"); falhou/ilegível → rc 2
@@ -410,8 +436,9 @@ _gate_lr_content_check() {
     if [ "$rc" != "0" ]; then
       GATE_LR_CONTENT_RC=2; GATE_LR_CONTENT_WHY="git could not show the added lines of $f (rc=$rc)"; return 0
     fi
-    # vazio → no added line; falhou/ilegível → rc 2
-    added=$(printf '%s\n' "$out" | awk '/^\+\+\+ /{next} /^\+/{print substr($0,2)}') || { GATE_LR_CONTENT_RC=2; GATE_LR_CONTENT_WHY="the added lines of $f could not be extracted"; return 0; }
+    # vazio → no added line; falhou/ilegível → rc 2. A file HEADER (--- / +++) exists only before the first hunk: after the first `@@` EVERY line that starts with "+" is
+    # content, even one that reads "+++ ..." (an added line whose own text starts with "++ " — python reads `++ f(x)` as a unary plus on the call, which RUNS it)
+    added=$(printf '%s\n' "$out" | awk '/^diff --git/{h=0; next} /^@@/{h=1; next} h && /^\+/{print substr($0,2)}') || { GATE_LR_CONTENT_RC=2; GATE_LR_CONTENT_WHY="the added lines of $f could not be extracted"; return 0; }
     [ -n "$added" ] || continue
     while IFS=$'\t' read -r label re; do
       [ -n "$label" ] || continue
@@ -425,6 +452,11 @@ _gate_lr_content_check() {
     done <<EOF
 $families
 EOF
+    # vazio → no import outside the list (clean for this file); falhou/ilegível → rc 2: the imports of $f could not be read
+    bad_mod=$(_gate_lr_bad_import "$added") || { GATE_LR_CONTENT_RC=2; GATE_LR_CONTENT_WHY="the imports added to $f could not be read"; return 0; }
+    if [ -n "$bad_mod" ]; then
+      GATE_LR_CONTENT_RC=1; GATE_LR_CONTENT_WHY="an added line of $f imports '$bad_mod', which is not on the lane's short list of modules that cannot act on the outside (a new import is a new capability) — the panel lane is for code that only reads and renders"; return 0
+    fi
   done <<EOF
 $files
 EOF
