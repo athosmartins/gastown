@@ -1498,6 +1498,8 @@ respawn_reviewer_slot() {
         _new_sid=$(echo "$_json" | jq -r '.session_id // empty' 2>/dev/null || echo "")
         if [ -n "$_new_sid" ]; then
           _rs_tpl="$GATE_REMOTE_PICK_TEMPLATE"
+          # ga-is8j8xp.2: o mesmo aviso ao pick, para a sessão remota que a re-convocação acabou de abrir
+          gate_remote_note_spawn "$GATE_REMOTE_PICK_TEMPLATE" "$_json" || true
         else
           warn "  Re-convene: node spawn for slot ${_idx} gave no session - falling back to the local reviewer (ga-2hd02v.1.9)."
           _json="{}"
@@ -22131,6 +22133,8 @@ This bead ID will be delivered to the reviewer session via nudge with exact comm
       SESSION_ID=$(echo "$SESSION_JSON" | jq -r '.session_id // empty' 2>/dev/null || echo "")
       if [ -n "$SESSION_ID" ]; then
         REVIEWER_TEMPLATE[$((i - 1))]="$GATE_REMOTE_PICK_TEMPLATE"
+        # ga-is8j8xp.2: este sweep acabou de abrir uma sessão remota que o cache de `gc session list` ainda não mostra: anota para os próximos picks (a lib a diz no log se não puder; falhar aqui nunca derruba a rodada)
+        gate_remote_note_spawn "$GATE_REMOTE_PICK_TEMPLATE" "$SESSION_JSON" || true
       else
         warn "  Reviewer $i: node spawn gave no session (spawn_err=${_spawn_err:-none}) - falling back to the local reviewer (ga-2hd02v.1.9)."
         SESSION_JSON="{}"

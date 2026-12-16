@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # gate-remote-reviewers.lib.sh — qual revisor o gate abre: o do nó Hetzner primeiro, o local só se o nó não puder (ga-2hd02v.1.9)
 #
-# Contents: O que é · A flag · O nó · O mini 16 · O MBP · O disjuntor do 16 · Os pendentes · gate_remote_flag_state · gate_remote_node_state · _gate_remote_pending_count · _gate_remote_admission_state · _gate_remote_presence_state · gate_remote_mini16_note · gate_remote_pick_template
+# Contents: O que é · A flag · O nó · O mini 16 · O MBP · O disjuntor do 16 · Os pendentes · A carga do sweep · gate_remote_flag_state · gate_remote_node_state · _gate_remote_pending_count · gate_remote_note_spawn · _gate_remote_admission_state · _gate_remote_presence_state · gate_remote_mini16_note · gate_remote_pick_template
 #
 # O QUE É. Escolhe, a cada revisor que o quality-gate-dispatcher vai abrir, entre `gate-reviewer` (mini) e `gate-reviewer-remote` (a
 # sessão tem `-remote-` no nome; o provider híbrido a manda ao nó). A TAREFA é a mesma: esta lib decide ONDE o Claude roda, nunca O QUE
@@ -23,6 +23,11 @@
 # compartilhado de `gc session list` (scripts/gc-session-list-cached.sh em modo watcher, TTL 30: nunca espera o Dolt), menos as que já estão no `list-running` (contam UMA vez); o teto do host, o do template e o slot_cap de RAM valem contra a soma.
 # Só lê quando o `list-running` ainda diz «cabe». Lista que não se lê (shim ausente, rc≠0, estouro, não é JSON, {"ok":false}, sem o array `sessions`, saída vazia) é `unknown:`: nunca «room» e nunca «0 pendentes»; lista lida e sem pendentes vale 0.
 # GATE_REMOTE_COUNT_PENDING: ausente ou exatamente 1 liga; qualquer outro valor desliga (a lista nem é lida: o comportamento de antes). Limite: só entram as pendentes do template do passo (o gate não conhece as de outros templates do mesmo host).
+# A CARGA DO SWEEP (ga-is8j8xp.2). O cache acima tem JANELA CEGA: o pick o aceita com até 300 s de idade e a lista dentro dele pode ser mais velha (um refresh leva 13-79 s), e a rajada que causa o bug são rodadas leves de ~100 s, que cabem nela
+# (o ga-byzxcno.1 declara a mesma lacuna como residual para o teto LOCAL, onde uma rodada de excesso se tolera; no teto do host remoto o excesso é o próprio bug). O que ESTE sweep abriu o dispatcher sabe na hora: `gate_remote_note_spawn <template> <json>`,
+# chamada nos dois pontos que abrem revisor remoto, exporta GATE_REMOTE_SWEEP_SPAWNS="<epoch>:<template>:<nome> ...", que o `exec bash "$0"` da rodada seguinte herda. Uma entrada conta como pendente do passo quando é do template dele, tem até
+# GATE_REMOTE_PENDING_CARRY_SECS (padrão 420) de idade, o nome não está no `list-running` e não consta da lista do cache em estado nenhum (se o cache a conhece, é ele quem diz o que ela é). Entrada malformada ou relógio mudo = `unknown:`, nunca «0 pendentes».
+# Limites: a carga vale só dentro do sweep (o que o sweep anterior abriu já tem minutos e o cache costuma cobri-lo, sem garantia); só entra o que o JSON do spawn nomeia; uma sessão que morreu logo depois de aberta e já saiu do cache segue contada até a janela fechar (contar a mais só adia uma admissão).
 # O dispatcher a carrega à prova de falha (lib ausente ou quebrada = tudo local) e chama `gate_remote_pick_template` SEM `$(...)` (o
 # log escreve em stdout e seria engolido), lendo GATE_REMOTE_PICK_TEMPLATE, GATE_REMOTE_PICK_KIND (inert = flag desligada | node |
 # fallback = flag ligada e o nó não serve) e GATE_REMOTE_PICK_WHY (uma linha de log).
@@ -146,17 +151,36 @@ _gate_remote_claude_state() {
   return 0
 }
 
+# _gate_remote_carry_entry <entrada> — "<epoch> <template> <nome>" de uma entrada de GATE_REMOTE_SWEEP_SPAWNS, ou NADA quando ela não é «<epoch>:<template>:<nome>»: epoch só de dígitos (até 12) e as duas fichas só [A-Za-z0-9_.-]. É a única
+#   definição de «entrada bem formada», de quem lê a carga (malformada = unknown) e de quem a escreve (malformada cai na poda). vazio (nada impresso) = malformada; não há outro jeito de falhar.
+_gate_remote_carry_entry() {
+  local e="${1:-}" ep="" rest="" et="" en=""
+  case "$e" in *:*:*) : ;; *) return 0 ;; esac
+  ep="${e%%:*}"; rest="${e#*:}"; et="${rest%%:*}"; en="${rest#*:}"
+  case "$ep" in ''|*[!0-9]*) return 0 ;; esac
+  [ "${#ep}" -le 12 ] || return 0
+  case "$et" in ''|*[!A-Za-z0-9_.-]*) return 0 ;; esac
+  case "$en" in ''|*[!A-Za-z0-9_.-]*) return 0 ;; esac
+  printf '%s %s %s' "$ep" "$et" "$en"
+  return 0
+}
+
 # _gate_remote_pending_count <template> <list-running> <timeout-bin> — quantas sessões do TEMPLATE o gate já atribuiu e o host ainda não iniciou, e que o `list-running` não mostra (ga-is8j8xp.2). Uma linha: "<n>" ou "unknown:<porquê>".
 #   n = as sessões do template em 'creating' ou 'start-pending' (não fechadas) no cache de `gc session list`, menos as que o `list-running` ($2, um nome por linha) já tem: essas contam lá, UMA vez. Uma pendente SEM nome não se confere
 #   com o `list-running` e conta (contar a mais só adia uma admissão). Sessão de outro template, ou em outro estado, não conta.
 #   A lista vem do shim em modo WATCHER (GC_SESSION_CACHE_MAX_AGE > 0, TTL 30, como a contagem do teto local do dispatcher): o pick nunca ESPERA uma leitura do Dolt; com o cache mais velho que o TTL o shim no máximo dispara o refresh
 #   destacado e único que todos os watchers já compartilham. GATE_SESSION_LIST_SHIM troca o caminho (costura do dispatcher e dos selftests); GATE_SESSION_LIST_TIMEOUT_SECS (padrão 30) e GATE_REMOTE_PENDING_MAX_AGE_SECS (idade máxima
 #   do cache, padrão 300, o mesmo padrão da contagem do teto local) só valem inteiros >= 1, senão o padrão.
-#   vazio (lista lida, nenhuma pendente do template) → 0, e 0 vale; falhou/ilegível (sem caminho do shim, ele ausente ou ilegível, sem timeout/gtimeout, rc ≠ 0, estouro, saída que não é JSON, {"ok":false}, sem o array `sessions`, saída vazia) → unknown, NUNCA 0
+#   Soma a CARGA DO SWEEP (cabeçalho, «A carga do sweep»): as entradas de GATE_REMOTE_SWEEP_SPAWNS do template, com até GATE_REMOTE_PENDING_CARRY_SECS (padrão 420) de idade, que não estão no `list-running` nem na lista do cache.
+#   vazio (lista lida, nenhuma pendente do template, sem carga que valha) → 0, e 0 vale; falhou/ilegível (sem caminho do shim, ele ausente ou ilegível, sem timeout/gtimeout, rc ≠ 0, estouro, saída que não é JSON, {"ok":false}, sem o array `sessions`,
+#   saída vazia, uma entrada da carga malformada, o relógio mudo) → unknown, NUNCA 0
 _gate_remote_pending_count() {
   local tpl="${1:-}" running="${2:-}" tbin="${3:-}" shim="${GATE_SESSION_LIST_SHIM:-}" secs="${GATE_SESSION_LIST_TIMEOUT_SECS:-30}" max="${GATE_REMOTE_PENDING_MAX_AGE_SECS:-300}" raw="" rc=0 n=""
+  local cwin="${GATE_REMOTE_PENDING_CARRY_SECS:-420}" carry="" e="" f="" ep="" et="" en="" now="" nl='
+'
   case "$secs" in ''|*[!0-9]*|0) secs=30 ;; esac
   case "$max" in ''|*[!0-9]*|0) max=300 ;; esac
+  case "$cwin" in ''|*[!0-9]*|0) cwin=420 ;; esac
   if [ -z "$shim" ]; then
     [ -n "${GC_CITY:-}" ] || { printf 'unknown:session list unreadable (no path for the cache shim: GC_CITY is empty)'; return 0; }
     shim="${GC_CITY}/scripts/gc-session-list-cached.sh"
@@ -170,11 +194,30 @@ _gate_remote_pending_count() {
     124|137) printf 'unknown:session list unreadable (timed out after %ss)' "$secs"; return 0 ;;
     *) printf 'unknown:session list unreadable (the cache shim said rc=%s)' "$rc"; return 0 ;;
   esac
-  # vazio (lista lida e sem pendente do template) → a conta dá 0; falhou/ilegível (jq falhou, a saída não é um objeto com o array `sessions`, ou traz ok:false) → n="" → unknown, nunca 0
-  n="$(printf '%s' "$raw" | jq -r --arg t "$tpl" --arg run "$running" '
+  # A carga do sweep: o que ESTE sweep abriu e o cache pode ainda não mostrar. vazio (sem carga, ou nenhuma entrada deste template ainda dentro da janela) → carry="" e só o cache vale;
+  # falhou/ilegível (o relógio não respondeu um número, ou uma entrada não é «<epoch>:<template>:<nome>») → unknown: sem saber se um spawn aconteceu, o pick não escolhe este passo
+  if [ -n "${GATE_REMOTE_SWEEP_SPAWNS:-}" ]; then
+    now="$(date +%s 2>/dev/null)" || now=""
+    case "$now" in ''|*[!0-9]*) printf 'unknown:pending sessions unreadable (the clock did not answer, so the spawns this sweep made cannot be aged)'; return 0 ;; esac
+    while IFS= read -r e || [ -n "$e" ]; do
+      [ -n "$e" ] || continue
+      f="$(_gate_remote_carry_entry "$e")"
+      [ -n "$f" ] || { printf 'unknown:pending sessions unreadable (GATE_REMOTE_SWEEP_SPAWNS has a malformed entry)'; return 0; }
+      ep="${f%% *}"; f="${f#* }"; et="${f%% *}"; en="${f#* }"
+      [ "$et" = "$tpl" ] || continue
+      [ $(( now - 10#$ep )) -le "$cwin" ] || continue
+      carry="${carry:+$carry$nl}$en"
+    done <<EOF
+$(printf '%s' "$GATE_REMOTE_SWEEP_SPAWNS" | tr ' ' '\n')
+EOF
+  fi
+  # vazio (lista lida, sem pendente do template e sem carga que valha) → a conta dá 0; falhou/ilegível (jq falhou, a saída não é um objeto com o array `sessions`, ou traz ok:false) → n="" → unknown, nunca 0
+  n="$(printf '%s' "$raw" | jq -r --arg t "$tpl" --arg run "$running" --arg carry "$carry" '
       if (type != "object") or ((.sessions | type) != "array") or (.ok == false) then empty
       else
         ($run | split("\n") | map(select(length > 0))) as $r
+        | ($carry | split("\n") | map(select(length > 0)) | unique) as $c
+        | ([.sessions[] | select(type == "object") | ((.session_name // .name // "") | tostring) | select(length > 0)]) as $listed
         | [.sessions[] | select(type == "object")
             | select((.template == $t) or (.agent_name == $t))
             | select(.closed != true)
@@ -182,12 +225,44 @@ _gate_remote_pending_count() {
             | ((.session_name // .name // "") | tostring)] as $p
         | ([$p[] | select(. != "") | select(. as $x | ($r | any(. == $x)) | not)] | unique | length) as $named
         | ([$p[] | select(. == "")] | length) as $anon
-        | $named + $anon
+        | ([$c[] | select(. as $x | (($r | any(. == $x)) or ($listed | any(. == $x))) | not)] | length) as $blind
+        | $named + $anon + $blind
       end' 2>/dev/null)" || n=""
   case "$n" in
     ''|*[!0-9]*) printf 'unknown:session list unreadable (the cache shim answered, but not with a session list)' ;;
     *) printf '%s' "$n" ;;
   esac
+  return 0
+}
+
+# gate_remote_note_spawn <template> <json do `gc session new`> — anota a sessão remota que o dispatcher ACABOU de abrir, para os próximos picks DESTE sweep (ga-is8j8xp.2, «A carga do sweep»). O dispatcher a chama nos dois pontos que abrem
+#   revisor remoto, só depois de um spawn de nó que devolveu sessão. Acrescenta "<epoch>:<template>:<nome>" a GATE_REMOTE_SWEEP_SPAWNS e a EXPORTA (o `exec bash "$0"` da rodada seguinte a herda); no mesmo ato poda as entradas vencidas
+#   (GATE_REMOTE_PENDING_CARRY_SECS, padrão 420) e as malformadas e guarda as 12 mais novas. Devolve sempre 0 e nunca derruba quem chama (`set -e`): o que não anota, diz (o `warn` do dispatcher, ou o stderr), e o pick segue só com o cache.
+#   vazio (o JSON não traz session_name) → nada é anotado e o log diz; falhou/ilegível (jq falhou, o nome ou o template não é uma ficha simples [A-Za-z0-9_.-], o relógio mudo) → idem
+gate_remote_note_spawn() {
+  local tpl="${1:-}" json="${2:-}" name="" now="" e="" f="" ep="" kept="" cwin="${GATE_REMOTE_PENDING_CARRY_SECS:-420}"
+  case "$cwin" in ''|*[!0-9]*|0) cwin=420 ;; esac
+  case "$tpl" in ''|*[!A-Za-z0-9_.-]*) _gate_remote_mini16_say "pending carry: the template name is not a plain token - the new session is NOT noted (only the session-list cache covers it, with its blind window)"; return 0 ;; esac
+  name="$(printf '%s' "$json" | jq -r '.session_name // empty | tostring' 2>/dev/null)" || name=""
+  case "$name" in
+    ''|*[!A-Za-z0-9_.-]*) _gate_remote_mini16_say "pending carry: the $tpl spawn came back with no readable session_name - NOT noted (only the session-list cache covers it, with its blind window)"; return 0 ;;
+  esac
+  now="$(date +%s 2>/dev/null)" || now=""
+  case "$now" in ''|*[!0-9]*) _gate_remote_mini16_say "pending carry: the clock did not answer - the $tpl spawn $name is NOT noted (only the session-list cache covers it, with its blind window)"; return 0 ;; esac
+  # vazio (sem carga ainda) → nada a podar; falhou/ilegível (entrada malformada) → a entrada cai, fica só o que vale
+  while IFS= read -r e || [ -n "$e" ]; do
+    [ -n "$e" ] || continue
+    f="$(_gate_remote_carry_entry "$e")"
+    [ -n "$f" ] || continue
+    ep="${f%% *}"
+    [ $(( now - 10#$ep )) -le "$cwin" ] || continue
+    kept="${kept:+$kept }$e"
+  done <<EOF
+$(printf '%s' "${GATE_REMOTE_SWEEP_SPAWNS:-}" | tr ' ' '\n')
+EOF
+  kept="$(printf '%s' "$kept" | tr ' ' '\n' | tail -n 11 | tr '\n' ' ')"; kept="${kept% }"
+  GATE_REMOTE_SWEEP_SPAWNS="${kept:+$kept }$now:$tpl:$name"
+  export GATE_REMOTE_SWEEP_SPAWNS
   return 0
 }
 
