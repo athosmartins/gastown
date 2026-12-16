@@ -426,6 +426,21 @@ for line in 'x = 1; import os' 'import json; import os' 'if x: import os' 'impor
   newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n'"$line"$'\n'; fin; doneb; B=$BR
   decide "$B" DRV_BEAD="$GOOD"; expect "an import the lane cannot read as a plain one: '$line'" normal panel-external-call
 done
+# Python ends a line at a carriage return too, and git and this reader do not: "# note<CR>import os" is a comment to the reader and a comment plus an import to Python.
+# A CR anywhere in what the panel's diff adds is a line break the lane does not see, so it is not cleared (and a file with CRLF endings goes to a reviewer, which is the
+# conservative side). A continuation (a line that ends with a backslash) joins the next line to this one, so a reader that takes lines one by one reads half of it.
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n# note\rimport os\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "a carriage return hides an import behind a comment" normal panel-external-call
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\nx = 1\r\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "any carriage return in the added text (here a CRLF ending)" normal panel-external-call
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\nfrom os \\\nimport json\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "a from-line continued onto the next one (from os \\ + import json)" normal panel-external-call
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\nx = 1 + \\\n    2\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "any added line that ends in a continuation is a line this reader reads by halves" normal panel-external-call
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\nfrom os\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "a line that starts with from and is not the whole of a plain from-import" normal panel-external-call
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n# a comment may end with a backslash \\\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "a comment ending in a backslash continues nothing (python ends a comment at the line end)" lowrisk granted
 newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n# import os is not needed here\n'; fin; doneb; B=$BR
 decide "$B" DRV_BEAD="$GOOD"; expect "a line that is only a comment can say the word (it runs nothing)" lowrisk granted
 newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\nfrom collections import (\n    defaultdict,\n    OrderedDict,\n)\n'; fin; doneb; B=$BR
