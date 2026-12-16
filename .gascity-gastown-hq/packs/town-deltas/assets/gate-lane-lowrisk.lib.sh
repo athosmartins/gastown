@@ -391,7 +391,7 @@ _gate_lr_content_families() {
     sql-write   'insert[[:space:]]+into|delete[[:space:]]+from|drop[[:space:]]+table|alter[[:space:]]+table|truncate[[:space:]]+table|update[[:space:]]+[^[:space:]]+[[:space:]]+set' \
     file-write  'open\([^)]*,[[:space:]]*(mode[[:space:]]*=[[:space:]]*)?["'"'"'][rbt]*[wax+][rbt+]*["'"'"']|os\.(remove|unlink|rename|replace|makedirs|mkdir|rmdir|chmod)|shutil\.|\.write_text\(|\.write_bytes\(|\.unlink\(' \
     environ     'os\.environ|getenv' \
-    dynamic     'importlib|getattr\(|setattr\(|delattr\(|(^|[^[:alnum:]_.])compile\(|globals\(|locals\(|__builtins__|__subclasses__|pickle|marshal|ctypes' \
+    dynamic     'importlib|getattr\(|setattr\(|delattr\(|attrgetter|methodcaller|(^|[^[:alnum:]_.])compile\(|globals\(|locals\(|__builtins__|__subclasses__|__class__|__bases__|__base__|__mro__|__globals__|__code__|__closure__|pickle|marshal|ctypes' \
     secret      'password|passwd|secret|api_?key|credential|bearer|authorization|private_key|token'
   return 0
 }
@@ -400,14 +400,20 @@ _gate_lr_content_families() {
 # (the denylist above cannot name every way out; this is the other direction, and the one that does not need to). Prints the first module an added `import` /
 # `from ... import` line names that is not on the list ("." for a relative import: it reaches other code of the repo), and nothing when every import is on it or
 # there is none. rc 1 (nothing printed) when the text could not be read: the caller reads that as "could not tell", never as clean. `import a, b` is read per
-# module (a clean first name hides nothing); only the top-level name counts (os.path is os). A line is read by its shape, not parsed: an `import` inside a string
-# is read too, and a false hit costs one ordinary review.
+# module (a clean first name hides nothing); only the top-level name counts (os.path is os).
+# A line is read by its SHAPE, not parsed, so the shape is strict: a line that has the WORD `import` and is not exactly a plain `import a, b [as c]` or
+# `from x import a, b | * | (` is a line this reader cannot read as an import, and it prints "?" — what it cannot read it does not clear (`x = 1; import os`, an
+# `if x: import os`, a `\` continuation, a trailing comment that says import). A line that is only a comment is skipped: it runs nothing. An `import` inside a
+# string is read too, and a false hit costs one ordinary review.
 _gate_lr_bad_import() {
-  local text="$1" mods m allow=" json re datetime time html collections itertools functools typing math textwrap string enum dataclasses __future__ operator calendar "
+  local text="$1" mods m allow=" json re datetime time html collections itertools functools typing math textwrap string enum dataclasses __future__ calendar "
   # vazio → no import line (nothing printed: clean); falhou/ilegível → rc 1, which the caller reads as "could not tell"
   mods=$(awk '
-    /^[[:space:]]*import[[:space:]]+/ { s=$0; sub(/^[[:space:]]*import[[:space:]]+/,"",s); sub(/#.*/,"",s); n=split(s, parts, ","); for (i=1; i<=n; i++) { m=parts[i]; gsub(/^[[:space:]]+/,"",m); sub(/[[:space:]].*/,"",m); sub(/\..*/,"",m); print (m=="" ? "." : m) } next }
-    /^[[:space:]]*from[[:space:]]+/ { s=$0; sub(/^[[:space:]]*from[[:space:]]+/,"",s); sub(/[[:space:]].*/,"",s); sub(/\..*/,"",s); print (s=="" ? "." : s) }
+    /^[[:space:]]*#/ { next }
+    !/(^|[^A-Za-z0-9_])import([^A-Za-z0-9_]|$)/ { next }
+    /^[[:space:]]*import[[:space:]]+[A-Za-z0-9_.,[:space:]]+(#.*)?$/ { s=$0; sub(/^[[:space:]]*import[[:space:]]+/,"",s); sub(/#.*/,"",s); n=split(s, parts, ","); for (i=1; i<=n; i++) { m=parts[i]; gsub(/^[[:space:]]+/,"",m); sub(/[[:space:]].*/,"",m); sub(/\..*/,"",m); print (m=="" ? "." : m) } next }
+    /^[[:space:]]*from[[:space:]]+[A-Za-z0-9_.]+[[:space:]]+import[[:space:]]+[A-Za-z0-9_*,()[:space:]]+(#.*)?$/ { s=$0; sub(/^[[:space:]]*from[[:space:]]+/,"",s); sub(/[[:space:]].*/,"",s); sub(/\..*/,"",s); print (s=="" ? "." : s); next }
+    { print "?" }
   ' <<< "$text") || return 1
   while IFS= read -r m; do
     [ -n "$m" ] || continue
@@ -454,7 +460,9 @@ $families
 EOF
     # vazio → no import outside the list (clean for this file); falhou/ilegível → rc 2: the imports of $f could not be read
     bad_mod=$(_gate_lr_bad_import "$added") || { GATE_LR_CONTENT_RC=2; GATE_LR_CONTENT_WHY="the imports added to $f could not be read"; return 0; }
-    if [ -n "$bad_mod" ]; then
+    if [ "$bad_mod" = "?" ]; then
+      GATE_LR_CONTENT_RC=1; GATE_LR_CONTENT_WHY="an added line of $f has the word import in a shape the lane cannot read as a plain import (a ';', a statement before it, a continuation, a trailing comment) — what it cannot read it does not clear"; return 0
+    elif [ -n "$bad_mod" ]; then
       GATE_LR_CONTENT_RC=1; GATE_LR_CONTENT_WHY="an added line of $f imports '$bad_mod', which is not on the lane's short list of modules that cannot act on the outside (a new import is a new capability) — the panel lane is for code that only reads and renders"; return 0
     fi
   done <<EOF

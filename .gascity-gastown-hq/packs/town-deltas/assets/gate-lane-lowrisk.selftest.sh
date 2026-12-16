@@ -416,9 +416,26 @@ for line in 'import json' 'import re' 'from datetime import datetime' 'import js
   newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n'"$line"$'\n'; fin; doneb; B=$BR
   decide "$B" DRV_BEAD="$GOOD"; expect "a new import of a module that cannot act outside: '$line'" lowrisk granted
 done
-for line in 'import os' 'import json, os' 'from os import path' 'import requests' 'from . import helper' 'from .x import y' 'import sqlite3' 'import shutil as s' 'from urllib import request'; do
+for line in 'import os' 'import json, os' 'from os import path' 'import requests' 'from . import helper' 'from .x import y' 'import sqlite3' 'import shutil as s' 'from urllib import request' 'import operator'; do
   newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n'"$line"$'\n'; fin; doneb; B=$BR
   decide "$B" DRV_BEAD="$GOOD"; expect "a new import outside the list: '$line'" normal panel-external-call
+done
+# a line is read by its SHAPE, so the shape has to be strict: the word `import` in anything but a plain `import a, b` / `from x import ...` is a line the lane cannot
+# read, and what it cannot read it does not grant (a ';', a statement before it, a continuation, a one-line `if`)
+for line in 'x = 1; import os' 'import json; import os' 'if x: import os' 'import json, \' 'from json import x; import os' 'x = 1  # import os later' 'exec("import os")'; do
+  newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n'"$line"$'\n'; fin; doneb; B=$BR
+  decide "$B" DRV_BEAD="$GOOD"; expect "an import the lane cannot read as a plain one: '$line'" normal panel-external-call
+done
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n# import os is not needed here\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "a line that is only a comment can say the word (it runs nothing)" lowrisk granted
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\nfrom collections import (\n    defaultdict,\n    OrderedDict,\n)\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "a parenthesised multi-line import of a module on the list" lowrisk granted
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\nfrom os import (\n    path,\n)\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "…and the same shape for a module that is not on it" normal panel-external-call
+for pair in 'k = operator.attrgetter("run")|attrgetter' 'k = operator.methodcaller("run")|methodcaller' 'c = a.__class__|__class__' 'g = f.__globals__|__globals__' 'm = C.__mro__|__mro__' 'b = C.__bases__|__bases__'; do
+  line="${pair%|*}"; what="${pair##*|}"
+  newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n'"$line"$'\n'; fin; doneb; B=$BR
+  decide "$B" DRV_BEAD="$GOOD"; expect "a panel line that calls or walks to code by attribute name: $what" normal panel-external-call
 done
 newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\nhtml = "<b>Sem tarefas</b>"\nrows.sort(key=lambda r: r.prio)\ncolor = "#336699"\n'; fin; doneb; B=$BR
 decide "$B" DRV_BEAD="$GOOD"; expect "presentation-only lines (a label, a sort, a colour)" lowrisk granted
