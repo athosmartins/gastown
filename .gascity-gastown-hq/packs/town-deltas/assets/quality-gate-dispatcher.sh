@@ -9391,6 +9391,19 @@ fi
 # SELFTEST-EXTRACT taskrapida-lib-load: END
 unset _GATE_TR_LIB
 
+# ── ga-8i21njd: the low-risk lane (a SMALL change to a test, a document or an internal panel skips the LLM reviewer; one in five is sampled) lives in ONE sibling lib ──
+# Same contract as the libs above, and for the same reasons: its absence is NOT fatal, because the lane is only ever GRANTED. Without the lib every diff simply takes the lane it
+# would have taken (today's behavior); the decision (just before Step 6) checks `declare -F gate_lowrisk_decide` before calling, so a missing, unreadable or half-written lib
+# reads as "normal gate", never as an unbound function under `set -e` and never as a dead sweep (`bash -n` first: a SYNTAX error in a sourced file kills this daemon even behind
+# `|| true`). It needs gate-fastlane.lib.sh (scanner, test runner, file classes, diff fingerprint) loaded BEFORE it, which the block above has done.
+# SELFTEST-EXTRACT lowrisk-lib-load: BEGIN
+_GATE_LR_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gate-lane-lowrisk.lib.sh" || true
+if [ -r "$_GATE_LR_LIB" ] && "${BASH:-/bin/bash}" -n "$_GATE_LR_LIB" 2>/dev/null; then
+  { source "$_GATE_LR_LIB" 2>/dev/null; } || true
+fi
+# SELFTEST-EXTRACT lowrisk-lib-load: END
+unset _GATE_LR_LIB
+
 # ── ga-mzw9dt: content the reviewers APPROVED that failed only at the merge goes back in WITHOUT a new review ──────
 # Same rules as the fast lane's lib above: its absence is NOT fatal (it only ever GRANTS — without it every claim takes the normal
 # gate, today's behavior), a syntax error in it must read as "no lib" and not kill this daemon, and the call site checks
@@ -11360,6 +11373,26 @@ if [ "$OVERALL_VERDICT" = "PASS" ]; then
       fi
       # SELFTEST-EXTRACT remerge-push-confirm: END
 
+      # ── ga-8i21njd: the low-risk lane was granted for a DIFF — ask once more about the commit that lands ──
+      # Same reason as the fast lane's block below: with zero reviewers the decision is the ONLY control, and the push sends $CUR_BRANCH, whatever origin/$BRANCH is NOW. A clean yes needs
+      # the same diff (or the same change rebased onto a newer main), the lane still on, every commit and file still eligible. Anything else (the tip moved, the content changed, the Mayor
+      # threw the switch, unreadable) does NOT push: the run ends as failed_lane_revoked, the fast lane's own result, which gate_finalize_run turns into a re-queue to the normal gate and
+      # never into a FAIL (the lane only ever grants). GATE_LANE_REVOKED_NAME makes the revocation record say WHICH lane was revoked.
+      # It sits AHEAD of the fast lane's confirmation on purpose: that one promises NOTHING executable between itself and the push (gate-fastlane.selftest.sh pins it). The two never both
+      # act: each is one `if` on its own lane, and does nothing for any other.
+      # SELFTEST-EXTRACT lowrisk-push-confirm: BEGIN
+      if [ "${GATE_LANE:-normal}" = "lowrisk" ]; then
+        GATE_LANE_CONFIRM_CODE=""; GATE_LANE_CONFIRM_WHY=""   # a missing/erroring confirm must not be explained by a previous round's cause
+        if ! { declare -F gate_lowrisk_confirm >/dev/null 2>&1 && gate_lowrisk_confirm git_rig "$CUR_MAIN" "$CUR_BRANCH"; }; then
+          err "  Low-risk lane revoked at the push (ga-8i21njd, attempt $((MERGE_ATTEMPT+1))): ${GATE_LANE_CONFIRM_WHY:-the confirmation could not run (gate_lowrisk_confirm missing or errored)} [${GATE_LANE_CONFIRM_CODE:-unknown}] — NOT pushing $CUR_BRANCH; the marker goes back to the normal gate."
+          GATE_LANE="normal"
+          GATE_LANE_REVOKED_NAME="low-risk"
+          MERGE_RESULT="failed_lane_revoked"
+          return 1
+        fi
+      fi
+      # SELFTEST-EXTRACT lowrisk-push-confirm: END
+
       # ── ga-atsahv: the fast lane was granted for a DIFF — this is the last moment it can be asked about the commit that lands ──
       # The lane was decided minutes ago on $BRANCH_SHA; the push below sends $CUR_BRANCH, which is whatever origin/$BRANCH is NOW,
       # after the merge-time rebase and every git round-trip above (branches do move mid-run: see ga-l7mvtw). With zero
@@ -11602,7 +11635,8 @@ if [ "$OVERALL_VERDICT" = "PASS" ]; then
     if [ "${MERGE_RESULT:-}" = "failed_lane_revoked" ]; then
       GATE_LANE="normal"
       GATE_LANE_REASON_CODE="revoked-at-push"
-      GATE_LANE_REASON="fast lane granted, then revoked at the push (${GATE_LANE_CONFIRM_CODE:-unknown}): ${GATE_LANE_CONFIRM_WHY:-no reason recorded} — nothing was pushed; the normal gate decides"
+      # ga-8i21njd: the low-risk lane's revocation arrives here too (same result code, same re-queue); its confirm block names it, and a fast-lane revocation leaves the name unset
+      GATE_LANE_REASON="${GATE_LANE_REVOKED_NAME:-fast} lane granted, then revoked at the push (${GATE_LANE_CONFIRM_CODE:-unknown}): ${GATE_LANE_CONFIRM_WHY:-no reason recorded} — nothing was pushed; the normal gate decides"
       GATE_LANE_FILES=""
       warn "ga-atsahv: ${GATE_LANE_REASON}"
       if declare -F gate_fastlane_record >/dev/null 2>&1; then
@@ -13874,6 +13908,9 @@ if [ "$OVERALL_VERDICT" = "PASS" ]; then
   # nobody having passed it. Say what actually happened instead.
   if [ "${GATE_LANE:-normal}" = "fast" ]; then
     REASON="fast_lane_mechanical_checks_no_llm_review"
+  elif [ "${GATE_LANE:-normal}" = "lowrisk" ]; then
+    # ga-8i21njd: same as the fast lane — no reviewer ran, and a quorum of nobody would read as if one had
+    REASON="lowrisk_mechanical_checks_no_llm_review"
   elif [ "${GATE_REMERGE:-0}" = "1" ]; then
     # ga-mzw9dt: no reviewer ran in THIS run — the approval it merged on was given by an earlier one. Say that, not a quorum of nobody.
     REASON="remerge_sem_nova_revisao_approved_${GATE_REMERGE_SHA:0:12}"
@@ -21723,6 +21760,48 @@ if [ "$GATE_LANE" = "fast" ]; then
   REQUIRED_REVIEWERS=0
 fi
 # SELFTEST-EXTRACT fastlane-decide: END
+# ── ga-8i21njd: the low-risk lane — a SMALL change to a test, a document or an internal panel skips the LLM reviewer (Athos, 2026-12-15, "Libera com amostra") ──
+# The AI review is the gate's bottleneck, and a change of at most 50 lines that is only test, documentation or an internal panel, and touches no money, no message to a customer, no
+# lead and no secret, does not need it. It goes straight to gate_finalize_run with ZERO reviewers (content coherence, the rig's full suite where it can block, merge-time rebase and
+# the push-time confirmation all still apply), and one in five of them — a draw on the bead id, so it never changes between sweeps — is reviewed as today, so the share of defects that
+# would have escaped can be measured (gate-lane-lowrisk-report.py). The Mayor stops the lane with .gc/gate-lowrisk.off. See gate-lane-lowrisk.lib.sh for every rule.
+# Asked only of a run the DOC/TEST lane did NOT take (that one has its own zero-reviewer path), and like it only ever GRANTED, on positive evidence: anything unreadable, over, sampled or
+# merely unverified leaves the run exactly as the tier step made it. The lane's own answer rides in GATE_LR_CODE / GATE_LR_LINES / GATE_LR_DRAW (never in GATE_LANE_REASON_CODE, which
+# the fast lane's tally buckets own). It sits BEFORE the task-rapida block on purpose: a grant leaves that lane nothing to decide (GATE_LANE is no longer "normal"), and a refusal — a
+# sampled change included — leaves it free to decide as it would have, so a sampled change is reviewed the way it would have been without this lane.
+# A lib that returns something other than a clean grant or a clean refusal is "decision-errored". Nothing from an earlier round of this process (gate_continue_or_exit re-enters) may
+# be read as this round's, hence the reset first.
+# SELFTEST-EXTRACT lowrisk-decide: BEGIN
+GATE_LR_CODE=""; GATE_LR_WHY=""; GATE_LR_LINES=""; GATE_LR_DRAW=""; GATE_LR_EVERY=""; GATE_LANE_REVOKED_NAME=""
+if [ "$GATE_LANE" != "normal" ]; then
+  : # the DOC/TEST lane took this run (ZERO reviewers): nothing to decide here, and no refusal to record
+elif [ -z "${CHANGED_FILES:-}" ]; then
+  GATE_LR_CODE="no-changed-files"
+  GATE_LR_WHY="the dispatcher's own changed-file list is empty (git error or empty diff) — cannot size the change, normal gate"
+elif ! declare -F gate_lowrisk_decide >/dev/null 2>&1; then
+  GATE_LR_CODE="lib-not-loaded"
+  GATE_LR_WHY="low-risk lib not loaded (gate-lane-lowrisk.lib.sh missing, unreadable or with a syntax error) — normal gate"
+else
+  # the lib writes the lane variables only on a grant, but a lib that errors half way must not leave its writes behind
+  _LR_SAVE_LANE="$GATE_LANE"; _LR_SAVE_REASON="${GATE_LANE_REASON:-}"; _LR_SAVE_CODE="${GATE_LANE_REASON_CODE:-}"
+  _LR_SAVE_FILES="${GATE_LANE_FILES:-}"; _LR_SAVE_COUNTS="${GATE_LANE_COUNTS:-}"; _LR_SAVE_DIGEST="${GATE_LANE_DIGEST:-}"
+  _LR_RC=0
+  gate_lowrisk_decide git_rig "origin/$DEFAULT_BRANCH" "$BRANCH_SHA" "${BEAD_ID:-}" "${RIG:-}" "$POLICY_FILES" || _LR_RC=$?
+  if [ "$_LR_RC" = "0" ] && [ "${GATE_LANE:-}" = "lowrisk" ] && [ "${GATE_LR_CODE:-}" = "granted" ]; then
+    TIER="LOW-RISK"
+    REQUIRED_REVIEWERS=0
+  else
+    GATE_LANE="$_LR_SAVE_LANE"; GATE_LANE_REASON="$_LR_SAVE_REASON"; GATE_LANE_REASON_CODE="$_LR_SAVE_CODE"
+    GATE_LANE_FILES="$_LR_SAVE_FILES"; GATE_LANE_COUNTS="$_LR_SAVE_COUNTS"; GATE_LANE_DIGEST="$_LR_SAVE_DIGEST"
+    if [ "$_LR_RC" != "1" ] || [ -z "${GATE_LR_CODE:-}" ] || [ "${GATE_LR_CODE:-}" = "granted" ]; then
+      # fail closed: a decision that errored, or that contradicts itself, is not a decision (a "granted" nobody got is no refusal reason)
+      GATE_LR_CODE="decision-errored"
+      GATE_LR_WHY="low-risk decision errored or was contradictory (rc=$_LR_RC) — normal gate"
+      GATE_LR_LINES=""; GATE_LR_DRAW=""
+    fi
+  fi
+fi
+# SELFTEST-EXTRACT lowrisk-decide: END
 # ── ga-dzzqvw: the task-rapida lane — a SMALL TASK gets one reviewer and a short prompt (Athos, 2026-10-12) ──
 # "Task com até 200 linhas de código e que não mexe em envio de mensagem, dinheiro ou dado de cliente: uma revisão curta, sem bateria de
 # testes, em ~5 min. O resto continua no gate normal." Asked only of a run the DOC/TEST lane did NOT take (that one has no reviewer to cut),
@@ -21792,6 +21871,28 @@ else
     >> "$QG_LOG" 2>/dev/null || true
 fi
 # SELFTEST-EXTRACT fastlane-record: END
+# ── ga-8i21njd: the low-risk lane's own record — one `gate_lowrisk` event per decision (granted | sampled | refused, with the code), and the code on the marker. ──
+# It is what gate-lane-lowrisk-report.py counts: eligible changes (granted + sampled), how many went without a reviewer, how many were sampled and what the reviewer said about
+# the sample. Nothing is recorded for a run the DOC/TEST lane took (GATE_LR_CODE is empty: nothing was decided). When the lib did not load the dispatcher writes the event itself, so a
+# period with a broken lib is visible in the report instead of simply absent from it.
+# SELFTEST-EXTRACT lowrisk-record: BEGIN
+if [ -n "${GATE_LR_CODE:-}" ]; then
+  log "Low-risk lane (ga-8i21njd): ${GATE_LR_CODE} — ${GATE_LR_WHY:-no reason recorded}"
+  if declare -F gate_lowrisk_record >/dev/null 2>&1; then
+    # an unset count is passed through EMPTY: the recorder writes that as null (unknown), where a default of 0 would be a measured zero
+    gate_lowrisk_record "$GC_CITY" "$MARKER_ID" "$BEAD_ID" "$BRANCH" "${RIG:-unknown}" "${GATE_LANE_WOULD_REVIEWERS:-}" "$QG_LOG" || true
+  else
+    _LR_WOULD="${GATE_LANE_WOULD_REVIEWERS:-}"; case "$_LR_WOULD" in ''|*[!0-9]*) _LR_WOULD=null ;; esac
+    jq -c -n \
+      --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg code "$GATE_LR_CODE" --arg reason "$(printf '%s' "${GATE_LR_WHY:-}" | tr '\n' ' ' | cut -c1-300)" \
+      --arg bead "${BEAD_ID:-}" --arg rig "${RIG:-unknown}" --arg marker "${MARKER_ID:-}" --arg branch "${BRANCH:-}" \
+      --arg dry_run "${DRY_RUN:-0}" --argjson would "$_LR_WOULD" \
+      '{ts: $ts, event: "gate_lowrisk", decision: "refused", code: $code, reason: $reason, bead: $bead, rig: $rig, marker: $marker, branch: $branch,
+        lines: null, draw: null, every: null, would_have_reviewers: $would, dry_run: $dry_run}' \
+      >> "${QG_LOG:-/dev/null}" 2>/dev/null || true
+  fi
+fi
+# SELFTEST-EXTRACT lowrisk-record: END
 
 # ── ga-mzw9dt: remerge — reviewer-APPROVED content that failed only at the merge is not reviewed again ────────────
 # 7 of 75 reviews on 12/10 were APPROVED and lost at the merge, and every resubmission paid a COMPLETE new review for content nobody had
@@ -21952,8 +22053,10 @@ fi
 # keeps another SWEEP off it; Vector B is the guard, not a sweep, so it is not stopped by the lock.
 # ga-mzw9dt: the remerge goes through this same block, and for the same reasons — it has no reviewer either (REQUIRED_REVIEWERS=0, an
 # approval earlier reviewers already gave), so it must not enter Steps 7-8 and must keep the citywide lock for the whole finalize.
+# ga-8i21njd: the low-risk lane goes through this same block, for the same reasons — it has no reviewer either (REQUIRED_REVIEWERS=0), so it must not enter Steps 7-8, and it must keep the
+# citywide lock for the whole finalize. Its push-time confirmation is its own (SELFTEST-EXTRACT lowrisk-push-confirm).
 # SELFTEST-EXTRACT fastlane-bypass: BEGIN
-if [ "$GATE_LANE" = "fast" ] || [ "${GATE_REMERGE:-0}" = "1" ]; then
+if [ "$GATE_LANE" = "fast" ] || [ "$GATE_LANE" = "lowrisk" ] || [ "${GATE_REMERGE:-0}" = "1" ]; then
   VERDICT_BEAD_IDS=()
   SESSION_IDS=()
   REVIEW_TASKS=()
@@ -21978,6 +22081,8 @@ if [ "$GATE_LANE" = "fast" ] || [ "${GATE_REMERGE:-0}" = "1" ]; then
     if [ "$GATE_RUN_ID" != "unknown" ]; then
       bd -C "$GC_CITY" comment "$GATE_RUN_ID" "remerge sem nova revisão (ga-mzw9dt): approved ${GATE_REMERGE_SHA:-?} (${GATE_REMERGE_CODE}); this run asks for ZERO reviewers." 2>/dev/null || true
     fi
+  elif [ "$GATE_LANE" = "lowrisk" ]; then
+    log "Low-risk lane (ga-8i21njd): branch=$BRANCH — ${GATE_LANE_REASON}. Finalizing with ZERO reviewers; the merge-side checks still run."
   else
     log "Fast lane (ga-atsahv): branch=$BRANCH — ${GATE_LANE_REASON}. Finalizing with ZERO reviewers; the merge-side checks still run."
   fi
