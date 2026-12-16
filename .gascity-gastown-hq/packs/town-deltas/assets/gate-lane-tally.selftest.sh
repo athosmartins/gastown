@@ -72,6 +72,28 @@ case "$TXT" in *"fast-lane 2 (22%)"*) ok "text report shows the share (2 of 9 = 
 case "$TXT" in *"ATENÇÃO: 1 linha(s)"*) ok "text report warns about skipped lines" ;; *) bad "no warning about skipped lines: $TXT" ;; esac
 case "$TXT" in *"contados como 1 revisor"*) ok "text report discloses the assumption for the unmatched run" ;; *) bad "assumption not disclosed" ;; esac
 
+# the low-risk lane (ga-8i21njd) writes its grants as lane=lowrisk, reason_code=lowrisk. It is NOT the DOC/TEST fast lane (no "rounds saved" credit here: that
+# lane's report is gate-lane-lowrisk-report.py) and it is NOT a diff that went to the normal gate: counted as a normal-gate diff, or dropped into the bucket of
+# codes nobody listed, it would read as a producer that drifted.
+LRL="$T/qg-lr.jsonl"
+cat > "$LRL" <<'EOF'
+{"ts":"2026-10-02T09:00:00Z","event":"gate_lane","lane":"lowrisk","marker":"m-lr1","would_have_reviewers":2,"reason":"low-risk lane: 12 changed line(s)","reason_code":"lowrisk","dry_run":"0"}
+{"ts":"2026-10-02T09:10:00Z","event":"gate_lane","lane":"lowrisk","marker":"m-lr2","would_have_reviewers":2,"reason":"low-risk lane: 8 changed line(s)","reason_code":"lowrisk","dry_run":"0"}
+{"ts":"2026-10-02T09:20:00Z","event":"gate_lane","lane":"normal","marker":"m-lr3","reason":"1 file(s) are production code","reason_code":"code-or-prompt","dry_run":"0"}
+{"ts":"2026-10-02T09:30:00Z","event":"gate_lane","lane":"lowrisk","marker":"m-lr4","would_have_reviewers":2,"reason":"dry-run sweep","reason_code":"lowrisk","dry_run":"1"}
+EOF
+JL=$(python3 "$TALLY" --log "$LRL" --now "$NOW" --json); rc=$?
+[ "$rc" = "0" ] && ok "tally exits 0 on a log with low-risk grants" || bad "tally rc=$rc on the low-risk log"
+getl() { printf '%s' "$JL" | python3 -c "import sys,json; print(json.load(sys.stdin)$1)"; }
+chkl() { local got; got=$(getl "$2"); [ "$got" = "$3" ] && ok "$1 = $3" || bad "$1: got '$got', want '$3'"; }
+chkl "decisions: the two grants and the one refusal (the DRY_RUN grant is out)" "['decisions']" 3
+chkl "low-risk grants have their own count"                                     "['lr_granted']" 2
+chkl "…they are not DOC/TEST fast-lane diffs"                                   "['fast']" 0
+chkl "…and not diffs that went to the normal gate (only the refusal is)"        "['normal']" 1
+chkl "…and they do not land in the bucket of codes nobody listed"               "['normal_reasons'].get('outro (reason_code desconhecido)', 0)" 0
+case "$(python3 "$TALLY" --log "$LRL" --now "$NOW")" in *"low-risk"*"concedida"*"2"*) ok "the text report has a low-risk line with the count" ;; *) bad "the text report lacks the low-risk line" ;; esac
+case "$(python3 "$TALLY" --log "$L" --now "$NOW")" in *"low-risk"*) bad "a window with no low-risk grant must not mention the lane" ;; *) ok "a window with no low-risk grant says nothing about the lane (the report is byte-identical to before)" ;; esac
+
 # a lane that was GRANTED and then REVOKED at the push (gate round 2, blocking issue 2) — and the two crediting rules
 # (a run that did not PASS saved nothing; a completion is paired with the decision in effect WHEN IT RAN)
 L2="$T/qg2.jsonl"
