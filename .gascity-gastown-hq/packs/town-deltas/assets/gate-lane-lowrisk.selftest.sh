@@ -125,7 +125,8 @@ chk "a selftest"                                              TEST             g
 chk "a runbook"                                               DOC              gate_lowrisk_path_class docs/runbooks/painel.md whatsapp_automation
 chk "the top-level README"                                    DOC              gate_lowrisk_path_class README.md gascity
 chk "production code"                                         OTHER            gate_lowrisk_path_class src/app.py whatsapp_automation
-chk "a prompt (text that changes what an agent does)"         OTHER            gate_lowrisk_path_class agents/x/prompt.template.md gascity
+chk "a prompt (text that changes what an agent does)"         OTHER            gate_lowrisk_path_class agents/x/prompt.md gascity
+chk "a message template is on the never-list (message)"       NEVER:message    gate_lowrisk_path_class templates/welcome.html whatsapp_automation
 chk "CLAUDE.md"                                               OTHER            gate_lowrisk_path_class CLAUDE.md gascity
 chk "a JSON config"                                           OTHER            gate_lowrisk_path_class config/app.json whatsapp_automation
 chk "a nested README (a README can sit beside code that loads it)" OTHER       gate_lowrisk_path_class src/x/README.md whatsapp_automation
@@ -321,7 +322,7 @@ newb; put tests/ok.selftest.sh "$TOK_OK"; fin; doneb; B=$BR;           decide "$
 newb; newf docs/runbooks/a.md 5; put tests/ok.selftest.sh "$TOK_OK"; fin; doneb; B=$BR; decide "$B" DRV_BEAD="$GOOD"; expect "docs and tests only" normal no-panel-file
 newb; app "$PANEL" 5; app src/app.py 3; fin; doneb; B=$BR;             decide "$B" DRV_BEAD="$GOOD"; expect "the panel and production code" normal not-allowed-file
 case "$(field WHY)" in *src/app.py*) ok "  …the refusal names the file that is not on the list" ;; *) bad "  …WHY should name src/app.py, got '$(field WHY)'" ;; esac
-newb; app "$PANEL" 5; put agents/x/prompt.template.md $'# prompt\n'; fin; doneb; B=$BR;  decide "$B" DRV_BEAD="$GOOD"; expect "the panel and a prompt" normal not-allowed-file
+newb; app "$PANEL" 5; put agents/x/prompt.md $'# prompt\n'; fin; doneb; B=$BR;  decide "$B" DRV_BEAD="$GOOD"; expect "the panel and a prompt" normal not-allowed-file
 newb; app "$PANEL" 5; put CLAUDE.md $'# rules\n'; fin; doneb; B=$BR;   decide "$B" DRV_BEAD="$GOOD"; expect "the panel and a CLAUDE.md" normal not-allowed-file
 newb; app "$PANEL" 5; put config/app.json $'{}\n'; fin; doneb; B=$BR;  decide "$B" DRV_BEAD="$GOOD"; expect "the panel and a JSON config" normal not-allowed-file
 newb; app "$PANEL" 5; put src/x/README.md $'# nested\n'; fin; doneb; B=$BR; decide "$B" DRV_BEAD="$GOOD"; expect "the panel and a nested README" normal not-allowed-file
@@ -666,7 +667,7 @@ if [ -z "$LRC" ]; then bad "the dispatcher has no 'lowrisk-push-confirm' block";
   case "$O" in *"REACHED-PUSH"*"RESULT rc=0 lane=lowrisk merge= "*) ok "confirmed: the push is reached, the lane stays lowrisk" ;; *) bad "confirmed: $O" ;; esac
   O=$(lr_cf lowrisk 'gate_lowrisk_confirm() { GATE_LANE=normal; GATE_LANE_CONFIRM_CODE=diff-changed; GATE_LANE_CONFIRM_WHY="the diff moved"; return 1; }')
   case "$O" in *REACHED-PUSH*) bad "revoked but the push was reached: $O" ;; *"RESULT rc=1 lane=normal merge=failed_lane_revoked "*) ok "revoked: NOT pushed, lane normal, MERGE_RESULT=failed_lane_revoked (the fast lane's own re-queue path: never a FAIL)" ;; *) bad "revoked: $O" ;; esac
-  case "$O" in *"diff-changed"*"the diff moved"*) ok "  …the log line carries the code and the reason" ;; *) bad "  …the revocation log lacks code/reason: $O" ;; esac
+  case "$O" in *"the diff moved [diff-changed]"*) ok "  …the log line carries the reason and the code, as the fast lane's does" ;; *) bad "  …the revocation log lacks reason/code: $O" ;; esac
   O=$(lr_cf lowrisk ':')
   case "$O" in *REACHED-PUSH*) bad "confirm function missing but the push was reached: $O" ;; *"RESULT rc=1 lane=normal merge=failed_lane_revoked "*) ok "the confirm function is missing: that is a revocation, not a yes" ;; *) bad "missing confirm: $O" ;; esac
   O=$(lr_cf lowrisk 'gate_lowrisk_confirm() { return 3; }')

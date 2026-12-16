@@ -225,7 +225,8 @@ echo "── 6. drift guards ──"
 grep -qF 'gate_remerge_decide git_rig "origin/$DEFAULT_BRANCH" "$BRANCH_SHA" "$_RM_LABELS" "$(date +%s 2>/dev/null || true)" "$QG_LOG"' "$DISPATCHER" \
   && grep -qF 'gate_remerge_stamp "$BEAD_CITY" "$BEAD_ID" "$BRANCH_SHA" "$(date +%s 2>/dev/null || true)" "$QG_LOG"' "$DISPATCHER" \
   && ok "decide and stamp are both handed the dispatcher's own log (without it a stamp writes no record and a decide verifies nothing)" || bad "the dispatcher does not pass \$QG_LOG to gate_remerge_decide and gate_remerge_stamp"
-grep -q '^if \[ "\$GATE_LANE" = "fast" \] || \[ "\${GATE_REMERGE:-0}" = "1" \]; then$' "$DISPATCHER" && ok "the zero-reviewer bypass takes a granted remerge" || bad "the bypass does not take GATE_REMERGE=1 (a granted remerge would spawn reviewers anyway)"
+# (ga-8i21njd: the low-risk lane joined the same bypass, so another lane may stand between "fast" and the remerge term; what this guard pins is that the remerge term is still there)
+grep -q '^if \[ "\$GATE_LANE" = "fast" \] || .*\[ "\${GATE_REMERGE:-0}" = "1" \]; then$' "$DISPATCHER" && ok "the zero-reviewer bypass takes a granted remerge" || bad "the bypass does not take GATE_REMERGE=1 (a granted remerge would spawn reviewers anyway)"
 grep -q '\[ "\$MERGE_RESULT" = "failed_remerge_revoked" \] || \\' "$DISPATCHER" && ok "retry loop: failed_remerge_revoked is in the NON-retryable list" || bad "retry loop does not list failed_remerge_revoked as non-retryable (the same revoked push would be retried)"
 grep -q 'REASON="remerge_sem_nova_revisao_approved_' "$DISPATCHER" && ok "Step 11 gives a remerge run its own reason (not 'quorum 0 of 0')" || bad "Step 11 has no remerge reason"
 grep -q -- '--arg remerge "\${GATE_REMERGE:-0}"' "$DISPATCHER" && grep -q 'lane: \$lane, remerge: \$remerge' "$DISPATCHER" && ok "dispatcher_complete carries a remerge field (merged vs merely granted)" || bad "dispatcher_complete has no remerge field"
