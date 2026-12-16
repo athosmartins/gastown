@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # gate-remote-reviewers.lib.sh — qual revisor o gate abre: o do nó Hetzner primeiro, o local só se o nó não puder (ga-2hd02v.1.9)
 #
-# Contents: O que é · A flag · O nó · O mini 16 · O MBP · O disjuntor do 16 · gate_remote_flag_state · gate_remote_node_state · _gate_remote_admission_state · _gate_remote_presence_state · gate_remote_mini16_note · gate_remote_pick_template
+# Contents: O que é · A flag · O nó · O mini 16 · O MBP · O disjuntor do 16 · Os pendentes · gate_remote_flag_state · gate_remote_node_state · _gate_remote_pending_count · _gate_remote_admission_state · _gate_remote_presence_state · gate_remote_mini16_note · gate_remote_pick_template
 #
 # O QUE É. Escolhe, a cada revisor que o quality-gate-dispatcher vai abrir, entre `gate-reviewer` (mini) e `gate-reviewer-remote` (a
 # sessão tem `-remote-` no nome; o provider híbrido a manda ao nó). A TAREFA é a mesma: esta lib decide ONDE o Claude roda, nunca O QUE
@@ -17,6 +17,12 @@
 # O dispatcher conta o desfecho de cada revisor do 16 (`gate_remote_mini16_note`: TIMEOUT, verdict:identity-unlinked, morreu ao subir (failed-create, ga-grgi631) ou entregue); N=2 ruins SEGUIDOS gravam .gc/gate-remote-mini16.cooldown e o 16 fica fora por 2 h
 # (a escolha nem pergunta a ele), com o motivo na linha de log. Depois do prazo o 16 é perguntado de novo e UM desfecho ruim o tira outra vez; um bom fecha o disjuntor. Runbook, "Disjuntor".
 # Identidade que não se lê (vazia, ou com caractere fora de [A-Za-z0-9_.-]) não vira «não é do 16»: um ruim assim NÃO é contado e o log diz. Os desfechos não envelhecem: um ruim antigo é o 1º dos «2 seguidos» até um revisor do 16 terminar depois dele.
+# OS PENDENTES (ga-is8j8xp.2). O `list-running` só mostra o que RODA no host. A sessão que o gate acabou de atribuir e que o controlador ainda não iniciou ('creating' / 'start-pending') não está nele, e o `start` do provider, que também só conta o
+# que roda, a recusa na hora quando uma rajada de admissões passou do teto («host mbp está no teto: 2 de 2 sessões»): ela fica 'start-pending' 5-25 min até o lease vencer (dog-3, 14-15/12: 9 das 20 sessões do MBP jogadas fora em 24 h foram por teto;
+# as outras foram saúde do MBP e deferred_by_wake_budget, que isto não toca). Por isso `gate_remote_node_state` soma ao `total` e ao `rem` as sessões do TEMPLATE do passo que estão em 'creating' ou 'start-pending' (não fechadas) segundo o cache
+# compartilhado de `gc session list` (scripts/gc-session-list-cached.sh em modo watcher, TTL 30: nunca espera o Dolt), menos as que já estão no `list-running` (contam UMA vez); o teto do host, o do template e o slot_cap de RAM valem contra a soma.
+# Só lê quando o `list-running` ainda diz «cabe». Lista que não se lê (shim ausente, rc≠0, estouro, não é JSON, {"ok":false}, sem o array `sessions`, saída vazia) é `unknown:`: nunca «room» e nunca «0 pendentes»; lista lida e sem pendentes vale 0.
+# GATE_REMOTE_COUNT_PENDING: ausente ou exatamente 1 liga; qualquer outro valor desliga (a lista nem é lida: o comportamento de antes). Limite: só entram as pendentes do template do passo (o gate não conhece as de outros templates do mesmo host).
 # O dispatcher a carrega à prova de falha (lib ausente ou quebrada = tudo local) e chama `gate_remote_pick_template` SEM `$(...)` (o
 # log escreve em stdout e seria engolido), lendo GATE_REMOTE_PICK_TEMPLATE, GATE_REMOTE_PICK_KIND (inert = flag desligada | node |
 # fallback = flag ligada e o nó não serve) e GATE_REMOTE_PICK_WHY (uma linha de log).
@@ -140,10 +146,55 @@ _gate_remote_claude_state() {
   return 0
 }
 
+# _gate_remote_pending_count <template> <list-running> <timeout-bin> — quantas sessões do TEMPLATE o gate já atribuiu e o host ainda não iniciou, e que o `list-running` não mostra (ga-is8j8xp.2). Uma linha: "<n>" ou "unknown:<porquê>".
+#   n = as sessões do template em 'creating' ou 'start-pending' (não fechadas) no cache de `gc session list`, menos as que o `list-running` ($2, um nome por linha) já tem: essas contam lá, UMA vez. Uma pendente SEM nome não se confere
+#   com o `list-running` e conta (contar a mais só adia uma admissão). Sessão de outro template, ou em outro estado, não conta.
+#   A lista vem do shim em modo WATCHER (GC_SESSION_CACHE_MAX_AGE > 0, TTL 30, como a contagem do teto local do dispatcher): o pick nunca ESPERA uma leitura do Dolt; com o cache mais velho que o TTL o shim no máximo dispara o refresh
+#   destacado e único que todos os watchers já compartilham. GATE_SESSION_LIST_SHIM troca o caminho (costura do dispatcher e dos selftests); GATE_SESSION_LIST_TIMEOUT_SECS (padrão 30) e GATE_REMOTE_PENDING_MAX_AGE_SECS (idade máxima
+#   do cache, padrão 300, o mesmo padrão da contagem do teto local) só valem inteiros >= 1, senão o padrão.
+#   vazio (lista lida, nenhuma pendente do template) → 0, e 0 vale; falhou/ilegível (sem caminho do shim, ele ausente ou ilegível, sem timeout/gtimeout, rc ≠ 0, estouro, saída que não é JSON, {"ok":false}, sem o array `sessions`, saída vazia) → unknown, NUNCA 0
+_gate_remote_pending_count() {
+  local tpl="${1:-}" running="${2:-}" tbin="${3:-}" shim="${GATE_SESSION_LIST_SHIM:-}" secs="${GATE_SESSION_LIST_TIMEOUT_SECS:-30}" max="${GATE_REMOTE_PENDING_MAX_AGE_SECS:-300}" raw="" rc=0 n=""
+  case "$secs" in ''|*[!0-9]*|0) secs=30 ;; esac
+  case "$max" in ''|*[!0-9]*|0) max=300 ;; esac
+  if [ -z "$shim" ]; then
+    [ -n "${GC_CITY:-}" ] || { printf 'unknown:session list unreadable (no path for the cache shim: GC_CITY is empty)'; return 0; }
+    shim="${GC_CITY}/scripts/gc-session-list-cached.sh"
+  fi
+  [ -r "$shim" ] || { printf 'unknown:session list unreadable (%s is not readable)' "$shim"; return 0; }
+  [ -n "$tbin" ] || { printf 'unknown:session list unreadable (no timeout/gtimeout binary to bound it)'; return 0; }
+  # vazio (rc 0 e nada impresso) → raw="" e a leitura abaixo a chama de ilegível; falhou (rc ≠ 0: sem cache dentro do prazo, estouro, shim quebrado) → unknown, e o rc diz qual
+  raw="$("$tbin" -k 5 "$secs" env GC_CITY="${GC_CITY:-}" GC_SESSION_CACHE_TTL=30 GC_SESSION_CACHE_MAX_AGE="$max" bash "$shim" 2>/dev/null </dev/null)" && rc=0 || rc=$?
+  case "$rc" in
+    0) : ;;
+    124|137) printf 'unknown:session list unreadable (timed out after %ss)' "$secs"; return 0 ;;
+    *) printf 'unknown:session list unreadable (the cache shim said rc=%s)' "$rc"; return 0 ;;
+  esac
+  # vazio (lista lida e sem pendente do template) → a conta dá 0; falhou/ilegível (jq falhou, a saída não é um objeto com o array `sessions`, ou traz ok:false) → n="" → unknown, nunca 0
+  n="$(printf '%s' "$raw" | jq -r --arg t "$tpl" --arg run "$running" '
+      if (type != "object") or ((.sessions | type) != "array") or (.ok == false) then empty
+      else
+        ($run | split("\n") | map(select(length > 0))) as $r
+        | [.sessions[] | select(type == "object")
+            | select((.template == $t) or (.agent_name == $t))
+            | select(.closed != true)
+            | select(.state == "creating" or .state == "start-pending")
+            | ((.session_name // .name // "") | tostring)] as $p
+        | ([$p[] | select(. != "") | select(. as $x | ($r | any(. == $x)) | not)] | unique | length) as $named
+        | ([$p[] | select(. == "")] | length) as $anon
+        | $named + $anon
+      end' 2>/dev/null)" || n=""
+  case "$n" in
+    ''|*[!0-9]*) printf 'unknown:session list unreadable (the cache shim answered, but not with a session list)' ;;
+    *) printf '%s' "$n" ;;
+  esac
+  return 0
+}
+
 # gate_remote_node_state — uma linha: "room", "full:<porquê>", "unready:<porquê>" ou "unknown:<porquê>".
 gate_remote_node_state() {
   local ssh_bin="${GATE_REMOTE_SSH_BIN:-${GC_CITY:-}/scripts/gc-session-ssh}" secs="$GATE_REMOTE_PROBE_SECS"
-  local tbin="" facts="" cap="" rig="" rel="" host="" tcap="" raw="" rc=0 line="" total=0 rem=0 cg=""
+  local tbin="" facts="" cap="" rig="" rel="" host="" tcap="" raw="" rc=0 line="" total=0 rem=0 cg="" pend=""
   case "$secs" in ''|*[!0-9]*|0) secs=30 ;; esac
 
   # Config do host. VAZIO ou ilegível = não sabemos os tetos nem qual host serve o revisor = unknown (nunca "cabe"). A linha só vale inteira (cap, rig, rel E host):
@@ -187,6 +238,24 @@ $raw
 EOF
   if [ "$total" -ge "$cap" ]; then printf 'full:node has %s of %s sessions' "$total" "$cap"; return 0; fi
   if [ "$rem" -ge "$tcap" ]; then printf 'full:node has %s of %s %s sessions' "$rem" "$tcap" "$GATE_REMOTE_TEMPLATE"; return 0; fi
+
+  # ga-is8j8xp.2: o `list-running` ainda diz «cabe», mas ele só vê o que RODA: as sessões que o gate já atribuiu e o host ainda não iniciou somam ao total e ao rem (e o slot_cap de RAM, abaixo, recebe a soma). Só aqui se lê a lista:
+  # nó já cheio pelo `list-running` não a lê (ela só poderia somar), e a bandeira desligada nem chega a esta função. GATE_REMOTE_COUNT_PENDING: ausente ou exatamente 1 liga; qualquer outro valor pula este bloco.
+  # vazio (lista lida, sem pendente do template) → pend=0 e o fluxo segue como antes; falhou/ilegível (a lista não se leu) → unknown, que NÃO é room: o pick não escolhe este passo
+  if [ "${GATE_REMOTE_COUNT_PENDING-1}" = "1" ]; then
+    pend="$(_gate_remote_pending_count "$GATE_REMOTE_TEMPLATE" "$raw" "$tbin")" || pend=""
+    case "$pend" in
+      ''|*[!0-9]*)
+        case "$pend" in unknown:*) printf '%s' "$pend" ;; *) printf 'unknown:session list unreadable (the pending-session count gave no answer)' ;; esac
+        return 0 ;;
+    esac
+    pend=$((10#$pend))
+    if [ "$pend" -gt 0 ]; then
+      total=$((total + pend)); rem=$((rem + pend))
+      if [ "$total" -ge "$cap" ]; then printf 'full:node has %s of %s sessions (%s of them not started yet)' "$total" "$cap" "$pend"; return 0; fi
+      if [ "$rem" -ge "$tcap" ]; then printf 'full:node has %s of %s %s sessions (%s of them not started yet)' "$rem" "$tcap" "$GATE_REMOTE_TEMPLATE" "$pend"; return 0; fi
+    fi
+  fi
 
   # ga-o3jae1a: o 16 não tem o login do Hetzner a conferir; a última pergunta dele é o freio do provider
   if [ -n "${GATE_REMOTE_ADMISSION:-}" ]; then _gate_remote_admission_state "$ssh_bin" "$tbin" "$secs" "$host"; return 0; fi

@@ -108,6 +108,8 @@ case "${FAKE_SSH_MODE:-room}" in
 esac
 SH
   chmod +x "$c/scripts/gc-session-ssh"
+  # ga-is8j8xp.2: o pick lê a lista de sessões (as pendentes contam contra o teto) antes de dizer `room`; a cidade de teste não tem sessão pendente nenhuma. A leitura que falha e a soma das pendentes têm selftest próprio (gate-is8j8xp2-*.selftest.sh).
+  printf '#!/bin/sh\necho '"'"'{"sessions":[]}'"'"'\n' > "$c/scripts/gc-session-list-cached.sh"
   # `hetzner-claude.py gate` de mentira (ga-2hd02v.7): o modo vem de FAKE_CLAUDE_MODE (padrão ok) e cada chamada deixa seus argumentos em FAKE_CLAUDE_LOG. ASCII de propósito.
   cat > "$c/scripts/hetzner-claude.py" <<'PY'
 import os, sys, time
