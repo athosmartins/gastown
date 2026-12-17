@@ -80,6 +80,12 @@
 # (`launchctl print` shows `successful exit => 0` while the conditional policy
 # is in force) and of the plist file, and nags once a day while the loaded one
 # is still conditional: with it, launchd itself never relaunches a clean exit.
+# Every notification goes through ONE function (_srw_deliver), and a page, nag or alarm
+# that did not go out (notify missing from PATH, failed, timed out) is never recorded as
+# told: the next run that has it to say tries again (the KeepAlive nag: the next sample,
+# 14 min later). The "relaunched" and "is back" notices are the exception by design: the
+# outage record is gone by then, so a failed one is not retried (the WARN and the ledger
+# line say so).
 #
 # Answering "how many times did it DIE in the last 24h and why" is then a jq
 # query against the ledger (delta_guard_restart = restarts the fd guard itself
@@ -352,16 +358,34 @@ _srw_wait_pid() {
   done
 }
 
+# The ONE definition of "the page went out" (gate round 2: the KeepAlive nag had a copy of its own, and stamped
+# regardless). rc 0 <=> `notify` is on PATH AND exited 0 within 20 s. rc 1 = it did not go out (not on PATH, failed,
+# or timed out) and a WARN says which. Whoever keeps a record of "told" (a stamp file, last_notify_epoch) writes it
+# only on rc 0: a record for a message nobody got silences the next, working attempt for the whole throttle window.
+# Nothing else in this file may call notify: E10 of supervisor-liveness-edges.selftest.sh fails when something does.
+_srw_deliver() {  # <title> <priority> <message>
+  # vazio → n/a (a notify that prints nothing is still a notify: only its exit status counts); falhou/ausente → rc 1 and a WARN, never counted as sent
+  if ! command -v notify >/dev/null 2>&1; then
+    log "WARN: notify is not on PATH — not sent, and not counted as sent"
+    return 1
+  fi
+  if ! timeout 20 notify -t "$1" -p "$2" "$3" >/dev/null 2>&1; then
+    log "WARN: notify failed or timed out — not counted as sent"
+    return 1
+  fi
+  return 0
+}
+
 # Notification policy. Default: the first 3 attempts of an outage always speak, then one reminder per
 # LV_NOTIFY_EVERY (LV_LAST_NOTIFY lives in the liveness state file). "force": always speaks (the outage
 # ended, whatever was said before). Any other 3rd word is a "cannot act" alarm keyed by that name — it has
 # no state file to remember itself in (that file may be the very thing that is broken), so it is
 # throttled by the mtime of a stamp file in TMPDIR: one alarm per LV_NOTIFY_EVERY instead of one a minute.
-# Sets LV_LAST_NOTIFY (and the alarm's stamp) only when the page really went out: a notify that failed or timed
-# out did not speak, and counting it as sent would silence the next, working attempt for LV_NOTIFY_EVERY.
+# Sets LV_LAST_NOTIFY (and the alarm's stamp) only when _srw_deliver says the page really went out: a notify that
+# is missing, failed or timed out did not speak, and counting it as sent would silence the next, working attempt
+# for LV_NOTIFY_EVERY.
 _srw_lv_notify() {  # <priority> <message> [force | alarm-key]
   local _mode="${3:-}" _stamp="" _m
-  command -v notify >/dev/null 2>&1 || return 0
   case "$_mode" in
     force) ;;
     '')
@@ -371,11 +395,8 @@ _srw_lv_notify() {  # <priority> <message> [force | alarm-key]
       # vazio → no stamp = never spoke, speak; falhou/ilegível → an mtime that does not read, or one ahead of the clock, speaks too (a repeated alarm beats a silent one)
       if _m="$(_srw_mtime "$_stamp")" && [ "$_m" -le "$NOW_EPOCH" ] && [ $(( NOW_EPOCH - _m )) -lt "$LV_NOTIFY_EVERY" ]; then return 0; fi ;;
   esac
-  # vazio → n/a (only the exit status matters); falhou → nothing is stamped and LV_LAST_NOTIFY stays, so the next run speaks again
-  if ! timeout 20 notify -t "Supervisor down" -p "$1" "$2" >/dev/null 2>&1; then
-    log "WARN: notify failed or timed out — not counted as sent, the next run tries again"
-    return 0
-  fi
+  # vazio → n/a (only _srw_deliver's exit status counts); falhou → nothing is stamped and LV_LAST_NOTIFY stays, so a later run that has this page to send tries again
+  _srw_deliver "Supervisor down" "$1" "$2" || return 0
   [ -z "$_stamp" ] || : > "$_stamp" 2>/dev/null
   LV_LAST_NOTIFY="$NOW_EPOCH"
   return 0
@@ -502,9 +523,9 @@ _srw_liveness() {
   _srw_lv_event "$LV_ACTION" "$_age" "$LV_KICKS" "$_rc" "${_newpid:-null}" "$_hold"
   _srw_lv_notify "$_prio" "supervisor was DOWN at least ${_age}s (no pid, last exit code ${EXIT_CODE_JSON}; launchd KeepAlive did not relaunch it): ${_what}. tmux sessions ${_sess_before} -> ${_sess_after}." "$([ "$LV_ACTION" = "relaunched" ] && echo force)"
   if [ "$LV_ACTION" = "relaunched" ]; then
-    # Back up: the outage is over and the relaunched notice was sent unthrottled. If that notify itself failed, only the WARN above and the
-    # ledger line say so: it is not retried (the supervisor is up; the alarms that matter — "did not take" — are retried by the cooldown).
-    # A leftover record would make the next run announce "recovered" again.
+    # Back up: the outage is over, and the relaunched notice goes out unthrottled (force). If that notify did not go out (missing, failed or
+    # timed out), only the WARN from _srw_deliver and the ledger line say so: it is not retried (the supervisor is up; the alarms that matter —
+    # "did not take" — are retried by the cooldown). A leftover record would make the next run announce "recovered" again.
     rm -f "$LV_STATE_FILE" 2>/dev/null
   else
     _srw_lv_state_write "$LV_SINCE" "$LV_LAST_KICK" "$LV_KICKS" "$LV_LAST_NOTIFY" >/dev/null 2>&1
@@ -619,10 +640,11 @@ _srw_count_sessions() {
   printf '%s' "$(printf '%s\n' "$_out" | grep -c .)"
 }
 
-# Best effort: a notify that fails or hangs must not change what the guard did.
+# Best effort: a notify that is missing, fails or hangs must not change what the guard did. Nothing here is
+# recorded as "told" (the guard's own cooldown is stamped before the kick, whatever the page does), so the only
+# trace of a page that did not go out is the WARN that _srw_deliver logs.
 _srw_notify() {
-  command -v notify >/dev/null 2>&1 || return 0
-  timeout 20 notify -t "Supervisor fd guard" -p 4 "$1" >/dev/null 2>&1 || log "WARN: notify failed or timed out"
+  _srw_deliver "Supervisor fd guard" 4 "$1" || true
   return 0
 }
 
@@ -814,10 +836,15 @@ _srw_keepalive_audit() {
 }
 
 # While the LOADED job is conditional, say so once per KA_ALARM_EVERY (p3, a nag, not a page: the liveness
-# guard above already covers the hole). An unreadable alarm stamp nags again rather than going silent.
+# guard above already covers the hole). The nag counts as told only when _srw_deliver says it went out: a notify
+# that is missing, failed or timed out leaves NO stamp, so the next sample nags again (gate round 2: it stamped
+# regardless, and one transient ntfy failure silenced the only signal that the plist reload is still pending for
+# a whole KA_ALARM_EVERY). A stamp that is missing, unreadable or ahead of the clock nags too: a repeated nag
+# beats a silent one.
 _srw_keepalive_alarm() {
   local _last _msg _tmp
   [ "$KA_LOADED" = "conditional" ] || return 0
+  # vazio → no stamp (or no last_alarm_epoch) = never told: nag; falhou/ilegível → a stamp that does not parse, or one ahead of the clock, nags too
   _last="$(jq -r '.last_alarm_epoch // empty' "$KA_STATE_FILE" 2>/dev/null)"
   case "$_last" in ''|*[!0-9]*) _last="" ;; esac
   if [ -n "$_last" ] && [ "$_last" -le "$NOW_EPOCH" ] && [ $(( NOW_EPOCH - _last )) -lt "$KA_ALARM_EVERY" ]; then return 0; fi
@@ -826,9 +853,8 @@ _srw_keepalive_alarm() {
   else
     _msg="${SUPERVISOR_LABEL}: KeepAlive is conditional (plist: ${KA_FILE}) — launchd will not relaunch a clean exit (SIGTERM -> exit 0 stayed down 4h40 on 17/12). Fix: plutil -replace KeepAlive -bool true ${SUPERVISOR_PLIST}, then bootout + bootstrap it in a quiet window (docs/runbooks/supervisor-restart-watchdog.md). Until then the liveness guard relaunches it in ~2 min."
   fi
-  if command -v notify >/dev/null 2>&1; then
-    timeout 20 notify -t "Supervisor KeepAlive" -p 3 "$_msg" >/dev/null 2>&1 || log "WARN: notify failed or timed out"
-  fi
+  # vazio → n/a (only _srw_deliver's exit status counts); falhou → NO stamp is written, so the next sample nags again
+  _srw_deliver "Supervisor KeepAlive" 3 "$_msg" || return 0
   _tmp="$(mktemp "${KA_STATE_FILE}.XXXXXX" 2>/dev/null)" || { log "WARN: cannot stamp the KeepAlive alarm (${KA_STATE_FILE}) — it will repeat"; return 0; }
   if jq -n --argjson e "$NOW_EPOCH" '{last_alarm_epoch:$e}' > "$_tmp" 2>/dev/null && [ -s "$_tmp" ] && mv "$_tmp" "$KA_STATE_FILE" 2>/dev/null; then :; else rm -f "$_tmp" 2>/dev/null; log "WARN: cannot stamp the KeepAlive alarm (${KA_STATE_FILE}) — it will repeat"; fi
   return 0

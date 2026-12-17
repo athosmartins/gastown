@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# supervisor-liveness-edges.selftest.sh — ga-o7l5t36 (P0), gate round 1.
+# supervisor-liveness-edges.selftest.sh — ga-o7l5t36 (P0), gate rounds 1-3.
 #
 # supervisor-liveness.selftest.sh is the repro test of the bug and is locked (the gate
 # compares it with the commit that locked it), so the edges it does not reach, and the
@@ -18,6 +18,9 @@
 #   E6  a stamp in the future (clock stepped back) is unreadable, never "recent"
 #   E7  a page that did not go out is not counted as sent (no stamp, so the next run tries)
 #   E8  the KeepAlive audit says "unknown" for a print it does not recognise
+#   E9  the KeepAlive nag (p3, once per 24 h) is not counted as sent when the notify failed or is
+#       not on PATH: no stamp, so the next sample nags again (gate round 2: it stamped regardless)
+#   E10 the one definition of "the page went out" (_srw_deliver) is the only place that calls notify
 #
 # Uso: bash supervisor-liveness-edges.selftest.sh
 set -uo pipefail
@@ -253,6 +256,54 @@ run_at "$C" "$T0" FAKE_LAUNCHCTL_CONDITIONAL=1
 C=$(mkcity e8d); echo 4242 > "$C/.fake/pid"
 run_at "$C" "$T0" FAKE_LAUNCHCTL_CONDITIONAL=1 FAKE_LAUNCHCTL_NO_STATE=1
 [ "$(sample_field "$C" keepalive_loaded)" = "conditional" ] && ok "E8: o semáforo basta para 'conditional', mesmo sem 'state ='" || bad "E8d: keepalive_loaded=$(sample_field "$C" keepalive_loaded)"
+
+echo "== E9: o lembrete de KeepAlive (p3, 1 por 24 h) não conta como enviado se o notify não saiu =="
+# Job VIVO (pid) e CARREGADO com a política condicional: o único aviso que sai é o lembrete de KeepAlive (o aviso do plist
+# nunca é o que esta bateria mede). nags = lembretes que SAÍRAM (notify.log só guarda as chamadas que deram certo);
+# tries = toda chamada ao notify, deu certo ou não.
+nags()     { pages_with "$1" 'Supervisor KeepAlive'; }
+ka_stamp() { echo "$1/.gc/state/supervisor-keepalive-alarm.json"; }
+# E9a: o notify falha -> o lembrete foi tentado, não deixou carimbo, e a amostra seguinte tenta de novo
+C=$(mkcity e9a); echo 4242 > "$C/.fake/pid"
+run_at "$C" "$T0" FAKE_LAUNCHCTL_CONDITIONAL=1 FAKE_NOTIFY_FAIL=1
+[ "$(tries "$C")" = "1" ] && [ "$(nags "$C")" = "0" ] && ok "E9a: o lembrete foi tentado e o notify falhou (1 tentativa, 0 enviados)" || bad "E9a: tries=$(tries "$C") enviados=$(nags "$C")"
+[ ! -e "$(ka_stamp "$C")" ] && ok "E9a: o lembrete que não saiu não deixou carimbo" || bad "E9a: carimbo criado por um lembrete que não saiu: $(cat "$(ka_stamp "$C")" 2>/dev/null)"
+grep -q 'WARN: notify failed or timed out' "$SCRATCH_ROOT/last.out" && ok "E9a: o log diz que o aviso não saiu" || bad "E9a: sem WARN no log: $(cat "$SCRATCH_ROOT/last.out")"
+run_at "$C" $(( T0 + 60 )) FAKE_LAUNCHCTL_CONDITIONAL=1
+[ "$(tries "$C")" = "2" ] && [ "$(nags "$C")" = "1" ] && ok "E9a: a amostra seguinte, com o notify de volta, manda o lembrete" || bad "E9a: tries=$(tries "$C") enviados=$(nags "$C") (um lembrete que falhou calou o seguinte)"
+run_at "$C" $(( T0 + 120 )) FAKE_LAUNCHCTL_CONDITIONAL=1
+[ "$(tries "$C")" = "2" ] && ok "E9a: depois de enviado o carimbo vale: não repete (1 por 24 h)" || bad "E9a: tries=$(tries "$C"): repetiu um lembrete que já tinha saído"
+run_at "$C" $(( T0 + 60 + 86400 )) FAKE_LAUNCHCTL_CONDITIONAL=1
+[ "$(nags "$C")" = "2" ] && ok "E9a: 24 h depois do que saiu, fala de novo (o job segue condicional)" || bad "E9a: enviados=$(nags "$C") 24 h depois do lembrete"
+# E9b: sem `notify` no PATH -> nada sai, o log diz, nenhum carimbo, e a amostra seguinte (com notify) manda.
+#      PATH restrito: os falsos, jq, timeout e só os diretórios do sistema. Se o sistema tiver um `notify` de verdade
+#      nesses diretórios o caso é pulado: este teste nunca pode mandar um aviso real.
+NB="$SCRATCH_ROOT/nonotify-bin"; mkdir -p "$NB"
+for t in launchctl lsof tmux stat; do ln -sf "$FAKE_BIN/$t" "$NB/$t"; done
+for t in jq timeout; do p="$(command -v "$t" 2>/dev/null)"; if [ -n "$p" ]; then ln -sf "$p" "$NB/$t"; fi; done
+NN_PATH="$NB:/usr/bin:/bin:/usr/sbin:/sbin"
+if [ -n "$(env PATH="$NN_PATH" /bin/bash -c 'command -v notify' 2>/dev/null)" ]; then
+  ok "E9b: há um notify de verdade no PATH do sistema deste host — caso pulado (o teste nunca manda aviso real)"
+elif [ ! -x "$NB/jq" ] || [ ! -x "$NB/timeout" ]; then
+  ok "E9b: sem jq ou timeout para montar o PATH restrito — caso pulado"
+else
+  C=$(mkcity e9b); echo 4242 > "$C/.fake/pid"
+  run_at "$C" "$T0" FAKE_LAUNCHCTL_CONDITIONAL=1 PATH="$NN_PATH"
+  [ "$(tries "$C")" = "0" ] && [ "$(nags "$C")" = "0" ] && ok "E9b: sem notify no PATH nada saiu" || bad "E9b: tries=$(tries "$C") enviados=$(nags "$C")"
+  grep -q 'WARN: notify is not on PATH' "$SCRATCH_ROOT/last.out" && ok "E9b: o log diz que o notify não está no PATH (antes: silêncio)" || bad "E9b: sem WARN de notify ausente: $(cat "$SCRATCH_ROOT/last.out")"
+  [ ! -e "$(ka_stamp "$C")" ] && ok "E9b: o lembrete que não saiu não deixou carimbo" || bad "E9b: carimbo criado sem notify no PATH: $(cat "$(ka_stamp "$C")" 2>/dev/null)"
+  run_at "$C" $(( T0 + 60 )) FAKE_LAUNCHCTL_CONDITIONAL=1
+  [ "$(nags "$C")" = "1" ] && ok "E9b: a amostra seguinte, com o notify de volta, manda o lembrete" || bad "E9b: enviados=$(nags "$C") (sem notify o lembrete foi dado como enviado)"
+fi
+
+echo "== E10: a definição de 'o aviso saiu' é uma só, e é a única que chama o notify =="
+# O defeito dos dois primeiros rounds do gate foi o mesmo escrito em lugares diferentes: cada ponto que chamava o
+# notify decidia sozinho o que contava como "saiu" (carimbo antes do rc, ausência calada). Este detector estático
+# faz a próxima cópia reprovar aqui. Só linhas de código contam (comentário descreve o notify à vontade).
+CODE="$SCRATCH_ROOT/code-only.sh"; grep -vE '^[[:space:]]*#' "$SRC" > "$CODE"
+N_CALLS=$(grep -cE '(^|[[:space:];&|(])notify[[:space:]]+-' "$CODE")
+N_IN_DELIVER=$(awk '/^_srw_deliver\(\)[[:space:]]*\{/ { f = 1 } f && /(^|[[:space:];&|(])notify[[:space:]]+-/ { n++ } f && /^}/ { f = 0 } END { print n + 0 }' "$CODE")
+[ "$N_CALLS" = "1" ] && [ "$N_IN_DELIVER" = "1" ] && ok "E10: exatamente uma chamada ao notify no código, dentro de _srw_deliver" || bad "E10: $N_CALLS chamada(s) ao notify no código, $N_IN_DELIVER dentro de _srw_deliver (esperado 1 e 1)"
 
 echo
 echo "supervisor-liveness-edges selftest: PASS=$PASS FAIL=$FAIL"
