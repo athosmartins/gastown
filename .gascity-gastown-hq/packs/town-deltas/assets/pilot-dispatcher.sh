@@ -13311,6 +13311,7 @@ _pilot_yield_stall_check() {
 # Devolve 0 = o nó ficou com a bead (o mini NÃO abre sessão) · 1 = nada ficou escrito (ou a rota foi devolvida): o spawn do mini segue como sempre · 2 = não sei se o nó ficou com ela: segura (sem mini, sem devolver a rota; a próxima varredura relê).
 # _TNF_STOP=1 na volta = não pergunte mais ao nó nesta passada (nó cheio, disjuntor aberto, orçamento de spawn lento gasto, modo que não move bead). Roda no shell de quem chama (nunca por $(...)): grava _TNF_STOP e os _PWN_*.
 _TNF_STOP=0
+_TNF_MISSING_WARNED=0   # o aviso de «peça do gancho ausente» sai uma vez por varredura (o processo vive uma varredura)
 _topup_node_first_try() {
   local _pool="${1:-}" _id="${2:-}" _store="" _rc=0 _f
   _TNF_STOP=0
@@ -13318,9 +13319,18 @@ _topup_node_first_try() {
   [[ "$_id" == wa-* ]] || return 1
   # vazio (variável ausente ou vazia) → o nó NÃO é perguntado, o top-up de antes; falhou/ilegível (off, shadow, qualquer outro texto) → idem, INERTE. Só label e auto movem bead: adotar para o shadow, que só observa, seria escrever à toa.
   case "${PILOT_WA_NODE_ROUTE-}" in label|auto) ;; *) _TNF_STOP=1; return 1 ;; esac
-  # as peças do gancho; uma que não existe (o harness que extrai só o top-up) → o nó não é perguntado e o top-up segue como sempre
+  # as peças do gancho. vazio (todas definidas: em produção estão no bloco «as peças do gancho do nó ficam ANTES do top-up», acima da chamada de nível de cima) → segue; falhou/ilegível (uma AUSENTE: o arquivo foi reordenado e a peça
+  # ficou abaixo da chamada, ou um harness extraiu só o top-up) → o nó NÃO é perguntado e o top-up segue como sempre (INERTE), mas VISÍVEL: um aviso por varredura com o nome da peça. Sem o aviso este `return 1` mudo fez o nó nunca ser
+  # perguntado em produção, sem rastro (ga-r3jqo3p, gate-fix 1).
   for _f in _topup_pending_store _pilot_wa_node_adopt _pilot_wa_node_unadopt _pilot_wa_node_decide _pilot_node_breaker_open; do
-    declare -F "$_f" >/dev/null 2>&1 || { _TNF_STOP=1; return 1; }
+    if ! declare -F "$_f" >/dev/null 2>&1; then
+      if [ "${_TNF_MISSING_WARNED:-0}" != 1 ]; then
+        _TNF_MISSING_WARNED=1
+        warn "ga-r3jqo3p: $_f ausente — o top-up NÃO pergunta ao nó (o mini abre como antes); as peças do gancho têm de estar definidas ANTES da chamada de _pilot_pool_topup em pilot-dispatcher.sh"
+      fi
+      _TNF_STOP=1
+      return 1
+    fi
   done
   # disjuntor do nó (ga-h3027mt): exit 0 = ABERTO, nenhuma tentativa ao nó. vazio (sem arquivo) → fechado, o nó pode ser tentado; falhou/ilegível (arquivo torto, relógio mudo) → a função trata como fechado e avisa, nunca desliga o nó.
   if _pilot_node_breaker_open; then
@@ -13662,6 +13672,554 @@ EOF_HEAL
   done
   return 0
 }
+
+# ── ga-r3jqo3p: as peças do gancho do nó ficam ANTES do top-up ──────────────────────────────────────────────────────────
+# Este arquivo é UM script linear: `_pilot_pool_topup "wa-worker"` (nível de cima, mais abaixo) roda antes de qualquer função definida depois dele, e as peças que _topup_node_first_try chama (_pilot_wa_node_decide e o que ele chama,
+# _pilot_wa_node_adopt/_unadopt, a reserva do nó e o mini 16) estavam definidas milhares de linhas ABAIXO da chamada — «ausentes» na hora do top-up, e o mini abria a sessão como antes do conserto. Só o CÓDIGO delas subiu para cá, sem mudar uma linha;
+# o comentário de cada uma ficou onde estava (a leitura de cada peça segue no ponto original, que traz um ponteiro). pilot-dispatcher.topup-node-order.selftest.sh trava a ordem no arquivo REAL.
+_PM16_APPLY_RC=""       # o rc do `apply` da última _pilot_mini16_node_try (vazio = não chegou ao apply de verdade)
+_PM16_DOG_OUT=""        # saída de _pilot_mini16_dog_first: o JSON do oráculo quando disse node
+_PM16_DOG_EFF=""        # saída de _pilot_mini16_dog_first: o `effective` (inteiro > 0) quando disse node
+_PM16_FLAG_WARNED=0     # o aviso de bandeira ilegível sai uma vez por varredura
+
+# ga-r3jqo3p: _pilot_node_first_veto — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_node_first_veto() {
+  local _nfv_labels="$1" _nfv_l
+  for _nfv_l in $PILOT_NODE_FIRST_VETO_LABELS; do
+    case ",$_nfv_labels," in *",$_nfv_l,"*) printf '%s' "$_nfv_l"; return 0 ;; esac
+  done
+  return 0
+}
+
+# ga-r3jqo3p: _pilot_wa_node_decide — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_wa_node_decide() {
+  local _id="${1:-}" _store="${2:-}" _tgt="${3:-}" _mode="${PILOT_WA_NODE_ROUTE:-off}" _dir _out="" _rc=0 _basis=any _bj="" _bo="" _bl="" _bv=""
+  # ga-2hd02v.3.26: a cópia da bead que o gancho releu, para a reserva do nó ler a prioridade de quem falhou. vazio (nenhuma releitura: saiu antes) → "" e a classe não se lê → nada é reservado.
+  _PWN_BJ=""
+  # ga-2hd02v.9: o rc do `apply` DESTA chamada, para a passada de WA decidir por ele (12 = nó cheio; 10/11 = a bead não é do nó). Zerado na entrada: sair antes do apply deixa vazio, nunca o rc de outra bead.
+  _PWN_APPLY_RC=""
+  case "$_mode" in shadow|label|auto) ;; *) return 1 ;; esac
+  [ "$_tgt" = "wa-worker" ] || return 1
+  case "$_id" in wa-*) ;; *) return 1 ;; esac
+  if [ "$_mode" != shadow ]; then
+    # três estados, nunca dois: "é do nó" (dono ou rota wa-worker-remote*) / "lida e não é do nó" / "não consegui ler" (bd falhou, saída vazia ou que não é JSON, a bead de outro id). Só o segundo segue; o terceiro
+    # NÃO vira "livre" (o caminho do pool escreveria por cima de uma bead que talvez já seja do nó). Esta leitura é do gancho e não do $_cur_asg do despacho (leitura que falha lá vira vazio = "não é do nó").
+    _bj=$(timeout "${PILOT_WA_NODE_READ_TIMEOUT:-20}" bd -C "$_store" show "$_id" --json 2>/dev/null) || _bj=""
+    _bo=$(printf '%s' "$_bj" | jq -r --arg id "$_id" 'if type=="array" then .[0] else . end | select(type=="object" and .id == $id) | if (((.assignee // "") | startswith("wa-worker-remote")) or ((.metadata["gc.routed_to"] // "") | startswith("wa-worker-remote"))) then "node" else "other" end' 2>/dev/null) || _bo=""
+    case "$_bo" in
+      other) ;;
+      node) warn "wa-node: $_id já é do nó (dono ou rota wa-worker-remote*) — seguro: sem carimbo do mini e sem sessão do mini; a próxima varredura relê"; return 2 ;;
+      *) warn "wa-node: não consegui reler $_id — não sei se já é do nó; seguro: sem carimbo do mini e sem sessão do mini; a próxima varredura relê"; return 2 ;;
+    esac
+    # ga-31u0zl7 (gate-fix 1): o veto de rótulo (PILOT_NODE_FIRST_VETO_LABELS) vale AQUI também, não só na passada de WA: o worker do nó devolve a PRÓPRIA bead com node:never (open, sem dono) e o `apply` só confere status, dono e rota
+    # (o classificador não lê node:never), então sem esta leitura a bead voltava ao nó a cada varredura. vazio (sem rótulos: o bd omite a chave) → nenhum veto, segue; falhou/ilegível (rótulos que não são lista de textos, jq que não
+    # lê) → NÃO sei se há veto → 1 (segue no mini, nada escrito): na dúvida a bead fica onde estava. Vem DEPOIS da leitura do dono: a bead que já é do nó segue 2.
+    _bl=$(printf '%s' "$_bj" | jq -r --arg id "$_id" 'if type=="array" then .[0] else . end | select(type=="object" and .id == $id) | "L:" + ((.labels // []) | if type == "array" and all(.[]; type == "string") then join(",") else error("labels") end)' 2>/dev/null) || _bl=""
+    case "$_bl" in
+      L:*) ;;
+      *) warn "wa-node: não consegui ler os rótulos de $_id — não sei se há rótulo de veto; fica no mini, nada escrito"; return 1 ;;
+    esac
+    _bv=$(_pilot_node_first_veto "${_bl#L:}")
+    if [ -n "$_bv" ]; then
+      log "  ga-31u0zl7: $_id NÃO vai ao nó — traz o rótulo de veto $_bv (PILOT_NODE_FIRST_VETO_LABELS); nada escrito, a bead segue no mini"
+      return 1
+    fi
+    _PWN_BJ="$_bj"
+    # ga-2hd02v.3.26: a P2+ NÃO toma o nó numa varredura em que o gancho de um P0/P1 falhou (a reserva, _pilot_node_reserve_set): a vaga que ele não conseguiu usar é dele na próxima varredura, e não da P3 que chegou depois.
+    # vazio (nenhuma reserva nesta varredura) → segue; falhou/ilegível (a classe da bead não se lê) → segue também, com aviso: classe ilegível nunca segura trabalho (a regra do yield). Nada escrito: 1, a bead segue como estava.
+    if _pilot_node_reserved_for "$_bj"; then
+      log "  ga-2hd02v.3.26: $_id (P2+) NÃO vai ao nó nesta varredura — o nó está reservado para o P0/P1 cujo gancho falhou (ids:${_PNR_RESERVED_IDS:-}) (PILOT_WA_NODE_RESERVE=0 desliga); nada escrito"
+      return 1
+    fi
+  fi
+  # ga-svly3kb.2.2.2: o mini 16 PRIMEIRO (cadeia 16 → Hetzner → mini 64), só com a bandeira $GC_CITY/.gc/pilot-remote-mini16.on (nasce AUSENTE) e fora do shadow. A bead já foi lida acima (livre, sem veto, sem reserva): o 16 usa a MESMA
+  # leitura e o mesmo classificador. rc 0 = a bead é do 16 e a sessão está aberta (este decide devolve 0, sem tocar no Hetzner) · 1 = nada escrito: segue para o Hetzner logo abaixo · 2 = escrita incerta: segura, sem Hetzner por cima.
+  # A guarda de existência é inline (-e ou link) para o caminho de quem NÃO ligou a bandeira não chamar nada novo; com o arquivo ou o link presentes a função decide os três estados (on | off | ilegível). Uma pasta .gc sem acesso lê como
+  # off AQUI (nem o `-e` consegue olhar): sem essa pasta o Pilot inteiro já não escreve log nem estado, e o aviso de bandeira ilegível é do arquivo que existe e não se lê, do link quebrado e do caminho que não se monta.
+  if [ "$_mode" != shadow ] && { [ -e "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ] || [ -L "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ]; }; then
+    _PM16_RC=0
+    if [ "$_mode" = label ]; then _pilot_mini16_node_try "$_id" "$_store" label || _PM16_RC=$?; else _pilot_mini16_node_try "$_id" "$_store" any || _PM16_RC=$?; fi
+    # A passada de WA decide por _PWN_APPLY_RC e não por este retorno (rc fora da tabela 10/11/12/14 = «a escrita pode ter acontecido»: PARA e retém a bead; vazio = «nada chegou ao apply»: solta e SEGUE despachando). O 0 e o 2 do 16 são terminais e só saem
+    # depois do apply de verdade (com DRY_RUN o try só sonda com --dry-run e devolve 1), então deixam o rc DESSE apply, como o Hetzner; o 1 segue ao Hetzner, que deixa o rc DELE (deixar o do 16 ali leria um 12 do 16 como «nó cheio»).
+    # vazio (o try devolveu 2 sem rc de apply: não deveria) → 13, o «incerto» da própria tabela, nunca vazio (no 0 não importa: a passada só lê o rc quando o despacho falha); falhou/ilegível → n/a (o rc é um inteiro que o try acabou de gravar).
+    case "$_PM16_RC" in
+      0) _PWN_APPLY_RC="${_PM16_APPLY_RC:-}"; _pilot_node_reserve_clear "$_id"; return 0 ;;
+      2) _PWN_APPLY_RC="${_PM16_APPLY_RC:-13}"; _pilot_node_reserve_set "$_bj" "$_id" "mini16 apply rc=${_PM16_APPLY_RC:-?} (resultado incerto)" 2; return 2 ;;
+    esac
+  fi
+  _dir="${PILOT_WA_NODE_SCRIPTS:-$GC_CITY/scripts}"
+  if [ ! -x "$_dir/wa-node-dispatch.sh" ]; then
+    warn "wa-node: $_dir/wa-node-dispatch.sh não está executável — $_id segue no mini"
+    return 1
+  fi
+  [ "$_mode" = label ] && _basis=label
+  _pilot_wa_node_spawn_mode
+  if [ "$_mode" = shadow ]; then
+    _out=$(timeout "${PILOT_WA_NODE_TIMEOUT:-90}" "$_dir/wa-node-dispatch.sh" check "$_id" --store "$_store" 2>/dev/null) || _rc=$?
+  elif [ "${DRY_RUN:-0}" = "1" ]; then
+    _out=$(WA_NODE_SPAWN="$_PWN_SPAWN" WA_NODE_SLOTS="$_PWN_SLOTS" timeout "${PILOT_WA_NODE_TIMEOUT:-90}" "$_dir/wa-node-dispatch.sh" apply "$_id" --store "$_store" --basis "$_basis" --dry-run 2>/dev/null) || _rc=$?
+  else
+    # modo pilot: a sessão lenta deste sweep já gastou o orçamento de spawn → nem escreve (o apply grava a bead; sem poder abrir a sessão seria só um desfazer a mais). Nada escrito → 1 (segue no mini).
+    if [ "$_PWN_SPAWN" = pilot ] && _pilot_slow_spawn_budget_spent; then
+      log "  ga-2hd02v.3: $_id fica no mini — uma sessão lenta já gastou o orçamento de spawn deste sweep (uma por sweep); nada escrito"
+      return 1
+    fi
+    _out=$(WA_NODE_SPAWN="$_PWN_SPAWN" WA_NODE_SLOTS="$_PWN_SLOTS" timeout "${PILOT_WA_NODE_TIMEOUT:-90}" "$_dir/wa-node-dispatch.sh" apply "$_id" --store "$_store" --basis "$_basis" 2>/dev/null) || _rc=$?
+  fi
+  # ga-2hd02v.9: só o `apply` de verdade deixa o rc (o `check` da sombra e o `--dry-run` não são a escrita que a passada de WA precisa julgar)
+  if [ "$_mode" != shadow ] && [ "${DRY_RUN:-0}" != "1" ]; then _PWN_APPLY_RC="$_rc"; fi
+  mkdir -p "$GC_CITY/.gc" 2>/dev/null || true
+  jq -cn --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg b "$_id" --arg m "$_mode" --argjson rc "$_rc" --arg o "$_out" --arg sp "$_PWN_SPAWN" --argjson sl "$_PWN_SLOTS" \
+    '{ts:$ts,event:"pilot-node-route",bead:$b,mode:$m,rc:$rc,out:$o,spawn:$sp,slots:$sl}' >> "$GC_CITY/.gc/wa-node-route.jsonl" 2>/dev/null || true
+  [ "$_mode" = shadow ] && return 1
+  if [ "${DRY_RUN:-0}" = "1" ]; then
+    # só o rc 0 do `apply --dry-run` diz "iria ao nó"; 10/11/12 e o resto = não iria (ou o script não soube dizer), e o log não anuncia o que o script não disse
+    if [ "$_rc" = 0 ]; then log "  ga-2hd02v.1.10: WOULD route $_id to the node (dry-run: nothing written)"
+    else log "  ga-2hd02v.1.10: dry-run: $_id would NOT go to the node (wa-node-dispatch.sh rc=$_rc; nothing written)"; fi
+    return 1
+  fi
+  case "$_rc" in
+    0) ;;
+    13|124|137|143) warn "wa-node: $_id — resultado da escrita desconhecido (rc=$_rc); não despacho esta varredura"; _pilot_wa_node_settle "$_id" "$_store"; _pilot_node_reserve_set "$_bj" "$_id" "apply rc=$_rc (resultado incerto)" 2; return 2 ;;
+    # morto por qualquer outro sinal (128+n: HUP 129, INT 130, QUIT 131, ABRT 134, SEGV 139, PIPE 141...) = o mesmo "não sei se já escreveu"; 125-127 (o timeout falhou, não deu para executar, não achou) e o resto: nada rodou
+    12[89]|1[3-9][0-9]|2[0-4][0-9]|25[0-5]) warn "wa-node: $_id — o despachante morreu por sinal (rc=$_rc); a escrita pode ter acontecido; não despacho esta varredura"; _pilot_wa_node_settle "$_id" "$_store"; _pilot_node_reserve_set "$_bj" "$_id" "apply rc=$_rc (morto por sinal)" 2; return 2 ;;
+    *) return 1 ;;
+  esac
+  if [ "$_PWN_SPAWN" = pilot ]; then
+    # o apply só escreveu (dono + marca); a sessão do alias é do gancho: 0 aberta e avisada · 1 desfeito e confirmado (segue no mini) · 2 segura
+    _pilot_wa_node_open "$_id" "$_store"
+    return $?
+  fi
+  log "  ga-2hd02v.1.10: $_id assigned to the node (wa-worker-remote); the pool creates the session"
+  return 0
+}
+
+# ga-r3jqo3p: _pilot_wa_node_spawn_mode — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_wa_node_spawn_mode() {
+  _PWN_SPAWN=pool; _PWN_SLOTS=1
+  [ "${PILOT_WA_NODE_SPAWN:-}" = pilot ] || return 0
+  _PWN_SPAWN=pilot
+  case "${PILOT_WA_NODE_SLOTS:-1}" in [1-9]) _PWN_SLOTS="${PILOT_WA_NODE_SLOTS:-1}" ;; esac
+  return 0
+}
+
+# ga-r3jqo3p: _pilot_wa_node_read — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_wa_node_read() {
+  local _rd_id="${1:-}" _rd_store="${2:-}" _rd_json="" _rd_rec=""
+  _PWR_STATUS=""; _PWR_ALIAS=""; _PWR_MARK=""; _PWR_TITLE=""
+  _rd_json=$(timeout "${PILOT_WA_NODE_READ_TIMEOUT:-20}" bd -C "$_rd_store" show "$_rd_id" --json 2>/dev/null) || return 1
+  _rd_rec=$(printf '%s' "$_rd_json" | jq -r --arg id "$_rd_id" 'if type == "array" then .[0] else . end | select(type == "object" and .id == $id and (.status | type == "string")) | [.status, (.assignee // ""), (.metadata["pilot.wa_node_alias"] // ""), ((.title // "") | gsub("[\r\n|]"; " "))] | join("|")' 2>/dev/null) || return 1
+  [ -n "$_rd_rec" ] || return 1
+  IFS='|' read -r _PWR_STATUS _PWR_ALIAS _PWR_MARK _PWR_TITLE <<EOF_PWR
+$_rd_rec
+EOF_PWR
+  return 0
+}
+
+# ga-r3jqo3p: _pilot_node_idle_secs — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_node_idle_secs() {
+  local _is="${WA_NODE_IDLE_SECS:-300}"
+  case "$_is" in ''|*[!0-9]*) _is=300 ;; *) if [ "${#_is}" -le 9 ]; then _is=$((10#$_is)); else _is=300; fi ;; esac
+  printf '%s' "$_is"
+}
+
+# ga-r3jqo3p: _pilot_node_remote_open — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_node_remote_open() {
+  local _ro_tpl="$1" _ro_alias="$2" _ro_id="$3" _ro_store="$4" _ro_title="$5" _ro_key="$6" _ro_idle="${7:-}" _ro_rig="${8:-}" _ro_sj="" _ro_st="" _ro_rc=0 _ro_t0=0 _ro_step="" _ro_sess=0 _ro_msg="" _ro_out="" _ro_oc="" _ro_how="" _ro_new="" _ro_sid="" _ro_sk="" _ro_skset="" _ro_nf=0
+  case "$_ro_idle" in ''|*[!0-9]*) _ro_idle=-1 ;; esac
+  # ga-2hd02v.3.26: o QUE falhou, para quem chama decidir se vale outro alias. vazio (abriu, ou ainda não falhou) → "" e alias ""; falhou → "busy" (o alias tinha sessão viva: SÓ este é do alias) ou "other" (lista ilegível,
+  # decisão que não saiu, sessão que não abriu, aviso que falhou: nada disso é do alias, outro alias não conserta). Zerado na entrada: ler o que sobrou de outra chamada nunca vira "busy".
+  _PNR_FAIL=""; _PNR_FAIL_ALIAS=""
+  [ -n "$_ro_rig" ] || _ro_rig="$_ro_store"
+  # ga-h3027mt: o nó FECHADO (disjuntor aberto, ou uma falha do nó já aconteceu nesta varredura) não recebe sessão nem aviso, seja qual for o chamador (Hetzner, PS, MBP, o 16): cada tentativa estourada custava ~230 s. O mesmo
+  # caminho de falha desfaz a escrita do apply (o rollback relê a bead e só devolve 1 se confirmar) e a bead segue no mini; _ro_nf fica 0 — fechado por decisão não é falha nova do nó e não conta no disjuntor. O `declare -F` é a convenção para quem extrai só algumas funções.
+  if declare -F _pilot_node_breaker_open >/dev/null 2>&1 && _pilot_node_breaker_open; then
+    _ro_step="o nó está fechado — $_PNB_WHY"
+  # ga-h3027mt: idem _pilot_node_pick_alias (cache em voo único quando a função existe)
+  elif declare -F _pilot_session_list_json >/dev/null 2>&1; then _ro_sj=$(_pilot_session_list_json) || _ro_sj=""
+  else _ro_sj=$(gc_json_or_unknown timeout "${PILOT_SESSION_LIST_TIMEOUT_SECS:-30}" gc --city "$GC_CITY" session list --json) || _ro_sj=""; fi
+  if [ -n "$_ro_step" ]; then
+    :   # nó fechado (acima): nada a ler nem a decidir; segue direto para o desfazer
+  elif ! printf '%s' "$_ro_sj" | jq -e '.sessions | type == "array"' >/dev/null 2>&1; then
+    _ro_step="não consegui ler a lista de sessões"
+  else
+    _ro_st=$(printf '%s' "$_ro_sj" | jq -r --arg a "$_ro_alias" --arg t "$_ro_tpl" --argjson now "$(date +%s)" --argjson idle "$_ro_idle" '
+      [.sessions[] | select(type == "object" and .closed != true and .alias == $a) | select((.state // "") | test("closed|stopped|archived|drained") | not)] as $h
+      | if ($h | length) == 0 then "new"
+        elif ($h | all(.template == $t and .state == "asleep")) then "asleep"
+        elif $idle >= 0 and ($h | length) == 1 and ([$h[] | select(.template == $t and .state == "active") | select((.last_active | type) == "string") | select(((.last_active | sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch null) as $ts | (($ts | type) == "number") and (($now - $ts) >= $idle)))] | length) == 1 then "idle"
+        else "busy" end' 2>/dev/null) || _ro_st=""
+    case "$_ro_st" in
+      new|asleep|idle) ;;
+      busy) _ro_step="o alias já tem uma sessão viva (ou de outro template)" ;;
+      *) _ro_step="não consegui decidir entre abrir e acordar a sessão" ;;
+    esac
+  fi
+  _ro_sk="${PILOT_NODE_SESSION_KEY:-pilot.node_session}"
+  if [ -z "$_ro_step" ]; then
+    # ga-dzexg3i.1 (gate ga-7kbg9he, medium 2): a chave do id da sessão pode ser VELHA — a bead voltou ao mini por outro caminho (guard de 25 min, node-ghost-release, à mão: nenhum deles a conhece) com o id de uma sessão que morreu
+    # ao nascer. Se esta bead for ao nó por wake/ocioso (que não gravam id novo), ou se a gravação do id novo falhar, a vigia leria a sessão VELHA (failed-create) e soltaria uma bead que um worker vivo constrói. Por isso a chave sai,
+    # na escrita guardada, ANTES de qualquer sessão ser aberta, acordada ou avisada: o único id que a vigia pode ler é o gravado por ESTE despacho.
+    # vazio (bead sem a chave) → tirar chave ausente sai 0 e não muda nada; falhou (rc≠0: o dono mudou, o bd falhou) → NÃO abre, não acorda e não avisa sessão nenhuma (nada foi tocado: _ro_sess fica 0) e desfaz como qualquer falha antes da sessão
+    timeout 15 bd -C "$_ro_store" update "$_ro_id" --if-assignee "$_ro_alias" --unset-metadata "$_ro_sk" -q >/dev/null 2>&1 \
+      || _ro_step="não consegui tirar da bead a chave da sessão antiga ($_ro_sk) — não abro, não acordo e não aviso sessão nenhuma"
+  fi
+  if [ -z "$_ro_step" ] && [ "$_ro_st" != idle ]; then
+    _ro_sess=1; _ro_rc=0; _ro_t0=$SECONDS
+    if [ "$_ro_st" = asleep ]; then
+      timeout "${PILOT_SPAWN_TIMEOUT_SECS:-150}" gc --city "$GC_CITY" session wake "$_ro_alias" >/dev/null 2>&1 || _ro_rc=$?
+    else
+      _ro_new=$(timeout "${PILOT_SPAWN_TIMEOUT_SECS:-150}" gc --city "$GC_CITY" session new "$_ro_tpl" --alias "$_ro_alias" --no-attach \
+        --title-hint "build $_ro_id: $_ro_title" --json 2>/dev/null) || _ro_rc=$?
+    fi
+    _pilot_note_spawn_timing "$_ro_rc" "$_ro_t0"
+    if [ "$_ro_rc" -ne 0 ]; then
+      _ro_step="a sessão ($_ro_st) não abriu (rc=$_ro_rc)"; _ro_nf=1   # ga-h3027mt: sessão que não abre é falha do NÓ (conta no disjuntor)
+      if [ "$_ro_rc" = "124" ]; then _ro_step="$_ro_step — estourou o prazo: ela pode ter nascido"; fi
+    elif [ "$_ro_st" = new ]; then
+      # ga-dzexg3i.1: guarda o id da sessão na bead, antes do aviso (a vigia do failed-create precisa dele desde o 1º instante).
+      # vazio (resposta sem session_id) → _ro_sid "" → avisa, nada guardado; falhou/ilegível (não é UM objeto JSON, session_id que não é texto, id com forma de não-id) → _ro_sid "" também: o inerte é a vigia ficar de fora, nunca um id chutado
+      _ro_sid=$(printf '%s' "$_ro_new" | jq -rs 'if length == 1 and (.[0] | type) == "object" and ((.[0].session_id | type) == "string") then .[0].session_id else "" end' 2>/dev/null) || _ro_sid=""
+      case "$_ro_sid" in -*|.*|*[!A-Za-z0-9._-]*) _ro_sid="" ;; esac
+      if [ -z "$_ro_sid" ]; then
+        warn "ga-dzexg3i.1: o \`session new\` de $_ro_id ($_ro_alias) não trouxe um session_id legível — sem a vigia do failed-create para esta bead (vale o TTL de 25 min de antes)"
+      # vazio (o bd sai 0 sem ter gravado a chave) → conta como guardada: se o despacho for desfeito, o rollback manda tirá-la de qualquer jeito (tirar chave ausente não falha) e confere relendo; falhou (rc ≠ 0: o dono mudou, o bd falhou) → avisa e segue sem a vigia, NÃO desfaz o despacho por isso
+      elif timeout 15 bd -C "$_ro_store" update "$_ro_id" --if-assignee "$_ro_alias" --set-metadata "$_ro_sk=$_ro_sid" -q >/dev/null 2>&1; then
+        _ro_skset="$_ro_sk"
+      else
+        warn "ga-dzexg3i.1: não consegui guardar o id da sessão $_ro_sid na bead $_ro_id ($_ro_sk) — sem a vigia do failed-create para esta bead (vale o TTL de 25 min de antes)"
+      fi
+    fi
+  fi
+  if [ -z "$_ro_step" ]; then
+    _ro_msg="Bead nova para você: $_ro_id — $_ro_title. Ela já está atribuída ao seu alias (GC_ALIAS=$_ro_alias): ache com 'bd -C $_ro_rig list --status in_progress --assignee \"\$GC_ALIAS\" --json --limit 5' e siga o seu protocolo."
+    _ro_rc=0
+    if [ "$_ro_st" = idle ]; then
+      # ga-hqtpf34: a sessão parada só acorda se alguém DIGITAR o texto no pane. O aviso padrão (wait-idle) sai 0 mesmo quando só enfileira, e a fila de uma sessão parada pode nunca drenar (o poller pode morrer, ga-55jx16q; o hook
+      # do próximo prompt ela não dispara): o idle_timeout a matava com a bead (aic37 e v7z1t, 08/11). Digitar anda o session_activity que o get-last-activity do provider devolve, então o relógio de ociosidade recomeça; só `outcome: delivered` conta como avisada.
+      # vazio (nada impresso) → rc 0 e sem outcome, tratado abaixo como não entregue; falhou (rc≠0, ex.: sessão que já se foi) → "o aviso falhou", desfaz sem fechar a sessão
+      # (as flags vão ANTES do alvo, que o gc aceita: o ponto de aviso do ramo normal, abaixo, segue único para os mutantes do nudge-timeout.selftest)
+      _ro_out=$(timeout "${PILOT_NODE_NUDGE_TIMEOUT:-60}" gc --city "$GC_CITY" session nudge --delivery immediate --json "$_ro_alias" "$_ro_msg" 2>/dev/null) || _ro_rc=$?
+      if [ "$_ro_rc" -eq 0 ]; then
+        # vazio (sem .outcome) → não entregue; ilegível (JSON que o jq não lê, ok≠true, outcome ≠ delivered, incl. queued) → não entregue: desfaz, nunca "avisada"
+        _ro_oc=$(printf '%s' "$_ro_out" | jq -er 'select(.ok == true) | .outcome' 2>/dev/null) || _ro_oc=""
+        [ "$_ro_oc" = delivered ] || _ro_step="o aviso à sessão ociosa não foi entregue (outcome='${_ro_oc:-ilegível}'; só \"delivered\" vale)"
+        [ -z "$_ro_step" ] || _ro_nf=1   # ga-h3027mt: aviso não entregue é falha do NÓ (linha à parte: os mutantes do gancho ancoram na de cima)
+        [ -n "$_ro_step" ] || _ro_how=", entregue (digitada)"
+      fi
+    else
+      timeout "${PILOT_NODE_NUDGE_TIMEOUT:-60}" gc --city "$GC_CITY" session nudge "$_ro_alias" "$_ro_msg" >/dev/null 2>&1 || _ro_rc=$?
+      # ga-f69xz88: idem o dog do nó primeiro (_pilot_node_first_dispatch): rc 124 com a sessão NOVA/ACORDADA nesta passada (_ro_sess=1; o ramo idle acima não passa por aqui) é «aviso atrasado» — a bead já é do alias e o protocolo
+      # de início do worker a acha por `bd list --assignee $GC_ALIAS`. O aviso padrão enfileira quando não entrega (o 1º prompt da sessão drena a fila, ga-noxbv), mas o corte do `timeout` pode vir antes disso: a garantia é a
+      # atribuição, não o aviso. Nada é desfeito e o disjuntor não recebe falha. Falhou (rc≠0 e ≠124) → «o aviso falhou», desfaz.
+      if [ "$_ro_rc" -eq 124 ] && [ "$_ro_sess" = 1 ]; then _ro_how=", aviso atrasado (rc=124 em ${PILOT_NODE_NUDGE_TIMEOUT:-60}s: a sessão acha a bead pelo alias)"; _ro_rc=0; fi
+    fi
+    [ "$_ro_rc" -eq 0 ] || _ro_step="o aviso falhou (rc=$_ro_rc)"
+    [ "$_ro_rc" -eq 0 ] || _ro_nf=1   # ga-h3027mt: aviso que falha/estoura é falha do NÓ (linha à parte: os mutantes do gancho ancoram na de cima)
+  fi
+  if [ -n "$_ro_step" ]; then
+    # ga-h3027mt: só a falha da sessão ou do aviso (o nó) conta; alias ocupado, lista ilegível e decisão que não saiu não são do nó. O `declare -F` é a convenção para quem extrai só algumas funções.
+    if [ "$_ro_nf" = 1 ] && declare -F _pilot_node_breaker_fail >/dev/null 2>&1; then _pilot_node_breaker_fail "$_ro_id → $_ro_alias: $_ro_step"; fi
+    _PNR_FAIL=other; _PNR_FAIL_ALIAS="$_ro_alias"
+    if [ "$_ro_st" = busy ]; then _PNR_FAIL=busy; fi
+    warn "ga-2hd02v.3: nó ($_ro_tpl): $_ro_id → $_ro_alias: $_ro_step — desfaço a escrita e a bead segue no mini"
+    if _pilot_node_remote_rollback "$_ro_alias" "$_ro_id" "$_ro_store" "$_ro_sess" "$_ro_key" "$_ro_skset"; then return 1; fi
+    return 2
+  fi
+  log "  ga-2hd02v.3: $_ro_id foi ao nó — alias $_ro_alias (sessão $_ro_st${_ro_skset:+ $_ro_sid}), avisada$_ro_how"
+  if declare -F _pilot_node_breaker_ok >/dev/null 2>&1; then _pilot_node_breaker_ok; fi   # ga-h3027mt: o nó levou uma bead — zera as falhas seguidas
+  return 0
+}
+
+# ga-r3jqo3p: _pilot_wa_node_open — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_wa_node_open() {
+  local _wo_id="${1:-}" _wo_store="${2:-}" _wo_rc=0 _wo_skip="" _wo_try=0 _wo_max=0 _wo_ra=0
+  # ga-2hd02v.3.26: o alias que o apply escolheu pode ter ganhado sessão viva entre a lista DELE e a do gancho (medido 31/10: 19 s de diferença, remote-1 «ociosa reaproveitada» e depois «busy»). Esse é o único
+  # fracasso que é do alias: o gancho desfaz (confirmado) e refaz o apply sem ele, no máximo min(SLOTS-1, 2) vezes. vazio (SLOTS ausente ou 1) → 0 tentativas: o desenho de sempre; falhou/ilegível (SLOTS que não seja
+  # UM dígito de 1 a 9) → 0 também. Lista ilegível, decisão, sessão que não abre e aviso que falha NÃO são do alias: outro alias não os conserta, então não há nova tentativa.
+  case "${_PWN_SLOTS:-1}" in [2-9]) _wo_max=$(( _PWN_SLOTS - 1 )); if [ "$_wo_max" -gt 2 ]; then _wo_max=2; fi ;; esac
+  while :; do
+    _wo_rc=0
+    if ! _pilot_wa_node_read "$_wo_id" "$_wo_store"; then
+      warn "wa-node: não consegui reler $_wo_id depois do apply — não sei a qual alias abrir a sessão; seguro: sem sessão e sem desfazer; a próxima varredura relê"
+      return 2
+    fi
+    case "$_PWR_ALIAS" in
+      wa-worker-remote-[1-9]) ;;
+      *) warn "wa-node: $_wo_id depois do apply está com dono '${_PWR_ALIAS:-}' (esperava wa-worker-remote-<1-9>) — seguro: sem sessão e sem desfazer; a próxima varredura relê"; return 2 ;;
+    esac
+    if [ "$_PWR_MARK" != "$_PWR_ALIAS" ] || [ "$_PWR_STATUS" != in_progress ]; then
+      warn "wa-node: $_wo_id depois do apply está com marca '${_PWR_MARK:-}' e status '$_PWR_STATUS' (esperava marca=$_PWR_ALIAS e in_progress) — seguro: sem sessão e sem desfazer; a próxima varredura relê"
+      return 2
+    fi
+    _pilot_node_remote_open wa-worker-remote "$_PWR_ALIAS" "$_wo_id" "$_wo_store" "$_PWR_TITLE" pilot.wa_node_alias "$(_pilot_node_idle_secs)" whatsapp_automation || _wo_rc=$?
+    # só o rc 1 (desfeito e CONFIRMADO: a bead está livre) por alias ocupado, com tentativa sobrando e o sweep ainda de pé, refaz o apply; o rc 2 (desfazer não confirmado) nunca: a bead pode estar com o alias
+    [ "$_wo_rc" = 1 ] || break
+    [ "${_PNR_FAIL:-}" = busy ] || break
+    [ "$_wo_try" -lt "$_wo_max" ] || break
+    case "${_PNR_FAIL_ALIAS:-}" in wa-worker-remote-[1-9]) ;; *) break ;; esac
+    if _pilot_slow_spawn_budget_spent || _pilot_dispatch_should_stop; then break; fi
+    _wo_try=$((_wo_try + 1)); _wo_skip="$_wo_skip $_PNR_FAIL_ALIAS"
+    log "  ga-2hd02v.3.26: $_wo_id — o alias $_PNR_FAIL_ALIAS já tinha sessão viva quando o gancho foi abrir (o apply e a lista do gancho divergiram); desfeito e confirmado — refaço o apply sem ele (tentativa $_wo_try de $_wo_max; pulados:$_wo_skip)"
+    _wo_ra=0; _pilot_wa_node_reapply "$_wo_id" "$_wo_store" "$_wo_skip" || _wo_ra=$?
+    if [ "$_wo_ra" != 0 ]; then _wo_rc="$_wo_ra"; break; fi
+  done
+  # a bead que o nó ficou (0) deixa a reserva; a que o gancho NÃO conseguiu pôr no nó (1 desfeito, 2 segura) reserva o nó para ela quando é P0/P1 e não tem o mini de reserva (_pilot_node_reserve_set decide)
+  case "$_wo_rc" in
+    0) _pilot_node_reserve_clear "$_wo_id" ;;
+    1|2) _pilot_node_reserve_set "${_PWN_BJ:-}" "$_wo_id" "a sessão do nó não abriu (${_PNR_FAIL:-?} em ${_PNR_FAIL_ALIAS:-?}; rc=$_wo_rc)" "$_wo_rc" ;;
+  esac
+  return "$_wo_rc"
+}
+
+# ga-r3jqo3p: _pilot_wa_node_rc_uncertain — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_wa_node_rc_uncertain() {
+  case "${1:-}" in
+    13|124|137|143|12[89]|1[3-9][0-9]|2[0-4][0-9]|25[0-5]) return 0 ;;
+  esac
+  return 1
+}
+
+# ga-r3jqo3p: _pilot_wa_node_reapply — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_wa_node_reapply() {
+  local _ra_id="${1:-}" _ra_store="${2:-}" _ra_skip="${3:-}" _ra_dir _ra_out="" _ra_rc=0 _ra_basis=any
+  case "${PILOT_WA_NODE_ROUTE:-}" in label) _ra_basis=label ;; esac
+  _ra_dir="${PILOT_WA_NODE_SCRIPTS:-$GC_CITY/scripts}"
+  if [ ! -x "$_ra_dir/wa-node-dispatch.sh" ]; then
+    warn "wa-node: $_ra_dir/wa-node-dispatch.sh não está executável — $_ra_id segue no mini"
+    return 1
+  fi
+  _ra_out=$(WA_NODE_SKIP_ALIASES="$_ra_skip" WA_NODE_SPAWN="${_PWN_SPAWN:-}" WA_NODE_SLOTS="${_PWN_SLOTS:-1}" timeout "${PILOT_WA_NODE_TIMEOUT:-90}" "$_ra_dir/wa-node-dispatch.sh" apply "$_ra_id" --store "$_ra_store" --basis "$_ra_basis" 2>/dev/null) || _ra_rc=$?
+  _PWN_APPLY_RC="$_ra_rc"
+  mkdir -p "$GC_CITY/.gc" 2>/dev/null || true
+  jq -cn --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg b "$_ra_id" --arg m "${PILOT_WA_NODE_ROUTE:-}" --argjson rc "$_ra_rc" --arg o "$_ra_out" --arg sp "${_PWN_SPAWN:-}" --argjson sl "${_PWN_SLOTS:-1}" --arg sk "$_ra_skip" \
+    '{ts:$ts,event:"pilot-node-route",bead:$b,mode:$m,rc:$rc,out:$o,spawn:$sp,slots:$sl,skip:$sk}' >> "$GC_CITY/.gc/wa-node-route.jsonl" 2>/dev/null || true
+  if [ "$_ra_rc" = 0 ]; then return 0; fi
+  if _pilot_wa_node_rc_uncertain "$_ra_rc"; then
+    warn "wa-node: $_ra_id — resultado da escrita desconhecido no apply refeito (rc=$_ra_rc); não despacho esta varredura"
+    _pilot_wa_node_settle "$_ra_id" "$_ra_store"
+    return 2
+  fi
+  return 1
+}
+
+# ga-r3jqo3p: _pilot_wa_node_settle — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_wa_node_settle() {
+  local _se_id="${1:-}" _se_store="${2:-}"
+  [ "$_PWN_SPAWN" = pilot ] || return 0
+  _pilot_wa_node_read "$_se_id" "$_se_store" || return 0
+  case "$_PWR_ALIAS" in wa-worker-remote-[1-9]) ;; *) return 0 ;; esac
+  if [ "$_PWR_MARK" != "$_PWR_ALIAS" ] || [ "$_PWR_STATUS" != in_progress ]; then return 0; fi
+  warn "wa-node: $_se_id ficou com o alias $_PWR_ALIAS depois de um apply incerto e sem sessão — desfaço (a próxima varredura tenta de novo)"
+  _pilot_node_remote_rollback "$_PWR_ALIAS" "$_se_id" "$_se_store" 0 pilot.wa_node_alias || true
+  return 0
+}
+
+# ga-r3jqo3p: _pilot_mini16_flag_state — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_mini16_flag_state() {
+  local _f="${PILOT_MINI16_FLAG_FILE:-}" _d=""
+  if [ -z "$_f" ]; then
+    [ -n "${GC_CITY:-}" ] || { printf 'unreadable'; return 0; }
+    _f="${GC_CITY}/.gc/pilot-remote-mini16.on"
+  fi
+  _d="${_f%/*}"
+  if [ -z "$_d" ] || [ ! -d "$_d" ] || [ ! -x "$_d" ]; then printf 'unreadable'; return 0; fi
+  if [ -L "$_f" ] && [ ! -e "$_f" ]; then printf 'unreadable'; return 0; fi
+  if [ -e "$_f" ]; then
+    if [ -r "$_f" ]; then printf 'on'; else printf 'unreadable'; fi
+    return 0
+  fi
+  printf 'off'
+  return 0
+}
+
+# ga-r3jqo3p: _pilot_mini16_flag_on — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_mini16_flag_on() {
+  local _fs=""
+  _fs=$(_pilot_mini16_flag_state) || _fs=unreadable
+  case "$_fs" in
+    on) return 0 ;;
+    off) return 1 ;;
+  esac
+  if [ "${_PM16_FLAG_WARNED:-0}" != 1 ]; then _PM16_FLAG_WARNED=1; warn "ga-svly3kb.2.2.2: a bandeira do mini 16 NÃO se lê (${PILOT_MINI16_FLAG_FILE:-$GC_CITY/.gc/pilot-remote-mini16.on}) — o 16 fica FORA e a cadeia segue para o Hetzner"; fi
+  return 1
+}
+
+# ga-r3jqo3p: _pilot_mini16_node_try — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_mini16_node_try() {
+  local _id="${1:-}" _store="${2:-}" _basis="${3:-any}" _dir _out="" _rc=0
+  _PM16_APPLY_RC=""
+  _pilot_mini16_flag_on || return 1
+  case "$_id" in wa-*) ;; *) return 1 ;; esac
+  case "$_basis" in label) ;; *) _basis=any ;; esac
+  _dir="${PILOT_MINI16_NODE_SCRIPTS:-$GC_CITY/scripts}"
+  if [ ! -x "$_dir/mini16-node-dispatch.sh" ]; then
+    warn "mini16-node: $_dir/mini16-node-dispatch.sh não está executável — $_id segue a cadeia (Hetzner, depois o mini)"
+    return 1
+  fi
+  if [ "${DRY_RUN:-0}" = "1" ]; then
+    _out=$(timeout "${PILOT_MINI16_NODE_TIMEOUT:-90}" "$_dir/mini16-node-dispatch.sh" apply "$_id" --store "$_store" --basis "$_basis" --dry-run 2>/dev/null) || _rc=$?
+    if [ "$_rc" = 0 ]; then log "  ga-svly3kb.2.2.2: WOULD route $_id to the mini 16 (dry-run: nothing written)"
+    else log "  ga-svly3kb.2.2.2: dry-run: $_id would NOT go to the mini 16 (mini16-node-dispatch.sh rc=$_rc; nothing written)"; fi
+    return 1
+  fi
+  # a sessão lenta deste sweep já gastou o orçamento de spawn → nem escreve (o apply grava a bead; sem poder abrir a sessão seria só um desfazer a mais). Nada escrito → 1.
+  if _pilot_slow_spawn_budget_spent; then
+    log "  ga-svly3kb.2.2.2: $_id não vai ao 16 agora — uma sessão lenta já gastou o orçamento de spawn deste sweep (só uma por sweep); nada escrito"
+    return 1
+  fi
+  # vazio (arquivo ausente: o 16 nunca esfriou) → 1 de _pilot_mini16_cooling, segue; falhou/ilegível (o arquivo não lê) → 0 de _pilot_mini16_cooling = o 16 fica fora, com o aviso dele
+  if _pilot_mini16_cooling; then
+    log "  ga-svly3kb.2.2.2: $_id não vai ao 16 — a rota do 16 está em resfriamento (a vigia viu uma sessão do 16 morrer ao nascer, ou o arquivo de resfriamento é ilegível ou tem um fim absurdo: veja o aviso dele); nada escrito, a cadeia segue para o Hetzner"
+    return 1
+  fi
+  _out=$(timeout "${PILOT_MINI16_NODE_TIMEOUT:-90}" "$_dir/mini16-node-dispatch.sh" apply "$_id" --store "$_store" --basis "$_basis" 2>/dev/null) || _rc=$?
+  _PM16_APPLY_RC="$_rc"
+  # a linha da decisão é medição, não decisão: a que não grava avisa e o despacho segue o mesmo
+  mkdir -p "$GC_CITY/.gc" 2>/dev/null || true
+  jq -cn --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg b "$_id" --argjson rc "$_rc" --arg o "$_out" \
+    '{ts:$ts,event:"pilot-mini16-route",bead:$b,rc:$rc,out:$o}' >> "$GC_CITY/.gc/mini16-node-route.jsonl" 2>/dev/null \
+    || warn "mini16-node: linha de $_id (rc=$_rc) NÃO gravada em mini16-node-route.jsonl — a amostra do roteamento do 16 fica subcontada"
+  case "$_rc" in
+    0) ;;
+    13|124|137|143) warn "mini16-node: $_id — resultado da escrita desconhecido (rc=$_rc); não despacho esta varredura"; _pilot_mini16_node_settle "$_id" "$_store"; return 2 ;;
+    # morto por qualquer outro sinal (128+n) = o mesmo "não sei se já escreveu"; 125-127 (o timeout falhou, não deu para executar, não achou) e o resto (10/11/12/14): nada rodou ou nada foi escrito
+    12[89]|1[3-9][0-9]|2[0-4][0-9]|25[0-5]) warn "mini16-node: $_id — o despachante morreu por sinal (rc=$_rc); a escrita pode ter acontecido; não despacho esta varredura"; _pilot_mini16_node_settle "$_id" "$_store"; return 2 ;;
+    *) return 1 ;;
+  esac
+  # o apply só escreveu (dono + marca); a sessão do alias é do gancho: 0 aberta e avisada · 1 desfeito e confirmado (segue o Hetzner) · 2 segura
+  _pilot_mini16_node_open "$_id" "$_store"
+}
+
+# ga-r3jqo3p: _pilot_mini16_node_open — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_mini16_node_open() {
+  local _mo_id="${1:-}" _mo_store="${2:-}" _mo_rc=0
+  if ! _pilot_wa_node_read "$_mo_id" "$_mo_store"; then
+    warn "mini16-node: não consegui reler $_mo_id depois do apply — não sei a qual alias abrir a sessão; seguro: sem sessão e sem desfazer; a próxima varredura relê"
+    return 2
+  fi
+  case "$_PWR_ALIAS" in
+    wa-worker-remote-mini16-[1-3]) ;;
+    *) warn "mini16-node: $_mo_id depois do apply está com dono '${_PWR_ALIAS:-}' (esperava wa-worker-remote-mini16-<1..3>) — seguro: sem sessão e sem desfazer; a próxima varredura relê"; return 2 ;;
+  esac
+  if [ "$_PWR_STATUS" != in_progress ] || [ "$_PWR_MARK" != "$_PWR_ALIAS" ]; then
+    warn "mini16-node: $_mo_id depois do apply está com marca '${_PWR_MARK:-}' e status '$_PWR_STATUS' (esperava marca=$_PWR_ALIAS e in_progress) — seguro: sem sessão e sem desfazer; a próxima varredura relê"
+    return 2
+  fi
+  _pilot_node_remote_open wa-worker-remote-mini16 "$_PWR_ALIAS" "$_mo_id" "$_mo_store" "$_PWR_TITLE" pilot.wa_node_alias "$(_pilot_node_idle_secs)" whatsapp_automation || _mo_rc=$?
+  return "$_mo_rc"
+}
+
+# ga-r3jqo3p: _pilot_mini16_node_settle — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_mini16_node_settle() {
+  local _ms_id="${1:-}" _ms_store="${2:-}"
+  _pilot_wa_node_read "$_ms_id" "$_ms_store" || return 0
+  case "$_PWR_ALIAS" in wa-worker-remote-mini16-[1-3]) ;; *) return 0 ;; esac
+  if [ "$_PWR_STATUS" != in_progress ] || [ "$_PWR_MARK" != "$_PWR_ALIAS" ]; then return 0; fi
+  warn "mini16-node: $_ms_id ficou com o alias $_PWR_ALIAS depois de um apply incerto e sem sessão — desfaço (a próxima varredura tenta de novo)"
+  _pilot_node_remote_rollback "$_PWR_ALIAS" "$_ms_id" "$_ms_store" 0 pilot.wa_node_alias || true
+  return 0
+}
+
+# ga-r3jqo3p: _pilot_wa_node_pass_state — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_wa_node_pass_state() {
+  local _ps_id="${1:-}" _ps_store="${2:-}" _ps_json _ps_rec
+  # vazio (dono/rota ausentes) → campo vazio = livre; falhou/ilegível (bd falhou, saída vazia, bead de outro id, status que não é texto) → 1: quem chama NÃO trata como livre
+  _ps_json=$(timeout "${PILOT_WA_NODE_READ_TIMEOUT:-20}" bd -C "$_ps_store" show "$_ps_id" --json 2>/dev/null) || return 1
+  _ps_rec=$(printf '%s' "$_ps_json" | jq -r --arg id "$_ps_id" 'if type == "array" then .[0] else . end | select(type == "object" and ((.status | type) == "string") and (.id == $id)) | [.status, (.assignee // ""), (.metadata["gc.routed_to"] // "")] | join("|")' 2>/dev/null) || return 1
+  [ -n "$_ps_rec" ] || return 1
+  printf '%s' "$_ps_rec"
+}
+
+# ga-r3jqo3p: _pilot_wa_node_adopt — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_wa_node_adopt() {
+  local _ad_id="${1:-}" _ad_store="${2:-}" _ad_st _ad_now
+  _PWP_ADOPTED=0
+  # vazio (dono e rota ausentes) → "open||" = livre; falhou/ilegível → 1, nada escrito
+  _ad_st=$(_pilot_wa_node_pass_state "$_ad_id" "$_ad_store") || return 1
+  case "$_ad_st" in
+    "open||") return 0 ;;
+    "open||wa-worker") ;;
+    *) return 1 ;;
+  esac
+  _PWP_ADOPTED=1
+  if ! timeout "${PILOT_WA_NODE_READ_TIMEOUT:-20}" bd -C "$_ad_store" update "$_ad_id" --unset-metadata gc.routed_to -q 2>/dev/null; then
+    _pilot_wa_node_unadopt "$_ad_id" "$_ad_store" || true
+    return 1
+  fi
+  # vazio (sem rota) → "open||" = a escrita pegou; falhou/ilegível → "" e NÃO confirmado: devolve o carimbo (se ainda for o estado que deixei) e sai 1
+  _ad_now=$(_pilot_wa_node_pass_state "$_ad_id" "$_ad_store") || _ad_now=""
+  if [ "$_ad_now" != "open||" ]; then
+    _pilot_wa_node_unadopt "$_ad_id" "$_ad_store" || true
+    return 1
+  fi
+  return 0
+}
+
+# ga-r3jqo3p: _pilot_wa_node_unadopt — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_wa_node_unadopt() {
+  local _un_id="${1:-}" _un_store="${2:-}" _un_st
+  [ "${_PWP_ADOPTED:-0}" = "1" ] || return 0
+  _PWP_ADOPTED=0
+  # vazio (bead sem dono e sem rota) → "open||" = como foi deixada; falhou/ilegível → não escreve (a bead sem rota é inerte)
+  _un_st=$(_pilot_wa_node_pass_state "$_un_id" "$_un_store") || { warn "ga-2hd02v.9: não consegui reler $_un_id para devolver a rota — fica sem rota (estado de primeira vista), a próxima varredura a trata como nova"; return 0; }
+  [ "$_un_st" = "open||" ] || return 0
+  timeout "${PILOT_WA_NODE_READ_TIMEOUT:-20}" bd -C "$_un_store" update "$_un_id" --set-metadata "gc.routed_to=wa-worker" -q 2>/dev/null \
+    || warn "ga-2hd02v.9: não consegui recolocar gc.routed_to=wa-worker em $_un_id — fica sem rota (estado de primeira vista), a próxima varredura a trata como nova"
+  return 0
+}
+
+# ga-r3jqo3p: _pilot_node_reserve_on — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_node_reserve_on() {
+  [ "${PILOT_WA_NODE_RESERVE:-1}" != 0 ]
+}
+
+# ga-r3jqo3p: _pilot_node_reserve_set — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_node_reserve_set() {
+  local _rs_b="${1:-}" _rs_id="${2:-}" _rs_why="${3:-}" _rs_rc="${4:-}" _rs_nb _rs_cls
+  _pilot_node_reserve_on || return 0
+  _rs_id="${_rs_id//[^A-Za-z0-9._-]/_}"
+  [ -n "$_rs_id" ] || return 0
+  if [ "$_rs_rc" != 2 ] && [ "${_PILOT_WA_NODE_PASS:-0}" != 1 ] && [ "${_PILOT_NODE_ONLY:-0}" != 1 ]; then return 0; fi
+  _rs_nb=$(printf '%s' "$_rs_b" | jq -c 'if type == "array" then .[0] else . end | select(type == "object")' 2>/dev/null) || _rs_nb=""
+  _rs_cls=$(_pilot_priority_class_of "$_rs_nb")
+  case "$_rs_cls" in
+    0|1) ;;
+    2|3|4) return 0 ;;
+    *) warn "ga-2hd02v.3.26: o gancho do nó falhou para $_rs_id ($_rs_why), mas a classe de prioridade dela não se lê — NÃO reservo o nó (classe ilegível nunca segura trabalho)"; return 0 ;;
+  esac
+  case "${_PNR_RESERVED_IDS:-}" in *" $_rs_id "*) return 0 ;; esac
+  _PNR_RESERVED_IDS="${_PNR_RESERVED_IDS:- }$_rs_id "
+  _PNR_RESERVED_N=$(( ${_PNR_RESERVED_N:-0} + 1 ))
+  log "  ga-2hd02v.3.26: o gancho do nó falhou para $_rs_id (P${_rs_cls}): $_rs_why — o nó fica RESERVADO para ela até o fim desta varredura: P2+ não toma a vaga (PILOT_WA_NODE_RESERVE=0 desliga)"
+  return 0
+}
+
+# ga-r3jqo3p: _pilot_node_reserve_clear — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_node_reserve_clear() {
+  local _rc_id="${1:-}"
+  _rc_id="${_rc_id//[^A-Za-z0-9._-]/_}"
+  [ -n "$_rc_id" ] || return 0
+  case "${_PNR_RESERVED_IDS:-}" in *" $_rc_id "*) _PNR_RESERVED_IDS="${_PNR_RESERVED_IDS/ $_rc_id / }" ;; esac
+  return 0
+}
+
+# ga-r3jqo3p: _pilot_node_reserved_for — o comentário que a descreve está no ponto original (marcado com «movida para cima»).
+_pilot_node_reserved_for() {
+  local _rf_b="${1:-}" _rf_nb _rf_cls
+  case "${_PNR_RESERVED_IDS:-}" in ''|' ') return 1 ;; esac
+  _pilot_node_reserve_on || return 1
+  _rf_nb=$(printf '%s' "$_rf_b" | jq -c 'if type == "array" then .[0] else . end | select(type == "object")' 2>/dev/null) || _rf_nb=""
+  _rf_cls=$(_pilot_priority_class_of "$_rf_nb")
+  case "$_rf_cls" in
+    2|3|4) return 0 ;;
+    0|1) return 1 ;;
+    *) warn "ga-2hd02v.3.26: há uma reserva do nó (${_PNR_RESERVED_IDS# }) e a classe de prioridade desta bead não se lê — ela NÃO é segurada (classe ilegível nunca segura trabalho)"; return 1 ;;
+  esac
+}
+
+_PNR_RESERVED_IDS=""
+_PNR_RESERVED_N=0
 
 # ga-q0ewpu: computed ONCE here (not inside _pilot_pool_topup/_topup_rig_pending)
 # so both pool calls below share a single `gc rig list` invocation. Same
@@ -15126,13 +15684,7 @@ _e12_doctrine_block() {
 
 # _pilot_node_first_veto <labels_csv> — ga-2hd02v.1.14: o 1º rótulo de PILOT_NODE_FIRST_VETO_LABELS que a bead traz (token inteiro: `node:never-ever` NÃO é `node:never`), ou nada.
 # Sempre devolve 0. Existe para o veredito e o plano de DRY_RUN lerem o MESMO veto: dois lugares com listas diferentes é a divergência que o ga-3lsy1 já nomeou.
-_pilot_node_first_veto() {
-  local _nfv_labels="$1" _nfv_l
-  for _nfv_l in $PILOT_NODE_FIRST_VETO_LABELS; do
-    case ",$_nfv_labels," in *",$_nfv_l,"*) printf '%s' "$_nfv_l"; return 0 ;; esac
-  done
-  return 0
-}
+# ↑ _pilot_node_first_veto: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # ── ga-2hd02v.1.19: o priority yield protege a capacidade do MINI; a vaga do NÓ não serve à P0/P1 que espera ────────────────────────────────────────
 # Medido 19/10 16:35 (1ª varredura com PILOT_NODE_FIRST=on): "priority yield: 192 P2+ candidate(s) ceded this sweep to P0 wa-7rjyod (wa-worker 2/2)", dispatched=0, e o node-first-shadow.jsonl
@@ -16017,107 +16569,7 @@ _pilot_kimi_lane_pass() {
 #          capacidade antes de escrever. Qualquer falha de abrir a sessão desfaz a escrita e a bead segue no mini.
 # vazio → n/a (o classificador sempre responde node/mini/unknown); falhou/ilegível antes de escrever (rc 10/11/12) → igual a mini: 1 (a bead já foi lida como "não é do nó"; a que é do nó não chega aqui).
 # A leitura do slot e das sessões tem os três estados dentro do wa-node-dispatch.sh (ocupado ou "não sei" = não vai).
-_pilot_wa_node_decide() {
-  local _id="${1:-}" _store="${2:-}" _tgt="${3:-}" _mode="${PILOT_WA_NODE_ROUTE:-off}" _dir _out="" _rc=0 _basis=any _bj="" _bo="" _bl="" _bv=""
-  # ga-2hd02v.3.26: a cópia da bead que o gancho releu, para a reserva do nó ler a prioridade de quem falhou. vazio (nenhuma releitura: saiu antes) → "" e a classe não se lê → nada é reservado.
-  _PWN_BJ=""
-  # ga-2hd02v.9: o rc do `apply` DESTA chamada, para a passada de WA decidir por ele (12 = nó cheio; 10/11 = a bead não é do nó). Zerado na entrada: sair antes do apply deixa vazio, nunca o rc de outra bead.
-  _PWN_APPLY_RC=""
-  case "$_mode" in shadow|label|auto) ;; *) return 1 ;; esac
-  [ "$_tgt" = "wa-worker" ] || return 1
-  case "$_id" in wa-*) ;; *) return 1 ;; esac
-  if [ "$_mode" != shadow ]; then
-    # três estados, nunca dois: "é do nó" (dono ou rota wa-worker-remote*) / "lida e não é do nó" / "não consegui ler" (bd falhou, saída vazia ou que não é JSON, a bead de outro id). Só o segundo segue; o terceiro
-    # NÃO vira "livre" (o caminho do pool escreveria por cima de uma bead que talvez já seja do nó). Esta leitura é do gancho e não do $_cur_asg do despacho (leitura que falha lá vira vazio = "não é do nó").
-    _bj=$(timeout "${PILOT_WA_NODE_READ_TIMEOUT:-20}" bd -C "$_store" show "$_id" --json 2>/dev/null) || _bj=""
-    _bo=$(printf '%s' "$_bj" | jq -r --arg id "$_id" 'if type=="array" then .[0] else . end | select(type=="object" and .id == $id) | if (((.assignee // "") | startswith("wa-worker-remote")) or ((.metadata["gc.routed_to"] // "") | startswith("wa-worker-remote"))) then "node" else "other" end' 2>/dev/null) || _bo=""
-    case "$_bo" in
-      other) ;;
-      node) warn "wa-node: $_id já é do nó (dono ou rota wa-worker-remote*) — seguro: sem carimbo do mini e sem sessão do mini; a próxima varredura relê"; return 2 ;;
-      *) warn "wa-node: não consegui reler $_id — não sei se já é do nó; seguro: sem carimbo do mini e sem sessão do mini; a próxima varredura relê"; return 2 ;;
-    esac
-    # ga-31u0zl7 (gate-fix 1): o veto de rótulo (PILOT_NODE_FIRST_VETO_LABELS) vale AQUI também, não só na passada de WA: o worker do nó devolve a PRÓPRIA bead com node:never (open, sem dono) e o `apply` só confere status, dono e rota
-    # (o classificador não lê node:never), então sem esta leitura a bead voltava ao nó a cada varredura. vazio (sem rótulos: o bd omite a chave) → nenhum veto, segue; falhou/ilegível (rótulos que não são lista de textos, jq que não
-    # lê) → NÃO sei se há veto → 1 (segue no mini, nada escrito): na dúvida a bead fica onde estava. Vem DEPOIS da leitura do dono: a bead que já é do nó segue 2.
-    _bl=$(printf '%s' "$_bj" | jq -r --arg id "$_id" 'if type=="array" then .[0] else . end | select(type=="object" and .id == $id) | "L:" + ((.labels // []) | if type == "array" and all(.[]; type == "string") then join(",") else error("labels") end)' 2>/dev/null) || _bl=""
-    case "$_bl" in
-      L:*) ;;
-      *) warn "wa-node: não consegui ler os rótulos de $_id — não sei se há rótulo de veto; fica no mini, nada escrito"; return 1 ;;
-    esac
-    _bv=$(_pilot_node_first_veto "${_bl#L:}")
-    if [ -n "$_bv" ]; then
-      log "  ga-31u0zl7: $_id NÃO vai ao nó — traz o rótulo de veto $_bv (PILOT_NODE_FIRST_VETO_LABELS); nada escrito, a bead segue no mini"
-      return 1
-    fi
-    _PWN_BJ="$_bj"
-    # ga-2hd02v.3.26: a P2+ NÃO toma o nó numa varredura em que o gancho de um P0/P1 falhou (a reserva, _pilot_node_reserve_set): a vaga que ele não conseguiu usar é dele na próxima varredura, e não da P3 que chegou depois.
-    # vazio (nenhuma reserva nesta varredura) → segue; falhou/ilegível (a classe da bead não se lê) → segue também, com aviso: classe ilegível nunca segura trabalho (a regra do yield). Nada escrito: 1, a bead segue como estava.
-    if _pilot_node_reserved_for "$_bj"; then
-      log "  ga-2hd02v.3.26: $_id (P2+) NÃO vai ao nó nesta varredura — o nó está reservado para o P0/P1 cujo gancho falhou (ids:${_PNR_RESERVED_IDS:-}) (PILOT_WA_NODE_RESERVE=0 desliga); nada escrito"
-      return 1
-    fi
-  fi
-  # ga-svly3kb.2.2.2: o mini 16 PRIMEIRO (cadeia 16 → Hetzner → mini 64), só com a bandeira $GC_CITY/.gc/pilot-remote-mini16.on (nasce AUSENTE) e fora do shadow. A bead já foi lida acima (livre, sem veto, sem reserva): o 16 usa a MESMA
-  # leitura e o mesmo classificador. rc 0 = a bead é do 16 e a sessão está aberta (este decide devolve 0, sem tocar no Hetzner) · 1 = nada escrito: segue para o Hetzner logo abaixo · 2 = escrita incerta: segura, sem Hetzner por cima.
-  # A guarda de existência é inline (-e ou link) para o caminho de quem NÃO ligou a bandeira não chamar nada novo; com o arquivo ou o link presentes a função decide os três estados (on | off | ilegível). Uma pasta .gc sem acesso lê como
-  # off AQUI (nem o `-e` consegue olhar): sem essa pasta o Pilot inteiro já não escreve log nem estado, e o aviso de bandeira ilegível é do arquivo que existe e não se lê, do link quebrado e do caminho que não se monta.
-  if [ "$_mode" != shadow ] && { [ -e "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ] || [ -L "${PILOT_MINI16_FLAG_FILE:-${GC_CITY:-/nonexistent}/.gc/pilot-remote-mini16.on}" ]; }; then
-    _PM16_RC=0
-    if [ "$_mode" = label ]; then _pilot_mini16_node_try "$_id" "$_store" label || _PM16_RC=$?; else _pilot_mini16_node_try "$_id" "$_store" any || _PM16_RC=$?; fi
-    # A passada de WA decide por _PWN_APPLY_RC e não por este retorno (rc fora da tabela 10/11/12/14 = «a escrita pode ter acontecido»: PARA e retém a bead; vazio = «nada chegou ao apply»: solta e SEGUE despachando). O 0 e o 2 do 16 são terminais e só saem
-    # depois do apply de verdade (com DRY_RUN o try só sonda com --dry-run e devolve 1), então deixam o rc DESSE apply, como o Hetzner; o 1 segue ao Hetzner, que deixa o rc DELE (deixar o do 16 ali leria um 12 do 16 como «nó cheio»).
-    # vazio (o try devolveu 2 sem rc de apply: não deveria) → 13, o «incerto» da própria tabela, nunca vazio (no 0 não importa: a passada só lê o rc quando o despacho falha); falhou/ilegível → n/a (o rc é um inteiro que o try acabou de gravar).
-    case "$_PM16_RC" in
-      0) _PWN_APPLY_RC="${_PM16_APPLY_RC:-}"; _pilot_node_reserve_clear "$_id"; return 0 ;;
-      2) _PWN_APPLY_RC="${_PM16_APPLY_RC:-13}"; _pilot_node_reserve_set "$_bj" "$_id" "mini16 apply rc=${_PM16_APPLY_RC:-?} (resultado incerto)" 2; return 2 ;;
-    esac
-  fi
-  _dir="${PILOT_WA_NODE_SCRIPTS:-$GC_CITY/scripts}"
-  if [ ! -x "$_dir/wa-node-dispatch.sh" ]; then
-    warn "wa-node: $_dir/wa-node-dispatch.sh não está executável — $_id segue no mini"
-    return 1
-  fi
-  [ "$_mode" = label ] && _basis=label
-  _pilot_wa_node_spawn_mode
-  if [ "$_mode" = shadow ]; then
-    _out=$(timeout "${PILOT_WA_NODE_TIMEOUT:-90}" "$_dir/wa-node-dispatch.sh" check "$_id" --store "$_store" 2>/dev/null) || _rc=$?
-  elif [ "${DRY_RUN:-0}" = "1" ]; then
-    _out=$(WA_NODE_SPAWN="$_PWN_SPAWN" WA_NODE_SLOTS="$_PWN_SLOTS" timeout "${PILOT_WA_NODE_TIMEOUT:-90}" "$_dir/wa-node-dispatch.sh" apply "$_id" --store "$_store" --basis "$_basis" --dry-run 2>/dev/null) || _rc=$?
-  else
-    # modo pilot: a sessão lenta deste sweep já gastou o orçamento de spawn → nem escreve (o apply grava a bead; sem poder abrir a sessão seria só um desfazer a mais). Nada escrito → 1 (segue no mini).
-    if [ "$_PWN_SPAWN" = pilot ] && _pilot_slow_spawn_budget_spent; then
-      log "  ga-2hd02v.3: $_id fica no mini — uma sessão lenta já gastou o orçamento de spawn deste sweep (uma por sweep); nada escrito"
-      return 1
-    fi
-    _out=$(WA_NODE_SPAWN="$_PWN_SPAWN" WA_NODE_SLOTS="$_PWN_SLOTS" timeout "${PILOT_WA_NODE_TIMEOUT:-90}" "$_dir/wa-node-dispatch.sh" apply "$_id" --store "$_store" --basis "$_basis" 2>/dev/null) || _rc=$?
-  fi
-  # ga-2hd02v.9: só o `apply` de verdade deixa o rc (o `check` da sombra e o `--dry-run` não são a escrita que a passada de WA precisa julgar)
-  if [ "$_mode" != shadow ] && [ "${DRY_RUN:-0}" != "1" ]; then _PWN_APPLY_RC="$_rc"; fi
-  mkdir -p "$GC_CITY/.gc" 2>/dev/null || true
-  jq -cn --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg b "$_id" --arg m "$_mode" --argjson rc "$_rc" --arg o "$_out" --arg sp "$_PWN_SPAWN" --argjson sl "$_PWN_SLOTS" \
-    '{ts:$ts,event:"pilot-node-route",bead:$b,mode:$m,rc:$rc,out:$o,spawn:$sp,slots:$sl}' >> "$GC_CITY/.gc/wa-node-route.jsonl" 2>/dev/null || true
-  [ "$_mode" = shadow ] && return 1
-  if [ "${DRY_RUN:-0}" = "1" ]; then
-    # só o rc 0 do `apply --dry-run` diz "iria ao nó"; 10/11/12 e o resto = não iria (ou o script não soube dizer), e o log não anuncia o que o script não disse
-    if [ "$_rc" = 0 ]; then log "  ga-2hd02v.1.10: WOULD route $_id to the node (dry-run: nothing written)"
-    else log "  ga-2hd02v.1.10: dry-run: $_id would NOT go to the node (wa-node-dispatch.sh rc=$_rc; nothing written)"; fi
-    return 1
-  fi
-  case "$_rc" in
-    0) ;;
-    13|124|137|143) warn "wa-node: $_id — resultado da escrita desconhecido (rc=$_rc); não despacho esta varredura"; _pilot_wa_node_settle "$_id" "$_store"; _pilot_node_reserve_set "$_bj" "$_id" "apply rc=$_rc (resultado incerto)" 2; return 2 ;;
-    # morto por qualquer outro sinal (128+n: HUP 129, INT 130, QUIT 131, ABRT 134, SEGV 139, PIPE 141...) = o mesmo "não sei se já escreveu"; 125-127 (o timeout falhou, não deu para executar, não achou) e o resto: nada rodou
-    12[89]|1[3-9][0-9]|2[0-4][0-9]|25[0-5]) warn "wa-node: $_id — o despachante morreu por sinal (rc=$_rc); a escrita pode ter acontecido; não despacho esta varredura"; _pilot_wa_node_settle "$_id" "$_store"; _pilot_node_reserve_set "$_bj" "$_id" "apply rc=$_rc (morto por sinal)" 2; return 2 ;;
-    *) return 1 ;;
-  esac
-  if [ "$_PWN_SPAWN" = pilot ]; then
-    # o apply só escreveu (dono + marca); a sessão do alias é do gancho: 0 aberta e avisada · 1 desfeito e confirmado (segue no mini) · 2 segura
-    _pilot_wa_node_open "$_id" "$_store"
-    return $?
-  fi
-  log "  ga-2hd02v.1.10: $_id assigned to the node (wa-worker-remote); the pool creates the session"
-  return 0
-}
+# ↑ _pilot_wa_node_decide: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # ── ga-2hd02v.3: o nó de WA em N slots — a sessão aberta pelo PILOT (PILOT_WA_NODE_SPAWN=pilot) ──────────────────────────────
 # O `apply` do modo pilot só ESCREVE: dono = wa-worker-remote-<k> e a marca pilot.wa_node_alias = o mesmo alias (SEM gc.routed_to: o pool não a vê e não abre uma 2ª sessão; o crew-session-dedup mataria uma das duas).
@@ -16128,37 +16580,17 @@ _pilot_wa_node_decide() {
 # _pilot_wa_node_spawn_mode — lê PILOT_WA_NODE_SPAWN e PILOT_WA_NODE_SLOTS e deixa o resultado em _PWN_SPAWN (pool|pilot) e _PWN_SLOTS (1..9). Roda no shell de quem chama (nunca por $(...)).
 # vazio (variável ausente ou vazia) → pool com 1 slot, o desenho da 1.10 byte a byte; falhou/ilegível (qualquer valor que não seja exatamente "pilot"; SLOTS que não seja UM dígito de 1 a 9: 0, 10, "3 ", -1, 2.5) → pool / 1,
 # o estado inerte: erro de digitação nunca vira "mais sessões". O script wa-node-dispatch.sh lê as mesmas variáveis com a mesma regra, e o Pilot só confia no que ELE decidiu.
-_pilot_wa_node_spawn_mode() {
-  _PWN_SPAWN=pool; _PWN_SLOTS=1
-  [ "${PILOT_WA_NODE_SPAWN:-}" = pilot ] || return 0
-  _PWN_SPAWN=pilot
-  case "${PILOT_WA_NODE_SLOTS:-1}" in [1-9]) _PWN_SLOTS="${PILOT_WA_NODE_SLOTS:-1}" ;; esac
-  return 0
-}
+# ↑ _pilot_wa_node_spawn_mode: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # _pilot_wa_node_read <id> <loja> — lê a bead e deixa _PWR_STATUS, _PWR_ALIAS (o dono), _PWR_MARK (pilot.wa_node_alias) e _PWR_TITLE (sem CR, LF e "|"). Devolve 0, ou 1 se não leu.
 # vazio (dono ou marca ausentes: o bd omite a chave vazia) → string vazia, que é o estado livre; falhou/ilegível (bd falhou, saída vazia ou que o jq não lê, bead de OUTRO id, sem status em texto) → 1 e _PWR_* vazios:
 # quem chama NÃO trata como "livre".
-_pilot_wa_node_read() {
-  local _rd_id="${1:-}" _rd_store="${2:-}" _rd_json="" _rd_rec=""
-  _PWR_STATUS=""; _PWR_ALIAS=""; _PWR_MARK=""; _PWR_TITLE=""
-  _rd_json=$(timeout "${PILOT_WA_NODE_READ_TIMEOUT:-20}" bd -C "$_rd_store" show "$_rd_id" --json 2>/dev/null) || return 1
-  _rd_rec=$(printf '%s' "$_rd_json" | jq -r --arg id "$_rd_id" 'if type == "array" then .[0] else . end | select(type == "object" and .id == $id and (.status | type == "string")) | [.status, (.assignee // ""), (.metadata["pilot.wa_node_alias"] // ""), ((.title // "") | gsub("[\r\n|]"; " "))] | join("|")' 2>/dev/null) || return 1
-  [ -n "$_rd_rec" ] || return 1
-  IFS='|' read -r _PWR_STATUS _PWR_ALIAS _PWR_MARK _PWR_TITLE <<EOF_PWR
-$_rd_rec
-EOF_PWR
-  return 0
-}
+# ↑ _pilot_wa_node_read: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # _pilot_node_idle_secs — imprime a quietude mínima (s) que uma sessão sem bead precisa ter para valer como vaga, lida de WA_NODE_IDLE_SECS do MESMO jeito que o wa-node-dispatch.sh (ga-2hd02v.3.12): o script escolhe
 # o alias e esta conta confere de novo, então os dois têm de ler o mesmo número. vazio (variável ausente) → 300; ilegível (letra, sinal, ponto, espaço, mais de 9 dígitos) → 300 também: o erro cai no prazo mais LONGO,
 # nunca no mais curto. 0 vale. Zero à esquerda é decimal (o 10# evita o octal).
-_pilot_node_idle_secs() {
-  local _is="${WA_NODE_IDLE_SECS:-300}"
-  case "$_is" in ''|*[!0-9]*) _is=300 ;; *) if [ "${#_is}" -le 9 ]; then _is=$((10#$_is)); else _is=300; fi ;; esac
-  printf '%s' "$_is"
-}
+# ↑ _pilot_node_idle_secs: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # _pilot_node_remote_open <template> <alias> <id> <loja> <titulo> <chave_da_marca> [<quietude_min_s>] [<rig>] — abre (ou acorda) a sessão <template> com o alias a que a bead JÁ foi atribuída e a avisa. Devolve 0 = sessão aberta e avisada ·
 # 1 = falhou, o despacho foi desfeito e CONFIRMADO (bead livre e open: segue no mini) · 2 = SEGURA (o desfazer não se confirmou: a bead pode estar com o alias; NÃO a mande ao mini).
@@ -16181,207 +16613,30 @@ _pilot_node_idle_secs() {
 # logo depois que a sessão abre (escrita guardada --if-assignee). Quem lê essa chave é _pilot_node_failed_create_pass, uma vez por varredura. O desfazer deste gancho passa a chave ao rollback SÓ quando ela foi guardada.
 # vazio (resposta sem session_id) → nada guardado, avisa: sem a vigia desta bead, vale o TTL de antes; falhou/ilegível (resposta que não é UM objeto JSON, id fora de [A-Za-z0-9._-], escrita que não pegou) → o mesmo, NUNCA um id chutado.
 # Só o ramo `session new` guarda: o wake e o ramo ocioso não criam sessão (a bead da sessão que já existia não é do failed-create deste despacho).
-_pilot_node_remote_open() {
-  local _ro_tpl="$1" _ro_alias="$2" _ro_id="$3" _ro_store="$4" _ro_title="$5" _ro_key="$6" _ro_idle="${7:-}" _ro_rig="${8:-}" _ro_sj="" _ro_st="" _ro_rc=0 _ro_t0=0 _ro_step="" _ro_sess=0 _ro_msg="" _ro_out="" _ro_oc="" _ro_how="" _ro_new="" _ro_sid="" _ro_sk="" _ro_skset="" _ro_nf=0
-  case "$_ro_idle" in ''|*[!0-9]*) _ro_idle=-1 ;; esac
-  # ga-2hd02v.3.26: o QUE falhou, para quem chama decidir se vale outro alias. vazio (abriu, ou ainda não falhou) → "" e alias ""; falhou → "busy" (o alias tinha sessão viva: SÓ este é do alias) ou "other" (lista ilegível,
-  # decisão que não saiu, sessão que não abriu, aviso que falhou: nada disso é do alias, outro alias não conserta). Zerado na entrada: ler o que sobrou de outra chamada nunca vira "busy".
-  _PNR_FAIL=""; _PNR_FAIL_ALIAS=""
-  [ -n "$_ro_rig" ] || _ro_rig="$_ro_store"
-  # ga-h3027mt: o nó FECHADO (disjuntor aberto, ou uma falha do nó já aconteceu nesta varredura) não recebe sessão nem aviso, seja qual for o chamador (Hetzner, PS, MBP, o 16): cada tentativa estourada custava ~230 s. O mesmo
-  # caminho de falha desfaz a escrita do apply (o rollback relê a bead e só devolve 1 se confirmar) e a bead segue no mini; _ro_nf fica 0 — fechado por decisão não é falha nova do nó e não conta no disjuntor. O `declare -F` é a convenção para quem extrai só algumas funções.
-  if declare -F _pilot_node_breaker_open >/dev/null 2>&1 && _pilot_node_breaker_open; then
-    _ro_step="o nó está fechado — $_PNB_WHY"
-  # ga-h3027mt: idem _pilot_node_pick_alias (cache em voo único quando a função existe)
-  elif declare -F _pilot_session_list_json >/dev/null 2>&1; then _ro_sj=$(_pilot_session_list_json) || _ro_sj=""
-  else _ro_sj=$(gc_json_or_unknown timeout "${PILOT_SESSION_LIST_TIMEOUT_SECS:-30}" gc --city "$GC_CITY" session list --json) || _ro_sj=""; fi
-  if [ -n "$_ro_step" ]; then
-    :   # nó fechado (acima): nada a ler nem a decidir; segue direto para o desfazer
-  elif ! printf '%s' "$_ro_sj" | jq -e '.sessions | type == "array"' >/dev/null 2>&1; then
-    _ro_step="não consegui ler a lista de sessões"
-  else
-    _ro_st=$(printf '%s' "$_ro_sj" | jq -r --arg a "$_ro_alias" --arg t "$_ro_tpl" --argjson now "$(date +%s)" --argjson idle "$_ro_idle" '
-      [.sessions[] | select(type == "object" and .closed != true and .alias == $a) | select((.state // "") | test("closed|stopped|archived|drained") | not)] as $h
-      | if ($h | length) == 0 then "new"
-        elif ($h | all(.template == $t and .state == "asleep")) then "asleep"
-        elif $idle >= 0 and ($h | length) == 1 and ([$h[] | select(.template == $t and .state == "active") | select((.last_active | type) == "string") | select(((.last_active | sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch null) as $ts | (($ts | type) == "number") and (($now - $ts) >= $idle)))] | length) == 1 then "idle"
-        else "busy" end' 2>/dev/null) || _ro_st=""
-    case "$_ro_st" in
-      new|asleep|idle) ;;
-      busy) _ro_step="o alias já tem uma sessão viva (ou de outro template)" ;;
-      *) _ro_step="não consegui decidir entre abrir e acordar a sessão" ;;
-    esac
-  fi
-  _ro_sk="${PILOT_NODE_SESSION_KEY:-pilot.node_session}"
-  if [ -z "$_ro_step" ]; then
-    # ga-dzexg3i.1 (gate ga-7kbg9he, medium 2): a chave do id da sessão pode ser VELHA — a bead voltou ao mini por outro caminho (guard de 25 min, node-ghost-release, à mão: nenhum deles a conhece) com o id de uma sessão que morreu
-    # ao nascer. Se esta bead for ao nó por wake/ocioso (que não gravam id novo), ou se a gravação do id novo falhar, a vigia leria a sessão VELHA (failed-create) e soltaria uma bead que um worker vivo constrói. Por isso a chave sai,
-    # na escrita guardada, ANTES de qualquer sessão ser aberta, acordada ou avisada: o único id que a vigia pode ler é o gravado por ESTE despacho.
-    # vazio (bead sem a chave) → tirar chave ausente sai 0 e não muda nada; falhou (rc≠0: o dono mudou, o bd falhou) → NÃO abre, não acorda e não avisa sessão nenhuma (nada foi tocado: _ro_sess fica 0) e desfaz como qualquer falha antes da sessão
-    timeout 15 bd -C "$_ro_store" update "$_ro_id" --if-assignee "$_ro_alias" --unset-metadata "$_ro_sk" -q >/dev/null 2>&1 \
-      || _ro_step="não consegui tirar da bead a chave da sessão antiga ($_ro_sk) — não abro, não acordo e não aviso sessão nenhuma"
-  fi
-  if [ -z "$_ro_step" ] && [ "$_ro_st" != idle ]; then
-    _ro_sess=1; _ro_rc=0; _ro_t0=$SECONDS
-    if [ "$_ro_st" = asleep ]; then
-      timeout "${PILOT_SPAWN_TIMEOUT_SECS:-150}" gc --city "$GC_CITY" session wake "$_ro_alias" >/dev/null 2>&1 || _ro_rc=$?
-    else
-      _ro_new=$(timeout "${PILOT_SPAWN_TIMEOUT_SECS:-150}" gc --city "$GC_CITY" session new "$_ro_tpl" --alias "$_ro_alias" --no-attach \
-        --title-hint "build $_ro_id: $_ro_title" --json 2>/dev/null) || _ro_rc=$?
-    fi
-    _pilot_note_spawn_timing "$_ro_rc" "$_ro_t0"
-    if [ "$_ro_rc" -ne 0 ]; then
-      _ro_step="a sessão ($_ro_st) não abriu (rc=$_ro_rc)"; _ro_nf=1   # ga-h3027mt: sessão que não abre é falha do NÓ (conta no disjuntor)
-      if [ "$_ro_rc" = "124" ]; then _ro_step="$_ro_step — estourou o prazo: ela pode ter nascido"; fi
-    elif [ "$_ro_st" = new ]; then
-      # ga-dzexg3i.1: guarda o id da sessão na bead, antes do aviso (a vigia do failed-create precisa dele desde o 1º instante).
-      # vazio (resposta sem session_id) → _ro_sid "" → avisa, nada guardado; falhou/ilegível (não é UM objeto JSON, session_id que não é texto, id com forma de não-id) → _ro_sid "" também: o inerte é a vigia ficar de fora, nunca um id chutado
-      _ro_sid=$(printf '%s' "$_ro_new" | jq -rs 'if length == 1 and (.[0] | type) == "object" and ((.[0].session_id | type) == "string") then .[0].session_id else "" end' 2>/dev/null) || _ro_sid=""
-      case "$_ro_sid" in -*|.*|*[!A-Za-z0-9._-]*) _ro_sid="" ;; esac
-      if [ -z "$_ro_sid" ]; then
-        warn "ga-dzexg3i.1: o \`session new\` de $_ro_id ($_ro_alias) não trouxe um session_id legível — sem a vigia do failed-create para esta bead (vale o TTL de 25 min de antes)"
-      # vazio (o bd sai 0 sem ter gravado a chave) → conta como guardada: se o despacho for desfeito, o rollback manda tirá-la de qualquer jeito (tirar chave ausente não falha) e confere relendo; falhou (rc ≠ 0: o dono mudou, o bd falhou) → avisa e segue sem a vigia, NÃO desfaz o despacho por isso
-      elif timeout 15 bd -C "$_ro_store" update "$_ro_id" --if-assignee "$_ro_alias" --set-metadata "$_ro_sk=$_ro_sid" -q >/dev/null 2>&1; then
-        _ro_skset="$_ro_sk"
-      else
-        warn "ga-dzexg3i.1: não consegui guardar o id da sessão $_ro_sid na bead $_ro_id ($_ro_sk) — sem a vigia do failed-create para esta bead (vale o TTL de 25 min de antes)"
-      fi
-    fi
-  fi
-  if [ -z "$_ro_step" ]; then
-    _ro_msg="Bead nova para você: $_ro_id — $_ro_title. Ela já está atribuída ao seu alias (GC_ALIAS=$_ro_alias): ache com 'bd -C $_ro_rig list --status in_progress --assignee \"\$GC_ALIAS\" --json --limit 5' e siga o seu protocolo."
-    _ro_rc=0
-    if [ "$_ro_st" = idle ]; then
-      # ga-hqtpf34: a sessão parada só acorda se alguém DIGITAR o texto no pane. O aviso padrão (wait-idle) sai 0 mesmo quando só enfileira, e a fila de uma sessão parada pode nunca drenar (o poller pode morrer, ga-55jx16q; o hook
-      # do próximo prompt ela não dispara): o idle_timeout a matava com a bead (aic37 e v7z1t, 08/11). Digitar anda o session_activity que o get-last-activity do provider devolve, então o relógio de ociosidade recomeça; só `outcome: delivered` conta como avisada.
-      # vazio (nada impresso) → rc 0 e sem outcome, tratado abaixo como não entregue; falhou (rc≠0, ex.: sessão que já se foi) → "o aviso falhou", desfaz sem fechar a sessão
-      # (as flags vão ANTES do alvo, que o gc aceita: o ponto de aviso do ramo normal, abaixo, segue único para os mutantes do nudge-timeout.selftest)
-      _ro_out=$(timeout "${PILOT_NODE_NUDGE_TIMEOUT:-60}" gc --city "$GC_CITY" session nudge --delivery immediate --json "$_ro_alias" "$_ro_msg" 2>/dev/null) || _ro_rc=$?
-      if [ "$_ro_rc" -eq 0 ]; then
-        # vazio (sem .outcome) → não entregue; ilegível (JSON que o jq não lê, ok≠true, outcome ≠ delivered, incl. queued) → não entregue: desfaz, nunca "avisada"
-        _ro_oc=$(printf '%s' "$_ro_out" | jq -er 'select(.ok == true) | .outcome' 2>/dev/null) || _ro_oc=""
-        [ "$_ro_oc" = delivered ] || _ro_step="o aviso à sessão ociosa não foi entregue (outcome='${_ro_oc:-ilegível}'; só \"delivered\" vale)"
-        [ -z "$_ro_step" ] || _ro_nf=1   # ga-h3027mt: aviso não entregue é falha do NÓ (linha à parte: os mutantes do gancho ancoram na de cima)
-        [ -n "$_ro_step" ] || _ro_how=", entregue (digitada)"
-      fi
-    else
-      timeout "${PILOT_NODE_NUDGE_TIMEOUT:-60}" gc --city "$GC_CITY" session nudge "$_ro_alias" "$_ro_msg" >/dev/null 2>&1 || _ro_rc=$?
-      # ga-f69xz88: idem o dog do nó primeiro (_pilot_node_first_dispatch): rc 124 com a sessão NOVA/ACORDADA nesta passada (_ro_sess=1; o ramo idle acima não passa por aqui) é «aviso atrasado» — a bead já é do alias e o protocolo
-      # de início do worker a acha por `bd list --assignee $GC_ALIAS`. O aviso padrão enfileira quando não entrega (o 1º prompt da sessão drena a fila, ga-noxbv), mas o corte do `timeout` pode vir antes disso: a garantia é a
-      # atribuição, não o aviso. Nada é desfeito e o disjuntor não recebe falha. Falhou (rc≠0 e ≠124) → «o aviso falhou», desfaz.
-      if [ "$_ro_rc" -eq 124 ] && [ "$_ro_sess" = 1 ]; then _ro_how=", aviso atrasado (rc=124 em ${PILOT_NODE_NUDGE_TIMEOUT:-60}s: a sessão acha a bead pelo alias)"; _ro_rc=0; fi
-    fi
-    [ "$_ro_rc" -eq 0 ] || _ro_step="o aviso falhou (rc=$_ro_rc)"
-    [ "$_ro_rc" -eq 0 ] || _ro_nf=1   # ga-h3027mt: aviso que falha/estoura é falha do NÓ (linha à parte: os mutantes do gancho ancoram na de cima)
-  fi
-  if [ -n "$_ro_step" ]; then
-    # ga-h3027mt: só a falha da sessão ou do aviso (o nó) conta; alias ocupado, lista ilegível e decisão que não saiu não são do nó. O `declare -F` é a convenção para quem extrai só algumas funções.
-    if [ "$_ro_nf" = 1 ] && declare -F _pilot_node_breaker_fail >/dev/null 2>&1; then _pilot_node_breaker_fail "$_ro_id → $_ro_alias: $_ro_step"; fi
-    _PNR_FAIL=other; _PNR_FAIL_ALIAS="$_ro_alias"
-    if [ "$_ro_st" = busy ]; then _PNR_FAIL=busy; fi
-    warn "ga-2hd02v.3: nó ($_ro_tpl): $_ro_id → $_ro_alias: $_ro_step — desfaço a escrita e a bead segue no mini"
-    if _pilot_node_remote_rollback "$_ro_alias" "$_ro_id" "$_ro_store" "$_ro_sess" "$_ro_key" "$_ro_skset"; then return 1; fi
-    return 2
-  fi
-  log "  ga-2hd02v.3: $_ro_id foi ao nó — alias $_ro_alias (sessão $_ro_st${_ro_skset:+ $_ro_sid}), avisada$_ro_how"
-  if declare -F _pilot_node_breaker_ok >/dev/null 2>&1; then _pilot_node_breaker_ok; fi   # ga-h3027mt: o nó levou uma bead — zera as falhas seguidas
-  return 0
-}
+# ↑ _pilot_node_remote_open: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # _pilot_wa_node_open <id> <loja> — modo pilot, logo depois do apply que devolveu 0. Relê a bead para saber QUAL alias o script escolheu e abre a sessão dele. Mesmo contrato do decide: 0 aberta e avisada ·
 # 1 desfeito e confirmado (segue no mini) · 2 segura.
 # vazio (dono ou marca vazios) → 2 sem escrever; falhou/ilegível (bead que não leu, dono que não é wa-worker-remote-1..9, marca diferente do dono, status que não é in_progress) → 2 SEM escrever: não é o que o apply
 # escreve, e desfazer por cima de uma bead que outro mexeu pisaria nele; a próxima varredura relê.
-_pilot_wa_node_open() {
-  local _wo_id="${1:-}" _wo_store="${2:-}" _wo_rc=0 _wo_skip="" _wo_try=0 _wo_max=0 _wo_ra=0
-  # ga-2hd02v.3.26: o alias que o apply escolheu pode ter ganhado sessão viva entre a lista DELE e a do gancho (medido 31/10: 19 s de diferença, remote-1 «ociosa reaproveitada» e depois «busy»). Esse é o único
-  # fracasso que é do alias: o gancho desfaz (confirmado) e refaz o apply sem ele, no máximo min(SLOTS-1, 2) vezes. vazio (SLOTS ausente ou 1) → 0 tentativas: o desenho de sempre; falhou/ilegível (SLOTS que não seja
-  # UM dígito de 1 a 9) → 0 também. Lista ilegível, decisão, sessão que não abre e aviso que falha NÃO são do alias: outro alias não os conserta, então não há nova tentativa.
-  case "${_PWN_SLOTS:-1}" in [2-9]) _wo_max=$(( _PWN_SLOTS - 1 )); if [ "$_wo_max" -gt 2 ]; then _wo_max=2; fi ;; esac
-  while :; do
-    _wo_rc=0
-    if ! _pilot_wa_node_read "$_wo_id" "$_wo_store"; then
-      warn "wa-node: não consegui reler $_wo_id depois do apply — não sei a qual alias abrir a sessão; seguro: sem sessão e sem desfazer; a próxima varredura relê"
-      return 2
-    fi
-    case "$_PWR_ALIAS" in
-      wa-worker-remote-[1-9]) ;;
-      *) warn "wa-node: $_wo_id depois do apply está com dono '${_PWR_ALIAS:-}' (esperava wa-worker-remote-<1-9>) — seguro: sem sessão e sem desfazer; a próxima varredura relê"; return 2 ;;
-    esac
-    if [ "$_PWR_MARK" != "$_PWR_ALIAS" ] || [ "$_PWR_STATUS" != in_progress ]; then
-      warn "wa-node: $_wo_id depois do apply está com marca '${_PWR_MARK:-}' e status '$_PWR_STATUS' (esperava marca=$_PWR_ALIAS e in_progress) — seguro: sem sessão e sem desfazer; a próxima varredura relê"
-      return 2
-    fi
-    _pilot_node_remote_open wa-worker-remote "$_PWR_ALIAS" "$_wo_id" "$_wo_store" "$_PWR_TITLE" pilot.wa_node_alias "$(_pilot_node_idle_secs)" whatsapp_automation || _wo_rc=$?
-    # só o rc 1 (desfeito e CONFIRMADO: a bead está livre) por alias ocupado, com tentativa sobrando e o sweep ainda de pé, refaz o apply; o rc 2 (desfazer não confirmado) nunca: a bead pode estar com o alias
-    [ "$_wo_rc" = 1 ] || break
-    [ "${_PNR_FAIL:-}" = busy ] || break
-    [ "$_wo_try" -lt "$_wo_max" ] || break
-    case "${_PNR_FAIL_ALIAS:-}" in wa-worker-remote-[1-9]) ;; *) break ;; esac
-    if _pilot_slow_spawn_budget_spent || _pilot_dispatch_should_stop; then break; fi
-    _wo_try=$((_wo_try + 1)); _wo_skip="$_wo_skip $_PNR_FAIL_ALIAS"
-    log "  ga-2hd02v.3.26: $_wo_id — o alias $_PNR_FAIL_ALIAS já tinha sessão viva quando o gancho foi abrir (o apply e a lista do gancho divergiram); desfeito e confirmado — refaço o apply sem ele (tentativa $_wo_try de $_wo_max; pulados:$_wo_skip)"
-    _wo_ra=0; _pilot_wa_node_reapply "$_wo_id" "$_wo_store" "$_wo_skip" || _wo_ra=$?
-    if [ "$_wo_ra" != 0 ]; then _wo_rc="$_wo_ra"; break; fi
-  done
-  # a bead que o nó ficou (0) deixa a reserva; a que o gancho NÃO conseguiu pôr no nó (1 desfeito, 2 segura) reserva o nó para ela quando é P0/P1 e não tem o mini de reserva (_pilot_node_reserve_set decide)
-  case "$_wo_rc" in
-    0) _pilot_node_reserve_clear "$_wo_id" ;;
-    1|2) _pilot_node_reserve_set "${_PWN_BJ:-}" "$_wo_id" "a sessão do nó não abriu (${_PNR_FAIL:-?} em ${_PNR_FAIL_ALIAS:-?}; rc=$_wo_rc)" "$_wo_rc" ;;
-  esac
-  return "$_wo_rc"
-}
+# ↑ _pilot_wa_node_open: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # _pilot_wa_node_rc_uncertain <rc> — exit 0 iff o rc do `apply` diz «a escrita pode ter acontecido e não sei»: 13, prazo estourado (124), morto por sinal (137, 143, qualquer 128+n). É a tabela do _pilot_wa_node_decide, para
 # quem refaz o apply. 125-127 (o timeout falhou, não deu para executar, não achou) e o resto (10, 11, 12...): nada rodou, ou o script recusou. vazio/falhou (rc que não é número) → 1: não é incerto, mas quem chama só
 # chega aqui com o rc que acabou de medir.
-_pilot_wa_node_rc_uncertain() {
-  case "${1:-}" in
-    13|124|137|143|12[89]|1[3-9][0-9]|2[0-4][0-9]|25[0-5]) return 0 ;;
-  esac
-  return 1
-}
+# ↑ _pilot_wa_node_rc_uncertain: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # _pilot_wa_node_reapply <id> <loja> <aliases-a-pular> — o apply de NOVO, depois de a abertura ter desfeito (e confirmado) o alias que estava ocupado, com WA_NODE_SKIP_ALIASES. Mesmo contrato do trecho do decide: deixa o rc em
 # _PWN_APPLY_RC e a linha em wa-node-route.jsonl (campo skip); devolve 0 = o apply escreveu outro alias (quem chama relê a bead e abre) · 1 = nada escrito (script ausente, recusa 10/11, nó cheio 12): a bead segue livre ·
 # 2 = rc incerto, a escrita pode ter pegado: desfaz o que tem a cara do apply (settle) e devolve 2 (segura); quem chama (_pilot_wa_node_open) reserva o nó para o P0/P1 em qualquer 1|2, então aqui não se reserva de novo.
 # vazio (script executável, aliases a pular vazios) → um apply igual ao primeiro; falhou/ilegível (script que sumiu, rc que não é número) → 1: o estado inerte é não escrever.
-_pilot_wa_node_reapply() {
-  local _ra_id="${1:-}" _ra_store="${2:-}" _ra_skip="${3:-}" _ra_dir _ra_out="" _ra_rc=0 _ra_basis=any
-  case "${PILOT_WA_NODE_ROUTE:-}" in label) _ra_basis=label ;; esac
-  _ra_dir="${PILOT_WA_NODE_SCRIPTS:-$GC_CITY/scripts}"
-  if [ ! -x "$_ra_dir/wa-node-dispatch.sh" ]; then
-    warn "wa-node: $_ra_dir/wa-node-dispatch.sh não está executável — $_ra_id segue no mini"
-    return 1
-  fi
-  _ra_out=$(WA_NODE_SKIP_ALIASES="$_ra_skip" WA_NODE_SPAWN="${_PWN_SPAWN:-}" WA_NODE_SLOTS="${_PWN_SLOTS:-1}" timeout "${PILOT_WA_NODE_TIMEOUT:-90}" "$_ra_dir/wa-node-dispatch.sh" apply "$_ra_id" --store "$_ra_store" --basis "$_ra_basis" 2>/dev/null) || _ra_rc=$?
-  _PWN_APPLY_RC="$_ra_rc"
-  mkdir -p "$GC_CITY/.gc" 2>/dev/null || true
-  jq -cn --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg b "$_ra_id" --arg m "${PILOT_WA_NODE_ROUTE:-}" --argjson rc "$_ra_rc" --arg o "$_ra_out" --arg sp "${_PWN_SPAWN:-}" --argjson sl "${_PWN_SLOTS:-1}" --arg sk "$_ra_skip" \
-    '{ts:$ts,event:"pilot-node-route",bead:$b,mode:$m,rc:$rc,out:$o,spawn:$sp,slots:$sl,skip:$sk}' >> "$GC_CITY/.gc/wa-node-route.jsonl" 2>/dev/null || true
-  if [ "$_ra_rc" = 0 ]; then return 0; fi
-  if _pilot_wa_node_rc_uncertain "$_ra_rc"; then
-    warn "wa-node: $_ra_id — resultado da escrita desconhecido no apply refeito (rc=$_ra_rc); não despacho esta varredura"
-    _pilot_wa_node_settle "$_ra_id" "$_ra_store"
-    return 2
-  fi
-  return 1
-}
+# ↑ _pilot_wa_node_reapply: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # _pilot_wa_node_settle <id> <loja> — SÓ no modo pilot, depois de um rc incerto do apply (13, prazo, sinal). A escrita pode ter pegado e então NINGUÉM abriria a sessão (no modo pool o pool a abre sozinho, pela rota; aqui a
 # marca não é rota): a bead ficaria dona de um alias sem sessão e toda varredura a seguraria como "já é do nó". Desfaz SÓ o que tem a cara do que o apply escreve (in_progress, dono wa-worker-remote-<1-9>, marca igual ao dono).
 # vazio (bead livre: a escrita não pegou) → não escreve nada; falhou/ilegível (a bead não leu) → não escreve nada (não sei o que há lá); dono, marca ou status de outro jeito → não toca (é de outro). Em modo pool não faz nada
 # (o 2 do decide continua valendo como sempre). Quem chama devolve 2 (segura) de qualquer jeito: desfazer só tira o impasse da próxima varredura, e o rollback não confirmado só avisa.
-_pilot_wa_node_settle() {
-  local _se_id="${1:-}" _se_store="${2:-}"
-  [ "$_PWN_SPAWN" = pilot ] || return 0
-  _pilot_wa_node_read "$_se_id" "$_se_store" || return 0
-  case "$_PWR_ALIAS" in wa-worker-remote-[1-9]) ;; *) return 0 ;; esac
-  if [ "$_PWR_MARK" != "$_PWR_ALIAS" ] || [ "$_PWR_STATUS" != in_progress ]; then return 0; fi
-  warn "wa-node: $_se_id ficou com o alias $_PWR_ALIAS depois de um apply incerto e sem sessão — desfaço (a próxima varredura tenta de novo)"
-  _pilot_node_remote_rollback "$_PWR_ALIAS" "$_se_id" "$_se_store" 0 pilot.wa_node_alias || true
-  return 0
-}
+# ↑ _pilot_wa_node_settle: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # ── ga-2hd02v.4: bead PS → nó Hetzner (ps-worker-remote). PADRÃO: DESLIGADO ─────────────────────────────
 # Irmão do gancho do WA (_pilot_wa_node_decide, acima): mesma escada de modos, mesmas três saídas, outro rig e outro classificador (scripts/ps-node-classify.py, via scripts/ps-node-dispatch.sh).
@@ -16648,121 +16903,26 @@ _pilot_mbp_node_settle() {
 #        _pilot_node_first_dispatch abre dog-remote-mini16-<n>. Qualquer outra resposta, e a sessão do 16 que não abre (desfeita e confirmada), segue para o Hetzner.
 # Três estados, nunca dois: a bandeira ausente (off) é silêncio; a que não se lê (unreadable) deixa o 16 FORA e AVISA; o oráculo que não soube dizer (prazo, JSON ruim, contradição) é «não sei» e a cadeia segue para o Hetzner, nunca «tem vaga».
 # PILOT_MINI16_NODE_SCRIPTS (padrão $GC_CITY/scripts) · PILOT_MINI16_NODE_TIMEOUT (90) · PILOT_MINI16_CAPACITY_BIN (padrão $GC_CITY/scripts/mini16-node-capacity.py) · PILOT_MINI16_COOL_SECS (1800, resfriamento depois de um failed-create).
-_PM16_APPLY_RC=""       # o rc do `apply` da última _pilot_mini16_node_try (vazio = não chegou ao apply de verdade)
-_PM16_DOG_OUT=""        # saída de _pilot_mini16_dog_first: o JSON do oráculo quando disse node
-_PM16_DOG_EFF=""        # saída de _pilot_mini16_dog_first: o `effective` (inteiro > 0) quando disse node
-_PM16_FLAG_WARNED=0     # o aviso de bandeira ilegível sai uma vez por varredura
 
 # _pilot_mini16_flag_state — imprime on | off | unreadable (sempre devolve 0).
 #   arquivo existe e se lê → on · arquivo não existe numa pasta que se lê → off (vazio É a resposta: ninguém ligou) · a pasta não se enxerga, o caminho não se monta (GC_CITY vazio), o arquivo existe e não se lê, ou link quebrado → unreadable
-_pilot_mini16_flag_state() {
-  local _f="${PILOT_MINI16_FLAG_FILE:-}" _d=""
-  if [ -z "$_f" ]; then
-    [ -n "${GC_CITY:-}" ] || { printf 'unreadable'; return 0; }
-    _f="${GC_CITY}/.gc/pilot-remote-mini16.on"
-  fi
-  _d="${_f%/*}"
-  if [ -z "$_d" ] || [ ! -d "$_d" ] || [ ! -x "$_d" ]; then printf 'unreadable'; return 0; fi
-  if [ -L "$_f" ] && [ ! -e "$_f" ]; then printf 'unreadable'; return 0; fi
-  if [ -e "$_f" ]; then
-    if [ -r "$_f" ]; then printf 'on'; else printf 'unreadable'; fi
-    return 0
-  fi
-  printf 'off'
-  return 0
-}
+# ↑ _pilot_mini16_flag_state: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # _pilot_mini16_flag_on — exit 0 iff a bandeira está ligada. off → 1 em silêncio; unreadable → 1 e UM aviso por varredura (o 16 fica fora, e o log diz por quê).
-_pilot_mini16_flag_on() {
-  local _fs=""
-  _fs=$(_pilot_mini16_flag_state) || _fs=unreadable
-  case "$_fs" in
-    on) return 0 ;;
-    off) return 1 ;;
-  esac
-  if [ "${_PM16_FLAG_WARNED:-0}" != 1 ]; then _PM16_FLAG_WARNED=1; warn "ga-svly3kb.2.2.2: a bandeira do mini 16 NÃO se lê (${PILOT_MINI16_FLAG_FILE:-$GC_CITY/.gc/pilot-remote-mini16.on}) — o 16 fica FORA e a cadeia segue para o Hetzner"; fi
-  return 1
-}
+# ↑ _pilot_mini16_flag_on: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # _pilot_mini16_node_try <id> <loja> <base any|label> — chamada por _pilot_wa_node_decide, que JÁ leu a bead (livre, sem veto, sem reserva). Devolve 0 = a bead ficou com o 16 e a sessão está aberta · 1 = nada ficou escrito (bandeira off,
 # resfriamento, sem vaga, bead que o 16 não leva, desfeito e confirmado): o decide segue para o Hetzner · 2 = o resultado da escrita é incerto: segura, sem Hetzner por cima.
-_pilot_mini16_node_try() {
-  local _id="${1:-}" _store="${2:-}" _basis="${3:-any}" _dir _out="" _rc=0
-  _PM16_APPLY_RC=""
-  _pilot_mini16_flag_on || return 1
-  case "$_id" in wa-*) ;; *) return 1 ;; esac
-  case "$_basis" in label) ;; *) _basis=any ;; esac
-  _dir="${PILOT_MINI16_NODE_SCRIPTS:-$GC_CITY/scripts}"
-  if [ ! -x "$_dir/mini16-node-dispatch.sh" ]; then
-    warn "mini16-node: $_dir/mini16-node-dispatch.sh não está executável — $_id segue a cadeia (Hetzner, depois o mini)"
-    return 1
-  fi
-  if [ "${DRY_RUN:-0}" = "1" ]; then
-    _out=$(timeout "${PILOT_MINI16_NODE_TIMEOUT:-90}" "$_dir/mini16-node-dispatch.sh" apply "$_id" --store "$_store" --basis "$_basis" --dry-run 2>/dev/null) || _rc=$?
-    if [ "$_rc" = 0 ]; then log "  ga-svly3kb.2.2.2: WOULD route $_id to the mini 16 (dry-run: nothing written)"
-    else log "  ga-svly3kb.2.2.2: dry-run: $_id would NOT go to the mini 16 (mini16-node-dispatch.sh rc=$_rc; nothing written)"; fi
-    return 1
-  fi
-  # a sessão lenta deste sweep já gastou o orçamento de spawn → nem escreve (o apply grava a bead; sem poder abrir a sessão seria só um desfazer a mais). Nada escrito → 1.
-  if _pilot_slow_spawn_budget_spent; then
-    log "  ga-svly3kb.2.2.2: $_id não vai ao 16 agora — uma sessão lenta já gastou o orçamento de spawn deste sweep (só uma por sweep); nada escrito"
-    return 1
-  fi
-  # vazio (arquivo ausente: o 16 nunca esfriou) → 1 de _pilot_mini16_cooling, segue; falhou/ilegível (o arquivo não lê) → 0 de _pilot_mini16_cooling = o 16 fica fora, com o aviso dele
-  if _pilot_mini16_cooling; then
-    log "  ga-svly3kb.2.2.2: $_id não vai ao 16 — a rota do 16 está em resfriamento (a vigia viu uma sessão do 16 morrer ao nascer, ou o arquivo de resfriamento é ilegível ou tem um fim absurdo: veja o aviso dele); nada escrito, a cadeia segue para o Hetzner"
-    return 1
-  fi
-  _out=$(timeout "${PILOT_MINI16_NODE_TIMEOUT:-90}" "$_dir/mini16-node-dispatch.sh" apply "$_id" --store "$_store" --basis "$_basis" 2>/dev/null) || _rc=$?
-  _PM16_APPLY_RC="$_rc"
-  # a linha da decisão é medição, não decisão: a que não grava avisa e o despacho segue o mesmo
-  mkdir -p "$GC_CITY/.gc" 2>/dev/null || true
-  jq -cn --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg b "$_id" --argjson rc "$_rc" --arg o "$_out" \
-    '{ts:$ts,event:"pilot-mini16-route",bead:$b,rc:$rc,out:$o}' >> "$GC_CITY/.gc/mini16-node-route.jsonl" 2>/dev/null \
-    || warn "mini16-node: linha de $_id (rc=$_rc) NÃO gravada em mini16-node-route.jsonl — a amostra do roteamento do 16 fica subcontada"
-  case "$_rc" in
-    0) ;;
-    13|124|137|143) warn "mini16-node: $_id — resultado da escrita desconhecido (rc=$_rc); não despacho esta varredura"; _pilot_mini16_node_settle "$_id" "$_store"; return 2 ;;
-    # morto por qualquer outro sinal (128+n) = o mesmo "não sei se já escreveu"; 125-127 (o timeout falhou, não deu para executar, não achou) e o resto (10/11/12/14): nada rodou ou nada foi escrito
-    12[89]|1[3-9][0-9]|2[0-4][0-9]|25[0-5]) warn "mini16-node: $_id — o despachante morreu por sinal (rc=$_rc); a escrita pode ter acontecido; não despacho esta varredura"; _pilot_mini16_node_settle "$_id" "$_store"; return 2 ;;
-    *) return 1 ;;
-  esac
-  # o apply só escreveu (dono + marca); a sessão do alias é do gancho: 0 aberta e avisada · 1 desfeito e confirmado (segue o Hetzner) · 2 segura
-  _pilot_mini16_node_open "$_id" "$_store"
-}
+# ↑ _pilot_mini16_node_try: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # _pilot_mini16_node_open <id> <loja> — depois do apply: lê a bead e abre (ou acorda) a sessão do alias a que ela foi atribuída. Só abre para a cara exata do que o apply escreve (dono wa-worker-remote-mini16-1..3, marca
 # pilot.wa_node_alias igual ao dono, in_progress); o alias do Hetzner e o do MBP nunca valem aqui. Qualquer outra coisa = 2 sem escrever e sem abrir. A leitura e a abertura são as genéricas do WA.
 # vazio (dono ou marca vazios) → 2; falhou/ilegível (a bead não releu, dono fora de wa-worker-remote-mini16-1..3, marca diferente do dono, status que não é in_progress) → 2, sem sessão e sem desfazer: a próxima varredura relê.
-_pilot_mini16_node_open() {
-  local _mo_id="${1:-}" _mo_store="${2:-}" _mo_rc=0
-  if ! _pilot_wa_node_read "$_mo_id" "$_mo_store"; then
-    warn "mini16-node: não consegui reler $_mo_id depois do apply — não sei a qual alias abrir a sessão; seguro: sem sessão e sem desfazer; a próxima varredura relê"
-    return 2
-  fi
-  case "$_PWR_ALIAS" in
-    wa-worker-remote-mini16-[1-3]) ;;
-    *) warn "mini16-node: $_mo_id depois do apply está com dono '${_PWR_ALIAS:-}' (esperava wa-worker-remote-mini16-<1..3>) — seguro: sem sessão e sem desfazer; a próxima varredura relê"; return 2 ;;
-  esac
-  if [ "$_PWR_STATUS" != in_progress ] || [ "$_PWR_MARK" != "$_PWR_ALIAS" ]; then
-    warn "mini16-node: $_mo_id depois do apply está com marca '${_PWR_MARK:-}' e status '$_PWR_STATUS' (esperava marca=$_PWR_ALIAS e in_progress) — seguro: sem sessão e sem desfazer; a próxima varredura relê"
-    return 2
-  fi
-  _pilot_node_remote_open wa-worker-remote-mini16 "$_PWR_ALIAS" "$_mo_id" "$_mo_store" "$_PWR_TITLE" pilot.wa_node_alias "$(_pilot_node_idle_secs)" whatsapp_automation || _mo_rc=$?
-  return "$_mo_rc"
-}
+# ↑ _pilot_mini16_node_open: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # _pilot_mini16_node_settle <id> <loja> — depois de um rc incerto do apply (13, prazo, sinal). A escrita pode ter pegado e então NINGUÉM abriria a sessão: a bead ficaria dona de um alias sem sessão. Desfaz SÓ o que tem a cara
 # do que o apply escreve (in_progress, dono wa-worker-remote-mini16-<1..3>, marca igual ao dono). Quem chama devolve 2 (segura) de qualquer jeito.
-_pilot_mini16_node_settle() {
-  local _ms_id="${1:-}" _ms_store="${2:-}"
-  _pilot_wa_node_read "$_ms_id" "$_ms_store" || return 0
-  case "$_PWR_ALIAS" in wa-worker-remote-mini16-[1-3]) ;; *) return 0 ;; esac
-  if [ "$_PWR_STATUS" != in_progress ] || [ "$_PWR_MARK" != "$_PWR_ALIAS" ]; then return 0; fi
-  warn "mini16-node: $_ms_id ficou com o alias $_PWR_ALIAS depois de um apply incerto e sem sessão — desfaço (a próxima varredura tenta de novo)"
-  _pilot_node_remote_rollback "$_PWR_ALIAS" "$_ms_id" "$_ms_store" 0 pilot.wa_node_alias || true
-  return 0
-}
+# ↑ _pilot_mini16_node_settle: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # _pilot_mini16_dog_first — o dog também tenta o 16 primeiro (PILOT_NODE_FIRST=on). Pergunta ao oráculo do 16 (`mini16-node-capacity.py --json verdict --template dog-remote-mini16`) e devolve 0 SÓ com exit 0 + `verdict node` +
 # template dog-remote-mini16 + `effective` e `free` inteiros > 0 (guarda o JSON em _PM16_DOG_OUT e o número em _PM16_DOG_EFF); 1 em qualquer outra coisa, e a cadeia segue para o Hetzner.
@@ -17299,55 +17459,16 @@ _pilot_wa_node_pass_probe_note() {
 # _pilot_wa_node_pass_state <id> <loja> — imprime "status|dono|rota" lido AGORA. vazio (dono ou rota ausentes: o bd omite a chave vazia) → campo vazio ("open||" é a bead livre); falhou/ilegível (bd falhou, saída vazia
 # ou que o jq não lê, bead de OUTRO id, status que não é texto) → imprime nada e devolve 1: quem chama NÃO trata como "livre".
 # (A condição do select está escrita de outro jeito que em _pilot_wa_node_read DE PROPÓSITO: os mutantes de pilot-dispatcher.wa-node-spawn.mutants.py trocam o trecho de lá exigindo que ele exista UMA vez no arquivo.)
-_pilot_wa_node_pass_state() {
-  local _ps_id="${1:-}" _ps_store="${2:-}" _ps_json _ps_rec
-  # vazio (dono/rota ausentes) → campo vazio = livre; falhou/ilegível (bd falhou, saída vazia, bead de outro id, status que não é texto) → 1: quem chama NÃO trata como livre
-  _ps_json=$(timeout "${PILOT_WA_NODE_READ_TIMEOUT:-20}" bd -C "$_ps_store" show "$_ps_id" --json 2>/dev/null) || return 1
-  _ps_rec=$(printf '%s' "$_ps_json" | jq -r --arg id "$_ps_id" 'if type == "array" then .[0] else . end | select(type == "object" and ((.status | type) == "string") and (.id == $id)) | [.status, (.assignee // ""), (.metadata["gc.routed_to"] // "")] | join("|")' 2>/dev/null) || return 1
-  [ -n "$_ps_rec" ] || return 1
-  printf '%s' "$_ps_rec"
-}
+# ↑ _pilot_wa_node_pass_state: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # _pilot_wa_node_adopt <id> <loja> — deixa a bead SEM rota para o `apply` (que só aceita bead sem rota). Devolve 0 = a bead está sem rota agora (já estava, ou o carimbo wa-worker saiu e a releitura CONFIRMOU); 1 = não está
 # e nada mais deve ser escrito. Só adota bead exatamente "open||" ou "open||wa-worker" (lida agora): qualquer outro dono, status ou rota, ou leitura que falhou, = 1 sem escrever. Marca _PWP_ADOPTED=1 ANTES da escrita, para
 # o desfazer sempre rodar. rc 0 do bd que não gravou (a releitura ainda vê o carimbo) = 1: o efeito, não o retorno.
-_pilot_wa_node_adopt() {
-  local _ad_id="${1:-}" _ad_store="${2:-}" _ad_st _ad_now
-  _PWP_ADOPTED=0
-  # vazio (dono e rota ausentes) → "open||" = livre; falhou/ilegível → 1, nada escrito
-  _ad_st=$(_pilot_wa_node_pass_state "$_ad_id" "$_ad_store") || return 1
-  case "$_ad_st" in
-    "open||") return 0 ;;
-    "open||wa-worker") ;;
-    *) return 1 ;;
-  esac
-  _PWP_ADOPTED=1
-  if ! timeout "${PILOT_WA_NODE_READ_TIMEOUT:-20}" bd -C "$_ad_store" update "$_ad_id" --unset-metadata gc.routed_to -q 2>/dev/null; then
-    _pilot_wa_node_unadopt "$_ad_id" "$_ad_store" || true
-    return 1
-  fi
-  # vazio (sem rota) → "open||" = a escrita pegou; falhou/ilegível → "" e NÃO confirmado: devolve o carimbo (se ainda for o estado que deixei) e sai 1
-  _ad_now=$(_pilot_wa_node_pass_state "$_ad_id" "$_ad_store") || _ad_now=""
-  if [ "$_ad_now" != "open||" ]; then
-    _pilot_wa_node_unadopt "$_ad_id" "$_ad_store" || true
-    return 1
-  fi
-  return 0
-}
+# ↑ _pilot_wa_node_adopt: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # _pilot_wa_node_unadopt <id> <loja> — devolve o carimbo gc.routed_to=wa-worker que a passada tirou. Só devolve o que ELA tirou (_PWP_ADOPTED=1) e só se a bead, lida AGORA, está exatamente como foi deixada ("open||"):
 # se o nó ficou com ela, se outro dono ou outra rota apareceu, ou se a leitura falhou, NÃO escreve — a bead sem rota é o estado de primeira vista (inerte: a próxima varredura a trata como nova). Sempre devolve 0.
-_pilot_wa_node_unadopt() {
-  local _un_id="${1:-}" _un_store="${2:-}" _un_st
-  [ "${_PWP_ADOPTED:-0}" = "1" ] || return 0
-  _PWP_ADOPTED=0
-  # vazio (bead sem dono e sem rota) → "open||" = como foi deixada; falhou/ilegível → não escreve (a bead sem rota é inerte)
-  _un_st=$(_pilot_wa_node_pass_state "$_un_id" "$_un_store") || { warn "ga-2hd02v.9: não consegui reler $_un_id para devolver a rota — fica sem rota (estado de primeira vista), a próxima varredura a trata como nova"; return 0; }
-  [ "$_un_st" = "open||" ] || return 0
-  timeout "${PILOT_WA_NODE_READ_TIMEOUT:-20}" bd -C "$_un_store" update "$_un_id" --set-metadata "gc.routed_to=wa-worker" -q 2>/dev/null \
-    || warn "ga-2hd02v.9: não consegui recolocar gc.routed_to=wa-worker em $_un_id — fica sem rota (estado de primeira vista), a próxima varredura a trata como nova"
-  return 0
-}
+# ↑ _pilot_wa_node_unadopt: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # ── ga-2hd02v.3.16: o waiter P0/P1 da cessão de prioridade (ga-5fn5p3) e a vaga do NÓ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 # Medido 30/10 00:2x: "priority yield: 176 P2+ candidate(s) ceded this sweep to P1 wa-j6r97f (wa-worker 2/2)" com o Hetzner ocioso. A cessão protege a RAM do MINI; a vaga do nó não é a que o waiter espera, e esta passada (que corre
@@ -17397,65 +17518,26 @@ _pilot_wa_node_pass_hold_for() {
 # que acabara de tentar usar. A reserva é o conjunto de ids em _PNR_RESERVED_IDS (" id1 id2 "), por VARREDURA: nasce quando o gancho de um P0/P1 falha SEM mini de reserva (passada de WA, passada só-nó, ou rc 2 «segura» em qualquer lugar)
 # e morre sozinha (o conjunto é zerado no começo da passada de WA, que roda uma vez por varredura antes das pistas; nada sobrevive no disco). Enquanto existir, a P2..P4 não toma o nó (decide, passada só-nó); o P0/P1 segue livre. Sem estado
 # entre varreduras de propósito: a falha persistente de um P0/P1 não congela o nó, porque na varredura seguinte ele é o PRIMEIRO a tentar e a P2+ só fica de fora depois que ELE falhou de novo. PILOT_WA_NODE_RESERVE=0 desliga a reserva.
-_PNR_RESERVED_IDS=""
-_PNR_RESERVED_N=0
 _PWP_WV_FINAL=""
 _PNH_HELD=0
 _PNH_WHY=""
 
 # _pilot_node_reserve_on — exit 0 iff a reserva está ligada. vazio (variável ausente) → ligada; ilegível (qualquer valor que não seja exatamente 0) → ligada também: o erro de digitação nunca desliga a proteção.
-_pilot_node_reserve_on() {
-  [ "${PILOT_WA_NODE_RESERVE:-1}" != 0 ]
-}
+# ↑ _pilot_node_reserve_on: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # _pilot_node_reserve_set <bead-json> <id> <motivo> [<rc>] — registra a reserva do nó para <id> SE ele é P0/P1 e não tem o mini de reserva: dentro da passada de WA (_PILOT_WA_NODE_PASS=1) ou da passada só-nó (_PILOT_NODE_ONLY=1), ou
 # com <rc> = 2 (o gancho o SEGUROU: a bead pode estar com o nó e não vai ao mini nesta varredura). Fora disso o P0/P1 cai no pool do mini e o nó segue livre. Sempre devolve 0: a reserva nunca derruba a varredura.
 # vazio (sem id, sem JSON) → nada; falhou/ilegível (JSON que o jq não lê, biblioteca de ordem não carregada, classe 5 «não sei») → NÃO reserva e AVISA: classe ilegível nunca segura trabalho (a regra do yield); P2..P4 → nada
 # (a falha de uma P2+ não segura ninguém).
-_pilot_node_reserve_set() {
-  local _rs_b="${1:-}" _rs_id="${2:-}" _rs_why="${3:-}" _rs_rc="${4:-}" _rs_nb _rs_cls
-  _pilot_node_reserve_on || return 0
-  _rs_id="${_rs_id//[^A-Za-z0-9._-]/_}"
-  [ -n "$_rs_id" ] || return 0
-  if [ "$_rs_rc" != 2 ] && [ "${_PILOT_WA_NODE_PASS:-0}" != 1 ] && [ "${_PILOT_NODE_ONLY:-0}" != 1 ]; then return 0; fi
-  _rs_nb=$(printf '%s' "$_rs_b" | jq -c 'if type == "array" then .[0] else . end | select(type == "object")' 2>/dev/null) || _rs_nb=""
-  _rs_cls=$(_pilot_priority_class_of "$_rs_nb")
-  case "$_rs_cls" in
-    0|1) ;;
-    2|3|4) return 0 ;;
-    *) warn "ga-2hd02v.3.26: o gancho do nó falhou para $_rs_id ($_rs_why), mas a classe de prioridade dela não se lê — NÃO reservo o nó (classe ilegível nunca segura trabalho)"; return 0 ;;
-  esac
-  case "${_PNR_RESERVED_IDS:-}" in *" $_rs_id "*) return 0 ;; esac
-  _PNR_RESERVED_IDS="${_PNR_RESERVED_IDS:- }$_rs_id "
-  _PNR_RESERVED_N=$(( ${_PNR_RESERVED_N:-0} + 1 ))
-  log "  ga-2hd02v.3.26: o gancho do nó falhou para $_rs_id (P${_rs_cls}): $_rs_why — o nó fica RESERVADO para ela até o fim desta varredura: P2+ não toma a vaga (PILOT_WA_NODE_RESERVE=0 desliga)"
-  return 0
-}
+# ↑ _pilot_node_reserve_set: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # _pilot_node_reserve_clear <id> — a bead ficou com o nó: tira-a da reserva (a vaga foi usada por quem era dela). vazio (id fora da reserva, ou reserva vazia) → nada. Sempre devolve 0.
-_pilot_node_reserve_clear() {
-  local _rc_id="${1:-}"
-  _rc_id="${_rc_id//[^A-Za-z0-9._-]/_}"
-  [ -n "$_rc_id" ] || return 0
-  case "${_PNR_RESERVED_IDS:-}" in *" $_rc_id "*) _PNR_RESERVED_IDS="${_PNR_RESERVED_IDS/ $_rc_id / }" ;; esac
-  return 0
-}
+# ↑ _pilot_node_reserve_clear: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # _pilot_node_reserved_for <bead-json> — exit 0 iff a reserva existe e esta bead é P2..P4 (não pode tomar o nó). 1 em tudo o mais: sem reserva, reserva desligada, P0/P1 e classe ilegível. Classe ilegível NÃO segura
 # (a regra do yield) mas AVISA, porque há uma reserva em pé e a bead passa por cima dela; não escreve nada.
 # vazio (nenhuma reserva nesta varredura) → 1 sem ler a bead; falhou/ilegível (JSON que não lê, biblioteca de ordem não carregada, classe 5) → 1 com aviso.
-_pilot_node_reserved_for() {
-  local _rf_b="${1:-}" _rf_nb _rf_cls
-  case "${_PNR_RESERVED_IDS:-}" in ''|' ') return 1 ;; esac
-  _pilot_node_reserve_on || return 1
-  _rf_nb=$(printf '%s' "$_rf_b" | jq -c 'if type == "array" then .[0] else . end | select(type == "object")' 2>/dev/null) || _rf_nb=""
-  _rf_cls=$(_pilot_priority_class_of "$_rf_nb")
-  case "$_rf_cls" in
-    2|3|4) return 0 ;;
-    0|1) return 1 ;;
-    *) warn "ga-2hd02v.3.26: há uma reserva do nó (${_PNR_RESERVED_IDS# }) e a classe de prioridade desta bead não se lê — ela NÃO é segurada (classe ilegível nunca segura trabalho)"; return 1 ;;
-  esac
-}
+# ↑ _pilot_node_reserved_for: movida para cima, antes do top-up (ga-r3jqo3p) — o código está no bloco «as peças do gancho do nó ficam ANTES do top-up».
 
 # _pilot_node_p2_hold_for <bead-json> — exit 0 iff a P2..P4 NÃO deve tomar o nó agora, por um de dois motivos (deixa o motivo em _PNH_WHY): `reserved` (o gancho de um P0/P1 falhou nesta varredura) ou `waiter` (a retenção do
 # waiter da cessão: ele não tem veredito legível, _pilot_wa_node_pass_hold_for com o veredito FINAL da passada, _PWP_WV_FINAL). É o portão da passada só-nó do disk floor, que não passava por nenhum dos dois. 1 em tudo o mais.
