@@ -6761,6 +6761,149 @@ gate_fetch_origin() {
   return 1
 }
 
+# ── ga-gn8qv3eg: round health — a guard that dies in every round must not be silent ─────────────────────────────────────────────────
+# LIVE CASE 15/12 21:35 to 16/12 21:17: the guard exited rc=1 in EVERY round (every 2 min) at step 0b.1 for 24 h, 12 ready markers were never
+# admitted, and the dispatcher only said "Found 0 queued marker(s)" — the line an empty queue prints too. Nobody was told, because the only
+# thing that knew was the guard's own exit code, which nobody reads.
+#
+# What counts as a BAD round (ggr_verdict): the process ended non-zero WITHOUT having reached the end of the sweep (GATE_GUARD_REACHED_END, set
+# where gate_run_sweep finishes). A sweep that ran to its end is GOOD whatever its worst child said: a child that parks its marker as queued exits 1
+# ON PURPOSE (measured on the live log: 47 of 470 sweeps ended "worst child exit code 1"), so counting that code would alarm on routine work.
+# Everything before gate_run_sweep that leaves non-zero is a death (`set -e` on a failed read): the case this exists for. A round that
+# left NO trace at all (SIGKILL, a power cut: the EXIT trap never runs) is found at the NEXT start, because each round
+# marks the state file open=1 on the way in and open=0 on the way out.
+#
+# Three BAD rounds in a row (GATE_GUARD_BAD_ROUNDS_ALARM) send ONE mail to the mayor + ONE notify, with the last step the log shows, and nothing
+# more until a good round resets the count (no mail per round). Mail and notify both failing leaves `alerted` at 0: the next bad round tries again.
+# The bookkeeping NEVER changes the round: every write/send is best-effort and the trap hands back the exit code the guard had.
+# SIGTERM: outside the multi-marker driver bash runs the trap with rc 0 and then re-raises the signal (measured), so such a round reads as good;
+# inside the driver gate_sweep_on_signal exits 143 and the round reads as bad. Neither is what this exists for (a death by `set -e`, a SIGKILL).
+# Independent second line (works when this script cannot even start, e.g. a parse error): gate-health-monitor.py [READY-STALL].
+# SELFTEST: gate-guard-round-health.selftest.sh. State: $GC_CITY/.gc/runtime/quality-gate-guard-rounds.state (GATE_GUARD_ROUNDS_STATE).
+GATE_GUARD_BAD_ROUNDS_ALARM="${GATE_GUARD_BAD_ROUNDS_ALARM:-3}"
+GATE_GUARD_REACHED_END=0
+_ggr_say() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [quality-gate-guard] $*"; }
+_ggr_state_file() { printf '%s' "${GATE_GUARD_ROUNDS_STATE:-$GC_CITY/.gc/runtime/quality-gate-guard-rounds.state}"; }
+
+# ggr_verdict <rc> <reached_end 0|1> → good | bad. Pure. An rc that is empty or not a number, with no end reached, cannot be shown to be fine: bad.
+ggr_verdict() {
+  local rc="${1:-}" end="${2:-0}"
+  if [ "$end" = "1" ]; then printf 'good'; return 0; fi
+  case "$rc" in 0) printf 'good' ;; *) printf 'bad' ;; esac
+}
+# ggr_next_streak <previous streak> <verdict> → the new count of bad rounds in a row. Pure. A previous value that is not a plain number reads as 0
+# (the alarm then comes later, never earlier: the inert side).
+ggr_next_streak() {
+  local prev="${1:-0}" v="${2:-}"
+  case "$prev" in ''|*[!0-9]*) prev=0 ;; esac
+  [ "${#prev}" -le 9 ] || prev=0
+  if [ "$v" = "bad" ]; then printf '%s' $((10#$prev + 1)); else printf '0'; fi
+}
+# ggr_should_alarm <streak> <alerted 0|1> [<threshold>] → yes | no. Pure. A streak that is not a number never alarms.
+ggr_should_alarm() {
+  local s="${1:-}" a="${2:-0}" th="${3:-$GATE_GUARD_BAD_ROUNDS_ALARM}"
+  case "$s" in ''|*[!0-9]*) printf 'no'; return 0 ;; esac
+  case "$th" in ''|*[!0-9]*) th=3 ;; esac
+  [ "${#s}" -le 9 ] && [ "${#th}" -le 9 ] || { printf 'no'; return 0; }
+  [ $((10#$th)) -ge 1 ] || th=3
+  [ "$a" = "1" ] && { printf 'no'; return 0; }
+  if [ $((10#$s)) -ge $((10#$th)) ]; then printf 'yes'; else printf 'no'; fi
+}
+# ggr_last_step [<log file>] → the last "Step ..." / "Sweep:" / "Vector ..." line of the LAST round in the log (the round in progress when it is
+# called from the exit trap; the one before when called at the start of the next round, before its start line is written), else that round's
+# last line. vazio (no such line, unreadable log) → "": the mail then says "unknown", never a guess. One line, 300 characters at most.
+ggr_last_step() {
+  local f="${1:-${LOG:-}}" line=""
+  [ -n "$f" ] && [ -r "$f" ] || return 0
+  line=$(tail -n 3000 "$f" 2>/dev/null | awk '
+    /quality-gate-guard\] === Guard sweep start ===/ { step = ""; last = ""; next }
+    /quality-gate-guard\] (\[[^]]*\] )?(Step |Sweep:|Vector )/ { step = $0 }
+    /quality-gate-guard\]/ { last = $0 }
+    END { if (step != "") print step; else print last }' 2>/dev/null) || line=""
+  printf '%s' "$line" | tr '\r\n\t' '   ' | tr -d '\000-\010\013\014\016-\037' | cut -c1-300
+}
+# _ggr_get <key> → the value in the state file, "" when the file or the key is absent or unreadable (reads as "nothing known": streak 0, not open).
+_ggr_get() {
+  local f; f=$(_ggr_state_file)
+  [ -r "$f" ] || return 0
+  tr -d '\000' < "$f" 2>/dev/null | sed -n "s/^$1=//p" 2>/dev/null | head -1 || true
+}
+# _ggr_write <open> <streak> <alerted> <last_rc> <last_step> <first_bad> → atomic replace; rc 1 when it could not (callers say so and go on).
+_ggr_write() {
+  local f d tmp
+  f=$(_ggr_state_file); d=$(dirname "$f")
+  mkdir -p "$d" 2>/dev/null || return 1
+  tmp="$f.$$.tmp"
+  { printf 'open=%s\n' "$1"; printf 'bad_streak=%s\n' "$2"; printf 'alerted=%s\n' "$3"; printf 'last_rc=%s\n' "$4"
+    printf 'last_step=%s\n' "$5"; printf 'first_bad=%s\n' "$6"; printf 'updated=%s\n' "$(date +%s)"; } > "$tmp" 2>/dev/null \
+    || { rm -f "$tmp" 2>/dev/null; return 1; }
+  mv -f "$tmp" "$f" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
+}
+# ggr_send_alarm <streak> <rc> <last step> <first bad round> → 0 when AT LEAST ONE of mail / notify went out, 1 when neither did.
+ggr_send_alarm() {
+  local streak="$1" rc="$2" step="$3" first="$4" subj body sent=1 nb to=""
+  subj="Gate guard: $streak rodadas seguidas sem chegar ao fim da varredura"
+  # one line on purpose: a mail is read as one record by whoever greps the mailbox, and the selftest counts one mail per line
+  body="O guard do gate saiu sem chegar ao fim da varredura em $streak rodadas seguidas (uma a cada ~2 min), desde ${first:-?}; nenhum marcador ready é admitido e o dispatcher só diz «Found 0 queued marker(s)», igual a fila vazia (caso de 15-16/12: 24 h assim, 12 marcadores parados, causa gate-run:unknown no passo 0b.1). Último código de saída: ${rc:-?}. Último passo logado: ${step:-desconhecido}. Log: ${LOG:-?}. Estado: $(_ggr_state_file). Este aviso não se repete a cada rodada: só volta depois de uma rodada boa e de três ruins de novo. (ga-gn8qv3eg)"
+  command -v timeout >/dev/null 2>&1 && to="timeout 30"
+  # falhou (gc ausente, mail recusado, estouro de prazo) → sent fica 1 aqui e o notify abaixo ainda tenta; só os dois falhando devolve 1
+  if $to gc --city "$GC_CITY" mail send mayor -s "$subj" -m "$body" >/dev/null 2>&1; then sent=0; else _ggr_say "WARN: round health: the mail to the mayor failed (ga-gn8qv3eg)."; fi
+  nb="${GATE_GUARD_NOTIFY_BIN:-${HOME:-}/.local/bin/notify}"
+  to=""; command -v timeout >/dev/null 2>&1 && to="timeout 15"
+  if [ -x "$nb" ] && $to "$nb" -t "Gate guard" -p 4 "$subj — último passo: ${step:-desconhecido}" >/dev/null 2>&1; then sent=0; else _ggr_say "WARN: round health: the notify failed or is not installed (ga-gn8qv3eg)."; fi
+  return "$sent"
+}
+# _ggr_close_round <verdict> <rc> <last step> — counts the round, alarms when due, writes the state with open=0. Never returns non-zero.
+_ggr_close_round() {
+  local v="$1" rc="$2" step="$3" prev alerted first new
+  prev=$(_ggr_get bad_streak); alerted=$(_ggr_get alerted); first=$(_ggr_get first_bad)
+  case "$alerted" in 1) ;; *) alerted=0 ;; esac
+  new=$(ggr_next_streak "$prev" "$v")
+  if [ "$v" = "good" ]; then
+    if [ "$alerted" = "1" ]; then _ggr_say "round health: the guard reached the end of its sweep again (after ${prev:-?} bad round(s) in a row) (ga-gn8qv3eg)."; fi
+    alerted=0; first=""; step=""
+  else
+    [ -n "$first" ] || first=$(date '+%Y-%m-%d %H:%M:%S')
+    _ggr_say "WARN: round health: this round did NOT reach the end of the sweep (rc=${rc:-?}, bad rounds in a row: $new, last step: ${step:-unknown}) (ga-gn8qv3eg)."
+    if [ "$(ggr_should_alarm "$new" "$alerted")" = "yes" ]; then
+      if ggr_send_alarm "$new" "$rc" "$step" "$first"; then
+        alerted=1; _ggr_say "round health: alarm sent (mail + notify) after $new bad rounds in a row; not repeated until a good round (ga-gn8qv3eg)."
+      else
+        _ggr_say "WARN: round health: $new bad rounds in a row and NOBODY could be told (mail and notify both failed); the next bad round tries again (ga-gn8qv3eg)."
+      fi
+    fi
+  fi
+  _ggr_write 0 "$new" "$alerted" "${rc:-}" "${step:-}" "$first" || _ggr_say "WARN: round health: the state file could not be written ($(_ggr_state_file)); bad rounds cannot be counted across rounds until it can (ga-gn8qv3eg)."
+  return 0
+}
+# guard_round_begin — first thing in a round, BEFORE its start line is logged (so the last step it reads is the previous round's). A previous round
+# still marked open never reached its exit trap: it counts as a bad round now. Then this round marks itself open. Never returns non-zero.
+guard_round_begin() {
+  local open step
+  GATE_GUARD_REACHED_END=0
+  open=$(_ggr_get open)
+  if [ "$open" = "1" ]; then
+    step=$(ggr_last_step "${LOG:-}")
+    _ggr_say "WARN: round health: the previous round left no exit record (killed, hung or powered off) — counted as a bad round (ga-gn8qv3eg)."
+    _ggr_close_round bad "" "$step"
+  fi
+  _ggr_write 1 "$(_ggr_get bad_streak)" "$(_ggr_get alerted)" "$(_ggr_get last_rc)" "$(_ggr_get last_step)" "$(_ggr_get first_bad)" \
+    || _ggr_say "WARN: round health: the state file could not be written ($(_ggr_state_file)) (ga-gn8qv3eg)."
+  return 0
+}
+# gate_guard_on_exit — THE exit trap of the guard (top level and gate_run_sweep use this one; a second `trap ... EXIT` would silently replace it).
+# Keeps the sweep's scratch-dir cleanup (ga-ma34d8x), records the round, and exits with the code the guard had. `set +e`: it is already leaving.
+gate_guard_on_exit() {
+  local _rc=$? _v _step=""
+  set +e
+  if declare -F gate_sweep_cleanup >/dev/null 2>&1; then gate_sweep_cleanup; fi
+  _v=$(ggr_verdict "$_rc" "${GATE_GUARD_REACHED_END:-0}")
+  # the last step is only read for a bad round (a good one forgets it); vazio/ilegível → "" and the mail says "desconhecido"
+  if [ "$_v" = "bad" ]; then _step=$(ggr_last_step "${LOG:-}"); fi
+  _ggr_close_round "$_v" "$_rc" "$_step"
+  exit "$_rc"
+}
+
 # ── Lib-only mode: source with GATE_GUARD_LIB_ONLY=1 to load pure functions ──
 # without running the live guard sweep. Used by tests and by the dispatcher.
 if [ -n "${GATE_GUARD_LIB_ONLY:-}" ]; then
@@ -6776,8 +6919,12 @@ log()  { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [quality-gate-guard] ${GATE_LOG_TA
 err()  { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [quality-gate-guard] ${GATE_LOG_TAG:+[$GATE_LOG_TAG] }ERROR: $*"; }
 warn() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [quality-gate-guard] ${GATE_LOG_TAG:+[$GATE_LOG_TAG] }WARN: $*"; }
 
+# ga-gn8qv3eg: count the previous round if it left no exit record, mark this one open, then arm the ONE exit trap (see the round-health block above).
+# begin goes first so the last step it reads is the previous round's; the trap is re-armed in gate_run_sweep with the same function.
+guard_round_begin
 echo ""
 log "=== Guard sweep start ==="
+trap 'gate_guard_on_exit' EXIT
 
 # ── ga-ny4y: surface silent pre-redirect parse failures ──────────────────────
 # A bash PARSE error happens before the `exec >> "$LOG" 2>&1` redirect above
@@ -8123,10 +8270,11 @@ for RIGSCAN_CITY in $RIGSCAN_PATHS; do
                    "refs/heads/chore/${RIGSCAN_OI_ID}" "refs/heads/chore/${RIGSCAN_OI_ID}-*" \
                    "refs/heads/test/${RIGSCAN_OI_ID}" "refs/heads/test/${RIGSCAN_OI_ID}-*" \
                    "refs/heads/crew/*/${RIGSCAN_OI_ID}" "refs/heads/crew/*/${RIGSCAN_OI_ID}-*"; do
-          RIGSCAN_SHA=$(git -C "$RIGSCAN_CITY" ls-remote origin "$RIGSCAN_PAT" 2>/dev/null | head -1 | awk '{print $1}')
+          # ga-gn8qv3eg: vazio (no such branch on origin) → falls to the local remote-tracking ref below; falhou (origin unreachable, the pipe's rc under pipefail) → the same empty: the round goes on, it does not end here
+          RIGSCAN_SHA=$(git -C "$RIGSCAN_CITY" ls-remote origin "$RIGSCAN_PAT" 2>/dev/null | head -1 | awk '{print $1}') || RIGSCAN_SHA=""
           if [ -z "$RIGSCAN_SHA" ]; then
             RIGSCAN_RREF="${RIGSCAN_PAT/refs\/heads\//refs\/remotes\/origin\/}"
-            RIGSCAN_SHA=$(git -C "$RIGSCAN_CITY" for-each-ref --format='%(objectname)' "$RIGSCAN_RREF" 2>/dev/null | head -1)
+            RIGSCAN_SHA=$(git -C "$RIGSCAN_CITY" for-each-ref --format='%(objectname)' "$RIGSCAN_RREF" 2>/dev/null | head -1) || RIGSCAN_SHA=""
           fi
           [ -n "$RIGSCAN_SHA" ] && { RIGSCAN_BRANCH_SHA="$RIGSCAN_SHA"; break; }
         done
@@ -8268,10 +8416,11 @@ if [ "$INFLIGHT_COUNT" -gt 0 ]; then
                  "refs/heads/chore/${OI_ID}" "refs/heads/chore/${OI_ID}-*" \
                  "refs/heads/test/${OI_ID}" "refs/heads/test/${OI_ID}-*" \
                  "refs/heads/crew/*/${OI_ID}" "refs/heads/crew/*/${OI_ID}-*"; do
-        SHA=$(git -C "$GC_CITY" ls-remote origin "$PAT" 2>/dev/null | head -1 | awk '{print $1}')
+        # ga-gn8qv3eg: vazio (no such branch on origin) → falls to the local remote-tracking ref below; falhou (origin unreachable, the pipe's rc under pipefail) → the same empty: the round goes on, it does not end here
+        SHA=$(git -C "$GC_CITY" ls-remote origin "$PAT" 2>/dev/null | head -1 | awk '{print $1}') || SHA=""
         if [ -z "$SHA" ]; then
           RREF="${PAT/refs\/heads\//refs\/remotes\/origin\/}"
-          SHA=$(git -C "$GC_CITY" for-each-ref --format='%(objectname)' "$RREF" 2>/dev/null | head -1)
+          SHA=$(git -C "$GC_CITY" for-each-ref --format='%(objectname)' "$RREF" 2>/dev/null | head -1) || SHA=""
         fi
         [ -n "$SHA" ] && { OI_BRANCH_SHA="$SHA"; break; }
       done
@@ -8579,10 +8728,11 @@ Propagated from $SLING_ID: $GATE_FEEDBACK" 2>/dev/null || true
                          "refs/heads/chore/${GAP2_TRY_ID}" "refs/heads/chore/${GAP2_TRY_ID}-*" \
                          "refs/heads/test/${GAP2_TRY_ID}" "refs/heads/test/${GAP2_TRY_ID}-*" \
                          "refs/heads/crew/*/${GAP2_TRY_ID}" "refs/heads/crew/*/${GAP2_TRY_ID}-*"; do
-                GAP2_SHA=$(git -C "$GC_CITY" ls-remote origin "$GAP2_PAT" 2>/dev/null | head -1 | awk '{print $1}')
+                # ga-gn8qv3eg: vazio (no such branch on origin) → falls to the local remote-tracking ref below; falhou (origin unreachable, the pipe's rc under pipefail) → the same empty: the round goes on, it does not end here
+                GAP2_SHA=$(git -C "$GC_CITY" ls-remote origin "$GAP2_PAT" 2>/dev/null | head -1 | awk '{print $1}') || GAP2_SHA=""
                 if [ -z "$GAP2_SHA" ]; then
                   GAP2_RREF="${GAP2_PAT/refs\/heads\//refs\/remotes\/origin\/}"
-                  GAP2_SHA=$(git -C "$GC_CITY" for-each-ref --format='%(objectname)' "$GAP2_RREF" 2>/dev/null | head -1)
+                  GAP2_SHA=$(git -C "$GC_CITY" for-each-ref --format='%(objectname)' "$GAP2_RREF" 2>/dev/null | head -1) || GAP2_SHA=""
                 fi
                 [ -n "$GAP2_SHA" ] && { GAP2_BRANCH_SHA="$GAP2_SHA"; break; }
               done
@@ -8641,7 +8791,8 @@ Propagated from $SLING_ID: $GATE_FEEDBACK" 2>/dev/null || true
                     --grep="^[a-z]+\(${GAP2_TRY_ID}\):" \
                     --grep="^fix bug ${GAP2_TRY_ID}:" \
                     --format=%H 2>/dev/null); do
-                  GAP2_CAND_SUBJ=$(git -C "$GC_CITY" log --format=%s -n 1 "$GAP2_CAND_SHA" 2>/dev/null)
+                  # ga-gn8qv3eg: vazio/falhou (the commit cannot be read) → "" matches no subject below and the loop goes on to the next candidate
+                  GAP2_CAND_SUBJ=$(git -C "$GC_CITY" log --format=%s -n 1 "$GAP2_CAND_SHA" 2>/dev/null) || GAP2_CAND_SUBJ=""
                   if printf '%s\n' "$GAP2_CAND_SUBJ" | grep -E "^[a-z]+\(${GAP2_TRY_ID}\):|^fix bug ${GAP2_TRY_ID}:" >/dev/null; then
                     GAP2_SUBJ_SHA="$GAP2_CAND_SHA"
                     break
@@ -11243,6 +11394,9 @@ gate_run_sweep() {
   _budget=$(gate_cfg_int "${GATE_GUARD_SWEEP_BUDGET_SECONDS:-}" 900 1)
 
   if [ "$_max" -le 1 ]; then
+    # ga-gn8qv3eg: single-marker path (the way back): the journey's own `exit 1`s are routine (they run in THIS shell), so reaching it is the end
+    # of what the round-health count can tell apart from a death. A death INSIDE the journey is not counted on this path.
+    GATE_GUARD_REACHED_END=1
     gate_process_one_marker
     return $?
   fi
@@ -11252,11 +11406,14 @@ gate_run_sweep() {
   # legacy single-marker path: no parallelism is worth running blind.
   if ! _sweepdir=$(mktemp -d "${TMPDIR:-/tmp}/gate-guard-sweep.XXXXXX" 2>/dev/null); then
     warn "Sweep: no scratch dir for the hand-off files — taking ONE marker this sweep (legacy path, ga-78zeb8u)."
+    GATE_GUARD_REACHED_END=1   # ga-gn8qv3eg: same reason as the single-marker path above
     gate_process_one_marker
     return $?
   fi
   GATE_SWEEP_DIR="$_sweepdir"
-  trap 'gate_sweep_cleanup' EXIT
+  # ga-gn8qv3eg: the same function as the top-level trap (it still cleans the scratch dir, ga-ma34d8x). The old trap here, which only cleaned the
+  # scratch dir, REPLACED the top-level one, and a death in the driver would have gone uncounted.
+  trap 'gate_guard_on_exit' EXIT
   _t0=$(date +%s)
   log "Sweep: up to $_max marker(s), $_par at a time, budget ${_budget}s (ga-78zeb8u)."
   trap 'gate_sweep_on_signal' TERM INT
@@ -11326,6 +11483,8 @@ gate_run_sweep() {
   trap - TERM INT
   rm -f "${_sweepdir:?}"/handoff.* 2>/dev/null; rmdir "$_sweepdir" 2>/dev/null || true
   log "Sweep: $_done marker(s) taken in $(( $(date +%s) - _t0 ))s (worst child exit code $_worst)."
+  # ga-gn8qv3eg: the driver ran to its end. From here a non-zero code is only the worst child's (a marker parked as queued exits 1 on purpose), not a death.
+  GATE_GUARD_REACHED_END=1
   return "$_worst"
 }
 

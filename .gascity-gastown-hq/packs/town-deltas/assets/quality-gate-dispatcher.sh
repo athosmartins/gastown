@@ -22046,10 +22046,22 @@ verdict_timeout_minutes: $VERDICT_TIMEOUT_MINUTES${GATE_E5_RUN_DESC_LINE:-}${GAT
   -l "source-bead:$BEAD_ID" || true
 GATE_RUN_ID="${GATE_BD_CREATED_ID:-}"
 
-if [ -z "$GATE_RUN_ID" ]; then
-  warn "Could not create gate-run tracking bead. Continuing without it."
-  GATE_RUN_ID="unknown"
-fi
+# ga-gn8qv3eg (item 3): a run without an id does not start. This used to warn "Continuing without it" and carry the id "unknown" on to Step 7,
+# which labelled the verdict beads `gate-run:unknown` — a label that points at a bead that does not exist. The guard's step 0b.1 asked `bd show
+# unknown`, got rc=1, and under `set -e` that killed the guard in EVERY round for 24 h (15/12 20:22 → 16/12 21:17, 12 markers never admitted; the guard
+# side was fixed in aeee3c80f). The word is refused as an id too, in case an old bead or a stub hands it back.
+# Nothing exists yet that needs retiring (no run bead, no verdict bead, no reviewer session; the cleanup trap of Step 7 is not armed): the marker
+# is put back to ready — where the reviewer-spawn abort of Step 7 puts it too (gate_spawn_failure_requeue_or_error) — and the journey ends non-zero. The create's own lines (`bd-create FAILED` /
+# `GAVE UP`) already say why; the next sweep admits it again. A create that keeps failing makes the marker bounce guard -> dispatcher -> ready with nothing advancing, which
+# gate-health-monitor.py already reports as [GATE-NOMERGE] (queue not advancing while work is queued); [READY-STALL] does not, the guard keeps admitting.
+case "$GATE_RUN_ID" in
+  ''|unknown)
+    err "Could not create the gate-run tracking bead for marker ${MARKER_ID:-?} (branch ${BRANCH:-?}) — NOT starting a run without an id; putting the marker back to gate-status:ready (ga-gn8qv3eg)."
+    # falhou (the label write is lost) → the marker keeps gate-status:dispatching and the guard's Vector A / TTL recovery re-queues it later: slower, never a run without an id
+    gate_status_transition "$MARKER_ID" "ready" || true
+    exit 1
+    ;;
+esac
 log "Gate-run bead: $GATE_RUN_ID"
 # ga-bk5j8u.1: this run is being admitted by THIS process, which owns its reviewer sessions and the Step 7b/8
 # bookkeeping below; a mid-sweep pass never collects it (a child finalizing it underneath would race that). A verdict
