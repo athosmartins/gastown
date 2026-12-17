@@ -25,7 +25,7 @@ Conserto de achado raro = bead com rótulo `raro-de:<fonte>`, aberta pelo `quali
 - `PILOT_RARO_CAP=off` (ou `0`): desliga a regra inteira.
 - `PILOT_RARO_CAP_DIV=N` (1-99, padrão 4): o divisor. Valor que não é isso volta ao 4.
 - `PILOT_RARO_STATE_DIR`: onde fica o cache da varredura (padrão `$GC_CITY/.gc/pilot-raro`).
-- `ARC_RARO_STARVE_MIN=N` (do `approved-state-reconciler`, não do Pilot; minutos, padrão 4320 = 72 h; ga-blns1af): o reconciler não manda «buildable bead … starving — dispatch failing» para um raro P2-P4 antes de N minutos de espera (esperar atrás das features é o desenho do teto, não falha do despacho; em 15/12 cinco raros foram alarmados com 1271-1523 min). Passado o teto o alarme sai como qualquer outro, com uma linha no corpo dizendo que é conserto raro. 0 (ou menos) desliga a exceção; raro P0/P1 segue na régua estrita.
+- `ARC_RARO_STARVE_MIN=N` (do `approved-state-reconciler`, não do Pilot; minutos, padrão 4320 = 72 h; ga-blns1af): o reconciler não manda «buildable bead … starving — dispatch failing» para um raro P2-P4 antes de N minutos de espera (esperar atrás das features é o desenho do teto, não falha do despacho; em 15/12 cinco raros foram alarmados com 1271-1523 min). Passado o teto o alarme sai como qualquer outro, com uma linha no corpo dizendo que é conserto raro. 0 (ou menos) desliga a exceção, e `off` (qualquer caixa) também, como no `PILOT_RARO_CAP=off`; valor que não é inteiro nem `off` (ex. `72h`) volta a 4320 e deixa uma linha `[arc] WARN: ARC_RARO_STARVE_MIN='…' is not an integer` no log do reconciler (ga-6atf5aa) — o 4320 é o lado que cala o alarme, então quem quis desligar e errou a grafia vê o aviso em vez de achar que desligou; raro P0/P1 segue na régua estrita.
 
 ## Como ver e como desligar
 

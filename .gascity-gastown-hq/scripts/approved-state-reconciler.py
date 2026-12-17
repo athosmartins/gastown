@@ -228,12 +228,32 @@ STARVE_MIN_PRI3 = int(os.environ.get("STARVE_MIN_PRI3", str(STARVE_MIN * 6)))
 # every 4 worker slots BY DECISION (Athos 11/12, ga-dnap4dj; pilot-dispatcher.sh "ga-dnap4dj.1"), so a long wait is its
 # normal state, not a failing dispatch path: on 15/12 five of them were mailed "dispatch failing" at 1271-1523 min. The
 # starve alarm for one starts at this ceiling (72 h, the Mayor's figure) instead of at the priority grace above; the
-# longer of the two wins, so 0 (or less) turns the exception off.
-# ausente → 4320; ilegível (não é inteiro) → 4320 também: um typo neste env não derruba o import
-try:
-    RARO_STARVE_MIN = int(os.environ.get("ARC_RARO_STARVE_MIN", "4320"))
-except ValueError:      # a typo in this env must not stop the whole reconciler at import
-    RARO_STARVE_MIN = 4320
+# longer of the two wins, so 0 (or less) turns the exception off — and so does `off`, written like the Pilot's
+# PILOT_RARO_CAP=off (ga-6atf5aa).
+RARO_STARVE_MIN_DEFAULT = 4320
+
+
+def _raro_starve_min_from_env(raw):
+    """The value of ARC_RARO_STARVE_MIN, three outcomes kept apart (ga-6atf5aa):
+      ausente ou vazio → 4320, sem aviso (não pediram nada);
+      `off` (qualquer caixa) → 0, a exceção desligada de propósito;
+      ilegível (não é inteiro, ex. `72h`) → 4320 E uma linha de WARN com o valor: esse é o lado que SILENCIA o alarme, então
+      um typo que desligava a exceção na cabeça do operador não pode passar calado. O import nunca levanta: o reconciler
+      precisa subir mesmo com o env errado (esta função roda no import, antes de `_log` existir, por isso o print próprio)."""
+    text = (raw if raw is not None else "").strip()
+    if not text:
+        return RARO_STARVE_MIN_DEFAULT
+    if text.lower() == "off":
+        return 0
+    try:
+        return int(text)
+    except ValueError:
+        print("[arc] WARN: ARC_RARO_STARVE_MIN=%r is not an integer (nor `off`); using %d min (the raro exception stays ON — "
+              "write `off` or 0 to turn it off)" % (raw, RARO_STARVE_MIN_DEFAULT), flush=True)
+        return RARO_STARVE_MIN_DEFAULT
+
+
+RARO_STARVE_MIN = _raro_starve_min_from_env(os.environ.get("ARC_RARO_STARVE_MIN"))
 # RECLAIM_CAP: mirrors MAX_RECLAIMS in inflight-reclaim-guard.py (scripts/
 # inflight-reclaim-guard.py:106) and _FILTER_RECLAIM_CAP in pilot-dispatcher.sh:1111.
 # No single source of truth yet — keep in sync by hand. (POOL_BY_RIG_BASENAME below had
