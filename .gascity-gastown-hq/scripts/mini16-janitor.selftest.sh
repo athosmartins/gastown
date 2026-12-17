@@ -2,14 +2,17 @@
 # mini16-janitor.selftest.sh — hermético: origin = um bare local em file://, tmux/lsof/launchctl de mentira, relógio deslocado por --now, nada de rede nem de GitHub. ga-l2v26z2.
 #
 # Contents
-#   O que prova · Como monta o mundo · Cenários (worktrees, fail-closed, modo, lock, caches, instalador) · Mutantes
+#   O que prova · Como monta o mundo · Cenários (worktrees, fail-closed, modo, lock, caches, instalador, git que falha, offline, relógio, log, prazo) · Mutantes · Ambientes
 #
 # O QUE PROVA: o zelador de disco do mini 16 (scripts/mini16-janitor.py) só tira do disco o que nada perde — o CHECKOUT de worktree de sessão morta, limpa, parada há horas e sem
-#   processo dentro, e o cache regenerável velho de uma lista fechada —, que toda leitura que decide e não respondeu (tmux, lsof, git, a pasta dos clones) deixa tudo como está,
-#   que sem `--apply`/modo `apply` ele só RELATA (o primeiro dia no nó), e que o instalador só escreve o plist com `--apply`.
+#   processo dentro, e o cache regenerável velho de uma lista fechada —, que toda leitura que decide e não respondeu (tmux, lsof, git, a pasta dos clones) deixa tudo como está
+#   (a da passada inteira = NAO-CONSEGUI; a de um item = só ele fica), que sem `--apply`/modo `apply` ele só RELATA (o primeiro dia no nó), e que o instalador só escreve o plist com `--apply`.
 # COMO MONTA O MUNDO: o clone `rigx` nasce do `node-remote-git.sh` REAL (bootstrap + wt-add), então o zelador lê o mesmo layout que o nó produz (<GT_REMOTE_GIT>/<rig>/repo.git, wt/<nome>, branch worker/<nome>).
 #   A idade vem de `--now` (o arquivo recém-criado fica "velho" quando o relógio do zelador anda); arquivo "novo" de cache = mtime no futuro (o ctime não se falsifica).
-# MUTANTES: no fim, cada regra de segurança é estragada num COPIA do zelador e o cenário que a guarda tem de reprovar; mutante vivo = teste que não pega o bug.
+# MUTANTES: no fim, cada regra de segurança é estragada numa CÓPIA do zelador e o cenário que a guarda tem de reprovar; mutante vivo = teste que não pega o bug. A cópia tem de COMPILAR (senão o
+#   mutante «morreria» por erro de sintaxe) e a morte registra a 1ª verificação que reprovou, para conferir que foi a esperada. MINI16_JANITOR_NO_MUTANTS=1 pula esta parte (~65 s dos ~80 s).
+# AMBIENTES: bash 3.2 (/bin/bash do macOS) e 5.3, e python3 3.14 (o do Homebrew): são os únicos em que rodou; não usei sintaxe nem biblioteca mais nova que o 3.7, mas não testei numa versão antiga. O `lsof` de verdade só entra no cenário sc_realproc (se o host não o tem, o cenário diz que ficou de fora); tmux, launchctl e o git
+#   que falha são de mentira. Como root o zelador recusa de propósito (rc 64): o selftest prova só a recusa e imprime SKIP — os demais cenários NÃO rodaram.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd); JSRC="$HERE/mini16-janitor.py"; H="$HERE/node-remote-git.sh"
 T=$(mktemp -d "${TMPDIR:-/tmp}/m16-janitor-st.XXXXXX")
