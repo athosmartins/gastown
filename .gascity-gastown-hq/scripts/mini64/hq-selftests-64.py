@@ -825,7 +825,8 @@ def curar_arvore(cfg, rod):
 
 
 def vigiar_arvore(cfg, rod, rodando, recentes):
-    """Antes de cada disparo: a árvore está de pé? Devolve True se está (ou se a cura a refez) e False se sumiu e NÃO consegui refazê-la (o disparo falha como antes, e a rodada fica incompleta).
+    """Antes de cada disparo: a árvore está de pé? Devolve True se está (ou se a cura a refez) e False se sumiu e NÃO consegui refazê-la, ou se a rodada não tem ponta para curar. Quem chama é que
+    decide o que fazer com o False: executar não dispara o selftest (vai para `falhas`, e a rodada fica incompleta) quando a rodada tem ponta; sem ela, dispara como antes.
     Quando acha a árvore sumida anota quem estava por perto: os que rodam agora e os que terminaram desde a última olhada (o que apagou pode já ter saído), e o stderr diz."""
     if arvore_ok(rod):
         return True
@@ -1017,10 +1018,16 @@ def executar(cfg, rod, lista, jobs, fim_rodada):
             amostrar(cfg, rod, rodando)
         while pend and len(rodando) < jobs and agora < fim_rodada and not _PARAR[0] and not rod.abortar:
             # a árvore de pé antes de CADA disparo (ga-svly3kb.2.5.2): um selftest que a apagou deixava todo o resto da fila sem disparar (487 em 12/12, 512 em 15/12). de pé → segue; sumiu e refeita → segue;
-            # sumiu e não consegui refazer → o disparo falha como antes (vai para `falhas`) e a rodada fica incompleta, nunca verde
-            if vigiar_arvore(cfg, rod, rodando, recentes):
+            # sumiu e não consegui refazer → o selftest NÃO é disparado (vai para `falhas`) e a rodada fica incompleta, nunca verde. O retorno de vigiar_arvore é o que decide: deixar o Popen falhar
+            # só cobre o hq sumido (o cwd não existe); com o hq de pé e só o .git da raiz sumido o selftest rodaria numa árvore sem git e a rodada podia fechar completa (ga-km5kon6)
+            de_pe = vigiar_arvore(cfg, rod, rodando, recentes)
+            if de_pe:
                 del recentes[:]
             rel = pend.pop(0)
+            # sem ponta (rod.sha vazio: um teste do motor que chama executar direto) vigiar_arvore devolve False sem ter tentado cura nenhuma e o disparo segue como sempre foi; com ponta, False é uma cura que FALHOU
+            if not de_pe and rod.sha:
+                falhas.append(rel)
+                continue
             t = iniciar(cfg, rod, rel)
             if t is None:
                 falhas.append(rel)
