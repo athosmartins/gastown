@@ -2001,33 +2001,55 @@ reconcile_untracked_for_ffpull() {
   # does its own `cat-file -e` + byte compare per candidate (so the filter only needs to
   # be a superset). Three states, never collapsed:
   #   no path in common → the loop reads an empty list and runs zero times (nothing collides);
-  #   the tree listing / python3 / the temp dir failed or is unreadable → that is NOT "nothing
-  #   in common": the loop walks the WHOLE untracked list and checks one by one, exactly as before;
-  #   the untracked listing itself failed → same as before too (empty list; the ff-pull is fatal
-  #   and stops on a real collision, it does not clobber).
-  local rc_tmp="" rc_src=""
+  #   the tree listing / python3 / the temp dir failed, or the list file cannot be opened → that
+  #   is NOT "nothing in common": the loop walks the WHOLE untracked list and checks one by one,
+  #   exactly as before, AND a `warn` says which stage failed (ga-ejj8cpt: the slow path used to
+  #   come back with no log line, so the P0 latency would have returned invisible);
+  #   the untracked listing itself failed → the per-file walk re-reads it once; if that read fails
+  #   too the list is empty and nothing is reconciled (the ff-pull is fatal and stops on a real
+  #   collision, it does not clobber) — the warn names this as well, it is not a quiet "nothing".
+  local rc_tmp="" rc_src="" rc_why="" rc_nofd=0
   rc_tmp=$(mktemp -d "${TMPDIR:-/tmp}/reconcile.XXXXXX" 2>/dev/null) || rc_tmp=""
-  if [ -n "$rc_tmp" ]; then
-    if git -C "$dir" ls-files --others --exclude-standard -z > "$rc_tmp/untracked" 2>/dev/null; then
-      rc_src="$rc_tmp/untracked"
-      if git -C "$dir" ls-tree -r -t -z --name-only "$upstream" > "$rc_tmp/tree" 2>/dev/null \
-         && python3 -I -c '
+  if [ -z "$rc_tmp" ]; then
+    rc_why="mktemp -d failed under '${TMPDIR:-/tmp}' (no temp dir)"
+  elif ! git -C "$dir" ls-files --others --exclude-standard -z > "$rc_tmp/untracked" 2>/dev/null; then
+    rc_why="git ls-files --others failed (the per-file walk re-reads the list once; if that fails too nothing is reconciled and the ff-pull is the guard)"
+  else
+    rc_src="$rc_tmp/untracked"
+    if ! git -C "$dir" ls-tree -r -t -z --name-only "$upstream" > "$rc_tmp/tree" 2>/dev/null; then
+      rc_why="git ls-tree $upstream failed (ref gone or repo unreadable)"
+    elif ! python3 -I -c '
 import sys
 untracked = open(sys.argv[1], "rb").read().split(b"\0")
 upstream = set(open(sys.argv[2], "rb").read().split(b"\0"))
 sys.stdout.buffer.write(b"".join(p + b"\0" for p in untracked if p and p in upstream))
 ' "$rc_tmp/untracked" "$rc_tmp/tree" > "$rc_tmp/candidates" 2>/dev/null; then
-        rc_src="$rc_tmp/candidates"
-      fi
+      rc_why="python3 intersection failed (python3 missing or broken)"
+    else
+      rc_src="$rc_tmp/candidates"
     fi
   fi
+  # Opening the list is a read that can fail too (EMFILE, temp dir removed after the file was
+  # written): a failed open is NOT an empty list. vazio → the file opens and holds no paths, the
+  # loop runs zero times; falhou → fall back to the per-file walk and say so (warn below).
   if [ -n "$rc_src" ]; then
-    exec 3< "$rc_src"
-  else
-    exec 3< <(git -C "$dir" ls-files --others --exclude-standard -z 2>/dev/null)
+    if ! { exec 3< "$rc_src"; } 2>/dev/null; then
+      rc_why="${rc_why:+$rc_why; }could not open the list file '$rc_src' (fd limit or temp dir gone)"
+      rc_src=""
+    fi
+  fi
+  if [ -z "$rc_src" ]; then
+    if ! { exec 3< <(git -C "$dir" ls-files --others --exclude-standard -z 2>/dev/null); } 2>/dev/null; then
+      rc_nofd=1
+    fi
+  fi
+  if [ "$rc_nofd" = 1 ]; then
+    warn "reconcile: NO untracked list could be opened ($rc_why) — nothing was reconciled this run; the ff-pull that follows stops on a real collision (it does not clobber)"
+  elif [ -n "$rc_why" ]; then
+    warn "reconcile: fast path off — $rc_why; running in per-file mode: one 'git cat-file' per untracked file (slow: ~10 min per story at ~36.9k files)"
   fi
   # Enumerate untracked (non-ignored) files; -z keeps paths with spaces safe.
-  while IFS= read -r -d '' u <&3; do
+  while [ "$rc_nofd" != 1 ] && IFS= read -r -d '' u <&3; do
     [ -n "$u" ] || continue
     # Does the incoming upstream add this path as tracked? If not, ignore it
     # (genuine local-only file — leave it completely alone).
