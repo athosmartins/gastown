@@ -411,7 +411,7 @@ _gate_lr_write_families() {
     process     'subprocess|os\.system|os\.popen|popen\(|os\.(exec|spawn|posix_spawn|fork|kill)' \
     services    'whapi|pipedrive|twilio|sendgrid|boto3' \
     sql-write   'insert[[:space:]]+into|delete[[:space:]]+from|drop[[:space:]]+table|alter[[:space:]]+table|truncate[[:space:]]+table|update[[:space:]]+[^[:space:]]+[[:space:]]+set' \
-    file-write  'open\([^)]*,[[:space:]]*(mode[[:space:]]*=[[:space:]]*)?["'"'"'][rbt]*[wax+][rbt+]*["'"'"']|os\.(remove|unlink|rename|replace|makedirs|mkdir|rmdir|chmod|removedirs|renames|truncate|symlink|chown|lchown|fchmod|fchown|utime|write|open|mkfifo|mknod|putenv|unsetenv)|os\.link[[:space:]]*\(|shutil\.|\.write_text\(|\.write_bytes\(|\.unlink\(|\.(mkdir|rmdir|touch|symlink_to|hardlink_to|chmod)\(' \
+    file-write  'open\([^)]*,[[:space:]]*(mode[[:space:]]*=[[:space:]]*)?["'"'"'][rbt]*[wax+][rbt+]*["'"'"']|os\.(remove|unlink|rename|replace|makedirs|mkdir|rmdir|chmod|removedirs|renames|truncate|ftruncate|symlink|chown|lchown|fchmod|fchown|utime|write|open|mkfifo|mknod|putenv|unsetenv)|os\.link[[:space:]]*\(|shutil\.|\.write_text\(|\.write_bytes\(|\.unlink\(|\.(mkdir|rmdir|touch|symlink_to|hardlink_to|chmod|rename)\(|\.open\([[:space:]]*(mode[[:space:]]*=[[:space:]]*)?["'"'"'][rbt]*[wax+][rbt+]*["'"'"']|\.open\([^)]*mode[[:space:]]*=' \
     secret      'password|passwd|secret|api_?key|credential|bearer|authorization|private_key|token' \
     bd-write    'bd_?write|write_?bd|run_?bd|bd_?run|run_?gc|gc_?run' \
     bd-verb     "[$dq$q](update|close|reopen|create|delete|claim|assign|nudge|sling)[$dq$q]|[$dq$q]label[$dq$q][[:space:]]*,[[:space:]]*[$dq$q](add|remove)[$dq$q]|--(add-label|remove-label|set-metadata|unset-metadata|claim|append-notes|if-assignee|if-status)" \
@@ -423,13 +423,14 @@ _gate_lr_write_families() {
 }
 
 # _gate_lr_shape_families — the other list: what an ADDED line must not BE, whatever it calls. A name that reaches code by string or attribute, the environment, a source-encoding cookie, and a new FILE
-# ACCESS (a bare open() in any mode: a new reach to the disk, and a mode that is a variable cannot be read as read-only — an automated security review of the push asked for exactly this; a method called
-# open on some other object, as in a browser's window.open(url), is not a file and is not matched). These matter in what an edit ADDS and not in what stands beside it (an open() that already reads a
+# ACCESS (a bare open() in any mode: a new reach to the disk, and a mode that is a variable cannot be read as read-only — an automated security review of the push asked for exactly this; Path(...).open()
+# too; a method called open on some other object, as in a browser's window.open(url) or drawer.open(card_id), is not a file and is not matched — and neither is a Path held in a variable with a MODE that is a
+# variable, `p.open(mode)`: that is the same text as `drawer.open(card_id)` and only an ast tells them apart, which is why the denylist is a net and the ast allowlist is the named next hardening). These matter in what an edit ADDS and not in what stands beside it (an open() that already reads a
 # file next to the edit is no writer), so only the added lines meet them. `encoding` is a source-encoding cookie (PEP 263, "# coding: x" in a file's first two lines): it changes how the WHOLE file is
 # decoded, which a reader of the added lines as written cannot see.
 _gate_lr_shape_families() {
   printf '%s\t%s\n' \
-    file-open   '(^|[^[:alnum:]_.])open[[:space:]]*\(|(^|[^[:alnum:]_])(io|codecs|gzip|bz2|lzma)\.open[[:space:]]*\(' \
+    file-open   '(^|[^[:alnum:]_.])open[[:space:]]*\(|(^|[^[:alnum:]_])(io|codecs|gzip|bz2|lzma)\.open[[:space:]]*\(|Path[[:space:]]*\([^)]*\)\.open[[:space:]]*\(' \
     eval        '(^|[^[:alnum:]_])(eval|exec)\(|__import__' \
     environ     'os\.environ|getenv' \
     encoding    'coding[[:space:]]*[:=]' \
