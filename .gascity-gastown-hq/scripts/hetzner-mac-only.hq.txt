@@ -215,6 +215,8 @@ scripts/remote-shim.selftest.sh
 scripts/scratchpad-reaper.selftest.sh
 scripts/skill-audit-emit.selftest.sh
 scripts/skill-integrity-install.selftest.sh
+scripts/supervisor-liveness-edges.selftest.sh
+scripts/supervisor-liveness.selftest.sh
 scripts/supervisor-restart-watchdog.selftest.sh
 scripts/town-root-reconciler.selftest.sh
 scripts/transcript-reaper.selftest.sh

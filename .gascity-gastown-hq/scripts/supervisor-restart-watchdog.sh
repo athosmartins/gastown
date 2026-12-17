@@ -67,8 +67,11 @@
 #                        old (`touch .gc/supervisor-hold` before stopping it on
 #                        purpose; a hold older than that expires, because a
 #                        forgotten hold would repeat this incident).
-# The job runs every 60 s (plist StartInterval) so a SIGTERM is relaunched in
-# about 2 min, inside the 3 min the bead asks for. The expensive half (lsof, the
+# The plist asks launchd for a run every 60 s (StartInterval) so a SIGTERM is
+# relaunched in about 2 min, inside the 3 min the bead asks for — once THAT plist
+# is the loaded one: a job still loaded from the old copy keeps ticking every 900 s
+# (relaunch 15-30 min after the exit) until it is bootout/bootstrapped
+# (docs/runbooks/supervisor-restart-watchdog.md, Deploy). The expensive half (lsof, the
 # runs counter, the ledger below) is gated to one sample per 14 min
 # (SRW_SAMPLE_EVERY), so the ledger and the lsof cost stay as they were. Liveness
 # events go to their own ledger, .gc/logs/supervisor-liveness.jsonl, because the
@@ -301,14 +304,17 @@ _srw_lv_state_read() {
   [ -e "$LV_STATE_FILE" ] || { LV_KIND="absent"; return 0; }
   _s="$(jq -r '.down_since_epoch // empty' "$LV_STATE_FILE" 2>/dev/null)"
   case "$_s" in ''|*[!0-9]*) LV_KIND="unreadable"; return 0 ;; esac
-  # a sighting in the future cannot be a past one (the clock stepped back, or a garbage value)
+  # a stamp in the future cannot be a past one (the clock stepped back, or a garbage value). That holds for the last kick and the
+  # last page too: read as a negative age they would look "recent" and keep the relaunch cooldown and the page throttle shut until the clock caught up
   [ "$_s" -le "$NOW_EPOCH" ] || { LV_KIND="unreadable"; return 0; }
   _k="$(jq -r '.last_kick_epoch // empty' "$LV_STATE_FILE" 2>/dev/null)"
   case "$_k" in *[!0-9]*) LV_KIND="unreadable"; return 0 ;; esac
+  [ -z "$_k" ] || [ "$_k" -le "$NOW_EPOCH" ] || { LV_KIND="unreadable"; return 0; }
   _c="$(jq -r '.kicks // 0' "$LV_STATE_FILE" 2>/dev/null)"
   case "$_c" in ''|*[!0-9]*) LV_KIND="unreadable"; return 0 ;; esac
   _n="$(jq -r '.last_notify_epoch // empty' "$LV_STATE_FILE" 2>/dev/null)"
   case "$_n" in *[!0-9]*) LV_KIND="unreadable"; return 0 ;; esac
+  [ -z "$_n" ] || [ "$_n" -le "$NOW_EPOCH" ] || { LV_KIND="unreadable"; return 0; }
   LV_SINCE="$_s"; LV_LAST_KICK="$_k"; LV_KICKS="$_c"; LV_LAST_NOTIFY="$_n"; LV_KIND="ok"
 }
 
@@ -351,9 +357,10 @@ _srw_wait_pid() {
 # ended, whatever was said before). Any other 3rd word is a "cannot act" alarm keyed by that name — it has
 # no state file to remember itself in (that file may be the very thing that is broken), so it is
 # throttled by the mtime of a stamp file in TMPDIR: one alarm per LV_NOTIFY_EVERY instead of one a minute.
-# Sets LV_LAST_NOTIFY when it speaks.
+# Sets LV_LAST_NOTIFY (and the alarm's stamp) only when the page really went out: a notify that failed or timed
+# out did not speak, and counting it as sent would silence the next, working attempt for LV_NOTIFY_EVERY.
 _srw_lv_notify() {  # <priority> <message> [force | alarm-key]
-  local _mode="${3:-}" _stamp _m
+  local _mode="${3:-}" _stamp="" _m
   command -v notify >/dev/null 2>&1 || return 0
   case "$_mode" in
     force) ;;
@@ -362,10 +369,14 @@ _srw_lv_notify() {  # <priority> <message> [force | alarm-key]
     *)
       _stamp="${TMPDIR:-/tmp}/supervisor-liveness.${_mode}.stamp"
       # vazio → no stamp = never spoke, speak; falhou/ilegível → an mtime that does not read, or one ahead of the clock, speaks too (a repeated alarm beats a silent one)
-      if _m="$(_srw_mtime "$_stamp")" && [ "$_m" -le "$NOW_EPOCH" ] && [ $(( NOW_EPOCH - _m )) -lt "$LV_NOTIFY_EVERY" ]; then return 0; fi
-      : > "$_stamp" 2>/dev/null ;;
+      if _m="$(_srw_mtime "$_stamp")" && [ "$_m" -le "$NOW_EPOCH" ] && [ $(( NOW_EPOCH - _m )) -lt "$LV_NOTIFY_EVERY" ]; then return 0; fi ;;
   esac
-  timeout 20 notify -t "Supervisor down" -p "$1" "$2" >/dev/null 2>&1 || log "WARN: notify failed or timed out"
+  # vazio → n/a (only the exit status matters); falhou → nothing is stamped and LV_LAST_NOTIFY stays, so the next run speaks again
+  if ! timeout 20 notify -t "Supervisor down" -p "$1" "$2" >/dev/null 2>&1; then
+    log "WARN: notify failed or timed out — not counted as sent, the next run tries again"
+    return 0
+  fi
+  [ -z "$_stamp" ] || : > "$_stamp" 2>/dev/null
   LV_LAST_NOTIFY="$NOW_EPOCH"
   return 0
 }
@@ -378,18 +389,28 @@ _srw_liveness() {
     # ALIVE. A leftover outage record means it came back (launchd's KeepAlive, a human, or our kick landing late).
     if [ -e "$LV_STATE_FILE" ]; then
       _srw_lv_state_read
+      # The record goes FIRST. The "is back" page below is never throttled (it ends the outage), so it may only go out
+      # once the record that would make the next tick say it again is really gone; a record that cannot be removed
+      # (state dir not writable) gets one alarm per LV_NOTIFY_EVERY, not a page a minute.
+      # vazio → n/a; falhou/ilegível → the file is still there after rm: LV_ACTION=recovered_state_stuck, one keyed alarm, no event, no "is back"
+      rm -f "$LV_STATE_FILE" 2>/dev/null
+      if [ -e "$LV_STATE_FILE" ]; then
+        LV_ACTION="recovered_state_stuck"
+        log "supervisor is alive (pid ${SUP_PID}) but its outage record ${LV_STATE_FILE} cannot be removed"
+        _srw_lv_notify 5 "supervisor is alive again (pid ${SUP_PID}) but its outage record (${LV_STATE_FILE}) cannot be removed — fix that directory, or this notice repeats." state-unremovable
+        return 0
+      fi
       if [ "$LV_KIND" = "ok" ]; then
         _age=$(( NOW_EPOCH - LV_SINCE ))
         LV_ACTION="recovered"
         _srw_lv_event recovered "$_age" "$LV_KICKS" null "$SUP_PID" none
         if [ "$LV_KICKS" -gt 0 ]; then
-          _srw_lv_notify 3 "supervisor is back (pid ${SUP_PID}) after ${_age}s down; ${LV_KICKS} relaunch attempt(s)."
+          _srw_lv_notify 3 "supervisor is back (pid ${SUP_PID}) after at least ${_age}s down; ${LV_KICKS} relaunch attempt(s)." force
         fi
       else
         LV_ACTION="recovered_state_unreadable"
         _srw_lv_event recovered_state_unreadable null 0 null "$SUP_PID" none
       fi
-      rm -f "$LV_STATE_FILE" 2>/dev/null
     fi
     return 0
   fi
@@ -402,11 +423,17 @@ _srw_liveness() {
       LV_SINCE="$NOW_EPOCH"; LV_LAST_KICK=""; LV_KICKS=0; LV_LAST_NOTIFY=""
       if _srw_lv_state_write "$LV_SINCE" "" 0 ""; then
         LV_ACTION="down_seen"; [ "$LV_KIND" = "unreadable" ] && LV_ACTION="down_state_unreadable"
+        _srw_lv_event "$LV_ACTION" 0 0 null null none
+        log "supervisor has no pid (last exit code ${EXIT_CODE_JSON}) — ${LV_ACTION}; relaunch after ${LV_DOWN_AFTER}s"
       else
+        # Nothing to stamp the sighting in, so nothing will ever count the grace: it is NOT relaunched (below, an attempt that
+        # cannot be rate-limited could loop every minute). A dead supervisor must not stay down in silence for that reason, so
+        # this pages like the kick branch does for the same condition (same alarm key: one page per LV_NOTIFY_EVERY for both).
         LV_ACTION="state_unwritable"
+        _srw_lv_event state_unwritable 0 0 null null none
+        log "supervisor has no pid (last exit code ${EXIT_CODE_JSON}) and ${LV_STATE_FILE} cannot be written — NOT relaunching"
+        _srw_lv_notify 5 "supervisor has no pid (last exit code ${EXIT_CODE_JSON}) and the liveness state (${LV_STATE_FILE}) cannot be written — NOT relaunching." state-unwritable
       fi
-      _srw_lv_event "$LV_ACTION" 0 0 null null none
-      log "supervisor has no pid (last exit code ${EXIT_CODE_JSON}) — ${LV_ACTION}; relaunch after ${LV_DOWN_AFTER}s"
       return 0 ;;
   esac
 
@@ -424,7 +451,7 @@ _srw_liveness() {
       return 0 ;;
     unreadable)
       LV_ACTION="hold_unreadable"; _srw_lv_event hold_unreadable "$_age" "$LV_KICKS" null null unreadable
-      _srw_lv_notify 5 "supervisor down ${_age}s and ${HOLD_FILE} exists but its age cannot be read — NOT relaunching. Remove the file or fix it." hold-unreadable
+      _srw_lv_notify 5 "supervisor down at least ${_age}s and ${HOLD_FILE} exists but its age cannot be read — NOT relaunching. Remove the file or fix it." hold-unreadable
       return 0 ;;
   esac
 
@@ -438,7 +465,7 @@ _srw_liveness() {
   LV_KICKS=$(( LV_KICKS + 1 ))
   if ! _srw_lv_state_write "$LV_SINCE" "$NOW_EPOCH" "$LV_KICKS" "$LV_LAST_NOTIFY"; then
     LV_ACTION="state_unwritable"; _srw_lv_event state_unwritable "$_age" "$LV_KICKS" null null "$_hold"
-    _srw_lv_notify 5 "supervisor down ${_age}s but the liveness state (${LV_STATE_FILE}) cannot be written — NOT relaunching." state-unwritable
+    _srw_lv_notify 5 "supervisor down at least ${_age}s but the liveness state (${LV_STATE_FILE}) cannot be written — NOT relaunching." state-unwritable
     return 0
   fi
   LV_LAST_KICK="$NOW_EPOCH"
@@ -455,7 +482,7 @@ _srw_liveness() {
   if [ "$_landed" = "no" ]; then
     LV_ACTION="relaunch_failed"
     _srw_lv_event relaunch_failed "$_age" "$LV_KICKS" "$_rc" null "$_hold"
-    _srw_lv_notify 5 "supervisor down ${_age}s and kickstart FAILED (exit ${_rc}, attempt ${LV_KICKS}). Next try in ${LV_KICK_COOLDOWN}s. Check launchd: launchctl print gui/${UID_NUM}/${SUPERVISOR_LABEL}"
+    _srw_lv_notify 5 "supervisor down at least ${_age}s and kickstart FAILED (exit ${_rc}, attempt ${LV_KICKS}). Next try in ${LV_KICK_COOLDOWN}s. Check launchd: launchctl print gui/${UID_NUM}/${SUPERVISOR_LABEL}"
     _srw_lv_state_write "$LV_SINCE" "$LV_LAST_KICK" "$LV_KICKS" "$LV_LAST_NOTIFY" >/dev/null 2>&1
     return 0
   fi
@@ -473,9 +500,11 @@ _srw_liveness() {
   fi
   [ "$_hold" = "expired" ] && _what="${_what} (a ${HOLD_FILE} hold had expired)"
   _srw_lv_event "$LV_ACTION" "$_age" "$LV_KICKS" "$_rc" "${_newpid:-null}" "$_hold"
-  _srw_lv_notify "$_prio" "supervisor was DOWN ${_age}s (no pid, last exit code ${EXIT_CODE_JSON}; launchd KeepAlive did not relaunch it): ${_what}. tmux sessions ${_sess_before} -> ${_sess_after}." "$([ "$LV_ACTION" = "relaunched" ] && echo force)"
+  _srw_lv_notify "$_prio" "supervisor was DOWN at least ${_age}s (no pid, last exit code ${EXIT_CODE_JSON}; launchd KeepAlive did not relaunch it): ${_what}. tmux sessions ${_sess_before} -> ${_sess_after}." "$([ "$LV_ACTION" = "relaunched" ] && echo force)"
   if [ "$LV_ACTION" = "relaunched" ]; then
-    # Back up: the outage is over and was announced (the relaunched notice is never throttled). A leftover record would make the next run announce "recovered" again.
+    # Back up: the outage is over and the relaunched notice was sent unthrottled. If that notify itself failed, only the WARN above and the
+    # ledger line say so: it is not retried (the supervisor is up; the alarms that matter — "did not take" — are retried by the cooldown).
+    # A leftover record would make the next run announce "recovered" again.
     rm -f "$LV_STATE_FILE" 2>/dev/null
   else
     _srw_lv_state_write "$LV_SINCE" "$LV_LAST_KICK" "$LV_KICKS" "$LV_LAST_NOTIFY" >/dev/null 2>&1
@@ -754,13 +783,21 @@ _srw_fds_guard_restart() {
 # disagree (the plist edited on disk is not what the loaded job runs until it is bootout/bootstrapped):
 #   KA_LOADED  conditional      `launchctl print` shows `semaphores = { successful exit => 0 }`: the job is
 #                               relaunched only after a NON-zero exit, so a SIGTERM that exits 0 stays down
-#              not_conditional  no such semaphore (KeepAlive=true, or none at all)
+#              not_conditional  a service print with no such semaphore (KeepAlive=true, or none at all). "A service
+#                               print" = it carries a `state =` line: every real `launchctl print` of a job does
+#                               (read off live jobs on 17/12: running and not running, with and without KeepAlive)
+#              unknown          neither: a print this code does not recognise (a changed launchctl format, or one
+#                               that failed to read). No conclusion — never "not_conditional": that would read as
+#                               "all fine" and silence the nag below for good
 #   KA_FILE    always | conditional | never | absent | unreadable   (plist KeepAlive key)
 KA_LOADED="unknown"; KA_FILE="unreadable"
 _srw_keepalive_audit() {
   local _j
-  # vazio → PRINT_OUT cannot be empty here (the script left above when it was); falhou/ilegível → a print without the block reads as not_conditional, and the plist file below says which one it really is
-  if printf '%s\n' "$PRINT_OUT" | grep -qE 'successful exit => 0'; then KA_LOADED="conditional"; else KA_LOADED="not_conditional"; fi
+  # vazio → PRINT_OUT cannot be empty here (the script left above when it was); falhou/ilegível → a print with no `state =` line, or a grep that could not run, is "unknown" (the plist file below says what it can)
+  # Here-strings, not `printf | grep -q`: with pipefail a grep that stops at its first match can hand the writer a SIGPIPE on a big print and turn a MATCH into "not found" (ga-h2gdd2)
+  if grep -qE 'successful exit => 0' <<<"$PRINT_OUT"; then KA_LOADED="conditional"
+  elif grep -qE '^[[:space:]]*state = ' <<<"$PRINT_OUT"; then KA_LOADED="not_conditional"
+  else KA_LOADED="unknown"; fi
   # vazio → no plutil / no readable plist = "unreadable" (never "always"); falhou/ilegível → key missing = "absent" only when the plist itself lints
   if command -v plutil >/dev/null 2>&1 && [ -r "$SUPERVISOR_PLIST" ]; then
     # `raw` prints a bare true/false; JSON output refuses a non-container top value, so a bool needs `raw` and a dict needs `json`
