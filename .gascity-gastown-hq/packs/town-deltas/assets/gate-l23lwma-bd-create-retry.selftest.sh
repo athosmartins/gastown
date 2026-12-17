@@ -109,6 +109,7 @@ bd() {
 }
 gate_abort_retire_run() { echo "gate_abort_retire_run $*" >> "$T/abort.log"; return 0; }
 set_gate_status() { echo "set_gate_status $*" >> "$T/abort.log"; return 0; }
+gate_status_transition() { echo "gate_status_transition $*" >> "$T/abort.log"; return 0; }   # ga-gn8qv3eg: Step 6 hands the marker back through it
 if [ -n "${PRESEED:-}" ]; then   # N|label,label,... : N older beads that look like the one about to be created, but carry no token
   for _k in $(seq 1 "${PRESEED%%|*}"); do
     _labs="${PRESEED#*|}"; IFS=, read -r -a _la <<< "$_labs"
@@ -168,18 +169,21 @@ rx R2 "…and says it adopted it" "$OUT" 'bd-create LANDED.*ga-fake001'
 eq R2 "no temp file is left behind" "$NTMP" "0"
 
 reset_env; PLAN=fail,fail; run_scn s6
-eq R3 "both creates fail: the old fallback, run id unknown" "$GOT" "unknown"
+# ga-gn8qv3eg: the old fallback (carry on with run id "unknown") is the bug that killed the guard for 24 h; the journey now ends and the marker goes back to ready
+eq R3 "both creates fail: no run id is carried on (the journey ends before Step 7)" "$GOT" ""
+rx R3 "…the marker goes back to ready" "$(cat "$ABORT")" 'gate_status_transition M1 ready'
 eq R3 "two creates, each read back, a nap only between them" "$EVT" "create#1 sleep:5 list create#2 list"
 has R3 "stderr of the first attempt is in the log" "$OUT" "(simulated 1)"
 has R3 "stderr of the last attempt is in the log" "$OUT" "(simulated 2)"
 rx R3 "the give-up is logged" "$OUT" 'bd-create GAVE UP'
-has R3 "the old warning is still there" "$OUT" "Could not create gate-run tracking bead"
+has R3 "the abort says why, and that no run starts without an id" "$OUT" "NOT starting a run without an id"
 eq R3 "no temp file is left behind" "$NTMP" "0"
 
 reset_env; PLAN=fail,ok; LISTMODE=fail; run_scn s6
 # ga-9r7febl: a read-back that cannot answer is asked GATE_BD_READBACK_TRIES (3) times, a nap before each, before it counts as unknown; still no second create
 eq R4 "the read-back fails: unknown is not empty, no second create" "$EVT" "create#1 sleep:5 list sleep:5 list sleep:5 list"
-eq R4 "…and the outcome is the old one" "$GOT" "unknown"
+eq R4 "…and the outcome is the abort, not a run called unknown" "$GOT" ""
+rx R4 "…the marker goes back to ready" "$(cat "$ABORT")" 'gate_status_transition M1 ready'
 has R4 "the read-back's own stderr is in the log" "$OUT" "dolt unreachable"
 rx R4 "…on a bd-create UNKNOWN line" "$OUT" 'bd-create UNKNOWN'
 has R4 "the first create's stderr is in the log" "$OUT" "(simulated 1)"
@@ -187,7 +191,7 @@ eq R4 "no temp file is left behind (the read-back opens one too)" "$NTMP" "0"
 
 reset_env; PLAN=fail,ok; LISTMODE=garbage; run_scn s6
 eq R10 "the read-back answers a JSON that is not a list: unknown, no second create" "$EVT" "create#1 sleep:5 list sleep:5 list sleep:5 list"
-eq R10 "…run id unknown" "$GOT" "unknown"
+eq R10 "…no run id is carried on" "$GOT" ""
 has R10 "…and the log shows what the read-back answered" "$OUT" "boom"
 reset_env; PLAN=fail,ok; LISTMODE=html; run_scn s6
 eq R11 "the read-back answers text that is not JSON: unknown, no second create" "$EVT" "create#1 sleep:5 list sleep:5 list sleep:5 list"

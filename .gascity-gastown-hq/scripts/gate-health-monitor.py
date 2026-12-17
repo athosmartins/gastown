@@ -9,6 +9,7 @@ Emits a line ONLY for actionable problems (silence = healthy):
   [ASYNC-START-REGRESS] the stale_async_start race fix is MISSING from the live gc binary
   [ASYNC-START-RACE]    stale_async_start race rate spiked above threshold
   [VERDICT-ASSIGNEE-GAP] a pending verdict bead has had no assignee for too long (ga-mo7q, now ga-qqtoo)
+  [READY-STALL]         markers wait in gate-status:ready for > 30 min and NOTHING was admitted in that time (ga-gn8qv3eg)
 
 Deliberately does NOT emit routine GATE PASS / PILOT dispatch / DELIVERY PASS —
 those are normal operation and were the source of the old monitor's noise.
@@ -398,6 +399,206 @@ def _count_async_start_races(window_sec=RACE_WINDOW_SEC):
     return _count_async_start_races_in_text(lines, window_sec)
 
 
+# ---------------------------------------------------------------------------
+# [READY-STALL] (ga-gn8qv3eg, item 2): the alarm by EFFECT, independent of the cause
+# ---------------------------------------------------------------------------
+# 15/12 21:35 to 16/12 21:17 the gate guard died in every round and 12 markers sat in gate-status:ready for 24 h. Every check above looks at
+# markers that are queued / claimed / in error, or at a dispatcher log that kept sweeping ("Found 0 queued marker(s)"), so nobody was told.
+# This one asks the only question that does not depend on WHY: markers have been `ready` for more than READY_STALL_SEC and the guard admitted
+# nothing (no `guard_queued` event) in that same time. Two stated pauses are not an outage and are excluded: the Claude quota exhausted and the
+# guard's launchd job switched off. Three states, never collapsed: a list or a log that cannot be read is "skip" (no alarm, nothing reset), never
+# "no markers" / "no admissions"; a quota or a switch that cannot be read is "unknown" and does NOT hide the alarm (a pause nobody can prove
+# is not a pause). One mail to the mayor + one notify per episode (the flag clears only when the condition does), not one per cycle.
+READY_STALL_SEC = int(os.environ.get("GATE_READY_STALL_SEC", "1800"))       # 30 min
+READY_STALL_POLL_SEC = int(os.environ.get("GATE_READY_STALL_POLL_SEC", "300"))  # one `bd list` per 5 min: a detector has a poll cost too
+GUARD_LAUNCHD_LABEL = "com.gascity.quality-gate-guard"
+NOTIFY_BIN = os.environ.get("GATE_HEALTH_NOTIFY_BIN", "/Users/athos/.local/bin/notify")
+
+
+def ready_stall_decision(ready_ages, admissions, quota, switch, threshold=None):
+    """PURE. (verdict, why): "alarm" | "ok" | "skip".
+    ready_ages: seconds each gate-status:ready marker has waited (None = the list could not be read).
+    admissions: guard_queued events in the last threshold seconds (None = the log could not be read).
+    quota: "ok" | "limited" | "unknown".   switch: "on" | "off" | "unknown"."""
+    th = READY_STALL_SEC if threshold is None else threshold
+    if ready_ages is None:
+        return ("skip", "ready list unreadable")
+    if admissions is None:
+        return ("skip", "admission log unreadable")
+    if not ready_ages or max(ready_ages) <= th:
+        return ("ok", "no ready marker has waited more than %ds" % th)
+    if admissions > 0:
+        return ("ok", "%d admission(s) in the window" % admissions)
+    if quota == "limited":
+        return ("skip", "Claude quota exhausted: a pause, not an outage")
+    if switch == "off":
+        return ("skip", "guard launchd job is switched off")
+    return ("alarm", "ready markers waiting, zero admissions")
+
+
+def ready_stall_message(ready_ages, window_sec):
+    n = len(ready_ages)
+    return ("[READY-STALL] %d marcador(es) em gate-status:ready, o mais antigo ha %d min, e NENHUM admitido (guard_queued) nos ultimos %d min "
+            "- o guard pode estar morto ou travado sem avisar (caso 15-16/12: 24 h parado, 12 marcadores). "
+            "Veja .gc/logs/quality-gate-guard.log e .gc/runtime/quality-gate-guard-rounds.state; o dispatcher dizendo "
+            "'Found 0 queued marker(s)' NAO prova fila vazia." % (n, int(max(ready_ages) // 60), int(window_sec // 60)))
+
+
+def ready_stall_tick(state, ready_ages, admissions, quota, switch, send):
+    """One cycle. `send(msg) -> bool` is injected. Alarm once per episode: `state["alerted"]` is set only when send() reports somebody was told
+    (a failed send is retried next cycle), cleared when the condition clears; a "skip" leaves it as it was. Returns the verdict."""
+    verdict, _why = ready_stall_decision(ready_ages, admissions, quota, switch)
+    if verdict == "alarm":
+        if not state.get("alerted"):
+            if send(ready_stall_message(ready_ages, READY_STALL_SEC)):
+                state["alerted"] = True
+    elif verdict == "ok":
+        state["alerted"] = False
+    return verdict
+
+
+def ready_stall_send(msg):
+    """1 mail to the mayor + 1 notify, each best-effort. True when at least one of them went out."""
+    print(msg, flush=True)
+    told = False
+    try:
+        r = subprocess.run(["gc", "mail", "send", "mayor", "-s", "Gate: marcadores ready parados sem admissao (READY-STALL)", "-m", msg],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode == 0:
+            told = True
+    except Exception:
+        pass
+    try:
+        r = subprocess.run([NOTIFY_BIN, "-t", "Gate health", "-p", "4", msg], capture_output=True, text=True, timeout=10)
+        if r.returncode == 0:
+            told = True
+    except Exception:
+        pass
+    return told
+
+
+_ISO_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})?$")
+
+
+def _iso_epoch(ts):
+    """Epoch seconds of an ISO-8601 stamp (Z, +hh:mm or none = UTC; fractions ignored), or None when it does not parse."""
+    m = _ISO_RE.match(str(ts or "").strip())
+    if not m:
+        return None
+    try:
+        y, mo, d, h, mi, se = (int(x) for x in m.groups()[:6])
+        base = datetime.datetime(y, mo, d, h, mi, se, tzinfo=datetime.timezone.utc).timestamp()
+    except ValueError:
+        return None
+    tz = m.group(7)
+    if tz and tz != "Z":
+        sign = 1 if tz[0] == "+" else -1
+        digits = tz[1:].replace(":", "")
+        base -= sign * (int(digits[:2]) * 3600 + int(digits[2:4]) * 60)
+    return base
+
+
+def count_admissions_in_text(lines, window_sec, now):
+    """PURE. How many `guard_queued` events (the guard handed a marker to the dispatcher) are younger than window_sec. A line that is not JSON,
+    or has no readable ts, is not an admission."""
+    n = 0
+    for l in lines:
+        try:
+            r = json.loads(l)
+        except Exception:
+            continue
+        if not isinstance(r, dict) or r.get("event") != "guard_queued":
+            continue
+        t = _iso_epoch(r.get("ts"))
+        if t is not None and 0 <= now - t <= window_sec:
+            n += 1
+    return n
+
+
+def count_admissions(path, window_sec, now=None):
+    """Admissions in the last window_sec from the QG jsonl (its tail only: the file only grows). None = it could not be read, never 0."""
+    # vazio (an empty file) → 0 admissions; falhou (missing / unreadable file) → None = "skip": never 0, or a moved log would read as "nothing was admitted"
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 4000000))
+            data = f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    return count_admissions_in_text(data.splitlines(), window_sec, time.time() if now is None else now)
+
+
+def quota_from_log_lines(lines):
+    """PURE. The dispatcher's last headroom line says cota=ok | cota=LIMITED | cota=ilegivel(fail-open). The LAST such line decides; none = unknown."""
+    last = None
+    for l in lines:
+        if "cota=" in l:
+            last = l
+    if last is None:
+        return "unknown"
+    if "cota=LIMITED" in last:
+        return "limited"
+    if "cota=ok" in last:
+        return "ok"
+    return "unknown"
+
+
+def read_quota():
+    # vazio (no cota= line in the tail) → "unknown"; falhou (log unreadable) → "unknown": neither hides the alarm
+    try:
+        with open(DISPATCH_LOG, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 200000))
+            return quota_from_log_lines(f.read().decode("utf-8", "replace").splitlines())
+    except OSError:
+        return "unknown"
+
+
+def switch_from_launchctl_rc(rc):
+    """PURE. `launchctl list <label>`: 0 = the job is loaded, 113 = no such service (switched off); anything else cannot tell."""
+    if rc == 0:
+        return "on"
+    if rc == 113:
+        return "off"
+    return "unknown"
+
+
+def read_switch():
+    # falhou (launchctl missing, timeout) → "unknown", which does not hide the alarm; only rc 113 (no such service) says "off"
+    try:
+        r = subprocess.run(["launchctl", "list", GUARD_LAUNCHD_LABEL], capture_output=True, text=True, timeout=10)
+        return switch_from_launchctl_rc(r.returncode)
+    except Exception:
+        return "unknown"
+
+
+def read_ready_ages(now=None):
+    """Seconds each open gate-status:ready marker has waited (since its last update), or None when the list cannot be read. A marker whose age
+    cannot be read is left out (it never counts as old); one that is also superseded is not waiting for anything."""
+    # vazio ([] → no marker waits) → ages=[] ("ok"); falhou/ilegível (rc != 0, not a JSON list, timeout) → None = "skip": never [], or a dead bd would read as "nothing waits"
+    try:
+        r = subprocess.run(["gc", "bd", "list", "--include-infra", "-l", "type:quality-gate-marker", "-l", "gate-status:ready",
+                            "--json", "--limit", "0"], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            return None
+        beads = json.loads(r.stdout) if r.stdout.strip() else []
+        if not isinstance(beads, list):
+            return None
+    except Exception:
+        return None
+    t_now = time.time() if now is None else now
+    ages = []
+    for b in beads:
+        if not isinstance(b, dict) or "gate-status:superseded" in (b.get("labels") or []):
+            continue
+        t = _iso_epoch(b.get("updated_at") or b.get("created_at"))
+        if t is not None and t <= t_now:
+            ages.append(t_now - t)
+    return ages
+
+
 if __name__ == "__main__":
     qg_seen = count(QG)
     sd_seen = count(SD)
@@ -411,6 +612,8 @@ if __name__ == "__main__":
     race_spike_alerted = 0      # last-alerted ts for ASYNC-START-RACE spike check
     assignee_gap_first_seen = {}  # bead_id -> first-seen timestamp (ga-mo7q assignee-gap tracking)
     assignee_gap_alerted = {}     # bead_id -> last-alerted timestamp (ga-mo7q re-alert cadence)
+    ready_stall_state = {}        # {"alerted": bool} (ga-gn8qv3eg READY-STALL: one alarm per episode)
+    ready_stall_next = 0          # next time the READY-STALL poll may run (READY_STALL_POLL_SEC)
 
     while True:
         # --- engine liveness: dispatcher log must keep sweeping ---
@@ -645,5 +848,14 @@ if __name__ == "__main__":
                 emit("[DELIVERY-FAIL] %s %s" % (
                     r.get("story") or r.get("bead", ""), res))
         sd_seen = len(slines)
+
+        # --- READY-STALL (ga-gn8qv3eg): ready markers wait and nothing is admitted — the alarm by effect, whatever the cause ---
+        if time.time() >= ready_stall_next:
+            ready_stall_next = time.time() + READY_STALL_POLL_SEC
+            try:
+                ready_stall_tick(ready_stall_state, read_ready_ages(), count_admissions(QG, READY_STALL_SEC),
+                                 read_quota(), read_switch(), ready_stall_send)
+            except Exception as e:  # a broken check must not take the other checks down with it
+                print("[READY-STALL] check failed this cycle: %r" % (e,), flush=True)
 
         time.sleep(120)  # ga-8smq3: was 60; alert thresholds are all >=600s (10-40min), so 120s loses no real detection latency while halving Dolt poll load
