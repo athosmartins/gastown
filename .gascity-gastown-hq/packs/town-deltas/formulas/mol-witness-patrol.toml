@@ -740,8 +740,13 @@ the next wisp from step 2.
 
 Only after step 4 succeeded. One script decides, from the size of THIS session's own transcript; only its exit 10 means restart:
 ```bash
-# vazio → n/a (an exit code, not a read); falhou/ilegível → the checker is missing, crashed or could not measure (exit 2/3/1/127): do nothing, only exit 10 restarts
-python3 -I "$GC_CITY_PATH/packs/town-deltas/assets/scripts/witness-context-check.py"; CTX_RC=$?
+# vazio → GC_CITY_PATH em branco ou ausente: o checador nem é chamado (o caminho abaixo seria /packs/...), a linha diz no-city-path e CTX_RC=3; falhou/ilegível → o checador sumiu, quebrou ou foi morto (saída que não é 0, 3 nem 10, que são as respostas dele mesmo): a linha diz checker-failed e a saída; nos dois casos nada reinicia, só a saída 10 reinicia
+if [ -z "${GC_CITY_PATH:-}" ]; then
+  echo "witness-context: verdict=unknown reason=no-city-path (GC_CITY_PATH is empty: the checker was not run)"; CTX_RC=3
+else
+  python3 -I "$GC_CITY_PATH/packs/town-deltas/assets/scripts/witness-context-check.py"; CTX_RC=$?
+fi
+case "$CTX_RC" in 0|3|10) ;; *) echo "witness-context: verdict=unknown reason=checker-failed rc=$CTX_RC" ;; esac
 if [ "$CTX_RC" -eq 10 ]; then
   gc runtime request-restart
 fi
@@ -750,7 +755,10 @@ It prints one line (`witness-context: verdict=... reason=...`). On exit 10 the c
 session finds the next wisp already assigned (`gc hook`). If the call returns instead of blocking (the tool timed out), stop here for this
 turn and wait: the controller restarts you on its next tick; if a nudge wakes you in this same conversation first, carry on with the next
 wisp. Any other exit (0 stay, 3 could not measure, 2 usage, anything else) means go on: the next cycle runs in this conversation.
-Do not request a restart at any other point of the cycle and do not run this check anywhere else.
+A checker that did not run (an empty GC_CITY_PATH, a missing file, a process that died) is announced by the block itself with `reason=no-city-path` or
+`reason=checker-failed` (an error inside the checker prints its own `reason=crash` line and exits 3); it never restarts, and when the same line shows up on 3 cycles in a row, tell the Mayor with `gc session nudge mayor/ "witness <your rig>: witness-context checker not running (<the reason>)"`.
+Do not request a restart at any other point of the cycle and do not run this check anywhere else. To look at what it would say by hand, add `--dry-run` to the python call:
+without it, a run by hand records a restart decision for THIS conversation and the real check then answers `restart-already-decided` and never restarts it.
 
 The new wisp is ready. Re-read formula steps to start
 the next patrol cycle.

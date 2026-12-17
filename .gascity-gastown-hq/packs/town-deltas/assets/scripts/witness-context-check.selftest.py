@@ -98,7 +98,7 @@ def fresh():
     return World().conv(65000, 200000)
 
 
-def run(w, env=None, via_sh=False, fake_ps=None, script=None, min_age="0"):
+def run(w, env=None, via_sh=False, fake_ps=None, script=None, min_age="0", args=()):
     e = {k: v for k, v in os.environ.items() if not k.startswith(("WITNESS_CTX_", "CLAUDE_CONFIG_DIR", "GC_"))}
     e.update(CLAUDE_CONFIG_DIR=str(w.home), GC_CITY_PATH=str(w.city), WITNESS_CTX_MIN_AGE=min_age)
     if fake_ps is not None:
@@ -108,7 +108,7 @@ def run(w, env=None, via_sh=False, fake_ps=None, script=None, min_age="0"):
         f.chmod(0o755)
         e["PATH"] = str(w.root / "bin") + os.pathsep + e.get("PATH", "")
     e.update(env or {})
-    cmd = [sys.executable, "-I", str(script or SCRIPT)]
+    cmd = [sys.executable, "-I", str(script or SCRIPT), *args]
     if via_sh:
         cmd = ["sh", "-c", '"$0" "$@"; exit $?'] + cmd  # o pai do script passa a ser um sh; o claude de mentira (este processo) é o avô
     p = subprocess.run(cmd, env=e, capture_output=True, text=True, timeout=60)
@@ -152,7 +152,7 @@ def sc_premise_guard(script=None):
     w = fresh()
     w.log.write_text("2026-12-17T10:00:00Z agent=x witness-context: verdict=restart reason=over-budget sid=%s\n" % w.sid)
     p, r = run(w, script=script)
-    return p.returncode == 0 and r.get("reason") == "same-conversation-after-restart"
+    return p.returncode == 0 and r.get("reason") == "restart-already-decided"  # ga-s7n0hge: a linha só prova que o reinício foi DECIDIDO (o pedido pode nem ter rodado)
 
 
 def sc_min_age(script=None):
@@ -163,6 +163,30 @@ def sc_min_age(script=None):
 def sc_bad_cfg_not_off(script=None):
     p, r = run(fresh(), env={"WITNESS_CTX_MAX_TOKENS": "abc"}, script=script)  # valor torto = o padrão, não «sem limite»
     return p.returncode == 10 and r.get("cfg_bad") == "WITNESS_CTX_MAX_TOKENS"
+
+
+# ── ga-s7n0hge: as guardas «sem saber, não reinicia» (a prova de que cada uma pega o seu defeito está em witness-context-check-failclosed.selftest.py; aqui ficam os mutantes) ──
+def sc_latch_must_be_written(script=None):
+    w = fresh()
+    shutil.rmtree(w.city / ".gc" / "logs")  # sem onde gravar a trava
+    p, r = run(w, script=script)
+    return p.returncode == 3 and r.get("reason") == "restart-log-unwritable"
+
+
+def sc_no_city_no_restart(script=None):
+    p, r = run(fresh(), env={"GC_CITY_PATH": ""}, script=script)  # sem cidade não há log nem chave de arquivo
+    return p.returncode == 3 and r.get("reason") == "no-city-path"
+
+
+def sc_garbled_switch_stops(script=None):
+    p, r = run(fresh(), env={"WITNESS_CTX_RESTART": "banana"}, script=script)  # a chave que ninguém consegue ler PARA o reinício
+    return p.returncode == 0 and r.get("verdict") == "off" and r.get("reason") == "kill-switch-env-unrecognized"
+
+
+def sc_dry_run_writes_nothing(script=None):
+    w = fresh()
+    p, r = run(w, script=script, args=["--dry-run"])
+    return p.returncode == 10 and r.get("dry_run") == "1" and not w.log.exists()
 
 
 print("decisão")
@@ -280,7 +304,7 @@ p = subprocess.run([sys.executable, "-I", str(SCRIPT), "--qualquer"], capture_ou
 check(p.returncode == 2 and "restart" not in p.stdout, "33. argumento desconhecido: uso errado, exit 2 (nunca 10)")
 
 print("guarda de premissa (o reinício DEVE trocar a conversa) e log")
-check(sc_premise_guard(), "34. o log já tem um restart para ESTE sid: stay same-conversation-after-restart — o reinício não zerou a conversa (wake_mode=resume?), então não gira em falso")
+check(sc_premise_guard(), "34. o log já tem um restart para ESTE sid: stay restart-already-decided — um reinício já foi DECIDIDO para esta conversa e ela continua (o pedido não rodou, ou rodou e não trocou a conversa: wake_mode=resume?), então não gira em falso")
 w = fresh()
 w.log.write_text("2026-12-17T10:00:00Z agent=x witness-context: verdict=restart reason=over-budget sid=%s\n"
                  "2026-12-17T10:01:00Z agent=x witness-context: verdict=unknown reason=ps-failed sid=%s\n" % (uuid.uuid4(), w.sid))
@@ -299,7 +323,8 @@ else:
 w = fresh()
 shutil.rmtree(w.city / ".gc" / "logs")
 p, r = run(w)
-check(p.returncode == 10 and r["verdict"] == "restart", "37. sem diretório de log: reinicia mesmo assim (best effort: log que não grava não muda o veredito) e não quebra")
+check(p.returncode == 3 and r["verdict"] == "unknown" and r["reason"] == "restart-log-unwritable" and not w.log.exists(),
+      "37. sem diretório de log: NÃO reinicia (ga-s7n0hge: a linha do restart é a trava e tem de estar gravada antes; sem ela a guarda de premissa fica cega e o reinício giraria sem rastro) e não quebra")
 w = fresh()
 w.log.write_text("velho\n" * 200000)
 big = w.log.stat().st_size > 1 << 20
@@ -337,6 +362,10 @@ MUTANTS = (
     ("M8 sem a idade mínima", 'age < cfg["WITNESS_CTX_MIN_AGE"]', "False", sc_min_age),
     ("M9 valor torto vira teto infinito", "vals[name] = default; bad.append(name)", "vals[name] = 10 ** 12; bad.append(name)", sc_bad_cfg_not_off),
     ("M10 usage zerado conta como medida", "return total if total > 0 else None", "return total", sc_synthetic_ignored),
+    ("M11 o restart sai mesmo sem conseguir gravar a trava", "if not append_log(env, line):", "if False:", sc_latch_must_be_written),
+    ("M12 sem cidade, o restart sai (a chave de arquivo e o log ficam cegos)", 'return "unknown", "no-city-path"', 'return "absent", None', sc_no_city_no_restart),
+    ("M13 valor ilegível da chave de desligar liga o checador", 'return "off" if v in KILL_OFF else "garbled"', 'return "off" if v in KILL_OFF else "on"', sc_garbled_switch_stops),
+    ("M14 o --dry-run grava no log", "if not dry:", "if True:", sc_dry_run_writes_nothing),
 )
 for k, (nome, velho, novo, cenario) in enumerate(MUTANTS, 1):
     mut = TMP / ("mutante%d.py" % k)
