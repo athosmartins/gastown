@@ -21,6 +21,9 @@ mais uma coisa que pode ficar velha. As guardas moram no fragment; aqui só se P
 Garantias que `check` defende (cada uma nasceu de uma medição, ver docs/pool-preamble-per-role.md):
   * agente SEM `TD_ROLE` (Mayor, crews, witness, deacon, boot...) continua recebendo o fragment inteiro;
   * toda seção do fragment está no manifesto exatamente uma vez, e a condição da guarda é a gerada;
+  * `roles.<papel>.td_role_only_agents` (ga-evyp9le.3: templates REMOTOS que só ganham o TD_ROLE do papel, sem overlay — o provider ignora
+    overlay_dir/work_dir/env no host, mas a doutrina é renderizada na cidade) é uma lista de nomes, sem repetir agente nem papel. Só a FORMA
+    é daqui; que o agent.toml de cada um tenha o TD_ROLE certo, e que todo agents/gate-reviewer-remote*/ esteja listado, é do selftest (C);
   * nenhum overlay nega uma tool que o papel usa (NEVER_DENY_ALL: Bash/Read/Edit/Write/Grep/Glob/ToolSearch e as que dog, wa-worker
     E gate-reviewer mediram em uso — Monitor/TaskStop/ScheduleWakeup/Skill; NEVER_DENY_BUILDERS: Agent, só o reviewer pode perdê-la),
     e todo overlay mantém os deny/RC do overlay `pool` base. Quais tools cada papel usa vem de MEDIÇÃO (docs/pool-preamble-per-role.md,
@@ -423,6 +426,37 @@ def _compiles(pattern):
         return False
 
 
+def check_td_role_only(m):
+    """ga-evyp9le.3: `roles.<papel>.td_role_only_agents` = templates REMOTOS (Hetzner, MBP, mini 16) que só ganham o TD_ROLE do papel, sem overlay:
+    o provider ignora overlay_dir/work_dir/env no host, mas a doutrina é renderizada pelo `gc prime` na CIDADE, onde o env do agent.toml vale.
+    Aqui só a FORMA do campo (lista de nomes, sem repetir, sem sobrepor `agents` nem outro papel). Que o agent.toml de cada um tenha o TD_ROLE
+    certo é do selftest (C), que lê agents/: o `check` roda também sobre árvores sem agents/ (jev-preambulo, gate-taskrapida) e não pode depender delas."""
+    errs, owner = [], {}
+    # ocupados por `agents` primeiro (nome SEM prefixo de rig: `gastown.dog` ocupa `dog`), para o remoto não repetir um agente que já tem overlay
+    for role, r in m["roles"].items():
+        # vazio → papel sem `agents` = nada ocupa; falhou/ilegível → lista que não é lista vira erro, nunca "sem agentes"
+        ags = r.get("agents", [])
+        if not isinstance(ags, list) or not all(isinstance(a, str) and a for a in ags):
+            errs.append(f"papel '{role}': `agents` tem que ser uma lista de nomes")
+            continue
+        for a in ags:
+            owner.setdefault(a.split(".")[-1], f"`agents` de '{role}'")
+    for role, r in m["roles"].items():
+        # vazio → campo ausente = o papel não tem remoto só-TD_ROLE (nada a checar); falhou/ilegível → tipo errado vira erro, nunca "sem remotos"
+        lst = r.get("td_role_only_agents")
+        if lst is None:
+            continue
+        if not isinstance(lst, list) or not all(isinstance(a, str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]*", a) for a in lst):
+            errs.append(f"papel '{role}': td_role_only_agents tem que ser uma lista de nomes de agente (a-z, 0-9, ponto, hífen)")
+            continue
+        for a in lst:
+            if a in owner:
+                errs.append(f"papel '{role}': td_role_only_agents repete '{a}', que já está em {owner[a]} (um agente, um papel)")
+            else:
+                owner[a] = f"`td_role_only_agents` de '{role}'"
+    return errs
+
+
 def check_per_task(m, blocks):
     """-> (erros, avisos). Erro = o manifesto por tarefa é incoerente e o corte poderia atingir o que não devia. Aviso = seção guardada
     que ninguém classificou (o que é seguro: não classificada = NÃO elegível = entra sempre)."""
@@ -522,6 +556,7 @@ def cmd_per_task(m):
 
 def cmd_check(m):
     errs = check_overlays(m)
+    errs += check_td_role_only(m)
     ferrs, blocks = check_fragment(m)
     errs += ferrs
     adv = []
@@ -623,6 +658,20 @@ def cmd_sections(m):
         print(f"== {rl}: recebe {len(got)}/{len(blocks)} seções, {chars:,} chars ({chars * 100 // total_all}%)")
         print("   entrega :", ", ".join(b["id"] for b in got))
         print("   NÃO recebe:", ", ".join(b["id"] for b in hid) or "-")
+    # ga-evyp9le.3: templates REMOTOS que só ganham TD_ROLE (sem overlay). O "antes" é o agente sem TD_ROLE (o que eles recebiam). Tokens = chars ÷ 2,2
+    # (medido em docs/pool-preamble-per-role.md: PT + markup tokeniza mal) — ESTIMATIVA; o número que vale é o do 1º turno em sessão viva (pool-preamble-measure.py first-turn).
+    # vazio → papel sem `td_role_only_agents` não imprime linha; falhou/ilegível → o campo com tipo errado já foi reprovado por `check_td_role_only`, aqui só se ignora
+    remotos = [(ag, r["td_role"]) for r in m["roles"].values() if isinstance(r.get("td_role_only_agents"), list) for ag in r["td_role_only_agents"] if isinstance(ag, str)]
+    if remotos:
+        guarded = m["doctrine"]["guarded"]
+
+        def chars_for(role):
+            return sum(size[b["id"]] for b in blocks if b["cond"] is None or receives(guarded[b["id"]], role))
+        antes = chars_for(None)
+        print("\n== templates REMOTOS que só ganham TD_ROLE (sem overlay; ga-evyp9le.3)")
+        for ag, rl in sorted(remotos):
+            agora = chars_for(rl)
+            print(f"   {ag:30s} TD_ROLE={rl:9s} {agora:7,d} chars (antes, sem TD_ROLE: {antes:,}; corte {antes - agora:,} chars = {(antes - agora) * 100 // antes}%, ~{(antes - agora) * 10 // 22:,} tokens)")
     return 0
 
 

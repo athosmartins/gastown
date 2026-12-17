@@ -14,5 +14,10 @@ min_active_sessions = 0
 model = "sonnet"
 provider = "claude-headless"
 work_dir = ".gc/agents/gate-reviewer-remote-mini16"
+# ga-evyp9le.3: TD_ROLE é a ÚNICA parte do `env` que vale aqui. Não viaja ao host (o provider só repassa GC_*, TERM, LANG, LC_*, TZ; o resto vai para `env_dropped` no log do start),
+# mas a doutrina da sessão é renderizada pelo `gc prime` do lado da CIDADE, e lá o env do agent.toml chega ao template: sem a linha abaixo este revisor recebia o fragment town-deltas
+# inteiro (97.897 chars) em vez dos 43.027 do `gate-reviewer` local — ~25k tokens a mais (estimado, chars ÷ 2,2) no contexto de TODO turno da sessão.
+# Fonte: claude-overlays/pool-roles.json (roles.reviewer.td_role_only_agents). pool-preamble-build.selftest.sh (C) reprova o template sem a linha, e a que falta em template novo.
+env = { TD_ROLE = "reviewer" }
 scope = "city"
 wake_mode = "fresh"
