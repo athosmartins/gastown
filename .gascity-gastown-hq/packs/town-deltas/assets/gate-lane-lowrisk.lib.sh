@@ -15,11 +15,14 @@
 #               (WhatsApp, e-mail, SMS, templates, campaigns), a lead (funnel, classification, Pipedrive, owners, CPF/CNPJ) or a secret (credentials,
 #               tokens, passwords, .env, keys) — gate_lowrisk_never_class, a list of words tested one by one in the selftest;
 #   * content   the added lines carry no run of 8+ digits and no credential shape (the fast lane's scanner, three passes: the net diff, every commit
-#               and its message, every merge commit's message), and the added lines of a PANEL file make no call that acts on the outside, writes to a
-#               disk or a database, spawns a process, reaches code by name or reads a secret (_gate_lr_content_families, a denylist), and import only
-#               modules of a short list that cannot act on the outside (_gate_lr_bad_import, the other direction): "internal panel with no external action".
-#               A net, not a proof — the panel is executable code and a determined author can write around a denylist; the sample and the switch are
-#               what catch what it lets through (see WHAT IT IS NOT);
+#               and its message, every merge commit's message); the added lines of a PANEL file name nothing that acts on the outside, writes to a disk or a
+#               database, spawns a process, reaches code by name or reads a secret, AND nothing that is one of the panel's OWN writers — its bd helpers, the verbs
+#               and flags a bd write is made of, a route, a request body, a browser call that writes (_gate_lr_write_families + _gate_lr_shape_families, a
+#               denylist); no line the diff did NOT touch, within 40 lines either side of a change, names a write family either (an edit beside a writer is read
+#               by a reviewer, even a pure deletion: the removed guard); the added lines import only modules of a short list that cannot act on the outside
+#               (_gate_lr_bad_import, the other direction); and every changed panel file COMPILES at the head (_gate_lr_syntax_check). "Internal panel with no
+#               external action" is what Athos's decision asks for; this is what the lane can SEE of it. A net, not a proof — the panel is executable code and a
+#               determined author can write around a denylist; the sample and the switch are what catch what it lets through (see WHAT IT IS NOT);
 #   * tests     every changed test that has a runner runs and exits 0 (the fast lane's runner, scrubbed environment); a test with no runner is no grant;
 #   * the draw  the bead is not in the sample: cksum(bead id) mod 5 != 0. Decided LAST, so only a change that was ELIGIBLE can be sampled and the
 #               sample is a fair picture of what the lane lets through (GATE_LOWRISK_SAMPLE_EVERY, 1..10, default 5; 1 would sample everything).
@@ -32,6 +35,13 @@
 # submission before the dispatcher saw it, and the merge side is the normal gate's (content coherence, the rig's full suite where it can block — for
 # whatsapp_automation the dispatcher documents it as unable to (wa-t6eoz: 45-60 min against a 600 s budget) —, merge-time rebase, push-time confirmation). What this lane adds is the net above;
 # what catches what the net lets through is the sample (gate-lane-lowrisk-report.py counts it) and the Mayor's switch.
+# And the PANEL is not a read-only file. daemons/painel_visibilidade.py has its own write routes (/api/bead/*/approve|block|kill|..., POST /api/marker/<id>/rank) that write beads through
+# its own helpers (_bd_write, _run_bd), and a bead's labels and metadata feed the Pilot's dispatch and the gate's own order (docs/superpowers/specs/2026-07-04-gate-priority-design.md §6). The lane grants a
+# change to it on the strength of what the checks above SEE. They do not see: an edit that changes what an existing writer does without adding a recognisable token and more than 40 lines from it (a condition
+# well above the write it guards, a value computed in a helper the diff does not touch), a helper REDEFINED to do more, a string that is code where another file reads it, a name reached through an alias the
+# file already defines, a NameError or a wrong argument (only a SyntaxError is caught). A change of that shape merges unreviewed for 4 beads in 5 (at the default sample rate); what catches it is the sample (1 in 5
+# BEADS by default) and the switch.
+# What would close the class is an `ast` walk over the file at the base and at the head (the functions the diff TOUCHES, and what they call), which needs both versions of the file and a helper script.
 #
 # Interface (bash 3.2: no arrays, no ${v,,}; every decision $(...) is guarded; safe under `set -euo pipefail`; source-only: this file defines
 # functions and runs NOTHING at source time):
@@ -74,7 +84,9 @@ gate_lowrisk_codes() {
     history-unverified   "historico de commits nao verificavel (commits demais, merge com conteudo, git falhou)" \
     scan-findings        "scan achou dado pessoal ou credencial nas linhas adicionadas" \
     scan-failed          "scan nao rodou (nao verificado nao e limpo)" \
-    panel-external-call  "linha adicionada no painel age para fora, escreve em disco ou banco, abre processo ou le segredo" \
+    panel-external-call  "linha adicionada no painel age para fora, escreve em disco ou banco, abre processo, le segredo ou e um escritor do proprio painel (helper do bd, rota, corpo de requisicao)" \
+    panel-near-write     "edicao do painel a ate 40 linhas de um escritor que o painel ja tem (rota, bd, corpo de requisicao, processo): vai ao revisor" \
+    panel-syntax         "arquivo do painel nao compila no head, ou a checagem de sintaxe nao rodou (nao verificado nao e limpo)" \
     test-unrunnable      "teste alterado sem runner (js/ts/go...)" \
     test-failed          "teste alterado nao passou ou nao rodou" \
     decision-errored     "decisao da via deu erro ou resposta incoerente (dispatcher)" \
@@ -162,9 +174,10 @@ gate_lowrisk_never_class() {
 # FIRST (a panel-looking path with a money word is a money file), then the gate's own policy files, then PANEL, then the fast lane's DOC and TEST; anything
 # no list names is OTHER — "nobody listed it" never reads as "known harmless". A path with a `..` component, an absolute path or a backslash is not one this
 # lane can vouch for (OTHER).
-# PANEL is a POSITIVE, EXACT, per-rig list: the internal panels whose code only READS and RENDERS (the panel decides a card's column from the bead's labels and
-# metadata and shows it; "o painel lê esse metadata e renderiza"). One entry today, whatsapp_automation's daemons/painel_visibilidade.py: another rig, an
-# unknown rig and a copy under another directory are OTHER. Adding a panel is a change to this list, and so a change the normal gate reviews.
+# PANEL is a POSITIVE, EXACT, per-rig list: the internal panels Athos's decision names ("painel interno: UI admin / painel de visibilidade, sem ação externa"). One entry today,
+# whatsapp_automation's daemons/painel_visibilidade.py: another rig, an unknown rig and a copy under another directory are OTHER. Being on this list does NOT mean the file is read-only — that
+# file draws cards from a bead's labels and metadata AND holds its own write routes and helpers (_bd_write, _run_bd). It means "a small change here may skip the reviewer when the content checks
+# below see nothing that writes or acts and nothing beside it that does". Adding a panel is a change to this list, and so a change the normal gate reviews.
 gate_lowrisk_path_class() {
   local p="${1-}" rig="${2-}" lc n cls
   p="${p#./}"
@@ -376,27 +389,74 @@ EOF
   return 0
 }
 
-# _gate_lr_content_families — "label<TAB>regex" per line (ERE, case-insensitive): what an ADDED line of a PANEL file must not do. The panel lane is for code
-# that reads and renders; a call that acts on the outside, writes to a disk or a database, starts a process, evaluates a string or reads a secret is not
-# that, and goes to a reviewer. A net, not a proof: a rule here can be walked around by a determined author, and that author is not the threat the gate models
-# (a worker's mistake is). A word in a COMMENT counts too: the line is not parsed, and a false hit costs one ordinary review. `encoding` is a source-encoding
-# cookie (PEP 263, "# coding: x" in a file's first two lines): it changes how the WHOLE file is decoded, which a reader of the added lines as written cannot see.
-_gate_lr_content_families() {
+# _gate_lr_write_families — "label<TAB>regex" per line (ERE, case-insensitive): what the CODE of a panel can DO to the outside or to the city's own state. One list, two readers: an ADDED line of a
+# PANEL file must match none of them, and neither must a line the diff did NOT touch within 40 lines of a change (see _gate_lr_content_check: a mistake inside an existing write route adds no token
+# of its own, but it sits beside the writer it can break). A match goes to a reviewer. A net, not a proof: a rule here can be walked around by a determined author, and that author is not the threat the
+# gate models (a worker's mistake is). A word in a COMMENT counts too: the line is not parsed, and a false hit costs one ordinary review.
+# The first group is the outside world: a request, a socket, a mail, a process, a SQL write, a file write, a named service, a secret.
+# The second group is the panel's OWN writers, and it is here because the lane once treated the panel as a read-only file (gate attempt 1, root-class:comment-lies). It is not:
+# daemons/painel_visibilidade.py has write routes (/api/bead/*/approve|block|kill|..., POST /api/marker/<id>/rank) that write beads through its own helpers (_bd_write, _run_bd) — see
+# docs/superpowers/specs/2026-07-04-gate-priority-design.md §6 — and a bead's labels and metadata feed the Pilot's dispatch and the gate's own order. A denylist of OUTSIDE names cannot see a line that
+# calls them, so they are named: the helpers (bd-write), the verbs and flags a bd/gc write is made of (bd-verb), the route and request machinery (flask-route, request-body, http-verb), and a browser
+# call that writes (js-write). Even a READ through the bd helper is refused: a new reach into the bead store is not a change that only draws what the panel already has. The quoted verbs are exact tokens
+# ("close", not "closed" nor class=btn-close): the words of an ordinary UI that merely contain one must not trip it (selftest 2k).
+_gate_lr_write_families() {
+  local q="'" dq='"'
   printf '%s\t%s\n' \
     requests    '(^|[^[:alnum:]_])requests\.' \
     http-client 'urlopen|urllib\.request|urllib3|http\.client|httpx|aiohttp' \
     socket      'socket\.' \
     mail        'smtplib|sendmail|smtp' \
     process     'subprocess|os\.system|os\.popen|popen\(' \
-    eval        '(^|[^[:alnum:]_])(eval|exec)\(|__import__' \
     services    'whapi|pipedrive|twilio|sendgrid|boto3' \
     sql-write   'insert[[:space:]]+into|delete[[:space:]]+from|drop[[:space:]]+table|alter[[:space:]]+table|truncate[[:space:]]+table|update[[:space:]]+[^[:space:]]+[[:space:]]+set' \
     file-write  'open\([^)]*,[[:space:]]*(mode[[:space:]]*=[[:space:]]*)?["'"'"'][rbt]*[wax+][rbt+]*["'"'"']|os\.(remove|unlink|rename|replace|makedirs|mkdir|rmdir|chmod)|shutil\.|\.write_text\(|\.write_bytes\(|\.unlink\(' \
+    secret      'password|passwd|secret|api_?key|credential|bearer|authorization|private_key|token' \
+    bd-write    'bd_?write|write_?bd|run_?bd|bd_?run|run_?gc|gc_?run' \
+    bd-verb     "[$dq$q](update|close|reopen|create|delete|claim|assign|nudge|sling)[$dq$q]|[$dq$q]label[$dq$q][[:space:]]*,[[:space:]]*[$dq$q](add|remove)[$dq$q]|--(add-label|remove-label|set-metadata|unset-metadata|claim|append-notes|if-assignee|if-status)" \
+    flask-route "@[[:alnum:]_.]+\.(route|get|post|put|patch|delete)[[:space:]]*\(|add_url_rule|Blueprint[[:space:]]*\(|register_blueprint|methods[[:space:]]*=|before_request|after_request|teardown_request|errorhandler" \
+    request-body 'request\.(json|form|data|values|files|get_json|get_data|stream|cookies|headers|environ|authorization)' \
+    http-verb   '\.(post|put|patch|delete)[[:space:]]*\(|test_client' \
+    js-write    "method[[:space:]]*:[[:space:]]*[$dq$q](post|put|patch|delete)[$dq$q]|\.open\([[:space:]]*[$dq$q](post|put|patch|delete)[$dq$q]|<form[^>]*method[[:space:]]*=[[:space:]]*[$dq$q]?(post|put|patch|delete)|XMLHttpRequest|sendBeacon"
+  return 0
+}
+
+# _gate_lr_shape_families — the other list: what an ADDED line must not BE, whatever it calls. A name that reaches code by string or attribute, the environment, and a source-encoding cookie. These matter
+# in what an edit ADDS and not in what stands beside it, so only the added lines meet them. `encoding` is a source-encoding cookie (PEP 263, "# coding: x" in a file's first two lines): it changes how
+# the WHOLE file is decoded, which a reader of the added lines as written cannot see.
+_gate_lr_shape_families() {
+  printf '%s\t%s\n' \
+    eval        '(^|[^[:alnum:]_])(eval|exec)\(|__import__' \
     environ     'os\.environ|getenv' \
     encoding    'coding[[:space:]]*[:=]' \
-    dynamic    'importlib|getattr\(|setattr\(|delattr\(|attrgetter|methodcaller|(^|[^[:alnum:]_.])compile\(|globals\(|locals\(|__builtins__|__subclasses__|__class__|__bases__|__base__|__mro__|__globals__|__code__|__closure__|pickle|marshal|ctypes' \
-    secret      'password|passwd|secret|api_?key|credential|bearer|authorization|private_key|token'
+    dynamic    'importlib|getattr\(|setattr\(|delattr\(|attrgetter|methodcaller|(^|[^[:alnum:]_.])compile\(|globals\(|locals\(|__builtins__|__subclasses__|__class__|__bases__|__base__|__mro__|__globals__|__code__|__closure__|pickle|marshal|ctypes'
   return 0
+}
+
+# _gate_lr_content_families — everything an ADDED line of a PANEL file is read against: the write families and the shape families.
+_gate_lr_content_families() {
+  _gate_lr_write_families || return 1
+  _gate_lr_shape_families || return 1
+  return 0
+}
+
+# _gate_lr_first_family <text> <families> — prints the label of the first family of the list ("label<TAB>regex" per line) that matches a line of <text>. rc 0: one matched (its label is printed); rc 1: none did;
+# rc 2: a grep errored (the label of the family it errored on is printed): an errored check is never "no match".
+_gate_lr_first_family() {
+  local text="$1" families="$2" label re g
+  while IFS=$'\t' read -r label re; do
+    [ -n "$label" ] || continue
+    g=0
+    grep -i -E -q -- "$re" <<< "$text" 2>/dev/null || g=$?
+    case "$g" in
+      0) printf '%s' "$label"; return 0 ;;
+      1) ;;
+      *) printf '%s' "$label"; return 2 ;;
+    esac
+  done <<EOF
+$families
+EOF
+  return 1
 }
 
 # _gate_lr_bad_import <added_text> — a NEW import is a new capability, so what the panel's diff may import is a small LIST of modules that cannot act on the outside
@@ -434,56 +494,112 @@ EOF
   return 0
 }
 
-# _gate_lr_content_check <git_fn> <base_sha> <head_sha> <panel_files_nl> — reads the ADDED lines of each PANEL file and tests them against
-# _gate_lr_content_families. Sets GATE_LR_CONTENT_RC (0 clean | 1 a family matched | 2 could not read) and GATE_LR_CONTENT_WHY (the file and the family or the
-# module name — an identifier of at most 40 characters — NEVER the line). Only added lines are read: removing a call is not adding one. A grep that errors is
-# rc 2, never "no match".
+# _gate_lr_content_check <git_fn> <base_sha> <head_sha> <panel_files_nl> — reads each PANEL file's diff twice. (1) The ADDED lines against every family (_gate_lr_content_families) and the import list. (2) The lines
+# the diff did NOT touch, up to 40 either side of a change (git's own context, -U40), against the WRITE families only: a change inside an existing write route — a condition, an argument, a guard — adds
+# no token of its own, so reading only what is added cannot see it, but it sits beside the writer it can break. That window is a net with an edge and not a parse: an edit 41 lines from the write it
+# changes passes it (the runbook says so). A pure deletion has no added line and is still read by (2): removing the guard beside a writer is the mistake it exists for. Removing a call is still not
+# adding one, and a REMOVED line is read by neither pass.
+# Sets GATE_LR_CONTENT_RC (0 clean | 1 a family matched | 2 could not read), GATE_LR_CONTENT_CODE (panel-external-call for (1), panel-near-write for (2); what the caller refuses with on rc 1) and
+# GATE_LR_CONTENT_WHY (the file and the family or the module name — an identifier of at most 40 characters — NEVER the line). A grep that errors is rc 2, never "no match".
 _gate_lr_content_check() {
-  local git_fn="$1" base="$2" head="$3" files="$4" f out rc added families label re g bad_mod
-  GATE_LR_CONTENT_RC=0; GATE_LR_CONTENT_WHY=""
+  local git_fn="$1" base="$2" head="$3" files="$4" f out rc added near all_families write_families fam frc bad_mod near_n=40
+  GATE_LR_CONTENT_RC=0; GATE_LR_CONTENT_WHY=""; GATE_LR_CONTENT_CODE=""
   if [ -z "$files" ]; then return 0; fi
   # vazio → no family (nothing to test against: rc 2, never "clean"); falhou/ilegível → rc 2
-  families=$(_gate_lr_content_families) || families=""
-  if [ -z "$families" ]; then GATE_LR_CONTENT_RC=2; GATE_LR_CONTENT_WHY="the list of content families could not be built"; return 0; fi
+  all_families=$(_gate_lr_content_families) || all_families=""
+  write_families=$(_gate_lr_write_families) || write_families=""
+  if [ -z "$all_families" ] || [ -z "$write_families" ]; then GATE_LR_CONTENT_RC=2; GATE_LR_CONTENT_WHY="the list of content families could not be built"; return 0; fi
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     rc=0
-    # vazio → no added line in that file (a pure deletion): clean for that file; falhou/ilegível → rc 2, nothing was read
-    out=$("$git_fn" -c core.quotepath=off diff -U0 --no-color --no-ext-diff --no-textconv --no-renames "$base...$head" -- "$f" 2>/dev/null) || rc=$?
+    # vazio → no line at all in that file's diff (nothing to read: clean for that file); falhou/ilegível → rc 2, nothing was read
+    out=$("$git_fn" -c core.quotepath=off diff -U"$near_n" --no-color --no-ext-diff --no-textconv --no-renames "$base...$head" -- "$f" 2>/dev/null) || rc=$?
     if [ "$rc" != "0" ]; then
-      GATE_LR_CONTENT_RC=2; GATE_LR_CONTENT_WHY="git could not show the added lines of $f (rc=$rc)"; return 0
+      GATE_LR_CONTENT_RC=2; GATE_LR_CONTENT_WHY="git could not show the changed lines of $f (rc=$rc)"; return 0
     fi
     # vazio → no added line; falhou/ilegível → rc 2. A file HEADER (--- / +++) exists only before the first hunk: after the first `@@` EVERY line that starts with "+" is
     # content, even one that reads "+++ ..." (an added line whose own text starts with "++ " — python reads `++ f(x)` as a unary plus on the call, which RUNS it)
     added=$(printf '%s\n' "$out" | awk '/^diff --git/{h=0; next} /^@@/{h=1; next} h && /^\+/{print substr($0,2)}') || { GATE_LR_CONTENT_RC=2; GATE_LR_CONTENT_WHY="the added lines of $f could not be extracted"; return 0; }
-    [ -n "$added" ] || continue
-    # Python ends a line at a carriage return, and git and this reader do not: "# note<CR>import os" is a comment to the reader and a comment plus an import to
-    # Python. A CR anywhere in the added text is a line break the lane does not see, so nothing after it can be cleared (a file with CRLF endings goes to a reviewer)
-    case "$added" in
-      *$'\r'*) GATE_LR_CONTENT_RC=1; GATE_LR_CONTENT_WHY="an added line of $f carries a carriage return — Python reads it as a line break the lane's line-by-line reader does not see — the panel lane is for code it can read as written"; return 0 ;;
-    esac
-    while IFS=$'\t' read -r label re; do
-      [ -n "$label" ] || continue
-      g=0
-      grep -i -E -q -- "$re" <<< "$added" 2>/dev/null || g=$?
-      case "$g" in
-        0) GATE_LR_CONTENT_RC=1; GATE_LR_CONTENT_WHY="an added line of $f matches the '$label' family (a call that acts on the outside, writes, starts a process or reads a secret) — the panel lane is for code that only reads and renders"; return 0 ;;
-        1) ;;
-        *) GATE_LR_CONTENT_RC=2; GATE_LR_CONTENT_WHY="the '$label' check of $f could not run (grep rc=$g)"; return 0 ;;
+    # vazio → no untouched line near a change (a file that is all new, or a diff with no context): nothing for (2) to read; falhou/ilegível → rc 2. Same header rule as above; a context line starts with a space
+    near=$(printf '%s\n' "$out" | awk '/^diff --git/{h=0; next} /^@@/{h=1; next} h && /^ /{print substr($0,2)}') || { GATE_LR_CONTENT_RC=2; GATE_LR_CONTENT_WHY="the lines around the change in $f could not be extracted"; return 0; }
+    if [ -n "$added" ]; then
+      # Python ends a line at a carriage return, and git and this reader do not: "# note<CR>import os" is a comment to the reader and a comment plus an import to
+      # Python. A CR anywhere in the added text is a line break the lane does not see, so nothing after it can be cleared (a file with CRLF endings goes to a reviewer)
+      case "$added" in
+        *$'\r'*) GATE_LR_CONTENT_RC=1; GATE_LR_CONTENT_CODE="panel-external-call"; GATE_LR_CONTENT_WHY="an added line of $f carries a carriage return — Python reads it as a line break the lane's line-by-line reader does not see — the panel lane takes only code it can read as written"; return 0 ;;
       esac
-    done <<EOF
-$families
-EOF
-    # vazio → no import outside the list (clean for this file); falhou/ilegível → rc 2: the imports of $f could not be read
-    bad_mod=$(_gate_lr_bad_import "$added") || { GATE_LR_CONTENT_RC=2; GATE_LR_CONTENT_WHY="the imports added to $f could not be read"; return 0; }
-    if [ "$bad_mod" = "?" ]; then
-      GATE_LR_CONTENT_RC=1; GATE_LR_CONTENT_WHY="an added line of $f has the word import in a shape the lane cannot read as a plain import (a ';', a statement before it, a continuation, a trailing comment) — what it cannot read it does not clear"; return 0
-    elif [ -n "$bad_mod" ]; then
-      GATE_LR_CONTENT_RC=1; GATE_LR_CONTENT_WHY="an added line of $f imports '$bad_mod', which is not on the lane's short list of modules that cannot act on the outside (a new import is a new capability) — the panel lane is for code that only reads and renders"; return 0
+      # vazio → no family matched (clean); falhou/ilegível (rc 2) → could not read, never clean
+      frc=0; fam=$(_gate_lr_first_family "$added" "$all_families") || frc=$?
+      case "$frc" in
+        0) GATE_LR_CONTENT_RC=1; GATE_LR_CONTENT_CODE="panel-external-call"; GATE_LR_CONTENT_WHY="an added line of $f matches the '$fam' family (a call that acts on the outside, writes, starts a process, reads a secret, or is one of the panel's own writers: a bd helper, a route, a request body) — the panel lane grants only a change that adds none of them"; return 0 ;;
+        1) ;;
+        *) GATE_LR_CONTENT_RC=2; GATE_LR_CONTENT_WHY="the '$fam' check of $f could not run"; return 0 ;;
+      esac
+      # vazio → no import outside the list (clean for this file); falhou/ilegível → rc 2: the imports of $f could not be read
+      bad_mod=$(_gate_lr_bad_import "$added") || { GATE_LR_CONTENT_RC=2; GATE_LR_CONTENT_WHY="the imports added to $f could not be read"; return 0; }
+      if [ "$bad_mod" = "?" ]; then
+        GATE_LR_CONTENT_RC=1; GATE_LR_CONTENT_CODE="panel-external-call"; GATE_LR_CONTENT_WHY="an added line of $f has the word import in a shape the lane cannot read as a plain import (a ';', a statement before it, a continuation, a trailing comment) — what it cannot read it does not clear"; return 0
+      elif [ -n "$bad_mod" ]; then
+        GATE_LR_CONTENT_RC=1; GATE_LR_CONTENT_CODE="panel-external-call"; GATE_LR_CONTENT_WHY="an added line of $f imports '$bad_mod', which is not on the lane's short list of modules that cannot act on the outside (a new import is a new capability)"; return 0
+      fi
+    fi
+    if [ -n "$near" ]; then
+      # vazio → none of the neighbouring lines is a writer (clean); falhou/ilegível (rc 2) → could not read, never clean. Only the write families: what a neighbour must not be is a thing that WRITES
+      frc=0; fam=$(_gate_lr_first_family "$near" "$write_families") || frc=$?
+      case "$frc" in
+        0) GATE_LR_CONTENT_RC=1; GATE_LR_CONTENT_CODE="panel-near-write"; GATE_LR_CONTENT_WHY="a change in $f sits within $near_n lines of code that already matches the '$fam' family (a write, a route, a request body, a process or a call to the outside): an edit beside one of the panel's own writers is read by a reviewer — the lane grants a panel change that adds none and touches none"; return 0 ;;
+        1) ;;
+        *) GATE_LR_CONTENT_RC=2; GATE_LR_CONTENT_WHY="the '$fam' check of the lines around the change in $f could not run"; return 0 ;;
+      esac
     fi
   done <<EOF
 $files
 EOF
+  return 0
+}
+
+# _gate_lr_syntax_check <git_fn> <head_sha> <panel_files_nl> — every PANEL file the diff adds or modifies must COMPILE at <head_sha> (python `compile()`: nothing runs, nothing is imported). The lane runs no test on a
+# panel-only change, so without this a SyntaxError in the panel daemon merged unreviewed for 4 beads in 5 (gate attempt 1, the medium finding). It catches a SYNTAX error and nothing else: a NameError, a
+# wrong argument, a changed condition compile. The file is written to a scratch file first and python reads THAT, because piping `git show` into python would turn a failed git into an empty source, and an
+# empty source compiles. Sets GATE_LR_SYNTAX_RC (0 every file compiles | 1 one does not | 2 could not tell) and GATE_LR_SYNTAX_WHY (the file; NEVER the text of the line python complained about). The
+# interpreter is python3 on the PATH like the fast lane's scanner (GATE_LOWRISK_PYTHON overrides it, which is also how the selftest makes it missing or broken); one older than the panel's own would call
+# newer syntax an error, which is the refusing side. Any answer but a clean 0 or the one code a SyntaxError exits with is "could not tell".
+_gate_lr_syntax_check() {
+  local git_fn="$1" head="$2" files="$3" py tmp f rc
+  GATE_LR_SYNTAX_RC=0; GATE_LR_SYNTAX_WHY=""
+  if [ -z "$files" ]; then return 0; fi
+  py="${GATE_LOWRISK_PYTHON:-python3}"
+  # vazio/falhou → rc 2: with nowhere to put the file it cannot be compiled, and an uncompiled file is not a clean one
+  tmp=$(mktemp "${GATE_FS_TMPDIR:-/tmp}/gc-gate-lr-syntax-XXXXXX" 2>/dev/null) || tmp=""
+  if [ -z "$tmp" ]; then
+    GATE_LR_SYNTAX_RC=2; GATE_LR_SYNTAX_WHY="could not create a scratch file to compile the panel with — unverified is not clean"; return 0
+  fi
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    rc=0
+    # vazio → an empty file (git said so with rc 0: an empty module compiles); falhou/ilegível → rc 2: git's own exit code is read, so a failed read is never taken for an empty file
+    "$git_fn" show "$head:$f" > "$tmp" 2>/dev/null || rc=$?
+    if [ "$rc" != "0" ]; then
+      GATE_LR_SYNTAX_RC=2; GATE_LR_SYNTAX_WHY="git could not show $f at the head (rc=$rc), so it could not be compiled — unverified is not clean"; break
+    fi
+    rc=0
+    # exit 0 = it compiles; 3 = a SyntaxError (IndentationError and TabError are SyntaxErrors); 4 = anything else python raised; anything else (127: no interpreter; 1: it crashed; a signal) = no answer
+    "$py" -I -c 'import sys
+try:
+    compile(open(sys.argv[1], "rb").read(), sys.argv[2], "exec", dont_inherit=True)
+except SyntaxError:
+    sys.exit(3)
+except BaseException:
+    sys.exit(4)' "$tmp" "$f" >/dev/null 2>&1 || rc=$?
+    case "$rc" in
+      0) ;;
+      3) GATE_LR_SYNTAX_RC=1; GATE_LR_SYNTAX_WHY="$f does not compile at the head (a SyntaxError): a syntax error in the panel would merge unreviewed"; break ;;
+      *) GATE_LR_SYNTAX_RC=2; GATE_LR_SYNTAX_WHY="the check that compiles $f did not run to an answer (interpreter exit $rc) — unverified is not clean"; break ;;
+    esac
+  done <<EOF
+$files
+EOF
+  rm -f "$tmp" 2>/dev/null || true
   return 0
 }
 
@@ -594,9 +710,14 @@ gate_lowrisk_decide() {
   _gate_lr_content_check "$git_fn" "$base_sha" "$head_sha" "$GATE_LR_PANELFILES"
   case "$GATE_LR_CONTENT_RC" in
     0) ;;
-    1) _gate_lr_refuse "panel-external-call" "${GATE_LR_CONTENT_WHY} — normal gate"; return 1 ;;
-    *) _gate_lr_refuse "diff-failed" "the added lines of the panel could not be read: ${GATE_LR_CONTENT_WHY:-no detail} — unverified is not clean, normal gate"; return 1 ;;
+    1) _gate_lr_refuse "${GATE_LR_CONTENT_CODE:-panel-external-call}" "${GATE_LR_CONTENT_WHY} — normal gate"; return 1 ;;
+    *) _gate_lr_refuse "diff-failed" "the changed lines of the panel could not be read: ${GATE_LR_CONTENT_WHY:-no detail} — unverified is not clean, normal gate"; return 1 ;;
   esac
+  # the lane runs no test on a panel-only change (only a CHANGED test runs), so a syntax error in the panel would otherwise merge with nobody having run, read or compiled it
+  _gate_lr_syntax_check "$git_fn" "$head_sha" "$GATE_LR_PANELFILES"
+  if [ "$GATE_LR_SYNTAX_RC" != "0" ]; then
+    _gate_lr_refuse "panel-syntax" "${GATE_LR_SYNTAX_WHY:-the panel could not be compiled} — normal gate"; return 1
+  fi
 
   gate_fastlane_run_tests "$git_fn" "$head_sha" "$GATE_LR_RUN"
   if [ "${GATE_FL_TEST_RC:-2}" != "0" ]; then
@@ -624,7 +745,7 @@ gate_lowrisk_decide() {
   fi
   GATE_LANE_FILES="$files_out"
   GATE_LANE_COUNTS="panel=${GATE_LR_N_PANEL} doc=${GATE_LR_N_DOC} test=${GATE_LR_N_TEST} lines=${total}"
-  GATE_LANE_REASON="low-risk lane: ${total} changed line(s) (limit ${cap}) in ${nfiles} file(s) — ${GATE_LR_N_PANEL} internal panel, ${GATE_LR_N_DOC} doc, ${GATE_LR_N_TEST} test; none names money, a message to a customer, a lead or a secret; content scan of the tip, of each commit and of every commit message clean; the panel's added lines make no outside call; ${GATE_FL_TEST_OUT:-no test output}; this bead's draw is ${draw} of ${every}, so it is not in the sample — merged without an LLM reviewer"
+  GATE_LANE_REASON="low-risk lane: ${total} changed line(s) (limit ${cap}) in ${nfiles} file(s) — ${GATE_LR_N_PANEL} internal panel, ${GATE_LR_N_DOC} doc, ${GATE_LR_N_TEST} test; none names money, a message to a customer, a lead or a secret; content scan of the tip, of each commit and of every commit message clean; the panel's added lines name no outside call and none of the panel's own writers (a bd helper, a route, a request body), no line within 40 lines of the change does either, and the changed panel file(s) compile; ${GATE_FL_TEST_OUT:-no test output}; this bead's draw is ${draw} of ${every}, so it is not in the sample — merged without an LLM reviewer"
   GATE_LANE_REASON_CODE="lowrisk"
   GATE_LANE_DIGEST="$GATE_FL_DIFF_DIGEST"
   GATE_LR_CODE="granted"; GATE_LR_WHY="$GATE_LANE_REASON"
@@ -681,7 +802,7 @@ gate_lowrisk_confirm() {
   fi
 
   # The same bytes mean the same files, added lines and tests. These checks do not lean on that inference: they ask the commit that lands, again, directly —
-  # its size, the files of every commit the push would publish, the files of the tip, the panel's added lines. The rig is the decision's own (GATE_LR_RIG);
+  # its size, the files of every commit the push would publish, the files of the tip, the panel's changed lines and the lines around them, and that the panel file still compiles. The rig is the decision's own (GATE_LR_RIG);
   # an empty rig classifies nothing as PANEL and so revokes, which is the inert answer.
   # vazio → the documented default; falhou/ilegível → cannot-confirm
   cap=$(_gate_lr_cap "${GATE_LOWRISK_MAX_LINES:-}" 50 1 500) || cap=""
@@ -713,7 +834,12 @@ gate_lowrisk_confirm() {
   fi
   _gate_lr_content_check "$git_fn" "$base" "$head" "$GATE_LR_PANELFILES"
   if [ "$GATE_LR_CONTENT_RC" != "0" ]; then
-    _gate_lr_revoke "no-longer-eligible" "the low-risk lane was revoked: the panel's added lines in the commit that would land are not clean (${GATE_LR_CONTENT_WHY})"; return 1
+    _gate_lr_revoke "no-longer-eligible" "the low-risk lane was revoked: the panel's changed lines in the commit that would land, or the lines around them, are not clean (${GATE_LR_CONTENT_WHY})"; return 1
+  fi
+  # the file that WOULD LAND is compiled, not the one the decision compiled: main may have moved under the same diff (the fingerprint is the diff's, not the file's)
+  _gate_lr_syntax_check "$git_fn" "$head" "$GATE_LR_PANELFILES"
+  if [ "$GATE_LR_SYNTAX_RC" != "0" ]; then
+    _gate_lr_revoke "no-longer-eligible" "the low-risk lane was revoked: the panel in the commit that would land does not pass the compile check (${GATE_LR_SYNTAX_WHY:-no detail})"; return 1
   fi
   return 0
 }

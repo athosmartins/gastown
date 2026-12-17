@@ -11654,10 +11654,16 @@ if [ "$OVERALL_VERDICT" = "PASS" ]; then
     if [ "${MERGE_RESULT:-}" = "failed_lane_revoked" ]; then
       GATE_LANE="normal"
       GATE_LANE_REASON_CODE="revoked-at-push"
-      # ga-8i21njd: the low-risk lane's revocation arrives here too (same result code, same re-queue); its confirm block names it, and a fast-lane revocation leaves the name unset
-      GATE_LANE_REASON="${GATE_LANE_REVOKED_NAME:-fast} lane granted, then revoked at the push (${GATE_LANE_CONFIRM_CODE:-unknown}): ${GATE_LANE_CONFIRM_WHY:-no reason recorded} — nothing was pushed; the normal gate decides"
+      # ga-8i21njd: the low-risk lane's revocation arrives here too (same result code, same re-queue). Its confirm block names it (GATE_LANE_REVOKED_NAME=low-risk) and a fast-lane revocation leaves the
+      # name unset. EVERYTHING this handler writes on the beads says WHICH lane was revoked — the Mayor reads the marker's comment, the gate-run's comment and its close reason, and gate attempt 1 found
+      # three of the four still saying "Fast lane ... ga-atsahv" for a low-risk revocation — and the fast lane's own words are exactly what they were (the selftest compares them word for word).
+      case "${GATE_LANE_REVOKED_NAME:-}" in
+        low-risk) _RV_NAME="low-risk"; _RV_CAP="Low-risk"; _RV_TAG="ga-8i21njd" ;;
+        *)        _RV_NAME="fast";     _RV_CAP="Fast";     _RV_TAG="ga-atsahv" ;;
+      esac
+      GATE_LANE_REASON="${_RV_NAME} lane granted, then revoked at the push (${GATE_LANE_CONFIRM_CODE:-unknown}): ${GATE_LANE_CONFIRM_WHY:-no reason recorded} — nothing was pushed; the normal gate decides"
       GATE_LANE_FILES=""
-      warn "ga-atsahv: ${GATE_LANE_REASON}"
+      warn "${_RV_TAG}: ${GATE_LANE_REASON}"
       if declare -F gate_fastlane_record >/dev/null 2>&1; then
         # an unset count is passed through EMPTY: the recorder writes that as null (unknown), where a default of 0 would be a measured zero
         gate_fastlane_record "$GC_CITY" "$MARKER_ID" "$BEAD_ID" "$BRANCH" "${RIG:-unknown}" "${GATE_LANE_WOULD_REVIEWERS:-}" "$QG_LOG" || true
@@ -11668,14 +11674,14 @@ if [ "$OVERALL_VERDICT" = "PASS" ]; then
       gate_requeue_narrate "$_RQ_RC"
       bd -C "$BEAD_CITY" label remove "$BEAD_ID" "gate:reviewing" -q 2>/dev/null || true  # wa-qq33j: clear in-review state
       if [ "$_RQ_SKIPPED" = "1" ]; then
-        bd -C "$GC_CITY" comment "$MARKER_ID" "Fast lane revoked at the push (ga-atsahv): ${GATE_LANE_CONFIRM_WHY:-no reason recorded} — NOT a code FAIL, and nothing was pushed. The marker was NOT re-queued: ${_RQ_WHY}." 2>/dev/null || true
+        bd -C "$GC_CITY" comment "$MARKER_ID" "${_RV_CAP} lane revoked at the push (${_RV_TAG}): ${GATE_LANE_CONFIRM_WHY:-no reason recorded} — NOT a code FAIL, and nothing was pushed. The marker was NOT re-queued: ${_RQ_WHY}." 2>/dev/null || true
       else
-        bd -C "$GC_CITY" comment "$MARKER_ID" "Fast lane revoked at the push (ga-atsahv): ${GATE_LANE_CONFIRM_WHY:-no reason recorded} — NOT a code FAIL, and nothing was pushed. Marker re-queued for the normal gate (the lane is decided afresh on the branch as it is now)." 2>/dev/null || true
+        bd -C "$GC_CITY" comment "$MARKER_ID" "${_RV_CAP} lane revoked at the push (${_RV_TAG}): ${GATE_LANE_CONFIRM_WHY:-no reason recorded} — NOT a code FAIL, and nothing was pushed. Marker re-queued for the normal gate (the lane is decided afresh on the branch as it is now)." 2>/dev/null || true
       fi
       if [ "$GATE_RUN_ID" != "unknown" ]; then
-        bd -C "$GC_CITY" comment "$GATE_RUN_ID" "Gate run ended without a verdict (fast lane revoked at the push, ga-atsahv): marker $MARKER_ID ${_RQ_NOTE}. NOT a FAIL." 2>/dev/null || true
+        bd -C "$GC_CITY" comment "$GATE_RUN_ID" "Gate run ended without a verdict (${_RV_NAME} lane revoked at the push, ${_RV_TAG}): marker $MARKER_ID ${_RQ_NOTE}. NOT a FAIL." 2>/dev/null || true
         set_gate_status "$GATE_RUN_ID" "superseded"
-        bd -C "$GC_CITY" close "$GATE_RUN_ID" -r "gate-run superseded (terminal) — fast lane revoked at the push (ga-atsahv), marker $MARKER_ID ${_RQ_NOTE}. Closed by dispatcher." 2>/dev/null || true  # verdict-net-ok: a fast-lane run asks for ZERO reviewers, so it has no verdict beads to close
+        bd -C "$GC_CITY" close "$GATE_RUN_ID" -r "gate-run superseded (terminal) — ${_RV_NAME} lane revoked at the push (${_RV_TAG}), marker $MARKER_ID ${_RQ_NOTE}. Closed by dispatcher." 2>/dev/null || true  # verdict-net-ok: a fast-lane or low-risk run asks for ZERO reviewers, so it has no verdict beads to close
       fi
       return 0
     fi
