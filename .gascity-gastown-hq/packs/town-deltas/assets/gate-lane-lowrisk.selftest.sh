@@ -439,6 +439,13 @@ newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\nx = 1 + \\\n    2\n'; fin; doneb; 
 decide "$B" DRV_BEAD="$GOOD"; expect "any added line that ends in a continuation is a line this reader reads by halves" normal panel-external-call
 newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\nfrom os\n'; fin; doneb; B=$BR
 decide "$B" DRV_BEAD="$GOOD"; expect "a line that starts with from and is not the whole of a plain from-import" normal panel-external-call
+# a source-encoding cookie (PEP 263) changes how the WHOLE file is decoded, which a reader that takes the added lines as they are does not see
+for line in '# -*- coding: utf-7 -*-' '# vim: set fileencoding=utf-16 :' '# coding=unicode_escape'; do
+  newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n'"$line"$'\n'; fin; doneb; B=$BR
+  decide "$B" DRV_BEAD="$GOOD"; expect "an encoding cookie in the panel's added lines: '$line'" normal panel-external-call
+done
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n# a comment about coding style, with no cookie\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "the word coding in a comment is not a cookie" lowrisk granted
 newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n# a comment may end with a backslash \\\n'; fin; doneb; B=$BR
 decide "$B" DRV_BEAD="$GOOD"; expect "a comment ending in a backslash continues nothing (python ends a comment at the line end)" lowrisk granted
 newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n# import os is not needed here\n'; fin; doneb; B=$BR
