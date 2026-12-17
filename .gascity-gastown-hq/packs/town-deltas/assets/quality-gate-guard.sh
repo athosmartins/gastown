@@ -7878,7 +7878,9 @@ if [ "$DEAD_VERDICT_COUNT" -gt 0 ]; then
       continue
     fi
 
-    DV_GR_ID=$(printf '%s\n' "$DV_LABELS" | grep -oE 'gate-run:[A-Za-z0-9._-]+' | head -1 | sed 's/^gate-run://')
+    # `|| DV_GR_ID=""`: a verdict with no gate-run:<id> label makes grep exit 1 (no match) and, under `set -e` + pipefail, that ended the whole
+    # round here — the same death as the `bd show unknown` line below, and it made the "carries no gate-run:<id> label" branch unreachable.
+    DV_GR_ID=$(printf '%s\n' "$DV_LABELS" | grep -oE 'gate-run:[A-Za-z0-9._-]+' | head -1 | sed 's/^gate-run://') || DV_GR_ID=""
     if [ -z "$DV_GR_ID" ]; then
       warn "ga-u07fn: verdict $DV_ID (age=${DV_AGE}m, assignee=$DV_ASSIGNEE not alive) carries no gate-run:<id> label — cannot determine parent liveness, skipping rather than guessing."
       continue

@@ -10,6 +10,7 @@ Emits a line ONLY for actionable problems (silence = healthy):
   [ASYNC-START-RACE]    stale_async_start race rate spiked above threshold
   [VERDICT-ASSIGNEE-GAP] a pending verdict bead has had no assignee for too long (ga-mo7q, now ga-qqtoo)
   [READY-STALL]         markers wait in gate-status:ready for > 30 min and NOTHING was admitted in that time (ga-gn8qv3eg)
+  [READY-STALL] blind:  the READY-STALL check itself could not read the ready list / admission log / marker ages for 3 polls in a row (ga-gn8qv3eg)
 
 Deliberately does NOT emit routine GATE PASS / PILOT dispatch / DELIVERY PASS —
 those are normal operation and were the source of the old monitor's noise.
@@ -415,17 +416,27 @@ GUARD_LAUNCHD_LABEL = "com.gascity.quality-gate-guard"
 NOTIFY_BIN = os.environ.get("GATE_HEALTH_NOTIFY_BIN", "/Users/athos/.local/bin/notify")
 
 
-def ready_stall_decision(ready_ages, admissions, quota, switch, threshold=None):
+READY_STALL_BLIND_POLLS = int(os.environ.get("GATE_READY_STALL_BLIND_POLLS", "3"))  # consecutive blind polls before the detector says so (3 x 5 min)
+BLIND = "blind:"   # a "skip" whose why starts with this means the detector COULD NOT SEE; any other skip is a stated pause (it saw fine)
+
+
+def ready_stall_decision(ready_ages, admissions, quota, switch, threshold=None, unreadable=0):
     """PURE. (verdict, why): "alarm" | "ok" | "skip".
-    ready_ages: seconds each gate-status:ready marker has waited (None = the list could not be read).
+    ready_ages: seconds each READABLE gate-status:ready marker has waited (None = the list could not be read, or no marker had a readable age).
+    unreadable: how many ready markers had an age that could not be read (they are not in ready_ages). One of them may be the old one, so
+      they never count as "young": with nothing old among the readable ones and none admitted, the answer is "could not tell" (skip).
     admissions: guard_queued events in the last threshold seconds (None = the log could not be read).
-    quota: "ok" | "limited" | "unknown".   switch: "on" | "off" | "unknown"."""
+    quota: "ok" | "limited" | "unknown".   switch: "on" | "off" | "unknown".
+    A "skip" whose why starts with BLIND is blindness (counted and reported by ready_stall_tick); the two pauses are skips that see."""
     th = READY_STALL_SEC if threshold is None else threshold
     if ready_ages is None:
-        return ("skip", "ready list unreadable")
+        return ("skip", BLIND + " ready list unreadable" + (" (%d marker(s) without a readable age)" % unreadable if unreadable else ""))
     if admissions is None:
-        return ("skip", "admission log unreadable")
+        return ("skip", BLIND + " admission log unreadable")
     if not ready_ages or max(ready_ages) <= th:
+        # vazio (nothing readable waits more than th) → "ok" only when no age was unreadable; ilegível → "skip": the unreadable one may be the old one
+        if unreadable and admissions == 0:
+            return ("skip", BLIND + " %d ready marker(s) with an unreadable age, none of the readable ones older than %ds" % (unreadable, th))
         return ("ok", "no ready marker has waited more than %ds" % th)
     if admissions > 0:
         return ("ok", "%d admission(s) in the window" % admissions)
@@ -444,16 +455,36 @@ def ready_stall_message(ready_ages, window_sec):
             "'Found 0 queued marker(s)' NAO prova fila vazia." % (n, int(max(ready_ages) // 60), int(window_sec // 60)))
 
 
-def ready_stall_tick(state, ready_ages, admissions, quota, switch, send):
+def ready_stall_blind_message(why, polls):
+    return ("[READY-STALL] %s ha %d leituras seguidas (~%d min): o detector NAO consegue saber se ha marcador ready parado, entao o silencio dele "
+            "nao prova que o gate esta saudavel. Confira `gc bd list -l gate-status:ready`, .gc/logs/quality-gate-guard.log e o PATH do monitor."
+            % (why.strip(), polls, polls * READY_STALL_POLL_SEC // 60))
+
+
+def ready_stall_tick(state, ready_ages, admissions, quota, switch, send, unreadable=0, blind=None):
     """One cycle. `send(msg) -> bool` is injected. Alarm once per episode: `state["alerted"]` is set only when send() reports somebody was told
-    (a failed send is retried next cycle), cleared when the condition clears; a "skip" leaves it as it was. Returns the verdict."""
-    verdict, _why = ready_stall_decision(ready_ages, admissions, quota, switch)
+    (a failed send is retried next cycle), cleared when the condition clears; a "skip" leaves it as it was. Returns the verdict.
+    Blindness: a skip because the detector could not READ something (list, log, ages) is counted in `state["blind_polls"]`; at
+    READY_STALL_BLIND_POLLS in a row `blind(msg)` (default: the monitor's emit = print + notify) says so ONCE per episode, and the first
+    cycle that is not a blind skip clears it. A stated pause (quota, switch) saw fine: it is not blind and ends the streak."""
+    verdict, why = ready_stall_decision(ready_ages, admissions, quota, switch, unreadable=unreadable)
     if verdict == "alarm":
         if not state.get("alerted"):
             if send(ready_stall_message(ready_ages, READY_STALL_SEC)):
                 state["alerted"] = True
     elif verdict == "ok":
         state["alerted"] = False
+    if verdict == "skip" and why.startswith(BLIND):
+        state["blind_polls"] = state.get("blind_polls", 0) + 1
+        if state["blind_polls"] >= READY_STALL_BLIND_POLLS and not state.get("blind_said"):
+            # emit() always prints (the monitor's log) and notifies best-effort, rate-limited; the flag is set whether or not notify got through
+            (blind or emit)(ready_stall_blind_message(why, state["blind_polls"]))
+            state["blind_said"] = True
+    else:
+        if state.get("blind_said"):
+            print("[READY-STALL] sees again: the detector is reading the ready list, the admissions and the ages normally", flush=True)
+        state["blind_polls"] = 0
+        state["blind_said"] = False
     return verdict
 
 
@@ -575,28 +606,36 @@ def read_switch():
 
 
 def read_ready_ages(now=None):
-    """Seconds each open gate-status:ready marker has waited (since its last update), or None when the list cannot be read. A marker whose age
-    cannot be read is left out (it never counts as old); one that is also superseded is not waiting for anything."""
-    # vazio ([] → no marker waits) → ages=[] ("ok"); falhou/ilegível (rc != 0, not a JSON list, timeout) → None = "skip": never [], or a dead bd would read as "nothing waits"
+    """(ages, unreadable): seconds each open gate-status:ready marker has waited (since its last update), and how many ready markers had an
+    age that could not be read (no stamp, not parseable, or in the future). A superseded marker is not waiting for anything and is not counted.
+    ages is None when the list cannot be read, AND when there are ready markers but none with a readable age: the ruler could not tell how
+    long anybody waited, which is "skip", never "nobody waits"."""
+    # vazio ([] → no marker waits) → ([], 0) = "ok"; falhou/ilegível (rc != 0, not a JSON list, timeout) → (None, 0) = "skip": never [], or a dead bd would read as "nothing waits"
     try:
         r = subprocess.run(["gc", "bd", "list", "--include-infra", "-l", "type:quality-gate-marker", "-l", "gate-status:ready",
                             "--json", "--limit", "0"], capture_output=True, text=True, timeout=30)
         if r.returncode != 0:
-            return None
+            return (None, 0)
         beads = json.loads(r.stdout) if r.stdout.strip() else []
         if not isinstance(beads, list):
-            return None
+            return (None, 0)
     except Exception:
-        return None
+        return (None, 0)
     t_now = time.time() if now is None else now
     ages = []
+    unreadable = 0
     for b in beads:
         if not isinstance(b, dict) or "gate-status:superseded" in (b.get("labels") or []):
             continue
+        # age ilegível → counted in `unreadable`, not dropped: one marker whose age is unknown may be the one that has waited for a day
         t = _iso_epoch(b.get("updated_at") or b.get("created_at"))
         if t is not None and t <= t_now:
             ages.append(t_now - t)
-    return ages
+        else:
+            unreadable += 1
+    if not ages and unreadable:
+        return (None, unreadable)
+    return (ages, unreadable)
 
 
 if __name__ == "__main__":
@@ -853,8 +892,9 @@ if __name__ == "__main__":
         if time.time() >= ready_stall_next:
             ready_stall_next = time.time() + READY_STALL_POLL_SEC
             try:
-                ready_stall_tick(ready_stall_state, read_ready_ages(), count_admissions(QG, READY_STALL_SEC),
-                                 read_quota(), read_switch(), ready_stall_send)
+                _ages, _unreadable = read_ready_ages()
+                ready_stall_tick(ready_stall_state, _ages, count_admissions(QG, READY_STALL_SEC),
+                                 read_quota(), read_switch(), ready_stall_send, unreadable=_unreadable)
             except Exception as e:  # a broken check must not take the other checks down with it
                 print("[READY-STALL] check failed this cycle: %r" % (e,), flush=True)
 

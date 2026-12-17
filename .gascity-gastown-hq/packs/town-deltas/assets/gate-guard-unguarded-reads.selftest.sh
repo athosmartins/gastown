@@ -8,8 +8,11 @@
 # the substitution or right after it), so a failed read lands in the same "unreadable → skip" branch the next lines already have.
 #
 # This is a STATIC check (the guard cannot be run against a fake city: GC_CITY is fixed in the file). It reads the file the way the shell does for
-# these statements: an assignment starts on a line `NAME=$(` and goes on while the line ends in `\` or `|`; it is an EXTERNAL read when the command
-# substitution starts with bd / gc / git or calls bd-list-cached.sh. It must contain `||` on its last line.
+# these statements: an assignment starts on a line `NAME=$(` or `NAME="$(` and goes on while the line ends in `\` or `|`; it is an EXTERNAL read
+# when the command substitution starts with bd / gc / git, calls bd-list-cached.sh, or has a grep stage anywhere in its pipeline (grep exits 1 on
+# "no match", which under pipefail is the same death: gate round 1 of ga-gn8qv3eg found DV_GR_ID=$(... | grep -oE 'gate-run:...' | head -1 | sed ...)
+# in the very loop of the incident, and the first version of this scan was blind to it because it only looked at bd/gc/git). It must contain `||`
+# on its last line. A jq over JSON already in hand stays out of scope.
 #
 # Usage: bash gate-guard-unguarded-reads.selftest.sh        GATE_UR_GUARD=<other copy> bash ...   (A/B and mutants)
 # Exit 0 iff every assertion holds. The last line is `RESULTADO falhas=N de M: <ids>`.
@@ -39,8 +42,8 @@ for i, l in enumerate(lines, 1):
         break
 if start is None or end is None:
     print("REGION-NOT-FOUND"); sys.exit(0)
-assign = re.compile(r'^\s*[A-Za-z_][A-Za-z0-9_]*=\$\(')
-ext = re.compile(r'\$\(\s*(bd|gc|git)\b|bd-list-cached\.sh')
+assign = re.compile(r'^\s*(?:export\s+|local\s+|readonly\s+)?[A-Za-z_][A-Za-z0-9_]*="?\$\(')
+ext = re.compile(r'(?:\$\(|\|)\s*(bd|gc|git|grep|egrep|fgrep)\b|bd-list-cached\.sh')
 i, n = start, 0
 while i < end:
     l = lines[i - 1]
@@ -67,7 +70,7 @@ SUMMARY="$(printf '%s\n' "$OUT" | grep '^REGION ' || true)"
 N="${SUMMARY##* }"
 
 echo "U1. the guard's top-level external reads are all guarded"
-if [ -z "$HITS" ]; then ok "U1 no unguarded VAR=\$(bd|gc|git ...) in the top-level region ($SUMMARY)"; else bad "U1 unguarded external read(s) — a failed read would end the round:
+if [ -z "$HITS" ]; then ok "U1 no unguarded VAR=\$(bd|gc|git|grep ...) in the top-level region ($SUMMARY)"; else bad "U1 unguarded external read(s) — a failed read would end the round:
 $HITS"; fi
 case "$N" in ''|*[!0-9]*) bad "U1 could not count the statements checked" ;; *) [ "$N" -ge 10 ] && ok "U1 the scan really looked at $N statements (not an empty pass)" || bad "U1 the scan saw only $N external reads: the pattern stopped matching the file" ;; esac
 
@@ -83,13 +86,34 @@ C=$(bd -C "$GC_CITY" list --json \
 D=$(bd -C "$GC_CITY" show "$Z" --json 2>/dev/null \
   | jq -c '.' 2>/dev/null)
 E=$(printf '%s' "$A" | jq -r '.id')
+F=$(printf '%s\n' "$L" | grep -oE 'gate-run:[a-z]+' | head -1 | sed 's/^gate-run://')
+G=$(printf '%s\n' "$L" | grep -oE 'gate-run:[a-z]+' | head -1) || true
+H="$(bd -C "$GC_CITY" show "$Q" --json 2>/dev/null)"
+I="$(bd -C "$GC_CITY" show "$Q" --json 2>/dev/null)" || I=""
+J=$(printf '%s\n' "$L" | grep -c . || true)
 gate_process_one_marker() {
 EOF
 MO="$(scan "$M/guard.sh" | grep -v '^REGION ' || true)"
 case "$MO" in *"2: A=\$(bd"*) ok "U2 the bare bd show is reported" ;; *) bad "U2 the bare 'A=\$(bd show ...)' was not reported: [$MO]" ;; esac
 case "$MO" in *"3: B="*|*"4: C="*) bad "U2 a guarded read was reported: [$MO]" ;; *) ok "U2 the guarded reads (|| after, || inside) are not reported" ;; esac
 case "$MO" in *"6: D=\$(bd"*) ok "U2 a multi-line pipeline with no || is reported (line 6)" ;; *) bad "U2 the multi-line unguarded read was not reported: [$MO]" ;; esac
-case "$MO" in *"E="*) bad "U2 a jq over held JSON was reported (out of scope): [$MO]" ;; *) ok "U2 a jq over JSON already in hand is out of scope" ;; esac
+case "$MO" in *"8: E="*) bad "U2 a jq over held JSON was reported (out of scope): [$MO]" ;; *) ok "U2 a jq over JSON already in hand is out of scope" ;; esac
+case "$MO" in *"9: F=\$(printf"*) ok "U2 an unguarded grep pipeline (no match = exit 1) is reported (line 9)" ;; *) bad "U2 the unguarded grep pipeline was not reported: [$MO]" ;; esac
+case "$MO" in *"10: G="*|*"13: J="*) bad "U2 a guarded grep pipeline was reported: [$MO]" ;; *) ok "U2 grep pipelines with || after are not reported" ;; esac
+case "$MO" in *'11: H="$(bd'*) ok "U2 the quoted form H=\"\$(bd ...)\" with no || is reported (line 11)" ;; *) bad "U2 the unguarded quoted form was not reported: [$MO]" ;; esac
+case "$MO" in *"12: I="*) bad "U2 a guarded quoted read was reported: [$MO]" ;; *) ok "U2 the guarded quoted read is not reported" ;; esac
+
+echo "U3. the real step-0b.1 line, run under the guard's own shell options, survives a verdict with no gate-run:<id> label"
+# vazio (no DV_GR_ID line found in the guard) → FAIL: the extract would run nothing and pass for the wrong reason; falhou → bad
+DV_LINE="$(grep -E '^[[:space:]]*DV_GR_ID=\$\(' "$GUARD" | head -1 || true)"
+if [ -z "$DV_LINE" ]; then
+  bad "U3 the DV_GR_ID assignment was not found in the guard (extract is empty, nothing to run)"
+else
+  U3_OUT="$(bash -c 'set -euo pipefail; DV_LABELS="verdict:PENDING lane:small"; '"$DV_LINE"'; echo "reached DV_GR_ID=[$DV_GR_ID]"' 2>&1)"; U3_RC=$?
+  case "$U3_OUT" in *"reached DV_GR_ID=[]"*) [ "$U3_RC" -eq 0 ] && ok "U3 no label → the round goes on with an empty id (rc 0), so the 'carries no gate-run label' branch is reachable" || bad "U3 reached the end but rc=$U3_RC" ;; *) bad "U3 the line killed the round under set -euo pipefail (rc=$U3_RC): [$U3_OUT]" ;; esac
+  U3_OUT="$(bash -c 'set -euo pipefail; DV_LABELS="verdict:PENDING gate-run:ga-abc12 lane:small"; '"$DV_LINE"'; echo "reached DV_GR_ID=[$DV_GR_ID]"' 2>&1)"
+  case "$U3_OUT" in *"reached DV_GR_ID=[ga-abc12]"*) ok "U3 with a label the id is still read" ;; *) bad "U3 the id was not read from a labelled verdict: [$U3_OUT]" ;; esac
+fi
 
 echo "RESULTADO falhas=$FAIL de $((PASS+FAIL)):$FAILED_IDS"
 [ "$FAIL" -eq 0 ]
