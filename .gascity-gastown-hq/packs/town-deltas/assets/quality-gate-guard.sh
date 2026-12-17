@@ -2909,7 +2909,7 @@ $one"
   done
   if [ -n "$_GATE_NBF_BLOCK" ] && [ -n "${BEAD_ID:-}" ]; then
     bd -C "${BEAD_CITY:-$GC_CITY}" label add "$BEAD_ID" gate:nonblocking-findings 2>/dev/null || true
-    # ga-5taq701 (Athos 09/12): achado raro/inerte hoje não barra; cada PASS com linha RARO abre UMA bead de conserto.
+    # ga-5taq701 (Athos 09/12): achado raro/inerte hoje não barra; cada PASS com achado numa linha RARO abre UMA bead de conserto.
     gate_rare_fix_bead "$BEAD_ID" "${BEAD_CITY:-$GC_CITY}" "${GATE_RUN_ID:-}" "$_GATE_NBF_BLOCK" || true
   fi
   return 0
@@ -2920,7 +2920,7 @@ $one"
 # PASS (defeito real cujo gatilho não acontece em operação normal hoje) viram UMA bead bug P3 de conserto no rig (P3 desde ga-dnap4dj: atrás das features P2, Athos 11/12) da bead-fonte (UMA por run, com
 # TODAS as linhas RARO), pronta para despacho (rótulo raro-de:<fonte>, NUNCA gate:*: o Pilot exclui bead com rótulo gate:* — 09/12 8 beads ficaram 5 h paradas).
 # O rótulo gate:raro-fix-run:<run> na bead-fonte marca que o run já abriu a sua.
-# Sem linha RARO → nada (0). Bead-fonte ilegível → NÃO cria (não sei se já existe; criar duas é pior que não criar: o achado segue
+# Sem linha RARO, ou só com linhas que dizem que não há achado ("RARO: none", ga-mmw9npr) → nada (0). Bead-fonte ilegível → NÃO cria (não sei se já existe; criar duas é pior que não criar: o achado segue
 # no comentário do PASS) e diz isso (1). Nunca bloqueia o PASS (quem chama ignora o rc).
 # ga-7l46tkg, a ORDEM das escritas: (1) a marca do run, que dá para desfazer; (2) o `bd create` JÁ com os rótulos de despacho, a escrita que torna a bead visível, por último.
 # Os rótulos de despacho vão no próprio create: não há 2ª escrita de rótulos que possa falhar sozinha e deixar a bead sem exec:auto/story:approved (a ordem antiga, create →
@@ -2928,10 +2928,17 @@ $one"
 # repetir o PASS abriria outra). Criação que falha → desfaz a marca (1), para a repetição poder tentar; se desfazer também falha, o log diz que o run ficou marcado SEM bead.
 # O texto do revisor é DADO: cada < vira ‹, cada > vira › e cada controle vira espaço (a convenção de bands.py e gate-refusal-checks.py), então nenhuma grafia da tag de fechamento fecha a cerca <conteudo_externo>.
 gate_rare_fix_bead() {
-  local src="$1" store="$2" run="$3" block="$4" raro show labels title desc new mark
+  local src="$1" store="$2" run="$3" block="$4" raro show labels title desc new mark kept rc=0 none_re
   mark="gate:raro-fix-run:$run"
   raro=$(printf '%s\n' "$block" | grep -E 'RARO:' | sed -E -e 's/^[-*[:space:]]+//' -e 's/[[:cntrl:]]/ /g' -e 's/</‹/g' -e 's/>/›/g' || true)
   [ -n "$raro" ] || return 0
+  # ga-mmw9npr: "RARO: none" é o revisor dizendo que NÃO há achado. Sai só a linha que é INTEIRA um marcador de ausência (vazio, none,
+  # nenhum/a, n/a, nada, "-"; rótulo de severidade, parênteses, markdown e ponto final não contam). Qualquer outro texto fica: na dúvida, abre.
+  none_re='^((low|medium|high|nit|info)([[:space:]]*\([^)]*\))?[[:space:]]*:[[:space:]*_`]*)?RARO:[[:space:]*_`]*\(?[[:space:]]*(none|nenhum|nenhuma|n/a|nada|-)?[[:space:]]*\)?[[:space:]*_`]*\.?[[:space:]*_`]*$'
+  # vazio (grep rc 1: nenhuma linha com achado) → não abre nada; falhou (rc ≥ 2) → fica o texto inteiro (abrir a mais é melhor que engolir um achado)
+  kept=$(printf '%s\n' "$raro" | grep -viE -- "$none_re") || rc=$?
+  if [ "$rc" -le 1 ]; then raro="$kept"; else log "RARO: o filtro de achado vazio falhou (grep rc=$rc) — sigo com as linhas RARO inteiras"; fi
+  if [ -z "$raro" ]; then log "RARO: $src só tem linha RARO sem achado (ex.: \"RARO: none\") — não abro bead de conserto"; return 0; fi
   if [ -z "$src" ] || [ -z "$store" ]; then log "RARO: achado raro sem bead-fonte/loja — não abri bead de conserto (o achado segue no PASS)"; return 1; fi
   if ! show=$(bd -C "$store" show "$src" --json 2>/dev/null) \
      || ! labels=$(printf '%s' "$show" | jq -er 'if type=="array" then .[0] else . end | select((.id // "") != "") | (.labels // []) | join(",")' 2>/dev/null); then
