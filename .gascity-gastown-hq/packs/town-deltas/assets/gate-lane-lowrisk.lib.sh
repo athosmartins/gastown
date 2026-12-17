@@ -424,8 +424,9 @@ _gate_lr_write_families() {
 
 # _gate_lr_shape_families — the other list: what an ADDED line must not BE, whatever it calls. A name that reaches code by string or attribute, the environment, a source-encoding cookie, and a new FILE
 # ACCESS (a bare open() in any mode: a new reach to the disk, and a mode that is a variable cannot be read as read-only — an automated security review of the push asked for exactly this; Path(...).open()
-# too; a method called open on some other object, as in a browser's window.open(url) or drawer.open(card_id), is not a file and is not matched — and neither is a Path held in a variable with a MODE that is a
-# variable, `p.open(mode)`: that is the same text as `drawer.open(card_id)` and only an ast tells them apart, which is why the denylist is a net and the ast allowlist is the named next hardening). These matter in what an edit ADDS and not in what stands beside it (an open() that already reads a
+# too; a method called open on some other object, as in a browser's window.open(url) or drawer.open(card_id), is not matched HERE: file-write matches it only when its first argument is a write-mode literal
+# or it passes mode=, and a Path held in a variable with a MODE that is a variable, `p.open(mode)`, is matched by nothing — it is the same text as `drawer.open(card_id)` and only an ast tells them apart, which
+# is why the denylist is a net and the ast allowlist is the named next hardening). These matter in what an edit ADDS and not in what stands beside it (an open() that already reads a
 # file next to the edit is no writer), so only the added lines meet them. `encoding` is a source-encoding cookie (PEP 263, "# coding: x" in a file's first two lines): it changes how the WHOLE file is
 # decoded, which a reader of the added lines as written cannot see.
 _gate_lr_shape_families() {
