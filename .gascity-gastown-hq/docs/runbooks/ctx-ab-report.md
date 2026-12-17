@@ -2,9 +2,8 @@
 
 ## Contents
 
-• O que é · Como rodar · Como ler · O que NÃO mede · Leitura de 17/12 (retrato datado) · Por que a 1ª leitura à mão errou
-
-Bead ga-evyp9le.2 (épico de tokens ga-evyp9le). Somente leitura: não abre bead, não manda nada, não toca em `.gc/context-ab.conf`. Lê o A/B que `claude-ctxcap-ab.sh` (ga-55vrxw) roda desde 05/10 nos pools `gastown.dog`, `wa-worker` e `ps-worker`: cada lançamento sorteia `treat` (`--autocompact 200000`) ou `control` (automático).
+• O que é · Como rodar · Como ler · O que NÃO mede
+• Leitura de 17/12 (retrato datado; rode de novo antes de agir) · Por que a 1ª leitura à mão errou
 
 ## O que é
 `scripts/ctx-ab-report.py` junta três fontes pelo uuid da sessão e pelo id da bead:
@@ -13,7 +12,7 @@ Bead ga-evyp9le.2 (épico de tokens ga-evyp9le). Somente leitura: não abre bead
 - `.gc/quality-gate.jsonl`: veredito do gate; 1ª tentativa = o 1º veredito real da bead (mesma definição do `gate-refusal-meter.py`).
 
 ## Como rodar
-`python3 -I scripts/ctx-ab-report.py [--since AAAA-MM-DD] [--json]` (padrão: 14 dias; ~1 s). Bateria: `python3 -I scripts/ctx-ab-report.selftest.py` (8 testes; 11 mutantes do leitor, todos mortos). Saída 2 = «NÃO SEI»: uma das três entradas está ausente, ilegível ou sem linha útil, e nada foi contado (nunca vira zero).
+`python3 -I scripts/ctx-ab-report.py [--since AAAA-MM-DD] [--json]` (padrão: 14 dias; ~1 s). Bateria: `python3 -I scripts/ctx-ab-report.selftest.py` (9 testes; 11 mutantes do leitor, todos mortos). Saída 2 = «NÃO SEI»: uma das três entradas está ausente, ilegível ou sem linha útil, e nada foi contado (nunca vira zero).
 
 ## Como ler
 - **Por papel x braço:** contexto relido por turno (`cache_read / turnos`) e custo por turno, em unidades de preço (entrada = 1; leitura de cache 0,1; escrita 1h 2; saída 5). Sessão com menos de 3 turnos fica de fora.

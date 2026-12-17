@@ -127,6 +127,16 @@ class Report(unittest.TestCase):
         self.assertEqual((rc, out), (2, ""))
         self.assertIn("NÃO SEI: gate ausente", err)
 
+    def test_input_unreadable_is_not_absent_and_not_zero(self):
+        # a directory where the ledger should be: open() fails with something other than ENOENT -> "ilegível", exit 2, nothing counted
+        os.remove(self.city + "/.gc/token-ledger/sessions.jsonl")
+        os.mkdir(self.city + "/.gc/token-ledger/sessions.jsonl")
+        self.assertEqual(M.read_lines(self.city + "/.gc/token-ledger/sessions.jsonl"), ("unreadable", []))
+        self.assertEqual(M.read_lines(self.city + "/.gc/token-ledger/nope.jsonl"), ("absent", []))
+        rc, out, err = run(["--city", self.city, "--since", "2026-12-01"])
+        self.assertEqual((rc, out), (2, ""))
+        self.assertIn("NÃO SEI: ledger ilegível", err)
+
     def test_input_without_usable_row_is_not_zero(self):
         put(self.city + "/.gc/token-ledger/sessions.jsonl", "not json\n")
         rc, out, err = run(["--city", self.city, "--since", "2026-12-01"])
