@@ -34,7 +34,7 @@ LOG="$T/ok.jsonl"
   # 5 sampled: s1 PASS, s2 PASS, s3 FAIL (the reviewer found a defect), s4 FAIL because the MERGE failed after an all-PASS verdict (not a defect verdict), s5 no verdict yet
   dec 2026-12-15T13:00:00Z sampled sampled ga-5 s1 9 0;   comp 2026-12-15T13:20:00Z ga-5 PASS quorum_2_of_2_independent_sessions s1 normal 2
   dec 2026-12-15T14:00:00Z sampled sampled ga-6 s2 9 0;   comp 2026-12-15T14:20:00Z ga-6 PASS quorum_1_of_1_independent_sessions s2 task-rapida 1
-  dec 2026-12-15T15:00:00Z sampled sampled ga-7 s3 9 0;   comp 2026-12-15T15:20:00Z ga-7 FAIL "reviewer found a real defect in the panel sort" s3 normal 2
+  dec 2026-12-15T15:00:00Z sampled sampled ga-7 s3 9 0;   comp 2026-12-15T15:20:00Z ga-7 FAIL "Reviewer 1 FAIL: VERDICT: FAIL - the panel sort drops a row" s3 normal 2
   dec 2026-12-15T16:00:00Z sampled sampled ga-8 s4 9 0;   comp 2026-12-15T16:20:00Z ga-8 FAIL "Merge failed after all-PASS verdict. Merge result: failed_push_race" s4 normal 2
   dec 2026-12-16T10:00:00Z sampled sampled ga-9 s5 9 0
   # refused: 3 over-limit, 2 never-file, 1 not-allowed-file; one marker (r1) refused twice (ONE change), another (m5) refused and then granted (the LAST decision counts)
@@ -84,6 +84,114 @@ chk "…the merge failure is NOT in it (the denominator is verdicts on the code)
 chkn "estimated escapes = that share x the changes that LANDED without a reviewer (1/3 of 3 merged, an estimate: the one that did not merge landed nothing)" 1.0 '.estimated_escapes'
 chk "dry-run events seen and left out"                                       1 '.dry_run_left_out'
 chk "unreadable lines"                                                       0 '.unreadable_lines'
+
+# ── the third state (gate attempt 1, root-class:error-vs-empty): a run that ended FAIL is NOT always "the reviewer rejected the code" ──
+# The dispatcher writes a FAIL for ~15 different reasons, and the event carries only the first line of them. Only a line that opens with "Reviewer N FAIL:" (the city's own mark of a
+# JUDGED rejection, the one gate-root-class.py audits) is a reviewer's verdict on the code. A timeout, a reviewer that never judged, and every refusal on the MERGE side say nothing about
+# whether the reviewer would have caught what the lane let through, so they stay out of the denominator, in a bucket of their own whose size is printed. The texts below are the
+# dispatcher's own first lines (quality-gate-dispatcher.sh FAIL_REASONS, gate-rea-check.lib.sh), cut at 200 characters as the event cuts them.
+echo "── a FAIL that is not the reviewer's verdict stays out of the denominator (one case per text the dispatcher writes) ──"
+MAINJ="$J"
+NVLOG="$T/noverdict.jsonl"; : > "$NVLOG"
+nv_n=10
+nv() { # <result> <reason> — one SAMPLED marker whose run ended with this result and reason (no double quote and no backslash: it goes into JSON as it is)
+  dec "2026-12-15T10:${nv_n}:00Z" sampled sampled "ga-n${nv_n}" "n${nv_n}" 9 0 >> "$NVLOG"
+  comp "2026-12-15T10:${nv_n}:30Z" "ga-n${nv_n}" "$1" "$(printf '%s' "$2" | cut -c1-200)" "n${nv_n}" normal 2 >> "$NVLOG"
+  nv_n=$((nv_n + 1))
+}
+nv PASS "quorum_2_of_2_independent_sessions"
+nv FAIL "Reviewer 1 FAIL: VERDICT: FAIL"
+nv FAIL "Reviewer 2 FAIL: Blocking issue 1: the sort drops a row root-class:error-vs-empty"
+nv FAIL "Merge failed after all-PASS verdict. Merge result: failed_push_race. Check git state of rig whatsapp_automation."
+while IFS= read -r nv_reason; do
+  [ -n "$nv_reason" ] && nv FAIL "$nv_reason"
+done <<'NVTEXTS'
+TIMEOUT: reviewers did not submit verdicts within 30 minutes.
+Reviewer 1 verdict:pending: verdict bead closed without explicit PASS (no verdict:PASS label and no explicit PASS comment). No reviewer judgment was recorded — the reviewer died or drained before delivering a verdict, so this is an infrastructure failure, not a code rejection: re-submit the SAME commit with gate-done, no code change needed (ga-w7pm55).
+Reviewer 1 no-verdict-label: verdict bead closed without explicit PASS (no verdict:PASS label and no explicit PASS comment); its comments could not be read this sweep, so a reviewer FAIL cannot be ruled out (ga-w7pm55 fail-safe).
+Branch fix/ga-x-y's own commits (2 unique vs main) do not reference source bead ga-x anywhere (ga-y9a1d: branch-content-coherence). This is the exact signature of a branch ref silently reused by unrelated work.
+Branch fix/ga-x-y's own commits do not reference source bead ga-x, caught at the actual FF-push point (ga-pfgnv: do_merge_ff's direct-FF/post-rebase-fallthrough path).
+The push of fix/ga-x-y to main was REFUSED BY A HOOK on two consecutive attempts, with the same words, after an all-PASS verdict (merge result: failed_push_hook_rejected, ga-x4rbnt) — so it is not a lost race.
+Source bead ga-x now carries a park-worthy label (gate:needs-human) applied after this gate-run began — re-checked live immediately before merge (ga-lxz5w). Not merging fix/ga-x-y; clear the hold, then re-submit.
+Live re-check immediately before push blocked fix/ga-x-y for source bead ga-x (ga-360a7l).
+Another branch (fix/other, gate-status:queued) is concurrently active in the gate for the same source bead ga-x (ga-lxz5w: 2 branches, same bead). Not merging fix/ga-x-y.
+Post-merge integrity check failed: merge silently dropped branch changes.
+Commit 3d3cd74f9dee68ca03afda5171f98a9ffee27a2f already carries a recorded FAIL verdict from an earlier, independent gate-run (fail-closed by SHA, ga-nooaw).
+ga-3wgx8: full test suite is RED on this branch (exit 1) but GREEN on main — this branch introduces a regression outside its own diff. Suite output (tail):
+REA check (ga-jdzri9): branch fix/x changes 2 file(s) on the REA path list (first: a.py) but the source bead ga-x has no comment with a line starting with REA: .
+NVTEXTS
+nv FAIL ""                                      # a FAIL with an EMPTY reason: nothing says a reviewer judged it
+# a FAIL whose event has NO reason key at all (an older or damaged line): the same third state as an empty one
+dec "2026-12-15T10:${nv_n}:00Z" sampled sampled "ga-n${nv_n}" "n${nv_n}" 9 0 >> "$NVLOG"
+printf '{"ts":"2026-12-15T10:%s:30Z","event":"dispatcher_complete","branch":"b","bead":"ga-n%s","rig":"whatsapp_automation","tier":"T","result":"FAIL","marker":"n%s","lane":"normal","reviewers":2,"dry_run":"0"}\n' "$nv_n" "$nv_n" "$nv_n" >> "$NVLOG"
+nv_n=$((nv_n + 1))
+dec "2026-12-15T10:${nv_n}:00Z" sampled sampled "ga-n${nv_n}" "n${nv_n}" 9 0 >> "$NVLOG"; nv_n=$((nv_n + 1))   # sampled, no outcome yet
+NVJ="$(run "$NVLOG" --days 7 --json 2>/dev/null)"; J="$NVJ"
+chk "sampled markers in the fixture: 1 PASS + 2 reviewer FAIL + 1 merge failure + 13 other texts + 1 empty reason + 1 reason absent + 1 pending" 20 '.sampled'
+chk "  …PASS"                                                                  1 '.sample_pass'
+chk "  …FAIL by a reviewer: only the two that open with Reviewer N FAIL:"      2 '.sample_fail'
+chk "  …the merge failed after an all-PASS verdict keeps its own bucket"       1 '.sample_merge_failed'
+chk "  …every other FAIL (timeout, no judgment, coherence, hook, late bead, sibling, integrity, prior SHA, suite, REA, empty, absent) is its own bucket" 15 '.sample_no_verdict'
+chk "  …no outcome yet"                                                        1 '.sample_pending'
+chk "the denominator is PASS + reviewer FAIL only (the 15 are not verdicts on the code)" 3 '.sample_verdicts'
+chkn "the FAIL share = 2 of 3, not 17 of 18" 66.7 '.sample_fail_pct'
+NVTXT="$(run "$NVLOG" --days 7 2>/dev/null)"
+case "$NVTXT" in *"sem veredito do revisor 15"*) ok "the text says how many FAILs had no reviewer verdict (15)" ;; *) bad "the text does not count the FAILs without a reviewer verdict: $NVTXT" ;; esac
+case "$NVTXT" in *"fora do denominador"*) ok "  …and says they are outside the denominator" ;; *) bad "  …the text does not say they are outside the denominator: $NVTXT" ;; esac
+case "$NVTXT" in *"2 de 3"*) ok "  …and the share names its denominator (2 de 3)" ;; *) bad "  …denominator missing: $NVTXT" ;; esac
+
+# the exact scenario the gate reviewer reproduced: a timeout, a refusal at the push by the coherence check, one PASS — the true reviewer rate is 0 of 1, with two unknowns
+RVLOG="$T/reviewer-repro.jsonl"
+{
+  dec 2026-12-15T10:00:00Z sampled sampled ga-r1 r1 9 0;  comp 2026-12-15T10:20:00Z ga-r1 FAIL "TIMEOUT: reviewers did not submit verdicts within 30 minutes." r1 normal 2
+  dec 2026-12-15T11:00:00Z sampled sampled ga-r2 r2 9 0;  comp 2026-12-15T11:20:00Z ga-r2 FAIL "Branch fix/x's own commits (1 unique vs main) do not reference source bead ga-r2 anywhere (ga-y9a1d: branch-content-coherence)." r2 normal 2
+  dec 2026-12-15T12:00:00Z sampled sampled ga-r3 r3 9 0;  comp 2026-12-15T12:20:00Z ga-r3 PASS quorum_2_of_2_independent_sessions r3 normal 2
+  dec 2026-12-15T13:00:00Z granted granted ga-r4 r4 9 1; comp 2026-12-15T13:05:00Z ga-r4 PASS lowrisk_mechanical_checks_no_llm_review r4 lowrisk
+} > "$RVLOG"
+J="$(run "$RVLOG" --days 7 --json 2>/dev/null)"
+chk "reviewer's repro: a timeout and a coherence refusal are NOT reviewer FAILs"  0 '.sample_fail'
+chk "  …they are two samples with no verdict"                                     2 '.sample_no_verdict'
+chkn "  …the FAIL share is 0 of 1 (it was 66.7% = 2 of 3)"                         0 '.sample_fail_pct'
+chkn "  …and the estimate of escapes is 0 (it was ~0.7)"                           0 '.estimated_escapes'
+case "$(run "$RVLOG" --days 7 2>/dev/null)" in *"0 de 1"*) ok "  …and the text says 0 de 1" ;; *) bad "  …the text does not say 0 de 1: $(run "$RVLOG" --days 7 2>/dev/null)" ;; esac
+
+# the order of the two tests matters: a reviewer's verdict that merely QUOTES the merge words is still the reviewer's (it opens as a judged FAIL), and a merge failure is not made a
+# reviewer's by what follows its first words
+QLOG="$T/quote.jsonl"
+{
+  dec 2026-12-15T10:00:00Z sampled sampled ga-q1 q1 9 0;  comp 2026-12-15T10:20:00Z ga-q1 FAIL "Reviewer 1 FAIL: the merge note says Merge failed after all-PASS verdict, but the sort is wrong" q1 normal 2
+  dec 2026-12-15T11:00:00Z sampled sampled ga-q2 q2 9 0;  comp 2026-12-15T11:20:00Z ga-q2 FAIL "Merge failed after all-PASS verdict. Merge result: failed_push_race. Reviewer 1 FAIL: is quoted later in the line" q2 normal 2
+} > "$QLOG"
+J="$(run "$QLOG" --days 7 --json 2>/dev/null)"
+chk "a reviewer verdict that quotes the merge words is the reviewer's (1)"      1 '.sample_fail'
+chk "  …and a merge failure whose line mentions a reviewer later is still the merge's (1)" 1 '.sample_merge_failed'
+chk "  …nothing is left over"                                                     0 '.sample_no_verdict'
+
+# a sample in which EVERY outcome is a FAIL without a verdict has no verdict at all: unknown, never 0%
+NVO="$T/only-noverdict.jsonl"
+{
+  dec 2026-12-15T10:00:00Z sampled sampled ga-o1 o1 9 0;  comp 2026-12-15T10:20:00Z ga-o1 FAIL "TIMEOUT: reviewers did not submit verdicts within 30 minutes." o1 normal 2
+  dec 2026-12-15T11:00:00Z sampled sampled ga-o2 o2 9 0;  comp 2026-12-15T11:20:00Z ga-o2 FAIL "Post-merge integrity check failed: merge silently dropped branch changes." o2 normal 2
+  dec 2026-12-15T12:00:00Z granted granted ga-o3 o3 9 1; comp 2026-12-15T12:05:00Z ga-o3 PASS lowrisk_mechanical_checks_no_llm_review o3 lowrisk
+} > "$NVO"
+J="$(run "$NVO" --days 7 --json 2>/dev/null)"
+[ "$(j '.sample_fail_pct')" = "null" ] && ok "only FAILs without a verdict: the FAIL share is null (unknown), never 0%" || bad "no verdict at all but a number: $J"
+[ "$(j '.estimated_escapes')" = "null" ] && ok "  …and so is the estimate of escapes" || bad "  …estimate without a verdict: $J"
+chk "  …and the two are counted as FAILs without a reviewer verdict" 2 '.sample_no_verdict'
+case "$(run "$NVO" --days 7 2>/dev/null)" in *"NÃO é 0%"*) ok "  …and the text says it is NOT 0%" ;; *) bad "  …the text must say it is not 0%" ;; esac
+# the sample rate is the one the EVENTS recorded (GATE_LOWRISK_SAMPLE_EVERY can change), and it is 1 in N BEADS: the draw is on the bead id, so every round of a drawn bead is reviewed
+decE() { printf '{"ts":"%s","event":"gate_lowrisk","decision":"%s","code":"x","bead":"%s","rig":"whatsapp_automation","marker":"%s","lines":5,"draw":%s,"every":%s,"dry_run":"0"}\n' "$1" "$2" "$3" "$4" "$5" "$6"; }
+J="$MAINJ"
+chk "the default fixture was drawn 1 in 5: the rate the events carry"        '[5]' '.sample_every | tostring | gsub(" ";"")'
+case "$(run "$LOG" --days 7 2>/dev/null)" in *"1 em 5 beads"*"id da bead"*) ok "  …the text says 1 em 5 BEADS and that the draw is on the bead id" ;; *) bad "  …the text must say '1 em 5 beads' and that the draw is on the bead id: $(run "$LOG" --days 7 2>/dev/null)" ;; esac
+EV2="$T/every2.jsonl"; { decE 2026-12-15T10:00:00Z sampled ga-e1 e1 0 2; decE 2026-12-15T11:00:00Z granted ga-e2 e2 1 2; } > "$EV2"
+case "$(run "$EV2" --days 7 2>/dev/null)" in *"1 em 2 beads"*) ok "SAMPLE_EVERY=2: the text says 1 em 2 beads (it is not the literal 5)" ;; *) bad "rate 2 not in the text: $(run "$EV2" --days 7 2>/dev/null)" ;; esac
+case "$(run "$EV2" --days 7 2>/dev/null)" in *"1 em 5"*) bad "the text still says 1 em 5 for a log drawn 1 in 2" ;; *) ok "  …and nowhere says 1 em 5" ;; esac
+EVM="$T/everymixed.jsonl"; { decE 2026-12-14T10:00:00Z sampled ga-m1 m1 0 5; decE 2026-12-15T11:00:00Z sampled ga-m2 m2 0 2; } > "$EVM"
+case "$(run "$EVM" --days 7 2>/dev/null)" in *"variou"*"1 em 2"*"1 em 5"*) ok "the rate changed inside the window: the text says so, with both rates" ;; *) bad "mixed rates not shown: $(run "$EVM" --days 7 2>/dev/null)" ;; esac
+EVN="$T/everynone.jsonl"; printf '{"ts":"2026-12-15T10:00:00Z","event":"gate_lowrisk","decision":"sampled","code":"sampled","bead":"ga-n1","marker":"n1","dry_run":"0"}\n' > "$EVN"
+case "$(run "$EVN" --days 7 2>/dev/null)" in *"não registrada"*) ok "no rate on the events: the text says it was not recorded (it does not invent a 5)" ;; *) bad "absent rate: $(run "$EVN" --days 7 2>/dev/null)" ;; esac
+# the granted side has no reviewer: whatever its FAIL says, it is the merge side refusing (unchanged)
 
 echo "── the text ──"
 TXT="$(run "$LOG" --days 7 2>/dev/null)"
