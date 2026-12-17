@@ -1936,8 +1936,42 @@ reconcile_untracked_for_ffpull() {
     || git -C "$dir" fetch --quiet 2>/dev/null || true
 
   local conflicts=0 u base ts backup
+  # ga-j9y2mt6: the loop used to start ONE `git cat-file -e` per untracked file. The
+  # whatsapp_automation runtime has ~36.9k untracked files and the mini runs at load
+  # 60-160, so this step alone took ~10 min per delivered story (569/596/643 s between
+  # "Runbook loaded" and "Pre-deploy merge verification OK" on 17/12). Now: ONE listing
+  # of the upstream tree (trees included, like `cat-file -e` said yes for a tree too) and
+  # ONE intersection; only the paths that exist upstream reach the loop below, which still
+  # does its own `cat-file -e` + byte compare per candidate (so the filter only needs to
+  # be a superset). Three states, never collapsed:
+  #   no path in common → the loop reads an empty list and runs zero times (nothing collides);
+  #   the tree listing / python3 / the temp dir failed or is unreadable → that is NOT "nothing
+  #   in common": the loop walks the WHOLE untracked list and checks one by one, exactly as before;
+  #   the untracked listing itself failed → same as before too (empty list; the ff-pull is fatal
+  #   and stops on a real collision, it does not clobber).
+  local rc_tmp="" rc_src=""
+  rc_tmp=$(mktemp -d "${TMPDIR:-/tmp}/reconcile.XXXXXX" 2>/dev/null) || rc_tmp=""
+  if [ -n "$rc_tmp" ]; then
+    if git -C "$dir" ls-files --others --exclude-standard -z > "$rc_tmp/untracked" 2>/dev/null; then
+      rc_src="$rc_tmp/untracked"
+      if git -C "$dir" ls-tree -r -t -z --name-only "$upstream" > "$rc_tmp/tree" 2>/dev/null \
+         && python3 -I -c '
+import sys
+untracked = open(sys.argv[1], "rb").read().split(b"\0")
+upstream = set(open(sys.argv[2], "rb").read().split(b"\0"))
+sys.stdout.buffer.write(b"".join(p + b"\0" for p in untracked if p and p in upstream))
+' "$rc_tmp/untracked" "$rc_tmp/tree" > "$rc_tmp/candidates" 2>/dev/null; then
+        rc_src="$rc_tmp/candidates"
+      fi
+    fi
+  fi
+  if [ -n "$rc_src" ]; then
+    exec 3< "$rc_src"
+  else
+    exec 3< <(git -C "$dir" ls-files --others --exclude-standard -z 2>/dev/null)
+  fi
   # Enumerate untracked (non-ignored) files; -z keeps paths with spaces safe.
-  while IFS= read -r -d '' u; do
+  while IFS= read -r -d '' u <&3; do
     [ -n "$u" ] || continue
     # Does the incoming upstream add this path as tracked? If not, ignore it
     # (genuine local-only file — leave it completely alone).
@@ -1962,7 +1996,9 @@ reconcile_untracked_for_ffpull() {
       RECONCILE_DIFF_LIST="$RECONCILE_DIFF_LIST $u"
       conflicts=$((conflicts + 1))
     fi
-  done < <(git -C "$dir" ls-files --others --exclude-standard -z 2>/dev/null)
+  done
+  exec 3<&-
+  if [ -n "$rc_tmp" ]; then rm -f "$rc_tmp/untracked" "$rc_tmp/tree" "$rc_tmp/candidates"; rmdir "$rc_tmp" 2>/dev/null || true; fi
 
   [ "$conflicts" -gt 0 ] && return 2
   return 0
