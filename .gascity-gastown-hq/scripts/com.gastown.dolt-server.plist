@@ -1,0 +1,202 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+
+  <!--
+    com.gastown.dolt-server — Boot-time Dolt auto-start for Gas City.
+
+    Problem: gc city start registers Dolt with launchd at RUNTIME. After a
+    reboot or power loss, Dolt does NOT auto-start → every bd/Dolt op fails →
+    the supervisor spawns crews that hit the circuit breaker immediately → the
+    entire city is dead until someone manually runs `gc city start`.
+
+    Fix: this plist makes Dolt auto-start at boot by calling `gc dolt start`
+    (the managed start that gc-beads-bd.sh implements). It is idempotent:
+    `gc dolt start` is a no-op if Dolt is already running.
+
+    ACTIVATION SAFETY: Do NOT `launchctl load` this plist while Dolt is
+    running. A second managed-start against the same data dir risks corruption.
+    Safe procedure (for Mayor to execute during a controlled maintenance window):
+      1. gc dolt stop          # graceful shutdown
+      2. launchctl load ~/Library/LaunchAgents/com.gastown.dolt-server.plist
+      3. gc dolt status        # verify it started cleanly
+    Alternatively, simply let the next reboot auto-load it (it will be loaded
+    as part of normal LaunchAgent startup at login).
+
+    WHAT IT CALLS: `gc dolt start` → gc-beads-bd.sh start → writes config.yaml
+    → nohup dolt sql-server ‑‑config <runtime>/packs/dolt/dolt-config.yaml
+    WorkingDir: /Users/athos/gt/.gascity-gastown-hq/.beads/dolt (data dir)
+    Port: deterministic hash of city path (currently 52756; reused from state)
+    Data: /Users/athos/gt/.gascity-gastown-hq/.beads/dolt
+
+    OBSERVED LIVE INVOCATION (2026-06-22, PID 70302):
+      dolt sql-server ‑‑config .gc/runtime/packs/dolt/dolt-config.yaml
+      cwd: /Users/athos/gt/.gascity-gastown-hq/.beads/dolt
+  
+    NOTA XML (Mayor, 2026-09-02): os hifens duplos dos FLAGS citados nestes
+    comentarios sao U+2011 (NON-BREAKING HYPHEN), nao ASCII '-'. XML proibe
+    um par de hifens ASCII dentro de comentario; o launchd da Apple tolera, o plistlib do
+    Python nao — e o daemon-refresh.sh usa plistlib, entao um par ASCII aqui
+    tornava ESTE daemon invisivel a deteccao de codigo velho. Ao COPIAR um
+    comando destes comentarios, retroceda os dois hifens para ASCII.
+-->
+
+  <key>Label</key>
+  <string>com.gastown.dolt-server</string>
+
+  <!--
+    ProcessType Interactive (ga-ugq1lum): WITHOUT it this job runs in launchd's "daemon" class and the
+    Dolt it starts (child of `gc dolt start`, started by nohup from gc-beads-bd.sh) inherits scheduling
+    priority 20 (`ps -o pri=`) instead of 31: the whole city ran 3-5x slower after the 17/12/2026 03:53
+    relaunch. Measured 17/12/2026 with throwaway jobs: default 20, Standard 20, Interactive 31, Adaptive 4,
+    Background 4 (nice does NOT move it). Same fix as ga-l23lwma. This file was live-only until
+    ga-ugq1lum (a copy of ~/Library/LaunchAgents); it is now the source. A live copy only takes effect
+    after a reload (see ACTIVATION SAFETY below; Mayor-coordinated, never while Dolt is running).
+    Lint: scripts/dolt-launcher-priority.selftest.sh.
+  -->
+  <key>ProcessType</key>
+  <string>Interactive</string>
+
+  <!--
+    ProgramArguments: gc dolt start from the city directory.
+    gc dolt start → gc-beads-bd.sh start → idempotent; exits 0 if started or
+    already running. We use /bin/sh to ensure shell expansion of PATH works.
+
+    We use ‑‑city explicitly so this plist is not CWD-sensitive.
+  -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>cd /Users/athos/gt/.gascity-gastown-hq &amp;&amp; GC_CITY_PATH=/Users/athos/gt/.gascity-gastown-hq exec /opt/homebrew/bin/gc dolt start</string>
+  </array>
+
+  <!--
+    WorkingDirectory: the city root so gc can discover the city config.
+  -->
+  <key>WorkingDirectory</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq</string>
+
+  <!--
+    RunAtLoad: true → starts Dolt at boot (and when plist is first loaded).
+  -->
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!--
+    KeepAlive: NOT used for Dolt itself (it is started as a background process
+    by gc-beads-bd.sh via nohup; the launcher exits after the child is running).
+    We only restart the LAUNCHER (gc dolt start) on crash, not on success.
+    The dolt process itself is monitored by the existing dolt-hang-watchdog
+    and the supervisor's beads provider health check (which restarts on crash).
+  -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>Crashed</key>
+    <true/>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <!--
+    StartInterval: not used. This is a one-shot launcher (Dolt runs as its own
+    background process). Periodic health restarts are handled by dolt-hang-watchdog.
+  -->
+
+  <!--
+    Logs: separate from dolt's own .gc/runtime/packs/dolt/dolt.log.
+    These capture the launcher's stdout/stderr (gc dolt start output).
+  -->
+  <key>StandardOutPath</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/dolt-server-launchd.out</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/dolt-server-launchd.err</string>
+
+  <!--
+    EnvironmentVariables: mirror the exact env observed on the live Dolt process
+    (2026-06-22, PID 70302). These are the variables that gc-beads-bd.sh requires
+    to locate city paths, config files, and the gc binary.
+
+    Key env from live process:
+      GC_CITY=/Users/athos/gt/.gascity-gastown-hq
+      GC_CITY_PATH=/Users/athos/gt/.gascity-gastown-hq
+      GC_CITY_RUNTIME_DIR=.../.gc/runtime
+      GC_PACK_STATE_DIR=.../.gc/runtime/packs/dolt
+      GC_DOLT_DATA_DIR=.../.beads/dolt
+      GC_DOLT_CONFIG_FILE=.../.gc/runtime/packs/dolt/dolt-config.yaml
+      GC_DOLT_LOG_FILE=.../.gc/runtime/packs/dolt/dolt.log
+      GC_DOLT_PID_FILE=.../.gc/runtime/packs/dolt/dolt.pid
+      GC_DOLT_LOCK_FILE=.../.gc/runtime/packs/dolt/dolt.lock
+      GC_DOLT_STATE_FILE=.../.gc/runtime/packs/dolt/dolt-provider-state.json
+      GC_BIN=/opt/homebrew/bin/gc
+      DOLT_DISABLE_EVENT_FLUSH=true
+      BD_DOLT_SYNC_CLI_REMOTES=false
+      BEADS_DOLT_AUTO_START=0
+  -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/athos/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/athos/go/bin</string>
+
+    <key>HOME</key>
+    <string>/Users/athos</string>
+
+    <key>USER</key>
+    <string>athos</string>
+
+    <key>LOGNAME</key>
+    <string>athos</string>
+
+    <!-- City identity — required by gc dolt start / gc-beads-bd.sh -->
+    <key>GC_CITY</key>
+    <string>/Users/athos/gt/.gascity-gastown-hq</string>
+
+    <key>GC_CITY_PATH</key>
+    <string>/Users/athos/gt/.gascity-gastown-hq</string>
+
+    <key>GC_CITY_RUNTIME_DIR</key>
+    <string>/Users/athos/gt/.gascity-gastown-hq/.gc/runtime</string>
+
+    <key>GC_BIN</key>
+    <string>/opt/homebrew/bin/gc</string>
+
+    <!-- Dolt pack state paths — must match what gc-beads-bd.sh resolves -->
+    <key>GC_PACK_STATE_DIR</key>
+    <string>/Users/athos/gt/.gascity-gastown-hq/.gc/runtime/packs/dolt</string>
+
+    <key>GC_DOLT_DATA_DIR</key>
+    <string>/Users/athos/gt/.gascity-gastown-hq/.beads/dolt</string>
+
+    <key>GC_DOLT_CONFIG_FILE</key>
+    <string>/Users/athos/gt/.gascity-gastown-hq/.gc/runtime/packs/dolt/dolt-config.yaml</string>
+
+    <key>GC_DOLT_LOG_FILE</key>
+    <string>/Users/athos/gt/.gascity-gastown-hq/.gc/runtime/packs/dolt/dolt.log</string>
+
+    <key>GC_DOLT_PID_FILE</key>
+    <string>/Users/athos/gt/.gascity-gastown-hq/.gc/runtime/packs/dolt/dolt.pid</string>
+
+    <key>GC_DOLT_LOCK_FILE</key>
+    <string>/Users/athos/gt/.gascity-gastown-hq/.gc/runtime/packs/dolt/dolt.lock</string>
+
+    <key>GC_DOLT_STATE_FILE</key>
+    <string>/Users/athos/gt/.gascity-gastown-hq/.gc/runtime/packs/dolt/dolt-provider-state.json</string>
+
+    <key>GC_CONTROL_DISPATCHER_TRACE_DEFAULT</key>
+    <string>/Users/athos/gt/.gascity-gastown-hq/.gc/runtime/control-dispatcher-trace.log</string>
+
+    <!-- Dolt runtime flags matching the live process -->
+    <key>DOLT_DISABLE_EVENT_FLUSH</key>
+    <string>true</string>
+
+    <key>BD_DOLT_SYNC_CLI_REMOTES</key>
+    <string>false</string>
+
+    <!-- Prevent bd from auto-starting a second embedded Dolt on init -->
+    <key>BEADS_DOLT_AUTO_START</key>
+    <string>0</string>
+  </dict>
+
+</dict>
+</plist>

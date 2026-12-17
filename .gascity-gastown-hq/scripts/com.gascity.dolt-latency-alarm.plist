@@ -6,6 +6,15 @@
     <string>/bin/bash</string>
     <string>/Users/athos/gt/.gascity-gastown-hq/scripts/dolt-latency-alarm.sh</string>
   </array>
+  <!-- Interactive (ga-ugq1lum): a launchd job WITHOUT ProcessType runs in the "daemon" class and
+       every child it spawns gets scheduling priority 20 (`ps -o pri=`); Interactive gives 31.
+       This job reads Dolt's priority and compares it with its OWN: at pri 20 it would call a pri-20 Dolt 'ok'.
+       Measured 17/12/2026 with throwaway jobs: default 20, Standard 20, Interactive 31,
+       Adaptive 4, Background 4 (nice does NOT move this number). Same fix as ga-l23lwma
+       (pilot, gate). A live copy only takes effect after a reload (Mayor-coordinated).
+       Lint: scripts/dolt-launcher-priority.selftest.sh. -->
+  <key>ProcessType</key>
+  <string>Interactive</string>
   <key>WorkingDirectory</key><string>/Users/athos/gt/.gascity-gastown-hq</string>
   <!-- 60s cadence is a design constant, not just a launchd tuning knob: the
        script's own LATENCY_ALARM_WINDOW default (5) assumes one reading per

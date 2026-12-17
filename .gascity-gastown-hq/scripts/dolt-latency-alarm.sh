@@ -118,6 +118,33 @@
 #   (consecutive-unknown counter) -- deliberately NOT the latency alarm's own .active
 #   marker, so neither alarm can ever clear the other.
 #
+# THIRD SIGNAL, SAME TICK (ga-ugq1lum): the Dolt server's macOS SCHEDULING PRIORITY (`ps -o pri=`).
+# Detection only, same three states and the same one-notify-per-episode rule as the nice signal.
+#
+#   WHY A SECOND READ: `nice` and `pri` are different numbers. A launchd job with NO ProcessType
+#   runs in the "daemon" class and every child it spawns gets pri 20; Interactive gives 31
+#   (measured 17/12/2026 with throwaway jobs: default 20, Standard 20, Interactive 31, Adaptive 4,
+#   Background 4 -- nice does not move it). After the supervisor religou at 17/12 03:53 Dolt came
+#   back from a no-ProcessType launcher at pri 20 with ni 0, the whole city ran 3-5x slower, and
+#   the nice detector above read "ni=0 = ok" the whole time. The PREVENTION is ProcessType
+#   Interactive on every job that can start Dolt (linted by dolt-launcher-priority.selftest.sh);
+#   this read is the net under it, for a launcher nobody listed.
+#
+#   BASELINE = this job's OWN priority (`ps -o pri= -p $$`), never the literal 31: the number is a
+#   macOS detail, but "Dolt is below an ordinary process of the same job" is the claim. Dolt below
+#   its baseline = alarm; at or above = ok. Consequence: this job's plist must itself be
+#   Interactive (it is, since ga-ugq1lum; the lint covers it), and until that plist is reloaded a
+#   no-ProcessType copy of this job would compare a pri-20 Dolt with a pri-20 baseline and say ok.
+#   The reload is part of the Mayor's step (docs/runbooks/dolt-priority-nice.md).
+#
+#   THREE STATES, never collapsed: ok / alarm / unknown. unknown = no live Dolt PID, Dolt's pri
+#   unreadable, or the baseline unreadable -- it neither raises nor clears the alarm and, after
+#   DOLT_NICE_UNKNOWN_NOTIFY_AFTER consecutive ticks (shared knob, default 3), notifies ONCE that
+#   the read is blind. State: STATE_DIR/dolt-latency-alarm.pri-active and .pri-unknown (separate
+#   from the nice and latency markers: no alarm can clear another). The cure is NEVER automatic
+#   here: a restart goes through the hang-watchdog or `gc dolt restart` from a pri-31 parent,
+#   by the Mayor -- a guard that restarts Dolt on a guess is how a slow Dolt becomes a dead one.
+#
 # Kill switch: DOLT_LATENCY_ALARM_ENABLED=0 -> probe + log only, never notify (covers both
 # signals).
 set -uo pipefail
@@ -174,6 +201,10 @@ NICE_UNKNOWN_NOTIFY_AFTER="${DOLT_NICE_UNKNOWN_NOTIFY_AFTER:-3}"
 # and never fire -- a silent failure of the one alert that exists to break silence. Fall
 # back to the default instead.
 case "$NICE_UNKNOWN_NOTIFY_AFTER" in ''|*[!0-9]*|0) NICE_UNKNOWN_NOTIFY_AFTER=3 ;; esac
+
+# ga-ugq1lum: scheduling-priority (pri) detector state (see the header). Own files, own episode.
+PRI_ACTIVE_FILE="$STATE_DIR/dolt-latency-alarm.pri-active"
+PRI_UNKNOWN_FILE="$STATE_DIR/dolt-latency-alarm.pri-unknown"
 
 ts()  { date '+%Y-%m-%d %H:%M:%S'; }
 log() { echo "[$(ts)] $*" >> "$LOG" 2>/dev/null || true; }
@@ -415,6 +446,107 @@ nice_tick() {
   return 0
 }
 
+# ── ga-ugq1lum: Dolt scheduling-PRIORITY (macOS pri) detector — the why is in the header. ──
+
+# proc_pri PID — print PID's macOS scheduling priority (digits only) and return 0. When it cannot
+# be read (no PID, ps failed, process gone, anything but exactly one non-negative integer) print
+# NOTHING and return 1: "could not read" must never look like "reads low" nor like "reads fine".
+proc_pri() {
+  local _pid="${1:-}" _raw _pri
+  [ -n "$_pid" ] || return 1
+  # vazio → return 1 (unreadable, never "0"); falhou (ps rc != 0, processo morto) → return 1, mesma coisa.
+  _raw="$(ps -o pri= -p "$_pid" 2>/dev/null)" || return 1
+  # One non-empty line with exactly one field (real ps pads it); two lines or two fields is not a pri.
+  _pri="$(printf '%s\n' "$_raw" | awk 'NF { n++; if (NF == 1) v = $1; else bad = 1 } END { if (n == 1 && !bad) print v }')"
+  case "$_pri" in
+    ''|*[!0-9]*) return 1 ;;   # empty, negative, non-numeric
+  esac
+  printf '%s' "$_pri"
+}
+
+# dolt_pri_state — one line on stdout, always exit 0: "<state> <detail>", state in ok | alarm | unknown.
+# alarm = Dolt's pri is BELOW this job's own (the baseline). Every read that fails lands in unknown.
+dolt_pri_state() {
+  local _pid _p _ref _ni
+  # vazio → unknown (nenhum Dolt vivo não é "Dolt normal"); falhou → dolt_server_pid imprime nada, mesmo caminho.
+  _pid="$(dolt_server_pid)"
+  if [ -z "$_pid" ]; then
+    echo "unknown no-live-dolt-server"
+    return 0
+  fi
+  # vazio/falhou/ilegível → unknown pri-unreadable: ler errado nunca vira "ok" nem "alarme".
+  if ! _p="$(proc_pri "$_pid")"; then
+    echo "unknown pri-unreadable pid=$_pid"
+    return 0
+  fi
+  # vazio/falhou/ilegível → unknown baseline-unreadable: sem referência não dá pra dizer "baixo", e dizer "ok" seria mentir.
+  if ! _ref="$(proc_pri "$$")"; then
+    echo "unknown baseline-unreadable pid=$_pid pri=$_p"
+    return 0
+  fi
+  if [ "$((10#$_p))" -lt "$((10#$_ref))" ]; then
+    # vazio/falhou → só omite o ni= do texto (é contexto pro humano, não decide o estado).
+    _ni="$(proc_nice "$_pid")" || _ni=""
+    echo "alarm pri=$_p baseline=$_ref pid=$_pid${_ni:+ ni=$_ni}"
+  else
+    echo "ok pri=$_p baseline=$_ref pid=$_pid"
+  fi
+  return 0
+}
+
+# pri_tick — one detector pass for the pri signal: same transition rules as nice_tick. Anything that
+# is not exactly "ok" or "alarm" is unknown (the fail-safe default), never ok.
+pri_tick() {
+  local _line _state _detail _n
+  _line="$(dolt_pri_state)"
+  _state="${_line%% *}"
+  _detail="${_line#* }"
+
+  case "$_state" in
+    ok|alarm)
+      if [ -f "$PRI_UNKNOWN_FILE" ]; then
+        _n="$(cat "$PRI_UNKNOWN_FILE" 2>/dev/null)"
+        log "PRI readable again after ${_n:-?} unknown tick(s) — ${_detail}"
+        rm -f "$PRI_UNKNOWN_FILE" 2>/dev/null || true
+      fi
+      ;;
+  esac
+
+  case "$_state" in
+    alarm)
+      # One notify per episode: the marker keeps a still-low Dolt from re-paging every 60s tick.
+      if [ ! -f "$PRI_ACTIVE_FILE" ]; then
+        log "PRI ALARM (ga-ugq1lum): Dolt scheduling priority is below this job's own — ${_detail}. Detection only, nothing was changed. Cause to look for: a launchd job without ProcessType Interactive started it (daemon class = pri 20). Cure: restart Dolt from a pri-31 parent via the Mayor (docs/runbooks/dolt-priority-nice.md)"
+        nice_notify 3 'Dolt: pri de agendamento baixo' "Dolt (${_detail}) roda abaixo da prioridade de um processo comum deste job — perde CPU sob carga (provavel: subiu de um job do launchd sem ProcessType Interactive, ga-ugq1lum). So aviso, nada foi alterado. Cura: reiniciar o Dolt de um pai pri 31 via Mayor — docs/runbooks/dolt-priority-nice.md"
+        echo "$_detail" > "$PRI_ACTIVE_FILE" 2>/dev/null || true
+      fi
+      ;;
+    ok)
+      if [ -f "$PRI_ACTIVE_FILE" ]; then
+        log "PRI alarm CLEARED — Dolt back at its baseline priority (${_detail})"
+        nice_notify 2 'Dolt: pri normalizado' "prioridade de agendamento do Dolt normalizada (${_detail})"
+        rm -f "$PRI_ACTIVE_FILE" 2>/dev/null || true
+      fi
+      ;;
+    *)
+      # unknown -- and ANY unexpected token lands here. It neither clears an active alarm nor raises one.
+      _n=0
+      [ -f "$PRI_UNKNOWN_FILE" ] && _n="$(cat "$PRI_UNKNOWN_FILE" 2>/dev/null)"
+      case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+      _n=$((10#$_n + 1))
+      echo "$_n" > "$PRI_UNKNOWN_FILE" 2>/dev/null || true
+      if [ "$_n" -eq 1 ]; then
+        log "PRI UNKNOWN (ga-ugq1lum): ${_detail:-no state} — NOT treated as a normal priority; an active alarm (if any) is left as it is"
+      fi
+      if [ "$_n" -eq "$NICE_UNKNOWN_NOTIFY_AFTER" ]; then
+        log "PRI UNKNOWN for ${_n} consecutive ticks — the pri detector is BLIND (${_detail:-no state})"
+        nice_notify 2 'Dolt: nao consegui ler o pri' "${_n} ticks seguidos sem ler a prioridade de agendamento do Dolt (${_detail:-sem estado}) — o detector de ga-ugq1lum esta cego; isso NAO quer dizer pri normal. Se o Dolt esta no ar: ps -o pri= -p <pid>"
+      fi
+      ;;
+  esac
+  return 0
+}
+
 # ════════════════════════════════════════════════════════════════════════════
 # Everything below actually TOUCHES the world (lock, live Dolt probes, state
 # files, notify) — guarded so a selftest can
@@ -443,6 +575,8 @@ trap 'rm -rf "$LOCK_DIR" 2>/dev/null || true' EXIT
 # ga-0k78d4: Dolt scheduling-priority detector. FIRST on purpose (see the header): a few ms
 # of local ps must neither wait behind, nor be skipped because of, a latency probe.
 nice_tick
+# ga-ugq1lum: the pri read rides the same cheap local pass, ahead of the probes for the same reason.
+pri_tick
 
 _lat="$(get_latency_ms)"
 _conns="$(conn_count)"

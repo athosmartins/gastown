@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.gascity.dolt-hang-watchdog</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/bash</string>
+    <string>/Users/athos/gt/.gascity-gastown-hq/scripts/dolt-hang-watchdog.sh</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/athos/gt/.gascity-gastown-hq</string>
+  <!-- Interactive (ga-ugq1lum): this job restarts Dolt (`gc dolt restart`, see dolt-hang-watchdog.sh), and the
+       server inherits the launchd class of whoever ran it. WITHOUT a ProcessType that class is "daemon" and
+       Dolt comes back at scheduling priority 20 (`ps -o pri=`) instead of 31: the whole city then ran 3-5x
+       slower after the 17/12/2026 03:53 relaunch, and the nice detector (ga-0k78d4) read ni=0 = "ok".
+       Measured 17/12/2026 with throwaway jobs: default 20, Standard 20, Interactive 31, Adaptive 4,
+       Background 4 (nice does NOT move it). Same fix as ga-l23lwma. A live copy only takes effect after a
+       reload (Mayor-coordinated). This file was live-only until ga-ugq1lum; it is now the source.
+       Lint: scripts/dolt-launcher-priority.selftest.sh. -->
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/dolt-hang-watchdog-launchd.out</string>
+  <key>StandardErrorPath</key><string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/dolt-hang-watchdog-launchd.err</string>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/athos/go/bin:/Users/athos/.local/bin</string>
+    <key>HOME</key><string>/Users/athos</string>
+  </dict>
+</dict></plist>

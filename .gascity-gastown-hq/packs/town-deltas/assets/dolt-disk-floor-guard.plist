@@ -18,6 +18,16 @@
     <string>/Users/athos/gt/.gascity-gastown-hq/scripts/dolt-disk-floor-guard.sh</string>
   </array>
 
+  <!-- Interactive (ga-ugq1lum): a launchd job WITHOUT ProcessType runs in the "daemon" class and
+       every child it spawns gets scheduling priority 20 (`ps -o pri=`); Interactive gives 31.
+       This job can start Dolt (`_resurrect_dolt` → `gc dolt start`): the server it spawns inherits this class.
+       Measured 17/12/2026 with throwaway jobs: default 20, Standard 20, Interactive 31,
+       Adaptive 4, Background 4 (nice does NOT move this number). Same fix as ga-l23lwma
+       (pilot, gate). A live copy only takes effect after a reload (Mayor-coordinated).
+       Lint: scripts/dolt-launcher-priority.selftest.sh. -->
+  <key>ProcessType</key>
+  <string>Interactive</string>
+
   <key>WorkingDirectory</key>
   <string>/Users/athos/gt/.gascity-gastown-hq</string>
 

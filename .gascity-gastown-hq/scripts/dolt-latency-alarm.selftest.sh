@@ -30,6 +30,11 @@
 #            stop the nice check)
 #      Every tick's log goes to a scratch file (DOLT_LATENCY_ALARM_LOG) so nothing
 #      here writes fake ALARM/CLEARED lines into the live log.
+#   6. (ga-ugq1lum) Dolt scheduling-PRIORITY (macOS `ps -o pri=`) detector, same shape as 5:
+#        6a proc_pri's parse contract · 6b dolt_pri_state (Dolt below / at / above the baseline,
+#        and every unreadable input → unknown) · 6c real ticks: one alarm per episode, clear on
+#        recovery, unknown != ok, independence from the nice and latency alarms, kill switch ·
+#        6d the runbook the alert points at names the pri signal
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -131,6 +136,19 @@ case " $* " in
     [ "${DLA_PS_FAIL:-0}" = "1" ] && exit 1                                  # ps broken: no output, rc 1
     [ -n "${DLA_PS_NI_RAW+x}" ] && { printf '%s\n' "$DLA_PS_NI_RAW"; exit 0; }  # verbatim override (garbage / multi-line)
     printf '%3s\n' "${DLA_PS_NI:-0}" ;;
+  # ga-ugq1lum: `ps -o pri= -p PID`. Dolt (DLA_PGREP_PID) answers DLA_PS_PRI; any other PID -- the
+  # detector reads its OWN pid as the baseline -- answers DLA_PS_PRI_REF. Separate fail switches so a
+  # scenario can break exactly one of the two reads. (`pri=` never contains the substring `ni=`.)
+  *"pri="*)
+    [ "${DLA_PRI_FAIL:-0}" = "1" ] && exit 1
+    if [ -n "${DLA_PGREP_PID:-}" ] && [ "$pid" = "${DLA_PGREP_PID:-}" ]; then
+      [ "${DLA_PS_PRI_RAW-__unset__}" != "__unset__" ] && { printf '%s\n' "$DLA_PS_PRI_RAW"; exit 0; }
+      printf '%3s\n' "${DLA_PS_PRI:-31}"
+    else
+      [ "${DLA_PRI_REF_FAIL:-0}" = "1" ] && exit 1
+      [ "${DLA_PS_PRI_REF_RAW-__unset__}" != "__unset__" ] && { printf '%s\n' "$DLA_PS_PRI_REF_RAW"; exit 0; }
+      printf '%3s\n' "${DLA_PS_PRI_REF:-31}"
+    fi ;;
   *"%cpu"*) echo "0.0" ;;
   *) if [ -n "${DLA_PGREP_PID:-}" ] && [ "$pid" = "${DLA_PGREP_PID:-}" ]; then echo "dolt"; else echo "?"; fi ;;
 esac
@@ -292,6 +310,8 @@ run_tick() {  # run_tick — one script invocation with the stub PATH + isolated
     DLA_GC_LATENCY_MS="${DLA_GC_LATENCY_MS:-150}" \
     DLA_CONN_COUNT="${DLA_CONN_COUNT:-2}" \
     DLA_PS_NI="${DLA_PS_NI:-0}" DLA_PS_FAIL="${DLA_PS_FAIL:-0}" \
+    DLA_PS_PRI="${DLA_PS_PRI:-31}" DLA_PS_PRI_REF="${DLA_PS_PRI_REF:-31}" DLA_PRI_FAIL="${DLA_PRI_FAIL:-0}" DLA_PRI_REF_FAIL="${DLA_PRI_REF_FAIL:-0}" \
+    DLA_PS_PRI_RAW="${DLA_PS_PRI_RAW:-__unset__}" DLA_PS_PRI_REF_RAW="${DLA_PS_PRI_REF_RAW:-__unset__}" \
     DLA_GC_UNREACHABLE="${DLA_GC_UNREACHABLE:-0}" DLA_PY_FAIL="${DLA_PY_FAIL:-0}" \
     DOLT_NICE_UNKNOWN_NOTIFY_AFTER="${DLA_NICE_NOTIFY_AFTER:-}" \
     bash "$SCRIPT" >/dev/null 2>&1
@@ -614,6 +634,171 @@ for _bad in abc 0; do
   DLA_NICE_NOTIFY_AFTER="$_bad" DLA_PS_FAIL=1 run_tick
   { [ "$_b2" = "0" ] && [ "$(ncalls "$NOTIFY_CALLS" 'nao consegui ler o nice')" = "1" ]; } && ok "5d knob: NOTIFY_AFTER='$_bad' (invalid) → falls back to 3, and still notifies (the blind alert cannot be silenced by a bad value)" || nope "5d knob: NOTIFY_AFTER='$_bad': after 2 ticks=$_b2 notifies, after 3=$(ncalls "$NOTIFY_CALLS" 'nao consegui ler o nice')"
 done
+
+# ══ 6. (ga-ugq1lum) Dolt scheduling-PRIORITY (macOS pri) detector ════════════════════
+# The why is in the THIRD SIGNAL block of dolt-latency-alarm.sh's header. pri != nice: a launchd job
+# without ProcessType gives its children pri 20 with nice 0, and the nice detector reads that as ok.
+# Same three states, never collapsed: ok (Dolt >= baseline) / alarm (Dolt < baseline) / unknown.
+# The baseline is the detector's OWN pri (stub: DLA_PS_PRI_REF), never the literal 31.
+
+# 6a. proc_pri's parse contract. Only exactly ONE line holding exactly ONE non-negative integer is a pri.
+STATE6A="$WORK/state-pri-parse"; mkdir -p "$STATE6A"
+(
+  export DOLT_LATENCY_ALARM_SOURCE_ONLY=1 DOLT_LATENCY_ALARM_STATE_DIR="$STATE6A"
+  export PATH="$STUBS:$PATH"
+  export DLA_PGREP_PID=4242
+  # shellcheck disable=SC1090
+  source "$SCRIPT"
+  pp() { local _o _rc; _o="$(proc_pri 4242)"; _rc=$?; echo "$1=[$_o] rc=$_rc"; }
+  DLA_PS_PRI=31 pp pad_31
+  DLA_PS_PRI=20 pp pad_20
+  DLA_PS_PRI=4  pp pad_4
+  DLA_PS_PRI_RAW=""       pp empty_line
+  DLA_PS_PRI_RAW="abc"    pp alpha
+  DLA_PS_PRI_RAW="-1"     pp negative
+  DLA_PS_PRI_RAW="3x"     pp digit_then_alpha
+  DLA_PS_PRI_RAW="31 20"  pp two_fields
+  DLA_PS_PRI_RAW=$'31\n20' pp two_lines
+  DLA_PS_PRI_RAW="ps: process id too large: 1" pp error_text_on_stdout
+  DLA_PRI_FAIL=1          pp ps_failed
+  _o="$(proc_pri "")"; _rc=$?; echo "no_pid=[$_o] rc=$_rc"
+) > "$WORK/pri-parse.out" 2>&1
+expect_line "$WORK/pri-parse.out" "pad_31=[31] rc=0"          "6a: padded ' 31' → 31, rc 0"
+expect_line "$WORK/pri-parse.out" "pad_20=[20] rc=0"          "6a: padded ' 20' → 20, rc 0"
+expect_line "$WORK/pri-parse.out" "pad_4=[4] rc=0"            "6a: padded '  4' → 4, rc 0"
+expect_line "$WORK/pri-parse.out" "empty_line=[] rc=1"        "6a: an empty reply → nothing, rc 1 (never 0)"
+expect_line "$WORK/pri-parse.out" "alpha=[] rc=1"             "6a: 'abc' → nothing, rc 1"
+expect_line "$WORK/pri-parse.out" "negative=[] rc=1"          "6a: '-1' → nothing, rc 1 (a pri is never negative; refuse rather than guess)"
+expect_line "$WORK/pri-parse.out" "digit_then_alpha=[] rc=1"  "6a: '3x' → nothing, rc 1"
+expect_line "$WORK/pri-parse.out" "two_fields=[] rc=1"        "6a: '31 20' (two fields) → nothing, rc 1"
+expect_line "$WORK/pri-parse.out" "two_lines=[] rc=1"         "6a: two lines → nothing, rc 1 (never glued into 3120)"
+expect_line "$WORK/pri-parse.out" "error_text_on_stdout=[] rc=1" "6a: an error message on stdout is not a pri"
+expect_line "$WORK/pri-parse.out" "ps_failed=[] rc=1"         "6a: ps exiting non-zero with no output → nothing, rc 1"
+expect_line "$WORK/pri-parse.out" "no_pid=[] rc=1"            "6a: an empty PID argument → nothing, rc 1"
+
+# 6a'. the REAL ps on a REAL process: proc_pri agrees with `ps -o pri=` and is a plain integer.
+STATE6AR="$WORK/state-pri-real"; mkdir -p "$STATE6AR"
+_real_pri="$( ( export DOLT_LATENCY_ALARM_SOURCE_ONLY=1 DOLT_LATENCY_ALARM_STATE_DIR="$STATE6AR"; source "$SCRIPT"; proc_pri "$DLA_REAL_PID" ) 2>/dev/null )"
+_want_pri="$(ps -o pri= -p "$DLA_REAL_PID" 2>/dev/null | tr -d ' ')"
+{ [ -n "$_real_pri" ] && [ "$_real_pri" = "$_want_pri" ]; } && ok "6a: real ps on a real process → proc_pri == ps -o pri= ($_real_pri)" || nope "6a: real ps: proc_pri='$_real_pri' vs ps='$_want_pri'"
+
+# 6b. dolt_pri_state — Dolt vs the baseline. The PID goes through the REAL dolt_server_pid.
+STATE6B="$WORK/state-pri-state"; mkdir -p "$STATE6B"
+(
+  export DOLT_LATENCY_ALARM_SOURCE_ONLY=1 DOLT_LATENCY_ALARM_STATE_DIR="$STATE6B"
+  export PATH="$STUBS:$PATH"
+  export DLA_LISTEN_PORT=52756
+  # shellcheck disable=SC1090
+  source "$SCRIPT"
+  echo "ok_equal=$(DLA_PGREP_PID=$DLA_REAL_PID DLA_PS_PRI=31 DLA_PS_PRI_REF=31 dolt_pri_state)"
+  echo "alarm_20_vs_31=$(DLA_PGREP_PID=$DLA_REAL_PID DLA_PS_PRI=20 DLA_PS_PRI_REF=31 dolt_pri_state)"
+  echo "alarm_4_vs_31=$(DLA_PGREP_PID=$DLA_REAL_PID DLA_PS_PRI=4 DLA_PS_PRI_REF=31 dolt_pri_state)"
+  echo "ok_above=$(DLA_PGREP_PID=$DLA_REAL_PID DLA_PS_PRI=31 DLA_PS_PRI_REF=20 dolt_pri_state)"
+  echo "ok_both_20=$(DLA_PGREP_PID=$DLA_REAL_PID DLA_PS_PRI=20 DLA_PS_PRI_REF=20 dolt_pri_state)"
+  echo "alarm_ni=$(DLA_PGREP_PID=$DLA_REAL_PID DLA_PS_PRI=20 DLA_PS_PRI_REF=31 DLA_PS_NI=15 dolt_pri_state)"
+  echo "no_dolt=$(DLA_PGREP_PID='' dolt_pri_state)"
+  echo "dolt_unreadable=$(DLA_PGREP_PID=$DLA_REAL_PID DLA_PRI_FAIL=1 dolt_pri_state)"
+  echo "dolt_garbage=$(DLA_PGREP_PID=$DLA_REAL_PID DLA_PS_PRI_RAW=abc dolt_pri_state)"
+  echo "baseline_unreadable=$(DLA_PGREP_PID=$DLA_REAL_PID DLA_PS_PRI=20 DLA_PRI_REF_FAIL=1 dolt_pri_state)"
+  echo "baseline_garbage=$(DLA_PGREP_PID=$DLA_REAL_PID DLA_PS_PRI=20 DLA_PS_PRI_REF_RAW=zzz dolt_pri_state)"
+) > "$WORK/pri-state.out" 2>&1
+expect_line "$WORK/pri-state.out" "ok_equal=ok pri=31 baseline=31 pid=$DLA_REAL_PID"        "6b: Dolt 31, baseline 31 → ok"
+expect_line "$WORK/pri-state.out" "alarm_20_vs_31=alarm pri=20 baseline=31 pid=$DLA_REAL_PID ni=0" "6b: Dolt 20 (daemon class), baseline 31 → alarm (ni=0 shown: nice is NOT the cause)"
+expect_line "$WORK/pri-state.out" "alarm_4_vs_31=alarm pri=4 baseline=31 pid=$DLA_REAL_PID ni=0"   "6b: Dolt 4 (Adaptive/Background) → alarm"
+expect_line "$WORK/pri-state.out" "ok_above=ok pri=31 baseline=20 pid=$DLA_REAL_PID"          "6b: Dolt ABOVE the baseline → ok (only 'below' is a problem)"
+expect_line "$WORK/pri-state.out" "ok_both_20=ok pri=20 baseline=20 pid=$DLA_REAL_PID"        "6b: the documented hole: a baseline that is itself 20 calls a pri-20 Dolt ok (why this job's plist must be Interactive)"
+expect_line "$WORK/pri-state.out" "alarm_ni=alarm pri=20 baseline=31 pid=$DLA_REAL_PID ni=15" "6b: the alarm detail carries ni= when readable (context for the human)"
+expect_line "$WORK/pri-state.out" "no_dolt=unknown no-live-dolt-server"                       "6b: no live Dolt → unknown (not ok, not alarm)"
+expect_line "$WORK/pri-state.out" "dolt_unreadable=unknown pri-unreadable pid=$DLA_REAL_PID"  "6b: Dolt live but its pri unreadable → unknown (NOT ok)"
+expect_line "$WORK/pri-state.out" "dolt_garbage=unknown pri-unreadable pid=$DLA_REAL_PID"     "6b: Dolt live but ps prints garbage → unknown (NOT ok)"
+expect_line "$WORK/pri-state.out" "baseline_unreadable=unknown baseline-unreadable pid=$DLA_REAL_PID pri=20" "6b: baseline unreadable → unknown (not 'low', not 'ok')"
+expect_line "$WORK/pri-state.out" "baseline_garbage=unknown baseline-unreadable pid=$DLA_REAL_PID pri=20"    "6b: baseline garbage → unknown"
+
+# 6c. full ticks through the REAL script
+# 6c-1. healthy: silent, no marker, and the tick ran to the end
+nice_scenario pri-healthy
+run_tick; run_tick; run_tick
+[ ! -s "$NOTIFY_CALLS" ] && ok "6c healthy (pri 31/31): 3 ticks → no notify" || nope "6c healthy: must be silent, got: $(cat "$NOTIFY_CALLS")"
+{ [ ! -f "$TICK_STATE/dolt-latency-alarm.pri-active" ] && [ ! -f "$TICK_STATE/dolt-latency-alarm.pri-unknown" ]; } && ok "6c healthy: no pri marker written" || nope "6c healthy: a pri marker exists"
+[ "$(ncalls "$TICK_LOG" 'PRI')" = "0" ] && ok "6c healthy: nothing PRI-related in the log" || nope "6c healthy: unexpected PRI log line: $(grep PRI "$TICK_LOG")"
+[ -s "$TICK_STATE/dolt-latency-alarm.conn-window" ] && ok "6c healthy: the tick ran to the end (window recorded)" || nope "6c healthy: window empty — the tick did not complete"
+
+# 6c-2. THE incident: nice 0 (the nice detector is happy) but pri 20 → exactly one pri alarm per episode
+nice_scenario pri-alarm
+DLA_PS_NI=0 DLA_PS_PRI=20 run_tick; DLA_PS_NI=0 DLA_PS_PRI=20 run_tick; DLA_PS_NI=0 DLA_PS_PRI=20 run_tick
+[ "$(ncalls "$NOTIFY_CALLS" 'Dolt: pri de agendamento baixo')" = "1" ] && ok "6c alarm: nice 0 + pri 20 over 3 ticks → exactly ONE pri notify (one per episode)" || nope "6c alarm: notify calls: $(cat "$NOTIFY_CALLS")"
+[ "$(ncalls "$NOTIFY_CALLS" 'prioridade baixa')" = "0" ] && ok "6c alarm: the NICE detector stayed silent (it is blind to this — that is the incident)" || nope "6c alarm: the nice alarm fired"
+[ -f "$TICK_STATE/dolt-latency-alarm.pri-active" ] && ok "6c alarm: episode marker written" || nope "6c alarm: episode marker missing"
+[ ! -f "$TICK_STATE/dolt-latency-alarm.nice-active" ] && ok "6c alarm: no nice marker (separate state)" || nope "6c alarm: a nice marker was written"
+grep -q "PRI ALARM" "$TICK_LOG" && ok "6c alarm: logged as PRI ALARM" || nope "6c alarm: no PRI ALARM line in the log"
+grep -q 'docs/runbooks/dolt-priority-nice.md' "$NOTIFY_CALLS" && ok "6c alarm: the notify names the runbook" || nope "6c alarm: the notify does not name the runbook"
+grep -q 'ProcessType Interactive' "$NOTIFY_CALLS" && ok "6c alarm: the notify names the cause (ProcessType Interactive)" || nope "6c alarm: the notify does not name the cause"
+grep -q 'Detection only' "$TICK_LOG" && ok "6c alarm: the log says nothing was changed" || nope "6c alarm: the log does not say detection-only"
+[ "$(ncalls "$GC_CALLS" 'restart')" = "0" ] && [ "$(ncalls "$GC_CALLS" 'dolt start')" = "0" ] && ok "6c alarm: the detector never restarts or starts Dolt (no gc dolt restart/start)" || nope "6c alarm: gc was called with: $(cat "$GC_CALLS")"
+
+# 6c-3. recovery → one 'normalizado' notify; then a NEW episode alarms again
+DLA_PS_PRI=31 run_tick
+{ [ ! -f "$TICK_STATE/dolt-latency-alarm.pri-active" ] && [ "$(ncalls "$NOTIFY_CALLS" 'Dolt: pri normalizado')" = "1" ]; } && ok "6c recovery: pri back to the baseline → marker removed, one 'pri normalizado' notify" || nope "6c recovery: marker/notify wrong: $(cat "$NOTIFY_CALLS")"
+DLA_PS_PRI=31 run_tick
+[ "$(ncalls "$NOTIFY_CALLS" 'Dolt: pri normalizado')" = "1" ] && ok "6c recovery: a second healthy tick does not announce again" || nope "6c recovery: repeated the all-clear"
+DLA_PS_PRI=20 run_tick
+[ "$(ncalls "$NOTIFY_CALLS" 'Dolt: pri de agendamento baixo')" = "2" ] && ok "6c recovery: a NEW episode alarms again (2nd notify)" || nope "6c recovery: second episode did not alarm: $(cat "$NOTIFY_CALLS")"
+
+# 6c-4. unknown != ok: Dolt's pri unreadable while Dolt is live
+nice_scenario pri-unknown
+DLA_PRI_FAIL=1 run_tick; DLA_PRI_FAIL=1 run_tick
+[ ! -s "$NOTIFY_CALLS" ] && ok "6c unknown: 2 unreadable ticks (< threshold 3) → silent" || nope "6c unknown: notified too early: $(cat "$NOTIFY_CALLS")"
+[ ! -f "$TICK_STATE/dolt-latency-alarm.pri-active" ] && ok "6c unknown: unreadable is NOT an alarm" || nope "6c unknown: unreadable raised the alarm"
+[ "$(cat "$TICK_STATE/dolt-latency-alarm.pri-unknown" 2>/dev/null)" = "2" ] && ok "6c unknown: the streak is counted (2)" || nope "6c unknown: streak = '$(cat "$TICK_STATE/dolt-latency-alarm.pri-unknown" 2>/dev/null)'"
+grep -q "PRI UNKNOWN" "$TICK_LOG" && ok "6c unknown: logged as PRI UNKNOWN" || nope "6c unknown: no PRI UNKNOWN line"
+DLA_PRI_FAIL=1 run_tick
+[ "$(ncalls "$NOTIFY_CALLS" 'nao consegui ler o pri')" = "1" ] && ok "6c unknown: 3rd consecutive tick → one 'detector is blind' notify" || nope "6c unknown: notify calls: $(cat "$NOTIFY_CALLS")"
+DLA_PRI_FAIL=1 run_tick; DLA_PRI_FAIL=1 run_tick
+[ "$(ncalls "$NOTIFY_CALLS" 'nao consegui ler o pri')" = "1" ] && ok "6c unknown: more unreadable ticks → still one notify (escalates once)" || nope "6c unknown: repeated the blind notify"
+DLA_PS_PRI=31 run_tick
+grep -q "PRI readable again after 5 unknown tick" "$TICK_LOG" && ok "6c unknown: a readable tick logs the end of the streak (5)" || nope "6c unknown: no 'readable again' line"
+[ ! -f "$TICK_STATE/dolt-latency-alarm.pri-unknown" ] && ok "6c unknown: the streak counter is removed once readable" || nope "6c unknown: streak counter survived"
+
+# 6c-5. a broken BASELINE read is unknown as well (never "Dolt is low", never "Dolt is fine")
+nice_scenario pri-baseline-broken
+for _ in 1 2 3; do DLA_PS_PRI=20 DLA_PRI_REF_FAIL=1 run_tick; done
+{ [ ! -f "$TICK_STATE/dolt-latency-alarm.pri-active" ] && [ "$(ncalls "$NOTIFY_CALLS" 'nao consegui ler o pri')" = "1" ]; } && ok "6c baseline: unreadable baseline ×3 → no alarm, one 'blind' notify" || nope "6c baseline: marker/notify wrong: $(cat "$NOTIFY_CALLS")"
+
+# 6c-6. unknown must NEVER clear an active alarm
+nice_scenario pri-unknown-keeps
+DLA_PS_PRI=20 run_tick
+DLA_PRI_FAIL=1 run_tick
+{ [ -f "$TICK_STATE/dolt-latency-alarm.pri-active" ] && [ "$(ncalls "$NOTIFY_CALLS" 'Dolt: pri normalizado')" = "0" ]; } && ok "6c unknown keeps: an unreadable tick does not clear an active pri alarm" || nope "6c unknown keeps: alarm cleared by an unreadable read"
+
+# 6c-7. no live Dolt at all
+nice_scenario pri-no-dolt
+TICK_NO_DOLT=1 run_tick
+{ [ ! -f "$TICK_STATE/dolt-latency-alarm.pri-active" ] && [ "$(cat "$TICK_STATE/dolt-latency-alarm.pri-unknown" 2>/dev/null)" = "1" ]; } && ok "6c no Dolt: unknown (streak 1), not ok, not alarm" || nope "6c no Dolt: state wrong"
+
+# 6c-8. kill switch: detected, marked and logged, never notified
+nice_scenario pri-killswitch
+TICK_ENABLED=0 DLA_PS_PRI=20 run_tick
+{ [ ! -s "$NOTIFY_CALLS" ] && [ -f "$TICK_STATE/dolt-latency-alarm.pri-active" ] && grep -q "PRI ALARM" "$TICK_LOG"; } && ok "6c kill switch: pri alarm logged and marked, never notified" || nope "6c kill switch: notify=$(cat "$NOTIFY_CALLS")"
+
+# 6c-9. independence: pri and nice are separate alarms with separate markers
+nice_scenario pri-indep
+DLA_PS_NI=15 DLA_PS_PRI=20 run_tick
+{ [ -f "$TICK_STATE/dolt-latency-alarm.nice-active" ] && [ -f "$TICK_STATE/dolt-latency-alarm.pri-active" ]; } && ok "6c independence: nice 15 + pri 20 → both alarms active, both markers" || nope "6c independence: markers wrong"
+DLA_PS_NI=0 DLA_PS_PRI=20 run_tick
+{ [ ! -f "$TICK_STATE/dolt-latency-alarm.nice-active" ] && [ -f "$TICK_STATE/dolt-latency-alarm.pri-active" ]; } && ok "6c independence: nice back to 0 clears ONLY the nice alarm" || nope "6c independence: nice clearing touched the pri alarm"
+DLA_PS_NI=0 DLA_PS_PRI=31 run_tick
+[ ! -f "$TICK_STATE/dolt-latency-alarm.pri-active" ] && ok "6c independence: pri back to the baseline clears the pri alarm" || nope "6c independence: pri marker survived"
+nice_scenario pri-indep-lat
+for _ in 1 2 3; do DLA_CONN_COUNT=50 DLA_GC_LATENCY_MS=900 DLA_PS_PRI=20 run_tick; done
+{ [ -f "$TICK_STATE/dolt-latency-alarm.active" ] && [ -f "$TICK_STATE/dolt-latency-alarm.pri-active" ]; } && ok "6c independence: latency alarm and pri alarm active at once" || nope "6c independence: latency/pri markers wrong"
+for _ in 1 2 3 4 5; do DLA_CONN_COUNT=2 DLA_GC_LATENCY_MS=150 DLA_PS_PRI=20 run_tick; done
+{ [ ! -f "$TICK_STATE/dolt-latency-alarm.active" ] && [ -f "$TICK_STATE/dolt-latency-alarm.pri-active" ]; } && ok "6c independence: the latency alarm clearing does NOT clear the pri alarm" || nope "6c independence: latency clear touched the pri alarm"
+nice_scenario pri-indep-probes-fail
+DLA_GC_UNREACHABLE=1 DLA_PY_FAIL=1 DLA_PS_PRI=20 run_tick
+{ [ "$(ncalls "$NOTIFY_CALLS" 'Dolt: pri de agendamento baixo')" = "1" ] && [ -f "$TICK_STATE/dolt-latency-alarm.pri-active" ]; } && ok "6c independence: both latency probes failing does not stop the pri check" || nope "6c independence: pri check skipped when probes fail"
+
+# 6d. the runbook the alert points at must name this signal
+if grep -q 'ga-ugq1lum' "$RUNBOOK" 2>/dev/null && grep -qi 'ProcessType' "$RUNBOOK" 2>/dev/null; then ok "6d: the runbook names ga-ugq1lum and ProcessType"; else nope "6d: $RUNBOOK does not cover the pri signal (ga-ugq1lum / ProcessType)"; fi
 
 echo
 echo "==== $PASS passed, $FAIL failed ===="
