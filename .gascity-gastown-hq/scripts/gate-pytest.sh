@@ -66,8 +66,17 @@
 #   dizer (o motivo está em `detail`): vermelho que o rerun daqui CONFIRMA não grava ids (é vermelho real, e não se sabe qual dos ids reprovou aqui). Sem linhas SKIPPED
 #   para listar (--no-summary) ou com a leitura delas falhando, sai só `skip_n`: nunca uma lista inventada nem `[]`. `skip` é o que o pytest IMPRIMIU, e pode ser parcial
 #   (teto de 20; resumo que diz mais pulados do que as linhas listam): `skip_n` é o total do resumo (ou a soma dos [n] das linhas quando o resumo não traz o número: sob -qq não há resumo).
+#   PRIORIDADE DO PYTEST DAQUI (wa-nqckvvp, parte 2 da wa-vn2xyeu) — MECANISMO PRONTO, PADRÃO **DESLIGADO**: com GATE_PYTEST_TASKPOLICY=on (ou o caminho do taskpolicy) o
+#   pytest que roda AQUI sai com `taskpolicy -c utility` na frente, abaixo dos serviços de atendimento. Medido no mini em 17/12 (ps -o pri,ni): processo comum pri 31;
+#   `nice -n 15` continua em 31 (o nice 15 do pytest do worker é da SESSÃO, herdado); `taskpolicy -c utility` põe em 20; `-c background` em 4 mas espaça o I/O (wa-87491a:
+#   3-11 s viraram 158-264 s), por isso utility; `-c user-interactive` NÃO é nome válido (rc 64). **POR QUE DESLIGADO:** o mesmo alvo, alternado no mesmo load, levou 7x a 50x mais
+#   com o prefixo (32 testes: 2,2-2,7 s → 15-115 s, load 125-177; 135 testes em 12 arquivos: 18 s → 157 s, load 85-100), e 43% das rodadas dos revisores têm parte local
+#   (mediana 18 s, p90 83 s, máx 897 s): a 8,5x, 82 de 993 sessões gastariam os ~29 min do revisor só no pytest; a 20x, 268. Ligar é decisão de quem pesa serviço × gate (bead
+#   de decisão da wa-nqckvvp): virar o padrão é UM token (`${GATE_PYTEST_TASKPOLICY:-off}` em tp_resolve). Só o PREFIXO muda: por dentro segue EXATAMENTE `python3 -m pytest <args>`
+#   e o rc passa intacto (taskpolicy faz exec). Ligado, sem taskpolicy executável (nó Linux) roda como hoje, sem ruído; com ele mas recusando `-c utility` (uma sonda `true`
+#   antes da primeira execução) roda como hoje E diz AVISO — um clamp inválido sai com rc 64 sem rodar o pytest, e isso não pode virar «o teste reprovou».
 #   Ajustes por ambiente: GATE_PYTEST_MBP_TIMEOUT_S (420), GATE_PYTEST_PY (python3), GATE_PYTEST_FORCE_LOCAL_LIST,
-#   GATE_PYTEST_MBP_RUN, GATE_PYTEST_CITY.
+#   GATE_PYTEST_MBP_RUN, GATE_PYTEST_CITY, GATE_PYTEST_TASKPOLICY (padrão `off`; `on` = o taskpolicy do PATH, senão /usr/sbin/taskpolicy; ou o caminho do taskpolicy).
 #   Outro chamador (o atalho de pytest dos workers, scripts/pytest-shim/, ga-fl2nek) usa a MESMA política com a chave, o log, o
 #   prefixo das mensagens e a dica de "rode aqui" DELE, para não misturar a contagem do gate nem desligar o gate por engano:
 #   GATE_PYTEST_OFF_FILE, GATE_PYTEST_LOG, GATE_PYTEST_TAG, GATE_PYTEST_LOCAL_HINT. Sem essas variáveis nada muda para o revisor.
@@ -260,13 +269,26 @@ LOG_EXTRA=""   # campos extras da linha do log (red_ids/red_n, skip/skip_n): atr
 OUT=$(mktemp "${TMPDIR:-/tmp}/gate-pytest.XXXXXX") || { OUT=""; [ -n "$LOCAL_REASON" ] || LOCAL_REASON="mktemp-falhou"; }
 trap '[ -n "$OUT" ] && rm -f "$OUT"' EXIT
 
+TP_BIN=""; TP_PRONTO=0
+tp_resolve() {   # decide UMA vez se o pytest daqui leva `taskpolicy -c utility` na frente (wa-nqckvvp); deixa o caminho em TP_BIN ou vazio
+  [ $TP_PRONTO -eq 1 ] && return 0
+  TP_PRONTO=1
+  local want=${GATE_PYTEST_TASKPOLICY:-off} b   # padrão DESLIGADO: medido 7x-50x mais lento sob o load do mini (cabeçalho); virar o padrão é trocar este `off`
+  [ "$want" = off ] && return 0
+  if [ "$want" != on ]; then b=$want; else b=$(command -v taskpolicy 2>/dev/null) || b=/usr/sbin/taskpolicy; fi
+  [ -x "$b" ] || return 0                      # nó Linux: sem taskpolicy não há o que baixar; roda como hoje, sem ruído
+  if "$b" -c utility /usr/bin/true >/dev/null 2>&1; then TP_BIN=$b
+  else say "AVISO: $b recusou «-c utility» — o pytest daqui roda SEM baixar a prioridade, como antes (wa-nqckvvp)" >&2; fi
+}
 run_local() {   # <args do pytest...>: roda como o revisor rodava, no worktree dele, com o python3 dele
   # EXATAMENTE `python3 -m pytest <args>`, sem opção minha: o `-p no:cacheprovider` que o mbp-run.sh põe no MBP NÃO vem para cá. Com o plugin de cache desligado o pytest
   # recusa --lf/--ff/--nf/--sw/--cache-clear... (rc 4, "unrecognized arguments", medido no 9.0.3) e quebra quem usa `config.cache` — e essas opções
   # rodam AQUI justamente por dependerem do cache daqui. O que roda aqui tem de ser o comando de hoje, nada além.
   local t0 rc
   t0=$(date +%s)
-  ( cd "$dir" && exec "$PY" -m pytest "$@" )
+  tp_resolve
+  if [ -n "$TP_BIN" ]; then ( cd "$dir" && exec "$TP_BIN" -c utility "$PY" -m pytest "$@" )   # só o prefixo (wa-nqckvvp): o comando por dentro é o de sempre
+  else ( cd "$dir" && exec "$PY" -m pytest "$@" ); fi
   rc=$?
   LOCAL_SECS=$(( LOCAL_SECS + $(date +%s) - t0 ))
   return $rc

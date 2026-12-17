@@ -73,6 +73,7 @@ exit "$rc"
 EOF
 chmod +x "$T/bin/mbp-run" "$T/bin/py"
 export GATE_PYTEST_CITY="$T/city" GATE_PYTEST_MBP_RUN="$T/bin/mbp-run" GATE_PYTEST_PY="$T/bin/py"
+export GATE_PYTEST_TASKPOLICY=off    # wa-nqckvvp: os casos abaixo medem o comando do pytest; o prefixo `taskpolicy -c utility` tem o bloco próprio no fim
 export GATE_PYTEST_FORCE_LOCAL_LIST="$T/force-local.txt" STUB_LOG="$T/stub.log" STUB_COUNT="$T/count"
 unset GC_SESSION_NAME
 : > "$T/force-local.txt"
@@ -690,6 +691,81 @@ if python3 -c 'import pytest' 2>/dev/null; then
 else
   echo "SKIP pytest de verdade: este python3 não tem pytest — nada foi medido contra o pytest real (os casos com stub acima seguem valendo)"
 fi
+
+# ---- BEGIN wa-nqckvvp: com GATE_PYTEST_TASKPOLICY ligado o pytest que roda AQUI sai sob `taskpolicy -c utility` (pri 20, abaixo dos serviços =31 da wa-vn2xyeu); o PADRÃO é desligado ----
+# Os casos de cima rodam com GATE_PYTEST_TASKPOLICY=off (o que importa neles é o comando do pytest); aqui o taskpolicy é um stub que registra a chamada e faz exec do resto,
+# como o de verdade (medido: `taskpolicy -c utility sh -c 'exit 7'` devolve 7; `-c user-interactive` não existe e sai com rc 64 SEM rodar nada).
+cat > "$T/bin/taskpolicy" <<'EOF'
+#!/usr/bin/env bash
+{ printf 'TP_CALL'; for a in "$@"; do printf ' [%s]' "$a"; done; echo; } >> "$TP_LOG"
+[ -n "${STUB_TP_RC:-}" ] && exit "$STUB_TP_RC"          # recusa o clamp (o 64 do de verdade) sem rodar o comando
+[ "${1:-}" = "-c" ] || exit 64
+shift 2
+exec "$@"
+EOF
+chmod +x "$T/bin/taskpolicy"
+export TP_LOG="$T/tp.log"
+tpreset() { reset; : > "$TP_LOG"; unset STUB_TP_RC; touch "$T/city/.gc/gate-pytest.off"; export GATE_PYTEST_TASKPOLICY="$T/bin/taskpolicy"; }   # chave off: roda aqui sem passar pelo MBP
+tp_nada() { has "$1: o pytest rodou mesmo assim" "$STUB_LOG" 'LOCAL_CALL'; hasnt "$1: ninguém chamou o taskpolicy" "$TP_LOG" 'TP_CALL'; hasnt "$1: sem AVISO no stdout" "$T/out" 'AVISO'; hasnt "$1: sem AVISO no stderr" "$T/err" 'AVISO'; }
+
+tpreset; rc=$(STUB_LOCAL_RCS=0 run -- tests/test_a.py -x -q); expect "tp: pytest daqui sob taskpolicy" 0 "$rc"
+has "tp: taskpolicy -c utility na frente do python, com os args do revisor" "$TP_LOG" "TP_CALL \[-c\] \[utility\] \[$T/bin/py\] \[-m\] \[pytest\] \[tests/test_a.py\] \[-x\] \[-q\]"
+has "tp: o python recebeu os args do revisor (só o prefixo mudou)" "$STUB_LOG" 'arg:-x'; has "tp: continua rodando no worktree" "$STUB_LOG" "LOCAL_CALL cwd=.*wt"
+hasnt "tp: o comando por dentro não ganhou -p no:cacheprovider" "$STUB_LOG" 'no:cacheprovider'; count "tp: UMA chamada local" "$STUB_LOG" 'LOCAL_CALL' 1
+count "tp: a sonda + a execução = 2 chamadas ao taskpolicy" "$TP_LOG" 'TP_CALL' 2; has "tp: a sonda usa o mesmo clamp" "$TP_LOG" 'TP_CALL \[-c\] \[utility\] \[/usr/bin/true\]'
+for r in 0 1 3 4 5; do tpreset; rc=$(STUB_LOCAL_RCS=$r run -- tests/test_a.py -q); expect "tp: o rc $r do pytest passa intacto pelo taskpolicy" "$r" "$rc"; done
+tpreset; rc=$(STUB_LOCAL_RCS=0 run -- tests/test_a.py -k "um dois" -q); expect "tp: valor de flag com espaço" 0 "$rc"
+has "tp: o valor com espaço chega inteiro ao python" "$STUB_LOG" 'arg:um dois'; has "tp: e inteiro ao taskpolicy" "$TP_LOG" '\[-k\] \[um dois\]'
+
+# sem taskpolicy executável (nó Linux), com a chave off, ou com o caminho que não existe: roda como hoje, sem erro e sem ruído
+tpreset; export GATE_PYTEST_TASKPOLICY="$T/nao-existe"; rc=$(STUB_LOCAL_RCS=3 run -- tests/test_a.py -q); expect "tp ausente: o rc é o do pytest" 3 "$rc"; tp_nada "tp ausente"
+printf '#!/bin/sh\nexit 0\n' > "$T/bin/taskpolicy-sem-x"; chmod 644 "$T/bin/taskpolicy-sem-x"
+tpreset; export GATE_PYTEST_TASKPOLICY="$T/bin/taskpolicy-sem-x"; rc=$(STUB_LOCAL_RCS=0 run -- tests/test_a.py -q); expect "tp sem permissão de execução" 0 "$rc"; tp_nada "tp sem permissão de execução"
+# (um executável chamado «off» no cwd: sem o curto-circuito do `off`, o `[ -x off ]` o acharia e o pytest sairia sob o prefixo)
+printf '#!/usr/bin/env bash\necho "TP_CALL off-no-cwd" >> "$TP_LOG"\nexit 0\n' > "$T/off"; chmod +x "$T/off"
+tpreset; export GATE_PYTEST_TASKPOLICY=off; rc=$(cd "$T" && STUB_LOCAL_RCS=2 run -- tests/test_a.py -q); expect "tp off: o rc é o do pytest" 2 "$rc"; tp_nada "tp off"; rm -f "$T/off"
+
+# taskpolicy que RECUSA o clamp (macOS sem o nome, ou o 64 do «user-interactive»): sem a sonda o pytest nem rodava e o rc 64 parecia um teste que reprovou
+tpreset; export STUB_TP_RC=64; rc=$(STUB_LOCAL_RCS=1 run -- tests/test_a.py -q); unset STUB_TP_RC
+expect "tp recusa: o rc é o do pytest, nunca o 64 do taskpolicy" 1 "$rc"; has "tp recusa: AVISO dito no stderr" "$T/err" 'AVISO: .*recusou «-c utility»'
+has "tp recusa: o pytest rodou mesmo assim, como hoje" "$STUB_LOG" 'LOCAL_CALL'; hasnt "tp recusa: não mandou o pytest pelo taskpolicy" "$TP_LOG" '\[pytest\]'
+count "tp recusa: a sonda uma vez só (não a cada chamada)" "$TP_LOG" 'TP_CALL' 1; hasnt "tp recusa: o AVISO não vai pro stdout do pytest" "$T/out" 'recusou'
+
+# `on`: acha o taskpolicy no PATH (o mini tem em /usr/sbin; aqui o stub vem na frente)
+tpreset; export GATE_PYTEST_TASKPOLICY=on; rc=$(PATH="$T/bin:$PATH" STUB_LOCAL_RCS=0 run -- tests/test_a.py -q); expect "tp on pelo PATH" 0 "$rc"
+has "tp on pelo PATH: usou o taskpolicy do PATH" "$TP_LOG" "TP_CALL \[-c\] \[utility\] \[$T/bin/py\]"
+# PADRÃO DESLIGADO (a medição da wa-nqckvvp: 7x-50x mais lento sob o load do mini): sem a variável, ou vazia, o pytest sai como sempre, mesmo com taskpolicy no PATH
+tpreset; unset GATE_PYTEST_TASKPOLICY; rc=$(PATH="$T/bin:$PATH" STUB_LOCAL_RCS=3 run -- tests/test_a.py -q); expect "tp padrão: o rc é o do pytest" 3 "$rc"; tp_nada "tp padrão (sem a variável)"
+tpreset; export GATE_PYTEST_TASKPOLICY=""; rc=$(PATH="$T/bin:$PATH" STUB_LOCAL_RCS=0 run -- tests/test_a.py -q); expect "tp variável vazia" 0 "$rc"; tp_nada "tp variável vazia"
+
+# o pytest rodado AQUI depois de um vermelho do MBP (a confirmação local) também sai sob o taskpolicy: é o mesmo run_local
+tpreset; rm -f "$T/city/.gc/gate-pytest.off"; mbp_red; rc=$(STUB_LOCAL_RCS=1 run -- tests/test_a.py tests/test_b.py -x -q); unset STUB_MBP_RC STUB_MBP_OUT
+expect "tp: vermelho do MBP confirmado aqui" 1 "$rc"; has "tp: a confirmação local também sai sob taskpolicy" "$TP_LOG" "TP_CALL \[-c\] \[utility\] \[$T/bin/py\]"
+# duas execuções locais na MESMA invocação (os ids passam isolados e depois o comando inteiro): UMA sonda e DUAS execuções, as duas sob o taskpolicy
+tpreset; rm -f "$T/city/.gc/gate-pytest.off"; mbp_red; rc=$(STUB_LOCAL_RCS="0 0" run -- tests/test_a.py tests/test_b.py -q); unset STUB_MBP_RC STUB_MBP_OUT
+expect "tp: ids passam isolados e o comando inteiro também" 0 "$rc"; count "tp: duas chamadas locais" "$STUB_LOG" 'LOCAL_CALL' 2
+count "tp: uma sonda + duas execuções (a sonda não se repete a cada run_local)" "$TP_LOG" 'TP_CALL' 3; count "tp: as duas execuções saem sob o clamp" "$TP_LOG" "TP_CALL \\[-c\\] \\[utility\\] \\[$T/bin/py\\]" 2
+
+# pytest e taskpolicy DE VERDADE (macOS): o processo do pytest sai com prioridade MENOR (pri maior = mais favorecido; 31 comum → 20 utility, medido em 17/12)
+if [ -x /usr/sbin/taskpolicy ] && python3 -c 'import pytest' 2>/dev/null && /usr/sbin/taskpolicy -c utility /usr/bin/true 2>/dev/null; then
+  mkdir -p "$T/prio/tests"; cat > "$T/prio/tests/test_prio.py" <<'EOF'
+import os, subprocess
+def test_grava_a_prioridade():
+    pri = subprocess.check_output(["ps", "-o", "pri=", "-p", str(os.getpid())]).decode().strip()
+    open(os.environ["PRIO_OUT"], "w").write(pri)
+EOF
+  touch "$T/city/.gc/gate-pytest.off"; export PRIO_OUT="$T/prio.out"
+  GATE_PYTEST_PY=python3 GATE_PYTEST_TASKPOLICY=off "$GP" --repo wa --dir "$T/prio" -- tests/test_prio.py -q -p no:cacheprovider >/dev/null 2>&1; sem=$(cat "$PRIO_OUT" 2>/dev/null)
+  rm -f "$PRIO_OUT"; GATE_PYTEST_PY=python3 GATE_PYTEST_TASKPOLICY=/usr/sbin/taskpolicy "$GP" --repo wa --dir "$T/prio" -- tests/test_prio.py -q -p no:cacheprovider >/dev/null 2>&1; com=$(cat "$PRIO_OUT" 2>/dev/null)
+  rm -f "$PRIO_OUT"; GATE_PYTEST_PY=python3 GATE_PYTEST_TASKPOLICY=on "$GP" --repo wa --dir "$T/prio" -- tests/test_prio.py -q -p no:cacheprovider >/dev/null 2>&1; com_on=$(cat "$PRIO_OUT" 2>/dev/null)
+  rm -f "$PRIO_OUT"; env -u GATE_PYTEST_TASKPOLICY GATE_PYTEST_PY=python3 "$GP" --repo wa --dir "$T/prio" -- tests/test_prio.py -q -p no:cacheprovider >/dev/null 2>&1; padrao=$(cat "$PRIO_OUT" 2>/dev/null)
+  n=$((n+1)); if [ -n "$sem" ] && [ "$com_on" = "$com" ] && [ "$padrao" = "$sem" ]; then echo "ok   tp DE VERDADE: \`on\` = o caminho (pri $com_on) e o padrão = off (pri $padrao)"; else echo "FAIL tp DE VERDADE: on='$com_on' caminho='$com' padrão='$padrao' off='$sem'"; fails=$((fails+1)); fi
+  n=$((n+1)); if [ -n "$sem" ] && [ -n "$com" ] && [ "$com" -lt "$sem" ] 2>/dev/null; then echo "ok   tp DE VERDADE: o pytest sob taskpolicy tem prioridade menor (pri $com < $sem)"; else echo "FAIL tp DE VERDADE: pri com taskpolicy='$com' sem='$sem' (esperado com < sem)"; fails=$((fails+1)); fi
+else
+  echo "SKIP tp DE VERDADE: sem /usr/sbin/taskpolicy, pytest ou o clamp utility neste nó — a prioridade real não foi medida (os casos com stub acima seguem valendo)"
+fi
+unset GATE_PYTEST_TASKPOLICY TP_LOG
+# ---- END wa-nqckvvp ----
 
 echo "---"; echo "$((n-fails))/$n ok"
 [ $fails -eq 0 ] && echo "SELFTEST OK" || { echo "SELFTEST FALHOU ($fails)"; exit 1; }
