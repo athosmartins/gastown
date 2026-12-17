@@ -2500,7 +2500,7 @@ if [ -z "$FORCE_STORY_ID" ]; then
             if TASK_XR_SHA=$(scan_commit_subject_for_bead "$TASK_XR_GDIR" "$TASK_XR_CONTAINER" "origin/$TASK_XR_BRANCH" "$TASK_BEAD_ID"); then
               # A bead delivered outside its store may have a branch per repo: one merged
               # is not all merged. Open marker, or a check that did not run, holds it.
-              # vazio → nenhum marker aberto, segue; falhou/ilegível → segura (não fecha)
+              # vazio → nenhum marker aberto, segue; consulta bd que falha (ou helper ausente) → segura (não fecha)
               TASK_XR_SIB_RC=0
               TASK_XR_SIBLINGS=$(gate_bead_sibling_status_lines "$GC_CITY" "$TASK_BEAD_ID") || TASK_XR_SIB_RC=$?
               if [ "$TASK_XR_SIB_RC" != "0" ] || [ -n "$TASK_XR_SIBLINGS" ]; then
@@ -2511,7 +2511,7 @@ if [ -z "$FORCE_STORY_ID" ]; then
               TASK_GDIR="$TASK_XR_GDIR"; TASK_CONTAINER="$TASK_XR_CONTAINER"; TASK_DEFAULT_BRANCH="$TASK_XR_BRANCH"
               TASK_DELIVERY_NOTE=" Delivered in rig $TASK_XR_RIG (named by the gate's merge comment, not the bead's store): commit $TASK_XR_SHA on origin/$TASK_XR_BRANCH (ga-qgpmnvh)."
             else
-              TASK_XR_LOOKED="; nor in origin/$TASK_XR_BRANCH of rig $TASK_XR_RIG, which the gate's merge comment names"
+              TASK_XR_LOOKED="; nor found in origin/$TASK_XR_BRANCH of rig $TASK_XR_RIG, named by the gate's merge comment (an unreadable repo or ref reads the same)"
             fi
             ;;
           1) : ;;
