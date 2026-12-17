@@ -256,7 +256,7 @@ tt_conf=""
 [ -n "$city" ] && tt_conf="$city/.gc/cache-ttl-ab.conf"
 if [ -n "$tt_conf" ] && [ -f "$tt_conf" ] && [ "${GC_CACHE_TTL_AB:-}" != "0" ] && [ ! -e "$city/.gc/no-cache-ttl-ab" ]; then
   tt_salt=""; tt_enroll=""; tt_pct=""; tt_bad=""
-  # vazio → the loop reads nothing, salt/enroll stay empty and the conf is a WARN below (launch untouched); falhou/ilegível → the same: a conf that cannot be read is "salt/enroll missing", never a draw
+  # vazio → the loop reads nothing, salt/enroll stay empty and the conf is a WARN below (launch untouched); falhou/ilegível → the same: a conf that cannot be read ends in that WARN too, never a draw
   while IFS='=' read -r tt_k tt_v || [ -n "$tt_k" ]; do
     tt_k="${tt_k//[[:space:]]/}"
     case "$tt_k" in ''|'#'*) continue ;; esac
