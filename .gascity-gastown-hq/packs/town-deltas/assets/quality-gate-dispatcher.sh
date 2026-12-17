@@ -6836,7 +6836,7 @@ _gate_variable_count_wait_retry() {
 }
 
 _gate_variable_session_count() {
-  local _gvsc_json
+  local _gvsc_json _gvsc_to="${GATE_SESSION_LIST_TIMEOUT_SECS:-30}"
   _GVSC_N=""; _GVSC_DETAIL=""
   if [ -n "${GC_VARIABLE_SESSION_COUNT_OVERRIDE:-}" ]; then
     case "$GC_VARIABLE_SESSION_COUNT_OVERRIDE" in
@@ -6852,7 +6852,12 @@ _gate_variable_session_count() {
        if _gate_variable_count_wait_retry; then return 0; fi
        return 1 ;;
   esac
-  if ! _gvsc_json=$(gc_json_or_unknown timeout "${GATE_SESSION_LIST_TIMEOUT_SECS:-30}" gc --city "$GC_CITY" session list --json); then
+  # ga-xd9k3vs: the knob is «inteiro >= 1, senão 30»; 0 / 00 / 000 / texto / vazio → 30 (`timeout 00` = sem limite: um gc pendurado seguraria o pick). Mesmo corte do caminho tmux acima, sem zeros à esquerda.
+  # vazio → 30; falhou/ilegível (não é só dígitos) → 30 também, nunca o valor cru.
+  case "$_gvsc_to" in ''|*[!0-9]*) _gvsc_to=30 ;; esac
+  _gvsc_to="${_gvsc_to#"${_gvsc_to%%[!0]*}"}"
+  [ -n "$_gvsc_to" ] || _gvsc_to=30
+  if ! _gvsc_json=$(gc_json_or_unknown timeout "$_gvsc_to" gc --city "$GC_CITY" session list --json); then
     return 1
   fi
   if ! _GVSC_N=$(printf '%s' "$_gvsc_json" | jq -r \

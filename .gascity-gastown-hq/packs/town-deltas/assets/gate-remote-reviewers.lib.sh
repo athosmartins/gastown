@@ -53,9 +53,9 @@ GATE_REMOTE_MINI16_COOLDOWN_SECS="${GATE_REMOTE_MINI16_COOLDOWN_SECS:-7200}"
 # ga-oonv3sa: o disjuntor PRÓPRIO do MBP (o gêmeo do do 16): 3 desfechos ruins seguidos (revisor morto antes de entregar, TIMEOUT, identity-unlinked) tiram o MBP do gate por 2 h
 GATE_REMOTE_MBP_BREAKER_N="${GATE_REMOTE_MBP_BREAKER_N:-3}"
 GATE_REMOTE_MBP_COOLDOWN_SECS="${GATE_REMOTE_MBP_COOLDOWN_SECS:-7200}"
-# Segundos que o `list-running` pode levar. Só inteiro >= 1; vazio, texto ou 0 voltam ao padrão (`timeout 0` = sem limite).
+# Segundos que o `list-running` pode levar. Só inteiro >= 1; vazio, texto ou 0 em qualquer grafia (0, 00, 000) voltam ao padrão (`timeout 0` = sem limite) — `_gate_remote_posint`.
 GATE_REMOTE_PROBE_SECS="${GATE_REMOTE_PROBE_SECS:-30}"
-# Segundos que o `hetzner-claude.py gate` pode levar (com o cache vencido custa 1 ssh e, de hora em hora, uma chamada de modelo). Mesma regra: inteiro >= 1, senão o padrão.
+# Segundos que o `hetzner-claude.py gate` pode levar (com o cache vencido custa 1 ssh e, de hora em hora, uma chamada de modelo). Mesma regra: inteiro >= 1 (0, 00, 000 não valem), senão o padrão.
 GATE_REMOTE_CLAUDE_SECS="${GATE_REMOTE_CLAUDE_SECS:-40}"
 
 GATE_REMOTE_PICK_TEMPLATE=""
@@ -84,13 +84,26 @@ gate_remote_flag_state() {
   return 0
 }
 
+# _gate_remote_posint <valor> <padrão> — imprime o valor como inteiro DECIMAL >= 1, ou o padrão (ga-xd9k3vs). Uma linha, sempre rc 0.
+#   vazio / texto / 0 em QUALQUER grafia (0, 00, 000) → o padrão. O idioma antigo `case "$v" in ''|*[!0-9]*|0)` só pegava o 0 LITERAL: `00` passava e virava `timeout -k 5 00` (= sem limite) ou
+#   GC_SESSION_CACHE_MAX_AGE=00 (= o modo watcher do shim desligado). Os zeros à esquerda saem por expansão de texto, sem aritmética: dentro de $(( )) o bash leria 08 como octal e abortaria o chamador.
+#   vazio (valor ausente) → o padrão; falhou/ilegível (não é só dígitos) → o padrão também, NUNCA o valor cru nem «sem limite».
+_gate_remote_posint() {
+  local v="${1:-}" d="${2:-}"
+  case "$v" in ''|*[!0-9]*) printf '%s' "$d"; return 0 ;; esac
+  v="${v#"${v%%[!0]*}"}"
+  case "$v" in '') printf '%s' "$d" ;; *) printf '%s' "$v" ;; esac
+  return 0
+}
+
 # _gate_remote_template_cap — max_active_sessions do template remoto, ou nada.
 #   linha ausente / arquivo ausente / valor que não é inteiro >= 1 → imprime NADA (o chamador trata como `unknown`, nunca inventa teto)
 _gate_remote_template_cap() {
   local toml="${GATE_REMOTE_AGENT_TOML:-${GC_CITY:-}/agents/${GATE_REMOTE_TEMPLATE}/agent.toml}" v=""
   [ -r "$toml" ] || return 0
   v="$(sed -n 's/^max_active_sessions *= *\([0-9][0-9]*\).*/\1/p' "$toml" 2>/dev/null | head -n 1)" || v=""
-  case "$v" in ''|*[!0-9]*|0) return 0 ;; esac
+  v="$(_gate_remote_posint "$v" "")"
+  [ -n "$v" ] || return 0
   printf '%s' "$v"
   return 0
 }
@@ -134,7 +147,7 @@ _gate_remote_host_facts() {
 #   soube) e saída vazia. vazio → unknown (um gate que não disse nada não disse "ok"); falhou/ilegível → unknown também.
 _gate_remote_claude_state() {
   local bin="${GATE_REMOTE_CLAUDE_BIN:-${GC_CITY:-}/scripts/hetzner-claude.py}" secs="$GATE_REMOTE_CLAUDE_SECS" py="" tbin="" raw="" rc=0 first=""
-  case "$secs" in ''|*[!0-9]*|0) secs=40 ;; esac
+  secs="$(_gate_remote_posint "$secs" 40)"
   [ -r "$bin" ] || { printf 'unknown:%s not readable' "$bin"; return 0; }
   py="$(command -v python3 2>/dev/null || true)"
   [ -n "$py" ] || { printf 'unknown:no python3 to run the Claude gate'; return 0; }
@@ -170,7 +183,7 @@ _gate_remote_carry_entry() {
 #   com o `list-running` e conta (contar a mais só adia uma admissão). Sessão de outro template, ou em outro estado, não conta.
 #   A lista vem do shim em modo WATCHER (GC_SESSION_CACHE_MAX_AGE > 0, TTL 30, como a contagem do teto local do dispatcher): o pick nunca ESPERA uma leitura do Dolt; com o cache mais velho que o TTL o shim no máximo dispara o refresh
 #   destacado e único que todos os watchers já compartilham. GATE_SESSION_LIST_SHIM troca o caminho (costura do dispatcher e dos selftests); GATE_SESSION_LIST_TIMEOUT_SECS (padrão 30) e GATE_REMOTE_PENDING_MAX_AGE_SECS (idade máxima
-#   do cache, padrão 300, o mesmo padrão da contagem do teto local) só valem inteiros >= 1, senão o padrão.
+#   do cache, padrão 300, o mesmo padrão da contagem do teto local) só valem inteiros >= 1 (0 em qualquer grafia, 00 e 000 inclusos, volta ao padrão: `_gate_remote_posint`), senão o padrão.
 #   Soma a CARGA DO SWEEP (cabeçalho, «A carga do sweep»): as entradas de GATE_REMOTE_SWEEP_SPAWNS do template, com até GATE_REMOTE_PENDING_CARRY_SECS (padrão 420) de idade, que não estão no `list-running` nem na lista do cache.
 #   vazio (lista lida, nenhuma pendente do template, sem carga que valha) → 0, e 0 vale; falhou/ilegível (sem caminho do shim, ele ausente ou ilegível, sem timeout/gtimeout, rc ≠ 0, estouro, saída que não é JSON, {"ok":false}, sem o array `sessions`,
 #   saída vazia, uma entrada da carga malformada, o relógio mudo) → unknown, NUNCA 0
@@ -178,9 +191,9 @@ _gate_remote_pending_count() {
   local tpl="${1:-}" running="${2:-}" tbin="${3:-}" shim="${GATE_SESSION_LIST_SHIM:-}" secs="${GATE_SESSION_LIST_TIMEOUT_SECS:-30}" max="${GATE_REMOTE_PENDING_MAX_AGE_SECS:-300}" raw="" rc=0 n=""
   local cwin="${GATE_REMOTE_PENDING_CARRY_SECS:-420}" carry="" e="" f="" ep="" et="" en="" now="" nl='
 '
-  case "$secs" in ''|*[!0-9]*|0) secs=30 ;; esac
-  case "$max" in ''|*[!0-9]*|0) max=300 ;; esac
-  case "$cwin" in ''|*[!0-9]*|0) cwin=420 ;; esac
+  secs="$(_gate_remote_posint "$secs" 30)"
+  max="$(_gate_remote_posint "$max" 300)"
+  cwin="$(_gate_remote_posint "$cwin" 420)"
   if [ -z "$shim" ]; then
     [ -n "${GC_CITY:-}" ] || { printf 'unknown:session list unreadable (no path for the cache shim: GC_CITY is empty)'; return 0; }
     shim="${GC_CITY}/scripts/gc-session-list-cached.sh"
@@ -241,7 +254,7 @@ EOF
 #   vazio (o JSON não traz session_name) → nada é anotado e o log diz; falhou/ilegível (jq falhou, o nome ou o template não é uma ficha simples [A-Za-z0-9_.-], o relógio mudo) → idem
 gate_remote_note_spawn() {
   local tpl="${1:-}" json="${2:-}" name="" now="" e="" f="" ep="" kept="" cwin="${GATE_REMOTE_PENDING_CARRY_SECS:-420}"
-  case "$cwin" in ''|*[!0-9]*|0) cwin=420 ;; esac
+  cwin="$(_gate_remote_posint "$cwin" 420)"
   case "$tpl" in ''|*[!A-Za-z0-9_.-]*) _gate_remote_mini16_say "pending carry: the template name is not a plain token - the new session is NOT noted (only the session-list cache covers it, with its blind window)"; return 0 ;; esac
   name="$(printf '%s' "$json" | jq -r '.session_name // empty | tostring' 2>/dev/null)" || name=""
   case "$name" in
@@ -270,7 +283,7 @@ EOF
 gate_remote_node_state() {
   local ssh_bin="${GATE_REMOTE_SSH_BIN:-${GC_CITY:-}/scripts/gc-session-ssh}" secs="$GATE_REMOTE_PROBE_SECS"
   local tbin="" facts="" cap="" rig="" rel="" host="" tcap="" raw="" rc=0 line="" total=0 rem=0 cg="" pend=""
-  case "$secs" in ''|*[!0-9]*|0) secs=30 ;; esac
+  secs="$(_gate_remote_posint "$secs" 30)"
 
   # Config do host. VAZIO ou ilegível = não sabemos os tetos nem qual host serve o revisor = unknown (nunca "cabe"). A linha só vale inteira (cap, rig, rel E host):
   # sem o `host=` não há como perguntar só por ele à sonda, e o cap de um host contra a contagem de todos não quer dizer nada.
