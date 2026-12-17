@@ -137,8 +137,8 @@ PILOT_BEAD_STATE_PY_OVERRIDE="$GOOD_BSP"
 echo "Scenario: os 3 pontos de uso passam o updated_at da bead (sem ele a regra desliga SEM um som)"
 SRC_CALLS=$(grep -v '^[[:space:]]*#' "$SRC" | grep -c '_session_is_live_builder "' || true)
 SRC_WITH=$(grep -v '^[[:space:]]*#' "$SRC" | grep -cE '_session_is_live_builder "\$[_a-z0-9]+" "\$[_a-z0-9]+"' || true)
-if [ "$SRC_CALLS" = 3 ] && [ "$SRC_WITH" = 3 ]; then echo "  ok   AT-14 os 3 pontos de uso passam 2 argumentos (calls=$SRC_CALLS com-updated_at=$SRC_WITH)"
-else echo "  FAIL AT-14 pontos de uso: $SRC_CALLS, com 2 argumentos: $SRC_WITH (esperado 3 e 3)"; FAILS=$((FAILS+1)); fi
+if [ "$SRC_CALLS" = 4 ] && [ "$SRC_WITH" = 4 ]; then echo "  ok   AT-14 os 4 pontos de uso passam 2 argumentos (calls=$SRC_CALLS com-updated_at=$SRC_WITH)"
+else echo "  FAIL AT-14 pontos de uso: $SRC_CALLS, com 2 argumentos: $SRC_WITH (esperado 4 e 4)"; FAILS=$((FAILS+1)); fi
 
 echo ""
 if [ "$FAILS" -eq 0 ]; then echo "SELFTEST PASS"; exit 0
