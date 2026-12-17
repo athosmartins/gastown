@@ -803,14 +803,17 @@ else
   D8="$T8/supervisor-liveness.stamps.d"
   if [ -d "$D8" ] && [ ! -L "$D8" ] && [ "$(x_mode "$D8")" = "700" ] && [ -O "$D8" ]; then ok "X8: the stamp directory is a real directory, ours, mode 700"
   else bad "X8: stamp directory missing, a symlink, not ours, or not 700 (mode=$(x_mode "$D8" 2>/dev/null))"; fi
-  [ "$(ls -A "$D8" 2>/dev/null | wc -l | tr -d ' ')" = "1" ] && ok "X8: the stamp is inside it" || bad "X8: expected one stamp inside $D8, found: $(ls -A "$D8" 2>/dev/null | tr '\n' ' ')"
+  # this run also raises the sample-state alarm (ga-6i3poju: the final write of the state fails in the same read-only directory),
+  # which has its own key and its own stamp: so look for the stamp of the alarm under test, not for "the only one"
+  [ -f "$D8/state-unwritable.stamp" ] && [ ! -L "$D8/state-unwritable.stamp" ] && ok "X8: the stamp is inside it" || bad "X8: expected state-unwritable.stamp (a regular file) inside $D8, found: $(ls -A "$D8" 2>/dev/null | tr '\n' ' ')"
   N8=$(grep -c 'cannot be written' "$CITY_X8/.fake/notify.log" 2>/dev/null || true)
   [ "$N8" = "1" ] && ok "X8: two runs in a row -> ONE alarm (the stamp in the private directory still throttles)" || bad "X8: alarms=$N8 (want 1)"
 
   # X9: the stamp file itself is a symlink inside our own private directory -> not written through either
   CITY_X9="$SCRATCH_ROOT/city-x9"; T9="$SCRATCH_ROOT/tmp-x9"; V9="$SCRATCH_ROOT/victim-x9"; mkdir -p "$T9"; echo "keep me" > "$V9"; touch -t 202001010000 "$V9"
   x_alarm_city "$CITY_X9"; x_alarm_runs "$CITY_X9" "$T9" 1
-  S9="$(ls -A "$T9/supervisor-liveness.stamps.d" 2>/dev/null | head -1)"
+  # the stamp of the alarm under test by its key (the sample-state alarm of ga-6i3poju stamps its own file in the same directory)
+  S9=""; [ -f "$T9/supervisor-liveness.stamps.d/state-unwritable.stamp" ] && S9="state-unwritable.stamp"
   if [ -n "$S9" ]; then
     rm -f "$T9/supervisor-liveness.stamps.d/$S9"; ln -s "$V9" "$T9/supervisor-liveness.stamps.d/$S9"
     touch -h -t 202001010000 "$T9/supervisor-liveness.stamps.d/$S9"
@@ -821,7 +824,7 @@ else
   # X9b: the same swap, but the symlink is FRESH (its own mtime says "spoke a second ago"): a link is not a stamp, so the alarm speaks again
   CITY_X9B="$SCRATCH_ROOT/city-x9b"; T9B="$SCRATCH_ROOT/tmp-x9b"; V9B="$SCRATCH_ROOT/victim-x9b"; mkdir -p "$T9B"; echo "keep me" > "$V9B"
   x_alarm_city "$CITY_X9B"; x_alarm_runs "$CITY_X9B" "$T9B" 1
-  S9B="$(ls -A "$T9B/supervisor-liveness.stamps.d" 2>/dev/null | head -1)"
+  S9B=""; [ -f "$T9B/supervisor-liveness.stamps.d/state-unwritable.stamp" ] && S9B="state-unwritable.stamp"
   if [ -n "$S9B" ]; then
     rm -f "$T9B/supervisor-liveness.stamps.d/$S9B"; ln -s "$V9B" "$T9B/supervisor-liveness.stamps.d/$S9B"
     x_alarm_city "$CITY_X9B"; x_alarm_runs "$CITY_X9B" "$T9B" 1

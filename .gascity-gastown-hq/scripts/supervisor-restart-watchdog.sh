@@ -66,14 +66,20 @@
 #   .gc/supervisor-hold  a deliberate stop: no relaunch while the file is < 2 h
 #                        old (`touch .gc/supervisor-hold` before stopping it on
 #                        purpose; a hold older than that expires, because a
-#                        forgotten hold would repeat this incident).
+#                        forgotten hold would repeat this incident). A hold whose
+#                        mtime is AHEAD of the clock has no readable age: no
+#                        relaunch and a p5 page, like any hold that cannot be
+#                        read (ga-6i3poju).
 # The plist asks launchd for a run every 60 s (StartInterval) so a SIGTERM is
 # relaunched in about 2 min, inside the 3 min the bead asks for — once THAT plist
 # is the loaded one: a job still loaded from the old copy keeps ticking every 900 s
 # (relaunch 15-30 min after the exit) until it is bootout/bootstrapped
 # (docs/runbooks/supervisor-restart-watchdog.md, Deploy). The expensive half (lsof, the
 # runs counter, the ledger below) is gated to one sample per 14 min
-# (SRW_SAMPLE_EVERY), so the ledger and the lsof cost stay as they were. Liveness
+# (SRW_SAMPLE_EVERY), so the ledger and the lsof cost stay as they were. The gate
+# claims its slot in the state file BEFORE that half runs: when the state cannot be
+# written there is NO sample (a WARN and a p4 page instead), not one per 60 s tick
+# (ga-6i3poju). Liveness
 # events go to their own ledger, .gc/logs/supervisor-liveness.jsonl, because the
 # death-count query below assumes every line of the sample ledger has a
 # delta_since_last. The sample also audits the KEEPALIVE of the LOADED job
@@ -290,15 +296,20 @@ _srw_mtime() {
 }
 
 # none | active | expired | unreadable.  A hold that exists but whose age cannot
-# be read counts as "unreadable" and does NOT relaunch: someone asked for a stop
-# on purpose, and guessing wrong would bring a supervisor back over their head.
+# be read — its mtime does not read, or reads AHEAD of the clock — counts as
+# "unreadable" and does NOT relaunch: someone asked for a stop on purpose, and
+# guessing wrong would bring a supervisor back over their head. The caller pages
+# for it (hold_unreadable), which is what a future-dated hold used to lack: read as
+# "active", it held in silence and never expired until the clock caught up
+# (ga-6i3poju: the clock stepped back after the touch, or a `touch -d` into the future).
 _srw_hold_state() {
   local _mt
-  # vazio → no file = no hold; falhou/ilegível → the file exists but its mtime does not read = "unreadable" (inert: no relaunch, alarm)
+  # vazio → no file = no hold; falhou/ilegível → the file exists but its mtime does not read, or reads ahead of the clock = "unreadable" (inert: no relaunch, alarm)
   [ -e "$HOLD_FILE" ] || { printf 'none'; return 0; }
   _mt="$(_srw_mtime "$HOLD_FILE")" || { printf 'unreadable'; return 0; }
-  # a stamp ahead of the clock (clock stepped back) is still a hold somebody wrote: active
-  if [ "$_mt" -ge "$NOW_EPOCH" ] || [ $(( NOW_EPOCH - _mt )) -lt "$LV_HOLD_MAX" ]; then printf 'active'; else printf 'expired'; fi
+  # same rule as every other stamp in this file (the liveness record, the sample gate, the alarm stamps): one ahead of the clock is not an age
+  [ "$_mt" -le "$NOW_EPOCH" ] || { printf 'unreadable'; return 0; }
+  if [ $(( NOW_EPOCH - _mt )) -lt "$LV_HOLD_MAX" ]; then printf 'active'; else printf 'expired'; fi
 }
 
 # The liveness state file: {down_since_epoch, last_kick_epoch, kicks, last_notify_epoch}.
@@ -384,7 +395,8 @@ _srw_deliver() {  # <title> <priority> <message>
 # LV_NOTIFY_EVERY instead of one a minute. Without a directory we can trust it speaks every time (ga-tbrbnax).
 # Sets LV_LAST_NOTIFY (and the alarm's stamp) only when _srw_deliver says the page really went out: a notify that
 # is missing, failed or timed out did not speak, and counting it as sent would silence the next, working attempt
-# for LV_NOTIFY_EVERY.
+# for LV_NOTIFY_EVERY. The optional 4th word is the notification's title: the default fits the outage alarms, and the
+# sample-state alarm (ga-6i3poju) is about a supervisor that may be alive, so it says "Supervisor watchdog".
 
 # The private directory for the "cannot act" stamps. ga-tbrbnax: the stamp used to be a file at a predictable path
 # in TMPDIR (/tmp when TMPDIR is unset) written with ': >', which follows a symlink someone planted there and
@@ -402,8 +414,8 @@ _srw_stamp_dir() {
   printf '%s' "$_d"
 }
 
-_srw_lv_notify() {  # <priority> <message> [force | alarm-key]
-  local _mode="${3:-}" _stamp="" _dir="" _m
+_srw_lv_notify() {  # <priority> <message> [force | alarm-key] [title]
+  local _mode="${3:-}" _title="${4:-Supervisor down}" _stamp="" _dir="" _m
   case "$_mode" in
     force) ;;
     '')
@@ -418,7 +430,7 @@ _srw_lv_notify() {  # <priority> <message> [force | alarm-key]
       fi ;;
   esac
   # vazio → n/a (only _srw_deliver's exit status counts); falhou → nothing is stamped and LV_LAST_NOTIFY stays, so a later run that has this page to send tries again
-  _srw_deliver "Supervisor down" "$1" "$2" || return 0
+  _srw_deliver "$_title" "$1" "$2" || return 0
   if [ -n "$_stamp" ]; then
     # Re-stamp: remove the name (the link itself, never its target) and create it again with noclobber, which opens
     # O_EXCL and so never follows a symlink. vazio → n/a; falhou → no stamp: only the throttle is lost, the alarm repeats.
@@ -499,7 +511,7 @@ _srw_liveness() {
       return 0 ;;
     unreadable)
       LV_ACTION="hold_unreadable"; _srw_lv_event hold_unreadable "$_age" "$LV_KICKS" null null unreadable
-      _srw_lv_notify 5 "supervisor down at least ${_age}s and ${HOLD_FILE} exists but its age cannot be read — NOT relaunching. Remove the file or fix it." hold-unreadable
+      _srw_lv_notify 5 "supervisor down at least ${_age}s and ${HOLD_FILE} exists but its age cannot be read (its mtime is unreadable or ahead of the clock) — NOT relaunching. Remove the file, or touch it again for a fresh hold." hold-unreadable
       return 0 ;;
   esac
 
@@ -887,17 +899,49 @@ _srw_keepalive_alarm() {
   return 0
 }
 
+# ---- the sample gate's memory (ga-6i3poju) ----
+# `sample_epoch` in $STATE_FILE says when the last full sample was taken. Only the LAST block of a run used to write it,
+# so a write that failed there (disk full, .gc/state not writable) left the gate open: every 60 s tick then took the full
+# sample (lsof walk + ledger line) instead of one per SAMPLE_EVERY. That block also moved its temp file over the state
+# even when jq had failed, and a jq that hits a full disk leaves an EMPTY file: runs, log_offset and sample_epoch were all lost.
+# Now the slot is CLAIMED before the expensive half, and only sample_epoch moves: the rest of the record is the baseline the
+# next delta is computed against, so it stays as it was until the run has a whole new record to replace it with. A claim
+# that cannot be written means NO sample this run (nothing would remember that it was taken, so it would repeat on every
+# tick); the caller says so with a WARN and a keyed page instead of skipping in silence.
+# rc 0 = the claim landed. rc 1 = it did NOT: the state file is exactly as it was and the temp file is gone.
+_srw_sample_claim() {
+  local _tmp
+  # vazio → mktemp printed nothing: there is no file to claim with; falhou/ilegível → the same, rc 1 and nothing was touched
+  _tmp="$(mktemp "${STATE_FILE}.XXXXXX" 2>/dev/null)" || return 1
+  # vazio → no state file yet (first run), or one that does not parse as an object (its runs/log_offset were never readable: PREV_RUNS is empty): a fresh {sample_epoch};
+  # falhou/ilegível → neither jq left a non-empty record in the temp file (full disk, no permission): rc 1, the state file is not touched
+  if { [ -f "$STATE_FILE" ] && jq --argjson e "$NOW_EPOCH" 'if type == "object" then .sample_epoch = $e else error("not an object") end' "$STATE_FILE" > "$_tmp" 2>/dev/null && [ -s "$_tmp" ]; } \
+     || { jq -n --argjson e "$NOW_EPOCH" '{sample_epoch:$e}' > "$_tmp" 2>/dev/null && [ -s "$_tmp" ]; }; then
+    if mv "$_tmp" "$STATE_FILE" 2>/dev/null; then return 0; fi
+  fi
+  rm -f "$_tmp" 2>/dev/null
+  return 1
+}
+
 # ---- liveness first, then the sample gate (ga-o7l5t36) ----
 _srw_liveness
 
 # The expensive half (lsof, the runs counter, the ledger) runs once per SAMPLE_EVERY, not once per
-# 60 s tick. vazio → no sample_epoch yet (older state file, or none) = a sample is due; falhou/ilegível → the same, never "skip forever"
-if [ "$SAMPLE_EVERY" -gt 0 ] && [ -f "$STATE_FILE" ]; then
-  _last_sample="$(jq -r '.sample_epoch // empty' "$STATE_FILE" 2>/dev/null)"
-  case "$_last_sample" in
-    ''|*[!0-9]*) ;;
-    *) if [ "$_last_sample" -le "$NOW_EPOCH" ] && [ $(( NOW_EPOCH - _last_sample )) -lt "$SAMPLE_EVERY" ]; then exit 0; fi ;;
-  esac
+# 60 s tick. vazio → no sample_epoch yet (older state file, or none) = a sample is due; falhou/ilegível → the same: a stamp that does not read, or reads ahead of the clock, never holds the gate shut
+if [ "$SAMPLE_EVERY" -gt 0 ]; then
+  if [ -f "$STATE_FILE" ]; then
+    _last_sample="$(jq -r '.sample_epoch // empty' "$STATE_FILE" 2>/dev/null)"
+    case "$_last_sample" in
+      ''|*[!0-9]*) ;;
+      *) if [ "$_last_sample" -le "$NOW_EPOCH" ] && [ $(( NOW_EPOCH - _last_sample )) -lt "$SAMPLE_EVERY" ]; then exit 0; fi ;;
+    esac
+  fi
+  # A sample is due: claim the slot BEFORE the expensive half. vazio → n/a (only the exit status counts); falhou → no sample this run (inert: no lsof, no ledger line, no fd guard), plus a WARN and a keyed page
+  if ! _srw_sample_claim; then
+    log "WARN: ${STATE_FILE} did not take the write — NOT taking the sample this run (nothing would remember it, so it would repeat on every tick)"
+    _srw_lv_notify 4 "supervisor watchdog: its sample state (${STATE_FILE}) does not take writes (disk full? permissions?), so the fd count and the restart counter are NOT being sampled. Fix that directory: the next run takes the sample once it writes again." sample-state-unwritable "Supervisor watchdog"
+    exit 0
+  fi
 fi
 
 _srw_measure_fds "$SUP_PID"
@@ -945,12 +989,27 @@ printf '%s\n' "$RECORD" >> "$LEDGER_FILE"
 
 # ---- persist state (atomic replace via temp+mv; jq is fine here since the
 # atomicity comes from mv, not from jq's own write) ----
-TMP_STATE="$(mktemp "${STATE_FILE}.XXXXXX")"
-jq -n --argjson runs "$RUNS" --argjson last_exit_code "$EXIT_CODE_JSON" \
-  --argjson log_offset "$LOG_SIZE" --arg sample_ts "$SAMPLE_TS" --argjson sample_epoch "$NOW_EPOCH" \
-  '{runs:$runs, last_exit_code:$last_exit_code, log_offset:$log_offset, sample_ts:$sample_ts, sample_epoch:$sample_epoch}' \
-  > "$TMP_STATE" 2>/dev/null
-mv "$TMP_STATE" "$STATE_FILE"
+# The temp file replaces the state ONLY when jq left a non-empty record in it (ga-6i3poju). Moved over it regardless, as this
+# used to do, a jq that hit a full disk left an empty file and took runs, log_offset and the sample_epoch claimed above with it.
+# vazio → mktemp printed nothing, or jq left an empty record: nothing replaces the state; falhou/ilegível → the same: the old
+# record stays as it is (its baseline and, with the gate on, the sample_epoch claimed above, which keeps the gate shut), and a
+# WARN plus a keyed page say so. When this write fails the ledger line above was already appended, so the next sample counts
+# from the old baseline again: restarts seen in this sample are counted twice in the ledger (docs/runbooks/supervisor-restart-watchdog.md,
+# "O que NÃO está resolvido").
+TMP_STATE="$(mktemp "${STATE_FILE}.XXXXXX" 2>/dev/null)" || TMP_STATE=""
+if [ -n "$TMP_STATE" ] \
+   && jq -n --argjson runs "$RUNS" --argjson last_exit_code "$EXIT_CODE_JSON" \
+        --argjson log_offset "$LOG_SIZE" --arg sample_ts "$SAMPLE_TS" --argjson sample_epoch "$NOW_EPOCH" \
+        '{runs:$runs, last_exit_code:$last_exit_code, log_offset:$log_offset, sample_ts:$sample_ts, sample_epoch:$sample_epoch}' \
+        > "$TMP_STATE" 2>/dev/null \
+   && [ -s "$TMP_STATE" ] \
+   && mv "$TMP_STATE" "$STATE_FILE" 2>/dev/null; then
+  :
+else
+  [ -z "$TMP_STATE" ] || rm -f "$TMP_STATE" 2>/dev/null
+  log "WARN: could not replace ${STATE_FILE} — the old record stays"
+  _srw_lv_notify 4 "supervisor watchdog: a sample was taken but its state record (${STATE_FILE}) did not take the write (disk full? permissions?). The old record was kept; fix that directory." sample-state-unwritable "Supervisor watchdog"
+fi
 
 if [ "$DELTA" -gt 0 ]; then
   log "runs=${RUNS} (+${DELTA} since last sample) last_exit_code=${EXIT_CODE_JSON} log_matches=${CODESIGN_MATCHES}"
