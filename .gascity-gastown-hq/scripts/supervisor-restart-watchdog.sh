@@ -380,24 +380,51 @@ _srw_deliver() {  # <title> <priority> <message>
 # LV_NOTIFY_EVERY (LV_LAST_NOTIFY lives in the liveness state file). "force": always speaks (the outage
 # ended, whatever was said before). Any other 3rd word is a "cannot act" alarm keyed by that name — it has
 # no state file to remember itself in (that file may be the very thing that is broken), so it is
-# throttled by the mtime of a stamp file in TMPDIR: one alarm per LV_NOTIFY_EVERY instead of one a minute.
+# throttled by the mtime of a stamp file in a PRIVATE directory under TMPDIR (_srw_stamp_dir): one alarm per
+# LV_NOTIFY_EVERY instead of one a minute. Without a directory we can trust it speaks every time (ga-tbrbnax).
 # Sets LV_LAST_NOTIFY (and the alarm's stamp) only when _srw_deliver says the page really went out: a notify that
 # is missing, failed or timed out did not speak, and counting it as sent would silence the next, working attempt
 # for LV_NOTIFY_EVERY.
+
+# The private directory for the "cannot act" stamps. ga-tbrbnax: the stamp used to be a file at a predictable path
+# in TMPDIR (/tmp when TMPDIR is unset) written with ': >', which follows a symlink someone planted there and
+# truncates whatever it points to. Prints the directory and returns 0 only when it is a real directory (not a
+# symlink) that WE own, forced to mode 700; any other case prints nothing and returns 1, and the caller then speaks
+# without a stamp (a repeated alarm beats a silent one). mkdir does not follow a symlink at the last component, so
+# a link planted between the check and the mkdir makes the mkdir fail instead of redirecting it.
+_srw_stamp_dir() {
+  local _d="${TMPDIR:-/tmp}/supervisor-liveness.stamps.d"
+  # vazio → no directory yet: make it, mode 700; falhou/ilegível → a symlink, someone else's, or unmakeable: no trusted directory, print nothing and return 1
+  [ -L "$_d" ] && return 1
+  [ -e "$_d" ] || mkdir -m 700 "$_d" 2>/dev/null || return 1
+  [ -d "$_d" ] && [ ! -L "$_d" ] && [ -O "$_d" ] || return 1
+  chmod 700 "$_d" 2>/dev/null || return 1
+  printf '%s' "$_d"
+}
+
 _srw_lv_notify() {  # <priority> <message> [force | alarm-key]
-  local _mode="${3:-}" _stamp="" _m
+  local _mode="${3:-}" _stamp="" _dir="" _m
   case "$_mode" in
     force) ;;
     '')
       if [ "$LV_KICKS" -gt 3 ] && [ -n "$LV_LAST_NOTIFY" ] && [ $(( NOW_EPOCH - LV_LAST_NOTIFY )) -lt "$LV_NOTIFY_EVERY" ]; then return 0; fi ;;
     *)
-      _stamp="${TMPDIR:-/tmp}/supervisor-liveness.${_mode}.stamp"
-      # vazio → no stamp = never spoke, speak; falhou/ilegível → an mtime that does not read, or one ahead of the clock, speaks too (a repeated alarm beats a silent one)
-      if _m="$(_srw_mtime "$_stamp")" && [ "$_m" -le "$NOW_EPOCH" ] && [ $(( NOW_EPOCH - _m )) -lt "$LV_NOTIFY_EVERY" ]; then return 0; fi ;;
+      # vazio → no trusted directory: _stamp stays empty, no throttle, speak; falhou/ilegível → same (a directory that is a symlink or not ours is not trusted)
+      _dir="$(_srw_stamp_dir)" || _dir=""
+      [ -z "$_dir" ] || _stamp="$_dir/${_mode}.stamp"
+      if [ -n "$_stamp" ]; then
+        # vazio → no stamp = never spoke, speak; falhou/ilegível → a stamp that is a symlink, an mtime that does not read, or one ahead of the clock, speaks too (a repeated alarm beats a silent one)
+        if [ ! -L "$_stamp" ] && _m="$(_srw_mtime "$_stamp")" && [ "$_m" -le "$NOW_EPOCH" ] && [ $(( NOW_EPOCH - _m )) -lt "$LV_NOTIFY_EVERY" ]; then return 0; fi
+      fi ;;
   esac
   # vazio → n/a (only _srw_deliver's exit status counts); falhou → nothing is stamped and LV_LAST_NOTIFY stays, so a later run that has this page to send tries again
   _srw_deliver "Supervisor down" "$1" "$2" || return 0
-  [ -z "$_stamp" ] || : > "$_stamp" 2>/dev/null
+  if [ -n "$_stamp" ]; then
+    # Re-stamp: remove the name (the link itself, never its target) and create it again with noclobber, which opens
+    # O_EXCL and so never follows a symlink. vazio → n/a; falhou → no stamp: only the throttle is lost, the alarm repeats.
+    rm -f "$_stamp" 2>/dev/null
+    ( set -C; : > "$_stamp" ) 2>/dev/null
+  fi
   LV_LAST_NOTIFY="$NOW_EPOCH"
   return 0
 }
