@@ -35,6 +35,10 @@
 		<key>PATH</key>
 		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/athos/go/bin:/Users/athos/.local/bin</string>
 	</dict>
+	<!-- Interactive: without a ProcessType launchd runs the job at priority 20, below the agent sessions and tests (31). On a busy mini it then got
+	     1.2-1.9 s of CPU in 6 s; Interactive got 6.0 (measured 16/12/2026, ga-l23lwma). -->
+	<key>ProcessType</key>
+	<string>Interactive</string>
 	<key>Label</key>
 	<string>com.gascity.quality-gate-dispatcher</string>
 	<key>ProgramArguments</key>
