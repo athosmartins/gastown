@@ -7081,7 +7081,9 @@ gate_abort_retire_run() {
 #      after GATE_BD_CREATE_RETRY_SLEEP seconds (default 5; only BETWEEN attempts), the
 #      bead is READ BACK by the labels of the create plus a token line the create carried in its description (`create_token: ...`): found → adopted
 #      (`bd-create LANDED`); read fine, not there → the next attempt; read FAILED → unknown, NOT "not there": no second create (`bd-create UNKNOWN`) and
-#      the caller's old outcome follows. The LAST attempt is read back too, so a bead that landed is never left untracked.
+#      the caller's old outcome follows. The LAST attempt is read back too — right after the failure, with no nap (the nap runs only BETWEEN
+#      attempts) — so a bead that is already visible then is adopted; one that commits AFTER that read is not seen, and stays an orphan that
+#      Phase C sweeps until its timeout (same window as the duplicate case above).
 #   3. GATE_BD_CREATE_TRIES attempts (1-5, default 2; anything else is 2); the nap is 0-99 s (default 5; anything else is 5).
 #   4. ga-9r7febl: a read-back that cannot answer is asked AGAIN (GATE_BD_READBACK_TRIES reads in all, 1-5, default 3; the same nap between them) before it
 #      counts as UNKNOWN. Measured 14-15/12: 13 admissions aborted ("bd-create GAVE UP ... after 1 attempt(s)") because the read-back failed in the SAME Dolt

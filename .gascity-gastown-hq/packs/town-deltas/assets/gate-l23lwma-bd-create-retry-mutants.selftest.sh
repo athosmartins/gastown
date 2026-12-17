@@ -38,7 +38,7 @@ labels-not-collected@@R1 R2 V1 V3@@    [ "$prev" != "-l" ] || want+=("$a")@@    
 success-keeps-looping@@R5 H1 V5@@      log "bd-create ok: $what id=$id secs=$secs attempt=$try/$tries"<NL>      return 0@@      log "bd-create ok: $what id=$id secs=$secs attempt=$try/$tries"<NL>      continue
 nonzero-rc-with-id-rejected@@R9@@    if [ -n "$id" ]; then<NL>      GATE_BD_CREATED_ID="$id"@@    if [ -n "$id" ] && [ "$rc" -eq 0 ]; then<NL>      GATE_BD_CREATED_ID="$id"
 json-flag-dropped@@R5 R1 V5@@ --json 2>"${ef:-/dev/null}") || rc=$?@@ 2>"${ef:-/dev/null}") || rc=$?
-title-dropped@@R5 V5@@create "$title" ${flags[@]+"${flags[@]}"}@@create ${flags[@]+"${flags[@]}"}
+title-dropped@@R5 V5@@create "$title" ${idf[@]+"${idf[@]}"} ${flags[@]+"${flags[@]}"}@@create ${idf[@]+"${idf[@]}"} ${flags[@]+"${flags[@]}"}
 seconds-constant@@R8@@    secs=$((SECONDS - t0))@@    secs=0
 nap-removed@@R1 V1 R15@@if [ "$try" -lt "$tries" ] && [ "$nap" -gt 0 ]; then sleep "$nap" || true; fi@@if [ "$try" -lt "$tries" ] && [ "$nap" -gt 0 ]; then :; fi
 nap-hardcoded@@R15@@if [ "$try" -lt "$tries" ] && [ "$nap" -gt 0 ]; then sleep "$nap" || true@@if [ "$try" -lt "$tries" ] && [ "$nap" -gt 0 ]; then sleep 5 || true

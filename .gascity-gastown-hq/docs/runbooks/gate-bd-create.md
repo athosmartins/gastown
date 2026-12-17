@@ -3,6 +3,7 @@
 - [Reading the log](#reading-the-log)
 - [Knobs](#knobs)
 - [Splitting the time of a slow create](#splitting-the-time-of-a-slow-create)
+- [Measured in production (17/12 00:18)](#measured-in-production-1712-0018)
 - [Not verified](#not-verified)
 - [Transient reads that used to end the round (ga-9r7febl)](#transient-reads-that-used-to-end-the-round-ga-9r7febl)
 
@@ -20,7 +21,8 @@ without its tracking bead (Step 6: run id `unknown`). Both creates now go throug
    create and the old outcome follows (Step 6 `unknown`, Step 7 abort) — but only after the read-back was asked `GATE_BD_READBACK_TRIES` times
    (default 3, a nap before each; ga-9r7febl: 13 admissions in 24 h on 14-15/12 aborted because the read-back failed in the SAME Dolt brown-out as the
    create and the helper stopped at the first unreadable answer). Only an ANSWERED "not there" ever lets a second create happen;
-3. the last attempt is read back too, so a bead that landed is never left untracked.
+3. the last attempt is read back too, right after the failure and with no nap (the nap runs only between attempts): a bead already visible then is
+   adopted; one that commits after that read is not seen and stays an orphan until Phase C sweeps it (same window as the duplicate case).
 
 ## Reading the log
 `grep bd-create "$GC_CITY/.gc/logs/quality-gate-dispatcher.log"`, one line per create or event: `bd-create ok: <what> id=.. secs=N attempt=n/N`,
@@ -41,6 +43,15 @@ The log gives the total (`secs`). To split client / server / commit, on the mini
 PROCESSLIST"` (is the session still running, or waiting on the commit?), `time bd -C "$GC_CITY" list -l <any label> --json --limit 1` next to
 `time bd -C "$GC_CITY" create ...` (a read is < 1 s, so the difference is the write path), and whether `.beads/issues.jsonl` changes mtime or size on
 every create (a full export of ~64k issues at the end of each write would fit 9-10 s). Close the probe beads you create.
+
+## Measured in production (17/12 00:18)
+Acceptance of the incident, read from `quality-gate-dispatcher.log`: the last 10 `bd-create ok` lines (17/12 00:10-00:17) are `secs` 0-1; the last
+`Failed to create verdict bead` was 16/12 22:43:57, i.e. 1 h 34 min clean (it came after the two commits that matter: `--id` 2b2a1a5fc, 21:47, and the 28 s
+read timeout 1ca8ca6a5, 22:00; the 16/12 21:5x and 22:43 aborts were i/o timeout and `127.0.0.1:0 can't assign requested address` brown-outs). Since 22:44: 56 creates
+`ok` (secs: 0×14, 1×5, 2×16, 3×14, 4×6, 6×1), 0 `FAILED`/`GAVE UP`. Per day: 15/12 360 ok / 51 FAILED / 28 aborts; 16/12 106 ok / 4 FAILED / 2 aborts; 17/12 18 ok / 0 / 0.
+Separate, NOT a create problem: `Phase C: the verdict beads could not be read` still shows ~13/h (22h, 23h on 16/12). That is the `bd sql` label-index read of
+`gate_labeled_beads_json`; run by hand at 00:18 it answered in 0-1 s (load average 189), so its own speed is not the cause; why it fails in the dispatcher (load spikes, a
+lock, the lib not loaded) was NOT measured. The round takes the safe path (natural order), nothing is lost. Open a bead if it must go to ~0.
 
 ## Not verified
 The cause of the 9-10 s was NOT measured: this change only keeps the evidence and removes the single point of failure. Written and tested on the
