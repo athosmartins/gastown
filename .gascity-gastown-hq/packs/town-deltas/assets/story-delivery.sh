@@ -539,66 +539,183 @@ task_commit_scoped_to_bead() {
   printf '%s\n' "$subj" | grep -Eq "(^|[^A-Za-z0-9._-])${esc}([^A-Za-z0-9_.-]|\\.?$)"
 }
 
+# task_pending_restart_job_state <hold_record_json> <hold_number>
+#   ga-4js5ffz: re-checks ONE JOB_NOT_INSTALLED hold (a scheduled-job plist the deploy brought that was not
+#   installed/loaded when the gate looked). Before this the hold was never looked at again: on 17/12 three
+#   WA beads stood 1-3 days with the plist already installed and loaded (the "no ar ≤2h" metric read 55,6%).
+#   Prints ONE line, always rc 0: "release|<evidence>" or "hold|<why>".
+#   Release needs ALL of:
+#     - the hold is the job gap, optionally with ONE more thing the caller can prove: FRESH_FAIL is present and
+#       empty; GUARDED is present and agrees with the verdict the helper demoted to "AND ALSO (<v>)" (empty with
+#       OK/SKIPPED; a daemon list with NEEDS_GUARDED_RESTART, whose proof the caller then adds — a loaded job
+#       does not fix a daemon still running old code); any other demoted verdict holds. A field that is ABSENT
+#       (a comment older than the field) is "cannot tell", not "empty".
+#     - the jobs it waits for are read from the REASON line the helper wrote (daemon-refresh.sh Step 1b builds it:
+#       "... — missing from <dir>: <labels>" and "... — present but not loaded (launchctl list): <labels>"), only
+#       from the part BEFORE "— AND ALSO (", and every label is a plain launchd label (anything else holds).
+#     - for each label, the same two facts daemon-refresh.sh checks at Step 1b: <LaunchAgents>/<label>.plist is
+#       there AND `launchctl list <label>` answers 0.
+#   Three states, never merged: loaded (rc 0) releases; launchd says the service does not exist (rc 113) is
+#   "not loaded"; anything else (another rc, a timeout, no launchctl binary) is "could not tell". Both hold.
+#   Installed+loaded is all JOB_NOT_INSTALLED ever meant — it is NOT proof a run completed (daemon-refresh.sh header,
+#   point 12), and the release comment says so.
+task_pending_restart_job_state() {
+  local rec="$1" n="$2" has guarded ff reason head also seg rest l labels="" la lc tmo="" rc out evid="" why=""
+  # vazio/falhou ao ler os campos → hold (o jq não respondeu); ausente ≠ vazio (comentário de antes dos campos)
+  has="$(printf '%s' "$rec" | jq -r '(.kv // {}) | if (has("GUARDED") and has("FRESH_FAIL") and has("REASON")) then "1" else "0" end' 2>/dev/null || true)"
+  if [ "$has" != "1" ]; then echo "hold|hold #$n (JOB_NOT_INSTALLED) lacks the GUARDED / FRESH_FAIL / REASON fields (or they could not be read) — cannot tell the job gap was its only problem"; return 0; fi
+  guarded="$(printf '%s' "$rec" | jq -r '.kv.GUARDED // ""' 2>/dev/null | tr -d '[:space:]' || true)"
+  ff="$(printf '%s' "$rec" | jq -r '.kv.FRESH_FAIL // ""' 2>/dev/null | tr -d '[:space:]' || true)"
+  if [ -n "$ff" ]; then echo "hold|hold #$n (JOB_NOT_INSTALLED) also lists daemons that restarted without becoming fresh (FRESH_FAIL='${ff}') — a loaded job does not settle them"; return 0; fi
+  reason="$(printf '%s' "$rec" | jq -r '.kv.REASON // ""' 2>/dev/null || true)"
+  head="$reason"; also=""
+  case "$reason" in
+    *" — AND ALSO ("*)
+      head="${reason%% — AND ALSO (*}"
+      also="${reason#*" — AND ALSO ("}"; also="${also%%)*}"
+      ;;
+  esac
+  # GUARDED and the demoted verdict have to agree: a daemon list needs AND ALSO (NEEDS_GUARDED_RESTART) (the caller then
+  # owes that daemon its own proof), and AND ALSO (NEEDS_GUARDED_RESTART) with an empty list contradicts itself.
+  case "$also" in
+    ''|OK|SKIPPED)
+      if [ -n "$guarded" ]; then echo "hold|hold #$n (JOB_NOT_INSTALLED) lists GUARDED='${guarded}' but its REASON says AND ALSO (${also:-none}) — the record disagrees with itself"; return 0; fi ;;
+    NEEDS_GUARDED_RESTART)
+      if [ -z "$guarded" ]; then echo "hold|hold #$n (JOB_NOT_INSTALLED) says AND ALSO (NEEDS_GUARDED_RESTART) but GUARDED is empty — the record disagrees with itself"; return 0; fi ;;
+    *) echo "hold|hold #$n (JOB_NOT_INSTALLED) carries another verdict ('$also') that this re-check does not settle"; return 0 ;;
+  esac
+  # vazio → nenhum rótulo legível: hold (não sei quais jobs ela espera)
+  while IFS= read -r seg; do
+    case "$seg" in
+      "missing from "*|"present but not loaded (launchctl list):"*) rest="${seg#*:}" ;;
+      *) continue ;;
+    esac
+    while IFS= read -r l; do
+      [ -n "$l" ] || continue
+      # rótulo = nome simples de launchd; qualquer outra coisa (caminho, ;, $, espaço colado...) segura e nunca chega ao launchctl
+      case "$l" in *[!A-Za-z0-9._-]*|[.-]*) echo "hold|hold #$n (JOB_NOT_INSTALLED) names a job label with unexpected characters ('$l')"; return 0 ;; esac
+      case " $labels " in *" $l "*) ;; *) labels="$labels $l" ;; esac
+    done <<< "$(printf '%s\n' "$rest" | tr -s ' \t' '\n\n')"
+  done <<< "${head// — /$'\n'}"
+  labels="${labels# }"
+  if [ -z "$labels" ]; then echo "hold|hold #$n (JOB_NOT_INSTALLED) names no readable job label in its REASON — cannot tell which jobs it waits for"; return 0; fi
+  la="${LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
+  lc="${LAUNCHCTL_BIN:-launchctl}"
+  command -v timeout >/dev/null 2>&1 && tmo="timeout 20"
+  for l in $labels; do
+    if [ ! -f "$la/$l.plist" ]; then why="${why}${why:+; }$l: no $l.plist in $la — not installed"; continue; fi
+    rc=0
+    # falhou/ilegível (rc ≠ 0,113; timeout; sem binário) → "could not tell": hold, e nunca igual a "not loaded"
+    out="$($tmo "$lc" list "$l" 2>&1)" || rc=$?
+    case "$rc" in
+      0)   evid="${evid}${evid:+; }$l: plist in $la and loaded in launchd (launchctl list rc 0)" ;;
+      113) why="${why}${why:+; }$l: not loaded — launchd has no such service (launchctl list rc 113)" ;;
+      *)   why="${why}${why:+; }$l: could not tell whether launchd has it loaded (launchctl list rc $rc)" ;;
+    esac
+  done
+  if [ -n "$why" ]; then echo "hold|$why"; return 0; fi
+  if [ -z "$evid" ]; then echo "hold|nothing was proven (no job evaluated)"; return 0; fi
+  echo "release|$evid"
+}
+
+# task_pending_restart_guarded_state <hold_record_json> <hold_number> <bead_id> <refresh_helper>
+#   The daemon half of the re-check, one hold record at a time (it used to be inline in the reconfirm loop;
+#   ga-4js5ffz moved it out because a JOB_NOT_INSTALLED hold that ALSO lists a GUARDED daemon owes this proof too).
+#   Prints ONE line, always rc 0: "release|<evidence>" (every named daemon fresh) or "hold|<why>".
+task_pending_restart_guarded_state() {
+  local rec="$1" n="$2" bid="$3" helper="$4"
+  local sha rig labels fallback rt extra out probe l res evid="" whys=""
+  sha="$(printf '%s' "$rec" | jq -r '.sha // ""' 2>/dev/null || true)"
+  rig="$(printf '%s' "$rec" | jq -r '.rig // ""' 2>/dev/null || true)"
+  if [ ! -r "$helper" ]; then echo "hold|the daemon-refresh helper is not readable ($helper)"; return 0; fi
+  case "$sha" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) [ "${#sha}" = "40" ] || sha="" ;; *) sha="" ;; esac
+  if [ -z "$sha" ] || [ -z "$rig" ]; then echo "hold|hold #$n names no merge sha / rig"; return 0; fi
+  # o nome do rig vai parar no get_runbook_field (um heredoc de python): só caracteres de nome de rig
+  case "$rig" in *[!A-Za-z0-9._-]*) echo "hold|hold #$n names a rig with unexpected characters"; return 0 ;; esac
+  labels="$(printf '%s' "$rec" | jq -r '[(.kv.GUARDED_OWN // ""), (.kv.GUARDED_SYMBOL_CONFIRMED // ""), (.kv.GUARDED_SYMBOL_NOT_COMPUTED // "")] | join(" ")' 2>/dev/null || true)"
+  labels="$(printf '%s\n' $labels | awk 'NF && !s[$0]++' | tr '\n' ' ')"
+  if [ -z "${labels// /}" ]; then
+    fallback="$(printf '%s' "$rec" | jq -r '.kv.GUARDED // ""' 2>/dev/null || true)"
+    labels="$(printf '%s\n' $fallback | awk 'NF && !s[$0]++' | tr '\n' ' ')"
+  fi
+  labels="${labels% }"
+  if [ -z "$labels" ]; then echo "hold|hold #$n lists no daemon (GUARDED empty) — nothing to prove it against"; return 0; fi
+  case "$labels" in *[!A-Za-z0-9._\ -]*) echo "hold|hold #$n lists a label with unexpected characters"; return 0 ;; esac
+  # vazio/falhou → sem checkout de runtime do rig: hold
+  rt="$(get_runbook_field "$rig" "runtime_dir" 2>/dev/null | head -1 || true)"
+  if [ -z "$rt" ] || [ ! -d "$rt" ] || [ "$rt" = "${GC_CITY:-}" ]; then echo "hold|rig '$rig' has no usable runtime checkout (runtime_dir='$rt')"; return 0; fi
+  # vazio/falhou ao ler o commit → não é da bead: hold (o sha do comentário é texto livre)
+  if ! task_commit_scoped_to_bead "$rt" "$sha" "$bid"; then
+    echo "hold|hold #$n cites ${sha:0:9}, which is not a commit of $bid in the runtime checkout (its subject does not name the bead, or the commit is unknown there) — the comment's sha is not trusted on its own"; return 0
+  fi
+  extra="$(get_runbook_field "$rig" "extra_runtime_roots" 2>/dev/null | tr '\n' ' ' || true)"
+  extra="${extra%"${extra##*[![:space:]]}"}"   # rtrim: the probe reads it as a space-separated list
+  # vazio → o helper não imprimiu a linha: hold; falhou (rc≠0 / timeout) → hold
+  out="$(PROBE_LSTART_LABELS="$labels" RUNTIME_DIR="$rt" EXTRA_RUNTIME_ROOTS="$extra" timeout 90 bash "$helper" 2>/dev/null)" \
+    || { echo "hold|the daemon-refresh probe failed or timed out for rig '$rig'"; return 0; }
+  case $'\n'"$out" in
+    *$'\n'PROBE_LSTART=*) ;;
+    *) echo "hold|the daemon-refresh probe printed no PROBE_LSTART line (an older helper, or one that died) — no answer is not 'fresh'"; return 0 ;;
+  esac
+  probe="$(printf '%s\n' "$out" | sed -n 's/^PROBE_LSTART=//p' | tail -1)"
+  for l in $labels; do
+    res="$(task_pending_restart_daemon_state "$rt" "$sha" "$l" "$probe")"
+    case "$res" in
+      fresh\|*) evid="${evid}${evid:+; }${res#fresh|}" ;;
+      *)        whys="${whys}${whys:+; }${res#hold|}" ;;
+    esac
+  done
+  if [ -n "$whys" ]; then echo "hold|$whys"; return 0; fi
+  if [ -z "$evid" ]; then echo "hold|nothing was proven (no daemon evaluated)"; return 0; fi
+  echo "release|$evid"
+}
+
 # task_pending_restart_reconfirm <store> <bead_id> <refresh_helper>
 #   Re-reads the daemons named by EVERY daemon-hold comment on the bead and asks daemon-refresh.sh
 #   (probe mode, PROBE_LSTART_LABELS) how each one runs now. Prints ONE line: "release|<evidence>"
 #   (every daemon fresh) or "hold|<why>" (anything else). Always rc 0 — an error is a hold.
 #   Which daemons: GUARDED_OWN (OWN-FILE-CHANGED) + GUARDED_SYMBOL_CONFIRMED + GUARDED_SYMBOL_NOT_COMPUTED;
 #   when the comment has none of those, the whole GUARDED list. (NOT_COMPUTED is in because "the
-#   call-graph check did not run" is not evidence the daemon is unaffected.) Only a NEEDS_GUARDED_RESTART
-#   hold is re-checkable by a process start time; DEPLOY_FAILED / JOB_NOT_INSTALLED / ... stay manual.
+#   call-graph check did not run" is not evidence the daemon is unaffected.) A NEEDS_GUARDED_RESTART hold is
+#   re-checkable by a process start time; a JOB_NOT_INSTALLED hold by launchd's own state
+#   (task_pending_restart_job_state, ga-4js5ffz); DEPLOY_FAILED / ... stay manual.
 task_pending_restart_reconfirm() {
   local store="$1" bid="$2" helper="$3"
-  local cj holds rec sha rig verdict labels fallback rt extra out probe l res evid="" whys="" n=0
+  local cj holds rec verdict gd res evid="" whys="" n=0
   # vazio → nenhum comentário de retenção: hold; falhou → hold (o bd não respondeu)
   cj="$(bd -C "$store" comments "$bid" --json 2>/dev/null)" || { echo "hold|the bead's comments could not be read (bd failed)"; return 0; }
   holds="$(task_pending_restart_holds "$cj")"
   if [ -z "$holds" ]; then echo "hold|no readable daemon-hold comment (ga-l7n3v) on the bead — cannot tell which daemons it waits for"; return 0; fi
-  if [ ! -r "$helper" ]; then echo "hold|the daemon-refresh helper is not readable ($helper)"; return 0; fi
   while IFS= read -r rec; do
     [ -n "$rec" ] || continue
     n=$((n + 1))
     verdict="$(printf '%s' "$rec" | jq -r '.verdict // ""' 2>/dev/null || true)"
-    sha="$(printf '%s' "$rec" | jq -r '.sha // ""' 2>/dev/null || true)"
-    rig="$(printf '%s' "$rec" | jq -r '.rig // ""' 2>/dev/null || true)"
-    if [ "$verdict" != "NEEDS_GUARDED_RESTART" ]; then echo "hold|hold #$n is '${verdict:-?}', not NEEDS_GUARDED_RESTART — only a daemon-restart hold can be re-checked by a process start time; the rest stays manual"; return 0; fi
-    case "$sha" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) [ "${#sha}" = "40" ] || sha="" ;; *) sha="" ;; esac
-    if [ -z "$sha" ] || [ -z "$rig" ]; then echo "hold|hold #$n names no merge sha / rig"; return 0; fi
-    # o nome do rig vai parar no get_runbook_field (um heredoc de python): só caracteres de nome de rig
-    case "$rig" in *[!A-Za-z0-9._-]*) echo "hold|hold #$n names a rig with unexpected characters"; return 0 ;; esac
-    labels="$(printf '%s' "$rec" | jq -r '[(.kv.GUARDED_OWN // ""), (.kv.GUARDED_SYMBOL_CONFIRMED // ""), (.kv.GUARDED_SYMBOL_NOT_COMPUTED // "")] | join(" ")' 2>/dev/null || true)"
-    labels="$(printf '%s\n' $labels | awk 'NF && !s[$0]++' | tr '\n' ' ')"
-    if [ -z "${labels// /}" ]; then
-      fallback="$(printf '%s' "$rec" | jq -r '.kv.GUARDED // ""' 2>/dev/null || true)"
-      labels="$(printf '%s\n' $fallback | awk 'NF && !s[$0]++' | tr '\n' ' ')"
-    fi
-    labels="${labels% }"
-    if [ -z "$labels" ]; then echo "hold|hold #$n lists no daemon (GUARDED empty) — nothing to prove it against"; return 0; fi
-    case "$labels" in *[!A-Za-z0-9._\ -]*) echo "hold|hold #$n lists a label with unexpected characters"; return 0 ;; esac
-    # vazio/falhou → sem checkout de runtime do rig: hold
-    rt="$(get_runbook_field "$rig" "runtime_dir" 2>/dev/null | head -1 || true)"
-    if [ -z "$rt" ] || [ ! -d "$rt" ] || [ "$rt" = "${GC_CITY:-}" ]; then echo "hold|rig '$rig' has no usable runtime checkout (runtime_dir='$rt')"; return 0; fi
-    # vazio/falhou ao ler o commit → não é da bead: hold (o sha do comentário é texto livre)
-    if ! task_commit_scoped_to_bead "$rt" "$sha" "$bid"; then
-      echo "hold|hold #$n cites ${sha:0:9}, which is not a commit of $bid in the runtime checkout (its subject does not name the bead, or the commit is unknown there) — the comment's sha is not trusted on its own"; return 0
-    fi
-    extra="$(get_runbook_field "$rig" "extra_runtime_roots" 2>/dev/null | tr '\n' ' ' || true)"
-    extra="${extra%"${extra##*[![:space:]]}"}"   # rtrim: the probe reads it as a space-separated list
-    # vazio → o helper não imprimiu a linha: hold; falhou (rc≠0 / timeout) → hold
-    out="$(PROBE_LSTART_LABELS="$labels" RUNTIME_DIR="$rt" EXTRA_RUNTIME_ROOTS="$extra" timeout 90 bash "$helper" 2>/dev/null)" \
-      || { echo "hold|the daemon-refresh probe failed or timed out for rig '$rig'"; return 0; }
-    case $'\n'"$out" in
-      *$'\n'PROBE_LSTART=*) ;;
-      *) echo "hold|the daemon-refresh probe printed no PROBE_LSTART line (an older helper, or one that died) — no answer is not 'fresh'"; return 0 ;;
-    esac
-    probe="$(printf '%s\n' "$out" | sed -n 's/^PROBE_LSTART=//p' | tail -1)"
-    for l in $labels; do
-      res="$(task_pending_restart_daemon_state "$rt" "$sha" "$l" "$probe")"
+    # ga-4js5ffz: a scheduled-job hold is proven by launchd's state, not by a process start time — and a job-only
+    # hold does not need the daemon-refresh helper, so the helper is looked at only when a daemon is owed.
+    if [ "$verdict" = "JOB_NOT_INSTALLED" ]; then
+      res="$(task_pending_restart_job_state "$rec" "$n")"
       case "$res" in
-        fresh\|*) evid="${evid}${evid:+; }${res#fresh|}" ;;
-        *)        whys="${whys}${whys:+; }${res#hold|}" ;;
+        release\|*) evid="${evid}${evid:+; }${res#release|}" ;;
+        *)          whys="${whys}${whys:+; }${res#hold|}"; continue ;;
       esac
-    done
+      # the helper puts a daemon the SAME deploy left stale in GUARDED of this very record (job_state accepted it
+      # only together with AND ALSO (NEEDS_GUARDED_RESTART)): that daemon owes the usual start-time proof as well.
+      gd="$(printf '%s' "$rec" | jq -r '.kv.GUARDED // ""' 2>/dev/null | tr -d '[:space:]' || true)"
+      if [ -n "$gd" ]; then
+        res="$(task_pending_restart_guarded_state "$rec" "$n" "$bid" "$helper")"
+        case "$res" in
+          release\|*) evid="${evid}${evid:+; }${res#release|}" ;;
+          *)          whys="${whys}${whys:+; }${res#hold|}" ;;
+        esac
+      fi
+      continue
+    fi
+    if [ "$verdict" != "NEEDS_GUARDED_RESTART" ]; then echo "hold|hold #$n is '${verdict:-?}', not NEEDS_GUARDED_RESTART or JOB_NOT_INSTALLED — only a daemon-restart hold (process start time) or a scheduled-job hold (launchd state) can be re-checked; the rest stays manual"; return 0; fi
+    res="$(task_pending_restart_guarded_state "$rec" "$n" "$bid" "$helper")"
+    case "$res" in
+      release\|*) evid="${evid}${evid:+; }${res#release|}" ;;
+      *)          whys="${whys}${whys:+; }${res#hold|}" ;;
+    esac
   done <<< "$holds"
   if [ -n "$whys" ]; then echo "hold|$whys"; return 0; fi
   if [ -z "$evid" ]; then echo "hold|nothing was proven (no daemon evaluated)"; return 0; fi
@@ -2077,6 +2194,8 @@ if [ -z "$FORCE_STORY_ID" ]; then
       # comment names (task_pending_restart_reconfirm): released only when every one is
       # PROVEN to run code at or after the merge (process start vs the runtime checkout's
       # reflog, ga-8hfols) or to have no process at all (scheduled job / not loaded).
+      # ga-4js5ffz: a JOB_NOT_INSTALLED hold is re-checked the same way, by launchd's own state
+      # (plist in LaunchAgents + `launchctl list <label>` rc 0) — task_pending_restart_job_state.
       # Stale, unreadable or unpinned (extra_runtime_roots clone) all keep the hold —
       # same silence per sweep as before (a log line, no comment: the ga-s1qb2 rule).
       TASK_PENDING_RESTART=$(echo "$TASK_BEAD" | jq -r 'if ((.labels // []) | contains(["delivery:pending-restart"])) then "1" else "0" end' 2>/dev/null || echo "0")
@@ -2108,7 +2227,7 @@ if [ -z "$FORCE_STORY_ID" ]; then
                 warn "Task reconciler: $TASK_BEAD_ID — released delivery:pending-restart but the label is still there (or the bead could not be re-read) — NOT closing; the next sweep retries (ga-kqdrpdz)."
                 continue
               fi
-              bd -C "$TASK_STORE" comment "$TASK_BEAD_ID" "Delivery task reconciler (ga-kqdrpdz): delivery:pending-restart released. The quality gate held this bead because a daemon might still run pre-merge code (ga-l7n3v); every daemon its hold comment names was re-read just now and none does: $TASK_PR_EVIDENCE. Evidence is the process start time against the runtime checkout's reflog (a daemon that started while the checkout already contained the merge runs that code), or no process at all (scheduled job / label not loaded). The normal merge verification and close follow." 2>/dev/null || true
+              bd -C "$TASK_STORE" comment "$TASK_BEAD_ID" "Delivery task reconciler (ga-kqdrpdz): delivery:pending-restart released. The quality gate held this bead because a daemon might still run pre-merge code (ga-l7n3v); every daemon and scheduled job its hold comment names was re-read just now and none still blocks: $TASK_PR_EVIDENCE. Evidence per daemon is the process start time against the runtime checkout's reflog (a daemon that started while the checkout already contained the merge runs that code), or no process at all (scheduled job / label not loaded). Evidence per scheduled job (a JOB_NOT_INSTALLED hold, ga-4js5ffz) is its plist in LaunchAgents plus launchctl list answering 0 — installed and loaded, which is all that verdict ever meant; it is NOT proof that a run has completed. The normal merge verification and close follow." 2>/dev/null || true
               log "Task reconciler: $TASK_BEAD_ID — delivery:pending-restart released with proof (ga-kqdrpdz): $TASK_PR_EVIDENCE"
             fi
             ;;
