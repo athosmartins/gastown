@@ -6861,10 +6861,12 @@ esac
 # (a2) ORPHAN branch (unmerged, stale, unassigned) → AC1b: not refused, AND AC3:
 # flagged (pilot:orphan-branch label + explanatory comment) for a separate triage
 # pass — never silent, never auto-resolved, never touches the branch itself.
+# ga-32k0r78: both `bd show` stubs below answer with the row's id. Since ga-uqjepsu a row without one reads as
+# "no answer" and nothing is written — AC3 went red, and the idempotency case passed without reading the label.
 OG_ORPHAN_BD_LOG="$WORK/ga8jxe1-orphan-bd-calls.log"
 : > "$OG_ORPHAN_BD_LOG"
 OG_ORPHAN="$( eval "$_OG_FNS"
-  bd() { printf '%s\n' "$*" >> "$OG_ORPHAN_BD_LOG"; [[ "$*" == *" show "* ]] && echo '{"labels":[]}'; :; }
+  bd() { printf '%s\n' "$*" >> "$OG_ORPHAN_BD_LOG"; [[ "$*" == *" show "* ]] && echo '{"id":"gj8-orphan","labels":[]}'; :; }
   export PILOT_TEST_CREW_BRANCH_BEADS="gj8-orphan" _DEADWORKER_OK=0 \
          PILOT_TEST_BRANCH_MERGED_BEADS="" PILOT_TEST_ORPHAN_BRANCH_BEADS="gj8-orphan"
   _ownership_guard_should_refuse "gj8-orphan" '{"labels":["story:approved"]}' "/nonexistent" 2>/dev/null
@@ -6895,7 +6897,7 @@ fi
 OG_ORPHAN_BD_LOG2="$WORK/ga8jxe1-orphan-bd-calls-2.log"
 : > "$OG_ORPHAN_BD_LOG2"
 OG_ORPHAN2="$( eval "$_OG_FNS"
-  bd() { printf '%s\n' "$*" >> "$OG_ORPHAN_BD_LOG2"; [[ "$*" == *" show "* ]] && echo '{"labels":["pilot:orphan-branch"]}'; :; }
+  bd() { printf '%s\n' "$*" >> "$OG_ORPHAN_BD_LOG2"; [[ "$*" == *" show "* ]] && echo '{"id":"gj8-orphan2","labels":["pilot:orphan-branch"]}'; :; }
   export PILOT_TEST_CREW_BRANCH_BEADS="gj8-orphan2" _DEADWORKER_OK=0 \
          PILOT_TEST_BRANCH_MERGED_BEADS="" PILOT_TEST_ORPHAN_BRANCH_BEADS="gj8-orphan2"
   _ownership_guard_should_refuse "gj8-orphan2" '{"labels":["story:approved"]}' "/nonexistent" 2>/dev/null
