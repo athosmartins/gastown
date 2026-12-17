@@ -18,6 +18,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -34,6 +35,12 @@ def load():
 
 M = load()
 H = 3600
+
+
+def fresh(text):
+    """A dispatcher log line written just now. ga-gn8qv3eg.1 (item 3): a `cota=` line only counts as a reading of the quota with a readable, recent
+    "[YYYY-MM-DD HH:MM:SS]" stamp; the age rules themselves are pinned in gate-quota-line-age.selftest.py."""
+    return time.strftime("[%Y-%m-%d %H:%M:%S] ", time.localtime()) + text
 
 
 class Decision(unittest.TestCase):
@@ -129,9 +136,9 @@ class Readers(unittest.TestCase):
         self.assertIsNone(M.count_admissions(pathlib.Path(tempfile.gettempdir()) / "no-such-qg.jsonl", 1800))
 
     def test_quota_from_dispatcher_log_tail(self):
-        self.assertEqual(M.quota_from_log_lines(["x cota=ok y", "Headroom DEFER ... cota=LIMITED / swap"]), "limited")
-        self.assertEqual(M.quota_from_log_lines(["Headroom ... cota=LIMITED", "Headroom ... cota=ok /"]), "ok")
-        self.assertEqual(M.quota_from_log_lines(["cota=ilegivel(fail-open)"]), "unknown")
+        self.assertEqual(M.quota_from_log_lines([fresh("x cota=ok y"), fresh("Headroom DEFER ... cota=LIMITED / swap")]), "limited")
+        self.assertEqual(M.quota_from_log_lines([fresh("Headroom ... cota=LIMITED"), fresh("Headroom ... cota=ok /")]), "ok")
+        self.assertEqual(M.quota_from_log_lines([fresh("cota=ilegivel(fail-open)")]), "unknown")
         self.assertEqual(M.quota_from_log_lines([]), "unknown")
 
     def test_switch_from_launchctl_rc(self):

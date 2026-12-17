@@ -409,7 +409,8 @@ def _count_async_start_races(window_sec=RACE_WINDOW_SEC):
 # nothing (no `guard_queued` event) in that same time. Two stated pauses are not an outage and are excluded: the Claude quota exhausted and the
 # guard's launchd job switched off. Three states, never collapsed: a list or a log that cannot be read is "skip" (no alarm, nothing reset), never
 # "no markers" / "no admissions"; a quota or a switch that cannot be read is "unknown" and does NOT hide the alarm (a pause nobody can prove
-# is not a pause). One mail to the mayor + one notify per episode (the flag clears only when the condition does), not one per cycle.
+# is not a pause; for the quota a reading that is too old to be one counts as "cannot be read", QUOTA_LINE_MAX_AGE_SEC below, ga-gn8qv3eg.1).
+# One mail to the mayor + one notify per episode (the flag clears only when the condition does), not one per cycle.
 READY_STALL_SEC = int(os.environ.get("GATE_READY_STALL_SEC", "1800"))       # 30 min
 READY_STALL_POLL_SEC = int(os.environ.get("GATE_READY_STALL_POLL_SEC", "300"))  # one `bd list` per 5 min: a detector has a poll cost too
 GUARD_LAUNCHD_LABEL = "com.gascity.quality-gate-guard"
@@ -418,6 +419,12 @@ NOTIFY_BIN = os.environ.get("GATE_HEALTH_NOTIFY_BIN", "/Users/athos/.local/bin/n
 
 READY_STALL_BLIND_POLLS = int(os.environ.get("GATE_READY_STALL_BLIND_POLLS", "3"))  # consecutive blind polls before the detector says so (3 x 5 min)
 BLIND = "blind:"   # a "skip" whose why starts with this means the detector COULD NOT SEE; any other skip is a stated pause (it saw fine)
+# ga-gn8qv3eg.1 (item 3): how old a `cota=` line of the dispatcher log may be and still count as a reading of the quota. The dispatcher writes it only when a queued marker reaches the
+# headroom step, and its launchd job is set to fire every 60 s (StartInterval in com.gascity.quality-gate-dispatcher.plist), so while the gate is alive and a marker waits the line is
+# rewritten about every sweep. A line older than ENGINE_STALL_SEC (the age at
+# which this monitor already calls the dispatcher log dead) is the memory of a reading, not a reading: the guard that dies during or after a quota stop leaves `cota=LIMITED` as the last
+# line for good, and trusting it hid the READY-STALL alarm as "a pause" for as long as nobody wrote a newer one. Too old reads as "unknown", which does not hide the alarm.
+QUOTA_LINE_MAX_AGE_SEC = int(os.environ.get("GATE_QUOTA_LINE_MAX_AGE_SEC", str(ENGINE_STALL_SEC)))
 
 
 def ready_stall_decision(ready_ages, admissions, quota, switch, threshold=None, unreadable=0):
@@ -461,6 +468,17 @@ def ready_stall_blind_message(why, polls):
             % (why.strip(), polls, polls * READY_STALL_POLL_SEC // 60))
 
 
+def ready_stall_note_blind(state, why, blind=None):
+    """One cycle in which the detector could not see: a blind skip the tick reports, or (ga-gn8qv3eg.1, item 2) a cycle that RAISED before it could finish. Counts it in
+    state["blind_polls"] and, at READY_STALL_BLIND_POLLS in a row, says so ONCE per episode through blind(msg) (default: the monitor's emit = print + notify). The first cycle that is not
+    blind clears the episode (ready_stall_tick). Both kinds of blindness feed ONE counter on purpose: from the outside a detector that cannot read and one that cannot finish look the same."""
+    state["blind_polls"] = state.get("blind_polls", 0) + 1
+    if state["blind_polls"] >= READY_STALL_BLIND_POLLS and not state.get("blind_said"):
+        # emit() always prints (the monitor's log) and notifies best-effort, rate-limited; the flag is set whether or not notify got through
+        (blind or emit)(ready_stall_blind_message(why, state["blind_polls"]))
+        state["blind_said"] = True
+
+
 def ready_stall_tick(state, ready_ages, admissions, quota, switch, send, unreadable=0, blind=None):
     """One cycle. `send(msg) -> bool` is injected. Alarm once per episode: `state["alerted"]` is set only when send() reports somebody was told
     (a failed send is retried next cycle), cleared when the condition clears; a "skip" leaves it as it was. Returns the verdict.
@@ -475,11 +493,7 @@ def ready_stall_tick(state, ready_ages, admissions, quota, switch, send, unreada
     elif verdict == "ok":
         state["alerted"] = False
     if verdict == "skip" and why.startswith(BLIND):
-        state["blind_polls"] = state.get("blind_polls", 0) + 1
-        if state["blind_polls"] >= READY_STALL_BLIND_POLLS and not state.get("blind_said"):
-            # emit() always prints (the monitor's log) and notifies best-effort, rate-limited; the flag is set whether or not notify got through
-            (blind or emit)(ready_stall_blind_message(why, state["blind_polls"]))
-            state["blind_said"] = True
+        ready_stall_note_blind(state, why, blind)
     else:
         if state.get("blind_said"):
             print("[READY-STALL] sees again: the detector is reading the ready list, the admissions and the ages normally", flush=True)
@@ -560,13 +574,23 @@ def count_admissions(path, window_sec, now=None):
     return count_admissions_in_text(data.splitlines(), window_sec, time.time() if now is None else now)
 
 
-def quota_from_log_lines(lines):
-    """PURE. The dispatcher's last headroom line says cota=ok | cota=LIMITED | cota=ilegivel(fail-open). The LAST such line decides; none = unknown."""
+def quota_from_log_lines(lines, now=None, max_age=None):
+    """PURE (the clock is `now`, injected; default time.time()). The dispatcher's last headroom line says cota=ok | cota=LIMITED | cota=ilegivel(fail-open). The LAST such line
+    decides, and only while it is a reading of NOW: its "[YYYY-MM-DD HH:MM:SS]" stamp (local time, see _disp_log_ts) must be readable, not in the future and at most
+    `max_age` seconds old (default QUOTA_LINE_MAX_AGE_SEC). "limited" / "ok" come only from a line that is a reading of now; no line at all, and a line that cannot vouch for now (no readable stamp,
+    a stamp in the future, a stamp that is too old), are both "unknown" and are not the same as "ok". "limited" is the answer that hides the READY-STALL alarm, so it never comes from a doubt (ga-gn8qv3eg.1)."""
+    t_now = time.time() if now is None else now
+    limit = QUOTA_LINE_MAX_AGE_SEC if max_age is None else max_age
     last = None
     for l in lines:
         if "cota=" in l:
             last = l
+    # vazio (no cota= line in the tail) → "unknown"
     if last is None:
+        return "unknown"
+    # falhou/ilegível (no stamp, a stamp that does not parse, one in the future) → "unknown"; velha (older than max_age) → "unknown": the memory of a reading, not a reading
+    stamped = _disp_log_ts(last)
+    if stamped is None or stamped > t_now or t_now - stamped > limit:
         return "unknown"
     if "cota=LIMITED" in last:
         return "limited"
@@ -576,7 +600,7 @@ def quota_from_log_lines(lines):
 
 
 def read_quota():
-    # vazio (no cota= line in the tail) → "unknown"; falhou (log unreadable) → "unknown": neither hides the alarm
+    # vazio (no cota= line in the tail) → "unknown"; falhou (log unreadable) → "unknown"; a cota= line that is too old, or whose stamp cannot be read, → "unknown" (quota_from_log_lines): none hides the alarm
     try:
         with open(DISPATCH_LOG, "rb") as f:
             f.seek(0, 2)
@@ -898,5 +922,8 @@ if __name__ == "__main__":
                                  read_quota(), read_switch(), ready_stall_send, unreadable=_unreadable)
             except Exception as e:  # a broken check must not take the other checks down with it
                 print("[READY-STALL] check failed this cycle: %r" % (e,), flush=True)
+                # ga-gn8qv3eg.1 (item 2): a cycle that raised could not look, which is a blind poll like the tick's own. Printing alone made a detector that raises on EVERY cycle look
+                # exactly like a healthy one (one line per cycle in a log nobody reads); now READY_STALL_BLIND_POLLS in a row say so, once, and the first good cycle says it sees again.
+                ready_stall_note_blind(ready_stall_state, "%s the check raised (%s: %s)" % (BLIND, type(e).__name__, " ".join(str(e).split())[:100]))
 
         time.sleep(120)  # ga-8smq3: was 60; alert thresholds are all >=600s (10-40min), so 120s loses no real detection latency while halving Dolt poll load

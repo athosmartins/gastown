@@ -50,6 +50,9 @@ gate_bd_create_id() { GATE_BD_CREATED_ID="${STUB_CREATED_ID:-}"; echo "create:$1
 gate_status_transition() { echo "transition:$1:$2" >> "$EV"; }
 set_gate_status() { echo "set_gate_status:$1:$2" >> "$EV"; }
 bd() { echo "bd:$*" >> "$EV"; return 0; }
+# ga-gn8qv3eg.1: Step 6 hands the sweep to gate_continue_or_exit (the next queued marker is tried: gate-run-create-continue.selftest.sh pins that with the real function).
+# Here the process just ends, non-zero, as the old `exit 1` did; without this stub the call would be "command not found" (rc 127) and the rc checks below would pass for the wrong reason.
+gate_continue_or_exit() { echo "continue:$1:${2:-}" >> "$EV"; exit 1; }
 BRANCH="fix/x"; BEAD_ID="ga-src1"; AUTHOR="a"; RIG="gascity"; BEAD_RIG="gascity"; TIER="code"; GATE_LANE="full"
 REQUIRED_REVIEWERS=3; BRANCH_SHA="deadbeef"; MARKER_ID="ga-mark1"; VERDICT_TIMEOUT_MINUTES=22
 . "$BLK/s6.sh"
@@ -68,6 +71,7 @@ run_case ""
 hasnt A "Step 7 is NOT reached (no run id, no verdict beads)" "$OUT" "@@STEP7_REACHED"
 [ "$RC" -ne 0 ] && ok "A the journey ends non-zero (rc=$RC)" || bad "A the journey went on with rc=0"
 has A "the marker goes back to ready" "$EVT" "transition:ga-mark1:ready"
+has A "the sweep is handed to gate_continue_or_exit, not left to die" "$EVT" "continue:gate-run-create-failed"
 hasnt A "no run id 'unknown' is ever announced" "$OUT" "Gate-run bead: unknown"
 case "$OUT" in *ga-mark1*) ok "A the log names the marker" ;; *) bad "A the log does not name the marker ga-mark1: [$OUT]" ;; esac
 

@@ -3166,8 +3166,11 @@ GATE_MAX_ROUNDS_PER_SWEEP=$(printf '%s' "$GATE_MAX_ROUNDS_PER_SWEEP" | sed 's/^0
 # cannot re-pick the marker that just yielded. If that invariant ever changes,
 # this function silently degrades into "retry the same marker until the round
 # budget runs out" — bounded, but useless. The selftest pins it.
+#
+# ga-gn8qv3eg.1: an optional 2nd argument is the exit code of a sweep whose round budget is spent. Default 0, which is what the live-sibling yields want (a skipped marker is
+# not a failure). Step 6 passes 1: that sweep ended on a gate-run bead that could not be created, and the `exit 1` it replaced said so.
 gate_continue_or_exit() {
-  local _why="${1:-ineligible}"
+  local _why="${1:-ineligible}" _end_rc="${2:-0}"
   if [ "$((GATE_ADMIT_ROUND + 1))" -lt "$GATE_MAX_ROUNDS_PER_SWEEP" ] 2>/dev/null; then
     # Deliberately NOT calling cleanup_reviewer_sessions here. This round spawned
     # NOTHING, so there is nothing of ours to clean — and the array that function
@@ -3212,7 +3215,7 @@ gate_continue_or_exit() {
     exec bash "$0"
   fi
   log "Skip-ineligible ($_why): round budget exhausted (${GATE_ADMIT_ROUND}/${GATE_MAX_ROUNDS_PER_SWEEP}) — ending sweep; the next launchd fire continues (ga-991au)."
-  exit 0
+  exit "$_end_rc"
 }
 GATE_ADMIT_ROUND=$(printf '%s' "$GATE_ADMIT_ROUND" | sed 's/^0*\([0-9]\)/\1/'); : "${GATE_ADMIT_ROUND:=0}"
 
@@ -22261,11 +22264,21 @@ GATE_RUN_ID="${GATE_BD_CREATED_ID:-}"
 # `bd-create UNKNOWN` (it may have LANDED and only its read-back failed, both in the same Dolt brown-out): a gate-run bead with no verdict may exist, its id is not known
 # here, and this path does NOT retire it. The marker goes back to `ready`, which the guard's zero-verdict rule (Vector B: it acts on a marker that is queued / claimed /
 # dispatching) skips, so such a bead is left to Vector B's age rule (abort:age after GATE_RUN_TTL_MINUTES, 90 min). Rare and bounded; the `bd-create UNKNOWN` line says when it can have happened.
-# The marker is put back to ready — where the reviewer-spawn abort of Step 7 puts a transient failure too (gate_spawn_failure_requeue_or_error) — and the journey ends non-zero.
+# The marker is put back to ready — where the reviewer-spawn abort of Step 7 puts a transient failure too (gate_spawn_failure_requeue_or_error) — and this marker's journey ends here while the sweep goes on (gate_continue_or_exit, below).
 # The create's own lines (`bd-create FAILED` / `GAVE UP`) say why; the next sweep admits it again. ga-8e6mgg1: the attempt cap (the spawn abort has one too,
 # GATE_SPAWN_TRANSIENT_MAX_ATTEMPTS) is gate_run_create_failure_requeue_or_error: GATE_RUN_CREATE_MAX_ATTEMPTS failures IN A ROW, counted only while other gate-runs are being
 # created (never during a brown-out), park the marker at gate-status:error. Without that a create that fails for one marker alone kept bouncing guard -> dispatcher -> ready:
 # gate-health-monitor.py reports [GATE-NOMERGE] only when NO event that advances the queue lands for a long while, and [READY-STALL] cannot see it (the guard keeps admitting).
+# ga-gn8qv3eg.1: the `exit 1` that used to end this path ended the WHOLE sweep on this one marker. A create that fails for it alone then headed the line in every sweep until the cap
+# above parked it, and the queued markers behind it waited those sweeps for nothing. The live-sibling yields (ga-991au) already hand the sweep to gate_continue_or_exit; so does this path.
+# Why the `exec` inside it is safe here: (1) the marker is not gate-status:queued when the next round starts: the claim made it dispatching, and the lines above move it to ready, or to
+# error (if that label write is lost it stays dispatching, which Step 0b does not select either), so the next round cannot pick it again. A ready marker goes on to queued only through the
+# guard's admission (claimed, then queued), so a marker still gets at most one try per guard pass, in a sweep or across sweeps, and the cap's estimate above holds. (2) Nothing of this round
+# is left to retire: this path has no gate-run id (the one case where a bead may exist unseen, `bd-create UNKNOWN` above, is left to Vector B's age rule exactly as before), the verdict beads and
+# the reviewer sessions are created by Step 7 onwards, and the cleanup trap of Step 7 is armed after this block; the trap active now is the plain lock release, and it is the lock itself, on disk,
+# that carries over (as at the yields).
+# (3) When the round budget is spent the sweep ends NON-zero (the second argument): it ended on a create that failed, which the old `exit 1` said and the default `exit 0` (a skip is not a
+# failure) would not.
 case "$GATE_RUN_ID" in
   ''|unknown)
     err "Could not create the gate-run tracking bead for marker ${MARKER_ID:-?} (branch ${BRANCH:-?}) — NOT starting a run without an id (ga-gn8qv3eg)."
@@ -22283,7 +22296,8 @@ case "$GATE_RUN_ID" in
       # falhou (the label write is lost) → same as above
       gate_status_transition "$MARKER_ID" "ready" || true
     fi
-    exit 1
+    # the marker is out of gate-status:queued by now (see (1) above): the next queued marker is tried in this same sweep; with the budget spent this ends the sweep with rc 1
+    gate_continue_or_exit "gate-run-create-failed" 1
     ;;
 esac
 # ga-8e6mgg1: a create that worked is the proof "others are being admitted" the cap above needs, and it ends this marker's streak (only consecutive failures count).

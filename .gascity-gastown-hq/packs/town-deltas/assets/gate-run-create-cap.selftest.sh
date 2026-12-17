@@ -78,6 +78,9 @@ bd() {
   esac
   return 0
 }
+# ga-gn8qv3eg.1: Step 6 hands the sweep to gate_continue_or_exit (gate-run-create-continue.selftest.sh pins that with the real function). Here the process just ends, non-zero, as the
+# old `exit 1` did; without this stub the call would be "command not found" (rc 127) and the "ends non-zero" checks below would pass for the wrong reason.
+gate_continue_or_exit() { echo "continue:$1:${2:-}" >> "$EV"; exit 1; }
 BRANCH="fix/x"; BEAD_ID="ga-src1"; AUTHOR="a"; RIG="gascity"; BEAD_RIG="gascity"; TIER="code"; GATE_LANE="full"
 REQUIRED_REVIEWERS=3; BRANCH_SHA="deadbeef"; MARKER_ID="ga-mark1"; VERDICT_TIMEOUT_MINUTES=22
 touch "$T/labels.$MARKER_ID"
@@ -108,6 +111,7 @@ for i in 1 2 3 4; do
   has A "failure $i: the marker is requeued to ready" "$EVT" "transition:ga-mark1:ready"
   hasnt A "failure $i: not parked" "$EVT" "transition:ga-mark1:error"
   [ "$RC" -ne 0 ] && ok "A failure $i: the journey ends non-zero" || bad "A failure $i: the journey went on with rc=0"
+  has A "failure $i: the sweep is handed to gate_continue_or_exit" "$EVT" "continue:gate-run-create-failed"
   has A "failure $i: the streak label says $i" "$(labels_of)" "gate:run-create-fail-count:$i"
 done
 run_case ""
@@ -115,6 +119,7 @@ has A "failure 5: the marker is parked at gate-status:error" "$EVT" "transition:
 hasnt A "failure 5: not put back to ready" "$EVT" "transition:ga-mark1:ready"
 has A "failure 5: a comment says why" "$EVT" "comment:ga-mark1:"
 [ "$RC" -ne 0 ] && ok "A failure 5: the journey ends non-zero" || bad "A failure 5: rc=0"
+has A "failure 5: the sweep is handed to gate_continue_or_exit" "$EVT" "continue:gate-run-create-failed"
 hasnt A "failure 5: Step 7 is never reached" "$OUT" "@@STEP7_REACHED"
 new_scenario; stamp_age 240
 run_case ""
