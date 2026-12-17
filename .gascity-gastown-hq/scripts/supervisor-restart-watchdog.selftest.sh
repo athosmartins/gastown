@@ -774,7 +774,7 @@ x_alarm_runs() {  # <city dir> <TMPDIR> <how many runs>
   chmod 755 "$1/.gc/state"
 }
 x_mode() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1" 2>/dev/null; }
-if [ "$(id -u)" = "0" ]; then ok "X6-X9: running as root — a read-only directory does not stop root; cases skipped"
+if [ "$(id -u)" = "0" ]; then ok "X6-X10: running as root — a read-only directory does not stop root; cases skipped"
 else
   # X6: the OLD stamp path is a symlink to a victim file -> the victim must not be truncated
   CITY_X6="$SCRATCH_ROOT/city-x6"; T6="$SCRATCH_ROOT/tmp-x6"; V6="$SCRATCH_ROOT/victim-x6"; mkdir -p "$T6"; echo "keep me" > "$V6"; touch -t 202001010000 "$V6"  # old mtime: the throttle must not hide the write
@@ -813,6 +813,23 @@ else
     x_alarm_city "$CITY_X9"; x_alarm_runs "$CITY_X9" "$T9" 1
     [ "$(cat "$V9")" = "keep me" ] && ok "X9: a stamp that became a symlink is not written through" || bad "X9: victim now holds '$(cat "$V9")'"
   else bad "X9: no stamp was created in the private directory, so there is nothing to replace"; fi
+
+  # X9b: the same swap, but the symlink is FRESH (its own mtime says "spoke a second ago"): a link is not a stamp, so the alarm speaks again
+  CITY_X9B="$SCRATCH_ROOT/city-x9b"; T9B="$SCRATCH_ROOT/tmp-x9b"; V9B="$SCRATCH_ROOT/victim-x9b"; mkdir -p "$T9B"; echo "keep me" > "$V9B"
+  x_alarm_city "$CITY_X9B"; x_alarm_runs "$CITY_X9B" "$T9B" 1
+  S9B="$(ls -A "$T9B/supervisor-liveness.stamps.d" 2>/dev/null | head -1)"
+  if [ -n "$S9B" ]; then
+    rm -f "$T9B/supervisor-liveness.stamps.d/$S9B"; ln -s "$V9B" "$T9B/supervisor-liveness.stamps.d/$S9B"
+    x_alarm_city "$CITY_X9B"; x_alarm_runs "$CITY_X9B" "$T9B" 1
+    N9B=$(grep -c 'cannot be written' "$CITY_X9B/.fake/notify.log" 2>/dev/null || true)
+    [ "$N9B" = "2" ] && ok "X9b: a fresh symlink where the stamp should be does not silence the alarm (2 runs, 2 alarms)" || bad "X9b: alarms=$N9B (want 2)"
+    [ "$(cat "$V9B")" = "keep me" ] && ok "X9b: and its target is intact" || bad "X9b: victim now holds '$(cat "$V9B")'"
+  else bad "X9b: no stamp was created in the private directory, so there is nothing to replace"; fi
+
+  # X10: a stamp directory that already exists with loose permissions (ours, but 777) is tightened to 700 before it is used
+  CITY_X10="$SCRATCH_ROOT/city-x10"; T10="$SCRATCH_ROOT/tmp-x10"; mkdir -p "$T10/supervisor-liveness.stamps.d"; chmod 777 "$T10/supervisor-liveness.stamps.d"
+  x_alarm_city "$CITY_X10"; x_alarm_runs "$CITY_X10" "$T10" 1
+  [ "$(x_mode "$T10/supervisor-liveness.stamps.d")" = "700" ] && ok "X10: an existing stamp directory with mode 777 is tightened to 700" || bad "X10: mode=$(x_mode "$T10/supervisor-liveness.stamps.d")"
 fi
 
 # X4: an expired-for-ages down record + a hold file whose age cannot be read is NOT relaunched: covered by the hold
