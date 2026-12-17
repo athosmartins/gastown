@@ -17,6 +17,7 @@
 #     tmutil Homebrew gdate/gsed/gstat/gtimeout md5 shasum open -a ioreg pgrep -x mdfind xattr caffeinate; 204 dos 427 entram; os 223 restantes vão ao nó e a sombra decide) ---
 packs/town-deltas/assets/agent-stuck-escalation.selftest.sh
 packs/town-deltas/assets/auto-refino-dispatcher.selftest.sh
+packs/town-deltas/assets/claude-cache-ttl-ab.selftest.sh
 packs/town-deltas/assets/claude-effort-ab.selftest.sh
 packs/town-deltas/assets/claude-lowprio.selftest.sh
 packs/town-deltas/assets/context-check-dispatcher.selftest.sh
