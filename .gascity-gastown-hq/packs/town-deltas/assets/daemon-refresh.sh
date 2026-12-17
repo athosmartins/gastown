@@ -2329,12 +2329,90 @@ daemon_is_loaded() {  # daemon_is_loaded <label>
 # For each plist, read ProgramArguments. An arg under RUNTIME_DIR that is a .py
 # file is an entrypoint; a wrapper .sh under RUNTIME_DIR is followed to the .py
 # it execs. A plist with no entrypoint under RUNTIME_DIR is not a rig daemon.
+# ga-j9y2mt6.1: every plist is read by ONE python3 for the whole run (plist_cache_prime,
+# called once before the discovery loop), not by one python3 per plist per question. The
+# old shape cost a spawn for plist_args AND another for plist_working_directory on every
+# one of the ~340 plists (633 + 340 spawns, ~57 s measured on the mini, 17/12) although
+# nothing about a plist changes during a run. plist_args / plist_working_directory answer
+# from the cache; only a plist the batch did not finish (no `.state` marker) is read the
+# old way, one python3 for it, so "the batch could not read it" is never turned into
+# "the plist says nothing".
+PLIST_CACHE_DIR=""
+
+# plist_cache_cat <file>: print <file> line by line with builtins only (no spawn).
+# vazio → prints nothing; falhou/ilegível → the caller has tested -r just before, and a
+# read that still fails prints nothing and returns 1 (the caller then reads the plist itself)
+plist_cache_cat() {  # plist_cache_cat <file>
+  local l
+  while IFS= read -r l || [ -n "$l" ]; do printf '%s\n' "$l"; done < "$1"
+}
+
+# plist_cache_prime <plist>...: one python3 parses every plist and writes, per plist
+# (keyed by its file name), <key>.args (ProgramArguments, one per line), <key>.wd
+# (WorkingDirectory or empty) and, LAST, <key>.state = ok | bad (bad = plistlib could not
+# parse it, or its ProgramArguments could not be read: exactly when the per-plist reader
+# below exits 1).
+# vazio → no plist given: nothing cached; falhou/ilegível (python3 missing, crashed or out
+# of disk part-way) → the plists it did not finish have no .state marker and are read
+# one by one by plist_args / plist_working_directory, never taken for empty
+plist_cache_prime() {  # plist_cache_prime <plist>...
+  [ "$#" -gt 0 ] || return 0
+  [ -n "${PLIST_CACHE_DIR:-}" ] || return 0
+  python3 - "$PLIST_CACHE_DIR" "$@" <<'PY' 2>/dev/null || true
+import os, sys, plistlib
+cdir = sys.argv[1]
+def put(path, text):
+    with open(path, 'w', encoding='utf-8', errors='surrogateescape') as f:
+        f.write(text)
+for p in sys.argv[2:]:
+    try:
+        k = os.path.join(cdir, os.path.basename(p))
+        loaded = False
+        d = None
+        try:
+            with open(p, 'rb') as fh:
+                d = plistlib.load(fh)
+            loaded = True
+        except Exception:
+            pass
+        state, args, wd = 'bad', '', ''
+        if loaded:
+            try:
+                args = ''.join(str(a) + '\n' for a in (d.get('ProgramArguments') or []))
+                state = 'ok'
+            except Exception:
+                args, state = '', 'bad'
+            try:
+                w = d.get('WorkingDirectory')
+                if w:
+                    wd = str(w) + '\n'
+            except Exception:
+                wd = ''
+        put(k + '.args', args)
+        put(k + '.wd', wd)
+        put(k + '.state', state + '\n')
+    except Exception:
+        continue
+PY
+}
+
 plist_args() {  # plist_args <plist>; exit 0 (possibly empty output) when the
                  # plist parses but has no usable ProgramArguments, exit 1 when
                  # plistlib could not parse the file at all. The caller must be
                  # able to tell "not a rig daemon" apart from "could not tell"
                  # (ga-otn7u) — collapsing both into exit 0 is what made 5
                  # daemons permanently invisible to discovery.
+  local k="${PLIST_CACHE_DIR:-}/${1##*/}" st=""
+  # vazio → the cached ProgramArguments is empty: exit 0 with no output, as before;
+  # falhou/ilegível → no .state marker (or an unreadable .args) means the batch did not
+  # read this plist: fall through to the per-plist python3 below, never "empty"
+  if [ -n "${PLIST_CACHE_DIR:-}" ] && [ -r "$k.state" ]; then
+    IFS= read -r st < "$k.state" || true
+    case "$st" in
+      ok)  if [ -r "$k.args" ]; then plist_cache_cat "$k.args"; return 0; fi ;;
+      bad) return 1 ;;
+    esac
+  fi
   python3 - "$1" <<'PY' 2>/dev/null
 import sys, plistlib
 try:
@@ -2365,13 +2443,28 @@ resolve_relpath() {  # resolve_relpath <token>
     esac
   done
   # strip a leading shell-var segment: $BASEDIR/ ${WA_ROOT}/ etc.
-  c="$(echo "$t" | sed -E 's#^.*\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/##')"
+  # ga-j9y2mt6.1: the same strip as `sed -E 's#^.*\$\{?VAR\}?/##'` (greedy: everything up to
+  # the LAST `$VAR/` goes), done with a builtin match instead of a sed per token.
+  # vazio → no `$VAR/` in the token, or nothing after it: c stays empty and the test below
+  # returns 1 (before, sed left c == t, or empty, and the same test returned 1);
+  # falhou/ilegível → cannot fail (no file is read here; the only file test is -f below)
+  c=""
+  if [[ "$t" =~ ^.*\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/(.*)$ ]]; then c="${BASH_REMATCH[1]}"; fi
   [ -n "$c" ] && [ "$c" != "$t" ] && [ -f "$RUNTIME_DIR/$c" ] && { echo "$c"; return; }
   return 1
 }
 
 # WorkingDirectory of a plist, or empty if absent/unparseable. (ga-fzfqsu)
 plist_working_directory() {  # plist_working_directory <plist>
+  local k="${PLIST_CACHE_DIR:-}/${1##*/}"
+  # vazio → the plist has no WorkingDirectory (or could not be parsed: the same empty it
+  # always answered): nothing printed; falhou/ilegível → no .state marker (or an
+  # unreadable .wd) means the batch did not read this plist: the per-plist python3 below
+  # answers instead, never "empty"
+  if [ -n "${PLIST_CACHE_DIR:-}" ] && [ -r "$k.state" ] && [ -r "$k.wd" ]; then
+    plist_cache_cat "$k.wd"
+    return 0
+  fi
   python3 - "$1" <<'PY' 2>/dev/null
 import sys, plistlib
 try:
@@ -2621,8 +2714,16 @@ PARSE_ERROR_UNLOADED=""
 UNRESOLVED_ENTRYPOINTS=""
 
 shopt -s nullglob
+# ga-j9y2mt6.1: read every plist ONCE (see plist_cache_prime above) before the loop asks
+# about them one by one. vazio → no plist, nothing cached, the loop below does not run;
+# falhou/ilegível → mkdir or the batch failing leaves plist_args/plist_working_directory
+# reading each plist itself, as before this bead (slow, never wrong)
+PLIST_CACHE_DIR="$DISCO_DIR/.plist-cache"
+mkdir -p "$PLIST_CACHE_DIR" 2>/dev/null || PLIST_CACHE_DIR=""
+PLIST_FILES=("$LAUNCH_AGENTS_DIR"/*.plist)
+if [ "${#PLIST_FILES[@]}" -gt 0 ]; then plist_cache_prime "${PLIST_FILES[@]}"; fi
 for plist in "$LAUNCH_AGENTS_DIR"/*.plist; do
-  label="$(basename "$plist" .plist)"
+  label="${plist##*/}"; label="${label%.plist}"
   entry=""
   prev_arg=""
   unres_mods=""      # ga-lksmar: `-m` modules named by this launch that resolved to no file
@@ -2719,7 +2820,17 @@ for plist in "$LAUNCH_AGENTS_DIR"/*.plist; do
     fi
     prev_arg="$arg"
   done <<< "$args_out"
-  entry="$(echo "$entry" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')"
+  # ga-j9y2mt6.1: sorted, de-duplicated, one trailing space per token. A plist with no
+  # entrypoint (most of the ~340) or exactly one needs no sort, so it costs no process;
+  # two or more tokens take the original pipeline.
+  # vazio → entry stays empty (the "no entrypoint" branch below decides); falhou/ilegível
+  # → cannot fail: pure string handling, and the pipeline for 2+ tokens is the old one
+  read -r -a _entry_toks <<< "$entry"
+  case "${#_entry_toks[@]}" in
+    0) entry="" ;;
+    1) entry="${_entry_toks[0]} " ;;
+    *) entry="$(echo "$entry" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')" ;;
+  esac
   if [ -z "${entry// /}" ]; then
     # ga-fzfqsu: no .py/.sh/-m entrypoint resolved. Before dropping this plist
     # entirely (the pre-fix behavior — invisible to discovery, and if it's the
@@ -3280,19 +3391,106 @@ for s in sorted(stems):
 PY
 }
 
-daemon_imports_stem() {  # daemon_imports_stem <file> <stem>
-  local f="$1" stem="$2" key cache_file
-  [ -f "$f" ] || return 1
-  key="$(echo "$f" | tr '/' '#')"
-  cache_file="$IMPORTS_CACHE_DIR/$key"
-  if [ ! -f "$cache_file" ]; then
-    daemon_all_import_stems "$f" > "$cache_file.tmp" 2>/dev/null
-    mv "$cache_file.tmp" "$cache_file"
-  fi
-  grep -qxF "$stem" "$cache_file"
+# daemon_imports_prime <list-file>: fill the per-file import cache for EVERY file named in
+# <list-file> (one absolute path per line) with ONE python3, instead of one python3 per file
+# the first time daemon_import_set asks for it. The cache files are exactly what
+# daemon_all_import_stems writes (same extraction — keep the two in step; the parity is
+# tested in tests/daemon-refresh-batch-readers.test.sh), under the same key.
+# vazio → an empty list or a file that is not a regular file: nothing cached for it;
+# falhou/ilegível (python3 missing/crashed part-way) → the files it did not write have no
+# cache file and daemon_import_set parses them itself, one by one; a file python3 cannot
+# parse is cached EMPTY, the fail-soft daemon_all_import_stems has always had
+daemon_imports_prime() {  # daemon_imports_prime <list-file>
+  [ -s "$1" ] || return 0
+  python3 - "$IMPORTS_CACHE_DIR" "$1" <<'PY' 2>/dev/null || true
+import ast, os, sys
+cdir, listing = sys.argv[1], sys.argv[2]
+try:
+    with open(listing, encoding='utf-8', errors='surrogateescape') as fh:
+        paths = [l.rstrip('\n') for l in fh if l.strip()]
+except Exception:
+    sys.exit(0)
+seen = set()
+for path in paths:
+    if path in seen or not os.path.isfile(path):
+        continue
+    seen.add(path)
+    out = os.path.join(cdir, path.replace('/', '#'))
+    if os.path.exists(out):
+        continue
+    stems = set()
+    try:
+        tree = ast.parse(open(path, encoding="utf-8", errors="replace").read())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    stems.update(alias.name.split('.'))
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    stems.update(node.module.split('.'))
+                for alias in node.names:
+                    stems.add(alias.name)
+    except Exception:
+        stems = set()
+    try:
+        with open(out + '.tmp', 'w', encoding='utf-8', errors='surrogateescape') as f:
+            for st in sorted(stems):
+                f.write(st + '\n')
+        os.replace(out + '.tmp', out)
+    except Exception:
+        continue
+PY
 }
 
-# does <entrypoint-relpath> reach <stem> through a daemons/routes/*.py
+# daemon_import_set <file>: set IMPORT_SET to the newline-wrapped list of every stem <file>
+# imports ("\nstem1\nstem2\n"), reading the per-file cache (one python3 ast.parse the first
+# time a file is asked for, none afterwards). rc 1 when <file> does not exist.
+# ga-j9y2mt6.1: this used to be `echo|tr` for the cache key + `grep -qxF` for EVERY
+# (file, stem) question, ~3 processes per call and ~3.900 calls per run (~170 s measured on
+# the mini, 17/12). It is now a builtin read, and the callers below ask once per FILE and
+# test every stem against the set in memory.
+# vazio → the file imports nothing: the set is just "\n" and no stem is in it; falhou/ilegível
+# → a file python3 cannot parse (or python3 itself failing) keeps the fail-soft the header
+# above describes since ga-pntex — an empty set, "not imported" — and a cache file that cannot
+# be written or read is not trusted: the stems are then taken from python3 for this call
+daemon_import_set() {  # daemon_import_set <file>
+  local f="$1" cache_file raw=""
+  IMPORT_SET=$'\n'
+  [ -f "$f" ] || return 1
+  cache_file="$IMPORTS_CACHE_DIR/${f//\//#}"
+  if [ ! -f "$cache_file" ]; then
+    daemon_all_import_stems "$f" > "$cache_file.tmp" 2>/dev/null
+    mv "$cache_file.tmp" "$cache_file" 2>/dev/null || true
+  fi
+  if [ -r "$cache_file" ]; then
+    IFS= read -r -d '' raw < "$cache_file" || true
+  else
+    raw="$(daemon_all_import_stems "$f" 2>/dev/null)" || raw=""
+  fi
+  [ -z "$raw" ] || IMPORT_SET=$'\n'"${raw%$'\n'}"$'\n'
+  return 0
+}
+
+# does <file> import <stem>? (call with <file> <stem>, get exit 0/1)
+daemon_imports_stem() {  # daemon_imports_stem <file> <stem>
+  daemon_import_set "$1" || return 1
+  case "$IMPORT_SET" in *$'\n'"$2"$'\n'*) return 0 ;; esac
+  return 1
+}
+
+# does <file> import ANY of the (space-separated) <stems>? One set load per file,
+# every stem checked in memory. Same answer as asking daemon_imports_stem per stem.
+daemon_imports_any_stem() {  # daemon_imports_any_stem <file> <stems>
+  local stem
+  [ -n "${2// /}" ] || return 1
+  daemon_import_set "$1" || return 1
+  for stem in $2; do
+    case "$IMPORT_SET" in *$'\n'"$stem"$'\n'*) return 0 ;; esac
+  done
+  return 1
+}
+
+# does <entrypoint-relpath> reach ANY of <stems> through a daemons/routes/*.py
 # blueprint it mounts? (ga-q617u — header point 11.) One extra, TARGETED hop
 # beyond daemon_imports_stem()'s own single-hop scan: real Flask dashboards in
 # this codebase wire blueprints as `from routes import ..., pregao, ...` in
@@ -3306,17 +3504,31 @@ daemon_imports_stem() {  # daemon_imports_stem <file> <stem>
 # <entrypoint-dir>/routes/*.py (non-recursive), not a full transitive
 # closure — matches this codebase's actual blueprint layout and keeps the
 # scan bounded to a handful of files instead of walking the whole tree.
-daemon_imports_stem_via_routes() {  # daemon_imports_stem_via_routes <entrypoint-relpath> <stem>
-  local entry="$1" stem="$2" routes_dir rfile rstem
-  routes_dir="$RUNTIME_DIR/$(dirname "$entry")/routes"
+# ga-j9y2mt6.1: the entrypoint's own import set is loaded ONCE and each routes file's set
+# only when the entrypoint mounts it, instead of re-asking per (stem, routes file) with a
+# dirname + basename + 2 x (echo|tr + grep) each time.
+# vazio → no routes dir, no routes file or no stem asked: not reached (rc 1);
+# falhou/ilegível → a routes file that cannot be read has an empty set (not reached), the
+# same fail-soft daemon_imports_stem() has always had for an unparseable file
+daemon_imports_any_stem_via_routes() {  # daemon_imports_any_stem_via_routes <entrypoint-relpath> <stems>
+  local entry="$1" stems="$2" edir routes_dir rfile rstem entry_set
+  [ -n "${stems// /}" ] || return 1
+  case "$entry" in */*) edir="${entry%/*}" ;; *) edir="." ;; esac   # what dirname gave
+  routes_dir="$RUNTIME_DIR/$edir/routes"
   [ -d "$routes_dir" ] || return 1
+  daemon_import_set "$RUNTIME_DIR/$entry" || return 1
+  entry_set="$IMPORT_SET"
   for rfile in "$routes_dir"/*.py; do
     [ -f "$rfile" ] || continue
-    rstem="$(basename "$rfile" .py)"
-    daemon_imports_stem "$RUNTIME_DIR/$entry" "$rstem" || continue
-    daemon_imports_stem "$rfile" "$stem" && return 0
+    rstem="${rfile##*/}"; rstem="${rstem%.py}"
+    case "$entry_set" in *$'\n'"$rstem"$'\n'*) ;; *) continue ;; esac
+    daemon_imports_any_stem "$rfile" "$stems" && return 0
   done
   return 1
+}
+
+daemon_imports_stem_via_routes() {  # daemon_imports_stem_via_routes <entrypoint-relpath> <stem>
+  daemon_imports_any_stem_via_routes "$1" "$2"
 }
 
 # ── deploy_deps.json consultation (ga-9lsuq0, header point 14) ───────────────
@@ -3490,6 +3702,31 @@ rig_detector_entry_affected() {  # rig_detector_entry_affected <entrypoint-relpa
 }
 
 # ── Step 3: resolve affected daemons ──────────────────────────────────────────
+# ga-j9y2mt6.1: the import sets of every ad-hoc entrypoint (the ones neither the rig detector
+# nor deploy_deps.json covers — exactly the ones the loop below parses) and of the
+# routes/*.py files beside them are read by ONE python3 here, not one per file on first use.
+# Only when a changed stem exists: with none, the loop below parses nothing.
+# vazio → no candidate stem or no ad-hoc entrypoint: nothing is primed and nothing parsed;
+# falhou/ilegível → the files left unprimed are parsed on first use by daemon_import_set
+if [ -n "${CHANGED_STEMS//[[:space:]]/}" ]; then
+  _prime_list="$IMPORTS_CACHE_DIR/.prime-list"
+  : > "$_prime_list" 2>/dev/null || _prime_list=""
+  if [ -n "$_prime_list" ]; then
+    for _pl in $DAEMON_LABELS; do
+      read -r _pents < "$DISCO_DIR/$_pl" || _pents=""
+      for _pe in $_pents; do
+        if rig_detector_covers_entry "$_pe" || json_covers_entry "$_pe"; then continue; fi
+        printf '%s\n' "$RUNTIME_DIR/$_pe" >> "$_prime_list"
+        case "$_pe" in */*) _ped="${_pe%/*}" ;; *) _ped="." ;; esac
+        for _prf in "$RUNTIME_DIR/$_ped"/routes/*.py; do
+          [ -f "$_prf" ] && printf '%s\n' "$_prf" >> "$_prime_list"
+        done
+      done
+    done
+    daemon_imports_prime "$_prime_list"
+  fi
+fi
+
 for label in $DAEMON_LABELS; do
   entries="$(cat "$DISCO_DIR/$label")"
   affected=0
@@ -3543,15 +3780,25 @@ for label in $DAEMON_LABELS; do
   # import; the first, regex-anchored fix then missed a multi-line
   # parenthesized import — both classes need real parsing, not text
   # matching). ad_hoc_entries only (ga-9lsuq0) — see the split above.
-  if [ "$affected" -eq 0 ]; then
+  # ga-j9y2mt6.1: the candidate stems are worked out ONCE per label and each entrypoint is
+  # asked once for all of them (its import set is read once and every stem is matched in
+  # memory), not once per (stem, entrypoint) with 2-3 processes each. Same answer: the label
+  # is affected when ANY candidate stem is imported by ANY ad-hoc entrypoint.
+  # vazio → no candidate stem (or no ad-hoc entrypoint): nothing is asked, not affected here;
+  # falhou/ilegível → an entrypoint that cannot be parsed has an empty import set, the
+  # fail-soft this scan has always had (see daemon_import_set above)
+  cand_stems=""
+  if [ "$affected" -eq 0 ] && [ -n "${ad_hoc_entries// /}" ]; then
     for stem in $CHANGED_STEMS; do
       case " $own_stems " in *" $stem "*) continue ;; esac   # own entrypoint → handled above
-      for e in $ad_hoc_entries; do
-        if daemon_imports_stem "$RUNTIME_DIR/$e" "$stem"; then
-          affected=1; break
-        fi
-      done
-      [ "$affected" -eq 1 ] && break
+      cand_stems="$cand_stems $stem"
+    done
+  fi
+  if [ "$affected" -eq 0 ]; then
+    for e in $ad_hoc_entries; do
+      if daemon_imports_any_stem "$RUNTIME_DIR/$e" "$cand_stems"; then
+        affected=1; break
+      fi
     done
   fi
 
@@ -3560,14 +3807,10 @@ for label in $DAEMON_LABELS; do
   # daemons/routes/*.py blueprint file the entrypoint mounts — see
   # daemon_imports_stem_via_routes() above. ad_hoc_entries only (ga-9lsuq0).
   if [ "$affected" -eq 0 ]; then
-    for stem in $CHANGED_STEMS; do
-      case " $own_stems " in *" $stem "*) continue ;; esac   # own entrypoint → handled above
-      for e in $ad_hoc_entries; do
-        if daemon_imports_stem_via_routes "$e" "$stem"; then
-          affected=1; break
-        fi
-      done
-      [ "$affected" -eq 1 ] && break
+    for e in $ad_hoc_entries; do
+      if daemon_imports_any_stem_via_routes "$e" "$cand_stems"; then
+        affected=1; break
+      fi
     done
   fi
 
@@ -4021,11 +4264,10 @@ PY
     eb="$(basename "$e")"
     echo "$py_basenames" | grep -xF "$eb" >/dev/null && return 0
   done
-  for stem in $c_stems; do
-    for e in $adhoc_entries; do
-      daemon_imports_stem "$RUNTIME_DIR/$e" "$stem" && return 0
-      daemon_imports_stem_via_routes "$e" "$stem" && return 0
-    done
+  # ga-j9y2mt6.1: one set per entrypoint for all the stems (see Step 3), not one per pair
+  for e in $adhoc_entries; do
+    daemon_imports_any_stem "$RUNTIME_DIR/$e" "$c_stems" && return 0
+    daemon_imports_any_stem_via_routes "$e" "$c_stems" && return 0
   done
   if [ -n "${c_tpls//[[:space:]]/}" ]; then
     for e in $adhoc_entries; do
