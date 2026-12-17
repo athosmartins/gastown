@@ -19,7 +19,7 @@
 #   3. an agent on a claude-rc* provider that city.toml does not define;
 #   4. a workspace default provider with a fixed name (every agent without a provider line would share it);
 #   5. a file that cannot be read or parsed, a section of the wrong shape, a provider whose args cannot be read, a `base`
-#      cycle, or fewer than two named agents (a comparison over nothing would pass vacuously).
+#      that names nothing or forms a cycle, or fewer than two named agents (a comparison over nothing would pass vacuously).
 # A bare `--remote-control` with no name is not a collision: the Claude app generates a different name per launch.
 # Part A runs the detector on small fixture trees (each failure above must be reported, distinct names must stay quiet),
 # so a detector that stopped detecting turns this red. Part B runs it on the real city.toml and agents/.
@@ -126,12 +126,14 @@ def effective_args(name, providers, trail=()):
     if name in trail:
         raise ValueError("provider base cycle: " + " -> ".join(trail + (name,)))
     own = own_args(name, providers[name])
-    # vazio → no base, or a builtin:* one: nothing to inherit; falhou/ilegível → a base that is not a string raises (reported)
+    # vazio → no base, or a builtin:* one: nothing to inherit; falhou/ilegível → a base that is not a string, or that names neither builtin:* nor a provider of city.toml, raises (reported)
     base = providers[name].get("base", "")
     if not isinstance(base, str):
         raise ValueError("provider %s: base is not a string" % name)
     if base in providers:
         return effective_args(base, providers, trail + (name,)) + own
+    if base and not base.startswith("builtin:"):
+        raise ValueError("provider %s: base '%s' is neither builtin:* nor a provider defined in city.toml" % (name, base))
     return list(own)
 
 
@@ -192,7 +194,7 @@ def analyze(city_path, agents_dir):
         try:
             nm = rc_name_of(effective_args(prov, providers))
         except ValueError as e:
-            problems.append(str(e))  # names its provider; the same defect found through two agents is reported once
+            problems.append(str(e))  # names its provider; identical lines (one bad provider reached through two agents) collapse at the end
             continue
         if nm is None:
             continue
@@ -306,6 +308,9 @@ def run_controls():
         ("a provider that only inherits another's name through base is reported",
          [prov("a", rc("Alpha")), prov("b", [], base="a")], {"x": on("a"), "y": on("b")}, "plain",
          ["agents x and y share the Remote Control name 'Alpha'"]),
+        ("a provider whose base names nothing that exists is reported, not read as no inheritance",
+         [prov("a", rc("Alpha")), prov("b", rc("Beta"), base="claude-rc-ghost")], {"x": on("a"), "y": on("b")}, "plain",
+         ["provider b: base 'claude-rc-ghost' is neither builtin:* nor a provider defined in city.toml"]),
         ("a provider whose args_append cannot be read is reported, not read as no flags",
          ['[providers.a]\nbase = "builtin:claude"\nargs_append = "oops"\n', prov("b", rc("Beta")), prov("c", rc("Gamma"))],
          {"x": on("a"), "y": on("b"), "z": on("c")}, "plain",
@@ -336,7 +341,7 @@ def run_controls():
         extra = case[5] if len(case) > 5 else ""  # city.toml text after the providers: patches, rigs
         check(label, city_text(provs, workspace, extra), agents, expect)
 
-    # whole-file fixtures for the sections whose SHAPE is wrong (a table or array where the other kind belongs)
+    # whole-file fixtures: a city.toml that cannot be parsed, and sections whose SHAPE is wrong (a table or array where the other kind belongs)
     ab = prov("a", rc("Alpha")) + prov("b", rc("Beta"))
     two = {"x": on("a"), "y": on("b")}
     plain_ws = '[workspace]\nprovider = "plain"\n'
