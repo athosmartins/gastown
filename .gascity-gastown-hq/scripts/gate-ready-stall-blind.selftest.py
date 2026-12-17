@@ -82,8 +82,13 @@ class ReadAges(unittest.TestCase):
         self.assertEqual(unreadable, 1)
 
     def test_no_ready_markers_is_an_empty_list_and_zero_unreadable(self):
-        self.assertEqual(read([]), ([], 0))
-        self.assertEqual(read([], raw=""), ([], 0))
+        self.assertEqual(read([]), ([], 0))                             # `bd list --json` prints [] when nothing matches (measured 17/12)
+
+    def test_zero_bytes_with_rc_0_is_unreadable_not_empty(self):
+        # ga-gn8qv3eg (gate round 2, same class as hole 1): the answer for "nothing matches" is the JSON document [], so a reply of NO bytes is not
+        # that answer. Read as [] it said "nobody waits" for a bd that printed nothing: the detector meant to not go dark would have gone dark, quietly.
+        self.assertEqual(read([], raw=""), (None, 0))
+        self.assertEqual(read([], raw="  \n"), (None, 0))
 
     def test_superseded_markers_are_not_waiting_and_not_counted(self):
         ages, unreadable = read([{"id": "s", "updated_at": "???", "labels": ["gate-status:superseded"]}, {"id": "a", "updated_at": iso(60)}])

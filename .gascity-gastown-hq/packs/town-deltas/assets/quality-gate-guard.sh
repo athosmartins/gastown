@@ -1440,7 +1440,7 @@ classify_parent_gap2() {
   echo "free:pass-stranded"
 }
 
-# classify_gap2_bugtask_verdict <merge_verified> <has_untracked_marker> [has_active_marker]
+# classify_gap2_bugtask_verdict <merge_verified> <has_untracked_marker> [has_active_marker] [read_failed]
 # — ga-6ync4: a bug/task parent's sling passed+closed is a done-SIGNAL, not proof —
 # the sling can gate-pass on a review of code that never actually landed on the
 # parent's own fix. Mirrors story-delivery.sh's task_reconciler_verdict (ga-266z8,
@@ -1460,12 +1460,18 @@ classify_parent_gap2() {
 # live: a marker went gate-status:QUEUED at 17:58:46Z, GAP-2 declared the same bead
 # unmerged-and-abandoned 74s later — ga-ffop9). has_active_marker only matters when
 # neither stronger signal above already resolved the verdict.
-# Returns: close:merge-verified | close:untracked-delivery | wait:active-marker | keep:merge-not-verified
+# ga-gn8qv3eg (gate round 2): the same shape once more, one read earlier. "The branch / merge evidence was not SEEN" is not "the fix was not
+# DELIVERED": when a read of that evidence FAILED (origin unreachable, this clone unreadable, a commit that cannot be read) and nothing else
+# proved the merge, keep: would re-arm gate:needs-fix and the Pilot would send a second builder for a fix that may be on origin. read_failed=1
+# (the 4th argument, optional: absent, empty or anything but 1 means "no read failed", so the 3-argument callers are unchanged) answers skip:read-failed: no label is touched, the next sweep reads
+# again. It ranks below every positive signal above (a proved merge needs no other read to have worked) and above keep.
+# Returns: close:merge-verified | close:untracked-delivery | wait:active-marker | skip:read-failed | keep:merge-not-verified
 classify_gap2_bugtask_verdict() {
-  local merge_verified="$1" has_untracked_marker="${2:-}" has_active_marker="${3:-}"
+  local merge_verified="$1" has_untracked_marker="${2:-}" has_active_marker="${3:-}" read_failed="${4:-}"
   [ "$merge_verified" = "1" ]       && { echo "close:merge-verified"; return; }
   [ "$has_untracked_marker" = "1" ] && { echo "close:untracked-delivery"; return; }
   [ "$has_active_marker" = "1" ]    && { echo "wait:active-marker"; return; }
+  [ "$read_failed" = "1" ]          && { echo "skip:read-failed"; return; }
   echo "keep:merge-not-verified"
 }
 
@@ -7878,8 +7884,9 @@ if [ "$DEAD_VERDICT_COUNT" -gt 0 ]; then
       continue
     fi
 
-    # `|| DV_GR_ID=""`: a verdict with no gate-run:<id> label makes grep exit 1 (no match) and, under `set -e` + pipefail, that ended the whole
-    # round here — the same death as the `bd show unknown` line below, and it made the "carries no gate-run:<id> label" branch unreachable.
+    # vazio (no gate-run:<id> label: grep exits 1) → DV_GR_ID="" and the branch right below skips this verdict; falhou/ilegível (grep or sed errors) → the same "" and the same
+    # skip: inert, the verdict is neither touched nor reaped. Without `|| DV_GR_ID=""` grep's exit 1 ended the whole round here under `set -e` + pipefail — the same
+    # death as the `bd show unknown` line below — and made that "carries no gate-run:<id> label" branch unreachable.
     DV_GR_ID=$(printf '%s\n' "$DV_LABELS" | grep -oE 'gate-run:[A-Za-z0-9._-]+' | head -1 | sed 's/^gate-run://') || DV_GR_ID=""
     if [ -z "$DV_GR_ID" ]; then
       warn "ga-u07fn: verdict $DV_ID (age=${DV_AGE}m, assignee=$DV_ASSIGNEE not alive) carries no gate-run:<id> label — cannot determine parent liveness, skipping rather than guessing."
@@ -8263,7 +8270,12 @@ for RIGSCAN_CITY in $RIGSCAN_PATHS; do
           continue
         fi
 
+        # SELFTEST-EXTRACT gap1-rig-branch: BEGIN
         RIGSCAN_BRANCH_SHA=""
+        # ga-gn8qv3eg (gate round 2): the lookup has THREE answers and keeps them apart. A tip was found; or nothing was found and every read ANSWERED (the only
+        # state that is evidence of "no branch was ever created"); or nothing was found and a read FAILED (RIGSCAN_READ_FAILED=1: "not seen" is not "not there").
+        # RIGSCAN_LS_DOWN=1 once ls-remote failed: origin is not asked again for this bead (the other patterns would only wait for the same answer).
+        RIGSCAN_READ_FAILED=0; RIGSCAN_LS_DOWN=0
         for RIGSCAN_PAT in "refs/heads/fix/${RIGSCAN_OI_ID}" "refs/heads/fix/${RIGSCAN_OI_ID}-*" \
                    "refs/heads/feat/${RIGSCAN_OI_ID}" "refs/heads/feat/${RIGSCAN_OI_ID}-*" \
                    "refs/heads/feature/${RIGSCAN_OI_ID}" "refs/heads/feature/${RIGSCAN_OI_ID}-*" \
@@ -8272,14 +8284,29 @@ for RIGSCAN_CITY in $RIGSCAN_PATHS; do
                    "refs/heads/chore/${RIGSCAN_OI_ID}" "refs/heads/chore/${RIGSCAN_OI_ID}-*" \
                    "refs/heads/test/${RIGSCAN_OI_ID}" "refs/heads/test/${RIGSCAN_OI_ID}-*" \
                    "refs/heads/crew/*/${RIGSCAN_OI_ID}" "refs/heads/crew/*/${RIGSCAN_OI_ID}-*"; do
-          # ga-gn8qv3eg: vazio (no such branch on origin) → falls to the local remote-tracking ref below; falhou (origin unreachable, the pipe's rc under pipefail) → the same empty: the round goes on, it does not end here
-          RIGSCAN_SHA=$(git -C "$RIGSCAN_CITY" ls-remote origin "$RIGSCAN_PAT" 2>/dev/null | head -1 | awk '{print $1}') || RIGSCAN_SHA=""
+          RIGSCAN_SHA=""
+          if [ "$RIGSCAN_LS_DOWN" != "1" ]; then
+            # vazio (rc 0, no line: no such branch on origin) → RIGSCAN_SHA="" and the local remote-tracking ref below is tried; falhou (rc != 0: unreachable, auth, bad URL) → RIGSCAN_READ_FAILED=1 + RIGSCAN_LS_DOWN=1, the local ref below is still tried
+            if RIGSCAN_LS=$(git -C "$RIGSCAN_CITY" ls-remote origin "$RIGSCAN_PAT" 2>/dev/null); then
+              RIGSCAN_SHA="${RIGSCAN_LS%%[[:space:]]*}"
+            else
+              RIGSCAN_READ_FAILED=1; RIGSCAN_LS_DOWN=1
+            fi
+          fi
           if [ -z "$RIGSCAN_SHA" ]; then
             RIGSCAN_RREF="${RIGSCAN_PAT/refs\/heads\//refs\/remotes\/origin\/}"
-            RIGSCAN_SHA=$(git -C "$RIGSCAN_CITY" for-each-ref --format='%(objectname)' "$RIGSCAN_RREF" 2>/dev/null | head -1) || RIGSCAN_SHA=""
+            # vazio (rc 0, no such tracking ref) → the next pattern; falhou (rc != 0: this clone cannot be read) → RIGSCAN_READ_FAILED=1, the next pattern
+            RIGSCAN_SHA=$(git -C "$RIGSCAN_CITY" for-each-ref --count=1 --format='%(objectname)' "$RIGSCAN_RREF" 2>/dev/null) || { RIGSCAN_SHA=""; RIGSCAN_READ_FAILED=1; }
           fi
           [ -n "$RIGSCAN_SHA" ] && { RIGSCAN_BRANCH_SHA="$RIGSCAN_SHA"; break; }
         done
+
+        # nothing found AND a read failed → "no branch" cannot be told from "branch not seen": skip this bead (no strip, no comment), the next sweep asks again.
+        # A tip found by ANY read stays a tip (positive evidence), whatever the other reads did.
+        if [ -z "$RIGSCAN_BRANCH_SHA" ] && [ "$RIGSCAN_READ_FAILED" = "1" ]; then
+          log "GAP-1: $RIGSCAN_OI_ID — a branch read FAILED (origin could not be asked, or this clone could not be read) and no read found a branch tip: 'no branch' cannot be told from 'branch not seen' — safe-skip, never strip on a read that failed (rig=$RIGSCAN_CITY, ga-gn8qv3eg)"
+          continue
+        fi
 
         if [ -n "$RIGSCAN_BRANCH_SHA" ]; then
           log "GAP-1: $RIGSCAN_OI_ID has branch tip $RIGSCAN_BRANCH_SHA (rig=$RIGSCAN_CITY) — merged-branch detection for rigs is a documented follow-up (ga-bz4nsi), skip for now"
@@ -8308,6 +8335,7 @@ for RIGSCAN_CITY in $RIGSCAN_PATHS; do
             log "GAP-1: $RIGSCAN_OI_ID action=$RIGSCAN_ACTION — skip (rig=$RIGSCAN_CITY)"
             ;;
         esac
+        # SELFTEST-EXTRACT gap1-rig-branch: END
       done
     fi
   fi
@@ -8409,7 +8437,10 @@ if [ "$INFLIGHT_COUNT" -gt 0 ]; then
       # Find branch tip by convention: fix/<id>*, feat/<id>*, feature/<id>*,
       # refactor/<id>*, docs/<id>*, chore/<id>*, test/<id>*, or crew/<agent>/<id>*
       # Prefer ls-remote (live) with for-each-ref as local cache fallback.
+      # SELFTEST-EXTRACT gap1-hq-branch: BEGIN
       OI_BRANCH_SHA=""
+      # ga-gn8qv3eg (gate round 2): three answers, kept apart — see the rig-scan twin above (OI_READ_FAILED / OI_LS_DOWN are RIGSCAN_READ_FAILED / RIGSCAN_LS_DOWN).
+      OI_READ_FAILED=0; OI_LS_DOWN=0
       for PAT in "refs/heads/fix/${OI_ID}" "refs/heads/fix/${OI_ID}-*" \
                  "refs/heads/feat/${OI_ID}" "refs/heads/feat/${OI_ID}-*" \
                  "refs/heads/feature/${OI_ID}" "refs/heads/feature/${OI_ID}-*" \
@@ -8418,14 +8449,28 @@ if [ "$INFLIGHT_COUNT" -gt 0 ]; then
                  "refs/heads/chore/${OI_ID}" "refs/heads/chore/${OI_ID}-*" \
                  "refs/heads/test/${OI_ID}" "refs/heads/test/${OI_ID}-*" \
                  "refs/heads/crew/*/${OI_ID}" "refs/heads/crew/*/${OI_ID}-*"; do
-        # ga-gn8qv3eg: vazio (no such branch on origin) → falls to the local remote-tracking ref below; falhou (origin unreachable, the pipe's rc under pipefail) → the same empty: the round goes on, it does not end here
-        SHA=$(git -C "$GC_CITY" ls-remote origin "$PAT" 2>/dev/null | head -1 | awk '{print $1}') || SHA=""
+        SHA=""
+        if [ "$OI_LS_DOWN" != "1" ]; then
+          # vazio (rc 0, no line: no such branch on origin) → SHA="" and the local remote-tracking ref below is tried; falhou (rc != 0: unreachable, auth, bad URL) → OI_READ_FAILED=1 + OI_LS_DOWN=1, the local ref below is still tried
+          if OI_LS=$(git -C "$GC_CITY" ls-remote origin "$PAT" 2>/dev/null); then
+            SHA="${OI_LS%%[[:space:]]*}"
+          else
+            OI_READ_FAILED=1; OI_LS_DOWN=1
+          fi
+        fi
         if [ -z "$SHA" ]; then
           RREF="${PAT/refs\/heads\//refs\/remotes\/origin\/}"
-          SHA=$(git -C "$GC_CITY" for-each-ref --format='%(objectname)' "$RREF" 2>/dev/null | head -1) || SHA=""
+          # vazio (rc 0, no such tracking ref) → the next pattern; falhou (rc != 0: this clone cannot be read) → OI_READ_FAILED=1, the next pattern
+          SHA=$(git -C "$GC_CITY" for-each-ref --count=1 --format='%(objectname)' "$RREF" 2>/dev/null) || { SHA=""; OI_READ_FAILED=1; }
         fi
         [ -n "$SHA" ] && { OI_BRANCH_SHA="$SHA"; break; }
       done
+
+      # nothing found AND a read failed → skip this bead (no strip, no comment); a tip found by ANY read stays a tip.
+      if [ -z "$OI_BRANCH_SHA" ] && [ "$OI_READ_FAILED" = "1" ]; then
+        log "GAP-1: $OI_ID — a branch read FAILED (origin could not be asked, or this clone could not be read) and no read found a branch tip: 'no branch' cannot be told from 'branch not seen' — safe-skip, never strip on a read that failed (ga-gn8qv3eg)"
+        continue
+      fi
 
       if [ -z "$OI_BRANCH_SHA" ]; then
         if [ "$G1_CITY_GIT_READY" != "1" ]; then
@@ -8453,6 +8498,7 @@ if [ "$INFLIGHT_COUNT" -gt 0 ]; then
         esac
         continue
       fi
+      # SELFTEST-EXTRACT gap1-hq-branch: END
 
       BRANCH_MERGED=0
       MERGED_BY_REBASE=0
@@ -8708,7 +8754,13 @@ Propagated from $SLING_ID: $GATE_FEEDBACK" 2>/dev/null || true
           [ -n "$GAP2_ACTIVE_HIT" ] && GAP2_HAS_ACTIVE_MARKER=1
         fi
 
+        # SELFTEST-EXTRACT gap2-branch-verdict: BEGIN
         GAP2_MERGE_VERIFIED=0
+        # ga-gn8qv3eg (gate round 2): GAP2_READ_FAILED=1 when a read of the merge evidence FAILED (ls-remote, the local tracking ref, origin/main, the commit list or a
+        # commit subject). "Not seen" because a read failed is not "not delivered": the verdict below then SKIPS instead of re-arming gate:needs-fix (a second builder
+        # for a fix that may be on origin). Evidence that DID arrive still counts: a verified merge still settles the parent as delivered (close:merge-verified) whatever else failed.
+        # GAP2_LS_DOWN=1 once ls-remote failed: origin is not asked again in this arm (the other patterns, and the sling's, would only wait for the same answer).
+        GAP2_READ_FAILED=0; GAP2_LS_DOWN=0
         if [ "$GAP2_HAS_UNTRACKED_MARKER" = "1" ]; then
           log "GAP-2: $SC_ID carries delivery:untracked — skipping branch/merge search"
         elif [ "$GAP2_HAS_ACTIVE_MARKER" = "1" ]; then
@@ -8730,11 +8782,19 @@ Propagated from $SLING_ID: $GATE_FEEDBACK" 2>/dev/null || true
                          "refs/heads/chore/${GAP2_TRY_ID}" "refs/heads/chore/${GAP2_TRY_ID}-*" \
                          "refs/heads/test/${GAP2_TRY_ID}" "refs/heads/test/${GAP2_TRY_ID}-*" \
                          "refs/heads/crew/*/${GAP2_TRY_ID}" "refs/heads/crew/*/${GAP2_TRY_ID}-*"; do
-                # ga-gn8qv3eg: vazio (no such branch on origin) → falls to the local remote-tracking ref below; falhou (origin unreachable, the pipe's rc under pipefail) → the same empty: the round goes on, it does not end here
-                GAP2_SHA=$(git -C "$GC_CITY" ls-remote origin "$GAP2_PAT" 2>/dev/null | head -1 | awk '{print $1}') || GAP2_SHA=""
+                GAP2_SHA=""
+                if [ "$GAP2_LS_DOWN" != "1" ]; then
+                  # vazio (rc 0, no line: no such branch on origin) → GAP2_SHA="" and the local remote-tracking ref below is tried; falhou (rc != 0: unreachable, auth, bad URL) → GAP2_READ_FAILED=1 + GAP2_LS_DOWN=1, the local ref below is still tried
+                  if GAP2_LS=$(git -C "$GC_CITY" ls-remote origin "$GAP2_PAT" 2>/dev/null); then
+                    GAP2_SHA="${GAP2_LS%%[[:space:]]*}"
+                  else
+                    GAP2_READ_FAILED=1; GAP2_LS_DOWN=1
+                  fi
+                fi
                 if [ -z "$GAP2_SHA" ]; then
                   GAP2_RREF="${GAP2_PAT/refs\/heads\//refs\/remotes\/origin\/}"
-                  GAP2_SHA=$(git -C "$GC_CITY" for-each-ref --format='%(objectname)' "$GAP2_RREF" 2>/dev/null | head -1) || GAP2_SHA=""
+                  # vazio (rc 0, no such tracking ref) → the next pattern; falhou (rc != 0: this clone cannot be read) → GAP2_READ_FAILED=1, the next pattern
+                  GAP2_SHA=$(git -C "$GC_CITY" for-each-ref --count=1 --format='%(objectname)' "$GAP2_RREF" 2>/dev/null) || { GAP2_SHA=""; GAP2_READ_FAILED=1; }
                 fi
                 [ -n "$GAP2_SHA" ] && { GAP2_BRANCH_SHA="$GAP2_SHA"; break; }
               done
@@ -8789,12 +8849,14 @@ Propagated from $SLING_ID: $GATE_FEEDBACK" 2>/dev/null || true
               for GAP2_TRY_ID in "$SC_ID" "$SLING_ID"; do
                 [ -n "$GAP2_TRY_ID" ] || continue
                 GAP2_SUBJ_SHA=""
-                for GAP2_CAND_SHA in $(git -C "$GC_CITY" log origin/main -E \
+                # vazio (rc 0, no commit of origin/main names this id) → GAP2_CAND_LIST="" and the loop below does not run; falhou (rc != 0: origin/main cannot be read) → GAP2_READ_FAILED=1 and no candidate: nothing is claimed delivered from this id, and unless another read verifies the delivery the verdict below skips instead of re-arming
+                GAP2_CAND_LIST=$(git -C "$GC_CITY" log origin/main -E \
                     --grep="^[a-z]+\(${GAP2_TRY_ID}\):" \
                     --grep="^fix bug ${GAP2_TRY_ID}:" \
-                    --format=%H 2>/dev/null); do
-                  # ga-gn8qv3eg: vazio/falhou (the commit cannot be read) → "" matches no subject below and the loop goes on to the next candidate
-                  GAP2_CAND_SUBJ=$(git -C "$GC_CITY" log --format=%s -n 1 "$GAP2_CAND_SHA" 2>/dev/null) || GAP2_CAND_SUBJ=""
+                    --format=%H 2>/dev/null) || { GAP2_CAND_LIST=""; GAP2_READ_FAILED=1; }
+                for GAP2_CAND_SHA in $GAP2_CAND_LIST; do
+                  # vazio (rc 0, an empty subject) → matches no pattern below, the next candidate; falhou (rc != 0: the commit cannot be read) → GAP2_CAND_SUBJ="" and GAP2_READ_FAILED=1, the next candidate (a later candidate that DOES match still verifies the delivery)
+                  GAP2_CAND_SUBJ=$(git -C "$GC_CITY" log --format=%s -n 1 "$GAP2_CAND_SHA" 2>/dev/null) || { GAP2_CAND_SUBJ=""; GAP2_READ_FAILED=1; }
                   if printf '%s\n' "$GAP2_CAND_SUBJ" | grep -E "^[a-z]+\(${GAP2_TRY_ID}\):|^fix bug ${GAP2_TRY_ID}:" >/dev/null; then
                     GAP2_SUBJ_SHA="$GAP2_CAND_SHA"
                     break
@@ -8808,11 +8870,13 @@ Propagated from $SLING_ID: $GATE_FEEDBACK" 2>/dev/null || true
               done
             fi
           else
-            warn "GAP-2: $SC_ID — origin/main SHA unreachable — cannot verify merge; treating as NOT verified (fail-safe)"
+            # falhou (origin/main cannot be resolved) → GAP2_READ_FAILED=1: the merge cannot be verified, and "cannot verify" must not read as "not delivered" (the verdict below skips)
+            GAP2_READ_FAILED=1
+            warn "GAP-2: $SC_ID — origin/main SHA unreachable — cannot verify merge; the verdict skips, nothing is re-armed (ga-gn8qv3eg)"
           fi
         fi
 
-        GAP2_VERDICT=$(classify_gap2_bugtask_verdict "$GAP2_MERGE_VERIFIED" "$GAP2_HAS_UNTRACKED_MARKER" "$GAP2_HAS_ACTIVE_MARKER")
+        GAP2_VERDICT=$(classify_gap2_bugtask_verdict "$GAP2_MERGE_VERIFIED" "$GAP2_HAS_UNTRACKED_MARKER" "$GAP2_HAS_ACTIVE_MARKER" "$GAP2_READ_FAILED")
         case "$GAP2_VERDICT" in
           close:merge-verified|close:untracked-delivery)
             gap2_apply_pass_verdict "$SC_ID" "$SLING_ID" "$GAP2_IS_STORY" "$GAP2_VERDICT"
@@ -8825,6 +8889,11 @@ Propagated from $SLING_ID: $GATE_FEEDBACK" 2>/dev/null || true
             # ga-kmm6rb, 2026-09-18, is the regression this guards).
             GAP2_PREV_WAIT_STATE=$(echo "$SC_SHOW" | jq -r '.metadata["gap2.waiting_marker"] // ""' 2>/dev/null || echo "")
             gap2_wait_active_marker "$SC_ID" "$SLING_ID" "$GAP2_ACTIVE_HIT" "$GAP2_PREV_WAIT_STATE"
+            ;;
+          skip:read-failed)
+            # ga-gn8qv3eg (gate round 2): a read of the evidence FAILED and nothing else proves the parent's fix landed. That is "not seen", not "not delivered":
+            # no label is touched, nothing is commented, needs-fix is NOT re-armed (a second builder for a fix that may be on origin); the next sweep reads again.
+            warn "GAP-2: $SC_ID sling $SLING_ID gate-passed+closed, but a read FAILED while looking for the parent's own fix (origin unreachable, or this clone / origin/main unreadable) and nothing else shows it landed — labels untouched, needs-fix NOT re-armed; the next sweep reads again (ga-gn8qv3eg)"
             ;;
           *)
             # ga-4tgga race guard: re-check for an active marker RIGHT before
@@ -8854,6 +8923,7 @@ Propagated from $SLING_ID: $GATE_FEEDBACK" 2>/dev/null || true
             fi
             ;;
         esac
+        # SELFTEST-EXTRACT gap2-branch-verdict: END
         ;;
       skip:live-assignee)
         log "GAP-2: $SC_ID has live assignee ($SC_ASSIGNEE) — safe-skip"
