@@ -58,7 +58,8 @@ reads() { [ -f "$WORK/reads" ] && wc -l < "$WORK/reads" | tr -d ' ' || echo 0; }
 # run <functions> <body> [KEY=VAL ...] — a fresh bash; the body checks N runs (one primary verdict bead each, reviewer rN).
 run() {
   local f="$1" b="$2"; shift 2
-  env WORK="$WORK" "$@" "$REAL_BASH" -c "set -euo pipefail
+  # ga-1zdh6co: this harness has no cache shim (GC_CITY=/fake/city) and counts the DIRECT reads through the stubbed gc_json_or_unknown, so it asks for the direct read on purpose (the rollback switch)
+  env WORK="$WORK" GATE_PHASE_C_ROSTER_VIA_CACHE=0 "$@" "$REAL_BASH" -c "set -euo pipefail
 GC_CITY=/fake/city; GATE_RUN_ID=ga-run; PC_ELAPSED=600; REQUIRED_REVIEWERS=1; VERDICTS_RECEIVED=0
 _GPCR_JSON=''; _GPCR_AT=''; _GPCR_OUT=''
 # verdict bead vbN: open, primary slot (no e5-extra label)
