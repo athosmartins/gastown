@@ -715,8 +715,12 @@ case "$PREGATE_RC:$PREGATE_ARM" in
 esac
 # SELFTEST-EXTRACT pregate-roster: END
 
+# An explicit id (16/12): without one, bd counts the whole HQ issues table to pick an id length; at 66k rows that count passes the server's
+# 30 s limit and the create always fails. No uuidgen → empty → no --id, bd picks as before. One word (--id=...), so zsh and bash agree.
+_MARKER_HEX=$(uuidgen 2>/dev/null | tr -d '-' | tr 'A-Z' 'a-z' | cut -c1-8) || _MARKER_HEX=""
 MARKER_ID=$(bd -C "$GC_CITY_PATH" create \
   "ready-for-gate: $BRANCH" \
+  ${_MARKER_HEX:+"--id=ga-$_MARKER_HEX"} \
   -t chore \
   -l type:quality-gate-marker \
   -l gate-status:ready \
