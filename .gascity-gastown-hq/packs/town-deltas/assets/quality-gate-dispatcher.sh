@@ -7105,11 +7105,23 @@ _gate_bd_create_landed() {
     || { _GATE_BD_LANDED_ID=""; _GATE_BD_READ_ERR="the answer is not a JSON list of beads: $(_gate_bd_oneline "$out")"; return 1; }
   return 0
 }
+# _gate_bd_new_id — sets _GATE_BD_NEW_ID to a fresh "<prefix>-<8 base36 chars>" (prefix GATE_BD_CREATE_ID_PREFIX, default ga; "off" or anything that is not
+# letters → "", and bd picks the id itself, as before). WHY (16/12, measured): without --id, `bd create` counts the whole issues table to choose an id length;
+# at 66k rows that count ran > 31 s, the server cuts at 30 s and the client at 10 s, so EVERY create of the gate failed. With --id the count is skipped.
+# 36^8 = 2.8e12 ids: a clash among 66k rows is ~1 in 40 million per create, and it fails like any other create (next attempt draws another id).
+_GATE_BD_NEW_ID=""
+_gate_bd_new_id() {
+  local p="${GATE_BD_CREATE_ID_PREFIX:-ga}" c="0123456789abcdefghijklmnopqrstuvwxyz" i s=""
+  _GATE_BD_NEW_ID=""
+  case "$p" in off|''|*[!a-z]*) return 0 ;; esac
+  for i in 1 2 3 4 5 6 7 8; do s="$s${c:$((RANDOM % 36)):1}"; done
+  _GATE_BD_NEW_ID="$p-$s"
+}
 gate_bd_create_id() {
   local what="${1:-bead}" title="${2:-}" desc="${3:-}" tries="${GATE_BD_CREATE_TRIES:-2}" nap="${GATE_BD_CREATE_RETRY_SLEEP:-5}"
   local tok="gbc.$$.$(date +%s).$RANDOM" try=0 t0=0 secs=0 rc=0 rb=0 out="" id="" ef="" err="" a prev=""
   local rbt=1 rbtries="${GATE_BD_READBACK_TRIES:-3}"
-  local -a flags=() want=()
+  local -a flags=() want=() idf=()
   shift 3 2>/dev/null || shift $#
   GATE_BD_CREATED_ID=""
   # attempts: 1-5, anything else (empty, text, negative, 0, 6+) → 2: zero attempts would mean "never create" and a runaway count would hold the gate lock for hours; nap: 0-99 s, anything else → 5
@@ -7126,7 +7138,8 @@ gate_bd_create_id() {
     ef=$(mktemp "${TMPDIR:-/tmp}/gc-gate-bdcreate-err.XXXXXX" 2>/dev/null) || ef=""
     t0=$SECONDS; rc=0
     # vazio (nenhum id no stdout) → esta tentativa falhou, lida de volta abaixo; falhou/ilegível (bd sai ≠ 0, ou não imprime JSON) → o mesmo, e rc/stderr/stdout vão para o log; um id no stdout vale mesmo com rc ≠ 0
-    out=$(bd -C "$GC_CITY" create "$title" ${flags[@]+"${flags[@]}"} -d "$desc"$'\n'"create_token: $tok" --json 2>"${ef:-/dev/null}") || rc=$?
+    _gate_bd_new_id; idf=(); [ -z "$_GATE_BD_NEW_ID" ] || idf=(--id "$_GATE_BD_NEW_ID")   # a fresh id per attempt; drawn here, not in $( ), so RANDOM advances
+    out=$(bd -C "$GC_CITY" create "$title" ${idf[@]+"${idf[@]}"} ${flags[@]+"${flags[@]}"} -d "$desc"$'\n'"create_token: $tok" --json 2>"${ef:-/dev/null}") || rc=$?
     secs=$((SECONDS - t0))
     # vazio/falhou (o arquivo de stderr não abre ou não lê) → err="": o log perde só o texto do stderr, nada mais muda
     err=""
