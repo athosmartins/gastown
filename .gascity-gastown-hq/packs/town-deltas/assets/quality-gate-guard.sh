@@ -2929,9 +2929,12 @@ $raro
 #             is unparseable, has no sessions array, or is empty. An empty
 #             list is treated as "the read gave nothing", not as "no session
 #             exists": a running city always has sessions (this one included),
-#             and the GAP-1 callers pass "" when the session-list read fails
-#             (they passed "{}" before ga-kpnklx0), so empty and failed are
-#             the same observation here.
+#             so empty and failed are the same observation here.
+#             The GAP-1 callers do not lean on that for a failed read (ga-kpnklx0):
+#             when the list read fails with an assignee set, they skip the bead
+#             (assignee_live_flag = unknown) before this function is reached. They
+#             pass "" here only when the bead has NO assignee, and that case is
+#             answered "gone" before the session list is looked at.
 #
 # ga-8upzkk: the GAP-1 never-branched release (strip story:in-flight from a bead
 # that never got a branch) asked session_matches_author "is the assignee
@@ -7730,6 +7733,7 @@ if [ "$GATE_RUN_COUNT" -gt 0 ]; then
     # here when the run has >=1 verdict bead — the ga-jfo7 block above already
     # handled and `continue`d past the 0-verdict-bead case.)
     REVIEWERS_ALIVE=1
+    REVIEWERS_ALIVE_NOTE=""   # set when the 1 above is the inert default, not an observation
     if [ "$MARKER_ACTIVE" = "1" ] && [ "$GR_AGE" -gt "$GR_ZOMBIE_AGE" ]; then
       # ga-dkym6 GATE-FEEDBACK (attempt 1): called directly, NEVER via $(...)
       # — see reviewers_alive_for_run's own docstring for why a command
@@ -7740,7 +7744,9 @@ if [ "$GATE_RUN_COUNT" -gt 0 ]; then
       else
         # The session list was not read: REVIEWERS_ALIVE stays 1 (inert) — "no reviewer
         # alive" would supersede a healthy run's gate-run. The warn carries the stable token
-        # session-list-unknown, so the rate can be counted from the log.
+        # session-list-unknown, so the rate can be counted from the log. The note keeps the
+        # "skipping" line below from reading as if a live reviewer had been seen (ga-kpnklx0).
+        REVIEWERS_ALIVE_NOTE=" (unknown: session-list-unknown, inert default — not a live reviewer)"
         warn "Vector B: gate-run $GR_ID — session list unreadable (session-list-unknown), cannot tell whether its reviewers are alive — leaving the run alone this sweep (ga-kpnklx0)."
       fi
       # ga-dkym6 #3: a 53-minute guard/dispatcher standoff on this exact run
@@ -7817,7 +7823,7 @@ if [ "$GATE_RUN_COUNT" -gt 0 ]; then
         close_pending_verdicts_for_run "$GR_ID" "aborted by guard TTL fallback, age=${GR_AGE}m > ${GR_TTL}m, ga-tmug"
         ;;
       skip)
-        log "  Gate-run $GR_ID active (age=${GR_AGE}m, marker_active=${MARKER_ACTIVE}, reviewers_alive=${REVIEWERS_ALIVE}) — skipping."
+        log "  Gate-run $GR_ID active (age=${GR_AGE}m, marker_active=${MARKER_ACTIVE}, reviewers_alive=${REVIEWERS_ALIVE}${REVIEWERS_ALIVE_NOTE:-}) — skipping."
         ;;
       skip:verdicts-delivered)
         # ga-ulch8ei: every primary verdict bead of this run is closed with a verdict (a PASS/FAIL label,
