@@ -35,7 +35,9 @@
        action". Now a job that is loaded without a pid for >= 45 s is
        relaunched with `launchctl kickstart` and notified (p4; p5 if it did not
        take). That needs a tick much faster than the old 900 s, so StartInterval
-       is 60: a SIGTERM is back in about 2 min. The tick is cheap (one
+       is 60: a SIGTERM is back in about 2 min once this file is the loaded one
+       (a job still loaded from the old copy ticks every 900 s: relaunch in 15-30
+       min). The tick is cheap (one
        `launchctl print`); the lsof walk, the runs counter and the ledger line
        still happen once per 14 min (SRW_SAMPLE_EVERY=840 in the script), so the
        ledger and the cost are what they were. Still single-instance-locked

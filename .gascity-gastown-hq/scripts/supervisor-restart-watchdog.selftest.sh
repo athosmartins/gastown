@@ -46,6 +46,9 @@ if [ "${1:-}" = "print" ]; then
   if [ "${FAKE_LAUNCHCTL_EMPTY:-0}" = "1" ]; then
     exit 1
   fi
+  # every real `launchctl print` of a job carries a `state =` line (running / not running): the KeepAlive audit
+  # reads "no semaphore" as "not conditional" only from a print that has it (ga-o7l5t36)
+  if [ "${FAKE_LAUNCHCTL_NO_PID:-0}" = "1" ]; then printf '\tstate = not running\n'; else printf '\tstate = running\n'; fi
   if [ "${FAKE_LAUNCHCTL_NO_RUNS_LINE:-0}" != "1" ]; then
     printf '\truns = %s\n' "${FAKE_LAUNCHCTL_RUNS:-1}"
   fi
@@ -729,7 +732,8 @@ CITY_X1="$SCRATCH_ROOT/city-x1"; mkdir -p "$CITY_X1/.gc/state"; echo 'not json {
 lvrun "$CITY_X1" "$T1"
 [ "$(lv_kicks "$CITY_X1")" = "0" ] && [ "$(lv_last "$CITY_X1")" = "down_state_unreadable" ] && ok "X1: garbage liveness record -> down_state_unreadable, no kickstart" || bad "X1: kicks=$(lv_kicks "$CITY_X1") last=$(lv_last "$CITY_X1")"
 ls "$CITY_X1/.gc/state/" | grep -q 'supervisor-liveness.json.unreadable' && ok "X1: the bad record is kept aside for whoever looks" || bad "X1: no .unreadable copy"
-lvrun "$CITY_X1" $(( T1 + 60 ))
+# this run kicks, and the fake never brings a pid back: bound the wait for one (the default 60 s made this case a minute long)
+lvrun "$CITY_X1" $(( T1 + 60 )) SRW_RESTART_WAIT=1 SRW_RESTART_POLL=0.2
 [ "$(lv_kicks "$CITY_X1")" = "1" ] && ok "X1: it is re-stamped, so the next tick after the grace does relaunch" || bad "X1: kicks=$(lv_kicks "$CITY_X1") after the grace"
 
 # X2: a sighting stamped in the FUTURE (the clock stepped back) cannot be a past one
