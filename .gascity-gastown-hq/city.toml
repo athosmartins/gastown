@@ -84,6 +84,13 @@ ready_delay_ms = 0
 base = "builtin:claude"
 args_append = ["--remote-control", "Mila MA", "--model", "opus"]
 ready_delay_ms = 0
+# ga-ph3yfui: batista-ma was on claude-rc-batista, so it launched with the same Remote Control name as batista-wa
+# ("Batista"); the Mayor measured its new sessions ending dead-runtime within a minute while batista-wa was up
+# (2026-12-17). One name per agent: crew-rc-name-unique.selftest.sh fails when two agents resolve to the same one.
+[providers.claude-rc-batista-ma]
+base = "builtin:claude"
+args_append = ["--remote-control", "Batista MA", "--model", "opus"]
+ready_delay_ms = 0
 [providers.claude-rc-henrique]
 base = "builtin:claude"
 args_append = ["--remote-control", "Henrique", "--model", "opus"]
