@@ -80,7 +80,7 @@ if type gate_session_snapshot >/dev/null 2>&1; then
   snap_case "shim exits 0, JSON without a sessions array" fail 'echo "{}"; exit 0'
   snap_case "shim exits 0, sessions is not an array" fail 'echo "{\"sessions\":\"x\"}"; exit 0'
   snap_case "shim exits 0, valid list"              ok   'echo "{\"sessions\":[{\"session_name\":\"x\",\"closed\":false}]}"; exit 0'
-  snap_case "shim exits 0, valid EMPTY list is data" ok  'echo "{\"sessions\":[]}"; exit 0'
+  snap_case "shim exits 0, EMPTY list is unknown, not data (ga-hsfbo5t)" fail 'echo "{\"sessions\":[]}"; exit 0'
   rm -f "$CITY/scripts/gc-session-list-cached.sh"
   out=$(gate_session_snapshot 2>/dev/null); rc=$?
   if [ "$rc" -ne 0 ] && [ -z "$out" ]; then ok "shim file missing → rc=$rc, no output (unknown)"; else bad "shim missing: expected rc!=0 and no output, got rc=$rc out=[$out]"; fi
@@ -94,7 +94,7 @@ LIVE_SNAP='{"sessions":[{"session_name":"builder-1","closed":false,"state":"acti
 if type assignee_live_flag >/dev/null 2>&1; then
   eq "assignee with a live session → 1"                "$(assignee_live_flag builder-1 "$LIVE_SNAP")"            "1"
   eq "assignee absent from a readable list → 0"        "$(assignee_live_flag builder-9 "$LIVE_SNAP")"            "0"
-  eq "readable EMPTY list → 0 (a valid answer)"        "$(assignee_live_flag builder-1 '{"sessions":[]}')"       "0"
+  eq "EMPTY list → unknown, NOT 0 (ga-hsfbo5t)"        "$(assignee_live_flag builder-1 '{"sessions":[]}')"       "unknown"
   eq "no assignee → 0 (nothing to read)"               "$(assignee_live_flag '' "$LIVE_SNAP")"                   "0"
   eq "unreadable snapshot (empty string) → unknown"    "$(assignee_live_flag builder-1 '')"                      "unknown"
   eq "the old '{}' fallback → unknown, NOT 0"          "$(assignee_live_flag builder-1 '{}')"                    "unknown"

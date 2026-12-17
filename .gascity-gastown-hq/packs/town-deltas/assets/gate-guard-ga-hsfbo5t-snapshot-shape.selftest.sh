@@ -6,9 +6,10 @@
 # answer that is NOT a trustworthy read of the session list and hand it to the liveness predicates,
 # which read it as an observation ("nobody is alive"):
 #   1. the shim serves its last-good cache of ANY age with rc 0 when the live refresh fails, so a long
-#      gc outage reads as a successful read (measured 17/12: today's refresh log shows runs of 2-3
-#      consecutive 120 s timeouts, each leaving a cache 4-7 min old; at an arbitrary instant the cache
-#      is 60-80 s old, so a ceiling of 300 s stays clear of normal operation),
+#      gc outage reads as a successful read (measured 17/12 on the shim's refresh log, 12 days: 117
+#      timeouts of 3471 refreshes, in runs of 1 (47 times), 2 (13), 3 (5), 4 (3) and 5-7 (3); the cache
+#      file is 1-195 s old at an arbitrary instant, p50 56 s over 90 samples, so a ceiling of 300 s
+#      stays clear of normal operation and is crossed by two or more failed refreshes in a row),
 #   2. a valid but EMPTY list ({"sessions":[]}) is "data", so a degraded gc that answers empty reads as
 #      "nobody alive" (bead_owner_session_state already answers unknown for it: a running city always has
 #      sessions — 66 rows when measured),

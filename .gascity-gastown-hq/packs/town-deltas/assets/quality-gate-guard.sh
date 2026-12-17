@@ -2535,19 +2535,23 @@ session_matches_author() {
 }
 
 # session_snapshot_valid <sessions_json> — rc0 iff the text is a session list that
-# was actually READ: JSON that is a bare array or an object with a "sessions" array.
-# A valid EMPTY list is a read (nobody is listed); "", garbage, "{}" and
-# {"sessions":null} are not (ga-kpnklx0). "{}" is exactly what the guard's old
-# `|| echo '{}'` fallback produced for a shim that failed.
-# Known difference, on purpose: bead_owner_session_state (below) answers "unknown" for an
-# EMPTY list ("a running city always has sessions"), while the dispatcher's author_is_alive
-# reads {"sessions":[]} as "nobody alive" (ga-07509). Through this function an empty list is
-# still data, so an answer that is empty because gc was degraded, not because it errored,
-# reads as "nobody alive" here. ga-kpnklx0 is about a FAILED read; calling "empty" unknown
-# would change what a read means for every caller of this function, so it was left out.
+# was actually READ: JSON that is a bare array, or an object with a "sessions" array, that
+# is NON-EMPTY and whose every row is an object. "", garbage, "{}", {"sessions":null}
+# (ga-kpnklx0), an EMPTY list and rows that are not objects such as {"sessions":[1,2]}
+# (ga-hsfbo5t) are not: each of them answers "unknown" to the callers, never "nobody alive".
+# "{}" is exactly what the guard's old `|| echo '{}'` fallback produced for a shim that failed.
+# EMPTY is unknown on purpose, the same answer bead_owner_session_state (below) gives ("a
+# running city always has sessions": 66 rows when measured 17/12). A gc that is degraded and
+# answers {"sessions":[]} with rc 0 used to read as "nobody alive" here, and every action that
+# hangs on "nobody alive" (supersede the reviewers, strip a merged branch, free a parent) fired.
+# Unknown is the inert state, so a city that really has no session at all (a reboot window) just
+# waits for the next sweep. The dispatcher's author_is_alive still reads {"sessions":[]} as
+# "nobody alive" (ga-07509); it is a separate copy and not part of this change.
+# A row that is not an object makes session_matches_author fail inside jq and answer 0 ("nobody
+# alive"), so every row is checked, not only the first.
 session_snapshot_valid() {
   printf '%s' "${1:-}" | jq -e \
-    '(if type=="array" then . else .sessions end) | type=="array"' >/dev/null 2>&1
+    '(if type=="array" then . else .sessions end) | type=="array" and length > 0 and all(.[]; type=="object")' >/dev/null 2>&1
 }
 
 # gate_session_snapshot — the ONE read of the session list for this guard
@@ -2560,18 +2564,56 @@ session_snapshot_valid() {
 # `... || echo '{}'` made the third state look like the second, and every liveness
 # predicate (session_matches_author, reviewer_session_alive,
 # session_alive_for_assignee) reads an empty list as "nobody is alive".
-# Known limit: this read does not set GC_SESSION_CACHE_MAX_AGE. When the shim's live
-# refresh fails it still answers from its last-good cache of ANY age, with rc 0, and that
-# reads as a successful read here. Setting the knob closes it (the shim then answers with no
-# list and a non-zero rc when the cache is too old, which this function already maps to
-# "unknown"), but it also puts the shim in watcher mode: it never waits for the live read,
-# so a sweep that finds a stale cache gets "unknown" and skips instead of blocking. That
-# changes how often this guard acts, and the age of the cache at sweep time has not been
-# measured, so it was left out of ga-kpnklx0.
+# Age ceiling (ga-hsfbo5t). When the shim's live refresh fails it answers from its last-good
+# cache of ANY age with rc 0, which used to read as a successful read: a long gc outage looked
+# like a fresh list, and a session started after the cache was written read as "not alive".
+# The ceiling is checked here, on the mtime of the cache file the shim served from: older than
+# GATE_SESSION_SNAPSHOT_MAX_AGE_SECS (default 300, the same default the other cache readers use;
+# not a number or 0 → 300, never "no ceiling") = unknown, so a stale list is not read as a list.
+# Why not the shim's own GC_SESSION_CACHE_MAX_AGE: that knob also switches the shim to watcher
+# mode, where a sweep never waits for the live read and works from a cache of up to the ceiling
+# instead of a fresh one. Measured 17/12: the cache file is 1-195 s old at an arbitrary instant
+# (90 samples, 4 s apart: p50 56 s, p90 157 s; never within the 8 s TTL), while a live read takes
+# 23 s at the median, 48 s at p90, 131 s at worst (the shim's refresh log), so watcher mode would
+# have made every healthy sweep work from a staler list to close a case that only happens when gc
+# fails. The check below leaves the healthy path exactly as it was: after a successful refresh the
+# file is new, and only a failed refresh leaves an old file to be caught. The same log (12 days,
+# 3471 refreshes) has 117 timeouts; the runs of consecutive timeouts were 47 of 1, 13 of 2,
+# 5 of 3, 3 of 4 and 3 of 5-7, and each failed attempt costs ~2 min. 300 s is above the oldest
+# cache seen in normal operation (195 s); a single failed refresh (47 of the 71 episodes) may not
+# trip it, and an outage of two or more in a row (24 episodes) is likely to. That split is
+# inferred from those two logs, not measured on the guard's own reads. Not covered: a refresh
+# that lands between the shim's answer and the stat below makes a stale answer read as young (a
+# window of milliseconds), and the check trusts the cache file's mtime, which is the time of the
+# last publish, not of the data inside.
+# Not checked (the answer was live, there is no stale file behind it): GC_SESSION_CACHE_OFF=1,
+# and no cache file at all.
 gate_session_snapshot() {
-  local out
+  local out cache max mt now age
   out=$(bash "$GC_CITY/scripts/gc-session-list-cached.sh" 2>/dev/null) || return 1
   session_snapshot_valid "$out" || return 1
+  if [ "${GC_SESSION_CACHE_OFF:-0}" != "1" ]; then
+    cache="${GC_SESSION_CACHE_DIR:-$GC_CITY/.gc/cache}/session-list.json"
+    # the file is not there → the shim answered live, nothing stale to catch; it is there → read its age below
+    if [ -e "$cache" ]; then
+      max="${GATE_SESSION_SNAPSHOT_MAX_AGE_SECS:-300}"
+      case "$max" in ''|*[!0-9]*) max=300 ;; esac
+      [ "${#max}" -le 9 ] || max=300
+      max=$((10#$max)); [ "$max" -ge 1 ] || max=300
+      # vazio → não chega aqui (o arquivo existe); falhou/ilegível (stat sem número, relógio mudo) → unknown (return 1), nunca "fresco"
+      mt=$(stat -c %Y "$cache" 2>/dev/null)
+      case "$mt" in ''|*[!0-9]*) mt=$(stat -f %m "$cache" 2>/dev/null) ;; esac
+      case "$mt" in ''|*[!0-9]*) echo "session-list-unknown: cannot read the mtime of $cache" >&2; return 1 ;; esac
+      now=$(date +%s 2>/dev/null)
+      case "$now" in ''|*[!0-9]*) echo "session-list-unknown: the clock did not answer" >&2; return 1 ;; esac
+      age=$((now - mt))
+      # a negative age is clock skew; more than a minute of it is a clock we cannot trust, so unknown
+      if [ "$age" -lt -60 ] || [ "$age" -gt "$max" ]; then
+        echo "session-list-unknown: the session list cache is ${age}s old (ceiling ${max}s), the live refresh did not land" >&2
+        return 1
+      fi
+    fi
+  fi
   printf '%s' "$out"
 }
 
