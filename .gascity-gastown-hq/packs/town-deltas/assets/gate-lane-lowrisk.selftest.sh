@@ -785,6 +785,35 @@ HDR
     esac
   done
 fi
+# the revocation handler is the fast lane's, and the low-risk lane's revocation arrives at it with the same result code: the REASON it records has to say WHICH lane was
+# granted and then revoked (the Mayor reads it on the marker), and a fast-lane revocation has to read exactly as before
+REV=$(extract_block "$DISPATCHER" fastlane-lane-revoked)
+rev_run() { # <name-or-empty> → the recorded lane / code / reason, as the recorder was handed them
+  { cat <<'HDR'
+set -uo pipefail
+warn() { :; }
+bd() { :; }
+set_gate_status() { :; }
+gate_fastlane_record() { echo "RECORDED lane=$GATE_LANE code=$GATE_LANE_REASON_CODE reason=$GATE_LANE_REASON"; }
+gate_requeue_respecting_external() { return 0; }
+gate_requeue_narrate() { _RQ_SKIPPED=0; }
+GC_CITY=/city; MARKER_ID=mk-1; BEAD_ID=ga-x; BRANCH=feat/x; RIG=whatsapp_automation; QG_LOG=/dev/null; BEAD_CITY=/city; GATE_RUN_ID=unknown
+MERGE_RESULT=failed_lane_revoked; GATE_LANE=lowrisk; GATE_LANE_CONFIRM_CODE=diff-changed; GATE_LANE_CONFIRM_WHY="the diff moved"
+f() {
+HDR
+    if [ -n "$1" ]; then printf 'GATE_LANE_REVOKED_NAME=%s\n' "$1"; fi
+    printf '%s\n' "$REV"
+    printf '  echo "FELL-THROUGH"\n}\nf\n'
+  } > "$T/rev.sh"
+  "$B32" "$T/rev.sh" 2>&1 | tr '\n' ' '
+}
+if [ -z "$REV" ]; then bad "the fastlane-lane-revoked block is gone"; else
+  O=$(rev_run low-risk)
+  case "$O" in *"RECORDED lane=normal code=revoked-at-push reason=low-risk lane granted, then revoked at the push (diff-changed): the diff moved"*) ok "a low-risk revocation is recorded as one: lane normal, code revoked-at-push, reason names the low-risk lane" ;; *) bad "low-risk revocation record: $O" ;; esac
+  case "$O" in *FELL-THROUGH*) bad "the handler fell through instead of returning" ;; *) ok "  …and the handler returns (a re-queue, never a FAIL)" ;; esac
+  O=$(rev_run "")
+  case "$O" in *"RECORDED lane=normal code=revoked-at-push reason=fast lane granted, then revoked at the push (diff-changed): the diff moved"*) ok "a fast-lane revocation reads exactly as before (the name is unset)" ;; *) bad "fast revocation record changed: $O" ;; esac
+fi
 lnum() { grep -n "$1" "$DISPATCHER" | head -1 | cut -d: -f1; }   # the line number of the first match, or nothing
 L_FLLOAD=$(lnum 'SELFTEST-EXTRACT fastlane-lib-load: END'); L_LRLOAD=$(lnum 'SELFTEST-EXTRACT lowrisk-lib-load: BEGIN')
 L_FLD_E=$(lnum 'SELFTEST-EXTRACT fastlane-decide: END'); L_LRD_B=$(lnum 'SELFTEST-EXTRACT lowrisk-decide: BEGIN'); L_LRD_E=$(lnum 'SELFTEST-EXTRACT lowrisk-decide: END')
