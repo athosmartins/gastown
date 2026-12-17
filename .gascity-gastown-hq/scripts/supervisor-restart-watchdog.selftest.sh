@@ -57,6 +57,10 @@ if [ "${1:-}" = "print" ]; then
   else
     printf '\tlast exit code = %s\n' "${FAKE_LAUNCHCTL_EXIT:-0}"
   fi
+  # the conditional KeepAlive {SuccessfulExit:false, Crashed:true} shows up as this block in the real print (ga-o7l5t36)
+  if [ "${FAKE_LAUNCHCTL_CONDITIONAL:-0}" = "1" ]; then
+    printf '\n\tsemaphores = {\n\t\tsuccessful exit => 0\n\t\tafter crash => 1\n\t}\n'
+  fi
   exit 0
 fi
 if [ "${1:-}" = "kickstart" ]; then
@@ -130,8 +134,10 @@ chmod +x "$FAKE_BIN/notify"
 run_watchdog() {
   local city="$1" log="$2"; shift 2
   mkdir -p "$city/.fake"
+  # SRW_SAMPLE_EVERY=0: these cases take one sample per call, back to back (ga-o7l5t36 gates the
+  # real job to one sample per 14 min; that gate and the liveness half are proven in supervisor-liveness.selftest.sh).
   env PATH="$FAKE_BIN:$PATH" GC_CITY_PATH="$city" GC_SUPERVISOR_LOG="$log" FAKE_DIR="$city/.fake" \
-      TMPDIR="$SCRATCH_ROOT/tmp" "$@" /bin/bash "$SRC" >"$SCRATCH_ROOT/last.out" 2>&1
+      TMPDIR="$SCRATCH_ROOT/tmp" SRW_SAMPLE_EVERY=0 SRW_SUPERVISOR_PLIST="$SCRATCH_ROOT/absent.plist" "$@" /bin/bash "$SRC" >"$SCRATCH_ROOT/last.out" 2>&1
 }
 
 ledger_file() { echo "$1/.gc/logs/supervisor-restart-watchdog.jsonl"; }
@@ -642,6 +648,119 @@ done
   && ok "AC2: $ALL ledger records across every scenario (ok, warn, restart, unreadable, no_pid...) all carry fds/fds_state/guard_action/guard_stamp/pid" \
   || bad "AC2: $BAD_REC of $ALL records miss a guard field"
 
+echo "== ga-o7l5t36: the full sample (lsof + counter + ledger) runs once per SRW_SAMPLE_EVERY, not once per 60 s tick =="
+
+T1=1797500000
+CITY_GS="$SCRATCH_ROOT/city-gs"; LOG_GS="$SCRATCH_ROOT/supervisor-gs.log"; : > "$LOG_GS"
+gs() { local t="$1"; shift; run_watchdog "$CITY_GS" "$LOG_GS" env SRW_SAMPLE_EVERY=840 SRW_NOW_EPOCH="$t" "$@"; }
+gs "$T1"
+[ "$(ledger_lines "$CITY_GS")" = "1" ] && ok "GS1: the first run (no state yet) takes a sample" || bad "GS1: expected 1 record, got $(ledger_lines "$CITY_GS")"
+gs $(( T1 + 60 )); gs $(( T1 + 600 )); gs $(( T1 + 839 ))
+[ "$(ledger_lines "$CITY_GS")" = "1" ] && ok "GS2: ticks at +60 s, +600 s and +839 s take NO sample (no lsof, no ledger line)" || bad "GS2: got $(ledger_lines "$CITY_GS") records inside the window"
+gs $(( T1 + 840 ))
+[ "$(ledger_lines "$CITY_GS")" = "2" ] && ok "GS3: the tick at +840 s takes the next sample" || bad "GS3: expected 2 records, got $(ledger_lines "$CITY_GS")"
+# the state file loses its sample_epoch (an older state file, or a bad write): a sample is DUE, never "skip forever"
+jq 'del(.sample_epoch)' "$CITY_GS/.gc/state/supervisor-restart-watchdog.json" > "$SCRATCH_ROOT/st.json" && cp "$SCRATCH_ROOT/st.json" "$CITY_GS/.gc/state/supervisor-restart-watchdog.json"
+gs $(( T1 + 900 ))
+[ "$(ledger_lines "$CITY_GS")" = "3" ] && ok "GS4: no sample_epoch in the state file -> a sample is due" || bad "GS4: expected 3 records, got $(ledger_lines "$CITY_GS")"
+# a sample_epoch ahead of the clock (the clock stepped back) is not "recent"
+jq '.sample_epoch = 9999999999' "$CITY_GS/.gc/state/supervisor-restart-watchdog.json" > "$SCRATCH_ROOT/st.json" && cp "$SCRATCH_ROOT/st.json" "$CITY_GS/.gc/state/supervisor-restart-watchdog.json"
+gs $(( T1 + 960 ))
+[ "$(ledger_lines "$CITY_GS")" = "4" ] && ok "GS5: a sample_epoch in the future -> a sample is due" || bad "GS5: expected 4 records, got $(ledger_lines "$CITY_GS")"
+# a dead supervisor on a sample tick is still recorded as no_pid (the liveness half is what acts on it)
+rm -f "$CITY_GS/.fake/pid"; gs $(( T1 + 960 + 840 )) FAKE_LAUNCHCTL_NO_PID=1
+REC=$(last_record "$CITY_GS")
+[ "$(field fds_state "$REC")" = "no_pid" ] && [ "$(field pid "$REC")" = "null" ] && ok "GS6: a sample tick with no pid is still recorded as no_pid" || bad "GS6: $REC"
+
+echo "== ga-o7l5t36: KeepAlive audit — what the LOADED job runs vs what the plist says =="
+
+if command -v plutil >/dev/null 2>&1; then
+  PL_COND="$SCRATCH_ROOT/cond.plist"; PL_ALWAYS="$SCRATCH_ROOT/always.plist"
+  cat > "$PL_COND" <<'PL'
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>Label</key><string>x</string><key>KeepAlive</key><dict><key>Crashed</key><true/><key>SuccessfulExit</key><false/></dict></dict></plist>
+PL
+  cat > "$PL_ALWAYS" <<'PL'
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>Label</key><string>x</string><key>KeepAlive</key><true/></dict></plist>
+PL
+  ka() { local city="$1" t="$2" plist="$3"; shift 3; run_watchdog "$city" "$SCRATCH_ROOT/ka.log" env SRW_NOW_EPOCH="$t" SRW_SUPERVISOR_PLIST="$plist" "$@"; }
+  nlog() { local f="$1/.fake/notify.log"; if [ -f "$f" ]; then grep -c 'KeepAlive' "$f" || true; else echo 0; fi; }
+
+  CITY_KA="$SCRATCH_ROOT/city-ka"; : > "$SCRATCH_ROOT/ka.log"
+  ka "$CITY_KA" "$T1" "$PL_COND" FAKE_LAUNCHCTL_CONDITIONAL=1
+  REC=$(last_record "$CITY_KA")
+  [ "$(field keepalive_loaded "$REC")" = "conditional" ] && [ "$(field keepalive_file "$REC")" = "conditional" ] \
+    && ok "KA1: loaded job has 'successful exit => 0', plist is a dict -> keepalive_loaded=conditional, keepalive_file=conditional" || bad "KA1: $REC"
+  [ "$(nlog "$CITY_KA")" = "1" ] && grep -q -- '-p 3' "$CITY_KA/.fake/notify.log" && ok "KA1: one p3 nag about the conditional KeepAlive" || bad "KA1: nag count $(nlog "$CITY_KA")"
+  ka "$CITY_KA" $(( T1 + 3600 )) "$PL_COND" FAKE_LAUNCHCTL_CONDITIONAL=1
+  [ "$(nlog "$CITY_KA")" = "1" ] && ok "KA2: an hour later the nag does not repeat (once per 24 h)" || bad "KA2: nag repeated, count $(nlog "$CITY_KA")"
+  ka "$CITY_KA" $(( T1 + 86400 + 10 )) "$PL_COND" FAKE_LAUNCHCTL_CONDITIONAL=1
+  [ "$(nlog "$CITY_KA")" = "2" ] && ok "KA3: 24 h later it nags again (still conditional)" || bad "KA3: count $(nlog "$CITY_KA")"
+
+  CITY_KB="$SCRATCH_ROOT/city-kb"
+  ka "$CITY_KB" "$T1" "$PL_ALWAYS" FAKE_LAUNCHCTL_CONDITIONAL=1
+  REC=$(last_record "$CITY_KB")
+  [ "$(field keepalive_loaded "$REC")" = "conditional" ] && [ "$(field keepalive_file "$REC")" = "always" ] \
+    && ok "KB: plist already KeepAlive=true but the loaded job is still conditional -> both are recorded, they disagree" || bad "KB: $REC"
+  grep -q 'still has the conditional' "$CITY_KB/.fake/notify.log" 2>/dev/null && ok "KB: the nag says the loaded job still has the old policy (a reload is what is missing)" || bad "KB: nag text: $(cat "$CITY_KB/.fake/notify.log" 2>/dev/null)"
+
+  CITY_KC="$SCRATCH_ROOT/city-kc"
+  ka "$CITY_KC" "$T1" "$PL_ALWAYS"
+  REC=$(last_record "$CITY_KC")
+  [ "$(field keepalive_loaded "$REC")" = "not_conditional" ] && [ "$(field keepalive_file "$REC")" = "always" ] && [ "$(nlog "$CITY_KC")" = "0" ] \
+    && ok "KC: loaded job without the conditional semaphore + plist true -> no nag" || bad "KC: $REC / nags $(nlog "$CITY_KC")"
+
+  CITY_KD="$SCRATCH_ROOT/city-kd"
+  ka "$CITY_KD" "$T1" "$SCRATCH_ROOT/nonexistent.plist"
+  REC=$(last_record "$CITY_KD")
+  [ "$(field keepalive_file "$REC")" = "unreadable" ] && [ -n "$REC" ] && ok "KD: a missing plist is 'unreadable' (never 'always'), and the sample still goes through" || bad "KD: $REC"
+else
+  ok "KA: plutil not present on this host (not macOS) — KeepAlive audit cases skipped"
+fi
+
+echo "== ga-o7l5t36: the liveness state is a three-state read — a bad or unwritable record never relaunches on a guess =="
+
+lvrun() { local city="$1" t="$2"; shift 2; run_watchdog "$city" "$SCRATCH_ROOT/lv.log" env SRW_NOW_EPOCH="$t" FAKE_LAUNCHCTL_NO_PID=1 "$@"; }
+lv_kicks() { local f="$1/.fake/kickstart.log"; if [ -f "$f" ]; then wc -l < "$f" | tr -d ' '; else echo 0; fi; }
+lv_last() { tail -1 "$1/.gc/logs/supervisor-liveness.jsonl" 2>/dev/null | jq -r '.action' 2>/dev/null; }
+: > "$SCRATCH_ROOT/lv.log"
+
+# X1: a garbage record -> kept aside, re-stamped as "seen now", NO kickstart this run (one more grace)
+CITY_X1="$SCRATCH_ROOT/city-x1"; mkdir -p "$CITY_X1/.gc/state"; echo 'not json {' > "$CITY_X1/.gc/state/supervisor-liveness.json"
+lvrun "$CITY_X1" "$T1"
+[ "$(lv_kicks "$CITY_X1")" = "0" ] && [ "$(lv_last "$CITY_X1")" = "down_state_unreadable" ] && ok "X1: garbage liveness record -> down_state_unreadable, no kickstart" || bad "X1: kicks=$(lv_kicks "$CITY_X1") last=$(lv_last "$CITY_X1")"
+ls "$CITY_X1/.gc/state/" | grep -q 'supervisor-liveness.json.unreadable' && ok "X1: the bad record is kept aside for whoever looks" || bad "X1: no .unreadable copy"
+lvrun "$CITY_X1" $(( T1 + 60 ))
+[ "$(lv_kicks "$CITY_X1")" = "1" ] && ok "X1: it is re-stamped, so the next tick after the grace does relaunch" || bad "X1: kicks=$(lv_kicks "$CITY_X1") after the grace"
+
+# X2: a sighting stamped in the FUTURE (the clock stepped back) cannot be a past one
+CITY_X2="$SCRATCH_ROOT/city-x2"; mkdir -p "$CITY_X2/.gc/state"
+echo '{"down_since_epoch":9999999999,"last_kick_epoch":null,"kicks":0,"last_notify_epoch":null}' > "$CITY_X2/.gc/state/supervisor-liveness.json"
+lvrun "$CITY_X2" "$T1"
+[ "$(lv_kicks "$CITY_X2")" = "0" ] && [ "$(lv_last "$CITY_X2")" = "down_state_unreadable" ] && ok "X2: a future down_since_epoch is unreadable, not 'down for ever'" || bad "X2: kicks=$(lv_kicks "$CITY_X2") last=$(lv_last "$CITY_X2")"
+
+# X3: the state directory cannot be written -> no stamp, no relaunch (a relaunch that cannot be rate-limited could loop every minute)
+CITY_X3="$SCRATCH_ROOT/city-x3"; mkdir -p "$CITY_X3/.gc/state"
+echo "{\"down_since_epoch\":$((T1 - 500)),\"last_kick_epoch\":null,\"kicks\":0,\"last_notify_epoch\":null}" > "$CITY_X3/.gc/state/supervisor-liveness.json"
+chmod 555 "$CITY_X3/.gc/state"
+lvrun "$CITY_X3" "$T1"
+chmod 755 "$CITY_X3/.gc/state"
+if [ "$(id -u)" = "0" ]; then ok "X3: running as root — a read-only directory does not stop root; case skipped"
+else [ "$(lv_kicks "$CITY_X3")" = "0" ] && [ "$(lv_last "$CITY_X3")" = "state_unwritable" ] && ok "X3: state not writable -> state_unwritable, no kickstart" || bad "X3: kicks=$(lv_kicks "$CITY_X3") last=$(lv_last "$CITY_X3")"; fi
+
+# X5: the unwritable-state alarm is throttled (one per SRW_NOTIFY_EVERY), not one every minute. Real clock here:
+#     the stamp is a file in TMPDIR whose mtime is real time.
+CITY_X5="$SCRATCH_ROOT/city-x5"; mkdir -p "$CITY_X5/.gc/state"; rm -f "$SCRATCH_ROOT/tmp"/supervisor-liveness.state-unwritable.stamp
+echo "{\"down_since_epoch\":$(( $(date +%s) - 500 )),\"last_kick_epoch\":null,\"kicks\":0,\"last_notify_epoch\":null}" > "$CITY_X5/.gc/state/supervisor-liveness.json"
+chmod 555 "$CITY_X5/.gc/state"
+run_watchdog "$CITY_X5" "$SCRATCH_ROOT/lv.log" env FAKE_LAUNCHCTL_NO_PID=1; run_watchdog "$CITY_X5" "$SCRATCH_ROOT/lv.log" env FAKE_LAUNCHCTL_NO_PID=1
+chmod 755 "$CITY_X5/.gc/state"
+if [ "$(id -u)" = "0" ]; then ok "X5: running as root — case skipped"
+else N5=$(grep -c 'cannot be written' "$CITY_X5/.fake/notify.log" 2>/dev/null || true)
+  [ "$N5" = "1" ] && ok "X5: two minutes in a row with the state unwritable -> ONE alarm (p5), not two" || bad "X5: alarms=$N5"; fi
+
+# X4: an expired-for-ages down record + a hold file whose age cannot be read is NOT relaunched: covered by the hold
+# states in supervisor-liveness.selftest.sh (active / expired); the unreadable-mtime branch cannot be staged on a real file here.
+
 echo "== ga-xuo89c: the script is only allowed ONE mutation, and it has to be the guarded one =="
 
 # K. (was: "no kickstart anywhere", ga-b0gltl). The fd guard is the single
@@ -656,13 +775,17 @@ if grep -qE 'launchctl[[:space:]]+(bootout|bootstrap|unload|load|stop|start|kill
 else
   ok "K: no bootout/unload/stop/kill/pkill anywhere in the code"
 fi
+# ga-o7l5t36: a second sanctioned kickstart exists — the liveness guard's, WITHOUT -k (a job with no pid has
+# nothing to kill, and -k would kill one launchd has just started). Both aim at the supervisor label and nothing else.
 KS=$(grep -cE 'launchctl[[:space:]]+kickstart' "$CODE")
-if [ "$KS" = "1" ] && grep -qE 'launchctl kickstart -k "gui/\$\{UID_NUM\}/\$\{SUPERVISOR_LABEL\}"' "$CODE"; then
-  ok "K: exactly one kickstart in the code, -k on gui/\${UID_NUM}/\${SUPERVISOR_LABEL} and nothing else"
+KS_K=$(grep -cE 'launchctl kickstart -k "gui/\$\{UID_NUM\}/\$\{SUPERVISOR_LABEL\}"' "$CODE")
+KS_PLAIN=$(grep -cE 'launchctl kickstart "gui/\$\{UID_NUM\}/\$\{SUPERVISOR_LABEL\}"' "$CODE")
+if [ "$KS" = "2" ] && [ "$KS_K" = "1" ] && [ "$KS_PLAIN" = "1" ]; then
+  ok "K: exactly two kickstarts in the code — the fd guard's -k and the liveness guard's plain one — both on gui/\${UID_NUM}/\${SUPERVISOR_LABEL}"
 else
-  bad "K: expected exactly one 'launchctl kickstart -k gui/\${UID_NUM}/\${SUPERVISOR_LABEL}', found $KS kickstart line(s)"
+  bad "K: expected one 'kickstart -k' (fd guard) + one plain 'kickstart' (liveness) on gui/\${UID_NUM}/\${SUPERVISOR_LABEL}; found $KS line(s), -k=$KS_K plain=$KS_PLAIN"
 fi
-L_KICK=$(grep -n 'launchctl kickstart' "$CODE" | head -1 | cut -d: -f1)
+L_KICK=$(grep -n 'launchctl kickstart -k' "$CODE" | head -1 | cut -d: -f1)
 L_COOL=$(grep -n '_srw_guard_state_write null "\${SUP_PID' "$CODE" | head -1 | cut -d: -f1)
 [ -n "$L_COOL" ] && [ -n "$L_KICK" ] && [ "$L_COOL" -lt "$L_KICK" ] \
   && ok "K: the cooldown stamp (runs_at_restart=null) is written before the kickstart (a run that dies mid-restart still leaves its cooldown)" \

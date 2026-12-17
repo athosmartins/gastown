@@ -23,17 +23,32 @@
        sessions_before/sessions_after are the proof on the first real event. A count it could not read is `fds:null`
        and never restarts anything. The lsof walk is what a run costs now: 0.65s
        at 900 fds, growing with the count (bounded at 120s in the script), so
-       a run is still far inside StartInterval=900. Single-instance-locked
+       a full sample is still far inside the 14 min between samples. Single-instance-locked
        (ga-y0g5x pattern), so a slow run can never stack concurrent instances.
        The PATH below carries /opt/homebrew/bin (timeout, tmux), /usr/sbin
-       (lsof) and ~/.local/bin (notify). -->
+       (lsof) and ~/.local/bin (notify).
+
+       Liveness guard (ga-o7l5t36): on 17/12 the supervisor took a SIGTERM,
+       exited 0 and stayed down 4h40 — launchd's KeepAlive here is conditional
+       (SuccessfulExit=false), so a clean exit is never relaunched, and this
+       job (then every 900 s) read `no_pid` as "could not count fds, no
+       action". Now a job that is loaded without a pid for >= 45 s is
+       relaunched with `launchctl kickstart` and notified (p4; p5 if it did not
+       take). That needs a tick much faster than the old 900 s, so StartInterval
+       is 60: a SIGTERM is back in about 2 min. The tick is cheap (one
+       `launchctl print`); the lsof walk, the runs counter and the ledger line
+       still happen once per 14 min (SRW_SAMPLE_EVERY=840 in the script), so the
+       ledger and the cost are what they were. Still single-instance-locked
+       (ga-y0g5x), so a slow lsof run only makes the next ticks back off.
+       Deploying this file is a launchd reload (copy to ~/Library/LaunchAgents,
+       bootout + bootstrap): docs/runbooks/supervisor-restart-watchdog.md. -->
   <key>ProgramArguments</key><array>
     <string>/bin/bash</string>
     <string>/Users/athos/gt/.gascity-gastown-hq/scripts/supervisor-restart-watchdog.sh</string>
   </array>
 
   <key>WorkingDirectory</key><string>/Users/athos/gt/.gascity-gastown-hq</string>
-  <key>StartInterval</key><integer>900</integer>
+  <key>StartInterval</key><integer>60</integer>
   <key>RunAtLoad</key><true/>
   <key>LowPriorityIO</key><true/>
   <key>Nice</key><integer>10</integer>
