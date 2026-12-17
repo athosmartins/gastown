@@ -1350,6 +1350,12 @@ _gap1_ensure_lifecycle_backstop() {
 # classify_parent_gap2 <has_pilot_dispatched> <has_live_assignee> <sling_found> <sling_needs_fix> <sling_closed> [sling_refused] [sling_no_changes] [sling_janitor_closed]
 # Pure decision for ga-pa36 GAP-2: parent story/bug retains story:in-flight after
 # the gate ran on a sling/work bead (Pilot-dispatched path) and that bead is terminal.
+# has_live_assignee (ga-kpnklx0): 1 (a live session owns the parent), 0 (the session
+#   list was read and none does) or "unknown" (the list was NOT read: the shim
+#   failed or printed no list). "unknown" is skip:indeterminate-assignee, checked
+#   right after skip:live-assignee and before everything that frees the parent: every
+#   free:* arm strips story:in-flight/pilot:dispatched on the premise "no builder",
+#   and an unread list is not that observation. Old callers pass 0/1 only.
 # sling_needs_fix: 1 if sling bead has gate:needs-fix or gate:needs-human (gate FAILED).
 # sling_closed:    1 if sling bead is closed (gate PASSED, work done).
 # sling_refused (ga-eu75w, optional, defaults to 0 — old 5-arg callers unchanged):
@@ -1425,11 +1431,12 @@ _gap1_ensure_lifecycle_backstop() {
 #   this reader only judges a SEPARATE sling bead, and a self-sling has none.
 #   Checked right after skip:no-sling and BEFORE sling_needs_fix: it must outrank
 #   the one arm the bug fed through.
-# Returns: free:fail-stranded | free:refused-stranded | free:pass-stranded | skip:not-dispatched | skip:live-assignee | skip:no-sling | skip:self-sling | skip:active-sling | skip:janitor-stranded | skip:no-changes-stranded
+# Returns: free:fail-stranded | free:refused-stranded | free:pass-stranded | skip:not-dispatched | skip:live-assignee | skip:indeterminate-assignee | skip:no-sling | skip:self-sling | skip:active-sling | skip:janitor-stranded | skip:no-changes-stranded
 classify_parent_gap2() {
   local has_pilot_dispatched="$1" has_live_assignee="$2" sling_found="$3" sling_needs_fix="$4" sling_closed="$5" sling_refused="${6:-0}" sling_no_changes="${7:-0}" sling_janitor_closed="${8:-0}" sling_is_self="${9:-0}"
   [ "$has_pilot_dispatched" != "1" ] && { echo "skip:not-dispatched"; return; }
   [ "$has_live_assignee" = "1" ]     && { echo "skip:live-assignee"; return; }
+  [ "$has_live_assignee" = "unknown" ] && { echo "skip:indeterminate-assignee"; return; }
   [ "$sling_found" != "1" ]          && { echo "skip:no-sling"; return; }
   [ "$sling_is_self" = "1" ]         && { echo "skip:self-sling"; return; }
   [ "$sling_needs_fix" = "1" ]       && { echo "free:fail-stranded"; return; }
@@ -2515,6 +2522,46 @@ session_matches_author() {
   fi
 }
 
+# session_snapshot_valid <sessions_json> — rc0 iff the text is a session list that
+# was actually READ: JSON that is a bare array or an object with a "sessions" array.
+# A valid EMPTY list is a read (nobody is listed); "", garbage, "{}" and
+# {"sessions":null} are not (ga-kpnklx0). "{}" is exactly what the guard's old
+# `|| echo '{}'` fallback produced for a shim that failed.
+session_snapshot_valid() {
+  printf '%s' "${1:-}" | jq -e \
+    '(if type=="array" then . else .sessions end) | type=="array"' >/dev/null 2>&1
+}
+
+# gate_session_snapshot — the ONE read of the session list for this guard
+# (ga-kpnklx0). Prints the list and returns 0 when the shim answered with a valid
+# list; prints NOTHING and returns 1 when the shim is missing, exits non-zero,
+# prints nothing or prints something that is not a session list. The caller keeps
+# the three states apart: list read (use it), list empty (a valid answer: nobody
+# is listed), read failed (UNKNOWN: do nothing and log the stable token
+# session-list-unknown, so the rate can be counted from the log). The old
+# `... || echo '{}'` made the third state look like the second, and every liveness
+# predicate (session_matches_author, reviewer_session_alive,
+# session_alive_for_assignee) reads an empty list as "nobody is alive".
+gate_session_snapshot() {
+  local out
+  out=$(bash "$GC_CITY/scripts/gc-session-list-cached.sh" 2>/dev/null) || return 1
+  session_snapshot_valid "$out" || return 1
+  printf '%s' "$out"
+}
+
+# assignee_live_flag <assignee> <sessions_json> — three-valued twin of
+# session_matches_author for the callers that ACT on "no live assignee" (GAP-1
+# merged-branch strip, GAP-2 free:*): 1 = a live session matches, 0 = the list
+# was read and none does (or there is no assignee to look for), unknown = the list
+# was not read (<sessions_json> is not a valid snapshot). classify_inflight_gap1
+# and classify_parent_gap2 answer skip:* to "unknown" (ga-kpnklx0).
+assignee_live_flag() {
+  local a="${1:-}" snap="${2:-}"
+  [ -z "$a" ] && { echo 0; return 0; }
+  session_snapshot_valid "$snap" || { echo unknown; return 0; }
+  session_matches_author "$a" "$snap"
+}
+
 # reviewer_session_alive <assignee> <sessions_json>
 # Pure predicate — canonical liveness check for a GATE REVIEWER slot, sibling
 # of session_matches_author immediately above but with reviewer-appropriate
@@ -2870,8 +2917,9 @@ $raro
 #             is unparseable, has no sessions array, or is empty. An empty
 #             list is treated as "the read gave nothing", not as "no session
 #             exists": a running city always has sessions (this one included),
-#             and the GAP-1 callers fall back to "{}" when the session-list
-#             read fails, so empty and failed are the same observation.
+#             and the GAP-1 callers pass "" when the session-list read fails
+#             (they passed "{}" before ga-kpnklx0), so empty and failed are
+#             the same observation here.
 #
 # ga-8upzkk: the GAP-1 never-branched release (strip story:in-flight from a bead
 # that never got a branch) asked session_matches_author "is the assignee
@@ -7329,7 +7377,10 @@ if [ "$GATE_RUN_COUNT" -gt 0 ]; then
   NOW_EPOCH=$(date +%s)
 
   # One session snapshot for the whole sweep (reviewer-liveness lookups, ga-o57gn).
-  SESS_SNAP_JSON=$(bash "$GC_CITY/scripts/gc-session-list-cached.sh" 2>/dev/null || echo '{}')
+  # vazio → a valid list with no sessions: nobody is alive, as before; falhou/ilegível
+  # → SESS_SNAP_JSON="" (unknown): the reviewers-alive check below answers "alive"
+  # (inert) instead of reading a failed shim as "no reviewer alive" (ga-kpnklx0).
+  SESS_SNAP_JSON=$(gate_session_snapshot) || SESS_SNAP_JSON=""
 
   # Ids this sweep's own loop has already superseded/closed (ga-usdm6p). Fed to
   # is_newest_alive_in_group below so a later iteration's dedup check never
@@ -7524,8 +7575,15 @@ if [ "$GATE_RUN_COUNT" -gt 0 ]; then
       # ga-dkym6 GATE-FEEDBACK (attempt 1): called directly, NEVER via $(...)
       # — see reviewers_alive_for_run's own docstring for why a command
       # substitution here would silently swallow both result globals.
-      reviewers_alive_for_run "$GR_ID"
-      REVIEWERS_ALIVE="$REVIEWERS_ALIVE_RESULT"
+      if session_snapshot_valid "$SESS_SNAP_JSON"; then
+        reviewers_alive_for_run "$GR_ID"
+        REVIEWERS_ALIVE="$REVIEWERS_ALIVE_RESULT"
+      else
+        # The session list was not read: REVIEWERS_ALIVE stays 1 (inert) — "no reviewer
+        # alive" would supersede a healthy run's gate-run. The warn carries the stable token
+        # session-list-unknown, so the rate can be counted from the log.
+        warn "Vector B: gate-run $GR_ID — session list unreadable (session-list-unknown), cannot tell whether its reviewers are alive — leaving the run alone this sweep (ga-kpnklx0)."
+      fi
       # ga-dkym6 #3: a 53-minute guard/dispatcher standoff on this exact run
       # class left no record of WHICH session the guard was reading as alive
       # — only the boolean. Log it whenever it's the reason this sweep skips.
@@ -7694,8 +7752,11 @@ if [ "$DEAD_VERDICT_COUNT" -gt 0 ]; then
   # but that block only runs when GATE_RUN_COUNT>0, so this step cannot rely
   # on either being set and must fall back to fetching its own.
   NOW_EPOCH="${NOW_EPOCH:-$(date +%s)}"
+  # vazio/falhou: Vector B did not run or its read failed (SESS_SNAP_JSON=""): read once
+  # more here; if that fails too it stays "" and every verdict WITH AN ASSIGNEE below is
+  # skipped, never released or closed on "assignee not alive" (ga-kpnklx0).
   if [ -z "${SESS_SNAP_JSON:-}" ]; then
-    SESS_SNAP_JSON=$(bash "$GC_CITY/scripts/gc-session-list-cached.sh" 2>/dev/null || echo '{}')
+    SESS_SNAP_JSON=$(gate_session_snapshot) || SESS_SNAP_JSON=""
   fi
 
   for _dvi in $(seq 0 $((DEAD_VERDICT_COUNT - 1))); do
@@ -7722,6 +7783,12 @@ if [ "$DEAD_VERDICT_COUNT" -gt 0 ]; then
     # silently folded in here.
     [ -z "$DV_ASSIGNEE" ] && continue
 
+    # falhou/ilegível: no snapshot means no verdict on the assignee — skip it (inert), never
+    # DV_ALIVE=0 (which releases/closes the verdict after the grace period).
+    if ! session_snapshot_valid "$SESS_SNAP_JSON"; then
+      warn "ga-kpnklx0: verdict $DV_ID — session list unreadable (session-list-unknown), cannot tell whether assignee $DV_ASSIGNEE is alive — skipping, nothing released or closed."
+      continue
+    fi
     DV_ALIVE=$(session_alive_for_assignee "$DV_ASSIGNEE" "$SESS_SNAP_JSON")
     [ "$DV_ALIVE" = "1" ] && continue
 
@@ -8099,8 +8166,15 @@ for RIGSCAN_CITY in $RIGSCAN_PATHS; do
         RIGSCAN_HAS_LIVE_ASSIGNEE=0
         RIGSCAN_SESSION_JSON=""
         if [ -n "$RIGSCAN_OI_ASSIGNEE" ] && [ "$RIGSCAN_OI_ASSIGNEE" != "null" ]; then
-          RIGSCAN_SESSION_JSON=$(bash "$GC_CITY/scripts/gc-session-list-cached.sh" 2>/dev/null || echo "{}")
-          [ "$(session_matches_author "$RIGSCAN_OI_ASSIGNEE" "$RIGSCAN_SESSION_JSON")" = "1" ] && RIGSCAN_HAS_LIVE_ASSIGNEE=1
+          # vazio → a valid list without this assignee: HAS_LIVE_ASSIGNEE=0, as before;
+          # falhou/ilegível → RIGSCAN_SESSION_JSON="" and the flag is "unknown": skipped
+          # below, never read as "no live assignee" (ga-kpnklx0).
+          RIGSCAN_SESSION_JSON=$(gate_session_snapshot) || RIGSCAN_SESSION_JSON=""
+          RIGSCAN_HAS_LIVE_ASSIGNEE=$(assignee_live_flag "$RIGSCAN_OI_ASSIGNEE" "$RIGSCAN_SESSION_JSON")
+        fi
+        if [ "$RIGSCAN_HAS_LIVE_ASSIGNEE" = "unknown" ]; then
+          warn "GAP-1: $RIGSCAN_OI_ID — session list unreadable (session-list-unknown), cannot tell whether assignee $RIGSCAN_OI_ASSIGNEE is live — safe-skip, story:in-flight kept (rig=$RIGSCAN_CITY, ga-kpnklx0)"
+          continue
         fi
 
         RIGSCAN_ACTION=$(classify_inflight_gap1 "open" "0" "$RIGSCAN_HAS_LIVE_ASSIGNEE" "unknown")
@@ -8241,8 +8315,16 @@ if [ "$INFLIGHT_COUNT" -gt 0 ]; then
       HAS_LIVE_ASSIGNEE=0
       SESSION_JSON=""
       if [ -n "$OI_ASSIGNEE" ] && [ "$OI_ASSIGNEE" != "null" ]; then
-        SESSION_JSON=$(bash "$GC_CITY/scripts/gc-session-list-cached.sh" 2>/dev/null || echo "{}")
-        [ "$(session_matches_author "$OI_ASSIGNEE" "$SESSION_JSON")" = "1" ] && HAS_LIVE_ASSIGNEE=1
+        # vazio → a valid list without this assignee: HAS_LIVE_ASSIGNEE=0, as before;
+        # falhou/ilegível → SESSION_JSON="" and the flag is "unknown": skipped below, so the
+        # merged-branch strip further down never runs on "no live assignee" it did not
+        # observe (ga-kpnklx0).
+        SESSION_JSON=$(gate_session_snapshot) || SESSION_JSON=""
+        HAS_LIVE_ASSIGNEE=$(assignee_live_flag "$OI_ASSIGNEE" "$SESSION_JSON")
+      fi
+      if [ "$HAS_LIVE_ASSIGNEE" = "unknown" ]; then
+        warn "GAP-1: $OI_ID — session list unreadable (session-list-unknown), cannot tell whether assignee $OI_ASSIGNEE is live — safe-skip, story:in-flight kept (ga-kpnklx0)"
+        continue
       fi
 
       ACTION=$(classify_inflight_gap1 "open" "0" "$HAS_LIVE_ASSIGNEE" "unknown")
@@ -8370,8 +8452,11 @@ if [ "$INFLIGHT_COUNT" -gt 0 ]; then
 
     HAS_SC_ASSIGNEE=0
     if [ -n "$SC_ASSIGNEE" ] && [ "$SC_ASSIGNEE" != "null" ]; then
-      SC_SESSION_JSON=$(bash "$GC_CITY/scripts/gc-session-list-cached.sh" 2>/dev/null || echo "{}")
-      [ "$(session_matches_author "$SC_ASSIGNEE" "$SC_SESSION_JSON")" = "1" ] && HAS_SC_ASSIGNEE=1
+      # vazio → a valid list without this assignee: HAS_SC_ASSIGNEE=0, as before;
+      # falhou/ilegível → "unknown": classify_parent_gap2 answers
+      # skip:indeterminate-assignee, never a free:* arm (ga-kpnklx0).
+      SC_SESSION_JSON=$(gate_session_snapshot) || SC_SESSION_JSON=""
+      HAS_SC_ASSIGNEE=$(assignee_live_flag "$SC_ASSIGNEE" "$SC_SESSION_JSON")
     fi
 
     # Find sling bead ID from Pilot dispatch comment.
@@ -8704,6 +8789,9 @@ Propagated from $SLING_ID: $GATE_FEEDBACK" 2>/dev/null || true
         ;;
       skip:live-assignee)
         log "GAP-2: $SC_ID has live assignee ($SC_ASSIGNEE) — safe-skip"
+        ;;
+      skip:indeterminate-assignee)
+        warn "GAP-2: $SC_ID — session list unreadable (session-list-unknown), cannot tell whether assignee $SC_ASSIGNEE is live — labels untouched, safe-skip (ga-kpnklx0)"
         ;;
       skip:no-sling)
         log "GAP-2: $SC_ID — no 'Sling task bead' comment found — safe-skip"
