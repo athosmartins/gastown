@@ -18,7 +18,7 @@ without its tracking bead (Step 6: run id `unknown`). Both creates now go throug
 1. a create that prints no id is read back after `GATE_BD_CREATE_RETRY_SLEEP` s by its labels plus a `create_token:` line in its description: a
    bead that is there is **adopted** (no duplicate: an orphan pending verdict or a second running run is swept by Phase C until its timeout);
 2. read fine and not there: **one more create** (`GATE_BD_CREATE_TRIES`, 2 attempts); read **failed**: unknown is not "not there", so no second
-   create and the old outcome follows (Step 6 `unknown`, Step 7 abort) — but only after the read-back was asked `GATE_BD_READBACK_TRIES` times
+   create and the caller decides (Step 6: the marker goes back to `ready` and the journey ends, ga-gn8qv3eg — it used to go on as run `unknown`; Step 7: abort) — but only after the read-back was asked `GATE_BD_READBACK_TRIES` times
    (default 3, a nap before each; ga-9r7febl: 13 admissions in 24 h on 14-15/12 aborted because the read-back failed in the SAME Dolt brown-out as the
    create and the helper stopped at the first unreadable answer). Only an ANSWERED "not there" ever lets a second create happen;
 3. the last attempt is read back too, right after the failure and with no nap (the nap runs only between attempts): a bead already visible then is

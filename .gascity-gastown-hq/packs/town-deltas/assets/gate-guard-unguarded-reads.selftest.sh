@@ -14,6 +14,13 @@
 # in the very loop of the incident, and the first version of this scan was blind to it because it only looked at bd/gc/git). It must contain `||`
 # on its last line. A jq over JSON already in hand stays out of scope.
 #
+# WHAT U1 DOES NOT PROVE (gate round 2 of this bead): that a failed read no longer ENDS the round — not what the fallback value then DOES. For the git reads
+# of branch/merge evidence (ls-remote, for-each-ref, log) the fallback "" WAS the bug: an unreachable origin (rc 128, empty output) read as "no such branch"
+# (rc 0, empty output) and the round went on to strip story:in-flight / re-arm gate:needs-fix. U4 bans that fold in the source; gate-guard-branch-read.selftest.sh
+# runs the real call sites and proves what they decide. Also out of U1's reach (measured 17/12, about a hundred statements): `VAR=$(printf ... | jq ...)`,
+# `VAR=$(echo ...)` and `VAR=$(helper_function ...)` with no `||`; a malformed non-JSON answer there still ends the round, and the round-health alarm
+# (gate-guard-round-health.selftest.sh) makes that visible after 3 rounds.
+#
 # Usage: bash gate-guard-unguarded-reads.selftest.sh        GATE_UR_GUARD=<other copy> bash ...   (A/B and mutants)
 # Exit 0 iff every assertion holds. The last line is `RESULTADO falhas=N de M: <ids>`.
 set -uo pipefail
@@ -60,6 +67,46 @@ while i < end:
     else:
         i += 1
 print("REGION %d-%d %d" % (start, end, n))
+PY
+}
+
+# fold <file> → prints one "line: first line of the statement" per BRANCH/COMMIT read (git ls-remote | for-each-ref | log) whose failure is folded into the
+# empty value — `... || VAR=""` on the closing line, or `... || echo "")` inside the substitution — then "FOLD-REGION a-b N" (N such reads checked).
+# The statement may start with `if ` (`if VAR=$(git ...); then`): that form hands the exit code to the caller and is never a fold. `|| { VAR=""; FLAG=1; }`
+# is not a fold either: the failure is recorded before the value is emptied. Other git reads (rev-parse origin/main, merge-base) are out of scope here.
+fold() {
+  python3 -I - "$1" <<'PY'
+import re, sys
+lines = open(sys.argv[1], encoding="utf-8", errors="replace").read().split("\n")
+start = end = None
+for i, l in enumerate(lines, 1):
+    if start is None and l.startswith('exec >> "$LOG"'):
+        start = i
+    if start is not None and l.startswith("gate_process_one_marker() {"):
+        end = i
+        break
+if start is None or end is None:
+    print("REGION-NOT-FOUND"); sys.exit(0)
+assign = re.compile(r'^\s*(?:if\s+)?(?:export\s+|local\s+|readonly\s+)?[A-Za-z_][A-Za-z0-9_]*="?\$\(')
+reads = re.compile(r'\bgit\b[^\n]*?(?:\bls-remote\b|\bfor-each-ref\b|\blog\b)')
+fold_tail = re.compile(r'\|\|\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:""|\'\')|echo\s+(?:""|\'\'))\s*$')
+fold_inner = re.compile(r'\|\|\s*echo\s+(?:""|\'\')\s*\)')
+i, n = start, 0
+while i < end:
+    l = lines[i - 1]
+    if assign.match(l) and not l.lstrip().startswith("#"):
+        j = i
+        while j < end and (lines[j - 1].rstrip().endswith("\\") or lines[j - 1].rstrip().endswith("|")):
+            j += 1
+        stmt = "\n".join(lines[i - 1:j])
+        if reads.search(stmt):
+            n += 1
+            if fold_tail.search(lines[j - 1]) or fold_inner.search(stmt):
+                print("%d: %s" % (i, l.strip()[:140]))
+        i = j + 1
+    else:
+        i += 1
+print("FOLD-REGION %d-%d %d" % (start, end, n))
 PY
 }
 
@@ -114,6 +161,43 @@ else
   U3_OUT="$(bash -c 'set -euo pipefail; DV_LABELS="verdict:PENDING gate-run:ga-abc12 lane:small"; '"$DV_LINE"'; echo "reached DV_GR_ID=[$DV_GR_ID]"' 2>&1)"
   case "$U3_OUT" in *"reached DV_GR_ID=[ga-abc12]"*) ok "U3 with a label the id is still read" ;; *) bad "U3 the id was not read from a labelled verdict: [$U3_OUT]" ;; esac
 fi
+
+echo "U4. no branch/commit read folds its failure into the empty value (gate round 2: ls-remote rc 128 read as 'no such branch')"
+# vazio (the region or the reads were not found) → bad: an empty scan would pass for the wrong reason; falhou (python3 fails) → the output has no FOLD-REGION line → bad
+FOUT="$(fold "$GUARD")"
+case "$FOUT" in *REGION-NOT-FOUND*) bad "U4 the guard's top-level region was not found" ;; esac
+FHITS="$(printf '%s\n' "$FOUT" | grep -v '^FOLD-REGION ' || true)"
+FSUM="$(printf '%s\n' "$FOUT" | grep '^FOLD-REGION ' || true)"
+FN="${FSUM##* }"
+if [ -z "$FHITS" ] && [ -n "$FSUM" ]; then ok "U4 no ls-remote / for-each-ref / log read ends in '|| VAR=\"\"' or '|| echo \"\"' ($FSUM)"; else bad "U4 a branch/commit read folds its failure into the empty value — 'origin unreachable' would read as 'no such branch':
+$FHITS"; fi
+case "$FN" in ''|*[!0-9]*) bad "U4 could not count the reads checked" ;; *) [ "$FN" -ge 7 ] && ok "U4 the scan really looked at $FN branch/commit reads (not an empty pass)" || bad "U4 the scan saw only $FN branch/commit reads: the pattern stopped matching the file" ;; esac
+
+echo "U5. the U4 scanner itself catches the bug (the old lines, and every shape of the fold)"
+cat > "$M/fold.sh" <<'EOF'
+exec >> "$LOG" 2>&1
+A=$(git -C "$C" ls-remote origin "$P" 2>/dev/null | head -1 | awk '{print $1}') || A=""
+B=$(git -C "$C" for-each-ref --format='%(objectname)' "$R" 2>/dev/null | head -1) || B=""
+D=$(git -C "$C" log --format=%s -n 1 "$S" 2>/dev/null) || D=''
+E=$(git -C "$C" ls-remote origin "$P" 2>/dev/null || echo "")
+if F=$(git -C "$C" ls-remote origin "$P" 2>/dev/null); then :; else FAILED=1; fi
+G=$(git -C "$C" for-each-ref --count=1 --format='%(objectname)' "$R" 2>/dev/null) || { G=""; FAILED=1; }
+H=$(git -C "$C" log origin/main -E \
+    --grep="x" \
+    --format=%H 2>/dev/null) || { H=""; FAILED=1; }
+I=$(git -C "$C" rev-parse origin/main 2>/dev/null || echo "")
+gate_process_one_marker() {
+EOF
+FM="$(fold "$M/fold.sh" | grep -v '^FOLD-REGION ' || true)"
+case "$FM" in *"2: A=\$(git"*) ok "U5 the ls-remote piped through head|awk and folded with '|| A=\"\"' is reported" ;; *) bad "U5 the folded ls-remote was not reported: [$FM]" ;; esac
+case "$FM" in *"3: B=\$(git"*) ok "U5 the for-each-ref folded with '|| B=\"\"' is reported" ;; *) bad "U5 the folded for-each-ref was not reported: [$FM]" ;; esac
+case "$FM" in *"4: D=\$(git"*) ok "U5 the commit-subject read folded to a SINGLE-quoted empty value is reported" ;; *) bad "U5 the folded git log was not reported: [$FM]" ;; esac
+case "$FM" in *"5: E=\$(git"*) ok "U5 the fold INSIDE the substitution ('|| echo \"\")') is reported" ;; *) bad "U5 the inner fold was not reported: [$FM]" ;; esac
+case "$FM" in *"6: if F="*|*"7: G="*|*"8: H="*) bad "U5 a three-state read was reported as a fold: [$FM]" ;; *) ok "U5 'if VAR=\$(git ...)', '|| { VAR=\"\"; FLAG=1; }' (one line and multi-line) are not folds" ;; esac
+case "$FM" in *"11: I="*) bad "U5 rev-parse origin/main is out of scope and was reported: [$FM]" ;; *) ok "U5 other git reads (rev-parse origin/main) are out of scope" ;; esac
+FMN="$(fold "$M/fold.sh" | grep '^FOLD-REGION ' | sed 's/.* //')"
+eq_ok() { [ "$2" = "$3" ] && ok "$1 (=$2)" || bad "$1: expected [$3], got [$2]"; }
+eq_ok "U5 the scanner counted the 7 branch/commit reads of the mutant (A B D E F G H)" "$FMN" "7"
 
 echo "RESULTADO falhas=$FAIL de $((PASS+FAIL)):$FAILED_IDS"
 [ "$FAIL" -eq 0 ]

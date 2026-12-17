@@ -7092,7 +7092,8 @@ gate_abort_retire_run() {
 #      after GATE_BD_CREATE_RETRY_SLEEP seconds (default 5; only BETWEEN attempts), the
 #      bead is READ BACK by the labels of the create plus a token line the create carried in its description (`create_token: ...`): found → adopted
 #      (`bd-create LANDED`); read fine, not there → the next attempt; read FAILED → unknown, NOT "not there": no second create (`bd-create UNKNOWN`) and
-#      the caller's old outcome follows. The LAST attempt is read back too — right after the failure, with no nap (the nap runs only BETWEEN
+#      the helper returns 1 with no id and the CALLER decides (Step 6 puts the marker back to ready and ends the journey, ga-gn8qv3eg; Step 7 aborts the admission, ga-rpegl5m).
+#      The LAST attempt is read back too — right after the failure, with no nap (the nap runs only BETWEEN
 #      attempts) — so a bead that is already visible then is adopted; one that commits AFTER that read is not seen, and stays an orphan that
 #      Phase C sweeps until its timeout (same window as the duplicate case above).
 #   3. GATE_BD_CREATE_TRIES attempts (1-5, default 2; anything else is 2); the nap is 0-99 s (default 5; anything else is 5).
@@ -22156,8 +22157,8 @@ GATE_REMERGE_RUN_DESC_LINE=""
 if [ "${GATE_REMERGE:-0}" = "1" ]; then GATE_REMERGE_RUN_DESC_LINE=$'\n'"remerge: sem nova revisão (approved_sha ${GATE_REMERGE_SHA:-?}, ${GATE_REMERGE_CODE:-?})"; fi
 
 # ga-l23lwma: gate_bd_create_id keeps bd's stderr in the log, says how long the create took, tries once more and adopts a create that landed with its
-# answer lost (see its comment). vazio (nenhum id depois das tentativas) → GATE_RUN_ID="" e o "unknown" logo abaixo, como antes; falhou → o mesmo, a
-# linha `bd-create FAILED` já disse o porquê.
+# answer lost (see its comment). vazio (nenhum id depois das tentativas) → GATE_RUN_ID="" e o `case` logo abaixo (ga-gn8qv3eg) devolve o marcador a ready e sai 1: nenhuma
+# rodada começa sem id; falhou → o mesmo, a linha `bd-create FAILED` já disse o porquê.
 gate_bd_create_id "gate-run bead" \
   "gate-run: $BRANCH ($BEAD_ID)" \
   "Autonomous gate run for $BRANCH.
@@ -22183,10 +22184,15 @@ GATE_RUN_ID="${GATE_BD_CREATED_ID:-}"
 # which labelled the verdict beads `gate-run:unknown` — a label that points at a bead that does not exist. The guard's step 0b.1 asked `bd show
 # unknown`, got rc=1, and under `set -e` that killed the guard in EVERY round for 24 h (15/12 20:22 → 16/12 21:17, 12 markers never admitted; the guard
 # side was fixed in aeee3c80f). The word is refused as an id too, in case an old bead or a stub hands it back.
-# Nothing exists yet that needs retiring (no run bead, no verdict bead, no reviewer session; the cleanup trap of Step 7 is not armed): the marker
-# is put back to ready — where the reviewer-spawn abort of Step 7 puts it too (gate_spawn_failure_requeue_or_error) — and the journey ends non-zero. The create's own lines (`bd-create FAILED` /
-# `GAVE UP`) already say why; the next sweep admits it again. A create that keeps failing makes the marker bounce guard -> dispatcher -> ready with nothing advancing, which
-# gate-health-monitor.py already reports as [GATE-NOMERGE] (queue not advancing while work is queued); [READY-STALL] does not, the guard keeps admitting.
+# What there is to retire: normally nothing (no verdict bead, no reviewer session, and the cleanup trap of Step 7 is not armed). The exception is a create that ended
+# `bd-create UNKNOWN` (it may have LANDED and only its read-back failed, both in the same Dolt brown-out): a gate-run bead with no verdict may exist, its id is not known
+# here, and this path does NOT retire it. The marker goes back to `ready`, which the guard's zero-verdict rule (Vector B: it acts on a marker that is queued / claimed /
+# dispatching) skips, so such a bead is left to Vector B's age rule (abort:age after GATE_RUN_TTL_MINUTES, 90 min). Rare and bounded; the `bd-create UNKNOWN` line says when it can have happened.
+# The marker is put back to ready — where the reviewer-spawn abort of Step 7 puts a transient failure too (gate_spawn_failure_requeue_or_error) — and the journey ends non-zero.
+# The create's own lines (`bd-create FAILED` / `GAVE UP`) say why; the next sweep admits it again. There is NO attempt cap here (the spawn abort has one,
+# GATE_SPAWN_TRANSIENT_MAX_ATTEMPTS): a marker whose create keeps failing keeps bouncing guard -> dispatcher -> ready. gate-health-monitor.py reports that as [GATE-NOMERGE]
+# only when NO event that advances the queue lands for a long while (the whole gate stalled, as in a Dolt brown-out); one marker failing alone while the others advance is
+# not reported, and [READY-STALL] cannot see it either (the guard keeps admitting). A counter label with a fall to gate-status:error is the follow-up if it ever happens.
 case "$GATE_RUN_ID" in
   ''|unknown)
     err "Could not create the gate-run tracking bead for marker ${MARKER_ID:-?} (branch ${BRANCH:-?}) — NOT starting a run without an id; putting the marker back to gate-status:ready (ga-gn8qv3eg)."

@@ -610,13 +610,14 @@ def read_ready_ages(now=None):
     age that could not be read (no stamp, not parseable, or in the future). A superseded marker is not waiting for anything and is not counted.
     ages is None when the list cannot be read, AND when there are ready markers but none with a readable age: the ruler could not tell how
     long anybody waited, which is "skip", never "nobody waits"."""
-    # vazio ([] → no marker waits) → ([], 0) = "ok"; falhou/ilegível (rc != 0, not a JSON list, timeout) → (None, 0) = "skip": never [], or a dead bd would read as "nothing waits"
+    # vazio (the JSON document [] → no marker waits) → ([], 0) = "ok"; falhou/ilegível (rc != 0, zero bytes, not a JSON list, timeout) → (None, 0) = "skip": never [], or a dead bd would read as "nothing waits"
+    # (`bd list --json` prints [] when nothing matches, so a reply of no bytes at all is not that answer: json.loads("") raises and lands in the except below)
     try:
         r = subprocess.run(["gc", "bd", "list", "--include-infra", "-l", "type:quality-gate-marker", "-l", "gate-status:ready",
                             "--json", "--limit", "0"], capture_output=True, text=True, timeout=30)
         if r.returncode != 0:
             return (None, 0)
-        beads = json.loads(r.stdout) if r.stdout.strip() else []
+        beads = json.loads(r.stdout)
         if not isinstance(beads, list):
             return (None, 0)
     except Exception:
