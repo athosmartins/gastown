@@ -73,6 +73,32 @@
 # launch with the claude session uuid, so "did the arm actually reach the process" is a join against the
 # transcript's own `effort`.
 # KNOBS: GC_EFFORT_AB=0 (this launch) / touch $GC_CITY_PATH/.gc/no-effort-ab (every new launch, no reload).
+#
+# CACHE-TTL A/B (ga-evyp9le.4, tokens epic ga-evyp9le) — a third job of this wrapper, INERT unless $GC_CITY_PATH/.gc/cache-ttl-ab.conf
+# exists. Measured 17/12 on the token ledger: prompt-cache WRITES are 30% of the weighted spend and 100% of them are the 1 h tier
+# (2x the input price; the 5 min tier is 1.25x, 37.5% cheaper per write). The price of 5 min is that a wait longer than 5 min (a long
+# test run) lets the entry expire and the whole context is WRITTEN again instead of read at 0.05-0.1x. Which one wins is a measurement.
+# The treated arm gets FORCE_PROMPT_CACHING_5M=1 in its environment. Per the Claude Code docs that variable forces the 5 min TTL and
+# overrides CLAUDE_CODE_PROMPT_CACHE_TTL, CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL, ENABLE_PROMPT_CACHING_1H and the promptCacheTtl /
+# subagentPromptCacheTtl settings, so one variable sets the TTL of the main conversation and of subagent/background requests alike. The control arm gets NOTHING: it is today's
+# behaviour (a subscription session within its included usage asks for 1 h by itself). argv is never touched. The variable is
+# inherited by every claude the session starts (a pre-gate review, a `claude -p` probe): the reader charges them to the bead's arm.
+# UNIT, DRAW, SPLIT — as the effort A/B above: the claude session uuid (--session-id / --resume, = the ledger `sid`), a salted SHA-256,
+# fixed before the session sees a bead. The hash input is its own ("cache-ttl-ab:<salt>:<uuid>"; the effort arm's is "effort-ab:...")
+# so the assignments are independent and the experiments cross (2x2). The conf is `key=value` lines (# comments):
+#     salt=ga-evyp9le4-1           changes the split when a new experiment starts
+#     enroll=gastown.dog wa-worker ps-worker     GC_TEMPLATE values (or GC_AGENT prefixes) that are enrolled
+#     treat_pct=50                 0-100, share of enrolled sessions that get the 5 min TTL
+# A launch whose ENVIRONMENT already carries a TTL decision (FORCE_PROMPT_CACHING_5M, CLAUDE_CODE_PROMPT_CACHE_TTL,
+# CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL, ENABLE_PROMPT_CACHING_1H, ENABLE_PROMPT_CACHING_1H_BEDROCK, DISABLE_PROMPT_CACHING) is left alone and
+# logged SKIP, with the variable NAME and never its value: overwriting somebody's deliberate choice would make every arm "5 min" or hide the control.
+# FAIL-OPEN like everything else here: a bad conf, a missing shasum, an odd argv, no usable session uuid -> claude starts untouched and the
+# log says why (CACHE-TTL-AB WARN). One CACHE-TTL-AB line per enrolled launch (a bad conf logs its WARN on EVERY launch: with no valid conf nobody
+# can be called enrolled), with the claude session uuid, so "did the arm reach the process" is a join against the transcript's own
+# cache_creation split (scripts/cache-ttl-ab-report.py does it before it compares anything).
+# COVERAGE: only sessions that pass through THIS wrapper, i.e. the LOCAL pool on the mini. A remote session (Hetzner, mini 16, MBP) starts plain
+# `claude` (gc-session-ssh swaps the wrapper out) and is outside the A/B, in both arms. Runbook: docs/runbooks/cache-ttl-ab.md.
+# KNOBS: GC_CACHE_TTL_AB=0 (this launch) / touch $GC_CITY_PATH/.gc/no-cache-ttl-ab (every new launch, no reload).
 set -u
 
 target="${GC_LOWPRIO_NICE:-15}"
@@ -218,6 +244,79 @@ if [ -n "$ab_conf" ] && [ -f "$ab_conf" ] && [ "${GC_EFFORT_AB:-}" != "0" ] && [
           note "EFFORT-AB arm=treat template=$ab_tpl session=$ab_sn uuid=$ab_uuid effort=$ab_ctl->$ab_trt n=$ab_n pct=$ab_pct salt=$ab_salt"
         else
           note "EFFORT-AB arm=control template=$ab_tpl session=$ab_sn uuid=$ab_uuid effort=$ab_ctl n=$ab_n pct=$ab_pct salt=$ab_salt"
+        fi
+      fi
+    fi
+  fi
+fi
+
+# ---- CACHE-TTL A/B (see header). Everything below only ever EXPORTS one variable (FORCE_PROMPT_CACHING_5M=1), and only for an enrolled
+# session whose launch environment does not already decide the TTL. argv is never touched; any doubt leaves the launch exactly as received.
+tt_conf=""
+[ -n "$city" ] && tt_conf="$city/.gc/cache-ttl-ab.conf"
+if [ -n "$tt_conf" ] && [ -f "$tt_conf" ] && [ "${GC_CACHE_TTL_AB:-}" != "0" ] && [ ! -e "$city/.gc/no-cache-ttl-ab" ]; then
+  tt_salt=""; tt_enroll=""; tt_pct=""; tt_bad=""
+  # vazio → the loop reads nothing, salt/enroll stay empty and the conf is a WARN below (launch untouched); falhou/ilegível → the same: a conf that cannot be read is "salt/enroll missing", never a draw
+  while IFS='=' read -r tt_k tt_v || [ -n "$tt_k" ]; do
+    tt_k="${tt_k//[[:space:]]/}"
+    case "$tt_k" in ''|'#'*) continue ;; esac
+    tt_v="${tt_v%%#*}"; tt_v="${tt_v#"${tt_v%%[![:space:]]*}"}"; tt_v="${tt_v%"${tt_v##*[![:space:]]}"}"
+    case "$tt_v" in *[!A-Za-z0-9._\ -]*) tt_bad="$tt_k has characters outside [A-Za-z0-9._ -]"; break ;; esac
+    case "$tt_k" in
+      salt) tt_salt="$tt_v" ;; enroll) tt_enroll="$tt_v" ;; treat_pct) tt_pct="$tt_v" ;;
+      *) tt_bad="unknown key '$tt_k'"; break ;;
+    esac
+  done < "$tt_conf"
+  # the length is tested first and short-circuits the `||`: bash `[ -gt ]` cannot compare a number of 19+ digits (rc 2, which reads as "not greater" and would ACCEPT the conf)
+  case "$tt_pct" in ''|*[!0-9]*) tt_bad="${tt_bad:-treat_pct '$tt_pct' is not 0-100}" ;; *)
+    if [ "${#tt_pct}" -gt 3 ] || [ "$tt_pct" -gt 100 ]; then tt_bad="${tt_bad:-treat_pct '$tt_pct' is not 0-100}"; fi ;;
+  esac
+  [ -n "$tt_salt" ] && [ -n "$tt_enroll" ] || tt_bad="${tt_bad:-salt/enroll missing}"
+  if [ -n "$tt_bad" ]; then
+    note "CACHE-TTL-AB WARN conf $tt_conf ignored: $tt_bad"
+  else
+    tt_tpl="${GC_TEMPLATE:-}"; tt_in=""
+    for tt_t in $tt_enroll; do
+      if [ "$tt_tpl" = "$tt_t" ]; then tt_in=1; break; fi
+      case "${GC_AGENT:-}" in "$tt_t"|"$tt_t"-*) tt_in=1; break ;; esac
+    done
+    if [ -n "$tt_in" ]; then
+      tt_sn="${GC_SESSION_NAME:-?}"          # logged only: it is NOT an input of the draw (see the header)
+      tt_uuid=""
+      # vazio → tt_uuid stays "" and is_uuid below leaves the launch alone with a WARN; falhou/ilegível → the same: a slot that is missing, or that is not a uuid (a flag as the last element makes "its value" the prompt), is never a draw
+      for ((tt_i = 0; tt_i < ${#argv[@]}; tt_i++)); do
+        case "${argv[$tt_i]}" in
+          --session-id|--resume) tt_uuid="${argv[$((tt_i + 1))]:-}" ;;
+          --session-id=*) tt_uuid="${argv[$tt_i]#--session-id=}" ;;
+          --resume=*) tt_uuid="${argv[$tt_i]#--resume=}" ;;
+        esac
+      done
+      tt_amb=""
+      # vazio → no TTL variable holds anything, so the session is drawn; falhou/ilegível → an unset variable reads as empty, the same: one this wrapper cannot see is one it cannot respect, and the reader's compliance check is what would show it
+      for tt_name in FORCE_PROMPT_CACHING_5M CLAUDE_CODE_PROMPT_CACHE_TTL CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL ENABLE_PROMPT_CACHING_1H ENABLE_PROMPT_CACHING_1H_BEDROCK DISABLE_PROMPT_CACHING; do
+        if [ -n "${!tt_name:-}" ]; then tt_amb="$tt_name"; break; fi
+      done
+      if ! is_uuid "$tt_uuid"; then
+        # never echo the value: when a flag is the last argv element before the prompt, "its value" is the prompt text
+        note "CACHE-TTL-AB WARN template=$tt_tpl session=$tt_sn has no usable --session-id/--resume uuid (value of ${#tt_uuid} chars) - left alone: the arm is drawn per claude session, and a session NAME can repeat"
+      elif [ -n "$tt_amb" ]; then
+        note "CACHE-TTL-AB SKIP template=$tt_tpl session=$tt_sn uuid=$tt_uuid already decided by $tt_amb in the launch environment - left alone"
+      # vazio → shasum printed nothing; falhou → shasum is missing or exited non-zero: both are a WARN and the launch goes on untouched, never a default arm
+      elif ! tt_out="$(printf '%s' "cache-ttl-ab:$tt_salt:$tt_uuid" | shasum -a 256 2>/dev/null)" || [ -z "$tt_out" ]; then
+        note "CACHE-TTL-AB WARN template=$tt_tpl session=$tt_sn uuid=$tt_uuid shasum failed - left alone"
+      else
+        tt_h8="${tt_out:0:8}"
+        # ilegível → a digest that is not 8 hex digits would make the arithmetic below error out, and under `set -u` the unset result ABORTS the launch (measured, bash 3.2 and 5): WARN and untouched
+        if [ "${#tt_h8}" -ne 8 ] || [ -n "${tt_h8//[0-9a-fA-F]/}" ]; then
+          note "CACHE-TTL-AB WARN template=$tt_tpl session=$tt_sn uuid=$tt_uuid shasum printed no hex digest - left alone"
+        else
+          tt_n=$(( 16#$tt_h8 % 100 ))
+          if [ "$tt_n" -lt "$tt_pct" ]; then
+            export FORCE_PROMPT_CACHING_5M=1
+            note "CACHE-TTL-AB arm=treat template=$tt_tpl session=$tt_sn uuid=$tt_uuid ttl=5m n=$tt_n pct=$tt_pct salt=$tt_salt"
+          else
+            note "CACHE-TTL-AB arm=control template=$tt_tpl session=$tt_sn uuid=$tt_uuid ttl=default n=$tt_n pct=$tt_pct salt=$tt_salt"
+          fi
         fi
       fi
     fi
