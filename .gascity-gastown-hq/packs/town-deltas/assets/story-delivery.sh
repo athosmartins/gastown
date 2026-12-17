@@ -384,6 +384,50 @@ story_merge_verdict() {
   return 1
 }
 
+# task_reconciler_delivery_repo <bead_store> <bead_id> <rig_list_json> — ga-qgpmnvh.
+# The store that HOLDS a bead is not always the repo its code was delivered to
+# (ps-store beads delivered in whatsapp_automation / lexbh). The gate's own PASSED
+# comment says where it merged ("merged to <rig>/<branch> (sha=…)"); this reads the
+# LAST one and prints "<rig>\t<rig_path>\t<default_branch>" (branch from the rig
+# list, not from the comment text). It only says WHERE to look: the caller still has
+# to find a commit scoped to the bead on that repo's main.
+#   rc 0  another repo to look at
+#   rc 1  no other repo: no merge comment, or it names the bead's own store or a rig
+#         that is not in the rig list
+#   rc 2  cannot tell: the bead or the rig list is unreadable, or the rig's path is gone
+task_reconciler_delivery_repo() {
+  local store="$1" bead_id="$2" rig_list="$3" json text info rig row path branch
+  [ -n "$rig_list" ] || return 2
+  # vazio → rc 2 (bd não respondeu a bead); falhou/ilegível → rc 2: a bead fica aberta
+  json=$(bd -C "$store" show "$bead_id" --json --include-comments 2>/dev/null) || return 2
+  [ -n "$json" ] || return 2
+  # vazio → sem comentários, rc 1 abaixo; falhou/ilegível (não é esta bead, JSON quebrado) → rc 2
+  text=$(printf '%s' "$json" | jq -r --arg id "$bead_id" '(if type=="array" then .[0] else . end)
+    | if .id == $id then ([.comments[]?.text // empty] | join("\n")) else error("not this bead") end' 2>/dev/null) || return 2
+  info=$(extract_gate_merge_info "$text") || return 1
+  rig="${info%%/*}"
+  # vazio → o rig citado não está na lista, rc 1; falhou/ilegível → rc 2
+  row=$(printf '%s' "$rig_list" | jq -r --arg n "$rig" 'first(.rigs[] | select(.name==$n)) | [.path, (.default_branch // "main")] | @tsv' 2>/dev/null) || return 2
+  [ -n "$row" ] || return 1
+  path="${row%%$'\t'*}"
+  branch="${row#*$'\t'}"
+  [ "$path" != "$store" ] || return 1
+  [ -d "$path" ] || return 2
+  printf '%s\t%s\t%s' "$rig" "$path" "$branch"
+}
+
+# task_reconciler_fetch_once <rig_path> <git_dir> <is_container> <branch> — fetch a rig's
+# <branch> at most once per sweep (TASK_FETCHED_STORES). A failed fetch is only warned:
+# the caller then verifies against the last-known origin ref.
+task_reconciler_fetch_once() {
+  case " ${TASK_FETCHED_STORES:-} " in *" $1 "*) return 0 ;; esac
+  timeout 30 sh -c '
+    if [ "$3" = "1" ]; then git --git-dir="$1" fetch origin "$2" --quiet; else git -C "$1" fetch origin "$2" --quiet; fi
+  ' _ "$2" "$4" "$3" 2>/dev/null \
+    || warn "Task reconciler: fetch origin/$4 failed/timed out for $1 (non-fatal — verifying against last-known ref)."
+  TASK_FETCHED_STORES="${TASK_FETCHED_STORES:-} $1"
+}
+
 # gate_delivery_looks_partial() and its helpers (_gate_delivery_header_class,
 # _gate_delivery_list_run, plus v4's _gate_delivery_norm/_enumerates/
 # _item_is_verification/_run_verdict) used to be copy-pasted here, with a
@@ -2437,18 +2481,42 @@ if [ -z "$FORCE_STORY_ID" ]; then
       TASK_GITDIR_PAIR=$(rig_gitdir "$TASK_STORE")
       TASK_GDIR="${TASK_GITDIR_PAIR%$'\t'*}"
       TASK_CONTAINER="${TASK_GITDIR_PAIR#*$'\t'}"
-      case " $TASK_FETCHED_STORES " in
-        *" $TASK_STORE "*) : ;;
-        *)
-          timeout 30 sh -c '
-            if [ "$3" = "1" ]; then git --git-dir="$1" fetch origin "$2" --quiet; else git -C "$1" fetch origin "$2" --quiet; fi
-          ' _ "$TASK_GDIR" "$TASK_DEFAULT_BRANCH" "$TASK_CONTAINER" 2>/dev/null \
-            || warn "Task reconciler: fetch origin/$TASK_DEFAULT_BRANCH failed/timed out for $TASK_STORE (non-fatal — verifying against last-known ref)."
-          TASK_FETCHED_STORES="$TASK_FETCHED_STORES $TASK_STORE"
-          ;;
-      esac
+      task_reconciler_fetch_once "$TASK_STORE" "$TASK_GDIR" "$TASK_CONTAINER" "$TASK_DEFAULT_BRANCH"
+      TASK_DELIVERY_NOTE=""   # filled only when the proof comes from a rig other than the bead's store
+      TASK_XR_LOOKED=""       # what the other-repo look found, for the "not found" log line
       if scan_commit_subject_for_bead "$TASK_GDIR" "$TASK_CONTAINER" "origin/$TASK_DEFAULT_BRANCH" "$TASK_BEAD_ID" >/dev/null 2>&1; then
         TASK_MERGE_VERIFIED=1
+      else
+        # ga-qgpmnvh: the code may live in another rig's repo — look where the gate says it merged.
+        TASK_XR_RC=0
+        TASK_XR=$(task_reconciler_delivery_repo "$TASK_STORE" "$TASK_BEAD_ID" "$RIG_LIST_JSON") || TASK_XR_RC=$?
+        case "$TASK_XR_RC" in
+          0)
+            IFS=$'\t' read -r TASK_XR_RIG TASK_XR_PATH TASK_XR_BRANCH <<<"$TASK_XR"
+            TASK_XR_PAIR=$(rig_gitdir "$TASK_XR_PATH")
+            TASK_XR_GDIR="${TASK_XR_PAIR%$'\t'*}"
+            TASK_XR_CONTAINER="${TASK_XR_PAIR#*$'\t'}"
+            task_reconciler_fetch_once "$TASK_XR_PATH" "$TASK_XR_GDIR" "$TASK_XR_CONTAINER" "$TASK_XR_BRANCH"
+            if TASK_XR_SHA=$(scan_commit_subject_for_bead "$TASK_XR_GDIR" "$TASK_XR_CONTAINER" "origin/$TASK_XR_BRANCH" "$TASK_BEAD_ID"); then
+              # A bead delivered outside its store may have a branch per repo: one merged
+              # is not all merged. Open marker, or a check that did not run, holds it.
+              # vazio → nenhum marker aberto, segue; falhou/ilegível → segura (não fecha)
+              TASK_XR_SIB_RC=0
+              TASK_XR_SIBLINGS=$(gate_bead_sibling_status_lines "$GC_CITY" "$TASK_BEAD_ID") || TASK_XR_SIB_RC=$?
+              if [ "$TASK_XR_SIB_RC" != "0" ] || [ -n "$TASK_XR_SIBLINGS" ]; then
+                log "Task reconciler: $TASK_BEAD_ID has commit $TASK_XR_SHA in rig $TASK_XR_RIG but another gate marker for it is still open, or that could not be checked (rc=$TASK_XR_SIB_RC: ${TASK_XR_SIBLINGS:-no output}) (ga-qgpmnvh) — NOT closing; checking next candidate this sweep."
+                continue
+              fi
+              TASK_MERGE_VERIFIED=1
+              TASK_GDIR="$TASK_XR_GDIR"; TASK_CONTAINER="$TASK_XR_CONTAINER"; TASK_DEFAULT_BRANCH="$TASK_XR_BRANCH"
+              TASK_DELIVERY_NOTE=" Delivered in rig $TASK_XR_RIG (named by the gate's merge comment, not the bead's store): commit $TASK_XR_SHA on origin/$TASK_XR_BRANCH (ga-qgpmnvh)."
+            else
+              TASK_XR_LOOKED="; nor in origin/$TASK_XR_BRANCH of rig $TASK_XR_RIG, which the gate's merge comment names"
+            fi
+            ;;
+          1) : ;;
+          *) TASK_XR_LOOKED="; whether another rig's repo has it could NOT be checked (bead comments or rig list unreadable)" ;;
+        esac
       fi
 
       # ga-as3p1: the bead-scoped scan above proves "some commit for this
@@ -2492,7 +2560,7 @@ if [ -z "$FORCE_STORY_ID" ]; then
         else
           bd -C "$TASK_STORE" label remove "$TASK_BEAD_ID" "gate:failed" -q 2>/dev/null || true
           bd -C "$TASK_STORE" label remove "$TASK_BEAD_ID" "gate:needs-fix" -q 2>/dev/null || true
-          bd -C "$TASK_STORE" comment "$TASK_BEAD_ID" "Delivery task reconciler (ga-as3p1/ga-tuk26): gate:failed/gate:needs-fix cleared — independently verified (sha-scoped where a gate-sha-failed stamp exists, ga-as3p1; bead-scoped content check otherwise, ga-266z8) that origin/$TASK_DEFAULT_BRANCH now contains the resolving commit, proving the coexisting gate:passed reflects the latest cycle and the earlier FAIL-cycle residue was stale." 2>/dev/null || true
+          bd -C "$TASK_STORE" comment "$TASK_BEAD_ID" "Delivery task reconciler (ga-as3p1/ga-tuk26): gate:failed/gate:needs-fix cleared — independently verified (sha-scoped where a gate-sha-failed stamp exists, ga-as3p1; bead-scoped content check otherwise, ga-266z8) that origin/$TASK_DEFAULT_BRANCH now contains the resolving commit, proving the coexisting gate:passed reflects the latest cycle and the earlier FAIL-cycle residue was stale.$TASK_DELIVERY_NOTE" 2>/dev/null || true
         fi
       fi
 
@@ -2564,7 +2632,7 @@ if [ -z "$FORCE_STORY_ID" ]; then
             # its own explanatory comment.
             TASK_CLOSE_STDERR=""
             if ! TASK_CLOSE_STDERR=$(bd -C "$TASK_STORE" close "$TASK_BEAD_ID" \
-                  -r "Delivery task reconciler (ga-tjqe): gate:passed non-story bead closed — merge verified by content-in-origin-$TASK_DEFAULT_BRANCH check (ga-266z8), not the label alone. Gate dispatcher's direct-close (ga-esbg) was the primary path; this sweep catches beads the dispatcher did not close (e.g., crash between gate:passed + bd close)." \
+                  -r "Delivery task reconciler (ga-tjqe): gate:passed non-story bead closed — merge verified by content-in-origin-$TASK_DEFAULT_BRANCH check (ga-266z8), not the label alone. Gate dispatcher's direct-close (ga-esbg) was the primary path; this sweep catches beads the dispatcher did not close (e.g., crash between gate:passed + bd close).$TASK_DELIVERY_NOTE" \
                   2>&1 >/dev/null); then
               # Third state (ga-s1qb2): "refused by bd's own ownership guard
               # because assignee/actor are the same agent under two identity
@@ -2614,7 +2682,7 @@ if [ -z "$FORCE_STORY_ID" ]; then
                 '{ts: $ts, event: "task_reconcile", task_id: $task_id, task_title: $task_title, result: $result, reason: $reason, attempt: ($attempt | tonumber), dry_run: $dry_run}' \
                 >> "$DELIVERY_LOG" 2>/dev/null || true
             else
-              bd -C "$TASK_STORE" comment "$TASK_BEAD_ID" "Delivery task reconciler (ga-tjqe): gate:passed is set and this bead is not a story (no story:approved). Verified merged by scanning origin/$TASK_DEFAULT_BRANCH for a commit scoped to this bead id (ga-266z8 — the label alone is never trusted). Closed by delivery sweep — terminal for artifact tasks." 2>/dev/null || true
+              bd -C "$TASK_STORE" comment "$TASK_BEAD_ID" "Delivery task reconciler (ga-tjqe): gate:passed is set and this bead is not a story (no story:approved). Verified merged by scanning origin/$TASK_DEFAULT_BRANCH for a commit scoped to this bead id (ga-266z8 — the label alone is never trusted). Closed by delivery sweep — terminal for artifact tasks.$TASK_DELIVERY_NOTE" 2>/dev/null || true
               log "Task reconciler: closed $TASK_BEAD_ID"
               mkdir -p "$(dirname "$DELIVERY_LOG")"
               jq -c -n \
@@ -2672,7 +2740,7 @@ $TASK_PARTIAL_EVIDENCE" 2>/dev/null || true
           log "Task reconciler: $TASK_BEAD_ID carries gate:passed but ALSO gate:failed/gate:needs-fix (ga-266z8 contradiction guard) — NOT closing; checking next candidate this sweep."
           ;;
         *)
-          log "Task reconciler: $TASK_BEAD_ID has gate:passed but no commit scoped to it was found in origin/$TASK_DEFAULT_BRANCH (ga-266z8 — never trust the label alone) — NOT closing this sweep; checking next candidate."
+          log "Task reconciler: $TASK_BEAD_ID has gate:passed but no commit scoped to it was found in origin/$TASK_DEFAULT_BRANCH$TASK_XR_LOOKED (ga-266z8 — never trust the label alone) — NOT closing this sweep; checking next candidate."
           ;;
       esac
     done
