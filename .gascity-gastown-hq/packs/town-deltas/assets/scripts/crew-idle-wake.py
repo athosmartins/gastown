@@ -87,9 +87,9 @@ AGENTS_DIR = Path(os.environ.get("CREW_IDLE_WAKE_AGENTS", CITY / "agents"))
 PILOT_VETO_EXATOS = {"story:needs-human", "story:needs-approval", "needs-human", "needs-human-decision", "pilot:no-auto-dispatch", "no-auto-dispatch", "story:needs-device", "on-device", "engine-window:pending",
                      "framework:engine", "story:awaiting-external-merge", "pinned", "gt:message", "story:blocked", "needs:engine-window"}
 PILOT_VETO_PREFIXOS = ("gate:needs-human", "needs-human", "pool:refused", "pilot:refused-reason:")      # gate:needs-human:technical, needs-human*, pool:refused:<motivo>…
-# «não despache, o dono está fazendo» (o caso do Peter) e a bead em retry de gate: CONTAM como pendentes (a crew recebe a ordem), mas nunca são soltas
+# «não despache, o dono está fazendo» (o caso do Peter): CONTA como pendente (a crew recebe a ordem), mas nunca é solta. O retry de gate (gate:failed, gate:needs-fix, gate:needs-rebase) é igual: pendente e nunca solto,
+# só que quem o veta é veta_soltura() (as famílias gate:*/pilot:*), não uma lista própria
 NAO_DESPACHAR_EXATOS = {"pilot:no-auto-dispatch", "no-auto-dispatch"}
-PENDENTE_MAS_NAO_SOLTA = NAO_DESPACHAR_EXATOS | {"gate:failed", "gate:needs-fix", "gate:needs-rebase"}
 # (as marcas do trabalho da PRÓPRIA crew — story:in-flight, pilot:dispatched, pilot:dispatching — não estão em nenhuma dessas listas: nunca vetam; o selftest I2 trava isso)
 def _park_labels_padrao() -> Path:
     """<cidade>/scripts/park_labels.py: relativo a ESTE arquivo (packs/town-deltas/assets/scripts/ → 4 acima = a cidade); numa pasta rasa (cópia em /tmp) cai em CITY/scripts: nunca levanta no import."""
@@ -342,7 +342,7 @@ def _veta_pelo_pilot(l: str) -> bool:
 
 def retencao_humana(labels) -> list:
     """Rótulos que PARAM a bead (não é trabalho pendente e nunca é solta): os rótulos de retenção do Pilot que o vigia conhece e as famílias canônicas de human/dispositivo/blocked/não-pronta. `pilot:no-auto-dispatch` e o retry de gate
-    NÃO entram (contam como pendentes: ver PENDENTE_MAS_NAO_SOLTA)."""
+    NÃO entram (contam como pendentes, e veta_soltura() impede a soltura)."""
     ls = set(labels or [])
     achados = {l for l in ls if _veta_pelo_pilot(l) and l not in NAO_DESPACHAR_EXATOS}
     pk = park_labels()
@@ -394,11 +394,13 @@ def veta_soltura(labels) -> list:
 def veta_bead(bead) -> list:
     """Os motivos pelos quais a bead NÃO é solta ao pool; lista vazia = o vigia a reconhece como segura. FALHA FECHADA: o que não está lá, não é do tipo esperado ou não se entende vira motivo
     (campo ausente/ilegível ≠ campo vazio ≠ campo limpo). Exige, ao mesmo tempo: issue_type em TIPOS_SEGUROS; título e descrição em texto, a descrição não vazia (o Pilot não despacha descrição vazia) e
-    sem 🚨 / DECISAO / «só o Athos decide» / rebuild / diagnóstico…; metadata objeto, sem `pilot.*` (fora a marca da própria crew) nem gc.root_bead_id/gc.formula_contract/gc.kind; etiquetas em texto e
+    sem 🚨 / DECISAO / «só o Athos decide» / rebuild / diagnóstico…; metadata objeto (ou ausente: o bd omite a chave quando vazia), sem `pilot.*` (fora a marca da própria crew) nem gc.root_bead_id/gc.formula_contract/gc.kind; etiquetas em texto e
     sem o veto de rótulo de veta_soltura()."""
-    # cada leitura abaixo: vazio (descrição em branco, metadata {}) → motivo próprio ou segue, conforme a regra; falhou/ilegível (campo ausente, tipo errado) → SEMPRE motivo de veto, nunca «limpo»
+    # cada leitura abaixo: vazio (descrição em branco/ausente, metadata {} ou chave ausente — o bd OMITE `metadata` e `description` quando vazios) → motivo próprio ou segue, conforme a regra;
+    # falhou/ilegível (campo presente com tipo errado, título/tipo/etiquetas ausentes) → SEMPRE motivo de veto, nunca «limpo»
     if not isinstance(bead, dict):
         return ["bead ilegível"]
+    # etiquetas: o bd omite a chave SÓ quando a bead não tem nenhuma; aqui a bead já passou por p01_exec_auto (exige exec:auto) ou é a releitura de uma bead que o tinha — sem a chave é leitura ruim, não «sem etiquetas»
     labels = bead.get("labels")
     if not isinstance(labels, list) or not all(isinstance(l, str) for l in labels):
         return ["etiquetas ilegíveis"]
@@ -406,7 +408,8 @@ def veta_bead(bead) -> list:
     tipo = bead.get("issue_type")
     if not isinstance(tipo, str) or tipo not in TIPOS_SEGUROS:
         achados.append(f"issue_type:{tipo!r} (só {'/'.join(sorted(TIPOS_SEGUROS))})")
-    titulo, desc = bead.get("title"), bead.get("description")
+    # vazio (chave ausente — o bd a omite quando o texto é vazio — ou "") → veta como «descrição vazia», o motivo certo; falhou/ilegível (presente e não é texto) → veta como «descrição ilegível»
+    titulo, desc = bead.get("title"), bead.get("description", "")
     if not isinstance(titulo, str):
         achados.append("título ilegível")
     if not isinstance(desc, str):
@@ -419,7 +422,9 @@ def veta_bead(bead) -> list:
     achou = TEXTO_NAO_SEGURO_RE.search(texto)
     if achou:
         achados.append(f"texto: «{achou.group(0).strip()[:30]}»")
-    meta = bead.get("metadata")
+    # vazio (chave ausente — o bd a omite quando o objeto é vazio, inclusive na releitura depois do reclaim que tirou a única chave, pilot.dispatched_at — ou {}) → lida como {}, sem veto de metadata;
+    # falhou/ilegível (presente e não é objeto) → veta como «metadata ilegível»
+    meta = bead.get("metadata", {})
     if not isinstance(meta, dict):
         achados.append("metadata ilegível")
     else:

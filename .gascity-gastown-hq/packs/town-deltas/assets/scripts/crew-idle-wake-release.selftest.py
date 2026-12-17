@@ -19,7 +19,7 @@ O que prova (runner falso: sem tmux, sem bd, sem relógio; o bd falso guarda o e
      RELIDA depois da nota e antes do reclaim (mudou = «adiada», nada tocado, sem mail); retenção que aparece depois do reclaim = «retida»; «contexto NÃO extraído» dito no log e no comentário; depois de uma soltura
      a passada para (as beads lidas no começo estão defasadas).
   L  gate da ga-tnd1fg2 (ga-8347ueg): a soltura FALHA FECHADA — só solta o que reconhece como seguro (veta_bead). Um caso por item que o revisor reproduziu como liberável (🚨 na descrição, título DECISAO, «só o Athos
-     decide», story:epic-split, depends-on:*, pilot:text-veto:*, metadata pilot.sling_for, issue_type decision) e por campo ausente/ilegível/de tipo errado; controle: a bead limpa P0/P1 task/bug/feature é solta;
+     decide», story:epic-split, depends-on:*, pilot:text-veto:*, metadata pilot.sling_for, issue_type decision) e por campo presente e ilegível/de tipo errado (`metadata` e `description` AUSENTES são «vazios» — o bd omite a chave —, seção LA: a bead limpa sem elas é solta); controle: a bead limpa P0/P1 task/bug/feature é solta;
      o log diz o motivo uma vez por bead; as marcas da própria crew e pilot:reclaim-count abaixo do teto não vetam.
   M  tela que não se leu (tmux sem resposta) grava ult_estado='desconhecida': o intervalo até a próxima observação ociosa não soma em ocioso_acum.
 
@@ -69,6 +69,12 @@ def check(cond, nome, extra=""):
         print("  BAD:", nome, extra)
 
 
+def como_o_bd(b):
+    """a bead do jeito que o `bd list/show --json` a devolve: a chave `metadata` (objeto vazio) e a `description` (texto vazio) SOMEM — medido em 17/12: bd list --all --limit 400 → 28/400 sem
+    `metadata`, 1/400 sem `description`; bd show igual (gate ga-q0mwdbkb). `None` e outros valores ruins passam como estão (presente e ilegível ≠ ausente)."""
+    return {k: v for k, v in b.items() if not ((k == "metadata" and v == {}) or (k == "description" and v == ""))}
+
+
 class Runner:
     def __init__(self, beads, nota_rc=0, reclaim="solta", falha_abertas=False, falha_andamento=False, falha_show=False, tela_ok=True, falha_comment=False, sessoes=None, mail_falhas=0,
                  nota_stdout="{}", nota_efeito=None):
@@ -104,13 +110,13 @@ class Runner:
                     return 1, "", "dolt down"
                 if status == "open" and self.saida_abertas is not None:
                     return 0, self.saida_abertas, ""
-                return 0, json.dumps([b for b in self.beads.values() if b.get("status") == status]), ""
+                return 0, json.dumps([como_o_bd(b) for b in self.beads.values() if b.get("status") == status]), ""
             if sub == "show":
                 if self.falha_show:
                     return 1, "", "dolt down"
                 if self.saida_show is not None:
                     return 0, self.saida_show, ""
-                return 0, json.dumps([self.beads[cmd[4]]]), ""
+                return 0, json.dumps([como_o_bd(self.beads[cmd[4]])]), ""
             if sub == "update":
                 bid = cmd[4]
                 self.chamadas.append(("update", bid, cmd[5:]))
@@ -156,6 +162,8 @@ class Runner:
         elif modo == "solta-marcada-rc1":
             b.update(status="open", assignee=None, **marcas)
             return 1, "", "pilot-manual-reclaim: %s reclaimed (status=open) but could NOT confirm all Pilot claim markers cleared — still present: pilot:dispatched,story:in-flight." % bid
+        elif modo == "solta-limpando-tudo":   # o reclaim de verdade: solta, tira as marcas e a metadata pilot.dispatched_at (o bd então omite a chave se era a única)
+            b.update(status="open", assignee=None, **limpa_)
         elif modo == "solta-marcada-rc1-cura":
             if n == 1:
                 b.update(status="open", assignee=None, **marcas)
@@ -198,7 +206,7 @@ def correr(r, ate_seg=4 * 3600, dry=False):
     return r
 
 
-# uma bead LIMPA do jeito que o bd a devolve (list e show trazem issue_type, title, description e metadata): a soltura só reconhece como segura a bead que mostra tudo isso (seção L)
+# uma bead LIMPA, guardada com metadata {} — o Runner a serve pelo como_o_bd(): sem a chave `metadata` (o bd a omite quando vazia), igual ao bd de verdade (seção L)
 BASE = {"id": "wa-uyrplx", "assignee": "oracle-wa", "labels": ["exec:auto"], "updated_at": "2026-12-03T10:00:00Z", "metadata": {}, "priority": 0,
         "issue_type": "task", "title": "Corrigir o cálculo do saldo na tela de pagamentos", "description": "O saldo soma a parcela duas vezes.\n\nAceite: o saldo da fixture 12 bate com o extrato."}
 ABERTA = dict(BASE, status="open")
@@ -701,10 +709,11 @@ VETADAS = [
     ("texto «decisão de arquitetura»", dict(title="Qual é a decisão de arquitetura do cache")),
     ("descrição vazia", dict(description="")),
     ("descrição só espaços", dict(description="  \n ")),
-    ("descrição ausente", dict(description=None)),
+    ("descrição null (chave presente, não é texto)", dict(description=None)),
     ("descrição que não é texto", dict(description=["x"])),
     ("título ausente", dict(title=None)),
-    ("metadata ausente", dict(metadata=None)),
+    ("metadata null (chave presente, não é objeto)", dict(metadata=None)),
+    ("metadata texto (chave presente, não é objeto)", dict(metadata="pilot.sling_for")),
 ]
 for nome, mud in VETADAS:
     bead = dict(ABERTA, **mud)
@@ -729,6 +738,38 @@ check(ciw.liberavel(dict(ABERTA, labels=["exec:auto", "pilot:dispatched", "pilot
       "L5 pilot:dispatched/dispatching, story:in-flight e metadata pilot.dispatched_at (as marcas da própria crew) não vetam")
 check(ciw.liberavel(dict(ABERTA, labels=["exec:auto", "pilot:reclaim-count:1"])) is True and ciw.liberavel(dict(ABERTA, labels=["exec:auto", "pilot:reclaim-count:3"])) is False,
       "L5 pilot:reclaim-count abaixo do teto não veta; no teto veta")
+# LA: a chave AUSENTE não é a chave ilegível. O bd OMITE `metadata` quando está vazia e `description` quando está vazia (como_o_bd, medido em 17/12: 28/400 e 1/400): «não tem» ≠ «não consegui ler»
+# (gate ga-q0mwdbkb, root-class error-vs-empty). Ausente = {} / "" (lido e vazio); presente e do tipo errado continua «ilegível» (L1 acima).
+sem_meta = {k: v for k, v in ABERTA.items() if k != "metadata"}
+check("metadata" not in sem_meta and "metadata" not in como_o_bd(ABERTA) and "metadata" not in json.loads(Runner([ABERTA])(["bd", "-C", "x", "show", "wa-uyrplx"])[1])[0],
+      "LA0 a fixture é a forma do bd: a bead limpa chega SEM a chave metadata (list e show)")
+check(ciw.veta_bead(sem_meta) == [] and ciw.liberavel(sem_meta) is True, "LA1 bead limpa SEM a chave metadata: nenhum veto e liberavel() = True", str(ciw.veta_bead(sem_meta)))
+check(ciw.liberavel(dict(sem_meta, priority=1)) is True and ciw.liberavel(dict(sem_meta, status="in_progress")) is True, "LA2 sem a chave metadata, P1 e in_progress também são liberáveis")
+check(ciw.liberavel(dict(sem_meta, issue_type="decision")) is False and ciw.liberavel(dict(sem_meta, labels=["exec:auto", "gate:needs-human"])) is False,
+      "LA3 sem a chave metadata os OUTROS vetos seguem valendo (tipo, rótulo)")
+for ruim in (None, [], ["pilot.sling_for"], "texto", 5):
+    check(ciw.liberavel(dict(ABERTA, metadata=ruim)) is False and ciw.veta_bead(dict(ABERTA, metadata=ruim)) == ["metadata ilegível"],
+          f"LA4 metadata presente e {type(ruim).__name__} ({ruim!r}) segue «ilegível» e vetada")
+sem_desc = {k: v for k, v in ABERTA.items() if k != "description"}
+check(ciw.liberavel(sem_desc) is False and ciw.veta_bead(sem_desc) == ["descrição vazia (o Pilot não despacha)"],
+      "LA5 sem a chave description (o bd a omite quando vazia): vetada pelo motivo certo, «descrição vazia», não «ilegível»", str(ciw.veta_bead(sem_desc)))
+check(ciw.veta_bead(dict(ABERTA, description=None)) == ["descrição ilegível"], "LA6 description null (presente, não é texto) segue «descrição ilegível»")
+# ponta a ponta com a bead no formato do bd (sem metadata): open E in_progress são soltas, com a nota, o dono tirado e o comentário
+for base in (ABERTA, ANDAMENTO):
+    log_limpo()
+    r = correr(Runner([base]), ate_seg=4 * 3600)
+    check(len(r.comentarios) == 1 and "Volta ao pool" in r.comentarios[0][1] and avisos_de_soltura(r) == [] and "retida" not in log_texto(),
+          f"LA7 bead {base['status']} sem a chave metadata: solta de ponta a ponta (comentário «Volta ao pool», nenhum mail, nada «retida»)", f"{r.chamadas} {r.comentarios} {log_texto()[-250:]}")
+# a releitura DEPOIS do reclaim: a única chave de metadata era pilot.dispatched_at, o reclaim a tira, o bd passa a omitir `metadata` → a bead que de fato saiu da crew é «solta», não «retida»
+for modo in ("solta-limpando-tudo", "solta-marcada-rc1-cura"):
+    log_limpo()
+    r = Runner([dict(ANDAMENTO, metadata={"pilot.dispatched_at": "2026-12-03T09:00:00Z"}, labels=["exec:auto", "pilot:dispatched", "story:in-flight"])], reclaim=modo)
+    r = correr(r, ate_seg=3 * 3600)
+    depois = r.beads["wa-uyrplx"]
+    check("metadata" not in como_o_bd(depois), f"LA8 ({modo}) depois do reclaim o bd omite a chave metadata (a fixture reproduz o caso do revisor)", str(depois.get("metadata")))
+    check(len(r.comentarios) == 1 and "Volta ao pool" in r.comentarios[0][1] and avisos_de_soltura(r) == [] and "retida" not in log_texto() and "SOLTA ao pool" in log_texto(),
+          f"LA8 ({modo}) bead cuja metadata ficou vazia depois do reclaim termina «solta»: comentário «Volta ao pool», nenhum mail ao Mayor, log sem «retida»", f"{r.comentarios} {r.mails} {log_texto()[-300:]}")
+
 # a bead que não é dict / não tem nada é «não sei»: nunca levanta e nunca solta
 for estranha in (None, [], "x", {}):
     try:
