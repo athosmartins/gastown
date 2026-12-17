@@ -32,6 +32,9 @@
 #   DRY_RUN=1 bash quality-gate-dispatcher.sh  # dry-run (proof mode)
 
 set -euo pipefail
+# bd's client gives up on a read after 10 s; under load the gate's reads take longer, so it aborted work it had paid for and asked again (16/12).
+# 28 s stays under the server's own 30 s read_timeout. An operator value wins.
+export BEADS_DOLT_POOL_READ_TIMEOUT="${BEADS_DOLT_POOL_READ_TIMEOUT:-28s}"
 
 GC_CITY="/Users/athos/gt/.gascity-gastown-hq"
 LOG_DIR="$GC_CITY/.gc/logs"
