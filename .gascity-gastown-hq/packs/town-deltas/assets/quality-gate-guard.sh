@@ -7733,7 +7733,9 @@ if [ "$DEAD_VERDICT_COUNT" -gt 0 ]; then
       warn "ga-u07fn: verdict $DV_ID (age=${DV_AGE}m, assignee=$DV_ASSIGNEE not alive) carries no gate-run:<id> label — cannot determine parent liveness, skipping rather than guessing."
       continue
     fi
-    DV_GR_JSON=$(bd -C "$GC_CITY" show "$DV_GR_ID" --json 2>/dev/null)
+    # `|| DV_GR_JSON=""`: a parent that does not exist (live case 15/12: label gate-run:unknown) makes `bd show` exit 1, and under
+    # `set -e` that killed the WHOLE sweep here, every sweep, for 24 h. Empty falls into the "unresolvable" skip just below.
+    DV_GR_JSON=$(bd -C "$GC_CITY" show "$DV_GR_ID" --json 2>/dev/null) || DV_GR_JSON=""
     DV_GR_FOUND_ID=$(printf '%s\n' "$DV_GR_JSON" | jq -r 'if type=="array" then (.[0].id // empty) else (.id // empty) end' 2>/dev/null)
     if [ -z "$DV_GR_FOUND_ID" ]; then
       warn "ga-u07fn: verdict $DV_ID's parent gate-run $DV_GR_ID unresolvable via bd show — skipping this sweep rather than guessing release-vs-close on an unreadable parent (root-class:error-vs-empty)."
