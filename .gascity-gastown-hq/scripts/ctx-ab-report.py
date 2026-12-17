@@ -12,12 +12,15 @@ READS (all three must be readable; any one absent/unreadable -> exit 2, nothing 
 
 MEASURES
   per template x arm   sessions, turns, avg ctx per turn, session p50/p90 of avg ctx, weighted cost per turn. Sessions under 3 turns are out (launch noise).
-  per arm, by BEAD     INTENT-TO-TREAT: a bead belongs to the arm of the EARLIEST enrolled builder session that touched it (that draw produced the first-attempt submission), whatever arm later sessions drew. Cost
+  per arm, by BEAD     INTENT-TO-TREAT: a bead belongs to the arm of the EARLIEST enrolled builder session that touched it (that draw produced the first-attempt submission), whatever arm later sessions drew. ONLY IF that
+                       session began BEFORE the bead's first verdict: when the first-attempt session was not enrolled or is not in the ledger, the earliest enrolled one is a later fix session and its draw is NOT the draw
+                       that produced the 1st delivery, so the bead is left out and counted in LACUNAS (a session with no first_ts counts as unknowable too). Cost
                        per bead = every ledger session that touched the bead (any role; title-summary excluded), so fix attempts are paid for in the arm that caused them. NOT in the cost: the gate reviewer
                        (the ledger does not bucket it per bead), so the saving is a ceiling: each extra FAIL also costs one more review.
   guard                treat minus control in first-attempt approval, two-proportion z (pooled). `queda significativa` when z <= -1.96; `NÃO CONCLUSIVO` when either arm has n < 30.
 WEIGHTS  price-weighted token units (input = 1): cache read 0.1, cache write 5m 1.25, cache write 1h 2.0, input 1.0, output 5.0.
-THREE STATES everywhere: measured / "sem dado" (n < 5) / NÃO MEDIDO. In the ledger and the gate log a line that cannot be parsed is counted (`LACUNAS`), never dropped quietly; the lowprio log also carries other lines on purpose, so there only CTX-AB lines count.
+THREE STATES everywhere: measured / "sem dado" (n < 5) / NÃO MEDIDO. In the ledger and the gate log a line that cannot be parsed is counted (`LACUNAS`), never dropped quietly; the lowprio log also carries other lines on purpose, so there only CTX-AB lines count, and a CTX-AB line that does not parse (format drift in claude-ctxcap-ab.sh) is counted too.
+TIE-BREAK: two verdicts with the same ts keep the order they have in the file (sort by (ts, line number)), the same as gate-refusal-meter.py, so the two readers pick the same 1st verdict.
 EXIT  0 report printed · 2 NÃO SEI: an input is absent, unreadable or has no usable row · 64 usage."""
 import argparse
 import datetime
@@ -48,12 +51,14 @@ def read_lines(path):
 
 
 def read_arms(lines):
-    """uuid -> (arm, template). A uuid seen with two different arms is dropped and counted: its draw is unknowable."""
-    # vazio → {} (caller: NÃO SEI, a log with no CTX-AB line is not "no launches"); linha que não casa → ignorada (o log tem outras linhas por desenho)
-    arms, conflict, seen = {}, set(), 0
+    """-> (uuid -> (arm, template), conflicts, seen, malformed). A uuid seen with a different arm OR template is dropped and counted: its draw is unknowable. A line that mentions CTX-AB but does not parse is `malformed`, counted."""
+    # vazio → {} (caller: NÃO SEI, a log with no CTX-AB line is not "no launches"); linha sem CTX-AB → ignorada (o log tem outras linhas por desenho); linha com CTX-AB que não casa → malformed += 1, nunca ignorada em silêncio
+    arms, conflict, seen, malformed = {}, set(), 0, 0
     for l in lines:
         m = LOG_RE.match(l)
         if not m or m.group(2) not in ("treat", "control"):
+            if "CTX-AB" in l:
+                malformed += 1
             continue
         seen += 1
         u, v = m.group(4), (m.group(2), m.group(3))
@@ -62,7 +67,7 @@ def read_arms(lines):
         arms[u] = v
     for u in conflict:
         del arms[u]
-    return arms, len(conflict), seen
+    return arms, len(conflict), seen, malformed
 
 
 def read_ledger(lines):
@@ -103,9 +108,9 @@ def first_verdicts(lines):
         if not isinstance(d.get("bead"), str) or not d["bead"].strip() or not isinstance(d.get("ts"), str):
             unusable += 1
             continue
-        rows.append((d["ts"], d["bead"], d["result"]))
-    rows.sort()
-    for ts, b, r in rows:
+        rows.append((d["ts"], len(rows), d["bead"], d["result"]))
+    rows.sort(key=lambda x: (x[0], x[1]))  # equal ts → file order, as in gate-refusal-meter.py
+    for ts, _, b, r in rows:
         first.setdefault(b, (ts, r))
     return first, bad, unusable
 
@@ -123,6 +128,7 @@ def quantile(sorted_xs, q):
 
 
 def measure(arms, ledger, first, since):
+    """-> (ctx, by_arm, untimed, late). `late` = beads of the window whose earliest enrolled session began AFTER their first verdict (or has no hour): the draw behind the 1st delivery is unknown, so they join no arm."""
     sess = {}  # (template, arm) -> list of (turns, cr, cost)
     earliest = {}  # bead -> (first_ts, arm)
     bead_cost = {}  # bead -> weighted cost over EVERY role
@@ -150,7 +156,7 @@ def measure(arms, ledger, first, since):
                 t = ft or UNTIMED
                 if bk not in earliest or t < earliest[bk][0]:
                     earliest[bk] = (t, a[0])
-        if a and turns >= MIN_TURNS and (ft or UNTIMED) >= since:
+        if a and turns >= MIN_TURNS and ft is not None and ft >= since:  # no first_ts → its date is unknown, so it is not in the window figures (it is counted in `untimed`)
             sess.setdefault((a[1], a[0]), []).append((turns, cr, c))
     ctx = {}
     for (tpl, arm), L in sorted(sess.items()):
@@ -159,10 +165,14 @@ def measure(arms, ledger, first, since):
         per = sorted(x[1] / x[0] for x in L)
         ctx["%s|%s" % (tpl, arm)] = {"sessions": n, "turns": turns, "avg_ctx_per_turn": round(cr / turns), "p50": round(quantile(per, .5)), "p90": round(quantile(per, .9)),
                                      "cost_per_turn": round(sum(x[2] for x in L) / turns), "state": "n<5" if n < MIN_N else "ok"}
-    arm_rows = {}
+    arm_rows, late = {}, 0
     for b, (ts, res) in first.items():
         # bead sem sessão inscrita no ledger → fora (nem treat nem control: "não sei" não vira braço); sem custo lido → fora
         if ts < since or b not in earliest or b not in bead_cost:
+            continue
+        # a sessão inscrita mais antiga começou DEPOIS do 1º veredito (ou não tem hora: UNTIMED > qualquer ts) → o sorteio da 1ª entrega é desconhecido, não é o desta sessão de correção → fora, contada
+        if earliest[b][0] > ts:
+            late += 1
             continue
         x = arm_rows.setdefault(earliest[b][1], {"n": 0, "approved": 0, "cost": 0.0})
         x["n"] += 1
@@ -174,7 +184,7 @@ def measure(arms, ledger, first, since):
         p = ok / n
         by_arm[arm] = {"beads": n, "approved": ok, "pct": pct(p), "ci95": pct(1.96 * math.sqrt(p * (1 - p) / n)), "cost_per_bead": round(x["cost"] / n),
                        "cost_per_approved": round(x["cost"] / ok) if ok else None, "state": "n<5" if n < MIN_N else "ok"}
-    return ctx, by_arm, untimed
+    return ctx, by_arm, untimed, late
 
 
 def guard(by_arm):
@@ -195,7 +205,7 @@ def guard(by_arm):
 
 
 def render(rep):
-    L = ["ctx-ab-report  desde %s  (leitura: %d lançamentos inscritos, %d conflito(s), %d sessão(ões) do ledger sem hora)" % (rep["since"], rep["launches"], rep["conflicts"], rep["untimed"])]
+    L = ["ctx-ab-report  desde %s  (leitura: %d lançamentos inscritos, %d conflito(s), %d sessão(ões) inscrita(s) sem hora, fora das médias de contexto)" % (rep["since"], rep["launches"], rep["conflicts"], rep["untimed"])]
     L.append("")
     L.append("POR PAPEL x BRAÇO (contexto relido por turno; custo em unidades de preço, entrada = 1)")
     for k, v in rep["context"].items():
@@ -243,13 +253,13 @@ def main(argv=None):
             print("NÃO SEI: %s %s (%s) — nada foi contado" % (k, "ausente" if st == "absent" else "ilegível", p), file=sys.stderr)
             return 2
         raw[k] = ls
-    arms, conflicts, launches = read_arms(raw["log"])
+    arms, conflicts, launches, malformed = read_arms(raw["log"])
     ledger, bad_l = read_ledger(raw["ledger"])
     first, bad_g, unusable = first_verdicts(raw["gate"])
     if not arms or not ledger or not first:
         print("NÃO SEI: entrada sem linha utilizável (lançamentos=%d, sessões=%d, vereditos=%d) — nada foi contado" % (len(arms), len(ledger), len(first)), file=sys.stderr)
         return 2
-    ctx, by_arm, untimed = measure(arms, ledger, first, since)
+    ctx, by_arm, untimed, late = measure(arms, ledger, first, since)
     gaps = []
     if bad_l:
         gaps.append("%d linha(s) ilegível(is) no ledger" % bad_l)
@@ -257,9 +267,13 @@ def main(argv=None):
         gaps.append("%d linha(s) ilegível(is) no log do gate" % bad_g)
     if unusable:
         gaps.append("%d veredito(s) sem bead/hora" % unusable)
+    if malformed:
+        gaps.append("%d linha(s) CTX-AB ilegível(is) no log de lançamentos" % malformed)
     if conflicts:
-        gaps.append("%d uuid(s) com dois braços, fora da conta" % conflicts)
-    rep = {"since": since, "launches": launches, "conflicts": conflicts, "untimed": untimed, "context": ctx, "beads": by_arm, "guard": guard(by_arm), "gaps": gaps}
+        gaps.append("%d uuid(s) com braço ou template em conflito, fora da conta" % conflicts)
+    if late:
+        gaps.append("%d bead(s) sem sessão inscrita antes do 1º veredito, fora dos braços" % late)
+    rep = {"since": since, "launches": launches, "conflicts": conflicts, "malformed": malformed, "untimed": untimed, "late": late, "context": ctx, "beads": by_arm, "guard": guard(by_arm), "gaps": gaps}
     print(json.dumps(rep, ensure_ascii=False, indent=1) if a.json else render(rep))
     return 0
 
