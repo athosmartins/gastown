@@ -499,13 +499,14 @@ done
 for pair in 'os.execv(p, a)|os.exec' 'os.spawnl(0, p, p)|os.spawn' 'os.posix_spawn(p, a, e)|os.posix_spawn' 'pid = os.fork()|os.fork' 'os.kill(pid, 9)|os.kill' 'os.killpg(g, 9)|os.killpg' \
             'os.truncate(p, 0)|os.truncate' 'os.symlink(a, b)|os.symlink' 'os.link(a, b)|os.link' 'os.chown(p, 0, 0)|os.chown' 'os.write(fd, data)|os.write' 'fd = os.open(p, flags)|os.open' \
             'os.putenv(k, v)|os.putenv' 'os.utime(p, None)|os.utime' 'os.removedirs(p)|os.removedirs' 'p.mkdir()|Path.mkdir' 'p.touch()|Path.touch' 'p.chmod(0o600)|Path.chmod' 'p.symlink_to(t)|Path.symlink_to' \
-            'f = open(p)|open(p), a new file access in any mode' 'f = open(p, mode)|open with a mode that is not a literal' 'raw = open(p, "rb").read()|open for reading' 'text = open(p, encoding="utf-8").read()|open with a keyword only'; do
+            'f = open(p)|open(p), a new file access in any mode' 'f = open(p, mode)|open with a mode that is not a literal' 'raw = open(p, "rb").read()|open for reading' 'text = open(p, encoding="utf-8").read()|open with a keyword only' \
+            'f = p.open("w")|Path.open in a write mode' "f = p.open('a')|Path.open in append mode" 'f = p.open(mode="r")|Path.open with a mode keyword' 'f = Path(name).open()|Path(...).open, a new file access' 'p.rename(q)|Path.rename' 'os.ftruncate(fd, 0)|os.ftruncate'; do
   line="${pair%|*}"; what="${pair##*|}"
   newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n'"$line"$'\n'; fin; doneb; B=$BR
   decide "$B" DRV_BEAD="$GOOD"; expect "an added panel line the first lists missed: $what" normal panel-external-call
 done
 # …and the words next to them that are NOT a file or a process: a method of a UI object, a reopen, a string method, an HTML attribute
-newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\ndrawer.open(card_id)\nwindow.open(url)\nreopen_hint = "reabrir"\nlabel = name.replace("a", "b")\ndetails = "<details open>"\nlink_text = "link"\nwritten = "write"\nsep = os.linesep\nforked = "fork"\n'; fin; doneb; B=$BR
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\ndrawer.open(card_id)\nwindow.open(url)\nwindow.open("about:blank")\nreopen_hint = "reabrir"\nlabel = name.replace("a", "b")\ndetails = "<details open>"\nlink_text = "link"\nwritten = "write"\nsep = os.linesep\nforked = "fork"\n'; fin; doneb; B=$BR
 decide "$B" DRV_BEAD="$GOOD"; expect "a method named open on an object, a replace, os.linesep, words like link, write or fork: not a file and not a process" lowrisk granted
 # a call that spans lines: the line that NAMES the writer is the one refused (the arguments below it need not say anything)
 newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n_bd_write(\n    store,\n    argv,\n)\n'; fin; doneb; B=$BR
