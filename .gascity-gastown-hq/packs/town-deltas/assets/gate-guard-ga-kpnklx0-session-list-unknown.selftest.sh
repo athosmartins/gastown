@@ -47,7 +47,10 @@ trap cleanup EXIT
 
 echo "── 1. no read of the shim falls back to an empty list ──"
 # Any line that calls the shim and then turns its failure into '{}' / "{}" / '[]'.
-N_FALLBACK=$(grep -E 'gc-session-list-cached\.sh.*\|\|[[:space:]]*echo[[:space:]]+(\x27\{\}\x27|"\{\}"|\x27\[\]\x27|"\[\]")' "$GUARD" | grep -vc '^[[:space:]]*#')
+# A bracket class for the quote, not \x27: GNU grep -E reads \x27 as the text "x27", the check never
+# matched on the Linux node and passed empty.
+QC="[\"']"
+N_FALLBACK=$(grep -E 'gc-session-list-cached\.sh.*\|\|[[:space:]]*echo[[:space:]]+('"$QC"'\{\}'"$QC"'|'"$QC"'\[\]'"$QC"')' "$GUARD" | grep -vc '^[[:space:]]*#')
 if [ "$N_FALLBACK" = "0" ]; then
   ok "no session-list read keeps an '|| echo {}' fallback"
 else
@@ -133,6 +136,16 @@ if [ "$N_USES" -ge 5 ]; then
 else
   bad "expected >=5 references to gate_session_snapshot (definition + the 5 read sites), found $N_USES"
 fi
+
+# The three call sites of assignee_live_flag, pinned by text: a site that goes back to a plain
+# session_matches_author / 0-or-1 read, or loses its snapshot argument, no longer asks the 3-state question.
+for V in RIGSCAN_HAS_LIVE_ASSIGNEE HAS_LIVE_ASSIGNEE HAS_SC_ASSIGNEE; do
+  if grep -E "^[[:space:]]*${V}=\\\$\(assignee_live_flag \"\\\$[A-Z_]+\" \"\\\$[A-Z_]*SESSION_JSON\"\)" "$GUARD" >/dev/null; then
+    ok "$V is read through assignee_live_flag with the session snapshot"
+  else
+    bad "$V is not assigned from assignee_live_flag <assignee> <session snapshot> — that site cannot tell unknown from 0"
+  fi
+done
 
 echo
 echo "── results: $PASS passed, $FAIL failed ──"
