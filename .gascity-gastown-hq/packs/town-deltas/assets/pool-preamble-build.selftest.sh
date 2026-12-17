@@ -50,6 +50,18 @@ trap cleanup EXIT
 echo "== A. gerador: overlays/guardas/núcleo vs manifesto"
 if out="$(python3 "$BUILD" check 2>&1)"; then ok "pool-preamble-build.py check: $(echo "$out" | tail -1)"; else bad "check reprovou:"; echo "$out" | sed 's/^/      /'; fi
 if secs="$(python3 "$BUILD" sections 2>&1)" && echo "$secs" | grep -q '^== dog:' && echo "$secs" | grep -q '^== reviewer:'; then ok "sections lista as seções entregues por papel"; else bad "sections não listou os papéis"; fi
+# ga-evyp9le.3: `sections` mostra cada template REMOTO só-TD_ROLE do manifesto (nem a mais, nem a menos) com a doutrina MENOR que a de um agente sem TD_ROLE. Compara com o manifesto,
+# não com uma lista fixa aqui: um 4º revisor remoto legítimo entra no manifesto e o teste o acompanha. Sem números exatos: editar o fragment não pode quebrar este pino.
+if python3 -I -c '
+import json, re, sys
+txt = sys.stdin.read()
+man = json.load(open(sys.argv[1], encoding="utf-8"))
+want = sorted(a for r in man["roles"].values() for a in r.get("td_role_only_agents", []))
+rows = re.findall(r"^   (\S+)\s+TD_ROLE=\S+\s+([\d,]+) chars \(antes, sem TD_ROLE: ([\d,]+);", txt, re.M)
+got = sorted(r[0] for r in rows)
+smaller = all(int(a.replace(",", "")) < int(b.replace(",", "")) for _, a, b in rows)
+sys.exit(0 if want and got == want and smaller else 1)
+' "$SELF_DIR/claude-overlays/pool-roles.json" <<<"$secs"; then ok "sections mostra os templates remotos só-TD_ROLE do manifesto, cada um com doutrina menor que a do agente sem TD_ROLE"; else bad "sections não mostrou (todos) os templates remotos só-TD_ROLE com corte"; fi
 
 # ga-ttl3y2: pino INDEPENDENTE do manifesto. O `check` acima só prova overlay == gerado do manifesto; se a skill sair do keep dos workers E dos
 # overlays regenerados juntos, nada reclamaria. Worker de pool LISTA a skill rea-scraper-first (sem skillOverrides para ela); dog e revisor a
@@ -177,6 +189,26 @@ reset_tree; if o="$(run_check)"; then ok "controle positivo: cópia intacta pass
 
 reset_tree; sed -i.bak 's/"Bash(sudo:\*)"/"Bash(sudo:*)", "Bash"/' "$T/packs/town-deltas/assets/claude-overlays/pool-dog/.claude/settings.json"
 expect_fail "overlay editado à mão (nega Bash)" "DIVERGE"
+# ga-evyp9le.3: `td_role_only_agents` (templates REMOTOS que só ganham TD_ROLE) tem forma própria, e o `check` a defende SEM ler agents/ (ele roda também em árvores sem agents/:
+# jev-preambulo, gate-taskrapida). Quem lê o agent.toml de cada um é a fiação (C), mais abaixo. Cada mutação parte da cópia intacta e muda UMA coisa.
+reset_tree; python3 - "$T/packs/town-deltas/assets/claude-overlays/pool-roles.json" <<'EOF'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p, encoding="utf-8")); m["roles"]["reviewer"]["td_role_only_agents"] = "gate-reviewer-remote"
+json.dump(m, open(p, "w", encoding="utf-8"), indent=1, ensure_ascii=False); open(p, "a").write("\n")
+EOF
+expect_fail "td_role_only_agents que não é lista (texto solto): erro dito, não 'sem remotos'" "td_role_only_agents tem que ser uma lista"
+reset_tree; python3 - "$T/packs/town-deltas/assets/claude-overlays/pool-roles.json" <<'EOF'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p, encoding="utf-8")); m["roles"]["reviewer"]["td_role_only_agents"].append("gate-reviewer")
+json.dump(m, open(p, "w", encoding="utf-8"), indent=1, ensure_ascii=False); open(p, "a").write("\n")
+EOF
+expect_fail "remoto só-TD_ROLE que repete um agente que JÁ tem overlay (gate-reviewer está em agents)" "repete 'gate-reviewer'"
+reset_tree; python3 - "$T/packs/town-deltas/assets/claude-overlays/pool-roles.json" <<'EOF'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p, encoding="utf-8")); m["roles"]["dog"]["td_role_only_agents"] = ["gate-reviewer-remote"]
+json.dump(m, open(p, "w", encoding="utf-8"), indent=1, ensure_ascii=False); open(p, "a").write("\n")
+EOF
+expect_fail "o mesmo remoto em dois papéis (um agente, um papel)" "repete 'gate-reviewer-remote'"
 # ga-02cqk4: o hook PreToolUse do home-scan-guard em todo overlay de papel. Cada controle abaixo já foi provado contra o motor REAL
 # (internal/overlay/merge.go rodado standalone): com matcher "Bash" o hook do overlay SUBSTITUI a entrada Bash do workdir e os 2 hooks
 # dangerous-command dela somem; com "^Bash$" a entrada é anexada uma vez, idempotente, e a do workdir sobrevive.
@@ -574,6 +606,27 @@ for role, r in man["roles"].items():
         # SEM overlay — sem o deny de `rm -rf` (ga-q640n), sem RC off (wa-cy6we) e sem nenhum corte. Sem erro. Por isso o arquivo tem que existir.
         if ov and not (hq / ov / ".claude" / "settings.json").is_file(): errs.append(f"{ag}: overlay_dir aponta pra {ov!r} mas {ov}/.claude/settings.json NÃO existe (no-op silencioso: sessão sem overlay nenhum)")
         if env.get("TD_ROLE") != r["td_role"]: errs.append(f"{ag}: TD_ROLE={env.get('TD_ROLE')!r}, esperado {r['td_role']!r}")
+    # ga-evyp9le.3: templates REMOTOS que só ganham TD_ROLE (sem overlay: o provider ignora overlay_dir/work_dir/env no host; a doutrina é renderizada na CIDADE,
+    # onde o env do agent.toml vale). Aqui não há overlay nem work_dir a conferir — só o TD_ROLE, que é o que faz o revisor remoto receber 43.027 chars e não 97.897.
+    # vazio → papel sem `td_role_only_agents` não confere nada; falhou/ilegível → agent.toml ausente ou que não abre é erro (nunca "sem TD_ROLE por acaso")
+    for ag in r.get("td_role_only_agents", []):
+        claimed.add(ag)
+        try:
+            with open(hq / "agents" / ag / "agent.toml", "rb") as fh: rem = tomllib.load(fh)
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            errs.append(f"{ag}: td_role_only_agents lista o agente, mas agents/{ag}/agent.toml não abre ({type(e).__name__})"); continue
+        got = (rem.get("env") or {}).get("TD_ROLE")
+        if got != r["td_role"]: errs.append(f"{ag}: TD_ROLE={got!r}, esperado {r['td_role']!r} (template remoto só-TD_ROLE do papel {role})")
+# ga-evyp9le.3: a cidade abre UM template de revisor remoto por host (hetzner, mbp, mini16...). Um novo, copiado de um velho, nasce SEM TD_ROLE e recebe a doutrina inteira
+# em silêncio: toda pasta agents/gate-reviewer-remote*/ tem que estar no manifesto do revisor (o glob olha o disco, não o manifesto, senão o template esquecido passa).
+# vazio → nenhuma pasta casa = nada a conferir (cidade sem revisor remoto); falhou/ilegível → um agents/ que não existe NÃO passa no vazio: o glob de um diretório ausente volta vazio sem erro,
+# então aqui reprova antes (`is_dir`), em vez de dar "nenhum revisor remoto fora do manifesto" por falta de onde olhar
+if not (hq / "agents").is_dir(): errs.append(f"{hq}/agents não é um diretório: não há onde procurar templates de revisor remoto (estado desconhecido, não 'nenhum fora do manifesto')")
+rev = man["roles"].get("reviewer", {})
+rev_claimed = {a.split(".")[-1] for a in rev.get("agents", [])} | set(rev.get("td_role_only_agents", []))
+for at in sorted((hq / "agents").glob("gate-reviewer-remote*/agent.toml")):
+    if at.parent.name not in rev_claimed:
+        errs.append(f"agents/{at.parent.name}: revisor remoto FORA do manifesto — sem TD_ROLE=reviewer ele recebe a doutrina inteira (97.897 chars, não os 43.027 do revisor); liste-o em roles.reviewer.td_role_only_agents e ponha env = {{ TD_ROLE = \"reviewer\" }} no agent.toml")
 # quem NÃO está no manifesto: nenhum TD_ROLE (fail-open) — varre city.toml (tudo) e todo agent.toml
 import re
 allowed_city = len(claimed & {"dog", "wa-worker", "ps-worker"})
@@ -601,6 +654,8 @@ wiring_check "$HQ" "$SELF_DIR/claude-overlays/pool-roles.json" && ok "fiação b
 H="$W/hq"; mkdir -p "$H/packs/town-deltas/assets" "$H/agents"
 ln -s "$SELF_DIR/claude-overlays" "$H/packs/town-deltas/assets/claude-overlays"
 reset_hq() {
+  # ga-evyp9le.3: recomeça de agents/ LIMPO — um caso que cria uma pasta de agente nova (ex.: gate-reviewer-remote-novo) não pode vazar para o caso seguinte
+  rm -rf "$H/agents"; mkdir -p "$H/agents"
   cp "$HQ/city.toml" "$H/city.toml"; cp "$SELF_DIR/claude-overlays/pool-roles.json" "$H/man.json"
   for d in "$HQ"/agents/*/; do n="$(basename "$d")"; mkdir -p "$H/agents/$n"; [ -f "$d/agent.toml" ] && cp "$d/agent.toml" "$H/agents/$n/agent.toml"; done
   return 0
@@ -685,6 +740,24 @@ reset_hq; o="$(wiring_check "$H" "$H/man.json" 2>&1)"
 if echo "$o" | grep -q -F "gastown.dog: nenhum agent.toml/patch do repo declara o work_dir"; then ok "3º estado dito em voz alta: work_dir do dog invisível ao repo sai como NOTA (não passa em silêncio)"; else bad "o 3º estado (dog sem work_dir visível) não foi reportado"; echo "$o" | sed 's/^/      /' | head -3; fi
 reset_hq; man_edit disabled; for r in $REVS; do pyedit "$H/agents/$r/agent.toml" 'claude-overlays/pool-reviewer"' 'claude-overlays/pool"'; dropline "$H/agents/$r/agent.toml" 'work_dir'; done
 if o="$(wiring_check "$H" "$H/man.json" 2>&1)"; then ok "caminho legítimo de DESLIGAR passa: workdir=city-root + wired_overlay=pool + overlay pool + sem work_dir"; else bad "o caminho legítimo de desligar o pool-reviewer deveria passar"; echo "$o" | sed 's/^/      /' | head -5; fi
+
+# ga-evyp9le.3: templates REMOTOS só-TD_ROLE (revisores do Hetzner, do MBP e do 16: sem overlay, o provider ignora overlay_dir/work_dir/env no host; a doutrina é renderizada na CIDADE e
+# lá o env do agent.toml vale). Antes da ga-evyp9le.3 nenhum tinha TD_ROLE e cada sessão deles pagava os 97.897 chars do fragment inteiro, não os 43.027 do revisor local. Cada caso muta UMA lei
+# a partir do estado REAL e TEM que reprovar (um controle que não mutou nada seria falso: dropline/pyedit/man_set falham alto).
+reset_hq; dropline "$H/agents/gate-reviewer-remote-mini16/agent.toml" 'env = '
+expect_wiring_fail "REGRESSÃO que a ga-evyp9le.3 consertou: o revisor remoto do 16 perde o TD_ROLE e volta a receber a doutrina inteira" "gate-reviewer-remote-mini16: TD_ROLE=None, esperado 'reviewer'"
+reset_hq; pyedit "$H/agents/gate-reviewer-remote/agent.toml" 'TD_ROLE = "reviewer"' 'TD_ROLE = "dog"'
+expect_wiring_fail "revisor remoto do Hetzner com o papel errado (dog): receberia a doutrina de construtor" "gate-reviewer-remote: TD_ROLE='dog', esperado 'reviewer'"
+reset_hq; man_set reviewer td_role_only_agents '["gate-reviewer-remote","gate-reviewer-remote-mini16"]'
+expect_wiring_fail "o MBP sai do manifesto mas o agent.toml mantém o TD_ROLE (a doutrina mudaria em silêncio)" "agents/gate-reviewer-remote-mbp: tem TD_ROLE mas não está no manifesto" "agents/gate-reviewer-remote-mbp: revisor remoto FORA do manifesto"
+reset_hq; mkdir -p "$H/agents/gate-reviewer-remote-novo"; sed -e 's/remote-mini16"/remote-novo"/' -e '/TD_ROLE/d' "$H/agents/gate-reviewer-remote-mini16/agent.toml" > "$H/agents/gate-reviewer-remote-novo/agent.toml"
+expect_wiring_fail "template de revisor remoto NOVO (copiado de um velho: sem TD_ROLE e fora do manifesto) não passa calado" "agents/gate-reviewer-remote-novo: revisor remoto FORA do manifesto"
+reset_hq; man_set reviewer td_role_only_agents '["gate-reviewer-remote","gate-reviewer-remote-mini16","gate-reviewer-remote-mbp","gate-reviewer-remote-fantasma"]'
+expect_wiring_fail "o manifesto lista um remoto cujo agent.toml não existe (3º estado: erro dito, não 'sem TD_ROLE por acaso')" "gate-reviewer-remote-fantasma: td_role_only_agents lista o agente, mas agents/gate-reviewer-remote-fantasma/agent.toml não abre"
+reset_hq; rm -rf "$H/agents"
+expect_wiring_fail "agents/ ausente (HQ errado, cópia incompleta): o pino do glob não dá 'nenhum revisor remoto fora do manifesto' por falta de onde olhar" "não é um diretório"
+reset_hq; o="$(wiring_check "$H" "$H/man.json" 2>&1)"
+if [ -z "$o" ] || ! echo "$o" | grep -q -F "gate-reviewer-remote"; then ok "controle positivo da regra do remoto: estado real passa e nenhum dos 3 remotos é citado"; else bad "estado real da fiação cita um revisor remoto"; echo "$o" | sed 's/^/      /' | head -5; fi
 
 # C2. os overlays TÊM que estar versionados: .gitignore ignora `.claude/` — um overlay novo fica de fora do commit em silêncio e o
 #     deploy leva o city.toml apontando pra um diretório que não existe (achado na hora de commitar; use `git add -f`).

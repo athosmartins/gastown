@@ -5,6 +5,7 @@
 • O problema, medido (25/09, transcritos reais, papel pelo beacon `[gascity] <alias>`) · O que muda
 • Sonda, rodada 2 (correção do veredito ga-0g70nl) · Achados que custaram caro (o que NÃO repetir)
 • Revisores: `pool-reviewer` com `work_dir` próprio (incidente ga-swnkfm, 26/09; religado em ga-3d1wno)
+• Templates remotos: revisores só com `TD_ROLE` (ga-evyp9le.3, 17/12) — o que mudou, como verificar, o que NÃO foi feito (dog remoto, overlay no host, medição no ledger)
 • Deploy e reversão · Verificar ANTES do deploy (e sempre que mexer nas listas de deny)
 • Verificar (depois do deploy) — mesmo script do "antes" · Não feito (achados, cada um vale um bead)
 
@@ -162,6 +163,39 @@ A economia medida em sessão viva e a taxa de aprovação do braço novo saem do
 ### Reverter os revisores (TUDO junto — o selftest (C) reprova meio-revert)
 
 `overlay_dir` dos 2 `agent.toml` de volta a `.../claude-overlays/pool`, TIRE o `work_dir` deles e, no manifesto, `roles.reviewer.workdir = "city-root"` + `wired_overlay = "pool"` (+ `_wired_overlay_why` com o porquê). Sem o `work_dir` o revisor volta pra raiz, onde só o overlay base é seguro.
+
+## Templates remotos: revisores só com `TD_ROLE` (ga-evyp9le.3, 17/12)
+
+**Estado:** código + testes no branch da bead; nada vale até o gate mergear e a cidade recarregar a config. Revisor remoto é sessão efêmera (`wake_mode = "fresh"`): o corte vale a partir do spawn seguinte.
+
+**O problema.** O ledger do `bead-token-meter` (17/12) mostrou 118-136k tokens de cache escritos por sessão de revisor/dog antes de trabalhar, contra os 53k (revisor) e 74k (dog) do E8 de 01/10. As sessões remotas (Hetzner, MBP, mini 16) rodam num host cujo provider ignora `overlay_dir`, `work_dir` e `env` (`runbooks/gc-session-ssh.md`, «O que o `start` NÃO faz»), então não têm overlay de papel — e até aqui também não tinham `TD_ROLE`. Mas a doutrina é renderizada pelo `gc prime` do lado da CIDADE (o `gc prime --hook` do host é o atalho para o mini 64), e lá o `env` do `agent.toml` chega ao template: é o que o selftest (D) prova com o motor real, num agente de `agents/<nome>/agent.toml`. Medido offline (`pool-preamble-build.py sections`, o mesmo número que o gate vê): o `gate-reviewer-remote*` recebia **97.897 chars** de doutrina; o `gate-reviewer` local, com `TD_ROLE=reviewer`, **43.027**.
+
+**O que mudou.** Os 3 revisores remotos ganharam `env = { TD_ROLE = "reviewer" }` no `agent.toml` e entraram no manifesto em `roles.reviewer.td_role_only_agents` — lista separada de `agents` de propósito: eles NÃO têm overlay nem `work_dir` que o host leia, então a fiação de overlay (selftest C) não se aplica a eles; só o `TD_ROLE`.
+
+| agente | antes (sem `TD_ROLE`) | depois | corte |
+|---|---|---|---|
+| `gate-reviewer-remote` (Hetzner), `-mbp`, `-mini16` | 97.897 chars | 43.027 chars | 54.870 chars ≈ 24.940 tokens |
+
+Tokens = chars ÷ 2,2 (a razão medida na seção "O problema, medido": PT + markup tokeniza mal) — **estimativa**; o número que vale é o do 1º turno em sessão viva. A conta de custo é de contexto, não de uma vez só: esses ≈ 25k tokens saem da escrita de cache do 1º turno (2× o preço de entrada) e de TODA leitura de cache dos turnos seguintes (0,1×, ≈ 32 turnos por sessão de revisor no E8).
+
+**O que NÃO muda:** o revisor continua recebendo o mesmo conjunto do revisor local (as 17 seções que o manifesto lista, incluindo o núcleo inteiro); `e12-crew-doctrine.sh check` segue `current (18 targets)` e o E12 não é tocado (o revisor não recebe a seção E12 e o prompt dele não cita `gate-done`). Overlay, tools, skills e CLAUDE.md do revisor remoto não mudam (ver "Não feito").
+
+**Proteções (selftest `pool-preamble-build.selftest.sh`):** (B) a forma do campo — lista de nomes, sem repetir um agente que já tem overlay nem pôr o mesmo remoto em dois papéis; (C) o `agent.toml` de cada remoto tem o `TD_ROLE` do papel (3º estado: `agent.toml` que não abre é erro dito, não "sem TD_ROLE"), e **toda** pasta `agents/gate-reviewer-remote*/` do disco tem de estar no manifesto — o template de revisor remoto novo, copiado de um velho, nasce sem `TD_ROLE` e receberia a doutrina inteira em silêncio. `reset_hq` do C3 agora recomeça de `agents/` limpo (um caso que cria pasta de agente não vaza para o seguinte).
+
+**Verificar depois do deploy** (no mini 64, motor real; o selftest (D) e este passo só rodam onde o `gc` é o de verdade):
+```bash
+gc prime --strict gate-reviewer-remote-mini16 | wc -c        # depois do deploy
+# a MESMA linha com a linha `env` apagada do agent.toml (cópia descartável) dá + 54.870 chars: é a diferença esperada, exata
+```
+O número de sessão viva e o A/B no ledger: `CUT` = UTC do 1º revisor remoto spawnado depois do reload; `bead-token-meter.py report --from <dia do CUT>`, papel `gate-reviewer` (junta locais e remotos; o alias `gate-reviewer-remote-…` os separa) e, onde os transcritos estão (no 16/MBP/Hetzner, não no mini 64), `pool-preamble-measure.py first-turn --since-hours 72 --cutover $CUT`. Guardrail: `gate-rate` (1ª tentativa aprovada ≥ 80%) — se alarmar, reverta e só depois investigue o regime do gate (ver "Achados que custaram caro").
+
+**Reverter:** apague a linha `env` dos 3 `agent.toml` E a lista `td_role_only_agents` do manifesto, JUNTOS, e a regra «todo `gate-reviewer-remote*` está no manifesto» do selftest (C) — um dos três sozinho reprova, de propósito: voltar a dar a doutrina inteira ao revisor remoto tem de ser decisão consciente.
+
+**Não feito (achados, cada um vale um bead):**
+- **Dog remoto (`dog-remote`, `dog-remote-mini16`) fica com a doutrina inteira (97.897 chars).** Dar-lhe `TD_ROLE=dog` cortaria 18.533 chars (≈ 8.400 tokens), mas (a) o bloco E12 do prompt deles é um *marked region* próprio (dois dos 18 alvos do `e12-crew-doctrine.sh`) e a seção E12 do fragment é entregue ao papel `dog`: com os dois, o texto do tratamento sairia DUAS vezes — a região tem de sair dos 2 prompts, e o gerador (`EXTRA` e a regra de cobertura, que hoje só lê os patches do `city.toml`) e o `(18 targets)` do selftest `e12-builder-coverage` mudam juntos; (b) o papel `dog` traz seções que um dog remoto não usa ou já tem de outra fonte — `hq-selftest-node` 6.404, `claudemd-carryover` 2.310 (compensa um CLAUDE.md que o remoto NÃO exclui) e `dolt-cleanup-hazards` 1.566: 10.280 chars —, então o corte certo é um papel «remoto» próprio, não o `dog` do mini 64. Não fiz por tocar o A/B E12 e por o motor `gc prime --strict` (que roda os selftests do E12) não existir no 16.
+- **O overlay de papel nunca chega à sessão remota (o maior corte, ≈ 50k tokens por sessão).** Medido na própria sessão de um dog do 16: o worktree tem `.claude/commands` e `.claude/skills` do repo e **nenhum `.claude/settings.json`**; as tools de `common.deny_tools` (`Artifact`, `Workflow`, `EnterPlanMode`, `RemoteTrigger`, ...) estão carregadas com schema inteiro, a listagem completa de skills está no prompt e o `AGENTS.md` do repo entra no contexto. No código: `gc-session-ssh start` não copia `role/<papel>/.claude/settings.json` do bundle para o worktree (só `city/settings.json` vai por `--settings`, e é um por host), e não vi o papel chegar ao `wt-add` (`node-remote-git.sh`/`hetzner-remote-git.sh`: nenhuma referência a `role/` nem a `settings.local.json`). A sonda de 25/09 deu −23,8k (tools) −10,7k (CLAUDE.md/memória) −19,9k (AGENTS.md/skills) para o dog e −58k para o revisor. Caminho: o `start` do provider escrever, depois do `wt-add`, o `.claude/settings.local.json` do worktree a partir do papel do nome da sessão (selftest do provider + `install --apply` no 16 são do Mayor).
+- **O medidor não enxerga o dog remoto como `dog`.** `ROLE_RES` (em `bead-token-meter.py` e `pool-preamble-measure.py`) só conhece `^gastown\.dog-\d+`; `dog-remote-mini16-1` e `dog-remote-<cauda da bead>` caem em `other:<alias>`, uma «classe» por sessão. O revisor remoto cai em `gate-reviewer` (`^gate-reviewer`), junto com o local. Para medir o boot do dog remoto antes/depois, agrupe por prefixo `other:dog-remote`; mudar `ROLE_RES` altera as séries históricas do E8, então é decisão à parte.
+- **`e12-crew-doctrine.sh coverage` reprova no HEAD por `agents/batista-ma/prompt.template.md`** (cita `gate-done`, tem o marcador E12, mas não está em `E12_EXTRA_AGENTS`). Reproduzido em `4dc8cca9e` (06/12) e em `origin/main` de 17/12, sem relação com esta mudança (os conjuntos de falha dos selftests do E12 são idênticos com e sem ela). O passo 2d do gate roda `coverage` para qualquer diff em `pool-roles.json`, `city.toml`, fragment ou prompt de agente: se o gate vivo não o pegou nos merges de 10-15/12, é porque o kill-switch `.gc/e12-coverage-gate.off` está ligado ou ele roda onde o resultado difere — vale o Mayor conferir.
 
 ## Deploy e reversão
 
