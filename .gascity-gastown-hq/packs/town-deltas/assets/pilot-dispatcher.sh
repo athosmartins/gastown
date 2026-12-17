@@ -10551,7 +10551,7 @@ _neverstarted_recover_db() {
   [ "${_count:-0}" -le "0" ] 2>/dev/null && return 0
 
   echo "$_json" | jq -c '.[]' | while IFS= read -r _bead; do
-    local _bid _labels _stamp _age _sling _sling_json _sling_labels _asg _crew_owner _sling_upd _ns_owner
+    local _bid _labels _stamp _age _sling _sling_json _sling_labels _asg _crew_owner _sling_upd _ns_owner _own_asg _own_upd
     _bid=$(echo "$_bead" | jq -r '.id // ""' 2>/dev/null || echo "")
     [ -z "$_bid" ] && continue
     _labels=$(echo "$_bead" | jq -r '(.labels // []) | join(",")' 2>/dev/null || echo "")
@@ -10574,6 +10574,20 @@ _neverstarted_recover_db() {
     if [ "$_age" -le "$_thresh" ]; then
       continue   # too fresh — give the dispatch time to materialize a worker/branch.
     fi
+
+    # own-owner guard (ga-a6t645j) — a pool builder that OWNS the bead and is live = active build, whatever pilot.sling_bead says. The sling guard below
+    # only sees a builder through the sling (the node-first top-up stamps none) and the crew guard excludes these identities, so wa-aodasv8 (17/12) was
+    # released with its mini16 builder alive and a second builder was dispatched on top of it. Concrete identities only: a bare template name is nobody's claim.
+    # vazio (row without owner) → no case matches, the guards below decide as before; falhou/ilegível (jq could not read the row) → keep, next sweep re-reads
+    _own_asg=$(printf '%s' "$_bead" | jq -r '.assignee // ""' 2>/dev/null) || continue
+    case "$_own_asg" in
+      gastown.dog-*|wa-worker-*|ps-worker-*)
+        [ "${_DEADWORKER_OK:-0}" = "1" ] || continue   # roster untrustworthy → cannot prove the owner dead → KEEP.
+        # vazio (row without updated_at) → the alias-twin rule stays off ("live owner"); falhou/ilegível → same
+        _own_upd=$(printf '%s' "$_bead" | jq -r '.updated_at // ""' 2>/dev/null) || _own_upd=""
+        if _session_is_live_builder "$_own_asg" "$_own_upd"; then continue; fi
+        ;;
+    esac
 
     # live-worker guard — a sling whose assignee is a live session = active build.
     # ga-d2jil: ALSO check the sling/task bead's OWN labels for gate:* here. Pilot's

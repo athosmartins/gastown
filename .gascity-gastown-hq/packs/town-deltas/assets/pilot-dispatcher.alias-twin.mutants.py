@@ -46,6 +46,7 @@ MUTANTS = [
     ("ponto1-sem-o-updated_at", "pilot", '_session_is_live_builder "$_phe_live_assignee" "$_phe_live_updated_at"', '_session_is_live_builder "$_phe_live_assignee"', [r"AT-14\b"]),
     ("ponto2-sem-o-updated_at", "pilot", '_session_is_live_builder "$_asg" "$_ddw_upd"', '_session_is_live_builder "$_asg"', [r"AT-14\b"]),
     ("ponto3-sem-o-updated_at", "pilot", '_session_is_live_builder "$_asg" "$_sling_upd"', '_session_is_live_builder "$_asg"', [r"AT-14\b"]),
+    ("ponto4-sem-o-updated_at", "pilot", '_session_is_live_builder "$_own_asg" "$_own_upd"', '_session_is_live_builder "$_own_asg"', [r"AT-14\b"]),
 ]
 
 
