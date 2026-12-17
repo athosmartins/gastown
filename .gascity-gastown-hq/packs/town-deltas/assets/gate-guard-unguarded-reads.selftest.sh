@@ -71,7 +71,8 @@ PY
 }
 
 # fold <file> → prints one "line: first line of the statement" per BRANCH/COMMIT read (git ls-remote | for-each-ref | log) whose failure is folded into the
-# empty value — `... || VAR=""` on the closing line, or `... || echo "")` inside the substitution — then "FOLD-REGION a-b N" (N such reads checked).
+# empty value — `... || VAR=""`, `... || true` or `... || :` on the closing line (all three leave VAR empty and the exit code 0), or `... || echo "")` /
+# `... || true)` inside the substitution — then "FOLD-REGION a-b N" (N such reads checked).
 # The statement may start with `if ` (`if VAR=$(git ...); then`): that form hands the exit code to the caller and is never a fold. `|| { VAR=""; FLAG=1; }`
 # is not a fold either: the failure is recorded before the value is emptied. Other git reads (rev-parse origin/main, merge-base) are out of scope here.
 fold() {
@@ -89,8 +90,8 @@ if start is None or end is None:
     print("REGION-NOT-FOUND"); sys.exit(0)
 assign = re.compile(r'^\s*(?:if\s+)?(?:export\s+|local\s+|readonly\s+)?[A-Za-z_][A-Za-z0-9_]*="?\$\(')
 reads = re.compile(r'\bgit\b[^\n]*?(?:\bls-remote\b|\bfor-each-ref\b|\blog\b)')
-fold_tail = re.compile(r'\|\|\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:""|\'\')|echo\s+(?:""|\'\'))\s*$')
-fold_inner = re.compile(r'\|\|\s*echo\s+(?:""|\'\')\s*\)')
+fold_tail = re.compile(r'\|\|\s*(?:true|:|[A-Za-z_][A-Za-z0-9_]*=(?:""|\'\')|echo\s+(?:""|\'\'))\s*$')
+fold_inner = re.compile(r'\|\|\s*(?:true|:|echo\s+(?:""|\'\'))\s*\)')
 i, n = start, 0
 while i < end:
     l = lines[i - 1]
@@ -169,7 +170,7 @@ case "$FOUT" in *REGION-NOT-FOUND*) bad "U4 the guard's top-level region was not
 FHITS="$(printf '%s\n' "$FOUT" | grep -v '^FOLD-REGION ' || true)"
 FSUM="$(printf '%s\n' "$FOUT" | grep '^FOLD-REGION ' || true)"
 FN="${FSUM##* }"
-if [ -z "$FHITS" ] && [ -n "$FSUM" ]; then ok "U4 no ls-remote / for-each-ref / log read ends in '|| VAR=\"\"' or '|| echo \"\"' ($FSUM)"; else bad "U4 a branch/commit read folds its failure into the empty value — 'origin unreachable' would read as 'no such branch':
+if [ -z "$FHITS" ] && [ -n "$FSUM" ]; then ok "U4 no ls-remote / for-each-ref / log read folds its failure into an empty value ('|| VAR=\"\"', '|| echo \"\"', '|| true', '|| :') ($FSUM)"; else bad "U4 a branch/commit read folds its failure into the empty value — 'origin unreachable' would read as 'no such branch':
 $FHITS"; fi
 case "$FN" in ''|*[!0-9]*) bad "U4 could not count the reads checked" ;; *) [ "$FN" -ge 7 ] && ok "U4 the scan really looked at $FN branch/commit reads (not an empty pass)" || bad "U4 the scan saw only $FN branch/commit reads: the pattern stopped matching the file" ;; esac
 
@@ -186,6 +187,9 @@ H=$(git -C "$C" log origin/main -E \
     --grep="x" \
     --format=%H 2>/dev/null) || { H=""; FAILED=1; }
 I=$(git -C "$C" rev-parse origin/main 2>/dev/null || echo "")
+J=$(git -C "$C" ls-remote origin "$P" 2>/dev/null) || true
+K=$(git -C "$C" for-each-ref --format='%(objectname)' "$R" 2>/dev/null) || :
+L=$(git -C "$C" log --format=%s -n 1 "$S" 2>/dev/null || true)
 gate_process_one_marker() {
 EOF
 FM="$(fold "$M/fold.sh" | grep -v '^FOLD-REGION ' || true)"
@@ -195,9 +199,12 @@ case "$FM" in *"4: D=\$(git"*) ok "U5 the commit-subject read folded to a SINGLE
 case "$FM" in *"5: E=\$(git"*) ok "U5 the fold INSIDE the substitution ('|| echo \"\")') is reported" ;; *) bad "U5 the inner fold was not reported: [$FM]" ;; esac
 case "$FM" in *"6: if F="*|*"7: G="*|*"8: H="*) bad "U5 a three-state read was reported as a fold: [$FM]" ;; *) ok "U5 'if VAR=\$(git ...)', '|| { VAR=\"\"; FLAG=1; }' (one line and multi-line) are not folds" ;; esac
 case "$FM" in *"11: I="*) bad "U5 rev-parse origin/main is out of scope and was reported: [$FM]" ;; *) ok "U5 other git reads (rev-parse origin/main) are out of scope" ;; esac
+case "$FM" in *"12: J=\$(git"*) ok "U5 the ls-remote folded with '|| true' (VAR empty, exit code 0: the same fold) is reported" ;; *) bad "U5 the '|| true' fold was not reported: [$FM]" ;; esac
+case "$FM" in *"13: K=\$(git"*) ok "U5 the for-each-ref folded with '|| :' is reported" ;; *) bad "U5 the '|| :' fold was not reported: [$FM]" ;; esac
+case "$FM" in *"14: L=\$(git"*) ok "U5 the fold INSIDE the substitution with '|| true)' is reported" ;; *) bad "U5 the inner '|| true' fold was not reported: [$FM]" ;; esac
 FMN="$(fold "$M/fold.sh" | grep '^FOLD-REGION ' | sed 's/.* //')"
 eq_ok() { [ "$2" = "$3" ] && ok "$1 (=$2)" || bad "$1: expected [$3], got [$2]"; }
-eq_ok "U5 the scanner counted the 7 branch/commit reads of the mutant (A B D E F G H)" "$FMN" "7"
+eq_ok "U5 the scanner counted the 10 branch/commit reads of the mutant (A B D E F G H J K L)" "$FMN" "10"
 
 echo "RESULTADO falhas=$FAIL de $((PASS+FAIL)):$FAILED_IDS"
 [ "$FAIL" -eq 0 ]

@@ -304,6 +304,9 @@ eq "V6 an active marker wins over a failed read (wait, do not skip)"   "$(verdic
 #   origin.git  bare; main, plus fix/ga-abc123-foo (one commit ahead of main, not merged)
 #   work        a clone of it (tracking refs for both)
 #   dead        cloned when origin held ONLY main (so it knows origin/main and nothing of the fix branch), then its origin URL pointed nowhere
+if [ -n "${GATE_BR_FAST:-}" ]; then
+echo "X. real git: skipped (GATE_BR_FAST: this is a mutant's child run, the stub sections above already decide kill or survive)"
+else
 echo "X. real git (throwaway repositories)"
 RG="$T/realgit"; mkdir -p "$RG"
 gt() { git -C "$RG/$1" -c user.email=selftest@gascity.invalid -c user.name=selftest "${@:2}"; }
@@ -363,6 +366,59 @@ else
   eq  "XG3 real git, origin UNREACHABLE (rc 128), the clone knows origin/main but not the branch: the region finishes" "$RC" "0"
   hasnt "XG3 …and needs-fix is NOT re-armed" "$CALLS" "REARM"
   has   "XG3 …the skip says why, in the log" "$OUT" "read FAILED"
+fi
+fi
+
+# ── M. mutants: every line this fix added to the guard has teeth ───────────────────────────────────────────────────────────────────────────
+# A selftest that passes proves nothing until it is shown to FAIL when the line it guards is gone (the repo's own rule: "run it against the code
+# before"). Each mutant is the guard with ONE added line broken; the text to break must occur exactly once (else the mutant is not built and
+# THAT is the failure: the guard drifted and the mutant would test nothing); the whole selftest, run against the mutant, must exit non-zero.
+if [ -z "${GATE_BR_NO_MUTANTS:-}" ]; then
+echo "M. mutants of the guard (each must be killed by this selftest)"
+mk_mutant() {   # reads MUT_OLD / MUT_NEW; writes the mutant to $1; rc 3 when MUT_OLD does not occur exactly once in the guard
+  MUT_SRC="$GUARD" MUT_OUT="$1" python3 -I -c '
+import os, sys
+src = open(os.environ["MUT_SRC"], encoding="utf-8").read()
+old, new = os.environ["MUT_OLD"], os.environ["MUT_NEW"]
+n = src.count(old)
+if n != 1:
+    sys.stderr.write("the text to break occurs %d times in the guard (it must be exactly 1)\n" % n)
+    sys.exit(3)
+open(os.environ["MUT_OUT"], "w", encoding="utf-8").write(src.replace(old, new))
+'
+}
+kill_mutant() {   # <id> <what it breaks> <old text> <new text>
+  local id="$1" what="$2" mrc=0 nfail=0
+  MUT_OLD="$3" MUT_NEW="$4" mk_mutant "$T/mutant.sh" 2>"$T/mutant.err" || mrc=$?
+  if [ "$mrc" -ne 0 ]; then bad "$id the mutant could not be built ($what): $(head -c 200 "$T/mutant.err")"; return; fi
+  # vazio (the child printed nothing) → rc says it; falhou (the child crashed) → rc != 0 counts as killed only if it also printed a FAIL line, below
+  GATE_BR_GUARD="$T/mutant.sh" GATE_BR_NO_MUTANTS=1 GATE_BR_FAST=1 "$BASH_BIN" "$0" >"$T/mutant.out" 2>&1; mrc=$?
+  nfail="$(grep -c '^  FAIL' "$T/mutant.out" || true)"
+  if [ "$mrc" -ne 0 ] && [ "$nfail" -ge 1 ]; then ok "$id killed: $what ($nfail assertion(s) fail)"
+  elif [ "$mrc" -ne 0 ]; then bad "$id the child run died without a FAIL line (rc=$mrc): $what — that is a crash, not a kill: $(tail -n 2 "$T/mutant.out" | tr '\n' '|' | cut -c1-200)"
+  else bad "$id mutant SURVIVED: $what — nothing in this selftest depends on that line"; fi
+}
+NL=$'\n'
+kill_mutant M1  "GAP-1 rig: an ls-remote failure is no longer recorded"          'RIGSCAN_READ_FAILED=1; RIGSCAN_LS_DOWN=1' 'RIGSCAN_LS_DOWN=1'
+kill_mutant M2  "GAP-1 rig: a for-each-ref failure is no longer recorded"        '|| { RIGSCAN_SHA=""; RIGSCAN_READ_FAILED=1; }' '|| { RIGSCAN_SHA=""; }'
+kill_mutant M3  "GAP-1 rig: the skip on a failed read is gone"                   'if [ -z "$RIGSCAN_BRANCH_SHA" ] && [ "$RIGSCAN_READ_FAILED" = "1" ]; then' 'if false; then'
+kill_mutant M4  "GAP-1 rig: origin is asked again after it failed"               'if [ "$RIGSCAN_LS_DOWN" != "1" ]; then' 'if true; then'
+kill_mutant M5  "GAP-1 rig: a failed read now beats a tip that WAS seen"         'if [ -z "$RIGSCAN_BRANCH_SHA" ] && [ "$RIGSCAN_READ_FAILED" = "1" ]; then' 'if [ "$RIGSCAN_READ_FAILED" = "1" ]; then'
+kill_mutant M6  "GAP-1 HQ: an ls-remote failure is no longer recorded"           'OI_READ_FAILED=1; OI_LS_DOWN=1' 'OI_LS_DOWN=1'
+kill_mutant M7  "GAP-1 HQ: a for-each-ref failure is no longer recorded"         '|| { SHA=""; OI_READ_FAILED=1; }' '|| { SHA=""; }'
+kill_mutant M8  "GAP-1 HQ: the skip on a failed read is gone"                    'if [ -z "$OI_BRANCH_SHA" ] && [ "$OI_READ_FAILED" = "1" ]; then' 'if false; then'
+kill_mutant M9  "GAP-1 HQ: origin is asked again after it failed"                'if [ "$OI_LS_DOWN" != "1" ]; then' 'if true; then'
+kill_mutant M10 "GAP-1 HQ: a failed read now beats a tip that WAS seen"          'if [ -z "$OI_BRANCH_SHA" ] && [ "$OI_READ_FAILED" = "1" ]; then' 'if [ "$OI_READ_FAILED" = "1" ]; then'
+kill_mutant M11 "GAP-2: an ls-remote failure is no longer recorded"              'GAP2_READ_FAILED=1; GAP2_LS_DOWN=1' 'GAP2_LS_DOWN=1'
+kill_mutant M12 "GAP-2: a for-each-ref failure is no longer recorded"            '|| { GAP2_SHA=""; GAP2_READ_FAILED=1; }' '|| { GAP2_SHA=""; }'
+kill_mutant M13 "GAP-2: the commit-list failure is no longer recorded"           '|| { GAP2_CAND_LIST=""; GAP2_READ_FAILED=1; }' '|| { GAP2_CAND_LIST=""; }'
+kill_mutant M14 "GAP-2: the commit-subject failure is no longer recorded"        '|| { GAP2_CAND_SUBJ=""; GAP2_READ_FAILED=1; }' '|| { GAP2_CAND_SUBJ=""; }'
+kill_mutant M15 "GAP-2: an unresolvable origin/main is no longer a failed read"  "            GAP2_READ_FAILED=1${NL}            warn \"GAP-2: \$SC_ID — origin/main SHA unreachable" "            warn \"GAP-2: \$SC_ID — origin/main SHA unreachable"
+kill_mutant M16 "GAP-2: origin is asked again after it failed"                   'if [ "$GAP2_LS_DOWN" != "1" ]; then' 'if true; then'
+kill_mutant M17 "GAP-2: the verdict call no longer passes the failed-read flag"  '"$GAP2_HAS_ACTIVE_MARKER" "$GAP2_READ_FAILED")' '"$GAP2_HAS_ACTIVE_MARKER")'
+kill_mutant M18 "GAP-2: the skip:read-failed arm is gone (it falls to the re-arm)" 'skip:read-failed)' 'skip:read-failed-gone)'
+kill_mutant M19 "verdict: the failed-read answer is gone"                        '{ echo "skip:read-failed"; return; }' '{ :; }'
+kill_mutant M20 "verdict: a failed read now beats a verified merge"              '{ echo "close:merge-verified"; return; }' '{ [ "$read_failed" = "1" ] && { echo "skip:read-failed"; return; }; echo "close:merge-verified"; return; }'
 fi
 
 echo "RESULTADO falhas=$FAIL de $((PASS+FAIL)):$FAILED_IDS"
