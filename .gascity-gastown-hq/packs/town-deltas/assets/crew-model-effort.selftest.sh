@@ -31,7 +31,7 @@ bad() { echo "  ✗ $*"; FAIL=$((FAIL+1)); }
 EXPECTED_EFFORT="medium"
 # ga-ift2yeq: crew agent dir -> its provider key (claude-rc-<key>) -> the Remote Control name the Claude
 # app shows. Athos 12/11: the shown name is Proper Case ("Batista", not "batista"); "_" stands for a space.
-CREW_RC_NAMES="batista-lx:batista-lx:Batista_LX batista-ps:batista-ps:Batista_PS batista-wa:batista:Batista digo-wa:digo:Digo mila-ma:mila-ma:Mila_MA mila-wa:mila:Mila oracle-wa:oracle:Oracle peter-wa:peter:Peter thies-ps:thies-ps:Thies_PS thies-wa:thies:Thies"
+CREW_RC_NAMES="batista-lx:batista-lx:Batista_LX batista-ma:batista-ma:Batista_MA batista-ps:batista-ps:Batista_PS batista-wa:batista:Batista digo-wa:digo:Digo mila-ma:mila-ma:Mila_MA mila-wa:mila:Mila oracle-wa:oracle:Oracle peter-wa:peter:Peter thies-ps:thies-ps:Thies_PS thies-wa:thies:Thies"
 block() { awk -v h="[providers.$1]" '$0==h{f=1; print; next} /^\[/{f=0} f' "$CITY_TOML"; }
 args_of() { block "$1" | grep '^args_append' || true; }
 
