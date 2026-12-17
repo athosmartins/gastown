@@ -107,6 +107,12 @@ H
 HELPER="$T/helper.sh"
 reconfirm() { task_pending_restart_reconfirm "$T/store" ga-x "$HELPER"; }
 
+# fakes dos ajudantes: sem resposta / lixo na retenção 1, release nas demais. Ficam em funções de topo e são só
+# CHAMADAS dentro de $(...): o parser do bash 3.2 (/bin/bash do macOS) recusa `case ... esac` dentro de $(...).
+fake_answer_empty_first()   { if [ "$2" = 1 ]; then return 0; fi; echo "release|com.t.d: fresh"; }
+fake_answer_garbage_first() { if [ "$2" = 1 ]; then echo "lixo sem prefixo"; else echo "release|com.t.d: fresh"; fi; }
+fake_answer_release()       { echo "release|com.t.job: ok"; }
+
 # reconfirm com a K-ésima chamada de jq falhando (K=0: só conta; o total fica em $T/jq.count)
 run_faulted() {
   rm -f "$T/jq.count"
@@ -175,23 +181,23 @@ case "$r" in hold\|*) ok "E1 ajudante do job morreu numa retenção, a outra lib
 # ── E2/E3/E4/E5/E0: ajudantes trocados por fakes que respondem vazio / lixo / release ───
 reset_world
 BD_STORE_OUT="$(comments_json "$(job_hold com.t.job)" "$(job_hold com.t.job2)")"
-r="$( task_pending_restart_job_state() { case "$2" in 1) : ;; *) echo "release|com.t.d: fresh" ;; esac; }; reconfirm )"
+r="$( task_pending_restart_job_state() { fake_answer_empty_first "$@"; }; reconfirm )"
 case "$r" in hold\|*) ok "E2 job_state sem resposta na retenção 1, release na 2 → hold" ;; *) nok "E2 resposta VAZIA do job_state foi descartada e a retenção 2 soltou a bead" "$r" ;; esac
 
 BD_STORE_OUT="$(comments_json "$(guarded_hold)" "$(guarded_hold)")"
-r="$( task_pending_restart_guarded_state() { case "$2" in 1) : ;; *) echo "release|com.t.d: fresh" ;; esac; }; reconfirm )"
+r="$( task_pending_restart_guarded_state() { fake_answer_empty_first "$@"; }; reconfirm )"
 case "$r" in hold\|*) ok "E3 guarded_state sem resposta na retenção 1, release na 2 → hold" ;; *) nok "E3 resposta VAZIA do guarded_state foi descartada e a retenção 2 soltou a bead" "$r" ;; esac
 
 reset_world; install_job com.t.job; install_job com.t.job2; load_job com.t.job; load_job com.t.job2
 BD_STORE_OUT="$(comments_json "$(job_hold com.t.job com.t.d '' NEEDS_GUARDED_RESTART)" "$(job_hold com.t.job2)")"
-r="$( task_pending_restart_guarded_state() { case "$2" in 1) : ;; *) echo "release|com.t.d: fresh" ;; esac; }; reconfirm )"
+r="$( task_pending_restart_guarded_state() { fake_answer_empty_first "$@"; }; reconfirm )"
 case "$r" in hold\|*) ok "E4 prova do daemon (retenção de job+daemon) sem resposta, a outra retenção libera → hold" ;; *) nok "E4 resposta VAZIA da prova do daemon foi descartada e a outra retenção soltou a bead" "$r" ;; esac
 
 BD_STORE_OUT="$(comments_json "$(job_hold com.t.job)" "$(job_hold com.t.job2)")"
-r="$( task_pending_restart_job_state() { case "$2" in 1) echo "lixo sem prefixo" ;; *) echo "release|com.t.d: fresh" ;; esac; }; reconfirm )"
+r="$( task_pending_restart_job_state() { fake_answer_garbage_first "$@"; }; reconfirm )"
 case "$r" in hold\|*) ok "E5 resposta que não é hold|/release| → hold" ;; *) nok "E5 resposta sem prefixo liberou a bead" "$r" ;; esac
 
-r="$( task_pending_restart_job_state() { echo "release|com.t.job: ok"; }; reconfirm )"
+r="$( task_pending_restart_job_state() { fake_answer_release "$@"; }; reconfirm )"
 case "$r" in release\|*) ok "E0 os mesmos fakes liberando em todas as retenções → release (a correção não segura tudo)" ;; *) nok "E0 controle: tudo liberou mas o resultado não foi release" "$r" ;; esac
 
 echo ""

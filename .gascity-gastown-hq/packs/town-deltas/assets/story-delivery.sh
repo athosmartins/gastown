@@ -539,6 +539,34 @@ task_commit_scoped_to_bead() {
   printf '%s\n' "$subj" | grep -Eq "(^|[^A-Za-z0-9._-])${esc}([^A-Za-z0-9_.-]|\\.?$)"
 }
 
+# task_pending_restart_read <hold_record_json> <jq filter that yields ONE value>
+#   Prints the value as text and returns 0 when the jq ANSWERED (an empty string is a real answer: the field is
+#   there and empty). Returns 1 — printing nothing — when it did NOT answer (the process failed to start, died, or
+#   printed nothing). The caller must treat rc 1 as "cannot tell" (hold), never as "empty": a read that failed and
+#   one that came back empty were the same value before ga-oboc1t5 (`jq ... || true`), so a failed read of
+#   FRESH_FAIL looked clean and a failed read of GUARDED looked like "no daemon to prove". The trailing "." the filter
+#   appends is how "answered with an empty value" is told from "answered nothing": $(...) strips newlines, not a dot.
+task_pending_restart_read() {
+  local out
+  out="$(printf '%s' "$1" | jq -r "(${2}) | tostring | . + \".\"" 2>/dev/null)" || return 1
+  case "$out" in *.) printf '%s' "${out%.}" ;; *) return 1 ;; esac
+}
+
+# task_pending_restart_why <answer> <what>
+#   Text for the "why" list when a helper's answer was not "release|...": the part after "hold|", or — when there is
+#   none (the helper died and answered nothing, answered a bare "hold|", or answered something else) — a sentence
+#   that says so. Never empty: the reconfirm used to decide hold by "is the why text non-empty", so a helper that
+#   answered NOTHING dropped out of the decision and another hold record's release carried the bead (ga-oboc1t5).
+task_pending_restart_why() {
+  local ans="$1" what="$2"
+  case "$ans" in
+    hold\|?*) printf '%s' "${ans#hold|}" ;;
+    '')       printf '%s' "$what answered nothing (it died or could not run) — no answer is a hold" ;;
+    'hold|')  printf '%s' "$what answered a hold with no reason — treated as a hold" ;;
+    *)        printf '%s' "$what answered something that is neither release| nor hold| ('${ans:0:80}') — treated as a hold" ;;
+  esac
+}
+
 # task_pending_restart_job_state <hold_record_json> <hold_number>
 #   ga-4js5ffz: re-checks ONE JOB_NOT_INSTALLED hold (a scheduled-job plist the deploy brought that was not
 #   installed/loaded when the gate looked). Before this the hold was never looked at again: on 17/12 three
@@ -564,10 +592,18 @@ task_pending_restart_job_state() {
   # vazio/falhou ao ler os campos → hold (o jq não respondeu); ausente ≠ vazio (comentário de antes dos campos)
   has="$(printf '%s' "$rec" | jq -r '(.kv // {}) | if (has("GUARDED") and has("FRESH_FAIL") and has("REASON")) then "1" else "0" end' 2>/dev/null || true)"
   if [ "$has" != "1" ]; then echo "hold|hold #$n (JOB_NOT_INSTALLED) lacks the GUARDED / FRESH_FAIL / REASON fields (or they could not be read) — cannot tell the job gap was its only problem"; return 0; fi
-  guarded="$(printf '%s' "$rec" | jq -r '.kv.GUARDED // ""' 2>/dev/null | tr -d '[:space:]' || true)"
-  ff="$(printf '%s' "$rec" | jq -r '.kv.FRESH_FAIL // ""' 2>/dev/null | tr -d '[:space:]' || true)"
+  # vazio → o campo está lá e vazio (nenhum daemon / nenhuma falha); falhou (o jq não respondeu) → hold: a leitura que
+  # falhou nunca vale "vazio" (ga-oboc1t5) — FRESH_FAIL lido como limpo ou GUARDED lido como "nenhum daemon" soltaria a retenção
+  guarded="$(task_pending_restart_read "$rec" '.kv.GUARDED // ""')" \
+    || { echo "hold|hold #$n (JOB_NOT_INSTALLED): the GUARDED field could not be read (the jq did not answer) — a failed read is not an empty daemon list"; return 0; }
+  guarded="${guarded//[[:space:]]/}"
+  ff="$(task_pending_restart_read "$rec" '.kv.FRESH_FAIL // ""')" \
+    || { echo "hold|hold #$n (JOB_NOT_INSTALLED): the FRESH_FAIL field could not be read (the jq did not answer) — a failed read is not a clean one"; return 0; }
+  ff="${ff//[[:space:]]/}"
   if [ -n "$ff" ]; then echo "hold|hold #$n (JOB_NOT_INSTALLED) also lists daemons that restarted without becoming fresh (FRESH_FAIL='${ff}') — a loaded job does not settle them"; return 0; fi
-  reason="$(printf '%s' "$rec" | jq -r '.kv.REASON // ""' 2>/dev/null || true)"
+  # vazio → REASON sem texto (cai em "nenhum rótulo legível": hold); falhou → hold já aqui, com o motivo certo
+  reason="$(task_pending_restart_read "$rec" '.kv.REASON // ""')" \
+    || { echo "hold|hold #$n (JOB_NOT_INSTALLED): the REASON field could not be read (the jq did not answer)"; return 0; }
   head="$reason"; also=""
   case "$reason" in
     *" — AND ALSO ("*)
@@ -599,7 +635,13 @@ task_pending_restart_job_state() {
   done <<< "${head// — /$'\n'}"
   labels="${labels# }"
   if [ -z "$labels" ]; then echo "hold|hold #$n (JOB_NOT_INSTALLED) names no readable job label in its REASON — cannot tell which jobs it waits for"; return 0; fi
-  la="${LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
+  # vazio → sem LAUNCH_AGENTS_DIR e sem HOME não sei onde ficam os plists: hold (sob set -u o $HOME sem valor matava o ajudante
+  # sem resposta nenhuma — ga-oboc1t5)
+  la="${LAUNCH_AGENTS_DIR:-}"
+  if [ -z "$la" ]; then
+    [ -n "${HOME:-}" ] || { echo "hold|hold #$n (JOB_NOT_INSTALLED): neither LAUNCH_AGENTS_DIR nor HOME is set — cannot tell where the plists live"; return 0; }
+    la="$HOME/Library/LaunchAgents"
+  fi
   lc="${LAUNCHCTL_BIN:-launchctl}"
   command -v timeout >/dev/null 2>&1 && tmo="timeout 20"
   for l in $labels; do
@@ -632,10 +674,14 @@ task_pending_restart_guarded_state() {
   if [ -z "$sha" ] || [ -z "$rig" ]; then echo "hold|hold #$n names no merge sha / rig"; return 0; fi
   # o nome do rig vai parar no get_runbook_field (um heredoc de python): só caracteres de nome de rig
   case "$rig" in *[!A-Za-z0-9._-]*) echo "hold|hold #$n names a rig with unexpected characters"; return 0 ;; esac
-  labels="$(printf '%s' "$rec" | jq -r '[(.kv.GUARDED_OWN // ""), (.kv.GUARDED_SYMBOL_CONFIRMED // ""), (.kv.GUARDED_SYMBOL_NOT_COMPUTED // "")] | join(" ")' 2>/dev/null || true)"
+  # vazio → o comentário não tem os campos finos: cai na lista GUARDED inteira; falhou (o jq não respondeu) → hold, e NÃO cai na
+  # lista inteira — uma leitura que falhou não é "campo vazio" (ga-oboc1t5)
+  labels="$(task_pending_restart_read "$rec" '[(.kv.GUARDED_OWN // ""), (.kv.GUARDED_SYMBOL_CONFIRMED // ""), (.kv.GUARDED_SYMBOL_NOT_COMPUTED // "")] | join(" ")')" \
+    || { echo "hold|hold #$n: the daemon list (GUARDED_OWN / GUARDED_SYMBOL_*) could not be read (the jq did not answer)"; return 0; }
   labels="$(printf '%s\n' $labels | awk 'NF && !s[$0]++' | tr '\n' ' ')"
   if [ -z "${labels// /}" ]; then
-    fallback="$(printf '%s' "$rec" | jq -r '.kv.GUARDED // ""' 2>/dev/null || true)"
+    fallback="$(task_pending_restart_read "$rec" '.kv.GUARDED // ""')" \
+      || { echo "hold|hold #$n: the GUARDED list could not be read (the jq did not answer)"; return 0; }
     labels="$(printf '%s\n' $fallback | awk 'NF && !s[$0]++' | tr '\n' ' ')"
   fi
   labels="${labels% }"
@@ -648,7 +694,10 @@ task_pending_restart_guarded_state() {
   if ! task_commit_scoped_to_bead "$rt" "$sha" "$bid"; then
     echo "hold|hold #$n cites ${sha:0:9}, which is not a commit of $bid in the runtime checkout (its subject does not name the bead, or the commit is unknown there) — the comment's sha is not trusted on its own"; return 0
   fi
-  extra="$(get_runbook_field "$rig" "extra_runtime_roots" 2>/dev/null | tr '\n' ' ' || true)"
+  # vazio → o rig não tem raízes extras; falhou (rc ≠ 0) → hold: sem elas o probe rodaria com menos raízes do que o rig declara
+  extra="$(get_runbook_field "$rig" "extra_runtime_roots" 2>/dev/null)" \
+    || { echo "hold|the rig '$rig' extra_runtime_roots could not be read from the runbook (rc $?)"; return 0; }
+  extra="$(printf '%s' "$extra" | tr '\n' ' ')"
   extra="${extra%"${extra##*[![:space:]]}"}"   # rtrim: the probe reads it as a space-separated list
   # vazio → o helper não imprimiu a linha: hold; falhou (rc≠0 / timeout) → hold
   out="$(PROBE_LSTART_LABELS="$labels" RUNTIME_DIR="$rt" EXTRA_RUNTIME_ROOTS="$extra" timeout 90 bash "$helper" 2>/dev/null)" \
@@ -681,7 +730,7 @@ task_pending_restart_guarded_state() {
 #   (task_pending_restart_job_state, ga-4js5ffz); DEPLOY_FAILED / ... stay manual.
 task_pending_restart_reconfirm() {
   local store="$1" bid="$2" helper="$3"
-  local cj holds rec verdict gd res evid="" whys="" n=0
+  local cj holds rec verdict gd res evid="" whys="" n=0 held=0
   # vazio → nenhum comentário de retenção: hold; falhou → hold (o bd não respondeu)
   cj="$(bd -C "$store" comments "$bid" --json 2>/dev/null)" || { echo "hold|the bead's comments could not be read (bd failed)"; return 0; }
   holds="$(task_pending_restart_holds "$cj")"
@@ -693,19 +742,26 @@ task_pending_restart_reconfirm() {
     # ga-4js5ffz: a scheduled-job hold is proven by launchd's state, not by a process start time — and a job-only
     # hold does not need the daemon-refresh helper, so the helper is looked at only when a daemon is owed.
     if [ "$verdict" = "JOB_NOT_INSTALLED" ]; then
+      # vazio/falhou → o ajudante morreu sem responder: é hold (held=1), não "sem motivo" — quem decide o hold é a flag; o texto do
+      # motivo só descreve (ga-oboc1t5: uma resposta vazia deixava o motivo vazio e o release de OUTRA retenção soltava a bead)
       res="$(task_pending_restart_job_state "$rec" "$n")"
       case "$res" in
         release\|*) evid="${evid}${evid:+; }${res#release|}" ;;
-        *)          whys="${whys}${whys:+; }${res#hold|}"; continue ;;
+        *)          held=1; whys="${whys}${whys:+; }$(task_pending_restart_why "$res" "the job re-check of hold #$n")"; continue ;;
       esac
       # the helper puts a daemon the SAME deploy left stale in GUARDED of this very record (job_state accepted it
       # only together with AND ALSO (NEEDS_GUARDED_RESTART)): that daemon owes the usual start-time proof as well.
-      gd="$(printf '%s' "$rec" | jq -r '.kv.GUARDED // ""' 2>/dev/null | tr -d '[:space:]' || true)"
+      # vazio → a retenção não lista daemon; falhou (o jq não respondeu) → hold: pular a prova do daemon soltaria a bead só pela do job
+      if ! gd="$(task_pending_restart_read "$rec" '.kv.GUARDED // ""')"; then
+        held=1; whys="${whys}${whys:+; }hold #$n (JOB_NOT_INSTALLED): the GUARDED list could not be re-read (the jq did not answer) — a failed read is not an empty daemon list"
+        continue
+      fi
+      gd="${gd//[[:space:]]/}"
       if [ -n "$gd" ]; then
         res="$(task_pending_restart_guarded_state "$rec" "$n" "$bid" "$helper")"
         case "$res" in
           release\|*) evid="${evid}${evid:+; }${res#release|}" ;;
-          *)          whys="${whys}${whys:+; }${res#hold|}" ;;
+          *)          held=1; whys="${whys}${whys:+; }$(task_pending_restart_why "$res" "the daemon re-check of hold #$n")" ;;
         esac
       fi
       continue
@@ -714,10 +770,10 @@ task_pending_restart_reconfirm() {
     res="$(task_pending_restart_guarded_state "$rec" "$n" "$bid" "$helper")"
     case "$res" in
       release\|*) evid="${evid}${evid:+; }${res#release|}" ;;
-      *)          whys="${whys}${whys:+; }${res#hold|}" ;;
+      *)          held=1; whys="${whys}${whys:+; }$(task_pending_restart_why "$res" "the daemon re-check of hold #$n")" ;;
     esac
   done <<< "$holds"
-  if [ -n "$whys" ]; then echo "hold|$whys"; return 0; fi
+  if [ "$held" = 1 ] || [ -n "$whys" ]; then echo "hold|${whys:-a re-check of the hold gave no reason}"; return 0; fi
   if [ -z "$evid" ]; then echo "hold|nothing was proven (no daemon evaluated)"; return 0; fi
   echo "release|$evid"
 }
