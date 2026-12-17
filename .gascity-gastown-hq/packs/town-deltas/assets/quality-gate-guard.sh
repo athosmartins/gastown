@@ -2527,6 +2527,12 @@ session_matches_author() {
 # A valid EMPTY list is a read (nobody is listed); "", garbage, "{}" and
 # {"sessions":null} are not (ga-kpnklx0). "{}" is exactly what the guard's old
 # `|| echo '{}'` fallback produced for a shim that failed.
+# Known difference, on purpose: bead_owner_session_state (below) answers "unknown" for an
+# EMPTY list ("a running city always has sessions"), while the dispatcher's author_is_alive
+# reads {"sessions":[]} as "nobody alive" (ga-07509). Through this function an empty list is
+# still data, so an answer that is empty because gc was degraded, not because it errored,
+# reads as "nobody alive" here. ga-kpnklx0 is about a FAILED read; calling "empty" unknown
+# would change what a read means for every caller of this function, so it was left out.
 session_snapshot_valid() {
   printf '%s' "${1:-}" | jq -e \
     '(if type=="array" then . else .sessions end) | type=="array"' >/dev/null 2>&1
@@ -2542,6 +2548,14 @@ session_snapshot_valid() {
 # `... || echo '{}'` made the third state look like the second, and every liveness
 # predicate (session_matches_author, reviewer_session_alive,
 # session_alive_for_assignee) reads an empty list as "nobody is alive".
+# Known limit: this read does not set GC_SESSION_CACHE_MAX_AGE. When the shim's live
+# refresh fails it still answers from its last-good cache of ANY age, with rc 0, and that
+# reads as a successful read here. Setting the knob closes it (the shim then answers with no
+# list and a non-zero rc when the cache is too old, which this function already maps to
+# "unknown"), but it also puts the shim in watcher mode: it never waits for the live read,
+# so a sweep that finds a stale cache gets "unknown" and skips instead of blocking. That
+# changes how often this guard acts, and the age of the cache at sweep time has not been
+# measured, so it was left out of ga-kpnklx0.
 gate_session_snapshot() {
   local out
   out=$(bash "$GC_CITY/scripts/gc-session-list-cached.sh" 2>/dev/null) || return 1
