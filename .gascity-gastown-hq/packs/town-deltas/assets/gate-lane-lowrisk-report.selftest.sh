@@ -298,6 +298,97 @@ envrun() { env -u GC_CITY_PATH -u GC_CITY "$@" python3 -I "$REPORT" --now "$NOW"
 [ "$(envrun GC_CITY_PATH="$T/cityA" GC_CITY="$T/cityB")" = "1" ] && ok "  …both set: GC_CITY_PATH wins (1, not cityB's 2)" || bad "GC_CITY_PATH must win over GC_CITY"
 [ "$(envrun GC_CITY="$T/cityB")" = "2" ] && ok "  …only GC_CITY set: that city's log (2)" || bad "GC_CITY alone not read"
 
+# ── mutants of the report that no case killed (ga-2me3qfh, lastro hq-mutants): one block per line of the report that a swap left green ──
+echo "── a line without a ts is placed by the line BEFORE it: before the window it is out, at the window's start it is in, before any dated line it cannot be placed ──"
+# after a dated line that is OLD, a line with no ts of its own sits in the stretch before the window: out, and not damage (the position is the old line's own ts, not its text)
+OLDT="$T/oldtail.jsonl"
+{
+  dec 2026-11-20T10:00:00Z granted granted ga-ot1 ot1 5 1
+  printf 'not json at all\n'
+  printf '{"ts":"2026-11-20T10:0\n'
+  printf 'junk before {"event":"dispatcher_complete","result":"PASS"}\n'
+  dec 2026-12-15T10:00:00Z granted granted ga-ot2 ot2 5 1
+} > "$OLDT"
+J="$(run "$OLDT" --days 7 --json 2>/dev/null)"
+chk "lines with no ts after an OLD dated line are out of the window: none is unreadable"   0 '.unreadable_lines'
+chk "  …and none is undatable either"                                                       0 '.undatable_lines'
+chk "  …and the one decision in the window is still counted"                                1 '.evaluated'
+# a line with no ts BEFORE any dated line cannot be placed at all: counted as undatable (information), never dropped and never damage (these two do not name an event of ours)
+HEADL="$T/headless.jsonl"
+{
+  printf 'not json at all\n'
+  printf '{"ts":"2026-12-15T10:0\n'
+  dec 2026-12-15T10:00:00Z granted granted ga-hl1 hl1 5 1
+} > "$HEADL"
+J="$(run "$HEADL" --days 7 --json 2>/dev/null)"
+chk "two lines before any dated line: both counted as undatable (2), one each"              2 '.undatable_lines'
+chk "  …and neither is damage (they cannot be placed in the window)"                        0 '.unreadable_lines'
+# a line with no ts after a dated line EXACTLY at the window start is inside the window (the edge is inclusive, as it is for a dated line)
+EDGEU="$T/edge-undated.jsonl"
+{
+  dec 2026-12-09T12:00:00Z granted granted ga-eu1 eu1 5 1
+  printf 'junk before {"event":"dispatcher_complete","result":"PASS"}\n'
+  printf 'not json at all\n'
+} > "$EDGEU"
+J="$(run "$EDGEU" --days 7 --json 2>/dev/null)"
+chk "after a line AT the window start: the line that names our event is a lost record (1)"  1 '.unreadable_lines'
+chk "  …and the line that is not ours is undatable (1)"                                     1 '.undatable_lines'
+
+echo "── a decision with no marker has a key of its own; with only a branch, the branch is its key ──"
+# neither a marker nor a branch: each decision is its own change ("?1", "?2"), never one change that swallows the others
+NOM="$T/nomarker.jsonl"
+{
+  printf '{"ts":"2026-12-15T10:00:00Z","event":"gate_lowrisk","decision":"granted","code":"granted","bead":"ga-k1","every":5,"dry_run":"0"}\n'
+  printf '{"ts":"2026-12-15T11:00:00Z","event":"gate_lowrisk","decision":"granted","code":"granted","bead":"ga-k2","every":5,"dry_run":"0"}\n'
+} > "$NOM"
+J="$(run "$NOM" --days 7 --json 2>/dev/null)"
+chk "two decisions with no marker and no branch are TWO changes"                            2 '.evaluated'
+chk "  …both granted"                                                                       2 '.granted'
+# no marker but the same branch: the branch is the key, so it is ONE change and the LAST decision counts (refused, then granted = granted)
+NOMB="$T/nomarker-branch.jsonl"
+{
+  printf '{"ts":"2026-12-15T10:00:00Z","event":"gate_lowrisk","decision":"refused","code":"over-limit","bead":"ga-k3","branch":"fix/k3","dry_run":"0"}\n'
+  printf '{"ts":"2026-12-15T11:00:00Z","event":"gate_lowrisk","decision":"granted","code":"granted","bead":"ga-k3","branch":"fix/k3","every":5,"dry_run":"0"}\n'
+} > "$NOMB"
+J="$(run "$NOMB" --days 7 --json 2>/dev/null)"
+chk "two decisions with no marker and the same branch are ONE change"                       1 '.evaluated'
+chk "  …the last one counts: granted"                                                       1 '.granted'
+chk "  …and the earlier refusal is not counted"                                             0 '.refused'
+
+echo "── an outcome written in the SAME second as the decision is the decision's own ──"
+SAMES="$T/samesecond.jsonl"
+{
+  dec 2026-12-15T10:00:00Z granted granted ga-t1 t1 5 1
+  comp 2026-12-15T10:00:00Z ga-t1 PASS lowrisk_mechanical_checks_no_llm_review t1 lowrisk
+} > "$SAMES"
+J="$(run "$SAMES" --days 7 --json 2>/dev/null)"
+chk "decision and PASS in the same second: merged (1)"                                      1 '.granted_merged'
+chk "  …and not left without an outcome"                                                    0 '.granted_pending'
+
+echo "── the sample rate is a whole number above zero: 1 is a rate, 0 is not ──"
+EV1="$T/every1.jsonl"; decE 2026-12-15T10:00:00Z sampled ga-f1 f1 0 1 > "$EV1"
+J="$(run "$EV1" --days 7 --json 2>/dev/null)"
+chk "a draw of 1 in 1 is recorded as the rate"                                              '[1]' '.sample_every | tostring | gsub(" ";"")'
+case "$(run "$EV1" --days 7 2>/dev/null)" in *"1 em 1 beads"*) ok "  …and the text says 1 em 1 beads" ;; *) bad "  …rate 1 not in the text: $(run "$EV1" --days 7 2>/dev/null)" ;; esac
+EV0="$T/every0.jsonl"; decE 2026-12-15T10:00:00Z sampled ga-f2 f2 0 0 > "$EV0"
+J="$(run "$EV0" --days 7 --json 2>/dev/null)"
+chk "a rate of 0 is not a rate: nothing is recorded"                                        '[]' '.sample_every | tostring | gsub(" ";"")'
+case "$(run "$EV0" --days 7 2>/dev/null)" in *"não registrada"*) ok "  …and the text says the rate was not recorded" ;; *) bad "  …rate 0 read as a rate: $(run "$EV0" --days 7 2>/dev/null)" ;; esac
+# ONE rate in the window reads as a plain rate: the "it varied" wording is for two or more
+case "$(run "$LOG" --days 7 2>/dev/null)" in *variou*) bad "one rate in the window must not read as 'variou': $(run "$LOG" --days 7 2>/dev/null)" ;; *) ok "one rate in the window: the text does not say the rate varied" ;; esac
+
+echo "── the sample's share of the eligible is in the text when there are eligible changes, and only then ──"
+case "$(run "$LOG" --days 7 2>/dev/null)" in *"a amostra é 50.0% dos elegíveis"*) ok "5 of 10 eligible are in the sample: the text says 50.0%" ;; *) bad "the share of the sample is missing from the text: $(run "$LOG" --days 7 2>/dev/null)" ;; esac
+REFO="$T/refused-only.jsonl"; dec 2026-12-15T10:00:00Z refused over-limit ga-z1 z1 80 > "$REFO"
+case "$(run "$REFO" --days 7 2>/dev/null)" in *"a amostra é"*) bad "no eligible change: the text must not give a share of the sample: $(run "$REFO" --days 7 2>/dev/null)" ;; *) ok "no eligible change: the text gives no share of the sample (it would be a share of nothing)" ;; esac
+
+echo "── the command line: --help says what the report is, and a --now that is not a date is exit 2 ──"
+HELP="$(run "$LOG" --help 2>&1)"; RCH=$?
+# argparse wraps the description to the terminal width, so the words are compared with the line breaks folded to single spaces
+{ [ "$RCH" = "0" ] && printf '%s' "$HELP" | tr '\n' ' ' | tr -s ' ' | grep -qF "low-risk lane let defects escape"; } && ok "--help: exit 0 and it carries the report's own first line" || bad "--help: rc=$RCH, text: $HELP"
+run "$LOG" --now not-a-date >"$T/now.out" 2>"$T/now.err"; RCN=$?
+{ [ "$RCN" = "2" ] && grep -qF -- "--now must be" "$T/now.err"; } && ok "--now that is not a date: exit 2, and the message names --now" || bad "bad --now: rc=$RCN, stderr: $(cat "$T/now.err")"
+
 echo
 echo "gate-lane-lowrisk-report.selftest: $PASS passed, $FAIL failed"
 [ "$FAIL" = "0" ]

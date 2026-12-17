@@ -25,6 +25,7 @@
 # EQUIVALENT 13d386aabe: `-gt` por `-ge` no laco das opcoes: com $# = 0 o case ve $1 vazio e sai pelo `*) break`
 # EQUIVALENT 0d2104d20e ec78bd7950: `-lt` por `-le` na leitura de um grupo de flags curtas: a posicao logo depois do fim le vazio e nao casa com letra nenhuma
 # EQUIVALENT 2754dbb251: `-gt 0` por `-ge 0` em `nids -gt 0 && ids_fora -eq 1`: ids_fora so vira 1 com um id nao vazio, e um id nao vazio ja conta em nids
+# EQUIVALENT 11d484b01e: `return 0` -> `return 1` no retorno antecipado de tp_resolve (L274, ja resolvido): o unico chamador e a linha solta `tp_resolve` dentro de run_local, que nao le o status, e o script nao tem `set -e` nem trap ERR (so `set -o pipefail`); o rc de run_local vem do `rc=$?` do subshell logo abaixo, nunca do tp_resolve (READ do codigo)
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 GP="$HERE/gate-pytest.sh"
