@@ -101,7 +101,7 @@ else
 fi
 # ga-mrfgaw (Athos 2026-09-28): RC widened from peter-wa alone to the Mayor + ALL named crews.
 # Still an exact set, so a pool/autonomous role landing on claude-rc fails here.
-EXPECTED_RC_CREWS="batista-lx batista-ps batista-wa digo-wa mila-ma mila-wa oracle-wa peter-wa thies-ps thies-wa "
+EXPECTED_RC_CREWS="batista-lx batista-ma batista-ps batista-wa digo-wa mila-ma mila-wa oracle-wa peter-wa thies-ps thies-wa "
 # ga-ift2yeq: each crew has its own claude-rc-<name>; the set of agents on ANY claude-rc-* provider is the
 # exact set checked (claude-rc itself, the Mayor's, is covered by the patch check below).
 users="$(grep -l '^provider = "claude-rc-[a-z-]*"$' "$AGENTS_DIR"/*/agent.toml 2>/dev/null | xargs -n1 dirname 2>/dev/null | xargs -n1 basename 2>/dev/null | sort | tr '\n' ' ' || true)"
