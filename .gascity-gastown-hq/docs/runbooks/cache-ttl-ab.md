@@ -49,5 +49,5 @@ O hash é próprio (`cache-ttl-ab:`; o de effort é `effort-ab:` e o de contexto
 - A doc não diz desde qual versão o `FORCE_PROMPT_CACHING_5M` existe: se o claude do pool o ignorar, a CONFORMIDADE acusa `treat NÃO aplicado` (é para isso que ela está primeiro).
 
 ## Testes e referências
-- `bash packs/town-deltas/assets/claude-cache-ttl-ab.selftest.sh` (o bloco do lançador: inerte por padrão, uma variável só, ambiente já decidido, unidade = uuid, fail-open, cruzado com o effort, contrato log↔leitor, 24 mutantes embutidos; 85 checagens) e `python3 -I scripts/cache-ttl-ab-report.selftest.py` (19 testes; 34 mutantes rodados em 17/12, todos mortos).
+- `bash packs/town-deltas/assets/claude-cache-ttl-ab.selftest.sh` (o bloco do lançador: inerte por padrão, uma variável só, ambiente já decidido, unidade = uuid, fail-open, cruzado com o effort, contrato log↔leitor, 24 mutantes embutidos; 86 checagens) e `python3 -I scripts/cache-ttl-ab-report.selftest.py` (19 testes; 34 mutantes rodados em 17/12, todos mortos).
 - Bead ga-evyp9le.4 · épico ga-evyp9le · A/B de effort ga-5c3msy (`docs/reports/token-por-bead-e8.md`) · A/B de contexto ga-55vrxw (`ctx-ab-report.md`) · achado de cache ga-kp9vbf (`docs/reports/prompt-inicial-ga-kp9vbf.md`) · doc oficial: https://code.claude.com/docs/en/env-vars (consultada em 17/12).

@@ -230,6 +230,16 @@ t_fail_open() {
     out="$(argv_u "$TREAT_U" GC_TEMPLATE=wa-worker)"
     [ "$out" = "$(plain_u "$TREAT_U")" ] && grep -q 'CACHE-TTL-AB WARN' "$LOG" && ! grep -q 'arm=' "$LOG" && ok "invalid conf [$c]: launch untouched + WARN, no draw" || bad "invalid conf [$c] not fail-open: $out | $(cat "$LOG")"
   done
+  # the conf EXISTS but cannot be read (claude-lowprio.sh reads it with `done < "$tt_conf"`): the inert state, never a default draw. Root
+  # reads a chmod 000 file, so there the case cannot be injected: say so and count nothing.
+  good_conf 100; chmod 000 "$CITY/.gc/cache-ttl-ab.conf"; reset_log
+  if [ -r "$CITY/.gc/cache-ttl-ab.conf" ]; then echo "  - unreadable conf: NOT CHECKED (this user can read a chmod 000 file)"
+  else
+    out="$(argv_u "$TREAT_U" GC_TEMPLATE=wa-worker 2>"$W/unreadable.err")"
+    [ "$out" = "$(plain_u "$TREAT_U")" ] && grep -q 'CACHE-TTL-AB WARN conf .* ignored' "$LOG" && ! grep -q 'arm=' "$LOG" \
+      && ok "conf unreadable (chmod 000, 100% inside): claude STILL launches, untouched, WARN, no arm drawn" || bad "unreadable conf not fail-open: $out | $(cat "$LOG")"
+  fi
+  chmod 644 "$CITY/.gc/cache-ttl-ab.conf"
   good_conf 100; reset_log
   # no --effort in argv: the effort A/B's early-outs must not stop THIS experiment (they are independent stanzas)
   out="$(run GC_TEMPLATE=wa-worker -- --model sonnet --session-id "$TREAT_U" "$PROMPT")"
