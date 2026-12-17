@@ -18578,6 +18578,21 @@ LIVESEC
           #     the formula on every digest bead, daily and weekly, by construction. jq -e
           #     any(); fail-open.
           if [ "$_FW_EXEMPT" = "0" ] && echo "$STORY" | jq -e '(.labels // []) | any(. == "digest")' >/dev/null 2>&1; then _FW_EXEMPT=1; _FW_REASON="digest-label"; fi
+          # (e2) ga-4vdgyrc: the `triagem-tecnica` LABEL marks a technical-triage bead — the one
+          #     escalacao-tecnica.sh opens (for next-action-coordinator-alert and for R5 of
+          #     gate-auto-unblock) instead of a mail to the Mayor. Triage is DOG work whatever
+          #     store its target lives in: the dog reads the failed attempts and picks ONE exit
+          #     (close with proof / redispatch / slice). The bead's description NAMES the target
+          #     and its rig (a WA target says "whatsapp_automation" and carries
+          #     triagem.rig=/…/whatsapp_automation), so bead_content_rig reads a WA domain build,
+          #     WA has no mapped persistent-crew owner, and the domain-route guard REFUSED + held
+          #     the triage 1h every sweep for ~16 sweeps before mailing the Mayor (17/12: ga-1iu8g3o,
+          #     ga-vjbt8vl, ga-wynokyu, each decided by hand). Like "digest", the label is not a
+          #     discretionary human label: only the helper stamps it, on every triage bead.
+          #     vazio (sem labels / sem triagem-tecnica) → sem isenção, a guarda de domínio decide como
+          #     sempre; falhou/ilegível (STORY que o jq não lê) → também sem isenção: o inerte é o
+          #     comportamento de antes, nunca uma bead despachada ao dog sem prova da label. jq -e any().
+          if [ "$_FW_EXEMPT" = "0" ] && echo "$STORY" | jq -e '(.labels // []) | any(. == "triagem-tecnica")' >/dev/null 2>&1; then _FW_EXEMPT=1; _FW_REASON="triagem-tecnica-label"; fi
           # (f) ga-1mqdz (AC2): the bead's text ALSO matches bead_domain's infra
           #     keyword set, even though bead_domain returned an EARLIER-checked
           #     PRODUCT domain instead. bead_domain checks frontend/real-estate/
