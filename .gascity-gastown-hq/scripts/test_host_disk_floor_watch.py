@@ -8,7 +8,8 @@ Regras que os testes travam:
   · bead aberta achada pelo bd NÃO prova que alguém foi avisado: o mail e o notify saem de novo (save que falhou, `bd create` que criou e estourou o prazo);
   · host que sumiu das 3 últimas amostras (mas está no config ou tem incidente/cegueira no estado) vira NÃO SEI no resumo, nunca «nada a dizer»;
   · --dry-run não move estado corrompido, não cria pasta nem lock e não diz «avisado»; pasta de estado/lock que não abre, ou rodada que quebra por dentro = UM notify por rodada, nunca silêncio;
-  · config sem a chave `hosts`, com `hosts` vazio ou com piso torto (float, texto, 0) = nota visível à frente do resumo e no stderr.
+  · config sem a chave `hosts`, com `hosts` vazio ou com piso torto (float, texto, 0) = nota visível à frente do resumo e no stderr;
+  · estado que não grava = barulho (notify a cada rodada), nunca silêncio; o mail não sai sem estado (seria uma bead por rodada). Os 5 achados RARO de ga-g69qn7l moram em `test_host_disk_floor_watch_raros.py`.
 
 Rode: `python3 -I .gascity-gastown-hq/scripts/test_host_disk_floor_watch.py`.
 """
@@ -300,14 +301,16 @@ class TestIncidente(Base):
         self.rodar(T0 + 300)
         self.assertTrue(self.estado()["mini16"]["notify_ok"])
 
-    def test_estado_que_nao_grava_nao_envia_aviso(self):
+    def test_estado_que_nao_grava_so_manda_o_notify_nunca_o_mail(self):
+        # ga-g69qn7l: antes era silêncio (nenhum aviso, só exit 1), contra a regra do arquivo («duplicata a cada 10 min é melhor que silêncio»)
         self.abaixo()
         os.makedirs(self.state)
         os.makedirs(os.path.join(self.state, "state.json.tmp"))  # o .tmp é uma pasta: o os.replace não tem como gravar
         p = self.rodar()
         self.assertEqual(p.returncode, 1)
-        self.assertEqual(self.n("gc mail send"), 0)
-        self.assertEqual(self.n("notify -t"), 0)
+        self.assertEqual(self.n("gc mail send"), 0)  # sem estado o mail sairia (e viraria uma bead) a cada rodada
+        self.assertEqual(self.n("notify -t"), 1)
+        self.assertIn("estado", next(c for c in self.calls() if "notify -t" in c))
 
     def test_recuperou_comenta_a_bead_e_fecha_o_incidente_no_estado(self):
         self.abaixo()
@@ -419,6 +422,21 @@ class TestCego(Base):
         self.assertIn("mini16", next(c for c in self.calls() if "sem leitura" in c))
         self.assertEqual(self.n(" create "), 0)  # cego NUNCA abre incidente de disco cheio
 
+    def test_estado_que_deixou_de_gravar_nao_cala_o_host_cego(self):
+        # ga-g69qn7l, irmão do achado 2: o notify de 30 min era `salvar_st() and notify(...)`: estado sem gravar = host cego calado
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, "state.json"), "w") as fh:
+            json.dump({"mini16": {"cego_desde": T0 - 3600}}, fh)  # a contagem de cegueira já estava no estado
+        os.makedirs(os.path.join(self.state, "state.json.tmp"))  # e agora o disco não grava mais
+        self.amostras([{"mini16": {"erro": "ssh 255"}}] * 3)
+        p = self.rodar()
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(self.n("sem leitura"), 1)
+        self.assertIn("o estado não grava", p.stdout)
+        self.amostras([{"mini16": {"erro": "ssh 255"}}] * 3, fim=T0 + 300 - MIN)
+        self.rodar(T0 + 300)
+        self.assertEqual(self.n("sem leitura"), 2)  # sem gravar, repete: barulho, nunca silêncio
+
     def test_o_resumo_diz_nao_sei_em_voz_alta(self):
         self.amostras([{"mini16": {"cpu": 1.0, "ram": 1.0}}] * 3)  # sampler antigo: sem o campo `disco`
         p = self.rodar()
@@ -492,14 +510,15 @@ class TestAdocaoNaoAssumeAviso(Base):
         p1 = self.rodar()
         self.assertEqual(p1.returncode, 1)
         self.assertEqual(self.n(" create "), 1)
-        self.assertEqual(self.n("gc mail send"), 0)  # sem estado, nada sai (rodada 1)
+        self.assertEqual(self.n("gc mail send"), 0)  # sem estado, o mail não sai (rodada 1); só o notify «o estado não grava» (ga-g69qn7l)
+        self.assertEqual(self.n("notify -t"), 1)
         os.rmdir(os.path.join(self.state, "state.json.tmp"))  # o disco voltou
         self.resp("bd-list.json", json.dumps([{"id": "ga-novabead"}]))  # a bead da rodada 1 está aberta
         p2 = self.rodar(T0 + 300)
         self.assertEqual(p2.returncode, 0, p2.stderr)
         self.assertEqual(self.n(" create "), 1)  # não duplica a bead
         self.assertEqual(self.n("gc mail send mayor"), 1)  # mas o Mayor É avisado: o único rastro antes era a P0
-        self.assertEqual(self.n("notify -t"), 1)
+        self.assertEqual(self.n("notify -t"), 2)  # o da rodada 1 (estado) + o do incidente
 
     def test_create_que_cria_e_depois_erra_nao_deixa_o_incidente_mudo(self):
         self.abaixo()
@@ -507,13 +526,14 @@ class TestAdocaoNaoAssumeAviso(Base):
         self.resp("bd-create.cria", "1")
         self.rodar()
         self.assertEqual(self.n("gc mail send"), 0)
+        self.assertEqual(self.n("sem bead"), 1)  # o bd está fora: o notify «sem bead» sai (ga-g69qn7l)
         os.remove(os.path.join(self.bin, "bd-create.rc"))
         p2 = self.rodar(T0 + 300)
         self.assertEqual(p2.returncode, 0, p2.stderr)
         self.assertEqual(self.n(" create "), 1)  # a rodada 2 adotou a bead criada pela 1
         self.assertEqual(self.estado()["mini16"]["bead"], "ga-criada")
         self.assertEqual(self.n("gc mail send mayor"), 1)
-        self.assertEqual(self.n("notify -t"), 1)
+        self.assertEqual(self.n("notify -t"), 2)  # o «sem bead» da rodada 1 + o do incidente
 
     def test_adotada_com_mail_que_falha_repete_so_o_mail(self):
         self.abaixo()
