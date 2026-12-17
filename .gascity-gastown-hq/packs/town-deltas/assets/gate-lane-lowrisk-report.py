@@ -11,10 +11,19 @@ of the eligible ones (a draw on the bead id) to the reviewer as today. This read
 Headline numbers (window = last --days; the LAST decision per marker, so a marker claimed three times is one change):
   * eligible          = granted + sampled: the changes the lane judged safe to skip the reviewer
   * granted           went (or tried to go) WITHOUT a reviewer: merged = the run ended PASS, failed = the merge side refused (full suite, push), pending = no outcome yet
-  * sampled           eligible but drawn for review: PASS | FAIL | merge-failed | pending
-  * the FAIL share of the sample = reviewer FAILs / (PASS + reviewer FAILs). A run that ended FAIL only because the MERGE failed after an all-PASS verdict is not
-    a verdict on the code, so it is counted apart and is NOT in the denominator. This is the number that says whether defects escape: a sampled change the
+  * sampled           eligible but drawn for review: PASS | reviewer FAIL | FAIL without a reviewer verdict | merge-failed | pending
+  * the FAIL share of the sample = reviewer FAILs / (PASS + reviewer FAILs). This is the number that says whether defects escape: a sampled change the
     reviewer FAILed is a defect the lane would have let through, had the draw not picked it.
+    WHICH FAILs are the reviewer's (gate attempt 1, root-class:error-vs-empty — a run that ended FAIL is not always a reviewer's rejection of the code): the
+    dispatcher writes a FAIL for about fifteen different reasons and the event keeps the FIRST line of them, so the report reads that line. Only a reason that opens
+    with "Reviewer N FAIL:" — the city's own mark of a JUDGED rejection, the one gate-root-class.py audits — is a reviewer's verdict on the code (a reviewer who
+    set verdict:FAIL but whose reason could not be read still opens that way, and still counts). Everything else that ended FAIL is NOT a verdict on the code and is
+    NOT in the denominator, and it is counted in a bucket of its own (sample_no_verdict, printed): a timeout, a reviewer that died before judging, a reviewer whose
+    comments could not be read, a refusal on the MERGE side (branch/bead coherence, a hook that refused the push, a late hold on the bead, a sibling branch, the
+    rig's full suite, the REA check, the post-merge integrity check, a SHA an earlier run already rejected), a FAIL with an empty reason or none. A run that ended
+    FAIL because the MERGE failed after an all-PASS verdict keeps its own bucket (sample_merge_failed): the reviewers passed it. What this cannot see: a run whose
+    FIRST reason line is not a reviewer's but whose later lines hold a reviewer FAIL (the event keeps one line) lands in sample_no_verdict, which is why that
+    bucket's size is printed beside the share — a share built on few verdicts and many no-verdicts is a weak measurement, and the text says so.
   * estimated escapes = that share x the granted changes that LANDED. An ESTIMATE, and a noisy one on a small sample: it is printed with its denominator and
     never as a count of real defects. null (unknown) when the sample has no verdict: "no sample" is never "0%".
 
@@ -39,6 +48,9 @@ _HEAD = re.compile(r'^\{\s*"ts"\s*:\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)"')
 _CLAIMS_OURS = re.compile(r'^\{\s*"ts"')
 _OUR_EVENTS = ('"gate_lowrisk"', '"dispatcher_complete"')
 _MERGE_FAILED = "Merge failed after all-PASS verdict"   # the dispatcher's own words (FAIL_REASONS) when the reviewers passed and the merge did not
+# A JUDGED rejection, written the way the city writes it (gate-root-class.py ENTRY_RE): "Reviewer <n> FAIL: <what the reviewer wrote>". It is the ONE mark that a reviewer
+# delivered a verdict on the code. "Reviewer 1 verdict:pending: verdict bead closed without explicit PASS ..." (a reviewer that never judged) opens with "Reviewer 1" and does not match.
+_REVIEWER_FAIL = re.compile(r"^\s*Reviewer \S+ FAIL:")
 
 
 def _ts(s):
@@ -116,12 +128,18 @@ def tally(log_path, days, now):
         return None
 
     granted = merged = failed = g_pending = 0
-    sampled = s_pass = s_fail = s_merge = s_pending = 0
+    sampled = s_pass = s_fail = s_merge = s_noverdict = s_pending = 0
     refused, other = 0, 0
     by_code = {}
+    rates = set()      # the sample rate the ELIGIBLE decisions of the window carried (1 in N beads): the knob GATE_LOWRISK_SAMPLE_EVERY can change, so the text must not hard-code it
     for marker, lst in decisions.items():
         t, ev = lst[-1]
         what = ev.get("decision")
+        if what in ("granted", "sampled"):
+            # vazio (no every on the event) → not added, the text says the rate was not recorded; falhou/ilegível (not a whole number above zero) → not added either
+            e = ev.get("every")
+            if isinstance(e, int) and not isinstance(e, bool) and e > 0:
+                rates.add(e)
         if what == "granted":
             granted += 1
             c = outcome(marker, t)
@@ -138,10 +156,16 @@ def tally(log_path, days, now):
                 s_pending += 1
             elif c.get("result") == "PASS":
                 s_pass += 1
-            elif _MERGE_FAILED in str(c.get("reason", "")):
-                s_merge += 1
             else:
-                s_fail += 1
+                # vazio (no reason key, or an empty one) → s_noverdict: nothing says a reviewer judged it; falhou/ilegível (not a string) → str() of it, which no verdict opens with → s_noverdict.
+                # Only a reason that OPENS as a reviewer's judged FAIL is the reviewer's; the reviewer's text is tested FIRST so a verdict that merely quotes the merge words is still the reviewer's.
+                why = str(c.get("reason") or "").lstrip()
+                if _REVIEWER_FAIL.match(why):
+                    s_fail += 1
+                elif why.startswith(_MERGE_FAILED):
+                    s_merge += 1
+                else:
+                    s_noverdict += 1
         elif what == "refused":
             refused += 1
             code = ev.get("code") or "(sem code)"
@@ -155,13 +179,23 @@ def tally(log_path, days, now):
     return {
         "since": since_s, "days": days, "evaluated": len(decisions),
         "eligible": eligible, "granted": granted, "granted_merged": merged, "granted_failed": failed, "granted_pending": g_pending,
-        "sampled": sampled, "sample_pass": s_pass, "sample_fail": s_fail, "sample_merge_failed": s_merge, "sample_pending": s_pending,
-        "sample_verdicts": verdicts, "sample_share_pct": _pct(sampled, eligible),
+        "sampled": sampled, "sample_pass": s_pass, "sample_fail": s_fail, "sample_merge_failed": s_merge, "sample_no_verdict": s_noverdict, "sample_pending": s_pending,
+        "sample_verdicts": verdicts, "sample_share_pct": _pct(sampled, eligible), "sample_every": sorted(rates),
         "sample_fail_pct": fail_pct,
         "estimated_escapes": round(fail_pct / 100.0 * merged, 1) if fail_pct is not None else None,
         "refused": refused, "refused_by_code": by_code, "other_decisions": other,
         "dry_run_left_out": dry, "unreadable_lines": bad, "undatable_lines": undatable,
     }
+
+
+def _rate_text(r):
+    """The sample rate as the events recorded it. The draw is on the BEAD id (cksum mod N), so it is 1 in N beads, not 1 in N changes: every round of a sampled bead is reviewed."""
+    ev = r["sample_every"]
+    if not ev:
+        return "taxa do sorteio não registrada nos eventos"
+    if len(ev) == 1:
+        return f"1 em {ev[0]} beads"
+    return "taxa do sorteio variou na janela: " + ", ".join(f"1 em {n}" for n in ev) + " beads"
 
 
 def render(r):
@@ -177,15 +211,18 @@ def render(r):
         return "\n".join(out)
     out.append(f"  mudanças avaliadas: {r['evaluated']} | elegíveis: {r['eligible']} | recusadas: {r['refused']}"
                + (f" | decisão desconhecida: {r['other_decisions']}" if r["other_decisions"] else ""))
-    out.append(f"  elegíveis: {r['granted']} sem revisor (concedidas) + {r['sampled']} na amostra (1 em 5)"
+    out.append(f"  elegíveis: {r['granted']} sem revisor (concedidas) + {r['sampled']} na amostra ({_rate_text(r)}: o sorteio é pelo id da bead, então toda rodada de uma bead sorteada é revisada)"
                + (f" — a amostra é {r['sample_share_pct']}% dos elegíveis" if r["sample_share_pct"] is not None else ""))
     out.append(f"  concedidas sem revisor: mergeadas {r['granted_merged']} | o merge recusou {r['granted_failed']} | sem desfecho {r['granted_pending']}")
     out.append(f"  amostra (revisada como hoje): PASS {r['sample_pass']} | FAIL do revisor {r['sample_fail']} | "
-               f"o merge falhou depois de PASS {r['sample_merge_failed']} | sem veredito {r['sample_pending']}")
+               f"o merge falhou depois de PASS {r['sample_merge_failed']} | FAIL sem veredito do revisor {r['sample_no_verdict']} | sem desfecho {r['sample_pending']}")
+    if r["sample_no_verdict"]:
+        out.append(f"  ATENÇÃO: {r['sample_no_verdict']} amostra(s) terminaram em FAIL sem veredito do revisor sobre o código (timeout, revisor que não julgou, recusa do merge, do push ou da coerência, "
+                   f"suíte, integridade, motivo ausente): ficam fora do denominador; a % abaixo é calculada só sobre as amostras com veredito do revisor (total: {r['sample_verdicts']})")
     if r["sample_fail_pct"] is None:
         out.append("  % de FAIL na amostra: sem amostra com veredito ainda — NÃO é 0%, é desconhecido")
     else:
-        out.append(f"  % de FAIL na amostra: {r['sample_fail_pct']}% ({r['sample_fail']} de {r['sample_verdicts']} com veredito sobre o código)"
+        out.append(f"  % de FAIL na amostra: {r['sample_fail_pct']}% ({r['sample_fail']} de {r['sample_verdicts']} com veredito do revisor)"
                    + (" — amostra pequena, leia com cautela" if r["sample_verdicts"] < 20 else ""))
         out.append(f"  estimativa de defeitos que escaparam: ~{r['estimated_escapes']} "
                    f"(= {r['sample_fail_pct']}% x {r['granted_merged']} mergeadas sem revisor; é uma ESTIMATIVA, não uma contagem)")
