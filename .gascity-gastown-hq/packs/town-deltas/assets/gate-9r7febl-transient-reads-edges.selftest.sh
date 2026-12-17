@@ -91,6 +91,21 @@ sleeps_() { [ -f "$ROOT/w/sleeps" ] && wc -l < "$ROOT/w/sleeps" | tr -d ' ' || e
 slept_()  { [ -f "$ROOT/w/sleeps" ] && awk '{s+=$1} END{print s+0}' "$ROOT/w/sleeps" || echo 0; }
 log_()    { cat "$ROOT/w/log.txt" 2>/dev/null; }
 
+# The stubbed sleep() only ADDS its argument to $SECONDS; the real time of the forks around it (fake tmux, shim, jq) counts too, so a log line says the nominal
+# elapsed time PLUS what the machine really spent: with the mini at load 90+ a run drifted by 1-2 s and 9 of 12 runs failed an exact "after 10s" (ga-49fevsm).
+# near <id> <what> <log> <before> <after> <nominal>: the log has a line "<before><N><after>" with <nominal> <= N <= <nominal>+SLACK. The number must exist
+# (no such line = FAIL, never a pass) and a figure BELOW the nominal is always a FAIL: that is the wrong clock, not a slow machine.
+SLACK=8
+near() {
+  local _n
+  # vazio → no line has the text: FAIL; falhou/ilegível → a non-numeric capture is also FAIL (never read as 0)
+  _n=$(printf '%s\n' "$3" | sed -n "s|.*$4\([0-9][0-9]*\)$5.*|\1|p" | head -n1)
+  case "$_n" in
+    ""|*[!0-9]*) bad "$1 $2: no line like [$4<N>$5] in the output" ;;
+    *) if [ "$_n" -ge "$6" ] && [ "$_n" -le $(( $6 + SLACK )) ]; then ok "$1 $2"; else bad "$1 $2: got ${_n}s, want ${6}s..$(( $6 + SLACK ))s"; fi ;;
+  esac
+}
+
 echo "── a poll is never longer than the whole wait ──"
 
 run 999 5 10
@@ -105,7 +120,7 @@ run 1 5 10
 eq E2 "WAIT=5, POLL=10, the poll answers: rc 0" "$(rc_)" "0"
 eq E2 "…the count is the 1 live tmux session" "$(n_)" "1"
 eq E2 "…after one poll of 5 s" "$(sleeps_)/$(slept_)/$(shim_)" "1/5/2"
-has E2 "…and the log says it read the count after waiting" "$(log_)" "read after 5s"
+near E2 "…and the log says it read the count after waiting (5 s)" "$(log_)" "read after " "s" 5
 
 echo "── a poll that fits is untouched ──"
 
@@ -132,15 +147,16 @@ echo "── every poll that does not answer leaves a log line (log() re-stamps 
 
 run 999 30 10
 eq E8 "WAIT=30, POLL=10, never answers: 3 polls and 3 'still unreadable' lines" "$(sleeps_)/$(grep -c 'still unreadable' "$ROOT/w/log.txt")" "3/3"
-has E8 "…the first line says poll 1/3" "$(log_)" "still unreadable after 10s (poll 1/3)"
-has E8 "…and the last says poll 3/3 after 30s" "$(log_)" "still unreadable after 30s (poll 3/3)"
+near E8 "…the first line says poll 1/3 after 10 s" "$(log_)" "still unreadable after " "s (poll 1/3)" 10
+near E8 "…and the last says poll 3/3 after 30 s" "$(log_)" "still unreadable after " "s (poll 3/3)" 30
 
 run 2 30 10
 eq E9 "the count answers on the 2nd poll: rc 0 and ONE 'still unreadable' line" "$(rc_)/$(grep -c 'still unreadable' "$ROOT/w/log.txt")" "0/1"
-has E9 "…then the read, after 20 s" "$(log_)" "read after 20s"
+near E9 "…then the read, after 20 s" "$(log_)" "read after " "s" 20
 
 run 999 5 10
-eq E10 "the clamped single poll leaves one line too (poll 1/1)" "$(grep -c 'still unreadable after 5s (poll 1/1)' "$ROOT/w/log.txt")" "1"
+eq E10 "the clamped single poll leaves ONE 'still unreadable' line" "$(grep -c 'still unreadable' "$ROOT/w/log.txt")" "1"
+near E10 "…and it says poll 1/1 after 5 s" "$(log_)" "still unreadable after " "s (poll 1/1)" 5
 
 echo
 echo "RESULTADO falhas=$FAIL de $((PASS+FAIL)):${FAILED_IDS:- nenhum}"
