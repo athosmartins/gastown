@@ -25,11 +25,12 @@
 #               sample is a fair picture of what the lane lets through (GATE_LOWRISK_SAMPLE_EVERY, 1..10, default 5; 1 would sample everything).
 #   * the switch the Mayor has not created <city>/.gc/gate-lowrisk.off (and GATE_LOWRISK_ENABLED is 1). Asked at the decision AND again at the push.
 # Everything else — a "no" AND a "could not tell" — leaves the run on the normal gate, exactly as it was: three states, and the last two are one. A
-# refusal writes NO lane variable (only GATE_LR_*), so a lib that errors half way cannot leave a lane behind.
+# refusal writes NO lane variable (GATE_LANE, GATE_LANE_REASON, _REASON_CODE, _FILES, _COUNTS, _DIGEST stay as the caller had them; what it writes is
+# GATE_LR_* and the fast lane's own scratch GATE_FL_*), so a lib that errors half way cannot leave a lane behind.
 #
 # WHAT IT IS NOT. It is not a proof that the change is right. The six hard checks of the guard (gate-hard-checks.sh, Step 5b-pre5) ran on every
-# submission before the dispatcher saw it, and the merge side is the normal gate's (content coherence, the rig's full suite where it can block —
-# for whatsapp_automation it is declared ADVISORY, so it cannot —, merge-time rebase, push-time confirmation). What this lane adds is the net above;
+# submission before the dispatcher saw it, and the merge side is the normal gate's (content coherence, the rig's full suite where it can block — for
+# whatsapp_automation the dispatcher documents it as unable to (wa-t6eoz: 45-60 min against a 600 s budget) —, merge-time rebase, push-time confirmation). What this lane adds is the net above;
 # what catches what the net lets through is the sample (gate-lane-lowrisk-report.py counts it) and the Mayor's switch.
 #
 # Interface (bash 3.2: no arrays, no ${v,,}; every decision $(...) is guarded; safe under `set -euo pipefail`; source-only: this file defines
@@ -378,7 +379,8 @@ EOF
 # _gate_lr_content_families — "label<TAB>regex" per line (ERE, case-insensitive): what an ADDED line of a PANEL file must not do. The panel lane is for code
 # that reads and renders; a call that acts on the outside, writes to a disk or a database, starts a process, evaluates a string or reads a secret is not
 # that, and goes to a reviewer. A net, not a proof: a rule here can be walked around by a determined author, and that author is not the threat the gate models
-# (a worker's mistake is). A word in a COMMENT counts too: the line is not parsed, and a false hit costs one ordinary review.
+# (a worker's mistake is). A word in a COMMENT counts too: the line is not parsed, and a false hit costs one ordinary review. `encoding` is a source-encoding
+# cookie (PEP 263, "# coding: x" in a file's first two lines): it changes how the WHOLE file is decoded, which a reader of the added lines as written cannot see.
 _gate_lr_content_families() {
   printf '%s\t%s\n' \
     requests    '(^|[^[:alnum:]_])requests\.' \
@@ -391,7 +393,8 @@ _gate_lr_content_families() {
     sql-write   'insert[[:space:]]+into|delete[[:space:]]+from|drop[[:space:]]+table|alter[[:space:]]+table|truncate[[:space:]]+table|update[[:space:]]+[^[:space:]]+[[:space:]]+set' \
     file-write  'open\([^)]*,[[:space:]]*(mode[[:space:]]*=[[:space:]]*)?["'"'"'][rbt]*[wax+][rbt+]*["'"'"']|os\.(remove|unlink|rename|replace|makedirs|mkdir|rmdir|chmod)|shutil\.|\.write_text\(|\.write_bytes\(|\.unlink\(' \
     environ     'os\.environ|getenv' \
-    dynamic     'importlib|getattr\(|setattr\(|delattr\(|attrgetter|methodcaller|(^|[^[:alnum:]_.])compile\(|globals\(|locals\(|__builtins__|__subclasses__|__class__|__bases__|__base__|__mro__|__globals__|__code__|__closure__|pickle|marshal|ctypes' \
+    encoding    'coding[[:space:]]*[:=]' \
+    dynamic    'importlib|getattr\(|setattr\(|delattr\(|attrgetter|methodcaller|(^|[^[:alnum:]_.])compile\(|globals\(|locals\(|__builtins__|__subclasses__|__class__|__bases__|__base__|__mro__|__globals__|__code__|__closure__|pickle|marshal|ctypes' \
     secret      'password|passwd|secret|api_?key|credential|bearer|authorization|private_key|token'
   return 0
 }
@@ -432,8 +435,9 @@ EOF
 }
 
 # _gate_lr_content_check <git_fn> <base_sha> <head_sha> <panel_files_nl> — reads the ADDED lines of each PANEL file and tests them against
-# _gate_lr_content_families. Sets GATE_LR_CONTENT_RC (0 clean | 1 a family matched | 2 could not read) and GATE_LR_CONTENT_WHY (the file and the family,
-# NEVER the line). Only added lines are read: removing a call is not adding one. A grep that errors is rc 2, never "no match".
+# _gate_lr_content_families. Sets GATE_LR_CONTENT_RC (0 clean | 1 a family matched | 2 could not read) and GATE_LR_CONTENT_WHY (the file and the family or the
+# module name — an identifier of at most 40 characters — NEVER the line). Only added lines are read: removing a call is not adding one. A grep that errors is
+# rc 2, never "no match".
 _gate_lr_content_check() {
   local git_fn="$1" base="$2" head="$3" files="$4" f out rc added families label re g bad_mod
   GATE_LR_CONTENT_RC=0; GATE_LR_CONTENT_WHY=""
