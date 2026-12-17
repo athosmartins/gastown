@@ -223,6 +223,81 @@ JO="$(run "$T/odd.jsonl" --days 7 --json 2>/dev/null)"
 run "$LOG" --days abc >/dev/null 2>&1; [ "$?" = "2" ] && ok "--days that is not a number: exit 2 (a bad window must not read as a quiet one)" || bad "bad --days did not exit 2"
 run "$LOG" --days 0 >/dev/null 2>&1; [ "$?" = "2" ] && ok "--days 0: exit 2" || bad "--days 0 did not exit 2"
 
+# ── mutants of the report that no case killed (ga-9tpaw1i, lastro hq-mutants): one block per line of the report that a swap used to leave green ──
+# Declared equivalent (the key of a marker-less decision is never read; see the reason):
+# EQUIVALENT 147f0f7d4c: `n = 0` -> `n = 1` in tally: n only builds the fallback dict key "?N" of a decision that has neither marker nor branch, and every such decision still gets a key of its own; the start shifts which literal marker name "?N" could collide with it, and no producer writes a marker that starts with "?"
+echo "── the window edge is inclusive, and a line cut inside its ts is a lost record (never a quiet one) ──"
+# a decision written EXACTLY at the start of the window (NOW - 7 days = 2026-12-09T12:00:00Z) is inside it; one second earlier is not
+WE="$T/edge.jsonl"
+{
+  dec 2026-12-09T11:59:59Z granted granted ga-w0 w0 5 1
+  dec 2026-12-09T12:00:00Z granted granted ga-w1 w1 5 1
+  dec 2026-12-09T12:00:01Z granted granted ga-w2 w2 5 1
+} > "$WE"
+J="$(run "$WE" --days 7 --json 2>/dev/null)"
+chk "a decision one second before the window is out, the one AT its start and the one after are in (2)" 2 '.evaluated'
+# a line cut inside its ts, and a line that names one of our events without opening as one, both sit in the window by position: lost records, counted. A line that is not ours is not.
+UNR="$T/unreadable.jsonl"
+{
+  dec 2026-12-15T10:00:00Z granted granted ga-1 u1 12 3
+  printf '{"ts":"2026-12-15T10:0\n'
+  printf 'junk before {"event":"dispatcher_complete","result":"PASS"}\n'
+  printf 'not json at all\n'
+} > "$UNR"
+J="$(run "$UNR" --days 7 --json 2>/dev/null)"
+chk "a line cut inside its ts and a line that names our event: both counted as unreadable (2)" 2 '.unreadable_lines'
+chk "  …and a line that is not ours is only undatable (1), never damage"                    1 '.undatable_lines'
+chk "  …and the readable decision is still counted"                                         1 '.granted'
+echo "── the estimate of escapes is printed with one decimal ──"
+# 2 of 3 verdicts are the reviewer's FAIL (66.7%) and 2 changes landed without a reviewer: 0.667 x 2 = 1.334, so 1.3 (rounded to ONE decimal; to none it would read 1.0)
+RND="$T/round.jsonl"
+{
+  dec 2026-12-15T10:00:00Z sampled sampled ga-p1 p1 9 0;  comp 2026-12-15T10:20:00Z ga-p1 PASS quorum_2_of_2_independent_sessions p1 normal 2
+  dec 2026-12-15T11:00:00Z sampled sampled ga-p2 p2 9 0;  comp 2026-12-15T11:20:00Z ga-p2 FAIL "Reviewer 1 FAIL: the first defect" p2 normal 2
+  dec 2026-12-15T12:00:00Z sampled sampled ga-p3 p3 9 0;  comp 2026-12-15T12:20:00Z ga-p3 FAIL "Reviewer 2 FAIL: the second defect" p3 normal 2
+  dec 2026-12-15T13:00:00Z granted granted ga-p4 p4 9 1;  comp 2026-12-15T13:05:00Z ga-p4 PASS lowrisk_mechanical_checks_no_llm_review p4 lowrisk
+  dec 2026-12-15T14:00:00Z granted granted ga-p5 p5 9 1;  comp 2026-12-15T14:05:00Z ga-p5 PASS lowrisk_mechanical_checks_no_llm_review p5 lowrisk
+} > "$RND"
+J="$(run "$RND" --days 7 --json 2>/dev/null)"
+chk "the estimate of escapes is 66.7% x 2 = 1.3 (one decimal, not 1.0)" 1.3 '.estimated_escapes'
+case "$(run "$RND" --days 7 2>/dev/null)" in *"~1.3 "*) ok "  …and the text prints the same ~1.3" ;; *) bad "  …the text does not print ~1.3: $(run "$RND" --days 7 2>/dev/null)" ;; esac
+echo "── a small sample says so, and stops saying so at 20 verdicts ──"
+# n sampled changes that all PASSED: n verdicts, FAIL share 0 (a number, not unknown)
+bigsample() { # <file> <n>
+  local f="$1" n="$2" i mm
+  : > "$f"
+  for i in $(seq 1 "$n"); do
+    mm="$(printf '%02d' "$i")"
+    dec "2026-12-15T10:${mm}:00Z" sampled sampled "ga-s${i}" "s${i}" 9 0 >> "$f"
+    comp "2026-12-15T10:${mm}:30Z" "ga-s${i}" PASS quorum_2_of_2_independent_sessions "s${i}" normal 2 >> "$f"
+  done
+}
+case "$(run "$LOG" --days 7 2>/dev/null)" in *"amostra pequena, leia com cautela"*) ok "3 verdicts: the text says the sample is small" ;; *) bad "3 verdicts but the text does not say the sample is small" ;; esac
+BS19="$T/sample19.jsonl"; bigsample "$BS19" 19
+case "$(run "$BS19" --days 7 2>/dev/null)" in *"0 de 19"*"amostra pequena"*) ok "19 verdicts (one short of 20): still a small sample" ;; *) bad "19 verdicts must still read as a small sample: $(run "$BS19" --days 7 2>/dev/null)" ;; esac
+BS20="$T/sample20.jsonl"; bigsample "$BS20" 20
+T20="$(run "$BS20" --days 7 2>/dev/null)"
+case "$T20" in *"0 de 20"*) ok "20 verdicts: the share names its denominator (0 de 20)" ;; *) bad "20 verdicts but no '0 de 20': $T20" ;; esac
+case "$T20" in *"amostra pequena"*) bad "20 verdicts must not read as a small sample: $T20" ;; *) ok "  …and 20 verdicts is no longer called a small sample" ;; esac
+echo "── the window has a ceiling of 3650 days and a floor of 1 ──"
+run "$LOG" --days 3650 >/dev/null 2>&1; [ "$?" = "0" ] && ok "--days 3650 (the ceiling itself): exit 0" || bad "--days 3650 must be accepted"
+run "$LOG" --days 3651 >/dev/null 2>&1; [ "$?" = "2" ] && ok "--days 3651 (one over the ceiling): exit 2" || bad "--days 3651 must be refused with exit 2"
+run "$LOG" --days 1 >/dev/null 2>&1; [ "$?" = "0" ] && ok "--days 1 (the floor itself): exit 0" || bad "--days 1 must be accepted"
+echo "── --json is stable text: keys sorted, accents written as they are ──"
+J="$MAINJ"
+[ "$(printf '%s' "$J" | jq -r '(keys_unsorted == keys) and (.refused_by_code | keys_unsorted == keys)' 2>/dev/null)" = "true" ] && ok "--json: the keys come out sorted (the top level and refused_by_code), so two runs on the same log are the same text" || bad "--json keys are not sorted: $J"
+UNI="$T/unicode.jsonl"; dec 2026-12-15T10:00:00Z refused "recusa-ação" ga-u1 u1 80 > "$UNI"
+RAWU="$(run "$UNI" --days 7 --json 2>/dev/null)"
+case "$RAWU" in *'"recusa-ação"'*) ok "--json writes an accented code as it is (ensure_ascii off), not as a \\u escape" ;; *) bad "--json escaped the accent: $RAWU" ;; esac
+echo "── the log the report reads when --log is not given: GC_CITY_PATH, then GC_CITY ──"
+mkcity() { mkdir -p "$1/.gc" && cat > "$1/.gc/quality-gate.jsonl"; }
+dec 2026-12-15T10:00:00Z granted granted ga-c1 c1 5 1 | mkcity "$T/cityA"
+{ dec 2026-12-15T10:00:00Z granted granted ga-c2 c2 5 1; dec 2026-12-15T11:00:00Z granted granted ga-c3 c3 5 1; } | mkcity "$T/cityB"
+envrun() { env -u GC_CITY_PATH -u GC_CITY "$@" python3 -I "$REPORT" --now "$NOW" --days 7 --json 2>/dev/null | jq -r '.evaluated' 2>/dev/null; }
+[ "$(envrun GC_CITY_PATH="$T/cityA")" = "1" ] && ok "only GC_CITY_PATH set: the report reads that city's log (1)" || bad "GC_CITY_PATH alone not read"
+[ "$(envrun GC_CITY_PATH="$T/cityA" GC_CITY="$T/cityB")" = "1" ] && ok "  …both set: GC_CITY_PATH wins (1, not cityB's 2)" || bad "GC_CITY_PATH must win over GC_CITY"
+[ "$(envrun GC_CITY="$T/cityB")" = "2" ] && ok "  …only GC_CITY set: that city's log (2)" || bad "GC_CITY alone not read"
+
 echo
 echo "gate-lane-lowrisk-report.selftest: $PASS passed, $FAIL failed"
 [ "$FAIL" = "0" ]
