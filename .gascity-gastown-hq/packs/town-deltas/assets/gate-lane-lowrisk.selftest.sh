@@ -172,7 +172,7 @@ done
 [ "$DIFFS" = "0" ] && ok "the lib's draw equals the independent cksum oracle on 60 ids" || bad "the lib's draw differs from the oracle on $DIFFS of 60 ids"
 
 echo "── 1d. the list of codes ──"
-EXPECT_CODES="granted sampled disabled switch-off switch-unreadable lane-decided bad-inputs fastlane-lib-missing e5-active policy-files cap-invalid diff-failed count-failed empty-diff binary-file over-limit unclassifiable never-file not-allowed-file no-panel-file history-blocked history-unverified scan-findings scan-failed panel-external-call test-unrunnable test-failed decision-errored lib-not-loaded no-changed-files"
+EXPECT_CODES="granted sampled disabled switch-off switch-unreadable lane-decided bad-inputs fastlane-lib-missing e5-active policy-files cap-invalid diff-failed count-failed empty-diff binary-file over-limit unclassifiable never-file not-allowed-file no-panel-file history-blocked history-unverified scan-findings scan-failed panel-external-call panel-near-write panel-syntax test-unrunnable test-failed decision-errored lib-not-loaded no-changed-files"
 CODES_OUT=$(pure gate_lowrisk_codes) || CODES_OUT=""
 GOT_CODES=$(printf '%s\n' "$CODES_OUT" | awk -F'\t' 'NF==2 && $1 != "" && $2 != "" {print $1}' | tr '\n' ' ' | sed 's/ $//')
 WANT_SORTED=$(printf '%s\n' $EXPECT_CODES | sort | tr '\n' ' ' | sed 's/ $//')
@@ -197,6 +197,7 @@ failing_git()      { return 1; }
 numstat_git()      { case " $* " in *" --numstat "*) printf '%b' "$DRV_NUMSTAT" ;; *) gfn "$@" ;; esac; }
 numstat_fail_git() { case " $* " in *" --numstat "*) return 1 ;; *) gfn "$@" ;; esac; }
 raw_fail_git()     { case " $* " in *" --raw "*) return 1 ;; *) gfn "$@" ;; esac; }
+show_fail_git()    { case " $* " in *" show "*) return 1 ;; *) gfn "$@" ;; esac; }
 GATE_LANE="${DRV_LANE_IN:-normal}"; GATE_LANE_REASON="keep-reason"; GATE_LANE_REASON_CODE="keep-code"; GATE_LANE_FILES="keep-files"; GATE_LANE_COUNTS="keep-counts"; GATE_LANE_DIGEST=""
 rc=0
 # no colon on base/bead/rig: a case that passes an EMPTY value means it (the lib must see the empty string, not a default)
@@ -273,6 +274,8 @@ decide "$B" DRV_BEAD="$GOOD"; expect "10 lines on the panel" lowrisk granted
 [ "$(field LINES)" = "10" ] && ok "  …the measured changed lines are reported (10)" || bad "  …LINES want 10, got '$(field LINES)'"
 [ "$(field LCODE)" = "lowrisk" ] && ok "  …GATE_LANE_REASON_CODE is lowrisk" || bad "  …LCODE want lowrisk, got '$(field LCODE)'"
 case "$(field REASON)" in *low-risk*) ok "  …the reason says low-risk (the log line reads it)" ;; *) bad "  …REASON should say low-risk, got '$(field REASON)'" ;; esac
+# the reason is what the Mayor reads on the marker: it says what the lane CHECKED in the panel, no more (it used to say the panel's added lines "make no outside call" — true of one denylist, not of the file)
+case "$(field REASON)" in *"within 40 lines"*compile*|*compile*"within 40 lines"*) ok "  …and says what was checked in the panel: no writer added, none within 40 lines of the change, the file compiles" ;; *) bad "  …the reason should say what was checked in the panel (no writer added or within 40 lines, compiles): '$(field REASON)'" ;; esac
 case "$(field COUNTS)" in *panel=1*) ok "  …the counts carry panel=1" ;; *) bad "  …COUNTS want panel=1, got '$(field COUNTS)'" ;; esac
 case "$(field FILES)" in *"$PANEL"*) ok "  …the file that decided is listed" ;; *) bad "  …FILES want $PANEL, got '$(field FILES)'" ;; esac
 [ "$(field DIGEST)" = "yes" ] && ok "  …the diff fingerprint is set (the push-time confirmation needs it)" || bad "  …no fingerprint on a grant"
@@ -469,6 +472,113 @@ git -C "$REPO" checkout -q main
 printf 'requests.post(old)\n' >> "$REPO/$PANEL"; git -C "$REPO" add -A; git -C "$REPO" commit -q -m "main already has a call"
 newb; { grep -v '^requests.post(old)$' "$REPO/$PANEL"; printf 'new_1 = 1\n'; } > "$REPO/$PANEL.new"; mv "$REPO/$PANEL.new" "$REPO/$PANEL"; fin; doneb; B=$BR
 decide "$B" DRV_BEAD="$GOOD"; expect "REMOVING a line that has a call is not adding one (only added lines are read)" lowrisk granted
+# main is clean again: the cases below append to the END of the panel, and a call left there by the case above would be "next to" every one of them (section 2l)
+git -C "$REPO" checkout -q main; git -C "$REPO" reset -q --hard HEAD~1
+
+# ── gate attempt 1, blocking 2 (root-class:comment-lies): the panel is NOT a file that only reads and renders. daemons/painel_visibilidade.py holds the panel's OWN write routes
+# (/api/bead/*/approve|block|kill|..., POST /api/marker/<id>/rank) that write beads through its own helpers (_bd_write, _run_bd): docs/superpowers/specs/2026-07-04-gate-priority-design.md §6.
+# A denylist of outside-world names does not see a line that calls the file's own mutator, so the lane has to name them.
+echo "── 2k. the panel's OWN writers: a line that ADDS one is not a change that only reads and renders ──"
+for pair in '_bd_write(store, ["update", bead_id, "--add-label", "story:approved"])|_bd_write (the line the reviewer verified)' \
+            'r = _run_bd(["show", bead_id])|_run_bd (even a read: a new reach into the bead store)' 'out = run_bd(["list"])|run_bd' \
+            '@app.route("/api/x", methods=["POST"])|route with methods POST' '@app.post("/api/x")|@app.post' '@bp.route("/x")|@bp.route' '@app.get("/x")|@app.get (a new endpoint)' \
+            'app.add_url_rule("/x", view_func=f)|add_url_rule' 'bp = Blueprint("x", __name__)|Blueprint' 'app.register_blueprint(bp)|register_blueprint' \
+            'body = request.get_json()|request.get_json' 'name = request.form["name"]|request.form' 'data = request.json|request.json' 'raw = request.data|request.data' \
+            'args = ["close", bead_id]|bd verb close' 'args = ["update", bead_id]|bd verb update' "args = ['create', title]|bd verb create (single quotes)" 'args = ["label", "add", bead_id, "x"]|bd label add' \
+            'flag = "--add-label"|--add-label' 'flag = "--set-metadata"|--set-metadata' 'flag = "--remove-label"|--remove-label' \
+            '_run_gc(["session", "nudge", s])|_run_gc' 'args = ["nudge", s]|gc verb nudge' \
+            'fetch("/api/x", {method: "POST"})|js fetch POST' "xhr.open('POST', u)|xhr.open POST" '<form method="post" action="/x">|html form post' \
+            'c = app.test_client()|test_client' 'client.post("/x")|.post(' 'cache.delete(k)|.delete(' ; do
+  line="${pair%|*}"; what="${pair##*|}"
+  newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n'"$line"$'\n'; fin; doneb; B=$BR
+  decide "$B" DRV_BEAD="$GOOD"; expect "an added panel line with the panel's own writer: $what" normal panel-external-call
+done
+# a call that spans lines: the line that NAMES the writer is the one refused (the arguments below it need not say anything)
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n_bd_write(\n    store,\n    argv,\n)\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "a writer called over several lines" normal panel-external-call
+# the nets are no broader than their evidence: ordinary words of a UI that merely CONTAIN a verb are not a write
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\ncols = [{"id": "sua_vez", "label": "Sua vez", "color": "#336699"}]\nbtn = "<button class=btn-close>Fechar</button>"\ntxt = "Atualizar a lista"\nwhen = row.get("updated_at") or row.get("closed_at")\ntitle = "Criar tarefa"\nel.classList.add("open")\nstate = "closed"\nshown = [r for r in rows if r.prio]\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "ordinary UI words that contain a verb (label, close, updated_at, Atualizar, Criar) are not a write" lowrisk granted
+
+# ── an edit NEXT TO a writer. The lane reads the ADDED lines only, so a worker's mistake inside an existing write route (a condition, an argument, a guard) adds no recognisable
+# token. The lines the diff did NOT touch, within 40 lines either side of a change, are read against the write families too: a change that sits next to a writer is reviewed.
+echo "── 2l. an edit NEXT TO one of the panel's writers is reviewed (40 lines either side) ──"
+MAIN_CLEAN=$(git -C "$REPO" rev-parse main)
+mainset() { # <line-no> <text> — main's panel gets <text> in place of that line: a writer the base ALREADY has (it is untouched by the case)
+  git -C "$REPO" checkout -q main
+  awk -v n="$1" -v t="$2" 'NR==n{print t; next} {print}' "$REPO/$PANEL" > "$REPO/$PANEL.new" && mv "$REPO/$PANEL.new" "$REPO/$PANEL"
+  git -C "$REPO" add -A; git -C "$REPO" commit -q -m "main has a writer at line $1"
+}
+insafter() { # <line-no> <text> — on the case branch: <text> as a NEW line right after line <line-no> of the panel
+  awk -v n="$1" -v t="$2" '{print} NR==n{print t}' "$REPO/$PANEL" > "$REPO/$PANEL.new" && mv "$REPO/$PANEL.new" "$REPO/$PANEL"
+}
+delline() { # <line-no> — on the case branch: line <line-no> of the panel is deleted (a change with NO added line)
+  awk -v n="$1" 'NR!=n{print}' "$REPO/$PANEL" > "$REPO/$PANEL.new" && mv "$REPO/$PANEL.new" "$REPO/$PANEL"
+}
+mainset 50 '_bd_write(store, labels)'
+newb; insafter 89 'shown = 1'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "a harmless line added 40 lines after a writer (the writer is the first line of its context)" normal panel-near-write
+newb; insafter 90 'shown = 1'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "…added 41 lines after it: out of the window" lowrisk granted
+newb; insafter 10 'shown = 1'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "a harmless line added 40 lines BEFORE a writer (the writer is the last line of its context)" normal panel-near-write
+newb; insafter 9 'shown = 1'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "…added 41 lines before it: out of the window" lowrisk granted
+newb; insafter 51 'shown = 1'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "a harmless line added right next to a writer" normal panel-near-write
+case "$(field WHY)" in *"$PANEL"*"40 lines"*) ok "  …the reason names the file and the window, not the line" ;; *) bad "  …the reason should name the file and the 40 lines: '$(field WHY)'" ;; esac
+case "$(field WHY)" in *"_bd_write"*) bad "  …the reason must never carry the matched text: '$(field WHY)'" ;; *) ok "  …and carries no matched text" ;; esac
+newb; delline 51; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "a PURE DELETION next to a writer (a removed guard has no added line to read)" normal panel-near-write
+newb; delline 50; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "deleting the writer itself, with none other near: removing a call is not adding one" lowrisk granted
+newb; delline 95; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "a pure deletion far from every writer" lowrisk granted
+# one case per write family as the writer the edit sits beside (the families an ADDED line meets and the ones the context meets are the same list)
+for pair in '@app.route("/api/bead/<id>/approve", methods=["POST"])|route' 'payload = request.get_json()|request body' 'subprocess.run(cmd)|process' 'requests.post(u)|requests' \
+            'args = ["update", b, "--add-label", "x"]|bd verb and flag' 'r = _run_bd(["show", b])|_run_bd' 'INSERT INTO t VALUES (1)|sql write' 'whapi.send(x)|a service' 'open(p, "w")|file write' \
+            'token = secret_value|a secret' 'fetch(u, {method: "DELETE"})|js DELETE'; do
+  line="${pair%|*}"; what="${pair##*|}"
+  mainset 50 "$line"
+  newb; insafter 51 'shown = 1'; fin; doneb; B=$BR
+  decide "$B" DRV_BEAD="$GOOD"; expect "an edit beside an existing $what" normal panel-near-write
+done
+# what the context is NOT read for: capability words (a name that reaches code, a source cookie, the environment) matter in what an edit ADDS, not in what stands beside it.
+# (Every line in the list below is TEXT written into a fixture panel file and read by the lane's regexes: nothing in this test evaluates, executes or imports any of it.)
+for line in 'v = os.environ.get("X")' 'f = getattr(a, "b")' 'v = eval(s)' '# -*- coding: utf-8 -*-' 'import importlib'; do
+  mainset 50 "$line"
+  newb; insafter 51 'shown = 1'; fin; doneb; B=$BR
+  decide "$B" DRV_BEAD="$GOOD"; expect "an edit beside '$line' (no writer: only what an edit ADDS is read for this)" lowrisk granted
+done
+# a harmless edit beside a line of untouched UI text is, of course, still a grant
+git -C "$REPO" checkout -q main; git -C "$REPO" reset -q --hard "$MAIN_CLEAN"
+newb; insafter 51 'shown = 1'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "the same edit on a main with no writer near it" lowrisk granted
+
+# ── the medium finding: the lane ran no syntax check, so a SyntaxError in the panel merged unreviewed 4 of 5 times. The changed panel files are compiled at the head (compile only: nothing runs)
+echo "── 2m. the changed panel file must COMPILE at the head ──"
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\ndef broken(:\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "an added line that is not Python" normal panel-syntax
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\nif shown:\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "a block with no body" normal panel-syntax
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\nx = (1,\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "an unclosed parenthesis" normal panel-syntax
+case "$(field WHY)" in *"$PANEL"*) ok "  …the reason names the file" ;; *) bad "  …the reason should name the file: '$(field WHY)'" ;; esac
+case "$(field WHY)" in *"def broken"*|*"(1,"*) bad "  …the reason carries the offending text: '$(field WHY)'" ;; *) ok "  …and never the text of the line" ;; esac
+newb; app "$PANEL" 5; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD";                                       expect "a panel that compiles" lowrisk granted
+decide "$B" DRV_BEAD="$GOOD" GATE_LOWRISK_PYTHON=/no/such/python3;  expect "the interpreter cannot be run: unverified is not clean" normal panel-syntax
+decide "$B" DRV_BEAD="$GOOD" GATE_LOWRISK_PYTHON=/usr/bin/false;    expect "the interpreter answers with something that is neither ok nor a syntax error" normal panel-syntax
+decide "$B" DRV_BEAD="$GOOD" DRV_GITFN=show_fail_git;               expect "git cannot show the file at the head: an EMPTY file would compile, so a failed read must not read as one" normal panel-syntax
+# a panel that already does not compile at the base, with a harmless change far away: the head does not compile either
+git -C "$REPO" checkout -q main
+awk 'NR==1{print "def broken(:"; next} {print}' "$REPO/$PANEL" > "$REPO/$PANEL.new" && mv "$REPO/$PANEL.new" "$REPO/$PANEL"; git -C "$REPO" add -A; git -C "$REPO" commit -q -m "main's panel does not compile"
+newb; app "$PANEL" 5; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "the head of the change does not compile (the base was already broken)" normal panel-syntax
+git -C "$REPO" checkout -q main; git -C "$REPO" reset -q --hard "$MAIN_CLEAN"
+# the syntax check is the lane's own and runs only when a PANEL file is in the diff: a doc or a test of Python is not compiled here (a test that does not compile fails its own run)
+newb; app "$PANEL" 5; put docs/runbooks/painel.md $'def not python (:\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "a document that is not Python is not compiled" lowrisk granted
 
 echo "── 2i. the changed tests run (the fast lane's runner) ──"
 newb; app "$PANEL" 5; put tests/bad.selftest.sh "$TOK_BAD"; fin; doneb; B=$BR
@@ -568,6 +678,18 @@ cdec "$B" DRV_BEAD="$GOOD" DRV_EMPTY_HEAD=1;        cexpect "no commit to confir
 newb; app "$PANEL" 8; fin; doneb; B=$BR
 M=$(mvs histbad "git -C '$REPO' checkout -q '$B'" "printf 'z = 1\n' > '$REPO/src/z.py'" "git -C '$REPO' add -A" "git -C '$REPO' commit -q -m addz" "git -C '$REPO' rm -q src/z.py" "git -C '$REPO' commit -q -m rmz" "git -C '$REPO' checkout -q main")
 cdec "$B" DRV_BEAD="$GOOD" DRV_MOVE="$M"; cexpect "two commits landed that add and remove production code: the net diff is the same, the history is not" 1 normal diff-changed
+# the SAME change on a newer main whose panel no longer compiles: the diff (so its fingerprint) is the same, the file that would land is not
+MAIN_CLEAN3=$(git -C "$REPO" rev-parse main)
+newb; app "$PANEL" 8; fin; doneb; B=$BR
+M=$(mvs mainbreak "git -C '$REPO' checkout -q main" "awk 'NR==1{print \"def broken(:\"; next} {print}' '$REPO/$PANEL' > '$REPO/$PANEL.new'" "mv '$REPO/$PANEL.new' '$REPO/$PANEL'" "git -C '$REPO' add -A" "git -C '$REPO' commit -q -m main-breaks-the-panel" "git -C '$REPO' checkout -q '$B'" "git -C '$REPO' rebase -q main" "git -C '$REPO' checkout -q main")
+cdec "$B" DRV_BEAD="$GOOD" DRV_MOVE="$M"; cexpect "main moved and its panel does not compile any more: the same change would land in a file that does not compile" 1 normal no-longer-eligible
+case "$(field CWHY)" in *"$PANEL"*compile*) ok "  …the revocation names the file and says it does not compile" ;; *) bad "  …the revocation should say the panel does not compile: '$(field CWHY)'" ;; esac
+git -C "$REPO" checkout -q main; git -C "$REPO" reset -q --hard "$MAIN_CLEAN3"
+# …and an edit that would now sit next to a writer main has just gained: asked again at the push, with the files as they are NOW
+newb; insafter 80 'shown = 1'; fin; doneb; B=$BR
+M=$(mvs mainwriter "git -C '$REPO' checkout -q main" "awk 'NR==60{print \"_bd_write(store, labels)\"; next} {print}' '$REPO/$PANEL' > '$REPO/$PANEL.new'" "mv '$REPO/$PANEL.new' '$REPO/$PANEL'" "git -C '$REPO' add -A" "git -C '$REPO' commit -q -m main-gains-a-writer" "git -C '$REPO' checkout -q '$B'" "git -C '$REPO' rebase -q main" "git -C '$REPO' checkout -q main")
+cdec "$B" DRV_BEAD="$GOOD" DRV_MOVE="$M"; cexpect "main moved and gained a writer 20 lines from the edit: the change that would land is next to a writer" 1 normal no-longer-eligible
+git -C "$REPO" checkout -q main; git -C "$REPO" reset -q --hard "$MAIN_CLEAN3"
 
 # ── 4. the record: marker metadata and the jsonl event the report reads ──────────────────────────────────────
 echo "── 4. gate_lowrisk_record ──"
@@ -785,22 +907,23 @@ HDR
     esac
   done
 fi
-# the revocation handler is the fast lane's, and the low-risk lane's revocation arrives at it with the same result code: the REASON it records has to say WHICH lane was
-# granted and then revoked (the Mayor reads it on the marker), and a fast-lane revocation has to read exactly as before
+# the revocation handler is the fast lane's, and the low-risk lane's revocation arrives at it with the same result code: EVERYTHING it writes on the bead has to say WHICH lane was
+# granted and then revoked (the Mayor reads the marker's comment, the gate-run's comment and its close reason; gate attempt 1 found three of the four still saying "Fast lane ... ga-atsahv"
+# for a low-risk revocation), and a fast-lane revocation has to read exactly as before, word for word
 REV=$(extract_block "$DISPATCHER" fastlane-lane-revoked)
-rev_run() { # <name-or-empty> → the recorded lane / code / reason, as the recorder was handed them
+rev_run() { # <name-or-empty> [skipped 0|1] → what the handler recorded and wrote, in order, with every bd / status / warn call echoed
   { cat <<'HDR'
 set -uo pipefail
-warn() { :; }
-bd() { :; }
-set_gate_status() { :; }
+warn() { echo "WARN: $*"; }
+bd() { echo "BD: $*"; }
+set_gate_status() { echo "STATUS: $*"; }
 gate_fastlane_record() { echo "RECORDED lane=$GATE_LANE code=$GATE_LANE_REASON_CODE reason=$GATE_LANE_REASON"; }
 gate_requeue_respecting_external() { return 0; }
-gate_requeue_narrate() { _RQ_SKIPPED=0; }
-GC_CITY=/city; MARKER_ID=mk-1; BEAD_ID=ga-x; BRANCH=feat/x; RIG=whatsapp_automation; QG_LOG=/dev/null; BEAD_CITY=/city; GATE_RUN_ID=unknown
+GC_CITY=/city; MARKER_ID=mk-1; BEAD_ID=ga-x; BRANCH=feat/x; RIG=whatsapp_automation; QG_LOG=/dev/null; BEAD_CITY=/city; GATE_RUN_ID=run-1
 MERGE_RESULT=failed_lane_revoked; GATE_LANE=lowrisk; GATE_LANE_CONFIRM_CODE=diff-changed; GATE_LANE_CONFIRM_WHY="the diff moved"
-f() {
 HDR
+    printf 'gate_requeue_narrate() { _RQ_SKIPPED=%s; _RQ_WHY="the cap"; }\n' "${2:-0}"
+    printf 'f() {\n'
     if [ -n "$1" ]; then printf 'GATE_LANE_REVOKED_NAME=%s\n' "$1"; fi
     printf '%s\n' "$REV"
     printf '  echo "FELL-THROUGH"\n}\nf\n'
@@ -811,8 +934,21 @@ if [ -z "$REV" ]; then bad "the fastlane-lane-revoked block is gone"; else
   O=$(rev_run low-risk)
   case "$O" in *"RECORDED lane=normal code=revoked-at-push reason=low-risk lane granted, then revoked at the push (diff-changed): the diff moved"*) ok "a low-risk revocation is recorded as one: lane normal, code revoked-at-push, reason names the low-risk lane" ;; *) bad "low-risk revocation record: $O" ;; esac
   case "$O" in *FELL-THROUGH*) bad "the handler fell through instead of returning" ;; *) ok "  …and the handler returns (a re-queue, never a FAIL)" ;; esac
+  case "$O" in *"BD: -C /city comment mk-1 Low-risk lane revoked at the push (ga-8i21njd): the diff moved — NOT a code FAIL, and nothing was pushed. Marker re-queued for the normal gate"*) ok "  …the MARKER's comment names the low-risk lane and its bead" ;; *) bad "  …marker comment: $O" ;; esac
+  case "$O" in *"BD: -C /city comment run-1 Gate run ended without a verdict (low-risk lane revoked at the push, ga-8i21njd): marker mk-1 re-queued for the normal gate. NOT a FAIL."*) ok "  …the GATE-RUN's comment names it" ;; *) bad "  …gate-run comment: $O" ;; esac
+  case "$O" in *"BD: -C /city close run-1 -r gate-run superseded (terminal) — low-risk lane revoked at the push (ga-8i21njd), marker mk-1 re-queued for the normal gate. Closed by dispatcher."*) ok "  …the gate-run's CLOSE REASON names it" ;; *) bad "  …close reason: $O" ;; esac
+  case "$O" in *"WARN: ga-8i21njd: low-risk lane granted, then revoked at the push"*) ok "  …and so does the dispatcher's own warning" ;; *) bad "  …warning: $O" ;; esac
+  case "$O" in *"Fast lane"*|*"fast lane"*|*ga-atsahv*) bad "  …something the handler wrote for a LOW-RISK revocation still says fast lane / ga-atsahv: $O" ;; *) ok "  …and nothing it wrote says fast lane or ga-atsahv" ;; esac
+  O=$(rev_run low-risk 1)
+  case "$O" in *"BD: -C /city comment mk-1 Low-risk lane revoked at the push (ga-8i21njd): the diff moved — NOT a code FAIL, and nothing was pushed. The marker was NOT re-queued: the cap."*) ok "  …and the variant for a marker that could NOT be re-queued says it too" ;; *) bad "  …not-re-queued comment: $O" ;; esac
   O=$(rev_run "")
   case "$O" in *"RECORDED lane=normal code=revoked-at-push reason=fast lane granted, then revoked at the push (diff-changed): the diff moved"*) ok "a fast-lane revocation reads exactly as before (the name is unset)" ;; *) bad "fast revocation record changed: $O" ;; esac
+  case "$O" in *"BD: -C /city comment mk-1 Fast lane revoked at the push (ga-atsahv): the diff moved — NOT a code FAIL, and nothing was pushed. Marker re-queued for the normal gate (the lane is decided afresh on the branch as it is now)."*) ok "  …its marker comment is word for word what it was" ;; *) bad "  …fast marker comment changed: $O" ;; esac
+  case "$O" in *"BD: -C /city comment run-1 Gate run ended without a verdict (fast lane revoked at the push, ga-atsahv): marker mk-1 re-queued for the normal gate. NOT a FAIL."*) ok "  …its gate-run comment too" ;; *) bad "  …fast gate-run comment changed: $O" ;; esac
+  case "$O" in *"BD: -C /city close run-1 -r gate-run superseded (terminal) — fast lane revoked at the push (ga-atsahv), marker mk-1 re-queued for the normal gate. Closed by dispatcher."*) ok "  …its close reason too" ;; *) bad "  …fast close reason changed: $O" ;; esac
+  case "$O" in *"WARN: ga-atsahv: fast lane granted, then revoked at the push"*) ok "  …and its warning" ;; *) bad "  …fast warning changed: $O" ;; esac
+  O=$(rev_run "" 1)
+  case "$O" in *"BD: -C /city comment mk-1 Fast lane revoked at the push (ga-atsahv): the diff moved — NOT a code FAIL, and nothing was pushed. The marker was NOT re-queued: the cap."*) ok "  …and the variant for a marker that could not be re-queued" ;; *) bad "  …fast not-re-queued comment changed: $O" ;; esac
 fi
 lnum() { grep -n "$1" "$DISPATCHER" | head -1 | cut -d: -f1; }   # the line number of the first match, or nothing
 L_FLLOAD=$(lnum 'SELFTEST-EXTRACT fastlane-lib-load: END'); L_LRLOAD=$(lnum 'SELFTEST-EXTRACT lowrisk-lib-load: BEGIN')
@@ -832,6 +968,20 @@ if [ -n "$L_FLC_E" ] && [ -n "$L_PUSH" ] && [ "$L_FLC_E" -lt "$L_PUSH" ]; then
   EXEC_BETWEEN=$(sed -n "$((L_FLC_E+1)),$((L_PUSH-1))p" "$DISPATCHER" | grep -v -E '^[[:space:]]*(#|$)' || true)
   [ -z "$EXEC_BETWEEN" ] && ok "nothing executable between the fast lane's confirmation and the push" || bad "something executable crept in before the push: $EXEC_BETWEEN"
 else bad "could not find the push marker: fast-confirm-end=$L_FLC_E push=$L_PUSH"; fi
+
+# ── 6. what the lane SAYS about the panel (gate attempt 1, root-class:comment-lies) ─────────────────────────────────────────────────────────────────────
+# The panel file is not a file that only reads and renders: it has its own write routes. The lib's header, the path-class comment and the runbook all said it was; the claim made the next reader
+# stop looking for the hole. These pin the correction, not the prose: the false claim is gone, and the text names what the file DOES have (its own writers) and what the lane does about them.
+echo "── 6. the lane does not call the panel read-only ──"
+RUNBOOK="$SELF_DIR/../../../docs/runbooks/gate-lane-lowrisk.md"
+for f in "$LIB" "$RUNBOOK"; do
+  if [ ! -r "$f" ]; then bad "cannot read $(basename "$f") to check what it claims"; continue; fi
+  if grep -n -i -E 'only reads and renders|only READS and RENDERS|reads and renders|lê e desenha|só leem|só lê' "$f" >/dev/null 2>&1; then
+    bad "$(basename "$f") still claims the panel only reads and renders: $(grep -n -i -E 'only reads and renders|only READS and RENDERS|reads and renders|lê e desenha|só leem|só lê' "$f" | head -2 | cut -c1-140 | tr '\n' ' ')"
+  else ok "$(basename "$f") makes no claim that the panel only reads and renders"; fi
+  if grep -q '_bd_write' "$f"; then ok "$(basename "$f") names the panel's own writers (_bd_write)"; else bad "$(basename "$f") does not name the panel's own writers"; fi
+done
+grep -q 'compile' "$RUNBOOK" 2>/dev/null && grep -q '40 linhas' "$RUNBOOK" 2>/dev/null && ok "the runbook says the panel file is compiled and that an edit within 40 lines of a writer is reviewed" || bad "the runbook does not describe the syntax check and the 40-line window"
 
 echo
 echo "gate-lane-lowrisk.selftest: $PASS passed, $FAIL failed"
