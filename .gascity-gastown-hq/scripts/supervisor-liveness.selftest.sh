@@ -74,7 +74,7 @@ run_at() {
       SRW_SUPERVISOR_PLIST="$SCRATCH_ROOT/absent.plist" "$@" /bin/bash "$SRC" >"$SCRATCH_ROOT/last.out" 2>&1
 }
 kicks()  { local f="$1/.fake/kickstart.log"; [ -f "$f" ] && wc -l < "$f" | tr -d ' ' || echo 0; }
-kickk()  { local f="$1/.fake/kickstart.log"; [ -f "$f" ] && grep -c -- ' -k ' "$f" || echo 0; }
+kickk()  { local f="$1/.fake/kickstart.log"; if [ -f "$f" ]; then grep -c -- ' -k ' "$f" || true; else echo 0; fi; }
 notes()  { local f="$1/.fake/notify.log";    [ -f "$f" ] && wc -l < "$f" | tr -d ' ' || echo 0; }
 mkcity() { local c="$SCRATCH_ROOT/$1"; mkdir -p "$c/.fake"; : > "$SCRATCH_ROOT/sup.log"; echo "$c"; }
 T0=1797500000
