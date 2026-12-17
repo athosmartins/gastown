@@ -35,7 +35,20 @@ W = {"cr": 0.1, "cw1": 2.0, "cw5": 1.25, "inp": 1.0, "out": 5.0}
 DEFAULT_CITY = "/Users/athos/gt/.gascity-gastown-hq"
 USAGE = "uso: ctx-ab-report.py [--since YYYY-MM-DD (padrão: 14 dias atrás)] [--city DIR] [--json]"
 LOG_RE = re.compile(r"^(\S+) .*CTX-AB arm=(\w+) template=(\S+) .*?uuid=(\S+) window=(\S+)")
-UNTIMED = "9999"  # a session with no first_ts sorts LAST: it can never be taken as the earliest draw by accident
+UNTIMED = "9999"  # a session with no usable first_ts sorts LAST: it can never be taken as the earliest draw by accident
+GATE_TS = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"  # what the gate writes, and the format gate-refusal-meter.py parses
+LEDGER_TS = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z"
+
+
+def is_ts(s, shape):
+    """True only for a str of that zero-padded shape AND a real date and time: timestamps are ordered as strings here, so anything else would sort wrong."""
+    if not isinstance(s, str) or not re.fullmatch(shape, s):
+        return False
+    try:
+        datetime.datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return False
+    return True
 
 
 def read_lines(path):
@@ -90,7 +103,7 @@ def read_ledger(lines):
 
 def first_verdicts(lines):
     """bead -> (ts, result) of its FIRST real verdict. -> (dict, bad, unusable)."""
-    # vazio → ({}, 0, 0); linha ilegível → bad; veredito sem bead/ts → unusable (contado, nunca "uma bead anônima")
+    # vazio → ({}, 0, 0); linha ilegível → bad; veredito sem bead ou sem ts válido → unusable (contado, nunca "uma bead anônima" nem "o 1º veredito")
     first, bad, unusable = {}, 0, 0
     rows = []
     for l in lines:
@@ -105,7 +118,7 @@ def first_verdicts(lines):
             continue
         if d.get("event") != "dispatcher_complete" or str(d.get("dry_run")) == "1" or d.get("result") not in ("PASS", "FAIL"):
             continue
-        if not isinstance(d.get("bead"), str) or not d["bead"].strip() or not isinstance(d.get("ts"), str):
+        if not isinstance(d.get("bead"), str) or not d["bead"].strip() or not is_ts(d.get("ts"), GATE_TS):
             unusable += 1
             continue
         rows.append((d["ts"], len(rows), d["bead"], d["result"]))
@@ -137,7 +150,8 @@ def measure(arms, ledger, first, since):
         role = r.get("role")
         a = arms.get(r.get("sid"))
         buckets = r.get("buckets") if isinstance(r.get("buckets"), dict) else {}
-        ft = r.get("first_ts") if isinstance(r.get("first_ts"), str) and r.get("first_ts") else None
+        # vazio/ausente → None (sem hora); ilegível (não é um horário) → None também: se inscrita, conta em `untimed`; nunca passa na frente de uma sessão com hora
+        ft = r.get("first_ts") if is_ts(r.get("first_ts"), LEDGER_TS) else None
         if a and ft is None:
             untimed += 1
         turns = cr = c = 0
@@ -223,8 +237,9 @@ def render(rep):
     if g["state"] != "ok":
         L.append("GUARDA  sem dado (%s)" % g["why"])
     else:
-        L.append("GUARDA  1ª tentativa treat − control = %+.1f pp (z=%+.2f) → %s;  custo/bead %+.1f%%, custo/aprovada-na-1ª %s  (o teto de economia: revisor do gate fora da conta)" % (
-            g["delta_pp"], g["z"], g["verdict"], g["cost_per_bead_delta_pct"], "%+.1f%%" % g["cost_per_approved_delta_pct"] if g["cost_per_approved_delta_pct"] is not None else "sem dado"))
+        bead_d, ok_d = ("%+.1f%%" % x if x is not None else "sem dado" for x in (g["cost_per_bead_delta_pct"], g["cost_per_approved_delta_pct"]))  # None = no percentage (nothing to divide by)
+        L.append("GUARDA  1ª tentativa treat − control = %+.1f pp (z=%+.2f) → %s;  custo/bead %s, custo/aprovada-na-1ª %s  (o teto de economia: revisor do gate fora da conta)" % (
+            g["delta_pp"], g["z"], g["verdict"], bead_d, ok_d))
     if rep["gaps"]:
         L.append("")
         L.append("LACUNAS  " + "; ".join(rep["gaps"]))
