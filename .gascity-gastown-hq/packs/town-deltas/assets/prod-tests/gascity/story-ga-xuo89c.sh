@@ -7,23 +7,31 @@
 #
 # Verifies on the DEPLOYED $CITY/scripts/supervisor-restart-watchdog.sh (the file
 # launchd runs in place), under /bin/bash 3.2 (the interpreter the plist names):
-#   1. it parses under /bin/bash and has exactly ONE launchctl mutation — a
-#      `kickstart -k` on the supervisor label, the cooldown stamped before it and
-#      the restart credited to the guard only after it;
+#   1. it parses under /bin/bash and has exactly TWO launchctl mutations, both on
+#      the supervisor label: the fd guard's `kickstart -k` (the cooldown stamped
+#      before it, the restart credited to the guard only after it) and, since
+#      ga-o7l5t36, the liveness guard's plain `kickstart` (no -k: a job with no
+#      pid has nothing to kill). Same invariant as section K of
+#      supervisor-restart-watchdog.selftest.sh, which this file mirrors: when one
+#      changes, the other changes in the same commit;
 #   2. a REAL run of it against fake launchctl/lsof/tmux/notify in a throwaway
 #      dir, with the DEFAULT thresholds: 100 fds -> recorded only; 40,001 fds ->
 #      exactly one kickstart, notify -p 4, ledger evidence (new pid, fds_after,
 #      tmux sessions before/after); an immediate second >40k -> cooldown, no
 #      second kickstart; an lsof that fails/hangs -> fds:null and no kickstart;
 #      a kickstart that FAILS credits nothing, so the next real death is counted.
-#      The fakes sit first on PATH, so the real supervisor is never touched.
+#      The fakes sit first on PATH, so the real supervisor is never touched. The
+#      runs go back to back, so each sets SRW_SAMPLE_EVERY=0 (the real job takes a
+#      full sample once per 14 min since ga-o7l5t36) and points the KeepAlive
+#      audit at a plist that does not exist (it would read the host's real one).
 # The feature's own selftest (70+ assertions, minutes at this city's load) is NOT
 # re-run here; set RUN_FULL_SELFTEST=1 to include it.
 # Informational only (never fails): whether the live launchd job runs this file
-# and whether the live ledger already carries the `fds` field (AC2 — the job is a
-# StartInterval=900 one, so the first record with it lands within 15 min of the
-# deploy), and whether a real >40k event has already left its evidence (AC3 —
-# that one only exists after the first real event).
+# and whether the live ledger already carries the `fds` field (AC2 — the job ticks
+# every 900 s until the ga-o7l5t36 plist (StartInterval=60) is reloaded, and takes
+# a full sample at most every 14 min after that, so either way the first record
+# with it lands within 15 min of the deploy), and whether a real >40k event has
+# already left its evidence (AC3 — that one only exists after the first real event).
 #
 # Called by run.sh after deploy (STORY_ID=ga-xuo89c). Exits 0 on pass.
 
@@ -45,16 +53,18 @@ log "Checking the deployed watchdog parses under /bin/bash (what launchd runs)..
 /bin/bash -n "$WD" || fail "$WD does not parse under /bin/bash (3.2)"
 log "  parses ✓"
 
-log "Checking the only launchctl mutation is the guarded kickstart..."
+log "Checking the only launchctl mutations are the two guarded kickstarts (fd guard -k, liveness guard plain)..."
 CODE="$(grep -vE '^[[:space:]]*#' "$WD")"
 KS="$(printf '%s\n' "$CODE" | grep -cE 'launchctl[[:space:]]+kickstart')"
-[[ "$KS" == "1" ]] || fail "expected exactly one 'launchctl kickstart' in the code, found $KS"
-printf '%s\n' "$CODE" | grep -qE 'launchctl kickstart -k "gui/\$\{UID_NUM\}/\$\{SUPERVISOR_LABEL\}"' \
-  || fail "the kickstart is not 'kickstart -k gui/\${UID_NUM}/\${SUPERVISOR_LABEL}'"
+KS_K="$(printf '%s\n' "$CODE" | grep -cE 'launchctl kickstart -k "gui/\$\{UID_NUM\}/\$\{SUPERVISOR_LABEL\}"')"
+KS_PLAIN="$(printf '%s\n' "$CODE" | grep -cE 'launchctl kickstart "gui/\$\{UID_NUM\}/\$\{SUPERVISOR_LABEL\}"')"
+[[ "$KS" == "2" && "$KS_K" == "1" && "$KS_PLAIN" == "1" ]] \
+  || fail "expected one 'kickstart -k' (fd guard) + one plain 'kickstart' (liveness guard), both on gui/\${UID_NUM}/\${SUPERVISOR_LABEL}; found $KS 'launchctl kickstart' line(s), -k=$KS_K, plain=$KS_PLAIN"
 if printf '%s\n' "$CODE" | grep -qE 'launchctl[[:space:]]+(bootout|bootstrap|unload|load|stop|start|kill|remove|disable|enable)|pkill|killall'; then
   fail "the watchdog contains a launchctl bootout/unload/stop-style call or a pkill"
 fi
-L_KICK="$(printf '%s\n' "$CODE" | grep -n 'launchctl kickstart' | head -1 | cut -d: -f1)"
+# the cooldown/credit ordering below is the fd guard's: it is the -k kickstart, not the liveness one
+L_KICK="$(printf '%s\n' "$CODE" | grep -n 'launchctl kickstart -k' | head -1 | cut -d: -f1)"
 L_COOL="$(printf '%s\n' "$CODE" | grep -n '_srw_guard_state_write null "\${SUP_PID' | head -1 | cut -d: -f1)"
 [[ -n "$L_COOL" && -n "$L_KICK" && "$L_COOL" -lt "$L_KICK" ]] \
   || fail "the cooldown stamp (line ${L_COOL:-none}) must be written before the kickstart (line ${L_KICK:-none})"
@@ -63,7 +73,7 @@ N_CREDIT="$(printf '%s\n' "$CODE" | grep -c '_srw_guard_state_write "\$RUNS"')"
 L_CREDIT="$(printf '%s\n' "$CODE" | grep -n '_srw_guard_state_write "\$RUNS"' | head -1 | cut -d: -f1)"
 [[ "$N_CREDIT" == "1" && -n "$L_CREDIT" && -n "$L_KICK" && "$L_CREDIT" -gt "$L_KICK" ]] \
   || fail "the restart must be credited only after the kickstart (credit writes: $N_CREDIT, first at line ${L_CREDIT:-none}, kickstart at line ${L_KICK:-none})"
-log "  one kickstart -k on the supervisor label, cooldown stamped before it, the restart credited after it ✓"
+log "  two kickstarts on the supervisor label (fd guard -k, liveness plain); the -k one has its cooldown stamped before it and the restart credited after it ✓"
 
 log "Running the deployed watchdog against fake launchctl/lsof/tmux/notify (default thresholds, state in a throwaway dir)..."
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/story-ga-xuo89c.XXXXXX")" || fail "cannot create a scratch dir"
@@ -113,7 +123,7 @@ chmod +x "$FAKE"/*
 run_wd() {
   env PATH="$FAKE:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin" \
       GC_CITY_PATH="$WORK/city" GC_SUPERVISOR_LOG="$WORK/supervisor.log" TMPDIR="$WORK/tmp" \
-      FAKE_DIR="$WORK/fake" SRW_LSOF_TIMEOUT=2 "$@" /bin/bash "$WD" >"$WORK/last.out" 2>&1
+      FAKE_DIR="$WORK/fake" SRW_LSOF_TIMEOUT=2 SRW_SAMPLE_EVERY=0 SRW_SUPERVISOR_PLIST="$WORK/absent.plist" "$@" /bin/bash "$WD" >"$WORK/last.out" 2>&1
 }
 mkdir -p "$WORK/fake"
 LEDGER="$WORK/city/.gc/logs/supervisor-restart-watchdog.jsonl"
@@ -152,7 +162,7 @@ log "  >40k again right away -> cooldown, still one kickstart ✓"
 C3="$WORK/city3"; mkdir -p "$C3"
 run_wd3() { env PATH="$FAKE:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin" \
       GC_CITY_PATH="$C3" GC_SUPERVISOR_LOG="$WORK/supervisor.log" TMPDIR="$WORK/tmp" \
-      FAKE_DIR="$WORK/fake3" SRW_LSOF_TIMEOUT=2 "$@" /bin/bash "$WD" >"$WORK/last.out" 2>&1; }
+      FAKE_DIR="$WORK/fake3" SRW_LSOF_TIMEOUT=2 SRW_SAMPLE_EVERY=0 SRW_SUPERVISOR_PLIST="$WORK/absent.plist" "$@" /bin/bash "$WD" >"$WORK/last.out" 2>&1; }
 mkdir -p "$WORK/fake3"
 LEDGER3="$C3/.gc/logs/supervisor-restart-watchdog.jsonl"
 run_wd3 FAKE_RUNS=10 FAKE_LSOF_FDS=50000 FAKE_KICKSTART_FAIL=1
@@ -172,7 +182,7 @@ for MODE in fail slow; do
   C2="$WORK/city2-$MODE"; mkdir -p "$C2"
   env PATH="$FAKE:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin" \
       GC_CITY_PATH="$C2" GC_SUPERVISOR_LOG="$WORK/supervisor.log" TMPDIR="$WORK/tmp" \
-      FAKE_DIR="$WORK/fake" FAKE_LSOF_MODE=$MODE SRW_LSOF_TIMEOUT=2 /bin/bash "$WD" >"$WORK/last.out" 2>&1
+      FAKE_DIR="$WORK/fake" FAKE_LSOF_MODE=$MODE SRW_LSOF_TIMEOUT=2 SRW_SAMPLE_EVERY=0 SRW_SUPERVISOR_PLIST="$WORK/absent.plist" /bin/bash "$WD" >"$WORK/last.out" 2>&1
   R="$(tail -1 "$C2/.gc/logs/supervisor-restart-watchdog.jsonl")"
   [[ "$(jq -r .fds <<<"$R")" == "null" && "$(jq -r .guard_action <<<"$R")" == "unreadable" && "$(nlines "$WORK/fake/kickstart.log")" == "1" ]] \
     || fail "lsof $MODE: expected fds:null, unreadable, and no new kickstart: $R"
