@@ -1188,11 +1188,17 @@ classify_inflight_gap1() {
 # re-committed content by patch-id, not sha) — i.e. the branch's content is
 # fully merged regardless of sha lineage.
 #
-# FAIL-CLOSED: any non-"0"/empty/error count → rc1 (treated as NOT merged), so
-# the caller keeps the existing safe skip:not-merged path on any doubt.
+# THREE answers (ga-gn8qv3eg, gate round 3): rc0 merged; rc1 ANSWERED, a count above 0 (not merged);
+# rc2 the range could not be READ (a ref or commit this clone does not hold, git rc != 0, or a count that
+# is not a number). A caller that only asks `if guard_content_merged` (GAP-1) keeps treating rc1 and rc2
+# alike, as "not merged", the existing safe skip:not-merged path on any doubt; GAP-2 tells them apart,
+# because there "not merged" re-arms a second builder and "could not read" must not.
 guard_content_merged() {
-  local main_ref="$1" branch_ref="$2" n
-  n=$(git -C "$GC_CITY" rev-list --count --cherry-pick --right-only "${main_ref}...${branch_ref}" 2>/dev/null || echo ERR)
+  local main_ref="$1" branch_ref="$2" n gcm_rc=0
+  # vazio → impossível (rev-list --count sempre imprime um número; vazio é lido como ilegível, rc 2); falhou/ilegível (rc != 0 ou não numérico) → rc 2, nunca "não mergeado"
+  n=$(git -C "$GC_CITY" rev-list --count --cherry-pick --right-only "${main_ref}...${branch_ref}" 2>/dev/null) || gcm_rc=$?
+  [ "$gcm_rc" = "0" ] || return 2
+  case "$n" in ''|*[!0-9]*) return 2 ;; esac
   [ "$n" = "0" ]
 }
 
@@ -8767,7 +8773,8 @@ Propagated from $SLING_ID: $GATE_FEEDBACK" 2>/dev/null || true
           log "GAP-2: $SC_ID — active gate marker found ($GAP2_ACTIVE_HIT) — skipping branch/merge search, waiting for the gate instead"
         else
           GAP2_MAIN_SHA=""
-          git -C "$GC_CITY" fetch origin main --quiet 2>/dev/null || true
+          # fetch origin main: ok → origin/main is current; falhou (rc != 0: ref-lock collision, a blip after the ls-remote) → GAP2_READ_FAILED=1 — the stale local origin/main below is still read, but a merge it does not show is "cannot tell", not "not delivered"
+          git -C "$GC_CITY" fetch origin main --quiet 2>/dev/null || GAP2_READ_FAILED=1
           GAP2_MAIN_SHA=$(git -C "$GC_CITY" rev-parse "origin/main" 2>/dev/null || echo "")
 
           if [ -n "$GAP2_MAIN_SHA" ]; then
@@ -8800,11 +8807,20 @@ Propagated from $SLING_ID: $GATE_FEEDBACK" 2>/dev/null || true
               done
               [ -z "$GAP2_BRANCH_SHA" ] && continue
 
-              if git -C "$GC_CITY" merge-base --is-ancestor "$GAP2_BRANCH_SHA" "$GAP2_MAIN_SHA" 2>/dev/null; then
-                GAP2_MERGE_VERIFIED=1; break
-              elif guard_content_merged "$GAP2_MAIN_SHA" "$GAP2_BRANCH_SHA"; then
+              # merge-base --is-ancestor: rc 0 → the tip IS in main (merged); rc 1 → ANSWERED, not an ancestor; falhou/ilegível (any other rc: 128 = the tip is not in this clone, "Not a valid commit name") → GAP2_READ_FAILED=1, never the answer "not an ancestor"
+              GAP2_MB_RC=0
+              git -C "$GC_CITY" merge-base --is-ancestor "$GAP2_BRANCH_SHA" "$GAP2_MAIN_SHA" 2>/dev/null || GAP2_MB_RC=$?
+              if [ "$GAP2_MB_RC" = "0" ]; then
                 GAP2_MERGE_VERIFIED=1; break
               fi
+              [ "$GAP2_MB_RC" = "1" ] || GAP2_READ_FAILED=1
+              # content check (rebased/squashed): rc 0 → merged by patch-id; rc 1 → ANSWERED, not merged; rc 2 (the range could not be read) → GAP2_READ_FAILED=1
+              GAP2_CM_RC=0
+              guard_content_merged "$GAP2_MAIN_SHA" "$GAP2_BRANCH_SHA" || GAP2_CM_RC=$?
+              if [ "$GAP2_CM_RC" = "0" ]; then
+                GAP2_MERGE_VERIFIED=1; break
+              fi
+              [ "$GAP2_CM_RC" = "1" ] || GAP2_READ_FAILED=1
             done
 
             # ga-v0gj8: the branch-pattern search above assumes every

@@ -93,7 +93,7 @@ git() {
         none)  return 0 ;;
         fail)  echo "fatal: not a git repository" >&2; return 128 ;;
       esac ;;
-    fetch)      return 0 ;;
+    fetch)      return "${SCN_FETCH_RC:-0}" ;;
     rev-parse)  printf '%s\n' "${SCN_MAIN_SHA:-}"; return 0 ;;
     merge-base) return "${SCN_ANCESTOR_RC:-1}" ;;
     log)
@@ -289,6 +289,37 @@ eq  "G10 the SLING's branch shows on origin at its last pattern, the parent's ow
 has "G10 …a merge that WAS verified closes the parent whatever else failed" "$CALLS" "CLOSE ga-par1"
 hasnt "G10 …and nothing is re-armed" "$CALLS" "REARM"
 
+# ga-gn8qv3eg, gate round 3: the commit reads of the merge check. merge-base rc 0 = ancestor, 1 = answered "not an ancestor", anything else (128:
+# the tip is not in this clone) = a read that FAILED; guard_content_merged answers 0 merged, 1 not merged, 2 could not read.
+run $R SCN_LS=found SCN_LS_SHA=$SHA_C SCN_ANCESTOR_RC=128 SCN_CONTENT_RC=2
+eq  "G11 the tip is not in this clone (merge-base rc 128, the content check cannot read it either): the region finishes" "$RC" "0"
+hasnt "G11 …and needs-fix is NOT re-armed (a second builder for a fix that may be on main)" "$CALLS" "REARM"
+eq    "G11 …no write of any kind to the bead" "$(wrote)" ""
+has   "G11 …the skip says why, in the log" "$OUT" "read FAILED"
+
+run $R SCN_LS=found SCN_LS_SHA=$SHA_C SCN_ANCESTOR_RC=128 SCN_CONTENT_RC=1
+eq  "G12 merge-base cannot read the tip (rc 128) and the content check ANSWERS 'not merged': the region finishes" "$RC" "0"
+hasnt "G12 …needs-fix is NOT re-armed (one of the two reads failed)" "$CALLS" "REARM"
+
+run $R SCN_LS=found SCN_LS_SHA=$SHA_C SCN_ANCESTOR_RC=1 SCN_CONTENT_RC=2
+eq  "G13 merge-base ANSWERS 'not an ancestor' but the content check cannot read the range (rc 2): the region finishes" "$RC" "0"
+hasnt "G13 …needs-fix is NOT re-armed" "$CALLS" "REARM"
+has   "G13 …the skip says why, in the log" "$OUT" "read FAILED"
+
+run $R SCN_LS=found SCN_LS_SHA=$SHA_C SCN_ANCESTOR_RC=128 SCN_CONTENT_RC=0
+eq  "G14 merge-base cannot read the tip but the content check proves it merged: the region finishes" "$RC" "0"
+has "G14 …positive evidence wins over a failed read: closed as delivered" "$CALLS" "CLOSE ga-par1"
+hasnt "G14 …not re-armed" "$CALLS" "REARM"
+
+run $R SCN_LS=none SCN_REF=none SCN_LOGLIST=none SCN_FETCH_RC=1
+eq  "G15 'git fetch origin main' FAILS (the local origin/main may be stale), nothing shows the fix: the region finishes" "$RC" "0"
+hasnt "G15 …and needs-fix is NOT re-armed (a stale main read as truth is not 'not delivered')" "$CALLS" "REARM"
+has   "G15 …the skip says why, in the log" "$OUT" "read FAILED"
+
+run $R SCN_LS=found SCN_LS_SHA=$SHA_C SCN_ANCESTOR_RC=0 SCN_FETCH_RC=1
+eq  "G16 the fetch fails but the stale origin/main already holds the tip: the region finishes" "$RC" "0"
+has "G16 …a verified merge still closes the parent" "$CALLS" "CLOSE ga-par1"
+
 # ── the pure verdict ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 echo "V. classify_gap2_bugtask_verdict <merge_verified> <has_untracked_marker> <has_active_marker> <read_failed>"
 verdict() { "$BASH_BIN" -c 'GATE_GUARD_LIB_ONLY=1 . "$1"; shift; classify_gap2_bugtask_verdict "$@"' _ "$GUARD" "$@" 2>&1; }
@@ -298,6 +329,17 @@ eq "V3 the legacy 3-argument call: keep, as before"                    "$(verdic
 eq "V4 merge verified wins over a failed read"                         "$(verdict 1 0 0 1)" "close:merge-verified"
 eq "V5 untracked delivery wins over a failed read"                     "$(verdict 0 1 0 1)" "close:untracked-delivery"
 eq "V6 an active marker wins over a failed read (wait, do not skip)"   "$(verdict 0 0 1 1)" "wait:active-marker"
+
+# ── C. guard_content_merged: three answers (0 merged, 1 answered "not merged", 2 could not read) ───────────────────────────────────────
+echo "C. guard_content_merged <main_ref> <branch_ref>"
+gcm() {   # gcm <stdout of rev-list> <rc of rev-list> → the rc of guard_content_merged
+  GCM_OUT="$1" GCM_RC="$2" "$BASH_BIN" -c 'GATE_GUARD_LIB_ONLY=1 . "$1"; git() { printf "%s\n" "$GCM_OUT"; return "$GCM_RC"; }; r=0; guard_content_merged m b || r=$?; echo "$r"' _ "$GUARD" 2>&1 | tail -n 1
+}
+eq "C1 rev-list counts 0 commits left: merged (rc 0)"                           "$(gcm 0 0)"    "0"
+eq "C2 rev-list counts 3 commits left: ANSWERED not merged (rc 1)"              "$(gcm 3 0)"    "1"
+eq "C3 rev-list fails (rc 128, a commit this clone does not hold): rc 2, not 'not merged'" "$(gcm '' 128)" "2"
+eq "C4 rev-list prints something that is not a number: rc 2"                    "$(gcm garbage 0)" "2"
+eq "C5 rev-list prints nothing at rc 0: rc 2 (empty is not '0 left')"           "$(gcm '' 0)"   "2"
 
 # ── X. the same regions against REAL git, real repositories ─────────────────────────────────────────────────────────────────────────────
 # What the stubs above ASSUME, measured: origin reachable + no such branch = rc 0, empty; origin unreachable = rc 128, empty. Fixtures:
@@ -366,6 +408,24 @@ else
   eq  "XG3 real git, origin UNREACHABLE (rc 128), the clone knows origin/main but not the branch: the region finishes" "$RC" "0"
   hasnt "XG3 …and needs-fix is NOT re-armed" "$CALLS" "REARM"
   has   "XG3 …the skip says why, in the log" "$OUT" "read FAILED"
+
+  # a clone of ONLY main: origin is reachable and names the branch tip (ls-remote), but the tip's objects are not in this clone, which is the
+  # ordinary case for a builder branch that is not reachable from main (the only fetch of the arm is 'git fetch origin main')
+  git clone -q --no-local --single-branch -b main "$RG/origin.git" "$RG/lacks" >/dev/null 2>&1 || FIXTURE_OK=0
+  git -C "$RG/lacks" cat-file -e "$FIX_TIP^{commit}" >/dev/null 2>&1 && FIXTURE_OK=0
+  if [ "$FIXTURE_OK" != "1" ]; then
+    bad "XG4 the 'clone without the tip' fixture could not be built"
+  else
+    git -C "$RG/lacks" merge-base --is-ancestor "$FIX_TIP" origin/main >/dev/null 2>&1; XG4_RC=$?
+    eq  "XG4 premise, measured: merge-base --is-ancestor on a tip this clone does not hold exits 128, not 1" "$XG4_RC" "128"
+    run gap2-branch-verdict SCN_REALGIT=1 SCN_CITY="$RG/lacks" SCN_BEAD=ga-abc123
+    eq  "XG4 real git, origin names the branch but the clone lacks its tip: the region finishes" "$RC" "0"
+    hasnt "XG4 …and needs-fix is NOT re-armed (the tip could not be read; same origin and origin/main as XG1)" "$CALLS" "REARM"
+    eq    "XG4 …no write of any kind to the bead" "$(wrote)" ""
+    has   "XG4 …the skip says why, in the log" "$OUT" "read FAILED"
+    XG4_R=0; GC_CITY="$RG/lacks" "$BASH_BIN" -c 'GATE_GUARD_LIB_ONLY=1 . "$1"; GC_CITY="$2"; r=0; guard_content_merged origin/main "$3" || r=$?; echo "$r"' _ "$GUARD" "$RG/lacks" "$FIX_TIP" 2>/dev/null | tail -n 1 > "$T/xg4.rc" || XG4_R=1
+    eq  "XG4 …guard_content_merged on that unreadable range answers rc 2 (real git)" "$(cat "$T/xg4.rc")" "2"
+  fi
 fi
 fi
 
@@ -419,6 +479,12 @@ kill_mutant M17 "GAP-2: the verdict call no longer passes the failed-read flag" 
 kill_mutant M18 "GAP-2: the skip:read-failed arm is gone (it falls to the re-arm)" 'skip:read-failed)' 'skip:read-failed-gone)'
 kill_mutant M19 "verdict: the failed-read answer is gone"                        '{ echo "skip:read-failed"; return; }' '{ :; }'
 kill_mutant M20 "verdict: a failed read now beats a verified merge"              '{ echo "close:merge-verified"; return; }' '{ [ "$read_failed" = "1" ] && { echo "skip:read-failed"; return; }; echo "close:merge-verified"; return; }'
+kill_mutant M21 "GAP-2: a merge-base rc other than 0/1 is no longer a failed read" '[ "$GAP2_MB_RC" = "1" ] || GAP2_READ_FAILED=1' '[ "$GAP2_MB_RC" = "1" ] || :'
+kill_mutant M22 "GAP-2: a content check that could not read the range is no longer a failed read" '[ "$GAP2_CM_RC" = "1" ] || GAP2_READ_FAILED=1' '[ "$GAP2_CM_RC" = "1" ] || :'
+kill_mutant M23 "GAP-2: a failed 'git fetch origin main' is no longer recorded" 'fetch origin main --quiet 2>/dev/null || GAP2_READ_FAILED=1' 'fetch origin main --quiet 2>/dev/null || true'
+kill_mutant M24 "guard_content_merged: a failed rev-list answers 'not merged' (rc 1) again" '[ "$gcm_rc" = "0" ] || return 2' '[ "$gcm_rc" = "0" ] || return 1'
+kill_mutant M25 "guard_content_merged: a count that is not a number answers 'not merged' again" "case \"\$n\" in ''|*[!0-9]*) return 2 ;; esac" ':'
+kill_mutant M26 "GAP-2: a merge-base rc 0 no longer verifies the merge" 'if [ "$GAP2_MB_RC" = "0" ]; then' 'if false; then'
 fi
 
 echo "RESULTADO falhas=$FAIL de $((PASS+FAIL)):$FAILED_IDS"
