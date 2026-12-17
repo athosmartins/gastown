@@ -22,10 +22,11 @@
 #   lê vazio e não casa com letra nenhuma); `-gt 0` por `-ge 0` em `nids -gt 0 && ids_fora -eq 1` (ids_fora só vira 1 com um id não vazio, e um id não vazio já conta em nids).
 #   Rodízio de 03/11 (ga-59jrj3d), os ids que o motor segue listando para as três trocas acima: 13d386aabe (laço das opções), 0d2104d20e e ec78bd7950 (grupo de flags curtas), 2754dbb251 (`nids -gt 0`).
 #   Mortos nele: o `--help` que sai 0, a flag sem valor ANTES do alvo, os 50 reprovados que ainda se confirmam um a um e o json_list/json_clip chamados direto (lista vazia ou que cai toda na limpeza = nada impresso, rc 1).
-# EQUIVALENT 13d386aabe: `-gt` por `-ge` no laco das opcoes: com $# = 0 o case ve $1 vazio e sai pelo `*) break`
-# EQUIVALENT 0d2104d20e ec78bd7950: `-lt` por `-le` na leitura de um grupo de flags curtas: a posicao logo depois do fim le vazio e nao casa com letra nenhuma
+# EQUIVALENT 13d386aabe 6af9d6514a: `-gt` por `-ge` no laco das opcoes (L100 hoje; o id mudou quando a linha andou): com $# = 0 o case ve $1 vazio (o script nao tem `set -u`) e sai pelo `*) break`
+# EQUIVALENT 0d2104d20e ec78bd7950 2302077770: `-lt` por `-le` na leitura de um grupo de flags curtas (L141 hoje; o id mudou quando a linha andou): a posicao logo depois do fim le vazio e nao casa com letra nenhuma
 # EQUIVALENT 2754dbb251: `-gt 0` por `-ge 0` em `nids -gt 0 && ids_fora -eq 1`: ids_fora so vira 1 com um id nao vazio, e um id nao vazio ja conta em nids
 # EQUIVALENT 11d484b01e: `return 0` -> `return 1` no retorno antecipado de tp_resolve (L274, ja resolvido): o unico chamador e a linha solta `tp_resolve` dentro de run_local, que nao le o status, e o script nao tem `set -e` nem trap ERR (so `set -o pipefail`); o rc de run_local vem do `rc=$?` do subshell logo abaixo, nunca do tp_resolve (READ do codigo)
+# EQUIVALENT 3712a53b4c 528d5ce01a: `return 0` -> `return 1` nos outros dois retornos antecipados de tp_resolve (`want = off` em L277 e `-x "$b"` em L279), irmaos do 11d484b01e (L274): o unico chamador e a linha solta `tp_resolve` em run_local, que nao le o status, e o script nao tem `set -e` nem trap ERR (so `set -o pipefail`); o rc de run_local vem do `rc=$?` do subshell logo abaixo (READ do codigo)
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 GP="$HERE/gate-pytest.sh"
