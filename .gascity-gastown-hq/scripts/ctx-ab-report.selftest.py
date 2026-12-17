@@ -191,9 +191,36 @@ class Report(unittest.TestCase):
 
     def test_verdicts_with_the_same_ts_keep_file_order(self):
         # the tie-break is (ts, line number), as in gate-refusal-meter.py: the verdict written first is the 1st
-        pa, fa = json.dumps(verdict("T1", "Z", "PASS")), json.dumps(verdict("T1", "Z", "FAIL"))
-        self.assertEqual(M.first_verdicts([pa, fa])[0], {"Z": ("T1", "PASS")})
-        self.assertEqual(M.first_verdicts([fa, pa])[0], {"Z": ("T1", "FAIL")})
+        t = "2026-12-06T10:00:00Z"
+        pa, fa = json.dumps(verdict(t, "Z", "PASS")), json.dumps(verdict(t, "Z", "FAIL"))
+        self.assertEqual(M.first_verdicts([pa, fa])[0], {"Z": (t, "PASS")})
+        self.assertEqual(M.first_verdicts([fa, pa])[0], {"Z": (t, "FAIL")})
+
+    def test_text_render_when_control_cost_is_zero(self):
+        # every control bucket is zero -> there is no percentage to take over 0: the text mode says "sem dado", it does not die formatting None
+        arms = [("t%d" % i, "treat", 1000) for i in range(5)] + [("c%d" % i, "control", 0) for i in range(5)]
+        files = (("/.gc/logs/claude-lowprio.log", "\n".join(log_line("2026-12-02T07:00:00Z", a, "wa-worker", u) for u, a, _ in arms)),
+                 ("/.gc/token-ledger/sessions.jsonl", "\n".join(json.dumps(sess(u, "wa-worker", "2026-12-02T08:00:00Z", {u: bucket(cr, 0, 3)})) for u, _, cr in arms)),
+                 ("/.gc/quality-gate.jsonl", "\n".join(json.dumps(verdict("2026-12-05T10:00:00Z", u, "PASS")) for u, _, _ in arms)))
+        for p, text in files:
+            put(self.city + p, text + "\n")
+        rc, out, _ = run(["--city", self.city, "--since", "2026-12-01"])
+        self.assertEqual(rc, 0)
+        self.assertIn("custo/bead sem dado, custo/aprovada-na-1ª sem dado", out)
+
+    def test_verdict_with_a_ts_that_is_not_a_time_is_unusable(self):
+        # any of these sorts before the real verdict as a string and would take the place of the 1st one
+        real = json.dumps(verdict("2026-12-06T10:00:00Z", "Z", "FAIL"))
+        for ts in ("", "0", "2026-12-05", "2026-13-05T10:00:00Z", "2026-12-05 10:00:00", "2026-12-5T10:00:00Z"):
+            first, bad, unusable = M.first_verdicts([json.dumps(verdict(ts, "Z", "PASS")), real])
+            self.assertEqual((first, bad, unusable), ({"Z": ("2026-12-06T10:00:00Z", "FAIL")}, 0, 1), repr(ts))
+
+    def test_session_with_a_first_ts_that_is_not_a_time_is_untimed(self):
+        arms = {"s1": ("treat", "wa-worker"), "s2": ("control", "wa-worker")}
+        for ft in ("0", "2026-12-04", "2026-13-04T07:00:00.000Z"):
+            led = [sess("s2", "wa-worker", ft, {"L": bucket(20000, 0, 4)}), sess("s1", "wa-worker", "2026-12-05T07:00:00.123Z", {"L": bucket(10000, 0, 2)})]
+            _, by_arm, untimed, late = M.measure(arms, led, {"L": ("2026-12-06T07:00:00Z", "PASS")}, "2026-12-01")
+            self.assertEqual((sorted(by_arm), untimed, late), (["treat"], 1, 0), repr(ft))
 
     def test_text_render_and_usage(self):
         rc, out, _ = run(["--city", self.city, "--since", "2026-12-01"])
