@@ -15,8 +15,9 @@
 #               (WhatsApp, e-mail, SMS, templates, campaigns), a lead (funnel, classification, Pipedrive, owners, CPF/CNPJ) or a secret (credentials,
 #               tokens, passwords, .env, keys) — gate_lowrisk_never_class, a list of words tested one by one in the selftest;
 #   * content   the added lines carry no run of 8+ digits and no credential shape (the fast lane's scanner, three passes: the net diff, every commit
-#               and its message, every merge commit's message); the added lines of a PANEL file name nothing that acts on the outside, writes to a disk or a
-#               database, spawns a process, reaches code by name or reads a secret, AND nothing that is one of the panel's OWN writers — its bd helpers, the verbs
+#               and its message, every merge commit's message); the added lines of a PANEL file name nothing that acts on the outside, writes to a disk (open() in
+#               any mode, the os.* writers, links, truncates and Path methods included) or a database, spawns or kills a process (subprocess, os.exec/spawn/fork/kill),
+#               reaches code by name or reads a secret, AND nothing that is one of the panel's OWN writers — its bd helpers, the verbs
 #               and flags a bd write is made of, a route, a request body, a browser call that writes (_gate_lr_write_families + _gate_lr_shape_families, a
 #               denylist); no line the diff did NOT touch, within 40 lines either side of a change, names a write family either (an edit beside a writer is read
 #               by a reviewer, even a pure deletion: the removed guard); the added lines import only modules of a short list that cannot act on the outside
@@ -24,7 +25,7 @@
 #               external action" is what Athos's decision asks for; this is what the lane can SEE of it. A net, not a proof — the panel is executable code and a
 #               determined author can write around a denylist; the sample and the switch are what catch what it lets through (see WHAT IT IS NOT);
 #   * tests     every changed test that has a runner runs and exits 0 (the fast lane's runner, scrubbed environment); a test with no runner is no grant;
-#   * the draw  the bead is not in the sample: cksum(bead id) mod 5 != 0. Decided LAST, so only a change that was ELIGIBLE can be sampled and the
+#   * the draw  the bead is not in the sample: cksum(bead id) mod N != 0 (N = GATE_LOWRISK_SAMPLE_EVERY, 5 by default). Decided LAST, so only a change that was ELIGIBLE can be sampled and the
 #               sample is a fair picture of what the lane lets through (GATE_LOWRISK_SAMPLE_EVERY, 1..10, default 5; 1 would sample everything).
 #   * the switch the Mayor has not created <city>/.gc/gate-lowrisk.off (and GATE_LOWRISK_ENABLED is 1). Asked at the decision AND again at the push.
 # Everything else — a "no" AND a "could not tell" — leaves the run on the normal gate, exactly as it was: three states, and the last two are one. A
@@ -61,7 +62,7 @@
 gate_lowrisk_codes() {
   printf '%s\t%s\n' \
     granted              "concedida: mudanca pequena em teste, doc ou painel interno, fora da lista de risco" \
-    sampled              "elegivel, mas sorteada para a amostra (1 em 5): vai ao revisor como hoje" \
+    sampled              "elegivel, mas sorteada para a amostra (1 em N beads, N=5 por padrao): vai ao revisor como hoje" \
     disabled             "via desligada por GATE_LOWRISK_ENABLED" \
     switch-off           "interruptor .gc/gate-lowrisk.off presente (via desligada)" \
     switch-unreadable    "interruptor sem local conhecido (GC_CITY e GATE_LOWRISK_OFF_FILE vazios)" \
@@ -407,10 +408,10 @@ _gate_lr_write_families() {
     http-client 'urlopen|urllib\.request|urllib3|http\.client|httpx|aiohttp' \
     socket      'socket\.' \
     mail        'smtplib|sendmail|smtp' \
-    process     'subprocess|os\.system|os\.popen|popen\(' \
+    process     'subprocess|os\.system|os\.popen|popen\(|os\.(exec|spawn|posix_spawn|fork|kill)' \
     services    'whapi|pipedrive|twilio|sendgrid|boto3' \
     sql-write   'insert[[:space:]]+into|delete[[:space:]]+from|drop[[:space:]]+table|alter[[:space:]]+table|truncate[[:space:]]+table|update[[:space:]]+[^[:space:]]+[[:space:]]+set' \
-    file-write  'open\([^)]*,[[:space:]]*(mode[[:space:]]*=[[:space:]]*)?["'"'"'][rbt]*[wax+][rbt+]*["'"'"']|os\.(remove|unlink|rename|replace|makedirs|mkdir|rmdir|chmod)|shutil\.|\.write_text\(|\.write_bytes\(|\.unlink\(' \
+    file-write  'open\([^)]*,[[:space:]]*(mode[[:space:]]*=[[:space:]]*)?["'"'"'][rbt]*[wax+][rbt+]*["'"'"']|os\.(remove|unlink|rename|replace|makedirs|mkdir|rmdir|chmod|removedirs|renames|truncate|symlink|chown|lchown|fchmod|fchown|utime|write|open|mkfifo|mknod|putenv|unsetenv)|os\.link[[:space:]]*\(|shutil\.|\.write_text\(|\.write_bytes\(|\.unlink\(|\.(mkdir|rmdir|touch|symlink_to|hardlink_to|chmod)\(' \
     secret      'password|passwd|secret|api_?key|credential|bearer|authorization|private_key|token' \
     bd-write    'bd_?write|write_?bd|run_?bd|bd_?run|run_?gc|gc_?run' \
     bd-verb     "[$dq$q](update|close|reopen|create|delete|claim|assign|nudge|sling)[$dq$q]|[$dq$q]label[$dq$q][[:space:]]*,[[:space:]]*[$dq$q](add|remove)[$dq$q]|--(add-label|remove-label|set-metadata|unset-metadata|claim|append-notes|if-assignee|if-status)" \
@@ -421,11 +422,14 @@ _gate_lr_write_families() {
   return 0
 }
 
-# _gate_lr_shape_families — the other list: what an ADDED line must not BE, whatever it calls. A name that reaches code by string or attribute, the environment, and a source-encoding cookie. These matter
-# in what an edit ADDS and not in what stands beside it, so only the added lines meet them. `encoding` is a source-encoding cookie (PEP 263, "# coding: x" in a file's first two lines): it changes how
-# the WHOLE file is decoded, which a reader of the added lines as written cannot see.
+# _gate_lr_shape_families — the other list: what an ADDED line must not BE, whatever it calls. A name that reaches code by string or attribute, the environment, a source-encoding cookie, and a new FILE
+# ACCESS (a bare open() in any mode: a new reach to the disk, and a mode that is a variable cannot be read as read-only — an automated security review of the push asked for exactly this; a method called
+# open on some other object, as in a browser's window.open(url), is not a file and is not matched). These matter in what an edit ADDS and not in what stands beside it (an open() that already reads a
+# file next to the edit is no writer), so only the added lines meet them. `encoding` is a source-encoding cookie (PEP 263, "# coding: x" in a file's first two lines): it changes how the WHOLE file is
+# decoded, which a reader of the added lines as written cannot see.
 _gate_lr_shape_families() {
   printf '%s\t%s\n' \
+    file-open   '(^|[^[:alnum:]_.])open[[:space:]]*\(|(^|[^[:alnum:]_])(io|codecs|gzip|bz2|lzma)\.open[[:space:]]*\(' \
     eval        '(^|[^[:alnum:]_])(eval|exec)\(|__import__' \
     environ     'os\.environ|getenv' \
     encoding    'coding[[:space:]]*[:=]' \

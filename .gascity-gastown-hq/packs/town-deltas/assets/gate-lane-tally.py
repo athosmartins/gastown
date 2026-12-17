@@ -486,7 +486,7 @@ def render(r):
     if r["tr_granted"] or r["tr_refused"]:
         out += _render_tr(r)
     if r["lr_granted"]:
-        out.append(f"  faixa low-risk: concedida {r['lr_granted']} (sem revisor; a amostra de 1 em 5 e o % de FAIL dela: gate-lane-lowrisk-report.py)")
+        out.append(f"  faixa low-risk: concedida {r['lr_granted']} (sem revisor; a amostra por sorteio da bead e o % de FAIL dela: gate-lane-lowrisk-report.py)")
     if r["unreadable_lines"]:
         out.append(f"  ATENÇÃO: {r['unreadable_lines']} linha(s) do log ilegíveis foram puladas — os números desta apuração podem estar subcontados.")
     if info:

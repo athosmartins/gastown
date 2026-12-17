@@ -493,6 +493,20 @@ for pair in '_bd_write(store, ["update", bead_id, "--add-label", "story:approved
   newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n'"$line"$'\n'; fin; doneb; B=$BR
   decide "$B" DRV_BEAD="$GOOD"; expect "an added panel line with the panel's own writer: $what" normal panel-external-call
 done
+# the obvious holes of the OUTSIDE-world lists (an automated security review of the push, 17/12): the os-level ways to start or kill a process, to write, link or truncate a file, to change the
+# environment, and a file opened in ANY mode. A denylist stays a net — the root fix is an ast allowlist, named in the runbook as the next hardening — but a gap this easy to name is closed.
+# (Every line below is TEXT written into a fixture panel file and read by regexes: nothing here is executed.)
+for pair in 'os.execv(p, a)|os.exec' 'os.spawnl(0, p, p)|os.spawn' 'os.posix_spawn(p, a, e)|os.posix_spawn' 'pid = os.fork()|os.fork' 'os.kill(pid, 9)|os.kill' 'os.killpg(g, 9)|os.killpg' \
+            'os.truncate(p, 0)|os.truncate' 'os.symlink(a, b)|os.symlink' 'os.link(a, b)|os.link' 'os.chown(p, 0, 0)|os.chown' 'os.write(fd, data)|os.write' 'fd = os.open(p, flags)|os.open' \
+            'os.putenv(k, v)|os.putenv' 'os.utime(p, None)|os.utime' 'os.removedirs(p)|os.removedirs' 'p.mkdir()|Path.mkdir' 'p.touch()|Path.touch' 'p.chmod(0o600)|Path.chmod' 'p.symlink_to(t)|Path.symlink_to' \
+            'f = open(p)|open(p), a new file access in any mode' 'f = open(p, mode)|open with a mode that is not a literal' 'raw = open(p, "rb").read()|open for reading' 'text = open(p, encoding="utf-8").read()|open with a keyword only'; do
+  line="${pair%|*}"; what="${pair##*|}"
+  newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n'"$line"$'\n'; fin; doneb; B=$BR
+  decide "$B" DRV_BEAD="$GOOD"; expect "an added panel line the first lists missed: $what" normal panel-external-call
+done
+# …and the words next to them that are NOT a file or a process: a method of a UI object, a reopen, a string method, an HTML attribute
+newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\ndrawer.open(card_id)\nwindow.open(url)\nreopen_hint = "reabrir"\nlabel = name.replace("a", "b")\ndetails = "<details open>"\nlink_text = "link"\nwritten = "write"\nsep = os.linesep\nforked = "fork"\n'; fin; doneb; B=$BR
+decide "$B" DRV_BEAD="$GOOD"; expect "a method named open on an object, a replace, os.linesep, words like link, write or fork: not a file and not a process" lowrisk granted
 # a call that spans lines: the line that NAMES the writer is the one refused (the arguments below it need not say anything)
 newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n_bd_write(\n    store,\n    argv,\n)\n'; fin; doneb; B=$BR
 decide "$B" DRV_BEAD="$GOOD"; expect "a writer called over several lines" normal panel-external-call
@@ -537,7 +551,7 @@ decide "$B" DRV_BEAD="$GOOD"; expect "a pure deletion far from every writer" low
 # one case per write family as the writer the edit sits beside (the families an ADDED line meets and the ones the context meets are the same list)
 for pair in '@app.route("/api/bead/<id>/approve", methods=["POST"])|route' 'payload = request.get_json()|request body' 'subprocess.run(cmd)|process' 'requests.post(u)|requests' \
             'args = ["update", b, "--add-label", "x"]|bd verb and flag' 'r = _run_bd(["show", b])|_run_bd' 'INSERT INTO t VALUES (1)|sql write' 'whapi.send(x)|a service' 'open(p, "w")|file write' \
-            'token = secret_value|a secret' 'fetch(u, {method: "DELETE"})|js DELETE'; do
+            'token = secret_value|a secret' 'fetch(u, {method: "DELETE"})|js DELETE' 'os.kill(pid, 9)|os.kill' 'os.truncate(p, 0)|os.truncate'; do
   line="${pair%|*}"; what="${pair##*|}"
   mainset 50 "$line"
   newb; insafter 51 'shown = 1'; fin; doneb; B=$BR
@@ -545,7 +559,7 @@ for pair in '@app.route("/api/bead/<id>/approve", methods=["POST"])|route' 'payl
 done
 # what the context is NOT read for: capability words (a name that reaches code, a source cookie, the environment) matter in what an edit ADDS, not in what stands beside it.
 # (Every line in the list below is TEXT written into a fixture panel file and read by the lane's regexes: nothing in this test evaluates, executes or imports any of it.)
-for line in 'v = os.environ.get("X")' 'f = getattr(a, "b")' 'v = eval(s)' '# -*- coding: utf-8 -*-' 'import importlib'; do
+for line in 'v = os.environ.get("X")' 'f = getattr(a, "b")' 'v = eval(s)' '# -*- coding: utf-8 -*-' 'import importlib' 'cfg = open(path).read()'; do
   mainset 50 "$line"
   newb; insafter 51 'shown = 1'; fin; doneb; B=$BR
   decide "$B" DRV_BEAD="$GOOD"; expect "an edit beside '$line' (no writer: only what an edit ADDS is read for this)" lowrisk granted
@@ -570,6 +584,11 @@ decide "$B" DRV_BEAD="$GOOD";                                       expect "a pa
 decide "$B" DRV_BEAD="$GOOD" GATE_LOWRISK_PYTHON=/no/such/python3;  expect "the interpreter cannot be run: unverified is not clean" normal panel-syntax
 decide "$B" DRV_BEAD="$GOOD" GATE_LOWRISK_PYTHON=/usr/bin/false;    expect "the interpreter answers with something that is neither ok nor a syntax error" normal panel-syntax
 decide "$B" DRV_BEAD="$GOOD" DRV_GITFN=show_fail_git;               expect "git cannot show the file at the head: an EMPTY file would compile, so a failed read must not read as one" normal panel-syntax
+# the scratch file python reads the panel from: with nowhere to put it the file cannot be compiled, and a file that was not compiled is not a clean one. Through decide this branch is unreachable
+# (the fast lane's scan uses the same scratch directory and fails first), so the function is asked directly
+syn() { lr_env DRV_REPO="$REPO" "$@" "$B32" -c 'set -euo pipefail; source "$1"; source "$2"; gfn() { git -C "$DRV_REPO" "$@"; }; _gate_lr_syntax_check gfn main "$3"; echo "RC=$GATE_LR_SYNTAX_RC"' x "$FLLIB" "$LIB" "$PANEL" 2>&1 | tail -1; }
+[ "$(syn)" = "RC=0" ] && ok "the syntax check on a panel that compiles, with a scratch directory: 0" || bad "the syntax check control case: '$(syn)'"
+[ "$(syn GATE_FS_TMPDIR=/no/such/dir)" = "RC=2" ] && ok "no scratch directory to compile from: could not tell (2), never a pass" || bad "a missing scratch directory read as '$(syn GATE_FS_TMPDIR=/no/such/dir)'"
 # a panel that already does not compile at the base, with a harmless change far away: the head does not compile either
 git -C "$REPO" checkout -q main
 awk 'NR==1{print "def broken(:"; next} {print}' "$REPO/$PANEL" > "$REPO/$PANEL.new" && mv "$REPO/$PANEL.new" "$REPO/$PANEL"; git -C "$REPO" add -A; git -C "$REPO" commit -q -m "main's panel does not compile"
