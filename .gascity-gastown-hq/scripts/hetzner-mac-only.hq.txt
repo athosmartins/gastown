@@ -154,6 +154,7 @@ scripts/dolt-disk-floor-guard.selftest.sh
 scripts/dolt-gc-maintenance.selftest.sh
 scripts/dolt-hang-watchdog.selftest.sh
 scripts/dolt-latency-alarm.selftest.sh
+scripts/dolt-launcher-priority.selftest.sh
 scripts/dolt-offline-backup-sync.selftest.sh
 scripts/dolt-pid-lib.selftest.sh
 scripts/dolt-remote-peer-audit.selftest.sh

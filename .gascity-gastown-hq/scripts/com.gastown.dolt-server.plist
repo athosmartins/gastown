@@ -27,7 +27,7 @@
     WHAT IT CALLS: `gc dolt start` → gc-beads-bd.sh start → writes config.yaml
     → nohup dolt sql-server ‑‑config <runtime>/packs/dolt/dolt-config.yaml
     WorkingDir: /Users/athos/gt/.gascity-gastown-hq/.beads/dolt (data dir)
-    Port: deterministic hash of city path (currently 52756; reused from state)
+    Port: deterministic hash of city path (reused from state; read it from the live process, never from here)
     Data: /Users/athos/gt/.gascity-gastown-hq/.beads/dolt
 
     OBSERVED LIVE INVOCATION (2026-06-22, PID 70302):

@@ -145,8 +145,8 @@
 #   here: a restart goes through the hang-watchdog or `gc dolt restart` from a pri-31 parent,
 #   by the Mayor -- a guard that restarts Dolt on a guess is how a slow Dolt becomes a dead one.
 #
-# Kill switch: DOLT_LATENCY_ALARM_ENABLED=0 -> probe + log only, never notify (covers both
-# signals).
+# Kill switch: DOLT_LATENCY_ALARM_ENABLED=0 -> probe + log only, never notify (covers all
+# three signals: latency, nice, pri).
 set -uo pipefail
 
 CITY="/Users/athos/gt/.gascity-gastown-hq"

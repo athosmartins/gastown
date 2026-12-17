@@ -135,10 +135,22 @@ Marcadores próprios (`.pri-active`, `.pri-unknown`): nenhum alarme limpa outro.
 2. Recarregue, **nesta ordem**: `com.gascity.dolt-latency-alarm` primeiro (a referência tem de ser 31
    antes de o detector julgar o Dolt), depois `com.gascity.dolt-hang-watchdog` e
    `com.gascity.dolt-disk-floor-guard` (jobs de `StartInterval`, não tocam o Dolt):
-   `launchctl bootout gui/$(id -u)/<label>; cp <plist do repo> ~/Library/LaunchAgents/; launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist`.
+   `launchctl bootout gui/$(id -u)/<label>; cp <plist do repo> ~/Library/LaunchAgents/<label>.plist; launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist`.
+   O destino leva SEMPRE o nome do **label** (`<label>.plist`): o arquivo do repo do `disk-floor-guard` é
+   `packs/town-deltas/assets/dolt-disk-floor-guard.plist`, e copiar com o nome do repo deixa um segundo
+   arquivo de mesmo `Label` ao lado do que o `bootstrap` recarrega (o `ProcessType` não mudaria). O plist
+   vivo do `hang-watchdog` hoje NÃO traz `BEADS_DOLT_AUTO_START=0`; a cópia do repo traz (ga-d3ryi7k): o
+   passo 2 fecha também essa lacuna.
 3. `com.gastown.dolt-server`: **não recarregue com o Dolt no ar** (ACTIVATION SAFETY no próprio
    plist). Copie o arquivo e deixe valer no próximo boot ou numa janela de manutenção.
-4. Depois do próximo start/restart do Dolt: `ps -o pri= -p "$(dolt_server_pid)"` = `31`.
+4. Depois do próximo start/restart do Dolt: `source scripts/dolt-pid-lib.sh; ps -o pri= -p "$(dolt_server_pid)"` = `31`
+   (`dolt_server_pid` é função dessa lib, não comando). **Esta é a prova de que valeu.** O `--live` do passo 1
+   lê o ARQUIVO em `~/Library/LaunchAgents`, não o job carregado: um `cp` sem `bootout`/`bootstrap` aparece
+   `ok` com o launchd ainda rodando a definição velha. Para ler o job carregado:
+   `launchctl print gui/$(id -u)/<label> | grep -i 'process type'`.
+5. Fora do lint: `com.gascity.supervisor` (plist não versionado) também pode religar o Dolt; a classe dele não
+   foi medida aqui. Confira com `launchctl print gui/$(id -u)/com.gascity.supervisor`; até lá o alarme de pri
+   é a rede.
 
 **Cura quando o alarme de pri disparar:** a mesma da seção acima — Mayor, diagnóstico antes, reinicie
 de um shell com **`ps -o pri= -p $$` = 31** (`gc dolt restart`), confira o `pri` do PID novo. Nenhum
