@@ -753,7 +753,8 @@ else [ "$(lv_kicks "$CITY_X3")" = "0" ] && [ "$(lv_last "$CITY_X3")" = "state_un
 
 # X5: the unwritable-state alarm is throttled (one per SRW_NOTIFY_EVERY), not one every minute. Real clock here:
 #     the stamp is a file in TMPDIR whose mtime is real time.
-CITY_X5="$SCRATCH_ROOT/city-x5"; mkdir -p "$CITY_X5/.gc/state"; rm -f "$SCRATCH_ROOT/tmp"/supervisor-liveness.state-unwritable.stamp
+# an earlier case may have left a fresh stamp (old path: a file in TMPDIR; ga-tbrbnax: a file in the private directory)
+CITY_X5="$SCRATCH_ROOT/city-x5"; mkdir -p "$CITY_X5/.gc/state"; rm -f "$SCRATCH_ROOT/tmp"/supervisor-liveness.state-unwritable.stamp "$SCRATCH_ROOT/tmp"/supervisor-liveness.stamps.d/state-unwritable.stamp
 echo "{\"down_since_epoch\":$(( $(date +%s) - 500 )),\"last_kick_epoch\":null,\"kicks\":0,\"last_notify_epoch\":null}" > "$CITY_X5/.gc/state/supervisor-liveness.json"
 chmod 555 "$CITY_X5/.gc/state"
 run_watchdog "$CITY_X5" "$SCRATCH_ROOT/lv.log" env FAKE_LAUNCHCTL_NO_PID=1; run_watchdog "$CITY_X5" "$SCRATCH_ROOT/lv.log" env FAKE_LAUNCHCTL_NO_PID=1
@@ -761,6 +762,79 @@ chmod 755 "$CITY_X5/.gc/state"
 if [ "$(id -u)" = "0" ]; then ok "X5: running as root — case skipped"
 else N5=$(grep -c 'cannot be written' "$CITY_X5/.fake/notify.log" 2>/dev/null || true)
   [ "$N5" = "1" ] && ok "X5: two minutes in a row with the state unwritable -> ONE alarm (p5), not two" || bad "X5: alarms=$N5"; fi
+
+# ga-tbrbnax (security review of ga-o7l5t36): the "cannot act" alarm's throttle stamp used to be a file at a
+# PREDICTABLE path in TMPDIR (/tmp when TMPDIR is unset), written with ': >' — which follows a symlink someone planted
+# there and truncates whatever it points to. The stamp now lives in a private directory (mode 700, ours, not a symlink);
+# a directory that is not ours means "speak without a stamp": a repeated alarm beats a silent one.
+x_alarm_city() {  # <city dir>: down for 500 s (real clock), state dir read-only -> the "state cannot be written" alarm
+  mkdir -p "$1/.gc/state"
+  echo "{\"down_since_epoch\":$(( $(date +%s) - 500 )),\"last_kick_epoch\":null,\"kicks\":0,\"last_notify_epoch\":null}" > "$1/.gc/state/supervisor-liveness.json"
+  chmod 555 "$1/.gc/state"
+}
+x_alarm_runs() {  # <city dir> <TMPDIR> <how many runs>
+  local _i
+  for _i in $(seq 1 "$3"); do run_watchdog "$1" "$SCRATCH_ROOT/lv.log" env TMPDIR="$2" FAKE_LAUNCHCTL_NO_PID=1; done
+  chmod 755 "$1/.gc/state"
+}
+x_mode() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1" 2>/dev/null; }
+if [ "$(id -u)" = "0" ]; then ok "X6-X10: running as root — a read-only directory does not stop root; cases skipped"
+else
+  # X6: the OLD stamp path is a symlink to a victim file -> the victim must not be truncated
+  CITY_X6="$SCRATCH_ROOT/city-x6"; T6="$SCRATCH_ROOT/tmp-x6"; V6="$SCRATCH_ROOT/victim-x6"; mkdir -p "$T6"; echo "keep me" > "$V6"; touch -t 202001010000 "$V6"  # old mtime: the throttle must not hide the write
+  ln -s "$V6" "$T6/supervisor-liveness.state-unwritable.stamp"
+  touch -h -t 202001010000 "$T6/supervisor-liveness.state-unwritable.stamp"  # stat reads the LINK's mtime: age the link too, or the throttle hides the write
+  x_alarm_city "$CITY_X6"; x_alarm_runs "$CITY_X6" "$T6" 1
+  [ "$(cat "$V6")" = "keep me" ] && ok "X6: a symlink planted at the old stamp path is not written through (victim intact)" || bad "X6: victim now holds '$(cat "$V6")' — the stamp write followed the symlink"
+  [ "$(grep -c 'cannot be written' "$CITY_X6/.fake/notify.log" 2>/dev/null || true)" -ge 1 ] && ok "X6: the alarm still spoke" || bad "X6: no alarm"
+
+  # X7: the private stamp directory name is a symlink to somebody else's directory -> not ours: no stamp there, and the
+  #     alarm speaks EVERY run (2 runs -> 2 alarms) instead of going quiet
+  CITY_X7="$SCRATCH_ROOT/city-x7"; T7="$SCRATCH_ROOT/tmp-x7"; A7="$SCRATCH_ROOT/attacker-x7"; mkdir -p "$T7" "$A7"
+  ln -s "$A7" "$T7/supervisor-liveness.stamps.d"
+  x_alarm_city "$CITY_X7"; x_alarm_runs "$CITY_X7" "$T7" 2
+  [ -z "$(ls -A "$A7")" ] && ok "X7: nothing was written into the directory the symlink points at" || bad "X7: the attacker directory now holds: $(ls -A "$A7" | tr '\n' ' ')"
+  N7=$(grep -c 'cannot be written' "$CITY_X7/.fake/notify.log" 2>/dev/null || true)
+  [ "$N7" = "2" ] && ok "X7: a stamp directory that is not ours -> speak without a stamp (2 runs, 2 alarms)" || bad "X7: alarms=$N7 (want 2)"
+
+  # X8: the normal case — a private directory (ours, mode 700, not a symlink) holds the stamp, and it still throttles
+  CITY_X8="$SCRATCH_ROOT/city-x8"; T8="$SCRATCH_ROOT/tmp-x8"; mkdir -p "$T8"
+  x_alarm_city "$CITY_X8"; x_alarm_runs "$CITY_X8" "$T8" 2
+  D8="$T8/supervisor-liveness.stamps.d"
+  if [ -d "$D8" ] && [ ! -L "$D8" ] && [ "$(x_mode "$D8")" = "700" ] && [ -O "$D8" ]; then ok "X8: the stamp directory is a real directory, ours, mode 700"
+  else bad "X8: stamp directory missing, a symlink, not ours, or not 700 (mode=$(x_mode "$D8" 2>/dev/null))"; fi
+  [ "$(ls -A "$D8" 2>/dev/null | wc -l | tr -d ' ')" = "1" ] && ok "X8: the stamp is inside it" || bad "X8: expected one stamp inside $D8, found: $(ls -A "$D8" 2>/dev/null | tr '\n' ' ')"
+  N8=$(grep -c 'cannot be written' "$CITY_X8/.fake/notify.log" 2>/dev/null || true)
+  [ "$N8" = "1" ] && ok "X8: two runs in a row -> ONE alarm (the stamp in the private directory still throttles)" || bad "X8: alarms=$N8 (want 1)"
+
+  # X9: the stamp file itself is a symlink inside our own private directory -> not written through either
+  CITY_X9="$SCRATCH_ROOT/city-x9"; T9="$SCRATCH_ROOT/tmp-x9"; V9="$SCRATCH_ROOT/victim-x9"; mkdir -p "$T9"; echo "keep me" > "$V9"; touch -t 202001010000 "$V9"
+  x_alarm_city "$CITY_X9"; x_alarm_runs "$CITY_X9" "$T9" 1
+  S9="$(ls -A "$T9/supervisor-liveness.stamps.d" 2>/dev/null | head -1)"
+  if [ -n "$S9" ]; then
+    rm -f "$T9/supervisor-liveness.stamps.d/$S9"; ln -s "$V9" "$T9/supervisor-liveness.stamps.d/$S9"
+    touch -h -t 202001010000 "$T9/supervisor-liveness.stamps.d/$S9"
+    x_alarm_city "$CITY_X9"; x_alarm_runs "$CITY_X9" "$T9" 1
+    [ "$(cat "$V9")" = "keep me" ] && ok "X9: a stamp that became a symlink is not written through" || bad "X9: victim now holds '$(cat "$V9")'"
+  else bad "X9: no stamp was created in the private directory, so there is nothing to replace"; fi
+
+  # X9b: the same swap, but the symlink is FRESH (its own mtime says "spoke a second ago"): a link is not a stamp, so the alarm speaks again
+  CITY_X9B="$SCRATCH_ROOT/city-x9b"; T9B="$SCRATCH_ROOT/tmp-x9b"; V9B="$SCRATCH_ROOT/victim-x9b"; mkdir -p "$T9B"; echo "keep me" > "$V9B"
+  x_alarm_city "$CITY_X9B"; x_alarm_runs "$CITY_X9B" "$T9B" 1
+  S9B="$(ls -A "$T9B/supervisor-liveness.stamps.d" 2>/dev/null | head -1)"
+  if [ -n "$S9B" ]; then
+    rm -f "$T9B/supervisor-liveness.stamps.d/$S9B"; ln -s "$V9B" "$T9B/supervisor-liveness.stamps.d/$S9B"
+    x_alarm_city "$CITY_X9B"; x_alarm_runs "$CITY_X9B" "$T9B" 1
+    N9B=$(grep -c 'cannot be written' "$CITY_X9B/.fake/notify.log" 2>/dev/null || true)
+    [ "$N9B" = "2" ] && ok "X9b: a fresh symlink where the stamp should be does not silence the alarm (2 runs, 2 alarms)" || bad "X9b: alarms=$N9B (want 2)"
+    [ "$(cat "$V9B")" = "keep me" ] && ok "X9b: and its target is intact" || bad "X9b: victim now holds '$(cat "$V9B")'"
+  else bad "X9b: no stamp was created in the private directory, so there is nothing to replace"; fi
+
+  # X10: a stamp directory that already exists with loose permissions (ours, but 777) is tightened to 700 before it is used
+  CITY_X10="$SCRATCH_ROOT/city-x10"; T10="$SCRATCH_ROOT/tmp-x10"; mkdir -p "$T10/supervisor-liveness.stamps.d"; chmod 777 "$T10/supervisor-liveness.stamps.d"
+  x_alarm_city "$CITY_X10"; x_alarm_runs "$CITY_X10" "$T10" 1
+  [ "$(x_mode "$T10/supervisor-liveness.stamps.d")" = "700" ] && ok "X10: an existing stamp directory with mode 777 is tightened to 700" || bad "X10: mode=$(x_mode "$T10/supervisor-liveness.stamps.d")"
+fi
 
 # X4: an expired-for-ages down record + a hold file whose age cannot be read is NOT relaunched: covered by the hold
 # states in supervisor-liveness.selftest.sh (active / expired); the unreadable-mtime branch cannot be staged on a real file here.
