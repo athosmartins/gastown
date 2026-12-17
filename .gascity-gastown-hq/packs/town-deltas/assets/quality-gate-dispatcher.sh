@@ -15136,11 +15136,14 @@ gate_collect_verdicts() {
 # the task prompt once more (a reviewer that went busy after the snapshot looks idle); before it acts it re-reads the session bead's
 # last_woke_at / last_nudge_delivered_at fresh (bd show), which is what stops a re-send to an incarnation that already received the task.
 # GATE_PHASE_C_ROSTER_VIA_CACHE: unset or exactly 1 = the cache; anything else (0, off, empty) = the direct read of before (the rollback).
-# The direct read is also what runs when the shim script is not readable (a harness that extracts only this function).
+# ga-1zdh6co: with the switch at the cache, a shim that cannot be READ (GC_CITY empty, the file removed, mode 000, a broken or looping link) is UNKNOWN too:
+# rc 1, nothing kept, NO direct read (it used to fall to it in silence — the very read ga-byzxcno.1 took out of Phase C) and one WARN per process that names the shim.
+# Only the switch asks for the direct read: a harness that extracts only this function sets GATE_PHASE_C_ROSTER_VIA_CACHE=0 or points GATE_SESSION_LIST_SHIM at a stub.
 # SELFTEST-EXTRACT phase-c-roster-memo-fn: BEGIN
 _GPCR_JSON=""   # the last GOOD roster of this process ("" = none: never read or expired)
 _GPCR_AT=""     # $SECONDS when _GPCR_JSON was read
 _GPCR_OUT=""    # out-param of gate_phase_c_roster
+_GPCR_SHIM_WARNED=""   # 1 once this process has written the unreadable-shim WARN (ga-1zdh6co)
 gate_phase_c_roster() {
   local _gpcr_ttl="${GATE_PHASE_C_ROSTER_TTL_SECS:-120}" _gpcr_new _gpcr_t0
   local _gpcr_shim="${GATE_SESSION_LIST_SHIM:-${GC_CITY:-}/scripts/gc-session-list-cached.sh}" _gpcr_cmax="${GATE_PHASE_C_ROSTER_CACHE_MAX_AGE_SECS:-60}"
@@ -15162,6 +15165,13 @@ gate_phase_c_roster() {
     if ! _gpcr_new=$(gc_json_or_unknown timeout 30 env GC_CITY="$GC_CITY" GC_SESSION_CACHE_TTL=20 GC_SESSION_CACHE_MAX_AGE="$_gpcr_cmax" bash "$_gpcr_shim"); then
       return 1
     fi
+  elif [ "${GATE_PHASE_C_ROSTER_VIA_CACHE-1}" = "1" ]; then
+    # vazio/falhou/ilegível (o shim não abre) → rc 1, nada guardado e nenhuma leitura direta: a execução segue esperando; o aviso sai uma vez por processo
+    if [ -z "${_GPCR_SHIM_WARNED:-}" ]; then
+      _GPCR_SHIM_WARNED=1
+      warn "  Phase C: the roster cache shim '$_gpcr_shim' cannot be read (GC_CITY='${GC_CITY:-}') — roster UNKNOWN this sweep, no direct 'gc session list' (ga-1zdh6co): not confirming any reviewer dead; runs keep waiting. Restore the shim, or set GATE_PHASE_C_ROSTER_VIA_CACHE=0 to ask for the direct read."
+    fi
+    return 1
   elif ! _gpcr_new=$(gc_json_or_unknown gc --city "$GC_CITY" session list --json); then
     return 1
   fi
