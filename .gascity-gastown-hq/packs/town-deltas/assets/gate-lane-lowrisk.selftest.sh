@@ -500,7 +500,8 @@ for pair in 'os.execv(p, a)|os.exec' 'os.spawnl(0, p, p)|os.spawn' 'os.posix_spa
             'os.truncate(p, 0)|os.truncate' 'os.symlink(a, b)|os.symlink' 'os.link(a, b)|os.link' 'os.chown(p, 0, 0)|os.chown' 'os.write(fd, data)|os.write' 'fd = os.open(p, flags)|os.open' \
             'os.putenv(k, v)|os.putenv' 'os.utime(p, None)|os.utime' 'os.removedirs(p)|os.removedirs' 'p.mkdir()|Path.mkdir' 'p.touch()|Path.touch' 'p.chmod(0o600)|Path.chmod' 'p.symlink_to(t)|Path.symlink_to' \
             'f = open(p)|open(p), a new file access in any mode' 'f = open(p, mode)|open with a mode that is not a literal' 'raw = open(p, "rb").read()|open for reading' 'text = open(p, encoding="utf-8").read()|open with a keyword only' \
-            'f = p.open("w")|Path.open in a write mode' "f = p.open('a')|Path.open in append mode" 'f = p.open(mode="r")|Path.open with a mode keyword' 'f = Path(name).open()|Path(...).open, a new file access' 'p.rename(q)|Path.rename' 'os.ftruncate(fd, 0)|os.ftruncate'; do
+            'f = p.open("w")|Path.open in a write mode' "f = p.open('a')|Path.open in append mode" 'f = p.open(mode="r")|Path.open with a mode keyword' 'f = Path(name).open()|Path(...).open, a new file access' 'p.rename(q)|Path.rename' 'os.ftruncate(fd, 0)|os.ftruncate' \
+            'f = Path(name).resolve().open()|Path(...) with a call before .open' 'f = Path(a).joinpath(b).open("w")|Path(...).joinpath(...).open' 'f = os.fdopen(n, mode)|os.fdopen with a mode that is a variable'; do
   line="${pair%|*}"; what="${pair##*|}"
   newb; put "$PANEL" "$(cat "$REPO/$PANEL")"$'\n'"$line"$'\n'; fin; doneb; B=$BR
   decide "$B" DRV_BEAD="$GOOD"; expect "an added panel line the first lists missed: $what" normal panel-external-call
