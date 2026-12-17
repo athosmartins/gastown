@@ -17,7 +17,7 @@
 #   R5. a round killed without a trace (kill -9: no trap runs) is found at the next start and counted as bad.
 #   R6. bookkeeping never changes the round: an unreadable state file, an unwritable state dir and a failing mail / notify leave the exit code
 #       of the guard exactly what it was; mail down + notify up counts as told (no re-send), both down is retried next round.
-#   R7. wiring in the real guard: begin before the start line, ONE exit trap function used at both trap sites, the end flag set where the
+#   R7. wiring in the real guard (ga-8e6mgg1 adds: the TERM/INT handler at the top and after the driver): begin before the start line, ONE exit trap function used at both trap sites, the end flag set where the
 #       sweep ends, and the old bare `trap 'gate_sweep_cleanup' EXIT` that would have replaced the alarm is gone.
 #
 # Usage: bash gate-guard-round-health.selftest.sh       GATE_RH_GUARD=<other copy> bash ...   (A/B and mutants)
@@ -190,6 +190,13 @@ eq R7 "the trap is re-armed inside gate_run_sweep (it used to be replaced there)
 eq R7 "no bare gate_sweep_cleanup EXIT trap is left" "$(grep -c "trap 'gate_sweep_cleanup' EXIT" "$GUARD")" "0"
 NEND=$(awk '/^gate_run_sweep\(\) \{/{f=1} f && /GATE_GUARD_REACHED_END=1/{n++} END{print n+0}' "$GUARD")
 if [ "$NEND" -ge 3 ]; then ok "R7 the end flag is set at the sweep's end and on both legacy paths ($NEND places)"; else bad "R7 GATE_GUARD_REACHED_END=1 appears $NEND time(s) in gate_run_sweep, want >= 3 (driver end + two single-marker paths)"; fi
+# ga-8e6mgg1: a kill must read as a BAD round on every path (behaviour: gate-guard-sigterm-round.selftest.sh). Wiring here: the top-level handler sits right after the
+# EXIT trap, the driver puts it BACK when it ends (it used to reset TERM/INT to the default with `trap - TERM INT`), and the handler drops the end flag.
+TERM_LINE=$(grep -n "^trap 'gate_guard_on_term' TERM INT" "$GUARD" | head -1 | cut -d: -f1 || true)
+if [ -n "$TERM_LINE" ] && [ -n "$TRAP_LINE" ] && [ "$TERM_LINE" -gt "$TRAP_LINE" ] && [ "$TERM_LINE" -le $((TRAP_LINE + 3)) ]; then ok "R7 the top-level TERM/INT trap follows the exit trap"; else bad "R7 no top-level 'trap gate_guard_on_term TERM INT' right after the exit trap (term=$TERM_LINE exit=$TRAP_LINE)"; fi
+eq R7 "the driver re-arms the top-level handler when it ends" "$(grep -c "^  trap 'gate_guard_on_term' TERM INT" "$GUARD")" "1"
+eq R7 "no 'trap - TERM INT' is left (it reset the handler to the default)" "$(grep -c "^[[:space:]]*trap - TERM INT" "$GUARD")" "0"
+eq R7 "the handler drops the end flag before it exits 143" "$(awk '/^gate_guard_on_term\(\) \{/{f=1} f && /GATE_GUARD_REACHED_END=0/{a=1} f && /exit 143/{print a+0; exit}' "$GUARD")" "1"
 
 echo "RESULTADO falhas=$FAIL de $((PASS+FAIL)):$FAILED_IDS"
 [ "$FAIL" -eq 0 ]

@@ -7036,6 +7036,79 @@ gate_spawn_failure_requeue_or_error() {
   return 0
 }
 
+# ── ga-8e6mgg1: a gate-run create that keeps failing for ONE marker must not bounce it forever ──────────────────────────────────────
+# Step 6 puts the marker back to gate-status:ready when the gate-run bead cannot be created. For a create that fails DETERMINISTICALLY for one marker (the
+# others are admitted fine) that was an endless loop ready -> queued -> dispatching -> ready, re-running the guard's hard checks each pass; [READY-STALL] cannot
+# see it (the guard keeps admitting) and [GATE-NOMERGE] cannot either (the others advance). The cap below parks that marker at gate-status:error.
+# It must NOT turn a Dolt brown-out into a mass parking (no sweep re-admits gate-status:error; a human flips each marker back), so a failure counts only with
+# POSITIVE proof that creates work for others right now: every successful create stamps GATE_RUN_CREATE_OK_FILE, and the stamp must be at most
+# GATE_RUN_CREATE_OTHERS_OK_MINUTES old (5). A marker is tried once per sweep (~2 min apart), so a brown-out that starts right after a good create lets at most ~3 failures
+# of one marker count before the stamp goes stale, below the cap of 5 (an estimate from the sweep interval, not a guarantee: slower sweeps lower it, the knobs move it).
+# Anything it cannot tell is the OLD behaviour, requeue and count nothing: no stamp, a stale stamp, a count that cannot be read, a cap that is 0 or not a number;
+# a counter write that is lost only delays the park. A create that works clears the marker's streak, so only CONSECUTIVE failures count.
+# gate_run_create_failure_requeue_or_error <marker> prints "ready" or "error" and writes only the counter label and (on a park) one comment; the CALLER writes
+# the gate-status (same split as gate_spawn_failure_requeue_or_error). MUTE by construction: its stdout is captured, every bd call sends BOTH streams to /dev/null.
+# SELFTEST-EXTRACT gate-run-create-cap: BEGIN
+GATE_RUN_CREATE_MAX_ATTEMPTS="${GATE_RUN_CREATE_MAX_ATTEMPTS:-5}"                 # consecutive failures that park the marker; 0 = never park
+GATE_RUN_CREATE_OTHERS_OK_MINUTES="${GATE_RUN_CREATE_OTHERS_OK_MINUTES:-5}"       # a create that worked this recently is the proof that it is not an outage
+_gate_run_create_ok_file() { printf '%s' "${GATE_RUN_CREATE_OK_FILE:-${GC_CITY:-}/.gc/runtime/gate-run-create-last-ok}"; }
+# gate_run_create_note_ok — stamp "a gate-run bead was just created". Never fails the admission. falhou (dir or file cannot be written) → no stamp: the cap then has no proof and counts nothing.
+gate_run_create_note_ok() {
+  local f; f=$(_gate_run_create_ok_file)
+  mkdir -p "$(dirname "$f")" 2>/dev/null && : > "$f" 2>/dev/null || true
+  return 0
+}
+# gate_run_create_others_ok → "1" when the stamp is at most GATE_RUN_CREATE_OTHERS_OK_MINUTES old, else "0". vazio (no stamp) → 0; falhou/ilegível (find cannot read it) → 0: no proof is never "others are fine".
+gate_run_create_others_ok() {
+  local f w; f=$(_gate_run_create_ok_file); w="${GATE_RUN_CREATE_OTHERS_OK_MINUTES:-5}"
+  case "$w" in ''|*[!0-9]*) w=5 ;; esac
+  [ "${#w}" -le 4 ] && [ $((10#$w)) -ge 1 ] || w=5
+  w=$((10#$w))
+  if [ -f "$f" ] && [ -n "$(find "$f" -mmin "-$w" -print 2>/dev/null)" ]; then printf '1'; else printf '0'; fi
+}
+# read_run_create_fail_count <marker> → the highest gate:run-create-fail-count:N on the marker (0 when it has none); rc 1 and no output when it cannot be read.
+read_run_create_fail_count() {
+  local marker_id="${1:-}" js n
+  [ -n "$marker_id" ] || return 1
+  # falhou (bd gives no answer) → rc 1: unknown, never "0 failures so far"; vazio (no such label) → 0
+  js=$(bd -C "$GC_CITY" show "$marker_id" --json 2>/dev/null) || return 1
+  n=$(printf '%s' "$js" | jq -er 'if type=="array" then .[0] else . end | ((.labels // []) | map(select(test("^gate:run-create-fail-count:[0-9]{1,9}$")) | ltrimstr("gate:run-create-fail-count:") | tonumber) | max // 0)' 2>/dev/null) || return 1
+  case "$n" in ''|*[!0-9]*) return 1 ;; esac
+  printf '%s' "$n"
+}
+# gate_run_create_clear_streak <marker> <marker json> — a create worked: drop the marker's streak labels. vazio (none) → nothing to do; ilegível (the JSON does not parse, a
+# remove is lost) → the streak stays: it is cumulative at worst, and the next failure reads the live count from the marker, never this JSON.
+gate_run_create_clear_streak() {
+  local marker_id="${1:-}" mjson="${2:-}" l
+  [ -n "$marker_id" ] && [ -n "$mjson" ] || return 0
+  for l in $(printf '%s' "$mjson" | jq -r '(.labels // [])[] | select(test("^gate:run-create-fail-count:[0-9]+$"))' 2>/dev/null || true); do
+    bd -C "$GC_CITY" label remove "$marker_id" "$l" -q >/dev/null 2>&1 || true
+  done
+  return 0
+}
+gate_run_create_failure_requeue_or_error() {
+  local marker_id="${1:-}" cap="${GATE_RUN_CREATE_MAX_ATTEMPTS:-5}" prev next
+  # cap off (0), not a plain number, or no marker → the old behaviour. Parking is the side that needs a valid knob.
+  case "$cap" in ''|*[!0-9]*) printf 'ready'; return 0 ;; esac
+  { [ "${#cap}" -le 9 ] && [ $((10#$cap)) -ge 1 ] && [ -n "$marker_id" ]; } || { printf 'ready'; return 0; }
+  # no proof that creates work for others → this marker cannot be told from an outage: requeue, count nothing
+  [ "$(gate_run_create_others_ok)" = "1" ] || { printf 'ready'; return 0; }
+  # count unreadable → unknown: requeue, count nothing
+  prev=$(read_run_create_fail_count "$marker_id") || { printf 'ready'; return 0; }
+  next=$((10#$prev + 1))
+  if [ "$next" -ge $((10#$cap)) ]; then
+    bd -C "$GC_CITY" comment "$marker_id" "ga-8e6mgg1: the gate-run bead could not be created for this marker $next times in a row (cap $cap) while other gate-runs were being created within the last ${GATE_RUN_CREATE_OTHERS_OK_MINUTES:-5} min, so it is not an outage — parking at gate-status:error for triage. The dispatcher log has the bd-create FAILED lines with the reason. After the cause is fixed: remove gate:run-create-fail-count:* and put the marker back to gate-status:ready." >/dev/null 2>&1 || true
+    printf 'error'
+    return 0
+  fi
+  if [ "$prev" -gt 0 ]; then bd -C "$GC_CITY" label remove "$marker_id" "gate:run-create-fail-count:$prev" -q >/dev/null 2>&1 || true; fi
+  bd -C "$GC_CITY" label add "$marker_id" "gate:run-create-fail-count:$next" -q >/dev/null 2>&1 || true
+  # falhou (the write is lost) → the count stays where it was; the next failure reads the LIVE count, so a lost write can only delay the park, never cause one
+  printf 'ready'
+  return 0
+}
+# SELFTEST-EXTRACT gate-run-create-cap: END
+
 # ── ga-rpegl5m: an aborted Step 7 must RETIRE the gate-run it opened ──────────────────────────────────────────────
 # MEASURED 12/12 (Mayor, 6 aborts in 3 h): when the reviewer spawn failed (3 in-process retries lost to a Dolt i/o timeout) or the
 # verdict bead could not be created, Step 7 put the MARKER back (ready / error) and exited — leaving the gate-run bead gate-status:running
@@ -22189,18 +22262,34 @@ GATE_RUN_ID="${GATE_BD_CREATED_ID:-}"
 # here, and this path does NOT retire it. The marker goes back to `ready`, which the guard's zero-verdict rule (Vector B: it acts on a marker that is queued / claimed /
 # dispatching) skips, so such a bead is left to Vector B's age rule (abort:age after GATE_RUN_TTL_MINUTES, 90 min). Rare and bounded; the `bd-create UNKNOWN` line says when it can have happened.
 # The marker is put back to ready — where the reviewer-spawn abort of Step 7 puts a transient failure too (gate_spawn_failure_requeue_or_error) — and the journey ends non-zero.
-# The create's own lines (`bd-create FAILED` / `GAVE UP`) say why; the next sweep admits it again. There is NO attempt cap here (the spawn abort has one,
-# GATE_SPAWN_TRANSIENT_MAX_ATTEMPTS): a marker whose create keeps failing keeps bouncing guard -> dispatcher -> ready. gate-health-monitor.py reports that as [GATE-NOMERGE]
-# only when NO event that advances the queue lands for a long while (the whole gate stalled, as in a Dolt brown-out); one marker failing alone while the others advance is
-# not reported, and [READY-STALL] cannot see it either (the guard keeps admitting). A counter label with a fall to gate-status:error is the follow-up if it ever happens.
+# The create's own lines (`bd-create FAILED` / `GAVE UP`) say why; the next sweep admits it again. ga-8e6mgg1: the attempt cap (the spawn abort has one too,
+# GATE_SPAWN_TRANSIENT_MAX_ATTEMPTS) is gate_run_create_failure_requeue_or_error: GATE_RUN_CREATE_MAX_ATTEMPTS failures IN A ROW, counted only while other gate-runs are being
+# created (never during a brown-out), park the marker at gate-status:error. Without that a create that fails for one marker alone kept bouncing guard -> dispatcher -> ready:
+# gate-health-monitor.py reports [GATE-NOMERGE] only when NO event that advances the queue lands for a long while, and [READY-STALL] cannot see it (the guard keeps admitting).
 case "$GATE_RUN_ID" in
   ''|unknown)
-    err "Could not create the gate-run tracking bead for marker ${MARKER_ID:-?} (branch ${BRANCH:-?}) — NOT starting a run without an id; putting the marker back to gate-status:ready (ga-gn8qv3eg)."
-    # falhou (the label write is lost) → the marker keeps gate-status:dispatching and the guard's Vector A / TTL recovery re-queues it later: slower, never a run without an id
-    gate_status_transition "$MARKER_ID" "ready" || true
+    err "Could not create the gate-run tracking bead for marker ${MARKER_ID:-?} (branch ${BRANCH:-?}) — NOT starting a run without an id (ga-gn8qv3eg)."
+    # vazio/falhou (the helper is not loaded, prints nothing, or dies) → "ready": the old behaviour. Only the literal word "error" parks.
+    _s6_fate="ready"
+    if declare -F gate_run_create_failure_requeue_or_error >/dev/null 2>&1; then
+      _s6_fate=$(gate_run_create_failure_requeue_or_error "$MARKER_ID" 2>/dev/null) || _s6_fate="ready"
+    fi
+    if [ "$_s6_fate" = "error" ]; then
+      err "marker ${MARKER_ID:-?}: the create failed ${GATE_RUN_CREATE_MAX_ATTEMPTS:-5} times in a row while other gate-runs were created — parking it at gate-status:error (ga-8e6mgg1)."
+      # falhou (the label write is lost) → the marker keeps gate-status:dispatching and the guard's Vector A / TTL recovery re-queues it later: slower, never a run without an id
+      gate_status_transition "$MARKER_ID" "error" || true
+    else
+      log "marker ${MARKER_ID:-?} goes back to gate-status:ready; the next sweep admits it again."
+      # falhou (the label write is lost) → same as above
+      gate_status_transition "$MARKER_ID" "ready" || true
+    fi
     exit 1
     ;;
 esac
+# ga-8e6mgg1: a create that worked is the proof "others are being admitted" the cap above needs, and it ends this marker's streak (only consecutive failures count).
+# falhou (the stamp or a label remove is lost) → nothing else changes: no stamp means no counting, and a stale streak is read live at the next failure.
+if declare -F gate_run_create_note_ok >/dev/null 2>&1; then gate_run_create_note_ok || true; fi
+if declare -F gate_run_create_clear_streak >/dev/null 2>&1; then gate_run_create_clear_streak "$MARKER_ID" "${MARKER:-}" || true; fi
 log "Gate-run bead: $GATE_RUN_ID"
 # ga-bk5j8u.1: this run is being admitted by THIS process, which owns its reviewer sessions and the Step 7b/8
 # bookkeeping below; a mid-sweep pass never collects it (a child finalizing it underneath would race that). A verdict

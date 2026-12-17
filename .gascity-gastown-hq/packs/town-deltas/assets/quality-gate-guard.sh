@@ -6895,8 +6895,10 @@ gate_fetch_origin() {
 # Three BAD rounds in a row (GATE_GUARD_BAD_ROUNDS_ALARM) send ONE mail to the mayor + ONE notify, with the last step the log shows, and nothing
 # more until a good round resets the count (no mail per round). Mail and notify both failing leaves `alerted` at 0: the next bad round tries again.
 # The bookkeeping NEVER changes the round: every write/send is best-effort and the trap hands back the exit code the guard had.
-# SIGTERM: outside the multi-marker driver bash runs the trap with rc 0 and then re-raises the signal (measured), so such a round reads as good;
-# inside the driver gate_sweep_on_signal exits 143 and the round reads as bad. Neither is what this exists for (a death by `set -e`, a SIGKILL).
+# SIGTERM / INT (ga-8e6mgg1): with no trap of its own, bash runs the EXIT trap with rc 0 and only then dies of the signal (measured on 3.2.57 and 5.3: the
+# trap sees 0, the process exits 143), so a kill used to read as a GOOD round and reset the streak (`launchctl kickstart -k` in the middle of the very
+# bad streak this alarm is for). Every path now has a signal trap that exits 143: gate_guard_on_term at the top level and again after the multi-marker
+# driver, gate_sweep_on_signal inside it. A kill is a round that did not reach the end, so it counts as bad whatever the end flag said.
 # Independent second line (works when this script cannot even start, e.g. a parse error): gate-health-monitor.py [READY-STALL].
 # SELFTEST: gate-guard-round-health.selftest.sh. State: $GC_CITY/.gc/runtime/quality-gate-guard-rounds.state (GATE_GUARD_ROUNDS_STATE).
 GATE_GUARD_BAD_ROUNDS_ALARM="${GATE_GUARD_BAD_ROUNDS_ALARM:-3}"
@@ -7022,6 +7024,15 @@ gate_guard_on_exit() {
   _ggr_close_round "$_v" "$_rc" "$_step"
   exit "$_rc"
 }
+# gate_guard_on_term — the top-level TERM/INT trap (ga-8e6mgg1). Its only job is to make the signal reach the EXIT trap as rc 143: without a trap bash hands
+# the EXIT trap rc 0 (see the SIGTERM paragraph above) and the round reads as good. It also drops the end flag: the single-marker path sets
+# GATE_GUARD_REACHED_END=1 BEFORE its journey runs, and a kill in the middle of that journey is not a sweep that reached its end.
+# Bash runs a trap only when the command in flight returns; a SIGKILL that comes first (launchd after its exit timeout) leaves open=1 in the state file,
+# and the next round counts it (guard_round_begin) — the same end result, one round later.
+gate_guard_on_term() {
+  GATE_GUARD_REACHED_END=0
+  exit 143
+}
 
 # ── Lib-only mode: source with GATE_GUARD_LIB_ONLY=1 to load pure functions ──
 # without running the live guard sweep. Used by tests and by the dispatcher.
@@ -7044,6 +7055,7 @@ guard_round_begin
 echo ""
 log "=== Guard sweep start ==="
 trap 'gate_guard_on_exit' EXIT
+trap 'gate_guard_on_term' TERM INT
 
 # ── ga-ny4y: surface silent pre-redirect parse failures ──────────────────────
 # A bash PARSE error happens before the `exec >> "$LOG" 2>&1` redirect above
@@ -11718,7 +11730,8 @@ gate_run_sweep() {
     _attempted="$_attempted$_ids"
     _done=$((_done + _n))
   done
-  trap - TERM INT
+  # ga-8e6mgg1: back to the top-level handler, NOT to the default (`trap - TERM INT` left a kill between here and the exit reading as a good round)
+  trap 'gate_guard_on_term' TERM INT
   rm -f "${_sweepdir:?}"/handoff.* 2>/dev/null; rmdir "$_sweepdir" 2>/dev/null || true
   log "Sweep: $_done marker(s) taken in $(( $(date +%s) - _t0 ))s (worst child exit code $_worst)."
   # ga-gn8qv3eg: the driver ran to its end. From here a non-zero code is only the worst child's (a marker parked as queued exits 1 on purpose), not a death.

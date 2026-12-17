@@ -81,7 +81,7 @@ bd() {
 BRANCH="fix/x"; BEAD_ID="ga-src1"; AUTHOR="a"; RIG="gascity"; BEAD_RIG="gascity"; TIER="code"; GATE_LANE="full"
 REQUIRED_REVIEWERS=3; BRANCH_SHA="deadbeef"; MARKER_ID="ga-mark1"; VERDICT_TIMEOUT_MINUTES=22
 touch "$T/labels.$MARKER_ID"
-MARKER=$(jq -c --arg id "$MARKER_ID" --rawfile l "$T/labels.$MARKER_ID" '{id: $id, labels: ($l | split("\n") | map(select(length > 0)))}' < /dev/null)
+MARKER=$(jq -nc --arg id "$MARKER_ID" --rawfile l "$T/labels.$MARKER_ID" '{id: $id, labels: ($l | split("\n") | map(select(length > 0)))}')
 . "$BLK/helpers.sh"
 . "$BLK/s6.sh"
 echo "@@STEP7_REACHED GATE_RUN_ID=$GATE_RUN_ID"
@@ -159,6 +159,8 @@ export STUB_SHOW_FAIL=1
 run_case ""
 has E "count unreadable: requeued to ready" "$EVT" "transition:ga-mark1:ready"
 hasnt E "count unreadable: not parked" "$EVT" "transition:ga-mark1:error"
+hasnt E "count unreadable: no counter is written (it cannot be told from the live count)" "$EVT" "bd-label:add"
+eq E "count unreadable: the streak label is left as it was" "$(cat "$ROOT/t/labels.ga-mark1")" "gate:run-create-fail-count:4"
 new_scenario; stamp_age 60
 printf 'gate:run-create-fail-count:2\n' > "$ROOT/t/labels.ga-mark1"
 export STUB_LABEL_ADD_LOST=1
