@@ -2,7 +2,8 @@
 
 ## Contents
 
-• 1. A hipótese · 2. O que mudou no prompt · 3. O que o medidor mede · 4. Base "antes" (18/12) · 5. Controle A/A
+• 1. A hipótese · 2. O que mudou no prompt · 3. O que o medidor mede
+• 4. Base "antes" (ledger vivo, 18/12 22:00Z, janela de 7 dias) · 5. Controle A/A
 • 6. Como medir o "depois" · 7. Limites e confusões
 
 ## 1. A hipótese
