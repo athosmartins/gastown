@@ -244,6 +244,7 @@ check("porta de saúde que não responde: falha e para", rc == 1 and "porta 8199
 w = World([A])
 run(w, pol=dict(POL, health_ports={"getzip_api.py": "8199"}), healthy=True)
 check("porta de saúde que responde: ok", w.kicks == [A["label"]] and st()["labels"][A["label"]]["fails"] == 0)
+import urllib.error
 import urllib.request
 real_urlopen, W.HEALTH_TIMEOUT = urllib.request.urlopen, 0.05
 
@@ -254,7 +255,7 @@ class Resp:
 
 
 def boom(*a, **k):
-    raise OSError("conexão recusada")
+    raise urllib.error.URLError("conexão recusada")
 
 
 for name, fake, want in (("URL fora do ar (exceção)", boom, False), ("HTTP 500", lambda *a, **k: Resp(500), False), ("HTTP 200", lambda *a, **k: Resp(200), True)):
