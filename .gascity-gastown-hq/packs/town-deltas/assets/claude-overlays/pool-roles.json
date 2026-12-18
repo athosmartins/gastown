@@ -5,7 +5,7 @@
   "`python3 packs/town-deltas/assets/pool-preamble-build.py build` (o selftest falha se o commitado divergir do gerado).",
   "Por que existe: cada sessão de pool nascia com ~137-147k tokens de contexto fixo relidos a CADA turno; medido em 25/09 (ver",
   "docs/pool-preamble-per-role.md): schemas de tools ~40%, prime/doutrina ~33%, CLAUDE.md+memória do Mayor ~9%, listagem de skills ~7%.",
-  "Papéis que NÃO estão aqui (boot, deacon, auto-refiner, context-check-reviewer, Mayor, crews, witness) seguem exatamente como antes."
+  "Papéis que NÃO estão aqui (boot, deacon, auto-refiner, context-check-reviewer, crews, witness) seguem exatamente como antes. (O Mayor entrou em ga-nx5cqvk.6, papel `mayor`.)"
  ],
  "version": 1,
  "paths": {
@@ -510,7 +510,7 @@
    },
    "ram-heavy-hetzner": {
     "roles": ["dog", "mayor", "ps-worker", "wa-worker"],
-    "_why": "ga-1p1i5jr.14 (P0): build/backfill de mais de ~1 GB de RAM roda no Hetzner, pelo heavy-guard --ram-mb. A causa foi um build LiDAR de 2,1 GB rodado à mão por uma CREW; por isso show_unset fica no padrão (true): agente sem TD_ROLE (crews, Mayor) recebe a seção, e os construtores do pool também."
+    "_why": "ga-1p1i5jr.14 (P0): build/backfill de mais de ~1 GB de RAM roda no Hetzner, pelo heavy-guard --ram-mb. A causa foi um build LiDAR de 2,1 GB rodado à mão por uma CREW; por isso show_unset fica no padrão (true): agente sem TD_ROLE (crews) recebe a seção, e o Mayor (TD_ROLE=mayor) e os construtores do pool também."
    },
    "claudemd-carryover": {
     "roles": [

@@ -688,7 +688,7 @@ def cmd_sections(m):
         return 1
     size = {b["id"]: len("\n".join(b["lines"])) + 1 for b in blocks}
     total_all = sum(size.values())
-    roles = ["(sem TD_ROLE: Mayor/crews/witness/...)"] + [r["td_role"] for r in m["roles"].values()]
+    roles = ["(sem TD_ROLE: crews/witness/...)"] + [r["td_role"] for r in m["roles"].values()]
     print(f"fragment town-deltas: {total_all:,} chars em {len(blocks)} seções\n")
     for rl in roles:
         role = None if rl.startswith("(sem") else rl

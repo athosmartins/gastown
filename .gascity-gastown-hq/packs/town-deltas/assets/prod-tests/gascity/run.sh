@@ -21,6 +21,11 @@ if [[ -x "$HERE/story-ga-5lx.sh" ]]; then
 fi
 
 # ── Story-specific dispatch ───────────────────────────────────────────────────
+# vazio → sem story-$STORY_ID.sh = não há teste desta story (segue ao PASS); falhou/ilegível → arquivo que existe mas
+# não é executável (modo 644) é FAIL, nunca PASS calado: um teste que não roda não pode passar (ga-nx5cqvk.6, gate 18/12).
+if [[ -n "$STORY_ID" && "$STORY_ID" != "ga-5lx" && -e "$HERE/story-$STORY_ID.sh" && ! -x "$HERE/story-$STORY_ID.sh" ]]; then
+    fail "story-$STORY_ID.sh existe mas não é executável (chmod +x / git update-index --chmod=+x) — o teste da story não rodaria e o deploy passaria calado"
+fi
 if [[ -n "$STORY_ID" && -x "$HERE/story-$STORY_ID.sh" && "$STORY_ID" != "ga-5lx" ]]; then
     log "Running story-specific test: story-$STORY_ID.sh"
     "$HERE/story-$STORY_ID.sh" || fail "story-$STORY_ID test failed"

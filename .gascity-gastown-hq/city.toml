@@ -644,7 +644,7 @@ dir = ""
 name = "gastown.mayor"
 overlay_dir = "packs/town-deltas/assets/claude-overlays/longlived"
 # ga-nx5cqvk.6 (épico ga-nx5cqvk, Athos 18/12: «Mayor enxuga o próprio contexto»): TD_ROLE=mayor tira do prompt do Mayor as seções de worker e de
-# witness (~42 mil chars ≈ 19k tokens relidos a CADA turno; `pool-preamble-build.py sections`: 97.897 -> 55.563 chars de doutrina) e dá a ele a seção `mayor-contexto-enxuto`. Só TD_ROLE: o
+# witness (~42 mil chars ≈ 19k tokens relidos a CADA turno; `pool-preamble-build.py sections`: 97.897 -> 55.692 chars de doutrina) e dá a ele a seção `mayor-contexto-enxuto`. Só TD_ROLE: o
 # overlay continua o `longlived` (feito à mão, sem deny de tool). Crews seguem SEM TD_ROLE (ga-yvs19w: não mexer em prompt de crew). Provavelmente muda a
 # impressão digital da sessão (como wake_mode): o Mayor vivo reinicia UMA vez e volta na mesma conversa (wake_mode=resume) — aplique num reinício planejado.
 # REVERTER: apague a linha env (sem TD_ROLE a doutrina volta inteira, byte-idêntica). Medição e racional: docs/pool-preamble-per-role.md, seção «Mayor».

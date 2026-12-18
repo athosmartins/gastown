@@ -791,7 +791,7 @@ reset_hq; man_set reviewer td_role_only_agents '["gate-reviewer-remote","gate-re
 expect_wiring_fail "o MBP sai do manifesto mas o agent.toml mantém o TD_ROLE (a doutrina mudaria em silêncio)" "agents/gate-reviewer-remote-mbp: tem TD_ROLE mas não está no manifesto" "agents/gate-reviewer-remote-mbp: revisor remoto FORA do manifesto"
 reset_hq; mkdir -p "$H/agents/gate-reviewer-remote-novo"; sed -e 's/remote-mini16"/remote-novo"/' -e '/TD_ROLE/d' "$H/agents/gate-reviewer-remote-mini16/agent.toml" > "$H/agents/gate-reviewer-remote-novo/agent.toml"
 expect_wiring_fail "template de revisor remoto NOVO (copiado de um velho: sem TD_ROLE e fora do manifesto) não passa calado" "agents/gate-reviewer-remote-novo: revisor remoto FORA do manifesto"
-# ga-nx5cqvk.6: o Mayor (gastown.mayor, agente do pack builtin: sem pasta em agents/) ganha TD_ROLE=mayor por PATCH do city.toml. Antes ele recebia os 97.897 chars inteiros (≈ 42 mil a mais que os 55.563
+# ga-nx5cqvk.6: o Mayor (gastown.mayor, agente do pack builtin: sem pasta em agents/) ganha TD_ROLE=mayor por PATCH do city.toml. Antes ele recebia os 97.897 chars inteiros (≈ 42 mil a mais que os 55.692
 # de agora, relidos a cada turno). Cada caso muta UMA lei do estado real; pyedit falha alto se o texto não está lá.
 reset_hq; pyedit "$H/city.toml" 'env = { TD_ROLE = "mayor" }' ''
 expect_wiring_fail "REGRESSÃO que a ga-nx5cqvk.6 consertou: o Mayor perde o TD_ROLE e volta a receber a doutrina inteira" "gastown.mayor: TD_ROLE=None, esperado 'mayor'"

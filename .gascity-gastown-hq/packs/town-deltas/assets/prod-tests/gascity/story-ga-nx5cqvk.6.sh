@@ -47,7 +47,7 @@ def block(head):
     return m.group(0)
 def chars(b):
     return int(re.search(r"([\d,]+) chars", b.splitlines()[0]).group(1).replace(",", ""))
-unset, mayor = block("(sem TD_ROLE: Mayor/crews/witness/...)"), block("mayor")
+unset, mayor = block("(sem TD_ROLE: crews/witness/...)"), block("mayor")
 assert chars(mayor) < chars(unset) - 30000, (chars(mayor), chars(unset))
 nao = re.search(r"NÃO recebe: (.*)", mayor).group(1)
 for sid in ("witness-startup", "engine-window-patch", "mockup-s3", "patrol-bootstrap"):
