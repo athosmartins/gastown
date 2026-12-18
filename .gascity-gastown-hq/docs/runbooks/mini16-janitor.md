@@ -2,7 +2,7 @@
 
 ## Contents
 
-• Por que existe · O que ele decide, worktree por worktree · Os três estados: o que acontece quando uma leitura falha · Conferir e ler o log · Interruptores e prazos
+• Por que existe · O que ele decide, worktree por worktree · Caches regeneráveis · Os três estados: o que acontece quando uma leitura falha · Ligar no nó (Mayor) · Conferir e ler o log · Interruptores e prazos · O que não foi provado
 
 ## Por que existe
 
@@ -11,7 +11,7 @@ Em 17/12 o mini 16 ficou abaixo do piso de abertura de sessão (10-11 GB livres,
 - `com.gascity.worktree-reaper` e `com.gascity.city-disk-autoprune` estão `disabled` no 16 (`launchctl print gui/<uid>`, medido na ga-l2v26z2 em 17/12; não remedido aqui). E não adiantaria ligá-los como estão: o reaper decide por estado de bead (`_bead_lookup`, que roda `bd list`, em `scripts/worktree-reaper.sh`) e o autoprune parte do `gc rig list` e dos logs da cidade (`scripts/city-disk-autoprune.sh`), enquanto as sessões do 16 moram em `~/gt-remote/git` e o 16 não tem Dolt. Li os dois scripts; não os rodei no 16.
 - O provider (`gc-session-ssh`) recolhe o worktree da sessão no `stop` só se o commit está em `origin/main` ou é o da ref da própria sessão (`WTCLEAN_SH`). O dog entrega empurrando `fix/<bead>-…` (prompt do `dog-remote-mini16`), que esse teste não reconhece, então o worktree de quem commitou fica no disco (lido no código; não medido no nó).
 
-O zelador é o `scripts/mini16-janitor.py`. **Esta fatia (2/4, ga-l2v26z2.2) julga e, ligada, REMOVE**: `run` lê o tmux (socket `gc-remote`), o `lsof` e os clones em `~/gt-remote/git/<rig>/wt/<nome>`, julga cada worktree de sessão e grava um evento JSON por worktree dizendo se o checkout seria removível (`would_remove`, dry-run), foi removido (`removed`, apply) ou fica (`kept` e o motivo). **Nasce em dry-run**: só `--apply` ou a palavra `apply` em `~/gt-remote/janitor/mode` liga a remoção (seção «Interruptores e prazos»). Os caches e o job do launchd são as fatias 3/4 e 4/4 (ga-l2v26z2.3 e .4): hoje nada roda sozinho. Rodar: `python3 -I scripts/mini16-janitor.py run [--apply | --dry-run]`; a última linha da stdout é o resumo em JSON e o log vai para `~/gt-remote/janitor/janitor.jsonl` (`--state` troca a pasta). Só mexe nas sessões em `~/gt-remote/git`: não toca em `~/gt`, `~/.wa-bridge`, `~/.dolt` nem em dado da WA.
+O zelador é o `scripts/mini16-janitor.py`. **Esta fatia (3/4, ga-l2v26z2.3) acrescenta os caches regeneráveis e o instalador do job**; a 2/4 (ga-l2v26z2.2) já julga e, ligada, REMOVE os worktrees. `run` faz duas passadas independentes: (1) lê o tmux (socket `gc-remote`), o `lsof` e os clones em `~/gt-remote/git/<rig>/wt/<nome>`, julga cada worktree de sessão e grava um evento JSON por worktree dizendo se o checkout seria removível (`would_remove`, dry-run), foi removido (`removed`, apply) ou fica (`kept` e o motivo); (2) varre os caches regeneráveis de uma lista fechada (seção «Caches regeneráveis»). **Nasce em dry-run**: só `--apply` ou a palavra `apply` em `~/gt-remote/janitor/mode` liga a remoção das duas passadas (seção «Interruptores e prazos»). `install` imprime o plist do job do launchd (a cada 2 h) e, com `--apply`, o grava e o carrega; **ninguém o instalou**: hoje nada roda sozinho, e ligar no nó é a fatia 4/4 (ga-l2v26z2.4, seção «Ligar no nó (Mayor)»). Rodar: `python3 -I scripts/mini16-janitor.py run [--apply | --dry-run]`; a última linha da stdout é o resumo em JSON e o log vai para `~/gt-remote/janitor/janitor.jsonl` (`--state` troca a pasta). Só mexe nas sessões em `~/gt-remote/git` e nas raízes de cache: não toca em `~/gt`, `~/.wa-bridge`, `~/.dolt` nem em dado da WA.
 
 ## O que ele decide, worktree por worktree
 
@@ -47,13 +47,52 @@ Premissas conferidas no nó em 18/12, numa sessão do 16: o nome da sessão no t
 - **Remoção cortada no meio** (o prazo de 300 s do `git worktree remove`, o processo morto): deixa uma pasta pela metade; pelo que o `judge` testa, ela cai em `orphan` (sem `.git`) ou `dirty` (arquivo apagado) e nunca é removida, o que é leitura do código e não está no selftest. A primeira passada já sai `ERROS`. Limpar à mão.
 - **O tmux «no server running» vale «ninguém vivo».** Se o socket que o zelador procura não for o do provider (outro `TMUX_TMPDIR`, como pode acontecer sob o launchd), toda sessão parece morta e só o `lsof` e as 6 h de parada protegem. Rodado à mão por ssh o ambiente é o do provider; antes de agendar o job (fatia 3/4) confira que ele enxerga as sessões vivas.
 
+## Caches regeneráveis
+
+Só estas raízes (lista fechada no script: raiz nova só com medida), e só o que está velho, por `max(mtime, ctime)` do arquivo ou do link mais velho que o prazo da raiz (carimbo no futuro conta como novo):
+
+| `key` no log | Onde | Prazo |
+|---|---|---|
+| `npm` | `~/.npm/_cacache` | 7 dias |
+| `brew` | `~/Library/Caches/Homebrew` | 14 dias |
+| `pip`, `pip-xdg` | `~/Library/Caches/pip`, `~/.cache/pip` | 14 dias |
+| `restic` | `~/Library/Caches/restic` | 30 dias |
+| `pytest` | `<TMPDIR>/pytest-of-<usuário>/pytest-N` | 24 h, pela ÁRVORE inteira |
+
+Apaga arquivo e link (o link, nunca o alvo: não se desce por link, nem por link de pasta); depois as pastas que ficaram vazias e velhas; nunca a raiz. A raiz que é link, que não é pasta ou que não é do usuário é pulada; uma pasta de OUTRO dispositivo não entra e conta 1 erro. `pytest-N` sai inteiro ou fica inteiro: se o arquivo mais novo da árvore tem menos de 24 h (um teste pode estar rodando) ela fica; `pytest-current`, link com nome de `pytest-N` e arquivo solto não são tocados. Sem `--apply` só conta (`would_remove`). Não há teto de itens, só o prazo da passada. Roda também quando a passada de worktrees ficou sem resposta (não depende de tmux nem de `lsof`).
+
+Leitura ou remoção que falha deixa o item como está, conta 1 erro e a passada sai `ERROS` (rc 1), nunca `LIMPO`: pasta que não abre, carimbo que não se lê, arquivo que não sai, raiz cujo `lstat` falha (pulada como `unreadable`, que não é `absent`), entrada do `pytest-of-<usuário>` que não se alcança, uid sem nome no sistema ou sem pasta temporária.
+
 ## Os três estados: o que acontece quando uma leitura falha
 
 «Não consegui ler» nunca vira «não tem». Duas famílias:
 
 - **Leitura da passada inteira** (tmux, lsof, a pasta dos clones, o `repo.git` de um clone): sem resposta, nenhum worktree é julgado nem removido, o resultado é `NAO-CONSEGUI` (rc 2) e o motivo vai a `inert` no resumo. O `lsof` só vale se a lista traz o próprio zelador (canário). O tmux «no server running» é lista vazia de verdade, não erro; a entrada de `~/gt-remote/git` que não é clone (sem `repo.git`, ou arquivo solto) é pulada, mas um `repo.git` que não abre por permissão ou E/S é «não sei».
-- **Leitura de UM item** (o git de um worktree, os carimbos, o `wt/` de um clone, a releitura de tmux e lsof antes de remover): só aquele item fica e a passada segue, para um worktree quebrado não calar o zelador para sempre. `worktrees.unknown` conta quantos ficaram por «não sei»: um número que não zera passada após passada é o sinal para olhar à mão (a passada segue `LIMPO` com `unknown` > 0, de propósito). O resumo diz também onde olhou (`gr`, a pasta dos clones) e quantos clones achou (`rigs`): `seen` 0 com `rigs` 0 é pasta errada, não «nenhum worktree». `worktrees.kb` é um MÍNIMO: o que não deu para medir vai em `kb_unmeasured`. O `wt/` de um clone que não abre vai a `inert` (`wt:<rig>`): os outros clones seguem, e a passada não sai `LIMPO`.
+- **Leitura de UM item** (o git de um worktree, os carimbos, o `wt/` de um clone, a releitura de tmux e lsof antes de remover): só aquele item fica e a passada segue, para um worktree quebrado não calar o zelador para sempre. `worktrees.unknown` conta quantos ficaram por «não sei»: um número que não zera passada após passada é o sinal para olhar à mão (a passada segue `LIMPO` com `unknown` > 0, de propósito). Nos caches o «não sei» de um item conta em `caches.errors` e leva a passada a `ERROS` (rc 1): uma raiz que não foi olhada não pode passar por limpa. O resumo diz também onde olhou (`gr`, a pasta dos clones) e quantos clones achou (`rigs`): `seen` 0 com `rigs` 0 é pasta errada, não «nenhum worktree». `worktrees.kb` é um MÍNIMO: o que não deu para medir vai em `kb_unmeasured`. O `wt/` de um clone que não abre vai a `inert` (`wt:<rig>`): os outros clones seguem, e a passada não sai `LIMPO`.
 - `--now` e os limites (`--min-idle-hours`, `--min-idle-unpublished-hours`, `--max-seconds`) que não são números finitos > 0, e `--max-remove` que não é um inteiro >= 1, são recusados (rc 64), assim como qualquer flag que o zelador não tem e a execução como root. Log que não grava (a pasta de estado não abre, ou o disco enche no meio) não derruba o relatório, que sai pela stdout, nem para a limpeza (o disco cheio é quando ela mais importa), mas a passada sai `ERROS` (rc 1), nunca `LIMPO`. `PARCIAL` (prazo estourado) sai 0.
+
+## Ligar no nó (Mayor)
+
+O job nasce em **dry-run**: só relata. Quem liga a remoção é o Mayor, depois de ler o relatório (fatia 4/4, ga-l2v26z2.4). Do mini 64, acesso `ssh athos@mini-16.tail707232.ts.net`:
+
+```bash
+SSH=athos@mini-16.tail707232.ts.net
+P='export PATH=/opt/homebrew/bin:$PATH;'   # o ssh sem login só tem o PATH do sistema; o instalador grava no plist o python3 que enxerga, e o provider (path_extra) faz o mesmo
+# 1. leva o script para fora de qualquer worktree de sessão (o install recusa um caminho com /wt/)
+ssh "$SSH" 'mkdir -p ~/gt-remote/bin && cat > ~/gt-remote/bin/mini16-janitor.py && chmod 755 ~/gt-remote/bin/mini16-janitor.py' < "$GC_CITY_PATH/scripts/mini16-janitor.py"
+# 2. prova em dry-run, sem instalar nada: a última linha é o resumo (JSON)
+ssh "$SSH" "$P python3 -I ~/gt-remote/bin/mini16-janitor.py run --dry-run | tail -n 1"
+# 3. instala o job (grava ~/Library/LaunchAgents/com.gascity.mini16-janitor.plist e o carrega); continua em dry-run
+ssh "$SSH" "$P python3 -I ~/gt-remote/bin/mini16-janitor.py install --apply"
+# 4. dispara uma passada DO JOB e confere que ele enxerga as mesmas sessões vivas que o ssh (ver abaixo)
+ssh "$SSH" 'launchctl kickstart gui/$(id -u)/com.gascity.mini16-janitor'
+# 5. só depois de ler uma ou duas passadas, liga a remoção (desligar: apagar o arquivo)
+ssh "$SSH" 'echo apply > ~/gt-remote/janitor/mode'
+```
+
+**Passo 4, o que impede de ligar a remoção:** o job do launchd não tem o ambiente do ssh. Se o tmux dele olhar outro socket (`TMUX_TMPDIR`), «sem servidor» vale «ninguém vivo» e só o `lsof` e as 6 h de parada protegem a sessão. Compare `ssh "$SSH" "$P tmux -L gc-remote list-sessions -F '#{session_name}'"` com os worktrees que a passada do job marcou `kept/live` (`jq -c 'select(.event=="worktree" and .reason=="live") | .name' ~/gt-remote/janitor/janitor.jsonl`): tem de listar as sessões que têm worktree em `wt/`. Lista vazia com sessão viva = **não ligue `apply`**.
+
+O passo 3 grava no plist o `python3` que o instalador enxerga (por isso o `$P`: o do Homebrew, não o do sistema) e usa `launchctl bootstrap gui/<uid>`. **Não provei o `bootstrap` nesse domínio no 16**: `gui/<uid>` só existe com o dono logado no console. A ga-l2v26z2 leu `launchctl print gui/<uid>` no 16 em 17/12 (os jobs do mini 64 apareciam `disabled`), o que indica que o domínio existe, mas é leitura de segunda mão. O provider não depende dele: o tmux do 16 nasce no próprio ssh, sem `gui_agent` (`gc-session-ssh.md`, «O mini 16 como host»). Se faltar, o instalador sai com rc 3 e mostra a mensagem do `launchctl` (nada fica carregado; o plist gravado fica para inspeção); a saída prevista é repetir o passo 3 com `MINI16_JANITOR_DOMAIN=user/<uid>` (aceita só `gui/<uid>` ou `user/<uid>`), também não testada no 16. `install` sem `--apply` só imprime o plist. O plist roda `run` SEM `--apply` e leva `BEADS_DOLT_AUTO_START=0` (regra da cidade, ga-d3ryi7k; o zelador não chama `bd`).
 
 ## Conferir e ler o log
 
@@ -65,12 +104,25 @@ jq -c 'select(.event=="worktree" and .decision!="kept") | {name,decision,reason,
 df -g /System/Volumes/Data | tail -n 1        # o número que decide: o livre no volume
 ```
 
-Uma linha JSON por worktree (`event: worktree`: `decision` `removed`, `would_remove` ou `kept`; `reason`; `detail`; `kb`, o tamanho medido antes de remover, que é um MÍNIMO; `sha`, o que se recupera: o branch `worker/<nome>` o guarda quando não foi apagado; e, só em `removed`, `branch` e `branch_deleted`) e o `sweep` do resumo, que também sai na stdout (`mode` e, se o arquivo de modo era ilegível, `mode_note`; `result`; `errors`; `worktrees` com `seen`, `removed`, `would_remove`, `kept` por motivo, `unknown`, `kb`, `kb_unmeasured`, `branches_deleted`; `inert`; `free_kb_before` e `free_kb_after`; `log_errors`). `result`: `LIMPO` e `PARCIAL` saem 0; `ERROS` sai 1 (uma remoção falhou, um branch publicado não saiu, ou o log não gravou); `NAO-CONSEGUI` sai 2; `PULADO` (outra instância com o lock) sai 0. O log passa de 4 MB e vira `.1`. Uma passada boa em apply tem `mode: apply`, `result` `LIMPO`, o que saiu listado no log, o que ficou com o motivo e `free_kb_after` maior que `free_kb_before` (a conferir com o `df`). `errors` soma os `kept/remove_failed` (o `detail` traz a mensagem do git) e os branches publicados que o git não apagou (um `removed` com `branch_deleted: false`; o branch NÃO publicado também diz `false`, mas esse é de propósito e não conta).
+Uma linha JSON por worktree (`event: worktree`: `decision` `removed`, `would_remove` ou `kept`; `reason`; `detail`; `kb`, o tamanho medido antes de remover, que é um MÍNIMO; `sha`, o que se recupera: o branch `worker/<nome>` o guarda quando não foi apagado; e, só em `removed`, `branch` e `branch_deleted`), uma linha por raiz de cache (`event: cache`: `key`, `root`, `decision` `removed`, `would_remove` ou `skipped`, `reason`, `files`, `dirs`, `kb`, `kept_new`, `errors`) e o `sweep` do resumo, que também sai na stdout (`mode` e, se o arquivo de modo era ilegível, `mode_note`; `result`; `errors`; `worktrees` com `seen`, `removed`, `would_remove`, `kept` por motivo, `unknown`, `kb`, `kb_unmeasured`, `branches_deleted`; `caches` com `files`, `dirs`, `kb`, `kept_new`, `errors` e `skipped` por motivo; `inert`; `free_kb_before` e `free_kb_after`; `log_errors`). `result`: `LIMPO` e `PARCIAL` saem 0; `ERROS` sai 1 (uma remoção falhou, um branch publicado não saiu, um cache não abriu ou não saiu, ou o log não gravou); `NAO-CONSEGUI` sai 2; `PULADO` (outra instância com o lock) sai 0. O log passa de 4 MB e vira `.1`; o `launchd.out` e o `launchd.err` da mesma pasta recebem a stdout e o stderr do job (uma linha de resumo por passada). Uma passada boa em apply tem `mode: apply`, `result` `LIMPO`, o que saiu listado no log, o que ficou com o motivo e `free_kb_after` maior que `free_kb_before` (a conferir com o `df`). `errors` soma os `kept/remove_failed` (o `detail` traz a mensagem do git) e os branches publicados que o git não apagou (um `removed` com `branch_deleted: false`; o branch NÃO publicado também diz `false`, mas esse é de propósito e não conta).
 
 ## Interruptores e prazos
 
 - `run --dry-run` vence `--apply` e o arquivo de modo. Sem nenhum dos dois vale `~/gt-remote/janitor/mode`: só a palavra exata `apply` liga a remoção; qualquer outra coisa, ou o arquivo ilegível, é dry-run (o resumo diz o motivo em `mode_note`). Para desligar: apagar o arquivo.
 - `--min-idle-hours` (6), `--min-idle-unpublished-hours` (48), `--max-remove` (25 por passada, também em dry-run), `--max-seconds` (540), `--tmux-socket` (`gc-remote`) e `--state` (`~/gt-remote/janitor`). A raiz dos clones vem de `GT_REMOTE_GIT` (padrão `~/gt-remote/git`).
-- **Prazo:** `--max-seconds` é checado antes de julgar cada worktree. Estourou = `PARCIAL` (rc 0): nada mais é julgado nem removido nessa passada, e o que sobrou fica `kept/deadline` para a próxima.
-- **Trava:** em apply, `flock` em `<state>/lock`. Outra instância com o lock = `PULADO` (rc 0, nada é julgado); o dry-run não toma a trava. Se a pasta de estado não abre, a passada segue sem trava e sem log, e sai `ERROS`.
+- **Prazo:** `--max-seconds` é checado antes de julgar cada worktree e antes de cada arquivo de cache. Estourou = `PARCIAL` (rc 0): nada mais é julgado nem removido nessa passada (a varredura de cache para onde está; o que já saiu fica contado), e o worktree que sobrou fica `kept/deadline` para a próxima. O prazo é um só para as duas passadas: worktrees primeiro, caches depois.
+- **Trava:** em apply, `flock` em `<state>/lock`, para as duas passadas. Outra instância com o lock = `PULADO` (rc 0, nada é julgado); o dry-run não toma a trava. Se a pasta de estado não abre, a passada segue sem trava e sem log, e sai `ERROS`.
 - **Root:** recusa (rc 64) antes de olhar qualquer coisa.
+- **Caches:** a lista de raízes e os prazos são constantes do script (`CACHES`, `PYTEST_HOURS`): mudar é mudar o código, pelo gate. Não há flag para pular uma das passadas.
+- **O job** (`install --apply`): `com.gascity.mini16-janitor`, `StartInterval` 7200, `ThrottleInterval` 300, `RunAtLoad` falso, prioridade baixa, `run` SEM `--apply` (só remove se `~/gt-remote/janitor/mode` disser `apply`). Desligar de vez: `launchctl bootout gui/<uid>/com.gascity.mini16-janitor` (ou `user/<uid>`, o domínio em que foi instalado) e apagar o plist.
+
+## O que não foi provado
+
+Os pontos do julgamento e da remoção de worktrees (nada rodou nas árvores reais, o portão «bead fechada» que não existe, a corrida do `wt-add`, a remoção cortada no meio, o tmux «no server running») estão no fim de «O que ele decide, worktree por worktree». Os desta fatia:
+
+- **Nada rodou no 16 de verdade.** O selftest é hermético: `launchctl`, tmux e `lsof` de mentira (o `lsof` real só entra num cenário), mundo sintético, `HOME` e `TMPDIR` do teste. Não se mediu quanto cada raiz de cache libera, nem o tempo de uma passada (um cache pode ter muitos arquivos; a varredura é em fluxo, com memória por pasta, mas o tempo não foi medido), nem o instalador contra o launchd.
+- **O ambiente do job não é o do ssh.** O plist fixa o `PATH` (`/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin`); o resto do ambiente (`TMPDIR`, `TMUX_TMPDIR`) vem do launchd, e não conferi o que ele entrega. Um `TMPDIR` diferente só faz o `pytest-of-<usuário>` do job ser outra pasta (`skipped/absent`, sem dano). Um socket de tmux diferente é o que importa: é o que o passo 4 de «Ligar no nó» confere. Ferramenta que o PATH não alcança: sem `tmux` ou `lsof` a passada de worktrees sai `NAO-CONSEGUI`; sem `git` todo worktree fica `git_unreadable` e conta em `worktrees.unknown` (passada `LIMPO`). Nos dois casos nada sai, e o log diz.
+- **Prazos escolhidos por mim, não medidos:** npm 7, Homebrew e pip 14, restic 30 dias, pytest 24 h. Não comparei com a política de limpeza de cada ferramenta; o que sustenta a escolha é que cache é regenerável (apagar o velho custa um download a mais). Apagar arquivos velhos de um `_cacache` pode deixar o índice apontando para conteúdo que sumiu, e um `npm` em modo offline pode falhar até reabastecer: não verifiquei como o npm trata isso.
+- **O pytest e o relógio:** o zelador mede a árvore `pytest-N` (arquivo mais novo > 24 h) e só depois a apaga como «toda velha»; um teste que escrevesse nela nesse intervalo teria o arquivo novo apagado. O pytest abre um `pytest-N` novo por execução, então só um `--basetemp` reaproveitado cairia aí; não medi.
+- **Sem teste:** raiz de cache de outro dono (`not_mine`: precisa de outro uid); montagem dentro do cache (provada só com o `dev` forjado numa chamada direta, sem volume de verdade); disco cheio no meio de uma varredura; arquivo com flag imutável; um `launchctl` que responde de forma diferente da mentira do selftest.
+- **Fora do escopo, e não remedido aqui:** o dog que entregou a ga-l2v26z2 relatou, atribuindo à ga-nb309ev (17/12), `~/gt` 53,7 GB (servidor aposentado), `~/.wa-bridge` 16 GB, `~/.dolt` 5,5 GB e `/opt/homebrew` 8,5 GB. O zelador não toca em nenhum deles. Raiz de cache nova só depois de um dry-run mostrar o que há nela, e com medida.

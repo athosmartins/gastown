@@ -439,7 +439,7 @@ O que o `install --apply` confere ANTES do primeiro ssh: a config viva (abre, é
 
 1. **O 16 ainda guarda os segredos e os dados do servidor aposentado.** A sessão roda como `athos`, o mesmo usuário dono desses arquivos. O que a segura são as permissões do `settings.json` do bundle (`defaultMode` manual, allow da bead e deny dos buracos), o guarda de clone e o PATH reduzido — regras do `claude` e do shell da ferramenta Bash, **não** isolamento de processo: não trate o 16 como sandbox. Limpar o que sobrou do servidor aposentado é o que fecha esse risco (follow-up).
 2. **`git push` sai com o token do `gh` do `athos` no 16** (precedente do MBP): uma sessão de código pode empurrar para o GitHub (o worktree está no branch `worker/<nome>`). Revisor de gate e dog não deveriam empurrar, e isso é regra de prompt, não de rede.
-3. **Disco: 44 GiB livres (78% usado) em 05/12.** O clone parcial pesa ~80 MB por worktree; o `install` recusa abaixo de 15 GiB livres, mas nada recolhe worktrees esquecidos além do `stop` (`wtclean` do provider) — olhe `node-remote-git.sh status`.
+3. **Disco: 44 GiB livres (78% usado) em 05/12.** O clone parcial pesa ~80 MB por worktree; o `install` recusa abaixo de 15 GiB livres, mas nada recolhe worktrees esquecidos além do `stop` (`wtclean` do provider) — olhe `node-remote-git.sh status`. [17/12, ga-l2v26z2] O zelador `scripts/mini16-janitor.py` (`docs/runbooks/mini16-janitor.md`) é o que passa a recolhê-los, e aos caches regeneráveis, quando o Mayor o instala no 16 e liga a remoção; até lá nada o faz.
 4. **Cai o tailnet, cai o host:** o `ssh` é o nome do Tailscale (`mini-16.tail707232.ts.net`); sem rota o `start` recusa e o despachante tem que cair no próximo destino.
 
 ### Os construtores no 16 (ga-svly3kb.2.2.2)

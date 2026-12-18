@@ -1,46 +1,60 @@
 #!/usr/bin/env python3
-"""mini16-janitor.py — zelador de disco do mini 16 (ga-l2v26z2). Fatia 2/4: julga, worktree por worktree, o que uma limpeza tiraria do disco e, só com --apply (ou a palavra `apply` em <state>/mode), TIRA o checkout do que julgou removível. Nasce em dry-run.
-Uso: mini16-janitor.py run [--apply | --dry-run]     Doc: docs/runbooks/mini16-janitor.md
+"""mini16-janitor.py — zelador de disco do mini 16 (ga-l2v26z2). Fatia 3/4: duas passadas, as duas só em raízes de uma lista FECHADA — (1) julga, worktree por worktree, o que uma limpeza tiraria do disco e, só com --apply (ou a palavra `apply` em <state>/mode), TIRA o checkout do que julgou removível; (2) o mesmo para os caches regeneráveis velhos. `install` instala o job do launchd (a cada 2 h). Nasce em dry-run.
+Uso: mini16-janitor.py run [--apply | --dry-run] | install [--apply]     Doc: docs/runbooks/mini16-janitor.md
 
 Contents
-  O que faz · O que NÃO faz · Como julga um worktree · Os três estados · Modo, remoção e trava · Saída
+  O que faz · O que NÃO faz · Como julga um worktree · Caches · Os três estados · Modo, remoção e trava · Saída · Instalar
 
-O QUE FAZ  Lê os worktrees de sessão, <GT_REMOTE_GIT>/<rig>/wt/<nome> (os que o node-remote-git.sh cria para cada sessão do provider), e diz de cada um se o CHECKOUT é removível (`would_remove` em dry-run, `removed` em apply) ou fica (`kept` + motivo).
+O QUE FAZ  (1) WORKTREES: lê os worktrees de sessão, <GT_REMOTE_GIT>/<rig>/wt/<nome> (os que o node-remote-git.sh cria para cada sessão do provider), e diz de cada um se o CHECKOUT é removível (`would_remove` em dry-run, `removed` em apply) ou fica (`kept` + motivo). (2) CACHES: ver a seção CACHES.
   O stop do provider (wtclean, em gc-session-ssh) só recolhe o worktree se o commit está no origin/main ou é o da ref da própria sessão (`worker/<nome>`) no origin; o dog entrega empurrando `fix/<bead>-…`, que o wtclean
   não reconhece, então o worktree de quem commitou fica no disco até alguém limpar (lido no código, não medido no nó). Removível = o CHECKOUT (~80 MB por worktree segundo o runbook do gc-session-ssh, mais o que o git
   ignora: build, cache). Os COMMITS ficam no repo.git: só é removível o worktree cujo HEAD uma ref do repo guarda (o branch worker/<nome>, outro branch ou o origin).
-O QUE NÃO FAZ  Não remove com --force nem nada além do checkout e do branch worker/<nome> publicado; não toca em ~/gt (o servidor aposentado), ~/.wa-bridge, ~/.dolt nem em dado da WA; não consulta bead (o nó não tem Dolt, e o atalho `bd` só existe no PATH de uma sessão: a prova de que
+O QUE NÃO FAZ  Não remove com --force nem nada além do checkout, do branch worker/<nome> publicado e dos caches da lista fechada; não toca em ~/gt (o servidor aposentado), ~/.wa-bridge, ~/.dolt nem em dado da WA; não consulta bead (o nó não tem Dolt, e o atalho `bd` só existe no PATH de uma sessão: a prova de que
   não se perde trabalho (commit ou alteração) é do git, do tmux e do lsof); não busca nada na rede (GIT_NO_LAZY_FETCH=1, que só vale no git ≥ 2.44: em git mais velho a variável é ignorada e a ausência de busca não está provada; a versão do git do nó não foi conferida); não abre sessão; não grava o índice de ninguém (GIT_OPTIONAL_LOCKS=0).
 COMO JULGA UM WORKTREE  Na ordem, o primeiro que vale mantém: link · não é pasta · dono · nome fora do formato · sessão VIVA no tmux · processo com o cwd dentro (lsof) · sem `.git` (órfã) ·
   `.git` que é pasta (foreign) · git que não lê · worktree de OUTRO clone (foreign) · trava do git · rebase/merge/cherry-pick a meio · parado há menos de --min-idle-hours (6) · `git status` com alteração, arquivo novo,
   aviso ou falha · HEAD ilegível · HEAD solto que nenhuma ref guarda (a pasta seria o único lugar dele) · NÃO publicado e parado há menos de --min-idle-unpublished-hours (48). Passou: removível.
   Publicado = o commit está em refs/remotes/origin/* (ou refs/gt/published/*); o zelador NÃO faz fetch, vale o que o clone já tem.
+CACHES  npm (~/.npm/_cacache, 7 dias), Homebrew (~/Library/Caches/Homebrew, 14), pip (~/Library/Caches/pip e ~/.cache/pip, 14), restic (~/Library/Caches/restic, 30) e os pytest-N de <temp>/pytest-of-<usuário> (24 h). Arquivo ou link (nunca seguido)
+  cujo max(mtime, ctime) é mais velho que o prazo da raiz; depois as pastas velhas que ficaram vazias. Nunca a raiz; raiz que é link, não é pasta ou não é do usuário é pulada; o mtime no FUTURO conta como novo; pasta de outro dispositivo não entra.
+  pytest-N: só a árvore inteira, quando o arquivo mais novo dela passa de 24 h (um teste pode estar rodando); `pytest-current`, link e arquivo solto não são tocados. Sem apply só conta (`would_remove`). Não depende de tmux nem de lsof: roda
+  também quando a passada de worktrees não teve resposta.
 OS TRÊS ESTADOS  tem / não tem / não sei, e o último nunca vira o segundo. Duas famílias. (a) Leitura que vale para a passada INTEIRA (tmux, lsof, a pasta dos clones): sem resposta, nenhum worktree é julgado nem removido, o resultado é
   NAO-CONSEGUI (rc 2) e o motivo vai a `inert` no resumo; o `wt/` de UM clone que não abre também vai a `inert` (a passada não sai LIMPO), e os outros clones seguem. (b) Leitura de UM item (o git de um worktree, os carimbos
   dele, a releitura de tmux e lsof logo antes de remover): só aquele item fica (kept/<motivo>; `worktrees.unknown` conta os que o git ou a releitura não deixaram ler) e a passada segue: um worktree quebrado não pode calar o zelador
-  para sempre. Vazio de verdade (tmux «no server running», pasta dos clones ou `wt/` ausente, entrada que não é clone) é «nada a relatar» e não é erro.
+  para sempre. Em cache o «não sei» de um item (pasta que não abre, carimbo ilegível, raiz que o lstat não alcança, entrada do pytest que não se alcança, uid sem nome) fica como está e conta em `caches.errors`: a passada sai ERROS. Vazio de verdade (tmux «no server running», pasta dos clones ou `wt/` ausente, entrada que não é clone) é «nada a relatar» e não é erro.
 MODO, REMOÇÃO E TRAVA  Remove só com `--apply` ou com a palavra exata `apply` em <state>/mode; `--dry-run` vence os dois; qualquer outra palavra, ou o arquivo ilegível, é dry-run (nota em `mode_note`). A remoção é `git worktree remove`
   SEM --force (o próprio git recusa o que ficou sujo ou travado depois do julgamento; o que ele ignora, build e cache, sai junto) e vem depois de RELER tmux e lsof: a sessão ou o processo que apareceu depois do retrato do início da
-  passada segura o item. O branch worker/<nome> só sai, por `update-ref -d` com o sha julgado, quando o commit dele está publicado; o não publicado fica com o commit. Teto de --max-remove (25) por passada: o resto fica `cap`. Remoção
+  passada segura o item. O branch worker/<nome> só sai, por `update-ref -d` com o sha julgado, quando o commit dele está publicado; o não publicado fica com o commit. Teto de --max-remove (25) worktrees por passada (os caches não têm teto, só o prazo): o resto fica `cap`. Remoção
   que o git recusa (ou que deixa a pasta) = ERROS e o item fica; branch publicado que não sai (a pasta já saiu) também. Em apply, trava de instância única (flock em <state>/lock; ocupado = PULADO); sem conseguir abrir o lock a limpeza segue sem ele. Recusa root (rc 64).
-SAÍDA  Log JSONL em <state>/janitor.jsonl (um evento por worktree, mais o `sweep` com o resumo, que também sai na stdout; teto de 4 MB, vira .1). result: LIMPO | PARCIAL (acabou --max-seconds) | ERROS (uma remoção falhou, ou o log
-  não gravou: a limpeza segue, mas a passada não sai LIMPO) | NAO-CONSEGUI | PULADO (outra instância tem o lock). rc: 0 | 0 | 1 | 2 | 0 (64 = uso errado ou root, 70 = crash). Sementes de teste: --now (relógio do zelador), --tmux-bin, --lsof-bin."""
+SAÍDA  Log JSONL em <state>/janitor.jsonl (um evento por worktree e por raiz de cache, mais o `sweep` com o resumo, que também sai na stdout; teto de 4 MB, vira .1). result: LIMPO | PARCIAL (acabou --max-seconds) | ERROS (uma remoção
+  falhou, um cache não abriu ou não saiu, ou o log não gravou: a limpeza segue, mas a passada não sai LIMPO) | NAO-CONSEGUI | PULADO (outra instância tem o lock). rc: 0 | 0 | 1 | 2 | 0 (64 = uso errado ou root, 70 = crash).
+  Sementes de teste: --now (relógio do zelador), --tmux-bin, --lsof-bin.
+INSTALAR  `install` imprime o plist do job; `install --apply` o grava em ~/Library/LaunchAgents e o carrega (launchctl bootout + bootstrap em gui/<uid>; MINI16_JANITOR_DOMAIN=user/<uid> troca o domínio, não testado no 16). O job roda `run` SEM
+  --apply: nasce em dry-run, e só remove se <state>/mode disser `apply`. Recusa (rc 64), antes de gravar ou chamar o launchctl: o domínio que não é gui/<uid> nem user/<uid> (sempre) e, com --apply, o script que mora num worktree de sessão e root.
+  Falha ao gravar o plist ou o bootstrap recusado = rc 3."""
 import argparse
 import fcntl
 import json
 import math
 import os
+import plistlib
+import pwd
 import re
 import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
+LABEL = "com.gascity.mini16-janitor"
 RE_RIG = re.compile(r"[a-z][a-z0-9_-]{0,40}")      # o RE_RIG do node-remote-git.sh
 RE_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,60}")  # o RE_BEAD do helper: o nome da sessão vira o nome do worktree e o do branch worker/<nome>
 OP_MARKERS = ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "sequencer")
 UNREADABLE = ("recheck_unreadable", "git_unreadable", "status_unreadable", "head_unreadable", "published_unreadable")  # motivos de «kept» que são «não consegui saber», não «vi e deve ficar»: contam em worktrees.unknown
+CACHES = (("npm", ".npm/_cacache", 7), ("brew", "Library/Caches/Homebrew", 14), ("pip", "Library/Caches/pip", 14), ("pip-xdg", ".cache/pip", 14), ("restic", "Library/Caches/restic", 30))  # (chave, raiz sob o home, prazo em dias): lista FECHADA, raiz nova só com medida
+PYTEST_HOURS = 24
 LOG_MAX = 4 << 20
 SEVERITY = {"LIMPO": 0, "PARCIAL": 1, "ERROS": 2, "NAO-CONSEGUI": 3}
 ENV = dict(os.environ, LC_ALL="C", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")  # o status do zelador não grava o índice de ninguém, e nada aqui busca na rede
@@ -48,6 +62,10 @@ ENV = dict(os.environ, LC_ALL="C", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="
 
 class Inert(Exception):
     """A leitura que decide não respondeu: o que depende dela não é julgado nem removido (args: fonte, detalhe)."""
+
+
+class Budget(Exception):
+    """O prazo da passada (--max-seconds) acabou no meio de uma varredura de cache."""
 
 
 def run(argv, timeout):
@@ -393,6 +411,236 @@ def pass_worktrees(a, ctx, res, log):
             log.emit(ev)
 
 
+# ---- caches --------------------------------------------------------------------------------------------------------------------------------------------------------------------
+def check_root(root, me):
+    """(lstat, None) se a raiz é uma pasta nossa; senão (None, motivo)."""
+    # vazio (a raiz não existe) → (None, 'absent'): nada a limpar; falhou/ilegível (sem permissão, E/S) → (None, 'unreadable'): não sei se há o que limpar, a raiz é pulada e o erro conta
+    try:
+        st = os.lstat(root)
+    except FileNotFoundError:
+        return None, "absent"
+    except OSError:
+        return None, "unreadable"
+    if stat.S_ISLNK(st.st_mode):
+        return None, "root_is_symlink"
+    if not stat.S_ISDIR(st.st_mode):
+        return None, "not_a_dir"
+    if st.st_uid != me:
+        return None, "not_mine"
+    return st, None
+
+
+def sweep_tree(root, dev, cut, apply, deadline, ev):
+    """Varre `root` em FLUXO (memória por pasta, não por arquivo: um cache pode ter muitos arquivos): apaga (sem apply, só conta) o arquivo ou link cujo max(mtime, ctime) é <= cut, e depois as pastas velhas que ficaram
+    vazias, nunca a raiz. A idade de uma pasta é a lida ANTES de apagarem os filhos dela (apagar mexe no mtime). Link, mesmo para pasta, é «arquivo»: nunca se desce por ele. Pasta de outro dispositivo não entra.
+    Levanta Budget quando o prazo acaba. `ev` recebe files, dirs, kb, kept_new e errors."""
+    total, gone, dirs, stack = {}, {}, [], [root]  # por pasta: quantos filhos tem / quantos já saíram (ou sairiam)
+    while stack:
+        d = stack.pop()
+        # vazio → pasta sem filhos (total 0); falhou/ilegível → total -1 («não sei»): nada dentro dela conta como vazio e ela nunca é removida; o erro é contado (a pasta que sumiu no meio não é erro)
+        try:
+            entries = list(os.scandir(d))  # a lista inteira ANTES de apagar: apagar durante a iteração do scandir não tem garantia
+        except FileNotFoundError:
+            total[d] = -1
+            continue
+        except OSError:
+            total[d] = -1
+            ev["errors"] += 1
+            continue
+        n = g = 0
+        for e in entries:
+            # vazio (sumiu no meio) → não conta; falhou/ilegível (sem o carimbo) → conta como filho que NÃO saiu, e a pasta mãe fica
+            try:
+                st = e.stat(follow_symlinks=False)  # um link, mesmo para pasta, é «arquivo»: nunca se desce por ele
+            except FileNotFoundError:
+                continue
+            except OSError:
+                n += 1
+                ev["errors"] += 1
+                continue
+            n += 1
+            if stat.S_ISDIR(st.st_mode):
+                if st.st_dev == dev:
+                    dirs.append((e.path, st, d))
+                    stack.append(e.path)
+                else:
+                    ev["errors"] += 1  # montagem dentro do cache: não entro nem apago, e a pasta mãe fica
+                continue
+            if time.monotonic() >= deadline:
+                raise Budget()
+            if stamp(st) > cut:  # mtime no futuro também cai aqui: novo
+                ev["kept_new"] += 1
+                continue
+            if apply:
+                # vazio (sumiu no meio) → já saiu; falhou/ilegível (sem permissão na pasta, flag imutável) → o arquivo fica, o erro é contado e ele não entra em «saiu»
+                try:
+                    os.unlink(e.path)
+                except FileNotFoundError:  # erro-vs-vazio: ok porque o arquivo sumir no meio é o estado que se quer; ele conta como «saiu»
+                    pass
+                except OSError:
+                    ev["errors"] += 1
+                    continue
+            g += 1
+            ev["files"] += 1
+            ev["kb"] += st.st_blocks * 512 // 1024
+        total[d], gone[d] = n, g
+    for path, st, parent in reversed(dirs):  # cada pasta é achada depois da mãe: de trás para frente, os filhos antes
+        if stamp(st) > cut or total.get(path, -1) != gone.get(path, 0):
+            continue
+        if apply:
+            try:  # falhou (não está vazia: algo novo entrou, ou sem permissão) → a pasta fica, sem erro: o que importa já foi decidido arquivo por arquivo
+                os.rmdir(path)
+            except OSError:
+                continue
+        ev["dirs"] += 1
+        gone[parent] = gone.get(parent, 0) + 1
+
+
+def tree_newest(root, dev):
+    """(o max(mtime, ctime) mais novo de TUDO na árvore, ilegíveis). Para o pytest decidir pela árvore inteira: um arquivo novo lá no fundo segura a árvore."""
+    # vazio → só o carimbo da raiz; falhou/ilegível (lstat da raiz) → (None, 1): quem chama mantém a árvore; subpasta que não abre ou montagem → conta em `bad`
+    try:
+        newest = stamp(os.lstat(root))
+    except OSError:
+        return None, 1
+    bad, stack = 0, [root]
+    while stack:
+        d = stack.pop()
+        try:
+            entries = list(os.scandir(d))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            bad += 1
+            continue
+        for e in entries:
+            try:
+                st = e.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                bad += 1
+                continue
+            newest = max(newest, stamp(st))
+            if stat.S_ISDIR(st.st_mode):
+                if st.st_dev == dev:
+                    stack.append(e.path)
+                else:
+                    bad += 1
+    return newest, bad
+
+
+def fold(c, ev):
+    for k in ("files", "dirs", "kb", "kept_new", "errors"):
+        c[k] += ev[k]
+
+
+def sweep_root(key, root, cut, ctx, res, log, apply):
+    c = res["caches"]
+    ev = {"v": 1, "ts": iso(ctx["now"]), "event": "cache", "key": key, "root": root, "mode": res["mode"], "files": 0, "dirs": 0, "kb": 0, "kept_new": 0, "errors": 0}
+    rst, why = check_root(root, ctx["me"])
+    if rst is None:
+        ev.update(decision="skipped", reason=why)
+        c["skipped"][why] = c["skipped"].get(why, 0) + 1
+        if why == "unreadable":
+            ev["errors"] += 1
+            c["errors"] += 1
+        log.emit(ev)
+        return
+    try:
+        sweep_tree(root, rst.st_dev, cut, apply, ctx["deadline"], ev)
+    except Budget:
+        res["partial"] = True
+    ev.update(decision="removed" if apply else "would_remove", reason="old")
+    fold(c, ev)
+    log.emit(ev)
+
+
+def sweep_pytest(ctx, res, log, apply):
+    c = res["caches"]
+    # vazio → n/a; falhou/ilegível (uid sem nome no sistema, sem pasta temporária utilizável) → pula a raiz do pytest com o motivo E conta o erro: sem o nome não sei qual pytest-of-<usuário> é o meu, e a passada não olhou o pytest, então não sai LIMPO
+    try:
+        user = pwd.getpwuid(ctx["me"]).pw_name
+        tmp = tempfile.gettempdir()
+    except (KeyError, OSError) as e:
+        c["skipped"]["unreadable"] = c["skipped"].get("unreadable", 0) + 1
+        c["errors"] += 1
+        log.emit({"v": 1, "ts": iso(ctx["now"]), "event": "cache", "key": "pytest", "decision": "skipped", "reason": "unreadable", "errors": 1, "detail": str(e)})
+        return
+    root = os.path.join(tmp, "pytest-of-" + user)
+    ev = {"v": 1, "ts": iso(ctx["now"]), "event": "cache", "key": "pytest", "root": root, "mode": res["mode"], "files": 0, "dirs": 0, "kb": 0, "kept_new": 0, "errors": 0}
+    rst, why = check_root(root, ctx["me"])
+    if rst is None:
+        ev.update(decision="skipped", reason=why)
+        c["skipped"][why] = c["skipped"].get(why, 0) + 1
+        log.emit(ev)
+        return
+    cut = ctx["now"] - PYTEST_HOURS * 3600
+    # vazio → nenhum pytest-N; falhou/ilegível → pula a raiz inteira, com o erro contado
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        ev.update(decision="skipped", reason="unreadable", errors=1)
+        c["errors"] += 1
+        log.emit(ev)
+        return
+    for n in names:
+        if time.monotonic() >= ctx["deadline"]:
+            res["partial"] = True
+            break
+        path = os.path.join(root, n)
+        # vazio (sumiu no meio) → pula: nada a apagar; falhou/ilegível (a pasta lista mas não deixa chegar na entrada) → pula, nada é apagado nela, e o erro é contado: não provei que ela é velha, e a passada não pode sair LIMPO
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            ev["errors"] += 1
+            continue
+        if not re.fullmatch(r"pytest-[0-9]+", n) or not stat.S_ISDIR(st.st_mode) or st.st_uid != ctx["me"]:
+            continue  # pytest-current (link), arquivo solto, dono alheio: não é unidade nossa
+        newest, bad = tree_newest(path, st.st_dev)
+        if newest is None or bad:  # algo que não consegui ler dentro: a árvore inteira fica
+            ev["errors"] += 1
+            continue
+        if newest > cut:  # algo novo lá no fundo segura a árvore inteira (um teste pode estar rodando)
+            ev["kept_new"] += 1
+            continue
+        sub = {"files": 0, "dirs": 0, "kb": 0, "kept_new": 0, "errors": 0}
+        out_of_time = False
+        try:
+            sweep_tree(path, st.st_dev, float("inf"), apply, ctx["deadline"], sub)  # a árvore inteira já provou ser velha: tudo nela é «velho»
+        except Budget:
+            out_of_time = res["partial"] = True
+        gone_root = False  # a pasta pytest-N em si: só sai (ou sairia, em dry-run) se a varredura terminou sem erro e a tempo
+        if not sub["errors"] and not out_of_time:
+            gone_root = True
+            if apply:
+                try:
+                    os.rmdir(path)
+                except OSError:
+                    gone_root = False
+                    sub["errors"] += 1
+        ev["errors"] += sub["errors"]  # o que a varredura já apagou conta SEMPRE (passada parcial incluída): o log diz o que saiu de verdade
+        ev["files"] += sub["files"]
+        ev["dirs"] += sub["dirs"] + (1 if gone_root else 0)
+        ev["kb"] += sub["kb"]
+    ev.update(decision="removed" if apply else "would_remove", reason="old")
+    fold(c, ev)
+    log.emit(ev)
+
+
+def pass_caches(ctx, res, log):
+    apply = res["mode"] == "apply"
+    home = os.path.expanduser("~")
+    for key, rel, days in CACHES:
+        if time.monotonic() >= ctx["deadline"]:
+            res["partial"] = True
+            return
+        sweep_root(key, os.path.join(home, rel), ctx["now"] - days * 86400, ctx, res, log, apply)
+    sweep_pytest(ctx, res, log, apply)
+
+
 # ---- passada e resumo ----------------------------------------------------------------------------------------------------------------------------------------------------------
 def resolve_mode(a):
     """(modo, nota). --dry-run vence tudo; --apply liga; sem flag vale o arquivo <state>/mode com a palavra EXATA `apply`. Qualquer outra coisa = dry-run."""
@@ -435,6 +683,7 @@ def cmd_run(a):
     mode, note = resolve_mode(a)
     res = {"v": 1, "ts": iso(now), "event": "sweep", "host": socket.gethostname(), "mode": mode, "mode_note": note, "result": "LIMPO", "secs": 0, "errors": 0, "partial": False,
            "gr": gr, "rigs": 0, "worktrees": {"seen": 0, "removed": 0, "would_remove": 0, "kept": {}, "unknown": 0, "kb": 0, "kb_unmeasured": 0, "branches_deleted": 0},
+           "caches": {"files": 0, "dirs": 0, "kb": 0, "kept_new": 0, "errors": 0, "skipped": {}},
            "free_kb_before": free_kb(), "free_kb_after": None, "inert": {}, "log_errors": 0}
     log = Log(a.state)
     lock = None
@@ -455,8 +704,9 @@ def cmd_run(a):
         pass_worktrees(a, ctx, res, log)
     except Inert as e:
         res["inert"]["worktrees"] = "%s: %s" % e.args
-    # o pior estado vence; remoção que falhou, ou log que não grava (nem abriu, ou o disco encheu no meio), conta como ERROS: o que não saiu, ou saiu sem rastro, não pode sair como LIMPO
-    states = ["LIMPO"] + (["PARCIAL"] if res["partial"] else []) + (["ERROS"] if res["errors"] or log.errors else []) + (["NAO-CONSEGUI"] if res["inert"] else [])
+    pass_caches(ctx, res, log)  # independente dos worktrees: não lê tmux nem lsof, então roda também quando aquela passada ficou sem resposta (NAO-CONSEGUI)
+    # o pior estado vence; remoção ou cache que falhou, ou log que não grava (nem abriu, ou o disco encheu no meio), conta como ERROS: o que não saiu, ou saiu sem rastro, não pode sair como LIMPO
+    states = ["LIMPO"] + (["PARCIAL"] if res["partial"] else []) + (["ERROS"] if res["errors"] or res["caches"]["errors"] or log.errors else []) + (["NAO-CONSEGUI"] if res["inert"] else [])
     sev = max(states, key=SEVERITY.get)
     res.update(result=sev, free_kb_after=free_kb(), secs=round(time.monotonic() - t0, 1), log_errors=log.errors)
     log.emit(res)
@@ -465,6 +715,54 @@ def cmd_run(a):
         sev = "ERROS"
     print(json.dumps(res, sort_keys=True))
     return {"LIMPO": 0, "PARCIAL": 0, "ERROS": 1}.get(sev, 2)
+
+
+# ---- instalar ------------------------------------------------------------------------------------------------------------------------------------------------------------------
+def cmd_install(a):
+    script = os.path.realpath(__file__)
+    home = os.path.expanduser("~")
+    state = os.path.join(home, "gt-remote", "janitor")
+    la = os.environ.get("MINI16_JANITOR_LAUNCHAGENTS") or os.path.join(home, "Library", "LaunchAgents")
+    target = os.path.join(la, LABEL + ".plist")
+    lc = os.environ.get("MINI16_JANITOR_LAUNCHCTL") or "launchctl"
+    domain = os.environ.get("MINI16_JANITOR_DOMAIN") or "gui/%d" % os.getuid()  # `gui/<uid>` só existe com o dono logado no console; `user/<uid>` é a saída se o 16 não o tiver (não testado no 16)
+    if not re.fullmatch(r"(gui|user)/[0-9]+", domain):
+        print("mini16-janitor: MINI16_JANITOR_DOMAIN tem de ser gui/<uid> ou user/<uid>: %r" % domain, file=sys.stderr)
+        return 64
+    plist = {"Label": LABEL, "ProgramArguments": [sys.executable, "-I", script, "run"], "StartInterval": 7200, "RunAtLoad": False, "ThrottleInterval": 300,
+             "ProcessType": "Background", "LowPriorityIO": True, "Nice": 10,
+             "EnvironmentVariables": {"PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin", "BEADS_DOLT_AUTO_START": "0"},
+             "StandardOutPath": os.path.join(state, "launchd.out"), "StandardErrorPath": os.path.join(state, "launchd.err")}
+    xml = plistlib.dumps(plist).decode("utf-8")
+    if not a.apply:
+        print(xml)
+        print("# --apply gravaria %s e rodaria:\n#   %s bootout %s/%s\n#   %s bootstrap %s %s" % (target, lc, domain, LABEL, lc, domain, target))
+        return 0
+    if os.geteuid() == 0 or "/wt/" in script:
+        print("mini16-janitor: recuso instalar: %s" % ("sou root" if os.geteuid() == 0 else "o script mora num worktree de sessão (%s) e some com ele; copie-o para ~/gt-remote/bin/ e instale de lá" % script), file=sys.stderr)
+        return 64
+    try:  # falhou (sem permissão, disco cheio) → recusa antes do launchctl; o que foi gravado fica para inspeção
+        os.makedirs(la, exist_ok=True)
+        os.makedirs(state, mode=0o700, exist_ok=True)
+        tmp = target + ".tmp.%d" % os.getpid()
+        with open(tmp, "wb") as f:
+            f.write(xml.encode("utf-8"))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, target)
+    except OSError as e:
+        print("mini16-janitor: não gravei o plist: %s" % e, file=sys.stderr)
+        return 3
+    # bootout de job que não está carregado falha de propósito: tolerado; o bootstrap é o que vale
+    run([lc, "bootout", "%s/%s" % (domain, LABEL)], 60)
+    # vazio (rc 0) → carregado, a saída não é lida; falhou/ilegível (launchctl ausente ou sem prazo, domínio que não existe, plist recusado: rc ≠ 0 ou None) → rc 3 com a mensagem; nada fica carregado (o bootout acima já tirou o job antigo) e o plist fica gravado
+    rc, out, err = run([lc, "bootstrap", domain, target], 60)
+    if rc != 0:
+        print("mini16-janitor: launchctl bootstrap falhou (rc %s): %s; o plist ficou em %s" % (rc, (err or out).strip()[:300], target))
+        return 3
+    print("instalado: %s (job %s, a cada %d s, nasce em DRY-RUN: só relata)." % (target, LABEL, plist["StartInterval"]))
+    print("prova no nó: python3 -I %s run --dry-run | tail -n 1 ; depois: launchctl kickstart %s/%s" % (script, domain, LABEL))
+    print("liga a remoção: echo apply > %s/mode   (desliga: apague o arquivo)" % state)
+    return 0
 
 
 class Parser(argparse.ArgumentParser):
@@ -477,20 +775,22 @@ class Parser(argparse.ArgumentParser):
 def main(argv):
     ap = Parser(prog="mini16-janitor", description="zelador de disco do mini 16 (ga-l2v26z2)")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    r = sub.add_parser("run", help="uma passada: relata o que uma limpeza tiraria do disco e, com --apply, tira")
+    r = sub.add_parser("run", help="uma passada (worktrees de sessão e caches): relata o que uma limpeza tiraria do disco e, com --apply, tira")
     r.add_argument("--apply", action="store_true", help="remove de verdade (sem isto, ou a palavra `apply` em <state>/mode, só relata)")
     r.add_argument("--dry-run", action="store_true", help="só relata; vence --apply e o arquivo de modo")
     r.add_argument("--state", default=os.path.join(os.path.expanduser("~"), "gt-remote", "janitor"))
     r.add_argument("--now", type=float, help="relógio do zelador (semente de teste)")
     r.add_argument("--min-idle-hours", type=float, default=6.0)
     r.add_argument("--min-idle-unpublished-hours", type=float, default=48.0)
-    r.add_argument("--max-remove", type=int, default=25, help="teto de remoções por passada (o resto fica «cap»)")
+    r.add_argument("--max-remove", type=int, default=25, help="teto de remoções de worktree por passada (o resto fica «cap»; os caches não têm teto, só o prazo)")
     r.add_argument("--max-seconds", type=float, default=540.0)
     r.add_argument("--tmux-socket", default="gc-remote")
     r.add_argument("--tmux-bin")
     r.add_argument("--lsof-bin")
+    i = sub.add_parser("install", help="imprime o plist do job; com --apply o grava em ~/Library/LaunchAgents e o carrega no launchd")
+    i.add_argument("--apply", action="store_true")
     a = ap.parse_args(argv)
-    return {"run": cmd_run}[a.cmd](a)
+    return {"run": cmd_run, "install": cmd_install}[a.cmd](a)
 
 
 if __name__ == "__main__":

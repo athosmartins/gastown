@@ -1,5 +1,5 @@
 #!/bin/bash
-# mini16-janitor.selftest.sh — hermético: origin = um bare local em file://, tmux e lsof de mentira, relógio deslocado por --now, nada de rede nem de GitHub. ga-l2v26z2.1 e .2 (fatias 1/4 e 2/4: relatório em dry-run e remoção dos worktrees).
+# mini16-janitor.selftest.sh — hermético: origin = um bare local em file://, tmux, lsof e launchctl de mentira, relógio deslocado por --now, nada de rede nem de GitHub. ga-l2v26z2.1, .2 e .3 (fatias 1/4, 2/4 e 3/4: relatório em dry-run, remoção dos worktrees, caches e instalador do job).
 #
 # Contents
 #   O que prova · Como monta o mundo · Cenários · Mutantes · Ambientes
@@ -7,14 +7,16 @@
 # O QUE PROVA: o zelador de disco do mini 16 (scripts/mini16-janitor.py) só tira do disco o CHECKOUT de worktree de sessão morta, limpa, parada há horas e sem processo dentro (e o branch worker/<nome> só se o commit dele está
 #   publicado), e só com `--apply` ou a palavra `apply` em <state>/mode: sem isso é dry-run e NADA muda no disco nem nas refs. Toda leitura que decide e não respondeu (tmux, lsof, git, a pasta dos clones, a releitura de tmux e
 #   lsof logo antes de remover) deixa o item como está (a da passada inteira = NAO-CONSEGUI, rc 2; a de um item = só ele fica). A remoção é sem --force, respeita o teto por passada, o prazo e a trava de instância, e a que falha vira
-#   ERROS (rc 1) com o item no lugar. O selftest também procura no código qualquer caminho de remoção que não seja o do git.
+#   ERROS (rc 1) com o item no lugar. Os caches regeneráveis (lista fechada) saem só quando velhos, no mesmo dispositivo e sem seguir link; leitura ou remoção que falha deixa o item e a passada sai ERROS. O instalador só grava o
+#   plist com `--apply`, recusa o script que mora num worktree de sessão e chama o launchctl no domínio certo. O selftest também procura no código qualquer remoção direta de arquivo fora das varreduras de cache.
 # COMO MONTA O MUNDO: o clone `rigx` nasce do `node-remote-git.sh` REAL (bootstrap + wt-add), então o zelador lê o layout que o nó produz (<GT_REMOTE_GIT>/<rig>/repo.git, wt/<nome>, branch worker/<nome>).
 #   A idade vem de `--now` (o worktree recém-criado fica "velho" quando o relógio do zelador anda).
-# MUTANTES: no fim, cada regra de segurança é estragada numa CÓPIA do zelador e o cenário que a guarda tem de reprovar; mutante vivo = teste que não pega o bug. A cópia tem de COMPILAR (senão o mutante
-#   «morreria» por erro de sintaxe) e a morte registra a 1ª verificação que reprovou, para conferir que foi a esperada. MINI16_JANITOR_NO_MUTANTS=1 pula esta parte (~100 s dos ~120 s, medido no 16).
-# AMBIENTES: bash 3.2 (/bin/bash do macOS) e 5.3, python3 3.14 (o do Homebrew); não usei sintaxe nem biblioteca mais nova que o 3.7, mas não testei numa versão antiga. Não provado aqui: `not_mine` (precisa de
-#   outro uid), o disco cheio no meio da passada e um `git worktree remove` cortado no meio (pasta pela metade). O tmux e o git que falha são de mentira; o `lsof` de verdade só entra no sc_realproc (se o host o tem, senão o cenário
-#   diz que ficou de fora); a recusa de root é provada trocando o os.geteuid (runroot), porque o selftest não roda como root.
+# MUTANTES: no fim, cada regra de segurança que o hermético alcança é estragada numa CÓPIA do zelador e o cenário que a guarda tem de reprovar; mutante vivo = teste que não pega o bug. A cópia tem de COMPILAR (senão o mutante
+#   «morreria» por erro de sintaxe) e a morte registra a 1ª verificação que reprovou, para conferir que foi a esperada. MINI16_JANITOR_NO_MUTANTS=1 pula esta parte (~145 s dos ~170 s, medido no 16).
+# AMBIENTES: bash 3.2 (/bin/bash do macOS) e 5.3, python3 3.14 (o do Homebrew); não usei sintaxe nem biblioteca mais nova que o 3.7, mas não testei numa versão antiga. Não provado aqui: `not_mine` e o dono alheio de uma
+#   pasta de cache (precisam de outro uid), o disco cheio no meio da passada, um `git worktree remove` cortado no meio (pasta pela metade), uma montagem de verdade dentro de um cache (o dispositivo é forjado, em sc_sweeptree) e o
+#   `launchctl` de verdade (o instalador só é provado contra a mentira). O tmux, o launchctl e o git que falha são de mentira; o `lsof` de verdade só entra no sc_realproc (se o host o tem, senão o cenário diz que ficou de
+#   fora); a recusa de root é provada trocando o os.geteuid (runroot), e o uid sem nome trocando o pwd.getpwuid (runnoname), porque o selftest não roda como root nem cria um uid sem nome.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd); JSRC="$HERE/mini16-janitor.py"; H="$HERE/node-remote-git.sh"
 T=$(mktemp -d "${TMPDIR:-/tmp}/m16-janitor-st.XXXXXX")
@@ -33,9 +35,9 @@ chk() { local what=$1; shift; if "$@" >/dev/null 2>&1; then ok "$what"; else no 
 chkno() { local what=$1; shift; if "$@" >/dev/null 2>&1; then no "$what" "deveria falhar: $*"; else ok "$what"; fi; }
 
 # ---- mundo --------------------------------------------------------------------------------------------------------------------------------------------------------------------
-world() {   # world <pasta>: HOME e GT_REMOTE_GIT próprios, origin local, rig `rigx` clonado pelo helper real, e as mentiras (tmux, lsof, git) em fakebin/gitstub
-  B=$1${WORLD_SUFFIX:-}; mkdir -p "$B/home" "$B/fakebin" "$B/gitstub" "$B/outside"   # WORLD_SUFFIX: cada mutante roda num mundo novo, nunca sobre o que a rodada anterior deixou
-  export HOME="$B/home" GT_REMOTE_GIT="$B/gt"
+world() {   # world <pasta>: HOME, TMPDIR e GT_REMOTE_GIT próprios, origin local, rig `rigx` clonado pelo helper real, e as mentiras (tmux, lsof, launchctl, git) em fakebin/gitstub
+  B=$1${WORLD_SUFFIX:-}; mkdir -p "$B/home" "$B/tmp" "$B/fakebin" "$B/gitstub" "$B/outside"   # WORLD_SUFFIX: cada mutante roda num mundo novo, nunca sobre o que a rodada anterior deixou
+  export HOME="$B/home" TMPDIR="$B/tmp" GT_REMOTE_GIT="$B/gt"   # TMPDIR no mundo: a varredura de caches olha $TMPDIR/pytest-of-<usuário>, e sem isto um cenário em apply apagaria o pytest de verdade do host
   local O="$B/origin.git" W="$B/seed"
   git init -q --bare -b main "$O"; git init -q -b main "$W"
   echo a > "$W/a.txt"; echo '*.log' > "$W/.gitignore"; git -C "$W" add . && git -C "$W" commit -qm um
@@ -76,12 +78,21 @@ if [ -n "${FAKE_LSOF_DIRTY:-}" ]; then   # suja um worktree DEPOIS do julgamento
   [ "$n" -eq 0 ] || echo trabalho > "$FAKE_LSOF_DIRTY/novo.txt"
 fi
 EOF
+  cat > "$B/fakebin/launchctl" <<'EOF'
+#!/bin/sh
+# o launchctl de mentira só anota o que recebeu: o do host nunca é chamado pelo selftest (o instalador recebe o caminho deste por MINI16_JANITOR_LAUNCHCTL, e o PATH do mundo o põe na frente)
+echo "$@" >> "${FAKE_LOG:-/dev/null}"
+if [ "$1" = bootstrap ] && [ "${FAKE_LAUNCHCTL_FAIL:-}" = bootstrap ]; then echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; fi
+if [ "$1" = bootout ]; then echo "Boot-out failed: 3: No such process" >&2; exit 3; fi   # job que não está carregado: o launchd de verdade também falha aqui, e o instalador tolera
+exit 0
+EOF
   cat > "$B/gitstub/git" <<'EOF'
 #!/bin/sh
 # git de mentira: falha só o que a variável de ambiente pede; o resto é o git de verdade (REAL_GIT)
 case " $* " in
   *" worktree remove "*)
     [ -z "${STUB_LOG:-}" ] || echo "$*" >> "$STUB_LOG"
+    [ -z "${STUB_MOVE_REF:-}" ] || "$REAL_GIT" -C "${STUB_MOVE_REPO:?}" update-ref "${STUB_MOVE_REF%%:*}" "${STUB_MOVE_REF#*:}"   # o branch anda DEPOIS do julgamento e antes da remoção (<ref>:<sha>)
     [ -n "${STUB_FAIL_REMOVE:-}" ] && { echo "fatal: remoção simulada falhou" >&2; exit 128; }
     [ -n "${STUB_NOOP_REMOVE:-}" ] && exit 0 ;;   # diz que removeu (rc 0) e não remove nada
   *" update-ref -d "*) [ -n "${STUB_FAIL_UPDATEREF:-}" ] && { echo "fatal: update-ref simulado falhou" >&2; exit 128; } ;;
@@ -93,7 +104,7 @@ case " $* " in
 esac
 exec "$REAL_GIT" "$@"
 EOF
-  chmod +x "$B/fakebin/tmux" "$B/fakebin/lsof" "$B/gitstub/git"
+  chmod +x "$B/fakebin/tmux" "$B/fakebin/lsof" "$B/fakebin/launchctl" "$B/gitstub/git"
 }
 wtdir() { echo "$GT_REMOTE_GIT/rigx/wt/$1"; }
 repo() { echo "$GT_REMOTE_GIT/rigx/repo.git"; }
@@ -115,8 +126,8 @@ runroot() {   # como o runj, mas com o os.geteuid trocado por um que diz 0: o se
 }
 newstate() { N=$((N + 1)); S="$B/st$N"; mkdir -p "$S"; }
 now_plus() { echo $(( $(date +%s) + $1 )); }   # now_plus <segundos>
-# J <arquivo.jsonl> <modo> <args>: lê o log (ou a stdout) com python. last <campo.pontilhado>: a última linha · ev <evento> <campo>: o último evento desse tipo · wt <nome> [campo]: o evento de UM
-# worktree (sem campo: «decisão/motivo», «ausente» se não há evento, «sem-log» se o arquivo não lê). Vazio se o campo não existe.
+# J <arquivo.jsonl> <modo> <args>: lê o log (ou a stdout) com python. last <campo.pontilhado>: a última linha · ev <evento> <campo>: o último evento desse tipo · cache <raiz> <campo>: o evento de UMA raiz de
+# cache · wt <nome> [campo]: o evento de UM worktree (sem campo: «decisão/motivo», «ausente» se não há evento, «sem-log» se o arquivo não lê). Vazio se o campo não existe.
 J() {
   python3 -I - "$@" <<'PY'
 import json, sys
@@ -132,6 +143,8 @@ try:
         val = dig(evs[-1], args[0])
     elif mode == "ev":
         val = dig(([e for e in evs if e.get("event") == args[0]] or [None])[-1], args[1])
+    elif mode == "cache":
+        val = dig(([e for e in evs if e.get("event") == "cache" and e.get("key") == args[0]] or [None])[-1], args[1])
     else:
         w = [e for e in evs if e.get("event") == "worktree" and e.get("name") == args[0]]
         if len(args) > 1:
@@ -145,6 +158,7 @@ PY
 }
 jf() { J "$S/janitor.jsonl" ev "$@"; }      # jf <evento> <campo>
 wtdec() { J "$S/janitor.jsonl" wt "$1"; }   # o que o zelador diz de UM worktree na última passada: decisão/motivo
+cachev() { J "$S/janitor.jsonl" cache "$@"; }   # cachev <raiz> <campo>: o evento de uma raiz (npm, brew, pip, pip-xdg, restic, pytest)
 wtev() { J "$S/janitor.jsonl" wt "$@"; }    # wtev <nome> <campo>
 outf() { J "$OUT" last "$1"; }               # um campo do resumo que o zelador imprimiu na stdout
 
@@ -406,6 +420,18 @@ sc_removefail() {   # remoção que falha — o git recusa (rc ≠ 0), diz rc 0 
   mkwt r3; newstate
   STUB_FAIL_UPDATEREF=1 PATH="$B/gitstub:$PATH" runj run --apply --state "$S" --now "$(now_plus 360000)"
   eq "branch que não sai: a pasta saiu (removed), o branch ficou, branch_deleted false, e a passada é ERROS (rc 1)" "$(wtdec r3)/$(has_wt r3 || echo saiu)/$(has_branch r3 && echo branch-ficou)/$(wtev r3 branch_deleted)/$RC/$(outf result)" "removed/published/saiu/branch-ficou/false/1/ERROS"
+  mkwt r4; newstate   # o branch ANDA entre o julgamento e a remoção: o update-ref -d com o sha julgado recusa, e o commit novo, que só o branch guarda, não se perde
+  local g c1; g=$(repo); c1=$(git -C "$g" commit-tree "$(git -C "$g" rev-parse 'refs/heads/worker/r4^{tree}')" -p "$(git -C "$g" rev-parse refs/heads/worker/r4)" -m novo)
+  STUB_MOVE_REPO="$g" STUB_MOVE_REF="refs/heads/worker/r4:$c1" PATH="$B/gitstub:$PATH" runj run --apply --state "$S" --now "$(now_plus 360000)"
+  eq "o branch andou depois do julgamento: a pasta saiu, o branch FICA no commit novo (o sha julgado não confere), branch_deleted false, e a passada é ERROS (rc 1)" "$(wtdec r4)/$(has_wt r4 || echo saiu)/$(git -C "$g" rev-parse refs/heads/worker/r4)/$(wtev r4 branch_deleted)/$RC" "removed/published/saiu/$c1/false/1"
+}
+sc_branchsha() {   # HEAD solto num commit PUBLICADO e o branch worker/<nome> adiante, com um commit só dele: a pasta sai (o HEAD está guardado), mas o branch FICA — o publicado do HEAD não vale para o branch
+  world "$T/branchsha"
+  mkwt b1; git -C "$(wtdir b1)" checkout -q --detach
+  local g c1; g=$(repo); c1=$(git -C "$g" commit-tree "$(git -C "$g" rev-parse 'refs/heads/worker/b1^{tree}')" -p "$(git -C "$g" rev-parse refs/heads/worker/b1)" -m so-do-branch)
+  git -C "$g" update-ref refs/heads/worker/b1 "$c1"
+  newstate; runj run --apply --state "$S" --now "$(now_plus 360000)"
+  eq "branch adiante com commit só dele: a pasta sai (HEAD publicado), o branch FICA no commit dele, branch_deleted false, rc 0 (deixar o branch não é erro)" "$(wtdec b1)/$(has_wt b1 || echo saiu)/$(git -C "$g" rev-parse refs/heads/worker/b1)/$(wtev b1 branch_deleted)/$RC" "removed/published/saiu/$c1/false/0"
 }
 
 # ---- cenário 7: processo de verdade, lock, releitura antes de remover, root --------------------------------------------------------------------------------------------------------
@@ -432,6 +458,7 @@ time.sleep(40)
 PY
   local hp=$!; PIDS="$PIDS $hp"
   local i=0; while [ ! -e "$S/ready" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+  [ -e "$S/ready" ] || no "lock: o processo que segura o lock não ficou pronto em 5 s (o resultado abaixo não mediria o lock)" "$S/ready"
   runj run --apply --state "$S" --now "$(now_plus 360000)"
   eq "lock: outra instância com o lock — rc 0, PULADO, e nada removido" "$RC/$(outf result)/$(has_wt l1 && echo ficou)" "0/PULADO/ficou"
   kill "$hp" 2>/dev/null
@@ -446,6 +473,10 @@ sc_recheck() {   # a releitura de tmux e lsof logo antes de remover: o que apare
   newstate
   FAKE_CNT="$B/cnt2" FAKE_TMUX=lateerr runj run --apply --state "$S" --now "$(now_plus 360000)"
   eq "releitura que falha (tmux rc 3): k1 e k2 ficam «recheck_unreadable», contam em unknown, e nada sai" "$(wtdec k1)/$(wtdec k2)/$(jf sweep worktrees.unknown)/$(jf sweep worktrees.removed)" "kept/recheck_unreadable/kept/recheck_unreadable/2/0"
+  world "$T/recheck2"   # UM worktree só: com vários, a releitura do 1º já traria o processo e o julgamento do seguinte o seguraria, e a perna da releitura (lsof) do 2º nunca seria exercida
+  mkwt k5; newstate
+  FAKE_CNT="$B/cnt3" FAKE_LSOF_LATE="$(wtdir k5)" runj run --apply --state "$S" --now "$(now_plus 360000)"
+  eq "releitura: o processo que só aparece NA releitura de lsof (único candidato, k5) a segura «in_use» com o detalhe, e a pasta fica" "$(wtdec k5)/$(wtev k5 detail)/$(has_wt k5 && echo ficou)" "kept/in_use/apareceu depois do julgamento/ficou"
 }
 sc_root() {   # root recusa (rc 64) antes de olhar qualquer coisa: o zelador só apaga o que é do dono da casa
   world "$T/root"
@@ -454,9 +485,187 @@ sc_root() {   # root recusa (rc 64) antes de olhar qualquer coisa: o zelador só
   eq "root: recusa em apply (rc 64), diz que não roda como root, não remove nada e não grava nada" "$RC/$(grep -c 'não rodo como root' "$OUT.err")/$(has_wt rt1 && echo ficou)/$(nolog)" "64/1/ficou/sem-log"
 }
 
+# ---- cenário 8: caches regeneráveis (lista fechada; só o que está velho) -----------------------------------------------------------------------------------------------------------------
+# mkage <arquivo> <horas>: cria o arquivo com <horas> de idade para um zelador com o relógio em $NOW60 (60 d à frente do real). O mtime vai para o futuro do relógio real; o ctime, que não se falsifica, é o de agora e fica
+# para trás, e o carimbo que vale é o mais novo dos dois.
+mkage() { mkdir -p "$(dirname "$1")"; echo x > "$1"; utime "$1" $((NOW60 - $2 * 3600)); }
+sc_caches() {
+  world "$T/caches"
+  local u C P; u=$(id -un); C="$HOME/.npm/_cacache"; P="$TMPDIR/pytest-of-$u"; NOW60=$(( $(date +%s) + 60 * 86400 ))
+  mkdir -p "$C/content-v2/aa" "$HOME/Library/Caches/Homebrew/downloads" "$HOME/Library/Caches/pip/http" "$HOME/Library/Caches/restic/repo1/data" "$HOME/.cache/pip" "$HOME/Library/Caches/outro-app" "$P/pytest-1/a" "$P/outro-dir"
+  echo old > "$C/content-v2/aa/velho"; mkage "$C/content-v2/bb/novo" 12; head -c 300000 /dev/zero > "$HOME/Library/Caches/Homebrew/downloads/pacote.tar.gz"
+  echo old > "$HOME/Library/Caches/pip/http/x"; echo old > "$HOME/.cache/pip/y"; echo old > "$HOME/Library/Caches/restic/repo1/data/z"; echo o > "$HOME/Library/Caches/outro-app/dado"
+  echo precioso > "$B/outside/alvo.txt"; mkdir -p "$B/outside/dir"; echo p > "$B/outside/dir/q.txt"
+  ln -s "$B/outside/alvo.txt" "$C/link-para-fora"; ln -s "$B/outside/dir" "$C/dir-para-fora"; mkdir -p "$C/vazio-velho"
+  mkdir -p "$C/content-v2/cc"; echo x > "$C/content-v2/cc/extraido"; utime "$C/content-v2/cc/extraido" $((NOW60 - 160 * 86400))   # mtime velho com ctime de agora: o que `tar -x` e `chmod` deixam
+  echo old > "$P/pytest-1/a/f"; mkdir -p "$P/pytest-2/deep/er"; echo old > "$P/pytest-2/deep/er/g"; mkage "$P/pytest-2/deep/er/novo" 12; echo old > "$P/outro-dir/f"
+  ln -s "$P/pytest-2" "$P/pytest-current"; echo x > "$P/nao-e-dir"
+  mkdir -p "$B/outside/dir2"; echo p > "$B/outside/dir2/q2.txt"; ln -s "$B/outside/dir2" "$P/pytest-9"   # um LINK com nome de pytest-N: descer por ele apagaria o que há no alvo
+  newstate; runj run --apply --state "$S"   # relógio REAL: nada é velho ainda, e o extraido (mtime velho, ctime novo) tem de ficar
+  eq "cache: relógio real, em apply — nada sai, nem o extraido (vale o mais novo entre mtime e ctime) — rc 0" "$(test -f "$C/content-v2/cc/extraido" && test -f "$C/content-v2/aa/velho" && test -d "$P/pytest-1" && echo ficou)/$RC" "ficou/0"
+  newstate; runj run --state "$S" --now "$NOW60"
+  chk "cache: dry-run não apaga o velho" test -f "$C/content-v2/aa/velho"
+  eq "cache: dry-run conta o que apagaria no npm: 4 arquivos (o velho, o extraido e os 2 links, que contam como arquivo) e 3 pastas (aa, cc, vazio-velho)" "$(cachev npm decision)/$(cachev npm files)/$(cachev npm dirs)" "would_remove/4/3"
+  eq "cache: dry-run — o pytest-1 (tudo velho) conta 1 arquivo e 2 pastas (a e ele mesmo), o pytest-2 fica por causa do arquivo novo no fundo" "$(cachev pytest files)/$(cachev pytest dirs)/$(cachev pytest kept_new)" "1/2/1"
+  newstate; runj run --apply --state "$S" --now "$NOW60"
+  eq "cache: apply — rc 0, LIMPO, sem erro" "$RC/$(jf sweep result)/$(jf sweep caches.errors)" "0/LIMPO/0"
+  chkno "cache: o arquivo velho do npm some" test -e "$C/content-v2/aa/velho"
+  chk "cache: o arquivo novo (12 h) do npm fica" test -f "$C/content-v2/bb/novo"
+  chkno "cache: a pasta vazia e velha some" test -e "$C/vazio-velho"
+  chk "cache: a RAIZ do cache nunca sai" test -d "$C"
+  chkno "cache: o link velho para fora some (o link, não o alvo)" test -L "$C/link-para-fora"
+  chk "cache: o alvo do link continua" test -f "$B/outside/alvo.txt"
+  chk "cache: link de pasta para fora não é seguido (o alvo continua)" test -f "$B/outside/dir/q.txt"
+  chkno "cache: homebrew velho some" test -e "$HOME/Library/Caches/Homebrew/downloads/pacote.tar.gz"
+  chkno "cache: pip (Library) velho some" test -e "$HOME/Library/Caches/pip/http/x"
+  chkno "cache: pip (.cache) velho some" test -e "$HOME/.cache/pip/y"
+  chkno "cache: restic velho some" test -e "$HOME/Library/Caches/restic/repo1/data/z"
+  chkno "cache: pytest-1 (tudo velho) some inteiro, com a pasta dele" test -e "$P/pytest-1"
+  chk "cache: pytest-2 fica (há um arquivo novo lá no fundo)" test -d "$P/pytest-2"
+  chk "cache: o link pytest-current, o arquivo solto e a pasta que não é pytest-N não são tocados" test -L "$P/pytest-current" -a -f "$P/nao-e-dir" -a -f "$P/outro-dir/f"
+  chk "cache: o link «pytest-9» para fora não é seguido: o link e o que há no alvo continuam" test -L "$P/pytest-9" -a -f "$B/outside/dir2/q2.txt"
+  chk "cache: o que não está na lista (outro-app) não é tocado" test -f "$HOME/Library/Caches/outro-app/dado"
+  eq "cache: o resumo traz o KB liberado (> 0)" "$([ "$(jf sweep caches.kb)" -gt 0 ] 2>/dev/null && echo sim || echo nao)" sim
+  world "$T/caches2"   # raiz que é link, raiz que é arquivo
+  mkdir -p "$B/outside/npm-real/x" "$HOME/.npm" "$HOME/Library/Caches"; echo v > "$B/outside/npm-real/x/velho"; ln -s "$B/outside/npm-real" "$HOME/.npm/_cacache"; echo arq > "$HOME/Library/Caches/Homebrew"
+  newstate; runj run --apply --state "$S" --now "$NOW60"
+  eq "cache: raiz que é link é pulada (o alvo fica) com o motivo root_is_symlink; raiz que é arquivo, not_a_dir" "$(test -f "$B/outside/npm-real/x/velho" && echo ficou)/$(cachev npm decision)/$(cachev npm reason)/$(cachev brew reason)" "ficou/skipped/root_is_symlink/not_a_dir"
+}
+sc_cacheage() {   # o prazo de cada raiz: npm 7 d, Homebrew e pip 14 (Library e .cache), restic 30, e o pytest-N inteiro só passado de 24 h do arquivo mais novo dele
+  world "$T/cacheage"
+  local u P row f h w rows; u=$(id -un); P="$TMPDIR/pytest-of-$u"; NOW60=$(( $(date +%s) + 60 * 86400 ))
+  rows="$HOME/.npm/_cacache/t/a5:120:fica $HOME/.npm/_cacache/t/a10:240:sai $HOME/Library/Caches/Homebrew/t/a10:240:fica $HOME/Library/Caches/Homebrew/t/a20:480:sai $HOME/Library/Caches/pip/t/a10:240:fica $HOME/Library/Caches/pip/t/a20:480:sai $HOME/.cache/pip/t/a10:240:fica $HOME/.cache/pip/t/a20:480:sai $HOME/Library/Caches/restic/t/a20:480:fica $HOME/Library/Caches/restic/t/a40:960:sai $P/pytest-3/x/f:20:fica $P/pytest-4/x/f:30:sai"
+  for row in $rows; do f=${row%%:*}; h=${row#*:}; mkage "$f" "${h%%:*}"; done
+  newstate; runj run --apply --state "$S" --now "$NOW60"
+  eq "prazos: rc 0, LIMPO, sem erro" "$RC/$(jf sweep result)/$(jf sweep caches.errors)" "0/LIMPO/0"
+  for row in $rows; do
+    f=${row%%:*}; h=${row#*:}; h=${h%%:*}; w=${row##*:}
+    if [ "$w" = fica ]; then chk "prazos: $h h em ${f#$B/} fica" test -e "$f"; else chkno "prazos: $h h em ${f#$B/} sai" test -e "$f"; fi
+  done
+  mkage "$HOME/.npm/_cacache/t/inerte" 240; newstate
+  FAKE_TMUX=broken runj run --apply --state "$S" --now "$NOW60"
+  eq "caches independem dos worktrees: com o tmux sem resposta (NAO-CONSEGUI, rc 2) a passada de worktrees não anda, mas o cache velho sai do mesmo jeito" "$RC/$(jf sweep result)/$(test -e "$HOME/.npm/_cacache/t/inerte" || echo saiu)" "2/NAO-CONSEGUI/saiu"
+}
+runnoname() {   # como o runj, mas com o pwd.getpwuid trocado por um que não acha o uid (o selftest não cria um uid sem nome no sistema)
+  N=$((N + 1)); OUT="$B/out.$N"
+  PATH="$B/fakebin:$PATH" python3 -I -c 'import pwd, runpy, sys; pwd.getpwuid = lambda uid: (_ for _ in ()).throw(KeyError(uid)); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' "$JBIN" "$@" > "$OUT" 2> "$OUT.err"; RC=$?
+}
+sc_cachefail() {   # leitura ou remoção de cache que falha: o item fica, o erro é contado e a passada sai ERROS (rc 1), nunca LIMPO; raiz que não se lê é pulada com o motivo, não dada como ausente
+  if [ "$(id -u)" = 0 ]; then ok "cache que falha: root ignora chmod — cenário fora"; return 0; fi
+  world "$T/cachefail"
+  local u C P; u=$(id -un); C="$HOME/.npm/_cacache"; P="$TMPDIR/pytest-of-$u"; NOW60=$(( $(date +%s) + 60 * 86400 ))
+  mkdir -p "$C/fechada" "$C/travada" "$C/semstat" "$P/pytest-7"; echo old > "$C/livre.txt"; echo old > "$C/fechada/f"; echo old > "$C/travada/g"; echo old > "$C/semstat/h"; echo old > "$P/pytest-7/f"
+  chmod 000 "$C/fechada" "$P"; chmod 555 "$C/travada"; chmod 444 "$C/semstat"   # uma pasta que não abre; uma onde o sistema não deixa apagar o arquivo; uma que lista mas não deixa ler o carimbo de ninguém (sem «x»); a raiz do pytest que não abre
+  newstate; runj run --state "$S" --now "$NOW60"
+  eq "cache que falha (dry-run): a pasta que não abre, a que não deixa ler o carimbo e a raiz do pytest que não abre contam 1 erro cada, ERROS (rc 1), e só a travada, que esvaziaria, conta como pasta" "$RC/$(jf sweep result)/$(jf sweep caches.errors)/$(jf sweep caches.dirs)" "1/ERROS/3/1"
+  newstate; runj run --apply --state "$S" --now "$NOW60"
+  chmod 755 "$C/fechada" "$C/travada" "$C/semstat" "$P"   # devolve as permissões: a limpeza do mundo precisa abrir as pastas
+  eq "cache que falha (apply): mais o arquivo que não saiu = 4 erros, ERROS (rc 1); só o que saiu entra na conta (1 arquivo, nenhuma pasta)" "$RC/$(jf sweep result)/$(jf sweep caches.errors)/$(jf sweep caches.files)/$(jf sweep caches.dirs)" "1/ERROS/4/1/0"
+  chkno "cache que falha: o velho que dava para apagar saiu" test -e "$C/livre.txt"
+  eq "cache que falha: o que não abriu, o que não saiu, o que não deu para carimbar e o pytest ilegível continuam" "$(test -f "$C/fechada/f" && test -f "$C/travada/g" && test -f "$C/semstat/h" && test -f "$P/pytest-7/f" && echo ficam)" ficam
+  chmod 444 "$P"   # a raiz do pytest lista, mas não deixa chegar em nenhuma entrada: o lstat de cada pytest-N falha, e isso não é «não há pytest-N»
+  newstate; runj run --apply --state "$S" --now "$NOW60"
+  chmod 755 "$P"
+  eq "cache que falha: entrada do pytest-of-<usuário> que não se alcança (lstat nega) — 1 erro, ERROS (rc 1), nada apagado dali" "$RC/$(jf sweep result)/$(cachev pytest errors)/$(test -f "$P/pytest-7/f" && echo ficou)" "1/ERROS/1/ficou"
+  echo old > "$C/ultimo.txt"   # um velho novo, para provar que o npm foi limpo NESTA passada e não na anterior
+  newstate; runnoname run --apply --state "$S" --now "$NOW60"
+  eq "cache que falha: uid sem nome no sistema — a raiz do pytest é pulada «unreadable» com 1 erro (ERROS, rc 1), e o npm é limpo do mesmo jeito" "$RC/$(jf sweep result)/$(cachev pytest reason)/$(jf sweep caches.errors)/$(test -e "$C/ultimo.txt" || echo saiu)" "1/ERROS/unreadable/1/saiu"
+  mkdir -p "$HOME/Library/Caches/Homebrew" "$HOME/Library/Caches/pip" "$HOME/Library/Caches/restic"; chmod 000 "$HOME/Library/Caches"   # raízes que o lstat não alcança
+  newstate; runj run --state "$S" --now "$NOW60"
+  chmod 755 "$HOME/Library/Caches"
+  eq "cache que falha: 3 raízes sob uma pasta que não abre ficam puladas «unreadable» (não «absent»), com 3 erros, e a raiz que não existe (.cache/pip) é só «absent»: ERROS (rc 1)" "$RC/$(jf sweep result)/$(jf sweep caches.skipped.unreadable)/$(jf sweep caches.skipped.absent)/$(jf sweep caches.errors)" "1/ERROS/3/1/3"
+}
+sc_sweeptree() {   # duas regras da varredura que o CLI não alcança de forma determinística, chamando sweep_tree/sweep_root direto: o limite de dispositivo (o selftest não monta volume: o dev da raiz é forjado) e o prazo que acaba no meio da árvore
+  world "$T/sweeptree"
+  local C="$HOME/.npm/_cacache"
+  mkdir -p "$C/sub"; echo old > "$C/sub/f"; echo old > "$C/raiz.txt"
+  eq "dispositivo: a pasta de outro dispositivo não é descida (o arquivo dentro fica) e conta 1 erro; o arquivo da raiz, do mesmo dispositivo, sai" "$(python3 -I - "$JBIN" "$C" <<'PY'
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("zelador", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+ev = {"files": 0, "dirs": 0, "kb": 0, "kept_new": 0, "errors": 0}
+m.sweep_tree(sys.argv[2], os.lstat(sys.argv[2]).st_dev + 1, float("inf"), True, float("inf"), ev)
+print(os.path.exists(os.path.join(sys.argv[2], "sub", "f")), os.path.exists(os.path.join(sys.argv[2], "raiz.txt")), ev["errors"])
+PY
+)" "True False 1"
+  echo old > "$C/sub/f"; echo old > "$C/raiz.txt"
+  eq "prazo no meio da árvore: com o prazo já vencido a varredura para antes do 1º arquivo (nada sai), levanta Budget e a raiz marca a passada PARCIAL" "$(python3 -I - "$JBIN" "$C" <<'PY'
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("zelador", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+class Log:
+    def emit(self, ev): pass
+res = {"mode": "apply", "partial": False, "caches": {"files": 0, "dirs": 0, "kb": 0, "kept_new": 0, "errors": 0, "skipped": {}}}
+m.sweep_root("npm", sys.argv[2], float("inf"), {"now": 0, "me": os.geteuid(), "deadline": 0.0}, res, Log(), True)
+print(res["partial"], os.path.exists(os.path.join(sys.argv[2], "raiz.txt")), os.path.exists(os.path.join(sys.argv[2], "sub", "f")))
+PY
+)" "True True True"
+}
+
+# ---- cenário 9: o instalador do job ---------------------------------------------------------------------------------------------------------------------------------------------------
+plist_check() {   # plist_check <plist> <python esperado> <script esperado>: "ok" ou o que veio (o script é comparado depois do realpath: o TMPDIR do macOS passa por /var -> /private/var)
+  python3 -I - "$1" "$2" "$3" <<'PY'
+import os, plistlib, sys
+try:
+    d = plistlib.load(open(sys.argv[1], "rb"))
+except (OSError, ValueError) as e:
+    print("ilegivel: %s" % e)
+    sys.exit(0)
+args = d.get("ProgramArguments") or []
+env = d.get("EnvironmentVariables") or {}
+ok = (d.get("Label") == "com.gascity.mini16-janitor"
+      and len(args) == 4 and args[0] == sys.argv[2] and args[1] == "-I" and os.path.realpath(args[2]) == os.path.realpath(sys.argv[3]) and args[3] == "run"
+      and d.get("StartInterval") == 7200 and d.get("RunAtLoad") is False
+      and env.get("BEADS_DOLT_AUTO_START") == "0" and "/opt/homebrew/bin" in env.get("PATH", ""))
+print("ok" if ok else "ruim: %r" % (d,))
+PY
+}
+launchctl_calls_check() {   # launchctl_calls_check <log> [<prefixo do domínio>]: "ok" se foram exatamente bootout e bootstrap, nessa ordem, nesse domínio (padrão gui/)
+  python3 -I - "$1" "${2:-gui/}" <<'PY'
+import sys
+try:
+    lines = [x for x in open(sys.argv[1]).read().split("\n") if x]
+except OSError as e:
+    print("ilegivel: %s" % e)
+    sys.exit(0)
+ok = len(lines) == 2 and lines[0].startswith("bootout " + sys.argv[2]) and lines[1].startswith("bootstrap " + sys.argv[2]) and lines[1].endswith("com.gascity.mini16-janitor.plist")
+print("ok" if ok else "ruim: %r" % (lines,))
+PY
+}
+inst() {   # inst <script> [args do install]: o instalador com o launchctl de mentira (nunca o do host: o caminho vai por MINI16_JANITOR_LAUNCHCTL e o PATH do mundo o põe na frente) e o LaunchAgents do mundo; deixa RC e OUT
+  N=$((N + 1)); OUT="$B/out.$N"; local s=$1; shift
+  PATH="$B/fakebin:$PATH" MINI16_JANITOR_LAUNCHAGENTS="${LA:-$B/la}" MINI16_JANITOR_LAUNCHCTL="$B/fakebin/launchctl" FAKE_LOG="$B/lc.log" python3 -I "$s" install "$@" > "$OUT" 2>&1; RC=$?
+}
+sc_install() {
+  world "$T/inst"
+  mkdir -p "$B/gt-remote/bin" "$B/unstable/wt/sessao"; cp "$JBIN" "$B/gt-remote/bin/mini16-janitor.py"; cp "$JBIN" "$B/unstable/wt/sessao/mini16-janitor.py"
+  local JI="$B/gt-remote/bin/mini16-janitor.py" PL="$B/la/com.gascity.mini16-janitor.plist" PY; PY=$(python3 -I -c 'import sys; print(sys.executable)')
+  inst "$JI"
+  eq "install (sem --apply): rc 0" "$RC" 0
+  chk "install (sem --apply): imprime o plist com o rótulo" grep -q "com.gascity.mini16-janitor" "$OUT"
+  chkno "install (sem --apply): não escreve o plist" test -e "$PL"
+  chkno "install (sem --apply): não chama o launchctl" test -s "$B/lc.log"
+  inst "$JI" --apply
+  eq "install --apply: rc 0 (o bootout de job que não está carregado é tolerado)" "$RC" 0
+  chk "install --apply: grava o plist" test -f "$PL"
+  eq "install --apply: o plist é XML válido, roda «python3 -I <script> run» sem --apply (nasce em dry-run), a cada 2 h, sem RunAtLoad e com o freio do bd" "$(plist_check "$PL" "$PY" "$JI")" ok
+  eq "install --apply: bootout antes do bootstrap, os dois no domínio gui/<uid>" "$(launchctl_calls_check "$B/lc.log")" ok
+  chk "install --apply: cria a pasta de estado" test -d "$HOME/gt-remote/janitor"
+  chkno "install --apply: não cria o arquivo de modo (o job nasce em dry-run)" test -e "$HOME/gt-remote/janitor/mode"
+  : > "$B/lc.log"; FAKE_LAUNCHCTL_FAIL=bootstrap inst "$JI" --apply
+  eq "install --apply: bootstrap que falha — rc 3, e o motivo do launchctl vai à saída" "$RC/$(grep -c 'Input/output error' "$OUT")" "3/1"
+  : > "$B/lc.log"; MINI16_JANITOR_DOMAIN=user/501 inst "$JI" --apply
+  eq "install --apply: MINI16_JANITOR_DOMAIN=user/501 troca o domínio — rc 0, bootout e bootstrap em user/501" "$RC/$(launchctl_calls_check "$B/lc.log" user/501)" "0/ok"
+  : > "$B/lc.log"; LA="$B/la3" MINI16_JANITOR_DOMAIN=system inst "$JI" --apply
+  eq "install --apply: domínio fora de gui/<uid> e user/<uid> (system) — rc 64, sem plist e sem launchctl" "$RC/$(test -e "$B/la3/com.gascity.mini16-janitor.plist" && echo gravou)/$(test -s "$B/lc.log" && echo chamou)" "64//"
+  : > "$B/lc.log"; LA="$B/la2" inst "$B/unstable/wt/sessao/mini16-janitor.py" --apply
+  eq "install --apply: script dentro de um worktree de sessão (/wt/) — rc 64, sem plist e sem launchctl" "$RC/$(test -e "$B/la2/com.gascity.mini16-janitor.plist" && echo gravou)/$(test -s "$B/lc.log" && echo chamou)" "64//"
+  echo x > "$B/um-arquivo"; : > "$B/lc.log"; LA="$B/um-arquivo/la" inst "$JI" --apply
+  eq "install --apply: o plist não grava (o pai é um arquivo) — rc 3 e o launchctl não é chamado" "$RC/$(test -s "$B/lc.log" && echo chamou)" "3/"
+}
+
 scenarios() {
   sc_core; sc_age; sc_inert; sc_gitfail; sc_index; sc_usage; sc_logfail; sc_logrotate; sc_deadline
-  sc_mode; sc_cap; sc_removefail; sc_realproc; sc_lock; sc_recheck; sc_root
+  sc_mode; sc_cap; sc_removefail; sc_branchsha; sc_realproc; sc_lock; sc_recheck; sc_root
+  sc_caches; sc_cacheage; sc_cachefail; sc_sweeptree; sc_install
 }
 
 # ---- 0) o zelador existe, compila e só remove pelo git ----------------------------------------------------------------------------------------------------------------------
@@ -464,7 +673,15 @@ if [ ! -f "$JSRC" ]; then
   no "o zelador existe (scripts/mini16-janitor.py)" "arquivo ausente: $JSRC"
 else
   chk "o zelador compila (python3 -I)" python3 -I -c 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' "$JSRC"
-  chkno "o código só remove pelo git (worktree remove e update-ref -d, sem --force): nada de os.remove/unlink/rmdir, shutil, rmtree, nem \"--force\"/\"-f\"" grep -qE 'os\.(remove|unlink|rmdir|removedirs)|shutil|rmtree|"--force"|"-f"' "$JSRC"
+  eq "o código só apaga direto (os.unlink, os.rmdir…) nas duas varreduras de cache; worktree e branch saem só pelo git" "$(python3 -I - "$JSRC" <<'PY'
+import ast, sys
+tree = ast.parse(open(sys.argv[1]).read())
+direct = ("remove", "unlink", "rmdir", "removedirs")
+print(",".join(sorted({f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) for n in ast.walk(f)
+                       if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and (n.value.id == "shutil" or (n.value.id == "os" and n.attr in direct))})))
+PY
+)" "sweep_pytest,sweep_tree"
+  chkno "o código não usa rmtree, nem \"--force\"/\"-f\" em lugar nenhum" grep -qE 'rmtree|"--force"|"-f"' "$JSRC"
 fi
 scenarios
 
@@ -526,7 +743,7 @@ if [ -f "$JSRC" ] && [ "${MINI16_JANITOR_NO_MUTANTS:-}" != 1 ]; then
   mutant now-nao-finito-ok sc_usage '    if a.now is not None and not math.isfinite(a.now):' '    if False:'
   mutant limite-sem-piso sc_usage 'return isinstance(x, float) and 0 < x < math.inf' 'return isinstance(x, float) and x < math.inf'
   mutant teto-de-remocao-sem-piso sc_usage ' and a.max_remove >= 1)' ')'
-  mutant log-que-falha-sai-limpo sc_logfail '(["ERROS"] if res["errors"] or log.errors else [])' '(["ERROS"] if res["errors"] else [])'
+  mutant log-que-falha-sai-limpo sc_logfail '(["ERROS"] if res["errors"] or res["caches"]["errors"] or log.errors else [])' '(["ERROS"] if res["errors"] or res["caches"]["errors"] else [])'
   mutant lock-que-falha-derruba-a-limpeza sc_logfail '            lock = None' '            raise'
   mutant log-sem-rotacao sc_logrotate 'if os.path.exists(path) and os.path.getsize(path) > LOG_MAX:' 'if False:'
   mutant prazo-ignorado sc_deadline '            if time.monotonic() >= ctx["deadline"]:' '            if False:'
@@ -544,7 +761,7 @@ if [ -f "$JSRC" ] && [ "${MINI16_JANITOR_NO_MUTANTS:-}" != 1 ]; then
   mutant remove-com-force-leva-o-sujo sc_removefail '"worktree", "remove", path, timeout=300' '"worktree", "remove", "--force", path, timeout=300'
   mutant remove-que-falha-vira-removido sc_removefail 'if rc != 0 or left:' 'if False:'
   mutant remove-que-diz-ok-e-nao-remove sc_removefail 'if rc != 0 or left:' 'if rc != 0:'
-  mutant remocao-que-falha-sai-limpo sc_removefail '(["ERROS"] if res["errors"] or log.errors else [])' '(["ERROS"] if log.errors else [])'
+  mutant remocao-que-falha-sai-limpo sc_removefail '(["ERROS"] if res["errors"] or res["caches"]["errors"] or log.errors else [])' '(["ERROS"] if res["caches"]["errors"] or log.errors else [])'
   mutant branch-que-falha-vira-apagado sc_removefail '        ev["branch_deleted"] = rc == 0' '        ev["branch_deleted"] = True'
   mutant branch-que-falha-sai-limpo sc_removefail '        res["errors"] += rc != 0' '        res["errors"] += 0'
   mutant branch-nao-publicado-apagado sc_core 'if facts["bpub"] is True:' 'if facts["bsha"]:'
@@ -553,6 +770,50 @@ if [ -f "$JSRC" ] && [ "${MINI16_JANITOR_NO_MUTANTS:-}" != 1 ]; then
   mutant releitura-que-falha-vira-ociosa sc_recheck '        return "kept", "recheck_unreadable", "%s: %s" % e.args' '        pass'
   mutant releitura-nao-segura-o-item sc_recheck '    now_busy = busy(ctx, name, path)' '    now_busy = None'
   mutant unknown-nao-conta-releitura sc_recheck 'UNREADABLE = ("recheck_unreadable", ' 'UNREADABLE = ('
+  mutant releitura-so-live sc_recheck '    now_busy = busy(ctx, name, path)' '    now_busy = "live" if name in ctx["live"] else None'
+  mutant branch-apagado-sem-conferir-o-sha sc_removefail 'facts["bref"], facts["bsha"])' 'facts["bref"])'
+  mutant branch-usa-o-publicado-do-head sc_branchsha 'bpub = (pub if bsha == sha else published(repo, bsha)) if bsha else None' 'bpub = pub if bsha else None'
+  # --- caches: só o velho, só dentro da raiz, nada de link seguido, e o que falha não some em silêncio
+  mutant cache-so-mtime sc_caches '    return max(st.st_mtime, st.st_ctime)' '    return st.st_mtime'
+  mutant cache-sem-corte-de-idade sc_caches '            if stamp(st) > cut:  # mtime no futuro também cai aqui: novo' '            if False:'
+  mutant cache-dry-run-apaga sc_caches '    apply = res["mode"] == "apply"' '    apply = True'
+  mutant cache-raiz-link-seguida sc_caches 'return None, "root_is_symlink"' 'return st, None'
+  mutant cache-segue-link sc_caches 'follow_symlinks=False)  # um link, mesmo para pasta, é «arquivo»: nunca se desce por ele' 'follow_symlinks=True)'
+  mutant pytest-arvore-nova-apagada sc_caches 'if newest > cut:' 'if False:'
+  mutant pytest-nome-qualquer sc_caches 'if not re.fullmatch(r"pytest-[0-9]+", n) or not stat.S_ISDIR(st.st_mode) or' 'if not stat.S_ISDIR(st.st_mode) or'
+  mutant pytest-link-seguido sc_caches 'or not stat.S_ISDIR(st.st_mode) or st.st_uid != ctx["me"]:' 'or st.st_uid != ctx["me"]:'
+  mutant cache-nao-roda-com-worktrees-inertes sc_cacheage '    pass_caches(ctx, res, log)  # independente dos worktrees: não lê tmux nem lsof, então roda também quando aquela passada ficou sem resposta (NAO-CONSEGUI)' $'    if not res["inert"]:\n        pass_caches(ctx, res, log)'
+  mutant cache-prazo-npm sc_cacheage '".npm/_cacache", 7)' '".npm/_cacache", 14)'
+  mutant cache-prazo-brew sc_cacheage '("brew", "Library/Caches/Homebrew", 14)' '("brew", "Library/Caches/Homebrew", 7)'
+  mutant cache-prazo-pip sc_cacheage '("pip", "Library/Caches/pip", 14)' '("pip", "Library/Caches/pip", 7)'
+  mutant cache-prazo-pip-xdg sc_cacheage '("pip-xdg", ".cache/pip", 14)' '("pip-xdg", ".cache/pip", 1)'
+  mutant cache-prazo-restic sc_cacheage '("restic", "Library/Caches/restic", 30)' '("restic", "Library/Caches/restic", 7)'
+  mutant pytest-horas-a-mais sc_cacheage 'PYTEST_HOURS = 24' 'PYTEST_HOURS = 48'
+  mutant pytest-horas-a-menos sc_cacheage 'PYTEST_HOURS = 24' 'PYTEST_HOURS = 12'
+  mutant cache-outro-dispositivo-entra sc_sweeptree $'                if st.st_dev == dev:\n                    dirs.append((e.path, st, d))' $'                if True:\n                    dirs.append((e.path, st, d))'
+  mutant cache-prazo-ignorado-na-arvore sc_sweeptree '            if time.monotonic() >= deadline:' '            if False:'
+  mutant cache-prazo-sem-parcial sc_sweeptree $'    except Budget:\n        res["partial"] = True' $'    except Budget:\n        pass'
+  mutant cache-raiz-ilegivel-vira-ausente sc_cachefail 'return None, "unreadable"' 'return None, "absent"'
+  mutant cache-raiz-ilegivel-sem-erro sc_cachefail $'            ev["errors"] += 1\n            c["errors"] += 1' $'            ev["errors"] += 1'
+  mutant cache-pasta-que-nao-abre-sem-erro sc_cachefail $'            total[d] = -1\n            ev["errors"] += 1\n            continue' $'            total[d] = -1\n            continue'
+  mutant cache-pasta-que-nao-abre-vira-vazia sc_cachefail $'            total[d] = -1\n            ev["errors"] += 1' $'            total[d] = 0\n            ev["errors"] += 1'
+  mutant cache-carimbo-que-falha-vira-vazio sc_cachefail $'            except OSError:\n                n += 1\n                ev["errors"] += 1\n                continue' $'            except OSError:\n                continue'
+  mutant cache-arquivo-que-nao-sai-vira-saiu sc_cachefail $'                    ev["errors"] += 1\n                    continue\n            g += 1' $'                    ev["errors"] += 1\n            g += 1'
+  mutant cache-erro-sai-limpo sc_cachefail 'or res["caches"]["errors"] or log.errors' 'or log.errors'
+  mutant pytest-listagem-ilegivel-sem-erro sc_cachefail $'errors=1)\n        c["errors"] += 1' 'errors=1)'
+  mutant pytest-entrada-ilegivel-vira-vazio sc_cachefail $'        except OSError:\n            ev["errors"] += 1\n            continue\n        if not re.fullmatch' $'        except OSError:\n            continue\n        if not re.fullmatch'
+  mutant pytest-sem-nome-sem-erro sc_cachefail $'        c["errors"] += 1\n        log.emit({"v": 1, "ts": iso(ctx["now"]), "event": "cache"' $'        log.emit({"v": 1, "ts": iso(ctx["now"]), "event": "cache"'
+  # --- instalador: só grava com --apply, nunca de um worktree de sessão, no domínio certo, e o job nasce em dry-run
+  mutant install-sem-apply-grava sc_install '    if not a.apply:' '    if False:'
+  mutant install-em-worktree-ok sc_install 'or "/wt/" in script:' 'or False:'
+  mutant install-dominio-sem-validacao sc_install 'if not re.fullmatch(r"(gui|user)/[0-9]+", domain):' 'if False:'
+  mutant install-sem-bootout sc_install '    run([lc, "bootout", "%s/%s" % (domain, LABEL)], 60)' '    pass'
+  mutant install-bootstrap-ignorado sc_install '    rc, out, err = run([lc, "bootstrap", domain, target], 60)' '    rc, out, err = 0, "", ""'
+  mutant install-erro-de-gravacao-segue sc_install $'file=sys.stderr)\n        return 3\n    # bootout' $'file=sys.stderr)\n    # bootout'
+  mutant plist-roda-em-apply sc_install '[sys.executable, "-I", script, "run"]' '[sys.executable, "-I", script, "run", "--apply"]'
+  mutant plist-roda-ao-carregar sc_install '"RunAtLoad": False' '"RunAtLoad": True'
+  mutant plist-intervalo-curto sc_install '"StartInterval": 7200' '"StartInterval": 60'
+  mutant plist-sem-freio-do-bd sc_install '"BEADS_DOLT_AUTO_START": "0"' '"BEADS_DOLT_AUTO_START": "1"'
 fi
 
 echo "PASS=$PASS FAIL=$FAIL"
