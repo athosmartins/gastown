@@ -7791,8 +7791,8 @@ if r["twins"]:
 # node-ghost-release's presence(): an identifier equal to it or starting with "<alias>-" (presence() also matches the bead's gc.session_name; this does not read the bead). A newer incarnation under
 # the same alias (the pool slot's alias-twin, ga-d63o9n1) is an open session HERE, so it keeps the bead held: the inert side.
 # ga-0jai1mb (the RARO the gate left on ga-a6t645j, gate_run ga-lkdc5ome): "no open session carries the alias" used to answer 1 here, and that kept a dead owner's bead for good. _session_is_live_builder answers LIVE for an alias
-# with no session at all whenever a session carries only a BARE prefix of it (bead_state._match_live_session's reverse-prefix rule, assignee.startswith(s + '-')): the live roster has 19 open asleep pool sessions with
-# agent_name='ps-worker', so ps-worker-remote-1 and ps-worker-awisp… read as LIVE and the own-owner guard held them with nobody building. A session that does not carry the alias is not that owner's builder (a sibling of the template that
+# with no session at all whenever a session carries only a BARE prefix of it (bead_state._match_live_session's reverse-prefix rule, assignee.startswith(s + '-')): the gate reviewer read 19 open asleep pool sessions with
+# agent_name='ps-worker' off the live roster (gate_run ga-lkdc5ome; its measurement, the number moves with the roster), so ps-worker-remote-1 and ps-worker-awisp… read as LIVE and the own-owner guard held them with nobody building. A session that does not carry the alias is not that owner's builder (a sibling of the template that
 # is up does not vouch for it, as another alias of the template does not), so with the roster trusted and not cached-blind for this claim, no open session carrying the alias IS the proof: the bead goes on to the guards below
 # and to the release, as when no bare identifier stands in the way. An MBP alias follows it too (inflight-reclaim-guard's mbp_owner_state "gone": no session carries it); one that a session carries still holds.
 _session_owner_all_dead() {
