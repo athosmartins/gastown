@@ -248,6 +248,26 @@ suite() {  # suite <guard> → imprime as linhas ok/FAIL e, na última, o númer
   GATE_RARO_LOTE_MAX=99999999999999999999 call wa-y2 /store ga-runY $'RARO: scripts/foo.py:1 a'
   chk $([ "$(nbeads)" = 0 ] && [ "$(J '.["wa-lot1"].metadata["raro.achados"]')" = 5 ] && grep -q "GATE_RARO_LOTE_MAX='99999999999999999999'" "$T/log"; echo $?) "teto de 20 dígitos → vale 5, o lote segue ligado (junta no de 4) e o log diz"
 
+  # ── contagem ausente ou ilegível: «não sei medir» conta como lote CHEIO, nunca como 0 achados (ga-jkdo7cz) ──
+  # lote com raro.arquivo mas SEM raro.achados (metadata editada à mão ou escrita pela metade; o create do guard grava as duas chaves juntas) → não recebe, abre bead nova, lote intacto
+  reset; upd_src wa-z1; lot wa-lot1 1 scripts/foo.py scripts; lotjq wa-lot1 'del(.metadata["raro.achados"])'
+  call wa-z1 /store ga-runZ $'RARO: scripts/foo.py:1 a'
+  chk $([ "$(nbeads)" = 1 ] && [ "$(J '.["wa-lot1"].labels | index("raro-de:wa-z1")')" = null ] && [ "$(J '.["wa-lot1"].description')" = "descrição velha do lote" ]; echo $?) "lote SEM raro.achados → conta como cheio: não recebe, abre bead nova, lote intacto"
+  reset; upd_src wa-z1; lot wa-lot1 1 scripts/foo.py scripts; lotjq wa-lot1 '.metadata["raro.achados"] = null'
+  call wa-z1 /store ga-runZ $'RARO: scripts/foo.py:1 a'
+  chk $([ "$(nbeads)" = 1 ] && [ "$(J '.["wa-lot1"].labels | index("raro-de:wa-z1")')" = null ] && [ "$(J '.["wa-lot1"].description')" = "descrição velha do lote" ]; echo $?) "lote com raro.achados nulo → conta como cheio: não recebe, abre bead nova, lote intacto"
+  reset; upd_src wa-z1; lot wa-lot1 1 scripts/foo.py scripts; lotjq wa-lot1 '.metadata["raro.achados"] = "abc"'
+  call wa-z1 /store ga-runZ $'RARO: scripts/foo.py:1 a'
+  chk $([ "$(nbeads)" = 1 ] && [ "$(J '.["wa-lot1"].labels | index("raro-de:wa-z1")')" = null ]; echo $?) "lote com raro.achados que não é número → conta como cheio: não recebe, abre bead nova"
+  # a rede da junção (corrida: o lote perdeu a contagem entre a busca e a junção): rc 1, nada escrito, e o log diz que está cheio
+  reset; upd_src wa-z2; lot wa-lot1 1 scripts/foo.py scripts; lotjq wa-lot1 'del(.metadata["raro.achados"])'
+  fn gate_rare_join_lot /store wa-lot1 wa-z2 ga-runZ $'RARO: x' 1 5 >/dev/null; rc=$?
+  chk $([ $rc = 1 ] && ! grep -q ' update ' "$T/bd.log" && grep -q 'cheio' "$T/log"; echo $?) "join direto num lote sem raro.achados → rc 1, nada escrito e o log diz (cheio)"
+  # controle: o ZERO escrito (lote que nasceu vazio) é número e recebe — o conserto não pode tratar 0 como ausente
+  reset; upd_src wa-z3; lot wa-lot1 0 scripts/foo.py scripts
+  call wa-z3 /store ga-runZ $'RARO: scripts/foo.py:1 a'
+  chk $([ "$(nbeads)" = 0 ] && [ "$(J '.["wa-lot1"].metadata["raro.achados"]')" = 1 ] && [ "$(J '.["wa-lot1"].labels | index("raro-de:wa-z3") != null')" = true ]; echo $?) "lote com raro.achados=0 (número escrito) → recebe: zero não é ausente"
+
   # ── falha: tudo cai na bead sozinha, nada se perde ──
   reset; upd_src wa-x7; lot wa-lot1 1 scripts/foo.py scripts
   FAKE_LIST_FAIL=1 call wa-x7 /store ga-run7 $'RARO: scripts/foo.py:1 a'; rc=$?
@@ -337,6 +357,8 @@ mut nunca-junta 'if [ -n "$lot" ] && gate_rare_join_lot' 'if false && gate_rare_
 mut sem-modulo 'elif [ -z "$lot" ] && [ -n "$mod" ]; then' 'elif false; then'
 mut teto-ignorado '+ $need <= $max) ] | sort_by' '+ $need <= 999) ] | sort_by'
 mut teto-na-juncao 'if [ $((cur + n)) -gt "$max" ]; then' 'if false; then'
+mut ausente-vale-zero-na-busca '["raro.achados"] // 99999) | tonumber? // 99999) + $need <= $max)' '["raro.achados"] // 0) | tonumber? // 99999) + $need <= $max)'
+mut ausente-vale-zero-na-juncao '["raro.achados"] // 99999) | tonumber? // 99999), ((.metadata // {})["raro.arquivo"]' '["raro.achados"] // 0) | tonumber? // 99999), ((.metadata // {})["raro.arquivo"]'
 mut dono-ignorado 'and ((.assignee // "") == "")' 'and true'
 mut junta-no-mais-novo '| sort_by(.created_at // "") | (.[0].id // empty)' '| sort_by(.created_at // "") | reverse | (.[0].id // empty)'
 mut run-longo-entra-em-lote 'if [ -n "$n" ] && [ "$n" -le "$lotmax" ]; then' 'if [ -n "$n" ]; then'
