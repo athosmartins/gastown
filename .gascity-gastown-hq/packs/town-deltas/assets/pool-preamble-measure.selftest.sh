@@ -486,6 +486,10 @@ case "$LOUT" in *"DONE 0") ok "lastro: bordas das janelas, tabela de Wilson, def
 # pedaço e o texto dizia "leitura completa" (parcial lido como completo); a listagem é a última INICIAL + os deltas depois dela, e sem inicial/coerente com `names` é "não medida".
 # Mesma classe: @menção e invoked_skills são canais de uso reais (gate-done sumia como "zero uso"), subagente do Mayor usa tool/skill que o Mayor não usa, papel não verificável
 # e uso sem data não podem ficar de fora da conta calados, e registro de uso sem nome legível torna o transcrito ILEGÍVEL.
+# Gate 2/3 (V12-V17): (1) apelido da listagem ('- ship-local (ship): …') não creditava o uso digitado (/ship) e a skill em uso saía candidata, e 'não casei o uso com nenhuma skill' era lido como
+# 'ninguém usou' — agora credita pelo apelido e, sobrando uso sem atribuição (fora comando nativo), nenhuma skill é candidata; (2) sem nenhum schema/linha diferida lido o relatório dizia
+# 'total ≈ 0 tokens, leitura completa, rc 0' — agora 'tools NÃO medidas', rc 2, e soma com custo não lido é LIMITE INFERIOR; (3) da mesma classe, e baratas: custo da linha diferida ilegível = 'não medi'
+# (não o tamanho do nome), retirada de tool vale pela data entre sessões, registro de contexto sem data é contado, --chars-per-token <= 0 é erro de uso.
 echo "== tool-usage: usada / não usada / ILEGÍVEL, borda zero x não-zero, janela, papel por beacon e por diretório (valores exatos)"
 cat > "$W/tuse.py" <<'EOF'
 import collections, json, os, subprocess, sys, time
@@ -553,13 +557,13 @@ def clean(P):
         DELTA("2026-12-08T10:00:46Z", addedNames=["Odd"]),                             # sem addedLines nem removedNames: o custo cai no nome
         DELTA("2026-12-08T10:00:50Z", removedNames=["Gone"]),                          # sem addedNames: retirada da tool
         A("2026-12-08T10:01:00Z", [TU("t6", "Bash")], "n1"), A("2026-12-08T10:02:00Z", [TU("t7", "Skill", {"skill": "alpha"})], "n2"),
-        A("2026-12-08T10:03:00Z", [TU("t8", "Skill", {"skill": ""})], "n3"), {"type": "user", "timestamp": "2026-12-08T10:04:00Z", "uuid": "u-exit", "message": {"content": "<command-name>/exit</command-name>"}},
+        {"type": "user", "timestamp": "2026-12-08T10:04:00Z", "uuid": "u-exit", "message": {"content": "<command-name>/exit</command-name>"}},
         A("2026-12-08T10:05:00Z", [{"type": "tool_use", "name": "Noid", "input": {}}], "n-noid"), A("2026-12-08T10:05:00Z", [{"type": "tool_use", "name": "Noid", "input": {}}], "n-noid"),   # sem id: chave = (message.id, posição, nome), conta 1
         {"type": "assistant", "message": {"id": "n-nots", "content": [TU("t-nots", "Undated")]}},                # sem timestamp: conta como dentro da janela (nunca esconde um uso) e é CONTADO
     ])
     put(P, M, "s5.jsonl", [U("2026-12-01T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-01T10:00:01Z", T("Ghost", "g")), A("2026-12-01T10:01:00Z", [TU("t14", "Ghost")], "g1")])   # mtime na janela, eventos fora
-    put(P, "-dogs--gc-agents-dogs-gastown-dog-3", "s3.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.dog-3 • x"), A("2026-12-08T10:01:00Z", [TU("t9", "Workflow")], "o1")])   # outro papel
-    put(P, "-dogs--gc-agents-dogs-gastown-dog-4", "s3b.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.dog-4 • x")])                                                        # outro papel (2º)
+    put(P, "-dogs--gc-agents-dogs-gastown-dog-3", "s3.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.dog-3 • x"), SHAPE("2026-12-08T10:00:30Z", T_WF), A("2026-12-08T10:01:00Z", [TU("t9", "Workflow")], "o1")])   # outro papel
+    put(P, "-dogs--gc-agents-dogs-gastown-dog-4", "s3b.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.dog-4 • x"), SHAPE("2026-12-08T10:00:30Z", T_WF)])                                                        # outro papel (2º)
     put(P, "-other", "s4.jsonl", [U("2026-12-08T10:00:00Z", "oi sem beacon"), A("2026-12-08T10:01:00Z", [TU("t10", "Lazy")], "p1")])                                         # papel indecidível
     put(P, M, "s0-old.jsonl", [U("2026-12-01T10:00:00Z", "[gascity] gastown.mayor • x"), A("2026-12-01T10:01:00Z", [TU("t11", "Workflow")], "q1")])
     os.utime(P + "/" + M + "/s0-old.jsonl", (time.time() - 40 * 86400,) * 2)             # mtime antes da janela: nem é aberto
@@ -579,25 +583,27 @@ chk("V1 evento sem timestamp é contado", d["undated_events"], 1)
 by = {x["name"]: x for x in d["tools"]}
 row = lambda n, *f: tuple(by[n][k] for k in f)
 chk("V1 ordem: zero uso primeiro (maiores antes), depois os usados", [x["name"] for x in d["tools"]],
-    ["Workflow", "Grep", "Early", "mcp__srv__a", "mcp__srv__b", "Other", "Odd", "Lazy2", "advisor", "Bash", "Lazy", "Noid", "Skill", "Undated"])
+    ["Workflow", "Grep", "Early", "mcp__srv__a", "mcp__srv__b", "Other", "Lazy2", "Odd", "advisor", "Bash", "Lazy", "Noid", "Skill", "Undated"])
 chk("V1 Bash: 5 usos (t1 uma vez só, t1b na mesma message.id, t2, t6, t13) em 3 sessões; o schema MAIS RECENTE (113, do s11) vence o do s2 lido depois: 29 tokens", row("Bash", "calls", "sessions", "kind", "chars", "tokens"), (5, 3, "carregada", 113, 29))
-chk("V1 Skill: 4 usos (alpha×2, gc-work, nome vazio) em 2 sessões — a tool Skill não está na wire list, então sem custo medido", row("Skill", "calls", "sessions", "kind", "tokens"), (4, 2, "não medida", None))
+chk("V1 Skill: 3 usos (alpha×2, gc-work) em 2 sessões — a tool Skill não está na wire list, então sem custo medido", row("Skill", "calls", "sessions", "kind", "tokens"), (3, 2, "não medida", None))
 chk("V1 Lazy: UM uso exatamente em --since (>=) = NÃO é zero; adiada, 5 chars, 2 tokens", row("Lazy", "calls", "sessions", "kind", "chars", "tokens"), (1, 1, "adiada", 5, 2))
 chk("V1 Workflow: uso 1 s antes da janela, de OUTRO papel e shape EXATAMENTE em --until não contam = ZERO uso, 129 chars, 33 tokens", row("Workflow", "calls", "sessions", "kind", "chars", "tokens"), (0, 0, "carregada", 129, 33))
 chk("V1 Grep: só em sidechain = ZERO; 85 chars, 22 tokens", row("Grep", "calls", "chars", "tokens"), (0, 85, 22))
 chk("V1 Other: uso EXATAMENTE em --until fica fora (exclusivo) = ZERO; adiada, 6 chars, 2 tokens", row("Other", "calls", "kind", "chars", "tokens"), (0, "adiada", 6, 2))
 chk("V1 Early: schema só de ANTES da janela ainda conta (estado de contexto não é cortado por --since); 76 chars, 19 tokens", row("Early", "calls", "kind", "chars", "tokens"), (0, "carregada", 76, 19))
-chk("V1 Odd: delta sem addedLines cai no nome (3+1 = 4 chars, 1 token); Lazy2: adiada sem linha = custo NÃO medido (None)", (row("Odd", "kind", "chars", "tokens"), row("Lazy2", "kind", "chars", "tokens")), (("adiada", 4, 1), ("adiada", None, None)))
+chk("V1 Odd (delta sem addedLines) e Lazy2 (adiada sem linha): custo NÃO medido (None) — o tamanho do NOME nunca vira o custo da linha que não se leu", (row("Odd", "kind", "chars", "tokens"), row("Lazy2", "kind", "chars", "tokens")), (("adiada", None, None), ("adiada", None, None)))
 chk("V1 mcp__srv__a/b: 11+1 = 12 chars, 3 tokens cada; Gone foi retirada; Ghost (sessão sem evento na janela) não entra", (row("mcp__srv__a", "kind", "chars", "tokens"), row("mcp__srv__b", "chars", "tokens"), "Gone" in by, "Ghost" in by), (("adiada", 12, 3), (12, 3), False, False))
 chk("V1 Undated e Noid: usadas, fora dos schemas = não medida; o bloco sem id repetido conta 1", (row("Undated", "calls", "kind"), row("Noid", "calls", "kind")), ((1, "não medida"), (1, "não medida")))
 chk("V1 advisor é tool de servidor (o uso não vira tool_use): kind servidor, nunca candidata; o placeholder do harness nem aparece", (row("advisor", "kind", "calls"), "DeferredToolPlaceholder" in by), (("servidor", 0), False))
-chk("V1 candidatas a tool = só zero uso com leitura completa, maiores primeiro", [x["name"] for x in d["cand_tools"]], ["Workflow", "Grep", "Early", "mcp__srv__a", "mcp__srv__b", "Other", "Odd", "Lazy2"])
+chk("V1 candidatas a tool = só zero uso com leitura completa, maiores primeiro", [x["name"] for x in d["cand_tools"]], ["Workflow", "Grep", "Early", "mcp__srv__a", "mcp__srv__b", "Other", "Lazy2", "Odd"])
 lev = {x["name"]: x["lever"] for x in d["cand_tools"]}
 chk("V1 alavanca: tool carregada tira o schema; adiada só a linha; MCP avisa que não há precedente", [lev["Workflow"], lev["Other"], lev["mcp__srv__a"]],
     ['permissions.deny += ["Workflow"] — tira o schema do contexto',
      'permissions.deny += ["Other"] — tira só a linha da listagem diferida (o schema já não ocupa contexto)',
      'permissions.deny += ["mcp__srv__a"] — tira só a linha da listagem diferida (o schema já não ocupa contexto) [tool MCP: nenhum mcp__ em deny_tools do manifesto, sem precedente medido — validar no corte]'])
-chk("V1 custo total das carregadas = Bash 29 + Workflow 33 + Grep 22 + Early 19", d["tokens_tools_loaded"], 103)
+chk("V1 custo total das carregadas = Bash 29 + Workflow 33 + Grep 22 + Early 19, mas é LIMITE INFERIOR: advisor (servidor) e Noid/Skill/Undated (usadas, sem schema na lista) não têm custo lido",
+    (d["tokens_tools_loaded"], d["tokens_tools_loaded_is_lower_bound"], d["tokens_tools_loaded_unmeasured"], d["tools_measurable"], d["skills_trusted"], d["skills_unattributed"], d["undated_context_records"]),
+    (103, True, ["advisor", "Noid", "Skill", "Undated"], True, True, [], 0))
 sk = {x["name"]: x for x in d["skills"]}
 chk("V1 skills: zero uso primeiro (maiores antes); 'fake' dentro de descrição NÃO vira skill; a linha em branco final não conta", [x["name"] for x in d["skills"]], ["gamma", "plug:thing", "beta", "core.gc-work", "alpha"])
 chk("V1 alpha: 2 usos via Skill, 0 via /cmd, 2 sessões; 21 chars = 6 tokens", (sk["alpha"]["calls"], sk["alpha"]["via_skill"], sk["alpha"]["via_slash"], sk["alpha"]["sessions"], sk["alpha"]["chars"], sk["alpha"]["tokens"]), (2, 2, 0, 2, 21, 6))
@@ -605,7 +611,7 @@ chk("V1 beta: /beta digitado (o registro repetido conta 1), entrada de 2 linhas 
 chk("V1 core.gc-work creditada pelo uso 'gc-work' (sufixo): 1 uso, 24 chars = 6 tokens", (sk["core.gc-work"]["calls"], sk["core.gc-work"]["sessions"], sk["core.gc-work"]["chars"], sk["core.gc-work"]["tokens"]), (1, 1, 24, 6))
 chk("V1 gamma: ZERO uso; listagem MAIS RECENTE (s11, 19 chars) vence a do s2 lida depois = 5 tokens; plug:thing 16 chars = 4", (sk["gamma"]["calls"], sk["gamma"]["chars"], sk["gamma"]["tokens"], sk["plug:thing"]["chars"], sk["plug:thing"]["tokens"]), (0, 19, 5, 16, 4))
 chk("V1 candidatas a skill = gamma e plug:thing; total da listagem 6+7+5+6+4", ([x["name"] for x in d["cand_skills"]], d["tokens_skill_listing"]), (["gamma", "plug:thing"], 28))
-chk("V1 uso fora da listagem (nome vazio, comando nativo) fica VISÍVEL; /oldcmd de antes da janela não", [(x["name"], x["calls"], x["sessions"]) for x in d["skills_outside_listing"]], [("(Skill sem nome)", 1, 1), ("exit", 1, 1)])
+chk("V1 uso fora da listagem (comando nativo) fica VISÍVEL mas não derruba a confiança (exit é nativo); /oldcmd de antes da janela não", [(x["name"], x["calls"], x["sessions"]) for x in d["skills_outside_listing"]], [("exit", 1, 1)])
 chk("V1 a alavanca da skill é o skillOverrides; a de plugin cita o enabledPlugins", [x["lever"] for x in d["cand_skills"]],
     ['skillOverrides["gamma"] = "off"', 'skillOverrides["plug:thing"] = "off" (ou enabledPlugins {"<plugin plug>": false}: esconde TODAS as skills dele)'])
 rc, out, err = cli(P1)
@@ -614,8 +620,9 @@ chk("V1 texto: cabeçalho, contabilidade e a frase 'nada foi cortado'", (rc,
     "sessões LIDAS no escopo: 3 (papel por beacon: 1, por diretório: 2)" in out, "ILEGÍVEIS no escopo: 0" in out,
     "outros papéis 2, sem papel decidível 1" in out, "sem evento na janela 1" in out, "eventos sem timestamp contados como dentro da janela 1" in out, "(2 tool_use sem id de bloco: contadas por posição" in out,
     "NADA FOI CORTADO e nenhuma config foi tocada. O corte é do Mayor." in out), (0,) + (True,) * 8)
+chk("V1 texto: o total das carregadas diz LIMITE INFERIOR e quais tools não têm custo lido", "total das carregadas ≥ 103 tokens (LIMITE INFERIOR: 4 tool(s) sem custo lido — advisor, Noid, Skill, Undated)" in out, True)
 chk("V1 texto: candidatas agrupadas (MCP por servidor, avulsas, skills)", (
-    "tools carregadas/avulsas (6, ≈ 77 tokens)" in out, "tools MCP adiadas, por servidor (2 tools em 1 servidores" in out, "- mcp__srv: 2 tools, ≈ 6 tokens" in out,
+    "tools carregadas/avulsas (6, ≥ 76 tokens (2 sem custo medido))" in out, "tools MCP adiadas, por servidor (2 tools em 1 servidores" in out, "- mcp__srv: 2 tools, ≈ 6 tokens" in out,
     "skills (2, ≈ 9 tokens de listagem)" in out, "- Lazy2 [adiada, custo não medi]" in out, "- Early [carregada, ~19 tokens]" in out), (True,) * 6)
 
 # ── V2: ilegível de OUTRO diretório (papel não verificável) é VISÍVEL mas não trava ──
@@ -656,7 +663,7 @@ rc, out, err = cli(W + "/nao-existe")
 chk("V4 diretório de transcritos ausente: erro explícito, não 'sem sessão'", (rc != 0, "diretório de transcritos não encontrado" in err), (True, True))
 rc, out, err = cli(P1, "--roles", "dog")
 chk("V4 --roles dog lê só as sessões dos dogs (beacon) e o Mayor sai do escopo", (rc, "sessões LIDAS no escopo: 2" in out), (0, True))
-P5 = W + "/v5"; put(P5, "-dogs--gc-agents-dogs-gastown-dog-3", "s3.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.dog-3 • x"), A("2026-12-08T10:01:00Z", [TU("t9", "Workflow")], "o1")])
+P5 = W + "/v5"; put(P5, "-dogs--gc-agents-dogs-gastown-dog-3", "s3.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.dog-3 • x"), SHAPE("2026-12-08T10:00:30Z", T_WF), A("2026-12-08T10:01:00Z", [TU("t9", "Workflow")], "o1")])
 rc, out, err = cli(P5, "--roles", "dog", "--json"); d = JL(out)
 chk("V5 UMA sessão lida e nada ilegível já é leitura completa (exit 0); a tool dela tem 1 uso em 1 sessão", (rc, d["complete"], d["sessions_read"], [(x["name"], x["calls"], x["sessions"]) for x in d["tools"]]), (0, True, 1, [("Workflow", 1, 1)]))
 # ── V6: a listagem de skills é a ÚLTIMA INICIAL (isInitial=true, inteira) + os DELTAS depois dela (isInitial=false, só o que foi acrescentado) ──
@@ -749,7 +756,7 @@ chk("V7 texto: 'listagem NÃO medida', os motivos e 'skills: nenhuma candidata d
 
 # ── V8: a listagem tem de bater com `names`/`skillCount`; inicial incoerente ou delta incoerente depois dela = NÃO medida (nunca a tabela de um parse furado) ──
 P8 = W + "/v8"
-put(P8, M, "k1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), LST("2026-12-08T10:00:01Z", True, [("s-a", "- s-a: a"), ("s-b", "- s-b: b")], names=["s-a", "s-b", "s-sumida"], skillCount=3),
+put(P8, M, "k1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:00Z", BASH105), LST("2026-12-08T10:00:01Z", True, [("s-a", "- s-a: a"), ("s-b", "- s-b: b")], names=["s-a", "s-b", "s-sumida"], skillCount=3),
                         A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])                                    # names cita s-sumida que o content não traz
 put(P8, M, "k2.jsonl", [U("2026-12-08T11:00:00Z", "[gascity] gastown.mayor • x"), LST("2026-12-08T11:00:01Z", True, [("s-a", "- s-a: a")]), LST("2026-12-08T11:00:02Z", False, [("s-b", "- s-b: b")], skillCount=9),
                         A("2026-12-08T11:01:00Z", [TU("b2", "Bash")], "b2")])                                    # o delta diz skillCount 9 com 1 nome: incoerente
@@ -769,7 +776,7 @@ chk("V8b texto: avisa que a listagem vem da sessão que a trouxe medida e quanta
 
 # ── V9: transcrito só com eventos SEM timestamp: o uso conta (nunca esconde um uso) e a sessão entra na janela ──
 P9 = W + "/v9"
-put(P9, M, "u1.jsonl", [{"type": "user", "message": {"content": "[gascity] gastown.mayor • x"}}, {"type": "assistant", "message": {"id": "z1", "content": [TU("z1", "Bash")]}},
+put(P9, M, "u1.jsonl", [{"type": "user", "message": {"content": "[gascity] gastown.mayor • x"}}, SHAPE("2026-12-08T13:00:00Z", BASH105), {"type": "assistant", "message": {"id": "z1", "content": [TU("z1", "Bash")]}},
                         {"type": "user", "uuid": "uz", "message": {"content": "<command-name>/s-q</command-name>"}},
                         A("2026-12-08T13:00:01Z", [{"type": "tool_use", "id": "n2", "input": {}}], "w2")])   # tool_use SEM nome: rótulo explícito (não vira None nem derruba a ordenação)
 rc, out, err = cli(P9, "--json"); d = JL(out)
@@ -779,15 +786,15 @@ chk("V9 sessão sem data (+1 registro datado): lida (1), dentro da janela por te
 P9b = W + "/v9b"
 put(P9b, M, "u1.jsonl", [{"type": "user", "message": {"content": "[gascity] gastown.mayor • x"}}, {"type": "assistant", "message": {"id": "z1", "content": [TU("z1", "Bash")]}}])
 rc, out, err = cli(P9b, "--json"); d = JL(out)
-chk("V9b transcrito SÓ com eventos sem data: o uso não some (a sessão entra: 1 lida, Bash 1 uso, 1 evento sem data) — antes caía em 'sem evento na janela' levando o uso junto",
-    (rc, d["complete"], d["sessions_read"], d["out_of_window"], d["undated_events"], {x["name"]: x["calls"] for x in d["tools"]}), (0, True, 1, 0, 1, {"Bash": 1}))
+chk("V9b transcrito SÓ com eventos sem data: o uso não some (a sessão entra: 1 lida, Bash 1 uso, 1 evento sem data) — antes caía em 'sem evento na janela' levando o uso junto; sem nenhum schema as tools ficam NÃO medidas (rc 2, leitura completa)",
+    (rc, d["complete"], d["tools_measurable"], d["sessions_read"], d["out_of_window"], d["undated_events"], {x["name"]: x["calls"] for x in d["tools"]}), (2, True, False, 1, 0, 1, {"Bash": 1}))
 
 P9c = W + "/v9c"
 put(P9c, M, "c1.jsonl", [{"type": "user", "message": {"content": "[gascity] gastown.mayor • x"}}, {"type": "user", "uuid": "uq", "message": {"content": "<command-name>/s-q</command-name>"}}])      # só um /comando sem data
 put(P9c, M, "c2.jsonl", [{"type": "user", "message": {"content": "[gascity] gastown.mayor • x"}}, {"type": "attachment", "uuid": "um", "attachment": {"type": "skill_mention", "skillName": "s-m"}}])   # só uma @menção sem data
 rc, out, err = cli(P9c, "--json"); d = JL(out)
 chk("V9c /comando e @menção SEM data, cada um sozinho no transcrito: os dois usos contam e as 2 sessões entram (1 evento sem data cada)",
-    (rc, d["complete"], d["sessions_read"], d["out_of_window"], d["undated_events"], [(x["name"], x["calls"]) for x in d["skills_used_unlisted"]]), (0, True, 2, 0, 2, [("s-m", 1), ("s-q", 1)]))
+    (rc, d["complete"], d["sessions_read"], d["out_of_window"], d["undated_events"], [(x["name"], x["calls"]) for x in d["skills_used_unlisted"]]), (2, True, 2, 0, 2, [("s-m", 1), ("s-q", 1)]))   # rc 2: sem schema as tools não são medidas
 
 # ── V11: registro de uso de skill SEM nome legível (@menção sem skillName / invoked_skills com item sem nome ou lista que não é lista) não é atribuível: o transcrito vira ILEGÍVEL ──
 P11 = W + "/v11"
@@ -815,6 +822,91 @@ chk("V10 três sessões ilegíveis pelo subagente (linha corrompida / vazio / re
     (rc, d["complete"], d["sessions_read"], sorted(d["unreadable_in_scope"]), d["cand_tools"], d["cand_skills"]),
     (2, False, 0, [["town-hq--gc-agents-mayor/u2.jsonl", "subagente agent-bad.jsonl: linha JSON ilegível"], ["town-hq--gc-agents-mayor/u3.jsonl", "subagente agent-empty.jsonl: nenhum registro (arquivo vazio)"],
                    ["town-hq--gc-agents-mayor/u4.jsonl", "subagente agent-ok.jsonl: registro que não é objeto"]], [], []))
+
+# ── V12: o APELIDO da listagem credita o uso ('- ship-local (ship): …' e o Mayor digita /ship) ──
+# Erro real (gate 2/3): o parse jogava o apelido fora, então /ship dava ship-local com 0 usos e ele saía como CANDIDATA A CORTE com 'leitura completa' (cortaria uma skill em uso).
+P12 = W + "/v12"
+put(P12, M, "al.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105),
+                         LST("2026-12-08T10:00:02Z", True, [("ship-local", "- ship-local (ship): On GitHub"), ("core.gc-agents", "- core.gc-agents (gc-agents): Managing"), ("idle", "- idle (idl, ocioso): i"), ("plain", "- plain: p")]),
+                         SL("ship"), A("2026-12-08T10:05:00Z", [TU("a1", "Skill", {"skill": "gc-agents"})], "a1"), A("2026-12-08T10:06:00Z", [TU("a2", "Bash")], "a2")])
+rc, out, err = cli(P12, "--json"); d = JL(out)
+sk = collections.defaultdict(Dd, {x["name"]: x for x in d["skills"]})
+chk("V12 /ship credita ship-local (apelido) e a Skill 'gc-agents' credita core.gc-agents UMA vez (apelido e sufixo batem: sem contar em dobro); nenhuma skill 'fora da listagem'",
+    ([(n, sk[n]["calls"], sk[n]["via_slash"], sk[n]["via_skill"], sk[n]["sessions"]) for n in ("ship-local", "core.gc-agents")], d["skills_outside_listing"], d["skills_unattributed"], d["skills_trusted"]),
+    ([("ship-local", 1, 1, 0, 1), ("core.gc-agents", 1, 0, 1, 1)], [], [], True))
+chk("V12 controle: a skill COM apelido que ninguém usou continua candidata (o apelido não esconde skill ociosa) — idle e plain; ship-local e core.gc-agents saem da lista de corte",
+    ([x["name"] for x in d["cand_skills"]], [(x["name"], x["chars"]) for x in d["skills"] if x["name"] in ("idle", "plain")]), (["idle", "plain"], [("idle", 24), ("plain", 11)]))
+P12b = W + "/v12b"       # o apelido digitado por um SUBAGENTE do Mayor também tira a skill da lista de corte (fica 'não candidata')
+put(P12b, M, "al2.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105), LST("2026-12-08T10:00:02Z", True, [("idle", "- idle (idl, ocioso): i"), ("plain", "- plain: p")]),
+                           A("2026-12-08T10:06:00Z", [TU("a2", "Bash")], "a2")])
+put(P12b, M + "/al2/subagents", "agent-z.jsonl", [A("2026-12-08T10:07:00Z", [TU("z1", "Skill", {"skill": "ocioso"})], "z1", isSidechain=True)])
+rc, out, err = cli(P12b, "--json"); d = JL(out)
+chk("V12b o segundo apelido da lista ('ocioso'), usado por subagente, credita idle: ele sai das candidatas e fica em held (subag. 1); plain segue candidata",
+    ([x["name"] for x in d["cand_skills"]], [(x["name"], x["sub_calls"]) for x in d["held_skills"]], d["skills_unattributed"]), (["plain"], [("idle", 1)], []))
+
+# ── V13: uso que não casa com NENHUMA skill da listagem (e não é comando nativo) = candidatas de skill NÃO confiáveis (fail-closed) ──
+# 'não consegui atribuir o uso' não é 'a skill não foi usada': o nome pode ser uma skill listada por outro nome. Comando nativo (exit, compact…) é ruído conhecido e não derruba nada.
+P13 = W + "/v13"
+put(P13, M, "un.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105, T_NOUSE), LST("2026-12-08T10:00:02Z", True, [("unused", "- unused: u"), ("alpha", "- alpha: a")]),
+                         SL("mystery"), SL("exit"), SL("compact"), SL("alpha"), A("2026-12-08T10:01:00Z", [TU("n1", "Skill", {"skill": ""})], "n1"), A("2026-12-08T10:02:00Z", [TU("n2", "Bash")], "n2")])
+rc, out, err = cli(P13, "--json"); d = JL(out)
+chk("V13 dois usos sem skill atribuída (/mystery e a Skill sem nome): skill NÃO confiável, nenhuma candidata de skill; exit/compact (nativos) não entram; a leitura e as tools seguem completas (rc 0, NoUse candidata)",
+    (rc, d["complete"], d["skills_measurable"], d["skills_trusted"], [(x["name"], x["calls"]) for x in d["skills_unattributed"]], d["cand_skills"], [x["name"] for x in d["cand_tools"]]),
+    (0, True, True, False, [("(Skill sem nome)", 1), ("mystery", 1)], [], ["NoUse"]))
+chk("V13 a tabela de skills continua (medida), os usos fora da listagem aparecem, e 'unused' NÃO vira candidata",
+    ([x["name"] for x in d["skills"]], [(x["name"], x["calls"]) for x in d["skills_outside_listing"]]), (["unused", "alpha"], [("(Skill sem nome)", 1), ("compact", 1), ("exit", 1), ("mystery", 1)]))
+rc, out, err = cli(P13)
+chk("V13 texto: 'N uso(s) sem skill atribuída (…): candidatas de skill NÃO confiáveis', sem lista de candidatas de skill, e nada cortado",
+    (rc, "skills: nenhuma candidata declarada — 2 uso(s) sem skill atribuída ((Skill sem nome)×1, mystery×1): candidatas de skill NÃO confiáveis" in out,
+     "skillOverrides" in out, "- unused [" in out, "NADA FOI CORTADO e nenhuma config foi tocada. O corte é do Mayor." in out), (0, True, False, False, True))
+P13b = W + "/v13b"      # nome só em invoked_skills (presença) que não casa com nada: também derruba a confiança
+put(P13b, M, "un2.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105), LST("2026-12-08T10:00:02Z", True, [("unused", "- unused: u")]),
+                           ATT("2026-12-08T10:01:00Z", type="invoked_skills", skills=[{"name": "ghost", "path": "x", "content": "x"}]), A("2026-12-08T10:02:00Z", [TU("n2", "Bash")], "n2")])
+rc, out, err = cli(P13b, "--json"); d = JL(out)
+chk("V13b 'ghost' só em invoked_skills e fora da listagem: não confiável, sem candidata (1 sessão de invoked)", (d["skills_trusted"], [(x["name"], x["invoked_sessions"]) for x in d["skills_unattributed"]], d["cand_skills"]), (False, [("ghost", 1)], []))
+
+# ── V14: tools NÃO medidas (nenhum schema e nenhuma linha da listagem diferida lidos) ≠ 'medi e não há nada para cortar' ──
+# Erro real (gate 2/3): sem api-request-shape o relatório dizia 'total das carregadas ≈ 0 tokens', 'leitura completa', rc 0 — igual a um corte sem ganho.
+P14 = W + "/v14"
+put(P14, M, "nt.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), LST("2026-12-08T10:00:02Z", True, [("unused", "- unused: u")]), A("2026-12-08T10:02:00Z", [TU("n2", "Bash")], "n2")])
+rc, out, err = cli(P14, "--json"); d = JL(out)
+chk("V14 --json: tools_measurable false, rc 2, nenhuma candidata de tool (a skill segue medida e candidata)",
+    (rc, d["complete"], d["tools_measurable"], d["cand_tools"], [x["name"] for x in d["cand_skills"]], [(x["name"], x["calls"], x["kind"], x["tokens"]) for x in d["tools"]]), (2, True, False, [], ["unused"], [("Bash", 1, "não medida", None)]))
+rc, out, err = cli(P14)
+chk("V14 texto: o título da tabela e a seção de candidatas dizem 'schemas NÃO medidos', não imprimem total nem 'tools carregadas/avulsas', e o exit é 2",
+    (rc, "total das carregadas custo NÃO medido (nenhum schema nem linha da listagem diferida foi lido" in out, "  tools: schemas NÃO medidos — nenhum api-request-shape nem deferred_tools_delta foi lido" in out,
+     "tools carregadas/avulsas" in out, "≈ 0 tokens" in out, "- unused [" in out, "NADA FOI CORTADO e nenhuma config foi tocada. O corte é do Mayor." in out), (2, True, True, False, False, True, True))
+P14b = W + "/v14b"     # só a listagem diferida (sem api-request-shape) JÁ é medida: uma entrada lida basta
+put(P14b, M, "nd.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), DELTA("2026-12-08T10:00:01Z", addedNames=["mcp__srv__a"], addedLines=["mcp__srv__a"]), A("2026-12-08T10:02:00Z", [TU("n2", "Bash")], "n2")])
+rc, out, err = cli(P14b, "--json"); d = JL(out)
+chk("V14b uma linha da listagem diferida lida = tools medidas (rc 0): a adiada sem uso é candidata", (rc, d["tools_measurable"], [x["name"] for x in d["cand_tools"]]), (0, True, ["mcp__srv__a"]))
+
+# ── V15: a listagem diferida vale pela DATA entre sessões (retirada numa sessão mais nova tira a tool; adição mais nova a devolve), qualquer que seja a ordem dos arquivos ──
+# Erro real (gate 2/3, baixo): dict.update na ordem do glob + retirada só dentro da sessão = tool retirada numa sessão mais nova continuava 'adiada' e virava candidata a um deny já inútil.
+P15 = W + "/v15"
+put(P15, M, "b-old.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105), DELTA("2026-12-08T10:00:02Z", addedNames=["ToolX", "ToolY", "ToolR"], addedLines=["ToolX", "ToolY", "ToolR"]),
+                            A("2026-12-08T10:01:00Z", [TU("o1", "Bash")], "o1")])
+put(P15, M, "a-new.jsonl", [U("2026-12-09T10:00:00Z", "<artifact-content-authored-by-others/> resumo"), SHAPE("2026-12-09T10:00:01Z", BASH105), DELTA("2026-12-09T10:00:02Z", addedNames=["ToolZ", "ToolR"], addedLines=["ToolZ", "ToolR"], removedNames=["ToolX"]),
+                            A("2026-12-09T10:01:00Z", [TU("o2", "Bash")], "o2")])
+put(P15, M, "c-mid.jsonl", [U("2026-12-08T20:00:00Z", "<artifact-content-authored-by-others/> resumo"), SHAPE("2026-12-08T20:00:01Z", BASH105), DELTA("2026-12-08T20:00:02Z", removedNames=["ToolR"]),
+                            A("2026-12-08T20:01:00Z", [TU("o3", "Bash")], "o3")])
+rc, out, err = cli(P15, "--json"); d = JL(out)
+chk("V15 ToolX retirada na sessão mais NOVA (a-new, lida ANTES da antiga) fica fora; ToolR retirada numa sessão do meio e ADICIONADA de novo na mais nova fica; ToolY e ToolZ ficam",
+    sorted(x["name"] for x in d["tools"] if x["kind"] == "adiada"), ["ToolR", "ToolY", "ToolZ"])
+
+# ── V16: --chars-per-token inválido = erro de uso (exit 2), nunca um ZeroDivisionError no meio do relatório nem tokens negativos ──
+r16 = {v: cli(P1, "--chars-per-token", v) for v in ("0", "-4", "nan", "inf", "abc")}
+chk("V16 0, negativo, NaN, infinito e texto são recusados no argparse (exit 2, mensagem nomeando a opção) e não imprimem relatório", {v: (r[0], "chars-per-token" in r[2], "Traceback" in r[2], r[1] == "") for v, r in r16.items()},
+    {v: (2, True, False, True) for v in r16})
+
+# ── V17: registro de CONTEXTO (schema/listagem/linha diferida) sem timestamp não dá para ordenar: fica de fora, mas é CONTADO e dito (não some calado) ──
+P17 = W + "/v17"
+put(P17, M, "ud.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105), dict(SHAPE("x", T_WF), timestamp=None),
+                         dict(LST("x", True, [("s-a", "- s-a: a")]), timestamp=None), dict(DELTA("x", addedNames=["mcp__srv__a"], addedLines=["a"]), timestamp=None), A("2026-12-08T10:02:00Z", [TU("n2", "Bash")], "n2")])
+rc, out, err = cli(P17, "--json"); d = JL(out)
+chk("V17 3 registros de contexto sem data ficam fora (Workflow e mcp__srv__a não aparecem) e são contados", (d["undated_context_records"], sorted(x["name"] for x in d["tools"])), (3, ["Bash"]))
+rc, out, err = cli(P17)
+chk("V17 texto: o cabeçalho avisa 'registros de schema/listagem sem timestamp IGNORADOS 3'", "registros de schema/listagem sem timestamp IGNORADOS 3" in out, True)
 
 print("\n".join(fails))
 print("DONE", len(fails))

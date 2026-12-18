@@ -382,9 +382,16 @@ def cmd_gate_rate(a):
 # Uso real de cada tool e de cada skill nas sessões de um papel (o Mayor) numa janela. SÓ MEDE E PROPÕE: nenhum corte, nenhuma config tocada.
 # TRÊS estados por transcrito, nunca dois: lido-com-uso / lido-sem-uso (zero) / ILEGÍVEL (não sei). Um transcrito que não se leu nunca vira
 # "zero uso": cortar uma tool com base nele esconderia do Mayor algo que ele usa. Por isso candidata a corte = zero uso E leitura COMPLETA.
+# O mesmo vale para o que se compara com o uso: tool só é candidata com schema/listagem diferida LIDOS (`tools_measurable`); skill só com listagem medida E todo uso atribuído a uma
+# skill dela (`skills_trusted`); custo não lido é 'não medi' e a soma que o contém é LIMITE INFERIOR, nunca zero. Exit: 0 = leitura completa e tools medidas; 2 = leitura incompleta,
+# sem amostra ou schemas de tool NÃO medidos (skill não medida/não confiável fica dita no texto e em skills_measurable/skills_trusted do --json, e não muda o exit).
 DIR_ROLES = [(re.compile(r"-agents-mayor$"), "mayor")]   # papel pelo diretório do projeto: ÚLTIMO recurso, só quando o beacon falta
 SLASH_RE = re.compile(r"<command-name>\s*/?([^<\s]+?)\s*</command-name>")   # /skill digitado pelo usuário (não passa pela tool Skill)
-LISTING_RE = re.compile(r"^- (\S+?)(?::\s|\s\(|$)")      # uma entrada '- nome: descrição', '- nome (apelido): descrição' ou só '- nome' por skill na listagem do contexto
+LISTING_RE = re.compile(r"^- (\S+?)(?:\s\(([^)]*)\))?(?::\s|\s\(|$)")      # uma entrada '- nome: descrição', '- nome (apelido): descrição' ou só '- nome'; o grupo 2 é o APELIDO (o nome que o usuário digita: '/ship' para 'ship-local (ship)')
+# Comandos NATIVOS do Claude Code (nunca são skill): um uso com um destes nomes que não casa com a listagem não é "skill sem atribuição". Lista conservadora de propósito:
+# nome que ficasse de fora só deixa o relatório mais cauteloso (as candidatas de skill saem 'NÃO confiáveis'); nome de skill de verdade posto aqui esconderia um corte errado.
+NATIVE_COMMANDS = frozenset({"exit", "quit", "login", "logout", "restart", "compact", "clear", "help", "model", "config", "resume", "cost", "context", "doctor", "memory",
+                             "permissions", "mcp", "agents", "hooks", "ide", "vim", "usage", "rewind", "export", "effort", "theme", "add-dir", "plugin", "rename", "copy", "upgrade"})
 HARNESS_TOOLS = {"DeferredToolPlaceholder"}              # placeholder do harness ("never call this tool"): não é tool de verdade
 MAYOR_SETTINGS = ".gc/agents/mayor/.claude/settings.json (na cidade)"
 
@@ -409,45 +416,52 @@ def _ts(r):
         return None
 
 
-def listing_sizes(content, names=None):
-    """{skill: caracteres} da listagem de skills do contexto. Linha sem '- nome' continua a entrada anterior; `names` (se vier) barra um '- x'
-    dentro de uma descrição de virar skill falsa. Conteúdo vazio → {} (a listagem não foi medida, NÃO 'custo zero')."""
-    out, cur, ok = {}, None, set(names or [])
+def listing_entries(content, names=None):
+    """(sizes, aliases) da listagem de skills do contexto. sizes = {skill: caracteres}; aliases = {skill: [apelidos]} só das entradas '- nome (apelido): …'.
+    Linha sem '- nome' continua a entrada anterior; `names` (se vier) barra um '- x' dentro de uma descrição de virar skill falsa.
+    Conteúdo vazio → ({}, {}) (a listagem não foi medida, NÃO 'custo zero')."""
+    out, ali, cur, ok = {}, {}, None, set(names or [])
     for ln in (content or "").split("\n"):
         m = LISTING_RE.match(ln)
         if m and (not ok or m.group(1) in ok):
             cur = m.group(1)
             out[cur] = len(ln) + 1
+            if m.group(2) and m.group(2).strip():
+                ali[cur] = [x for x in re.split(r"[,\s]+", m.group(2).strip()) if x]
         elif cur is not None and ln.strip():
             out[cur] += len(ln) + 1
-    return out
+    return out, ali
+
+
+def listing_sizes(content, names=None):
+    return listing_entries(content, names)[0]
 
 
 def listing_record(a):
-    """attachment skill_listing -> (kind, sizes, consistent). kind: 'I' (isInitial=true: a listagem INTEIRA), 'D' (isInitial=false: SÓ as skills acrescentadas
+    """attachment skill_listing -> (kind, sizes, consistent, aliases). kind: 'I' (isInitial=true: a listagem INTEIRA), 'D' (isInitial=false: SÓ as skills acrescentadas
     desde a anterior) ou '?' (campo ausente/estranho: não dá para saber se é inteira ou parcial). consistent = o que se leu do `content` bate com `names` e
     `skillCount`; sem `names` não há como conferir e vale como NÃO consistente (o parse já perdeu entradas 'nome (apelido): …' uma vez, em silêncio)."""
     # vazio (campo ausente) → kind '?' e/ou NÃO consistente (a listagem não é medida); ilegível (tipo errado) → o mesmo: nunca vira "listagem de 0 skills" nem custo zero
     ini = a.get("isInitial")
     kind = "I" if ini is True else "D" if ini is False else "?"
     names = a.get("names")
-    sizes = listing_sizes(a.get("content"), names if isinstance(names, list) else None)
+    sizes, aliases = listing_entries(a.get("content"), names if isinstance(names, list) else None)
     cnt = a.get("skillCount")
     consistent = isinstance(names, list) and bool(names) and set(sizes) == set(names) and (not isinstance(cnt, int) or isinstance(cnt, bool) or cnt == len(names))
-    return kind, sizes, consistent
+    return kind, sizes, consistent, aliases
 
 
 def resolve_listing(recs):
-    """Registros skill_listing de UMA sessão [(ts, ordem, kind, sizes, consistent)] -> ((ts, {skill: chars}), None) ou (None, motivo).
+    """Registros skill_listing de UMA sessão [(ts, ordem, kind, sizes, consistent, aliases)] -> ((ts, {skill: chars}, {skill: [apelidos]}), None) ou (None, motivo).
     Um registro 'I' REINICIA a listagem (é a inteira); um 'D' ACRESCENTA ao estado; a ordem é a do timestamp (empate: a do arquivo), então um registro
     antigo lido depois de um novo não o sobrescreve. A listagem só é medida se a última 'I' e tudo depois dela forem legíveis e coerentes: delta sem 'I'
     antes, registro de tipo desconhecido ou listagem que não bate com `names` = NÃO medida (nunca uma tabela feita de um pedaço da listagem)."""
     if not recs:
         return None, "nenhum registro skill_listing"
-    state, ts_last, ok, why, orphan, unk = None, None, True, None, False, False
-    for ts, _, kind, sizes, consistent in sorted(recs, key=lambda x: (x[0], x[1])):
+    state, alias, ts_last, ok, why, orphan, unk = None, {}, None, True, None, False, False
+    for ts, _, kind, sizes, consistent, ali in sorted(recs, key=lambda x: (x[0], x[1])):
         if kind == "I":
-            state, ts_last, ok, why, orphan, unk = dict(sizes), ts, consistent, None if consistent else "listagem inicial não bate com names/skillCount", False, False
+            state, alias, ts_last, ok, why, orphan, unk = dict(sizes), dict(ali), ts, consistent, None if consistent else "listagem inicial não bate com names/skillCount", False, False
         elif kind == "?":
             unk = True
             if state is not None:
@@ -457,12 +471,13 @@ def resolve_listing(recs):
             orphan = True                        # delta sem listagem inicial antes: não tem sobre o que acrescentar
         else:
             state.update(sizes)
+            alias.update(ali)
             if not consistent and ok:
                 ok, why = False, "delta não bate com names/skillCount"
             ts_last = ts
     if state is None:
         return None, "registro sem isInitial (inteira ou parcial?), sem listagem inicial" if unk else "só deltas (isInitial=false), sem listagem inicial na sessão" if orphan else "sem listagem inicial"
-    return ((ts_last, state), None) if ok else (None, why)
+    return ((ts_last, state, alias), None) if ok else (None, why)
 
 
 def tool_uses(r, seen):
@@ -531,7 +546,8 @@ def scan_usage(path, since, until):
     """Um transcrito -> dict. state='unreadable' (+why) OU state='ok' com:
          tools/skill_tool/skill_slash/skill_mention (Counter, só dentro da janela [since, until)), skill_invoked (nomes em invoked_skills: PRESENÇA, não
          contagem), sub_tools/sub_skill (uso dos subagentes da sessão), schemas/listing/deferred (estado de contexto mais recente até `until`: NÃO é
-         cortado por `since` — a listagem inicial nasce no começo de uma sessão longa, antes da janela), listing_why (por que a listagem não foi medida), alias, in_window.
+         cortado por `since` — a listagem inicial nasce no começo de uma sessão longa, antes da janela), listing_why (por que a listagem não foi medida),
+         ctx_undated (registros de schema/listagem sem data: ignorados, mas contados), alias, in_window.
     Conta tool_use por id de BLOCO (como scan_session) e ignora sidechain DENTRO do arquivo (a tool do subagente não ocupa o contexto do Mayor);
     o uso dos subagentes vem dos arquivos deles (scan_subagents)."""
     droll = dir_role(path)
@@ -540,7 +556,7 @@ def scan_usage(path, since, until):
         fh = open(path, errors="replace")
     except OSError as e:
         return dict(state="unreadable", why=f"não abriu ({type(e).__name__})", dir_role=droll)
-    alias, n_rec, bad, bad_chan, undated, in_window = None, 0, 0, 0, 0, False
+    alias, n_rec, bad, bad_chan, undated, in_window, ctx_undated = None, 0, 0, 0, 0, False, 0
     tools, skill_tool, skill_slash, skill_mention = Counter(), Counter(), Counter(), Counter()
     seen_tools, seen_slash, seen_mention, skill_invoked, lrecs = set(), set(), set(), set(), []
     schemas, deferred, first, last = {}, {}, None, None
@@ -591,6 +607,8 @@ def scan_usage(path, since, until):
                             in_window = True
                         if sk is not None:
                             skill_tool[sk] += 1
+                elif ts is None and (t == "api-request-shape" or (t == "attachment" and isinstance(r.get("attachment"), dict) and r["attachment"].get("type") in ("skill_listing", "deferred_tools_delta"))):
+                    ctx_undated += 1                    # registro de CONTEXTO (schema/listagem) sem data: não dá para ordenar → fica de fora, mas é CONTADO (não some calado)
                 elif t == "api-request-shape" and ts is not None and (until is None or ts < until):
                     sh = r.get("shape")
                     for tl in (sh.get("tools") if isinstance(sh, dict) else None) or []:
@@ -604,8 +622,8 @@ def scan_usage(path, since, until):
                     at = a.get("type")
                     if at == "skill_listing":
                         if ts is not None:               # sem data não dá para ordenar inteira/delta: a listagem some e vira 'não medida' (nunca chute)
-                            kind, sizes, consistent = listing_record(a)
-                            lrecs.append((ts, n_rec, kind, sizes, consistent))
+                            kind, sizes, consistent, ali = listing_record(a)
+                            lrecs.append((ts, n_rec, kind, sizes, consistent, ali))
                     elif at == "skill_mention" and dentro:
                         # vazio (sem skillName) / ilegível (não é texto) → o uso não é atribuível a nenhuma skill: bad_chan, e o transcrito vira ILEGÍVEL (nunca "não usou")
                         sn = a.get("skillName")
@@ -629,11 +647,16 @@ def scan_usage(path, since, until):
                             else:
                                 bad_chan += 1
                     elif at == "deferred_tools_delta" and ts is not None:
+                        # vazio (sem addedLines) / ilegível (addedLines que não bate com addedNames, ou linha que não é texto) → custo None = 'não medi' (NUNCA o tamanho do nome como se fosse a linha);
+                        # a retirada vira marca (ts, False) e vale pela DATA, também entre sessões (uma retirada numa sessão mais nova tira a tool; uma adição mais nova a devolve)
                         names, lines = a.get("addedNames") or [], a.get("addedLines") or []
                         for i, n in enumerate(names):
-                            deferred[n] = len(lines[i]) + 1 if len(lines) == len(names) and isinstance(lines[i], str) else len(str(n)) + 1
+                            cost = len(lines[i]) + 1 if len(lines) == len(names) and isinstance(lines[i], str) else None
+                            if n not in deferred or ts >= deferred[n][0]:
+                                deferred[n] = (ts, cost)
                         for n in a.get("removedNames") or []:
-                            deferred.pop(n, None)
+                            if n not in deferred or ts >= deferred[n][0]:
+                                deferred[n] = (ts, False)
     except OSError as e:
         return dict(state="unreadable", why=f"erro de leitura ({type(e).__name__})", dir_role=droll)
     if bad:
@@ -648,7 +671,8 @@ def scan_usage(path, since, until):
     listing, listing_why = resolve_listing(lrecs)
     return dict(state="ok", dir_role=droll, alias=alias or "", in_window=in_window, first=first, last=last, undated=undated + sub["undated"],
                 tools=tools, skill_tool=skill_tool, skill_slash=skill_slash, skill_mention=skill_mention, skill_invoked=skill_invoked,
-                sub_tools=sub["tools"], sub_skill=sub["skill"], sub_files=sub["files"], schemas=schemas, listing=listing, listing_why=listing_why, deferred=deferred)
+                sub_tools=sub["tools"], sub_skill=sub["skill"], sub_files=sub["files"], schemas=schemas, listing=listing, listing_why=listing_why, deferred=deferred,
+                ctx_undated=ctx_undated)
 
 
 def probe_alias(path):
@@ -675,7 +699,7 @@ def collect_usage(since, until, roles):
     g = dict(files=0, sessions=0, role_src=Counter(), unreadable=[], unreadable_unverifiable=[], unreadable_other=0, other_roles=0, undecidable=0,
              out_of_window=0, undated=0, first=None, last=None, tool_calls=Counter(), tool_users=defaultdict(set), skill_tool=Counter(),
              skill_slash=Counter(), skill_mention=Counter(), skill_invoked=defaultdict(set), skill_users=defaultdict(set), sub_tools=Counter(), sub_skill=Counter(),
-             sub_files=0, schemas={}, listing=None, listing_why=Counter(), deferred={})
+             sub_files=0, schemas={}, listing=None, listing_why=Counter(), deferred={}, ctx_undated=0)
     # vazio (glob sem arquivo) → files=0 → 'SEM AMOSTRA' (nunca tabela de zeros); falhou/sumiu no stat → transcrito ILEGÍVEL (abaixo), não 'sem sessão'
     for p in sorted(glob.glob(str(PROJECTS / "*" / "*.jsonl"))):
         droll = dir_role(p)
@@ -738,26 +762,35 @@ def collect_usage(since, until, roles):
             g["listing_why"][res["listing_why"]] += 1
         elif g["listing"] is None or res["listing"][0] >= g["listing"][0]:
             g["listing"] = res["listing"]
-        g["deferred"].update(res["deferred"])
+        for n, v in res["deferred"].items():              # a marca MAIS RECENTE de cada tool vale (adição ou retirada), como nos schemas
+            if n not in g["deferred"] or v[0] >= g["deferred"][n][0]:
+                g["deferred"][n] = v
+        g["ctx_undated"] += res["ctx_undated"]
     return g
 
 
-def skill_credit(listed, used):
-    """Nome USADO -> nomes da listagem que ele credita: igual; senão o sufixo após '.' ou ':' (uso 'gc-work' credita 'core.gc-work').
-    Casar demais só POUPA um corte (direção segura); casar de menos cortaria skill em uso."""
-    if used in listed:
-        return [used]
-    return [n for n in listed if n.endswith("." + used) or n.endswith(":" + used)]
+def skill_credit(listed, used, aliases=None):
+    """Nome USADO -> nomes da listagem que ele credita: igual (ou, se não existe, o sufixo após '.' ou ':': uso 'gc-work' credita 'core.gc-work'); e SEMPRE o
+    apelido da listagem ('- ship-local (ship): …' credita 'ship-local' quando o usado é 'ship', o nome que o usuário digita). Casar demais só POUPA um corte
+    (direção segura); casar de menos cortaria skill em uso — por isso o que não casa com nada nem é comando nativo derruba a confiança nas candidatas (usage_tables)."""
+    hits = [used] if used in listed else [n for n in listed if n.endswith("." + used) or n.endswith(":" + used)]
+    return hits + [n for n, al in sorted((aliases or {}).items()) if used in al and n in listed and n not in hits]
 
 
 def usage_tables(g, cpt):
     """Agregado -> linhas de tools e de skills + candidatas. `complete` = nenhum transcrito ILEGÍVEL no escopo, nenhum de papel NÃO verificável (podia ser do
     Mayor) e ≥1 sessão lida. Candidata = zero uso no Mayor E nos subagentes dele E (skill) fora de invoked_skills, com leitura completa; a skill ainda precisa
-    de uma listagem MEDIDA (`skills_measurable`): sem ela não há tabela nem candidata de skill."""
+    de uma listagem MEDIDA (`skills_measurable`) e de todo uso atribuído (`skills_trusted`: nenhum nome usado que não case com a listagem nem seja comando nativo): sem a
+    listagem não há tabela nem candidata de skill, e com uso sem atribuição não há candidata. Tool precisa de `tools_measurable` (algum schema ou linha diferida lido)."""
     tok = lambda chars: None if chars is None else math.ceil(chars / cpt)
     complete = not g["unreadable"] and not g["unreadable_unverifiable"] and g["sessions"] > 0
+    # retirada (False) = a tool saiu da listagem diferida; custo None = a linha dela não foi lida ('não medi'), nunca o tamanho do nome
+    dfl = {n: v[1] for n, v in g["deferred"].items() if v[1] is not False}
+    # tools_measurable: pelo menos UM schema (api-request-shape) ou UMA entrada da listagem diferida foi lido; sem nenhum, a tabela só tem as tools que foram CHAMADAS
+    # e 'custo 0' / 'nada para cortar' seria o vazio lido como medida
+    tools_ok = bool(g["schemas"]) or bool(dfl)
     rows = []
-    for n in sorted(set(g["schemas"]) | set(g["deferred"]) | set(g["tool_calls"]) | set(g["sub_tools"])):
+    for n in sorted(set(g["schemas"]) | set(dfl) | set(g["tool_calls"]) | set(g["sub_tools"])):
         if n in HARNESS_TOOLS:
             continue
         sc = g["schemas"].get(n)
@@ -766,15 +799,16 @@ def usage_tables(g, cpt):
             kind, chars = "servidor", None            # tool de servidor: o uso não aparece como tool_use, então 'zero' NÃO é medível (nunca candidata)
         elif sc and not sc[2]:
             kind, chars = "carregada", sc[1]          # schema inteiro a cada turno
-        elif n in g["deferred"] or (sc and sc[2]):
-            kind, chars = "adiada", g["deferred"].get(n)   # só a linha da listagem; o schema só entra via ToolSearch
+        elif n in dfl or (sc and sc[2]):
+            kind, chars = "adiada", dfl.get(n)   # só a linha da listagem; o schema só entra via ToolSearch
         else:
             kind, chars = "não medida", None
         rows.append(dict(name=n, calls=g["tool_calls"].get(n, 0), sub_calls=g["sub_tools"].get(n, 0), sessions=len(g["tool_users"].get(n, ())), kind=kind, chars=chars, tokens=tok(chars)))
     skills_ok = g["listing"] is not None
     listed = g["listing"][1] if skills_ok else {}
+    aliases = g["listing"][2] if skills_ok else {}
     used_names = set(g["skill_tool"]) | set(g["skill_slash"]) | set(g["skill_mention"])
-    credit = {u: skill_credit(listed, u) for u in used_names | set(g["sub_skill"]) | set(g["skill_invoked"])}
+    credit = {u: skill_credit(listed, u, aliases) for u in used_names | set(g["sub_skill"]) | set(g["skill_invoked"])}
     srows = []
     for n, chars in sorted(listed.items()):
         us = [u for u in used_names if n in credit[u]]
@@ -789,16 +823,26 @@ def usage_tables(g, cpt):
                for u in sorted(used_names) if skills_ok and not credit[u]]
     used_unlisted = [dict(name=u, calls=g["skill_tool"].get(u, 0) + g["skill_slash"].get(u, 0) + g["skill_mention"].get(u, 0), sessions=len(g["skill_users"][u]))
                      for u in sorted(used_names) if not skills_ok]
+    # uso (Mayor, subagente ou invoked_skills) que não casa com NENHUMA skill da listagem e não é comando nativo: pode ser uma skill listada com outro nome → nenhuma
+    # skill pode ser declarada candidata (o 'não casei' não é 'não usou'). Comando nativo conhecido (exit, login…) é só ruído e fica de fora.
+    unattr = [dict(name=u, calls=g["skill_tool"].get(u, 0) + g["skill_slash"].get(u, 0) + g["skill_mention"].get(u, 0), sub_calls=g["sub_skill"].get(u, 0),
+                   invoked_sessions=len(g["skill_invoked"].get(u, ())), sessions=len(g["skill_users"].get(u, ())))
+              for u in sorted(credit) if skills_ok and not credit[u] and u not in NATIVE_COMMANDS]
+    skills_trusted = skills_ok and not unattr
     rows.sort(key=lambda x: (x["calls"] > 0, -(x["chars"] or 0), x["name"]))
     srows.sort(key=lambda x: (x["calls"] > 0, -(x["chars"] or 0), x["name"]))
     cut_kind = ("carregada", "adiada")
     cand_t = [x for x in rows if complete and x["calls"] == 0 and x["sub_calls"] == 0 and x["kind"] in cut_kind]
     held_t = [x for x in rows if complete and x["calls"] == 0 and x["sub_calls"] > 0 and x["kind"] in cut_kind]
-    cand_s = [x for x in srows if complete and x["calls"] == 0 and x["sub_calls"] == 0 and not x["invoked_sessions"]]
+    cand_s = [x for x in srows if complete and skills_trusted and x["calls"] == 0 and x["sub_calls"] == 0 and not x["invoked_sessions"]]
     held_s = [x for x in srows if complete and x["calls"] == 0 and (x["sub_calls"] > 0 or x["invoked_sessions"])]
+    # o total das carregadas só é o total quando TODA tool que ocupa o contexto tem custo lido; tool usada sem schema na lista (não medida) ou de servidor (sem custo lido) = LIMITE INFERIOR
+    unmeasured_loaded = [x["name"] for x in rows if x["kind"] in ("não medida", "servidor")]
     return dict(complete=complete, tools=rows, skills=srows, skills_outside_listing=outside, skills_used_unlisted=used_unlisted, skills_measurable=skills_ok,
+                skills_trusted=skills_trusted, skills_unattributed=unattr, tools_measurable=tools_ok,
                 cand_tools=cand_t, cand_skills=cand_s, held_tools=held_t, held_skills=held_s,
-                tokens_loaded=sum(x["tokens"] or 0 for x in rows if x["kind"] == "carregada"), tokens_listing=sum(x["tokens"] or 0 for x in srows) if skills_ok else None)
+                tokens_loaded=sum(x["tokens"] or 0 for x in rows if x["kind"] == "carregada"), tokens_loaded_lower_bound=bool(unmeasured_loaded),
+                tokens_loaded_unmeasured=unmeasured_loaded, tokens_listing=sum(x["tokens"] or 0 for x in srows) if skills_ok else None)
 
 
 def lever_tool(x):
@@ -830,21 +874,24 @@ def cmd_tool_usage(a):
                    "unreadable_in_scope": un, "unreadable_role_unverifiable": unv, "unreadable_other_dirs": g["unreadable_other"],
                    "undecidable_role": g["undecidable"], "other_roles": g["other_roles"], "out_of_window": g["out_of_window"], "undated_events": g["undated"],
                    "first": g["first"].isoformat() if g["first"] else None, "last": g["last"].isoformat() if g["last"] else None,
-                   "tokens_tools_loaded": T["tokens_loaded"], "tokens_skill_listing": T["tokens_listing"], "tools": T["tools"], "skills": T["skills"],
-                   "skills_measurable": T["skills_measurable"], "skill_listing_unmeasured_sessions": dict(g["listing_why"]),
+                   "undated_context_records": g["ctx_undated"], "tools_measurable": T["tools_measurable"],
+                   "tokens_tools_loaded": T["tokens_loaded"], "tokens_tools_loaded_is_lower_bound": T["tokens_loaded_lower_bound"], "tokens_tools_loaded_unmeasured": T["tokens_loaded_unmeasured"],
+                   "tokens_skill_listing": T["tokens_listing"], "tools": T["tools"], "skills": T["skills"],
+                   "skills_measurable": T["skills_measurable"], "skills_trusted": T["skills_trusted"], "skills_unattributed": T["skills_unattributed"], "skill_listing_unmeasured_sessions": dict(g["listing_why"]),
                    "skills_outside_listing": T["skills_outside_listing"], "skills_used_unlisted": T["skills_used_unlisted"],
                    "cand_tools": [dict(x, lever=lever_tool(x)) for x in T["cand_tools"]], "cand_skills": [dict(x, lever=lever_skill(x)) for x in T["cand_skills"]],
                    "held_tools": T["held_tools"], "held_skills": T["held_skills"],
                    "lever_file": MAYOR_SETTINGS, "cut_applied": False}, sys.stdout, indent=2, ensure_ascii=False, default=str)
         print()
-        return 0 if T["complete"] else 2
+        return 0 if T["complete"] and T["tools_measurable"] else 2
     print(f"janela [{since.isoformat()} , {until.isoformat() if until else 'agora'})  papéis: {a.roles or 'todos'}  estimador: tokens ≈ caracteres/{a.chars_per_token:g} (NÃO é a contagem do tokenizer)")
     print(f"transcritos com mtime na janela: {g['files']} | sessões LIDAS no escopo: {g['sessions']} (papel por beacon: {g['role_src'].get('beacon', 0)}, por diretório: {g['role_src'].get('diretório', 0)})"
           f" + {g['sub_files']} arquivo(s) de subagente delas | eventos entre {g['first'] or '-'} e {g['last'] or '-'}")
     print(f"ILEGÍVEIS no escopo: {len(un)}" + ("".join(f"\n    ✗ {l}: {w}" for l, w in un) if un else ""))
     print(f"fora do escopo, só para o leitor saber: outros papéis {g['other_roles']}, sem papel decidível {g['undecidable']} (sem beacon e fora do diretório do Mayor: NÃO contadas), "
           f"sem evento na janela {g['out_of_window']}, ilegíveis de outro diretório {g['unreadable_other']}, ilegíveis de papel NÃO verificável {len(unv)}"
-          + (f", eventos sem timestamp contados como dentro da janela {g['undated']}" if g["undated"] else "") + scan_notes())
+          + (f", eventos sem timestamp contados como dentro da janela {g['undated']}" if g["undated"] else "")
+          + (f", registros de schema/listagem sem timestamp IGNORADOS {g['ctx_undated']}" if g["ctx_undated"] else "") + scan_notes())
     if unv:
         print("ILEGÍVEIS de papel NÃO verificável (podiam ser do Mayor; sem eles a leitura é INCOMPLETA): " + "; ".join(f"{l}: {w}" for l, w in unv))
     if not g["sessions"]:
@@ -859,7 +906,14 @@ def cmd_tool_usage(a):
             print("  " + "  ".join((f"{f(x):>{w}s}" if i else f"{f(x):{w}s}") for i, (h, w, f) in enumerate(cols)))
     num = lambda v: "não medi" if v is None else f"{v:,d}"
     tk = lambda v: "custo não medi" if v is None else f"~{v:,d} tokens"
-    tbl(f"== TOOLS ({len(T['tools'])}) — zero uso primeiro; ~tokens = schema (carregada) ou linha da listagem (adiada); total das carregadas ≈ {T['tokens_loaded']:,d} tokens", T["tools"],
+    if not T["tools_measurable"]:
+        tot = "custo NÃO medido (nenhum schema nem linha da listagem diferida foi lido: só os usos valem; sem total e sem candidata de tool)"
+    elif T["tokens_loaded_lower_bound"]:
+        unm = T["tokens_loaded_unmeasured"]
+        tot = f"≥ {T['tokens_loaded']:,d} tokens (LIMITE INFERIOR: {len(unm)} tool(s) sem custo lido — {', '.join(unm[:6])}{', …' if len(unm) > 6 else ''})"
+    else:
+        tot = f"≈ {T['tokens_loaded']:,d} tokens"
+    tbl(f"== TOOLS ({len(T['tools'])}) — zero uso primeiro; ~tokens = schema (carregada) ou linha da listagem (adiada); total das carregadas {tot}", T["tools"],
         [("tool", 46, lambda x: x["name"]), ("usos", 6, lambda x: str(x["calls"])), ("subag.", 7, lambda x: str(x["sub_calls"])), ("sessões", 8, lambda x: str(x["sessions"])),
          ("custo", 11, lambda x: x["kind"]), ("~tokens", 9, lambda x: num(x["tokens"]))])
     print()
@@ -886,20 +940,36 @@ def cmd_tool_usage(a):
         return 2
     print(f"== CANDIDATAS A CORTE — zero uso no Mayor E nos subagentes dele, em TODAS as {g['sessions']} sessões lidas (+ {g['sub_files']} arquivos de subagente), leitura completa ==")
     print(f"alavanca (arquivo, na cidade): {MAYOR_SETTINGS}; mecânica citada de pool-roles.json/pool-preamble-build.py — NÃO testada no Mayor (este comando só mede)")
-    grp = defaultdict(list)
-    solo = []
-    for x in T["cand_tools"]:
-        (grp[mcp_server(x["name"])] if x["kind"] == "adiada" and mcp_server(x["name"]) else solo).append(x)
-    print(f"  tools carregadas/avulsas ({len(solo)}, ≈ {sum(x['tokens'] or 0 for x in solo):,d} tokens):")
-    for x in solo:
-        print(f"    - {x['name']} [{x['kind']}, {tk(x['tokens'])}] -> {lever_tool(x)}")
-    print(f"  tools MCP adiadas, por servidor ({sum(len(v) for v in grp.values())} tools em {len(grp)} servidores; custo = só a linha da listagem):")
-    for srv, xs in sorted(grp.items(), key=lambda kv: -sum(x['tokens'] or 0 for x in kv[1])):
-        print(f"    - mcp__{srv}: {len(xs)} tools, ≈ {sum(x['tokens'] or 0 for x in xs):,d} tokens -> permissions.deny por tool (lista completa no --json) ou a regra de servidor \"mcp__{srv}\" (não testada)")
-    if T["held_tools"]:
-        print(f"  NÃO candidatas — zero uso no Mayor mas USADAS por subagente dele (o deny na config do Mayor chega a eles? não verificado) ({len(T['held_tools'])}): "
-              + ", ".join(f"{x['name']}×{x['sub_calls']}" for x in T["held_tools"]))
-    if T["skills_measurable"]:
+    def approx(xs):                      # soma de custos: tool sem custo lido (None) NÃO conta como zero — a soma vira limite inferior e diz quantas faltam
+        n = sum(1 for x in xs if x["tokens"] is None)
+        t = sum(x["tokens"] or 0 for x in xs)
+        return f"≈ {t:,d} tokens" if not n else f"≥ {t:,d} tokens ({n} sem custo medido)"
+    if T["tools_measurable"]:
+        grp = defaultdict(list)
+        solo = []
+        for x in T["cand_tools"]:
+            (grp[mcp_server(x["name"])] if x["kind"] == "adiada" and mcp_server(x["name"]) else solo).append(x)
+        print(f"  tools carregadas/avulsas ({len(solo)}, {approx(solo)}):")
+        for x in solo:
+            print(f"    - {x['name']} [{x['kind']}, {tk(x['tokens'])}] -> {lever_tool(x)}")
+        print(f"  tools MCP adiadas, por servidor ({sum(len(v) for v in grp.values())} tools em {len(grp)} servidores; custo = só a linha da listagem):")
+        for srv, xs in sorted(grp.items(), key=lambda kv: -sum(x['tokens'] or 0 for x in kv[1])):
+            print(f"    - mcp__{srv}: {len(xs)} tools, {approx(xs)} -> permissions.deny por tool (lista completa no --json) ou a regra de servidor \"mcp__{srv}\" (não testada)")
+        if T["held_tools"]:
+            print(f"  NÃO candidatas — zero uso no Mayor mas USADAS por subagente dele (o deny na config do Mayor chega a eles? não verificado) ({len(T['held_tools'])}): "
+                  + ", ".join(f"{x['name']}×{x['sub_calls']}" for x in T["held_tools"]))
+    else:
+        print("  tools: schemas NÃO medidos — nenhum api-request-shape nem deferred_tools_delta foi lido nas sessões do escopo, então não há lista do que fica carregado: "
+              "nenhuma candidata de tool declarada e nenhum total de tokens (isto NÃO é 'medi e não há nada para cortar').")
+    if T["skills_measurable"] and not T["skills_trusted"]:
+        un = T["skills_unattributed"]
+        print(f"  skills: nenhuma candidata declarada — {sum(x['calls'] + x['sub_calls'] + x['invoked_sessions'] for x in un)} uso(s) sem skill atribuída "
+              f"({', '.join(x['name'] + '×' + str(x['calls'] + x['sub_calls'] + x['invoked_sessions']) for x in un)}): candidatas de skill NÃO confiáveis — "
+              "um nome usado que não casa com nenhuma skill da listagem (nem é comando nativo) pode ser uma delas por outro nome; sem ele resolvido, 'zero uso' não é medida.")
+        if T["held_skills"]:
+            print(f"  NÃO candidatas — zero uso no Mayor na janela, mas citadas em invoked_skills (usadas antes da janela?) ou usadas por subagente ({len(T['held_skills'])}): "
+                  + ", ".join(f"{x['name']} (invoked em {x['invoked_sessions']} sessões, subag. ×{x['sub_calls']})" for x in T["held_skills"]))
+    elif T["skills_measurable"]:
         print(f"  skills ({len(T['cand_skills'])}, ≈ {sum(x['tokens'] or 0 for x in T['cand_skills']):,d} tokens de listagem) -> skillOverrides[\"<skill>\"] = \"off\"; skill 'plugin:nome' também por enabledPlugins:")
         for x in T["cand_skills"]:
             print(f"    - {x['name']} [{tk(x['tokens'])}]")
@@ -909,7 +979,18 @@ def cmd_tool_usage(a):
     else:
         print("  skills: nenhuma candidata declarada — a listagem de skills NÃO foi medida (ver acima).")
     print("NADA FOI CORTADO e nenhuma config foi tocada. O corte é do Mayor.")
-    return 0
+    return 0 if T["tools_measurable"] else 2
+
+
+def positive_float(v):
+    # ilegível (não é número) ou zero/negativo/NaN/infinito → erro de uso (exit 2), nunca um ZeroDivisionError no meio do relatório nem contagem de tokens negativa
+    try:
+        x = float(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{v!r} não é um número")
+    if not (math.isfinite(x) and x > 0):
+        raise argparse.ArgumentTypeError(f"{v!r}: precisa ser um número finito maior que zero")
+    return x
 
 
 def main(argv=None):
@@ -918,7 +999,7 @@ def main(argv=None):
     p = sub.add_parser("first-turn"); p.add_argument("--since-hours", type=float, default=24); p.add_argument("--cutover"); p.add_argument("--roles", default=""); p.add_argument("--json", action="store_true")
     p = sub.add_parser("denied-attempts"); p.add_argument("--since-hours", type=float, default=48); p.add_argument("--cutover"); p.add_argument("--strict", action="store_true")
     p = sub.add_parser("gate-rate"); p.add_argument("--cutover", required=True); p.add_argument("--window-hours", type=float, default=48); p.add_argument("--history-windows", type=int, default=6)
-    p = sub.add_parser("tool-usage"); p.add_argument("--roles", default="mayor"); p.add_argument("--until"); p.add_argument("--chars-per-token", type=float, default=4.0); p.add_argument("--json", action="store_true")
+    p = sub.add_parser("tool-usage"); p.add_argument("--roles", default="mayor"); p.add_argument("--until"); p.add_argument("--chars-per-token", type=positive_float, default=4.0); p.add_argument("--json", action="store_true")
     w = p.add_mutually_exclusive_group(); w.add_argument("--since-hours", type=float, default=24); w.add_argument("--since")
     a = ap.parse_args(argv)
     return {"first-turn": cmd_first_turn, "denied-attempts": cmd_denied, "gate-rate": cmd_gate_rate, "tool-usage": cmd_tool_usage}[a.cmd](a)
