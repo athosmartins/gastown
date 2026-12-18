@@ -25,7 +25,10 @@ Garantias que `check` defende (cada uma nasceu de uma medição, ver docs/pool-p
     overlay_dir/work_dir/env no host, mas a doutrina é renderizada na cidade) é uma lista de nomes, sem repetir agente nem papel. Só a FORMA
     é daqui; que o agent.toml de cada um tenha o TD_ROLE certo, e que todo agents/*reviewer-remote*/ esteja listado, é do selftest (C);
   * `roles.<papel>.managed_overlay: false` (ga-nx5cqvk.6: o Mayor, cujo overlay é o `longlived` feito à mão) tira o papel da geração e da conferência dos overlays;
-    `check_unmanaged` exige bool, overlay existente e nenhum campo que só o gerador lê;
+    `check_unmanaged` exige bool, overlay declarado e existente e nenhum campo que só o gerador lê;
+  * `roles.<papel>.overlay` é texto não vazio — a pasta do overlay, gerado ou feito à mão (ga-hdnokhw): sem ele `check` reprova o papel com uma linha dita e, para papel
+    gerenciado (`live` e `build` pulam o `managed_overlay: false`), `live` diz NOT-GUARDED e `build` não cria nada para ele (rc 1); nenhum dos três estoura
+    KeyError/TypeError nem esconde os achados dos outros papéis;
   * nenhum overlay nega uma tool que o papel usa (NEVER_DENY_ALL: Bash/Read/Edit/Write/Grep/Glob/ToolSearch e as que dog, wa-worker
     E gate-reviewer mediram em uso — Monitor/TaskStop/ScheduleWakeup/Skill; NEVER_DENY_BUILDERS: Agent, só o reviewer pode perdê-la),
     e todo overlay mantém os deny/RC do overlay `pool` base. Quais tools cada papel usa vem de MEDIÇÃO (docs/pool-preamble-per-role.md,
@@ -144,19 +147,37 @@ def dump_json(obj):
 
 
 def overlay_path(m, role):
-    return OVERLAYS / m["roles"][role]["overlay"] / ".claude" / "settings.json"
+    """settings.json do overlay do papel `role`, ou None se o manifesto não diz onde ele está. ga-hdnokhw: era `OVERLAYS / m["roles"][role]["overlay"]`, que estourava
+    KeyError (chave apagada) ou TypeError (número/null) com um traceback que abortava a conferência e escondia os achados dos outros papéis. Quem chama DIZ o erro."""
+    # vazio → chave ausente ou texto vazio = None (nunca um caminho inventado); falhou/ilegível → valor que não é texto (número, null, lista) = None também, nunca o TypeError do `/`
+    name = m["roles"][role].get("overlay")
+    if not isinstance(name, str) or not name:
+        return None
+    return OVERLAYS / name / ".claude" / "settings.json"
+
+
+def overlay_said(r):
+    """Como o manifesto disse o `overlay` do papel `r`, para a mensagem de quando overlay_path devolve None: chave ausente ≠ valor que não presta."""
+    # vazio → sem a chave = «chave ausente»; falhou/ilegível → a chave com valor torto (texto vazio incluso) = «veio <valor como está>»
+    return "chave ausente" if "overlay" not in r else "veio %r" % (r["overlay"],)
 
 
 def cmd_build(m):
+    rc = 0
     for role in m["roles"]:
         if not managed(m["roles"][role]):
             continue
         p = overlay_path(m, role)
+        # vazio/falhou → sem `overlay` utilizável: não há onde escrever, então nada é criado para o papel (nem uma pasta chutada); o erro é dito, o rc final é 1 e os outros papéis seguem
+        if p is None:
+            print(f"✗ papel '{role}': o manifesto não tem `overlay` utilizável ({overlay_said(m['roles'][role])}): nada gerado para ele", file=sys.stderr)
+            rc = 1
+            continue
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(dump_json(overlay_for(m, role)), encoding="utf-8")
         print(f"wrote {p.relative_to(ASSETS.parent.parent)}")
     print("LEMBRETE: .gitignore ignora `.claude/` — overlay NOVO precisa de `git add -f <arquivo>` (o selftest reprova se ficar de fora).")
-    return 0
+    return rc
 
 
 # ----------------------------------------------------------------------------- fragment
@@ -376,6 +397,10 @@ def check_overlays(m):
         if not managed(r):
             continue
         p = overlay_path(m, role)
+        # vazio/falhou → sem `overlay` utilizável: erro dito e SÓ este papel é pulado (sem o nome da pasta não há overlay para gerar nem conferir); os outros papéis e os outros checks seguem
+        if p is None:
+            errs.append(f"overlay '{role}': o manifesto não tem `overlay` utilizável ({overlay_said(r)}): sem o nome da pasta não há overlay para gerar nem conferir")
+            continue
         want = dump_json(overlay_for(m, role))
         if not p.exists():
             errs.append(f"overlay '{role}': {p} não existe (rode: pool-preamble-build.py build)")
@@ -473,8 +498,9 @@ _UNMANAGED_IGNORED = ("deny_tools_extra", "skills", "plugins_off", "hooks_extra"
 
 
 def check_unmanaged(m):
-    """ga-nx5cqvk.6: papel com `managed_overlay: false` (o Mayor). O gerador o ignora, então (a) o valor tem que ser bool, (b) o overlay à mão tem que existir
-    (overlay_dir que não existe é no-op silencioso no motor) e (c) nenhum campo que SÓ o gerador lê pode ficar no papel: ele pareceria cortar algo e não cortaria."""
+    """ga-nx5cqvk.6: papel com `managed_overlay: false` (o Mayor). O gerador o ignora, então (a) o valor tem que ser bool, (b) o overlay à mão tem que ser declarado (`overlay`,
+    texto — ga-hdnokhw) e existir (overlay_dir que não existe é no-op silencioso no motor) e (c) nenhum campo que SÓ o gerador lê pode ficar no papel: ele pareceria cortar
+    algo e não cortaria."""
     errs = []
     for role, r in m["roles"].items():
         # vazio → chave ausente = papel gerenciado (nada a conferir); falhou/ilegível → valor que não é bool é erro dito, nunca lido como gerenciado
@@ -486,7 +512,10 @@ def check_unmanaged(m):
         if r["managed_overlay"]:
             continue
         p = overlay_path(m, role)
-        if not p.is_file():
+        # vazio/falhou → sem `overlay` utilizável: erro dito (era KeyError/TypeError, ga-hdnokhw) e SÓ a conferência do ARQUIVO é pulada; os campos ignorados abaixo seguem conferidos
+        if p is None:
+            errs.append(f"papel '{role}': managed_overlay=false mas o manifesto não tem `overlay` utilizável ({overlay_said(r)}): sem o nome da pasta não há como conferir que o overlay à mão existe (overlay inexistente é no-op silencioso no motor)")
+        elif not p.is_file():
             errs.append(f"papel '{role}': managed_overlay=false mas {p} não existe (no-op silencioso: a sessão nasceria sem overlay)")
         for k in _UNMANAGED_IGNORED:
             if k in r:
@@ -647,8 +676,14 @@ def cmd_live(m, gt_root=None):
     for role in m["roles"]:
         if not managed(m["roles"][role]):
             continue
+        p = overlay_path(m, role)
+        # vazio/falhou → sem `overlay` utilizável: NOT-GUARDED dito (rc 1) e SÓ este papel é pulado; os demais continuam reportados (era KeyError/TypeError, ga-hdnokhw)
+        if p is None:
+            print(f"  NOT-GUARDED {role}: o manifesto não tem `overlay` utilizável ({overlay_said(m['roles'][role])}): sem ele não há overlay para provar")
+            rc = 1
+            continue
         try:
-            cfg = json.loads(overlay_path(m, role).read_text(encoding="utf-8"))
+            cfg = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             print(f"  NOT-GUARDED {role}: overlay ilegível")
             rc = 1
