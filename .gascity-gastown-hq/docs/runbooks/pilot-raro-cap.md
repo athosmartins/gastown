@@ -2,7 +2,7 @@
 
 ## Contents
 
-• O que é e por que existe · O que o teto faz e onde vale · Os botões · Como ver e como desligar · O que NÃO cobre
+• O que é e por que existe · O que o teto faz e onde vale · Os botões · Como ver e como desligar · O que NÃO cobre · Lote por arquivo/módulo (ga-nx5cqvk.2)
 
 Bead ga-dnap4dj.1 (fatia 2 da ga-dnap4dj; decisão do Athos, 11/12). Código: `packs/town-deltas/assets/pilot-dispatcher.sh`, bloco «ga-dnap4dj.1». Testes: `pilot-dispatcher.raro-cap.selftest.sh` (travado: repro-lock; monta a bead à mão), `pilot-dispatcher.raro-cap-live-shape.selftest.sh` (o par story + sling no formato REAL do HQ→dog, medido com `bd show`; nasceu da reprovação do gate ga-i5qszi6), `pilot-dispatcher.raro-cap-active.selftest.sh` (ga-dnap4dj.3: o teto vem das sessões ATIVAS) e `pilot-dispatcher.raro-cap-absent-vs-unread.selftest.sh` (travado, ga-0nwdkb9: sling ausente segura; a bancada de mutantes dele é o arquivo `….mutants.selftest.sh`; os casos do `city.toml` do dog saíram na ga-u69jmnr junto com o leitor) e `pilot-dispatcher.raro-cap-node.selftest.sh` (ga-5lb1rct: o nó entra no mesmo teto; os casos «sessão `-remote-` não conta» dos arquivos acima viraram nessa bead).
 
@@ -38,3 +38,14 @@ Conserto de achado raro = bead com rótulo `raro-de:<fonte>`, aberta pelo `quali
 - A raro de primeira vista não tem pool antes da claim (o dono de um domínio pode levá-la a uma crew), então a segurada paga claim e soltura a cada varredura; derivar o pool antes da claim (rig → builder) ficou fora. E a leitura que falha não é cacheada: cada raro candidata tenta de novo (até 20 s por chamada do `bd`).
 - Raro já roteado antes da regra, e raro que o GATE devolve ao pool depois de uma reprovação (o gate carimba `gc.routed_to` por conta própria): continuam visíveis às sondas dos workers.
 - `pilot-missing-route-watchdog` (HQ) e o empréstimo de dog só tocam P0/P1; raro nasce P3 (fatia 1), então ficam de fora.
+
+## Lote por arquivo/módulo (ga-nx5cqvk.2)
+
+Decisão 4 do épico de economia de tokens (Athos, 18/12): 3-5 achados raros do mesmo arquivo ou módulo custam **1 builder + 1 revisão**, não 3-5. Código: `gate_rare_fix_bead` e os ajudantes `gate_rare_*` em `quality-gate-guard.sh` (mesmo bloco `SELFTEST-EXTRACT gate-rare-fix-bead-fn`). Teste: `gate-rare-lote.selftest.sh`.
+
+- **Chave**: o 1º caminho de arquivo que o texto do achado cita (`scripts/foo.py:12` → `scripts/foo.py`; módulo = a pasta). Mora na bead, em metadata `raro.arquivo`, `raro.modulo`, `raro.achados`. Achado sem caminho citado não entra em lote (bead sozinha, como antes).
+- **Junta** quando existe bead aberta, sem dono, com `raro-de:*`, mesmo arquivo (senão mesmo módulo) e vaga: UM `bd update` põe nela o rótulo `raro-de:<fonte>`, o rótulo `raro-lote`, a seção nova na descrição (dentro da cerca `<conteudo_externo>`), a contagem e o título. Nada é criado. A mais antiga com vaga recebe.
+- **Teto**: `GATE_RARO_LOTE_MAX` (padrão 5; `1` desliga o lote; valor inválido vale 5 e o log diz). Lote cheio, assumido (`assignee`/`in_progress`) ou fechado não recebe: abre-se outra bead.
+- **Falha cai na bead sozinha** (o comportamento de antes), nunca no achado perdido: `bd list`, `bd show` do lote ou `bd update` que falham, jq ilegível. Lote assumido ou lido de forma ilegível logo DEPOIS do update → o achado vai também em comentário; lote fechado nesse intervalo → bead nova.
+- **Continuam** P3, `raro-de:*` (atrás das features, teto de 1 em 4 vagas, fora da meta de 160): a bead de lote leva um `raro-de:<fonte>` por fonte, e o funil e o Pilot só testam o prefixo.
+- **Medir 1ª aprovação, lote × avulsa**: lote = bead com rótulo `raro-lote` (nasce na 1ª junção); avulsa = `raro-de:*` sem `raro-lote`. `raro.achados` dá o tamanho. Beads raras abertas ANTES desta entrega não têm a chave e nunca recebem junção.
