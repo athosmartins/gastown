@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""wa-symbol-restarter.py — reinicia sozinho, depois do merge, SÓ os serviços do WA que usam o código que mudou (ga-ultd2lp.2).
+
+PROBLEMA (medido 17/12): 27 serviços do WA rodavam código de 13-15/12 porque nada os reinicia fora do restart_policy.yaml; «no ar em 2 h» caiu a 71%.
+O QUE FAZ, a cada rodada (launchd): lê o ranqueamento por SÍMBOLO que já existe (WA scripts/daemon_refresh_advisory.py --json) e reinicia, UM por vez e
+do menos ao mais sensível, só os SYMBOL-CONFIRMED (chamam o símbolo que mudou). CLOSURE-ONLY (só importa o arquivo) é cosmético e nunca é reiniciado.
+Cada reinício: kickstart -k, pid novo vivo e estável (STABLE_SEC), porta de saúde se houver. Um falhou -> PARA TUDO e avisa (notify).
+CLASSES (primeira que casa): own = demand_dashboard, pelo guardado do WA (pausa e drena a fila; rc 3/4/5 = adiado) · guarded = tem guarda em
+restart_guard_scripts (rc 0 reinicia; 1/2/falha = adiado) · skip = sensível SEM guarda, clone que não é o checkout de runtime · window = notify_only_locked
+(frota-dashboard força-parar WhatsApp de aparelhos) e quem ENVIA a cliente (SENDERS): só 00-06 h, e sem cliente HTTP em voo · plain = o resto, só sem cliente HTTP em voo.
+TRÊS ESTADOS em toda leitura: tem / não tem / não consegui ler. Ranqueamento ou política ilegíveis -> NADA é reiniciado (rc 1; 3 rodadas cegas seguidas avisam o
+Mayor); estado ilegível ou que não grava -> idem (rc 1, só log). Checkout do WA atrás de origin/main, ou ilegível -> adia tudo (o restart não carregaria o merge: tempestade).
+Mesmo serviço: no máx. 1 restart por COOLDOWN_SEC; 2 falhas sem sucesso entre elas = quarentena de QUARANTINE_SEC. Depois de reiniciar, apaga os carimbos de re-check do reconciler do story-delivery (ele solta o
+delivery:pending-restart com prova na próxima varredura).
+WSR_ENABLED=0 -> no-op. WSR_DRY_RUN != 0 -> só loga (as leituras e guardas rodam; nenhum kickstart, escrita de estado, notify nem carimbo). Instância única (flock).
+"""
+import fcntl
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import urllib.request
+
+E = os.environ.get
+CITY = E("GC_CITY_PATH", "/Users/athos/gt/.gascity-gastown-hq")
+WA_DIR = E("WSR_WA_DIR", "/Users/athos/gt/whatsapp_automation")
+POLICY = E("WSR_POLICY", os.path.join(WA_DIR, "daemons", "restart_policy.yaml"))
+STATE_DIR = E("WSR_STATE_DIR", os.path.join(CITY, ".gc", "state"))
+LOCK_PATH = E("WSR_LOCK", os.path.join(CITY, ".gc", "wa-symbol-restarter.lock"))
+RECHECK_DIR = E("WSR_RECHECK_DIR", os.path.join(CITY, ".gc", "pending-restart-recheck"))
+ADVISORY_CMD = E("WSR_ADVISORY_CMD") or "%s %s --json" % (sys.executable, os.path.join(WA_DIR, "scripts", "daemon_refresh_advisory.py"))
+LAUNCHCTL, PS, LSOF, GIT, NOTIFY = (E("WSR_LAUNCHCTL", "launchctl"), E("WSR_PS", "ps"), E("WSR_LSOF", "lsof"), E("WSR_GIT", "git"), E("WSR_NOTIFY", "notify"))
+ENABLED = E("WSR_ENABLED", "1") == "1"
+DRY_RUN = E("WSR_DRY_RUN", "0") != "0"            # só "0" age: "1", vazio ou erro de digitação ficam no lado inerte
+WINDOW = tuple(int(x) for x in E("WSR_WINDOW", "0-6").split("-"))   # [início, fim) em hora local
+COOLDOWN_SEC, QUARANTINE_SEC, BLIND_AFTER = int(E("WSR_COOLDOWN_SEC", "3600")), int(E("WSR_QUARANTINE_SEC", "21600")), int(E("WSR_BLIND_AFTER", "3"))
+SETTLE_SEC, STABLE_SEC, VERIFY_TIMEOUT, POLL_SEC = (float(E("WSR_SETTLE_SEC", "2")), float(E("WSR_STABLE_SEC", "10")), float(E("WSR_VERIFY_TIMEOUT", "90")), float(E("WSR_POLL_SEC", "2")))
+ADVISORY_TIMEOUT, CALL_TIMEOUT, OWN_TIMEOUT = int(E("WSR_ADVISORY_TIMEOUT", "2400")), int(E("WSR_CALL_TIMEOUT", "30")), int(E("WSR_OWN_TIMEOUT", "1200"))
+IDLE_READS, IDLE_POLL_SEC = 3, float(E("WSR_IDLE_POLL_SEC", "1"))
+# quem ENVIA a cliente e não tem guarda de envio em voo: só na janela da madrugada (ordem do Mayor na ga-ultd2lp.2)
+SENDERS = ("auto-response", "call-autoreply", "followup-handler", "central-sender", "referral-outreach", "inbound-reply-alerter", "pipedrive")
+PHYSICAL = ("frota_dashboard.py",)          # força-parar o WhatsApp dos aparelhos no boot (~1 min/aparelho): janela, mesmo se sumir do yaml
+OWN_GUARD = {"demand_dashboard.py": "scripts/restart_demand_dashboard_guarded.sh"}
+RANK = {"plain": 0, "guarded": 1, "own": 2, "window": 3}      # do menos ao mais sensível
+STATE_FILE = os.path.join(STATE_DIR, "wa-symbol-restarter.json")
+
+
+def log(msg):
+    print("%s %s" % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg), flush=True)
+
+
+def sh(argv, timeout):
+    """(rc, stdout) ou None: o comando não rodou (não achado, estourou o tempo). None NUNCA vale como 'vazio'."""
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return r.returncode, r.stdout
+
+
+def read_advisory():
+    # vazio (listas vazias) → nada a reiniciar; falhou/ilegível → ("blind", motivo): NADA é reiniciado nesta rodada
+    r = sh(shlex.split(ADVISORY_CMD), ADVISORY_TIMEOUT)
+    if r is None or r[0] != 0:
+        return "blind", "ranqueamento não rodou (rc %s)" % (r[0] if r else "sem execução")
+    try:
+        d = json.loads(r[1])
+        sym, clo = d["guarded_symbol_confirmed"], d["guarded_closure_only"]
+    except (ValueError, KeyError, TypeError):
+        return "blind", "ranqueamento ilegível (JSON fora do formato)"
+    if not isinstance(sym, list) or not isinstance(clo, list):
+        return "blind", "ranqueamento ilegível (listas)"
+    good, bad = [], 0
+    for it in sym:
+        ok = (isinstance(it, dict) and isinstance(it.get("daemon"), str) and isinstance(it.get("label"), str) and re.match(r"^[A-Za-z0-9._-]+$", it["label"])
+              and isinstance(it.get("pid"), int) and isinstance(it.get("reach"), dict) and it["reach"].get("reaches") is True)
+        if ok:
+            good.append(it)
+        else:
+            bad += 1
+    return "ok", (good, len(clo), bad)
+
+
+def load_policy():
+    # vazio/sem as chaves de que a segurança depende → None (ilegível): sem 'sensitive_daemons' o job reiniciaria quem não deve
+    try:
+        raw = open(POLICY, encoding="utf-8").read()
+    except (OSError, UnicodeDecodeError):
+        return None
+    out, key, kind = {}, None, None
+    for line in raw.splitlines():
+        line = line.split(" #", 1)[0].rstrip()
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if line[0] not in " \t":
+            k, _, v = s.partition(":")
+            out[k.strip()], key, kind = (None, k.strip(), None) if not v.strip() else (v.strip().strip("'\""), None, None)
+        elif key and s.startswith("- "):
+            if kind != "list":
+                out[key], kind = [], "list"
+            out[key].append(s[2:].strip().strip("'\""))
+        elif key and ":" in s:
+            if kind != "dict":
+                out[key], kind = {}, "dict"
+            k, _, v = s.partition(":")
+            out[key][k.strip()] = v.strip().strip("'\"")
+    ok = isinstance(out.get("sensitive_daemons"), list) and isinstance(out.get("restart_guard_scripts"), dict)
+    if ok and not isinstance(out.get("notify_only_locked"), list):
+        out["notify_only_locked"] = []
+    return out if ok else None
+
+
+def classify(it, pol):
+    """(classe, motivo). Primeira regra que casa; qualquer dúvida cai em skip/window, nunca em plain."""
+    d, name = it["daemon"], (it["label"] + " " + it["daemon"]).replace("_", "-").lower()
+    if it.get("clone") != "root":
+        return "skip", "clone %s não é o checkout de runtime" % it.get("clone")
+    if d in OWN_GUARD:
+        return "own", OWN_GUARD[d]
+    if d in pol["restart_guard_scripts"]:
+        return "guarded", pol["restart_guard_scripts"][d]
+    if d in pol["sensitive_daemons"]:
+        return "skip", "sensível sem guarda de envio em voo: só humano"
+    if d in pol["notify_only_locked"] or d in PHYSICAL:
+        return "window", "notify_only_locked (efeito físico)"
+    if any(s in name for s in SENDERS):
+        return "window", "envia a cliente, sem guarda"
+    return "plain", "sem estado nem envio"
+
+
+def in_window(now):
+    return WINDOW[0] <= time.localtime(now).tm_hour < WINDOW[1]
+
+
+def lc_pid(label):
+    # sem a linha → (ok, None) = não carregado; rc≠0/ilegível → ("err", motivo): quem chama adia, nunca "sem pid"
+    r = sh([LAUNCHCTL, "list"], CALL_TIMEOUT)
+    if r is None or r[0] != 0:
+        return "err", "launchctl list falhou"
+    for line in r[1].splitlines():
+        c = line.split("\t")
+        if len(c) >= 3 and c[2] == label:
+            return "ok", int(c[0]) if c[0].isdigit() else None
+    return "ok", None
+
+
+def alive(pid):
+    # vazio (ps sem linha) → morto; falhou/não rodou → também «não vivo»: quem chama só usa isso para PULAR ou REPROVAR a prova, nunca para liberar um reinício
+    r = sh([PS, "-o", "etime=", "-p", str(pid)], CALL_TIMEOUT)
+    return r is not None and r[0] == 0 and bool(r[1].strip())
+
+
+def local_port(name):
+    m = re.search(r":(\d+)(?:->|$)", name)
+    return m.group(1) if m else None
+
+
+def listen_ports(pid):
+    # sem ouvinte (lsof rc 1 e saída vazia) → set(): nada a esperar; falhou/ilegível/rc 1 com saída → None (adia)
+    r = sh([LSOF, "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"], CALL_TIMEOUT)
+    if r is None or r[0] not in (0, 1):
+        return None
+    names = [l for l in r[1].splitlines() if l.startswith("n")]
+    if r[0] == 1 and names:
+        return None
+    return {p for p in (local_port(n) for n in names) if p}
+
+
+def idle(pid):
+    """(True|False|None, motivo): sem cliente HTTP em voo (ESTABLISHED na porta que o serviço escuta) em IDLE_READS leituras seguidas."""
+    for i in range(IDLE_READS):
+        ports = listen_ports(pid)
+        if ports is None:
+            return None, "lsof ilegível (LISTEN)"
+        if ports:
+            r = sh([LSOF, "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:ESTABLISHED", "-Fn"], CALL_TIMEOUT)
+            if r is None or r[0] not in (0, 1):
+                return None, "lsof ilegível (ESTABLISHED)"
+            n = sum(1 for l in r[1].splitlines() if l.startswith("n") and "->" in l and local_port(l) in ports)
+            if n:
+                return False, "%d cliente(s) em voo" % n
+        if i < IDLE_READS - 1:
+            time.sleep(IDLE_POLL_SEC)
+    return True, "sem cliente em voo"
+
+
+def guard_rc(script):
+    # rc 0 = pode; 1 = não; não rodou → None. Só 0 libera (None e qualquer outro valor adiam)
+    r = sh([sys.executable, os.path.join(WA_DIR, script), "--quiet"], CALL_TIMEOUT)
+    return None if r is None else r[0]
+
+
+def checkout_synced():
+    # rc 0 = origin/main já está no checkout; 1 = atrás/divergente; outro/falhou = não sei. Só 0 libera.
+    r = sh([GIT, "-C", WA_DIR, "merge-base", "--is-ancestor", "origin/main", "HEAD"], CALL_TIMEOUT)
+    return None if r is None or r[0] not in (0, 1) else r[0] == 0
+
+
+def healthy(port):
+    # sem resposta ou erro de HTTP em 25 s → False (a prova de saúde falha; nunca «sem porta, então saudável»: quem chama só testa quando há porta declarada)
+    end = time.time() + 25
+    while time.time() < end:
+        try:
+            if urllib.request.urlopen("http://127.0.0.1:%d/" % port, timeout=3).status < 400:
+                return True
+        except Exception:  # noqa: BLE001 — qualquer erro de HTTP = ainda não saudável
+            pass
+        time.sleep(POLL_SEC)
+    return False
+
+
+def kick_and_verify(it, pol):
+    """(True, 'pid A->B') ou (False, motivo). Pid novo vivo, estável STABLE_SEC, e porta de saúde se o policy declara."""
+    label, old = it["label"], it["lc_pid"]
+    r = sh([LAUNCHCTL, "kickstart", "-k", "gui/%d/%s" % (os.getuid(), label)], CALL_TIMEOUT)
+    if r is None or r[0] != 0:
+        return False, "kickstart falhou (rc %s)" % (r[0] if r else "sem execução")
+    time.sleep(SETTLE_SEC)
+    end, new = time.time() + VERIFY_TIMEOUT, None
+    while time.time() < end:
+        st, p = lc_pid(label)
+        if st == "ok" and p and p != old and alive(p):
+            new = p
+            break
+        time.sleep(POLL_SEC)
+    if new is None:
+        return False, "sem pid novo vivo em %ds" % VERIFY_TIMEOUT
+    time.sleep(STABLE_SEC)
+    st, p = lc_pid(label)
+    if st != "ok" or p != new or not alive(new):
+        return False, "pid novo %d não ficou estável em %ds" % (new, STABLE_SEC)
+    port = (pol.get("health_ports") or {}).get(it["daemon"])
+    if str(port or "").isdigit() and not healthy(int(port)):
+        return False, "porta %s não respondeu" % port
+    return True, "pid %d->%d" % (old, new)
+
+
+def load_state():
+    # vazio/ausente → {}; ilegível → posta de lado (.corrupt) e None: sem cooldown conhecido a rodada fica inerte
+    try:
+        raw = open(STATE_FILE, encoding="utf-8").read()
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError):
+        return None
+    try:
+        d = json.loads(raw)
+        if isinstance(d, dict) and isinstance(d.get("labels", {}), dict):
+            return d
+    except (ValueError, RecursionError):
+        pass
+    try:
+        if not DRY_RUN:
+            os.replace(STATE_FILE, STATE_FILE + ".corrupt")
+    except OSError:
+        pass
+    return None
+
+
+def save_state(st):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(STATE_FILE + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        os.replace(STATE_FILE + ".tmp", STATE_FILE)
+        return True
+    except OSError:
+        return False
+
+
+def notify(title, msg, prio):
+    if not DRY_RUN:
+        sh([NOTIFY, "-t", title, "-p", str(prio), msg], CALL_TIMEOUT)
+
+
+def blind(st, why):
+    st["blind"] = st.get("blind", 0) + 1
+    log("BLIND %s (%d/%d)" % (why, st["blind"], BLIND_AFTER))
+    alert = st["blind"] >= BLIND_AFTER and not st.get("blind_alerted")
+    st["blind_alerted"] = st.get("blind_alerted") or alert
+    # o estado é gravado ANTES do aviso (nudge/notify não se desfazem): sem gravar, o aviso fica para a próxima rodada
+    if not DRY_RUN and save_state(st) and alert:
+        notify("wa-symbol-restarter CEGO", "%d rodadas sem ler: %s. Nenhum serviço do WA está sendo reiniciado." % (st["blind"], why), 4)
+    return 1
+
+
+def decide(it, klass, why, pol, st, now, synced):
+    """('go'|'defer'|'skip', motivo)."""
+    ls = st.setdefault("labels", {}).get(it["label"], {})
+    if klass == "skip":
+        return "skip", why
+    if ls.get("quarantine_until", 0) > now:
+        return "skip", "em quarentena até %s (2 falhas seguidas)" % time.strftime("%H:%M", time.localtime(ls["quarantine_until"]))
+    if now - ls.get("last_ok", 0) < COOLDOWN_SEC:
+        return "defer", "reiniciado há %d min (cooldown %d min)" % ((now - ls["last_ok"]) // 60, COOLDOWN_SEC // 60)
+    if synced is not True:
+        return "defer", "checkout do WA %s" % ("atrás de origin/main" if synced is False else "ilegível")
+    s, p = lc_pid(it["label"])
+    if s != "ok":
+        return "defer", p
+    if p is None:
+        return "skip", "sem pid vivo no launchd agora (não carregado ou parado)"
+    if not alive(it["pid"]):
+        return "skip", "o processo do ranqueamento (pid %s) não existe mais: já reiniciado depois dele" % it["pid"]
+    it["lc_pid"] = p          # pid do JOB no launchd (wrapper .sh ≠ filho .py do ranqueamento): é contra ele que o pid novo se prova
+    if klass == "window" and not in_window(now):
+        return "defer", "fora da janela %02d-%02d h (%s)" % (WINDOW[0], WINDOW[1], why)
+    if klass == "guarded":
+        rc = guard_rc(why)
+        return ("go", "guarda OK") if rc == 0 else ("defer", "guarda %s recusou (rc %s)" % (why, rc))
+    if klass in ("plain", "window"):
+        ok, m = idle(it["pid"])
+        return ("go", m) if ok else ("defer", m)
+    return "go", "guardado próprio"
+
+
+def restart_own(it, why):
+    r = sh(["bash", os.path.join(WA_DIR, why), "--motivo", "wa-symbol-restarter (ga-ultd2lp.2): merge tocou o código do demand-dashboard", "ga-ultd2lp.2"], OWN_TIMEOUT)
+    if r is not None and r[0] in (3, 4, 5):
+        return "defer", "guardado recusou (rc %d: rodada/reposição em curso, ou dreno não acabou; a fila volta)" % r[0]
+    if r is None or r[0] != 0:
+        return "fail", "guardado falhou (%s): a fila de envio pode ter ficado PAUSADA, conferir" % ("sem execução/tempo" if r is None else "rc %d" % r[0])
+    return "ok", "guardado completo"
+
+
+def clear_rechecks():
+    # pasta ausente → nada a limpar; ilegível → WARN no log (o carimbo só limita a frequência: o reconciler reconfere de qualquer jeito em até 30 min)
+    try:
+        for f in os.listdir(RECHECK_DIR):
+            if f.startswith("whatsapp_automation__"):
+                os.remove(os.path.join(RECHECK_DIR, f))
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        log("WARN: carimbos de re-check não limpos (%s)" % e)
+
+
+def run_cycle(now):
+    log("start")
+    st = load_state()
+    if st is None or (not DRY_RUN and not save_state(st)):
+        log("STATE-ERROR estado ilegível ou sem gravar: nada é reiniciado nesta rodada")
+        return 1
+    status, adv = read_advisory()
+    pol = load_policy() if status == "ok" else None
+    if status != "ok" or pol is None:
+        return blind(st, adv if status != "ok" else "restart_policy.yaml ilegível ou sem as chaves de segurança")
+    st["blind"], st["blind_alerted"] = 0, False
+    cands, n_closure, n_bad = adv
+    log("ranking: %d symbol-confirmed, %d closure-only (cosmético, não reinicia), %d item(ns) ilegível(is)" % (len(cands), n_closure, n_bad))
+    plan = []
+    for it in cands:
+        k, w = classify(it, pol)
+        plan.append((RANK.get(k, 9), it["label"], it, k, w))
+    plan.sort(key=lambda x: (x[0], x[1]))
+    synced = checkout_synced() if any(p[3] != "skip" for p in plan) else True
+    done, failed = [], None
+    for _, label, it, klass, why in plan:
+        verdict, m = decide(it, klass, why, pol, st, now, synced)
+        if verdict != "go":
+            log("%s %s [%s]: %s" % (verdict.upper(), label, klass, m))
+            continue
+        if DRY_RUN:
+            log("WOULD restart %s [%s]: %s" % (label, klass, m))
+            continue
+        ls = st["labels"].setdefault(label, {})
+        ls["last_try"] = now
+        save_state(st)
+        if klass == "own":
+            res, m2 = restart_own(it, why)
+        else:
+            good, m2 = kick_and_verify(it, pol)
+            res = "ok" if good else "fail"
+        if res == "defer":
+            log("DEFER %s [%s]: %s" % (label, klass, m2))
+        elif res == "ok":
+            ls.update(last_ok=now, fails=0)
+            save_state(st)
+            done.append(label)
+            log("RESTARTED %s [%s]: %s" % (label, klass, m2))
+        else:
+            ls["fails"] = ls.get("fails", 0) + 1
+            if ls["fails"] >= 2:
+                ls["quarantine_until"] = now + QUARANTINE_SEC
+            save_state(st)
+            failed = (label, m2, ls["fails"])
+            log("FAIL %s [%s]: %s — PARO TUDO" % (label, klass, m2))
+            break
+    if done:
+        clear_rechecks()
+        notify("WA: serviços reiniciados por símbolo", "Reiniciei %d serviço(s) que usam código mergeado: %s" % (len(done), ", ".join(done)), 3)
+    if failed:
+        notify("wa-symbol-restarter PAROU", "%s: %s (falha %d%s). Parei todos os reinícios desta rodada; reiniciados antes: %s." % (
+            failed[0], failed[1], failed[2], ", quarentena de %dh" % (QUARANTINE_SEC // 3600) if failed[2] >= 2 else "", ", ".join(done) or "nenhum"), 4)
+    log("end done=%d failed=%s" % (len(done), failed[0] if failed else "-"))
+    return 1 if failed else 0
+
+
+def main():
+    if not ENABLED:
+        log("WSR_ENABLED=0: no-op")
+        return 0
+    os.makedirs(os.path.dirname(LOCK_PATH), exist_ok=True)
+    lock = open(LOCK_PATH, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log("outra instância em andamento: saindo")
+        return 0
+    return run_cycle(int(E("WSR_NOW") or time.time()))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
