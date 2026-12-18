@@ -7,7 +7,8 @@ CLOSURE-ONLY nunca é reiniciado: só importa o arquivo (cosmético) OU o ranque
 CLASSES (primeira que casa; o que nenhuma lista cita cai em window): own = demand_dashboard, pelo guardado do WA (rc 3/4/5 = adiado) · guarded = tem guarda em restart_guard_scripts (rc 0 reinicia) · skip = sensível
 SEM guarda, ou clone que não é o checkout de runtime · window = notify_only_locked e quem ENVIA a cliente (SENDERS): só 00-06 h · plain = revisado como sem estado nem envio (allowlist). window e plain só sem cliente HTTP em voo.
 TRÊS ESTADOS em toda leitura (tem / não tem / não consegui ler): ranqueamento ou política ilegíveis -> nada é reiniciado (rc 1; 3 rodadas cegas seguidas avisam o Mayor); estado
-ilegível ou que não grava -> idem (rc 1); checkout do WA atrás de origin/main ou ilegível -> adia tudo (reiniciar não carregaria o merge: tempestade). Mesmo serviço: 1 restart por
+ilegível ou que não grava -> idem (rc 1); checkout do WA atrás de origin/main ou ilegível -> adia tudo (reiniciar não carregaria o merge: tempestade); ps ilegível -> adia o serviço (e reprova a
+prova do pid novo, dizendo «ps ilegível»); estado que não grava DEPOIS de um reinício -> WARN no log (o reinício não se desfaz; o gravo de antes do próximo kickstart barra o seguinte). Mesmo serviço: 1 restart por
 COOLDOWN_SEC; 2 falhas sem sucesso entre elas = quarentena. A janela, o cooldown, last_try/last_ok e a quarentena leem clock() ao decidir/agir (last_ok = hora em que o reinício terminou). Depois de reiniciar apaga os carimbos de re-check do reconciler (ele solta o pending-restart com prova).
 WSR_ENABLED=0 -> no-op. WSR_DRY_RUN != 0 -> só loga (leituras e guardas rodam; nenhum kickstart, estado, notify nem carimbo). Instância única (flock).
 """
@@ -158,9 +159,12 @@ def lc_pid(label):
 
 
 def alive(pid):
-    # vazio (ps sem linha) → morto; falhou/não rodou → também «não vivo»: quem chama só usa isso para PULAR ou REPROVAR a prova, nunca para liberar um reinício
+    """True (vivo) | False (o processo não existe) | None (não sei): None NUNCA vale como morto nem como vivo; quem chama adia ou reprova a prova, dizendo «ps ilegível»."""
+    # vazio (ps rc 1, sem linha) → False: o processo não existe; falhou/ilegível (não rodou, estourou o tempo, rc fora de 0/1, saída que contradiz o rc) → None
     r = sh([PS, "-o", "etime=", "-p", str(pid)], CALL_TIMEOUT)
-    return r is not None and r[0] == 0 and bool(r[1].strip())
+    if r is None or r[0] not in (0, 1) or (r[0] == 0) != bool(r[1].strip()):
+        return None
+    return r[0] == 0
 
 
 def local_port(name):
@@ -229,18 +233,26 @@ def kick_and_verify(it, pol):
     if r is None or r[0] != 0:
         return False, "kickstart falhou (rc %s)" % (r[0] if r else "sem execução")
     time.sleep(SETTLE_SEC)
-    end, new = time.time() + VERIFY_TIMEOUT, None
+    end, new, ps_cego = time.time() + VERIFY_TIMEOUT, None, False
     while time.time() < end:
         st, p = lc_pid(label)
-        if st == "ok" and p and p != old and alive(p):
-            new = p
-            break
+        if st == "ok" and p and p != old:
+            # vazio (ps rc 1) → ainda não é o pid novo: tenta de novo; falhou/ilegível → também não prova nada: tenta de novo, e o motivo final diz «ps ilegível»
+            up = alive(p)
+            ps_cego = ps_cego or up is None
+            if up:
+                new = p
+                break
         time.sleep(POLL_SEC)
     if new is None:
-        return False, "sem pid novo vivo em %ds" % VERIFY_TIMEOUT
+        return False, "sem pid novo vivo em %ds%s" % (VERIFY_TIMEOUT, " (ps ilegível: não deu para provar)" if ps_cego else "")
     time.sleep(STABLE_SEC)
     st, p = lc_pid(label)
-    if st != "ok" or p != new or not alive(new):
+    # vazio (ps rc 1) → «não ficou estável»; falhou/ilegível → reprova do mesmo jeito, dizendo «ps ilegível» (o ps só é lido se o launchd confirma o pid)
+    up = alive(new) if st == "ok" and p == new else False
+    if up is None:
+        return False, "ps ilegível: não provei que o pid novo %d ficou estável" % new
+    if not up:
         return False, "pid novo %d não ficou estável em %ds" % (new, STABLE_SEC)
     port = (pol.get("health_ports") or {}).get(it["daemon"])
     if str(port or "").isdigit() and not healthy(int(port)):
@@ -281,6 +293,13 @@ def save_state(st):
         return False
 
 
+def save_warn(st, perde):
+    """save_state() DEPOIS do efeito (o reinício já saiu; a contagem cega já foi zerada em memória): não gravou (disco cheio, permissão) → uma linha WARN no log com o que a próxima rodada deixa de ver.
+    Não para a rodada: se o disco continua cheio, o gravo de ANTES do próximo kickstart já barra o reinício seguinte."""
+    if not save_state(st):
+        log("WARN: estado NÃO gravado: %s" % perde)
+
+
 def notify(title, msg, prio):
     if not DRY_RUN:
         sh([NOTIFY, "-t", title, "-p", str(prio), msg], CALL_TIMEOUT)
@@ -313,7 +332,11 @@ def decide(it, klass, why, pol, st, now, synced):
         return "defer", p
     if p is None:
         return "skip", "sem pid vivo no launchd agora (não carregado ou parado)"
-    if not alive(it["pid"]):
+    # vazio (ps rc 1, sem linha) → SKIP «já reiniciado»; falhou/ilegível (ps não rodou, rc fora de 0/1, saída que contradiz o rc) → DEFER «ps ilegível»: a próxima rodada repete a leitura
+    up = alive(it["pid"])
+    if up is None:
+        return "defer", "ps ilegível (não sei se o processo do ranqueamento, pid %s, ainda existe)" % it["pid"]
+    if not up:
         return "skip", "o processo do ranqueamento (pid %s) não existe mais: já reiniciado depois dele" % it["pid"]
     it["lc_pid"] = p          # pid do JOB no launchd (wrapper .sh ≠ filho .py do ranqueamento): é contra ele que o pid novo se prova
     if klass == "window" and not in_window(now):
@@ -361,7 +384,7 @@ def run_cycle():
     if st.get("blind") or st.get("blind_alerted"):
         st["blind"], st["blind_alerted"] = 0, False      # leitura boa zera a contagem de rodadas cegas SEGUIDAS: gravada já, não só se houver restart
         if not DRY_RUN:
-            save_state(st)
+            save_warn(st, "a contagem de rodadas cegas não foi zerada no arquivo: a próxima rodada cega soma à anterior")
     cands, n_closure, n_bad = adv
     log("ranking: %d symbol-confirmed, %d closure-only (cosmético, não reinicia), %d item(ns) ilegível(is)" % (len(cands), n_closure, n_bad))
     plan = []
@@ -398,14 +421,14 @@ def run_cycle():
             log("DEFER %s [%s]: %s" % (label, klass, m2))
         elif res == "ok":
             ls.update(last_ok=clock(), fails=0)
-            save_state(st)
+            save_warn(st, "%s foi reiniciado, mas o cooldown (last_ok) não ficou no arquivo: a próxima rodada não o verá" % label)
             done.append(label)
             log("RESTARTED %s [%s]: %s" % (label, klass, m2))
         else:
             ls["fails"] = ls.get("fails", 0) + 1
             if ls["fails"] >= 2:
                 ls["quarantine_until"] = clock() + QUARANTINE_SEC
-            save_state(st)
+            save_warn(st, "%s falhou (falha %d): %s não ficou no arquivo, a próxima rodada não a verá" % (label, ls["fails"], "a quarentena" if ls["fails"] >= 2 else "a contagem de falhas"))
             failed = (label, m2, ls["fails"])
             log("FAIL %s [%s]: %s — PARO TUDO" % (label, klass, m2))
             break
