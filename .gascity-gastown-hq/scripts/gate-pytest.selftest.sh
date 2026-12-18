@@ -711,6 +711,8 @@ chmod +x "$T/bin/taskpolicy"
 export TP_LOG="$T/tp.log"
 tpreset() { reset; : > "$TP_LOG"; unset STUB_TP_RC; touch "$T/city/.gc/gate-pytest.off"; export GATE_PYTEST_TASKPOLICY="$T/bin/taskpolicy"; }   # chave off: roda aqui sem passar pelo MBP
 tp_nada() { has "$1: o pytest rodou mesmo assim" "$STUB_LOG" 'LOCAL_CALL'; hasnt "$1: ninguém chamou o taskpolicy" "$TP_LOG" 'TP_CALL'; hasnt "$1: sem AVISO no stdout" "$T/out" 'AVISO'; hasnt "$1: sem AVISO no stderr" "$T/err" 'AVISO'; }
+# valor que a pessoa escreveu e não vale (wa-6b0on06): roda como hoje (o rc é o do pytest), ninguém chama o taskpolicy, e o AVISO sai no stderr (o corpo dos casos está em gate-pytest-tp-valor.selftest.sh)
+tp_nada_com_aviso() { has "$1: o pytest rodou mesmo assim" "$STUB_LOG" 'LOCAL_CALL'; hasnt "$1: ninguém chamou o taskpolicy" "$TP_LOG" 'TP_CALL'; hasnt "$1: o AVISO não vai pro stdout" "$T/out" 'AVISO'; has "$1: AVISO dito no stderr" "$T/err" 'AVISO: GATE_PYTEST_TASKPOLICY='; }
 
 tpreset; rc=$(STUB_LOCAL_RCS=0 run -- tests/test_a.py -x -q); expect "tp: pytest daqui sob taskpolicy" 0 "$rc"
 has "tp: taskpolicy -c utility na frente do python, com os args do revisor" "$TP_LOG" "TP_CALL \[-c\] \[utility\] \[$T/bin/py\] \[-m\] \[pytest\] \[tests/test_a.py\] \[-x\] \[-q\]"
@@ -721,10 +723,10 @@ for r in 0 1 3 4 5; do tpreset; rc=$(STUB_LOCAL_RCS=$r run -- tests/test_a.py -q
 tpreset; rc=$(STUB_LOCAL_RCS=0 run -- tests/test_a.py -k "um dois" -q); expect "tp: valor de flag com espaço" 0 "$rc"
 has "tp: o valor com espaço chega inteiro ao python" "$STUB_LOG" 'arg:um dois'; has "tp: e inteiro ao taskpolicy" "$TP_LOG" '\[-k\] \[um dois\]'
 
-# sem taskpolicy executável (nó Linux), com a chave off, ou com o caminho que não existe: roda como hoje, sem erro e sem ruído
-tpreset; export GATE_PYTEST_TASKPOLICY="$T/nao-existe"; rc=$(STUB_LOCAL_RCS=3 run -- tests/test_a.py -q); expect "tp ausente: o rc é o do pytest" 3 "$rc"; tp_nada "tp ausente"
+# com a chave off roda como hoje, sem erro e sem ruído; com um caminho que não existe ou sem permissão de execução roda como hoje e DIZ (wa-6b0on06: era silêncio, igual a «desligado»)
+tpreset; export GATE_PYTEST_TASKPOLICY="$T/nao-existe"; rc=$(STUB_LOCAL_RCS=3 run -- tests/test_a.py -q); expect "tp ausente: o rc é o do pytest" 3 "$rc"; tp_nada_com_aviso "tp ausente"
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/taskpolicy-sem-x"; chmod 644 "$T/bin/taskpolicy-sem-x"
-tpreset; export GATE_PYTEST_TASKPOLICY="$T/bin/taskpolicy-sem-x"; rc=$(STUB_LOCAL_RCS=0 run -- tests/test_a.py -q); expect "tp sem permissão de execução" 0 "$rc"; tp_nada "tp sem permissão de execução"
+tpreset; export GATE_PYTEST_TASKPOLICY="$T/bin/taskpolicy-sem-x"; rc=$(STUB_LOCAL_RCS=0 run -- tests/test_a.py -q); expect "tp sem permissão de execução" 0 "$rc"; tp_nada_com_aviso "tp sem permissão de execução"
 # (um executável chamado «off» no cwd: sem o curto-circuito do `off`, o `[ -x off ]` o acharia e o pytest sairia sob o prefixo)
 printf '#!/usr/bin/env bash\necho "TP_CALL off-no-cwd" >> "$TP_LOG"\nexit 0\n' > "$T/off"; chmod +x "$T/off"
 tpreset; export GATE_PYTEST_TASKPOLICY=off; rc=$(cd "$T" && STUB_LOCAL_RCS=2 run -- tests/test_a.py -q); expect "tp off: o rc é o do pytest" 2 "$rc"; tp_nada "tp off"; rm -f "$T/off"

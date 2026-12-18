@@ -75,8 +75,12 @@
 #   de decisão da wa-nqckvvp): virar o padrão é UM token (`${GATE_PYTEST_TASKPOLICY:-off}` em tp_resolve). Só o PREFIXO muda: por dentro segue EXATAMENTE `python3 -m pytest <args>`
 #   e o rc passa intacto (taskpolicy faz exec). Ligado, sem taskpolicy executável (nó Linux) roda como hoje, sem ruído; com ele mas recusando `-c utility` (uma sonda `true`
 #   antes da primeira execução) roda como hoje E diz AVISO — um clamp inválido sai com rc 64 sem rodar o pytest, e isso não pode virar «o teste reprovou».
+#   O VALOR (wa-6b0on06): só `off`, `on` ou um caminho ABSOLUTO. Nome nu (`1`, `true`, `taskpolicy`, `OFF`) e caminho relativo não valem: o exec roda depois do `cd` e não os acha (rc 127),
+#   e um nome nu resolvido pelo PATH poderia ser um `true`, que faz o pytest nem rodar. Com um valor desses o pytest roda como hoje (o rc é o dele) e um AVISO no stderr nomeia o valor;
+#   um caminho absoluto que não é executável (typo) também leva AVISO. Só `on` sem taskpolicy (nó Linux) fica sem AVISO. A linha do log leva "tp": off | on | missing | refused | invalid
+#   (on = prefixo aplicado; missing/refused/invalid = pedido e NÃO aplicado); campo ausente = nenhum pytest rodou aqui (só o MBP).
 #   Ajustes por ambiente: GATE_PYTEST_MBP_TIMEOUT_S (420), GATE_PYTEST_PY (python3), GATE_PYTEST_FORCE_LOCAL_LIST,
-#   GATE_PYTEST_MBP_RUN, GATE_PYTEST_CITY, GATE_PYTEST_TASKPOLICY (padrão `off`; `on` = o taskpolicy do PATH, senão /usr/sbin/taskpolicy; ou o caminho do taskpolicy).
+#   GATE_PYTEST_MBP_RUN, GATE_PYTEST_CITY, GATE_PYTEST_TASKPOLICY (padrão `off`; `on` = o taskpolicy do PATH, senão /usr/sbin/taskpolicy; ou o caminho ABSOLUTO do taskpolicy).
 #   Outro chamador (o atalho de pytest dos workers, scripts/pytest-shim/, ga-fl2nek) usa a MESMA política com a chave, o log, o
 #   prefixo das mensagens e a dica de "rode aqui" DELE, para não misturar a contagem do gate nem desligar o gate por engano:
 #   GATE_PYTEST_OFF_FILE, GATE_PYTEST_LOG, GATE_PYTEST_TAG, GATE_PYTEST_LOCAL_HINT. Sem essas variáveis nada muda para o revisor.
@@ -270,15 +274,30 @@ OUT=$(mktemp "${TMPDIR:-/tmp}/gate-pytest.XXXXXX") || { OUT=""; [ -n "$LOCAL_REA
 trap '[ -n "$OUT" ] && rm -f "$OUT"' EXIT
 
 TP_BIN=""; TP_PRONTO=0
-tp_resolve() {   # decide UMA vez se o pytest daqui leva `taskpolicy -c utility` na frente (wa-nqckvvp); deixa o caminho em TP_BIN ou vazio
+TP_STATE=""   # o que tp_resolve decidiu: off | on | missing | refused | invalid (só literais, nada do ambiente); vira o campo "tp" da linha do log. Vazio = nenhum pytest rodou aqui
+tp_resolve() {   # decide UMA vez se o pytest daqui leva `taskpolicy -c utility` na frente (wa-nqckvvp); deixa o caminho em TP_BIN (ou vazio) e o motivo em TP_STATE
   [ $TP_PRONTO -eq 1 ] && return 0
   TP_PRONTO=1
   local want=${GATE_PYTEST_TASKPOLICY:-off} b   # padrão DESLIGADO: medido 7x-50x mais lento sob o load do mini (cabeçalho); virar o padrão é trocar este `off`
-  [ "$want" = off ] && return 0
-  if [ "$want" != on ]; then b=$want; else b=$(command -v taskpolicy 2>/dev/null) || b=/usr/sbin/taskpolicy; fi
-  [ -x "$b" ] || return 0                      # nó Linux: sem taskpolicy não há o que baixar; roda como hoje, sem ruído
-  if "$b" -c utility /usr/bin/true >/dev/null 2>&1; then TP_BIN=$b
-  else say "AVISO: $b recusou «-c utility» — o pytest daqui roda SEM baixar a prioridade, como antes (wa-nqckvvp)" >&2; fi
+  if [ "$want" = off ]; then TP_STATE=off; return 0; fi
+  if [ "$want" = on ]; then
+    b=$(command -v taskpolicy 2>/dev/null)
+    case "$b" in /*) ;; *) b=/usr/sbin/taskpolicy ;; esac   # sem ele no PATH, ou o PATH com entrada relativa: o endereço de sempre
+  else b=$want; fi
+  # Só `off`, `on` ou caminho ABSOLUTO (wa-6b0on06). Nome nu ou caminho relativo: o `[ -x ]` e a sonda olham o cwd de QUEM CHAMOU, mas o exec roda depois do `cd "$dir"` e não o acha
+  # (rc 127, lido como teste que reprovou); e resolver nome nu pelo PATH deixaria um `true` passar na sonda e o pytest nem rodaria (rc 0, verde falso). Roda como hoje, e diz.
+  case "$b" in
+    /*) ;;
+    *) TP_STATE=invalid; say "AVISO: GATE_PYTEST_TASKPOLICY='$want' não é off, on nem um caminho absoluto — o pytest daqui roda SEM baixar a prioridade (wa-6b0on06)" >&2; return 0 ;;
+  esac
+  if [ ! -x "$b" ]; then
+    # `on` sem taskpolicy = nó Linux: não há o que baixar, roda como hoje sem ruído na tela (o log diz tp=missing). Um caminho que a pessoa escreveu e não existe é typo: diz.
+    TP_STATE=missing
+    [ "$want" = on ] || say "AVISO: GATE_PYTEST_TASKPOLICY='$want' não é executável — o pytest daqui roda SEM baixar a prioridade (wa-6b0on06)" >&2
+    return 0
+  fi
+  if "$b" -c utility /usr/bin/true >/dev/null 2>&1; then TP_BIN=$b; TP_STATE=on
+  else TP_STATE=refused; say "AVISO: $b recusou «-c utility» — o pytest daqui roda SEM baixar a prioridade, como antes (wa-nqckvvp)" >&2; fi
 }
 run_local() {   # <args do pytest...>: roda como o revisor rodava, no worktree dele, com o python3 dele
   # EXATAMENTE `python3 -m pytest <args>`, sem opção minha: o `-p no:cacheprovider` que o mbp-run.sh põe no MBP NÃO vem para cá. Com o plugin de cache desligado o pytest
@@ -514,6 +533,9 @@ if [ $GREEN_MBP -eq 1 ] && [ "$RC" = 0 ]; then
   # variável de ambiente posta na frente do comando não viaja: o comando remoto do mbp-run é fixo (export PATH=... PYTHONDONTWRITEBYTECODE=1)
   say "nota: variável de ambiente posta na frente do comando (FOO=1 python3 -m pytest, PYTHONPATH=, PYTEST_ADDOPTS) NÃO chega ao MBP: o verde acima pode ser um verde sem ela — se o teste depende dela, rode aqui."
 fi
+# O prefixo do taskpolicy foi aplicado? (wa-6b0on06) "tp" diz o que tp_resolve decidiu, para quem lê o log não ter de adivinhar pelo valor da variável: on = aplicado; off = desligado;
+# missing/refused/invalid = pedido e NÃO aplicado (o AVISO da tela, quando houve, explica). Só entra se algum pytest rodou AQUI: campo ausente = nada rodou aqui (só o MBP), nunca «off».
+[ -n "$TP_STATE" ] && LOG_EXTRA="$LOG_EXTRA,\"tp\":\"$TP_STATE\""
 # O log é o insumo do antes×depois: uma linha que não foi gravada some da contagem. O rc do revisor não depende dele (nunca falha por
 # causa do log), mas a falta é DITA na saída, não engolida — quem lê "execuções: N" sabe que pode faltar uma.
 LOG_LINE=$(printf '{"ts":"%s","session":"%s","repo":"%s","ran":"%s","rc":%s,"secs":%s,"mbp_secs":%s,"local_secs":%s,"detail":"%s"%s,"ntargets":%s}' \
