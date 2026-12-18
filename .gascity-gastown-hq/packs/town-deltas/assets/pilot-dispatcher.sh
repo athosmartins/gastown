@@ -5256,6 +5256,31 @@ _filter_candidates() {
     fi
   fi
 
+  # ga-nx5cqvk.5: FREIO POR RITMO SEMANAL DE TOKENS (decisão 7 do Athos, 18/12): com as contas acima do ritmo semanal (token-pace-mode.py, lido UMA vez por varredura em
+  # PILOT_TOKEN_PACE_LEVEL) o Pilot não abre sessão para bead P3/P4 (nível 1) nem P2/P3/P4 (nível 2); P0 e P1 NUNCA param. Só segura a ENTRADA de trabalho novo: bead já roteada
+  # a um worker continua visível à sonda dele (docs/runbooks/token-pace.md). Nível 0, "unknown" (estado ausente, ilegível ou velho) e qualquer outro valor = SOLTO, o mesmo fail-open do
+  # modo foco (o valor torto é logado). Prioridade ilegível (ausente, null, texto sem número, objeto, fora de 0..9 como "inf" e 99) NUNCA é segurada: uma bead que pode ser P0 não some por
+  # falta de dado. Falha do próprio filtro deixa a lista passar inteira, com aviso — ao contrário do modo foco, que existe para PARAR trabalho novo: parar P0 por erro de leitura é pior.
+  local _tp_level="${PILOT_TOKEN_PACE_LEVEL:-0}" _tp_min=""
+  case "${PILOT_TOKEN_PACE:-1}" in off|OFF|Off|0) _tp_level=0 ;; esac
+  case "$_tp_level" in
+    0|unknown|"") : ;;
+    1) _tp_min=3 ;;
+    2) _tp_min=2 ;;
+    *) log "WARN: token-pace: PILOT_TOKEN_PACE_LEVEL='$_tp_level' is not 0/1/2/unknown — ignoring it, nothing is held by the token pace brake (ga-nx5cqvk.5)" >&2 ;;
+  esac
+  if [ -n "$_tp_min" ]; then
+    local _tp_def='def pri: .priority | (if type == "number" then . elif type == "string" then (sub("^[Pp]"; "") | (try tonumber catch null)) else null end) | if type == "number" and . >= 0 and . <= 9 then . else null end;'
+    local _tp_kept
+    if _tp_kept=$(printf '%s' "$_cf_out" | jq -c --arg tag token-pace --argjson min "$_tp_min" "$_tp_def"'[ .[] | select((pri) as $p | ($p == null) or ($p < $min)) ]' 2>/dev/null); then
+      printf '%s' "$_cf_out" | jq -r --arg tag token-pace --argjson min "$_tp_min" --arg lvl "$_tp_level" "$_tp_def"'.[] | (pri) as $p | select($p != null and $p >= $min) | [.id, "\($tag):P\($p) nível \($lvl)"] | @tsv' 2>/dev/null \
+        | _log_exclusions "_filter_candidates" || true
+      _cf_out="$_tp_kept"
+    else
+      log "WARN: token-pace filter could not be applied to this candidate list — passing it whole (P0/P1 never stop because a read failed; ga-nx5cqvk.5)" >&2
+    fi
+  fi
+
   printf '%s' "$_cf_out"
 }
 # ── parking-label pre-filter (upstream of dispatch, additive to ga-zzrts) ─────
@@ -7652,6 +7677,33 @@ else
   log "Gate focus lib unreadable ($_gf_lib) — dispatching normally this sweep (ga-kqa08j)"
 fi
 export PILOT_GATE_FOCUS
+
+# ── ga-nx5cqvk.5: FREIO POR RITMO SEMANAL DE TOKENS (Athos 18/12, decisão 7 do épico ga-nx5cqvk) ────────────────────
+# token-pace-mode.py é o único dono da decisão (histerese, estado .gc/token-pace.state, aviso por notify); o Pilot o chama UMA vez por varredura e só LÊ o
+# nível que ele imprime: 0 | 1 | 2 | unknown. 1 = P3/P4 não ganham sessão; 2 = P2/P3/P4 também não; P0/P1 nunca param (_filter_candidates aplica).
+# Colocado DEPOIS da emissão do painel (como o modo foco): a coluna Aprovadas segue mostrando a fila real. unknown / falha do script / saída torta = SOLTO,
+# logado — mesmo fail-open de toda pausa acima. Botão do operador: PILOT_TOKEN_PACE=off (ou 0); à mão no estado: touch .gc/token-pace.off.
+# DRY_RUN=1 decide sem gravar nem avisar (--dry-run do script).
+PILOT_TOKEN_PACE_LEVEL=0
+case "${PILOT_TOKEN_PACE:-1}" in
+  off|OFF|Off|0) log "Token pace brake OFF (PILOT_TOKEN_PACE=${PILOT_TOKEN_PACE}) — nothing is held by the weekly pace (ga-nx5cqvk.5)" ;;
+  *)
+    _tp_py="${TOKEN_PACE_PY:-$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/token-pace-mode.py}"
+    _tp_dry=""; [ "${DRY_RUN:-0}" = "1" ] && _tp_dry="--dry-run"
+    if [ -r "$_tp_py" ] && _tp_out=$(timeout 30 python3 -I "$_tp_py" tick $_tp_dry 2>/dev/null); then
+      case "$_tp_out" in
+        0) : ;;
+        1) PILOT_TOKEN_PACE_LEVEL=1; log "Token pace brake level 1 — P3/P4 beads get no new session this sweep; P0/P1/P2 unaffected (.gc/logs/token-pace-mode.log; ga-nx5cqvk.5)" ;;
+        2) PILOT_TOKEN_PACE_LEVEL=2; log "Token pace brake level 2 — P2/P3/P4 beads get no new session this sweep; P0/P1 never stop (.gc/logs/token-pace-mode.log; ga-nx5cqvk.5)" ;;
+        unknown) log "Token pace state UNKNOWN (no measurement, or the usage store could not be read) — dispatching normally this sweep (ga-nx5cqvk.5)" ;;
+        *) log "Token pace brake printed '$_tp_out' (not 0/1/2/unknown) — dispatching normally this sweep (ga-nx5cqvk.5)" ;;
+      esac
+    else
+      log "Token pace brake could not run ($_tp_py unreadable, failed or timed out) — dispatching normally this sweep (ga-nx5cqvk.5)"
+    fi
+    ;;
+esac
+export PILOT_TOKEN_PACE_LEVEL
 
 # _session_is_live <identifier> — exit 0 iff <identifier> is a non-closed session.
 _session_is_live() {
