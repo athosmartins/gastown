@@ -12208,7 +12208,9 @@ _pilot_pool_cap_full_for() {
 # onde teto = max(1, ativas/4) (PILOT_RARO_CAP_DIV, padrão 4; o piso 1 evita que uma cidade quase parada nunca rode um raro). "Ativas" = as sessões que ESTÃO trabalhando nesta varredura (active + creating + start-pending, a
 # leitura de _pilot_live_session_count) dos três pools, mini + nó (templates wa-worker, ps-worker, gastown.dog e o nome de cada pasta agents/{wa-worker-remote,ps-worker-remote,dog-remote}*/ que tem agent.toml, lido da
 # cidade por _pilot_raro_active_templates) — NÃO o teto configurado: em 13/12 as vagas configuradas eram 25 (mini 10 + nó 15 → teto 6) e só ~4 sessões trabalhavam, então 6 raros em curso eram a maior parte do trabalho real
-# (23 raros fechados x 17 features no dia). A conta é UMA só, de todos os workers: o raro que o dog (HQ) tem em curso conta contra o raro do wa-worker (a regra do Athos é «1 de cada 4» do trabalho, não 1 de cada 4 POR pool).
+# (23 raros fechados x 17 features no dia). EXCEÇÃO (ga-ilj4rlj, 18/12): quando NENHUMA feature espera vaga na visão de quem pergunta, as vagas livres das pistas (SMALL_SLOTS + BIG_SLOTS, no começo da varredura) entram na base: teto = max(1, (ativas + vagas livres)/4).
+# MEDIDO (Mayor, 18/12 01h40-04h): 10-11 vagas livres, 1-2 builds em curso, 38 raros esperando e a Triagem vazia — o teto de ativas/4 segurava 728 vezes em 1h40 e deixava a vaga ociosa sem ninguém a quem dá-la. Feature na fila (ou vagas/candidatas que não se
+# leram, ou PILOT_RARO_IDLE_RELAX=off|0) → o teto continua ativas/4, o da ga-dnap4dj.3; a ORDEM (feature antes de raro) é do work-order.sh e não muda. Detalhe e limite dito: _pilot_raro_idle_free. A conta é UMA só, de todos os workers: o raro que o dog (HQ) tem em curso conta contra o raro do wa-worker (a regra do Athos é «1 de cada 4» do trabalho, não 1 de cada 4 POR pool).
 # A faixa Kimi fica de fora (limite iv, abaixo). "Em curso" = bead raro com status in_progress OU rótulo story:in-flight que o worker AINDA tem — fora do gate (gate:queued/
 # reviewing/passed = já entregue, não ocupa vaga; o Pilot já exclui esses três rótulos das candidatas a despacho) — e que é de um dos três pools por uma de duas formas: (a) a PRÓPRIA bead traz a rota
 # (gc.routed_to) ou o dono <pool>-N (rig-native; e a que o gate devolve e o worker pega); (b) a rota mora numa SLING (1º despacho HQ→dog por `gc sling`: a story não tem assignee nem
@@ -12242,7 +12244,8 @@ _pilot_pool_cap_full_for() {
 _PRARO_T0="$(date +%s 2>/dev/null || echo 0)"
 _PRARO_N=""      # saída de _pilot_raro_in_flight_count (valida só após rc 0)
 _PRARO_POOL=""   # saídas de _pilot_raro_cap_full_for (valem após rc 0): pool, sessões ativas, teto, contagem e o motivo em uma frase
-_PRARO_ACTIVE=""  # as sessões ATIVAS dos três pools nesta varredura: o denominador do teto (ga-dnap4dj.3)
+_PRARO_ACTIVE=""  # as sessões ATIVAS dos três pools nesta varredura: a base do teto (ga-dnap4dj.3)
+_PRARO_FREE=""    # saída de _pilot_raro_idle_free (vale após rc 0): as vagas livres das pistas somadas à base do teto quando não há feature esperando (ga-ilj4rlj)
 _PRARO_TETO=""
 _PRARO_WHY=""
 _PRARO_KIND=""    # saída de _pilot_raro_cap_full_for (vale após rc 0): full = teto cheio (fila de capacidade) | unread = não li as sessões ativas ou a contagem (leitura que falhou; não é fila)
@@ -12468,11 +12471,36 @@ _pilot_raro_admit() {
   return 0
 }
 
-# _pilot_raro_cap_full_for <bead-json> [<pool>] — rc 0 = SEGURA a bead (não abre sessão); rc 1 = segue. Em rc 0 deixa _PRARO_POOL/_PRARO_ACTIVE (as sessões ATIVAS contadas, o denominador do teto)/_PRARO_TETO/_PRARO_N/_PRARO_WHY e _PRARO_KIND (full | unread).
+# _pilot_raro_idle_free [<lista-json>] — ga-ilj4rlj: «não há feature esperando e há vaga livre»? rc 0 = sim, e _PRARO_FREE = SMALL_SLOTS + BIG_SLOTS (as vagas livres das pistas no começo da varredura); rc 1 = não, ou não sei.
+# <lista-json> = o que está esperando vaga na visão de quem pergunta: o top-up passa a lista de candidatas da PRÓPRIA pool (a que está no filtro); sem argumento (dispatch_one / dispatch_lane) vale SMALL_CANDIDATES + BIG_CANDIDATES.
+# «Feature esperando» = qualquer bead da lista sem rótulo raro-de:* — inclusive a que não tem rótulo legível ou nem é objeto (na dúvida conta como feature: segura, nunca afrouxa por palpite).
+# vazio (lista [] ou só de raro: nenhuma feature esperando) → afrouxa (rc 0); falhou/ilegível (SMALL_SLOTS/BIG_SLOTS ausentes ou que não são inteiro, candidatas ausentes ou que o jq não lê — o top-up roda ANTES de as pistas existirem —, botão
+# PILOT_RARO_IDLE_RELAX=off|0) → rc 1: o denominador fica nas sessões ativas, o teto da ga-dnap4dj.3, o lado inerte. Limite dito: o top-up só enxerga a lista da própria pool; feature de outra pool, ou ainda sem rota, só entra na conta
+# do dispatch. O teto afrouxado é no máximo 1/4 de (ativas + vagas livres), então ele nunca toma mais que 1/4 da capacidade — o resto segue das features. Fica a favor das features também no dispatch: a feature que a própria varredura
+# já despachou continua em SMALL_/BIG_CANDIDATES até a varredura acabar, e até lá o teto não afrouxa. Lê só variáveis do processo e não grava arquivo; a única saída é _PRARO_FREE.
+_pilot_raro_idle_free() {
+  local _w="${1-}" _s="${SMALL_SLOTS-}" _bg="${BIG_SLOTS-}" _n
+  _PRARO_FREE=""
+  case "${PILOT_RARO_IDLE_RELAX:-on}" in off|0) return 1 ;; esac
+  case "$_s" in ''|*[!0-9]*) return 1 ;; esac
+  case "$_bg" in ''|*[!0-9]*) return 1 ;; esac
+  [ "${#_s}" -le 4 ] && [ "${#_bg}" -le 4 ] || return 1
+  if [ -z "$_w" ]; then
+    _w=$(jq -cn --argjson a "${SMALL_CANDIDATES-}" --argjson b "${BIG_CANDIDATES-}" '$a + $b' 2>/dev/null) || return 1
+  fi
+  _n=$(printf '%s' "$_w" | jq -r 'if type == "array" then ([.[] | select((type == "object" and ((.labels // []) | if type == "array" then any(.[]; type == "string" and startswith("raro-de:")) else false end)) | not)] | length) else "x" end' 2>/dev/null) || return 1
+  case "$_n" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$_n" = 0 ] || return 1
+  _PRARO_FREE=$((10#$_s + 10#$_bg))
+  return 0
+}
+
+# _pilot_raro_cap_full_for <bead-json> [<pool>] [<lista-json>] — rc 0 = SEGURA a bead (não abre sessão); rc 1 = segue. Em rc 0 deixa _PRARO_POOL/_PRARO_ACTIVE (as sessões ATIVAS contadas, a base do teto)/_PRARO_TETO/_PRARO_N/_PRARO_WHY e _PRARO_KIND (full | unread).
 # <pool> vazio → o pool a que a bead já está presa (_pilot_raro_pool_of_bead); sem pool conhecido → rc 1 (dispatch_one decide depois, com o alvo de verdade).
+# <lista-json> (ga-ilj4rlj) = a fila que quem pergunta enxerga, para saber se há feature esperando (_pilot_raro_idle_free); ausente → SMALL_/BIG_CANDIDATES.
 _pilot_raro_cap_full_for() {
-  local _b="${1:-}" _pool="${2:-}" _st _active _teto _bid
-  _PRARO_POOL=""; _PRARO_ACTIVE=""; _PRARO_TETO=""; _PRARO_N=""; _PRARO_WHY=""; _PRARO_KIND=""; _PRARO_UNREAD=""
+  local _b="${1:-}" _pool="${2:-}" _w="${3-}" _st _active _teto _bid _how
+  _PRARO_POOL=""; _PRARO_ACTIVE=""; _PRARO_TETO=""; _PRARO_N=""; _PRARO_WHY=""; _PRARO_KIND=""; _PRARO_UNREAD=""; _PRARO_FREE=""
   case "${PILOT_RARO_CAP:-on}" in off|0) return 1 ;; esac
   _st=$(_pilot_raro_label_state "$_b")
   # rótulo ilegível → a bead segue SEM teto, como no work-order.sh (sem rótulo legível não promove nem segura), mas não em silêncio: uma linha no log com o id
@@ -12492,12 +12520,19 @@ _pilot_raro_cap_full_for() {
     return 0
   fi
   _active="$_PRARO_ACTIVE"
+  # ga-ilj4rlj: sem feature esperando e com vagas livres, o denominador é ativas + vagas livres (a capacidade, não só quem trabalha); com feature na fila, ou sem as vagas lidas, segue ativas (ga-dnap4dj.3)
+  # vazio (sem feature esperando e vagas lidas) → afrouxa; falhou/ilegível (vagas ou candidatas que não se leem, botão off) → _pilot_raro_idle_free devolve 1 e o denominador fica em ativas: o lado inerte
+  _how="$_active sessoes ativas"
+  if _pilot_raro_idle_free "$_w"; then
+    case "$_active" in ''|*[!0-9]*) ;; *) _active=$((10#$_active + _PRARO_FREE)); _how="$_PRARO_ACTIVE sessoes ativas + $_PRARO_FREE vagas livres, nenhuma feature esperando" ;; esac
+  fi
   # 0 ativa é leitura válida e dá o piso 1; _pilot_raro_teto recusa 0 (para vagas configuradas, 0 era «não sei»), então o 0 é tratado aqui
+  # (_active, daqui em diante, é a BASE do teto: as sessões ativas, mais as vagas livres quando _pilot_raro_idle_free afrouxou; _PRARO_ACTIVE guarda só as sessões lidas)
   if [ "$_active" = 0 ]; then
     _teto=1
   elif ! _teto=$(_pilot_raro_teto "$_active"); then
     _PRARO_KIND="unread"
-    _PRARO_WHY="sessoes ativas dos workers ilegiveis (ativas='$_active'): sem teto nao ha como dizer que cabe"
+    _PRARO_WHY="sessoes ativas dos workers ilegiveis (ativas='$_PRARO_ACTIVE'): sem teto nao ha como dizer que cabe"
     return 0
   fi
   _PRARO_TETO="$_teto"
@@ -12508,7 +12543,7 @@ _pilot_raro_cap_full_for() {
   fi
   if [ "$_PRARO_N" -ge "$_teto" ]; then
     _PRARO_KIND="full"
-    _PRARO_WHY="$_PRARO_N raro em curso (wa-worker + ps-worker + dog) >= teto $_teto (= max(1, $_active sessoes ativas / ${PILOT_RARO_CAP_DIV:-4}))"
+    _PRARO_WHY="$_PRARO_N raro em curso (wa-worker + ps-worker + dog) >= teto $_teto (= max(1, ($_how) / ${PILOT_RARO_CAP_DIV:-4}))"
     return 0
   fi
   return 1
@@ -12532,7 +12567,7 @@ _topup_exclude_raro_capped() {
   while IFS= read -r _id; do
     [ -n "$_id" ] || continue
     _b=$(printf '%s' "$_in" | jq -c --arg id "$_id" '[.[] | select(type == "object" and .id == $id)] | .[0]' 2>/dev/null) || _b=""
-    if _pilot_raro_cap_full_for "$_b" "$_pool"; then
+    if _pilot_raro_cap_full_for "$_b" "$_pool" "$_in"; then
       _out=$(printf '%s' "$_out" | jq -c --arg id "$_id" '[.[] | select((type == "object" and .id == $id) | not)]' 2>/dev/null) || _out="[]"
       echo "pilot-dispatcher: ga-dnap4dj.1: top-up de $_pool NAO abre sessao para a raro $_id — $_PRARO_WHY." >&2
     fi

@@ -307,7 +307,7 @@ PY
   mutate sessoes-ilegiveis   'elif ! _teto=$(_pilot_raro_teto "$_active"); then'                           'elif false; then'
   mutate pulo-lane-removido  'if [ "$_mbp_pass" != 1 ] && _pilot_raro_cap_full_for "$pick"; then'    'if false; then'
   mutate gate-one-removido   'if [ -n "$_raro_pool" ] && _pilot_raro_cap_full_for "$STORY" "$_raro_pool"; then' 'if false; then'
-  mutate filtro-topup-mudo   'if _pilot_raro_cap_full_for "$_b" "$_pool"; then'                      'if false; then'
+  mutate filtro-topup-mudo   'if _pilot_raro_cap_full_for "$_b" "$_pool" "$_in"; then'              'if false; then'
   mutate feature-segurada    'any(startswith("raro-de:"))'                                            'any(startswith(""))'
   mutate so-um-pool-contado  'any(["wa-worker", "ps-worker", "gastown.dog"][]; one(.; $r; $o))'      'any(["wa-worker"][]; one(.; $r; $o))'
   mutate cache-sem-chave     'if [ "$_k" = "$_key" ]; then _PRARO_N="$_n"; return 0; fi'              'if true; then _PRARO_N="$_n"; return 0; fi'
