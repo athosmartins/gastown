@@ -4,11 +4,9 @@
 <dict>
   <key>Label</key><string>com.gascity.wa-symbol-restarter</string>
 
-  <!-- WA Symbol Restarter (2026-12-18, ga-ultd2lp.2): depois do merge, reinicia SO os servicos do WA que usam o codigo que mudou (ranqueamento por
-       simbolo do WA), um por vez, do menos ao mais sensivel; para tudo e avisa se um falhar. Quem envia a cliente so reinicia 00-06 h.
-       KILL-SWITCH WSR_ENABLED=0. WSR_DRY_RUN=1 loga o que reiniciaria sem reiniciar. Instancia unica (flock): o StartInterval 1811 e primo e fica fora das faixas
-       em uso; o flock impede dois runs ao mesmo tempo, entao um run lento nao empilha. NAO ESTA CARREGADO AO MERGEAR (fica em scripts/ DE PROPOSITO; mergeado != vivo).
-       Carregar: docs/runbooks/wa-symbol-restarter.md. -->
+  <!-- WA Symbol Restarter (2026-12-18, ga-ultd2lp.2): depois do merge, reinicia SO os servicos do WA que usam o codigo que mudou (ranqueamento por simbolo), um por vez;
+       para tudo e avisa se um falhar; quem envia a cliente so reinicia 00-06 h. KILL-SWITCH WSR_ENABLED=0; WSR_DRY_RUN=1 so loga. Instancia unica (flock): o StartInterval
+       1811 e primo e fora das faixas em uso. NAO ESTA CARREGADO AO MERGEAR (mergeado != vivo). Carregar: docs/runbooks/wa-symbol-restarter.md. -->
 
   <key>ProgramArguments</key>
   <array>

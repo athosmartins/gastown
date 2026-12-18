@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
-"""wa-symbol-restarter.py — reinicia sozinho, depois do merge, SÓ os serviços do WA que usam o código que mudou (ga-ultd2lp.2).
+"""wa-symbol-restarter.py — reinicia sozinho, depois do merge, SÓ os serviços do WA que usam o código que mudou (ga-ultd2lp.2; runbook: docs/runbooks/wa-symbol-restarter.md).
 
 PROBLEMA (medido 17/12): 27 serviços do WA rodavam código de 13-15/12 porque nada os reinicia fora do restart_policy.yaml; «no ar em 2 h» caiu a 71%.
-O QUE FAZ, a cada rodada (launchd): lê o ranqueamento por SÍMBOLO que já existe (WA scripts/daemon_refresh_advisory.py --json) e reinicia, UM por vez e
-do menos ao mais sensível, só os SYMBOL-CONFIRMED (chamam o símbolo que mudou). CLOSURE-ONLY (só importa o arquivo) é cosmético e nunca é reiniciado.
-Cada reinício: kickstart -k, pid novo vivo e estável (STABLE_SEC), porta de saúde se houver. Um falhou -> PARA TUDO e avisa (notify).
-CLASSES (primeira que casa): own = demand_dashboard, pelo guardado do WA (pausa e drena a fila; rc 3/4/5 = adiado) · guarded = tem guarda em
-restart_guard_scripts (rc 0 reinicia; 1/2/falha = adiado) · skip = sensível SEM guarda, clone que não é o checkout de runtime · window = notify_only_locked
-(frota-dashboard força-parar WhatsApp de aparelhos) e quem ENVIA a cliente (SENDERS): só 00-06 h, e sem cliente HTTP em voo · plain = o resto, só sem cliente HTTP em voo.
-TRÊS ESTADOS em toda leitura: tem / não tem / não consegui ler. Ranqueamento ou política ilegíveis -> NADA é reiniciado (rc 1; 3 rodadas cegas seguidas avisam o
-Mayor); estado ilegível ou que não grava -> idem (rc 1, só log). Checkout do WA atrás de origin/main, ou ilegível -> adia tudo (o restart não carregaria o merge: tempestade).
-Mesmo serviço: no máx. 1 restart por COOLDOWN_SEC; 2 falhas sem sucesso entre elas = quarentena de QUARANTINE_SEC. Depois de reiniciar, apaga os carimbos de re-check do reconciler do story-delivery (ele solta o
-delivery:pending-restart com prova na próxima varredura).
-WSR_ENABLED=0 -> no-op. WSR_DRY_RUN != 0 -> só loga (as leituras e guardas rodam; nenhum kickstart, escrita de estado, notify nem carimbo). Instância única (flock).
+A CADA RODADA (launchd) lê o ranqueamento por SÍMBOLO do WA (daemon_refresh_advisory.py --json) e reinicia, UM por vez e do menos ao mais sensível, só os SYMBOL-CONFIRMED;
+CLOSURE-ONLY (só importa o arquivo) é cosmético e nunca é reiniciado. Reinício = kickstart -k, pid novo vivo e estável, porta de saúde se houver; um falhou -> PARA TUDO e avisa.
+CLASSES (primeira que casa; o que nenhuma lista cita cai em window): own = demand_dashboard, pelo guardado do WA (rc 3/4/5 = adiado) · guarded = tem guarda em restart_guard_scripts (rc 0 reinicia) · skip = sensível
+SEM guarda, ou clone que não é o checkout de runtime · window = notify_only_locked e quem ENVIA a cliente (SENDERS): só 00-06 h · plain = revisado como sem estado nem envio (allowlist). window e plain só sem cliente HTTP em voo.
+TRÊS ESTADOS em toda leitura (tem / não tem / não consegui ler): ranqueamento ou política ilegíveis -> nada é reiniciado (rc 1; 3 rodadas cegas seguidas avisam o Mayor); estado
+ilegível ou que não grava -> idem (rc 1); checkout do WA atrás de origin/main ou ilegível -> adia tudo (reiniciar não carregaria o merge: tempestade). Mesmo serviço: 1 restart por
+COOLDOWN_SEC; 2 falhas sem sucesso entre elas = quarentena. Depois de reiniciar apaga os carimbos de re-check do reconciler (ele solta o pending-restart com prova).
+WSR_ENABLED=0 -> no-op. WSR_DRY_RUN != 0 -> só loga (leituras e guardas rodam; nenhum kickstart, estado, notify nem carimbo). Instância única (flock).
 """
 import fcntl
 import json
@@ -43,7 +40,9 @@ IDLE_READS, IDLE_POLL_SEC = 3, float(E("WSR_IDLE_POLL_SEC", "1"))
 HEALTH_TIMEOUT = float(E("WSR_HEALTH_TIMEOUT", "25"))
 # quem ENVIA a cliente e não tem guarda de envio em voo: só na janela da madrugada (ordem do Mayor na ga-ultd2lp.2)
 SENDERS = ("auto-response", "call-autoreply", "followup-handler", "central-sender", "referral-outreach", "inbound-reply-alerter", "pipedrive")
-PHYSICAL = ("frota_dashboard.py",)          # força-parar o WhatsApp dos aparelhos no boot (~1 min/aparelho): janela, mesmo se sumir do yaml
+# nomes (substring de label+daemon) que o Mayor (17/12) e os dogs (12/12) reiniciaram ociosos, sem estado nem envio: o ÚNICO jeito de entrar em plain além do `auto` do policy
+PLAIN_OK = ("contacts-auth", "campaign-api", "chip-ban-watchdog", "inbound-document-bubble-tap", "call-vcard-notifier", "procob-api", "ban-risk-dashboard", "clientes-dashboard",
+            "getzip-api", "fleet-alert-confirm-webhook", "campaign-state-watcher")
 OWN_GUARD = {"demand_dashboard.py": "scripts/restart_demand_dashboard_guarded.sh"}
 RANK = {"plain": 0, "guarded": 1, "own": 2, "window": 3}      # do menos ao mais sensível
 STATE_FILE = os.path.join(STATE_DIR, "wa-symbol-restarter.json")
@@ -116,8 +115,7 @@ def load_policy():
 
 
 def classify(it, pol):
-    """(classe, motivo). Primeira regra que casa. plain é o default de quem nenhuma lista cita (reinicia só sem cliente HTTP em voo); clone estranho, sensível,
-    efeito físico e quem envia a cliente nunca chegam a plain."""
+    """(classe, motivo). Primeira regra que casa. plain é ALLOWLIST (auto/symbol_restart_plain do policy, PLAIN_OK); o que nenhuma lista cita cai em window, nunca em plain."""
     d, name = it["daemon"], (it["label"] + " " + it["daemon"]).replace("_", "-").lower()
     if it.get("clone") != "root":
         return "skip", "clone %s não é o checkout de runtime" % it.get("clone")
@@ -127,11 +125,13 @@ def classify(it, pol):
         return "guarded", pol["restart_guard_scripts"][d]
     if d in pol["sensitive_daemons"]:
         return "skip", "sensível sem guarda de envio em voo: só humano"
-    if d in pol["notify_only_locked"] or d in PHYSICAL:
+    if d in pol["notify_only_locked"]:
         return "window", "notify_only_locked (efeito físico)"
     if any(s in name for s in SENDERS):
         return "window", "envia a cliente, sem guarda"
-    return "plain", "sem estado nem envio"
+    if d in (pol.get("auto") or []) or d in (pol.get("symbol_restart_plain") or []) or any(n in name for n in PLAIN_OK):
+        return "plain", "revisado: sem estado nem envio"
+    return "window", "serviço que nenhuma lista cita (não revisado, ex.: campanha de voz): só na madrugada"
 
 
 def in_window(now):

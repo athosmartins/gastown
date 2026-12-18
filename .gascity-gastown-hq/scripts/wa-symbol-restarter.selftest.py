@@ -36,7 +36,7 @@ def check(name, cond, extra=""):
         print("  FAIL %s %s" % (name, extra))
 
 
-POL = {"sensitive_daemons": ["central_sender.py", "webhook_receiver.py"], "notify_only_locked": ["frota_dashboard.py", "demand_dashboard.py"],
+POL = {"auto": ["chip_kpi_dashboard.py", "alfa_api.py", "zeta_api.py", "fronteira.py", "wrapper_api.py"], "symbol_restart_plain": ["extra_api.py"], "sensitive_daemons": ["central_sender.py", "webhook_receiver.py"], "notify_only_locked": ["frota_dashboard.py", "demand_dashboard.py"],
        "restart_guard_scripts": {"central_sender.py": "scripts/cs_safe.py", "inbound_sweep.py": "scripts/is_safe.py"}, "health_ports": {}}
 
 
@@ -143,7 +143,11 @@ for name, item, want in (
         ("call-autoreply-outreach", it("call_autoreply_outreach.py"), "window"),
         ("followup-handler", it("followup_handler.py"), "window"),
         ("referral-outreach", it("referral_outreach.py"), "window"),
-        ("sem estado nem envio", it("getzip_api.py"), "plain")):
+        ("plain: nome revisado (PLAIN_OK)", it("getzip_api.py"), "plain"),
+        ("plain: `auto` do policy", it("chip_kpi_dashboard.py"), "plain"),
+        ("plain: `symbol_restart_plain` do policy", it("extra_api.py"), "plain"),
+        ("campanha de voz (KeepAlive, nenhuma lista cita): só madrugada", it("voicebot_campaign.py", label="com.urblink.voicebot-campaign-run"), "window"),
+        ("daemon desconhecido: nunca plain", it("novo_daemon.py"), "window")):
     check("classe: " + name, W.classify(item, POL)[0] == want, str(W.classify(item, POL)))
 check("classe: frota é janela mesmo se sumir do yaml", W.classify(it("frota_dashboard.py"), dict(POL, notify_only_locked=[]))[0] == "window")
 for t, want in ((MID - 1, False), (MID, True), (MID + 3 * 3600, True), (MID + 6 * 3600 - 1, True), (MID + 6 * 3600, False)):
@@ -181,68 +185,47 @@ open(os.path.join(W.RECHECK_DIR, "whatsapp_automation__wa-3"), "w").write("1")
 run(World([A]), state={"labels": {A["label"]: {"last_ok": NOON - 10}}})
 check("sem restart, carimbos ficam", "whatsapp_automation__wa-3" in os.listdir(W.RECHECK_DIR))
 
-w = World([A])
+def go(items, now=NOON, state=None, pids=None, pol=POL, healthy=True, **knobs):
+    w = World(items, pids)
+    for k, v in knobs.items():
+        setattr(w, k, v)
+    rc, out = run(w, now=now, pol=pol, state=state, healthy=healthy)
+    return w, rc, out
+
+
 W.DRY_RUN = True
-rc, out = run(w)
+w, rc, out = go([A])
 W.DRY_RUN = False
 check("dry-run: nada reiniciado, estado e aviso", w.kicks == [] and not w.notes and not os.path.exists(W.STATE_FILE) and "WOULD restart" in out, out)
 
-w = World([it("fronteira.py", 400)])
-rc, out = run(w, state={"labels": {"com.x.fronteira": {"last_ok": NOON - 3599}}})
-check("cooldown: 3599 s atrás adia", w.kicks == [] and "DEFER" in out)
-w = World([it("fronteira.py", 400)])
-run(w, state={"labels": {"com.x.fronteira": {"last_ok": NOON - 3600}}})
-check("cooldown: 3600 s atrás reinicia", w.kicks == ["com.x.fronteira"])
-w = World([A])
-run(w, state={"labels": {A["label"]: {"quarantine_until": NOON + 1}}})
-check("quarentena vigente: não reinicia", w.kicks == [])
-w = World([A])
-run(w, state={"labels": {A["label"]: {"quarantine_until": NOON}}})
-check("quarentena vencida: reinicia", w.kicks == [A["label"]])
+FR = it("fronteira.py", 400)
+for age, want in ((3599, []), (3600, ["com.x.fronteira"])):
+    w, rc, out = go([FR], state={"labels": {"com.x.fronteira": {"last_ok": NOON - age}}})
+    check("cooldown: %d s atrás" % age, w.kicks == want)
+for d, want in ((1, []), (0, [A["label"]])):
+    w, rc, out = go([A], state={"labels": {A["label"]: {"quarantine_until": NOON + d}}})
+    check("quarentena que vence em +%d s" % d, w.kicks == want)
 
-for name, kw in (("checkout atrás de origin/main", {"git_rc": 1}), ("checkout ilegível (git rc 128)", {"git_rc": 128}), ("git não rodou", {"git_rc": None})):
-    w = World([A])
-    for k, v in kw.items():
-        setattr(w, k, v)
-    run(w)
-    check("adia: " + name, w.kicks == [])
-w = World([A])
-w.dead = {100}
-rc, out = run(w)
+# o que a rodada não sabe ler ADIA (rc 0, nada reiniciado): nunca vale como «ocioso» nem «já reiniciado»
+for name, kw, sub in (("checkout atrás de origin/main", {"git_rc": 1}, "atrás"), ("checkout ilegível (git rc 128)", {"git_rc": 128}, "ilegível"), ("git não rodou", {"git_rc": None}, "ilegível"),
+                      ("launchctl list ilegível", {"lc_fail": True}, ""), ("cliente HTTP em voo", {"established": {100: 2}}, "cliente(s) em voo"),
+                      ("lsof não rodou", {"lsof_rc": None}, "ilegível"), ("lsof rc 1 com saída (contraditório)", {"lsof_weird": True}, "ilegível")):
+    w, rc, out = go([A], **kw)
+    check("adia: " + name, w.kicks == [] and rc == 0 and sub in out, out)
+w, rc, out = go([A], dead={100})
 check("o processo do ranqueamento já não existe: já reiniciado, não reinicia", w.kicks == [] and "SKIP" in out and "já reiniciado" in out, out)
-w = World([it("wrapper_api.py", 100)], pids={"com.x.wrapper-api": 777})        # wrapper .sh: pid do job (777) ≠ pid do .py (100)
-run(w)
+w, rc, out = go([A], pids={A["label"]: None})
+check("sem pid vivo (não está rodando): não reinicia", w.kicks == [] and "SKIP" in out)
+WR = it("wrapper_api.py", 100)                                   # wrapper .sh: pid do job (777) ≠ pid do .py (100)
+w, rc, out = go([WR], pids={"com.x.wrapper-api": 777})
 check("pid do job ≠ pid do .py (wrapper): reinicia e prova o pid novo contra o do job", w.kicks == ["com.x.wrapper-api"] and w.pids["com.x.wrapper-api"] == 1777)
-w = World([it("wrapper_api.py", 100)], pids={"com.x.wrapper-api": 777})
-w.no_new_pid.add("com.x.wrapper-api")
-rc, out = run(w)
+w, rc, out = go([WR], pids={"com.x.wrapper-api": 777}, no_new_pid={"com.x.wrapper-api"})
 check("wrapper cujo kickstart não trocou o pid do job: NÃO vale como reiniciado", rc == 1 and "sem pid novo vivo" in out, out)
-w = World([A])
-w.lc_fail = True
-rc, out = run(w)
-check("launchctl list ilegível: adia, nunca reinicia às cegas", w.kicks == [] and rc == 0)
-w = World([A], pids={A["label"]: None})
-run(w)
-check("sem pid vivo (não está rodando): não reinicia", w.kicks == [])
 
-w = World([A])
-w.established = {100: 2}
-rc, out = run(w)
-check("cliente HTTP em voo: adia", w.kicks == [] and "cliente(s) em voo" in out)
-w = World([A])
-w.lsof_rc = None
-run(w)
-check("lsof não rodou: adia (não vale «ocioso»)", w.kicks == [])
-
-w = World([A])
-w.lsof_weird = True
-run(w)
-check("lsof rc 1 com saída (contraditório): adia", w.kicks == [])
-w = World([A])
-rc, out = run(w, pol=dict(POL, health_ports={"getzip_api.py": "8199"}), healthy=False)
+HP = dict(POL, health_ports={"getzip_api.py": "8199"})
+w, rc, out = go([A], pol=HP, healthy=False)
 check("porta de saúde que não responde: falha e para", rc == 1 and "porta 8199" in out, out)
-w = World([A])
-run(w, pol=dict(POL, health_ports={"getzip_api.py": "8199"}), healthy=True)
+w, rc, out = go([A], pol=HP)
 check("porta de saúde que responde: ok", w.kicks == [A["label"]] and st()["labels"][A["label"]]["fails"] == 0)
 import urllib.error
 import urllib.request
@@ -268,67 +251,40 @@ W.notify("t", "m", 3)
 W.DRY_RUN = False
 check("notify em dry-run não chama nada", not w.runs)
 
-w = World([C])
-w.guard = {"cs_safe.py": 0}
-run(w)
-check("guarda rc 0: reinicia", w.kicks == [C["label"]])
-for rcg in (1, 2, 7):
-    w = World([C])
-    w.guard = {"cs_safe.py": rcg}
-    run(w)
-    check("guarda rc %d: adia" % rcg, w.kicks == [])
-W2 = World([C])
-W2.guard = {}
-run(W2)
-check("guarda que não existe/rc 2: adia", W2.kicks == [])
+for rcg, want in ((0, [C["label"]]), (1, []), (2, []), (7, [])):             # só rc 0 libera; guarda sem resposta cai em rc 2
+    w, rc, out = go([C], guard={"cs_safe.py": rcg})
+    check("guarda rc %d" % rcg, w.kicks == want)
 
-w = World([it("auto_response_v2_listener.py", 500)])
-run(w, now=NOON)
-check("sender fora da janela: adia", w.kicks == [])
-w = World([it("auto_response_v2_listener.py", 500)])
-run(w, now=NIGHT)
-check("sender na janela, ocioso: reinicia", w.kicks == ["com.x.auto-response-v2-listener"])
-w = World([it("auto_response_v2_listener.py", 500)])
-w.established = {500: 1}
-run(w, now=NIGHT)
-check("sender na janela mas com cliente em voo: adia", w.kicks == [])
-w = World([it("webhook_receiver.py", 600)])
-run(w, now=NIGHT)
-check("sensível sem guarda: nem na janela", w.kicks == [])
+S = it("auto_response_v2_listener.py", 500)
+for name, items_, now_, kw, want in (("sender fora da janela: adia", [S], NOON, {}, []), ("sender na janela, ocioso: reinicia", [S], NIGHT, {}, ["com.x.auto-response-v2-listener"]),
+                                     ("sender na janela mas com cliente em voo: adia", [S], NIGHT, {"established": {500: 1}}, []),
+                                     ("sensível sem guarda: nem na janela", [it("webhook_receiver.py", 600)], NIGHT, {}, [])):
+    w, rc, out = go(items_, now=now_, **kw)
+    check(name, w.kicks == want)
 
 # ordem: do menos ao mais sensível; um por vez
-w = World([it("frota_dashboard.py", 10), it("inbound_sweep.py", 20), it("zeta_api.py", 30), it("alfa_api.py", 40)])
-w.guard = {"is_safe.py": 0}
-run(w, now=NIGHT)
+w, rc, out = go([it("frota_dashboard.py", 10), it("inbound_sweep.py", 20), it("zeta_api.py", 30), it("alfa_api.py", 40)], now=NIGHT, guard={"is_safe.py": 0})
 check("ordem plain(alfa,zeta) < guardado < janela", w.kicks == ["com.x.alfa-api", "com.x.zeta-api", "com.x.inbound-sweep", "com.x.frota-dashboard"], str(w.kicks))
 
 # falha PARA TUDO
-for name, setup in (("kickstart rc 1 (falhou)", lambda w: setattr(w, "kick_rc", 1)), ("pid novo nunca aparece", lambda w: w.no_new_pid.add("com.x.alfa-api")), ("pid novo não fica estável", lambda w: w.unstable.add("com.x.alfa-api"))):
-    w = World([it("alfa_api.py", 1), it("zeta_api.py", 2)])
-    setup(w)
-    rc, out = run(w)
+AZ = [it("alfa_api.py", 1), it("zeta_api.py", 2)]
+for name, kw in (("kickstart rc 1 (falhou)", {"kick_rc": 1}), ("pid novo nunca aparece", {"no_new_pid": {"com.x.alfa-api"}}), ("pid novo não fica estável", {"unstable": {"com.x.alfa-api"}})):
+    w, rc, out = go(AZ, **kw)
     check("falha (%s) para tudo: 1 só tentativa, rc 1, aviso prio 4" % name, rc == 1 and len(w.kicks) == 1 and w.notes and w.notes[-1][3] == "4" and st()["labels"]["com.x.alfa-api"]["fails"] == 1, out)
     check("falha (%s) diz o motivo certo" % name, ("kickstart falhou" in out) == ("falhou)" in name), out)
-w = World([it("alfa_api.py", 1), it("zeta_api.py", 2)])
-w.no_new_pid.add("com.x.alfa-api")
-run(w)
-w = World([it("alfa_api.py", 1), it("zeta_api.py", 2)])
-w.no_new_pid.add("com.x.alfa-api")
-run(w, state=st())
+go(AZ, no_new_pid={"com.x.alfa-api"})
+go(AZ, no_new_pid={"com.x.alfa-api"}, state=st())
 check("2ª falha seguida: quarentena", st()["labels"]["com.x.alfa-api"]["quarantine_until"] == NOON + W.QUARANTINE_SEC)
-w = World([it("alfa_api.py", 1), it("zeta_api.py", 2)])
-rc, out = run(w, state=st())
+w, rc, out = go(AZ, state=st())
 check("em quarentena o próximo serviço segue", w.kicks == ["com.x.zeta-api"] and rc == 0)
 
 # guardado próprio do demand_dashboard
 D = it("demand_dashboard.py", 700)
 for rcd, want_rc in ((0, 0), (3, 0), (4, 0), (5, 0), (1, 1), (None, 1)):
-    w = World([D])
-    w.own_rc = rcd
-    rc, out = run(w)
+    w, rc, out = go([D], own_rc=rcd)
     f = st()["labels"].get(D["label"], {}).get("fails", 0)
-    check("demand guardado rc %s: rc do job %d, sem kickstart direto, falhas=%d" % (rcd, want_rc, want_rc), rc == want_rc and w.kicks == [] and f == want_rc, out)
-    check("demand guardado rc %s: %s" % (rcd, "aviso da fila possivelmente pausada" if want_rc else "só adia (3/4/5) ou completo (0)"), bool(want_rc) == any("PAUSADA" in n[-1] for n in w.notes))
+    check("demand guardado rc %s: rc do job %d, sem kickstart direto, falhas=%d, aviso de fila pausada só na falha" % (rcd, want_rc, want_rc),
+          rc == want_rc and w.kicks == [] and f == want_rc and bool(want_rc) == any("PAUSADA" in n[-1] for n in w.notes), out)
 
 # cego: 3 rodadas seguidas avisam UMA vez; leitura boa zera
 w = World([A])
