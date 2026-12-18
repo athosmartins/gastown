@@ -24,7 +24,8 @@ ok() { PASS=$((PASS + 1)); printf '  ok: %s\n' "$1"; }
 bad() { FAIL=$((FAIL + 1)); printf '  BAD: %s\n     %s\n' "$1" "$(printf '%s' "${2:-}" | tr '\n' ' ' | cut -c1-400)"; }
 eq() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "esperado [$2] obtido [$3]"; fi; }
 has() { case "$3" in *"$2"*) ok "$1" ;; *) bad "$1" "faltou [$2] em: $3" ;; esac; }
-T="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/hq64-cache.XXXXXX")" && pwd -P)"
+# mktemp: vazio/não-pasta → sai 2; falhou/ilegível (mktemp, cd ou pwd -P) → sai 2 antes de armar o trap, nunca T vazio (bash 5.3) nem $PWD (bash 3.2) (ga-t37co63)
+T=$(mktemp -d "${TMPDIR:-/tmp}/hq64-cache.XXXXXX") && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 trap 'rm -rf "$T"' EXIT
 # O estado do motor MORA DENTRO do repositório de produção (<cidade>/.gc/hq-selftests-mini64 sob o ~/gt): o teste faz o mesmo, com um repositório «de fora» à volta do estado. Gate da
 # ga-svly3kb.2.5.1: em /tmp (fora de qualquer repositório) um git que sobe sem querer não acha nada e o defeito passava 34/34.

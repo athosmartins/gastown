@@ -18,7 +18,8 @@ for f in "$RUN" "$CNF" "$DRV"; do [ -f "$f" ] || { echo "FATAL: falta $f"; exit 
 PY=${GTN_PYTHON:-}; P3=$(command -v python3)
 [ -n "$PY" ] || for c in /Users/athos/gt/whatsapp_automation/venv/bin/python "$HOME/gt-remote/venv-wa/bin/python"; do [ -x "$c" ] && { PY=$c; break; }; done   # o venv do WA no mini, ou o do nó
 "$PY" -c 'import pytest, xdist, pytest_timeout' 2>/dev/null || { echo "SELFTEST NÃO RODOU: $PY não tem pytest + xdist + pytest-timeout (defina GTN_PYTHON)"; exit 3; }
-T=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/t64-selftest.XXXXXX")" && pwd -P)
+# mktemp: vazio/não-pasta → sai 2; falhou/ilegível (mktemp, cd ou pwd -P) → sai 2 antes de armar o trap, nunca T vazio (bash 5.3) nem $PWD (bash 3.2) (ga-t37co63)
+T=$(mktemp -d "${TMPDIR:-/tmp}/t64-selftest.XXXXXX") && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 trap 'chmod -R u+rwx "$T" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null' EXIT
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 n=0; fails=0

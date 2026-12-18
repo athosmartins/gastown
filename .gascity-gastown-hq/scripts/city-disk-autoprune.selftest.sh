@@ -41,7 +41,8 @@ bad() { echo "  FAIL: $*" >&2; FAIL=$((FAIL+1)); }
 # comparison below (wt_exists, last_event_for, and the target script's own
 # "is this the main checkout" guard) silently mismatch against a worktree
 # that is actually still sitting right there.
-WORK="$(cd "$(mktemp -d)" && pwd -P)"
+# mktemp: vazio/não-pasta → sai 2; falhou/ilegível (mktemp, cd ou pwd -P) → sai 2 antes de armar o trap, nunca WORK vazio (bash 5.3) nem $PWD (bash 3.2) (ga-t37co63)
+WORK=$(mktemp -d) && [ -n "$WORK" ] && [ -d "$WORK" ] && WORK=$(cd "$WORK" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 BG_PIDS=""
 cleanup() {
   for p in $BG_PIDS; do kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; done

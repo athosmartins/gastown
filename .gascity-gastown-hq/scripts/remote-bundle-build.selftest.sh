@@ -66,7 +66,8 @@
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 B="${BUNDLE_BUILD_UNDER_TEST:-$HERE/remote-bundle-build.py}"
-T=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/bundle-selftest.XXXXXX")" && pwd -P)
+# mktemp: vazio/não-pasta → sai 2; falhou/ilegível (mktemp, cd ou pwd -P) → sai 2 antes de armar o trap, nunca T vazio (bash 5.3) nem $PWD (bash 3.2) (ga-t37co63)
+T=$(mktemp -d "${TMPDIR:-/tmp}/bundle-selftest.XXXXXX") && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 trap 'chmod -R u+rwX "$T" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null' EXIT
 fails=0; n=0
 GUARD=$HERE/remote-clone-guard.py

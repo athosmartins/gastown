@@ -9,7 +9,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CLAUDE="${CLAUDE_BIN:-$(command -v claude 2>/dev/null || true)}"
 [ -x "$CLAUDE" ] || CLAUDE="$HOME/.local/bin/claude"
 [ -x "$CLAUDE" ] || { echo "SKIP claude ausente"; exit 0; }
-T=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/pedit.XXXXXX")" && pwd -P)
+# mktemp: vazio/não-pasta → sai 2; falhou/ilegível (mktemp, cd ou pwd -P) → sai 2 antes de armar o trap, nunca T vazio (bash 5.3) nem $PWD (bash 3.2) (ga-t37co63)
+T=$(mktemp -d "${TMPDIR:-/tmp}/pedit.XXXXXX") && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 SRV=""
 cleanup() { [ -n "$SRV" ] && kill "$SRV" 2>/dev/null; chmod -R u+rwX "$T" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null; }
 trap cleanup EXIT

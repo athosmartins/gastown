@@ -17,7 +17,8 @@ GUARD_SRC="${GATE_GUARD_SELFTEST_GUARD:-$CITY_SRC/scripts/remote-clone-guard.py}
 PASS=0; FAIL=0; FAILED=""
 ok()  { echo "  ok $*"; PASS=$((PASS+1)); }
 bad() { echo "  FAIL $*"; echo "  FAIL $*" >> "$T/fails"; FAIL=$((FAIL+1)); FAILED="$FAILED ${1%% *}"; }
-T="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/gate-remote-reviewer-guard.XXXXXX")" && pwd -P)"; trap 'rm -rf "$T" 2>/dev/null || true' EXIT
+# mktemp: vazio/não-pasta → sai 2; falhou/ilegível (mktemp, cd ou pwd -P) → sai 2 antes de armar o trap, nunca T vazio (bash 5.3) nem $PWD (bash 3.2) (ga-t37co63)
+T=$(mktemp -d "${TMPDIR:-/tmp}/gate-remote-reviewer-guard.XXXXXX") && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }; trap 'rm -rf "$T" 2>/dev/null || true' EXIT
 [ -r "$GUARD_SRC" ] || { echo "FATAL: guarda não encontrado em $GUARD_SRC"; exit 2; }
 command -v python3 >/dev/null 2>&1 || { echo "FATAL: sem python3"; exit 2; }
 

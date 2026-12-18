@@ -23,7 +23,8 @@ GUARD="$SCRIPT_DIR/production-drift-guard.sh"
 
 # Physical path (pwd -P) so `git rev-parse --show-toplevel` matches our paths on
 # macOS, where /tmp and $TMPDIR are symlinks into /private.
-TMP="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/pdg-selftest.XXXXXX")" && pwd -P)"
+# mktemp: vazio/não-pasta → sai 2; falhou/ilegível (mktemp, cd ou pwd -P) → sai 2 antes de armar o trap, nunca TMP vazio (bash 5.3) nem $PWD (bash 3.2) (ga-t37co63)
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/pdg-selftest.XXXXXX") && [ -n "$TMP" ] && [ -d "$TMP" ] && TMP=$(cd "$TMP" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 trap 'rm -rf "$TMP"' EXIT
 
 # Source as a library, retargeting all env at the throwaway tree.

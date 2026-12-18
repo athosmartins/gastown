@@ -21,7 +21,8 @@ PASS=0; FAIL=0
 ok() { PASS=$((PASS + 1)); printf '  ok: %s\n' "$1"; }
 bad() { FAIL=$((FAIL + 1)); printf '  BAD: %s\n     %s\n' "$1" "$(printf '%s' "${2:-}" | tr '\n' ' ' | cut -c1-400)"; }
 eq() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "esperado [$2] obtido [$3]"; fi; }
-T="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/hq64-clone.XXXXXX")" && pwd -P)"
+# mktemp: vazio/não-pasta → sai 2; falhou/ilegível (mktemp, cd ou pwd -P) → sai 2 antes de armar o trap, nunca T vazio (bash 5.3) nem $PWD (bash 3.2) (ga-t37co63)
+T=$(mktemp -d "${TMPDIR:-/tmp}/hq64-clone.XXXXXX") && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/state"
 
