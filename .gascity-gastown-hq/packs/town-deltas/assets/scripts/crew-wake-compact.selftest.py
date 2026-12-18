@@ -9,6 +9,8 @@ O que prova (sem tmux, sem gc, sem relógio: HOME e cidade temporários, `gc`/`p
           resposta a AskUserQuestion conta; texto digitado desconhecido conta (erro seguro); sem fala humana só vale «ociosa» se a janela lida alcança ≥4 h; sem timestamp / no futuro = não ociosa.
   Q1-Q14  o que o humano digita COM A CREW NO MEIO DE UM TURNO (attachment/queued_command, não é registro `user`): conta como conversa (texto, lista de blocos, imagem sozinha, origin ausente); task-notification/peer/
           prefixo de máquina/sidechain/outro attachment NÃO contam; forma de fila desconhecida = «não sei», nunca «ociosa»; timestamp do attachment vale quando o do registro falta.
+  R1-R12  os dois achados RARO do gate (ga-hn472h5): origin.kind que o claude passe a gravar e que eu não conheço (ex.: Remote Control) = «não sei», nunca máquina — só task-notification e peer são máquina declarada;
+          registro `user` só com imagem (sem texto) conta como fala igual ao queued_command; tool_result com imagem, origem de máquina, meta e sidechain seguem fora; paridade user × queued_command.
   C1-C12  o ciclo: conversa → nenhum /compact; ociosa+grande+parada → UM /compact e «esperar»; sem prova → «esperar» até o prazo e depois «seguir» (tentativa contada, teto 2); com compact_boundary depois do envio
           → «seguir» e registro; boundary ANTIGO não vale; contexto pequeno, Mayor, dry-run, interruptor, registro ilegível e pane com rascunho → nenhum /compact.
   C13-C15 a leitura da prova com o transcript corrompido/truncado/sumido: nunca «compactada»; linha ruim não esconde o boundary válido seguinte; sem prova no prazo → «seguir» («sem-prova», motivo «transcript ilegível»).
@@ -159,6 +161,45 @@ check(pres([user(NOW - 48 * H, "oi"), sem_nada])[0] == "nao-sei", "Q11 queued_co
 check(pres([user(NOW - 48 * H, "oi"), fila(NOW + 2 * H, "relógio torto")])[0] == "conversa", "Q12 queued_command no futuro = conversa")
 check(pres([fila(NOW - 9 * H, "oi"), assistant(NOW - 8 * H)])[0] == "ociosa", "Q13 queued_command humano há 9 h = ociosa (a idade vale como na fala normal)")
 check(wc.humano({"type": "attachment", "timestamp": iso(NOW), "attachment": "texto solto"}) is False, "Q14 attachment que nem é objeto não quebra a leitura")
+
+print("=== R: origin desconhecido e imagem sozinha (ga-hn472h5) ===")
+# medido nos transcripts do Mayor (18/12): origin.kind só human, task-notification e peer; um kind novo (ex.: Remote Control) não pode contar como máquina — o Athos pode estar falando
+
+
+def com_origin(f, kind):
+    return f(NOW - 0.3 * H, "agora faz assim", origin={"kind": kind})      # user() e fila() aceitam `origin=` e ele vale por cima do padrão
+
+
+for kind in ("remote-control", "channel", ""):
+    q, u = com_origin(fila, kind), com_origin(user, kind)
+    check(wc.fala(q) is None and pres([user(NOW - 48 * H, "oi"), q])[0] == "nao-sei", f"R1 queued_command com origin.kind {kind!r} desconhecido = «não sei» (nunca máquina, nunca ociosa)")
+    check(wc.fala(u) is None and pres([user(NOW - 48 * H, "oi"), u])[0] == "nao-sei", f"R2 registro user com origin.kind {kind!r} desconhecido = «não sei»")
+for kind in (["peer"], 7, {"k": 1}):
+    check(wc.fala(com_origin(fila, kind)) is None and wc.fala(com_origin(user, kind)) is None, f"R3 origin.kind que nem é texto ({kind!r}) = «não sei», sem quebrar a leitura")
+check(pres([user(NOW - 9 * H, "oi"), com_origin(user, "remote-control")])[0] == "nao-sei", "R4 fala de origem desconhecida depois da última fala comprovada = «não sei», não «ociosa» (a crew não é compactada)")
+check(pres([com_origin(user, "remote-control"), user(NOW - 9 * H, "oi")])[0] == "ociosa", "R4b a dúvida MAIS ANTIGA que a última fala comprovada não muda nada")
+for kind in ("task-notification", "peer"):
+    check(wc.fala(com_origin(fila, kind)) is False and wc.fala(com_origin(user, kind)) is False, f"R5 origin.kind {kind!r} segue sendo máquina declarada (False) nos dois caminhos")
+check(wc.fala(com_origin(fila, "human")) is True and wc.fala(com_origin(user, "human")) is True, "R5b origin.kind 'human' segue sendo fala")
+
+
+def so_blocos(blocos, t=NOW - 0.3 * H, **extra):
+    r = {"type": "user", "timestamp": iso(t), "message": {"role": "user", "content": blocos}, "origin": {"kind": "human"}}
+    r.update(extra)
+    return r
+
+
+IMG = {"type": "image", "source": {}}
+check(wc.fala(so_blocos([IMG])) is True and pres([user(NOW - 48 * H, "oi"), so_blocos([IMG])])[0] == "conversa", "R6 registro user só com imagem (humano) = fala = conversa, como no queued_command")
+check(wc.fala(so_blocos([{"type": "text", "text": "   "}, IMG])) is True, "R7 texto em branco + imagem = fala")
+check(wc.fala(so_blocos([IMG], origin={"kind": "task-notification"})) is False and wc.fala(so_blocos([IMG], isMeta=True)) is False and wc.fala(so_blocos([IMG], isSidechain=True)) is False, "R8 imagem sozinha de máquina, meta ou sidechain NÃO é fala")
+tool_img = so_blocos([{"type": "tool_result", "tool_use_id": "t9", "content": [IMG]}])
+check(wc.fala(tool_img) is False and pres([user(NOW - 9 * H, "oi"), tool_img])[0] == "ociosa", "R9 imagem DENTRO de tool_result (print de uma ferramenta) NÃO é fala")
+check(wc.fala(so_blocos([])) is False and wc.fala(so_blocos([{"type": "text", "text": ""}])) is False, "R10 lista vazia / texto vazio sem imagem = nada falado")
+check(wc.fala(so_blocos([{"type": "text", "text": "[vigia ga-esorlre.14] Você está parado"}, IMG])) is False, "R11 imagem junto de texto de máquina segue sendo máquina")
+# paridade: o MESMO conteúdo vale igual como registro `user` e como attachment/queued_command (a classe do achado, não só o exemplo)
+for blocos in ([IMG], [{"type": "text", "text": "olha"}, IMG], [{"type": "text", "text": ""}, IMG], [], [{"type": "text", "text": ""}], [{"type": "text", "text": "[nudge] x"}, IMG], [{"type": "text", "text": "oi"}]):
+    check(wc.fala(so_blocos(blocos)) == wc.fala(fila(NOW - 0.3 * H, blocos)), f"R12 paridade user × queued_command para {[b.get('type') for b in blocos]} {[b.get('text') for b in blocos if b.get('text')]}")
 
 print("=== C: o ciclo (nightly-session-compact.py real, gc/ps falsos) ===")
 SESS = "crew-fake"
