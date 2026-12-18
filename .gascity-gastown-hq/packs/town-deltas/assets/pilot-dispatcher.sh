@@ -7779,32 +7779,45 @@ if r["twins"]:
   return 0
 }
 
-# _session_owner_all_dead <alias> [<bead_updated_at>] — exit 0 iff the sweep's roster ($_SESSIONS_JSON) PROVES <alias> has no builder: at least one non-closed session carries the alias and EVERY such
-# session is in a dead state — bead_state.DEAD_SESSION_STATES, plus "stopped" (node-ghost-release counts it too) and "idle-timeout" (the engine names that a sleep reason, with state asleep; the gate,
-# gate_run ga-tq6ot28w, read it as a state on a live roster row — either way it lands here). Exit 1 = not proven: no open session carries the alias, an open one in any other state (active, creating,
-# start-pending, draining, none at all), a roster that does not parse, an MBP alias (wa-worker-remote-mbp-*: a notebook with its lid closed can read as asleep, so inflight-reclaim-guard (mbp_owner_state)
-# holds while ANY session carries that alias, and so does this), or a roster that came from the cache (ga-h3027mt) and can lack a session opened since the claim was last touched — the rule
-# _session_is_live_builder applies, through the same _pilot_roster_claim_unseen; an empty or unreadable <bead_updated_at> counts as touched since.
+# _session_owner_all_dead <alias> [<bead_updated_at>] — exit 0 iff the sweep's roster ($_SESSIONS_JSON) PROVES <alias> has no builder: EVERY non-closed session that carries the alias is in a dead state —
+# bead_state.DEAD_SESSION_STATES, plus "stopped" (node-ghost-release counts it too) and "idle-timeout" (the engine names that a sleep reason, with state asleep; the gate,
+# gate_run ga-tq6ot28w, read it as a state on a live roster row — either way it lands here) — which also holds when NO open session carries it, on a roster the sweep trusts (ga-0jai1mb, below). Exit 1 = not proven:
+# an open session that carries the alias is in any other state (active, creating, start-pending, draining, none at all), a roster that does not parse, an MBP alias that a session carries (wa-worker-remote-mbp-*: a notebook
+# with its lid closed can read as asleep, so inflight-reclaim-guard (mbp_owner_state) holds while ANY session carries that alias, and so does this), a roster that came from the cache (ga-h3027mt) and can lack
+# a session opened since the claim was last touched — the rule _session_is_live_builder applies, through the same _pilot_roster_claim_unseen; an empty or unreadable <bead_updated_at> counts as touched since —
+# or, when no open session carries the alias, a roster the sweep did not trust (_DEADWORKER_OK not exactly 1) or whose sessions is not a list: an absence read off a failed or racy `session list` is not a death.
 # ga-a6t645j gate-fix 1: _session_is_live_builder above looks at a session's state only for an -adhoc- name, and only for asleep, so any other session that is open in the roster (asleep, drained, idle-timeout)
 # is a "live builder" there, and the own-owner guard of _neverstarted_recover_db held the bead of a dead node/pool builder for as long as that session stayed open. That guard now asks this as well. A session matches the alias like in
 # node-ghost-release's presence(): an identifier equal to it or starting with "<alias>-" (presence() also matches the bead's gc.session_name; this does not read the bead). A newer incarnation under
 # the same alias (the pool slot's alias-twin, ga-d63o9n1) is an open session HERE, so it keeps the bead held: the inert side.
+# ga-0jai1mb (the RARO the gate left on ga-a6t645j, gate_run ga-lkdc5ome): "no open session carries the alias" used to answer 1 here, and that kept a dead owner's bead for good. _session_is_live_builder answers LIVE for an alias
+# with no session at all whenever a session carries only a BARE prefix of it (bead_state._match_live_session's reverse-prefix rule, assignee.startswith(s + '-')): the live roster has 19 open asleep pool sessions with
+# agent_name='ps-worker', so ps-worker-remote-1 and ps-worker-awisp… read as LIVE and the own-owner guard held them with nobody building. A session that does not carry the alias is not that owner's builder (a sibling of the template that
+# is up does not vouch for it, as another alias of the template does not), so with the roster trusted and not cached-blind for this claim, no open session carrying the alias IS the proof: the bead goes on to the guards below
+# and to the release, as when no bare identifier stands in the way. An MBP alias follows it too (inflight-reclaim-guard's mbp_owner_state "gone": no session carries it); one that a session carries still holds.
 _session_owner_all_dead() {
   [ -n "${1:-}" ] || return 1
-  case "$1" in wa-worker-remote-mbp-*) return 1 ;; esac
   # cached roster: a session opened in the last ~2 min can be missing from it, so a claim touched since then has no proven death — _session_is_live_builder keeps such a claim for that reason and this must not undo it
   # vazio ($_PILOT_ROSTER_BLIND_SINCE empty: a live roster) → nothing changes; falhou/ilegível (a cached roster and _pilot_roster_claim_unseen not loaded) → 1, not proven
   if [ -n "${_PILOT_ROSTER_BLIND_SINCE:-}" ]; then
     declare -F _pilot_roster_claim_unseen >/dev/null 2>&1 || return 1
     if _pilot_roster_claim_unseen "${2:-}"; then return 1; fi
   fi
-  local _od_v
-  # vazio (_SESSIONS_JSON empty: no roster was read) → jq prints nothing, not "dead" → 1; falhou/ilegível (JSON that does not parse, sessions that is not a list) → jq fails or finds no session → 1
-  _od_v=$(printf '%s' "${_SESSIONS_JSON:-}" | jq -r --arg a "$1" '
+  local _od_v _od_mbp=0 _od_trust=0
+  # an MBP alias keeps the hold-while-any-session-carries-it rule in the jq below; what it shares with the other aliases is only the absence of any session that carries it
+  case "$1" in wa-worker-remote-mbp-*) _od_mbp=1 ;; esac
+  # ga-0jai1mb: "no open session carries the alias" proves a death only on the roster the sweep trusted (_DEADWORKER_OK=1: a readable list with an open session in it)
+  # vazio (_DEADWORKER_OK unset: a harness that cut out only this function) → not trusted → the absence proves nothing → 1; falhou/ilegível (anything but the literal 1: a failed, racy or empty `session list` read) → the same
+  if [ "${_DEADWORKER_OK:-0}" = "1" ]; then _od_trust=1; fi
+  # vazio (_SESSIONS_JSON empty: no roster was read) → jq prints nothing, not "dead" → 1; falhou/ilegível (JSON that does not parse, a top level that jq cannot index with .sessions: a list, a string, a number) → jq fails → 1;
+  # sessions that is not a list (a string, null, an object, missing) → the absence is not read as a death → "no" → 1
+  _od_v=$(printf '%s' "${_SESSIONS_JSON:-}" | jq -r --arg a "$1" --argjson mbp "$_od_mbp" --argjson trust "$_od_trust" '
     def dead: ["asleep","drained","closed","archived","quarantined","failed-create","stopped","idle-timeout"];
     [.sessions[]? | select(type == "object" and .closed != true)
       | select([.id, .name, .session_name, .alias, .agent_name] | map(select(type == "string" and . != "")) | any(. == $a or startswith($a + "-")))] as $m
-    | if ($m | length) > 0 and ($m | all(((.state // "") | tostring | ascii_downcase) as $s | any(dead[]; . == $s))) then "dead" else "no" end' 2>/dev/null) || return 1
+    | if ($m | length) == 0 then (if $trust == 1 and ((.sessions | type) == "array") then "dead" else "no" end)
+      elif $mbp == 1 then "no"
+      elif ($m | all(((.state // "") | tostring | ascii_downcase) as $s | any(dead[]; . == $s))) then "dead" else "no" end' 2>/dev/null) || return 1
   [ "$_od_v" = "dead" ]
 }
 
@@ -10629,9 +10642,10 @@ _neverstarted_recover_db() {
         _own_upd=$(printf '%s' "$_bead" | jq -r '.updated_at // ""' 2>/dev/null) || _own_upd=""
         if _session_is_live_builder "$_own_asg" "$_own_upd"; then
           # gate-fix 1 (gate_run ga-tq6ot28w): "live" there is ANY non-closed session carrying the alias, asleep/drained included (only an -adhoc- name is judged by its state, and only asleep), so the bead of a dead
-          # node/pool builder stayed held. _session_owner_all_dead says whether the roster PROVES every session of the alias is in a dead state: then there is no builder, and the bead goes on to
-          # the guards below and to the release, as before this guard existed. Not proven (no open session names the alias, one is in another state, an MBP alias, a roster that does not parse, a cached
-          # roster the claim may be newer than) → KEEP.
+          # node/pool builder stayed held. ga-0jai1mb: it is also what a session that carries only a bare prefix of the alias says (bead_state._match_live_session's reverse-prefix rule: agent_name='ps-worker' vouches for
+          # ps-worker-remote-1), and such a session is nobody's builder here. _session_owner_all_dead says whether the roster PROVES the owner dead: every session that carries the alias is in a dead state, or none
+          # does on a roster the sweep trusts; then there is no builder, and the bead goes on to the guards below and to the release, as before this guard existed. Not proven (an open session that carries the alias is in
+          # another state, an MBP alias that a session carries, a roster that does not parse, a cached roster the claim may be newer than) → KEEP.
           # vazio/falhou/ilegível (the helper answers 1) → KEEP; helper not loaded (a harness that cut out only this function: declare -F fails) → KEEP
           if ! declare -F _session_owner_all_dead >/dev/null 2>&1 || ! _session_owner_all_dead "$_own_asg" "$_own_upd"; then continue; fi
         fi
