@@ -609,7 +609,11 @@ for role, r in man["roles"].items():
     # ga-evyp9le.3: templates REMOTOS que só ganham TD_ROLE (sem overlay: o provider ignora overlay_dir/work_dir/env no host; a doutrina é renderizada na CIDADE,
     # onde o env do agent.toml vale). Aqui não há overlay nem work_dir a conferir — só o TD_ROLE, que é o que faz o revisor remoto receber 43.027 chars e não 97.897.
     # vazio → papel sem `td_role_only_agents` não confere nada; falhou/ilegível → agent.toml ausente ou que não abre é erro (nunca "sem TD_ROLE por acaso")
-    for ag in r.get("td_role_only_agents", []):
+    # vazio → sem a chave, lista vazia; falhou/ilegível → não é lista (texto solto percorreria letra a letra): erro dito, nada é percorrido
+    only = r.get("td_role_only_agents", [])
+    if not isinstance(only, list):
+        errs.append(f"papel {role}: td_role_only_agents não é uma lista ({type(only).__name__}): não sei quais são os remotos"); only = []
+    for ag in only:
         claimed.add(ag)
         try:
             with open(hq / "agents" / ag / "agent.toml", "rb") as fh: rem = tomllib.load(fh)
@@ -618,13 +622,15 @@ for role, r in man["roles"].items():
         got = (rem.get("env") or {}).get("TD_ROLE")
         if got != r["td_role"]: errs.append(f"{ag}: TD_ROLE={got!r}, esperado {r['td_role']!r} (template remoto só-TD_ROLE do papel {role})")
 # ga-evyp9le.3: a cidade abre UM template de revisor remoto por host (hetzner, mbp, mini16...). Um novo, copiado de um velho, nasce SEM TD_ROLE e recebe a doutrina inteira
-# em silêncio: toda pasta agents/gate-reviewer-remote*/ tem que estar no manifesto do revisor (o glob olha o disco, não o manifesto, senão o template esquecido passa).
+# em silêncio: toda pasta agents/*reviewer-remote*/ (qualquer família de revisor) tem que estar no manifesto do revisor (o glob olha o disco, não o manifesto, senão o template esquecido passa).
 # vazio → nenhuma pasta casa = nada a conferir (cidade sem revisor remoto); falhou/ilegível → um agents/ que não existe NÃO passa no vazio: o glob de um diretório ausente volta vazio sem erro,
 # então aqui reprova antes (`is_dir`), em vez de dar "nenhum revisor remoto fora do manifesto" por falta de onde olhar
 if not (hq / "agents").is_dir(): errs.append(f"{hq}/agents não é um diretório: não há onde procurar templates de revisor remoto (estado desconhecido, não 'nenhum fora do manifesto')")
 rev = man["roles"].get("reviewer", {})
-rev_claimed = {a.split(".")[-1] for a in rev.get("agents", [])} | set(rev.get("td_role_only_agents", []))
-for at in sorted((hq / "agents").glob("gate-reviewer-remote*/agent.toml")):
+# vazio → sem a chave, nenhum remoto reivindicado; falhou/ilegível → não é lista: não reivindica ninguém (o erro de forma já foi dito no laço dos papéis)
+rev_only = rev.get("td_role_only_agents", [])
+rev_claimed = {a.split(".")[-1] for a in rev.get("agents", [])} | set(rev_only if isinstance(rev_only, list) else [])
+for at in sorted((hq / "agents").glob("*reviewer-remote*/agent.toml")):
     if at.parent.name not in rev_claimed:
         errs.append(f"agents/{at.parent.name}: revisor remoto FORA do manifesto — sem TD_ROLE=reviewer ele recebe a doutrina inteira (97.897 chars, não os 43.027 do revisor); liste-o em roles.reviewer.td_role_only_agents e ponha env = {{ TD_ROLE = \"reviewer\" }} no agent.toml")
 # quem NÃO está no manifesto: nenhum TD_ROLE (fail-open) — varre city.toml (tudo) e todo agent.toml

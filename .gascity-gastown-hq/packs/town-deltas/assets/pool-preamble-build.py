@@ -23,7 +23,7 @@ Garantias que `check` defende (cada uma nasceu de uma medição, ver docs/pool-p
   * toda seção do fragment está no manifesto exatamente uma vez, e a condição da guarda é a gerada;
   * `roles.<papel>.td_role_only_agents` (ga-evyp9le.3: templates REMOTOS que só ganham o TD_ROLE do papel, sem overlay — o provider ignora
     overlay_dir/work_dir/env no host, mas a doutrina é renderizada na cidade) é uma lista de nomes, sem repetir agente nem papel. Só a FORMA
-    é daqui; que o agent.toml de cada um tenha o TD_ROLE certo, e que todo agents/gate-reviewer-remote*/ esteja listado, é do selftest (C);
+    é daqui; que o agent.toml de cada um tenha o TD_ROLE certo, e que todo agents/*reviewer-remote*/ esteja listado, é do selftest (C);
   * nenhum overlay nega uma tool que o papel usa (NEVER_DENY_ALL: Bash/Read/Edit/Write/Grep/Glob/ToolSearch e as que dog, wa-worker
     E gate-reviewer mediram em uso — Monitor/TaskStop/ScheduleWakeup/Skill; NEVER_DENY_BUILDERS: Agent, só o reviewer pode perdê-la),
     e todo overlay mantém os deny/RC do overlay `pool` base. Quais tools cada papel usa vem de MEDIÇÃO (docs/pool-preamble-per-role.md,
