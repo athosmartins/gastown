@@ -478,4 +478,200 @@ EOF
 LOUT="$(python3 "$W/lastro.py" "$TOOL" "$W" 2>&1)"
 case "$LOUT" in *"DONE 0") ok "lastro: bordas das janelas, tabela de Wilson, defaults e saidas do script, todos nos valores exatos" ;; *) bad "lastro: $LOUT" ;; esac
 
+# ── tool-usage (ga-nx5cqvk.7.1): uso real de tool/skill do Mayor — os TRÊS estados e a borda zero/não-zero em valores exatos ─────────────
+# Cada caso existe por um erro que a medição teria: ler transcrito ilegível como "zero uso" (esconderia do Mayor uma tool que ele usa);
+# a retomada pós-compactação do Mayor NÃO tem beacon (a 1ª msg é "<artifact-content-authored-by-others/> The summarized…"): sem o diretório como último recurso
+# 3 das 4 sessões do Mayor da janela real sumiam; uso ANTES da janela / de subagente / de OUTRO papel contado como uso do Mayor (esconderia candidata a corte).
+echo "== tool-usage: usada / não usada / ILEGÍVEL, borda zero x não-zero, janela, papel por beacon e por diretório (valores exatos)"
+cat > "$W/tuse.py" <<'EOF'
+import json, os, subprocess, sys, time
+tool, W = sys.argv[1], sys.argv[2] + "/tu"
+os.makedirs(W, exist_ok=True)
+fails = []
+def chk(name, got, want):
+    if got != want: fails.append("FAIL " + name + ": got " + repr(got)[:500] + " want " + repr(want)[:500])
+def put(P, d, name, rows):
+    os.makedirs(P + "/" + d, exist_ok=True)
+    open(P + "/" + d + "/" + name, "w").write("".join((r if isinstance(r, str) else json.dumps(r)) + "\n" for r in rows))
+def U(ts, text, **kw): return dict({"type": "user", "timestamp": ts, "message": {"content": text}}, **kw)
+def A(ts, blocks, mid="m", **kw): return dict({"type": "assistant", "timestamp": ts, "message": {"id": mid, "content": blocks}}, **kw)
+def TU(i, name, inp=None): return {"type": "tool_use", "id": i, "name": name, "input": inp or {}}
+def T(name, desc, **kw): return dict({"name": name, "description": desc, "input_schema": {"type": "object"}}, **kw)
+def SHAPE(ts, *tools): return {"type": "api-request-shape", "timestamp": ts, "shape": {"tools": list(tools)}}
+def LISTING(ts, gamma):
+    return {"type": "attachment", "timestamp": ts, "attachment": {"type": "skill_listing", "names": ["alpha", "beta", "gamma", "core.gc-work", "plug:thing"],
+            "content": "- alpha: first skill\n- beta: second\n- fake: x\n- gamma" + gamma + "\n- core.gc-work: gc work\n- plug:thing: p\n"}}
+def DELTA(ts, **a): return {"type": "attachment", "timestamp": ts, "attachment": dict({"type": "deferred_tools_delta"}, **a)}
+SL = lambda name, ts="2026-12-08T09:00:00Z": {"type": "user", "timestamp": ts, "uuid": "u-" + name, "message": {"content": "<command-message>%s</command-message>\n<command-name>/%s</command-name>" % (name, name)}}
+BASH105, BASH109, BASH113 = T("Bash", "b" * 40), T("Bash", "b" * 44), T("Bash", "b" * 48)   # 105 / 109 / 113 caracteres em JSON compacto
+T_WF = T("Workflow", "w" * 60)                                            # 129
+T_GREP = T("Grep", "g" * 20)                                              # 85
+T_LAZY = T("Lazy", "l", defer_loading=True)                               # adiada, com linha na listagem diferida (5 caracteres)
+T_LAZY2 = T("Lazy2", "l", defer_loading=True)                             # adiada SEM linha na listagem: custo não medido
+T_EARLY = T("Early", "e" * 10)                                            # 76: só existe num shape ANTERIOR à janela
+T_ADV = {"type": "advisor_x", "name": "advisor", "defer_loading": True}   # tool de SERVIDOR: o uso não aparece como tool_use
+T_PH = T("DeferredToolPlaceholder", "p", defer_loading=True)
+M = "-Users-athos-gt--gascity-gastown-hq--gc-agents-mayor"                # rótulo = últimos 24 caracteres do diretório
+def clean(P):
+    put(P, M, "s1.jsonl", [
+        A("2026-12-06T23:59:59Z", [TU("t-pre", "Workflow")], "m0"),                    # 1 s ANTES da janela: Workflow NÃO foi usada nela
+        A("2026-12-07T00:00:00Z", [TU("t-edge", "Lazy")], "m1"),                       # EXATAMENTE em --since: conta (>=) — a borda zero/não-zero da Lazy
+        U("2026-12-07T10:00:00Z", "[gascity] gastown.mayor • 2026-12-07T10:00:00Z\n\n# ctx"),   # a 1ª mensagem de usuário é o beacon
+        SL("oldcmd", "2026-12-06T12:00:00Z"),                                          # /comando antes da janela: não conta
+        SHAPE("2026-12-07T10:00:01Z", BASH105, T_WF, T_GREP, T_LAZY, T_LAZY2, T_ADV, T_PH), LISTING("2026-12-07T10:00:02Z", ""),
+        DELTA("2026-12-07T10:00:03Z", addedNames=["Lazy", "Other"], addedLines=["Lazy", "Other"], removedNames=[]),
+        A("2026-12-07T10:01:00Z", [{"type": "thinking", "thinking": "x"}], "m2"), A("2026-12-07T10:01:01Z", [TU("t1", "Bash")], "m2"),   # 1 registro por bloco, mesmo message.id
+        A("2026-12-07T10:01:01Z", [TU("t1", "Bash")], "m2"),                           # o MESMO bloco repetido: conta 1 vez
+        A("2026-12-07T10:01:01Z", [TU("t1b", "Bash")], "m2"),                          # OUTRO bloco (id diferente) da mesma message.id e mesma posição: conta (o defeito do gate ga-0g70nl)
+        A("2026-12-07T10:01:02Z", [TU("t2", "Bash")], "m3"),
+        A("2026-12-07T10:02:00Z", [TU("t3", "Skill", {"skill": "alpha"})], "m4"),
+        A("2026-12-07T10:02:01Z", [TU("t4", "Skill", {"skill": "gc-work", "args": "x"})], "m5"),   # 'gc-work' credita 'core.gc-work' (sufixo)
+        A("2026-12-07T10:03:00Z", [TU("t-sc", "Grep")], "m6", isSidechain=True),       # subagente: NÃO é do Mayor
+        SL("beta"), SL("beta"),                                                        # o MESMO registro duas vezes: conta 1
+        SHAPE("2026-12-10T00:00:00Z", T("Workflow", "w" * 600)),                       # EXATAMENTE em --until: fora (exclusivo), o schema da Workflow segue 129
+        A("2026-12-10T00:00:00Z", [TU("t-until", "Other")], "m7"),                     # EXATAMENTE em --until: fora (exclusivo)
+    ])
+    put(P, M, "s11.jsonl", [                                                           # sem beacon (retomada): papel pelo diretório; tem o estado de contexto MAIS RECENTE
+        U("2026-12-05T00:00:00Z", "<artifact-content-authored-by-others/> The summarized conversation…"),
+        SHAPE("2026-12-05T00:00:01Z", T_EARLY),                                       # ANTES da janela: o estado de contexto não é cortado por --since
+        SHAPE("2026-12-09T12:00:00Z", BASH113), LISTING("2026-12-09T12:00:01Z", ": described"),
+        A("2026-12-09T12:00:02Z", [TU("t13", "Bash")], "k1"),
+    ])
+    put(P, M, "s2.jsonl", [                                                            # retomada pós-compactação: SEM beacon, papel pelo diretório
+        U("2026-12-08T10:00:00Z", "<artifact-content-authored-by-others/> The summarized conversation…"),
+        SHAPE("2026-12-08T10:00:30Z", BASH109), LISTING("2026-12-08T10:00:40Z", ": older text"),    # mais ANTIGO que o do s11, lido DEPOIS dele: não pode vencer
+        {"type": "api-request-shape", "timestamp": "2026-12-08T10:00:20Z", "shape": {"tools": ["lixo", {"description": "sem nome"}, 5]}},   # registros malformados: pulados, o transcrito segue legível
+        {"type": "api-request-shape", "timestamp": "2026-12-08T10:00:21Z", "shape": "lixo"}, {"type": "attachment", "timestamp": "2026-12-08T10:00:22Z", "attachment": "lixo"},
+        DELTA("2026-12-08T10:00:45Z", addedNames=["Gone", "mcp__srv__a", "mcp__srv__b"], addedLines=["Gone", "mcp__srv__a", "mcp__srv__b"]),
+        DELTA("2026-12-08T10:00:46Z", addedNames=["Odd"]),                             # sem addedLines nem removedNames: o custo cai no nome
+        DELTA("2026-12-08T10:00:50Z", removedNames=["Gone"]),                          # sem addedNames: retirada da tool
+        A("2026-12-08T10:01:00Z", [TU("t6", "Bash")], "n1"), A("2026-12-08T10:02:00Z", [TU("t7", "Skill", {"skill": "alpha"})], "n2"),
+        A("2026-12-08T10:03:00Z", [TU("t8", "Skill", {"skill": ""})], "n3"), {"type": "user", "timestamp": "2026-12-08T10:04:00Z", "uuid": "u-exit", "message": {"content": "<command-name>/exit</command-name>"}},
+        A("2026-12-08T10:05:00Z", [{"type": "tool_use", "name": "Noid", "input": {}}], "n-noid"), A("2026-12-08T10:05:00Z", [{"type": "tool_use", "name": "Noid", "input": {}}], "n-noid"),   # sem id: chave = (message.id, posição, nome), conta 1
+        {"type": "assistant", "message": {"id": "n-nots", "content": [TU("t-nots", "Undated")]}},                # sem timestamp: conta como dentro da janela (nunca esconde um uso) e é CONTADO
+    ])
+    put(P, M, "s5.jsonl", [U("2026-12-01T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-01T10:00:01Z", T("Ghost", "g")), A("2026-12-01T10:01:00Z", [TU("t14", "Ghost")], "g1")])   # mtime na janela, eventos fora
+    put(P, "-dogs--gc-agents-dogs-gastown-dog-3", "s3.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.dog-3 • x"), A("2026-12-08T10:01:00Z", [TU("t9", "Workflow")], "o1")])   # outro papel
+    put(P, "-dogs--gc-agents-dogs-gastown-dog-4", "s3b.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.dog-4 • x")])                                                        # outro papel (2º)
+    put(P, "-other", "s4.jsonl", [U("2026-12-08T10:00:00Z", "oi sem beacon"), A("2026-12-08T10:01:00Z", [TU("t10", "Lazy")], "p1")])                                         # papel indecidível
+    put(P, M, "s0-old.jsonl", [U("2026-12-01T10:00:00Z", "[gascity] gastown.mayor • x"), A("2026-12-01T10:01:00Z", [TU("t11", "Workflow")], "q1")])
+    os.utime(P + "/" + M + "/s0-old.jsonl", (time.time() - 40 * 86400,) * 2)             # mtime antes da janela: nem é aberto
+def cli(P, *args):
+    r = subprocess.run([sys.executable, tool, "tool-usage", "--since", "2026-12-07T00:00:00Z", "--until", "2026-12-10T00:00:00Z", "--chars-per-token", "4"] + list(args),
+                       env=dict(os.environ, PPM_PROJECTS=P), capture_output=True, text=True)
+    return r.returncode, r.stdout, r.stderr
+
+# ── V1: tudo legível ──
+P1 = W + "/v1"; clean(P1)
+rc, out, err = cli(P1, "--json"); d = json.loads(out)
+chk("V1 rc 0 e leitura completa", (rc, d["complete"], d["cut_applied"]), (0, True, False))
+chk("V1 contabilidade das sessões", (d["files_in_mtime_window"], d["sessions_read"], d["role_src"], d["other_roles"], d["undecidable_role"], d["out_of_window"], d["unreadable_in_scope"]),
+    (7, 3, {"beacon": 1, "diretório": 2}, 2, 1, 1, []))
+chk("V1 1º evento na janela é o da borda --since; o último é o do s11 (lido ANTES do s2, que tem um mais antigo)", (d["first"], d["last"]), ("2026-12-07T00:00:00+00:00", "2026-12-09T12:00:02+00:00"))
+chk("V1 evento sem timestamp é contado", d["undated_events"], 1)
+by = {x["name"]: x for x in d["tools"]}
+row = lambda n, *f: tuple(by[n][k] for k in f)
+chk("V1 ordem: zero uso primeiro (maiores antes), depois os usados", [x["name"] for x in d["tools"]],
+    ["Workflow", "Grep", "Early", "mcp__srv__a", "mcp__srv__b", "Other", "Odd", "Lazy2", "advisor", "Bash", "Lazy", "Noid", "Skill", "Undated"])
+chk("V1 Bash: 5 usos (t1 uma vez só, t1b na mesma message.id, t2, t6, t13) em 3 sessões; o schema MAIS RECENTE (113, do s11) vence o do s2 lido depois: 29 tokens", row("Bash", "calls", "sessions", "kind", "chars", "tokens"), (5, 3, "carregada", 113, 29))
+chk("V1 Skill: 4 usos (alpha×2, gc-work, nome vazio) em 2 sessões — a tool Skill não está na wire list, então sem custo medido", row("Skill", "calls", "sessions", "kind", "tokens"), (4, 2, "não medida", None))
+chk("V1 Lazy: UM uso exatamente em --since (>=) = NÃO é zero; adiada, 5 chars, 2 tokens", row("Lazy", "calls", "sessions", "kind", "chars", "tokens"), (1, 1, "adiada", 5, 2))
+chk("V1 Workflow: uso 1 s antes da janela, de OUTRO papel e shape EXATAMENTE em --until não contam = ZERO uso, 129 chars, 33 tokens", row("Workflow", "calls", "sessions", "kind", "chars", "tokens"), (0, 0, "carregada", 129, 33))
+chk("V1 Grep: só em sidechain = ZERO; 85 chars, 22 tokens", row("Grep", "calls", "chars", "tokens"), (0, 85, 22))
+chk("V1 Other: uso EXATAMENTE em --until fica fora (exclusivo) = ZERO; adiada, 6 chars, 2 tokens", row("Other", "calls", "kind", "chars", "tokens"), (0, "adiada", 6, 2))
+chk("V1 Early: schema só de ANTES da janela ainda conta (estado de contexto não é cortado por --since); 76 chars, 19 tokens", row("Early", "calls", "kind", "chars", "tokens"), (0, "carregada", 76, 19))
+chk("V1 Odd: delta sem addedLines cai no nome (3+1 = 4 chars, 1 token); Lazy2: adiada sem linha = custo NÃO medido (None)", (row("Odd", "kind", "chars", "tokens"), row("Lazy2", "kind", "chars", "tokens")), (("adiada", 4, 1), ("adiada", None, None)))
+chk("V1 mcp__srv__a/b: 11+1 = 12 chars, 3 tokens cada; Gone foi retirada; Ghost (sessão sem evento na janela) não entra", (row("mcp__srv__a", "kind", "chars", "tokens"), row("mcp__srv__b", "chars", "tokens"), "Gone" in by, "Ghost" in by), (("adiada", 12, 3), (12, 3), False, False))
+chk("V1 Undated e Noid: usadas, fora dos schemas = não medida; o bloco sem id repetido conta 1", (row("Undated", "calls", "kind"), row("Noid", "calls", "kind")), ((1, "não medida"), (1, "não medida")))
+chk("V1 advisor é tool de servidor (o uso não vira tool_use): kind servidor, nunca candidata; o placeholder do harness nem aparece", (row("advisor", "kind", "calls"), "DeferredToolPlaceholder" in by), (("servidor", 0), False))
+chk("V1 candidatas a tool = só zero uso com leitura completa, maiores primeiro", [x["name"] for x in d["cand_tools"]], ["Workflow", "Grep", "Early", "mcp__srv__a", "mcp__srv__b", "Other", "Odd", "Lazy2"])
+lev = {x["name"]: x["lever"] for x in d["cand_tools"]}
+chk("V1 alavanca: tool carregada tira o schema; adiada só a linha; MCP avisa que não há precedente", [lev["Workflow"], lev["Other"], lev["mcp__srv__a"]],
+    ['permissions.deny += ["Workflow"] — tira o schema do contexto',
+     'permissions.deny += ["Other"] — tira só a linha da listagem diferida (o schema já não ocupa contexto)',
+     'permissions.deny += ["mcp__srv__a"] — tira só a linha da listagem diferida (o schema já não ocupa contexto) [tool MCP: nenhum mcp__ em deny_tools do manifesto, sem precedente medido — validar no corte]'])
+chk("V1 custo total das carregadas = Bash 29 + Workflow 33 + Grep 22 + Early 19", d["tokens_tools_loaded"], 103)
+sk = {x["name"]: x for x in d["skills"]}
+chk("V1 skills: zero uso primeiro (maiores antes); 'fake' dentro de descrição NÃO vira skill; a linha em branco final não conta", [x["name"] for x in d["skills"]], ["gamma", "plug:thing", "beta", "core.gc-work", "alpha"])
+chk("V1 alpha: 2 usos via Skill, 0 via /cmd, 2 sessões; 21 chars = 6 tokens", (sk["alpha"]["calls"], sk["alpha"]["via_skill"], sk["alpha"]["via_slash"], sk["alpha"]["sessions"], sk["alpha"]["chars"], sk["alpha"]["tokens"]), (2, 2, 0, 2, 21, 6))
+chk("V1 beta: /beta digitado (o registro repetido conta 1), entrada de 2 linhas (a 2ª começa com '- fake') = 25 chars = 7 tokens", (sk["beta"]["calls"], sk["beta"]["via_skill"], sk["beta"]["via_slash"], sk["beta"]["chars"], sk["beta"]["tokens"]), (1, 0, 1, 25, 7))
+chk("V1 core.gc-work creditada pelo uso 'gc-work' (sufixo): 1 uso, 24 chars = 6 tokens", (sk["core.gc-work"]["calls"], sk["core.gc-work"]["sessions"], sk["core.gc-work"]["chars"], sk["core.gc-work"]["tokens"]), (1, 1, 24, 6))
+chk("V1 gamma: ZERO uso; listagem MAIS RECENTE (s11, 19 chars) vence a do s2 lida depois = 5 tokens; plug:thing 16 chars = 4", (sk["gamma"]["calls"], sk["gamma"]["chars"], sk["gamma"]["tokens"], sk["plug:thing"]["chars"], sk["plug:thing"]["tokens"]), (0, 19, 5, 16, 4))
+chk("V1 candidatas a skill = gamma e plug:thing; total da listagem 6+7+5+6+4", ([x["name"] for x in d["cand_skills"]], d["tokens_skill_listing"]), (["gamma", "plug:thing"], 28))
+chk("V1 uso fora da listagem (nome vazio, comando nativo) fica VISÍVEL; /oldcmd de antes da janela não", [(x["name"], x["calls"], x["sessions"]) for x in d["skills_outside_listing"]], [("(Skill sem nome)", 1, 1), ("exit", 1, 1)])
+chk("V1 a alavanca da skill é o skillOverrides; a de plugin cita o enabledPlugins", [x["lever"] for x in d["cand_skills"]],
+    ['skillOverrides["gamma"] = "off"', 'skillOverrides["plug:thing"] = "off" (ou enabledPlugins {"<plugin plug>": false}: esconde TODAS as skills dele)'])
+rc, out, err = cli(P1)
+chk("V1 texto: cabeçalho, contabilidade e a frase 'nada foi cortado'", (rc,
+    "janela [2026-12-07T00:00:00+00:00 , 2026-12-10T00:00:00+00:00)  papéis: mayor" in out,
+    "sessões LIDAS no escopo: 3 (papel por beacon: 1, por diretório: 2)" in out, "ILEGÍVEIS no escopo: 0" in out,
+    "outros papéis 2, sem papel decidível 1" in out, "sem evento na janela 1" in out, "eventos sem timestamp contados como dentro da janela 1" in out, "(2 tool_use sem id de bloco: contadas por posição" in out,
+    "NADA FOI CORTADO e nenhuma config foi tocada. O corte é do Mayor." in out), (0,) + (True,) * 8)
+chk("V1 texto: candidatas agrupadas (MCP por servidor, avulsas, skills)", (
+    "tools carregadas/avulsas (6, ≈ 77 tokens)" in out, "tools MCP adiadas, por servidor (2 tools em 1 servidores" in out, "- mcp__srv: 2 tools, ≈ 6 tokens" in out,
+    "skills (2, ≈ 9 tokens de listagem)" in out, "- Lazy2 [adiada, custo não medi]" in out, "- Early [carregada, ~19 tokens]" in out), (True,) * 6)
+
+# ── V2: ilegível de OUTRO diretório (papel não verificável) é VISÍVEL mas não trava ──
+P2 = W + "/v2"; clean(P2); os.makedirs(P2 + "/-other/s9.jsonl")
+rc, out, err = cli(P2, "--json"); d = json.loads(out)
+chk("V2 ilegível fora do diretório do Mayor: contado como não verificável, leitura segue completa", (rc, d["complete"], len(d["unreadable_role_unverifiable"]), d["unreadable_in_scope"], d["files_in_mtime_window"]), (0, True, 1, [], 8))
+
+# ── V3: ILEGÍVEL no escopo (não abre / linha corrompida / vazio / registro que não é objeto / link quebrado) nunca vira zero uso ──
+P3 = W + "/v3"; clean(P3); MD = P3 + "/" + M
+os.makedirs(MD + "/s6-long-name.jsonl")                                        # diretório com nome de transcrito: open() falha
+put(P3, M, "s7.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), "{isto não é json", A("2026-12-08T10:01:00Z", [TU("t12", "Workflow")], "r1")])
+open(MD + "/s8.jsonl", "w").close()                                            # vazio: não prova que nada foi usado
+put(P3, M, "s9.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), "[1, 2]"])   # JSON válido que não é registro
+os.symlink(W + "/nao-existe-alvo", MD + "/s10.jsonl")                          # link quebrado: o stat falha e o transcrito NÃO some calado
+rc, out, err = cli(P3, "--json"); d = json.loads(out)
+chk("V3 rc 2 e leitura INCOMPLETA", (rc, d["complete"]), (2, False))
+chk("V3 cinco ilegíveis no escopo, cada um com rótulo (24 últimos do diretório / 8 primeiros do arquivo) e motivo", sorted(d["unreadable_in_scope"]),
+    [["town-hq--gc-agents-mayor/s10.json", "não leu (FileNotFoundError)"], ["town-hq--gc-agents-mayor/s6-long-", "não leu (IsADirectoryError)"],
+     ["town-hq--gc-agents-mayor/s7.jsonl", "1 linha(s) JSON ilegível(is)"], ["town-hq--gc-agents-mayor/s8.jsonl", "nenhum registro (arquivo vazio)"],
+     ["town-hq--gc-agents-mayor/s9.jsonl", "1 linha(s) JSON ilegível(is)"]])
+chk("V3 NENHUMA candidata é declarada (zero nas sessões lidas não é zero uso)", (d["cand_tools"], d["cand_skills"]), ([], []))
+by = {x["name"]: x for x in d["tools"]}
+chk("V3 a sessão ilegível não é lida pela metade: o uso do Workflow nela não entra (0) e ela não é contada como lida", (by["Workflow"]["calls"], d["sessions_read"]), (0, 3))
+rc, out, err = cli(P3)
+chk("V3 texto: 'nenhuma declarada — leitura INCOMPLETA (5 …' e nada cortado", (rc, "nenhuma declarada — leitura INCOMPLETA (5 transcrito(s) ilegível(is)" in out, "NADA FOI CORTADO. Este comando só mede." in out, "== CANDIDATAS A CORTE" in out), (2, True, True, False))
+rc, out, err = cli(P3, "--roles", "dog", "--json"); d = json.loads(out)
+chk("V3 --roles dog: os ilegíveis do diretório do Mayor saem do escopo mas são CONTADOS à parte; a leitura dos dogs é completa", (rc, d["complete"], d["sessions_read"], d["unreadable_other_dirs"], d["unreadable_in_scope"]), (0, True, 2, 2, []))
+
+# ── V4: sem amostra e sem diretório ──
+P4 = W + "/v4"; os.makedirs(P4 + "/-x")
+rc, out, err = cli(P4)
+chk("V4 nenhum transcrito = SEM AMOSTRA (exit 2), nunca uma tabela de zeros", (rc, "SEM AMOSTRA" in out, "== TOOLS" in out), (2, True, False))
+rc, out, err = cli(P4, "--json"); d = json.loads(out)
+chk("V4 --json sem sessão: leitura NÃO completa, sem candidatas", (rc, d["complete"], d["sessions_read"], d["cand_tools"], d["cand_skills"]), (2, False, 0, [], []))
+rc, out, err = cli(W + "/nao-existe")
+chk("V4 diretório de transcritos ausente: erro explícito, não 'sem sessão'", (rc != 0, "diretório de transcritos não encontrado" in err), (True, True))
+rc, out, err = cli(P1, "--roles", "dog")
+chk("V4 --roles dog lê só as sessões dos dogs (beacon) e o Mayor sai do escopo", (rc, "sessões LIDAS no escopo: 2" in out), (0, True))
+P5 = W + "/v5"; put(P5, "-dogs--gc-agents-dogs-gastown-dog-3", "s3.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.dog-3 • x"), A("2026-12-08T10:01:00Z", [TU("t9", "Workflow")], "o1")])
+rc, out, err = cli(P5, "--roles", "dog", "--json"); d = json.loads(out)
+chk("V5 UMA sessão lida e nada ilegível já é leitura completa (exit 0); a tool dela tem 1 uso em 1 sessão", (rc, d["complete"], d["sessions_read"], [(x["name"], x["calls"], x["sessions"]) for x in d["tools"]]), (0, True, 1, [("Workflow", 1, 1)]))
+print("\n".join(fails))
+print("DONE", len(fails))
+EOF
+TOUT="$(python3 "$W/tuse.py" "$TOOL" "$W" 2>&1)"
+case "$TOUT" in *"DONE 0") ok "tool-usage: 3 estados (usada / zero / ILEGÍVEL), bordas since/until, sidechain, papel por beacon e diretório, tokens e alavancas nos valores exatos" ;; *) bad "tool-usage: $TOUT" ;; esac
+cat > "$W/tuse_main.py" <<'EOF'
+import importlib.util, sys
+from unittest import mock
+spec = importlib.util.spec_from_file_location("ppm3", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+seen = {}
+with mock.patch.object(m, "cmd_tool_usage", side_effect=lambda a: seen.update(tu=a) or 0):
+    m.main(["tool-usage"])
+a = seen["tu"]
+got = (a.roles, a.since_hours, a.since, a.until, a.chars_per_token, a.json)
+want = ("mayor", 24, None, None, 4.0, False)
+try:
+    m.main(["tool-usage", "--since", "2026-12-07T00:00:00Z", "--since-hours", "5"])
+    excl = "aceitou os dois"
+except SystemExit as e:
+    excl = "exit %s" % e.code
+print("OK" if (got, excl) == (want, "exit 2") else "FAIL %r %r" % (got, excl))
+EOF
+[ "$(python3 "$W/tuse_main.py" "$TOOL" 2>/dev/null | tail -1)" = "OK" ] && ok "main: tool-usage tem papel mayor, 24 h, 4 caracteres/token por padrão; --since e --since-hours são excludentes" || bad "main: defaults/exclusão do tool-usage"
+
 echo; echo "== resultado: $PASS ok, $FAIL falha(s)"; [ "$FAIL" -eq 0 ]
