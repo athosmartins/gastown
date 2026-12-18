@@ -3,12 +3,12 @@
 
 PROBLEMA (medido 17/12): 27 serviços do WA rodavam código de 13-15/12 porque nada os reinicia fora do restart_policy.yaml; «no ar em 2 h» caiu a 71%.
 A CADA RODADA (launchd) lê o ranqueamento por SÍMBOLO do WA (daemon_refresh_advisory.py --json) e reinicia, UM por vez e do menos ao mais sensível, só os SYMBOL-CONFIRMED;
-CLOSURE-ONLY (só importa o arquivo) é cosmético e nunca é reiniciado. Reinício = kickstart -k, pid novo vivo e estável, porta de saúde se houver; um falhou -> PARA TUDO e avisa.
+CLOSURE-ONLY nunca é reiniciado: só importa o arquivo (cosmético) OU o ranqueamento não provou (race, closure não resolvível, SyntaxError, entrypoint ausente). Reinício = kickstart -k, pid novo vivo e estável, porta de saúde se houver; um falhou -> PARA TUDO e avisa.
 CLASSES (primeira que casa; o que nenhuma lista cita cai em window): own = demand_dashboard, pelo guardado do WA (rc 3/4/5 = adiado) · guarded = tem guarda em restart_guard_scripts (rc 0 reinicia) · skip = sensível
 SEM guarda, ou clone que não é o checkout de runtime · window = notify_only_locked e quem ENVIA a cliente (SENDERS): só 00-06 h · plain = revisado como sem estado nem envio (allowlist). window e plain só sem cliente HTTP em voo.
 TRÊS ESTADOS em toda leitura (tem / não tem / não consegui ler): ranqueamento ou política ilegíveis -> nada é reiniciado (rc 1; 3 rodadas cegas seguidas avisam o Mayor); estado
 ilegível ou que não grava -> idem (rc 1); checkout do WA atrás de origin/main ou ilegível -> adia tudo (reiniciar não carregaria o merge: tempestade). Mesmo serviço: 1 restart por
-COOLDOWN_SEC; 2 falhas sem sucesso entre elas = quarentena. Depois de reiniciar apaga os carimbos de re-check do reconciler (ele solta o pending-restart com prova).
+COOLDOWN_SEC; 2 falhas sem sucesso entre elas = quarentena. A janela, o cooldown, last_try/last_ok e a quarentena leem clock() ao decidir/agir (last_ok = hora em que o reinício terminou). Depois de reiniciar apaga os carimbos de re-check do reconciler (ele solta o pending-restart com prova).
 WSR_ENABLED=0 -> no-op. WSR_DRY_RUN != 0 -> só loga (leituras e guardas rodam; nenhum kickstart, estado, notify nem carimbo). Instância única (flock).
 """
 import fcntl
@@ -46,6 +46,13 @@ PLAIN_OK = ("contacts-auth", "campaign-api", "chip-ban-watchdog", "inbound-docum
 OWN_GUARD = {"demand_dashboard.py": "scripts/restart_demand_dashboard_guarded.sh"}
 RANK = {"plain": 0, "guarded": 1, "own": 2, "window": 3}      # do menos ao mais sensível
 STATE_FILE = os.path.join(STATE_DIR, "wa-symbol-restarter.json")
+# WSR_NOW (só selftest/repro). vazio → relógio real; ilegível (não numérico) → ValueError na importação: o job morre antes de ler ou agir, nada é reiniciado
+NOW_FIXED = int(E("WSR_NOW")) if E("WSR_NOW") else None
+
+
+def clock():
+    """Hora de AGORA, lida na hora de decidir e de agir, nunca a do início da rodada: o ranqueamento leva ~16 min de relógio (ga-ultd2lp.2, gate 1)."""
+    return NOW_FIXED if NOW_FIXED is not None else int(time.time())
 
 
 def log(msg):
@@ -341,7 +348,7 @@ def clear_rechecks():
         log("WARN: carimbos de re-check não limpos (%s)" % e)
 
 
-def run_cycle(now):
+def run_cycle():
     log("start")
     st = load_state()
     if st is None or (not DRY_RUN and not save_state(st)):
@@ -365,15 +372,19 @@ def run_cycle(now):
     synced = checkout_synced() if any(p[3] != "skip" for p in plan) else True
     done, failed, stopped = [], None, False
     for _, label, it, klass, why in plan:
-        verdict, m = decide(it, klass, why, pol, st, now, synced)
+        verdict, m = decide(it, klass, why, pol, st, clock(), synced)
         if verdict != "go":
             log("%s %s [%s]: %s" % (verdict.upper(), label, klass, m))
+            continue
+        t_act = clock()          # as sondas de «ocioso» e as guardas levaram tempo: se o relógio saiu da janela até aqui, não age
+        if klass == "window" and not in_window(t_act):
+            log("DEFER %s [%s]: saiu da janela %02d-%02d h durante as sondas" % (label, klass, WINDOW[0], WINDOW[1]))
             continue
         if DRY_RUN:
             log("WOULD restart %s [%s]: %s" % (label, klass, m))
             continue
         ls = st["labels"].setdefault(label, {})
-        ls["last_try"] = now
+        ls["last_try"] = t_act
         if not save_state(st):                          # sem gravar não há cooldown nem quarentena: não age
             log("STATE-ERROR sem gravar o estado antes de reiniciar %s: paro (nada foi reiniciado por esta rodada depois daqui)" % label)
             stopped = True
@@ -386,14 +397,14 @@ def run_cycle(now):
         if res == "defer":
             log("DEFER %s [%s]: %s" % (label, klass, m2))
         elif res == "ok":
-            ls.update(last_ok=now, fails=0)
+            ls.update(last_ok=clock(), fails=0)
             save_state(st)
             done.append(label)
             log("RESTARTED %s [%s]: %s" % (label, klass, m2))
         else:
             ls["fails"] = ls.get("fails", 0) + 1
             if ls["fails"] >= 2:
-                ls["quarantine_until"] = now + QUARANTINE_SEC
+                ls["quarantine_until"] = clock() + QUARANTINE_SEC
             save_state(st)
             failed = (label, m2, ls["fails"])
             log("FAIL %s [%s]: %s — PARO TUDO" % (label, klass, m2))
@@ -419,7 +430,7 @@ def main():
     except OSError:
         log("outra instância em andamento: saindo")
         return 0
-    return run_cycle(int(E("WSR_NOW") or time.time()))
+    return run_cycle()
 
 
 if __name__ == "__main__":

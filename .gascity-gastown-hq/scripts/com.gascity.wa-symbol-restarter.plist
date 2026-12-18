@@ -3,27 +3,21 @@
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.gascity.wa-symbol-restarter</string>
-
   <!-- WA Symbol Restarter (2026-12-18, ga-ultd2lp.2): depois do merge, reinicia SO os servicos do WA que usam o codigo que mudou (ranqueamento por simbolo), um por vez;
        para tudo e avisa se um falhar; quem envia a cliente so reinicia 00-06 h. KILL-SWITCH WSR_ENABLED=0; WSR_DRY_RUN=1 so loga. Instancia unica (flock): o StartInterval
        1811 e primo e fora das faixas em uso. NAO ESTA CARREGADO AO MERGEAR (mergeado != vivo). Carregar: docs/runbooks/wa-symbol-restarter.md. -->
-
   <key>ProgramArguments</key>
   <array>
     <string>/usr/bin/python3</string>
     <string>/Users/athos/gt/.gascity-gastown-hq/scripts/wa-symbol-restarter.py</string>
   </array>
-
   <key>WorkingDirectory</key>
   <string>/Users/athos/gt/.gascity-gastown-hq</string>
-
   <key>StartInterval</key><integer>1811</integer>
-
   <key>StandardOutPath</key>
   <string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/wa-symbol-restarter.out</string>
   <key>StandardErrorPath</key>
   <string>/Users/athos/gt/.gascity-gastown-hq/.gc/logs/wa-symbol-restarter.err</string>
-
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
