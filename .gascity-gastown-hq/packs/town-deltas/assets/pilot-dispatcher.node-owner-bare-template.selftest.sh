@@ -3,7 +3,8 @@
 #
 # THE FINDING. The own-owner guard of _neverstarted_recover_db (ga-a6t645j) holds the bead of an owner that _session_is_live_builder calls live, unless _session_owner_all_dead proves
 # every session of the alias dead. _session_is_live_builder answers through bead_state._match_live_session, whose reverse-prefix rule (assignee.startswith(s + '-')) lets a session that
-# carries only a BARE template name vouch for any alias under it: the live roster has 19 open asleep pool sessions with agent_name='ps-worker', so ps-worker-remote-1 and
+# carries only a BARE template name vouch for any alias under it: the gate reviewer read 19 open asleep pool sessions with agent_name='ps-worker' off the live roster (gate_run ga-lkdc5ome; its measurement, not
+# re-read by the builder: the mini 16 has no view of the city's roster, and the number moves with the roster), so ps-worker-remote-1 and
 # ps-worker-awispdeadxyz (no session at all, or only a closed one) read as LIVE. _session_owner_all_dead only looks at sessions that carry the alias itself, finds none, and says
 # "not proven": the bead is KEPT, sweep after sweep, though nothing builds it. (wa-worker-* and gastown.dog-* are unaffected today only because no row carries a bare 'wa-worker' /
 # 'gastown.dog' identifier; the mechanism is the same.) The older fixtures (pilot-dispatcher.node-owner-liveness.selftest.sh) give every row agent_name = alias, so this shape was never run.
@@ -103,7 +104,7 @@ row() {
     '{id:$id, name:$a, alias:$a, session_name:$sn, agent_name:$a, template:$tpl, state:$s, closed:$c, created_at:$iso} | if $s == "__none__" then del(.state) else . end'
 }
 # bare <template> <state|__none__> [closed true|false] — a pool row that carries NO alias: agent_name is the bare template name ('ps-worker'), the names are a pool wisp name. This is the
-# shape the live roster has 19 of for ps-worker, and the one every fixture of node-owner-liveness lacks.
+# shape the gate reviewer read 19 of off the live roster for ps-worker (gate_run ga-lkdc5ome), and the one every fixture of node-owner-liveness lacks.
 bare() {
   local t="$1" s="$2" c="${3:-false}"
   jq -nc --arg t "$t" --arg s "$s" --argjson c "$c" --arg iso "$(iso "$BORN")" --arg sn "${t}-awisp${RANDOM}${RANDOM}" --arg id "ga-b${RANDOM}${RANDOM}" \
@@ -144,7 +145,9 @@ live_rc() {
 helper_rc() {
   local ok_env=("_DEADWORKER_OK=${H_OK-1}")
   [ "${H_OK-1}" = NONE ] && ok_env=()
-  env "${ok_env[@]}" _SESSIONS_JSON="$2" _PILOT_ROSTER_BLIND_SINCE="${4:-}" bash -c '. "$1"; _session_owner_all_dead "$2" "${3:-}"' _ "$WORK/fns.sh" "$1" "${3:-}" >/dev/null 2>&1
+  # vazio (H_OK=NONE: ok_env is empty) → env gets no assignment and the child has no _DEADWORKER_OK at all (BT-H8d); "${ok_env[@]}" of an EMPTY array aborts bash 3.2.57 (/bin/bash, the shell of the mini's daemons) under set -u
+  # ("ok_env[@]: unbound variable", before it could print the rc), so the expansion is guarded: ${ok_env[@]+…} gives the same words on bash 3.2 and 5.x and nothing for an empty array. falhou/ilegível → n/a: nothing is read here
+  env ${ok_env[@]+"${ok_env[@]}"} _SESSIONS_JSON="$2" _PILOT_ROSTER_BLIND_SINCE="${4:-}" bash -c '. "$1"; _session_owner_all_dead "$2" "${3:-}"' _ "$WORK/fns.sh" "$1" "${3:-}" >/dev/null 2>&1
   echo $?
 }
 want_rc() { # want_rc <label> <want rc> <got rc>
