@@ -48,6 +48,8 @@ class World:
         self.kick_rc, self.no_new_pid, self.unstable, self.lc_fail, self.git_rc = 0, set(), set(), False, 0
         self.established, self.lsof_rc, self.guard, self.own_rc, self.adv, self.lsof_weird, self.dead = {}, 0, {}, 0, None, False, set()
         self.adv_sec = self.tick = 0                    # segundos de relógio que o ranqueamento e cada lsof/kickstart gastam (956 s medidos no ranqueamento, 18/12)
+        self.ps_force = {}                              # pid -> [resposta, ...] do ps (None = não rodou): a última vale para sempre; sem entrada, o ps responde pelo `dead`
+        self.break_state_on_kick = self.break_state_on_advisory = False   # o disco enche DEPOIS do kickstart / DURANTE o ranqueamento: o gravo seguinte falha com erro de SO de verdade
 
     def sh(self, argv, timeout):
         a0 = os.path.basename(argv[0])
@@ -60,11 +62,17 @@ class World:
         if a0 == "launchctl":
             lab = argv[3].split("/")[-1]
             self.kicks.append(lab)
+            if self.break_state_on_kick:
+                os.makedirs(W.STATE_FILE + ".tmp", exist_ok=True)
             if self.kick_rc == 0 and lab not in self.no_new_pid:
                 self.pids[lab] += 1000
             return (self.kick_rc, "")
         if a0 == "ps":
-            return (1, "") if int(argv[-1]) in self.dead else (0, "00:05\n")
+            pid = int(argv[-1])
+            if self.ps_force.get(pid):
+                f = self.ps_force[pid]
+                return f.pop(0) if len(f) > 1 else f[0]
+            return (1, "") if pid in self.dead else (0, "00:05\n")
         if a0 == "lsof":
             pid = int(argv[argv.index("-p") + 1])
             if self.lsof_rc is None:
@@ -92,6 +100,8 @@ def run(world, now=NOON, pol=POL, state=None, healthy=True):
 
     def advisory():
         T[0] += world.adv_sec
+        if world.break_state_on_advisory:
+            os.makedirs(W.STATE_FILE + ".tmp", exist_ok=True)
         return world.adv or ("ok", ([i for i in world.items], 0, 0))
     W.read_advisory = advisory
     W.load_policy = lambda: pol
@@ -171,6 +181,11 @@ for name, ret, want in (("falhou (rc 1)", (1, ""), "blind"), ("rc 1 mesmo com JS
 R.sh = lambda a, t: (0, json.dumps({"guarded_symbol_confirmed": [good, dict(good, label="a b"), dict(good, pid="5"), dict(good, reach={"reaches": "yes"}), "x"], "guarded_closure_only": [1, 2]}))
 s_, (items, nclo, nbad) = R.read_advisory()
 check("advisory: só o item íntegro; os 4 tortos contados; closure só contada", s_ == "ok" and len(items) == 1 and nbad == 4 and nclo == 2, str((len(items), nbad, nclo)))
+# ── ps (ga-2flavjz): TRÊS estados. «Não consegui ler» não é «o processo morreu» (SKIP «já reiniciado») nem «vivo» (prova do pid novo) ───────────────────────
+for name, ret, want in (("vivo (rc 0 com a linha)", (0, "00:05\n"), True), ("sem o processo (rc 1, sem saída)", (1, ""), False), ("não rodou / estourou o tempo", None, None), ("rc 2 (erro de uso)", (2, ""), None),
+                        ("rc 127", (127, ""), None), ("rc 0 sem linha (contradiz o rc)", (0, ""), None), ("rc 0 só com espaço (contradiz o rc)", (0, " \n"), None), ("rc 1 com linha (contradiz o rc)", (1, "00:05\n"), None)):
+    R.sh = lambda a, t, r=ret: r
+    check("alive: " + name, R.alive(7) is want, repr(R.alive(7)))
 # ── run_cycle ─────────────────────────────────────────────────────────────────────────────────────────────────────
 A, B, C = it("getzip_api.py", 100), it("clientes_dashboard.py", 200), it("central_sender.py", 300)
 w = World([A])
@@ -195,6 +210,19 @@ def go(items, now=NOON, state=None, pids=None, pol=POL, healthy=True, **knobs):
     return w, rc, out
 
 
+def go_broken(items, **kw):
+    """go() com o disco que enche no meio da rodada (break_state_on_kick / break_state_on_advisory): o .tmp do estado vira DIRETÓRIO e o gravo seguinte falha de verdade."""
+    try:
+        return go(items, **kw)
+    finally:
+        if os.path.isdir(W.STATE_FILE + ".tmp"):
+            os.rmdir(W.STATE_FILE + ".tmp")
+
+
+def warn_for(out, *words):
+    return any("WARN" in ln and all(x in ln for x in words) for ln in out.splitlines())
+
+
 W.DRY_RUN = True
 w, rc, out = go([A])
 W.DRY_RUN = False
@@ -217,6 +245,33 @@ w, rc, out = go([A], dead={100})
 check("o processo do ranqueamento já não existe: já reiniciado, não reinicia", w.kicks == [] and "SKIP" in out and "já reiniciado" in out, out)
 w, rc, out = go([A], pids={A["label"]: None})
 check("sem pid vivo (não está rodando): não reinicia", w.kicks == [] and "SKIP" in out)
+# ps que não responde (ga-2flavjz): ADIA com «ps ilegível», nunca «o processo não existe mais: já reiniciado»; nada é gravado para o serviço
+for name, forced in (("ps não rodou", None), ("ps rc 2", (2, "")), ("ps rc 0 sem linha", (0, "")), ("ps rc 1 com linha", (1, "00:05\n"))):
+    w, rc, out = go([A], ps_force={100: [forced]})
+    check("adia (DEFER «ps ilegível»), não pula: " + name, w.kicks == [] and rc == 0 and "DEFER" in out and "ps ilegível" in out and "SKIP" not in out and "já reiniciado" not in out and A["label"] not in st().get("labels", {}), out)
+# a prova do pid novo também lê o ps: ilegível NÃO prova (falha e para tudo, nunca aceita), e o motivo diz o que foi
+for name, forced, want_in, want_out in (("ps ilegível ao procurar o pid novo", [None], ("sem pid novo vivo", "ps ilegível"), ()), ("ps diz «sem o processo» ao procurar o pid novo", [(1, "")], ("sem pid novo vivo",), ("ps ilegível",)),
+                                        ("ps ilegível ao conferir a estabilidade", [(0, "00:01\n"), None], ("ps ilegível: não provei que o pid novo 1100 ficou estável",), ("sem pid novo vivo",)),
+                                        ("ps diz «sem o processo» ao conferir a estabilidade", [(0, "00:01\n"), (1, "")], ("pid novo 1100 não ficou estável",), ("ps ilegível",))):
+    w, rc, out = go([A], ps_force={1100: forced})
+    ls = st()["labels"][A["label"]]
+    check("prova do pid novo: " + name, rc == 1 and len(w.kicks) == 1 and "FAIL" in out and "PARO TUDO" in out and ls["fails"] == 1 and "last_ok" not in ls and w.notes[-1][3] == "4"
+          and all(x in out for x in want_in) and not any(x in out for x in want_out), out)
+w, rc, out = go([A])
+check("estado que grava: nenhum WARN", "WARN" not in out, out)
+w, rc, out = go([it("alfa_api.py", 1)], no_new_pid={"com.x.alfa-api"})
+check("falha com estado que grava: nenhum WARN", rc == 1 and "FAIL" in out and "WARN" not in out, out)
+# o disco enche DEPOIS do gravo de antes do kickstart (ga-2flavjz): o que já aconteceu não se desfaz, e o log AVISA o que a próxima rodada deixa de ver
+w, rc, out = go_broken([A], break_state_on_kick=True)
+check("reinício ok + disco cheio: o reinício vale (rc 0) e o WARN diz que o cooldown não ficou", w.kicks == [A["label"]] and rc == 0 and "RESTARTED" in out and warn_for(out, A["label"], "cooldown"), out)
+w, rc, out = go_broken([it("alfa_api.py", 1)], break_state_on_kick=True, no_new_pid={"com.x.alfa-api"})
+check("1ª falha + disco cheio: PARO TUDO como antes e o WARN diz que a contagem de falhas não ficou (ainda sem quarentena a perder)", rc == 1 and "PARO TUDO" in out and warn_for(out, "com.x.alfa-api", "contagem de falhas") and not warn_for(out, "quarentena"), out)
+w, rc, out = go_broken([it("alfa_api.py", 1)], break_state_on_kick=True, no_new_pid={"com.x.alfa-api"}, state={"labels": {"com.x.alfa-api": {"fails": 1}}})
+check("2ª falha + disco cheio: o WARN diz que a quarentena não ficou", rc == 1 and "PARO TUDO" in out and warn_for(out, "com.x.alfa-api", "quarentena"), out)
+w, rc, out = go([A], state={"blind": 2, "blind_alerted": False})
+check("leitura boa depois de rodadas cegas, estado que grava: zera sem WARN", st()["blind"] == 0 and "WARN" not in out, out)
+w, rc, out = go_broken([A], state={"blind": 2, "blind_alerted": False}, break_state_on_advisory=True)
+check("leitura boa depois de rodadas cegas + disco cheio: o WARN diz que a contagem não foi zerada", warn_for(out, "rodadas cegas"), out)
 WR = it("wrapper_api.py", 100)                                   # wrapper .sh: pid do job (777) ≠ pid do .py (100)
 w, rc, out = go([WR], pids={"com.x.wrapper-api": 777})
 check("pid do job ≠ pid do .py (wrapper): reinicia e prova o pid novo contra o do job", w.kicks == ["com.x.wrapper-api"] and w.pids["com.x.wrapper-api"] == 1777)
