@@ -13,7 +13,7 @@ ANOMALIAS  Cada regra tem TRÊS estados: anomalia · ok · não medido. «Não m
   conta_fora_do_ritmo o limitador: uma conta usou da semana mais do que a fração da semana que já passou (+5 pontos de folga). Fonte: `.gc/token-pace.json` (contrato abaixo); sem o arquivo = não medido.
 CONTRATO DO RITMO  `.gc/token-pace.json` = {"gerado_em": <epoch>, "contas": {"<conta>": {"usado_pct": 0..100, "decorrido_pct": 0..100}}}. Quem o grava é o medidor da ga-nx5cqvk.1 / o freio da .5; arquivo velho (> 6 h), torto ou ausente = não medido.
 CADÊNCIA  O job roda a cada 5 min e o script só mede quando passaram 60 min da última medida (o ritmo do cron antigo); `--force` mede já. A cadência por presença do Athos e o resumo do dia entram na ga-nx5cqvk.4.2.
-EFEITOS  Anomalia nova ou que persiste depois de 3 h: UMA bead P0 (task, origem:production-checkin, roteada a `gastown.dog` por `gc.routed_to`, sem rótulo de aprovação; 1 viva por vez — aberta, em andamento, bloqueada ou adiada —, as seguintes viram comentário) e UM notify P4. O aviso só conta como dado se a bead existe E o notify CHEGOU: o script chama o notify com NOTIFY_FORCE_PUSH=1 (senão o roteador o manda ao resumo) e NOTIFY_STRICT_EXIT=1 (um rc por desfecho) e só conta rc 0 (push com 2xx) ou 10 (segurado até as 7h pelo silêncio 22h–7h; fica no history.db e o flush das 7h o empurra). 11 (dedup de mesmo título), 12 (resumo/teto), 13, 14, 1 e qualquer outro rc = NÃO chegou. Se não chegou a ninguém: a cadência NÃO anda (o tick de 5 min seguinte mede de novo), a causa vai ao stderr e o exit é 3. Se a bd falhou, o notify é tentado assim mesmo, dizendo «bead NÃO criada» (no máximo 1 a cada 3 h): o notify não depende do Dolt. Funil ilegível ou que não rodou = rodada CEGA: notify (1 a cada 6 h) e exit 1, e a próxima tentativa é na cadência (60 min); silêncio aqui NÃO é produção saudável. Estado em `.gc/production-checkin/state.json` (escrita atômica, instância única por flock; estado que não grava, ou pasta de estado/lock que não abre = exit 3, ou 1 na rodada cega). `--dry-run` só calcula e imprime: não escreve estado, não cria bead, não avisa.
+EFEITOS  Anomalia nova ou que persiste depois de 3 h: UMA bead P0 (task, origem:production-checkin, roteada a `gastown.dog` por `gc.routed_to`, sem rótulo de aprovação; 1 viva por vez — aberta, em andamento, bloqueada ou adiada —, as seguintes viram comentário) e UM notify P4. O aviso só conta como dado se a bead existe E o notify CHEGOU: o script chama o notify com NOTIFY_FORCE_PUSH=1 (senão o roteador o manda ao resumo) e NOTIFY_STRICT_EXIT=1 (um rc por desfecho) e só conta rc 0 (push com 2xx) ou 10 (segurado até as 7h pelo silêncio 22h–7h; fica no history.db e o flush das 7h o empurra). 11 (dedup de mesmo título), 12 (resumo/teto), 13, 14, 1 e qualquer outro rc = NÃO chegou. Se não chegou a ninguém: a cadência NÃO anda (o tick de 5 min seguinte mede de novo), a causa vai ao stderr e o exit é 3. Se a bd falhou, o notify é tentado assim mesmo, dizendo «bead NÃO criada» (no máximo 1 a cada 3 h): o notify não depende do Dolt. Funil ilegível ou que não rodou = rodada CEGA: notify (1 a cada 6 h) e exit 1, e a próxima tentativa é na cadência (60 min); silêncio aqui NÃO é produção saudável. Estado em `.gc/production-checkin/state.json` (escrita atômica, instância única por flock; estado que não grava, ou pasta de estado/lock que não abre = exit 3, ou 1 na rodada cega). Estado que não lê (JSON torto ou de 0 bytes, editado à mão, ou que não é um objeto) = a rodada recomeça do zero (cadência, cooldowns, bead pendente e hora examinada voltam ao início) e DIZ no stderr, com a causa (o mesmo texto vai em `nota_estado` do `--json`); exit 0. Estado ausente é a 1ª rodada e não diz nada. `--dry-run` só calcula e imprime: não escreve estado, não cria bead, não avisa.
 Env: GC_CITY_PATH · PCI_ROUTE (rota da bead, padrão gastown.dog) · de teste: PCI_FUNNEL · PCI_BD · PCI_NOTIFY · PCI_PACE_FILE · PCI_STATE_DIR · PCI_DISK_FREE_GB.
 CÓDIGOS  0 rodou (ou ainda não era a hora) · 1 rodada cega · 2 uso · 3 anomalia que não chegou a ninguém (bd falhou, ou notify que não entregou: rc fora de 0/10) ou estado que não gravou/abriu.
 """
@@ -333,12 +333,15 @@ def rodar_funil():
 # ---------------------------------------------------------------- rodada
 
 def carregar_estado():
+    """-> (estado, nota). Três estados, nunca dois: lido = (dict, ""); arquivo ausente = ({}, ""), a 1ª rodada, sem nada a dizer; ilegível, ou lido mas não é um objeto JSON = ({}, nota com a causa). A rodada recomeça do zero e quem chama TEM de dizer isso: ela regrava o estado no fim (a menos que seja `--dry-run` ou a gravação falhe) e aí a pista some."""
+    # vazio (arquivo ausente) → ({}, "") sem nota: é a 1ª rodada; falhou/ilegível (JSON torto, arquivo de 0 bytes, permissão, pasta no lugar) ou lido mas não é objeto → ({}, nota com a causa): nunca o mesmo resultado que «vazio»
     est, d = ler_json(os.path.join(STATE_DIR, "state.json"))
     if est == "ok" and isinstance(d, dict):
         return d, ""
     if est == "ausente":
         return {}, ""
-    return {}, "estado anterior ilegível: recomeçou do zero"
+    causa = d if est == "ilegivel" else f"lido, mas não é um objeto JSON: {type(d).__name__}"
+    return {}, f"estado anterior ilegível ({causa}): recomeçou do zero (cadência, cooldowns dos avisos, bead pendente e hora examinada voltaram ao início)"
 
 
 def gravar_estado(st):
@@ -376,6 +379,8 @@ def entregar(devidas, ativas, st, agora, res):
 
 def rodada(agora, forcar, dry):
     st, nota_estado = carregar_estado()
+    if nota_estado:  # `res` (onde a nota também vai, em `nota_estado`) só chega a quem roda com --json; o launchd lê stdout e stderr, e sem esta linha a rodada recomeçava do zero em silêncio (ga-1dd5hvr)
+        print(f"production-checkin: {nota_estado}", file=sys.stderr)
     cad = CADENCIA_MIN
     ultimo = num(st.get("ultima_rodada"))
     if not forcar and ultimo is not None and 0 <= agora - ultimo < cad * 60:
