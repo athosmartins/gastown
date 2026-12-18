@@ -13,7 +13,8 @@ marcador de uma linha; `grep -n 'td:' <este arquivo>` lista os pontos de entrada
   engine-window-patch · nudge-permission-dialog · research-only-channels ·
   next-action-mayor-waiting · assignee-when-building · tipo-de-bead (todos menos o revisor) · claudemd-carryover ·
   dolt-cleanup-hazards · e12-write-time-doctrine (título: Write-time doctrine — experiment E12 (ga-4q2zo5); GERADA por e12-crew-doctrine.sh a partir do e12_block_text; não edite o corpo à mão) ·
-  ram-heavy-hetzner (crew + dog/ps-worker/wa-worker) · repro-lock (dog/wa-worker) · witness-startup · patrol-bootstrap
+  ram-heavy-hetzner (crew + dog/ps-worker/wa-worker) · repro-lock (dog/wa-worker) · witness-startup · patrol-bootstrap ·
+  mayor-contexto-enxuto (só o Mayor, TD_ROLE=mayor; o Mayor também deixa de receber as seções de worker/witness, ga-nx5cqvk.6)
 */ -}}
 {{/* td:core:intro */ -}}
 ### Town Deltas (ADITIVO — não substitui operational-awareness nativo)
@@ -847,7 +848,7 @@ código alheio pra dentro de um guard de segurança:
 limpo, e numa árvore com várias sessões concorrentes isso quase nunca é
 verdade.
 
-{{ if or (not .TD_ROLE) (eq .TD_ROLE "dog") -}}{{/* td:nudge-permission-dialog */ -}}
+{{ if or (not .TD_ROLE) (eq .TD_ROLE "dog") (eq .TD_ROLE "mayor") -}}{{/* td:nudge-permission-dialog */ -}}
 **`gc session nudge` NÃO destrava um diálogo de permissão aberto — exige
 keystroke direto no pane (ga-q640n/ga-iog1v).** A doutrina nativa "sempre
 nudge, nunca tmux send-keys" tem uma exceção real e já confirmada num
@@ -874,7 +875,7 @@ receber essa mensagem específica, o pane já está confirmado, pule direto
 para o passo de send-keys em vez de tentar nudge.
 
 {{ end -}}
-{{ if or (not .TD_ROLE) (eq .TD_ROLE "dog") (eq .TD_ROLE "ps-worker") (eq .TD_ROLE "wa-worker") -}}{{/* td:research-only-channels */ -}}
+{{ if or (not .TD_ROLE) (eq .TD_ROLE "dog") (eq .TD_ROLE "mayor") (eq .TD_ROLE "ps-worker") (eq .TD_ROLE "wa-worker") -}}{{/* td:research-only-channels */ -}}
 **Dispatch "research-only" (não edite arquivos) não cobre o canal REDE — só
 nomeia o filesystem (ga-1udgm).** Um fork despachado com a instrução explícita
 `Research-only task (do NOT edit any files)` pra mapear
@@ -1073,7 +1074,7 @@ Mayor); exit 2 = nada foi sondado (sem identidade, ou argumento errado); exit 0 
 stderr = achou, mas um tier anterior estava ilegível (pode haver bead de prioridade maior escondida —
 trate a bead, e avise o Mayor). O `sh -c` longo de 1a/1b do prompt só vale se o script não puder rodar.
 
-{{ if or (not .TD_ROLE) (eq .TD_ROLE "dog") (eq .TD_ROLE "ps-worker") (eq .TD_ROLE "wa-worker") -}}{{/* td:next-action-mayor-waiting */ -}}
+{{ if or (not .TD_ROLE) (eq .TD_ROLE "dog") (eq .TD_ROLE "mayor") (eq .TD_ROLE "ps-worker") (eq .TD_ROLE "wa-worker") -}}{{/* td:next-action-mayor-waiting */ -}}
 **Vai PARAR esperando decisão de outro agente (Mayor, tipicamente)? Grave na
 BEAD antes de parar — nudge sozinho te deixa INVISÍVEL (ga-1ygf6o).** MEDIDO
 ao vivo 21/08: um crew perguntou ao Mayor o que fazer, escreveu a pergunta
@@ -1171,7 +1172,7 @@ sem dono = disponível pra despacho. Sem ela, esta regra vira decorativa e
 ninguém aplica.
 
 {{ end -}}
-{{ if or (not .TD_ROLE) (eq .TD_ROLE "dog") (eq .TD_ROLE "ps-worker") (eq .TD_ROLE "wa-worker") -}}{{/* td:tipo-de-bead */ -}}
+{{ if or (not .TD_ROLE) (eq .TD_ROLE "dog") (eq .TD_ROLE "mayor") (eq .TD_ROLE "ps-worker") (eq .TD_ROLE "wa-worker") -}}{{/* td:tipo-de-bead */ -}}
 **Ao criar uma bead, o TIPO diz se ela gera código: pergunte «isto vai gerar diff?» (Athos 07/12, wa-dmdx25; ga-kjmvhud).** O 🏁 Done do painel separa «com código × sem código» pelo tipo, e `bd create` sem `-t` faz `task`, que conta como COM código.
 - **Vai gerar diff** (código, teste, doc, prompt) → `feature`, `bug`, `task` ou `chore`, como sempre; passa pelo gate.
 - **Não gera diff, é uma AÇÃO** (religar aparelho, conferir no ar, cadastro, pedido externo) → `bd create -t ops`. Termina sem commit e sem gate: `bd close <id> --reason "<o que foi feito ou medido>"`.
@@ -1190,7 +1191,7 @@ ninguém aplica.
 
 **Bateria de mutantes e selftest pesado rodam SEMPRE com teto de escrita por arquivo (`ulimit -f`) — um laço que só escreve zera o disco e o piso do guarda não o vê (ga-e6ug8gq, P0).** Em 27/10 05:09-05:24 uma bateria de mutantes montada à mão sobre o selftest de um gate rodou um mutante de awk que entrou em laço e gravou 4,2 GB e depois 5,6 GB em `$TMPDIR/…/tip.out.cut` (um arquivo cada vez): o disco do mini bateu em 0 duas vezes e o Dolt do hq ficou com ENOSPC pegajoso até `gc dolt restart --force`. O piso de disco do `heavy-guard.sh` é lido ANTES do passo; quem para o laço é um limite que o kernel impõe. Bateria de mutantes ou selftest que você roda à mão (scratchpad, worktree, `$TMPDIR`) vai assim: `"$GC_CITY_PATH/scripts/heavy-guard.sh" --what selftest-<x> --max-file-mb 512 -- bash scripts/X.selftest.sh` (um passo com `selftest`, `mutant` ou `mutat…` no rótulo ou numa palavra do comando já leva 512 MB por padrão; `--max-file-mb N` troca o valor e `0` tira o teto — só com motivo escrito na bead). Sem o guarda, em bash e no mesmo subshell do comando: `( ulimit -f 524288; timeout -k 5 60 bash scripts/X.selftest.sh )`. O motor da cidade, `scripts/hq-mutate.py`, já põe o teto em cada filho (`--fsize-mb`, 512). Teto estourado = o filho morre (rc 153, SIGXFSZ, ou EFBIG quando o programa ignora o sinal) e isso conta como mutante MORTO (pego), nunca como falha de infra; o arquivo escrito em sequência para no teto, ao byte, e o laço morre em segundos (o selftest exige < 5 s). O teto é por ARQUIVO; um laço que grava MUITOS arquivos pequenos passa por baixo dele, e quem o pega é a vigia do MESMO guarda (ga-2d14tow): ela lê o `df` a cada 3 s e, se o livre cair 2 GB desde o início do passo ou passar do piso de parada (4 GB), manda TERM ao grupo e sai com **rc 78** (`--max-disk-drop-mb N` troca o limite, `0` o tira). Com rc 78 NÃO repita sem entender: o que o passo gravou FICA no disco, ache no `TMPDIR` dele e limpe com `safe-clean`, e conte ao Mayor. E no macOS (o mini) o `ulimit -f` NÃO vale para escrita com `>>` (O_APPEND): medido em 27/10, um laço de `echo >>` passou de 64 KB com o teto em 64 KB, nos dois mecanismos, enquanto o mesmo laço com `exec 3>` parou em 65536 B; no nó Linux isso não foi medido. Laço de `>>` no mini só é pego por essa vigia de disco (depois de ~2 GB gravados) e, dentro do `hq-mutate.py`, pelo teto de tamanho do slot (`--slot-mb`, 1024 MB: o mutante vira MORTO); a forma `ulimit -f` solta, sem o guarda, não tem vigia nenhuma: aí rode cada mutante com `timeout` e olhe o `df` entre as rodadas. Duas baterias MEDEM o próprio teto e por isso não são herméticas ao teto herdado: `hq-mutate.selftest.sh` e `heavy-guard.selftest.sh`. Sob os 512 MB do guarda elas pulam, com aviso, os casos que o teto herdado esconde ("AMBIENTE") e saem com 97 e `FAIL=0` — **97 não é verde**, é "não verifiquei tudo". Rode-as com `--max-file-mb 0` (o motivo escrito é este parágrafo; os fixtures delas são limitados, ~260 MB por arquivo) ou pelo nó (`mbp-run.sh --repo hq`, que não herda teto). Se o guarda recusar com rc 76 por causa do teto, o passo NÃO roda: não o rode sem teto, conte ao Mayor.
 {{ end -}}
-{{ if or (not .TD_ROLE) (eq .TD_ROLE "dog") (eq .TD_ROLE "ps-worker") (eq .TD_ROLE "wa-worker") -}}{{/* td:ram-heavy-hetzner */ -}}
+{{ if or (not .TD_ROLE) (eq .TD_ROLE "dog") (eq .TD_ROLE "mayor") (eq .TD_ROLE "ps-worker") (eq .TD_ROLE "wa-worker") -}}{{/* td:ram-heavy-hetzner */ -}}
 **Build ou backfill de mais de ~1 GB de RAM NÃO roda no mini — roda no Hetzner (ga-1p1i5jr.14, P0).** Em 19/11 o mini passou a criar swapfiles permanentes de 1 GB em `/System/Volumes/VM` (o macOS só os devolve no reboot; o disco caiu ~1 GB/h): primeiro um build LiDAR de 2,1 GB rodado à mão por uma crew, depois — sem job pesado nenhum — a SOMA de 16 sessões Claude + Dolt (2,4 GB) + Chrome numa máquina de 16 GB. `ps` RSS e `vm.swapusage` não mostram a memória comprimida; o `top` mostra (a coluna MEM já a inclui: não some com CMPRS). Job python/node/duckdb que pode passar de 1 GB (índice, backfill, LiDAR, export grande) vai pelo guarda, com a estimativa: `"$GC_CITY_PATH/scripts/heavy-guard.sh" --what "<job>" --ram-mb <MB> -- <comando>`. **rc 75 = rode no nó Hetzner** (declarou ≥ 1024 MB, ou a RAM livre real do mini está abaixo de 2 GB + o declarado): não rode por outra via no mini; vire bead para o pool do nó (dog-remote / wa-worker-remote; `docs/runbooks/hetzner-wa-node.md`) ou, para teste, `mbp-run.sh`. rc 76 = não consegui ler a RAM: avise o Mayor. Sem estimativa, meça uma vez (`/usr/bin/time -l`, "maximum resident set size"); `--ram-mb 0` só para um passo que o guarda confundiu com pesado. No nó Linux nada disso vale.
 {{ end -}}
 {{ if or (eq .TD_ROLE "dog") (eq .TD_ROLE "ps-worker") (eq .TD_ROLE "wa-worker") -}}{{/* td:claudemd-carryover */ -}}
@@ -1515,5 +1516,13 @@ repetir é seguro. Três exit 1 seguidos: `gc session nudge mayor/ "<seu papel>:
 linha que ele imprimiu.
 **Deacon:** o step `next-iteration` da fórmula já traz essa lógica inline (ga-x9jivyf). Use o script só no bootstrap e
 no fallback do "No Idle State" (e só se você saiu da volta sem rodar o `next-iteration`).
+{{ end -}}
+{{ if eq .TD_ROLE "mayor" -}}{{/* td:mayor-contexto-enxuto */ -}}
+### Contexto enxuto do Mayor (Athos 18/12, épico ga-nx5cqvk, ga-nx5cqvk.6)
+Cada token fixo do seu contexto é relido a CADA turno (cache-read do Mayor: mediana ~150 M tokens/dia em 7-18/12). Por isso este prompt NÃO traz as seções de worker e de witness (witness-startup, engine-window-patch, mockup-s3, patrol-bootstrap, assignee-when-building, graph-v2-formulas). Precisou de uma? Está em `packs/town-deltas/template-fragments/town-deltas.template.md`: `grep -n 'td:<nome>'` e leia só aquela seção, com offset/limit.
+- **Engine window:** worker de pool escreve o patch em `$GC_CITY_PATH/docs/pending-engine-window/` e devolve a bead com o label `pool:refused:engine-rebuild-required`; o build+swap do `gc` é Mayor-coordenado (janela planejada), nunca de worker de pool.
+- **Não releia o que já está no contexto.** Bead, arquivo ou saída já lido neste turno ou desde a última compactação só se relê se mudou (`updated_at`, `git log -1`, `stat`).
+- **Leia o campo, não o documento:** `bd show <id> --json | jq '{status,labels,assignee,metadata}'`; arquivo grande com offset/limit; `grep -n` antes de abrir um runbook; `bd list ... --limit 0 --json | jq length` quando só a contagem importa.
+- **Varredura não é check-in:** rode a medição (script ou relatório) e aja só na anomalia; não despeje a fila inteira no contexto.
 {{ end -}}
 {{ end }}

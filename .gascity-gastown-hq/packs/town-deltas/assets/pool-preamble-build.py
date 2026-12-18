@@ -19,11 +19,13 @@ Por que NÃO gerar o fragment: o engine lê o fragment direto do git; um passo d
 mais uma coisa que pode ficar velha. As guardas moram no fragment; aqui só se PROVA que batem com o manifesto.
 
 Garantias que `check` defende (cada uma nasceu de uma medição, ver docs/pool-preamble-per-role.md):
-  * agente SEM `TD_ROLE` (Mayor, crews, witness, deacon, boot...) continua recebendo o fragment inteiro;
+  * agente SEM `TD_ROLE` (crews, witness, deacon, boot...) continua recebendo o fragment inteiro; o Mayor tem `TD_ROLE=mayor` desde a ga-nx5cqvk.6;
   * toda seção do fragment está no manifesto exatamente uma vez, e a condição da guarda é a gerada;
   * `roles.<papel>.td_role_only_agents` (ga-evyp9le.3: templates REMOTOS que só ganham o TD_ROLE do papel, sem overlay — o provider ignora
     overlay_dir/work_dir/env no host, mas a doutrina é renderizada na cidade) é uma lista de nomes, sem repetir agente nem papel. Só a FORMA
     é daqui; que o agent.toml de cada um tenha o TD_ROLE certo, e que todo agents/*reviewer-remote*/ esteja listado, é do selftest (C);
+  * `roles.<papel>.managed_overlay: false` (ga-nx5cqvk.6: o Mayor, cujo overlay é o `longlived` feito à mão) tira o papel da geração e da conferência dos overlays;
+    `check_unmanaged` exige bool, overlay existente e nenhum campo que só o gerador lê;
   * nenhum overlay nega uma tool que o papel usa (NEVER_DENY_ALL: Bash/Read/Edit/Write/Grep/Glob/ToolSearch e as que dog, wa-worker
     E gate-reviewer mediram em uso — Monitor/TaskStop/ScheduleWakeup/Skill; NEVER_DENY_BUILDERS: Agent, só o reviewer pode perdê-la),
     e todo overlay mantém os deny/RC do overlay `pool` base. Quais tools cada papel usa vem de MEDIÇÃO (docs/pool-preamble-per-role.md,
@@ -101,6 +103,12 @@ def _cmd(h):
     return c if isinstance(c, str) else ""
 
 
+def managed(r):
+    """ga-nx5cqvk.6: `managed_overlay: false` = o overlay do papel é feito à mão (o Mayor usa o `longlived`) e o gerador não o escreve nem o confere.
+    vazio → chave ausente = gerenciado, como sempre; falhou/ilegível → valor que não é bool NÃO desliga nada (`is False`) e `check_unmanaged` o reprova."""
+    return r.get("managed_overlay", True) is not False
+
+
 def overlay_for(m, role):
     """settings.json (dict, ordem de chaves fixa) do papel `role`."""
     r = m["roles"][role]
@@ -141,6 +149,8 @@ def overlay_path(m, role):
 
 def cmd_build(m):
     for role in m["roles"]:
+        if not managed(m["roles"][role]):
+            continue
         p = overlay_path(m, role)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(dump_json(overlay_for(m, role)), encoding="utf-8")
@@ -363,6 +373,8 @@ def check_overlays(m):
         base = json.load(fh)
     base_deny = base.get("permissions", {}).get("deny", [])
     for role, r in m["roles"].items():
+        if not managed(r):
+            continue
         p = overlay_path(m, role)
         want = dump_json(overlay_for(m, role))
         if not p.exists():
@@ -454,6 +466,31 @@ def check_td_role_only(m):
                 errs.append(f"papel '{role}': td_role_only_agents repete '{a}', que já está em {owner[a]} (um agente, um papel)")
             else:
                 owner[a] = f"`td_role_only_agents` de '{role}'"
+    return errs
+
+
+_UNMANAGED_IGNORED = ("deny_tools_extra", "skills", "plugins_off", "hooks_extra", "auto_memory")
+
+
+def check_unmanaged(m):
+    """ga-nx5cqvk.6: papel com `managed_overlay: false` (o Mayor). O gerador o ignora, então (a) o valor tem que ser bool, (b) o overlay à mão tem que existir
+    (overlay_dir que não existe é no-op silencioso no motor) e (c) nenhum campo que SÓ o gerador lê pode ficar no papel: ele pareceria cortar algo e não cortaria."""
+    errs = []
+    for role, r in m["roles"].items():
+        # vazio → chave ausente = papel gerenciado (nada a conferir); falhou/ilegível → valor que não é bool é erro dito, nunca lido como gerenciado
+        if "managed_overlay" not in r:
+            continue
+        if not isinstance(r["managed_overlay"], bool):
+            errs.append(f"papel '{role}': managed_overlay tem que ser true/false (veio {r['managed_overlay']!r})")
+            continue
+        if r["managed_overlay"]:
+            continue
+        p = overlay_path(m, role)
+        if not p.is_file():
+            errs.append(f"papel '{role}': managed_overlay=false mas {p} não existe (no-op silencioso: a sessão nasceria sem overlay)")
+        for k in _UNMANAGED_IGNORED:
+            if k in r:
+                errs.append(f"papel '{role}': managed_overlay=false ignora '{k}' (só o gerador o lê): o campo prometeria um corte que não acontece")
     return errs
 
 
@@ -556,6 +593,7 @@ def cmd_per_task(m):
 
 def cmd_check(m):
     errs = check_overlays(m)
+    errs += check_unmanaged(m)
     errs += check_td_role_only(m)
     ferrs, blocks = check_fragment(m)
     errs += ferrs
@@ -607,6 +645,8 @@ def cmd_live(m, gt_root=None):
     o overlay ao (re)nascer -- isto prova o disco, não as sessões já vivas. --gt-root troca a raiz (testes)."""
     root, rc = m["paths"]["gt_root"], 0
     for role in m["roles"]:
+        if not managed(m["roles"][role]):
+            continue
         try:
             cfg = json.loads(overlay_path(m, role).read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -668,7 +708,7 @@ def cmd_sections(m):
         def chars_for(role):
             return sum(size[b["id"]] for b in blocks if b["cond"] is None or receives(guarded[b["id"]], role))
         antes = chars_for(None)
-        print("\n== templates REMOTOS que só ganham TD_ROLE (sem overlay; ga-evyp9le.3)")
+        print("\n== templates que só ganham TD_ROLE: revisores REMOTOS (ga-evyp9le.3) e o Mayor (ga-nx5cqvk.6); sem overlay gerado")
         for ag, rl in sorted(remotos):
             agora = chars_for(rl)
             print(f"   {ag:30s} TD_ROLE={rl:9s} {agora:7,d} chars (antes, sem TD_ROLE: {antes:,}; corte {antes - agora:,} chars = {(antes - agora) * 100 // antes}%, ~{(antes - agora) * 10 // 22:,} tokens)")

@@ -6,6 +6,7 @@
 • Sonda, rodada 2 (correção do veredito ga-0g70nl) · Achados que custaram caro (o que NÃO repetir)
 • Revisores: `pool-reviewer` com `work_dir` próprio (incidente ga-swnkfm, 26/09; religado em ga-3d1wno)
 • Templates remotos: revisores só com `TD_ROLE` (ga-evyp9le.3, 17/12) — o que mudou, como verificar, o que NÃO foi feito (dog remoto, overlay no host, medição no ledger)
+• Mayor: `TD_ROLE=mayor` (ga-nx5cqvk.6, 18/12) — o que sai do prompt, o que o corte vale (medido), deploy e o que NÃO foi feito
 • Deploy e reversão · Verificar ANTES do deploy (e sempre que mexer nas listas de deny)
 • Verificar (depois do deploy) — mesmo script do "antes" · Não feito (achados, cada um vale um bead)
 
@@ -196,6 +197,33 @@ O número de sessão viva e o A/B no ledger: `CUT` = UTC do 1º revisor remoto s
 - **O overlay de papel nunca chega à sessão remota (o maior corte, ≈ 50k tokens por sessão).** Medido na própria sessão de um dog do 16: o worktree tem `.claude/commands` e `.claude/skills` do repo e **nenhum `.claude/settings.json`**; as tools de `common.deny_tools` (`Artifact`, `Workflow`, `EnterPlanMode`, `RemoteTrigger`, ...) estão carregadas com schema inteiro, a listagem completa de skills está no prompt e o `AGENTS.md` do repo entra no contexto. No código: `gc-session-ssh start` não copia `role/<papel>/.claude/settings.json` do bundle para o worktree (só `city/settings.json` vai por `--settings`, e é um por host), e não vi o papel chegar ao `wt-add` (`node-remote-git.sh`/`hetzner-remote-git.sh`: nenhuma referência a `role/` nem a `settings.local.json`). A sonda de 25/09 deu −23,8k (tools) −10,7k (CLAUDE.md/memória) −19,9k (AGENTS.md/skills) para o dog e −58k para o revisor. Caminho: o `start` do provider escrever, depois do `wt-add`, o `.claude/settings.local.json` do worktree a partir do papel do nome da sessão (selftest do provider + `install --apply` no 16 são do Mayor).
 - **O medidor não enxerga o dog remoto como `dog`.** `ROLE_RES` (em `bead-token-meter.py` e `pool-preamble-measure.py`) só conhece `^gastown\.dog-\d+`; `dog-remote-mini16-1` e `dog-remote-<cauda da bead>` caem em `other:<alias>`, uma «classe» por sessão. O revisor remoto cai em `gate-reviewer` (`^gate-reviewer`), junto com o local. Para medir o boot do dog remoto antes/depois, agrupe por prefixo `other:dog-remote`; mudar `ROLE_RES` altera as séries históricas do E8, então é decisão à parte.
 - **`e12-crew-doctrine.sh coverage` reprova no HEAD por `agents/batista-ma/prompt.template.md`** (cita `gate-done`, tem o marcador E12, mas não está em `E12_EXTRA_AGENTS`). Reproduzido em `4dc8cca9e` (06/12) e em `origin/main` de 17/12, sem relação com esta mudança (os conjuntos de falha dos selftests do E12 são idênticos com e sem ela). O passo 2d do gate roda `coverage` para qualquer diff em `pool-roles.json`, `city.toml`, fragment ou prompt de agente: se o gate vivo não o pegou nos merges de 10-15/12, é porque o kill-switch `.gc/e12-coverage-gate.off` está ligado ou ele roda onde o resultado difere — vale o Mayor conferir.
+
+## Mayor: `TD_ROLE=mayor` (ga-nx5cqvk.6, 18/12)
+
+**Estado:** código + testes no branch `feat/ga-nx5cqvk.6-mayor-contexto-enxuto`; NADA está vivo até o gate mergear, a cidade recarregar e o Mayor reiniciar. Épico ga-nx5cqvk (Athos 18/12: «Mayor enxuga o próprio contexto»).
+
+**O problema.** O Mayor não tinha `TD_ROLE` e recebia a doutrina inteira, inclusive o texto de OUTROS papéis. Ledger do `bead-token-meter` (07-18/12, 12 dias): ~650 turnos/dia, cache-read mediana 152 M tokens/dia, contexto médio 160-570 k por turno; o 1º turno de uma conversa nova é ~127 k (transcrito 1c16e3f8, 02/12). Cada char fixo é relido a cada turno.
+
+**O que muda.** Papel `mayor` no manifesto, só `TD_ROLE` (`managed_overlay: false`: o overlay do Mayor é o `longlived`, feito à mão; sem deny de tool, sem corte de CLAUDE.md/skills). Fiação: `env = { TD_ROLE = "mayor" }` no patch `gastown.mayor` do `city.toml` (agente do pack builtin, sem `agents/<nome>/`). Crews seguem SEM `TD_ROLE` (ga-yvs19w).
+
+| seção | chars | Mayor |
+|---|---|---|
+| witness-startup | 19.463 | sai (só witness) |
+| engine-window-patch | 11.193 | sai; ponteiro de 1 linha na seção nova |
+| mockup-s3 | 7.318 | sai |
+| patrol-bootstrap | 2.664 | sai (refinery/deacon) |
+| assignee-when-building | 1.958 | sai |
+| graph-v2-formulas | 1.686 | sai |
+| nudge-permission-dialog, research-only-channels, next-action-mayor-waiting, tipo-de-bead, ram-heavy-hetzner | 11,9 mil | **fica** (o Mayor usa) |
+| mayor-contexto-enxuto (nova) | 1.348 | entra: leitura enxuta + ponteiro da janela do motor |
+
+**O que vale (medido).** Render real do motor (`gc prime --strict`, selftest D): sem `TD_ROLE` 97.600 chars → mayor 55.586 (**-42.014, -43%**) ≈ **-19 mil tokens por turno** (2,2 chars/token, como no resto deste doc). Vezes ~650 turnos/dia ≈ 12 M tokens de cache-read/dia ≈ **8% da mediana diária do Mayor**. É o corte seguro, não o grande: o contexto cresce com a conversa (160-570 k), e isso o corte de doutrina não toca (ver «Não feito»). O número definitivo é o do ledger 24 h depois do deploy (1º turno e pós-compactação do Mayor).
+
+**Provas.** `pool-preamble-build.selftest.sh` (99 ok): render real == referência do motor para o papel novo, pinos independentes do manifesto (witness e engine-window NÃO chegam ao Mayor; a seção nova SÓ a ele; next-action-mayor-waiting chega), 9 controles negativos novos (Mayor perde o TD_ROLE, papel errado, nome com typo, `managed_overlay` como texto, campo que só o gerador lê, overlay inexistente, isenção do carry-over removida).
+
+**Deploy.** O `env` muda a config do Mayor; ele (wake_mode=resume) deve reiniciar UMA vez e voltar na mesma conversa — aplique num reinício planejado (antes do reboot noturno). Antes: `gc prime gastown.mayor | wc -c` (~133 mil). Depois do reload: ~91 mil e `gc prime gastown.mayor | grep -c 'Contexto enxuto do Mayor'` = 1, `... | grep -c 'WITNESS: o Startup Protocol'` = 0. Reverter: apague a linha `env` do patch (sem `TD_ROLE` a doutrina volta inteira, byte-idêntica).
+
+**Não feito (bead ga-nx5cqvk.7).** (1) Janela de compactação do Mayor (900 k, decisão do Athos 31/08 em ga-ymrx1, quando a base era ~260 k): a base hoje é ~105-130 k, então uma janela menor já não entra em loop, mas muda o comportamento do Mayor que o Athos usa — medir 24 h depois e levar a ele em múltipla escolha. (2) Handoff por ciclo. (3) Schemas de tool (~60 k tokens) e skills (~10 k) do Mayor: só o que ele mediu zero uso. (4) Crews: não mexe.
 
 ## Deploy e reversão
 

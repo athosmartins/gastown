@@ -109,7 +109,7 @@ spec = importlib.util.spec_from_file_location("ppb", sys.argv[1]); ppb = importl
 m = ppb.load_manifest(); blocks = ppb.parse_fragment(ppb.FRAGMENT.read_text(encoding="utf-8"))
 NEEDLE = "bd create -t ops"
 PARTS = (NEEDLE, "-t spike", "-t decision", "-t epic")
-WANT = {None: True, "dog": True, "wa-worker": True, "ps-worker": True, "reviewer": False}  # None = agente sem TD_ROLE
+WANT = {None: True, "dog": True, "mayor": True, "wa-worker": True, "ps-worker": True, "reviewer": False}  # None = agente sem TD_ROLE
 errs = []
 for role, want in WANT.items():
     text = ppb.role_text(blocks, m, role)
@@ -189,6 +189,33 @@ reset_tree; if o="$(run_check)"; then ok "controle positivo: cópia intacta pass
 
 reset_tree; sed -i.bak 's/"Bash(sudo:\*)"/"Bash(sudo:*)", "Bash"/' "$T/packs/town-deltas/assets/claude-overlays/pool-dog/.claude/settings.json"
 expect_fail "overlay editado à mão (nega Bash)" "DIVERGE"
+# ga-nx5cqvk.6: `managed_overlay: false` (o Mayor: overlay `longlived` feito à mão, só TD_ROLE). O gerador o ignora, então o `check` defende a forma: bool, overlay existente e nenhum campo
+# que só o gerador lê. Cada mutação parte da cópia intacta (o Mayor já vem assim no manifesto real) e muda UMA coisa.
+mayor_set() { # $1=chave $2=valor JSON | __DEL__ — muta UMA chave do papel mayor no manifesto da árvore de mutação (chave inexistente ao apagar = falha alta, nunca controle falso)
+  python3 - "$T/packs/town-deltas/assets/claude-overlays/pool-roles.json" "$1" "$2" <<'PYEOF'
+import json, sys
+p, key, val = sys.argv[1:4]; m = json.load(open(p, encoding="utf-8")); r = m["roles"]["mayor"]
+if val == "__DEL__":
+    r.pop(key)
+else:
+    r[key] = json.loads(val)
+json.dump(m, open(p, "w", encoding="utf-8"), indent=1, ensure_ascii=False); open(p, "a").write("\n")
+PYEOF
+}
+reset_tree; mayor_set managed_overlay '"false"'
+expect_fail "managed_overlay escrito como texto (\"false\"): não desliga o gerador por acaso nem passa calado" "managed_overlay tem que ser true/false"
+reset_tree; mayor_set deny_tools_extra '["Agent"]'
+expect_fail "papel sem overlay gerado com deny_tools_extra: o campo prometeria um corte que não acontece" "managed_overlay=false ignora 'deny_tools_extra'"
+reset_tree; mayor_set overlay '"longlived-inexistente"'
+expect_fail "overlay à mão que não existe (no-op silencioso no motor: a sessão nasceria sem overlay)" "managed_overlay=false mas"
+reset_tree; mayor_set managed_overlay __DEL__
+expect_fail "sem managed_overlay o gerador trataria o overlay do Mayor como seu e o reescreveria (perderia o corte de MCP do longlived)" "overlay 'mayor'"
+reset_tree; python3 - "$T/packs/town-deltas/assets/claude-overlays/pool-roles.json" <<'PYEOF'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p, encoding="utf-8")); del m["doctrine"]["carryover_exempt_roles"]["mayor"]
+json.dump(m, open(p, "w", encoding="utf-8"), indent=1, ensure_ascii=False); open(p, "a").write("\n")
+PYEOF
+expect_fail "isenção do carry-over do Mayor removida: a decisão de ele manter o CLAUDE.md tem que ser dita" "papel 'mayor' tem o CLAUDE.md excluído"
 # ga-evyp9le.3: `td_role_only_agents` (templates REMOTOS que só ganham TD_ROLE) tem forma própria, e o `check` a defende SEM ler agents/ (ele roda também em árvores sem agents/:
 # jev-preambulo, gate-taskrapida). Quem lê o agent.toml de cada um é a fiação (C), mais abaixo. Cada mutação parte da cópia intacta e muda UMA coisa.
 reset_tree; python3 - "$T/packs/town-deltas/assets/claude-overlays/pool-roles.json" <<'EOF'
@@ -615,11 +642,17 @@ for role, r in man["roles"].items():
         errs.append(f"papel {role}: td_role_only_agents não é uma lista ({type(only).__name__}): não sei quais são os remotos"); only = []
     for ag in only:
         claimed.add(ag)
-        try:
-            with open(hq / "agents" / ag / "agent.toml", "rb") as fh: rem = tomllib.load(fh)
-        except (OSError, tomllib.TOMLDecodeError) as e:
-            errs.append(f"{ag}: td_role_only_agents lista o agente, mas agents/{ag}/agent.toml não abre ({type(e).__name__})"); continue
-        got = (rem.get("env") or {}).get("TD_ROLE")
+        # ga-nx5cqvk.6: agente do pack BUILTIN (gastown.mayor) não tem agents/<nome>/ no repo: o TD_ROLE vem do patch do city.toml. Só vale quando NENHUMA pasta do agente existe E um patch
+        # tem exatamente esse nome; qualquer outro caso (pasta sem agent.toml, nome com typo) segue no caminho antigo e reprova.
+        # vazio → sem pasta e sem patch = erro do caminho antigo (agent.toml não abre); falhou/ilegível → idem, nunca "sem TD_ROLE por acaso"
+        if not (hq / "agents" / ag).exists() and any(p.get("name") == ag and p.get("dir", "") == "" for p in patches):
+            got = effective(ag.split(".")[-1])[1].get("TD_ROLE")
+        else:
+            try:
+                with open(hq / "agents" / ag / "agent.toml", "rb") as fh: rem = tomllib.load(fh)
+            except (OSError, tomllib.TOMLDecodeError) as e:
+                errs.append(f"{ag}: td_role_only_agents lista o agente, mas agents/{ag}/agent.toml não abre ({type(e).__name__})"); continue
+            got = (rem.get("env") or {}).get("TD_ROLE")
         if got != r["td_role"]: errs.append(f"{ag}: TD_ROLE={got!r}, esperado {r['td_role']!r} (template remoto só-TD_ROLE do papel {role})")
 # ga-evyp9le.3: a cidade abre UM template de revisor remoto por host (hetzner, mbp, mini16...). Um novo, copiado de um velho, nasce SEM TD_ROLE e recebe a doutrina inteira
 # em silêncio: toda pasta agents/*reviewer-remote*/ (qualquer família de revisor) tem que estar no manifesto do revisor (o glob olha o disco, não o manifesto, senão o template esquecido passa).
@@ -635,9 +668,9 @@ for at in sorted((hq / "agents").glob("*reviewer-remote*/agent.toml")):
         errs.append(f"agents/{at.parent.name}: revisor remoto FORA do manifesto — sem TD_ROLE=reviewer ele recebe a doutrina inteira (97.897 chars, não os 43.027 do revisor); liste-o em roles.reviewer.td_role_only_agents e ponha env = {{ TD_ROLE = \"reviewer\" }} no agent.toml")
 # quem NÃO está no manifesto: nenhum TD_ROLE (fail-open) — varre city.toml (tudo) e todo agent.toml
 import re
-allowed_city = len(claimed & {"dog", "wa-worker", "ps-worker"})
+allowed_city = len(claimed & {"dog", "wa-worker", "ps-worker", "gastown.mayor"})
 n_city = len(re.findall(r"^\s*env\s*=\s*\{[^}]*TD_ROLE", (hq / "city.toml").read_text(encoding="utf-8"), flags=re.M))
-if n_city != allowed_city: errs.append(f"city.toml declara TD_ROLE em {n_city} patches; esperado {allowed_city} (dog/wa-worker/ps-worker)")
+if n_city != allowed_city: errs.append(f"city.toml declara TD_ROLE em {n_city} patches; esperado {allowed_city} (dog/wa-worker/ps-worker/gastown.mayor)")
 for at in sorted((hq / "agents").glob("*/agent.toml")):
     name = at.parent.name
     a = tomllib.load(open(at, "rb"))
@@ -758,6 +791,16 @@ reset_hq; man_set reviewer td_role_only_agents '["gate-reviewer-remote","gate-re
 expect_wiring_fail "o MBP sai do manifesto mas o agent.toml mantém o TD_ROLE (a doutrina mudaria em silêncio)" "agents/gate-reviewer-remote-mbp: tem TD_ROLE mas não está no manifesto" "agents/gate-reviewer-remote-mbp: revisor remoto FORA do manifesto"
 reset_hq; mkdir -p "$H/agents/gate-reviewer-remote-novo"; sed -e 's/remote-mini16"/remote-novo"/' -e '/TD_ROLE/d' "$H/agents/gate-reviewer-remote-mini16/agent.toml" > "$H/agents/gate-reviewer-remote-novo/agent.toml"
 expect_wiring_fail "template de revisor remoto NOVO (copiado de um velho: sem TD_ROLE e fora do manifesto) não passa calado" "agents/gate-reviewer-remote-novo: revisor remoto FORA do manifesto"
+# ga-nx5cqvk.6: o Mayor (gastown.mayor, agente do pack builtin: sem pasta em agents/) ganha TD_ROLE=mayor por PATCH do city.toml. Antes ele recebia os 97.897 chars inteiros (≈ 42 mil a mais que os 55.563
+# de agora, relidos a cada turno). Cada caso muta UMA lei do estado real; pyedit falha alto se o texto não está lá.
+reset_hq; pyedit "$H/city.toml" 'env = { TD_ROLE = "mayor" }' ''
+expect_wiring_fail "REGRESSÃO que a ga-nx5cqvk.6 consertou: o Mayor perde o TD_ROLE e volta a receber a doutrina inteira" "gastown.mayor: TD_ROLE=None, esperado 'mayor'"
+reset_hq; pyedit "$H/city.toml" 'env = { TD_ROLE = "mayor" }' 'env = { TD_ROLE = "dog" }'
+expect_wiring_fail "o Mayor com o papel errado (dog): receberia a doutrina de construtor" "gastown.mayor: TD_ROLE='dog', esperado 'mayor'"
+reset_hq; man_set mayor td_role_only_agents '["gastown.maior"]'
+expect_wiring_fail "typo no nome do agente do Mayor no manifesto: sem pasta e sem patch com esse nome NÃO vira 'sem TD_ROLE por acaso'" "gastown.maior: td_role_only_agents lista o agente, mas agents/gastown.maior/agent.toml não abre"
+reset_hq; man_set mayor td_role_only_agents '[]'
+expect_wiring_fail "Mayor fora do manifesto mas com TD_ROLE no city.toml: a doutrina mudaria em silêncio" "city.toml declara TD_ROLE em"
 reset_hq; man_set reviewer td_role_only_agents '["gate-reviewer-remote","gate-reviewer-remote-mini16","gate-reviewer-remote-mbp","gate-reviewer-remote-fantasma"]'
 expect_wiring_fail "o manifesto lista um remoto cujo agent.toml não existe (3º estado: erro dito, não 'sem TD_ROLE por acaso')" "gate-reviewer-remote-fantasma: td_role_only_agents lista o agente, mas agents/gate-reviewer-remote-fantasma/agent.toml não abre"
 reset_hq; rm -rf "$H/agents"
@@ -838,6 +881,13 @@ for name, role in cases:
     # ga-075h15: o parágrafo do hq no nó é dos 3 construtores de pool; Mayor/crews (sem TD_ROLE) e revisor (recebe no texto da tarefa) não o recebem.
     want_hq = role in ("dog", "wa-worker", "ps-worker")
     if (HQ_NEEDLE in out) != want_hq: errs.append(f"{name}: parágrafo do hq no nó {'AUSENTE (dog/wa-worker/ps-worker devem listá-lo)' if want_hq else 'VAZOU (só dog/wa-worker/ps-worker o recebem)'}")
+    # ga-nx5cqvk.6: pinos INDEPENDENTES do manifesto para o Mayor (se alguém tirar a seção do manifesto E do fragment, o laço abaixo não reclamaria). Texto de worker/witness
+    # NÃO chega ao Mayor; quem não tem TD_ROLE (crews, witness, deacon) continua com tudo; a regra de enxugar e as seções que o Mayor usa chegam SÓ a ele / a ele também.
+    for key, needle, who in (("witness-startup", "**WITNESS: o Startup Protocol Step 1/3", (None,)),
+                              ("engine-window-patch", "**Bead pede rebuild+swap do engine gascity? ESCREVA o patch", (None, "dog", "wa-worker", "ps-worker")),
+                              ("mayor-contexto-enxuto", "### Contexto enxuto do Mayor", ("mayor",)),
+                              ("next-action-mayor-waiting", "**Vai PARAR esperando decisão de outro agente (Mayor, tipicamente)?", (None, "dog", "mayor", "wa-worker", "ps-worker"))):
+        if (needle in out) != (role in who): errs.append(f"{name}: pino do Mayor '{key}' {'AUSENTE' if role in who else 'VAZOU'} (papéis que a recebem: {who})")
     for b in blocks:
         if b["cond"] is None: continue
         should = ppb.receives(m["doctrine"]["guarded"][b["id"]], role)

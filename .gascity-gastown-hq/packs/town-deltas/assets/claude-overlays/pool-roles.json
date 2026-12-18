@@ -397,6 +397,15 @@
     "superpowers@claude-plugins-official",
     "frontend-design@claude-plugins-official"
    ]
+  },
+  "mayor": {
+   "td_role": "mayor",
+   "overlay": "longlived",
+   "managed_overlay": false,
+   "agents": [],
+   "td_role_only_agents": ["gastown.mayor"],
+   "_why": "ga-nx5cqvk.6 (épico ga-nx5cqvk, Athos 18/12: «Mayor enxuga o próprio contexto»). O Mayor tinha TD_ROLE vazio e recebia a doutrina inteira (97.897 chars ≈ 44k tokens), dos quais ~44 mil chars são texto de OUTROS papéis: witness-startup 19.463, engine-window-patch 11.193, mockup-s3 7.318, patrol-bootstrap 2.664, assignee-when-building 1.958, graph-v2-formulas 1.686. Medido no ledger (bead-token-meter): o Mayor lê 100-670 M tokens de cache por dia, contexto médio 160-570 k por turno, então cada char fixo é relido a cada turno. Só TD_ROLE: o overlay do Mayor é o `longlived` (feito à mão; managed_overlay=false), sem deny de tool nem corte de CLAUDE.md/skills. As crews NÃO entram aqui: continuam sem TD_ROLE (mandato do ga-yvs19w: não mexer em prompt de crew).",
+   "_td_role_only_agents_why": "`gastown.mayor` é agente do pack builtin, sem agents/<nome>/agent.toml no repo: o TD_ROLE vem do patch de city.toml (`[[patches.agent]] name = \"gastown.mayor\"`, `env`). O selftest (C) lê o patch quando não há agent.toml."
   }
  },
  "doctrine": {
@@ -421,6 +430,7 @@
    "pool-probe-script"
   ],
   "guarded": {
+   "mayor-contexto-enxuto": {"roles": ["mayor"], "show_unset": false, "_why": "ga-nx5cqvk.6: regras de leitura enxuta e o ponteiro da janela do motor que substituem, no Mayor, as seções de worker/witness que ele deixou de receber. show_unset=false: só o Mayor (TD_ROLE=mayor); crews, witness, deacon e refinery (sem TD_ROLE) não mudam."},
    "repro-lock": {"roles": ["dog", "wa-worker"], "show_unset": false, "_why": "ga-89ix4m4: a trava é opt-in do construtor: sem a seção ninguém a usa. Só dog e wa-worker (os que recebem o hook); Mayor e crews não têm TD_ROLE e não devem ver a regra."},
    "mockup-s3": {
     "roles": [
@@ -444,12 +454,14 @@
    },
    "nudge-permission-dialog": {
     "roles": [
-     "dog"
+     "dog",
+     "mayor"
     ]
    },
    "research-only-channels": {
     "roles": [
      "dog",
+     "mayor",
      "ps-worker",
      "wa-worker"
     ]
@@ -457,6 +469,7 @@
    "next-action-mayor-waiting": {
     "roles": [
      "dog",
+     "mayor",
      "ps-worker",
      "wa-worker"
     ]
@@ -468,7 +481,7 @@
     ]
    },
    "tipo-de-bead": {
-    "roles": ["dog", "ps-worker", "wa-worker"],
+    "roles": ["dog", "mayor", "ps-worker", "wa-worker"],
     "_why": "ga-kjmvhud (follow-up da wa-dmdx25, Athos 07/12): tarefa sem código nasce `bd create -t ops` (pesquisa = spike, decisão = decision, contêiner = epic) porque o 🏁 Done do painel separa «com código × sem código» pelo tipo. Quem CRIA bead (Mayor, crews, refino, dog, wa-worker, ps-worker) precisa da regra; o revisor fica de fora, como em assignee-when-building (nenhum prompt de revisor manda criar bead; as fichas gate-review-assignment são criadas pelo coordenador do gate, e são chore de maquinaria). show_unset fica no padrão (true): Mayor, crews, refino, witness e deacon (sem TD_ROLE) a recebem. Não foi pelo bloco E12 (e12-arms.sh): ele é o TRATAMENTO de um A/B (ga-4q2zo5), só a metade treated o recebe e o texto dele é a variável medida; uma regra universal ali contaminaria o experimento."
    },
    "witness-startup": {
@@ -496,7 +509,7 @@
     "_why": "ga-075h15: bateria *.selftest.sh do hq com mais de ~60 s vai pro nó Linux via scripts/mbp-run.sh --repo hq (rc 96..99 = rode local; rc != 0 do nó = rode local antes de chamar de defeito). Os construtores do pool (dog, wa-worker, ps-worker) escrevem e rodam essas baterias; o revisor recebe o equivalente no TEXTO DA TAREFA (gate-review-task.lib.sh, gate_hq_selftest_rules), ligado à bandeira do nó, não aqui. show_unset=false pelo mesmo motivo do mbp-offload-tests: Mayor e crews não mudam de prompt (o Mayor já usa o nó; crew é decisão do Athos)."
    },
    "ram-heavy-hetzner": {
-    "roles": ["dog", "ps-worker", "wa-worker"],
+    "roles": ["dog", "mayor", "ps-worker", "wa-worker"],
     "_why": "ga-1p1i5jr.14 (P0): build/backfill de mais de ~1 GB de RAM roda no Hetzner, pelo heavy-guard --ram-mb. A causa foi um build LiDAR de 2,1 GB rodado à mão por uma CREW; por isso show_unset fica no padrão (true): agente sem TD_ROLE (crews, Mayor) recebe a seção, e os construtores do pool também."
    },
    "claudemd-carryover": {
@@ -540,6 +553,7 @@
    "pool-probe-script": "`sh \"$GC_CITY_PATH/packs/town-deltas/assets/scripts/pool-probe.sh\" gastown.dog`"
   },
   "carryover_exempt_roles": {
+   "mayor": "o Mayor NÃO exclui o CLAUDE.md (overlay `longlived` à mão, managed_overlay=false): as regras do ~/.claude/CLAUDE.md e do gt/CLAUDE.md continuam chegando a ele pelos próprios arquivos.",
    "reviewer": "revisor não faz deploy/restart, login Google, reclaim de bead nem limpa Dolt; o prompt dele traz os próprios critérios de revisão. Se isso mudar, tire daqui e adicione o papel em guarded.claudemd-carryover.roles."
   },
   "per_task": {
@@ -612,6 +626,7 @@
     }
    },
    "never_cut": {
+    "mayor-contexto-enxuto": "Só o Mayor a recebe (TD_ROLE=mayor) e não há tarefa de pool a classificar: é a regra de leitura enxuta do próprio Mayor mais o ponteiro da janela do motor; ~0,4k tokens. Cortá-la por tarefa devolveria o hábito de reler tudo a cada turno.",
     "repro-lock": "Relevância não é função do texto da tarefa: o tipo «bug» vem do bd, não da descrição, e a trava é opt-in do construtor (sem a seção ninguém a usa e o hook/gate não têm o que guardar); a seção custa ~0,7k tokens.",
     "claudemd-carryover": "Regras de segurança que SÓ vivem aqui depois que o overlay exclui o CLAUDE.md (dados pessoais do Athos, bd reclaim cru, restart cosmético). Valem para qualquer tarefa, independente do que o texto diz.",
     "dolt-cleanup-hazards": "O prompt nativo do dog recomenda `gc dolt cleanup --force` (= DROP DATABASE) para QUALQUER tarefa; o texto da tarefa não prevê se o agente vai alcançá-lo, e o dano é irreversível.",
