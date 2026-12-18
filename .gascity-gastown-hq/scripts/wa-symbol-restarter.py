@@ -329,7 +329,7 @@ def blind(st, why):
     st["blind"] = st.get("blind", 0) + 1
     log("BLIND %s (%d/%d)" % (why, st["blind"], BLIND_AFTER))
     alert = st["blind"] >= BLIND_AFTER and not st.get("blind_alerted")
-    # o estado (contagem) é gravado ANTES do aviso (notify não se desfaz): sem gravar, o aviso fica para a próxima rodada.
+    # o estado (contagem) é gravado ANTES do aviso (notify não se desfaz). Estado que não grava é o caso à parte (1º ramo abaixo): não há onde travar nada, então o aviso sai a cada rodada.
     # «já avisei» só trava DEPOIS do aviso sair: perdido (notify ausente, ntfy fora), a próxima rodada cega tenta de novo.
     if DRY_RUN:
         return 1
@@ -426,7 +426,7 @@ def run_cycle():
         if verdict != "go":
             log("%s %s [%s]: %s" % (verdict.upper(), label, klass, m))
             continue
-        # a hora em que se AGE (as sondas de «ocioso» e as guardas levaram segundos): é ela, não a do início da rodada, que vale para a janela, o cooldown e o last_ok
+        # a hora em que se AGE (as sondas de «ocioso» e as guardas levaram segundos): vale para a janela e para o last_try; o cooldown já foi lido ao decidir e o last_ok é lido quando o reinício termina
         t_act = clock()
         if klass == "window" and not in_window(t_act):
             log("DEFER %s [%s]: saiu da janela %02d-%02d h durante as sondas (%s)" % (label, klass, WINDOW[0], WINDOW[1], why))
