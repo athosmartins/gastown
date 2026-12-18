@@ -2,7 +2,7 @@
 # pytest-shim.sh — o pytest dirigido dos workers e das crews vai ao MacBook Pro quando ele está saudável, e roda aqui quando não (ga-fl2nek).
 #
 # Contents
-#   Por quê · Como entra no PATH · O que intercepta · Quando NÃO intercepta · Resultado · Chaves e log
+#   Por quê · Como entra no PATH · O que intercepta · Quando NÃO intercepta · Resultado · Prioridade · Chaves e log
 #
 # POR QUÊ (épico ga-sokx7u): medido em 12/10, desde 11/10 21:08 só 14 rodadas de pytest dos workers foram ao MBP — a linha do preâmbulo
 #   (ga-yvs19w) pede que o worker chame scripts/mbp-run.sh, e quase nenhum chama; o mini roda com load ~55 e o MBP com ~6. Este atalho tira a
@@ -36,11 +36,19 @@
 #   O verde do MBP traz a `nota:` do gate (o MBP não tem shared/data nem .env); para rodar um arquivo aqui só naquele comando:
 #   `GC_PYTEST_SHIM=off python3 -m pytest <arquivo>`.
 #
+# PRIORIDADE (wa-nqckvvp.1, Athos 17/12, opção B): o pytest que o gate roda AQUI para o worker sai sob `taskpolicy -c utility` (pri 31 -> 20, medido no mini 64), abaixo dos
+#   serviços de atendimento. O pytest do REVISOR do gate segue SEM prefixo: o gate-pytest.sh tem padrão `off` e o revisor o chama direto, sem passar por este atalho (janela de ~29 min;
+#   a 8,5x mais lento ~8% das sessões gastariam a janela só no pytest). Só o mini 64: o atalho lê `sysctl -n hw.memsize` e liga com >= 48 GiB (o 64 mede 68719476736, o 16 mede
+#   17179869184); leitura que falha, vem vazia ou não é número = não sei que máquina é = como hoje, sem prefixo. Vale só onde o gate manda rodar AQUI (local puro, `mbp+local`); o que o
+#   atalho DEIXA PASSAR (GC_PYTEST_SHIM=off, offload desligado, sem alvo, aninhado) roda o comando de hoje, sem prefixo. Desligar sem redeploy: `touch $CITY/.gc/pytest-shim-prioridade.off`;
+#   por comando: `GATE_PYTEST_TASKPOLICY=off python3 -m pytest <arquivo>` (valor já posto vale; o gate o valida: off, on ou caminho absoluto). A linha do log leva "tp": on | off | missing |
+#   refused | invalid (campo do gate-pytest.sh: on = o prefixo foi aplicado). Prova: scripts/pytest-shim-prioridade.selftest.sh (faixas de pri, não igualdade: o pri decai sob carga).
+#
 # CHAVES E LOG: `touch $CITY/.gc/pytest-shim.off` desliga SÓ este atalho (apague para religar; o gate e o mbp-run seguem como estão) e
 #   `mbp-offload.sh off` desliga tudo. $CITY/.gc/logs/pytest-shim.jsonl recebe uma linha por execução desviada (as do gate-pytest.sh:
 #   ts, session, repo, ran, rc, secs, detail) e uma por execução que o atalho deixou passar (`"src":"shim-pass"`, `"ran":"local"`, `detail` =
 #   o motivo; sem rc, porque o processo é substituído pelo pytest). Contagem de aceite: runbook docs/runbooks/mbp-offload.md, seção do atalho.
-#   Ajustes por ambiente: PYTEST_SHIM_CITY, PYTEST_SHIM_GATE (caminho do gate-pytest.sh).
+#   Ajustes por ambiente: PYTEST_SHIM_CITY, PYTEST_SHIM_GATE (caminho do gate-pytest.sh), PYTEST_SHIM_SYSCTL (caminho do sysctl; o selftest põe um de mentira).
 
 # Chamado por um symlink bin/<nome> -> ../pytest-shim.sh: o nome do symlink é o comando do worker. Chamado direto (selftest, `sh pytest-shim.sh`), SHIM_AS manda.
 case "$0" in */*) _me=${0%/*} ;; *) _me=. ;; esac
@@ -191,4 +199,14 @@ export GATE_PYTEST_LOG="$LOG"
 export GATE_PYTEST_OFF_FILE="$CITY/.gc/pytest-shim.off"
 export GATE_PYTEST_TAG=pytest-shim
 export GATE_PYTEST_LOCAL_HINT='GC_PYTEST_SHIM=off python3 -m pytest <arquivo> (o atalho do pytest manda para o MBP; esta variável o desliga só nesse comando)'
+# Prioridade baixa SÓ do pytest do worker, SÓ no mini 64 (wa-nqckvvp.1; cabeçalho, PRIORIDADE). Três leituras, cada uma com o seu «não sei»:
+#   GATE_PYTEST_TASKPOLICY: vazio -> o atalho decide aqui; preenchido -> vale o que a pessoa escreveu (o gate valida o valor), o atalho não toca.
+#   chave pytest-shim-prioridade.off: ausente -> decide; existe -> desligado. Lê o mesmo $CITY/.gc em que mbp-offload.on ou hetzner-node.on acabou de ser achada (sem uma delas o atalho já
+#   passou direto lá em cima), então um `[ -f ]` falso aqui é «ausente» de verdade, não pasta ilegível.
+#   memória da máquina: vazio, saiu com erro, não é número ou longo demais para o `[` -> não sei que máquina é -> NÃO liga (como hoje); número < 48 GiB (o 16) -> não liga; >= 48 GiB (o 64) -> liga.
+M64_MIN_MEM=51539607552   # 48 GiB: o 64 mede 68719476736, o 16 mede 17179869184
+if [ -z "${GATE_PYTEST_TASKPOLICY:-}" ] && [ ! -f "$CITY/.gc/pytest-shim-prioridade.off" ]; then
+  _mem=$("${PYTEST_SHIM_SYSCTL:-/usr/sbin/sysctl}" -n hw.memsize 2>/dev/null) || _mem=""
+  case $_mem in ''|*[!0-9]*) ;; *) [ ${#_mem} -le 15 ] && [ "$_mem" -ge "$M64_MIN_MEM" ] && export GATE_PYTEST_TASKPOLICY=on ;; esac
+fi
 exec /usr/bin/env bash "$GATE" -- "$@"

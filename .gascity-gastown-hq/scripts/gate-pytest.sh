@@ -80,6 +80,10 @@
 #   pytest roda como hoje (o rc é o dele) e um AVISO no stderr nomeia o valor;
 #   um caminho absoluto que não é executável (typo) também leva AVISO. Só `on` sem taskpolicy (nó Linux) fica sem AVISO. A linha do log leva "tp": off | on | missing | refused | invalid
 #   (on = prefixo aplicado; missing/refused/invalid = pedido e NÃO aplicado); campo ausente = nenhum pytest rodou aqui (só o MBP).
+#   QUEM LIGA (wa-nqckvvp.1, Athos 17/12, opção B): o PADRÃO daqui segue `off` e é o que o REVISOR do gate roda (ele chama este script direto, sem o atalho). Quem escreve
+#   GATE_PYTEST_TASKPOLICY=on é o atalho do pytest dos WORKERS (scripts/pytest-shim/pytest-shim.sh), e só no mini 64 (memória >= 48 GiB; o 16 e a leitura que falha ficam sem prefixo).
+#   O custo dos 7x-50x acima fica só com o worker (o Athos aceitou: o teste do worker cede ao atendimento); o revisor, que tem ~29 min de teto para o gate inteiro, segue na
+#   prioridade normal. Prova do pri 20 (worker) × 31 (revisor), por faixa: scripts/pytest-shim-prioridade.selftest.sh.
 #   Ajustes por ambiente: GATE_PYTEST_MBP_TIMEOUT_S (420), GATE_PYTEST_PY (python3), GATE_PYTEST_FORCE_LOCAL_LIST,
 #   GATE_PYTEST_MBP_RUN, GATE_PYTEST_CITY, GATE_PYTEST_TASKPOLICY (padrão `off`; `on` = o taskpolicy do PATH, senão /usr/sbin/taskpolicy; ou o caminho ABSOLUTO do taskpolicy).
 #   Outro chamador (o atalho de pytest dos workers, scripts/pytest-shim/, ga-fl2nek) usa a MESMA política com a chave, o log, o
