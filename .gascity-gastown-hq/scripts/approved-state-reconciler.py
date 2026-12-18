@@ -583,6 +583,8 @@ _read_pilot_sweep_pause_state_file = None  # () -> dict|None; parsed+freshness-c
                                              # pilot-sweep-pause-state.json (ga-nq0jo test seam)
 _read_gate_focus_file = None  # () -> {"active": bool, "depth": str}|None; the gate focus mode
                                 # as _read_gate_focus() would answer it (ga-pfnfr5 test seam)
+_read_token_pace_file = None   # () -> {"level": 0|1|2}|None; the token pace brake as _read_token_pace()
+                                # would answer it (ga-nx5cqvk.5 test seam)
 _read_disk_state_file = None  # () -> {"state": "ok"|"low", "free_mb": int, "floor_mb": int}|None; the
                                 # free disk as _read_disk_state() would answer it (ga-4mxaa8 test seam)
 
@@ -4077,6 +4079,71 @@ def _gate_focus_body_line(gate_focus, labels):
     return "Modo foco do gate: DESLIGADO (medido) — não explica a espera."
 
 
+# ── token pace brake (ga-nx5cqvk.5) ───────────────────────────────────────────────
+# Acima do ritmo semanal das 4 contas o Pilot não abre sessão para bead P3/P4 (nível 1) nem P2/P3/P4 (nível 2); P0/P1 nunca param (decisão 7 do
+# Athos, 18/12, épico ga-nx5cqvk). token-pace-mode.py é o ÚNICO dono do nível (.gc/token-pace.state); aqui só se LÊ, pelo próprio `level` dele, para
+# não haver segunda cópia da regra de "fresco" e de "unknown". Sem isto, a bead segurada pelo freio parece "buildable bead starving — dispatch failing"
+# — o mesmo falso alarme que o modo foco do gate já causou 3 vezes (ga-pfnfr5).
+TOKEN_PACE_PY = os.environ.get("TOKEN_PACE_PY", os.path.join(CITY, "packs/town-deltas/assets/token-pace-mode.py"))
+
+
+def _read_token_pace(now):
+    """The token pace brake as {"level": 1|2|0}, or None when it cannot be told.
+
+    Three answers, never two: LIGADO (1/2), solto (0) and None = NÃO MEDIDO. None covers everything that is not a clean 0/1/2 from
+    `token-pace-mode.py level` — script missing, python failing or timing out, `unknown` (state missing, corrupt, stale or future-dated),
+    output that is not 0/1/2. Callers read None as "cannot confirm the brake is on": it never licenses a suppression.
+    """
+    if _read_token_pace_file is not None:
+        return _read_token_pace_file()   # test seam
+    # vazio (nenhuma saída) -> None (NÃO MEDIDO); falhou/ilegível (python que não roda, rc != 0, `unknown`, texto torto) -> None, sem suprimir
+    r = _sh(["env", "MTM_NOW=" + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "python3", "-I", TOKEN_PACE_PY, "level"], timeout=15)
+    if r is None or r.returncode != 0:
+        return None
+    word = (r.stdout or "").strip()
+    return {"level": int(word)} if word in ("0", "1", "2") else None
+
+
+def _bead_priority_num(bead):
+    """The bead's priority as a number, or None when it cannot be read (absent, null, text with no number, object).
+
+    None is NOT P3: an unreadable priority never counts as pausable — a bead that might be P0 is not folded away for lack of data (the Pilot's
+    token-pace filter reads it the same way: a number, or text "P3"/"3", and only within 0..9 — "inf", NaN and 99 are unreadable)."""
+    pri = bead.get("priority")
+    if isinstance(pri, bool):
+        return None
+    if isinstance(pri, str):
+        t = pri.strip()
+        t = t[1:] if t[:1] in ("P", "p") else t
+        try:
+            pri = float(t)
+        except ValueError:
+            return None
+    if isinstance(pri, (int, float)) and 0 <= pri <= 9:     # `0 <= pri` is False for NaN and for inf, so those are unreadable too
+        return pri
+    return None
+
+
+def _token_pace_suppress_reason(token_pace, bead):
+    """Suppress reason when the token pace brake is MEASURED ON and this bead is of a priority it holds (P3+ at level 1, P2+ at level 2) — its wait
+    is the brake doing what Athos asked, not a dispatch failure — else None.
+
+    None (do NOT suppress; fall through to the other checks and possibly the alarm) when: token_pace is None (NÃO MEDIDO never licenses a
+    suppression); the level is 0; the bead's priority is below the held class (P0/P1 always, P2 at level 1); the priority cannot be read.
+    """
+    if token_pace is None:
+        return None
+    level = token_pace.get("level")
+    if level not in (1, 2):
+        return None
+    pri = _bead_priority_num(bead)
+    floor = 3 if level == 1 else 2
+    if pri is None or pri < floor:
+        return None
+    return ("freio de tokens LIGADO (nível %d) — P%g pausado por decisão (ga-nx5cqvk.5): o Pilot não abre sessão para %s; a espera é "
+            "intencional, não falha de despacho" % (level, pri, "P3/P4" if level == 1 else "P2/P3/P4"))
+
+
 # ── free disk under the floor (ga-4mxaa8) ─────────────────────────────────────
 # 17/10 21:00-21:40, free disk under the floor: the pool probes hold every NEW STORY back (ga-09hfgh /
 # ga-vln2py, pool-probe.sh) and the Pilot's disk floor pauses the sweep, yet this reconciler mailed 25+
@@ -4845,7 +4912,7 @@ def _branch_stranded_reason(bead_id):
 def _process_store(rig_root, now, state, pilot_alive, built_ids, blocked_ids,
                     gate_depth=None, gate_throughput=None, dispatchable=None,
                     sweep_pause_state=None, cap_evidence=None, pause_agg=None,
-                    gate_focus=None, disk=None):
+                    gate_focus=None, disk=None, token_pace=None):
     """Scan story:approved open beads in rig_root; classify and act on each one.
 
     built_ids: set of bead ids with a live BUILT marker (from _gate_marker_source_beads(),
@@ -5392,6 +5459,14 @@ def _process_store(rig_root, now, state, pilot_alive, built_ids, blocked_ids,
                  bead_id, starve_age_min, focus_reason))
             continue
 
+        # TOKEN PACE BRAKE (ga-nx5cqvk.5): same family and place as the gate focus mode above. A P3 (level 1) or P2 (level 2) bead is held by
+        # decision while the 4 accounts run above the weekly pace; P0/P1, an unreadable priority and an unmeasured brake are NOT suppressed.
+        pace_reason = _token_pace_suppress_reason(token_pace, bead)
+        if pace_reason is not None:
+            _log("  %s: no signal, daemon-age=%.0fmin, %s — no alarm" % (
+                 bead_id, starve_age_min, pace_reason))
+            continue
+
         # PILOT DISPATCH-QUEUE POSITION (ga-tky97): the Pilot's own fully-
         # filtered, dispatch-ordered candidate queue (pilot-dispatchable.json)
         # is a more direct, per-bead signal than any label or backlog estimate
@@ -5635,6 +5710,15 @@ def run_cycle(now, state):
              "ON" if gate_focus.get("active") else "OFF",
              " (gate queue=%s)" % gate_focus.get("depth") if gate_focus.get("depth") else ""))
 
+    # Token pace brake (ga-nx5cqvk.5): also city-wide, read once per cycle. None = NÃO MEDIDO (state missing/corrupt/stale, or token-pace-mode.py
+    # did not answer); _token_pace_suppress_reason() reads that as "cannot confirm the brake is on" — it never suppresses.
+    token_pace = _read_token_pace(now)
+    if token_pace is None:
+        _log("  token pace brake NÃO MEDIDO (token-pace.state missing/corrupt/stale, or token-pace-mode.py did not answer) — a bead held back by the "
+             "brake is not recognised this cycle, the alarm keeps firing (see ga-nx5cqvk.5)")
+    else:
+        _log("  token pace brake: nível %d" % token_pace["level"])
+
     # Free disk (ga-4mxaa8): also city-wide, read once per cycle. None = NÃO MEDIDO (lib missing or
     # not sourceable, df unreadable); _disk_low_suppress_reason() reads that as "cannot confirm the
     # disk is low" — it never suppresses — and the alarm body says so.
@@ -5672,7 +5756,7 @@ def run_cycle(now, state):
             p, r, a = _process_store(rig_root, now, state, pilot_alive, built_ids,
                                       blocked_ids, gate_depth, gate_throughput,
                                       dispatchable, sweep_pause_state, cap_evidence,
-                                      pause_agg, gate_focus, disk)
+                                      pause_agg, gate_focus, disk, token_pace)
             total_p += p
             total_r += r
             total_a += a
@@ -6047,7 +6131,7 @@ def _selftest():
     global _do_notify, _do_mail_mayor, _read_pilot_log_lines, _bd_gate_markers, _sh
     global _bd_blocked, _bd_blocker_rows, _bd_show_full, _bd_has_built_branch, _bd_branch_stranded
     global _read_pilot_dispatchable_file, _read_pilot_sweep_pause_state_file
-    global _read_gate_focus_file, _read_disk_state_file
+    global _read_gate_focus_file, _read_disk_state_file, _read_token_pace_file
     global _pilot_dispatchable_reason_file
     global _arc_ledger, _write_flow_authority
     global DRY_RUN, STARVE_MIN, FLOW_GRACE_MIN, ROUTE_COOLDOWN_SEC, ALARM_COOLDOWN_SEC
@@ -6252,6 +6336,9 @@ def _selftest():
     # city's gate queue happened to be deep would decide the outcome of unrelated scenarios.
     # None (NÃO MEDIDO) never suppresses — the same alarm-preserving default as the two reads above.
     _read_gate_focus_file = lambda: None
+    # Same for the token pace brake (ga-nx5cqvk.5): unstubbed, _read_token_pace() would run the real script against the LIVE .gc/token-pace.state,
+    # so whether the city's accounts happened to be over the pace would decide unrelated scenarios. None (NÃO MEDIDO) never suppresses.
+    _read_token_pace_file = lambda: None
     # And for the free disk (ga-4mxaa8): unstubbed, _read_disk_state() would run the real lib against the
     # LIVE disk, so whether the machine running the selftest happened to be low on space would decide
     # unrelated scenarios. None (NÃO MEDIDO) never suppresses — the same alarm-preserving default.
@@ -6259,7 +6346,7 @@ def _selftest():
 
     # ── helpers ───────────────────────────────────────────────────────────────
     def _make_bead(bid, labels=None, title="Test story", assignee="",
-                   age_min=5.0, body="", issue_type=None):
+                   age_min=5.0, body="", issue_type=None, priority=None):
         """Create a minimal bead dict; age_min=minutes since last updated."""
         epoch = NOW - age_min * 60.0
         bead = {
@@ -6272,6 +6359,8 @@ def _selftest():
         }
         if issue_type is not None:
             bead["issue_type"] = issue_type
+        if priority is not None:
+            bead["priority"] = priority
         return bead
 
     def _pilot_recent(n=1):
@@ -11736,6 +11825,126 @@ def _selftest():
             "missing, lib answering 'banana' and bash that cannot run (_sh → None) → None")
     else:
         _bad("(ga-pfnfr5-h)", "results=%r" % (_pf_res,))
+
+    # ── ga-nx5cqvk.5: token pace brake — a P3 (level 1) / P2 (level 2) bead held by decision is not a dispatch failure ──
+    # Acima do ritmo semanal das 4 contas o Pilot não abre sessão para elas; sem isto o reconciler as lê como "buildable bead starving".
+    _TP_AGE = max(STARVE_MIN, STARVE_MIN_PRI2, STARVE_MIN_PRI3) + 5.0     # past every priority-scaled grace window: an unsuppressed bead alarms
+    _read_gate_focus_file = lambda: None      # hermetic: nothing but the brake may explain a wait here
+    _read_pilot_dispatchable_file = lambda: None
+    _read_pilot_log_lines = lambda: _pilot_recent()
+
+    def _tp_cycle(token_pace, beads):
+        """One run_cycle with the brake reading `token_pace`; `beads` = [(id, priority)]. Returns (log text, ids that got a 'dispatch failing' mail)."""
+        global _read_token_pace_file, _bd_approved
+        _read_token_pace_file = (lambda: dict(token_pace)) if token_pace is not None else (lambda: None)
+        _bd_approved = lambda root: [_make_bead(b, labels=list(_FNEW), age_min=_TP_AGE, priority=pr) for b, pr in beads]
+        st = _reset()
+        for b, _pr in beads:
+            st["first_seen_approved"][b] = NOW - _TP_AGE * 60
+        out = _run_logged(st)
+        return out, sorted(b for b, _pr in beads if any(b in sj and "dispatch failing" in sj for sj, _ in mail_calls))
+
+    print("\nScenario (ga-nx5cqvk.5-a): THE REPRO — brake level 1 (P3 held), a starving P3 → NO alarm, and the log names the brake")
+    _tp_out, _tp_mailed = _tp_cycle({"level": 1}, [("ga-nx5cqvk5a3", 3)])
+    if (not _tp_mailed and not notify_calls
+            and any("ga-nx5cqvk5a3" in l and "freio de tokens LIGADO (nível 1)" in l and "no alarm" in l for l in _tp_out.splitlines())):
+        _ok("(ga-nx5cqvk.5-a): level 1 + P3 → no mail, no notify; the log line names 'freio de tokens LIGADO (nível 1)'")
+    else:
+        _bad("(ga-nx5cqvk.5-a)", "mailed=%s notify=%s log=%r" % (_tp_mailed, notify_calls, [l for l in _tp_out.splitlines() if "ga-nx5cqvk5a3" in l]))
+
+    print("\nScenario (ga-nx5cqvk.5-b): falsification — level 1 holds P3 only: a starving P2, P1 and P0 STILL alarm (the fix is not a blanket mute)")
+    _tp_out, _tp_mailed = _tp_cycle({"level": 1}, [("ga-nx5cqvk5b2", 2), ("ga-nx5cqvk5b1", 1), ("ga-nx5cqvk5b0", 0), ("ga-nx5cqvk5b3", 3)])
+    if _tp_mailed == ["ga-nx5cqvk5b0", "ga-nx5cqvk5b1", "ga-nx5cqvk5b2"]:
+        _ok("(ga-nx5cqvk.5-b): level 1 → P0/P1/P2 alarm, the P3 does not")
+    else:
+        _bad("(ga-nx5cqvk.5-b)", "mailed=%s (expected P0, P1 and P2 only)" % (_tp_mailed,))
+
+    print("\nScenario (ga-nx5cqvk.5-c): level 2 holds P2 and P3 too — both silent; P0/P1 NEVER suppressed ('P0/P1 nunca param')")
+    _tp_out, _tp_mailed = _tp_cycle({"level": 2}, [("ga-nx5cqvk5c2", 2), ("ga-nx5cqvk5c3", 3), ("ga-nx5cqvk5c4", 4), ("ga-nx5cqvk5c1", 1), ("ga-nx5cqvk5c0", 0)])
+    if (_tp_mailed == ["ga-nx5cqvk5c0", "ga-nx5cqvk5c1"]
+            and all(any(b in l and "freio de tokens LIGADO (nível 2)" in l for l in _tp_out.splitlines()) for b in ("ga-nx5cqvk5c2", "ga-nx5cqvk5c3", "ga-nx5cqvk5c4"))):
+        _ok("(ga-nx5cqvk.5-c): level 2 → P2/P3/P4 silent with the reason in the log; P0 and P1 alarm")
+    else:
+        _bad("(ga-nx5cqvk.5-c)", "mailed=%s" % (_tp_mailed,))
+
+    print("\nScenario (ga-nx5cqvk.5-d): falsification (root-class:error-vs-empty) — brake NÃO MEDIDO (None) or level 0 → the same P3 STILL alarms")
+    _tp_out, _tp_mailed = _tp_cycle(None, [("ga-nx5cqvk5d3", 3)])
+    _tp_out0, _tp_mailed0 = _tp_cycle({"level": 0}, [("ga-nx5cqvk5d0", 3)])
+    if (_tp_mailed == ["ga-nx5cqvk5d3"] and _tp_mailed0 == ["ga-nx5cqvk5d0"]
+            and any("token pace brake NÃO MEDIDO" in l for l in _tp_out.splitlines())):
+        _ok("(ga-nx5cqvk.5-d): None and level 0 do not suppress; the log says NÃO MEDIDO for the first")
+    else:
+        _bad("(ga-nx5cqvk.5-d)", "unmeasured mailed=%s level0 mailed=%s" % (_tp_mailed, _tp_mailed0))
+
+    print("\nScenario (ga-nx5cqvk.5-e): an unreadable priority (absent, text with no number, object, bool, 'inf', 99) is NEVER held, even at level 2; 'P3' and '3' as text are read")
+    _tp_out, _tp_mailed = _tp_cycle({"level": 2}, [("ga-nx5cqvk5e-none", None), ("ga-nx5cqvk5e-junk", "alta"), ("ga-nx5cqvk5e-obj", {"v": 3}), ("ga-nx5cqvk5e-bool", True),
+                                                  ("ga-nx5cqvk5e-inf", "inf"), ("ga-nx5cqvk5e-big", 99), ("ga-nx5cqvk5e-p3", "P3"), ("ga-nx5cqvk5e-3", "3")])
+    if _tp_mailed == ["ga-nx5cqvk5e-big", "ga-nx5cqvk5e-bool", "ga-nx5cqvk5e-inf", "ga-nx5cqvk5e-junk", "ga-nx5cqvk5e-none", "ga-nx5cqvk5e-obj"]:
+        _ok("(ga-nx5cqvk.5-e): unreadable priorities alarm (not held); 'P3' and '3' as text are held")
+    else:
+        _bad("(ga-nx5cqvk.5-e)", "mailed=%s" % (_tp_mailed,))
+    _read_token_pace_file = lambda: None      # hermetic again
+
+    print("\nScenario (ga-nx5cqvk.5-f): REAL _read_token_pace() — the real `token-pace-mode.py level` against real state files: 0/1/2 are read, "
+          "stale / future-dated / missing / corrupt / script missing / python failing → None, never 0 and never ON")
+    _tp_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "packs", "town-deltas", "assets", "token-pace-mode.py")
+    _tp_dir = tempfile.mkdtemp(prefix="arc-selftest-token-pace-")
+    _tp_state = os.path.join(_tp_dir, "token-pace.state")
+    _tp_saved = (TOKEN_PACE_PY, os.environ.get("TOKEN_PACE_STATE_FILE"), _sh, _read_token_pace_file)
+
+    def _tp_write(level, at):
+        with open(_tp_state, "w") as _f:
+            _f.write("level=%s\nsince=%d\np3_since=%d\npace=130.0\nmeasured=4\naccounts=4\nat=%s\n" % (level, NOW - 3600, NOW - 3600, at))
+
+    _tp_res = {}
+    try:
+        _read_token_pace_file = None          # un-stub: force the real function body
+        _sh = _true_sh
+        os.environ["TOKEN_PACE_STATE_FILE"] = _tp_state
+        globals()["TOKEN_PACE_PY"] = _tp_py
+        for _lvl in (0, 1, 2):
+            _tp_write(_lvl, int(NOW) - 60); _tp_res["l%d" % _lvl] = _read_token_pace(NOW)
+        _tp_write(1, int(NOW) - 7200 - 120); _tp_res["stale"] = _read_token_pace(NOW)
+        _tp_write(1, int(NOW) + 600); _tp_res["future"] = _read_token_pace(NOW)
+        _tp_write(7, int(NOW) - 60); _tp_res["corrupt"] = _read_token_pace(NOW)
+        os.remove(_tp_state); _tp_res["missing"] = _read_token_pace(NOW)
+        _tp_write(1, int(NOW) - 60)
+        globals()["TOKEN_PACE_PY"] = os.path.join(_tp_dir, "no-such-script.py"); _tp_res["noscript"] = _read_token_pace(NOW)
+        globals()["TOKEN_PACE_PY"] = _tp_py
+        _sh = lambda *a, **kw: None           # what _sh answers when python cannot run or times out
+        _tp_res["shnone"] = _read_token_pace(NOW)
+    finally:
+        globals()["TOKEN_PACE_PY"] = _tp_saved[0]
+        if _tp_saved[1] is None:
+            os.environ.pop("TOKEN_PACE_STATE_FILE", None)
+        else:
+            os.environ["TOKEN_PACE_STATE_FILE"] = _tp_saved[1]
+        _sh, _read_token_pace_file = _tp_saved[2], lambda: None
+        if os.path.exists(_tp_state):
+            os.remove(_tp_state)
+        os.rmdir(_tp_dir)
+    if (_tp_res.get("l0") == {"level": 0} and _tp_res.get("l1") == {"level": 1} and _tp_res.get("l2") == {"level": 2}
+            and all(_tp_res.get(k, "unset") is None for k in ("stale", "future", "corrupt", "missing", "noscript", "shnone"))):
+        _ok("(ga-nx5cqvk.5-f): 0/1/2 read through the real script against this cycle's clock; stale, future-dated, corrupt, missing state, "
+            "missing script and a python that cannot run → None")
+    else:
+        _bad("(ga-nx5cqvk.5-f)", "results=%r" % (_tp_res,))
+
+    print("\nScenario (ga-nx5cqvk.5-g): drift guard — the held-priority floors here (P3 at level 1, P2 at level 2) are EXACTLY the Pilot's `_tp_min` mapping")
+    _tp_src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "packs", "town-deltas", "assets", "pilot-dispatcher.sh")
+    try:
+        with open(_tp_src) as _f:   # third-state-waiver: test-only read; unreadable source sets _tp_text=None and the scenario FAILS via _bad
+            _tp_text = _f.read()
+    except Exception:
+        _tp_text = None
+    _tp_ok = bool(_tp_text) and re.search(r"^\s*1\) _tp_min=3 ;;\s*$", _tp_text, re.M) and re.search(r"^\s*2\) _tp_min=2 ;;\s*$", _tp_text, re.M)
+    _tp_mine = (_token_pace_suppress_reason({"level": 1}, {"priority": 3}) is not None and _token_pace_suppress_reason({"level": 1}, {"priority": 2}) is None
+                and _token_pace_suppress_reason({"level": 2}, {"priority": 2}) is not None and _token_pace_suppress_reason({"level": 2}, {"priority": 1}) is None)
+    if _tp_ok and _tp_mine:
+        _ok("(ga-nx5cqvk.5-g): the Pilot maps level 1 → P3+ and level 2 → P2+, and this file holds exactly those")
+    else:
+        _bad("(ga-nx5cqvk.5-g)", "pilot mapping found=%s mine=%s (drift between the Pilot's _tp_min and _token_pace_suppress_reason)" % (bool(_tp_ok), _tp_mine))
+    _read_gate_focus_file = lambda: None
 
     # ── ga-4mxaa8: free disk under the floor — one note, not one alarm per bead ───────────────────
     # 17/10 21:00-21:40: 25+ "STILL starving" mails (repeat #2-#6), one per bead, while the disk was under the
