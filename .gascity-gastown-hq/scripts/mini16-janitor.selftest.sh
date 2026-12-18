@@ -126,6 +126,7 @@ sc_core() {
   local g before; g=$(repo)
   mkwt w-clean
   mkwt w-ignored; head -c 200000 /dev/zero > "$(wtdir w-ignored)/build.log"
+  mkwt w-unmeasured; [ "$(id -u)" = 0 ] || { mkdir -p "$(wtdir w-unmeasured)/cache.log/sub"; chmod 000 "$(wtdir w-unmeasured)/cache.log/sub"; }   # pasta ignorada que o git não abre e o zelador não consegue medir
   mkwt w-dirty; echo mais >> "$(wtdir w-dirty)/a.txt"
   mkwt w-untracked; echo n > "$(wtdir w-untracked)/n.txt"
   mkwt w-unpub-old; commit_in w-unpub-old u1
@@ -168,8 +169,11 @@ sc_core() {
   eq "core: «Bad Name» fica (nome fora do formato)" "$(wtdec "Bad Name")" "kept/bad_name"
   eq "core: lnk (link) fica, e nunca é seguido" "$(wtdec lnk)" "kept/symlink"
   eq "core: worktree de OUTRO clone dentro do wt/ deste fica (foreign)" "$(wtdec other-repo-wt)" "kept/foreign"
-  eq "core: o resumo conta 5 would_remove e kept.dirty 2" "$(jf sweep worktrees.would_remove)/$(jf sweep worktrees.kept.dirty)" "5/2"
+  eq "core: o resumo conta 6 would_remove e kept.dirty 2" "$(jf sweep worktrees.would_remove)/$(jf sweep worktrees.kept.dirty)" "6/2"
+  eq "core: o tamanho que não deu para medir (w-unmeasured) é contado em kb_unmeasured, não vira zero calado (root abre qualquer pasta: 0)" "$(jf sweep worktrees.kb_unmeasured)" "$([ "$(id -u)" = 0 ] && echo 0 || echo 1)"
+  chmod 755 "$(wtdir w-unmeasured)/cache.log/sub" 2>/dev/null   # devolve a permissão: a limpeza do mundo precisa abrir a pasta
   eq "core: worktrees.unknown conta o único que o git não deixou ler (w-brokengit)" "$(jf sweep worktrees.unknown)" 1
+  eq "core: o resumo diz onde olhou (pasta dos clones) e quantos clones achou" "$(jf sweep gr)/$(jf sweep rigs)" "$GT_REMOTE_GIT/2"
   eq "core: o resumo traz o livre do volume (free_kb_before inteiro)" "$(jf sweep free_kb_before | grep -cE '^[0-9]+$')" 1
   git -C "$g" worktree remove --force "$(wtdir w-clean)"   # controle: o snap enxerga uma remoção (sem isto o «nada mudou» acima não provaria nada)
   chkno "core: controle — o snap muda quando um worktree sai" test "$(snap)" = "$before"
@@ -189,7 +193,11 @@ sc_age() {
   eq "idade: 10 h — o não publicado fica (portão de 48 h)" "$(wtdec a-unpub)" "kept/young_unpublished"
   newstate
   STUB_PUB_FAIL=1 PATH="$B/gitstub:$PATH" runj run --state "$S" --now "$(now_plus 36000)"
-  eq "publicação: refs que não leem, 10 h parado — o publicado fica «young_unpublished», não «would_remove/published»" "$(wtdec a-pub)" "kept/young_unpublished"
+  eq "publicação: refs que não leem, 10 h parado — o publicado fica «published_unreadable» (não sei), não «would_remove/published»" "$(wtdec a-pub)" "kept/published_unreadable"
+  newstate   # o mesmo a 100 h, onde o portão de 48 h não esconde mais nada: a leitura que falhou não pode virar «não publicado» e entrar no relatório
+  STUB_PUB_FAIL=1 PATH="$B/gitstub:$PATH" runj run --state "$S" --now "$(now_plus 360000)"
+  eq "publicação: refs que não leem, 100 h parado — nenhum entra no relatório; o publicado e o não publicado ficam «published_unreadable»" "$(wtdec a-pub)/$(wtdec a-unpub)/$(jf sweep worktrees.would_remove)" "kept/published_unreadable/kept/published_unreadable/0"
+  eq "publicação: refs que não leem, 100 h parado — os 3 worktrees contam em worktrees.unknown (o resumo diz que não sabe)" "$(jf sweep worktrees.unknown)" 3
   newstate
   runj run --state "$S" --now "$(now_plus 7200)"
   eq "idade: 2 h — nem o publicado entra (portão de 6 h)" "$(wtdec a-pub)" "kept/young"
@@ -258,6 +266,10 @@ sc_gitfail() {
   newstate
   runj run --state "$S" --now "$(now_plus 360000)"
   eq "git: sem a falha injetada, os mesmos dois entram no relatório (o stub era a causa, não o mundo)" "$(wtdec g1)/$(wtdec g2)" "would_remove/published/would_remove/published"
+  # config ambiente do nó (~/.gitconfig à mão): com status.showUntrackedFiles=no um status comum não vê o arquivo novo, e o worktree com trabalho novo iria para o relatório
+  mkwt g3; echo novo > "$(wtdir g3)/novo.txt"; printf '[status]\n\tshowUntrackedFiles = no\n' > "$B/gitcfg-sem-novos"; newstate
+  GIT_CONFIG_GLOBAL="$B/gitcfg-sem-novos" runj run --state "$S" --now "$(now_plus 360000)"
+  eq "git: config ambiente com showUntrackedFiles=no não esconde o arquivo novo — g3 fica «dirty»" "$(wtdec g3)" "kept/dirty"
 }
 sc_index() {   # o `git status` do zelador não grava o índice de ninguém (GIT_OPTIONAL_LOCKS=0): se gravasse, cada passada deixaria o worktree «novo» para a seguinte
   world "$T/index"
@@ -348,7 +360,7 @@ if [ -f "$JSRC" ] && [ "${MINI16_JANITOR_NO_MUTANTS:-}" != 1 ]; then
   mutant dirty-ignorado sc_core '        return "kept", "dirty", "%d caminho(s)" % len([ln for ln in out.split("\n") if ln]), {}' '        pass'
   mutant head-solto-sem-ref-ok sc_core '        if not h:' '        if False:'
   mutant held-sempre-verdadeiro sc_core '    return out.strip() != ""' '    return True'
-  mutant publicado-sempre-verdadeiro sc_core '    return rc == 0 and out.strip() != ""' '    return True'
+  mutant publicado-sempre-verdadeiro sc_core '    return None if rc != 0 else bool(out.strip())' '    return True'
   mutant idade-off sc_age 'if age_h < ctx["idle_h"]:' 'if False:'
   mutant nao-publicado-sem-portao-maior sc_age 'if not pub and age_h < ctx["idle_unpub_h"]:' 'if False:'
   # --- falha não é vazio (o terceiro estado)
@@ -358,9 +370,15 @@ if [ -f "$JSRC" ] && [ "${MINI16_JANITOR_NO_MUTANTS:-}" != 1 ]; then
   mutant wt-ilegivel-vira-vazio sc_inert '        raise Inert("wt", "%s: %s" % (wt_root, e))' '        return []'
   mutant clone-ilegivel-vira-vazio sc_inert '        raise Inert("clones", "%s: %s" % (gr, e))' '        return []'
   [ "$(id -u)" = 0 ] || mutant clone-sem-permissao-vira-nao-e-clone sc_inert '            raise Inert("clones", "%s: %s" % (os.path.join(gr, n, "repo.git"), e))' '            continue'
+  mutant status-esconde-arquivo-novo sc_gitfail '"status", "--porcelain", "--untracked-files=all"' '"status", "--porcelain"'
   mutant status-falha-vira-limpo sc_gitfail '        return "kept", "status_unreadable", (err or "rc %s" % rc).strip()[:160], {}' '        pass'
   mutant status-aviso-vira-limpo sc_gitfail '        return "kept", "status_unreadable", "o git avisou: %s" % err.strip()[:120], {}' '        pass'
-  mutant publicacao-que-falha-vira-publicado sc_age '    return rc == 0 and out.strip() != ""' '    return rc != 0 or out.strip() != ""'
+  mutant publicacao-que-falha-vira-publicado sc_age '    return None if rc != 0 else bool(out.strip())' '    return True if rc != 0 else bool(out.strip())'
+  mutant publicacao-que-falha-vira-nao-publicado sc_age '    return None if rc != 0 else bool(out.strip())' '    return False if rc != 0 else bool(out.strip())'
+  mutant publicacao-ilegivel-ignorada-no-judge sc_age '    if pub is None:' '    if False:'
+  mutant unknown-nao-conta-publicacao sc_age '"head_unreadable", "published_unreadable")' '"head_unreadable")'
+  mutant kb-sem-medida-calado sc_core '                w["kb_unmeasured"] += kb is None' '                w["kb_unmeasured"] += 0'
+  mutant resumo-sem-clones sc_core '    res["rigs"] = len(rigs)' '    res["rigs"] = 0'
   mutant unknown-nao-conta sc_core '                w["unknown"] += 1 if why in UNREADABLE else 0' '                w["unknown"] += 0'
   # --- o relatório não mexe em nada e diz a verdade sobre si mesmo
   mutant status-grava-o-indice sc_index 'GIT_OPTIONAL_LOCKS="0", ' ''

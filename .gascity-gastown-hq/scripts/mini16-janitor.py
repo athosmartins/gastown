@@ -10,7 +10,7 @@ O QUE FAZ  Lê os worktrees de sessão, <GT_REMOTE_GIT>/<rig>/wt/<nome> (os que 
   não reconhece, então o worktree de quem commitou fica no disco até alguém limpar (lido no código, não medido no nó). Removível = o CHECKOUT (~80 MB por worktree segundo o runbook do gc-session-ssh, mais o que o git
   ignora: build, cache). Os COMMITS ficam no repo.git: só entra no relatório o worktree cujo HEAD uma ref do repo guarda (o branch worker/<nome>, outro branch ou o origin).
 O QUE NÃO FAZ  Não remove nada; não toca em ~/gt (o servidor aposentado), ~/.wa-bridge, ~/.dolt nem em dado da WA; não consulta bead (o nó não tem Dolt, e o atalho `bd` só existe no PATH de uma sessão: a prova de que
-  não se perde trabalho (commit ou alteração) é do git, do tmux e do lsof); não busca nada na rede (GIT_NO_LAZY_FETCH=1; só lê commits e refs do repo.git); não abre sessão; não grava o índice de ninguém (GIT_OPTIONAL_LOCKS=0).
+  não se perde trabalho (commit ou alteração) é do git, do tmux e do lsof); não busca nada na rede (GIT_NO_LAZY_FETCH=1, que só vale no git ≥ 2.44: em git mais velho a variável é ignorada e a ausência de busca não está provada; a versão do git do nó não foi conferida); não abre sessão; não grava o índice de ninguém (GIT_OPTIONAL_LOCKS=0).
 COMO JULGA UM WORKTREE  Na ordem, o primeiro que vale mantém: link · não é pasta · dono · nome fora do formato · sessão VIVA no tmux · processo com o cwd dentro (lsof) · sem `.git` (órfã) ·
   `.git` que é pasta (foreign) · git que não lê · worktree de OUTRO clone (foreign) · trava do git · rebase/merge/cherry-pick a meio · parado há menos de --min-idle-hours (6) · `git status` com alteração, arquivo novo,
   aviso ou falha · HEAD ilegível · HEAD solto que nenhuma ref guarda (a pasta seria o único lugar dele) · NÃO publicado e parado há menos de --min-idle-unpublished-hours (48). Passou: `would_remove`.
@@ -35,7 +35,7 @@ import time
 RE_RIG = re.compile(r"[a-z][a-z0-9_-]{0,40}")      # o RE_RIG do node-remote-git.sh
 RE_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,60}")  # o RE_BEAD do helper: o nome da sessão vira o nome do worktree e o do branch worker/<nome>
 OP_MARKERS = ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "sequencer")
-UNREADABLE = ("git_unreadable", "status_unreadable", "head_unreadable")  # motivos de «kept» que são «não consegui saber», não «vi e deve ficar»: contam em worktrees.unknown
+UNREADABLE = ("git_unreadable", "status_unreadable", "head_unreadable", "published_unreadable")  # motivos de «kept» que são «não consegui saber», não «vi e deve ficar»: contam em worktrees.unknown
 LOG_MAX = 4 << 20
 SEVERITY = {"LIMPO": 0, "PARCIAL": 1, "ERROS": 2, "NAO-CONSEGUI": 3}
 ENV = dict(os.environ, LC_ALL="C", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")  # o status do zelador não grava o índice de ninguém, e nada aqui busca na rede
@@ -191,13 +191,13 @@ def in_use(path, cwds):
 
 # ---- worktrees -----------------------------------------------------------------------------------------------------------------------------------------------------------------
 def published(repo, sha):
-    # rc 0 → publicado no main; qualquer outro rc (1 = não é ancestral; ref ausente ou repo ilegível = não sei) → procura em qualquer ref do origin; só se essa leitura também não achar ou falhar → False: o lado inerte (portão de idade maior)
+    # True (publicado) | False (nenhuma ref do origin guarda o commit) | None (não consegui ler). rc 0 do merge-base → True; qualquer outro rc (1 = não é ancestral; ref ausente ou repo ilegível) → quem decide é a busca em qualquer ref do origin
     rc, _, _ = git("-C", repo, "merge-base", "--is-ancestor", sha, "refs/remotes/origin/main")
     if rc == 0:
         return True
-    # vazio → False (nenhuma ref do origin guarda o commit); falhou/ilegível → False
+    # vazio (rc 0, sem saída) → False: o git respondeu que nenhuma ref do origin guarda o commit; falhou/ilegível (rc ≠ 0, prazo estourado) → None: nunca False, senão o «não sei» passa do portão de idade como «não publicado»
     rc, out, _ = git("-C", repo, "for-each-ref", "--contains", sha, "--count=1", "--format=%(refname)", "refs/remotes/origin", "refs/gt/published")
-    return rc == 0 and out.strip() != ""
+    return None if rc != 0 else bool(out.strip())
 
 
 def held(repo, sha):
@@ -266,8 +266,8 @@ def judge(ctx, rig, name, path):
     age_h = (ctx["now"] - max(stamps)) / 3600.0  # mtime no futuro dá idade negativa = novo: nunca entra no relatório
     if age_h < ctx["idle_h"]:
         return "kept", "young", "%.1f h" % age_h, {}
-    # vazio (nada a commitar) → limpo; falhou/ilegível (rc ≠ 0) ou aviso do git em stderr → kept/status_unreadable: «não consegui saber» nunca vira «limpo»
-    rc, out, err = git("-C", path, "status", "--porcelain")
+    # vazio (nada a commitar) → limpo; falhou/ilegível (rc ≠ 0) ou aviso do git em stderr → kept/status_unreadable: «não consegui saber» nunca vira «limpo». --untracked-files=all: o status.showUntrackedFiles do ~/.gitconfig do nó não pode esconder arquivo novo
+    rc, out, err = git("-C", path, "status", "--porcelain", "--untracked-files=all")
     if rc != 0:
         return "kept", "status_unreadable", (err or "rc %s" % rc).strip()[:160], {}
     if out.strip():
@@ -290,6 +290,8 @@ def judge(ctx, rig, name, path):
         if not h:
             return "kept", "unreferenced_head", sha[:12], {}
     pub = published(repo, sha)
+    if pub is None:
+        return "kept", "published_unreadable", "não consegui ver se o origin guarda o commit", {}
     if not pub and age_h < ctx["idle_unpub_h"]:
         return "kept", "young_unpublished", "%.1f h" % age_h, {}
     return "candidate", "published" if pub else "unpublished", None, {"sha": sha, "published": pub}
@@ -300,7 +302,9 @@ def pass_worktrees(a, ctx, res, log):
     live = read_live(a.tmux_bin or "tmux", a.tmux_socket)  # Inert sobe: sem saber quem vive, nenhum worktree é julgado
     ctx["live"] = live | {n.replace(".", "_").replace(":", "_") for n in live}
     ctx["cwds"] = read_cwds(a.lsof_bin or "lsof")
-    for rig in list_rigs(ctx["gr"]):
+    rigs = list_rigs(ctx["gr"])
+    res["rigs"] = len(rigs)  # com GT_REMOTE_GIT errado a lista vem vazia e a passada seria LIMPO com seen=0, igual a «nenhum worktree»: o resumo diz onde olhou e quantos clones achou
+    for rig in rigs:
         try:
             names = list_wt(os.path.join(ctx["gr"], rig, "wt"))
         except Inert as e:
@@ -321,7 +325,8 @@ def pass_worktrees(a, ctx, res, log):
             ev.update(decision=dec, reason=why, detail=detail, kb=kb, published=facts.get("published"), sha=facts["sha"][:12] if facts else None)
             if dec == "would_remove":
                 w["would_remove"] += 1
-                w["kb"] += kb or 0
+                w["kb"] += kb or 0  # kb é um MÍNIMO: o que tree_kb não mediu (None) entra em kb_unmeasured, não vira 0 calado
+                w["kb_unmeasured"] += kb is None
             else:
                 w["kept"][why] = w["kept"].get(why, 0) + 1
                 w["unknown"] += 1 if why in UNREADABLE else 0
@@ -348,7 +353,7 @@ def cmd_run(a):
     now = a.now if a.now is not None else time.time()
     gr = os.environ.get("GT_REMOTE_GIT") or os.path.join(os.path.expanduser("~"), "gt-remote", "git")
     res = {"v": 1, "ts": iso(now), "event": "sweep", "host": socket.gethostname(), "mode": "dry-run", "result": "LIMPO", "secs": 0, "partial": False,
-           "worktrees": {"seen": 0, "would_remove": 0, "kept": {}, "unknown": 0, "kb": 0},
+           "gr": gr, "rigs": 0, "worktrees": {"seen": 0, "would_remove": 0, "kept": {}, "unknown": 0, "kb": 0, "kb_unmeasured": 0},
            "free_kb_before": free_kb(), "free_kb_after": None, "inert": {}, "log_errors": 0}
     log = Log(a.state)
     ctx = {"gr": gr, "now": now, "me": os.geteuid(), "idle_h": a.min_idle_hours, "idle_unpub_h": a.min_idle_unpublished_hours, "deadline": time.monotonic() + a.max_seconds, "live": set(), "cwds": []}
