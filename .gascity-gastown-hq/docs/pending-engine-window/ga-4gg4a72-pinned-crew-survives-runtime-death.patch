@@ -1,0 +1,306 @@
+diff --git a/cmd/gc/session_beads.go b/cmd/gc/session_beads.go
+index b0928758ac..5bb1b14617 100644
+--- a/cmd/gc/session_beads.go
++++ b/cmd/gc/session_beads.go
+@@ -1967,6 +1967,23 @@ func cleanupDeadRuntimeSessionCorpses(
+ 			fmt.Fprintf(stderr, "session reconciler: cleaning dead runtime session %s: %v\n", name, err) //nolint:errcheck
+ 			continue
+ 		}
++		// ga-4gg4a72: a pinned manual session (gc session pin → pin_awake=true,
++		// the crews) is the operator's durable "keep this session alive". The
++		// dead pane is cleared above so the name is free for the restart, but
++		// the bead stays OPEN: the reconciler's pin wake cause then reopens it
++		// (resuming the conversation, see healStatePatchWithRollback). Closing
++		// it here is permanent — a closed bead is never revived — which left
++		// six crews down for 5h after the 18/12 03:56 mass kill. The #2437
++		// alias worry below does not apply: the successor is this same bead,
++		// so EnsureAliasAvailable never sees a second claimant.
++		//
++		// vazio → sem pin_awake, segue o fechamento de sempre; falhou/ilegível →
++		// qualquer valor diferente de "true" também não é pin (comportamento antigo).
++		if keepSessionBeadOpenOnRuntimeDeath(b) {
++			fmt.Fprintf(stderr, "session reconciler: cleaned dead runtime session %s (pinned: bead %s kept open for restart)\n", name, b.ID) //nolint:errcheck
++			cleaned++
++			continue
++		}
+ 		fmt.Fprintf(stderr, "session reconciler: cleaned dead runtime session %s\n", name) //nolint:errcheck
+ 		// Close the bead so its `alias` metadata (and session_name) is
+ 		// released. Otherwise the slot stays claimed by a dead session
+@@ -1992,6 +2009,14 @@ func cleanupDeadRuntimeSessionCorpses(
+ 	return cleaned
+ }
+ 
++// keepSessionBeadOpenOnRuntimeDeath reports whether a session bead whose
++// runtime was confirmed dead must stay open for the reconciler to restart,
++// instead of being closed as "dead-runtime". True only for manual beads the
++// operator pinned (pin_awake=true); everything else keeps the #2437 close.
++func keepSessionBeadOpenOnRuntimeDeath(b beads.Bead) bool {
++	return isManualSessionBead(b) && sessionPinnedAwake(b)
++}
++
+ // reapRuntimesBoundToClosedBeads stops live runtime sessions whose
+ // GC_SESSION_ID identifies a session bead that has already been closed.
+ //
+diff --git a/cmd/gc/session_beads_test.go b/cmd/gc/session_beads_test.go
+index 31a91111a1..23f4e91bbc 100644
+--- a/cmd/gc/session_beads_test.go
++++ b/cmd/gc/session_beads_test.go
+@@ -6335,6 +6335,92 @@ func TestCleanupDeadRuntimeSessionCorpsesStopsVisibleDeadSessions(t *testing.T)
+ 	}
+ }
+ 
++// ga-4gg4a72: crews pinned with `gc session pin` (pin_awake=true) died in the
++// 18/12 03:56 mass kill and this sweep closed their beads as "dead-runtime",
++// so nothing ever woke them again (5h without crews until the operator
++// noticed). A pinned bead is the operator's durable "keep this session": the
++// dead pane must be cleared (the name has to be free for the restart) but the
++// bead must stay open so the reconciler wakes it. Unpinned beads keep the
++// #2437 behaviour (closed, so the alias slot is released).
++func TestCleanupDeadRuntimeSessionCorpsesKeepsPinnedManualBeadOpen(t *testing.T) {
++	tests := []struct {
++		name       string
++		meta       map[string]string
++		wantClosed bool
++	}{
++		{
++			name: "pinned manual crew stays open",
++			meta: map[string]string{
++				"session_name":   "thies-wa-gawispb3bwkf",
++				"template":       "thies-wa",
++				"session_origin": "manual",
++				"pin_awake":      "true",
++				"state":          "active",
++				"session_key":    "b52e67cb-4617-4032-8af5-f69bfab8bc9e",
++			},
++			wantClosed: false,
++		},
++		{
++			name: "unpinned manual session is still closed (#2437)",
++			meta: map[string]string{
++				"session_name":   "thies-wa-gawispb3bwkf",
++				"template":       "thies-wa",
++				"session_origin": "manual",
++				"state":          "active",
++			},
++			wantClosed: true,
++		},
++		{
++			name: "pin_awake that is not exactly true is not a pin",
++			meta: map[string]string{
++				"session_name":   "thies-wa-gawispb3bwkf",
++				"template":       "thies-wa",
++				"session_origin": "manual",
++				"pin_awake":      "yes",
++				"state":          "active",
++			},
++			wantClosed: true,
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			store := beads.NewMemStore()
++			created, err := store.Create(beads.Bead{
++				Title:    "thies-wa",
++				Type:     "session",
++				Labels:   []string{"gc:session"},
++				Metadata: tt.meta,
++			})
++			if err != nil {
++				t.Fatalf("Create: %v", err)
++			}
++			sp := newDeadRuntimeArtifactProvider()
++			name := tt.meta["session_name"]
++			sp.visible[name] = true
++			sp.dead[name] = true
++			snapshot := newSessionBeadSnapshot([]beads.Bead{created})
++
++			var stderr bytes.Buffer
++			cleanupDeadRuntimeSessionCorpses(store, nil, nil, snapshot, nil, sp, nil, &stderr)
++
++			// The dead pane is cleared in every case: the restart needs the name free.
++			if len(sp.stopped) != 1 || sp.stopped[0] != name {
++				t.Fatalf("stopped = %v, want [%s]; stderr=%q", sp.stopped, name, stderr.String())
++			}
++			got, err := store.Get(created.ID)
++			if err != nil {
++				t.Fatalf("Get: %v", err)
++			}
++			if closed := got.Status == "closed"; closed != tt.wantClosed {
++				t.Fatalf("bead status = %q (closed=%v), want closed=%v; stderr=%q", got.Status, closed, tt.wantClosed, stderr.String())
++			}
++			if !tt.wantClosed && got.Metadata["session_key"] != tt.meta["session_key"] {
++				t.Fatalf("session_key = %q, want it untouched (%q)", got.Metadata["session_key"], tt.meta["session_key"])
++			}
++		})
++	}
++}
++
+ func TestCleanupDeadRuntimeSessionCorpsesSkipsLivenessUncertainty(t *testing.T) {
+ 	sp := newDeadRuntimeArtifactProvider()
+ 	sp.visible["worker"] = true
+diff --git a/cmd/gc/session_model_phase2_pin_spec_test.go b/cmd/gc/session_model_phase2_pin_spec_test.go
+index d7e69194c7..cd32e9eea0 100644
+--- a/cmd/gc/session_model_phase2_pin_spec_test.go
++++ b/cmd/gc/session_model_phase2_pin_spec_test.go
+@@ -587,3 +587,85 @@ func startPhase2PinControllerSocket(t *testing.T, cityDir string) {
+ 		}
+ 	})
+ }
++
++// ga-4gg4a72 acceptance (unit-level): a pinned manual crew whose tmux was
++// killed (18/12 03:56 mass kill) is reaped by the dead-runtime sweep, and the
++// very next reconcile tick wakes the SAME bead again on the SAME conversation.
++// Before the fix the sweep closed the bead ("dead-runtime") and nothing ever
++// reopened it; with the pin dropped (control) it must still be closed (#2437).
++func TestPhase2PinnedManualCrewSurvivesRuntimeDeathAndWakes(t *testing.T) {
++	for _, tc := range []struct {
++		name       string
++		pin        string
++		wantReopen bool
++	}{
++		{name: "pinned crew comes back", pin: "true", wantReopen: true},
++		{name: "unpinned manual session stays closed", pin: "", wantReopen: false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			env := newReconcilerTestEnv()
++			env.cfg = &config.City{
++				Workspace: config.Workspace{Name: "test-city"},
++				Agents: []config.Agent{{
++					Name:              "crew",
++					StartCommand:      "true",
++					MaxActiveSessions: intPtr(2),
++				}},
++			}
++			const sessionName = "crew-gawisp1"
++			const conversation = "b52e67cb-4617-4032-8af5-f69bfab8bc9e"
++			session := env.createSessionBead(sessionName, "crew")
++			meta := map[string]string{
++				"session_origin": "manual",
++				"state":          "active",
++				"session_key":    conversation,
++				"last_woke_at":   env.clk.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
++			}
++			if tc.pin != "" {
++				meta["pin_awake"] = tc.pin
++			}
++			env.setSessionMetadata(&session, meta)
++
++			// The tmux pane is still listed but its process is gone.
++			dead := newDeadRuntimeArtifactProvider()
++			dead.visible[sessionName] = true
++			dead.dead[sessionName] = true
++			var sweepErr bytes.Buffer
++			cleanupDeadRuntimeSessionCorpses(env.store, nil, nil, newSessionBeadSnapshot([]beads.Bead{session}), nil, dead, env.clk, &sweepErr)
++
++			got, err := env.store.Get(session.ID)
++			if err != nil {
++				t.Fatalf("Get after sweep: %v", err)
++			}
++			if reopened := got.Status != "closed"; reopened != tc.wantReopen {
++				t.Fatalf("after sweep status=%q, want open=%v; sweep log=%q", got.Status, tc.wantReopen, sweepErr.String())
++			}
++			if !tc.wantReopen {
++				return
++			}
++
++			// Next tick: the runtime is gone from the provider; the pin must wake it.
++			env.addDesired(sessionName, "crew", false)
++			woken := env.reconcile([]beads.Bead{got})
++			if woken != 1 {
++				t.Fatalf("woken = %d, want the pinned crew to be restarted; stderr=%q", woken, env.stderr.String())
++			}
++			if !env.sp.IsRunning(sessionName) {
++				t.Fatalf("crew %q not running after the reconcile tick", sessionName)
++			}
++			after, err := env.store.Get(session.ID)
++			if err != nil {
++				t.Fatalf("Get after reconcile: %v", err)
++			}
++			if after.Status == "closed" {
++				t.Fatalf("bead closed after reconcile (close_reason=%q)", after.Metadata["close_reason"])
++			}
++			if got := after.Metadata["continuation_reset_pending"]; got == "true" {
++				t.Fatalf("continuation_reset_pending=true: the crew would restart a blank conversation instead of --resume %s", conversation)
++			}
++			if got := after.Metadata["session_key"]; got != conversation {
++				t.Fatalf("session_key = %q, want conversation %q preserved for --resume", got, conversation)
++			}
++		})
++	}
++}
+diff --git a/cmd/gc/session_reconcile.go b/cmd/gc/session_reconcile.go
+index 47040fd810..5ed8f4db04 100644
+--- a/cmd/gc/session_reconcile.go
++++ b/cmd/gc/session_reconcile.go
+@@ -1060,7 +1060,18 @@ func healStatePatchWithRollback(session beads.Bead, alive bool, clk clock.Clock,
+ 			batch["sleep_reason"] = "failed-create"
+ 		}
+ 		if view.ResetContinuation || stalePendingCreateRollback {
+-			if !isNamedSessionBead(session) || namedSessionMode(session) != "always" {
++			// ga-4gg4a72: a pinned manual crew whose runtime died without a
++			// deliberate sleep reason must come back on the SAME conversation
++			// (--resume <session_key>), like a named "always" session; wiping
++			// the key made every crew restart a blank conversation. A rollback
++			// of a stale create is different (that conversation never ran), so
++			// it still resets. A wake that fails clears the key itself
++			// (recordWakeFailure), so a corrupt conversation still self-heals.
++			//
++			// vazio → sem pin_awake/manual, reinicia limpo como antes;
++			// falhou/ilegível → idem (só "true" exato conta como pin).
++			keepConversation := !stalePendingCreateRollback && keepSessionBeadOpenOnRuntimeDeath(session)
++			if !keepConversation && (!isNamedSessionBead(session) || namedSessionMode(session) != "always") {
+ 				batch["session_key"] = ""
+ 				batch["started_config_hash"] = ""
+ 				batch["continuation_reset_pending"] = "true"
+diff --git a/cmd/gc/session_reconcile_test.go b/cmd/gc/session_reconcile_test.go
+index d7a8d50917..60f4da04e0 100644
+--- a/cmd/gc/session_reconcile_test.go
++++ b/cmd/gc/session_reconcile_test.go
+@@ -2021,6 +2021,7 @@ func TestHealState_ClearsStaleResumeMetadata(t *testing.T) {
+ 		sessionKey             string
+ 		startedConfigHash      string
+ 		namedAlways            bool
++		pinnedManual           bool
+ 		wantKeyCleared         bool
+ 		wantStartedHashCleared bool
+ 	}{
+@@ -2152,6 +2153,28 @@ func TestHealState_ClearsStaleResumeMetadata(t *testing.T) {
+ 			wantKeyCleared:         false,
+ 			wantStartedHashCleared: true,
+ 		},
++		{
++			// ga-4gg4a72: a pinned manual crew whose runtime died must come back
++			// on the SAME conversation (--resume <session_key>), not a fresh one.
++			name:                   "pinned manual awake with no drain reason — resume metadata preserved",
++			prevState:              "awake",
++			sleepReason:            "",
++			sessionKey:             "abc-123",
++			startedConfigHash:      "hash-before",
++			pinnedManual:           true,
++			wantKeyCleared:         false,
++			wantStartedHashCleared: false,
++		},
++		{
++			// Control: manual WITHOUT the pin keeps the unexpected-death reset.
++			name:                   "unpinned manual awake with no drain reason — resume metadata cleared",
++			prevState:              "awake",
++			sleepReason:            "",
++			sessionKey:             "abc-123",
++			startedConfigHash:      "hash-before",
++			wantKeyCleared:         true,
++			wantStartedHashCleared: true,
++		},
+ 		{
+ 			name:                   "named-always awake with no drain reason — resume metadata preserved",
+ 			prevState:              "awake",
+@@ -2175,6 +2198,10 @@ func TestHealState_ClearsStaleResumeMetadata(t *testing.T) {
+ 				"session_key":         tt.sessionKey,
+ 				"started_config_hash": tt.startedConfigHash,
+ 			})
++			if tt.pinnedManual {
++				session.Metadata["session_origin"] = "manual"
++				session.Metadata["pin_awake"] = "true"
++			}
+ 			if tt.namedAlways {
+ 				session.Metadata[namedSessionMetadataKey] = "true"
+ 				session.Metadata[namedSessionIdentityMetadata] = "mayor"
