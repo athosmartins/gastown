@@ -12,6 +12,8 @@
 #   N2  o texto do revisor entra na descrição só dentro de <conteudo_externo>, dito DADO e não instrução, e uma tag de fechamento
 #       forjada dentro dele (qualquer caixa, qualquer espaçamento) não encerra a cerca
 #   N3  as 2 formas do prompt do revisor dizem UMA bead por run, não uma por linha RARO (o código abre uma por run)
+#   N4  ga-0211a2a: as 2 formas do prompt dizem que, sem achado raro, NÃO se escreve linha RARO (nunca «RARO: none») e que o texto do
+#       achado vai na mesma linha do RARO (o vocabulário de ausência do gate é uma lista fechada; o prompt é a raiz, a lista é a rede)
 # COMO: cada asserção tem um id; a última linha lista os que falharam. Controles (n1a, n1b, n3z) passam antes e depois do conserto.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -126,6 +128,14 @@ chk n3z "$([ "$nforms" = 2 ]; echo $?)" "controle: o texto do revisor tem as 2 f
 for k in 1 2; do
   f=$(form "$TASK" "$k")
   chk "n3$([ "$k" = 1 ] && echo a || echo b)" "$(printf '%s' "$f" | grep -qi 'one fix bead per run' && ! printf '%s' "$f" | grep -qiE 'fix bead for (every|it)'; echo $?)" "forma $k do prompt: o gate abre UMA bead por run (não uma por linha RARO)" "trecho: $(printf '%s' "$f" | grep -oiE '.{40}fix bead.{50}' | head -1)"
+done
+
+echo "== N4 (ga-0211a2a): o prompt diz o que escrever quando NÃO há achado raro e onde fica o texto do achado =="
+# vazio → f="" (forma ausente: as asserções falham, nunca passam em vazio; o controle n3z já acusa a forma que falta); falhou/ilegível → idem
+for k in 1 2; do
+  f=$(form "$TASK" "$k"); s=$([ "$k" = 1 ] && echo a || echo b); t=$([ "$k" = 1 ] && echo c || echo d)
+  chk "n4$s" "$(printf '%s' "$f" | grep -qF 'no RARO line' && printf '%s' "$f" | grep -qF 'never "RARO: none"'; echo $?)" "forma $k do prompt: sem achado raro o revisor NÃO escreve linha RARO (nunca «RARO: none»: a lista de ausência do gate é fechada)" "trecho: $(printf '%s' "$f" | grep -oiE '.{40}no RARO line.{50}' | head -1)"
+  chk "n4$t" "$(printf '%s' "$f" | grep -qF 'same line'; echo $?)" "forma $k do prompt: o texto do achado vai na MESMA linha do RARO, nunca na seguinte (ga-0211a2a)" "trecho: $(printf '%s' "$f" | grep -oiE '.{40}fix.{60}' | head -1)"
 done
 
 echo "RESULTADO falhas=$nfail de $total:$failed"
