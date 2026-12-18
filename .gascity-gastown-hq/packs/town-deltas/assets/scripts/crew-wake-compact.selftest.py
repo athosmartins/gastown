@@ -7,13 +7,18 @@
 O que prova (sem tmux, sem gc, sem relógio: HOME e cidade temporários, `gc`/`ps` falsos, o nightly-session-compact.py REAL por baixo):
   P1-P12  o leitor de presença: fala humana <4 h = conversa; ≥4 h = ociosa; mensagem de máquina (vigia, Mayor:, gate, task-notification, system-reminder, /compact, boot) NÃO conta como presença;
           resposta a AskUserQuestion conta; texto digitado desconhecido conta (erro seguro); sem fala humana só vale «ociosa» se a janela lida alcança ≥4 h; sem timestamp / no futuro = não ociosa.
+  Q1-Q14  o que o humano digita COM A CREW NO MEIO DE UM TURNO (attachment/queued_command, não é registro `user`): conta como conversa (texto, lista de blocos, imagem sozinha, origin ausente); task-notification/peer/
+          prefixo de máquina/sidechain/outro attachment NÃO contam; forma de fila desconhecida = «não sei», nunca «ociosa»; timestamp do attachment vale quando o do registro falta.
   C1-C12  o ciclo: conversa → nenhum /compact; ociosa+grande+parada → UM /compact e «esperar»; sem prova → «esperar» até o prazo e depois «seguir» (tentativa contada, teto 2); com compact_boundary depois do envio
           → «seguir» e registro; boundary ANTIGO não vale; contexto pequeno, Mayor, dry-run, interruptor, registro ilegível e pane com rascunho → nenhum /compact.
   C13-C15 a leitura da prova com o transcript corrompido/truncado/sumido: nunca «compactada»; linha ruim não esconde o boundary válido seguinte; sem prova no prazo → «seguir» («sem-prova», motivo «transcript ilegível»).
+  C16-C19 queued_command humano recente com a crew parada (o furo do gate 1): nenhum /compact; dry-run não grava o .jsonl nem duplica o desfecho; `gc session nudge` com rc≠0 não segura a ordem 15 min (conta a tentativa) e
+          nudge ilegível continua esperando.
   I1-I4   a integração no crew-idle-wake: «esperar» segura a ordem sem contar tentativa; «seguir» deixa sair; módulo ausente não segura a ordem; crew em conversa recebe a ordem normal.
 
 Uso: python3 crew-wake-compact.selftest.py   (exit 0 = passou)
 """
+import copy
 import importlib.util
 import json
 import os
@@ -115,6 +120,45 @@ check(pres([user(NOW - 0.2 * H, "ok, segue"), user(NOW - 9 * H, "x")])[0] == "co
 check(pres([user(NOW - 0.2 * H, "side", isSidechain=True), user(NOW - 0.2 * H, "meta", isMeta=True), user(NOW - 9 * H, "x")])[0] == "ociosa", "P10 sidechain e meta não são presença")
 check(pres([{"type": "assistant", "message": {}}])[0] == "nao-sei", "P11 nenhum timestamp na janela = não sei")
 check(pres([user(NOW - 5 * H, "oi")], limite_s=6 * H)[0] == "conversa", "P12 o limite é o configurado (6 h: fala de 5 h ainda é conversa)")
+
+def fila(t, prompt="faz o item 2", origin="humano", **extra):
+    """o que o claude grava quando o humano digita com a crew no meio de um turno (medido nos transcripts do Mayor)."""
+    a = {"type": "queued_command", "prompt": prompt, "commandMode": "prompt", "humanTurn": True, "timestamp": iso(t)}
+    if origin == "humano":
+        a["origin"] = {"kind": "human"}
+    elif origin is not None:
+        a["origin"] = origin
+    r = {"type": "attachment", "timestamp": iso(t), "attachment": a}
+    r.update(extra)
+    return r
+
+
+print("=== Q: fala digitada com a crew no meio de um turno (attachment/queued_command) ===")
+# a sonda do revisor: fala humana antiga + nudge de máquina há 1 h + queued_command humano há 18 min
+sonda = [user(NOW - 48 * H, "o principal que quero de voce"), user(NOW - 1 * H, "[vigia ga-esorlre.14] Você está parado"), fila(NOW - 0.3 * H, "agora faz assim")]
+check(wc.humano(sonda[2]) is True and pres(sonda)[0] == "conversa", "Q1 queued_command humano há 18 min = conversa (a sonda do gate: antes dava «ociosa» 48 h)")
+check(pres([user(NOW - 48 * H, "oi"), fila(NOW - 0.3 * H, [{"type": "text", "text": "olha isso"}, {"type": "image", "source": {}}])])[0] == "conversa", "Q2 prompt em lista de blocos (texto + imagem) = conversa")
+check(pres([user(NOW - 48 * H, "oi"), fila(NOW - 0.3 * H, [{"type": "image", "source": {}}])])[0] == "conversa", "Q3 imagem sozinha, de origem humana = conversa")
+check(pres([user(NOW - 48 * H, "oi"), fila(NOW - 0.3 * H, origin=None)])[0] == "conversa", "Q4 queued_command sem origin = conversa (erro seguro)")
+check(pres([user(NOW - 9 * H, "oi"), fila(NOW - 0.3 * H, "<task-notification> <task-id>x</task-id>", origin={"kind": "task-notification"})])[0] == "ociosa", "Q5 queued_command de task-notification NÃO é presença")
+check(pres([user(NOW - 9 * H, "oi"), fila(NOW - 0.3 * H, '<cross-session-message from="uds:/x">oi</cross-session-message>', origin={"kind": "peer"})])[0] == "ociosa", "Q6 queued_command de peer (outro agente) NÃO é presença")
+check(pres([user(NOW - 9 * H, "oi"), fila(NOW - 0.3 * H, "[vigia ga-esorlre.14] Você está parado há 12 min"), fila(NOW - 0.2 * H, "<system-reminder> You have a deferred reminder")])[0] == "ociosa", "Q7 queued_command com prefixo de máquina NÃO é presença")
+check(pres([user(NOW - 9 * H, "oi"), fila(NOW - 0.3 * H, "x", isSidechain=True), {"type": "attachment", "timestamp": iso(NOW - 0.3 * H), "attachment": {"type": "hook_success", "content": "oi"}}])[0] == "ociosa", "Q8 sidechain e outros attachments (hook_success) NÃO são presença")
+desconhecida = fila(NOW - 0.3 * H, {"inesperado": 1})
+check(pres([user(NOW - 9 * H, "oi"), desconhecida])[0] == "nao-sei" and wc.humano(desconhecida) is False, "Q9 queued_command de forma desconhecida depois da última fala comprovada = «não sei», nunca «ociosa»")
+check(pres([fila(NOW - 12 * H, {"inesperado": 1}), user(NOW - 9 * H, "oi")])[0] == "ociosa", "Q9b a dúvida MAIS ANTIGA que a última fala comprovada não muda nada")
+check(pres([assistant(NOW - 6 * H), desconhecida])[0] == "nao-sei", "Q9c sem nenhuma fala comprovada e com forma desconhecida na janela = «não sei» (não «ociosa» pela janela de 6 h)")
+check(pres([user(NOW - 9 * H, "oi"), fila(NOW - 0.3 * H, "x", origin="solto")])[0] == "nao-sei", "Q9d origin que não é objeto = forma desconhecida = «não sei»")
+so_att = fila(NOW - 0.3 * H)
+del so_att["timestamp"]
+check(pres([user(NOW - 48 * H, "oi"), so_att])[0] == "conversa", "Q10 sem timestamp no registro, vale o do attachment")
+sem_nada = fila(NOW - 0.3 * H)
+del sem_nada["timestamp"]
+del sem_nada["attachment"]["timestamp"]
+check(pres([user(NOW - 48 * H, "oi"), sem_nada])[0] == "nao-sei", "Q11 queued_command humano sem timestamp nenhum = «não sei»")
+check(pres([user(NOW - 48 * H, "oi"), fila(NOW + 2 * H, "relógio torto")])[0] == "conversa", "Q12 queued_command no futuro = conversa")
+check(pres([fila(NOW - 9 * H, "oi"), assistant(NOW - 8 * H)])[0] == "ociosa", "Q13 queued_command humano há 9 h = ociosa (a idade vale como na fala normal)")
+check(wc.humano({"type": "attachment", "timestamp": iso(NOW), "attachment": "texto solto"}) is False, "Q14 attachment que nem é objeto não quebra a leitura")
 
 print("=== C: o ciclo (nightly-session-compact.py real, gc/ps falsos) ===")
 SESS = "crew-fake"
@@ -268,6 +312,63 @@ check(r15 == "esperar" and not io15.nudges() and not st["wc"].get("feita"), "C15
 r15b, _, _ = ciclo(st=st, agora=t_env + wc.CONFIRM_S + 1)
 rec = [json.loads(x) for x in (CITY / ".gc/logs/w.jsonl").read_text().splitlines()]
 check(r15b == "seguir" and rec[-1]["result"] == "sem-prova" and "ilegível" in str(rec[-1]), "C15b ilegível até o prazo: «seguir», «sem-prova» e o motivo diz «transcript ilegível»")
+
+# C16: o furo do gate 1 de ponta a ponta — o Athos escreveu com a crew no meio de um turno (queued_command) há 18 min; a ÚLTIMA fala em `user` é de 5 h
+monta(base(humano_h=5) + [fila(NOW - 0.3 * H, "agora faz assim")])
+r, st, io = ciclo()
+check(r == "seguir" and not io.nudges() and "pendente" not in st.get("wc", {}), "C16 crew em conversa por queued_command (a última fala `user` é de 5 h): NENHUM /compact")
+monta(base(humano_h=5) + [fila(NOW - 0.3 * H, "<task-notification> <task-id>x</task-id>", origin={"kind": "task-notification"})])
+r, st, io = ciclo()
+check(r == "esperar" and len(io.nudges()) == 1, "C16b queued_command de task-notification não é conversa: a crew parada há 5 h compacta")
+
+# C17: dry-run (crew-idle-wake --dry-run) lê o desfecho mas NÃO grava no .jsonl (a passada real o gravaria de novo)
+monta(base(humano_h=5))
+st = {}
+ciclo(st=st)
+with open(TR, "a") as fh:
+    fh.write(json.dumps(boundary(time.time(), 300000, 24000)) + "\n")
+antes = (CITY / ".gc/logs/w.jsonl").read_text()
+r, _, _ = ciclo(st=copy.deepcopy(st), dry=True)
+check(r == "seguir" and (CITY / ".gc/logs/w.jsonl").read_text() == antes, "C17 dry-run sobre um /compact pendente já provado: «seguir» e o .jsonl NÃO ganha linha")
+r, _, _ = ciclo(st=st)
+depois = (CITY / ".gc/logs/w.jsonl").read_text()
+check(r == "seguir" and depois.count("\n") == antes.count("\n") + 1, "C17b a passada real grava o desfecho UMA vez")
+monta(base(humano_h=5))
+st = {}
+ciclo(st=st)
+t_env = st["wc"]["pendente"]["enviado"]
+antes = (CITY / ".gc/logs/w.jsonl").read_text()
+r, _, _ = ciclo(st=copy.deepcopy(st), dry=True, agora=t_env + wc.CONFIRM_S + 1)
+check(r == "seguir" and (CITY / ".gc/logs/w.jsonl").read_text() == antes, "C17c dry-run sobre um pendente sem prova no prazo também não grava")
+
+# C18: `gc session nudge` com rc != 0 = nada foi digitado: a ordem de retomada NÃO espera 15 min por um boundary que não virá
+class IOFalha(IO):
+    def run(self, argv, timeout):
+        if "nudge" in argv:
+            self.calls.append(argv)
+            return 1, ""
+        return super().run(argv, timeout)
+
+
+class IOIlegivel(IO):
+    def run(self, argv, timeout):
+        if "nudge" in argv:
+            self.calls.append(argv)
+            return 0, "isto não é json"
+        return super().run(argv, timeout)
+
+
+monta(base(humano_h=5))
+r, st, io = ciclo(io=IOFalha())
+rec = [json.loads(x) for x in (CITY / ".gc/logs/w.jsonl").read_text().splitlines()]
+check(r == "seguir" and "pendente" not in st["wc"] and st["wc"].get("tent") == 1 and rec[-1]["result"] == "failed" and len(io.nudges()) == 1,
+      "C18 nudge com rc≠0: «seguir» na hora, tentativa contada, desfecho «failed» no .jsonl")
+r, st, io = ciclo(st=st, io=IOFalha())
+r, st, io = ciclo(st=st, io=IOFalha())
+check(r == "seguir" and st["wc"].get("tent") == 2 and not io.nudges(), "C18b o teto de 2 tentativas vale também para nudge que falha")
+monta(base(humano_h=5))
+r, st, io = ciclo(io=IOIlegivel())
+check(r == "esperar" and isinstance(st["wc"].get("pendente"), dict), "C19 nudge com resposta ilegível (rc 0): pode ter sido digitado, continua «esperar» pela prova")
 
 print("=== I: a integração no crew-idle-wake ===")
 ciw = carregar("ciw", "crew-idle-wake.py")

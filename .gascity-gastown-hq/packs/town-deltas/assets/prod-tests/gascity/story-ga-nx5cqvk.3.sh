@@ -5,7 +5,7 @@
 #   O que verifica · O que não verifica · Por que é seguro rodar
 #
 # O QUE VERIFICA (nos arquivos IMPLANTADOS): (1) crew-wake-compact.py e o nightly-session-compact.py que ele reusa compilam; (2) o crew-idle-wake.py implantado chama o ciclo ANTES da ordem de retomada;
-#   (3) o selftest do módulo (35 casos: leitor de presença, ciclo de /compact, integração) passa; (4) o leitor de presença roda no transcript REAL mais recente de uma crew nomeada e devolve um dos três
+#   (3) o selftest do módulo (leitor de presença, incluindo a fala digitada com a crew ocupada; ciclo de /compact; integração) passa; (4) o leitor de presença roda no transcript REAL mais recente de uma crew nomeada e devolve um dos três
 #   estados (conversa / ociosa / não sei) sem levantar; (5) a decisão `--dry-run` numa sessão que não existe devolve «não sei» (exit 3) e NÃO digita.
 # O QUE NÃO VERIFICA — e não diz que verifica: que uma compactação real aconteça numa crew viva (depende de uma crew parada >4 h com contexto >= 250k: o primeiro caso real fica no .gc/logs/crew-wake-compact.jsonl),
 #   nem a medição de tokens por bead (story .1).

@@ -15,10 +15,12 @@ A passada não bloqueia: o estado fica em `st["wc"]` (`.gc/state/crew-idle-wake/
 ## Presença (como se lê)
 Presença = **a última mensagem humana no transcript** (`~/.claude/projects/*/<sessionId>.jsonl`). Conta como humana:
 - registro `user`, não meta/sidechain/resumo de compactação, com `origin.kind` ausente ou `human`, cujo texto **não** começa por um prefixo de máquina (`MAQUINA` no script: `[vigia`, `[gascity]`, `[ga-… boot]`, `Gate FAIL/PASS`, `GATE-FEEDBACK`, `Mayor:`, `[nudge`, `<system-reminder>`, `<task-notification>`, `/compact`…);
-- a resposta a AskUserQuestion (`tool_result` «questions have been answered»).
+- a resposta a AskUserQuestion (`tool_result` «questions have been answered»);
+- o que o humano digita **com a crew no meio de um turno**: o claude NÃO grava isso como `user`, e sim como `attachment` com `attachment.type == queued_command` (`origin.kind` `human` ou ausente, `humanTurn: true`; `prompt` em texto ou em lista de blocos — imagem sozinha conta), com o mesmo filtro de prefixo de máquina. `queued_command` de `task-notification` e de `peer` (outro agente) é máquina e não conta. Medido nos transcripts do Mayor (254 task-notification, 63 humanos, 5 peer, 2 humanos com `<system-reminder>`); sem esta regra uma conversa com a crew ocupada era lida como «ociosa» (achado do gate, 18/12).
 
 **Erro para o lado seguro.** Nenhum campo do jsonl separa o Athos de um nudge digitado no pane por outro agente (medido em crew-context-note.py). Texto digitado que não se reconhece como máquina **conta como conversa** e a crew não é compactada.
 Prefixo novo de máquina que passe a poluir a presença: acrescentar em `MAQUINA` (e um caso no selftest). O custo do erro é só «não compactou».
+Um `queued_command` de forma que o leitor não reconhece (prompt que não é texto nem lista de blocos, `origin` que não é objeto) não vira «ociosa»: vale **não sei** enquanto for mais novo que a última fala comprovada.
 
 Três estados, nunca colapsados: **conversa** (última fala humana < 4 h, ou no futuro) · **ociosa** (≥ 4 h, ou NENHUMA fala humana numa janela lida que alcança ≥ 4 h para trás) · **não sei** (sem timestamp legível, janela curta demais, transcript ilegível). Só «ociosa» abre a porta.
 
@@ -38,9 +40,11 @@ Atua na crew nomeada que o `crew-idle-wake` vigia e que está parada com trabalh
 - Knobs: `WAKECMP_HUMAN_IDLE_S` (14400) · `WAKECMP_MIN_TOKENS` · `WAKECMP_TAIL_BYTES` (janela lida, 32 MiB) · `WAKECMP_CONFIRM_S` (900) · `WAKECMP_MAX_TENT` (2) · `NSC_*` (gc, tmux, HOME, idle).
 
 ## Como ver funcionando
-`grep -E 'COMPACTADA|/compact enviado|conversa:' .gc/logs/crew-wake-compact.log | tail` · `tail -3 .gc/logs/crew-wake-compact.jsonl`. Testes: `python3 packs/town-deltas/assets/scripts/crew-wake-compact.selftest.py` (40 casos) e `prod-tests/gascity/story-ga-nx5cqvk.3.sh`.
+`grep -E 'COMPACTADA|/compact enviado|conversa:' .gc/logs/crew-wake-compact.log | tail` · `tail -3 .gc/logs/crew-wake-compact.jsonl`. Testes: `python3 packs/town-deltas/assets/scripts/crew-wake-compact.selftest.py` (65 casos) e `prod-tests/gascity/story-ga-nx5cqvk.3.sh`.
 
 ## Limites conhecidos
 - O primeiro caso real depende de uma crew parada >4 h com contexto ≥ 250k e bead pendente; até lá o log só mostra decisões «conversa/pequena/não sei».
 - Mensagem do Mayor sem o prefixo `Mayor:` conta como conversa (erro seguro): a crew não compacta naquele dia. Medir a taxa de «conversa» no log antes de afrouxar qualquer filtro.
+- Só o `attachment/queued_command` (a mensagem JÁ entregue à crew) é lido; o registro `queue-operation` (enfileirou/removeu) não carrega origem e não é lido. Mensagem humana enfileirada que a sessão nunca chegou a receber (sessão morta no meio do turno) não vira presença.
+- `gc session nudge` do /compact que falha (rc ≠ 0) libera a ordem de retomada na hora e conta a tentativa; resposta ilegível (rc 0) continua esperando a prova, porque pode ter sido digitada.
 - Depois da compactação a ordem de retomada espera mais ~10 min (a tela mudou); não custa token.

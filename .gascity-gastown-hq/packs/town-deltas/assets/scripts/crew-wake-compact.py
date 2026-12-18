@@ -8,7 +8,9 @@ Por que: 83% do custo em tokens é cache_creation (o contexto recarregado do zer
 Compactar antes da ordem de retomada troca isso por um resumo. Revoga em parte o «não mexer nas crews» de 17/12 (ga-evyp9le): só a crew parada >4 h, e só quando o Athos não está falando com ela.
 
 Presença = a ÚLTIMA MENSAGEM HUMANA no transcript (jsonl) da crew. Conta como humana: registro `user` (não meta, não sidechain, não resumo de compactação) com `origin.kind` ausente ou `human`, de texto que NÃO começa por um
-prefixo de máquina conhecido (MAQUINA: boot, vigia, gate, Mayor:, nudge, system-reminder, /compact…), e a resposta a AskUserQuestion (tool_result «questions have been answered»). Medido: nenhum campo do jsonl separa o Athos de um nudge
+prefixo de máquina conhecido (MAQUINA: boot, vigia, gate, Mayor:, nudge, system-reminder, /compact…), a resposta a AskUserQuestion (tool_result «questions have been answered») e o que o humano digita COM A CREW NO MEIO DE UM TURNO — o
+claude o grava como `attachment` com `attachment.type == queued_command` (origin.kind human/ausente; prompt em texto ou lista de blocos, imagem sozinha conta), mesmo filtro de máquina; queued_command de task-notification/peer é máquina. Um
+queued_command de forma que não reconheço (prompt nem texto nem lista de blocos, origin que não é objeto) vale «não sei», nunca «ociosa». Medido: nenhum campo do jsonl separa o Athos de um nudge
 digitado no pane por outro agente (crew-context-note.py), então o filtro erra PARA O LADO SEGURO: texto digitado que não se reconhece como máquina conta como conversa e a crew NÃO é compactada.
 Idade da presença = agora − timestamp da última fala humana. Fala humana sem timestamp legível, ou no futuro (relógio), é «conversa»/«não sei», nunca «ociosa».
 
@@ -17,7 +19,7 @@ compactador noturno); (3) a crew está provadamente parada — as MESMAS provas 
 reusadas por import, não copiadas; (4) não é o Mayor (o contexto dele é a story .6) e o interruptor está ligado. Uma tentativa por episódio de retomada vai a WAKECMP_MAX_TENT (2).
 
 Estados (nunca colapsados), por decisão: compactar · conversa (última fala humana <4 h) · pequena (contexto abaixo do piso, ou já compactada) · ocupada (a prova de parada não fechou) · nao-sei (sem registro do processo, transcript
-ilegível/sem timestamp, janela curta demais, módulo de reuso ausente) · fora (Mayor, interruptor desligado). Só «compactar» digita; qualquer dúvida é inércia: a ordem de retomada sai como sempre.
+ilegível/sem timestamp, janela curta demais, forma de fila desconhecida, módulo de reuso ausente) · fora (Mayor, interruptor desligado). Só «compactar» digita; qualquer dúvida é inércia: a ordem de retomada sai como sempre.
 
 Integração: crew-idle-wake.py chama `ciclo()` logo ANTES de digitar a 1ª ordem de retomada do episódio (a crew parada com trabalho pendente = o «acordar»). `/compact` sai por `gc session nudge --delivery immediate` e NÃO bloqueia a passada:
 o estado (`st["wc"]`) guarda o ponto de partida do transcript; nas passadas seguintes a prova é um `compact_boundary` depois dele (preTokens/postTokens vão ao .jsonl). «esperar» = a ordem não sai nesta passada; «seguir» = sai.
@@ -138,9 +140,51 @@ def texto_de(r: dict):
     return " ".join(partes), tr
 
 
-def humano(r: dict) -> bool:
-    """O registro é fala humana (digitada ou resposta a AskUserQuestion)? Dúvida sobre a ORIGEM conta como humana (erro seguro); dúvida sobre a FORMA (tool_result comum, meta, sidechain) não."""
-    if r.get("type") != "user" or r.get("isSidechain") or r.get("isMeta") or r.get("isCompactSummary"):
+def _texto_fila(p):
+    """(texto, ha_bloco_que_nao_e_texto, forma_conhecida) do `prompt` de um queued_command: texto puro ou lista de blocos (texto, imagem). Forma que não reconheço → forma_conhecida False."""
+    if isinstance(p, str):
+        return p, False, True
+    if not isinstance(p, list):
+        return "", False, False
+    partes, outro = [], False
+    for b in p:
+        if not isinstance(b, dict):
+            return "", False, False
+        if b.get("type") == "text" and isinstance(b.get("text"), str):
+            partes.append(b["text"])
+        else:
+            outro = True      # imagem e afins: o humano mandou algo, mesmo sem texto
+    return " ".join(partes), outro, True
+
+
+def _e_maquina(t: str) -> bool:
+    return t.startswith(MAQUINA) or bool(MAQUINA_RE.search(t[:200]))
+
+
+def fala(r: dict):
+    """True = fala humana (digitada, digitada com a crew no meio de um turno, ou resposta a AskUserQuestion) · False = não é · None = registro que PODE carregar fala humana mas cuja forma não reconheço.
+    Dúvida sobre a ORIGEM conta como humana (erro seguro); dúvida sobre a FORMA (tool_result comum, meta, sidechain) não é fala; forma de fila desconhecida é None (quem chama trata como «não sei», nunca «ociosa»)."""
+    if r.get("isSidechain") or r.get("isMeta") or r.get("isCompactSummary"):
+        return False
+    if r.get("type") == "attachment":
+        # vazio (sem attachment, ou de outro tipo) → False: não é fala; falhou/ilegível (origin que não é objeto, prompt de forma desconhecida) → None = «não sei», nunca «não falou»
+        # o que o humano digita COM A CREW NO MEIO DE UM TURNO não vira registro `user`: o claude o grava como attachment/queued_command (origin.kind human, humanTurn true) — medido nos transcripts do Mayor
+        a = r.get("attachment")
+        if not isinstance(a, dict) or a.get("type") != "queued_command":
+            return False      # hook_success, output_style…: nunca fala
+        o = a.get("origin")
+        if o is not None and not isinstance(o, dict):
+            return None
+        if isinstance(o, dict) and o.get("kind") not in (None, "human"):
+            return False      # task-notification, peer…: máquina declarada pelo próprio claude
+        texto, outro, conhecida = _texto_fila(a.get("prompt"))
+        if not conhecida:
+            return None
+        t = texto.strip()
+        if not t:
+            return outro
+        return not _e_maquina(t)
+    if r.get("type") != "user":
         return False
     o = r.get("origin")
     if isinstance(o, dict) and o.get("kind") not in (None, "human"):
@@ -151,25 +195,48 @@ def humano(r: dict) -> bool:
     t = texto.strip()
     if not t:
         return False
-    return not (t.startswith(MAQUINA) or MAQUINA_RE.search(t[:200]))
+    return not _e_maquina(t)
+
+
+def humano(r: dict) -> bool:
+    """O registro é fala humana comprovada? (`fala` é True; a forma desconhecida, None, NÃO conta aqui — presenca() a trata à parte)."""
+    return fala(r) is True
+
+
+def _ts(r: dict):
+    """epoch do registro: o timestamp do próprio registro, senão o do attachment. vazio/ilegível → None."""
+    t = epoch(r.get("timestamp"))
+    a = r.get("attachment")
+    return t if t is not None or not isinstance(a, dict) else epoch(a.get("timestamp"))
 
 
 def presenca(registros, tamanho: int, agora: float, limite_s: int = HUMAN_IDLE_S, tail: int = TAIL_BYTES):
     """('conversa', idade_s) | ('ociosa', idade_s|None) | ('nao-sei', motivo). `registros` = o rabo do jsonl (read_tail)."""
     # vazio (nenhuma fala humana na janela lida) → «ociosa» SÓ se a janela alcança >= limite para trás (a ausência está provada); janela curta → «não sei», nunca «ociosa»;
     # falhou/ilegível (fala humana sem timestamp, nenhum timestamp na janela) → «não sei»
-    ultimo, primeiro = None, None
+    # forma de fila que não reconheço (fala() None) → «não sei» no lugar de «ociosa»: pode ser o Athos falando
+    ultimo, primeiro, duvidas = None, None, []
     for r in registros:
-        t = epoch(r.get("timestamp"))
+        t = _ts(r)
         if t is not None and (primeiro is None or t < primeiro):
             primeiro = t
-        if humano(r):
+        f = fala(r)
+        if f is None:
+            duvidas.append(t)
+        elif f:
             if t is None:
                 return "nao-sei", "fala humana sem timestamp legível"
             ultimo = t if ultimo is None else max(ultimo, t)
     if ultimo is not None:
         idade = agora - ultimo
-        return ("ociosa", idade) if idade >= limite_s else ("conversa", idade)      # idade negativa (relógio) cai em «conversa»
+        if idade < limite_s:
+            return "conversa", idade      # idade negativa (relógio) também cai em «conversa»
+        mais_novas = [d for d in duvidas if d is None or d > ultimo]      # dúvida mais antiga que a última fala comprovada não muda nada
+        if mais_novas:
+            return "nao-sei", f"última fala humana comprovada há {int(idade // 60)} min, mas {len(mais_novas)} registro(s) de fila de forma desconhecida são mais novos (ou sem timestamp): pode ser fala humana"
+        return "ociosa", idade
+    if duvidas:
+        return "nao-sei", f"{len(duvidas)} registro(s) de fila de forma desconhecida na janela lida: pode ser fala humana"
     if primeiro is None:
         return "nao-sei", "nenhum timestamp legível na janela lida"
     if agora - primeiro >= limite_s:
@@ -273,6 +340,7 @@ def ciclo(sess: str, st: dict, agora: float, dry: bool = False, io=None, nsc=Non
 
 
 def _ciclo(sess, st, agora, dry, io, nsc, cfg) -> str:
+    dry = dry or os.environ.get("WAKECMP_DRY_RUN") == "1"
     wc = st.get("wc") if isinstance(st.get("wc"), dict) else {}
     nsc = nsc or carregar_nsc()
     if nsc is None:
@@ -291,11 +359,13 @@ def _ciclo(sess, st, agora, dry, io, nsc, cfg) -> str:
         if res == "compactada":
             wc["feita"] = agora
             log(f"{sess}: COMPACTADA ({dado.get('tokens_before')} -> {dado.get('tokens_after')} tokens, {dado.get('duration_ms')} ms) — a ordem de retomada segue")
-            registrar({"target": sess, "result": "compactada", **dado})
+            if not dry:      # o estado não é gravado em dry-run (a passada real repete o desfecho): o .jsonl, um registro por desfecho, não pode ganhar a linha duas vezes
+                registrar({"target": sess, "result": "compactada", **dado})
         else:
             wc["tent"] = wc.get("tent", 0) + 1
             log(f"{sess}: compactação {res} ({dado}) — tentativa {wc['tent']}/{MAX_TENT}; a ordem de retomada segue")
-            registrar({"target": sess, "result": res, "reason": dado})
+            if not dry:
+                registrar({"target": sess, "result": res, "reason": dado})
         st["wc"] = wc
         return "seguir"
     if wc.get("feita") or wc.get("tent", 0) >= MAX_TENT:
@@ -304,7 +374,7 @@ def _ciclo(sess, st, agora, dry, io, nsc, cfg) -> str:
     log(f"{sess}: {v}: {motivo}")
     if v != "compactar":
         return "seguir"
-    if dry or os.environ.get("WAKECMP_DRY_RUN") == "1":
+    if dry:
         log(f"{sess}: DRY-RUN compactaria agora ({info.get('tokens')} tokens)")
         return "seguir"
     t = {"name": sess, "ids": [sess], "template": "", "work_dir": None}
@@ -313,6 +383,13 @@ def _ciclo(sess, st, agora, dry, io, nsc, cfg) -> str:
         wc["tent"] = wc.get("tent", 0) + 1
         log(f"{sess}: /compact não enviado ({f.get('reason')}); a ordem segue")
         registrar({"target": sess, "result": f["result"], "reason": f.get("reason")})
+        st["wc"] = wc
+        return "seguir"
+    if any(str(n).startswith("nudge failed") for n in f.get("notes", [])):
+        # o `gc session nudge` falhou (rc != 0): nada foi digitado, esperar 15 min por um boundary que não virá só atrasa a retomada. «unreadable»/«queued» continuam esperando (podem ter sido digitados)
+        wc["tent"] = wc.get("tent", 0) + 1
+        log(f"{sess}: /compact não entregue ({'; '.join(f.get('notes', []))}); a ordem segue")
+        registrar({"target": sess, "result": "failed", "reason": "; ".join(f.get("notes", []))})
         st["wc"] = wc
         return "seguir"
     wc["pendente"] = {"path": f["path"], "offset": f["offset"], "enviado": f["sent"], "tokens": info.get("tokens"), "notas": f.get("notes", [])}
@@ -341,8 +418,9 @@ def main(argv=None) -> int:
     if v == "compactar" and not (a.dry_run or os.environ.get("WAKECMP_DRY_RUN") == "1"):
         t = {"name": a.sessao, "ids": [a.sessao], "template": "", "work_dir": None}
         f = nsc.start(io, cfg, t, info)
-        log(f"{a.sessao}: /compact enviado: {f.get('notes') or f}")
-        return 0 if "result" not in f else 3
+        entregue = "result" not in f and not any(str(n).startswith("nudge failed") for n in f.get("notes", []))      # nudge com rc != 0 = nada foi digitado: não é «enviado»
+        log(f"{a.sessao}: /compact {'enviado' if entregue else 'NÃO entregue'}: {f.get('notes') or f}")
+        return 0 if entregue else 3
     return 3 if v == "nao-sei" else 0
 
 
