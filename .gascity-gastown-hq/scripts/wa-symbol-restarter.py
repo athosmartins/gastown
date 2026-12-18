@@ -40,6 +40,7 @@ COOLDOWN_SEC, QUARANTINE_SEC, BLIND_AFTER = int(E("WSR_COOLDOWN_SEC", "3600")), 
 SETTLE_SEC, STABLE_SEC, VERIFY_TIMEOUT, POLL_SEC = (float(E("WSR_SETTLE_SEC", "2")), float(E("WSR_STABLE_SEC", "10")), float(E("WSR_VERIFY_TIMEOUT", "90")), float(E("WSR_POLL_SEC", "2")))
 ADVISORY_TIMEOUT, CALL_TIMEOUT, OWN_TIMEOUT = int(E("WSR_ADVISORY_TIMEOUT", "2400")), int(E("WSR_CALL_TIMEOUT", "30")), int(E("WSR_OWN_TIMEOUT", "1200"))
 IDLE_READS, IDLE_POLL_SEC = 3, float(E("WSR_IDLE_POLL_SEC", "1"))
+HEALTH_TIMEOUT = float(E("WSR_HEALTH_TIMEOUT", "25"))
 # quem ENVIA a cliente e não tem guarda de envio em voo: só na janela da madrugada (ordem do Mayor na ga-ultd2lp.2)
 SENDERS = ("auto-response", "call-autoreply", "followup-handler", "central-sender", "referral-outreach", "inbound-reply-alerter", "pipedrive")
 PHYSICAL = ("frota_dashboard.py",)          # força-parar o WhatsApp dos aparelhos no boot (~1 min/aparelho): janela, mesmo se sumir do yaml
@@ -201,8 +202,8 @@ def checkout_synced():
 
 
 def healthy(port):
-    # sem resposta ou erro de HTTP em 25 s → False (a prova de saúde falha; nunca «sem porta, então saudável»: quem chama só testa quando há porta declarada)
-    end = time.time() + 25
+    # sem resposta ou erro de HTTP em HEALTH_TIMEOUT s → False (a prova de saúde falha; nunca «sem porta, então saudável»: quem chama só testa quando há porta declarada)
+    end = time.time() + HEALTH_TIMEOUT
     while time.time() < end:
         try:
             if urllib.request.urlopen("http://127.0.0.1:%d/" % port, timeout=3).status < 400:

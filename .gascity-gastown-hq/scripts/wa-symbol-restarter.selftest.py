@@ -18,6 +18,7 @@ W = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(W)
 
 OK, BAD = [0], []
+REAL_HEALTHY = W.healthy
 TMP = tempfile.mkdtemp(prefix="wsr-selftest-")
 MID = 1_797_552_000                                  # 2026-12-18 00:00 UTC
 NOON, NIGHT = MID + 12 * 3600, MID + 1200            # 12:00 / 00:20 UTC
@@ -243,6 +244,23 @@ check("porta de saúde que não responde: falha e para", rc == 1 and "porta 8199
 w = World([A])
 run(w, pol=dict(POL, health_ports={"getzip_api.py": "8199"}), healthy=True)
 check("porta de saúde que responde: ok", w.kicks == [A["label"]] and st()["labels"][A["label"]]["fails"] == 0)
+import urllib.request
+real_urlopen, W.HEALTH_TIMEOUT = urllib.request.urlopen, 0.05
+
+
+class Resp:
+    def __init__(self, status):
+        self.status = status
+
+
+def boom(*a, **k):
+    raise OSError("conexão recusada")
+
+
+for name, fake, want in (("URL fora do ar (exceção)", boom, False), ("HTTP 500", lambda *a, **k: Resp(500), False), ("HTTP 200", lambda *a, **k: Resp(200), True)):
+    urllib.request.urlopen = fake
+    check("porta de saúde real: " + name, REAL_HEALTHY(8199) is want)
+urllib.request.urlopen = real_urlopen
 w = World([A])
 W.sh, W.DRY_RUN = w.sh, True
 W.notify("t", "m", 3)
