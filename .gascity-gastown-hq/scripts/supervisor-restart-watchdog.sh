@@ -404,8 +404,12 @@ _srw_deliver() {  # <title> <priority> <message>
 # symlink) that WE own, forced to mode 700; any other case prints nothing and returns 1, and the caller then speaks
 # without a stamp (a repeated alarm beats a silent one). mkdir does not follow a symlink at the last component, so
 # a link planted between the check and the mkdir makes the mkdir fail instead of redirecting it.
+# ga-l33khzq: the name carries the uid, so two accounts sharing /tmp (TMPDIR unset) do not collide on one directory.
+# It is still a predictable name: whoever creates it first as someone else makes it untrusted (alarm without stamp).
+# Known and left as is: chmod follows a symlink swapped in after the -O check; in a sticky TMPDIR only this user or
+# root can swap our directory out, and both can already chmod the target themselves.
 _srw_stamp_dir() {
-  local _d="${TMPDIR:-/tmp}/supervisor-liveness.stamps.d"
+  local _d="${TMPDIR:-/tmp}/supervisor-liveness.stamps.${UID_NUM}.d"
   # vazio → no directory yet: make it, mode 700; falhou/ilegível → a symlink, someone else's, or unmakeable: no trusted directory, print nothing and return 1
   [ -L "$_d" ] && return 1
   [ -e "$_d" ] || mkdir -m 700 "$_d" 2>/dev/null || return 1
