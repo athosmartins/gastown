@@ -2909,7 +2909,7 @@ $one"
   done
   if [ -n "$_GATE_NBF_BLOCK" ] && [ -n "${BEAD_ID:-}" ]; then
     bd -C "${BEAD_CITY:-$GC_CITY}" label add "$BEAD_ID" gate:nonblocking-findings 2>/dev/null || true
-    # ga-5taq701 (Athos 09/12): achado raro/inerte hoje não barra; cada PASS com achado numa linha RARO abre UMA bead de conserto.
+    # ga-5taq701 (Athos 09/12): achado raro/inerte hoje não barra; cada PASS com achado num RARO abre UMA bead de conserto (o achado é a linha do marcador ou, se o marcador veio sem texto, as linhas seguintes: ga-0211a2a).
     gate_rare_fix_bead "$BEAD_ID" "${BEAD_CITY:-$GC_CITY}" "${GATE_RUN_ID:-}" "$_GATE_NBF_BLOCK" || true
   fi
   return 0
@@ -2927,13 +2927,45 @@ $one"
 # update dos rótulos → marca, deixava a bead órfã e a marca gravada mesmo com o update falhando, e ela nunca mais era tentada). Marca que não grava → NÃO cria (1: sem ela,
 # repetir o PASS abriria outra). Criação que falha → desfaz a marca (1), para a repetição poder tentar; se desfazer também falha, o log diz que o run ficou marcado SEM bead.
 # O texto do revisor é DADO: cada < vira ‹, cada > vira › e cada controle vira espaço (a convenção de bands.py e gate-refusal-checks.py), então nenhuma grafia da tag de fechamento fecha a cerca <conteudo_externo>.
+# ga-0211a2a: o saneamento vale para o bloco INTEIRO, antes de qualquer outra leitura, porque o detalhe de um RARO vazio entra na bead como o resto.
+# ga-0211a2a: «RARO:» SEM texto (só enfeite: espaço, *, _, crase, parênteses, ponto) seguido de linha(s) de detalhe NA MESMA seção do bloco é o achado, não a ausência dele (o
+# revisor quebrou o formato de uma linha): as linhas seguintes, até o próximo «RARO:» ou o cabeçalho da seção do revisor seguinte, entram na bead dobradas numa linha só (« / »).
+# Sem detalhe depois dele, ou com «none» etc. no próprio marcador, segue sendo ausência. Marcador COM texto NÃO puxa a linha seguinte (achado comum não é RARO). Na dúvida, abre.
 gate_rare_fix_bead() {
   local src="$1" store="$2" run="$3" block="$4" raro show labels title desc new mark kept rc=0 none_re
+  # hdr = o começo do cabeçalho que gate_nbf_prepare põe antes das linhas de cada revisor (o par é preso por gate-rare-fix-bead-continuation.selftest.sh); deco = o enfeite que o none_re
+  # abaixo aceita ao redor do marcador; o bash do dispatcher é o 3.2 (sem mapfile): o bloco vira um array linha a linha
+  local norm line text cont nxt i j nl=$'\n' hdr='Non-blocking findings carried from the review (verdict ' deco='[:space:]*_`().'
+  local -a L
   mark="gate:raro-fix-run:$run"
-  raro=$(printf '%s\n' "$block" | grep -E 'RARO:' | sed -E -e 's/^[-*[:space:]]+//' -e 's/[[:cntrl:]]/ /g' -e 's/</‹/g' -e 's/>/›/g' || true)
+  # vazio (bloco vazio) → norm vazio: não há linha RARO e o retorno é 0, calado; falhou (sed rc ≠ 0) → não sei sanear o texto do revisor e sem sanear ele não entra numa bead: não abro, digo, o achado segue no PASS (rc 1)
+  if ! norm=$(printf '%s\n' "$block" | sed -E -e 's/^[-*[:space:]]+//' -e 's/[[:cntrl:]]/ /g' -e 's/</‹/g' -e 's/>/›/g'); then
+    log "RARO: não consegui sanear o texto do revisor de $src (sed falhou) — NÃO abri a bead de conserto; o achado segue no comentário do PASS"
+    return 1
+  fi
+  L=(); while IFS= read -r line; do L[${#L[@]}]="$line"; done <<< "$norm"
+  raro=''; i=0
+  while [ "$i" -lt "${#L[@]}" ]; do
+    line="${L[$i]}"; i=$((i+1))
+    case "$line" in *RARO:*) ;; *) continue ;; esac
+    text="${line#*RARO:}"
+    # marcador COM texto (inclusive «none»): a linha segue como sempre e o filtro de ausência abaixo decide se é achado; SEM texto (só enfeite): o achado, se houver, está nas linhas seguintes
+    if [ -n "${text//[$deco]/}" ]; then raro="${raro:+$raro$nl}$line"; continue; fi
+    # vazio (nenhuma linha de detalhe antes do próximo marcador, do cabeçalho do revisor seguinte ou do fim) → o marcador segue sem texto e o filtro de ausência abaixo o tira; falhou → não se aplica (a leitura é de variável em memória, não há comando que possa falhar)
+    cont=''; j=$i
+    while [ "$j" -lt "${#L[@]}" ]; do
+      nxt="${L[$j]}"; j=$((j+1))
+      case "$nxt" in *RARO:*|"$hdr"*) break ;; '') ;; *) cont="${cont:+$cont / }$nxt" ;; esac
+    done
+    if [ -z "$cont" ]; then raro="${raro:+$raro$nl}$line"; continue; fi
+    log "RARO: $src: um «RARO:» sem texto vem seguido de linha(s) de detalhe — li o detalhe como o texto do achado"
+    line="${line%"${line##*[![:space:]]}"}"
+    raro="${raro:+$raro$nl}$line $cont"
+  done
   [ -n "$raro" ] || return 0
-  # ga-mmw9npr: "RARO: none" é o revisor dizendo que NÃO há achado. Sai só a linha que é INTEIRA um marcador de ausência (vazio, none,
-  # nenhum/a, n/a, nada, "-"; rótulo de severidade, parênteses, markdown e ponto final não contam). Qualquer outro texto fica: na dúvida, abre.
+  # ga-mmw9npr: "RARO: none" é o revisor dizendo que NÃO há achado. Sai só a linha que é INTEIRA um marcador de ausência (vazio — e só o vazio que nenhuma
+  # linha de detalhe segue: o que tem detalhe já virou a linha do achado acima, ga-0211a2a —, none, nenhum/a, n/a, nada, "-"; rótulo de severidade, parênteses,
+  # markdown e ponto final não contam). Qualquer outro texto fica: na dúvida, abre.
   none_re='^((low|medium|high|nit|info)([[:space:]]*\([^)]*\))?[[:space:]]*:[[:space:]*_`]*)?RARO:[[:space:]*_`]*\(?[[:space:]]*(none|nenhum|nenhuma|n/a|nada|-)?[[:space:]]*\)?[[:space:]*_`]*\.?[[:space:]*_`]*$'
   # vazio (grep rc 1: nenhuma linha com achado) → não abre nada; falhou (rc ≥ 2) → fica o texto inteiro (abrir a mais é melhor que engolir um achado)
   kept=$(printf '%s\n' "$raro" | grep -viE -- "$none_re") || rc=$?
