@@ -11,6 +11,12 @@ SINAIS     por arquivo de texto, o mais forte que achar. conexao = aspa (simples
            YAML, prosa em crase) e a classe md:flex do Tailwind NÃO contam.
 CATEGORIAS teste · launchd · doc · changelog · config (json/yaml/toml/tsv/csv/txt/ini/cfg) · codigo (o resto). «Viva» = codigo,
            config e launchd: é o que roda ou configura; teste, doc e changelog só citam.
+NUVEM      marcador de comentário numa linha própria: `# md-inventario: nuvem-por-desenho — <razão de 20+ caracteres>` (também `//` e
+           `--`). Em arquivo vivo com sinal conexao, tira o arquivo da conta de conexão viva e do ESCRITOR: ele fica de propósito
+           no MotherDuck (ex.: confere o ESTADO ATUAL da nuvem, onde a réplica daria «ok» sobre dado velho), aparece numa linha
+           à parte e no tsv com o sinal `nuvem`. Marcador SEM razão (ou com menos de 20 caracteres) NÃO tira nada da conta e é
+           avisado com o nome do arquivo: a razão é o que um revisor lê para aceitar a exceção. Marcador em teste, doc ou
+           changelog não muda nada (esses já não são vivos).
 ESCRITOR   em código com conexao/token: o arquivo tem comando de escrita SQL na forma completa da regex DML (insert-into, create-
            table/view/schema, drop, delete-from, update-set, merge-into, alter-table). É TETO: pode mirar um SQLite local.
 SAÍDA      resumo por raiz e total. --tsv grava uma linha por arquivo com sinal (ordenada, estável entre rodadas).
@@ -37,12 +43,16 @@ TOKEN = re.compile(r"motherduck[_-]token", re.I)
 MENCIONA = re.compile(r"motherduck", re.I)
 DML = re.compile(r"\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:TABLE|VIEW|SCHEMA)"
                  r"|DROP\s+(?:TABLE|VIEW|SCHEMA)|DELETE\s+FROM|UPDATE\s+[\w.\"]+\s+SET|MERGE\s+INTO|ALTER\s+TABLE)\b", re.I)
+# marcador de «fica no MotherDuck de propósito»: comentário numa linha própria, com a razão (20+ caracteres) depois do travessão
+MARCADOR = re.compile(r"^[ \t]*(?:#|//|--)[ \t]*md-inventario:[ \t]*nuvem-por-desenho[ \t]*[—-]+[ \t]*(\S.{19,})$", re.M)
+MARCADOR_QUALQUER = re.compile(r"md-inventario:[ \t]*nuvem-por-desenho")
 TAILWIND = {"flex", "grid", "block", "hidden", "inline", "table", "contents", "static", "fixed", "absolute", "relative", "sticky",
             "container"}
 CONFIG = {".json", ".yaml", ".yml", ".toml", ".tsv", ".csv", ".txt", ".ini", ".cfg"}
 CATS = ("codigo", "teste", "launchd", "config", "doc", "changelog")
 VIVAS = ("codigo", "config", "launchd")
 SINAIS = ("conexao", "token", "menciona")
+ORDEM_SINAIS = SINAIS + ("nuvem",)   # «nuvem» (marcador nuvem-por-desenho) só ordena o tsv e tem linha própria: não é coluna da tabela
 
 
 def categoria(rel):
@@ -81,7 +91,7 @@ def sinal_do_texto(txt):
 
 
 def varrer(raiz, max_bytes):
-    r = {"linhas": [], "varridos": 0, "binarios": 0, "grandes": 0, "links": 0, "aninhados": 0, "nao_lidos": []}
+    r = {"linhas": [], "varridos": 0, "binarios": 0, "grandes": 0, "links": 0, "aninhados": 0, "nao_lidos": [], "marcador_sem_razao": []}
     # vazio → pasta sem arquivo dá varridos=0 e o cabeçalho mostra o 0 (nunca «limpo»); falhou → o os.walk engole o erro de listagem, o onerror o anota em nao_lidos (NÃO APURADO)
     for dp, dns, fns in os.walk(raiz, onerror=lambda e: r["nao_lidos"].append(os.path.relpath(str(e.filename), raiz).replace(os.sep, "/"))):
         keep = []
@@ -121,6 +131,13 @@ def varrer(raiz, max_bytes):
             if s is None:
                 continue
             cat = categoria(rel)
+            if cat in VIVAS and s == "conexao" and MARCADOR_QUALQUER.search(txt):
+                # vazio → sem marcador: o arquivo conta como sempre; marcador sem razão de 20+ caracteres → conta como sempre E é avisado
+                # (nunca «com marcador = fora»: a razão é a exceção); marcador com razão → sinal «nuvem», fora da catraca e do escritor
+                if MARCADOR.search(txt):
+                    r["linhas"].append((cat, "nuvem", False, sorted(bancos), rel))
+                    continue
+                r["marcador_sem_razao"].append(rel)
             escritor = cat == "codigo" and s in ("conexao", "token") and bool(DML.search(txt))
             r["linhas"].append((cat, s, escritor, sorted(bancos), rel))
     return r
@@ -136,6 +153,12 @@ def resumo(nome, caminho, r):
     for c in CATS:
         n = [cont[(c, s)] for s in SINAIS]
         out.append("%-10s %8d %6d %9d %6d" % (c, n[0], n[1], n[2], sum(n)))
+    nuvem = sorted(x[4] for x in r["linhas"] if x[1] == "nuvem")
+    out.append("ficam no MotherDuck por desenho (marcador nuvem-por-desenho, fora da catraca): %d%s"
+               % (len(nuvem), (" — " + ", ".join(nuvem)) if nuvem else ""))
+    if r["marcador_sem_razao"]:
+        out.append("AVISO: marcador nuvem-por-desenho SEM razão de 20+ caracteres (o arquivo continua na catraca): %s"
+                   % ", ".join(sorted(r["marcador_sem_razao"])))
     esc = sum(1 for x in r["linhas"] if x[2])
     amostra = sum(1 for x in r["linhas"] if x[0] == "codigo" and x[1] in ("conexao", "token"))
     bancos = collections.Counter(b for x in r["linhas"] for b in x[3])
@@ -195,7 +218,7 @@ def main(argv=None):
         try:
             with open(a.tsv, "w", encoding="utf-8") as fh:
                 fh.write("raiz\tcategoria\tsinal\tescritor\tbancos\tcaminho\n")
-                for n, c, s, e, b, rel in sorted(todas, key=lambda x: (x[0], CATS.index(x[1]), SINAIS.index(x[2]), x[5])):
+                for n, c, s, e, b, rel in sorted(todas, key=lambda x: (x[0], CATS.index(x[1]), ORDEM_SINAIS.index(x[2]), x[5])):
                     fh.write("%s\t%s\t%s\t%s\t%s\t%s\n" % (n, c, s, "s" if e else "n", ",".join(b) or "-", rel))
         except OSError as e:
             print("NÃO APURADO: não gravei %s (%s)" % (a.tsv, e), file=sys.stderr)

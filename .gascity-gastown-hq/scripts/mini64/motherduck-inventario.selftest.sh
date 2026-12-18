@@ -6,7 +6,7 @@
 #
 # ÁRVORE   14 arquivos de texto com sinal ou isca (conexão, token, menção, teste, doc, plist, config, changelog, anotação de tipo, classe Tailwind, latin-1, md: solto),
 #          1 binário, 1 link, 1 repo aninhado, node_modules; a contagem esperada de cada categoria vem do que está plantado aqui, não do script.
-# SEÇÕES   contagem · falsos positivos · só leitura · tsv · catraca · não apurado · limite de tamanho · uso · sintaxe
+# SEÇÕES   contagem · falsos positivos · só leitura · tsv · catraca · não apurado · limite de tamanho · marcador nuvem-por-desenho · uso · sintaxe
 # COMO RODAR  bash scripts/mini64/motherduck-inventario.selftest.sh   ·   MDINV_ST_SUT=<arquivo> · MDINV_ST_PY=<python3> · MDINV_ST_B32=<bash 3.2: confere o -n>
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -113,6 +113,34 @@ ROOT="$W/g"; mk grande.py "con = duckdb.connect('md:real_estate')  # linha compr
 MD_INV_MAX_BYTES=60 run --raiz "g=$W/g"
 has "$OUT" "grandes 1 (não varridos)" "arquivo acima do teto é contado à parte"
 has "$OUT" "$(row codigo 0 0 1 1)" "e a conexão dele NÃO vira «sem sinal» nem conexão: só o pequeno entra"
+
+section "marcador nuvem-por-desenho (ga-ke5w2ie.13.3.7.1)"
+ROOT="$W/n"
+RAZAO='confere o ESTADO ATUAL da nuvem: a réplica daria ok sobre dado velho'
+mk scripts/fica.py "# md-inventario: nuvem-por-desenho — $RAZAO" "con = duckdb.connect('md:real_estate')"
+mk scripts/fica.js "// md-inventario: nuvem-por-desenho - $RAZAO" "const c = 'md:real_estate';"
+mk scripts/curto.py '# md-inventario: nuvem-por-desenho — curto' "con = duckdb.connect('md:real_estate')"
+mk scripts/fim_de_linha.py "con = duckdb.connect('md:real_estate')  # md-inventario: nuvem-por-desenho — $RAZAO"
+mk scripts/sem.py "con = duckdb.connect('md:real_estate')"
+mk scripts/so_token.py "# md-inventario: nuvem-por-desenho — $RAZAO" 'tok = subprocess.check_output(["secret", "motherduck-token"])'
+mk tests/test_fica.py "# md-inventario: nuvem-por-desenho — $RAZAO" "duckdb.connect('md:x')"
+mk docs/n.md "Marque com \`# md-inventario: nuvem-por-desenho — $RAZAO\` o que fica."
+run --raiz "n=$W/n" --tsv "$W/n.tsv" --teto-conexao 3
+eq "$RC" 0 "teto 3 = só as 3 conexões que seguem na conta (sem.py, curto.py, fim_de_linha.py): passa"
+has "$OUT" "$(row codigo 3 1 0 4)" "código: o marcador com razão sai da coluna conexão; o sem razão, o de fim de linha e o sem marcador ficam; o só-token fica token"
+has "$OUT" "$(row teste 1 0 0 1)" "marcador em teste não muda nada"
+has "$OUT" "ficam no MotherDuck por desenho (marcador nuvem-por-desenho, fora da catraca): 2 — scripts/fica.js, scripts/fica.py" "linha própria: quem ficou de fora da conta (hífen simples também vale)"
+has "$OUT" "AVISO: marcador nuvem-por-desenho SEM razão de 20+ caracteres (o arquivo continua na catraca): scripts/curto.py, scripts/fim_de_linha.py" "razão curta e marcador fora de linha própria avisam, e não tiram da conta"
+has "$OUT" "TOTAL: conexão md: viva (código+config+launchd) 3 ·" "o total vivo não conta o marcado"
+tsvn="$(cat "$W/n.tsv")"
+has "$tsvn" "$(printf 'n\tcodigo\tnuvem\tn\treal_estate\tscripts/fica.py')" "tsv: sinal nuvem, escritor n"
+has "$tsvn" "$(printf 'n\tcodigo\tconexao\tn\treal_estate\tscripts/curto.py')" "tsv: o de razão curta segue conexao"
+has "$tsvn" "$(printf 'n\tcodigo\ttoken\tn\t-\tscripts/so_token.py')" "tsv: marcador sem conexão não isenta: segue token"
+run --raiz "n=$W/n" --teto-conexao 2
+eq "$RC" 1 "teto 2 < 3: o marcado não deixa a catraca folgar além do que a razão paga"
+run --raiz "t=$T"
+has "$OUT" "ficam no MotherDuck por desenho (marcador nuvem-por-desenho, fora da catraca): 0" "sem marcador: a linha diz 0"
+hasnt "$OUT" "AVISO: marcador" "e não avisa nada"
 
 section "uso (rc 2)"
 run; eq "$RC" 2 "sem --raiz"
