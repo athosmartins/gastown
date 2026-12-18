@@ -3,7 +3,12 @@
 wa-symbol-restarter.repro.selftest.py (travada). Aqui: funções puras em tabela e run_cycle num mundo falso (a seam `sh`) cujo launchctl/lsof/guarda/notify
 FALHAM de todo jeito. «Não consegui ler» jamais vira «ocioso», «já reiniciado» nem «nada a fazer».
 Uso: python3 wa-symbol-restarter.selftest.py   (rc 0 = verde; WSR_UNDER_TEST=<cópia> roda um mutante)"""
-import contextlib, fcntl, importlib.util, io, json, os, subprocess, sys, tempfile, time
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.environ.get("WSR_UNDER_TEST", os.path.join(HERE, "wa-symbol-restarter.py"))
@@ -17,8 +22,6 @@ REAL_HEALTHY = W.healthy
 TMP = tempfile.mkdtemp(prefix="wsr-selftest-")
 MID = 1_797_552_000                                  # 2026-12-18 00:00 UTC
 NOON, NIGHT = MID + 12 * 3600, MID + 1200            # 12:00 / 00:20 UTC
-T = [NOON]                                           # o relógio da rodada: o mundo falso o ADIANTA (ranqueamento, lsof, kickstart levam tempo)
-REAL_CLOCK, W.clock = W.clock, lambda: T[0]
 for k, v in (("SETTLE_SEC", 0), ("STABLE_SEC", 0), ("VERIFY_TIMEOUT", 0.05), ("POLL_SEC", 0), ("IDLE_POLL_SEC", 0)):
     setattr(W, k, v)
 W.WA_DIR, W.STATE_DIR = TMP, os.path.join(TMP, "state")
@@ -41,20 +44,34 @@ def it(daemon, pid=100, clone="root", label=None, reaches=True):
     return {"daemon": daemon, "label": label or "com.x." + daemon[:-3].replace("_", "-"), "pid": pid, "clone": clone, "stale_h": 3, "reach": {"reaches": reaches}}
 
 
+class Clock:
+    """O relógio da rodada: W.clock() devolve .t. O mundo falso o ADIANTA (ranqueamento, lsof, kickstart levam tempo de verdade)."""
+    def __init__(self, t):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
 class World:
     """launchctl/ps/lsof/git/guardas/notify falsos. Cada botão é um jeito de falhar."""
+    clk = None
+
     def __init__(self, items, pids=None):
         self.items, self.pids, self.kicks, self.notes, self.runs = items, dict(pids or {i["label"]: i["pid"] for i in items}), [], [], []
         self.kick_rc, self.no_new_pid, self.unstable, self.lc_fail, self.git_rc = 0, set(), set(), False, 0
+        self.unstable = set()
         self.established, self.lsof_rc, self.guard, self.own_rc, self.adv, self.lsof_weird, self.dead = {}, 0, {}, 0, None, False, set()
-        self.adv_sec = self.tick = 0                    # segundos de relógio que o ranqueamento e cada lsof/kickstart gastam (956 s medidos no ranqueamento, 18/12)
+        self.est_rc = 0                                                                     # rc do lsof ESTABLISHED (o LISTEN segue lsof_rc)
+        self.notify_rc, self.adv_takes, self.lsof_takes, self.kick_takes = 0, 0, 0, 0       # notify_rc None = não rodou; *_takes = segundos que o passo gasta no relógio
         self.ps_force = {}                              # pid -> [resposta, ...] do ps (None = não rodou): a última vale para sempre; sem entrada, o ps responde pelo `dead`
         self.break_state_on_kick = self.break_state_on_advisory = False   # o disco enche DEPOIS do kickstart / DURANTE o ranqueamento: o gravo seguinte falha com erro de SO de verdade
 
     def sh(self, argv, timeout):
         a0 = os.path.basename(argv[0])
         self.runs.append(argv)
-        T[0] += self.tick if a0 == "lsof" or argv[1:2] == ["kickstart"] else 0
+        if self.clk is not None:
+            self.clk.t += {"lsof": self.lsof_takes, "launchctl": self.kick_takes if argv[1] == "kickstart" else 0}.get(a0, 0)
         if a0 == "launchctl" and argv[1] == "list":
             for lab in self.unstable & set(self.kicks):
                 self.pids[lab] += 1                      # crash-loop: pid novo a cada leitura depois do kick
@@ -78,17 +95,19 @@ class World:
             if self.lsof_rc is None:
                 return None
             if self.lsof_rc:
-                return (self.lsof_rc, "")                 # rc ≠ 0 e sem saída (2 = erro de uso/permissão): NÃO é «sem ouvinte»
+                return (self.lsof_rc, "")                 # lsof saiu com rc ≠ 0 e sem saída (ex.: 2 = erro de uso/permissão): NÃO é «sem ouvinte»
             if "-sTCP:LISTEN" in argv:
                 if self.lsof_weird:
                     return 1, "n*:8000\n"                 # rc 1 («nada achado») COM saída: lsof contradizendo a si mesmo
                 return (0, "n*:8000\n") if pid in self.established else (1, "")
+            if self.est_rc:
+                return (self.est_rc, "")
             return 0, "".join("n127.0.0.1:8000->127.0.0.1:%d\n" % (50000 + i) for i in range(self.established.get(pid, 0)))
         if a0 == "git":
             return (self.git_rc, "") if self.git_rc is not None else None
         if a0 == "notify":
             self.notes.append(argv[1:])          # ['-t', título, '-p', prio, msg]
-            return 0, ""
+            return None if self.notify_rc is None else (self.notify_rc, "")
         if a0 == "bash":
             return None if self.own_rc is None else (self.own_rc, "")
         return (self.guard.get(os.path.basename(argv[1]), 2), "") if argv[1].endswith("_safe.py") else (0, "")
@@ -96,13 +115,13 @@ class World:
 
 def run(world, now=NOON, pol=POL, state=None, healthy=True):
     W.sh = world.sh
-    T[0] = now
+    world.clk = W.clock = Clock(now)
 
     def advisory():
-        T[0] += world.adv_sec
+        world.clk.t += world.adv_takes                  # o ranqueamento real leva ~16 min de relógio (956 s medidos em 18/12)
         if world.break_state_on_advisory:
             os.makedirs(W.STATE_FILE + ".tmp", exist_ok=True)
-        return world.adv or ("ok", ([i for i in world.items], 0, 0))
+        return world.adv or ("ok", ([i for i in world.items], 0, 0, 0))
     W.read_advisory = advisory
     W.load_policy = lambda: pol
     W.healthy = lambda port: healthy
@@ -145,6 +164,7 @@ if os.path.exists(real):
     rp = W.load_policy()
     check("policy REAL: central_sender sensível e com guarda", rp and "central_sender.py" in rp["sensitive_daemons"] and "central_sender.py" in rp["restart_guard_scripts"])
     check("policy REAL: frota e demand em notify_only_locked", rp and {"frota_dashboard.py", "demand_dashboard.py"} <= set(rp["notify_only_locked"]))
+
 # ── classes: a primeira regra que casa; dúvida nunca cai em plain ─────────────────────────────────────────────────
 for name, item, want in (
         ("clone de crew não é runtime", it("getzip_api.py", clone="crew/x"), "skip"),
@@ -168,6 +188,7 @@ for t, want in ((MID - 1, False), (MID, True), (MID + 3 * 3600, True), (MID + 6 
     check("janela 00-06 em %s" % t, W.in_window(t) is want)
 check("local_port LISTEN", W.local_port("n*:8095") == "8095")
 check("local_port ESTABLISHED v6", W.local_port("n[::1]:8095->[::1]:55012") == "8095")
+
 # ── leitura do ranqueamento: ilegível é cego, nunca «nada a reiniciar» ───────────────────────────────────────────────
 spec2 = importlib.util.spec_from_file_location("wsr_fresh", SCRIPT)
 R = importlib.util.module_from_spec(spec2)
@@ -178,9 +199,10 @@ for name, ret, want in (("falhou (rc 1)", (1, ""), "blind"), ("rc 1 mesmo com JS
                         ("vazio legítimo", (0, '{"guarded_symbol_confirmed": [], "guarded_closure_only": []}'), "ok")):
     R.sh = lambda a, t, r=ret: r
     check("advisory " + name, R.read_advisory()[0] == want)
-R.sh = lambda a, t: (0, json.dumps({"guarded_symbol_confirmed": [good, dict(good, label="a b"), dict(good, pid="5"), dict(good, reach={"reaches": "yes"}), "x"], "guarded_closure_only": [1, 2]}))
-s_, (items, nclo, nbad) = R.read_advisory()
-check("advisory: só o item íntegro; os 4 tortos contados; closure só contada", s_ == "ok" and len(items) == 1 and nbad == 4 and nclo == 2, str((len(items), nbad, nclo)))
+R.sh = lambda a, t: (0, json.dumps({"guarded_symbol_confirmed": [good, dict(good, label="a b"), dict(good, pid="5"), dict(good, reach={"reaches": "yes"}), "x"], "guarded_closure_only": [1, 2, {"reach": {"reaches": False, "note": "SyntaxError no diff"}}, {"reach": {"reaches": False, "via": "x"}}]}))
+s_, (items, nclo, nbad, nunp) = R.read_advisory()
+check("advisory: só o item íntegro; os 4 tortos contados; closure só contada", s_ == "ok" and len(items) == 1 and nbad == 4 and nclo == 4, str((len(items), nbad, nclo)))
+check("advisory: closure SEM PROVA (reach.note) contada à parte: 1 de 4 (o resto é cosmético ou torto)", nunp == 1, str(nunp))
 # ── ps (ga-2flavjz): TRÊS estados. «Não consegui ler» não é «o processo morreu» (SKIP «já reiniciado») nem «vivo» (prova do pid novo) ───────────────────────
 for name, ret, want in (("vivo (rc 0 com a linha)", (0, "00:05\n"), True), ("sem o processo (rc 1, sem saída)", (1, ""), False), ("não rodou / estourou o tempo", None, None), ("rc 2 (erro de uso)", (2, ""), None),
                         ("rc 127", (127, ""), None), ("rc 0 sem linha (contradiz o rc)", (0, ""), None), ("rc 0 só com espaço (contradiz o rc)", (0, " \n"), None), ("rc 1 com linha (contradiz o rc)", (1, "00:05\n"), None)):
@@ -192,6 +214,10 @@ w = World([A])
 rc, out = run(w)
 check("reinicia o plain ocioso", rc == 0 and w.kicks == [A["label"]] and st()["labels"][A["label"]]["last_ok"] == NOON, out)
 check("avisa o que reiniciou", any("getzip" in n[-1] for n in w.notes))
+w = World([A])
+w.adv = ("ok", ([A], 5, 0, 2))
+rc, out = run(w)
+check("log do ranqueamento separa o closure-only sem prova do cosmético", "5 closure-only" in out and "2 deles SEM PROVA" in out, out)
 
 os.makedirs(W.RECHECK_DIR, exist_ok=True)
 for f in ("whatsapp_automation__wa-1", "whatsapp_automation__wa-2", "gascity__ga-9"):
@@ -235,10 +261,11 @@ for age, want in ((3599, []), (3600, ["com.x.fronteira"])):
 for d, want in ((1, []), (0, [A["label"]])):
     w, rc, out = go([A], state={"labels": {A["label"]: {"quarantine_until": NOON + d}}})
     check("quarentena que vence em +%d s" % d, w.kicks == want)
+
 # o que a rodada não sabe ler ADIA (rc 0, nada reiniciado): nunca vale como «ocioso» nem «já reiniciado»
 for name, kw, sub in (("checkout atrás de origin/main", {"git_rc": 1}, "atrás"), ("checkout ilegível (git rc 128)", {"git_rc": 128}, "ilegível"), ("git não rodou", {"git_rc": None}, "ilegível"),
                       ("launchctl list ilegível", {"lc_fail": True}, ""), ("cliente HTTP em voo", {"established": {100: 2}}, "cliente(s) em voo"),
-                      ("lsof não rodou", {"lsof_rc": None}, "ilegível"), ("lsof rc 1 com saída (contraditório)", {"lsof_weird": True}, "ilegível"), ("lsof rc 2", {"lsof_rc": 2}, "ilegível")):
+                      ("lsof não rodou", {"lsof_rc": None}, "ilegível"), ("lsof rc 1 com saída (contraditório)", {"lsof_weird": True}, "ilegível")):
     w, rc, out = go([A], **kw)
     check("adia: " + name, w.kicks == [] and rc == 0 and sub in out, out)
 w, rc, out = go([A], dead={100})
@@ -317,24 +344,51 @@ for name, items_, now_, kw, want in (("sender fora da janela: adia", [S], NOON, 
                                      ("sensível sem guarda: nem na janela", [it("webhook_receiver.py", 600)], NIGHT, {}, [])):
     w, rc, out = go(items_, now=now_, **kw)
     check(name, w.kicks == want)
-# o RELÓGIO anda durante a rodada (gate 1): a hora que vale é a de decidir e de agir, nunca a do início
-START = MID + 5 * 3600 + 50 * 60                                          # 05:50 UTC, dentro da janela
-w, rc, out = go([S], now=START, adv_sec=956)
-check("relógio passa das 06:00 durante o ranqueamento: sender NÃO reinicia (DEFER fora da janela)", w.kicks == [] and "DEFER" in out and "fora da janela" in out, out)
-w, rc, out = go([S], now=START, adv_sec=60)
-check("controle: relógio ainda dentro da janela (05:51): reinicia", w.kicks == [S["label"]], out)
-w, rc, out = go([S], now=MID + 6 * 3600 - 20, tick=10)                    # decide 05:59:40; as leituras de lsof levam o relógio além das 06:00
-check("relógio cruza 06:00 durante as sondas de ocioso: NÃO reinicia (DEFER saiu da janela)", w.kicks == [] and "saiu da janela" in out and S["label"] not in st().get("labels", {}), out)
-w, rc, out = go([FR], state={"labels": {"com.x.fronteira": {"last_ok": NOON - 3100}}}, adv_sec=956)
-check("cooldown vence durante o ranqueamento: reinicia (a idade é lida na hora de decidir)", w.kicks == ["com.x.fronteira"], out)
-w, rc, out = go([FR], adv_sec=956, tick=40)
+
+# ── o RELÓGIO anda durante a rodada (ga-ultd2lp.2, gate 1): a hora que vale é a de decidir e de agir, nunca a do início ──
+# o ranqueamento real leva 956 s de relógio (medido 18/12): uma rodada que começa 05:50 decide às 06:06
+START_NIGHT = MID + 5 * 3600 + 50 * 60                                    # 05:50:00 UTC (dentro da janela 00-06)
+w, rc, out = go([S], now=START_NIGHT, adv_takes=956)
+check("relógio passa das 06:00 durante o ranqueamento: sender NÃO reinicia (DEFER fora da janela)", w.kicks == [] and "DEFER" in out and "fora da janela" in out and "RESTARTED" not in out, out)
+w, rc, out = go([S], now=START_NIGHT, adv_takes=60)
+check("controle: o mesmo sender com o relógio ainda dentro da janela (05:51) reinicia", w.kicks == [S["label"]] and "RESTARTED" in out, out)
+# as sondas de «ocioso» também levam tempo: decide em 05:59:40 e o relógio cruza 06:00 antes de agir
+w, rc, out = go([S], now=MID + 6 * 3600 - 20, lsof_takes=10)
+check("relógio cruza 06:00 durante as sondas de ocioso: NÃO reinicia (DEFER saiu da janela)", w.kicks == [] and "saiu da janela" in out and "RESTARTED" not in out, out)
+check("  …e o estado não ganhou last_try nem last_ok de um reinício que não houve", not os.path.exists(W.STATE_FILE) or S["label"] not in st().get("labels", {}))
+# o cooldown é contado do relógio de DECIDIR: 3100 s de idade no início, 4056 s depois do ranqueamento = já passou 1 h
+w, rc, out = go([FR], state={"labels": {"com.x.fronteira": {"last_ok": NOON - 3100}}}, adv_takes=956)
+check("cooldown vence DURANTE o ranqueamento: reinicia (idade lida na hora de decidir)", w.kicks == ["com.x.fronteira"], out)
+w, rc, out = go([FR], state={"labels": {"com.x.fronteira": {"last_ok": NOON - 3100}}})
+check("controle: sem o ranqueamento demorar, o mesmo cooldown ainda adia", w.kicks == [], out)
+# last_ok/last_try/quarentena = hora em que se AGIU / TERMINOU (não a do início da rodada)
+w, rc, out = go([FR], adv_takes=956, kick_takes=40)
 ls = st()["labels"]["com.x.fronteira"]
-check("last_try = hora de agir (depois do ranqueamento e das sondas); last_ok = hora em que o reinício TERMINOU", NOON + 956 < ls["last_try"] < ls["last_ok"] == T[0], str(ls))
-w, rc, out = go([FR], adv_sec=956, tick=40, state={"labels": {"com.x.fronteira": {"fails": 1}}}, no_new_pid={"com.x.fronteira"})
-check("2ª falha: quarantine_until = hora da falha + 6 h", st()["labels"]["com.x.fronteira"]["quarantine_until"] == T[0] + W.QUARANTINE_SEC and T[0] > NOON + 956)
+check("last_try = hora de agir; last_ok = hora em que o reinício TERMINOU (não o início da rodada)", ls["last_try"] == NOON + 956 and ls["last_ok"] == NOON + 956 + 40, str(ls))
+w, rc, out = go([FR], adv_takes=956, kick_takes=40, state={"labels": {"com.x.fronteira": {"fails": 1}}}, no_new_pid={"com.x.fronteira"})
+ls = st()["labels"]["com.x.fronteira"]
+check("2ª falha: quarantine_until = hora da falha + 6 h (não o início da rodada)", ls["fails"] == 2 and ls["quarantine_until"] == w.clk.t + W.QUARANTINE_SEC and w.clk.t > NOON + 956, str(ls))
+# o seam ainda honra WSR_NOW (é como o repro e os mutantes rodam o script como processo)
+rn = subprocess.run([sys.executable, "-c", "import importlib.util,sys;s=importlib.util.spec_from_file_location('m',sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);print(m.clock())", SCRIPT],
+                    env=dict(os.environ, WSR_NOW="1797601200"), capture_output=True, text=True, timeout=30)
+check("clock() honra WSR_NOW", rn.stdout.strip() == "1797601200", rn.stdout + rn.stderr)
+rn = subprocess.run([sys.executable, "-c", "import importlib.util,sys,time;s=importlib.util.spec_from_file_location('m',sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);print(abs(m.clock()-time.time())<5)", SCRIPT],
+                    env={k: v for k, v in os.environ.items() if k != "WSR_NOW"}, capture_output=True, text=True, timeout=30)
+check("clock() sem WSR_NOW é o relógio real", rn.stdout.strip() == "True", rn.stdout + rn.stderr)
+# ENABLED=0 e dry-run: se um mutante deixar passar o WSR_NOW ilegível, nada real roda
+rn = subprocess.run([sys.executable, SCRIPT], env=dict(os.environ, WSR_NOW="ontem", WSR_ENABLED="0", WSR_DRY_RUN="1", WSR_LOCK=os.path.join(TMP, "l-now")), capture_output=True, text=True, timeout=30)
+check("WSR_NOW ilegível: o job morre antes de agir (rc ≠ 0, nada no stdout de reinício)", rn.returncode != 0 and "RESTARTED" not in rn.stdout, rn.stdout + rn.stderr)
+
+# lsof que sai com rc 2 (erro de uso/permissão) NÃO é «sem ouvinte»: adia como ilegível, em cada uma das duas leituras
+w, rc, out = go([A], lsof_rc=2)
+check("lsof LISTEN rc 2: ilegível, adia (não vale como «ocioso»)", w.kicks == [] and rc == 0 and "ilegível (LISTEN)" in out, out)
+w, rc, out = go([A], established={100: 0}, est_rc=2)
+check("lsof ESTABLISHED rc 2: ilegível, adia", w.kicks == [] and rc == 0 and "ilegível (ESTABLISHED)" in out, out)
+
 # ordem: do menos ao mais sensível; um por vez
 w, rc, out = go([it("frota_dashboard.py", 10), it("inbound_sweep.py", 20), it("zeta_api.py", 30), it("alfa_api.py", 40)], now=NIGHT, guard={"is_safe.py": 0})
 check("ordem plain(alfa,zeta) < guardado < janela", w.kicks == ["com.x.alfa-api", "com.x.zeta-api", "com.x.inbound-sweep", "com.x.frota-dashboard"], str(w.kicks))
+
 # falha PARA TUDO
 AZ = [it("alfa_api.py", 1), it("zeta_api.py", 2)]
 for name, kw in (("kickstart rc 1 (falhou)", {"kick_rc": 1}), ("pid novo nunca aparece", {"no_new_pid": {"com.x.alfa-api"}}), ("pid novo não fica estável", {"unstable": {"com.x.alfa-api"}})):
@@ -346,6 +400,7 @@ go(AZ, no_new_pid={"com.x.alfa-api"}, state=st())
 check("2ª falha seguida: quarentena", st()["labels"]["com.x.alfa-api"]["quarantine_until"] == NOON + W.QUARANTINE_SEC)
 w, rc, out = go(AZ, state=st())
 check("em quarentena o próximo serviço segue", w.kicks == ["com.x.zeta-api"] and rc == 0)
+
 # guardado próprio do demand_dashboard
 D = it("demand_dashboard.py", 700)
 for rcd, want_rc in ((0, 0), (3, 0), (4, 0), (5, 0), (1, 1), (None, 1)):
@@ -353,6 +408,7 @@ for rcd, want_rc in ((0, 0), (3, 0), (4, 0), (5, 0), (1, 1), (None, 1)):
     f = st()["labels"].get(D["label"], {}).get("fails", 0)
     check("demand guardado rc %s: rc do job %d, sem kickstart direto, falhas=%d, aviso de fila pausada só na falha" % (rcd, want_rc, want_rc),
           rc == want_rc and w.kicks == [] and f == want_rc and bool(want_rc) == any("PAUSADA" in n[-1] for n in w.notes), out)
+
 # cego: 3 rodadas seguidas avisam UMA vez; leitura boa zera
 w = World([A])
 w.adv = ("blind", "ranqueamento não rodou")
@@ -362,6 +418,7 @@ check("cego: rc 1 e UM aviso na 3ª (não na 4ª)", rc == 1 and len([n for n in 
 w = World([A])
 run(w, state=st())
 check("leitura boa zera o contador cego", st()["blind"] == 0 and not st()["blind_alerted"])
+
 # a contagem de rodadas cegas é de rodadas SEGUIDAS: a leitura boa sem restart também zera, e zera no arquivo
 w = World([])
 w.adv = ("blind", "x")
@@ -373,6 +430,7 @@ rc, _ = run(w2, state=st())
 check("leitura boa SEM restart zera a contagem no arquivo", st()["blind"] == 0 and rc == 0)
 run(w, state=st())
 check("cega depois da boa recomeça em 1: sem alerta de «3 seguidas» falso", st()["blind"] == 1 and not w.notes, str(w.notes))
+
 # estado que para de gravar no meio da rodada: nada é reiniciado (sem gravar não há cooldown)
 w = World([it("alfa_api.py", 1), it("zeta_api.py", 2)])
 real_save, calls = W.save_state, [0]
@@ -387,11 +445,14 @@ W.save_state = flaky_save
 rc, out = run(w)
 W.save_state = real_save
 check("estado que não grava antes do kickstart: não reinicia, rc 1", w.kicks == [] and rc == 1 and "STATE-ERROR sem gravar o estado antes" in out, out)
+
 # estado ilegível ou que não grava: inerte
 os.makedirs(W.STATE_DIR, exist_ok=True)
 open(W.STATE_FILE, "w").write("{torto")
 w = World([A])
-W.sh, T[0] = w.sh, NOON
+W.sh = w.sh
+W.clock = Clock(NOON)
+import contextlib, io
 with contextlib.redirect_stdout(io.StringIO()):
     rc = W.run_cycle()
 check("estado corrompido: rc 1, nada reiniciado, posto de lado", rc == 1 and w.kicks == [] and os.path.exists(W.STATE_FILE + ".corrupt"))
@@ -399,7 +460,7 @@ os.remove(W.STATE_FILE + ".corrupt")
 open(W.STATE_FILE, "w").write("{torto")
 W.DRY_RUN = True
 with contextlib.redirect_stdout(io.StringIO()):
-    W.sh, T[0] = World([A]).sh, NOON
+    W.sh = World([A]).sh
     rc = W.run_cycle()
 W.DRY_RUN = False
 check("dry-run não move o estado corrompido de lugar", rc == 1 and os.path.exists(W.STATE_FILE) and not os.path.exists(W.STATE_FILE + ".corrupt"))
@@ -409,15 +470,75 @@ w = World([A])
 rc, out = run(w, state=None)
 check("estado que não grava: nada reiniciado", rc == 1 and w.kicks == [] and "STATE-ERROR" in out)
 os.rmdir(W.STATE_FILE + ".tmp")
+
+# aviso que NÃO saiu (notify rc ≠ 0 ou não rodou): WARN no log; «já avisei» só trava depois que o aviso sai
+w = World([A])
+w.adv, w.notify_rc = ("blind", "ranqueamento não rodou"), 1
+for i in range(3):
+    rc, out = run(w, state=st() if i else None)
+check("cego com notify rc 1: WARN no log, NÃO trava o «já avisei»", "WARN: aviso não entregue" in out and not st().get("blind_alerted"), out)
+w.notify_rc = 0
+rc, out = run(w, state=st())
+check("  …a rodada cega seguinte tenta de novo (2 tentativas: a 3ª falhou, a 4ª saiu) e só então trava", st().get("blind_alerted") is True and len([n for n in w.notes if "CEGO" in n[1]]) == 2, str(w.notes))
+rc, out = run(w, state=st())
+check("  …travado, a 5ª rodada cega não avisa de novo", len([n for n in w.notes if "CEGO" in n[1]]) == 2, str(w.notes))
+w = World([A])
+w.adv, w.notify_rc = ("blind", "x"), None
+for i in range(3):
+    rc, out = run(w, state=st() if i else None)
+check("cego com notify que não rodou: WARN e sem trava", "notify sem execução" in out and not st().get("blind_alerted"), out)
+w2 = World([A])
+w2.notify_rc = 1
+W.sh = w2.sh
+check("notify() devolve False quando o comando falha", W.notify("t", "m", 3) is False)
+w2.notify_rc = 0
+check("notify() devolve True quando saiu", W.notify("t", "m", 3) is True)
+
+# STATE-ERROR é rodada cega: estado corrompido conta 1 (e se recupera: o arquivo é posto de lado, a próxima rodada lê limpo)
+os.makedirs(W.STATE_DIR, exist_ok=True)
+open(W.STATE_FILE, "w").write("{torto")
+w = World([A])
+W.sh = w.sh
+W.clock = w.clk = Clock(NOON)
+with contextlib.redirect_stdout(io.StringIO()) as _o:
+    rc = W.run_cycle()
+check("estado corrompido conta como rodada cega (blind=1 no estado novo)", rc == 1 and os.path.exists(W.STATE_FILE) and st().get("blind") == 1, str(st() if os.path.exists(W.STATE_FILE) else None))
+for leftover in (W.STATE_FILE + ".corrupt", W.STATE_FILE):
+    if os.path.exists(leftover):
+        os.remove(leftover)
+# estado que NÃO grava: conta e AVISA a cada rodada (não há onde travar o «já avisei»)
+os.makedirs(W.STATE_FILE + ".tmp", exist_ok=True)
+w = World([A])
+rc, out = run(w, state=None)
+rc2, out2 = run(w, state=None)
+check("estado que não grava: rodada cega com aviso prio 4 a CADA rodada (2 rodadas = 2 avisos)", rc == 1 and rc2 == 1 and len([n for n in w.notes if "CEGO" in n[1] and n[3] == "4"]) == 2 and "WARN: estado não grava" in out, out + str(w.notes))
+os.rmdir(W.STATE_FILE + ".tmp")
+
+# estado com forma torta (labels[x] não-dict, campo não numérico, blind não inteiro): ilegível, nunca AttributeError/TypeError no meio da rodada
+for name, bad in (("labels[x] = lista", {"labels": {"com.x.getzip-api": [1]}}), ("last_ok texto", {"labels": {"com.x.getzip-api": {"last_ok": "ontem"}}}),
+                  ("blind texto", {"labels": {}, "blind": "2"}), ("fails booleano", {"labels": {"com.x.getzip-api": {"fails": True}}}), ("raiz lista", [1, 2])):
+    os.makedirs(W.STATE_DIR, exist_ok=True)
+    open(W.STATE_FILE, "w").write(json.dumps(bad))
+    w = World([A])
+    W.sh = w.sh
+    W.clock = w.clk = Clock(NOON)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = W.run_cycle()
+        crashed = None
+    except Exception as e:  # noqa: BLE001 — é exatamente o que o caso procura
+        rc, crashed = None, repr(e)
+    check("estado torto (%s): rc 1, nada reiniciado, sem exceção" % name, crashed is None and rc == 1 and w.kicks == [], str(crashed))
+    if os.path.exists(W.STATE_FILE + ".corrupt"):
+        os.remove(W.STATE_FILE + ".corrupt")
+    if os.path.exists(W.STATE_FILE):
+        os.remove(W.STATE_FILE)
+
 # processo de verdade: kill-switch e instância única
 env = dict(os.environ, WSR_ENABLED="0", WSR_LOCK=os.path.join(TMP, "l"))
 r = subprocess.run([sys.executable, SCRIPT], env=env, capture_output=True, text=True, timeout=30)
 check("kill-switch: no-op rc 0", r.returncode == 0 and "no-op" in r.stdout)
-r = subprocess.run([sys.executable, SCRIPT], env=dict(env, WSR_NOW="ontem"), capture_output=True, text=True, timeout=30)
-check("WSR_NOW ilegível: o job morre na importação (rc≠0), não cai no relógio real", r.returncode != 0 and "ValueError" in r.stderr, r.stderr)
-W.NOW_FIXED = 42
-c42, W.NOW_FIXED = REAL_CLOCK(), None
-check("clock(): WSR_NOW manda; sem ele é o relógio real", c42 == 42 and abs(REAL_CLOCK() - time.time()) < 5)
+import fcntl
 lk = open(os.path.join(TMP, "l2"), "w")
 fcntl.flock(lk, fcntl.LOCK_EX)
 r = subprocess.run([sys.executable, SCRIPT], env=dict(os.environ, WSR_LOCK=os.path.join(TMP, "l2")), capture_output=True, text=True, timeout=30)
