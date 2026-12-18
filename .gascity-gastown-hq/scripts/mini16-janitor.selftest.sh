@@ -288,7 +288,7 @@ sc_inert() {
   eq "tmux: sessão «a_b» viva protege o worktree «a.b»" "$(wtdec a.b)" "kept/live"
   newstate
   GT_REMOTE_GIT="$B/nao-existe" runj run --state "$S" --now "$(now_plus 360000)"
-  eq "clones: pasta GT_REMOTE_GIT que não existe = nada a relatar (rc 0, LIMPO)" "$RC/$(jf sweep result)" "0/LIMPO"
+  eq "clones: pasta GT_REMOTE_GIT que não existe = não sei (rc 2, NAO-CONSEGUI): HOME ou GT_REMOTE_GIT errado nunca vira LIMPO com rigs=0" "$RC/$(jf sweep result)" "2/NAO-CONSEGUI"
   newstate; echo x > "$B/um-arquivo"
   GT_REMOTE_GIT="$B/um-arquivo" runj run --state "$S" --now "$(now_plus 360000)"
   eq "clones: GT_REMOTE_GIT que é um arquivo = não sei (rc 2, NAO-CONSEGUI)" "$RC/$(jf sweep result)" "2/NAO-CONSEGUI"
@@ -726,6 +726,7 @@ if [ -f "$JSRC" ] && [ "${MINI16_JANITOR_NO_MUTANTS:-}" != 1 ]; then
   mutant tmux-sem-servidor-vira-erro sc_inert 'if rc == 1 and ("no server running" in err or "No such file or directory" in err):' 'if False:'
   mutant lsof-sem-canario-ok sc_inert '    if not canary:' '    if False:'
   mutant wt-ilegivel-vira-vazio sc_inert '        raise Inert("wt", "%s: %s" % (wt_root, e))' '        return []'
+  mutant clone-ausente-vira-vazio sc_inert '        raise Inert("clones", "%s: a pasta dos clones não existe (HOME ou GT_REMOTE_GIT errado?)" % gr)' '        return []'
   mutant clone-ilegivel-vira-vazio sc_inert '        raise Inert("clones", "%s: %s" % (gr, e))' '        return []'
   [ "$(id -u)" = 0 ] || mutant clone-sem-permissao-vira-nao-e-clone sc_inert '            raise Inert("clones", "%s: %s" % (os.path.join(gr, n, "repo.git"), e))' '            continue'
   mutant status-esconde-arquivo-novo sc_gitfail '"status", "--porcelain", "--untracked-files=all"' '"status", "--porcelain"'

@@ -22,7 +22,7 @@ CACHES  npm (~/.npm/_cacache, 7 dias), Homebrew (~/Library/Caches/Homebrew, 14),
 OS TRÊS ESTADOS  tem / não tem / não sei, e o último nunca vira o segundo. Duas famílias. (a) Leitura que vale para a passada INTEIRA (tmux, lsof, a pasta dos clones): sem resposta, nenhum worktree é julgado nem removido, o resultado é
   NAO-CONSEGUI (rc 2) e o motivo vai a `inert` no resumo; o `wt/` de UM clone que não abre também vai a `inert` (a passada não sai LIMPO), e os outros clones seguem. (b) Leitura de UM item (o git de um worktree, os carimbos
   dele, a releitura de tmux e lsof logo antes de remover): só aquele item fica (kept/<motivo>; `worktrees.unknown` conta os que o git ou a releitura não deixaram ler) e a passada segue: um worktree quebrado não pode calar o zelador
-  para sempre. Em cache o «não sei» de um item (pasta que não abre, carimbo ilegível, raiz que o lstat não alcança, entrada do pytest que não se alcança, uid sem nome) fica como está e conta em `caches.errors`: a passada sai ERROS. Vazio de verdade (tmux «no server running», pasta dos clones ou `wt/` ausente, entrada que não é clone) é «nada a relatar» e não é erro.
+  para sempre. Em cache o «não sei» de um item (pasta que não abre, carimbo ilegível, raiz que o lstat não alcança, entrada do pytest que não se alcança, uid sem nome) fica como está e conta em `caches.errors`: a passada sai ERROS. Vazio de verdade (tmux «no server running», pasta dos clones que existe sem clone, `wt/` ausente, entrada que não é clone) é «nada a relatar» e não é erro; a pasta dos clones que NÃO existe é «não sei» (HOME ou GT_REMOTE_GIT errado: a passada seria LIMPO olhando para lugar nenhum).
 MODO, REMOÇÃO E TRAVA  Remove só com `--apply` ou com a palavra exata `apply` em <state>/mode; `--dry-run` vence os dois; qualquer outra palavra, ou o arquivo ilegível, é dry-run (nota em `mode_note`). A remoção é `git worktree remove`
   SEM --force (o próprio git recusa o que ficou sujo ou travado depois do julgamento; o que ele ignora, build e cache, sai junto) e vem depois de RELER tmux e lsof: a sessão ou o processo que apareceu depois do retrato do início da
   passada segura o item. O branch worker/<nome> só sai, por `update-ref -d` com o sha julgado, quando o commit dele está publicado; o não publicado fica com o commit. Teto de --max-remove (25) worktrees por passada (os caches não têm teto, só o prazo): o resto fica `cap`. Remoção
@@ -142,11 +142,11 @@ def read_cwds(lsof_bin):
 
 
 def list_rigs(gr):
-    # vazio (a pasta dos clones não existe, ou não tem clone) → []: nada a relatar; falhou/ilegível (é arquivo, sem permissão) → Inert('clones')
+    # vazio (a pasta existe e não tem clone) → []: nada a relatar; falhou/ilegível (a pasta NÃO existe — o job do launchd com outro HOME ou GT_REMOTE_GIT olha a pasta errada e não vê clone nenhum —, é arquivo, sem permissão) → Inert('clones'): nunca uma passada LIMPO com rigs=0
     try:
         names = sorted(os.listdir(gr))
     except FileNotFoundError:
-        return []
+        raise Inert("clones", "%s: a pasta dos clones não existe (HOME ou GT_REMOTE_GIT errado?)" % gr)
     except OSError as e:
         raise Inert("clones", "%s: %s" % (gr, e))
     rigs = []
@@ -184,26 +184,25 @@ def free_kb():
 
 
 def tree_kb(path, limit=400000):
-    # vazio → 0; falhou/ilegível (uma pasta que não abre, mais de `limit` entradas) → None: o tamanho é só para o relatório, nunca decide
+    # vazio → 0; falhou/ilegível (uma pasta que não abre, um OSError no MEIO da leitura dela, mais de `limit` entradas) → None: o tamanho é só para o relatório, nunca decide, e uma falha dele não derruba a passada
     total, seen, stack = 0, 0, [path]
     while stack:
         d = stack.pop()
         try:
-            it = os.scandir(d)
+            with os.scandir(d) as it:
+                for e in it:
+                    seen += 1
+                    if seen > limit:
+                        return None
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue  # sumiu no meio da medida: não conta
+                    total += st.st_blocks * 512
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(e.path)
         except OSError:
             return None
-        with it:
-            for e in it:
-                seen += 1
-                if seen > limit:
-                    return None
-                try:
-                    st = e.stat(follow_symlinks=False)
-                except OSError:
-                    continue  # sumiu no meio da medida: não conta
-                total += st.st_blocks * 512
-                if stat.S_ISDIR(st.st_mode):
-                    stack.append(e.path)
     return total // 1024
 
 
@@ -376,7 +375,7 @@ def pass_worktrees(a, ctx, res, log):
     w, taken = res["worktrees"], 0
     read_busy(a, ctx)  # Inert sobe: sem saber quem vive e quem usa a pasta, nenhum worktree é julgado nem removido
     rigs = list_rigs(ctx["gr"])
-    res["rigs"] = len(rigs)  # com GT_REMOTE_GIT errado a lista vem vazia e a passada seria LIMPO com seen=0, igual a «nenhum worktree»: o resumo diz onde olhou e quantos clones achou
+    res["rigs"] = len(rigs)  # a pasta dos clones que não existe já saiu como Inert em list_rigs; a que existe e está vazia (ou é a errada) daria LIMPO com seen=0, igual a «nenhum worktree»: o resumo diz onde olhou e quantos clones achou
     for rig in rigs:
         repo = os.path.join(ctx["gr"], rig, "repo.git")
         try:
