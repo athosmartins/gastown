@@ -21,8 +21,10 @@ Definições (cada uma é uma decisão; o selftest trava todas):
     `pre_ilegivel`, `sem_data`, `msgs_sem_ts`): nenhuma vira 0.
   * o dia é o UTC da 1ª mensagem da sessão. Sem --cutover: janela base = os --window-days (7) dias até a sessão mais nova do ledger. Com
     --cutover T: ANTES = [T-W, T), DEPOIS = [T, T+W); sessão que começa exatamente em T é DEPOIS.
-  * veredito (mediana DEPOIS − mediana ANTES, IC 95% por bootstrap): n < --min-n (30) em qualquer lado = "dados insuficientes"; IC todo < 0
-    = "menos fichas"; todo > 0 = "mais fichas"; senão "sem diferença detectável". Outras mudanças de prompt na mesma janela confundem
+  * veredito (mediana DEPOIS − mediana ANTES, IC 95% por bootstrap): lado sem nenhuma sessão ancorada = "NÃO MEDIDO"; n < --min-n (30) em
+    qualquer lado = "dados insuficientes"; IC todo < 0 = "menos fichas"; todo > 0 = "mais fichas"; senão "sem diferença detectável". Duas
+    métricas, cada uma com o seu veredito: FICHAS novas (a econômica) e TURNOS até a 1ª ação (a comportamental: o agente que "valida o
+    ambiente" dá mais turnos; não depende de o cache do prompt estar quente ou frio, que torna as fichas do dog bimodais — ~1/3 das sessões em ~15 k). Outras mudanças de prompt na mesma janela confundem
     a comparação — o relatório do bead diz quais.
   * crew quase não faz claim: o papel aparece como "NÃO MEDIDO" (sem âncora) ou "dados insuficientes", nunca com número inventado.
 
@@ -87,14 +89,19 @@ def boot_diff_ci(before, after):
     return diffs[int(0.025 * BOOT_B)], diffs[int(0.975 * BOOT_B) - 1]
 
 
-def verdict(before, after, min_n):
+def verdict(before, after, min_n, unit="fichas"):
+    """vazio → lado sem nenhuma sessão ancorada = "NÃO MEDIDO" (nunca "dados insuficientes": não é pouco, é nada); falhou/ilegível → n < min_n
+    = "dados insuficientes"; senão o IC decide."""
+    if not before or not after:
+        lado = "ambos os lados" if not before and not after else ("ANTES" if not before else "DEPOIS")
+        return f"NÃO MEDIDO (sem âncora em {lado})", None, None
     if len(before) < min_n or len(after) < min_n:
         return "dados insuficientes", None, None
     lo, hi = boot_diff_ci(before, after)
     if hi < 0:
-        return "menos fichas", lo, hi
+        return f"menos {unit}", lo, hi
     if lo > 0:
-        return "mais fichas", lo, hi
+        return f"mais {unit}", lo, hi
     return "sem diferença detectável", lo, hi
 
 
@@ -251,6 +258,10 @@ def first_action(args):
             res["veredito"], lo, hi = verdict(rec["antes"]["vals"], rec["depois"]["vals"], args.min_n)
             res["dif_mediana"] = None if lo is None else dict(
                 valor=median(rec["depois"]["vals"]) - median(rec["antes"]["vals"]), ic95=[lo, hi])
+            # a 2ª métrica, a do comportamento: TURNOS até a 1ª ação (não depende de o cache do prompt estar quente ou frio, que é o que torna as fichas do dog bimodais)
+            res["veredito_turnos"], tlo, thi = verdict(rec["antes"]["turnos"], rec["depois"]["turnos"], args.min_n, "turnos")
+            res["dif_turnos"] = None if tlo is None else dict(
+                valor=median(rec["depois"]["turnos"]) - median(rec["antes"]["turnos"]), ic95=[tlo, thi])
         else:
             n = res["lados"]["base"]["n"]
             res["veredito"] = "NÃO MEDIDO (sem âncora)" if n == 0 else ("dados insuficientes" if n < args.min_n else "base medida")
@@ -273,7 +284,8 @@ def render_first_action(out, sides, args):
         print(f"janela {side}: {a.strftime('%Y-%m-%d %H:%M')}Z .. {b.strftime('%Y-%m-%d %H:%M')}Z ({out['janela_dias']} dias; dia = UTC da 1ª mensagem)"
               + ("  [só via=claim]" if out["strict"] else ""))
     for role, res in out["papeis"].items():
-        print(f"\n[{role}]  sessões no ledger: {res['sessoes_no_ledger']}" + (f" (sem dia legível: {res['sem_data']})" if res["sem_data"] else "") + f"  — {res['veredito']}")
+        print(f"\n[{role}]  sessões no ledger: {res['sessoes_no_ledger']}" + (f" (sem dia legível: {res['sem_data']})" if res["sem_data"] else "")
+              + f"  — fichas: {res['veredito']}" + (f"; turnos: {res['veredito_turnos']}" if "veredito_turnos" in res else ""))
         for side, s in res["lados"].items():
             if s["n"] == 0:
                 print(f"  {side:7} NÃO MEDIDO: 0 sessões com âncora na janela" + (f"  (fora: {s['fora']})" if s["fora"] else ""))
@@ -285,7 +297,10 @@ def render_first_action(out, sides, args):
                     print(f"            {d}  n={v['n']}  mediana={fmt(v['mediana'])}")
         if res.get("dif_mediana"):
             d = res["dif_mediana"]
-            print(f"  depois − antes (mediana): {fmt(d['valor'])}  IC95% [{fmt(d['ic95'][0])}, {fmt(d['ic95'][1])}]")
+            print(f"  depois − antes (mediana de fichas): {fmt(d['valor'])}  IC95% [{fmt(d['ic95'][0])}, {fmt(d['ic95'][1])}]")
+        if res.get("dif_turnos"):
+            d = res["dif_turnos"]
+            print(f"  depois − antes (mediana de turnos): {fmt(d['valor'])}  IC95% [{fmt(d['ic95'][0])}, {fmt(d['ic95'][1])}]")
     print("\nfora = sessões sem âncora (spawn ocioso) ou sem dado legível: contadas, nunca como 0. Fichas = inp+out+cw5+cw1 do bucket `_pre` do ledger.")
 
 

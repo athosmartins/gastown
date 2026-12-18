@@ -63,16 +63,16 @@ class Suite:
             return rc, None, out + err
 
 
-def pre_bucket(fresh, cr=0):
-    return {"claude-sonnet-5-5|high": dict(inp=fresh - 3000, out=1000, cw5=2000, cw1=0, cr=cr, think=0, msgs=3)}
+def pre_bucket(fresh, cr=0, msgs=3):
+    return {"claude-sonnet-5-5|high": dict(inp=fresh - 3000, out=1000, cw5=2000, cw1=0, cr=cr, think=0, msgs=msgs)}
 
 
-def row(role="dog", ts="2026-12-17T10:00:00Z", fresh=100000, cr=0, claims="claim", pre="ok", v=4, msgs_untimed=0):
+def row(role="dog", ts="2026-12-17T10:00:00Z", fresh=100000, cr=0, claims="claim", pre="ok", v=4, msgs_untimed=0, msgs=3):
     r = dict(v=v, sid=f"s-{role}-{ts}-{fresh}", role=role, first_ts=ts, claims=[], buckets={}, msgs_untimed=msgs_untimed)
     if claims:
         r["claims"] = [dict(bead="ga-x", ts=ts, ok=True, via=claims)]
     if pre == "ok":
-        r["buckets"] = {"_pre": pre_bucket(fresh, cr), "ga-x": pre_bucket(777)}
+        r["buckets"] = {"_pre": pre_bucket(fresh, cr, msgs), "ga-x": pre_bucket(777)}
     elif pre == "ausente":
         r["buckets"] = {"ga-x": pre_bucket(777)}
     elif pre == "string":
@@ -167,9 +167,9 @@ def cases(S, w):
     S.check("cutover: sessão exatamente em T é DEPOIS (n=2, mediana 250k)", b["n"] == 2 and b["mediana"] == 250000, str(b))
 
     # ---- veredito ----
-    def population(before_base, after_base, nb=40, na=40):
-        rs = [row(ts=f"2026-12-{9 + i % 6:02d}T10:{i:02d}:00Z", fresh=before_base + i * 100) for i in range(nb)]
-        rs += [row(ts=f"2026-12-{15 + i % 4:02d}T10:{i:02d}:00Z", fresh=after_base + i * 100) for i in range(na)]
+    def population(before_base, after_base, nb=40, na=40, before_msgs=3, after_msgs=3):
+        rs = [row(ts=f"2026-12-{9 + i % 6:02d}T10:{i:02d}:00Z", fresh=before_base + i * 100, msgs=before_msgs + i % 3) for i in range(nb)]
+        rs += [row(ts=f"2026-12-{15 + i % 4:02d}T10:{i:02d}:00Z", fresh=after_base + i * 100, msgs=after_msgs + i % 3) for i in range(na)]
         return rs
     write_ledger(L, population(100000, 60000))
     rc1, d1, _ = S.js(["first-action", "--role", "dog", "--cutover", T], L)
@@ -180,7 +180,16 @@ def cases(S, w):
     S.check("DEPOIS mais caro → 'mais fichas'", d["papeis"]["dog"]["veredito"] == "mais fichas" and d["papeis"]["dog"]["dif_mediana"]["ic95"][0] > 0)
     write_ledger(L, population(100000, 100000))
     rc, d, _ = S.js(["first-action", "--role", "dog", "--cutover", T], L)
-    S.check("mesma distribuição → 'sem diferença detectável' (IC cruza 0)", d["papeis"]["dog"]["veredito"] == "sem diferença detectável", str(d["papeis"]["dog"]))
+    S.check("mesma distribuição → 'sem diferença detectável' (IC cruza 0), nas duas métricas", d["papeis"]["dog"]["veredito"] == "sem diferença detectável"
+            and d["papeis"]["dog"]["veredito_turnos"] == "sem diferença detectável", str(d["papeis"]["dog"]))
+    write_ledger(L, population(100000, 100000, before_msgs=9, after_msgs=3))
+    rc, d, _ = S.js(["first-action", "--role", "dog", "--cutover", T], L)
+    r = d["papeis"]["dog"]
+    S.check("fichas iguais mas 6 turnos a menos → fichas 'sem diferença', turnos 'menos turnos' (a 2ª métrica é independente)", r["veredito"] == "sem diferença detectável"
+            and r["veredito_turnos"] == "menos turnos" and r["dif_turnos"]["valor"] == -6, str(r))
+    write_ledger(L, population(100000, 100000, before_msgs=3, after_msgs=9))
+    rc, d, _ = S.js(["first-action", "--role", "dog", "--cutover", T], L)
+    S.check("6 turnos a mais → 'mais turnos'", d["papeis"]["dog"]["veredito_turnos"] == "mais turnos")
     write_ledger(L, population(100000, 60000, nb=29, na=40))
     rc, d, _ = S.js(["first-action", "--role", "dog", "--cutover", T], L)
     S.check("29 sessões ANTES (< 30) → 'dados insuficientes', sem IC", d["papeis"]["dog"]["veredito"] == "dados insuficientes" and d["papeis"]["dog"]["dif_mediana"] is None)
@@ -192,6 +201,9 @@ def cases(S, w):
     write_ledger(L, [row(role="crew", claims=None, fresh=5_000_000), row(role="dog")])
     rc, out, _ = S.run(["first-action", "--min-n", "1"], L)
     S.check("crew sem claim = 'NÃO MEDIDO', nunca número", rc == 0 and "[crew]" in out and "NÃO MEDIDO" in out and "5.000.000" not in out, out[-400:])
+    rc, d, _ = S.js(["first-action", "--role", "crew", "--cutover", T], L)
+    S.check("crew com cutover: sem âncora nos dois lados = 'NÃO MEDIDO', não 'dados insuficientes'", d["papeis"]["crew"]["veredito"].startswith("NÃO MEDIDO (sem âncora em ambos")
+            and d["papeis"]["crew"]["veredito_turnos"].startswith("NÃO MEDIDO"), str(d["papeis"]["crew"]))
     rc, d, _ = S.js(["first-action", "--role", "crew"], L)
     c = d["papeis"]["crew"]
     S.check("crew em JSON: n=0, mediana null (não 0), veredito NÃO MEDIDO", c["lados"]["base"]["n"] == 0 and c["lados"]["base"]["mediana"] is None and c["veredito"].startswith("NÃO MEDIDO"), str(c))
@@ -255,7 +267,7 @@ def cases(S, w):
 MUTANTS = (
     ("sessão sem claim vira custo 0", 'return "sem_ancora", None', 'return "medida", dict(fresh=0, cr=0, msgs=0, t0=parse_ts(row.get("first_ts")), via=None)'),
     ("borda da janela invertida (T vira ANTES)", "a <= t0 < b", "a < t0 <= b"),
-    ("veredito troca o sinal", 'if hi < 0:\n        return "menos fichas"', 'if lo < 0:\n        return "menos fichas"'),
+    ("veredito troca o sinal", 'if hi < 0:\n        return f"menos {unit}"', 'if lo < 0:\n        return f"menos {unit}"'),
     ("marca de ameaça sem CAIXA ALTA", 're.compile(r"\\bNUNCA\\b")', 're.compile(r"\\bNUNCA\\b", re.I)'),
     ("fichas somam a leitura de cache", 'fresh += c["inp"] + c["out"] + c["cw5"] + c["cw1"]', 'fresh += c["inp"] + c["out"] + c["cw5"] + c["cw1"] + c["cr"]'),
     ("contador negativo aceito", "v >= 0", "True"),
@@ -264,6 +276,8 @@ MUTANTS = (
     ("--strict deixa via=ref entrar", '(c.get("via") == "ref" and not strict)', '(c.get("via") == "ref")'),
     ("mensagem sem timestamp medida mesmo assim", 'return "msgs_sem_ts", None', 'pass'),
     ("_pre ausente vira 0", 'return "ausente", None', 'return "ok", dict(fresh=0, cr=0, msgs=0)'),
+    ("lado vazio vira 'dados insuficientes'", 'if not before or not after:', 'if False:'),
+    ("turnos usam o veredito das fichas", 'res["veredito_turnos"], tlo, thi = verdict(rec["antes"]["turnos"], rec["depois"]["turnos"], args.min_n, "turnos")', 'res["veredito_turnos"], tlo, thi = verdict(rec["antes"]["vals"], rec["depois"]["vals"], args.min_n, "turnos")'),
     ("ledger vazio não é SEM DADO", "    if not rows:\n        raise NoData", "    if False:\n        raise NoData"),
 )
 

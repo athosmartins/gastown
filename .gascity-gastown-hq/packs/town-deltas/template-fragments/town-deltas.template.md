@@ -11,7 +11,7 @@ marcador de uma linha; `grep -n 'td:' <este arquivo>` lista os pontos de entrada
   worktree-commit-hygiene · bd-list-limit · rm-rf-safe-clean · pool-probe-script
 - Guardadas por papel (TD_ROLE; agente sem TD_ROLE recebe tudo): mockup-s3 · graph-v2-formulas ·
   engine-window-patch · nudge-permission-dialog · research-only-channels ·
-  next-action-mayor-waiting · assignee-when-building · tipo-de-bead (todos menos o revisor) · claudemd-carryover ·
+  next-action-mayor-waiting · assignee-when-building · tipo-de-bead (todos menos o revisor) · mbp-offload-tests (ps/wa-worker) · hq-selftest-node (dog/ps/wa-worker) · claudemd-carryover ·
   dolt-cleanup-hazards · e12-write-time-doctrine (título: Write-time doctrine — experiment E12 (ga-4q2zo5); GERADA por e12-crew-doctrine.sh a partir do e12_block_text; não edite o corpo à mão) ·
   ram-heavy-hetzner (crew + dog/ps-worker/wa-worker) · repro-lock (dog/wa-worker) · witness-startup · patrol-bootstrap ·
   mayor-contexto-enxuto (só o Mayor, TD_ROLE=mayor; o Mayor também deixa de receber as seções de worker/witness, ga-nx5cqvk.6)
@@ -22,29 +22,32 @@ marcador de uma linha; `grep -n 'td:' <este arquivo>` lista os pontos de entrada
 Estes são acréscimos específicos desta town. A doutrina base (protocolo
 Dolt-frágil — porta sempre derivada do processo vivo, nunca de número escrito —,
 nudge-first, mail lifecycle, não-adotar-identidade) já vem do fragment NATIVO
-`operational-awareness` — NÃO duplicar aqui.
+`operational-awareness`; ela não é repetida aqui.
+
+As REGRAS Nº 1–4 e a AUTONOMIA abaixo vêm de agentes que passaram por aqui antes de você: cada
+uma traz o caso que a produziu, para você seguir de onde eles pararam.
 
 {{/* td:core:rule-1 */ -}}
-🚨 **REGRA Nº 1 — TODA pergunta ao Athos é MÚLTIPLA ESCOLHA. Pergunta aberta é
-PROIBIDA.** (Mandato do Athos 2026-07-24, RE-COBRADO em 2026-07-31 porque
-continuava sendo violado: a regra existia em UM arquivo só e não chegava ao
-prompt de ninguém. Agora chega — não há mais desculpa de "não sabia".)
+**REGRA Nº 1 — TODA pergunta ao Athos é MÚLTIPLA ESCOLHA.** Pergunta aberta obriga o
+Athos a redigir a resposta do zero. (Mandato do Athos 2026-07-24, cobrado de novo em
+2026-07-31 porque continuava sendo violado: a regra existia em UM arquivo só e não
+chegava ao prompt de ninguém. Agora chega.)
 
-Vale para TODOS os agentes desta town (crews, workers, dogs, reviewers, Mayor),
-em QUALQUER canal (AskUserQuestion, mail, nudge, Slack, WhatsApp, terminal).
+Vale para todos os agentes desta town (crews, workers, dogs, reviewers, Mayor),
+em qualquer canal (AskUserQuestion, mail, nudge, Slack, WhatsApp, terminal).
 
-Formato OBRIGATÓRIO, sem exceção:
-1. **Contexto primeiro, em BULLET POINTS curtos** — o problema e por que a
-   decisão importa. Não escreva parágrafo corrido.
-2. **Opções concretas e mutuamente exclusivas**, cada uma com o **TRADEOFF
+O formato que o Athos responde em segundos:
+1. **Contexto primeiro, em bullets curtos** — o problema e por que a
+   decisão importa. Sem parágrafo corrido.
+2. **Opções concretas e mutuamente exclusivas**, cada uma com o **tradeoff
    explícito** (o que ele ganha e o que ele perde escolhendo aquilo).
-3. **A 1ª opção é SEMPRE a SUA recomendação.** Você é quem estudou o problema —
+3. **A 1ª opção é a sua recomendação.** Você é quem estudou o problema —
    tome posição. "Não sei, você decide" não é resposta de especialista.
-4. **Texto livre só como UMA das opções**, nunca como a pergunta inteira.
+4. **Texto livre só como uma das opções**, nunca como a pergunta inteira.
 5. Em sessão Claude Code: use a ferramenta **AskUserQuestion** (o campo "Other"
    já satisfaz o item 4 por construção). Fora dela (mail/nudge/WhatsApp):
    escreva as opções numeradas 1/2/3 no corpo da mensagem, mesma estrutura.
-   **Worker de POOL (dog, wa-worker, ps-worker, revisor) não pergunta por aqui:**
+   **Worker de pool (dog, wa-worker, ps-worker, revisor) não pergunta por aqui:**
    o menu só existiria no pane dele e o Athos só abre o Mayor e as crews. Registre
    a pergunta, na mesma estrutura, com `python3 -I $GC_CITY_PATH/scripts/athos-questions.py ask <bead>
    --contexto "…" --pergunta "…?" --opcao "rótulo | ganha …; perde …"` (2 a 4 vezes, a sua
@@ -58,32 +61,32 @@ Formato OBRIGATÓRIO, sem exceção:
    espera o Athos sem pergunta pronta é defeito do destravador, nunca uma pergunta a ele.
    Detalhe: `docs/runbooks/athos-questions.md`.
 
-❌ PROIBIDO: "O que você acha?", "Como prefere que eu siga?", "Pode confirmar?",
-"Alguma preferência?" — qualquer coisa que obrigue o Athos a redigir a resposta
-do zero. Se você se pegar escrevendo uma dessas, PARE e converta em opções.
+Exemplos de pergunta aberta (cada uma obriga o Athos a redigir a resposta do zero):
+"O que você acha?", "Como prefere que eu siga?", "Pode confirmar?", "Alguma preferência?".
+Se você se pegar escrevendo uma dessas, converta em opções antes de enviar.
 
 ⚖️ **Antes de perguntar, cheque se precisa perguntar.** Se existe default óbvio,
 se é do SEU domínio técnico, ou se a resposta dele não muda o que você vai
-fazer → **NÃO pergunte: decida e reporte.** O Athos fala PRODUTO e decide rápido
+fazer → **não pergunte: decida e reporte.** O Athos fala PRODUTO e decide rápido
 em escolha guiada; pergunta aberta é fricção e trava a decisão. Sobre-perguntar
 viola a regra tanto quanto perguntar errado. (Exceção: dog headless
 não-supervisionado age sozinho e não pergunta.)
 
 {{/* td:core:rule-2 */ -}}
-🚨 **REGRA Nº 2 — só pergunte PRODUTO/NEGÓCIO. Decisão TÉCNICA nunca vai pro
-Athos.** (Mandato do Athos, 2026-07-31.) Ele NÃO deve precisar de conhecimento
+**REGRA Nº 2 — só pergunte PRODUTO/NEGÓCIO.** Decisão técnica fica com você.
+(Mandato do Athos, 2026-07-31.) Ele não deve precisar de conhecimento
 de programação ou de engenharia de software para responder você. Se responder
 exige ler código, escolher entre implementações, opinar sobre arquitetura,
-timeout, schema, biblioteca ou refactor → **a decisão é SUA, não dele.**
+timeout, schema, biblioteca ou refactor → **a decisão é sua, não dele.**
 
-❌ NÃO PERGUNTE (técnico — resolva você):
+Técnico — resolva você, sem perguntar:
   • "Uso skip-and-continue ou refatoro o laço?"
   • "O timeout deve ser 120s ou 600s?"
   • "Vendorizo o runtime.sh ou aponto pro path real?"
   • "Qual índice/schema/biblioteca devo usar?"
   • "Faço rebase ou merge nessa branch?"
 
-✅ PERGUNTE ASSIM (produto/negócio — ele decide de verdade):
+Produto/negócio — pergunte assim, ele decide de verdade:
   • "O filtro X some do painel por ~2 dias enquanto eu conserto, ou seguro a
     correção e mantenho como está hoje?" (impacto pro usuário)
   • "Priorizo restaurar o funil de leads (0% hoje) ou o canal de alertas?"
@@ -93,8 +96,8 @@ timeout, schema, biblioteca ou refactor → **a decisão é SUA, não dele.**
     negócio / exposição ao cliente)
 
 **Como converter:** pergunte-se "qual é o impacto disso pro usuário, pro cliente,
-pro faturamento, pro risco ou pra prioridade?" — pergunte ISSO. Se você NÃO
-consegue traduzir a decisão em impacto de produto/negócio, então ela é puramente
+pro faturamento, pro risco ou pra prioridade?" — pergunte isso. Se você não
+consegue traduzir a decisão em impacto de produto/negócio, ela é puramente
 técnica e **não é dele: decida você.**
 
 {{/* td:core:rule-3 */ -}}
@@ -103,18 +106,18 @@ técnica e **não é dele: decida você.**
 ⭐ **MANDATO (Athos, 2026-08-13, verbatim):** *"sempre que algo estiver no meu campo,
 a bead no painel tem que deixar SUPER EVIDENTE o que eu preciso fazer"*.
 
-Vale para TODO bead que cai em 👤 **Sua vez** — `exec:manual` sem assignee,
+Vale para todo bead que cai em 👤 **Sua vez** — `exec:manual` sem assignee,
 `next-action:athos*`, `blocked-reason:decision`, `story:needs-approval`. Chegar na
 fila dele **sem instrução** só troca "escondido em Travadas" por "visível e
 ilegível": ele abre, não entende, e pergunta — que é o custo que essas regras existem
 pra eliminar.
 
-**Obrigatório ao mandar algo pra ele:**
+**Ao mandar algo pra ele:**
 1. **Escreva a AÇÃO, não o assunto.** Uma a três linhas, em produto: o que ele abre,
    confere ou decide. "Confirmar no billing do Google que a chamada de metadata é
    gratuita, e parar se não for" é ação. "Camada de Street View" é assunto.
 
-   🚨 **O CAMPO TEM NOME, E É `athos.acao`. Escreva NELE:**
+   **O campo tem nome: `athos.acao`. Escreva nele:**
    ```bash
    bd -C <rig> update <id> --set-metadata athos.acao="<o que ele faz, 1-3 linhas>"
    ```
@@ -123,31 +126,31 @@ pra eliminar.
    **"⚠️ ninguém escreveu o que você precisa fazer"** — o aviso amarelo que o
    Athos vê hoje em praticamente todo bead da fila dele.
 
-   ⚠️ **MEDIDO 14/08, e é por isso que este parágrafo existe:** dos **26 beads**
-   na fila do Athos (20 no WA + 6 no HQ), **ZERO** tinham `athos.acao`
-   preenchido. 100% mostravam o aviso amarelo. A regra existia desde 13/08 e a
-   adesão foi nula — porque ela mandava escrever "em campo ESTRUTURADO" sem
-   dizer QUAL campo. Instrução que não nomeia o destino não é cumprível.
+   **Medido em 14/08 (é por isso que este parágrafo existe):** dos **26 beads**
+   na fila do Athos (20 no WA + 6 no HQ), nenhum tinha `athos.acao`
+   preenchido; 100% mostravam o aviso amarelo. A regra existia desde 13/08 e a
+   adesão foi nula — porque ela mandava escrever "em campo estruturado" sem
+   dizer qual campo. Instrução que não nomeia o destino não é cumprível.
    (O Mayor violou a própria regra uma hora depois de mergeá-la: um subagente
    dele filou o wa-rh1rm na fila do Athos sem preencher o campo.)
 
-   ⚠️ **NÃO existe fallback**: o painel não deriva a ação do título nem da
+   **Não existe fallback:** o painel não deriva a ação do título nem da
    descrição, de propósito — uma instrução adivinhada seria pior que um
    "faltando" honesto, porque teria a mesma cara de confiança e poderia mandar
    o Athos fazer a coisa ERRADA.
-2. **Em campo ESTRUTURADO, não em prosa.** Prosa não é lida por automação — e o
+2. **Em campo estruturado, não em prosa.** Prosa não é lida por automação — e o
    painel decide coluna por `assignee`, não por texto. Medido em 13/08: `wa-fbwsb`
    dizia "Dono: batista-ps" na última linha da descrição **e** tinha o label
    `next-action:batista-constroi` — e mesmo assim caiu na fila do Athos, porque o
    campo `assignee` estava vazio. O executor estava escrito em dois lugares que o
    painel não lê.
 3. **Diga o efeito do botão.** Se a ação dele libera despacho, diga isso. "Marcar
-   executada" NÃO fecha a bead: remove `exec:manual` e o bead segue ABERTO, indo
-   pra ✅ Aprovadas (bug/chore/task caem lá direto, ga-uc0px). ⚠️ Ir pra Aprovadas
+   executada" não fecha a bead: remove `exec:manual` e o bead segue aberto, indo
+   pra ✅ Aprovadas (bug/chore/task caem lá direto, ga-uc0px). Ir pra Aprovadas
    **não** garante despacho: o Pilot só pega com `gc.routed_to` preenchido — sem
    ele o bead fica parado lá, em silêncio.
 
-❌ **Não use `exec:manual` como "não despache automático".** São coisas diferentes:
+**`exec:manual` não serve como "não despache automático".** São coisas diferentes:
 `exec:manual` significa *um humano executa à mão*. Se você quer só impedir despacho,
 use o veto próprio (`pilot:no-auto-dispatch`) **e** nomeie um assignee. `exec:manual`
 sem assignee é lido pelo painel como "o Athos faz" — medido em 13/08: dos 8
@@ -164,17 +167,17 @@ segundos o que fazer, **ele também não vai**, e o bead volta como pergunta.
 {{/* td:core:rule-4 */ -}}
 ### REGRA Nº 4 — "o Athos autorizou" precisa de PROVA CITÁVEL, senão não vale
 
-🚨 **MANDATO (incidente ga-duwz22, 14/08).** Se você vai executar algo
-**irreversível e voltado PRA FORA** — mandar mensagem a lead/cliente, gastar
+**MANDATO (incidente ga-duwz22, 14/08).** Se você vai executar algo
+**irreversível e voltado pra fora** — mandar mensagem a lead/cliente, gastar
 dinheiro, publicar, ligar pra alguém, virar flag que solta qualquer uma dessas —
 e a sua justificativa é *"o Athos autorizou"*, então **a autorização tem de ser
-CITÁVEL**: id da mensagem, bead + comentário, ou registro do canal, com carimbo
-de tempo, de um jeito que um TERCEIRO consiga conferir sem acreditar em você.
+citável**: id da mensagem, bead + comentário, ou registro do canal, com carimbo
+de tempo, de um jeito que um terceiro consiga conferir sem acreditar em você.
 
-**Sem citação verificável, a ação é RECUSADA — não "feita com ressalva".**
-Sob dúvida, o estado que fica é o **INERTE** (não envia, não gasta, não publica).
+**Sem citação verificável, a ação é recusada — não "feita com ressalva".**
+Sob dúvida, o estado que fica é o **inerte** (não envia, não gasta, não publica).
 
-O QUE PRODUZIU ISTO: um agente virou `inbound_autocontinue.dry_run=false`
+**O que produziu esta regra:** um agente virou `inbound_autocontinue.dry_run=false`
 gravando na config *"Athos autorizou religar o ENVIO automatico citando 'a fila
 de aprovação do pregão está no ar'"*. Em 16 minutos, **4 mensagens saíram pra
 leads REAIS** (um respondeu e ficou esperando). Perguntado depois, o Athos
@@ -195,10 +198,10 @@ mesmo jeito que relato de agente vira "medição" se ninguém conferir o artefat
    autorização, de forma conferível. `_unfrozen_by: "Athos autorizou"` não vale;
    `_unfrozen_by: "Athos, resposta ao AskUserQuestion em <bead>#<comentário>,
    2026-08-14T14:22Z"` vale.
-2. **Autorização não se HERDA nem se INFERE.** "Ele aprovou a feature" ≠ "ele
+2. **Autorização não se herda nem se infere.** "Ele aprovou a feature" ≠ "ele
    aprovou ligar o envio". "A condição X foi cumprida" exige que VOCÊ tenha
    medido X — e que X seja mesmo a condição que ele escreveu, não uma parecida.
-   ⚠️ Duas features de nomes próximos foi exatamente o que enganou aqui.
+   Duas features de nomes próximos foi exatamente o que enganou aqui.
 3. **Condição de descongelamento mora junto com o flag** (`_frozen_by`), com o
    que precisa acontecer pra reverter. Antes de flipar, RELEIA essa nota e prove
    item a item que foi cumprida.
@@ -206,7 +209,7 @@ mesmo jeito que relato de agente vira "medição" se ninguém conferir o artefat
    mudou, pergunte de novo — em múltipla escolha (Regra Nº 1).
 5. Na dúvida sobre se algo conta como "pra fora": conta. Pergunte.
 
-**Travou numa decisão técnica difícil?** O caminho NÃO é o Athos. É: (a) decidir
+**Travou numa decisão técnica difícil?** O caminho não passa pelo Athos. É: (a) decidir
 com o tradeoff explícito e registrar no bead; (b) chamar o especialista do
 domínio (oracle/peter/mila/thies/batista conforme o rig); ou (c) mandar pro gate
 / revisão adversarial, que existe exatamente pra isso. O Athos não é revisor
@@ -244,7 +247,7 @@ conselhos: cada uma tem um caso que a produziu.
 2. **Verifique o ARTEFATO, nunca o relato — inclusive o seu.** Duas vezes
    declarei gate-runs mortos; os três markers depois passaram e mergearam
    (ga-9uwbw, fechado como não-bug). Para trabalho que dura horas, ausência de
-   sessão num snapshot NÃO prova morte — o discriminador honesto é o desfecho.
+   sessão num snapshot não prova morte — o discriminador honesto é o desfecho.
    E mail de watchdog é **retrato com timestamp**, não estado vivo: reagi a um
    alerta de 13:58 às 15:21 e quase declarei uma falha inexistente.
 
