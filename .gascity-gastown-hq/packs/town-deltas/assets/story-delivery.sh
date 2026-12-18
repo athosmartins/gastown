@@ -2601,8 +2601,13 @@ if [ -z "$FORCE_STORY_ID" ]; then
         if [ "$DRY_RUN" = "1" ]; then
           log "DRY_RUN=1 — WOULD: bd -C $TASK_STORE comment $TASK_BEAD_ID (scope advisory, ga-a7bt6u) + label scope:advisory"
         else
-          bd -C "$TASK_STORE" comment "$TASK_BEAD_ID" "Gate scope advisory (ga-a7bt6u, task reconciler backstop): $TASK_PARTIAL_REASON_RAW" 2>/dev/null || true
-          bd -C "$TASK_STORE" label add "$TASK_BEAD_ID" "scope:advisory" -q 2>/dev/null || true
+          # ga-slef4d6: ONCE per (bead, finding). This block runs on every sweep for a bead that stays open
+          # (merge not proven yet, sibling marker open, ...), and it used to post unconditionally: 498 identical
+          # comments on ps-7zq7. The helper reads the bead's comments first (found -> skip, unreadable -> post
+          # nothing) and stamps each post with a fingerprint; it logs its own WARN when it COULD NOT post (an advisory already there is skipped quietly).
+          # No branch tip is known here, so the key is (bead, finding): a changed finding is a new comment.
+          gate_scope_advisory_post "$TASK_STORE" "$TASK_BEAD_ID" "" "$TASK_PARTIAL_REASON_RAW" \
+            "Gate scope advisory (ga-a7bt6u, task reconciler backstop)" || true
         fi
       fi
 

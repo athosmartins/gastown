@@ -3409,6 +3409,67 @@ gate_delivery_looks_partial() {
   return 1
 }
 
+# gate_scope_advisory_fp <bead_id> <sha> <finding_raw>   (ga-slef4d6)
+#   Prints 16 hex chars: the identity of ONE advisory — (bead, sha, finding). Same triple, same
+#   fingerprint, on any machine and in any process; any of the three changing gives another one.
+#   <sha> may be empty (the task reconciler backstop has no branch tip: the key is then (bead, finding)).
+#   No sha tool answering -> prints nothing, returns 3: the caller then cannot dedupe and must not post.
+gate_scope_advisory_fp() {
+  local tool digest=""
+  for tool in "sha256sum" "openssl dgst -sha256 -r" "shasum -a 256"; do
+    command -v "${tool%% *}" >/dev/null 2>&1 || continue
+    digest="$(printf '%s\n%s\n%s' "${1:-}" "${2:-}" "${3:-}" | $tool 2>/dev/null | cut -c1-16)"
+    case "$digest" in
+      *[!0-9a-f]*|'') digest="" ;;
+      *) [ "${#digest}" = 16 ] && break; digest="" ;;
+    esac
+  done
+  [ -n "$digest" ] || return 3
+  printf '%s' "$digest"
+}
+
+# gate_scope_advisory_post <store> <bead_id> <sha> <finding_raw> <comment_prefix>   (ga-slef4d6)
+#   Posts the non-blocking "Gate scope advisory" comment ONCE per (bead, sha, finding) and labels the bead
+#   scope:advisory. ga-a7bt6u made the advisory reach the bead; the task reconciler backstop then re-posted
+#   it on EVERY ~5 min sweep for as long as the bead stayed open (498 identical comments, ~650 KB, on ps-7zq7),
+#   because nothing asked "did I already say this?". The answer lives in the bead's own comments: each one ends
+#   with `[scope-advisory-fp:<fingerprint>]`, and the comments are read before every post.
+#   Three outcomes of that read, never collapsed: found -> skip; read fine and absent -> post; could not read ->
+#   post NOTHING (the advisory is informational, so waiting one sweep costs a late note; posting blind is the
+#   bug itself).
+#   Returns: 0 posted now | 10 already posted, nothing written | 11 comments unreadable, nothing written |
+#            12 no sha tool, nothing written | 1 the comment write failed (the next call retries).
+#   The label is best-effort (it is only a marker; the comment is the record): a label that fails is warned,
+#   not a failure of the post.
+_gsa_warn() { if declare -F warn >/dev/null 2>&1; then warn "$*"; else echo "WARN: $*" >&2; fi; }
+gate_scope_advisory_post() {
+  local store="$1" bead="$2" sha="${3:-}" finding="${4:-}" prefix="${5:-Gate scope advisory}" fp cj marker found
+  if ! fp=$(gate_scope_advisory_fp "$bead" "$sha" "$finding"); then
+    _gsa_warn "scope advisory for $bead NOT posted: no sha256 tool to fingerprint it, so it cannot be de-duplicated (ga-slef4d6)"
+    return 12
+  fi
+  marker="[scope-advisory-fp:$fp]"
+  # vazio → `bd comments --json` de bead sem comentário devolve "[]" (posta); saída vazia = o bd não respondeu: rc 11, não posta;
+  # falhou/ilegível → rc 11, não posta (nunca o mesmo resultado de "ainda não disse")
+  cj="$(bd -C "$store" comments "$bead" --json 2>/dev/null)" || cj=""
+  [ -n "$cj" ] || { _gsa_warn "scope advisory for $bead NOT posted this time: its comments could not be read, and posting blind is how the advisory got repeated 498 times (ga-slef4d6) — the next sweep retries"; return 11; }
+  # jq -e: 0 = some comment already carries the marker, 1 = none does, anything else (error: not an array, broken JSON) = could not tell
+  found=0
+  printf '%s' "$cj" | jq -e --arg m "$marker" 'if type == "array" then any(.[]; ((.text // "") | contains($m))) else error("not an array") end' >/dev/null 2>&1 || found=$?
+  case "$found" in
+    0) return 10 ;;
+    1) ;;
+    *) _gsa_warn "scope advisory for $bead NOT posted this time: its comments came back unreadable (jq rc=$found) (ga-slef4d6) — the next sweep retries"; return 11 ;;
+  esac
+  if ! bd -C "$store" comment "$bead" "$prefix: $finding"$'\n'"$marker" >/dev/null 2>&1; then
+    _gsa_warn "scope advisory comment on $bead failed to write (ga-slef4d6) — the next sweep retries"
+    return 1
+  fi
+  bd -C "$store" label add "$bead" "scope:advisory" -q >/dev/null 2>&1 \
+    || _gsa_warn "scope advisory for $bead was posted but the scope:advisory label could not be added (ga-slef4d6)"
+  return 0
+}
+
 # branch_bead_commit_verdict <unique_commit_count> <messages_blob> <bead_id>
 #   Mirrors quality-gate-dispatcher.sh's function of the SAME name — same
 #   contract, same anchored-match logic, deliberately kept in this strict,

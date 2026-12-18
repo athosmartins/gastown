@@ -626,15 +626,18 @@ eq "contradicted + UNVERIFIED + not partial → still kept, unconditionally (ga-
 # design is that this class of signal does NOT hold.
 echo "── 7. Wiring: advisory-sub-case consumption (ga-a7bt6u) ──"
 
-if grep -qF 'label add "$BEAD_ID" "scope:advisory"' "$DISPATCHER"; then
-  ok "dispatcher.sh labels scope:advisory on the advisory sub-case (ga-a7bt6u)"
+# ga-slef4d6: the comment + label moved into gate_scope_advisory_post (guard lib), which posts ONCE per
+# (bead, sha, finding); the callers keep only the call. The helper's behaviour has its own selftest
+# (gate-scope-advisory-post.selftest.sh); here we pin the wiring.
+if grep -qF 'gate_scope_advisory_post "$BEAD_CITY" "$BEAD_ID"' "$DISPATCHER" && grep -qF '"Gate scope advisory (ga-a7bt6u)"' "$DISPATCHER"; then
+  ok "dispatcher.sh posts the advisory (comment + scope:advisory label) through the once-only helper (ga-a7bt6u, ga-slef4d6)"
 else
-  bad "dispatcher.sh does not label scope:advisory (ga-a7bt6u)"
+  bad "dispatcher.sh does not post the advisory through gate_scope_advisory_post (ga-a7bt6u, ga-slef4d6)"
 fi
-if grep -qF 'comment "$BEAD_ID" "Gate scope advisory' "$DISPATCHER"; then
-  ok "dispatcher.sh posts the advisory as a bead comment (ga-a7bt6u)"
+if grep -qF 'label add "$bead" "scope:advisory"' "$GUARD" && grep -qF '"$prefix: $finding"' "$GUARD"; then
+  ok "guard lib's gate_scope_advisory_post writes the comment and the scope:advisory label (ga-a7bt6u)"
 else
-  bad "dispatcher.sh does not post the advisory as a bead comment (ga-a7bt6u)"
+  bad "guard lib's gate_scope_advisory_post no longer writes the comment/label (ga-a7bt6u)"
 fi
 if grep -qF 'PARTIAL_REASON_RAW=$(cat "$PARTIAL_REASON_FILE"' "$DISPATCHER"; then
   ok "dispatcher.sh captures the raw (multi-line) advisory text, not just the collapsed log copy (ga-a7bt6u)"
@@ -642,15 +645,10 @@ else
   bad "dispatcher.sh does not capture the raw advisory text (ga-a7bt6u)"
 fi
 
-if grep -qF 'label add "$TASK_BEAD_ID" "scope:advisory"' "$DELIVERY"; then
-  ok "story-delivery.sh labels scope:advisory on the advisory sub-case (ga-a7bt6u)"
+if grep -qF 'gate_scope_advisory_post "$TASK_STORE" "$TASK_BEAD_ID"' "$DELIVERY" && grep -qF '"Gate scope advisory (ga-a7bt6u, task reconciler backstop)"' "$DELIVERY"; then
+  ok "story-delivery.sh posts the advisory (comment + scope:advisory label) through the once-only helper (ga-a7bt6u, ga-slef4d6)"
 else
-  bad "story-delivery.sh does not label scope:advisory (ga-a7bt6u)"
-fi
-if grep -qF 'comment "$TASK_BEAD_ID" "Gate scope advisory' "$DELIVERY"; then
-  ok "story-delivery.sh posts the advisory as a bead comment (ga-a7bt6u)"
-else
-  bad "story-delivery.sh does not post the advisory as a bead comment (ga-a7bt6u)"
+  bad "story-delivery.sh does not post the advisory through gate_scope_advisory_post (ga-a7bt6u, ga-slef4d6)"
 fi
 if grep -qF 'task_reconciler_is_partial "$TASK_ALREADY_PARTIAL" "$TASK_SCOPE_COVERED_ALL" "$TASK_TEXT" "$TASK_BEAD_TITLE" 2>"$TASK_PARTIAL_REASON_FILE"' "$DELIVERY"; then
   ok "story-delivery.sh now captures stderr from the task_reconciler_is_partial call (ga-a7bt6u — previously uncaptured, went straight to this script's own log)"

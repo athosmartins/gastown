@@ -12242,8 +12242,11 @@ fi
           # scope:needs-review, which HOLD the bead; ga-cjrxh's
           # release-over-hold bias for this class of signal stays intact.
           if [ "$IS_PARTIAL" != "1" ] && printf '%s' "$PARTIAL_REASON_RAW" | grep '^escopo-multiplo:possivel' >/dev/null; then
-            bd -C "$BEAD_CITY" comment "$BEAD_ID" "Gate scope advisory (ga-a7bt6u): $PARTIAL_REASON_RAW" 2>/dev/null || true
-            bd -C "$BEAD_CITY" label add "$BEAD_ID" "scope:advisory" -q 2>/dev/null || true
+            # ga-slef4d6: once per (bead, branch tip, finding) — a re-run of this same marker on the same commit
+            # must not repeat the comment; a NEW commit with the same finding is a new review, so it may speak again.
+            # The helper also adds scope:advisory, and logs its own WARN when it COULD NOT post (an advisory it already posted is skipped quietly).
+            gate_scope_advisory_post "$BEAD_CITY" "$BEAD_ID" "${BRANCH_SHA:-}" "$PARTIAL_REASON_RAW" \
+              "Gate scope advisory (ga-a7bt6u)" || true
           fi
         fi
       fi
