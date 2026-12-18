@@ -108,17 +108,17 @@ case "$r" in "rc=0 free=11 "*) ok "sem feature, vagas lidas: afrouxa (0), vagas 
 r=$(FEAT="$FEAT" run 'SMALL_SLOTS=10; BIG_SLOTS=1; SMALL_CANDIDATES="[$FEAT]"; BIG_CANDIDATES="[]"; '"$IDLE")
 case "$r" in "rc=1 free= why=[]") ok "feature esperando: rc 1 e SEM razão de não-avaliado — $r" ;; *) bad "feature esperando é rc 1 sem razão (o normal, não é falha de leitura): $r" ;; esac
 r=$(run 'SMALL_SLOTS=x; BIG_SLOTS=1; SMALL_CANDIDATES="[]"; BIG_CANDIDATES="[]"; '"$IDLE")
-case "$r" in "rc=2 free= why=[?"*"]") ok "SMALL_SLOTS que não é número: rc 2 (não avaliado) com razão — $r" ;; *) bad "vagas ilegíveis é rc 2 com razão (relax nao avaliado), não o rc 1 de «feature esperando»: $r" ;; esac
+case "$r" in "rc=2 free= why=["?*"]") ok "SMALL_SLOTS que não é número: rc 2 (não avaliado) com razão — $r" ;; *) bad "vagas ilegíveis é rc 2 com razão (relax nao avaliado), não o rc 1 de «feature esperando»: $r" ;; esac
 r=$(run 'SMALL_SLOTS=10; BIG_SLOTS=1; SMALL_CANDIDATES="{"; BIG_CANDIDATES="[]"; '"$IDLE")
-case "$r" in "rc=2 free= why=[?"*"]") ok "candidatas que o jq não lê: rc 2 com razão — $r" ;; *) bad "candidatas ilegíveis é rc 2 com razão (relax nao avaliado): $r" ;; esac
+case "$r" in "rc=2 free= why=["?*"]") ok "candidatas que o jq não lê: rc 2 com razão — $r" ;; *) bad "candidatas ilegíveis é rc 2 com razão (relax nao avaliado): $r" ;; esac
 r=$(LST='{"a":1}' run "$OKSLOTS $IDLEW")
-case "$r" in "rc=2 free= why=[?"*"]") ok "lista que não é array: rc 2 com razão — $r" ;; *) bad "lista que não é array é rc 2 com razão (relax nao avaliado): $r" ;; esac
+case "$r" in "rc=2 free= why=["?*"]") ok "lista que não é array: rc 2 com razão — $r" ;; *) bad "lista que não é array é rc 2 com razão (relax nao avaliado): $r" ;; esac
 r=$(run 'SMALL_SLOTS=10; BIG_SLOTS=1; '"$IDLE")
-case "$r" in "rc=2 free= why=[?"*"]") ok "candidatas ausentes (nem SMALL_ nem BIG_CANDIDATES): rc 2 com razão — $r" ;; *) bad "candidatas ausentes é rc 2 com razão (relax nao avaliado): $r" ;; esac
+case "$r" in "rc=2 free= why=["?*"]") ok "candidatas ausentes (nem SMALL_ nem BIG_CANDIDATES): rc 2 com razão — $r" ;; *) bad "candidatas ausentes é rc 2 com razão (relax nao avaliado): $r" ;; esac
 r=$(run 'IN_FLIGHT_QUERY_OK=0; '"$OKSLOTS $IDLE")
-case "$r" in "rc=2 free= why=[?"*"]") ok "contagem de story:in-flight que falhou (IN_FLIGHT_QUERY_OK=0): vagas não medidas, rc 2 — $r" ;; *) bad "com IN_FLIGHT_QUERY_OK=0 as vagas lidas não são vagas livres medidas: rc 2 (relax nao avaliado), não rc 0: $r" ;; esac
+case "$r" in "rc=2 free= why=["?*"]") ok "contagem de story:in-flight que falhou (IN_FLIGHT_QUERY_OK=0): vagas não medidas, rc 2 — $r" ;; *) bad "com IN_FLIGHT_QUERY_OK=0 as vagas lidas não são vagas livres medidas: rc 2 (relax nao avaliado), não rc 0: $r" ;; esac
 r=$(run '_PILOT_NODE_ONLY=1; '"$OKSLOTS $IDLE")
-case "$r" in "rc=2 free= why=[?"*"]") ok "passada só-nó (SMALL_/BIG_SLOTS são orçamento de sonda): rc 2 — $r" ;; *) bad "na passada só-nó as vagas não são vagas livres medidas: rc 2 (relax nao avaliado), não rc 0: $r" ;; esac
+case "$r" in "rc=2 free= why=["?*"]") ok "passada só-nó (SMALL_/BIG_SLOTS são orçamento de sonda): rc 2 — $r" ;; *) bad "na passada só-nó as vagas não são vagas livres medidas: rc 2 (relax nao avaliado), não rc 0: $r" ;; esac
 r=$(run 'PILOT_RARO_IDLE_RELAX=off; '"$OKSLOTS $IDLE")
 case "$r" in "rc=1 free= why=[]") ok "botão off: rc 1 (escolha, não falha de leitura), sem razão — $r" ;; *) bad "botão off é rc 1 sem razão de não-avaliado: $r" ;; esac
 
