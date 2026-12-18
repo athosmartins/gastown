@@ -50,7 +50,9 @@ newrepo() { R="$W/repo-$1"; rm -rf "$R"; mkdir -p "$R"; git -C "$R" init -q -b m
 put() { mkdir -p "$(dirname "$R/$1")"; cat > "$R/$1"; }
 commit() { git -C "$R" add . && git -C "$R" commit -q -m "$1"; }   # fixture repos only, never the shared tree
 RC=0; OUT=""
-chk() { OUT="$("$PY" -I "${CHKX:-$CHK}" --repo "$R" "$@" 2>&1)"; RC=$?; }
+# COLUMNS=1000: argparse wraps the --help description at $COLUMNS - 2 and the --help case greps one raw line of it, so every call made through chk pins a width wider
+# than the description instead of following the COLUMNS the caller exported (ga-gyv37ez; third-state-reads-check.columns-gyv37ez.selftest.sh runs this selftest at COLUMNS=100)
+chk() { OUT="$(COLUMNS=1000 "$PY" -I "${CHKX:-$CHK}" --repo "$R" "$@" 2>&1)"; RC=$?; }
 want() {   # want <rc> <label> [pattern the output must match]
   if [ "$RC" != "$1" ]; then bad "$2: rc=$RC, want $1 :: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"
   elif [ -n "${3:-}" ] && ! printf '%s' "$OUT" | grep -Eq -- "$3"; then bad "$2: rc ok but no /$3/ in :: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"
