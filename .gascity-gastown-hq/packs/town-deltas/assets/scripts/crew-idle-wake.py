@@ -652,6 +652,28 @@ def avisar_falha_de_soltura(sess: str, st: dict, ocioso_min: int, dry: bool, run
 
 # ───────────────────────────── passada ─────────────────────────────
 
+_WC_CACHE: dict = {}
+
+
+def wake_compact():
+    """O módulo crew-wake-compact.py (ga-nx5cqvk.3: crew parada >4 h sem conversa humana compacta ao acordar), ou None.
+    vazio/falhou (arquivo ausente, ilegível, sem `ciclo`) → None e UMA linha no log por processo: a ordem de retomada segue SEM compactar (este vigia nunca depende do módulo)."""
+    if "mod" not in _WC_CACHE:
+        mod = None
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("crew_wake_compact", Path(__file__).with_name("crew-wake-compact.py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if not callable(getattr(mod, "ciclo", None)):
+                raise AttributeError("falta ciclo()")
+        except Exception as exc:  # noqa: BLE001 — qualquer falha de carga é «não sei»
+            log(f"crew-wake-compact.py indisponível ({type(exc).__name__}: {exc}) — as ordens seguem sem compactar")
+            mod = None
+        _WC_CACHE["mod"] = mod
+    return _WC_CACHE["mod"]
+
+
 def passada(dry: bool = False, run=rodar, agora=None) -> int:
     relogio_real = agora is None      # passada de verdade: depois de uma soltura (a nota leva minutos) o relógio é relido; no selftest o `agora` é o do teste
     agora = agora or time.time()
@@ -804,6 +826,15 @@ def passada(dry: bool = False, run=rodar, agora=None) -> int:
                 st["avisado"] = True
                 gravar_estado(sess, st)
             continue
+        # ga-nx5cqvk.3 (decisão 5 do épico de tokens): a 1ª ordem do episódio de uma crew parada >4 h SEM conversa humana é precedida de /compact (o «acordar»); crew em conversa não é tocada.
+        # «esperar» = a compactação está em curso (a prova é um compact_boundary, lida nas passadas seguintes): a ordem fica para depois, sem contar tentativa. Qualquer dúvida/falha = «seguir».
+        if st.get("tentativas", 0) == 0 and sess not in MAYORS:
+            wc = wake_compact()
+            if wc is not None:
+                acao = wc.ciclo(sess, st, agora, dry)
+                gravar_estado(sess, st)
+                if acao == "esperar":
+                    continue
         msg = mensagem(trabalho, int(parado // 60))
         if not injetar(sess, msg, dry, run):
             # o vigia não conseguiu digitar: NÃO conta como ordem entregue (o mail do teto afirma «ordens entregues») e o
