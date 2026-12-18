@@ -9,7 +9,7 @@ Compactar antes da ordem de retomada troca isso por um resumo. Revoga em parte o
 
 Presença = a ÚLTIMA MENSAGEM HUMANA no transcript (jsonl) da crew. Conta como humana: registro `user` (não meta, não sidechain, não resumo de compactação) com `origin.kind` ausente ou `human`, de texto que NÃO começa por um
 prefixo de máquina conhecido (MAQUINA: boot, vigia, gate, Mayor:, nudge, system-reminder, /compact…), a resposta a AskUserQuestion (tool_result «questions have been answered») e o que o humano digita COM A CREW NO MEIO DE UM TURNO — o
-claude o grava como `attachment` com `attachment.type == queued_command` (origin.kind human/ausente; prompt em texto ou lista de blocos, imagem sozinha conta), mesmo filtro de máquina; queued_command de task-notification/peer é máquina. Um
+claude o grava como `attachment` com `attachment.type == queued_command` (origin.kind human/ausente; prompt em texto ou lista de blocos, imagem sozinha conta), mesmo filtro de máquina; queued_command de task-notification/peer é máquina. Só task-notification e peer são máquina declarada: um `origin.kind` que não é human, ausente nem um destes (ex.: um kind novo de Remote Control) vale «não sei» nos dois caminhos, nunca máquina presumida (ga-hn472h5). Registro `user` só com imagem (sem texto) conta como fala, igual ao queued_command; imagem dentro de tool_result é a ferramenta. Um
 queued_command de forma que não reconheço (prompt nem texto nem lista de blocos, origin que não é objeto) vale «não sei», nunca «ociosa». Medido: nenhum campo do jsonl separa o Athos de um nudge
 digitado no pane por outro agente (crew-context-note.py), então o filtro erra PARA O LADO SEGURO: texto digitado que não se reconhece como máquina conta como conversa e a crew NÃO é compactada.
 Idade da presença = agora − timestamp da última fala humana. Fala humana sem timestamp legível, ou no futuro (relógio), é «conversa»/«não sei», nunca «ociosa».
@@ -71,6 +71,9 @@ MAQUINA = ("[vigia", "[gascity]", "[gc ", "[nudge", "[city-health-sentinel]", "[
            "This session is being continued", "<system-reminder>", "<task-notification>", "<local-command", "<artifact-content")
 MAQUINA_RE = re.compile(r"^\[ga-[\w.]+ [^\]]{0,60}\]|<command-name>/compact|<command-message>compact</command-message>")
 RESPONDIDA_RE = re.compile(r"questions? ha(?:ve|s) been answered|has answered your question", re.I)   # mesma marca do crew-context-note.py
+# origin.kind que o PRÓPRIO claude declara como não-humano: só estes dois (medido nos transcripts do Mayor, 18/12: human, task-notification, peer). Um kind que não está aqui nem é human/ausente (ex.: uma fala
+# digitada por Remote Control, se o claude passar a gravá-la com kind próprio) NÃO é máquina presumida: pode ser o Athos, então vale «não sei» (ga-hn472h5).
+KINDS_MAQUINA = ("task-notification", "peer")
 
 
 def log(msg: str) -> None:
@@ -121,13 +124,14 @@ def epoch(ts) -> float | None:
 
 
 def texto_de(r: dict):
-    """(texto, tem_tool_result). O texto do registro `user`; vazio → ("", False)."""
+    """(texto, tem_tool_result, ha_bloco_que_nao_e_texto). O texto do registro `user`; vazio → ("", False, False). O terceiro valor é o mesmo de `_texto_fila`: imagem e afins no nível do conteúdo
+    (uma imagem DENTRO de um tool_result é saída de ferramenta e não conta) — o humano mandou algo mesmo sem texto."""
     c = (r.get("message") or {}).get("content") if isinstance(r.get("message"), dict) else None
     if isinstance(c, str):
-        return c, False
+        return c, False, False
     if not isinstance(c, list):
-        return "", False
-    partes, tr = [], False
+        return "", False, False
+    partes, tr, outro = [], False, False
     for b in c:
         if not isinstance(b, dict):
             continue
@@ -137,7 +141,9 @@ def texto_de(r: dict):
             partes.append(" ".join(y.get("text", "") for y in x if isinstance(y, dict)) if isinstance(x, list) else (x if isinstance(x, str) else ""))
         elif b.get("type") == "text" and isinstance(b.get("text"), str):
             partes.append(b["text"])
-    return " ".join(partes), tr
+        else:
+            outro = True      # imagem e afins, igual ao _texto_fila
+    return " ".join(partes), tr, outro
 
 
 def _texto_fila(p):
@@ -161,9 +167,27 @@ def _e_maquina(t: str) -> bool:
     return t.startswith(MAQUINA) or bool(MAQUINA_RE.search(t[:200]))
 
 
+def _kind_de(o: dict) -> str:
+    """'humana' | 'maquina' | 'desconhecida' pelo origin.kind de um `origin` que é objeto. Ausente ou 'human' = humana; só KINDS_MAQUINA é máquina declarada; qualquer outro valor
+    (kind novo, vazio, que nem é texto) é 'desconhecida' — nunca máquina presumida."""
+    k = o.get("kind")
+    if k is None or k == "human":
+        return "humana"
+    return "maquina" if isinstance(k, str) and k in KINDS_MAQUINA else "desconhecida"
+
+
+def _texto_vale(kind: str, texto: str, outro: bool):
+    """O veredito pelo CONTEÚDO, igual para registro `user` e para queued_command: texto vazio vale só se veio imagem e afins (`outro`); texto de máquina não é fala; o resto é fala.
+    Origem 'desconhecida' rebaixa o que seria fala (True) para None = «não sei»; o que não seria fala continua False (texto de máquina não vira dúvida só por causa da origem)."""
+    t = texto.strip()
+    v = outro if not t else not _e_maquina(t)
+    return None if (v and kind == "desconhecida") else v
+
+
 def fala(r: dict):
-    """True = fala humana (digitada, digitada com a crew no meio de um turno, ou resposta a AskUserQuestion) · False = não é · None = registro que PODE carregar fala humana mas cuja forma não reconheço.
-    Dúvida sobre a ORIGEM conta como humana (erro seguro); dúvida sobre a FORMA (tool_result comum, meta, sidechain) não é fala; forma de fila desconhecida é None (quem chama trata como «não sei», nunca «ociosa»)."""
+    """True = fala humana (digitada, digitada com a crew no meio de um turno, ou resposta a AskUserQuestion) · False = não é · None = registro que PODE carregar fala humana mas cuja forma ou origem não reconheço.
+    Dúvida sobre o TEXTO (não bate com prefixo de máquina) conta como humana (erro seguro); dúvida sobre a FORMA (tool_result comum, meta, sidechain) não é fala; forma de fila desconhecida e origin.kind
+    desconhecido são None (quem chama trata como «não sei», nunca «ociosa»)."""
     if r.get("isSidechain") or r.get("isMeta") or r.get("isCompactSummary"):
         return False
     if r.get("type") == "attachment":
@@ -175,27 +199,24 @@ def fala(r: dict):
         o = a.get("origin")
         if o is not None and not isinstance(o, dict):
             return None
-        if isinstance(o, dict) and o.get("kind") not in (None, "human"):
-            return False      # task-notification, peer…: máquina declarada pelo próprio claude
+        kind = _kind_de(o) if isinstance(o, dict) else "humana"
+        if kind == "maquina":
+            return False      # task-notification, peer: máquina declarada pelo próprio claude
         texto, outro, conhecida = _texto_fila(a.get("prompt"))
         if not conhecida:
             return None
-        t = texto.strip()
-        if not t:
-            return outro
-        return not _e_maquina(t)
+        return _texto_vale(kind, texto, outro)
     if r.get("type") != "user":
         return False
     o = r.get("origin")
-    if isinstance(o, dict) and o.get("kind") not in (None, "human"):
-        return False       # task-notification e afins: máquina declarada pelo próprio claude
-    texto, tr = texto_de(r)
+    kind = _kind_de(o) if isinstance(o, dict) else "humana"      # origin ausente ou que não é objeto: humana (erro seguro, como sempre foi neste caminho)
+    if kind == "maquina":
+        return False       # task-notification, peer: máquina declarada pelo próprio claude
+    texto, tr, outro = texto_de(r)
     if tr:
-        return bool(RESPONDIDA_RE.search(texto))      # a resposta do Athos a AskUserQuestion; qualquer outro tool_result é a ferramenta
-    t = texto.strip()
-    if not t:
-        return False
-    return not _e_maquina(t)
+        v = bool(RESPONDIDA_RE.search(texto))      # a resposta do Athos a AskUserQuestion; qualquer outro tool_result é a ferramenta
+        return None if (v and kind == "desconhecida") else v
+    return _texto_vale(kind, texto, outro)
 
 
 def humano(r: dict) -> bool:
@@ -214,7 +235,7 @@ def presenca(registros, tamanho: int, agora: float, limite_s: int = HUMAN_IDLE_S
     """('conversa', idade_s) | ('ociosa', idade_s|None) | ('nao-sei', motivo). `registros` = o rabo do jsonl (read_tail)."""
     # vazio (nenhuma fala humana na janela lida) → «ociosa» SÓ se a janela alcança >= limite para trás (a ausência está provada); janela curta → «não sei», nunca «ociosa»;
     # falhou/ilegível (fala humana sem timestamp, nenhum timestamp na janela) → «não sei»
-    # forma de fila que não reconheço (fala() None) → «não sei» no lugar de «ociosa»: pode ser o Athos falando
+    # forma de fila ou origin.kind que não reconheço (fala() None) → «não sei» no lugar de «ociosa»: pode ser o Athos falando
     ultimo, primeiro, duvidas = None, None, []
     for r in registros:
         t = _ts(r)
@@ -233,10 +254,10 @@ def presenca(registros, tamanho: int, agora: float, limite_s: int = HUMAN_IDLE_S
             return "conversa", idade      # idade negativa (relógio) também cai em «conversa»
         mais_novas = [d for d in duvidas if d is None or d > ultimo]      # dúvida mais antiga que a última fala comprovada não muda nada
         if mais_novas:
-            return "nao-sei", f"última fala humana comprovada há {int(idade // 60)} min, mas {len(mais_novas)} registro(s) de fila de forma desconhecida são mais novos (ou sem timestamp): pode ser fala humana"
+            return "nao-sei", f"última fala humana comprovada há {int(idade // 60)} min, mas {len(mais_novas)} registro(s) de forma ou origem desconhecida (fila ou origin.kind novo) são mais novos (ou sem timestamp): pode ser fala humana"
         return "ociosa", idade
     if duvidas:
-        return "nao-sei", f"{len(duvidas)} registro(s) de fila de forma desconhecida na janela lida: pode ser fala humana"
+        return "nao-sei", f"{len(duvidas)} registro(s) de forma ou origem desconhecida (fila ou origin.kind novo) na janela lida: pode ser fala humana"
     if primeiro is None:
         return "nao-sei", "nenhum timestamp legível na janela lida"
     if agora - primeiro >= limite_s:

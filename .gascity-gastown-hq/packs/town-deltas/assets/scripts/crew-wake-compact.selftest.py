@@ -177,7 +177,7 @@ for kind in ("remote-control", "channel", ""):
 for kind in (["peer"], 7, {"k": 1}):
     check(wc.fala(com_origin(fila, kind)) is None and wc.fala(com_origin(user, kind)) is None, f"R3 origin.kind que nem é texto ({kind!r}) = «não sei», sem quebrar a leitura")
 check(pres([user(NOW - 9 * H, "oi"), com_origin(user, "remote-control")])[0] == "nao-sei", "R4 fala de origem desconhecida depois da última fala comprovada = «não sei», não «ociosa» (a crew não é compactada)")
-check(pres([com_origin(user, "remote-control"), user(NOW - 9 * H, "oi")])[0] == "ociosa", "R4b a dúvida MAIS ANTIGA que a última fala comprovada não muda nada")
+check(pres([user(NOW - 12 * H, "agora faz assim", origin={"kind": "remote-control"}), user(NOW - 9 * H, "oi")])[0] == "ociosa", "R4b a dúvida MAIS ANTIGA (12 h) que a última fala comprovada (9 h) não muda nada")
 for kind in ("task-notification", "peer"):
     check(wc.fala(com_origin(fila, kind)) is False and wc.fala(com_origin(user, kind)) is False, f"R5 origin.kind {kind!r} segue sendo máquina declarada (False) nos dois caminhos")
 check(wc.fala(com_origin(fila, "human")) is True and wc.fala(com_origin(user, "human")) is True, "R5b origin.kind 'human' segue sendo fala")
