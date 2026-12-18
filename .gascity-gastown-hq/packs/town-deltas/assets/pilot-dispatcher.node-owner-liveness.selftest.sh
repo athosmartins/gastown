@@ -120,8 +120,10 @@ twin_trace() {
 }
 
 # helper_rc <alias> <roster json> [<bead updated_at> [<blind-since epoch>]] → rc of _session_owner_all_dead on that roster (127 when the helper does not exist)
+# _DEADWORKER_OK is what the sweep computed from the roster (1 = a readable list with an open session in it): H_OK=<value> in front of ONE call changes it (default 1, a sweep that trusted the roster).
+# ga-0jai1mb: with no open session carrying the alias, that trust is what lets the helper prove the owner dead (the cases are in pilot-dispatcher.node-owner-bare-template.selftest.sh).
 helper_rc() {
-  _SESSIONS_JSON="$2" _PILOT_ROSTER_BLIND_SINCE="${4:-}" bash -c '. "$1"; _session_owner_all_dead "$2" "${3:-}"' _ "$WORK/fns.sh" "$1" "${3:-}" >/dev/null 2>&1
+  _DEADWORKER_OK="${H_OK-1}" _SESSIONS_JSON="$2" _PILOT_ROSTER_BLIND_SINCE="${4:-}" bash -c '. "$1"; _session_owner_all_dead "$2" "${3:-}"' _ "$WORK/fns.sh" "$1" "${3:-}" >/dev/null 2>&1
   echo $?
 }
 
@@ -193,13 +195,15 @@ case_run "NL-E4 mbp alias with no session at all: released as always" release wa
 echo "Scenario: the helper on its own (0 = proven dead, 1 = not proven)"
 R1="$(roster "$(row wa-worker-remote-1 asleep)" "$(row wa-worker-remote-10 active)")"
 [ "$(helper_rc wa-worker-remote-1 "$R1")" = 0 ] && ok "NL-H1 wa-worker-remote-10 up does not vouch for wa-worker-remote-1" || bad "NL-H1 got $(helper_rc wa-worker-remote-1 "$R1")"
-[ "$(helper_rc wa-worker-remote-1 "$(roster "$(row wa-worker-remote-1 asleep true)")")" = 1 ] && ok "NL-H2 only a closed session: no open session to prove anything → 1" || bad "NL-H2"
+# ga-0jai1mb: no open session that carries the alias is itself the proof on a roster the sweep trusts (it answered 1, "not proven", before: the bead of a dead owner stayed held when a bare template name made it read as live)
+[ "$(helper_rc wa-worker-remote-1 "$(roster "$(row wa-worker-remote-1 asleep true)")")" = 0 ] && ok "NL-H2 only a closed session: no open session carries the alias, roster trusted → 0" || bad "NL-H2"
+[ "$(H_OK=0 helper_rc wa-worker-remote-1 "$(roster "$(row wa-worker-remote-1 asleep true)")")" = 1 ] && ok "NL-H2b … the same roster when the sweep did not trust it (_DEADWORKER_OK=0) → 1" || bad "NL-H2b"
 [ "$(helper_rc wa-worker-remote-1 '')" = 1 ] && ok "NL-H3a empty roster → 1" || bad "NL-H3a"
 [ "$(helper_rc wa-worker-remote-1 'not json')" = 1 ] && ok "NL-H3b roster that does not parse → 1" || bad "NL-H3b"
 [ "$(helper_rc wa-worker-remote-1 '{"sessions":"x"}')" = 1 ] && ok "NL-H3c roster whose sessions is not a list → 1" || bad "NL-H3c"
 [ "$(helper_rc wa-worker-remote-1 '{"other":[]}')" = 1 ] && ok "NL-H3d roster without a sessions key → 1" || bad "NL-H3d"
 [ "$(helper_rc wa-worker-remote-1 "$(roster "$(row wa-worker-remote-1 __none__)")")" = 1 ] && ok "NL-H4 session without a state → 1" || bad "NL-H4"
-[ "$(helper_rc wa-worker-remote-mbp-1 "$(roster "$(row wa-worker-remote-mbp-1 asleep)")")" = 1 ] && ok "NL-H5 mbp alias is never proven dead → 1" || bad "NL-H5"
+[ "$(helper_rc wa-worker-remote-mbp-1 "$(roster "$(row wa-worker-remote-mbp-1 asleep)")")" = 1 ] && ok "NL-H5 mbp alias that a session carries is never proven dead (any state) → 1" || bad "NL-H5"
 [ "$(helper_rc '' "$R1")" = 1 ] && ok "NL-H6 no alias → 1" || bad "NL-H6"
 RA="$(roster "$(row wa-worker-remote-1 asleep)")"
 [ "$(helper_rc wa-worker-remote-1 "$RA" "$(iso $((NOW - 60)))" $((NOW - 120)))" = 1 ] && ok "NL-H7 cached roster, claim touched after the blind spot → 1" || bad "NL-H7"
