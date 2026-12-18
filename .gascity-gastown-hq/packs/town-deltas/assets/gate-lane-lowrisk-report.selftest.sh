@@ -383,8 +383,10 @@ REFO="$T/refused-only.jsonl"; dec 2026-12-15T10:00:00Z refused over-limit ga-z1 
 case "$(run "$REFO" --days 7 2>/dev/null)" in *"a amostra é"*) bad "no eligible change: the text must not give a share of the sample: $(run "$REFO" --days 7 2>/dev/null)" ;; *) ok "no eligible change: the text gives no share of the sample (it would be a share of nothing)" ;; esac
 
 echo "── the command line: --help says what the report is, and a --now that is not a date is exit 2 ──"
-HELP="$(run "$LOG" --help 2>&1)"; RCH=$?
-# argparse wraps the description to the terminal width, so the words are compared with the line breaks folded to single spaces
+# argparse wraps the description at $COLUMNS and textwrap also breaks a line after a hyphen: with COLUMNS exported between 64 and 67 the first line ends in "low-" and the fold below
+# reads "low- risk" (ga-mq4fd21; gate-lane-lowrisk-report.raro-2me3qfh.selftest.sh runs this file at those widths). So the width is part of this case: pinned, wider than the
+# description, whatever the caller exported. The line breaks are still folded to single spaces, for a break at a space.
+HELP="$(COLUMNS=200 run "$LOG" --help 2>&1)"; RCH=$?
 { [ "$RCH" = "0" ] && printf '%s' "$HELP" | tr '\n' ' ' | tr -s ' ' | grep -qF "low-risk lane let defects escape"; } && ok "--help: exit 0 and it carries the report's own first line" || bad "--help: rc=$RCH, text: $HELP"
 run "$LOG" --now not-a-date >"$T/now.out" 2>"$T/now.err"; RCN=$?
 { [ "$RCN" = "2" ] && grep -qF -- "--now must be" "$T/now.err"; } && ok "--now that is not a date: exit 2, and the message names --now" || bad "bad --now: rc=$RCN, stderr: $(cat "$T/now.err")"
