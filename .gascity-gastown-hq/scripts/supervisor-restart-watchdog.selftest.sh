@@ -754,7 +754,9 @@ else [ "$(lv_kicks "$CITY_X3")" = "0" ] && [ "$(lv_last "$CITY_X3")" = "state_un
 # X5: the unwritable-state alarm is throttled (one per SRW_NOTIFY_EVERY), not one every minute. Real clock here:
 #     the stamp is a file in TMPDIR whose mtime is real time.
 # an earlier case may have left a fresh stamp (old path: a file in TMPDIR; ga-tbrbnax: a file in the private directory)
-CITY_X5="$SCRATCH_ROOT/city-x5"; mkdir -p "$CITY_X5/.gc/state"; rm -f "$SCRATCH_ROOT/tmp"/supervisor-liveness.state-unwritable.stamp "$SCRATCH_ROOT/tmp"/supervisor-liveness.stamps.d/state-unwritable.stamp
+# ga-l33khzq: the stamp directory name carries the uid, so another account's directory in a shared TMPDIR is not in the way
+SD_NAME="supervisor-liveness.stamps.$(id -u).d"
+CITY_X5="$SCRATCH_ROOT/city-x5"; mkdir -p "$CITY_X5/.gc/state"; rm -f "$SCRATCH_ROOT/tmp"/supervisor-liveness.state-unwritable.stamp "$SCRATCH_ROOT/tmp"/$SD_NAME/state-unwritable.stamp
 echo "{\"down_since_epoch\":$(( $(date +%s) - 500 )),\"last_kick_epoch\":null,\"kicks\":0,\"last_notify_epoch\":null}" > "$CITY_X5/.gc/state/supervisor-liveness.json"
 chmod 555 "$CITY_X5/.gc/state"
 run_watchdog "$CITY_X5" "$SCRATCH_ROOT/lv.log" env FAKE_LAUNCHCTL_NO_PID=1; run_watchdog "$CITY_X5" "$SCRATCH_ROOT/lv.log" env FAKE_LAUNCHCTL_NO_PID=1
@@ -791,7 +793,7 @@ else
   # X7: the private stamp directory name is a symlink to somebody else's directory -> not ours: no stamp there, and the
   #     alarm speaks EVERY run (2 runs -> 2 alarms) instead of going quiet
   CITY_X7="$SCRATCH_ROOT/city-x7"; T7="$SCRATCH_ROOT/tmp-x7"; A7="$SCRATCH_ROOT/attacker-x7"; mkdir -p "$T7" "$A7"
-  ln -s "$A7" "$T7/supervisor-liveness.stamps.d"
+  ln -s "$A7" "$T7/$SD_NAME"
   x_alarm_city "$CITY_X7"; x_alarm_runs "$CITY_X7" "$T7" 2
   [ -z "$(ls -A "$A7")" ] && ok "X7: nothing was written into the directory the symlink points at" || bad "X7: the attacker directory now holds: $(ls -A "$A7" | tr '\n' ' ')"
   N7=$(grep -c 'cannot be written' "$CITY_X7/.fake/notify.log" 2>/dev/null || true)
@@ -800,7 +802,7 @@ else
   # X8: the normal case — a private directory (ours, mode 700, not a symlink) holds the stamp, and it still throttles
   CITY_X8="$SCRATCH_ROOT/city-x8"; T8="$SCRATCH_ROOT/tmp-x8"; mkdir -p "$T8"
   x_alarm_city "$CITY_X8"; x_alarm_runs "$CITY_X8" "$T8" 2
-  D8="$T8/supervisor-liveness.stamps.d"
+  D8="$T8/$SD_NAME"
   if [ -d "$D8" ] && [ ! -L "$D8" ] && [ "$(x_mode "$D8")" = "700" ] && [ -O "$D8" ]; then ok "X8: the stamp directory is a real directory, ours, mode 700"
   else bad "X8: stamp directory missing, a symlink, not ours, or not 700 (mode=$(x_mode "$D8" 2>/dev/null))"; fi
   # this run also raises the sample-state alarm (ga-6i3poju: the final write of the state fails in the same read-only directory),
@@ -813,10 +815,10 @@ else
   CITY_X9="$SCRATCH_ROOT/city-x9"; T9="$SCRATCH_ROOT/tmp-x9"; V9="$SCRATCH_ROOT/victim-x9"; mkdir -p "$T9"; echo "keep me" > "$V9"; touch -t 202001010000 "$V9"
   x_alarm_city "$CITY_X9"; x_alarm_runs "$CITY_X9" "$T9" 1
   # the stamp of the alarm under test by its key (the sample-state alarm of ga-6i3poju stamps its own file in the same directory)
-  S9=""; [ -f "$T9/supervisor-liveness.stamps.d/state-unwritable.stamp" ] && S9="state-unwritable.stamp"
+  S9=""; [ -f "$T9/$SD_NAME/state-unwritable.stamp" ] && S9="state-unwritable.stamp"
   if [ -n "$S9" ]; then
-    rm -f "$T9/supervisor-liveness.stamps.d/$S9"; ln -s "$V9" "$T9/supervisor-liveness.stamps.d/$S9"
-    touch -h -t 202001010000 "$T9/supervisor-liveness.stamps.d/$S9"
+    rm -f "$T9/$SD_NAME/$S9"; ln -s "$V9" "$T9/$SD_NAME/$S9"
+    touch -h -t 202001010000 "$T9/$SD_NAME/$S9"
     x_alarm_city "$CITY_X9"; x_alarm_runs "$CITY_X9" "$T9" 1
     [ "$(cat "$V9")" = "keep me" ] && ok "X9: a stamp that became a symlink is not written through" || bad "X9: victim now holds '$(cat "$V9")'"
   else bad "X9: no stamp was created in the private directory, so there is nothing to replace"; fi
@@ -824,9 +826,9 @@ else
   # X9b: the same swap, but the symlink is FRESH (its own mtime says "spoke a second ago"): a link is not a stamp, so the alarm speaks again
   CITY_X9B="$SCRATCH_ROOT/city-x9b"; T9B="$SCRATCH_ROOT/tmp-x9b"; V9B="$SCRATCH_ROOT/victim-x9b"; mkdir -p "$T9B"; echo "keep me" > "$V9B"
   x_alarm_city "$CITY_X9B"; x_alarm_runs "$CITY_X9B" "$T9B" 1
-  S9B=""; [ -f "$T9B/supervisor-liveness.stamps.d/state-unwritable.stamp" ] && S9B="state-unwritable.stamp"
+  S9B=""; [ -f "$T9B/$SD_NAME/state-unwritable.stamp" ] && S9B="state-unwritable.stamp"
   if [ -n "$S9B" ]; then
-    rm -f "$T9B/supervisor-liveness.stamps.d/$S9B"; ln -s "$V9B" "$T9B/supervisor-liveness.stamps.d/$S9B"
+    rm -f "$T9B/$SD_NAME/$S9B"; ln -s "$V9B" "$T9B/$SD_NAME/$S9B"
     x_alarm_city "$CITY_X9B"; x_alarm_runs "$CITY_X9B" "$T9B" 1
     N9B=$(grep -c 'cannot be written' "$CITY_X9B/.fake/notify.log" 2>/dev/null || true)
     [ "$N9B" = "2" ] && ok "X9b: a fresh symlink where the stamp should be does not silence the alarm (2 runs, 2 alarms)" || bad "X9b: alarms=$N9B (want 2)"
@@ -834,9 +836,18 @@ else
   else bad "X9b: no stamp was created in the private directory, so there is nothing to replace"; fi
 
   # X10: a stamp directory that already exists with loose permissions (ours, but 777) is tightened to 700 before it is used
-  CITY_X10="$SCRATCH_ROOT/city-x10"; T10="$SCRATCH_ROOT/tmp-x10"; mkdir -p "$T10/supervisor-liveness.stamps.d"; chmod 777 "$T10/supervisor-liveness.stamps.d"
+  CITY_X10="$SCRATCH_ROOT/city-x10"; T10="$SCRATCH_ROOT/tmp-x10"; mkdir -p "$T10/$SD_NAME"; chmod 777 "$T10/$SD_NAME"
   x_alarm_city "$CITY_X10"; x_alarm_runs "$CITY_X10" "$T10" 1
-  [ "$(x_mode "$T10/supervisor-liveness.stamps.d")" = "700" ] && ok "X10: an existing stamp directory with mode 777 is tightened to 700" || bad "X10: mode=$(x_mode "$T10/supervisor-liveness.stamps.d")"
+  [ "$(x_mode "$T10/$SD_NAME")" = "700" ] && ok "X10: an existing stamp directory with mode 777 is tightened to 700" || bad "X10: mode=$(x_mode "$T10/$SD_NAME")"
+
+  # X11 (ga-l33khzq): the name WITHOUT the uid is taken by something that is not ours (as another account's directory in a
+  #      shared /tmp would be; a symlink stands in for it) -> our stamp lives under the uid's name and still throttles
+  CITY_X11="$SCRATCH_ROOT/city-x11"; T11="$SCRATCH_ROOT/tmp-x11"; A11="$SCRATCH_ROOT/other-x11"; mkdir -p "$T11" "$A11"
+  ln -s "$A11" "$T11/supervisor-liveness.stamps.d"
+  x_alarm_city "$CITY_X11"; x_alarm_runs "$CITY_X11" "$T11" 2
+  N11=$(grep -c 'cannot be written' "$CITY_X11/.fake/notify.log" 2>/dev/null || true)
+  [ "$N11" = "1" ] && ok "X11: the shared name taken by someone else does not stop the throttle (2 runs, 1 alarm)" || bad "X11: alarms=$N11 (want 1)"
+  [ -z "$(ls -A "$A11")" ] && ok "X11: and nothing was written through it" || bad "X11: the other directory now holds: $(ls -A "$A11" | tr '\n' ' ')"
 fi
 
 # X4: an expired-for-ages down record + a hold file whose age cannot be read is NOT relaunched: covered by the hold
