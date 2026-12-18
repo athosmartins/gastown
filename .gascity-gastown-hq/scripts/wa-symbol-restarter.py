@@ -274,26 +274,39 @@ def state_ok(d):
     return all(isinstance(ls, dict) and all(num(ls[k]) for k in ("last_ok", "last_try", "fails", "quarantine_until") if k in ls) for ls in d.get("labels", {}).values())
 
 
+KEEP = object()         # load_state(): o arquivo de estado existe e NÃO se leu nem se pôs de lado → fica como está, e nada o sobrescreve (o 3º estado, ao lado de «vazio» {} e «lixo» None)
+
+
+def set_aside():
+    """O CONTEÚDO do estado é lixo (JSON torto, forma torta, bytes que não são UTF-8): o arquivo vai inteiro para .corrupt, e None deixa a rodada cega regravar do zero.
+    Dry-run não move nada. Não conseguiu pôr de lado → KEEP: regravar por cima, sem cópia dos bytes, os perderia."""
+    if DRY_RUN:
+        return None
+    try:
+        os.replace(STATE_FILE, STATE_FILE + ".corrupt")
+    except OSError:
+        return KEEP
+    return None
+
+
 def load_state():
-    # vazio/ausente → {}; ilegível → posta de lado (.corrupt) e None: sem cooldown conhecido a rodada fica inerte
+    # vazio/ausente → {}; conteúdo ruim → posto de lado (.corrupt) e None: sem cooldown conhecido a rodada fica inerte;
+    # não consegui LER (permissão, E/S) ou não consegui pôr de lado → KEEP: o arquivo pode ter cooldown e quarentena válidos, então não é tocado nem regravado
     try:
         raw = open(STATE_FILE, encoding="utf-8").read()
     except FileNotFoundError:
         return {}
-    except (OSError, UnicodeDecodeError):
-        return None
+    except UnicodeDecodeError:
+        return set_aside()
+    except OSError:
+        return KEEP
     try:
         d = json.loads(raw)
         if state_ok(d):
             return d
     except (ValueError, RecursionError):
         pass
-    try:
-        if not DRY_RUN:
-            os.replace(STATE_FILE, STATE_FILE + ".corrupt")
-    except OSError:
-        pass
-    return None
+    return set_aside()
 
 
 def save_state(st):
@@ -325,21 +338,27 @@ def notify(title, msg, prio):
     return True
 
 
-def blind(st, why):
+def blind(st, why, save=True):
     st["blind"] = st.get("blind", 0) + 1
     log("BLIND %s (%d/%d)" % (why, st["blind"], BLIND_AFTER))
     alert = st["blind"] >= BLIND_AFTER and not st.get("blind_alerted")
-    # o estado (contagem) é gravado ANTES do aviso (notify não se desfaz). Estado que não grava é o caso à parte (1º ramo abaixo): não há onde travar nada, então o aviso sai a cada rodada.
-    # «já avisei» só trava DEPOIS do aviso sair: perdido (notify ausente, ntfy fora), a próxima rodada cega tenta de novo.
+    # o estado (contagem) é gravado ANTES do aviso (notify não se desfaz). Estado que não grava, ou que existe e não se leu (save=False: regravá-lo destruiria o cooldown e a quarentena que guarda), é o caso à parte (1º ramo abaixo): não há onde travar nada, então o aviso sai a cada rodada.
+    # «já avisei» só trava DEPOIS do aviso sair: perdido (notify ausente, ntfy fora), a próxima rodada cega tenta de novo. Travado e não gravado: WARN no log (o aviso vai repetir a cada rodada cega).
     if DRY_RUN:
         return 1
-    if not save_state(st):
-        # sem onde gravar a contagem nem o «já avisei»: avisa a CADA rodada (o job está cego E mudo se calar; repete até o estado gravar)
-        log("WARN: estado não grava: contagem de rodadas cegas não se acumula; aviso a cada rodada")
-        notify("wa-symbol-restarter CEGO", "Nenhum serviço do WA está sendo reiniciado: %s (estado não grava; este aviso se repete a cada rodada)." % why, 4)
+    if not save:
+        sem_onde = "estado ilegível deixado como está"
+    elif not save_state(st):
+        sem_onde = "estado não grava"
+    else:
+        sem_onde = None
+    if sem_onde:
+        # sem onde gravar a contagem nem o «já avisei»: avisa a CADA rodada (o job está cego E mudo se calar; repete até o estado gravar ou ser lido)
+        log("WARN: %s: contagem de rodadas cegas não se acumula; aviso a cada rodada" % sem_onde)
+        notify("wa-symbol-restarter CEGO", "Nenhum serviço do WA está sendo reiniciado: %s (%s; este aviso se repete a cada rodada)." % (why, sem_onde), 4)
     elif alert and notify("wa-symbol-restarter CEGO", "%d rodadas sem ler: %s. Nenhum serviço do WA está sendo reiniciado." % (st["blind"], why), 4):
         st["blind_alerted"] = True
-        save_state(st)
+        save_warn(st, "o «já avisei» não ficou no arquivo: o aviso se repete a cada rodada cega")
     return 1
 
 
@@ -401,6 +420,9 @@ def clear_rechecks():
 def run_cycle():
     log("start")
     st = load_state()
+    if st is KEEP:
+        log("STATE-ERROR estado que não consigo ler nem pôr de lado: o arquivo fica como está, nada é reiniciado nesta rodada")
+        return blind({}, "estado ilegível (o arquivo não pôde ser lido nem posto de lado)", save=False)
     if st is None or (not DRY_RUN and not save_state(st)):
         log("STATE-ERROR estado ilegível ou sem gravar: nada é reiniciado nesta rodada")
         return blind(st if st is not None else {}, "estado ilegível ou sem gravar")      # conta como rodada cega: 3 seguidas avisam o Mayor

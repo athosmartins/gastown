@@ -113,6 +113,9 @@ class World:
         return (self.guard.get(os.path.basename(argv[1]), 2), "") if argv[1].endswith("_safe.py") else (0, "")
 
 
+RAW = object()                                       # run(state=RAW): o arquivo de estado já está no disco como o caso o deixou; não o escreve nem o apaga
+
+
 def run(world, now=NOON, pol=POL, state=None, healthy=True):
     W.sh = world.sh
     world.clk = W.clock = Clock(now)
@@ -125,7 +128,9 @@ def run(world, now=NOON, pol=POL, state=None, healthy=True):
     W.read_advisory = advisory
     W.load_policy = lambda: pol
     W.healthy = lambda port: healthy
-    if state is not None:
+    if state is RAW:
+        pass
+    elif state is not None:
         os.makedirs(W.STATE_DIR, exist_ok=True)
         open(W.STATE_FILE, "w").write(json.dumps(state))
     elif os.path.exists(W.STATE_FILE):
@@ -533,6 +538,102 @@ for name, bad in (("labels[x] = lista", {"labels": {"com.x.getzip-api": [1]}}), 
         os.remove(W.STATE_FILE + ".corrupt")
     if os.path.exists(W.STATE_FILE):
         os.remove(W.STATE_FILE)
+
+# ga-f0gejxu — estado que não dá para LER (não só JSON torto): o arquivo guarda cooldown e quarentena, e a rodada cega nunca o sobrescreve sem deixar o original
+GOODST = {"labels": {A["label"]: {"last_ok": NOON - 600, "last_try": NOON - 600, "fails": 2, "quarantine_until": NOON + 3600}}}
+GOODB = json.dumps(GOODST).encode()
+
+
+def slurp(path):
+    """os bytes do arquivo, ou None se não existe: caso que falha vira FAIL com nome, não um traceback que esconde os outros."""
+    try:
+        return open(path, "rb").read()
+    except OSError:
+        return None
+
+
+def raw_state(b):
+    os.makedirs(W.STATE_DIR, exist_ok=True)
+    for f in (W.STATE_FILE, W.STATE_FILE + ".corrupt"):
+        if os.path.isdir(f):
+            os.rmdir(f)
+        elif os.path.exists(f):
+            os.remove(f)
+    open(W.STATE_FILE, "wb").write(b)
+
+
+def sem_leitura(w, rounds=1):
+    """roda `rounds` rodadas com o `open` do módulo levantando PermissionError só para o arquivo de estado (erro de SO de verdade, no lugar do SO)."""
+    real_open = open
+
+    def negado(path, *a, **k):
+        if path == W.STATE_FILE and not any(c in (a[0] if a else k.get("mode", "r")) for c in "wax+"):
+            raise PermissionError(13, "Permission denied", path)
+        return real_open(path, *a, **k)
+    W.open = negado
+    try:
+        return [run(w, state=RAW) for _ in range(rounds)]
+    finally:
+        del W.open
+
+
+# bytes que não são UTF-8: a leitura DEU (UnicodeDecodeError), o conteúdo é lixo → posto de lado inteiro, conta 1 rodada cega, a rodada seguinte lê limpo
+raw_state(b"\xff\xfe" + GOODB)
+w = World([A])
+rc, out = run(w, state=RAW)
+check("estado não-UTF-8: rc 1, nada reiniciado", rc == 1 and w.kicks == [], out)
+check("estado não-UTF-8: os bytes originais ficam em .corrupt", slurp(W.STATE_FILE + ".corrupt") == b"\xff\xfe" + GOODB)
+check("estado não-UTF-8: conta como rodada cega (blind=1 no estado novo)", st().get("blind") == 1, str(st()))
+rc, out = run(World([A]), state=RAW)
+check("  …a rodada seguinte lê o estado novo limpo e zera a contagem cega", st().get("blind", 0) == 0 and "STATE-ERROR" not in out, out)
+raw_state(b"\xff\xfe" + GOODB)
+W.DRY_RUN = True
+rc, out = run(World([A]), state=RAW)
+W.DRY_RUN = False
+check("dry-run não move o estado não-UTF-8", rc == 1 and slurp(W.STATE_FILE) == b"\xff\xfe" + GOODB and not os.path.exists(W.STATE_FILE + ".corrupt"), out)
+
+# erro de leitura do SO (permissão, E/S): o arquivo NÃO é sobrescrito nem posto de lado; nada reinicia; o aviso sai a CADA rodada (não há onde contar nem travar)
+raw_state(GOODB)
+w = World([A])
+(rc, out), (rc2, out2) = sem_leitura(w, rounds=2)
+check("estado sem leitura: rc 1, nada reiniciado, os dois avisos prio 4 saíram (um por rodada)", rc == rc2 == 1 and w.kicks == [] and len([n for n in w.notes if "CEGO" in n[1] and n[3] == "4"]) == 2, out + str(w.notes))
+check("estado sem leitura: o arquivo segue byte a byte o que era e nada foi posto de lado", slurp(W.STATE_FILE) == GOODB and not os.path.exists(W.STATE_FILE + ".corrupt"))
+check("estado sem leitura: o log diz STATE-ERROR e WARN «deixado como está»", "STATE-ERROR" in out and "WARN: estado ilegível deixado como está" in out, out)
+rc, out = run(w, state=RAW)
+check("  …a leitura volta: a quarentena que o arquivo guardava vale (SKIP, nenhum kickstart)", rc == 0 and w.kicks == [] and "em quarentena" in out and st() == GOODST, out)
+w = World([A])
+W.DRY_RUN = True
+(rc, out), = sem_leitura(w)
+W.DRY_RUN = False
+check("dry-run com estado sem leitura: rc 1, arquivo intacto, nenhum aviso", rc == 1 and slurp(W.STATE_FILE) == GOODB and w.notes == [], out + str(w.notes))
+os.remove(W.STATE_FILE)
+os.makedirs(W.STATE_FILE)
+check("load_state: um diretório no lugar do arquivo (OSError) não é «vazio» nem «lixo»: KEEP", W.load_state() is getattr(W, "KEEP", "sem KEEP"))
+os.rmdir(W.STATE_FILE)
+check("load_state: arquivo ausente = {} (1ª rodada), não KEEP", W.load_state() == {})
+
+# conteúdo ruim que NÃO se consegue pôr de lado (.corrupt é um diretório): sem cópia dos bytes não se regrava por cima — mesmo tratamento do estado sem leitura
+raw_state(b"{torto")
+os.makedirs(W.STATE_FILE + ".corrupt")
+w = World([A])
+rc, out = run(w, state=RAW)
+check("estado torto que não vai para .corrupt: rc 1, nada reiniciado, arquivo intacto, aviso prio 4", rc == 1 and w.kicks == [] and slurp(W.STATE_FILE) == b"{torto" and len([n for n in w.notes if "CEGO" in n[1] and n[3] == "4"]) == 1, out + str(w.notes))
+os.rmdir(W.STATE_FILE + ".corrupt")
+os.remove(W.STATE_FILE)
+
+# «já avisei» que não grava DEPOIS do aviso entregue: WARN no log, o travamento não ficou, e a rodada cega seguinte avisa de novo
+raw_state(json.dumps(dict(GOODST, blind=W.BLIND_AFTER - 1)).encode())
+w = World([A])
+w.adv = ("blind", "ranqueamento não rodou")
+real_save = W.save_state
+W.save_state = lambda s: False if w.notes else real_save(s)       # o gravo de ANTES do aviso funciona; o de DEPOIS (aviso já entregue) falha
+rc, out = run(w, state=RAW)
+W.save_state = real_save
+check("«já avisei» que não grava: o aviso saiu uma vez e o log diz WARN", len([n for n in w.notes if "CEGO" in n[1]]) == 1 and "WARN: estado NÃO gravado: o «já avisei» não ficou no arquivo" in out, out + str(w.notes))
+check("  …o travamento não ficou no arquivo (blind_alerted ausente)", not st().get("blind_alerted"), str(st()))
+rc, out = run(w, state=RAW)
+check("  …a rodada cega seguinte avisa de novo e agora trava", len([n for n in w.notes if "CEGO" in n[1]]) == 2 and st().get("blind_alerted") is True, str(w.notes))
+os.remove(W.STATE_FILE)
 
 # processo de verdade: kill-switch e instância única
 env = dict(os.environ, WSR_ENABLED="0", WSR_LOCK=os.path.join(TMP, "l"))
