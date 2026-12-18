@@ -2,7 +2,8 @@
 
 ## Contents
 
-• 1. O que mede · 2. Definições · 3. Como rodar · 4. Primeira leitura (18/12) · 5. Limites
+• 1. O que mede · 2. Definições · 3. Como rodar · 4. Primeira leitura (18/12, `--since-days 3`)
+• 5. Limites
 
 ## 1. O que mede
 
