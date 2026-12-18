@@ -13,13 +13,17 @@
 # WHAT. A static check on the committed text (the convention of peter-rc-provider.selftest.sh: `gc config show` needs
 # local state that a clean checkout does not have). Every agent that reaches a provider -- agents/*/agent.toml and the
 # [[patches.agent]] / [[rigs.patches]] blocks of city.toml -- is resolved to its provider's --remote-control name,
-# following `base` when it names another provider. Reported:
+# following `base` when it names another provider. Every source is keyed on ONE identity, 'rig/name' (bare 'name' for a city
+# agent): an agent.toml with `scope = "rig"` runs once per [[rigs]] entry, so a [[patches.agent]] dir/name or [[rigs.patches]]
+# replaces exactly the instance it moves (ga-84hqsxn). Reported:
 #   1. two agents with the same fixed name (case and spacing ignored), whether or not they share one provider;
 #   2. two providers that declare the same fixed name (a copied block whose name was not changed);
-#   3. an agent on a claude-rc* provider that city.toml does not define;
+#   3. an agent (or the workspace default) on a provider that city.toml does not define and that is not one of gc's builtin
+#      presets (BUILTIN_PROVIDERS): a typo or a block never written, not "a builtin";
 #   4. a workspace default provider with a fixed name (every agent without a provider line would share it);
 #   5. a file that cannot be read or parsed, a section of the wrong shape, a provider whose args cannot be read, a `base`
-#      that names nothing or forms a cycle, or fewer than two named agents (a comparison over nothing would pass vacuously).
+#      that names nothing or forms a cycle, an agent.toml whose dir/scope has the wrong type or value, a [[rigs]] entry
+#      without a name, or fewer than two named agents (a comparison over nothing would pass vacuously).
 # A bare `--remote-control` with no name is not a collision: the Claude app generates a different name per launch.
 # Part A runs the detector on small fixture trees (each failure above must be reported, distinct names must stay quiet),
 # so a detector that stopped detecting turns this red. Part B runs it on the real city.toml and agents/.
@@ -50,6 +54,10 @@ except ImportError:
     sys.exit(97)
 
 RC_FLAG = "--remote-control"
+# The built-in agent presets listed in the gt repo's README.md ("Built-in agent presets"): the only provider names city.toml may use
+# without defining them. Any other name that no [providers.<name>] defines is reported (ga-84hqsxn), so a preset gc adds later turns
+# this check red with a plain message (add it here) -- never silent, which is the safe side for a detector.
+BUILTIN_PROVIDERS = frozenset(["claude", "gemini", "codex", "cursor", "auggie", "amp", "opencode", "copilot", "pi", "omp"])
 PASS = 0
 FAIL = 0
 
@@ -100,6 +108,12 @@ def as_name(value, where, problems):
     return None
 
 
+def identity(rig_dir, name):
+    """The one identity every source is keyed on: 'rig/name' for an agent that lives in a rig, the bare name for a city agent.
+    agents/*/agent.toml, [[patches.agent]] and [[rigs.patches]] all go through here, so a patch lands on the entry it overrides."""
+    return "%s/%s" % (rig_dir, name) if rig_dir else name
+
+
 def rc_name_of(args):
     """None = no Remote Control; "" = the flag without a name (the app picks one per launch); else the fixed name. The last flag wins."""
     found = None
@@ -147,50 +161,77 @@ def analyze(city_path, agents_dir):
     # vazio → no [providers] table: nothing defines a name, and every claude-rc* reference below is reported as undefined; falhou/ilegível → reported by as_table
     providers = as_table(city.get("providers", {}), "[providers]", problems)
 
-    uses = {}  # agent identity -> provider name; agents/*/agent.toml first, then the city.toml patches (the more specific word) override
+    uses = {}  # agent identity (see identity()) -> provider name; agents/*/agent.toml first, then the city.toml patches (the more specific word) override
 
     def claim(ident, prov, where):
         name = as_name(prov, where, problems)
         if name is not None:  # None = no provider of its own: it runs on the workspace default, checked below
             uses[ident] = name
 
+    # vazio → no [[rigs]]: a rig-scoped agent then has no instance at all; falhou/ilegível → a wrong shape is reported by as_table / as_list, and a rig without a usable name is reported below (its instances cannot be named)
+    rigs = [as_table(r, "a [[rigs]] entry", problems) for r in as_list(city.get("rigs", []), "[[rigs]]", problems)]
+    rig_names = []
+    for rig in rigs:
+        if isinstance(rig.get("name"), str) and rig["name"]:
+            rig_names.append(rig["name"])
+        else:
+            problems.append("city.toml: a [[rigs]] entry has no name, so its agents cannot be told apart")
+
     if not os.path.isdir(agents_dir):
         problems.append("agents dir not found: %s" % agents_dir)
     # vazio → no agent.toml at all: nothing to compare, and the fewer-than-two check below refuses to pass on it; falhou/ilegível → glob yields [] on an unreadable dir, the same refusal
     for path in sorted(glob.glob(os.path.join(glob.escape(agents_dir), "*", "agent.toml"))):
-        ident = os.path.basename(os.path.dirname(path))
+        agent = os.path.basename(os.path.dirname(path))
+        where = "agents/%s/agent.toml" % agent
         try:
             doc = load_toml(path)
         except (OSError, tomllib.TOMLDecodeError) as e:
-            problems.append("cannot read agents/%s/agent.toml: %s" % (ident, e))
+            problems.append("cannot read %s: %s" % (where, e))
             continue
+        # vazio → no dir/scope line: a city agent, identity = the bare dir name; falhou/ilegível → a dir that is not a string, or a scope that is neither "city" nor "rig", is reported and the agent is read as a city agent (it is still compared)
+        rig_dir = doc.get("dir")
+        if rig_dir is not None and not isinstance(rig_dir, str):
+            problems.append("%s: dir is not a string" % where)
+            rig_dir = None
+        scope = doc.get("scope")
+        if scope is not None and scope not in ("city", "rig"):
+            problems.append("%s: scope is neither \"city\" nor \"rig\"" % where)
+            scope = None
+        # a rig-scoped agent without a dir of its own runs once per rig, as 'rig/name': the same identity a [[patches.agent]] dir/name
+        # or a [[rigs.patches]] names, so a patch replaces the instance it moves instead of leaving a stale bare entry (ga-84hqsxn)
+        if scope == "rig" and not rig_dir:
+            idents = [identity(r, agent) for r in rig_names]
+        else:
+            idents = [identity(rig_dir, agent)]
         # vazio → no provider line: the agent runs on the workspace default; falhou/ilegível → a non-string provider is reported by claim()
-        claim(ident, doc.get("provider"), "agents/%s/agent.toml" % ident)
+        for ident in idents:
+            claim(ident, doc.get("provider"), where)
 
     # vazio → no [patches] or no agent patches: every agent keeps its own file's provider; falhou/ilegível → a wrong shape is reported by as_table / as_list
     patches = as_table(city.get("patches", {}), "[patches]", problems)
     for p in as_list(patches.get("agent", []), "[[patches.agent]]", problems):
         p = as_table(p, "a [[patches.agent]] entry", problems)
         # vazio → no dir/name given: identity "?" without a dir prefix; falhou/ilegível → n/a (dict.get does not raise)
-        ident = (str(p.get("dir")) + "/" if p.get("dir") else "") + str(p.get("name", "?"))
+        ident = identity(str(p.get("dir")) if p.get("dir") else "", str(p.get("name", "?")))
         claim(ident, p.get("provider"), "city.toml [[patches.agent]] %s" % ident)
 
     # vazio → no rigs, or rigs without patches: nothing to add; falhou/ilegível → a wrong shape is reported by as_table / as_list
-    for rig in as_list(city.get("rigs", []), "[[rigs]]", problems):
-        rig = as_table(rig, "a [[rigs]] entry", problems)
+    for rig in rigs:
         for p in as_list(rig.get("patches", []), "[[rigs.patches]]", problems):
             p = as_table(p, "a [[rigs.patches]] entry", problems)
             # vazio → no rig name/agent given: "?" in the identity; falhou/ilegível → n/a (dict.get does not raise)
-            ident = "%s/%s" % (rig.get("name", "?"), p.get("agent", "?"))
+            ident = identity(str(rig.get("name", "?")), str(p.get("agent", "?")))
             claim(ident, p.get("provider"), "city.toml [[rigs.patches]] %s" % ident)
 
     named = {}  # normalized fixed name -> [(agent, provider, name as written)]
     unnamed = 0
     for ident, prov in sorted(uses.items()):
         if prov not in providers:
-            if prov.startswith("claude-rc"):
-                problems.append("agent %s uses provider %s, which city.toml does not define" % (ident, prov))
-            continue  # any other undefined name is a builtin provider (codex, gemini...): no Remote Control flag of ours
+            # a name no [providers.<name>] defines is fine only when it is one of gc's builtin presets (codex, gemini...: no Remote Control flag of ours);
+            # a typo ('claude_rc-x') or a block that was never written used to fall through here as "a builtin" and was never checked (ga-84hqsxn)
+            if prov not in BUILTIN_PROVIDERS:
+                problems.append("agent %s uses provider %s, which city.toml does not define and gc does not ship as a builtin" % (ident, prov))
+            continue
         try:
             nm = rc_name_of(effective_args(prov, providers))
         except ValueError as e:
@@ -224,8 +265,10 @@ def analyze(city_path, agents_dir):
             problems.append("providers %s and %s declare the same Remote Control name '%s'" % (
                 ", ".join(names[:-1]), names[-1], declared[key][0][1]))
 
-    # vazio → no [workspace] or no provider there: nothing is inherited; falhou/ilegível → reported by as_table / as_name; a string that is not a defined provider is a builtin name (no flag of ours)
+    # vazio → no [workspace] or no provider there: nothing is inherited; falhou/ilegível → reported by as_table / as_name; a name that is neither defined nor a builtin preset is reported like an agent's (same class, ga-84hqsxn)
     ws = as_name(as_table(city.get("workspace", {}), "[workspace]", problems).get("provider"), "city.toml [workspace]", problems)
+    if ws is not None and ws not in providers and ws not in BUILTIN_PROVIDERS:
+        problems.append("the workspace default provider %s is not defined in city.toml and gc does not ship it as a builtin" % ws)
     if ws is not None and ws in providers:
         try:
             ws_name = rc_name_of(effective_args(ws, providers))
@@ -335,6 +378,43 @@ def run_controls():
         ("fewer than two named agents refuses to pass vacuously",
          [prov("a", rc("Alpha"))], {"x": on("a")}, "plain",
          ["would pass vacuously"]),
+        # ga-84hqsxn: one identity for every source
+        ("a rig-scoped agent moved to another provider by a [[patches.agent]] dir/name leaves no stale bare entry behind",
+         [prov("a", rc("Alpha")), prov("b", rc("Beta")), prov("c", rc("Gamma"))],
+         {"x": 'scope = "rig"\n' + on("a"), "y": on("a"), "z": on("b")}, "plain", None,
+         '[[rigs]]\nname = "r1"\n[[patches.agent]]\ndir = "r1"\nname = "x"\nprovider = "c"\n'),
+        ("the rig that patch does not touch keeps the old provider and is still reported",
+         [prov("a", rc("Alpha")), prov("b", rc("Beta")), prov("c", rc("Gamma"))],
+         {"x": 'scope = "rig"\n' + on("a"), "y": on("a"), "z": on("b")}, "plain",
+         ["agents r2/x and y share the Remote Control name 'Alpha' (provider a)"],
+         '[[rigs]]\nname = "r1"\n[[rigs]]\nname = "r2"\n[[patches.agent]]\ndir = "r1"\nname = "x"\nprovider = "c"\n'),
+        ("one rig-scoped agent on a fixed name collides with itself across two rigs",
+         [prov("a", rc("Alpha")), prov("b", rc("Beta"))], {"x": 'scope = "rig"\n' + on("a"), "z": on("b")}, "plain",
+         ["agents r1/x and r2/x share the Remote Control name 'Alpha' (provider a)"],
+         '[[rigs]]\nname = "r1"\n[[rigs]]\nname = "r2"\n'),
+        ("an agent.toml with its own dir is keyed 'dir/name', so a patch on that dir/name replaces it",
+         [prov("a", rc("Alpha")), prov("b", rc("Beta")), prov("c", rc("Gamma"))],
+         {"x": 'dir = "r1"\n' + on("a"), "y": on("a"), "z": on("b")}, "plain", None,
+         '[[patches.agent]]\ndir = "r1"\nname = "x"\nprovider = "c"\n'),
+        ("a scope that is neither city nor rig is reported, not read as city silently",
+         [prov("a", rc("Alpha")), prov("b", rc("Beta"))], {"x": 'scope = "galaxy"\n' + on("a"), "y": on("b")}, "plain",
+         ["agents/x/agent.toml: scope is neither \"city\" nor \"rig\""]),
+        ("a dir that is not a string is reported",
+         [prov("a", rc("Alpha")), prov("b", rc("Beta"))], {"x": "dir = 7\n" + on("a"), "y": on("b")}, "plain",
+         ["agents/x/agent.toml: dir is not a string"]),
+        ("a [[rigs]] entry without a name is reported",
+         [prov("a", rc("Alpha")), prov("b", rc("Beta"))], {"x": on("a"), "y": on("b")}, "plain",
+         ["a [[rigs]] entry has no name"],
+         '[[rigs]]\nprefix = "r"\n'),
+        # ga-84hqsxn: a provider nobody defines and gc does not ship is a typo or a missing block, never "a builtin"
+        ("an agent on a provider that is neither defined nor a builtin (a typo) is reported",
+         [prov("a", rc("Alpha")), prov("b", rc("Beta"))], {"x": on("a"), "y": on("b"), "z": on("claude_rc-typo")}, "plain",
+         ["agent z uses provider claude_rc-typo, which city.toml does not define and gc does not ship as a builtin"]),
+        ("an agent on a builtin provider that city.toml does not define stays quiet",
+         [prov("a", rc("Alpha")), prov("b", rc("Beta"))], {"x": on("a"), "y": on("b"), "z": on("codex")}, "plain", None),
+        ("a workspace default that is neither defined nor a builtin is reported",
+         [prov("a", rc("Alpha")), prov("b", rc("Beta"))], {"x": on("a"), "y": on("b")}, "claud",
+         ["the workspace default provider claud is not defined in city.toml and gc does not ship it as a builtin"]),
     ]
     for case in cases:
         label, provs, agents, workspace, expect = case[:5]
