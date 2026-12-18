@@ -482,12 +482,19 @@ case "$LOUT" in *"DONE 0") ok "lastro: bordas das janelas, tabela de Wilson, def
 # Cada caso existe por um erro que a medição teria: ler transcrito ilegível como "zero uso" (esconderia do Mayor uma tool que ele usa);
 # a retomada pós-compactação do Mayor NÃO tem beacon (a 1ª msg é "<artifact-content-authored-by-others/> The summarized…"): sem o diretório como último recurso
 # 3 das 4 sessões do Mayor da janela real sumiam; uso ANTES da janela / de subagente / de OUTRO papel contado como uso do Mayor (esconderia candidata a corte).
+# Gate 1/3 (V6-V11): a listagem de skills foi tomada do ÚLTIMO registro, que quase sempre é um delta de 1 skill (isInitial=false) — tabela, custo e candidatas saíam de um
+# pedaço e o texto dizia "leitura completa" (parcial lido como completo); a listagem é a última INICIAL + os deltas depois dela, e sem inicial/coerente com `names` é "não medida".
+# Mesma classe: @menção e invoked_skills são canais de uso reais (gate-done sumia como "zero uso"), subagente do Mayor usa tool/skill que o Mayor não usa, papel não verificável
+# e uso sem data não podem ficar de fora da conta calados, e registro de uso sem nome legível torna o transcrito ILEGÍVEL.
 echo "== tool-usage: usada / não usada / ILEGÍVEL, borda zero x não-zero, janela, papel por beacon e por diretório (valores exatos)"
 cat > "$W/tuse.py" <<'EOF'
-import json, os, subprocess, sys, time
+import collections, json, os, subprocess, sys, time
 tool, W = sys.argv[1], sys.argv[2] + "/tu"
 os.makedirs(W, exist_ok=True)
 fails = []
+class Dd(dict):                                                          # campo que o código sob teste não emite = {} (vazio, aninhado, nunca igual ao valor esperado): vira FAIL com nome, não um KeyError que esconde os outros casos
+    def __missing__(self, k): return Dd()
+JL = lambda t: json.loads(t, object_hook=Dd) if t.strip() else Dd(CAIU="o comando não imprimiu nada (caiu)")
 def chk(name, got, want):
     if got != want: fails.append("FAIL " + name + ": got " + repr(got)[:500] + " want " + repr(want)[:500])
 def put(P, d, name, rows):
@@ -499,7 +506,7 @@ def TU(i, name, inp=None): return {"type": "tool_use", "id": i, "name": name, "i
 def T(name, desc, **kw): return dict({"name": name, "description": desc, "input_schema": {"type": "object"}}, **kw)
 def SHAPE(ts, *tools): return {"type": "api-request-shape", "timestamp": ts, "shape": {"tools": list(tools)}}
 def LISTING(ts, gamma):
-    return {"type": "attachment", "timestamp": ts, "attachment": {"type": "skill_listing", "names": ["alpha", "beta", "gamma", "core.gc-work", "plug:thing"],
+    return {"type": "attachment", "timestamp": ts, "attachment": {"type": "skill_listing", "isInitial": True, "skillCount": 5, "names": ["alpha", "beta", "gamma", "core.gc-work", "plug:thing"],
             "content": "- alpha: first skill\n- beta: second\n- fake: x\n- gamma" + gamma + "\n- core.gc-work: gc work\n- plug:thing: p\n"}}
 def DELTA(ts, **a): return {"type": "attachment", "timestamp": ts, "attachment": dict({"type": "deferred_tools_delta"}, **a)}
 SL = lambda name, ts="2026-12-08T09:00:00Z": {"type": "user", "timestamp": ts, "uuid": "u-" + name, "message": {"content": "<command-message>%s</command-message>\n<command-name>/%s</command-name>" % (name, name)}}
@@ -563,7 +570,7 @@ def cli(P, *args):
 
 # ── V1: tudo legível ──
 P1 = W + "/v1"; clean(P1)
-rc, out, err = cli(P1, "--json"); d = json.loads(out)
+rc, out, err = cli(P1, "--json"); d = JL(out)
 chk("V1 rc 0 e leitura completa", (rc, d["complete"], d["cut_applied"]), (0, True, False))
 chk("V1 contabilidade das sessões", (d["files_in_mtime_window"], d["sessions_read"], d["role_src"], d["other_roles"], d["undecidable_role"], d["out_of_window"], d["unreadable_in_scope"]),
     (7, 3, {"beacon": 1, "diretório": 2}, 2, 1, 1, []))
@@ -613,8 +620,10 @@ chk("V1 texto: candidatas agrupadas (MCP por servidor, avulsas, skills)", (
 
 # ── V2: ilegível de OUTRO diretório (papel não verificável) é VISÍVEL mas não trava ──
 P2 = W + "/v2"; clean(P2); os.makedirs(P2 + "/-other/s9.jsonl")
-rc, out, err = cli(P2, "--json"); d = json.loads(out)
-chk("V2 ilegível fora do diretório do Mayor: contado como não verificável, leitura segue completa", (rc, d["complete"], len(d["unreadable_role_unverifiable"]), d["unreadable_in_scope"], d["files_in_mtime_window"]), (0, True, 1, [], 8))
+rc, out, err = cli(P2, "--json"); d = JL(out)
+chk("V2 ilegível de papel NÃO verificável (podia ser do Mayor): VISÍVEL e a leitura fica INCOMPLETA, sem candidatas (fail-closed)", (rc, d["complete"], len(d["unreadable_role_unverifiable"]), d["unreadable_in_scope"], d["files_in_mtime_window"], d["cand_tools"], d["cand_skills"]), (2, False, 1, [], 8, [], []))
+rc, out, err = cli(P2)
+chk("V2 texto: nomeia o transcrito de papel não verificável e não declara candidata", (rc, "ILEGÍVEIS de papel NÃO verificável" in out, "nenhuma declarada — leitura INCOMPLETA (0 transcrito(s) ilegível(is) no escopo, 1 de papel não verificável)" in out, "== CANDIDATAS A CORTE" in out), (2, True, True, False))
 
 # ── V3: ILEGÍVEL no escopo (não abre / linha corrompida / vazio / registro que não é objeto / link quebrado) nunca vira zero uso ──
 P3 = W + "/v3"; clean(P3); MD = P3 + "/" + M
@@ -623,7 +632,7 @@ put(P3, M, "s7.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x
 open(MD + "/s8.jsonl", "w").close()                                            # vazio: não prova que nada foi usado
 put(P3, M, "s9.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), "[1, 2]"])   # JSON válido que não é registro
 os.symlink(W + "/nao-existe-alvo", MD + "/s10.jsonl")                          # link quebrado: o stat falha e o transcrito NÃO some calado
-rc, out, err = cli(P3, "--json"); d = json.loads(out)
+rc, out, err = cli(P3, "--json"); d = JL(out)
 chk("V3 rc 2 e leitura INCOMPLETA", (rc, d["complete"]), (2, False))
 chk("V3 cinco ilegíveis no escopo, cada um com rótulo (24 últimos do diretório / 8 primeiros do arquivo) e motivo", sorted(d["unreadable_in_scope"]),
     [["town-hq--gc-agents-mayor/s10.json", "não leu (FileNotFoundError)"], ["town-hq--gc-agents-mayor/s6-long-", "não leu (IsADirectoryError)"],
@@ -634,22 +643,179 @@ by = {x["name"]: x for x in d["tools"]}
 chk("V3 a sessão ilegível não é lida pela metade: o uso do Workflow nela não entra (0) e ela não é contada como lida", (by["Workflow"]["calls"], d["sessions_read"]), (0, 3))
 rc, out, err = cli(P3)
 chk("V3 texto: 'nenhuma declarada — leitura INCOMPLETA (5 …' e nada cortado", (rc, "nenhuma declarada — leitura INCOMPLETA (5 transcrito(s) ilegível(is)" in out, "NADA FOI CORTADO. Este comando só mede." in out, "== CANDIDATAS A CORTE" in out), (2, True, True, False))
-rc, out, err = cli(P3, "--roles", "dog", "--json"); d = json.loads(out)
+rc, out, err = cli(P3, "--roles", "dog", "--json"); d = JL(out)
 chk("V3 --roles dog: os ilegíveis do diretório do Mayor saem do escopo mas são CONTADOS à parte; a leitura dos dogs é completa", (rc, d["complete"], d["sessions_read"], d["unreadable_other_dirs"], d["unreadable_in_scope"]), (0, True, 2, 2, []))
 
 # ── V4: sem amostra e sem diretório ──
 P4 = W + "/v4"; os.makedirs(P4 + "/-x")
 rc, out, err = cli(P4)
 chk("V4 nenhum transcrito = SEM AMOSTRA (exit 2), nunca uma tabela de zeros", (rc, "SEM AMOSTRA" in out, "== TOOLS" in out), (2, True, False))
-rc, out, err = cli(P4, "--json"); d = json.loads(out)
+rc, out, err = cli(P4, "--json"); d = JL(out)
 chk("V4 --json sem sessão: leitura NÃO completa, sem candidatas", (rc, d["complete"], d["sessions_read"], d["cand_tools"], d["cand_skills"]), (2, False, 0, [], []))
 rc, out, err = cli(W + "/nao-existe")
 chk("V4 diretório de transcritos ausente: erro explícito, não 'sem sessão'", (rc != 0, "diretório de transcritos não encontrado" in err), (True, True))
 rc, out, err = cli(P1, "--roles", "dog")
 chk("V4 --roles dog lê só as sessões dos dogs (beacon) e o Mayor sai do escopo", (rc, "sessões LIDAS no escopo: 2" in out), (0, True))
 P5 = W + "/v5"; put(P5, "-dogs--gc-agents-dogs-gastown-dog-3", "s3.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.dog-3 • x"), A("2026-12-08T10:01:00Z", [TU("t9", "Workflow")], "o1")])
-rc, out, err = cli(P5, "--roles", "dog", "--json"); d = json.loads(out)
+rc, out, err = cli(P5, "--roles", "dog", "--json"); d = JL(out)
 chk("V5 UMA sessão lida e nada ilegível já é leitura completa (exit 0); a tool dela tem 1 uso em 1 sessão", (rc, d["complete"], d["sessions_read"], [(x["name"], x["calls"], x["sessions"]) for x in d["tools"]]), (0, True, 1, [("Workflow", 1, 1)]))
+# ── V6: a listagem de skills é a ÚLTIMA INICIAL (isInitial=true, inteira) + os DELTAS depois dela (isInitial=false, só o que foi acrescentado) ──
+# Erro real (gate 1/3): guardar só o último registro e tratá-lo como a listagem inteira — o último é quase sempre um delta de 1 skill, e a tabela, o custo
+# e as candidatas saíam de um pedaço (1 skill de ~150) com o texto 'leitura completa'. Também: entrada 'nome (apelido): …' e 'nome' sozinho eram perdidas no parse.
+import re
+def LST(ts, ini, entries, **kw):
+    a = {"type": "skill_listing", "content": "".join(l + "\n" for _, l in entries), "names": [n for n, _ in entries], "skillCount": len(entries)}
+    if ini is not None: a["isInitial"] = ini
+    a.update(kw)
+    return {"type": "attachment", "timestamp": ts, "attachment": a}
+def ATT(ts, **a): return {"type": "attachment", "timestamp": ts, "attachment": a}
+T_NOUSE, T_SUBONLY = T("NoUse", "n" * 10), T("SubOnly", "s" * 10)           # 76 / 78 caracteres em JSON compacto
+# V6a: o caso do gate, isolado — inicial de 3 skills e, DEPOIS, um delta de 1: a listagem tem as 4 (nunca só a do último registro)
+P6a = W + "/v6a"
+put(P6a, M, "s.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"),
+                        LST("2026-12-08T10:00:01Z", True, [("alpha", "- alpha: a"), ("beta", "- beta: b"), ("core.gc-work", "- core.gc-work (gc-work): w")]),
+                        LST("2026-12-08T11:00:00Z", False, [("delta", "- delta: d")]), A("2026-12-08T11:01:00Z", [TU("t", "Bash")], "m")])
+rc, out, err = cli(P6a, "--json"); d = JL(out)
+chk("V6a inicial + delta posterior = as 4 skills (a do apelido 'core.gc-work (gc-work): …' inclusa), com os caracteres/tokens exatos e total 16 (o último registro sozinho daria 1 skill de 3 tokens)",
+    ([(x["name"], x["chars"], x["tokens"]) for x in d["skills"]], d["tokens_skill_listing"], [x["name"] for x in d["cand_skills"]]),
+    ([("core.gc-work", 28, 7), ("alpha", 11, 3), ("delta", 11, 3), ("beta", 10, 3)], 16, ["core.gc-work", "alpha", "delta", "beta"]))
+
+def v6(P):
+    put(P, M, "a1.jsonl", [
+        U("2026-12-07T10:00:00Z", "[gascity] gastown.mayor • 2026-12-07T10:00:00Z\n\n# ctx"),
+        SHAPE("2026-12-07T10:00:01Z", BASH105, T_NOUSE, T_SUBONLY),
+        LST("2026-12-07T10:00:02Z", True, [("s-a", "- s-a: aaaa"), ("s-b", "- s-b: bbbb"), ("s-c", "- s-c: cccc")]),
+        LST("2026-12-07T10:05:00Z", False, [("s-d", "- s-d: dddddd")]),                                        # delta: acrescenta s-d
+        LST("2026-12-08T10:00:00Z", True, [("s-a", "- s-a: aaaa"), ("s-b", "- s-b: bbbb")]),                    # nova INICIAL: REINICIA (s-c e s-d saem)
+        LST("2026-12-08T10:10:00Z", False, [("s-e", "- s-e: e"), ("s-f", "- s-f")]),                           # delta com uma entrada SEM descrição
+        LST("2026-12-08T10:20:00Z", False, [("s-g", "- s-g (gg): gg")]),                                       # delta com entrada 'nome (apelido): descrição' — o ÚLTIMO registro é um delta de 1 skill
+        LST("2026-12-07T09:00:00Z", False, [("s-old", "- s-old: o")]),                                         # registro ANTIGO lido DEPOIS: ordena pelo timestamp, antes da 1ª inicial, não conta
+        ATT("2026-12-08T11:00:00Z", type="invoked_skills", skills=[{"name": "s-a", "path": "projectSettings:s-a", "content": "x"}]),
+        ATT("2026-12-08T11:30:00Z", type="invoked_skills", skills=[{"name": "s-a", "path": "projectSettings:s-a", "content": "x"}]), ATT("2026-12-08T11:31:00Z", type="invoked_skills", skills=[]), ATT("2026-12-08T11:32:00Z", type="invoked_skills"),   # a mesma skill de novo: 1 sessão; lista vazia/ausente é legítima (ninguém citado)
+        dict(ATT("2026-12-08T12:00:00Z", type="skill_mention", skillName="s-e"), uuid="mn1"), dict(ATT("2026-12-08T12:00:00Z", type="skill_mention", skillName="s-e"), uuid="mn1"),   # o MESMO registro duas vezes: conta 1
+        SL("s-b"),
+        A("2026-12-08T13:00:00Z", [TU("n1", "Bash")], "w1"),
+    ])
+    put(P, M + "/a1/subagents", "agent-x.jsonl", [                                                              # subagente do Mayor: o uso dele NÃO é do Mayor, mas conta como "alguém usa"
+        {"type": "user", "timestamp": "2026-12-08T11:00:00Z", "isSidechain": True, "message": {"content": "tarefa"}},
+        A("2026-12-06T23:00:00Z", [TU("x0", "Early")], "x0", isSidechain=True),                                 # antes da janela: não conta
+        A("2026-12-08T11:00:01Z", [TU("x1", "Skill", {"skill": "s-f"})], "x1", isSidechain=True), A("2026-12-08T11:00:02Z", [TU("x2", "SubOnly")], "x2", isSidechain=True),
+        A("2026-12-08T11:00:02Z", [TU("x2", "SubOnly")], "x2", isSidechain=True),                               # o mesmo bloco de novo: conta 1
+        A("2026-12-10T00:00:00Z", [TU("x3", "SubOnly")], "x3", isSidechain=True),                               # EXATAMENTE em --until: fora
+    ])
+    put(P, M + "/a1/subagents", "agent-y.jsonl", [{"type": "user", "timestamp": "2026-12-08T11:05:00Z", "message": {"content": "sem tool_use"}}])   # subagente que não usou nada: legível, vale zero
+P6 = W + "/v6"; v6(P6)
+rc, out, err = cli(P6, "--json"); d = JL(out)
+chk("V6 rc 0, leitura completa, 1 sessão e 2 arquivos de subagente", (rc, d["complete"], d["sessions_read"], d["subagent_files_read"], d["skills_measurable"], d["skill_listing_unmeasured_sessions"]), (0, True, 1, 2, True, {}))
+sk = collections.defaultdict(Dd, {x["name"]: x for x in d["skills"]})   # skill que a medição não trouxe = campos ausentes: FAIL com nome, não KeyError
+chk("V6 a listagem é a ÚLTIMA INICIAL + os 3 deltas dela: s-a s-b (inicial) + s-e s-f s-g; s-c/s-d (reiniciada) e s-old (antigo) fora",
+    [x["name"] for x in d["skills"]], ["s-g", "s-a", "s-f", "s-b", "s-e"])
+chk("V6 custo em caracteres e tokens exatos: s-a 12→3, s-b 12→3, s-e 9→3, s-f 6 ('- s-f' sem descrição)→2, s-g 15 ('nome (apelido): …')→4; total 15",
+    ([(x["name"], x["chars"], x["tokens"]) for x in d["skills"]], d["tokens_skill_listing"]), ([("s-g", 15, 4), ("s-a", 12, 3), ("s-f", 6, 2), ("s-b", 12, 3), ("s-e", 9, 3)], 15))
+chk("V6 canais de uso: s-b via /comando 1; s-e via @menção 1 (o registro repetido conta 1); s-f só em subagente 1; s-a em invoked_skills de 1 sessão (sem contagem de uso)",
+    [(n, sk[n]["calls"], sk[n]["via_slash"], sk[n]["via_mention"], sk[n]["sub_calls"], sk[n]["invoked_sessions"]) for n in ("s-b", "s-e", "s-f", "s-a", "s-g")],
+    [("s-b", 1, 1, 0, 0, 0), ("s-e", 1, 0, 1, 0, 0), ("s-f", 0, 0, 0, 1, 0), ("s-a", 0, 0, 0, 0, 1), ("s-g", 0, 0, 0, 0, 0)])
+chk("V6 candidata a skill = SÓ s-g (zero uso no Mayor E no subagente E fora de invoked_skills); s-a (invoked) e s-f (subagente) ficam de fora, listadas à parte",
+    ([x["name"] for x in d["cand_skills"]], [x["name"] for x in d["held_skills"]]), (["s-g"], ["s-a", "s-f"]))
+by = collections.defaultdict(Dd, {x["name"]: x for x in d["tools"]})
+chk("V6 tools: SubOnly só em subagente (1 uso dele; o repetido conta 1 e o de --until não) e NoUse sem uso; Skill do subagente aparece como não medida",
+    ([x["name"] for x in d["tools"]], by["SubOnly"]["calls"], by["SubOnly"]["sub_calls"], by["Skill"]["sub_calls"], by["Bash"]["calls"], "Early" in by),
+    (["SubOnly", "NoUse", "Skill", "Bash"], 0, 1, 1, 1, False))
+chk("V6 candidata a tool = só NoUse; SubOnly (zero no Mayor, usada por subagente) fica à parte; custo das carregadas Bash 27 + NoUse 19 + SubOnly 20",
+    ([x["name"] for x in d["cand_tools"]], [x["name"] for x in d["held_tools"]], d["tokens_tools_loaded"]), (["NoUse"], ["SubOnly"], 66))
+rc, out, err = cli(P6)
+chk("V6 texto: cabeçalho com os arquivos de subagente, as seções 'NÃO candidatas' e a candidata de skill", (rc,
+    "sessões LIDAS no escopo: 1 (papel por beacon: 1, por diretório: 0) + 2 arquivo(s) de subagente delas" in out,
+    "zero uso no Mayor E nos subagentes dele, em TODAS as 1 sessões lidas (+ 2 arquivos de subagente), leitura completa" in out,
+    "NÃO candidatas — zero uso no Mayor mas USADAS por subagente dele" in out and "SubOnly×1" in out,
+    "NÃO candidatas — zero uso no Mayor na janela, mas citadas em invoked_skills" in out and "s-a (invoked em 1 sessões, subag. ×0), s-f (invoked em 0 sessões, subag. ×1)" in out,
+    "skills (1, ≈ 4 tokens de listagem)" in out, "- s-g [~4 tokens]" in out), (0,) + (True,) * 6)
+
+# ── V7: só deltas (sem listagem inicial) NÃO viram tabela: a skill fica 'não medida' e nenhuma skill é candidata; as tools seguem medidas ──
+P7 = W + "/v7"
+put(P7, M, "d1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105, T_NOUSE),
+                        LST("2026-12-08T10:00:02Z", False, [("s-z", "- s-z: z")]), SL("s-z"), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+put(P7, M, "d2.jsonl", [U("2026-12-08T11:00:00Z", "<artifact-content-authored-by-others/> resumo"), LST("2026-12-08T11:00:01Z", None, [("s-y", "- s-y: y")]),   # sem isInitial: inteira ou parcial?
+                        A("2026-12-08T11:01:00Z", [TU("b2", "Bash")], "b2")])
+put(P7, M, "d3.jsonl", [U("2026-12-08T12:00:00Z", "<artifact-content-authored-by-others/> resumo"), A("2026-12-08T12:01:00Z", [TU("b3", "Bash")], "b3")])   # sem nenhum registro de listagem
+rc, out, err = cli(P7, "--json"); d = JL(out)
+chk("V7 as tools seguem medidas e completas (rc 0, NoUse candidata); a skill NÃO: sem tabela, sem candidata, sem custo, com o motivo de cada sessão contado",
+    (rc, d["complete"], d["skills_measurable"], d["skills"], d["cand_skills"], d["held_skills"], d["tokens_skill_listing"], [x["name"] for x in d["cand_tools"]], d["skill_listing_unmeasured_sessions"]),
+    (0, True, False, [], [], [], None, ["NoUse"], {"só deltas (isInitial=false), sem listagem inicial na sessão": 1, "registro sem isInitial (inteira ou parcial?), sem listagem inicial": 1, "nenhum registro skill_listing": 1}))
+chk("V7 o uso de skill continua medido (sem custo) em skills_used_unlisted e NÃO é chamado de 'fora da listagem'", (d["skills_used_unlisted"], d["skills_outside_listing"]), ([{"name": "s-z", "calls": 1, "sessions": 1}], []))
+rc, out, err = cli(P7)
+chk("V7 texto: 'listagem NÃO medida', os motivos e 'skills: nenhuma candidata declarada'; não imprime tabela de skills", (rc, "== SKILLS: listagem NÃO medida" in out, "só deltas (isInitial=false), sem listagem inicial na sessão ×1" in out,
+    "skills: nenhuma candidata declarada — a listagem de skills NÃO foi medida" in out, "== SKILLS na listagem" in out, "usos de skill medidos (sem custo): s-z×1" in out), (0, True, True, True, False, True))
+
+# ── V8: a listagem tem de bater com `names`/`skillCount`; inicial incoerente ou delta incoerente depois dela = NÃO medida (nunca a tabela de um parse furado) ──
+P8 = W + "/v8"
+put(P8, M, "k1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), LST("2026-12-08T10:00:01Z", True, [("s-a", "- s-a: a"), ("s-b", "- s-b: b")], names=["s-a", "s-b", "s-sumida"], skillCount=3),
+                        A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])                                    # names cita s-sumida que o content não traz
+put(P8, M, "k2.jsonl", [U("2026-12-08T11:00:00Z", "[gascity] gastown.mayor • x"), LST("2026-12-08T11:00:01Z", True, [("s-a", "- s-a: a")]), LST("2026-12-08T11:00:02Z", False, [("s-b", "- s-b: b")], skillCount=9),
+                        A("2026-12-08T11:01:00Z", [TU("b2", "Bash")], "b2")])                                    # o delta diz skillCount 9 com 1 nome: incoerente
+put(P8, M, "k3.jsonl", [U("2026-12-08T12:00:00Z", "[gascity] gastown.mayor • x"), dict(LST("2026-12-08T12:00:01Z", True, [("s-a", "- s-a: a")]), timestamp=None),   # listagem SEM data: não dá para ordenar → some
+                        A("2026-12-08T12:01:00Z", [TU("b3", "Bash")], "b3")])
+rc, out, err = cli(P8, "--json"); d = JL(out)
+chk("V8 nenhuma das 3 sessões tem listagem medida: skill NÃO medida, cada motivo contado; tools completas",
+    (rc, d["complete"], d["skills_measurable"], d["skills"], d["cand_skills"], d["skill_listing_unmeasured_sessions"]),
+    (0, True, False, [], [], {"listagem inicial não bate com names/skillCount": 1, "delta não bate com names/skillCount": 1, "nenhum registro skill_listing": 1}))
+P8b = W + "/v8b"; put(P8b, M, "k1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), LST("2026-12-08T10:00:01Z", True, [("s-a", "- s-a: a")]), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+put(P8b, M, "k2.jsonl", [U("2026-12-08T11:00:00Z", "[gascity] gastown.mayor • x"), LST("2026-12-08T11:00:01Z", True, [("s-a", "- s-a: a"), ("s-b", "- s-b: b")], names=None), A("2026-12-08T11:01:00Z", [TU("b2", "Bash")], "b2")])
+rc, out, err = cli(P8b, "--json"); d = JL(out)
+chk("V8b uma sessão com listagem medida basta para a tabela (a incoerente só é contada); sem `names` não há como conferir e vale como NÃO medida",
+    (d["skills_measurable"], [x["name"] for x in d["skills"]], d["skill_listing_unmeasured_sessions"]), (True, ["s-a"], {"listagem inicial não bate com names/skillCount": 1}))
+rc, out, err = cli(P8b)
+chk("V8b texto: avisa que a listagem vem da sessão que a trouxe medida e quantas não", "a listagem vem da sessão mais recente que a trouxe medida; não medida em listagem inicial não bate com names/skillCount ×1" in out, True)
+
+# ── V9: transcrito só com eventos SEM timestamp: o uso conta (nunca esconde um uso) e a sessão entra na janela ──
+P9 = W + "/v9"
+put(P9, M, "u1.jsonl", [{"type": "user", "message": {"content": "[gascity] gastown.mayor • x"}}, {"type": "assistant", "message": {"id": "z1", "content": [TU("z1", "Bash")]}},
+                        {"type": "user", "uuid": "uz", "message": {"content": "<command-name>/s-q</command-name>"}},
+                        A("2026-12-08T13:00:01Z", [{"type": "tool_use", "id": "n2", "input": {}}], "w2")])   # tool_use SEM nome: rótulo explícito (não vira None nem derruba a ordenação)
+rc, out, err = cli(P9, "--json"); d = JL(out)
+chk("V9 sessão sem data (+1 registro datado): lida (1), dentro da janela por ter uso sem data, 2 eventos sem data contados; Bash 1 uso, /s-q 1 uso, tool sem nome 1 uso com rótulo",
+    (rc, d["complete"], d["sessions_read"], d["out_of_window"], d["undated_events"], {x["name"]: x["calls"] for x in d["tools"]}, [(x["name"], x["calls"]) for x in d["skills_used_unlisted"]]),
+    (0, True, 1, 0, 2, {"Bash": 1, "(tool sem nome)": 1}, [("s-q", 1)]))
+P9b = W + "/v9b"
+put(P9b, M, "u1.jsonl", [{"type": "user", "message": {"content": "[gascity] gastown.mayor • x"}}, {"type": "assistant", "message": {"id": "z1", "content": [TU("z1", "Bash")]}}])
+rc, out, err = cli(P9b, "--json"); d = JL(out)
+chk("V9b transcrito SÓ com eventos sem data: o uso não some (a sessão entra: 1 lida, Bash 1 uso, 1 evento sem data) — antes caía em 'sem evento na janela' levando o uso junto",
+    (rc, d["complete"], d["sessions_read"], d["out_of_window"], d["undated_events"], {x["name"]: x["calls"] for x in d["tools"]}), (0, True, 1, 0, 1, {"Bash": 1}))
+
+P9c = W + "/v9c"
+put(P9c, M, "c1.jsonl", [{"type": "user", "message": {"content": "[gascity] gastown.mayor • x"}}, {"type": "user", "uuid": "uq", "message": {"content": "<command-name>/s-q</command-name>"}}])      # só um /comando sem data
+put(P9c, M, "c2.jsonl", [{"type": "user", "message": {"content": "[gascity] gastown.mayor • x"}}, {"type": "attachment", "uuid": "um", "attachment": {"type": "skill_mention", "skillName": "s-m"}}])   # só uma @menção sem data
+rc, out, err = cli(P9c, "--json"); d = JL(out)
+chk("V9c /comando e @menção SEM data, cada um sozinho no transcrito: os dois usos contam e as 2 sessões entram (1 evento sem data cada)",
+    (rc, d["complete"], d["sessions_read"], d["out_of_window"], d["undated_events"], [(x["name"], x["calls"]) for x in d["skills_used_unlisted"]]), (0, True, 2, 0, 2, [("s-m", 1), ("s-q", 1)]))
+
+# ── V11: registro de uso de skill SEM nome legível (@menção sem skillName / invoked_skills com item sem nome ou lista que não é lista) não é atribuível: o transcrito vira ILEGÍVEL ──
+P11 = W + "/v11"
+put(P11, M, "m1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), ATT("2026-12-08T10:01:00Z", type="skill_mention", skillName="")])
+put(P11, M, "m2.jsonl", [U("2026-12-08T11:00:00Z", "[gascity] gastown.mayor • x"), ATT("2026-12-08T11:01:00Z", type="invoked_skills", skills=[{"name": "s-a"}, {"name": ""}, "lixo"])])
+put(P11, M, "m3.jsonl", [U("2026-12-08T12:00:00Z", "[gascity] gastown.mayor • x"), ATT("2026-12-08T12:01:00Z", type="invoked_skills", skills="s-a")])
+put(P11, M, "m4.jsonl", [U("2026-12-08T13:00:00Z", "[gascity] gastown.mayor • x"), ATT("2026-12-06T13:01:00Z", type="skill_mention", skillName="")])   # a menção sem nome é de ANTES da janela: não importa
+rc, out, err = cli(P11, "--json"); d = JL(out)
+chk("V11 três sessões ilegíveis (menção sem nome; 2 itens sem nome legível em invoked_skills; lista que não é lista); a de antes da janela segue legível; nenhuma candidata",
+    (rc, d["complete"], d["sessions_read"], sorted(d["unreadable_in_scope"]), d["cand_tools"], d["cand_skills"]),
+    (2, False, 1, [["town-hq--gc-agents-mayor/m1.jsonl", "1 registro(s) skill_mention/invoked_skills sem nome legível (uso não atribuível)"],
+                   ["town-hq--gc-agents-mayor/m2.jsonl", "2 registro(s) skill_mention/invoked_skills sem nome legível (uso não atribuível)"],
+                   ["town-hq--gc-agents-mayor/m3.jsonl", "1 registro(s) skill_mention/invoked_skills sem nome legível (uso não atribuível)"]], [], []))
+
+# ── V10: arquivo de SUBAGENTE ilegível/vazio faz a sessão inteira ILEGÍVEL (sem ele não se sabe se o subagente usou a tool): nunca zero uso ──
+P10 = W + "/v10"
+put(P10, M, "u2.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), A("2026-12-08T10:01:00Z", [TU("c1", "Bash")], "c1")])
+put(P10, M, "u3.jsonl", [U("2026-12-08T11:00:00Z", "[gascity] gastown.mayor • x"), A("2026-12-08T11:01:00Z", [TU("c2", "Bash")], "c2")])
+put(P10, M, "u4.jsonl", [U("2026-12-08T12:00:00Z", "[gascity] gastown.mayor • x"), A("2026-12-08T12:01:00Z", [TU("c3", "Bash")], "c3")])
+put(P10, M + "/u2/subagents", "agent-bad.jsonl", [A("2026-12-08T10:02:00Z", [TU("s1", "Workflow")], "s1", isSidechain=True), "{isto não é json"])
+os.makedirs(P10 + "/" + M + "/u3/subagents", exist_ok=True); open(P10 + "/" + M + "/u3/subagents/agent-empty.jsonl", "w").close()
+put(P10, M + "/u4/subagents", "agent-ok.jsonl", [{"type": "user", "timestamp": "2026-12-08T12:02:00Z", "isSidechain": True, "message": {"content": "x"}}, "[1, 2]"])   # registro que não é objeto
+rc, out, err = cli(P10, "--json"); d = JL(out)
+chk("V10 três sessões ilegíveis pelo subagente (linha corrompida / vazio / registro que não é objeto), cada uma com motivo; nenhuma candidata; o uso do Workflow no arquivo corrompido não entra",
+    (rc, d["complete"], d["sessions_read"], sorted(d["unreadable_in_scope"]), d["cand_tools"], d["cand_skills"]),
+    (2, False, 0, [["town-hq--gc-agents-mayor/u2.jsonl", "subagente agent-bad.jsonl: linha JSON ilegível"], ["town-hq--gc-agents-mayor/u3.jsonl", "subagente agent-empty.jsonl: nenhum registro (arquivo vazio)"],
+                   ["town-hq--gc-agents-mayor/u4.jsonl", "subagente agent-ok.jsonl: registro que não é objeto"]], [], []))
+
 print("\n".join(fails))
 print("DONE", len(fails))
 EOF
