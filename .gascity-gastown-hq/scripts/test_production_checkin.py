@@ -12,6 +12,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -64,6 +65,10 @@ def estados(achados):
     return {a["kind"]: a["estado"] for a in achados}
 
 
+def mc(f, disco, hora=1):
+    return PC.regra_maquina_cheia(f, disco, hora)
+
+
 class RegraZeroMergeadas(unittest.TestCase):
     def test_zero_na_hora_completa_e_anomalia(self):
         a = PC.regra_zero_mergeadas(funil([hora("h1", merg=3), hora("h2", merg=0)]))
@@ -102,6 +107,33 @@ class RegraZeroMergeadas(unittest.TestCase):
                 self.assertEqual(PC.regra_zero_mergeadas(funil([hora("h1", merg=torto)]))["estado"], "nao_medido")
 
 
+class RegraZeroMergeadasDesde(unittest.TestCase):
+    def test_hora_zerada_no_meio_e_examinada_mesmo_com_a_ultima_ok(self):
+        f = funil([hora("h1", merg=3), hora("h2", merg=0), hora("h3", merg=5)])
+        a = PC.regra_zero_mergeadas(f, desde="h1")
+        self.assertEqual(a["estado"], "anomalia")
+        self.assertIn("h2", a["texto"])
+        self.assertNotIn("h3", a["texto"])
+
+    def test_hora_ja_examinada_nao_volta(self):
+        f = funil([hora("h1", merg=0), hora("h2", merg=5)])
+        self.assertEqual(PC.regra_zero_mergeadas(f, desde="h1")["estado"], "ok")
+
+    def test_sem_hora_nova_vale_a_ultima(self):
+        f = funil([hora("h1", merg=3), hora("h2", merg=0)])
+        self.assertEqual(PC.regra_zero_mergeadas(f, desde="h2")["estado"], "anomalia")  # --force na mesma hora: a mesma resposta
+
+    def test_primeira_vez_ou_desde_torto_olha_so_a_ultima(self):
+        f = funil([hora("h1", merg=0), hora("h2", merg=5)])
+        for desde in (None, 7, ["h1"]):
+            with self.subTest(desde=desde):
+                self.assertEqual(PC.regra_zero_mergeadas(f, desde=desde)["estado"], "ok")
+
+    def test_hora_parcial_nunca_e_examinada(self):
+        f = funil([hora("h1", merg=3), hora("h2", merg=0, parcial=True)])
+        self.assertEqual(PC.regra_zero_mergeadas(f, desde="h0")["estado"], "ok")
+
+
 class RegraFila(unittest.TestCase):
     def test_abaixo_de_20_e_anomalia(self):
         a = PC.regra_fila_baixa(funil([hora("h1", fila=19)]))
@@ -124,42 +156,59 @@ class RegraFila(unittest.TestCase):
 
 class RegraMaquinaCheia(unittest.TestCase):
     def test_ram_alta_na_ultima_hora_e_anomalia(self):
-        a = PC.regra_maquina_cheia(funil([], rec_ok(mini16=serie(50.0, 91.5))), 400.0)
+        a = mc(funil([], rec_ok(mini16=serie(50.0, 91.5))), 400.0)
         self.assertEqual(estados(a)["maquina_cheia"], "anomalia")
 
     def test_ram_exatamente_90_e_anomalia_fronteira(self):
-        self.assertEqual(estados(PC.regra_maquina_cheia(funil([], rec_ok(mini16=serie(90.0))), 400.0))["maquina_cheia"], "anomalia")
-        self.assertEqual(estados(PC.regra_maquina_cheia(funil([], rec_ok(mini16=serie(89.9))), 400.0))["maquina_cheia"], "ok")
+        self.assertEqual(estados(mc(funil([], rec_ok(mini16=serie(90.0))), 400.0))["maquina_cheia"], "anomalia")
+        self.assertEqual(estados(mc(funil([], rec_ok(mini16=serie(89.9))), 400.0))["maquina_cheia"], "ok")
 
     def test_pico_antigo_ja_baixou_nao_e_anomalia(self):
-        a = PC.regra_maquina_cheia(funil([], rec_ok(mini16=serie(95.0, 60.0))), 400.0)
+        a = mc(funil([], rec_ok(mini16=serie(95.0, 60.0))), 400.0)
         self.assertEqual(estados(a)["maquina_cheia"], "ok")
 
     def test_cpu_alta_nao_conta(self):
         # a série de CPU do `rec_ok` é 99% o dia todo: o mini fica assim trabalhando
-        a = PC.regra_maquina_cheia(funil([], rec_ok(mini16=serie(40.0, 41.0))), 400.0)
+        a = mc(funil([], rec_ok(mini16=serie(40.0, 41.0))), 400.0)
         self.assertEqual(estados(a)["maquina_cheia"], "ok")
 
     def test_host_sem_leitura_e_citado_mas_nao_derruba_os_medidos(self):
         r = rec_ok(mini16=serie(40.0))
         r["hosts"]["hetzner"] = {"estado": "sem_leitura"}
-        a = PC.regra_maquina_cheia(funil([], r), 400.0)
+        a = mc(funil([], r), 400.0)
         self.assertEqual(estados(a)["maquina_cheia"], "ok")
         self.assertIn("hetzner", [x for x in a if x["kind"] == "maquina_cheia"][0]["texto"])
 
     def test_nenhuma_maquina_lida_e_nao_medido(self):
         r = {"estado": "ok", "hosts": {"mini16": {"estado": "sem_leitura"}}}
-        self.assertEqual(estados(PC.regra_maquina_cheia(funil([], r), 400.0))["maquina_cheia"], "nao_medido")
+        self.assertEqual(estados(mc(funil([], r), 400.0))["maquina_cheia"], "nao_medido")
 
     def test_recursos_ausente_ou_ilegivel_e_nao_medido(self):
         for r in (None, {"estado": "ausente", "hosts": {}}, {"estado": "ilegivel"}, {"estado": "ok", "hosts": "torto"}):
             with self.subTest(r=r):
-                self.assertEqual(estados(PC.regra_maquina_cheia(funil([], r), 400.0))["maquina_cheia"], "nao_medido")
+                self.assertEqual(estados(mc(funil([], r), 400.0))["maquina_cheia"], "nao_medido")
+
+    def test_leitura_velha_nao_vale_como_agora(self):
+        # série lida só às 0h: às 2h ainda vale (fronteira), às 3h já é velha = sem leitura, nunca «RAM cheia» nem «ok»
+        for hora_atual, esperado in ((0, "anomalia"), (2, "anomalia"), (3, "nao_medido"), (20, "nao_medido")):
+            with self.subTest(hora_atual=hora_atual):
+                self.assertEqual(estados(mc(funil([], rec_ok(mini16=serie(95.0))), 400.0, hora_atual))["maquina_cheia"], esperado)
+
+    def test_leitura_de_hora_futura_e_sem_leitura(self):
+        self.assertEqual(estados(mc(funil([], rec_ok(mini16=serie(None, 95.0))), 400.0, 0))["maquina_cheia"], "nao_medido")
+
+    def test_texto_diz_a_hora_da_leitura_e_a_maquina_velha_nao_derruba_a_fresca(self):
+        r = rec_ok(mini16=serie(None, None, None, 40.0), mbp=serie(95.0))  # a mbp leu a 95% às 0h: às 3h isso é velho, não «cheia agora»
+        a = [x for x in mc(funil([], r), 400.0, 3) if x["kind"] == "maquina_cheia"][0]
+        self.assertEqual(a["estado"], "ok")
+        self.assertIn("mbp (última leitura às 0h)", a["texto"])
+        r = rec_ok(mini16=serie(50.0, 93.0))
+        self.assertIn("93% às 1h", [x for x in mc(funil([], r), 400.0, 1) if x["kind"] == "maquina_cheia"][0]["texto"])
 
     def test_disco(self):
-        self.assertEqual(estados(PC.regra_maquina_cheia(funil([]), 5.9))["disco_baixo"], "anomalia")
-        self.assertEqual(estados(PC.regra_maquina_cheia(funil([]), 6.0))["disco_baixo"], "ok")
-        self.assertEqual(estados(PC.regra_maquina_cheia(funil([]), None))["disco_baixo"], "nao_medido")
+        self.assertEqual(estados(mc(funil([]), 5.9))["disco_baixo"], "anomalia")
+        self.assertEqual(estados(mc(funil([]), 6.0))["disco_baixo"], "ok")
+        self.assertEqual(estados(mc(funil([]), None))["disco_baixo"], "nao_medido")
 
 
 class RegraRitmo(unittest.TestCase):
@@ -201,15 +250,24 @@ class RegraRitmo(unittest.TestCase):
 
 # ------------------------------------------------------------------ a rodada inteira (subprocesso)
 
-BD_FALSO = """#!/bin/sh
-# registra a chamada; `list` devolve o que PCI_TEST_LIST diz; `create` devolve um id; PCI_TEST_BD_RC força o rc de tudo
-printf '%s\n' "$*" | tr '\n' ' ' >> "$PCI_TEST_DIR/bd.log"; echo >> "$PCI_TEST_DIR/bd.log"
-[ -n "$PCI_TEST_BD_RC" ] && exit "$PCI_TEST_BD_RC"
-case " $* " in
-  *" list "*) echo "${PCI_TEST_LIST:-[]}" ;;
-  *" create "*) echo "ga-teste1" ;;
-esac
-exit 0
+BD_FALSO = f"""#!{sys.executable}
+# registra a chamada. `list` devolve as linhas de PCI_TEST_LIST que casam com --status (lista separada por vírgula; sem --status = tudo que não é closed, como o bd) e --label: o filtro é HONRADO, senão o teste passaria com qualquer --status.
+# `create` devolve um id. PCI_TEST_BD_RC força o rc de tudo; PCI_TEST_BD_FAIL=list,create,comment força só esses subcomandos.
+import json, os, sys
+a = sys.argv[1:]
+open(os.path.join(os.environ["PCI_TEST_DIR"], "bd.log"), "a").write(" ".join(a).replace("\\n", " ") + "\\n")
+cmd = a[2] if len(a) > 2 else ""
+if os.environ.get("PCI_TEST_BD_RC") or cmd in os.environ.get("PCI_TEST_BD_FAIL", "").split(","):
+    sys.stderr.write("bd: Dolt indisponivel\\n")
+    sys.exit(int(os.environ.get("PCI_TEST_BD_RC") or 1))
+def arg(n):
+    return a[a.index(n) + 1] if n in a else None
+if cmd == "list":
+    st = (arg("--status") or "open,in_progress,blocked,deferred").split(",")
+    rows = [r for r in json.loads(os.environ.get("PCI_TEST_LIST", "[]")) if r.get("status", "open") in st and arg("--label") in r.get("labels", [arg("--label")])]
+    print(json.dumps(rows))
+elif cmd == "create":
+    print("ga-teste1")
 """
 NOTIFY_FALSO = """#!/bin/sh
 echo "$@" >> "$PCI_TEST_DIR/notify.log"
@@ -301,13 +359,24 @@ class Rodada(unittest.TestCase):
         self.assertEqual(res["avisar_agora"], ["zero_mergeadas"])
         self.assertEqual(len(self.log("notify.log")), 2)
 
-    def test_anomalia_que_persiste_comenta_a_bead_aberta_em_vez_de_criar_outra(self):
+    def test_anomalia_que_persiste_comenta_a_bead_viva_em_vez_de_criar_outra(self):
+        # a bead que um dog já pegou está `in_progress`, não `open`: é a MESMA bead (ga-nx5cqvk.4.1, gate 1/3, bloqueante 1)
         self.escrever_funil(funil([hora("2026-12-18T15", merg=0)]))
-        rc, res, _ = self.rodar("--force", PCI_TEST_LIST=json.dumps([{"id": "ga-aberta"}]))
-        self.assertEqual(rc, 0, res)
-        bd = self.log("bd.log")
-        self.assertFalse([l for l in bd if " create " in f" {l} "])
-        self.assertTrue([l for l in bd if " comment ga-aberta " in f" {l} "])
+        for status in ("open", "in_progress", "blocked", "deferred"):
+            with self.subTest(status=status):
+                rc, res, _ = self.rodar("--force", PCI_TEST_LIST=json.dumps([{"id": "ga-viva", "status": status}]))
+                self.assertEqual(rc, 0, res)
+                bd = self.log("bd.log")
+                self.assertFalse([l for l in bd if " create " in f" {l} "])
+                self.assertTrue([l for l in bd if " comment ga-viva " in f" {l} "])
+                os.remove(os.path.join(self.d, "bd.log"))
+                shutil.rmtree(os.path.join(self.d, "st"))
+
+    def test_bead_fechada_nao_conta_como_viva(self):
+        self.escrever_funil(funil([hora("2026-12-18T15", merg=0)]))
+        rc, res, _ = self.rodar("--force", PCI_TEST_LIST=json.dumps([{"id": "ga-velha", "status": "closed"}]))
+        self.assertEqual(res["bead"], "ga-teste1")
+        self.assertTrue([l for l in self.log("bd.log") if " create " in f" {l} "])
 
     def test_notify_que_falha_nao_conta_como_avisado(self):
         self.escrever_funil(funil([hora("2026-12-18T15", merg=0)]))
@@ -318,12 +387,82 @@ class Rodada(unittest.TestCase):
         self.assertEqual(res["avisar_agora"], ["zero_mergeadas"])
         self.assertEqual(self.estado()["anomalias"]["zero_mergeadas"]["ultimo_aviso"], AGORA + 60)
 
-    def test_bd_que_falha_nao_marca_avisado_e_repete(self):
+    def test_notify_que_falha_nao_cria_a_bead_de_novo_no_tick_seguinte(self):
         self.escrever_funil(funil([hora("2026-12-18T15", merg=0)]))
-        rc, res, _ = self.rodar("--force", agora=AGORA, PCI_TEST_BD_RC="1")
+        rc, res, err = self.rodar(agora=AGORA, PCI_TEST_NOTIFY_RC="7")
+        self.assertEqual(rc, 3)
+        self.assertFalse(res["entregue"])
+        self.assertNotIn("ultima_rodada", self.estado())  # a cadência não andou
+        rc, res, _ = self.rodar(agora=AGORA + 300, PCI_TEST_LIST=json.dumps([{"id": "ga-teste1", "status": "open"}]))  # o tick de 5 min mede de novo
+        self.assertEqual((rc, res["rodou"], res["bead"]), (0, True, "ga-teste1"))
+        bd = self.log("bd.log")
+        self.assertEqual(len([l for l in bd if " create " in f" {l} "]), 1)
+        self.assertFalse([l for l in bd if " comment " in f" {l} "])  # a bead desta ocorrência já existe: só o notify repete
+        self.assertEqual(self.estado()["anomalias"]["zero_mergeadas"]["ultimo_aviso"], AGORA + 300)
+        self.assertEqual(self.estado()["ultima_rodada"], AGORA + 300)
+
+    def test_bd_que_falha_ainda_avisa_o_humano_e_repete_no_tick_seguinte(self):
+        # gate 1/3, bloqueante 2: bead não criada e silêncio total, com a linha de saída igual à do sucesso
+        self.escrever_funil(funil([hora("2026-12-18T15", merg=0)]))
+        rc, res, err = self.rodar(agora=AGORA, PCI_TEST_BD_RC="1")
+        self.assertEqual(rc, 3)
         self.assertIsNone(res["bead"])
-        self.assertEqual(self.log("notify.log"), [])
+        self.assertFalse(res["entregue"])
+        self.assertIn("bd list falhou", err)
+        n = self.log("notify.log")
+        self.assertEqual(len(n), 1)
+        self.assertIn("bead NÃO criada", n[0])
         self.assertIsNone(self.estado()["anomalias"]["zero_mergeadas"]["ultimo_aviso"])
+        self.assertNotIn("ultima_rodada", self.estado())
+        self.assertNotIn("hora_zero_vista", self.estado())  # a hora zerada não foi «examinada»: o tick seguinte a vê de novo
+        rc, res, _ = self.rodar(agora=AGORA + 300, PCI_TEST_BD_RC="1")  # sem --force: o tick de 5 min mede de novo, mas não repete o notify
+        self.assertEqual((rc, res["rodou"]), (3, True))
+        self.assertEqual(len(self.log("notify.log")), 1)
+        rc, res, _ = self.rodar(agora=AGORA + 3 * 3600, PCI_TEST_BD_RC="1")  # o aviso «sem bead» tem o cooldown de 3 h
+        self.assertEqual(len(self.log("notify.log")), 2)
+        rc, res, _ = self.rodar(agora=AGORA + 3 * 3600 + 300)  # o bd volta: bead criada, notify com o id, estado fecha
+        self.assertEqual((rc, res["bead"]), (0, "ga-teste1"))
+        self.assertIn("ga-teste1", self.log("notify.log")[-1])
+        self.assertEqual(self.estado()["anomalias"]["zero_mergeadas"]["ultimo_aviso"], AGORA + 3 * 3600 + 300)
+        self.assertEqual(self.estado()["hora_zero_vista"], "2026-12-18T15")
+
+    def test_linha_de_saida_diz_quando_nao_entregou(self):
+        self.escrever_funil(funil([hora("2026-12-18T15", merg=0)]))
+        e = dict(self.env, PCI_TEST_BD_FAIL="create")
+        p = subprocess.run([sys.executable, "-I", SCRIPT, "--force"], capture_output=True, text=True, env=e, timeout=120)
+        self.assertEqual(p.returncode, 3)
+        self.assertIn("NÃO ENTREGUE", p.stdout)
+        self.assertIn("bd create falhou", p.stderr)
+
+    def test_estado_que_nao_grava_e_falha_visivel(self):
+        os.makedirs(os.path.join(self.d, "st", "state.json"))  # um diretório no lugar do arquivo: ler = ilegível, gravar = erro
+        rc, res, err = self.rodar("--force")
+        self.assertEqual(rc, 3)
+        self.assertIn("não gravei o estado", err)
+
+    def test_entrada_de_anomalia_torta_no_estado_nao_estoura(self):
+        self.escrever_funil(funil([hora("2026-12-18T15", merg=0)]))
+        os.makedirs(os.path.join(self.d, "st"))
+        with open(os.path.join(self.d, "st", "state.json"), "w") as f:
+            json.dump({"anomalias": {"zero_mergeadas": "torta", "fila_baixa": 7}}, f)
+        rc, res, err = self.rodar("--force")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(res["avisar_agora"], ["zero_mergeadas"])
+
+    def test_disco_nan_do_ambiente_e_nao_medido(self):
+        rc, res, _ = self.rodar("--force", PCI_DISK_FREE_GB="nan")
+        self.assertEqual(estados(res["achados"])["disco_baixo"], "nao_medido")
+
+    def test_hora_zerada_que_a_cadencia_pulou_ainda_e_examinada(self):
+        # rodada 1 viu até h15; a rodada 2, 62 min depois, já tem h16 (zero) e h17 (ok): h16 não pode passar sem exame
+        self.escrever_funil(funil([hora("2026-12-18T15", merg=4)]))
+        self.rodar("--force", agora=AGORA)
+        self.assertEqual(self.estado()["hora_zero_vista"], "2026-12-18T15")
+        self.escrever_funil(funil([hora("2026-12-18T15", merg=4), hora("2026-12-18T16", merg=0), hora("2026-12-18T17", merg=6)]))
+        rc, res, _ = self.rodar("--force", agora=AGORA + 3700)
+        self.assertEqual(res["avisar_agora"], ["zero_mergeadas"])
+        self.assertIn("T16", [a for a in res["achados"] if a["kind"] == "zero_mergeadas"][0]["texto"])
+        self.assertEqual(self.estado()["hora_zero_vista"], "2026-12-18T17")
 
     def test_anomalia_resolvida_sai_do_estado_e_volta_a_avisar(self):
         self.escrever_funil(funil([hora("2026-12-18T15", merg=0)]))
