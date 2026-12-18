@@ -106,8 +106,9 @@ mutant "a pergunta vale para id que não é wa-*" $'  [[ "$_id" == wa-* ]] || re
 mutant "o shadow (que só observa) também adota e pergunta" $'  case "${PILOT_WA_NODE_ROUTE-}" in label|auto) ;; *) _TNF_STOP=1; return 1 ;; esac' $'  case "${PILOT_WA_NODE_ROUTE-}" in label|auto|shadow) ;; *) _TNF_STOP=1; return 1 ;; esac'
 mutant "modo de rota ilegível pergunta ao nó" $'  case "${PILOT_WA_NODE_ROUTE-}" in label|auto) ;; *) _TNF_STOP=1; return 1 ;; esac' $'  case "${PILOT_WA_NODE_ROUTE-}" in off|shadow) _TNF_STOP=1; return 1 ;; esac'
 mutant "o disjuntor aberto não segura a pergunta" $'  if _pilot_node_breaker_open; then\n    log "  ga-r3jqo3p:' $'  if false; then\n    log "  ga-r3jqo3p:'
-mutant "loja ilegível não deixa a pergunta inerte" $'  [ -n "$_store" ] || return 1' $'  :'
-mutant "adoção que falhou não impede a pergunta" $'  _pilot_wa_node_adopt "$_id" "$_store" || return 1' $'  _pilot_wa_node_adopt "$_id" "$_store" || true'
+# (ga-qll5h4i: as duas guardas abaixo passaram de `[ -n … ] || return 1` / `adopt … || return 1` para um `if` que também diz o motivo; a âncora é o `if` e o mutante continua desligando a mesma guarda)
+mutant "loja ilegível não deixa a pergunta inerte" $'  if [ -z "$_store" ]; then\n    _TNF_NOT_ASKED="store-unreadable"' $'  if false; then\n    _TNF_NOT_ASKED="store-unreadable"'
+mutant "adoção que falhou não impede a pergunta" $'  if ! _pilot_wa_node_adopt "$_id" "$_store"; then\n    _TNF_NOT_ASKED="adopt-refused"' $'  _pilot_wa_node_adopt "$_id" "$_store" || true\n  if false; then\n    _TNF_NOT_ASKED="adopt-refused"'
 mutant "o nó que recusa não recebe a rota de volta" $'      _pilot_wa_node_unadopt "$_id" "$_store" || true\n      [ "${_PWN_APPLY_RC:-}" != 12 ] || _TNF_STOP=1\n      return 1 ;;' $'      [ "${_PWN_APPLY_RC:-}" != 12 ] || _TNF_STOP=1\n      return 1 ;;'
 mutant "nó cheio (apply rc 12) não para as perguntas" $'      [ "${_PWN_APPLY_RC:-}" != 12 ] || _TNF_STOP=1\n      return 1 ;;' $'      return 1 ;;'
 mutant "«segura» (rc 2) vira «o mini abre»" $'      _TNF_STOP=1\n      return 2 ;;' $'      _TNF_STOP=1\n      return 1 ;;'

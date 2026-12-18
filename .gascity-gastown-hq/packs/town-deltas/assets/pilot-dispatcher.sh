@@ -13394,12 +13394,18 @@ _pilot_yield_stall_check() {
 # _topup_node_first_try faz a pergunta ANTES do spawn local, com o MESMO gancho (o veto de rótulo, a reserva do P0/P1, o mini 16 primeiro e o Hetzner depois e o orçamento de spawn lento são dele; o MBP, com a presença do Athos, NÃO é perguntado aqui: _pilot_mbp_node_decide segue só em dispatch_one); o que esta função
 # acrescenta é só adotar a bead (tirar o carimbo, que o apply recusa), devolver o carimbo quando o nó não fica com ela e, quando fica, gravar o que o despacho normal grava (story:in-flight, pilot:dispatched, pilot.dispatched_at).
 # Devolve 0 = o nó ficou com a bead (o mini NÃO abre sessão) · 1 = nada ficou escrito (ou a rota foi devolvida): o spawn do mini segue como sempre · 2 = não sei se o nó ficou com ela: segura (sem mini, sem devolver a rota; a próxima varredura relê).
-# _TNF_STOP=1 na volta = não pergunte mais ao nó nesta passada (nó cheio, disjuntor aberto, orçamento de spawn lento gasto, modo que não move bead). Roda no shell de quem chama (nunca por $(...)): grava _TNF_STOP e os _PWN_*.
+# _TNF_STOP=1 na volta = não pergunte mais ao nó nesta passada (nó cheio, disjuntor aberto, orçamento de spawn lento gasto, modo que não move bead). Roda no shell de quem chama (nunca por $(...)): grava _TNF_STOP, _TNF_NOT_ASKED e os _PWN_*.
+# _TNF_NOT_ASKED na volta (ga-qll5h4i) = o nó NÃO foi perguntado de uma bead que cabia perguntar, por falha: «store-unreadable» (nenhuma loja devolveu a bead) ou «adopt-refused» (a adoção devolveu 1). Vazio = a bead foi perguntada, ou não
+# cabia perguntar (rota off/shadow, id que não é wa-*, disjuntor aberto, orçamento gasto, peça faltando: o desenho ou o aviso próprio já dizem isso). Cada caso com motivo sai com UMA linha reason=<motivo> e _pilot_pool_topup soma
+# not-asked=N no fim da passada: é a parte «não perguntada por falha» de «36 spawns do top-up contra 3 decisões node-first (on)». Ficam fora dessa conta, por desenho, as beads além do teto de perguntas da passada (PILOT_TOPUP_NODE_MAX)
+# e as que vêm depois de um _TNF_STOP: seguem o top-up de antes sem pergunta. Zerado a cada chamada: o motivo de uma bead nunca vaza para a seguinte.
 _TNF_STOP=0
+_TNF_NOT_ASKED=""
 _TNF_MISSING_WARNED=0   # o aviso de «peça do gancho ausente» sai uma vez por varredura (o processo vive uma varredura)
 _topup_node_first_try() {
   local _pool="${1:-}" _id="${2:-}" _store="" _rc=0 _f
   _TNF_STOP=0
+  _TNF_NOT_ASKED=""
   [ "$_pool" = "wa-worker" ] || return 1
   [[ "$_id" == wa-* ]] || return 1
   # vazio (variável ausente ou vazia) → o nó NÃO é perguntado, o top-up de antes; falhou/ilegível (off, shadow, qualquer outro texto) → idem, INERTE. Só label e auto movem bead: adotar para o shadow, que só observa, seria escrever à toa.
@@ -13430,11 +13436,21 @@ _topup_node_first_try() {
     return 1
   fi
   # a loja que tem a bead (o top-up lê HQ e as lojas dos rigs). vazio (nenhuma loja a tem) e falhou/ilegível (a leitura não respondeu) → o MESMO aqui, e inerte: sem saber onde a bead mora o nó NÃO é perguntado (adotar seria escrever
-  # numa loja que eu chutei) e o mini abre como antes.
+  # numa loja que eu chutei) e o mini abre como antes — mas DITO, nunca calado (ga-qll5h4i): UMA linha reason=store-unreadable e a bead entra na conta not-asked do fim da passada. _topup_pending_store devolve 1 sem imprimir tanto para «a bead
+  # não está em loja nenhuma» quanto para «o bd falhou ou estourou o prazo»; a linha não finge distinguir os dois.
   _store=$(_topup_pending_store "$_pool" "$_id") || _store=""
-  [ -n "$_store" ] || return 1
-  # o apply do nó só aceita bead SEM rota. vazio (a bead já está sem rota) → segue; falhou/ilegível (leitura que falhou, dono ou rota que apareceram, escrita que não pegou) → 1: a bead não vai ao nó e o mini abre como antes.
-  _pilot_wa_node_adopt "$_id" "$_store" || return 1
+  if [ -z "$_store" ]; then
+    _TNF_NOT_ASKED="store-unreadable"
+    warn "ga-qll5h4i: top-up de $_pool NÃO pergunta ao nó para $_id — reason=store-unreadable (nenhuma loja que o top-up lê devolveu a bead: o bd falhou ou estourou o prazo, ou ela já não está lá; a leitura não distingue); o top-up dela segue como antes do nó (o mini abre, salvo as travas de sempre)."
+    return 1
+  fi
+  # o apply do nó só aceita bead SEM rota. vazio (a bead já está sem rota) → segue; falhou/ilegível (leitura que falhou, dono ou rota que apareceram, escrita que não pegou) → 1: a bead não vai ao nó e o mini abre como antes — também DITO
+  # (ga-qll5h4i): UMA linha reason=adopt-refused e a conta not-asked. A adoção devolve 1 para todos esses casos e não os distingue; a linha diz isso em vez de escolher um.
+  if ! _pilot_wa_node_adopt "$_id" "$_store"; then
+    _TNF_NOT_ASKED="adopt-refused"
+    warn "ga-qll5h4i: top-up de $_pool NÃO pergunta ao nó para $_id — reason=adopt-refused (a adoção devolveu 1: a leitura ou a escrita da bead falhou, ou ela já não está livre; a adoção não distingue); o top-up dela segue como antes do nó (o mini abre, salvo as travas de sempre)."
+    return 1
+  fi
   _pilot_wa_node_decide "$_id" "$_store" wa-worker || _rc=$?
   case "$_rc" in
     0)
@@ -13478,7 +13494,7 @@ _topup_node_first_max() {
 _pilot_pool_topup() {
   local _pool="$1" _max="$2"
   local _live _global _pending _mig _spawned_here=" "
-  local _tnf_max=0 _tnf_n=0 _tnf_stop=0 _tnf_rc=0
+  local _tnf_max=0 _tnf_n=0 _tnf_stop=0 _tnf_rc=0 _tnf_na=0
 
   # ga-2hd02v.1.20: the NODE-ONLY pass (disk floor) opens no pool session, and this is the first gate so nothing below is read or spawned. A pool session runs on the MINI, whose disk is what the pause protects.
   # vazio (variável nunca definida) → varredura normal, o top-up segue; falhou/ilegível (qualquer valor que não seja 1) → idem. O pulo só acontece com o valor 1, que só o gate do disk floor grava (disco CONFIRMADO baixo + on, depois de zerar a variável): uma leitura que falhou nunca vira pulo.
@@ -13642,6 +13658,9 @@ _pilot_pool_topup() {
       _tnf_n=$((_tnf_n + 1))
       _tnf_rc=0; _topup_node_first_try "$_pool" "$_pending" || _tnf_rc=$?
       [ "${_TNF_STOP:-0}" != 1 ] || _tnf_stop=1
+      # ga-qll5h4i: a bead que o top-up TENTOU perguntar ao nó e não chegou a perguntar (loja ilegível, adoção recusada) entra na conta do fim da passada; a linha com o motivo dela já saiu em _topup_node_first_try. vazio
+      # (_TNF_NOT_ASKED vazio ou ausente: o nó foi perguntado, ou não cabia perguntar) → nada a contar; qualquer texto (hoje store-unreadable ou adopt-refused; um motivo novo que a função passe a ter também) → conta.
+      [ -z "${_TNF_NOT_ASKED:-}" ] || _tnf_na=$((_tnf_na + 1))
       case "$_tnf_rc" in
         0) _spawned_here="$_spawned_here$_pending "; continue ;;
         2) break ;;
@@ -13699,6 +13718,12 @@ _pilot_pool_topup() {
       break
     fi
   done
+  # ga-qll5h4i: o fim da passada. Quantas beads o top-up tentou perguntar ao nó e não chegou a perguntar (a parte «não perguntada por falha» de «N spawns do top-up contra M decisões node-first (on)»): cada uma tem a sua linha reason=… acima.
+  # Só com N > 0: sem falha não há linha, a passada em que o nó respondeu não ganha ruído. `return 0` explícito: o arquivo roda com set -e e esta função é chamada sem `||` no nível de cima, então o status dela não pode depender do `if` abaixo.
+  if [ "$_tnf_na" -gt 0 ]; then
+    log "  ga-qll5h4i: top-up de $_pool — fim da passada: not-asked=$_tnf_na (beads que o top-up tentou perguntar ao nó e NÃO chegou a perguntar, por loja ilegível ou adoção recusada; cada uma tem a sua linha acima, com o motivo); elas seguiram o top-up de antes do nó (o mini abre, salvo as travas de sempre)."
+  fi
+  return 0
 }
 # _pilot_heal_hq_blind_routes — ga-vp2zr0 (a): an HQ-store bead never KEEPS the gc.routed_to of a pool that does not
 # read HQ. wa-worker and ps-worker each read their own rig clone, so such a bead is invisible to every worker of
