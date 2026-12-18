@@ -12,9 +12,12 @@ Cada caso existe por um erro que esta medição teria:
   * bead SEM sessão de construtor no ledger = "construtor NÃO MEDIDO": fica fora das médias e é contado (nunca custo zero).
   * sem ledger / sem log do gate = SEM DADO (exit 3), nunca "0 mergeadas".
   * contas: percentual e fim da janela vêm do store de uso. Ritmo = % ÷ fração da janela decorrida; projeção = ritmo; "chega" só se a
-    projeção < 100. Percentual null/ilegível, fim da janela null/ilegível, leitura velha (stale/ok=false), janela já vencida ou recém aberta (< 5%) = "NÃO MEDIDO" — nunca
-    "chega" por falta de dado. Conta já em 100% = "NO TETO".
-  * controles de mutação: cada mutante da tabela MUTANTS tem que ser reprovado por pelo menos um caso.
+    projeção < 100. Percentual null/ilegível (texto, negativo, NaN, ±Infinity, inteiro que não cabe em float), weekly_all que não é objeto, fim da janela null/ilegível, leitura
+    velha (stale/ok=false), janela já vencida ou recém aberta (< 5%) = "NÃO MEDIDO" — nunca "chega" por falta de dado. Conta já em 100% = "NO TETO".
+  * store legível sem nenhuma conta (`accounts: []`) = SEM DADO (exit 3), nunca "0 chegam": o épico espera as 4 contas, e o sumário todo zerado se leria "ninguém está acima do ritmo".
+  * janela inválida (--from que não é data, --since-days <= 0 ou não finito) = erro de uso (exit 2), nunca relatório vazio nem o histórico inteiro. Os casos de borda (AAAAMMDD, semana
+    ISO, 0, nan, percent Infinity, weekly_all falso...) moram no merged-token-meter.raro.selftest.py (travado pelo repro-lock, ga-63kd31e); este selftest também o roda.
+  * controles de mutação: cada mutante da tabela MUTANTS tem que ser reprovado por pelo menos um caso deste selftest OU do selftest travado.
 """
 import datetime as dt
 import importlib.util
@@ -27,6 +30,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TOOL = Path(os.environ.get("MTM_TOOL") or HERE / "merged-token-meter.py")
+RARO = HERE / "merged-token-meter.raro.selftest.py"       # a trava de teste da ga-63kd31e: casos de borda da janela e das contas; MTM_TOOL também o aponta para um mutante
 NOW = dt.datetime(2026, 12, 18, 12, 0, 0, tzinfo=dt.timezone.utc)
 NOW_ENV = NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -127,9 +131,14 @@ def iso(d):
     return d.strftime("%Y-%m-%dT%H:%M:%S+00:00")
 
 
+def good_accounts():
+    # um store legível com UMA conta boa: `accounts: []` é SEM DADO (exit 3), então o relatório que só confere as mergeadas precisa de um store que não seja vazio
+    return [account("ok", 30, iso(NOW + dt.timedelta(days=3.5)))]
+
+
 def test_merged(tmp):
     print("• bead mergeada: dia, rodadas, billable")
-    p, j = jrun(tmp, SESSIONS, GATE, [], "--from", "2026-12-17", expect_rc=0)
+    p, j = jrun(tmp, SESSIONS, GATE, good_accounts(), "--from", "2026-12-17", expect_rc=0)
     check("exit 0 com ledger e log lidos", p.returncode == 0, p.stderr[-300:])
     if j is None:
         check("saída é JSON", False, p.stdout[-300:])
@@ -171,9 +180,9 @@ def test_merged(tmp):
 
 def test_window(tmp):
     print("• janela")
-    p, j = jrun(tmp, SESSIONS, GATE, [], "--from", "2026-12-18", expect_rc=0)
+    p, j = jrun(tmp, SESSIONS, GATE, good_accounts(), "--from", "2026-12-18", expect_rc=0)
     check("--from 2026-12-18: só a C entra", j is not None and sorted(j["merged"]["beads"]) == ["wa-C"], str(j and sorted(j["merged"]["beads"])))
-    p, j = jrun(tmp, SESSIONS, GATE, [], "--since-days", "1", expect_rc=0)
+    p, j = jrun(tmp, SESSIONS, GATE, good_accounts(), "--since-days", "1", expect_rc=0)
     check("--since-days 1 (agora = 18/12 12h): corte 17/12 12h => C e F entram (B, A de manhã ficam fora)",
           j is not None and sorted(j["merged"]["beads"]) == ["wa-C", "wa-F"], str(j and sorted(j["merged"]["beads"])))
 
@@ -253,9 +262,10 @@ def test_accounts(tmp):
     check("store ilegível: exit 3 e o motivo diz ilegível (não vira 'sem contas')", p.returncode == 3 and "ilegível" in p.stdout, p.stdout[-300:])
     p = run(tmp, SESSIONS, GATE, [], "--from", "2026-12-17", store=json.dumps(dict(accounts="x")), expect_rc=3)
     check("store com `accounts` que não é lista: exit 3, ilegível", p.returncode == 3 and "ilegível" in p.stdout, p.stdout[-300:])
-    p, j = jrun(tmp, SESSIONS, GATE, [], "--from", "2026-12-17", expect_rc=0)
-    check("store legível com 0 contas: exit 0, lista vazia e sumário zerado (contagem, não medida)",
-          p.returncode == 0 and j["accounts"] == [] and j["accounts_summary"] == dict(chega=0, nao_chega=0, no_teto=0, nao_medido=0), p.stdout[-300:])
+    p, j = jrun(tmp, SESSIONS, GATE, [], "--from", "2026-12-17", expect_rc=3)
+    check("store legível com 0 contas: exit 3, SEM DADO (o épico espera as 4; sumário zerado leria 'ninguém acima do ritmo'), contas e sumário null, as mergeadas ainda saem",
+          p.returncode == 3 and j is not None and j["accounts"] is None and j["accounts_summary"] is None and any("conta" in s for s in j["sem_dado"])
+          and j["merged"]["coverage"]["merged"] == 4, p.stdout[-300:])
     p, j = jrun(tmp, SESSIONS, GATE, [account(None, 30, iso(NOW + dt.timedelta(days=3.5)))], "--from", "2026-12-17", expect_rc=0)
     check("conta sem label: sai como conta-1, o e-mail NÃO vaza no JSON nem no texto",
           j["accounts"][0]["label"] == "conta-1" and "invalid" not in p.stdout, p.stdout[-300:])
@@ -270,6 +280,19 @@ def test_text(tmp):
     check("texto diz que a métrica é billable e que cache_read vai à parte", "billable" in p.stdout and "cache_read" in p.stdout)
 
 
+def test_raro():
+    print("• selftest travado (ga-63kd31e): casos de borda da janela e das contas")
+    if os.environ.get("MTM_NO_RARO"):                         # o filho de um mutante já é julgado por ele em test_mutants
+        return
+    # vazio (arquivo ausente) -> o python sai com rc 2 e o caso reprova, nunca "passou por não ter o que rodar"; falhou/ilegível (rc != 0, estouro de prazo) -> reprova com a saída
+    try:
+        r = subprocess.run([sys.executable, "-B", "-I", str(RARO)], capture_output=True, text=True, env=dict(os.environ, MTM_TOOL=str(TOOL)), timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        check("selftest travado (merged-token-meter.raro.selftest.py) roda", False, repr(e))
+        return
+    check("selftest travado (merged-token-meter.raro.selftest.py) verde contra o script", r.returncode == 0 and " 0 falhas" in r.stdout, r.stdout[-300:] + r.stderr[-300:])
+
+
 MUTANTS = [
     # (nome, trecho do script, troca) — cada um é um erro plausível; o selftest inteiro roda contra a cópia mutada e tem que REPROVAR
     ("remerge sobrescreve o 1º PASS (o dia anda)", 'if r["bead"] in first_pass:', "if False:"),
@@ -277,16 +300,25 @@ MUTANTS = [
     ("qualquer sessão atribuída conta como construtor medido", 'measured = bool(p and p["builder_ids"])', "measured = bool(p)"),
     ("total de bead não medida vira o piso", 'if measured else None, cache_read', "if p else None, cache_read"),
     ("média de zero beads vira 0", "return (sum(xs) / len(xs)) if xs else None", "return (sum(xs) / len(xs)) if xs else 0"),
-    ("--from ignorado", 'if from_day and m["day"] < from_day:', "if False:"),
-    ("--since-days ignorado", 'if cutoff and m["ts"] < cutoff:', "if False:"),
+    ("--from ignorado", 'if from_day is not None and m["day"] < from_day:', "if False:"),
+    ("--since-days ignorado", 'if cutoff is not None and m["ts"] < cutoff:', "if False:"),
     ("ledger vazio vira 'nada mergeado'", "if rows and runs is not None else None", "if runs is not None else None"),
     ("percentual null vira 0%", 'return nm("percentual semanal ausente (null)")', "pct = 0"),
     ("leitura velha vale", 'if a.get("stale") or a.get("ok") is not True:', "if False:"),
-    ("percentual negativo ou NaN projeta", "or not (0 <= pct):", ":"),
+    ("percentual negativo, NaN ou Infinity projetam", "and math.isfinite(pct) and pct >= 0", ""),
+    ("percentual negativo projeta", "and pct >= 0", ""),
     ("janela vencida vale", "if end <= now:", "if False:"),
     ("conta no teto vira projeção", "if pct >= 100:", "if False:"),
     ("janela recém aberta projeta", "if frac < MIN_ELAPSED:", "if False:"),
     ("conta sem label vaza o e-mail", 'str(a.get("label") or f"conta-{idx + 1}")', 'str(a.get("label") or a.get("email"))'),
+    ("store sem nenhuma conta vale como contagem zerada", "if not accts:", "if False:"),
+    # os de baixo são reprovados pelo selftest TRAVADO (ga-63kd31e), onde moram os casos de borda; este selftest sozinho não os alcança
+    ("percentual Infinity vira 'no teto'", "and math.isfinite(pct) and pct >= 0", "and pct >= 0"),
+    ("weekly_all falso (0, [], \"\", false) lê como ausente", '{} if a.get("weekly_all") is None else a["weekly_all"]', 'a.get("weekly_all") or {}'),
+    ("inteiro grande demais para float derruba o relatório", "except OverflowError:", "except ZeroDivisionError:"),
+    ("--from valida e joga fora o valor lido (sem normalizar)", "a.from_day = dt.date.fromisoformat(a.from_day).isoformat()", "dt.date.fromisoformat(a.from_day)"),
+    ("--from vazio lê como janela não dada", "if a.from_day is not None:", "if a.from_day:"),
+    ("--since-days 0, negativo ou não finito vale", "not (math.isfinite(a.since_days) and a.since_days > 0)", "False"),
 ]
 
 
@@ -301,9 +333,12 @@ def test_mutants(tmp):
         mut.write_text(src.replace(old, new, 1))
         if not (tmp / "bead-token-meter.py").exists():       # o script carrega o medidor por bead IRMÃO dele: a cópia mutada precisa de um ao lado
             (tmp / "bead-token-meter.py").symlink_to(HERE / "bead-token-meter.py")
-        # o mutante roda o selftest INTEIRO contra a cópia; precisa reprovar pelo menos um CASO (rc 1 com "FALHOU"), não só quebrar (traceback, rc 1 sem caso)
-        env = dict(os.environ, MTM_TOOL=str(mut), MTM_NO_MUTANTS="1")
+        # o mutante roda o selftest INTEIRO contra a cópia; precisa reprovar pelo menos um CASO (rc 1 com "FALHOU"), não só quebrar (traceback, rc 1 sem caso).
+        # O que este selftest não alcança, o selftest travado (casos de borda da ga-63kd31e) julga contra a mesma cópia.
+        env = dict(os.environ, MTM_TOOL=str(mut), MTM_NO_MUTANTS="1", MTM_NO_RARO="1")
         r = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve())], capture_output=True, text=True, env=env, timeout=300)
+        if not (r.returncode == 1 and "FALHOU:" in r.stdout):
+            r = subprocess.run([sys.executable, "-B", "-I", str(RARO)], capture_output=True, text=True, env=env, timeout=300)
         check(f"mutante '{name}' reprovado por um caso", r.returncode == 1 and "FALHOU:" in r.stdout, r.stdout[-300:] + r.stderr[-300:])
 
 
@@ -315,6 +350,7 @@ def main():
         test_third_state(tmp)
         test_accounts(tmp)
         test_text(tmp)
+        test_raro()
         if not os.environ.get("MTM_NO_MUTANTS"):
             test_mutants(tmp)
     print(f"\n{N_OK} ok, {len(FAILS)} falhas")
