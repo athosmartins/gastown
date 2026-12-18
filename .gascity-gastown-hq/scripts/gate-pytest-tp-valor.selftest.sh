@@ -2,7 +2,7 @@
 # gate-pytest-tp-valor.selftest.sh — hermético: mbp-run.sh, o python3 e o taskpolicy são stubs; nada toca o MBP, o live nem o city real.
 #
 # Contents
-#   Achados · O que fica · Casos · Como ler a saída
+#   Achados · O que fica · Casos · Como ler a saída · Equivalentes declarados
 #
 # ACHADOS (raros do gate de wa-nqckvvp, run ga-h3nxn9tt; bead wa-6b0on06): o VALOR de GATE_PYTEST_TASKPOLICY decide se o pytest que roda AQUI
 #   sai sob `taskpolicy -c utility`, e dois jeitos de errar o valor falhavam em silêncio ou quebravam o teste:
@@ -15,8 +15,14 @@
 #   log ganha "tp": off | on | missing | refused | invalid (campo ausente = nada rodou aqui, o pytest foi só ao MBP).
 #   `on` sem taskpolicy executável (nó Linux) continua SEM ruído na tela (é o desenho), mas o log diz tp=missing.
 # CASOS: 1 caminho absoluto que não existe / sem permissão de execução · 2 nome nu e `OFF` (inclui o `true` que existe no cwd) · 3 caminho relativo ·
-#   4 o que continua valendo (absoluto executável, on, off, sem variável, vazia, taskpolicy que recusa) · 5 verde no MBP: sem campo tp · 6 `on` sem taskpolicy.
+#   4 o que continua valendo (absoluto executável, on, off, sem variável, vazia, taskpolicy que recusa) · 5 verde no MBP: sem campo tp · 6 `on` sem taskpolicy ·
+#   7 tp_resolve chamada direto (extraída do script): decide o estado (já resolvida: não decide de novo) e sai 0 em TODOS (off, vazia, inválido, ausente, sem permissão, executável, que recusa, on pelo PATH, já resolvida).
 # COMO LER A SAÍDA: só as linhas FAIL e o resumo (SELFTEST_VERBOSE=1 mostra as ok); o repro-lock lê as últimas 12 linhas.
+# EQUIVALENTES DECLARADOS (lastro hq-mutants, rodízio de 18/12, ga-rsyjrv1): os sobreviventes de gate-pytest.sh que não são de tp_resolve, e o irmão do laço de opções que o motor ainda não listou (sobrevive, medido), ficam declarados AQUI (o registro lê os dois selftests da
+#   família; este é o curto). Os `return 0` -> `return 1` de tp_resolve não se declaram: morrem no caso 7.
+# EQUIVALENT 4b1861e769 6b32323263: `-lt` por `-le` no `while [ $i -lt ${#f} ]` de user_r (L146 hoje) e de user_qq (L163 hoje): com i = ${#f} o `c=${f:$i:1}` le vazio e nenhum braço do case (user_r: r, k|m|p|c|o|n|W; user_qq: q, v, k|m|p|c|o|n|W|r) casa com vazio, e o i+1 seguinte encerra o laco do mesmo jeito. MEDIDO em 18/12: user_r e user_qq extraidas do script real, original x `-le`, sobre 54256 casos (toda flag "-" + ate 4 caracteres de um alfabeto com as letras dos dois case, e grupos de varias flags), bash 3.2.57 e 5.3.15: 0 divergencias; um controle que muda o comportamento (o laco para um caractere antes do fim) diverge em 511. Ids novos das mesmas trocas que 0d2104d20e ec78bd7950 2302077770 e 91cf3c7014 declararam em gate-pytest.selftest.sh quando a linha andou
+# EQUIVALENT 30fcae7ecf: `-gt 0` por `-ge 0` em `elif [ "$nids" -gt 0 ] && [ $ids_fora -eq 1 ]` (L479 hoje): so difere com nids = 0, e ai ids_fora e 0 (ele so vira 1 dentro do laco, para um id NAO vazio, e nids = `grep -c .` conta a mesma linha nao vazia; em locale UTF-8 o sed que tira os ids ja rejeita o byte invalido, `illegal byte sequence`, e a linha nem existe; em C o `.` do grep o conta). MEDIDO em 18/12 com o pipeline real (sed | sed | sort, printf | grep -c ., o laco) sobre 22 entradas (vazia, so espaco, tab, CR, bytes invalidos, UTF-8, NUL, ESC) em 5 valores de LC_ALL no macOS (BSD grep e sed): 110 casos, 0 divergencias; um controle (`-gt 1`) diverge em 84. GNU sed e grep nao foram medidos: o argumento por escrito vale (sed e grep leem `.` na mesma locale). Id novo da troca que 2754dbb251 e b9a1933e3a declararam em gate-pytest.selftest.sh quando a linha andou
+# EQUIVALENT e510f429b4: `-gt 0` por `-ge 0` em `while [ $# -gt 0 ]` do laco das opcoes (L105 hoje): com $# = 0 o case le $1 vazio (o script nao tem `set -u`) e sai pelo `*) break`, o mesmo que sair do laco. MEDIDO em 18/12: original x mutante sobre 10 formas de uso (sem argumento, --dir e --repo que consomem tudo e deixam $# = 0 dentro do laco, um deles sem valor, -h, com e sem --): rc, stdout e stderr identicos nas 10; um controle (`-gt 1`) diverge em 3. Id novo da troca que 13d386aabe e 6af9d6514a declararam em gate-pytest.selftest.sh quando a linha andou
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 GP="$HERE/gate-pytest.sh"
@@ -125,6 +131,34 @@ else
   reset; export GATE_PYTEST_TASKPOLICY=on
   ( PATH="$T/semtp:/usr/bin:/bin" STUB_LOCAL_RC=3 "$T/gp-sem-tp.sh" --repo wa --dir "$T/wt" -- tests/test_a.py -q >"$T/out" 2>"$T/err" ); rc=$?
   expect "6 on sem taskpolicy: o rc é o do pytest" 3 "$rc"; sem_prefixo "6 on sem taskpolicy"; sem_aviso "6 on sem taskpolicy (o desenho: nó Linux sem ruído)"; log_tp "6 on sem taskpolicy" missing
+fi
+
+# 7 tp_resolve chamada DIRETO (extraída do script, como o json_list do gate-pytest.selftest.sh): o desenho é fail-open — valor que não vale, taskpolicy ausente ou que recusa NUNCA impedem o pytest de rodar — e este caso
+#   fixa que o rc 0 da função faz parte disso. Hoje ninguém lê esse rc (a chamada em run_local é uma linha solta, o script não usa `set -e` e nenhum chamador do repo liga errexit), então um `return 1` no lugar de qualquer um dos quatro `return 0`
+#   passava por todos os casos acima. Sob errexit (`bash -e`, SHELLOPTS=errexit, um `set -e` futuro) a linha solta ABORTA o wrapper antes do pytest e o revisor lê o rc 1 como teste que reprovou: medido em 18/12 com os
+#   mutantes de `want = off` e de valor inválido, sem errexit são idênticos ao original e com `bash -e` saem rc 1 sem rodar o pytest (o original sai 0 e roda nos dois modos). on e refused não têm `return`: saem 0 pelo último comando.
+# vazio → FAIL do fixture (a função sumiu do script: renomeada ou movida), nunca "0 casos ok"; falhou/ilegível (sed com rc ≠ 0, ou texto cortado a que falta algum dos 5 estados) → o mesmo FAIL
+tpsrc=$(sed -n '/^tp_resolve()/,/^}/p' "$GP"); sed_rc=$?
+miss=""; for s in off on missing refused invalid; do case "$tpsrc" in *"TP_STATE=$s"*) ;; *) miss="$miss $s" ;; esac; done
+n=$((n+1))
+if [ "$sed_rc" -ne 0 ] || [ -z "$tpsrc" ] || [ -n "$miss" ]; then
+  echo "FAIL 7 fixture: não extraí tp_resolve inteira de gate-pytest.sh (sed rc=$sed_rc, estados que faltam:${miss:- nenhum}) — o caso 7 precisa ser reescrito"; fails=$((fails+1))
+else
+  okmsg "7 fixture: tp_resolve extraída de gate-pytest.sh, com os 5 estados"
+  eval "$tpsrc"
+  say() { printf 'gate-pytest: %s\n' "$*"; }   # o `say` do script: o corpo de tp_resolve o chama para os AVISOs
+  # <valor> [TP_PRONTO inicial] → "rc=<rc de tp_resolve> tp=<TP_STATE> bin=<TP_BIN>"; subshell: nada vaza para o caso seguinte. vazio / rc 127 (função não definida) → o `igual` abaixo reprova: nunca passa por omissão
+  tp_direto() { ( TP_PRONTO=${2:-0}; TP_BIN=""; TP_STATE=""; GATE_PYTEST_TASKPOLICY=$1; tp_resolve >/dev/null 2>&1; echo "rc=$? tp=$TP_STATE bin=$TP_BIN" ); }
+  igual() { n=$((n+1)); if [ "$2" = "$3" ]; then okmsg "$1"; else echo "FAIL $1: esperado [$2], veio [$3]"; fails=$((fails+1)); fi; }
+  igual "7a off: decide off e sai 0" "rc=0 tp=off bin=" "$(tp_direto off)"
+  igual "7b variável vazia = off: sai 0" "rc=0 tp=off bin=" "$(tp_direto "")"
+  for v in 1 true taskpolicy OFF ./bin/taskpolicy bin/taskpolicy; do igual "7c valor inválido '$v': decide invalid e sai 0" "rc=0 tp=invalid bin=" "$(tp_direto "$v")"; done
+  igual "7d absoluto que não existe: decide missing e sai 0" "rc=0 tp=missing bin=" "$(tp_direto "$T/nao-existe")"
+  igual "7e absoluto sem permissão de execução: decide missing e sai 0" "rc=0 tp=missing bin=" "$(tp_direto "$T/bin/tp-sem-x")"
+  igual "7f absoluto executável: decide on e sai 0" "rc=0 tp=on bin=$T/bin/taskpolicy" "$(tp_direto "$T/bin/taskpolicy")"
+  igual "7g taskpolicy que recusa o clamp: decide refused e sai 0" "rc=0 tp=refused bin=" "$(export STUB_TP_RC=64; tp_direto "$T/bin/taskpolicy")"
+  igual "7h on pelo PATH: decide on e sai 0" "rc=0 tp=on bin=$T/bin/taskpolicy" "$(PATH="$T/bin:$PATH"; tp_direto on)"
+  igual "7i já resolvida (a decisão é UMA vez): não decide de novo e sai 0" "rc=0 tp= bin=" "$(tp_direto true 1)"
 fi
 unset GATE_PYTEST_TASKPOLICY TP_LOG
 
