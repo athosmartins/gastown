@@ -12,7 +12,8 @@
      nível 0 e regravar o arquivo sem dizer nada: um P2 na faixa 120..150 é solto antes da hora e o p3_since recomeça. Esperado: uma linha WARN no log com o caminho do arquivo e o motivo.
 
 ## Casos que passam hoje de propósito
-  Os casos 4 e 5 (sem alarme falso) valem antes e depois do conserto: arquivo AUSENTE (a 1ª varredura) e estado SADIO não podem avisar, senão o log enche a cada varredura do Pilot.
+  O caso 5 (sem alarme falso) vale antes e depois do conserto: arquivo AUSENTE (a 1ª varredura) e estado SADIO não podem avisar, senão o log enche a cada varredura do Pilot. O caso 4 (nível 1/2 sem `p3_since`)
+  é um irmão do defeito 2 e FALHA hoje, como os casos 2 e 3.
 
 ## Como roda
   Hermético (store de uso, estado, log e notify sintéticos), só python3: `python3 -I token-pace-mode-ga-656unw5.repro.selftest.py`. Exit 1 enquanto algum defeito existe.
