@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <!-- ga-ke5w2ie.24 (F2 do 09-hetzner): os selftests do hq no mini 64, UMA rodada por noite, em baixa prioridade e sob o Seatbelt do gate.
-       Sem RunAtLoad de propósito: instalar não pode disparar 5 h de selftests. O 04:07 foge do pico do dia e das marcas :00 e :30; a rodada leva de 2 a 4 h e o motor a corta em 5 h.
+       Sem RunAtLoad de propósito: instalar não pode disparar 5 h de selftests. O 04:07 foge do pico do dia e das marcas :00 e :30; a rodada leva de 2 a 5 h e o motor a corta em 6 h (HQ_SELFTESTS_BUDGET_S=21600: 18000 s fechava a janela com selftest por começar, ga-svly3kb.2.5.3).
        Quem instala e confere: docs/runbooks/mini64/09-f2-hq-selftests.md. Parar de propósito: launchctl disable gui/UID/com.gascity.hq-selftests-mini64 (o aviso de plist não carregado respeita). -->
   <key>Label</key><string>com.gascity.hq-selftests-mini64</string>
   <key>ProgramArguments</key><array>
@@ -24,6 +24,7 @@
   <key>EnvironmentVariables</key><dict>
 		<key>HQ_SELFTESTS_JOBS</key>
 		<string>10</string>
+    <key>HQ_SELFTESTS_BUDGET_S</key><string>21600</string>
     <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/athos/go/bin:/Users/athos/.local/bin</string>
     <key>HOME</key><string>/Users/athos</string>
     <key>GC_CITY_PATH</key><string>/Users/athos/gt/.gascity-gastown-hq</string>

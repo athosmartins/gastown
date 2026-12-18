@@ -1222,6 +1222,9 @@ H="$(pl StartCalendarInterval.Hour)"; M="$(pl StartCalendarInterval.Minute)"
 case "$H" in [0-6]) ok "S10 roda de madrugada (hora 0 a 6), fora do pico do dia" ;; *) bad "S10 hora" "$H" ;; esac
 case "$M" in [0-9]|[1-5][0-9]) ok "S10 tem minuto (o 00:30 veio no commit e9d66822a, 06/12, ga-svly3kb.2.5: a janela de 5 h fecha às 05:30; a regra «fora das marcas :00/:30» saiu)" ;; *) bad "S10 minuto" "$M" ;; esac
 eq "S10 BEADS_DOLT_AUTO_START=0 (catraca da cidade)" 0 "$(pl EnvironmentVariables.BEADS_DOLT_AUTO_START)"
+# ga-svly3kb.2.5.3: a janela de 18000 s fechava com selftest por começar (17/12 e 18/12 saíram «incompleto» só por tempo); o plist leva 21600 s e o padrão do motor (do nó) NÃO muda
+eq "S10 a janela da rodada do mini 64 é 21600 s (6 h) no plist" 21600 "$(pl EnvironmentVariables.HQ_SELFTESTS_BUDGET_S)"
+case "$(pl EnvironmentVariables.HQ_SELFTESTS_BUDGET_S)" in *[!0-9]*|"") bad "S10 janela legível" "$(pl EnvironmentVariables.HQ_SELFTESTS_BUDGET_S)" ;; *) FIM_MIN=$(( ${H:-99} * 60 + ${M:-99} + $(pl EnvironmentVariables.HQ_SELFTESTS_BUDGET_S) / 60 )); [ "$FIM_MIN" -le 390 ] && ok "S10 a janela fecha até 06:30 (início + janela = $FIM_MIN min desde 00:00)" || bad "S10 a janela passa das 06:30" "$FIM_MIN min" ;; esac
 eq "S10 GC_CITY_PATH aponta a cidade do mini" "$CITY_MINI" "$(pl EnvironmentVariables.GC_CITY_PATH)"
 case "$(pl EnvironmentVariables.PATH)" in */usr/bin*) ok "S10 PATH com /usr/bin (git, python3, ps)" ;; *) bad "S10 PATH" "$(pl EnvironmentVariables.PATH)" ;; esac
 case "$(pl StandardOutPath)|$(pl StandardErrorPath)" in "$CITY_MINI/.gc/logs/"*"|$CITY_MINI/.gc/logs/"*) ok "S10 os logs do launchd ficam em .gc/logs/ da cidade" ;; *) bad "S10 logs" "$(pl StandardOutPath)|$(pl StandardErrorPath)" ;; esac
