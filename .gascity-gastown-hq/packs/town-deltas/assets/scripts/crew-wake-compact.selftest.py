@@ -9,6 +9,7 @@ O que prova (sem tmux, sem gc, sem relógio: HOME e cidade temporários, `gc`/`p
           resposta a AskUserQuestion conta; texto digitado desconhecido conta (erro seguro); sem fala humana só vale «ociosa» se a janela lida alcança ≥4 h; sem timestamp / no futuro = não ociosa.
   C1-C12  o ciclo: conversa → nenhum /compact; ociosa+grande+parada → UM /compact e «esperar»; sem prova → «esperar» até o prazo e depois «seguir» (tentativa contada, teto 2); com compact_boundary depois do envio
           → «seguir» e registro; boundary ANTIGO não vale; contexto pequeno, Mayor, dry-run, interruptor, registro ilegível e pane com rascunho → nenhum /compact.
+  C13-C15 a leitura da prova com o transcript corrompido/truncado/sumido: nunca «compactada»; linha ruim não esconde o boundary válido seguinte; sem prova no prazo → «seguir» («sem-prova», motivo «transcript ilegível»).
   I1-I4   a integração no crew-idle-wake: «esperar» segura a ordem sem contar tentativa; «seguir» deixa sair; módulo ausente não segura a ordem; crew em conversa recebe a ordem normal.
 
 Uso: python3 crew-wake-compact.selftest.py   (exit 0 = passou)
@@ -234,6 +235,39 @@ st = {}
 ciclo(st=st)
 r, _, _ = ciclo(st=st)
 check(r == "esperar", "C12 o boundary antigo do transcript não confirma a compactação nova")
+
+# C13-C15: a leitura da prova (crew-wake-compact.py, _novos_desde/confirmar) com o transcript CORROMPIDO ou ilegível — o estado inerte é «sem boundary» (nunca «compactada»)
+monta(base(humano_h=5))
+st = {}
+ciclo(st=st)
+with open(TR, "a") as fh:
+    fh.write("{isto não é json\n" + '{"type": "system", "subtype": "compact_bou' + "\n" + "\x00\x01lixo binário\n")
+t_env = st["wc"]["pendente"]["enviado"]
+r13, _, io13 = ciclo(st=st, agora=t_env + 60)
+check(r13 == "esperar" and not io13.nudges() and "pendente" in st["wc"] and not st["wc"].get("feita"),
+      "C13 JSON corrompido/truncado depois do envio: NÃO conta como compactada; continua «esperar» sem 2º /compact")
+r13b, _, _ = ciclo(st=st, agora=t_env + wc.CONFIRM_S + 1)
+rec = [json.loads(x) for x in (CITY / ".gc/logs/w.jsonl").read_text().splitlines()]
+check(r13b == "seguir" and st["wc"].get("tent") == 1 and rec[-1]["result"] == "sem-prova", "C13b corrompido até o prazo: «seguir» com resultado «sem-prova», tentativa contada")
+
+monta(base(humano_h=5))
+st = {}
+ciclo(st=st)
+with open(TR, "a") as fh:
+    fh.write("{isto não é json\n" + json.dumps(boundary(time.time(), 300000, 22000)) + "\n")
+r14, _, _ = ciclo(st=st)
+check(r14 == "seguir" and st["wc"].get("feita"), "C14 uma linha corrompida NÃO esconde o compact_boundary válido que vem depois dela")
+
+monta(base(humano_h=5))
+st = {}
+ciclo(st=st)
+t_env = st["wc"]["pendente"]["enviado"]
+TR.unlink()
+r15, _, io15 = ciclo(st=st, agora=t_env + 60)
+check(r15 == "esperar" and not io15.nudges() and not st["wc"].get("feita"), "C15 transcript sumiu (ilegível) dentro do prazo: não é «compactada», segue «esperar»")
+r15b, _, _ = ciclo(st=st, agora=t_env + wc.CONFIRM_S + 1)
+rec = [json.loads(x) for x in (CITY / ".gc/logs/w.jsonl").read_text().splitlines()]
+check(r15b == "seguir" and rec[-1]["result"] == "sem-prova" and "ilegível" in str(rec[-1]), "C15b ilegível até o prazo: «seguir», «sem-prova» e o motivo diz «transcript ilegível»")
 
 print("=== I: a integração no crew-idle-wake ===")
 ciw = carregar("ciw", "crew-idle-wake.py")

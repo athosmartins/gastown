@@ -38,7 +38,7 @@ Atua na crew nomeada que o `crew-idle-wake` vigia e que está parada com trabalh
 - Knobs: `WAKECMP_HUMAN_IDLE_S` (14400) · `WAKECMP_MIN_TOKENS` · `WAKECMP_TAIL_BYTES` (janela lida, 32 MiB) · `WAKECMP_CONFIRM_S` (900) · `WAKECMP_MAX_TENT` (2) · `NSC_*` (gc, tmux, HOME, idle).
 
 ## Como ver funcionando
-`grep -E 'COMPACTADA|/compact enviado|conversa:' .gc/logs/crew-wake-compact.log | tail` · `tail -3 .gc/logs/crew-wake-compact.jsonl`. Testes: `python3 packs/town-deltas/assets/scripts/crew-wake-compact.selftest.py` (35 casos) e `prod-tests/gascity/story-ga-nx5cqvk.3.sh`.
+`grep -E 'COMPACTADA|/compact enviado|conversa:' .gc/logs/crew-wake-compact.log | tail` · `tail -3 .gc/logs/crew-wake-compact.jsonl`. Testes: `python3 packs/town-deltas/assets/scripts/crew-wake-compact.selftest.py` (40 casos) e `prod-tests/gascity/story-ga-nx5cqvk.3.sh`.
 
 ## Limites conhecidos
 - O primeiro caso real depende de uma crew parada >4 h com contexto ≥ 250k e bead pendente; até lá o log só mostra decisões «conversa/pequena/não sei».
