@@ -9,13 +9,13 @@ O QUE FAZ  Roda `production-funnel.py --json` (só lê), aplica as regras abaixo
 ANOMALIAS  Cada regra tem TRÊS estados: anomalia · ok · não medido. «Não medido» nunca vira ok nem anomalia: não acorda ninguém, aparece no JSON com o motivo.
   zero_mergeadas      alguma hora COMPLETA ainda não examinada (a janela do funil tem 3 h; na primeira rodada, só a última) não teve nenhuma mergeada (normais + consertos raro-de:*). Rótulo ilegível com 0 normais = não medido (a ilegível pode ser uma normal).
   fila_baixa          a fila despachável (média da hora mais recente com leitura) está abaixo de 20.
-  maquina_cheia       RAM >= 90% na hora mais recente de uma máquina medida; leitura de mais de 2 h atrás = máquina sem leitura (nunca vale como «agora»); CPU não conta (o mini fica a 90% o dia todo, é o trabalho). Mais `disco_baixo`: < 6 GB livres na cidade (o piso do heavy-guard).
+  maquina_cheia       RAM >= 90% na hora mais recente de uma máquina medida; leitura de mais de 2 h atrás = máquina sem leitura (nunca vale como «agora»); CPU não conta (o mini fica a 90% o dia todo, é o trabalho). Mais `disco_baixo`: < 6 GiB livres na cidade (= os 6144 MB de DISK_HEAVY_MIN_MB, o piso do heavy-guard).
   conta_fora_do_ritmo o limitador: uma conta usou da semana mais do que a fração da semana que já passou (+5 pontos de folga). Fonte: `.gc/token-pace.json` (contrato abaixo); sem o arquivo = não medido.
 CONTRATO DO RITMO  `.gc/token-pace.json` = {"gerado_em": <epoch>, "contas": {"<conta>": {"usado_pct": 0..100, "decorrido_pct": 0..100}}}. Quem o grava é o medidor da ga-nx5cqvk.1 / o freio da .5; arquivo velho (> 6 h), torto ou ausente = não medido.
 CADÊNCIA  O job roda a cada 5 min e o script só mede quando passaram 60 min da última medida (o ritmo do cron antigo); `--force` mede já. A cadência por presença do Athos e o resumo do dia entram na ga-nx5cqvk.4.2.
-EFEITOS  Anomalia nova ou que persiste depois de 3 h: UMA bead P0 (task, origem:production-checkin, roteada a `gastown.dog` por `gc.routed_to`, sem rótulo de aprovação; 1 viva por vez — aberta, em andamento, bloqueada ou adiada —, as seguintes viram comentário) e UM notify P4. O aviso só conta como dado se a bead existe E o notify saiu (rc 0). Se não chegou a ninguém: a cadência NÃO anda (o tick de 5 min seguinte mede de novo), a causa vai ao stderr e o exit é 3. Se a bd falhou, o notify sai assim mesmo, dizendo «bead NÃO criada» (no máximo 1 a cada 3 h): o notify não depende do Dolt. Funil ilegível ou que não rodou = rodada CEGA: notify (1 a cada 6 h) e exit 1, e a próxima tentativa é na cadência (60 min); silêncio aqui NÃO é produção saudável. Estado em `.gc/production-checkin/state.json` (escrita atômica, instância única por flock; estado que não grava = exit 3, ou 1 na rodada cega). `--dry-run` só calcula e imprime: não escreve estado, não cria bead, não avisa.
+EFEITOS  Anomalia nova ou que persiste depois de 3 h: UMA bead P0 (task, origem:production-checkin, roteada a `gastown.dog` por `gc.routed_to`, sem rótulo de aprovação; 1 viva por vez — aberta, em andamento, bloqueada ou adiada —, as seguintes viram comentário) e UM notify P4. O aviso só conta como dado se a bead existe E o notify CHEGOU: o script chama o notify com NOTIFY_FORCE_PUSH=1 (senão o roteador o manda ao resumo) e NOTIFY_STRICT_EXIT=1 (um rc por desfecho) e só conta rc 0 (push com 2xx) ou 10 (segurado até as 7h pelo silêncio 22h–7h; fica no history.db e o flush das 7h o empurra). 11 (dedup de mesmo título), 12 (resumo/teto), 13, 14, 1 e qualquer outro rc = NÃO chegou. Se não chegou a ninguém: a cadência NÃO anda (o tick de 5 min seguinte mede de novo), a causa vai ao stderr e o exit é 3. Se a bd falhou, o notify é tentado assim mesmo, dizendo «bead NÃO criada» (no máximo 1 a cada 3 h): o notify não depende do Dolt. Funil ilegível ou que não rodou = rodada CEGA: notify (1 a cada 6 h) e exit 1, e a próxima tentativa é na cadência (60 min); silêncio aqui NÃO é produção saudável. Estado em `.gc/production-checkin/state.json` (escrita atômica, instância única por flock; estado que não grava, ou pasta de estado/lock que não abre = exit 3, ou 1 na rodada cega). `--dry-run` só calcula e imprime: não escreve estado, não cria bead, não avisa.
 Env: GC_CITY_PATH · PCI_ROUTE (rota da bead, padrão gastown.dog) · de teste: PCI_FUNNEL · PCI_BD · PCI_NOTIFY · PCI_PACE_FILE · PCI_STATE_DIR · PCI_DISK_FREE_GB.
-CÓDIGOS  0 rodou (ou ainda não era a hora) · 1 rodada cega · 2 uso · 3 anomalia que não chegou a ninguém (bd ou notify falhou) ou estado que não gravou.
+CÓDIGOS  0 rodou (ou ainda não era a hora) · 1 rodada cega · 2 uso · 3 anomalia que não chegou a ninguém (bd falhou, ou notify que não entregou: rc fora de 0/10) ou estado que não gravou/abriu.
 """
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ ROUTE = os.environ.get("PCI_ROUTE", "gastown.dog")
 META_MERGEADAS_H = 1          # mergeadas por hora abaixo disto (0) é anomalia
 FILA_MIN = 20
 RAM_ALTA = 90.0
-DISCO_MIN_GB = 6.0
+DISCO_MIN_GB = 6.0            # em GiB (2**30 bytes): é o DISK_HEAVY_MIN_MB = 6144 do heavy-guard; em GB decimal (1e9) o aviso só sairia ~0,4 GB DEPOIS de o heavy-guard já ter segurado o trabalho pesado
 RITMO_FOLGA = 5.0             # pontos percentuais de uso acima da fração decorrida da semana
 PACE_MAX_AGE_S = 6 * 3600
 COOLDOWN_AVISO_S = 3 * 3600
@@ -51,6 +51,10 @@ CADENCIA_MIN = 60
 KINDS_LABEL = "origem:production-checkin"
 STATUS_VIVOS = "open,in_progress,blocked,deferred"  # `bd list --status` é o status GRAVADO: só `open` perde a bead que um dog já pegou (in_progress)
 RAM_VELHA_H = 2               # leitura de RAM mais velha que isto não diz como a máquina está agora
+# rc do notify com NOTIFY_STRICT_EXIT=1 (cabeçalho de ~/.local/bin/notify, `policy_exit`). Só estes dois contam como «chegou»: 0 = push com 2xx; 10 = segurado até as 7h pelo silêncio 22h–7h do Athos, gravado no history.db e empurrado pelo flush das 7h.
+# 11 (dedup: um push de MESMO TÍTULO saiu há < 30 min, e o título daqui é fixo: a mensagem nova de OUTRA anomalia seria calada) e 12 (resumo/teto) NÃO contam: repete no tick seguinte, e o custo é, no máximo, um push repetido depois da janela do dedup, nunca um aviso perdido.
+NOTIFY_ENTREGUE = (0, 10)
+NOTIFY_RC = {11: "dedup: um push de mesmo título saiu há menos de 30 min", 12: "foi só para o resumo (digest)", 13: "virou bead do autodespacho, não saiu", 14: "dropado", 1: "falha de transporte"}
 
 
 # ---------------------------------------------------------------- utilidades
@@ -68,10 +72,10 @@ def one(s, n=200):
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
-def sh(argv, timeout=60):
-    """(rc, stdout, stderr). Prazo, binário ausente ou erro de SO = rc 255 com o motivo no stderr: nunca vira sucesso."""
+def sh(argv, timeout=60, env=None):
+    """(rc, stdout, stderr). Prazo, binário ausente ou erro de SO = rc 255 com o motivo no stderr: nunca vira sucesso. `env` = variáveis a MAIS sobre o ambiente atual."""
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, env=dict(os.environ, **env) if env else None)
     except (subprocess.TimeoutExpired, OSError) as e:
         return 255, "", f"{type(e).__name__}: {e}"
     return p.returncode, p.stdout, p.stderr
@@ -114,7 +118,7 @@ def completas_do_funil(funil):
 
 
 def regra_zero_mergeadas(funil, desde=None):
-    """`desde` = rótulo da última hora completa já examinada numa rodada entregue (None = primeira vez). Examina TODA hora completa depois dela: a cadência é de 60 a 65 min e a fase deriva, então olhar só a última deixava uma hora inteira passar sem exame."""
+    """`desde` = rótulo da última hora completa já examinada numa rodada entregue (None = primeira vez). Examina TODA hora completa depois dela: a cadência é de 60 a 65 min e a fase deriva, então olhar só a última deixava uma hora inteira passar sem exame. Devolve o achado com `ate` = a hora até onde a marca «examinei» pode andar (nunca além de uma hora sem leitura)."""
     # vazio → sem hora completa = não medido; ilegível → célula sem número = não medido (0 só quando o funil mediu 0)
     completas = completas_do_funil(funil)
     if not completas:
@@ -122,7 +126,22 @@ def regra_zero_mergeadas(funil, desde=None):
     novas = [r for r in completas if isinstance(desde, str) and isinstance(r.get("hora"), str) and r["hora"] > desde] or completas[-1:]
     achados = [_hora_zero(r) for r in novas]
     zeros = [a for a in achados if a["estado"] == "anomalia"]
-    return achado("zero_mergeadas", "anomalia", "; ".join(a["texto"] for a in zeros)) if zeros else achados[-1]
+    cegas = [a for a in achados if a["estado"] == "nao_medido"]
+    # `ate` = até onde a marca «examinei» pode andar: nunca passa de uma hora sem leitura (o funil pode medi-la na próxima rodada, enquanto ela estiver na janela de 3 h)
+    ate = desde if isinstance(desde, str) else None
+    for r, a in zip(novas, achados):
+        if a["estado"] == "nao_medido":
+            break
+        if isinstance(r.get("hora"), str) and (ate is None or r["hora"] > ate):
+            ate = r["hora"]
+    if zeros:
+        res = achado("zero_mergeadas", "anomalia", "; ".join(a["texto"] for a in zeros))
+    elif cegas:  # uma hora sem leitura seguida de uma hora ok NÃO é «ok»: o terceiro estado não some atrás do último
+        res = achado("zero_mergeadas", "nao_medido", "; ".join(a["texto"] for a in cegas))
+    else:
+        res = achados[-1]
+    res["ate"] = ate
+    return res
 
 
 def _hora_zero(r):
@@ -182,9 +201,9 @@ def regra_maquina_cheia(funil, disco_livre_gb, hora_atual):
     if disco_livre_gb is None:
         out.append(achado("disco_baixo", "nao_medido", "disco da cidade sem leitura"))
     elif disco_livre_gb < DISCO_MIN_GB:
-        out.append(achado("disco_baixo", "anomalia", f"disco livre {disco_livre_gb:.1f} GB < {DISCO_MIN_GB:g} GB"))
+        out.append(achado("disco_baixo", "anomalia", f"disco livre {disco_livre_gb:.1f} GiB < {DISCO_MIN_GB:g} GiB"))
     else:
-        out.append(achado("disco_baixo", "ok", f"disco livre {disco_livre_gb:.1f} GB"))
+        out.append(achado("disco_baixo", "ok", f"disco livre {disco_livre_gb:.1f} GiB"))
     return out
 
 
@@ -206,7 +225,8 @@ def regra_ritmo(estado_arq, dado, agora):
         c = contas[nome]
         u = num(c.get("usado_pct")) if isinstance(c, dict) else None
         d = num(c.get("decorrido_pct")) if isinstance(c, dict) else None
-        if u is None or d is None or not (0 <= u <= 100) or not (0 <= d <= 100):
+        # u > 100 NÃO é «sem leitura»: a conta passou da cota, que é o pior fora-do-ritmo (inclusive 100,4 por arredondamento). Só negativo/não finito/ausente é ilegível.
+        if u is None or d is None or u < 0 or not (0 <= d <= 100):
             cegas.append(str(nome))
         elif u - d > RITMO_FOLGA:
             fora.append(f"{nome} {u:g}% usado com {d:g}% da semana")
@@ -219,6 +239,15 @@ def regra_ritmo(estado_arq, dado, agora):
     return [achado(k, "nao_medido", "limitador: nenhuma conta com leitura válida: " + ", ".join(cegas))]
 
 
+def disco_livre_gib():
+    """GiB livres na cidade. Vazio → n/a; disco que não responde ou valor torto/nan/inf do ambiente → None = «não medido», nunca «cheio» nem «vazio». GiB (2**30), a unidade do piso de 6144 MB do heavy-guard."""
+    disco = os.environ.get("PCI_DISK_FREE_GB")  # de teste
+    try:
+        return num(float(disco)) if disco is not None else shutil.disk_usage(CITY).free / 2**30
+    except (OSError, ValueError):
+        return None
+
+
 def avaliar(funil, pace, agora, disco_livre_gb, hora_zero_vista=None):
     achados = [regra_zero_mergeadas(funil, hora_zero_vista), regra_fila_baixa(funil)]
     achados += regra_maquina_cheia(funil, disco_livre_gb, time.localtime(agora).tm_hour)
@@ -229,11 +258,12 @@ def avaliar(funil, pace, agora, disco_livre_gb, hora_zero_vista=None):
 # ---------------------------------------------------------------- efeitos
 
 def avisar(titulo, corpo, prio="4"):
-    """True = o notify saiu (rc 0). Qualquer outra coisa diz no stderr e devolve False: quem chama repete, nunca dá por enviado."""
-    rc, _, err = sh([NOTIFY, "-t", titulo, "-p", prio, corpo], timeout=30)
-    if rc != 0:
-        print(f"production-checkin: o notify falhou (rc {rc}): {one(titulo + ': ' + corpo, 140)} {one(err, 100)}", file=sys.stderr)
-    return rc == 0
+    """True = o aviso chegou ao canal do humano; qualquer outra coisa diz no stderr e devolve False: quem chama repete, nunca dá por enviado.
+    O notify sai 0 em todo caminho que NÃO empurrou (segurado, dedup, resumo) e roteia por palavra da mensagem, com o resumo como padrão: sozinho, rc 0 não diz nada. Por isso a chamada leva NOTIFY_FORCE_PUSH=1 (aviso de produção tem de vibrar o celular, não ir ao resumo) e NOTIFY_STRICT_EXIT=1 (um rc por desfecho)."""
+    rc, _, err = sh([NOTIFY, "-t", titulo, "-p", prio, corpo], timeout=30, env={"NOTIFY_FORCE_PUSH": "1", "NOTIFY_STRICT_EXIT": "1"})
+    if rc not in NOTIFY_ENTREGUE:
+        print(f"production-checkin: o notify NÃO entregou (rc {rc}: {NOTIFY_RC.get(rc, 'transporte ou desfecho que não conheço')}): {one(titulo + ': ' + corpo, 140)} {one(err, 100)}", file=sys.stderr)
+    return rc in NOTIFY_ENTREGUE
 
 
 def falha_bd(oque, rc, err):
@@ -254,6 +284,9 @@ def bead_aberta():
         falha_bd("list", rc, "resposta que não é uma lista JSON")
         return None
     ids = [x["id"] for x in rows if isinstance(x, dict) and isinstance(x.get("id"), str)]
+    if rows and not ids:  # há linhas mas nenhuma com `id` legível: o formato do --json mudou; «não há bead» seria um palpite que cria bead duplicada
+        falha_bd("list", rc, "linhas sem `id` em texto: formato do --json mudou?")
+        return None
     return ids[0] if ids else ""
 
 
@@ -360,12 +393,7 @@ def rodada(agora, forcar, dry):
             gravar_estado(st)
         return 1, res
 
-    disco = os.environ.get("PCI_DISK_FREE_GB")
-    try:
-        livre = num(float(disco)) if disco is not None else shutil.disk_usage(CITY).free / 1e9  # nan/inf do ambiente = sem leitura
-    except (OSError, ValueError):
-        livre = None  # disco sem leitura = não medido, nunca «cheio» nem «vazio»
-    achados = avaliar(funil, ler_json(PACE_FILE), agora, livre, st.get("hora_zero_vista"))
+    achados = avaliar(funil, ler_json(PACE_FILE), agora, disco_livre_gib(), st.get("hora_zero_vista"))
     anom = [a for a in achados if a["estado"] == "anomalia"]
     res["achados"] = achados
 
@@ -390,9 +418,10 @@ def rodada(agora, forcar, dry):
     res["entregue"] = entregue
     if entregue:  # a cadência e as horas examinadas só andam quando o que foi medido chegou a alguém; senão o tick de 5 min seguinte mede de novo
         st["ultima_rodada"] = agora
-        horas = [r["hora"] for r in completas_do_funil(funil) if isinstance(r.get("hora"), str)]
-        if horas:
-            st["hora_zero_vista"] = max(horas)
+        # vazio/sem `ate` → a marca fica onde estava; a marca nunca passa de uma hora sem leitura (a regra devolve em `ate` até onde examinou)
+        ate = next((a.get("ate") for a in achados if a["kind"] == "zero_mergeadas"), None)
+        if isinstance(ate, str):
+            st["hora_zero_vista"] = ate
     st["anomalias"] = ativas
     if dry:
         return 0, res
@@ -409,10 +438,15 @@ def main(argv=None):
         a = ap.parse_args(argv)
     except SystemExit as e:
         return 2 if e.code else 0
-    os.makedirs(STATE_DIR, exist_ok=True) if not a.dry_run else None
     lock = None
     if not a.dry_run:
-        lock = open(os.path.join(STATE_DIR, "lock"), "w")
+        # pasta/lock que não abrem → exit 3 com a causa; o exit 1 é só da rodada cega (funil ilegível) e um traceback não pode se passar por ele
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            lock = open(os.path.join(STATE_DIR, "lock"), "w")
+        except OSError as e:
+            print(f"production-checkin: NÃO MEDI: não abri a pasta de estado {STATE_DIR}: {one(e, 160)}", file=sys.stderr)
+            return 3
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
