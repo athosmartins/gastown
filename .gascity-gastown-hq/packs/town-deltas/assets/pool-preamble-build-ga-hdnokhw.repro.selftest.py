@@ -21,7 +21,7 @@ Contrato exigido (erro DITO, nunca traceback; nada vira «sucesso» por falta de
   Controles que já passam hoje e têm de continuar passando: o manifesto INTACTO passa o `check`; `live` e `build` seguem pulando o papel `managed_overlay=false`
   (o Mayor sem `overlay` não vira traceback nesses dois).
 
-Caixa-preta: roda o script como o gate o roda (subprocesso, `python3 -I`) numa cópia descartável (PP_ASSETS_DIR), então `build` nunca escreve no repo.
+Caixa-preta: roda o script em subprocesso, com `python3 -I` (como os prod-tests o rodam), numa cópia descartável (PP_ASSETS_DIR), então `build` nunca escreve no repo.
 PPB_UNDER_TEST=<cópia do script> roda um mutante. Uso: python3 pool-preamble-build-ga-hdnokhw.repro.selftest.py   (rc 0 = verde, 1 = o bug está de pé)
 """
 import json
@@ -82,8 +82,8 @@ def set_overlay(role, val):
 
 
 def plant_other_defect(m):
-    """um 2º defeito, de OUTRA chave, que o `check` acusa sozinho e DEPOIS dos checks de overlay (check_td_role_only roda por último em cmd_check): se o erro do
-    overlay esconder os demais achados, quem editou conserta um defeito e só descobre o outro na rodada seguinte."""
+    """um 2º defeito, de OUTRA chave, que o `check` acusa sozinho e DEPOIS dos checks de overlay (em cmd_check, check_td_role_only roda depois de check_overlays e
+    check_unmanaged): se o erro do overlay esconder os demais achados, quem editou conserta um defeito e só descobre o outro na rodada seguinte."""
     rv = m["roles"].get("reviewer", {})
     if not isinstance(rv.get("td_role_only_agents"), list):
         fatal("o manifesto real não tem roles.reviewer.td_role_only_agents (lista): o defeito plantado não mutaria nada")

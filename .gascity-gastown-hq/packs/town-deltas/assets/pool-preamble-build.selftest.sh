@@ -216,6 +216,49 @@ p = sys.argv[1]; m = json.load(open(p, encoding="utf-8")); del m["doctrine"]["ca
 json.dump(m, open(p, "w", encoding="utf-8"), indent=1, ensure_ascii=False); open(p, "a").write("\n")
 PYEOF
 expect_fail "isenção do carry-over do Mayor removida: a decisão de ele manter o CLAUDE.md tem que ser dita" "papel 'mayor' tem o CLAUDE.md excluído"
+# ga-hdnokhw: `overlay` ausente ou torto num papel vira erro DITO, nunca KeyError/TypeError com traceback (que aborta o check no meio e esconde os outros achados). A reprodução está TRAVADA em
+# pool-preamble-build-ga-hdnokhw.repro.selftest.py (`check` em todo papel x ausente/5/null; `live` e `build` nos papéis gerenciados x ausente/null); aqui ficam os controles que ela não tem: o achado SEGUINTE do mesmo papel e o dos OUTROS papéis
+# continuam saindo (um `break`/`return` no lugar do `continue` os esconderia), texto vazio, e a forma de `live` e `build` (rc, sem traceback, os outros papéis seguem). O Mayor (check_unmanaged) e
+# um papel gerenciado (check_overlays) têm caminhos diferentes: cada um tem o seu controle.
+role_set() { # $1=papel $2=chave $3=valor JSON | __DEL__ — como mayor_set, para QUALQUER papel (apagar chave inexistente = falha alta, nunca controle falso)
+  python3 - "$T/packs/town-deltas/assets/claude-overlays/pool-roles.json" "$1" "$2" "$3" <<'PYEOF'
+import json, sys
+p, role, key, val = sys.argv[1:5]; m = json.load(open(p, encoding="utf-8")); r = m["roles"][role]
+if val == "__DEL__":
+    r.pop(key)
+else:
+    r[key] = json.loads(val)
+json.dump(m, open(p, "w", encoding="utf-8"), indent=1, ensure_ascii=False); open(p, "a").write("\n")
+PYEOF
+}
+expect_fail_clean() { # $1=descrição $2...=trechos esperados (TODOS) — como expect_fail, e a saída NÃO pode ter traceback: o erro tem que ser DITO, não uma exceção do script
+  local o rc desc="$1" s miss=""; shift; o="$(run_check)"; rc=$?
+  for s in "$@"; do echo "$o" | grep -q -F -- "$s" || miss="$miss '$s'"; done
+  if [ $rc -ne 0 ] && [ -z "$miss" ] && ! echo "$o" | grep -q -F "Traceback (most recent call last)"; then ok "reprova sem traceback: $desc"; else bad "NÃO reprovou limpo (rc=$rc, faltou:${miss:- nada}; linhas de traceback: $(echo "$o" | grep -c 'Traceback')): $desc"; echo "$o" | sed 's/^/      /' | head -5; fi
+}
+reset_tree; role_set mayor overlay __DEL__
+expect_fail_clean "Mayor (managed_overlay=false) sem \`overlay\`: erro dito, não KeyError" "papel 'mayor': managed_overlay=false mas o manifesto não tem \`overlay\` utilizável (chave ausente)"
+reset_tree; role_set mayor overlay 5
+expect_fail_clean "Mayor com overlay=5 (número): erro dito, não TypeError do \`/\`" "papel 'mayor': managed_overlay=false mas o manifesto não tem \`overlay\` utilizável (veio 5)"
+reset_tree; role_set mayor overlay '""'
+expect_fail_clean "Mayor com overlay vazio (\"\"): não vira a pasta claude-overlays/.claude" "o manifesto não tem \`overlay\` utilizável (veio '')"
+reset_tree; role_set mayor overlay __DEL__; role_set mayor deny_tools_extra '["Agent"]'
+expect_fail_clean "Mayor sem \`overlay\` E com campo que só o gerador lê: os DOIS achados saem (o erro do overlay não pula a conferência dos campos ignorados)" "(chave ausente)" "managed_overlay=false ignora 'deny_tools_extra'"
+reset_tree; role_set dog overlay __DEL__
+expect_fail_clean "dog (gerenciado) sem \`overlay\`: erro dito pelo check_overlays, não KeyError" "overlay 'dog': o manifesto não tem \`overlay\` utilizável (chave ausente)"
+reset_tree; role_set dog overlay null
+expect_fail_clean "dog com overlay=null: erro dito, não TypeError do \`/\`" "overlay 'dog': o manifesto não tem \`overlay\` utilizável (veio None)"
+reset_tree; role_set dog overlay __DEL__; sed -i.bak 's/"Bash(sudo:\*)"/"Bash(sudo:*)", "Bash"/' "$T/packs/town-deltas/assets/claude-overlays/pool-wa-worker/.claude/settings.json"
+expect_fail_clean "dog sem \`overlay\` + wa-worker editado à mão: o achado do OUTRO papel sai (o papel sem overlay é pulado, o laço não para)" "overlay 'dog': o manifesto não tem" "overlay 'wa-worker'"
+run_sub() { PP_ASSETS_DIR="$T/packs/town-deltas/assets" python3 "$BUILD" "$@" 2>&1; }
+reset_tree; role_set dog overlay __DEL__; o="$(run_sub live)"; rc=$?
+if [ $rc -eq 1 ] && echo "$o" | grep -q -F "NOT-GUARDED dog: o manifesto não tem \`overlay\` utilizável (chave ausente)" && echo "$o" | grep -Eq "^  (LIVE|INERT) +wa-worker:" && ! echo "$o" | grep -q "Traceback"; then ok "live: papel gerenciado sem \`overlay\` vira NOT-GUARDED dito (rc 1) e os outros papéis seguem reportados"; else bad "live com dog sem overlay (rc=$rc): esperava rc 1, NOT-GUARDED dito, o wa-worker ainda reportado e nenhum traceback"; echo "$o" | sed 's/^/      /' | head -6; fi
+reset_tree; role_set dog overlay __DEL__; dog_before="$(cksum < "$T/packs/town-deltas/assets/claude-overlays/pool-dog/.claude/settings.json")"; o="$(run_sub build)"; rc=$?
+dog_after="$(cksum 2>/dev/null < "$T/packs/town-deltas/assets/claude-overlays/pool-dog/.claude/settings.json")"
+if [ $rc -eq 1 ] && echo "$o" | grep -q -F "papel 'dog': o manifesto não tem \`overlay\` utilizável (chave ausente): nada gerado para ele" && echo "$o" | grep -q "^wrote .*pool-wa-worker" && [ -n "$dog_before" ] && [ "$dog_before" = "$dog_after" ] && ! echo "$o" | grep -q "Traceback"; then ok "build: papel gerenciado sem \`overlay\` não gera nada para ele (o arquivo do dog fica como estava), diz o erro (rc 1) e os outros papéis são gerados"; else bad "build com dog sem overlay (rc=$rc): esperava rc 1, erro dito, wa-worker gerado, arquivo do dog intacto e nenhum traceback"; echo "$o" | sed 's/^/      /' | head -6; fi
+n_mgd="$(python3 -I -c 'import json, sys; m = json.load(open(sys.argv[1], encoding="utf-8")); print(sum(1 for r in m["roles"].values() if r.get("managed_overlay", True) is not False))' "$ASSETS_SRC/claude-overlays/pool-roles.json")"
+reset_tree; o="$(run_sub build)"; rc=$?
+if [ $rc -eq 0 ] && [ "$n_mgd" -ge 4 ] && [ "$(echo "$o" | grep -c '^wrote ')" = "$n_mgd" ] && ! echo "$o" | grep -q "Traceback"; then ok "controle positivo do build: manifesto intacto gera os $n_mgd overlays gerenciados e sai 0 (o rc não ficou preso em 1)"; else bad "build do manifesto intacto (rc=$rc, esperava $n_mgd linhas 'wrote')"; echo "$o" | sed 's/^/      /' | head -6; fi
 # ga-evyp9le.3: `td_role_only_agents` (templates REMOTOS que só ganham TD_ROLE) tem forma própria, e o `check` a defende SEM ler agents/ (ele roda também em árvores sem agents/:
 # jev-preambulo, gate-taskrapida). Quem lê o agent.toml de cada um é a fiação (C), mais abaixo. Cada mutação parte da cópia intacta e muda UMA coisa.
 reset_tree; python3 - "$T/packs/town-deltas/assets/claude-overlays/pool-roles.json" <<'EOF'
