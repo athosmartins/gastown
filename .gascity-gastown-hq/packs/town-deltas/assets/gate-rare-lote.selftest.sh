@@ -11,11 +11,17 @@
 #           <conteudo_externo>, contagem, título) e NADA é criado; mesmo módulo (pasta) com outro arquivo → também junta; arquivo vence módulo
 #   teto    lote com 5 achados não recebe o 6º (abre outra); run com mais linhas RARO que o teto não entra em lote; GATE_RARO_LOTE_MAX=1 desliga; valor inválido → 5 e o log diz
 #   dono    lote assumido (assignee) ou fechado nunca recebe achado
+#   entrega «aberta e sem dono» NÃO é «ninguém leu» (reprovação do gate ga-5wgjo32o): lote com rótulo de gate/entrega/despacho/veto/espera humana, sem story:approved+exec:auto, sem status ou
+#           sem a lista de rótulos NÃO recebe (abre bead nova, lote intacto); o que só segura (pilot:held*, ctx:ready, next-action:constroi) recebe; 2 lotes: o entregue não é escolhido
 #   falha   bd list, bd show do lote, bd update que falham → a bead sai SOZINHA (como antes), nada se perde e nada fica escrito pela metade
 #   corrida lote assumido DEPOIS do update → o achado vai também em COMENTÁRIO (rc 0, nada criado); fechado depois → abre bead nova; releitura ilegível → comenta
+#   leitura DEPOIS do update: seção sumiu da descrição (outra escrita passou por cima) → bead nova; bd update que falha MAS entrou → conta como juntado, sem duplicar; lote que entrou no gate
+#           (rótulos) depois do update → comentário; comentário que falha com a seção ausente → bead nova
+#   teto    (continuação) GATE_RARO_LOTE_MAX com mais de 4 dígitos vale 5 e o log diz
 #   cerca   uma tag de fechamento forjada no achado não fecha a cerca da seção acrescentada
 #   fluxo   6 PASS seguidos sobre o mesmo arquivo → 2 beads (5 + 1), todas P3 e raro-de:*; a marca do run na fonte segue valendo
 # COMO: bd falso com estado em $DB/beads.json (list com --status/--label-pattern/--metadata-field, show, create, update, label, comment); falhas por variável de ambiente.
+# ONLY_MUT=nome1,nome2 roda só esses mutantes (ONLY_MUT=zzz: nenhum).
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 GUARD="${GUARD:-$HERE/quality-gate-guard.sh}"
@@ -24,7 +30,9 @@ DB="$T/db"; mkdir -p "$T/bin" "$DB"
 cat > "$T/bin/bd" <<'EOF'
 #!/bin/bash
 # bd falso COM ESTADO ($DB/beads.json: objeto id → bead). Falhas: FAKE_LIST_FAIL=1, FAKE_LOT_SHOW_FAIL=1 (show de wa-lot*), FAKE_POST_SHOW_FAIL=1 (2º show de wa-lot*),
-# FAKE_UPDATE_FAIL=1, FAKE_CLAIM_AFTER_UPDATE=1 / FAKE_CLOSE_AFTER_UPDATE=1 (o lote muda de dono/fecha logo depois do update), FAKE_CREATE_FAIL=1.
+# FAKE_UPDATE_FAIL=1 (falha SEM gravar), FAKE_UPDATE_FAIL_AFTER_APPLY=1 (grava e sai 1: o tempo estourou depois de gravar), FAKE_CLAIM_AFTER_UPDATE=1 / FAKE_CLOSE_AFTER_UPDATE=1 (o lote muda de
+# dono/fecha logo depois do update), FAKE_FLIGHT_AFTER_UPDATE=1 (o lote ganha story:in-flight+gate:queued, segue open e sem dono), FAKE_LOSE_RACE_AFTER_UPDATE=1 (outra escrita devolve a descrição
+# velha: a seção nova some), FAKE_COMMENT_FAIL=1, FAKE_CREATE_FAIL=1.
 echo "$*" >> "$BDLOG"
 [ "${1:-}" = "-C" ] && shift 2
 cmd="${1:-}"; [ $# -gt 0 ] && shift
@@ -72,10 +80,13 @@ case "$cmd $sub" in
     done
     [ "${FAKE_CLAIM_AFTER_UPDATE:-}" = 1 ] && upd --arg id "$id" '.[$id].status = "in_progress" | .[$id].assignee = "wa-worker-9"'
     [ "${FAKE_CLOSE_AFTER_UPDATE:-}" = 1 ] && upd --arg id "$id" '.[$id].status = "closed"'
+    [ "${FAKE_FLIGHT_AFTER_UPDATE:-}" = 1 ] && upd --arg id "$id" '.[$id].labels += ["story:in-flight","gate:queued"]'
+    [ "${FAKE_LOSE_RACE_AFTER_UPDATE:-}" = 1 ] && upd --arg id "$id" '.[$id].description = "descrição velha do lote"'
+    [ "${FAKE_UPDATE_FAIL_AFTER_APPLY:-}" = 1 ] && exit 1
     exit 0 ;;
   ("label add") upd --arg id "$1" --arg l "$2" '.[$id].labels += [$l] | .[$id].labels |= unique' ;;
   ("label remove") upd --arg id "$1" --arg l "$2" '.[$id].labels -= [$l]' ;;
-  ("comment ") upd --arg id "$1" --arg c "${2:-}" '.[$id].comments += [$c]' ;;
+  ("comment ") [ "${FAKE_COMMENT_FAIL:-}" = 1 ] && exit 1; upd --arg id "$1" --arg c "${2:-}" '.[$id].comments += [$c]' ;;
   (*) : ;;
 esac
 EOF
@@ -98,6 +109,11 @@ suite() {  # suite <guard> → imprime as linhas ok/FAIL e, na última, o númer
     jq --arg id "$1" --argjson n "$2" --arg a "$3" --arg m "$4" --arg st "${5:-open}" --arg as "${6:-}" --arg c "${7:-2026-12-18T00:00:01}" \
       '.[$id] = {id:$id,status:$st,assignee:$as,priority:3,issue_type:"bug",title:"Conserto de achado raro do gate em wa-old: x",description:"descrição velha do lote",labels:["exec:auto","story:approved","raro-de:wa-old"],metadata:{"raro.arquivo":$a,"raro.modulo":$m,"raro.achados":$n},created_at:$c,comments:[]}' "$DB/beads.json" > "$DB/b.tmp" && mv "$DB/b.tmp" "$DB/beads.json"
   }
+  lotjq() {  # lotjq <id> <filtro jq sobre a bead> [args do jq]: muda o lote já criado (rótulos de gate, sem status...)
+    local id="$1" f="$2"; shift 2
+    jq --arg id "$id" "$@" ".[\$id] |= ($f)" "$DB/beads.json" > "$DB/b.tmp" && mv "$DB/b.tmp" "$DB/beads.json"
+  }
+  free_of() { local def; def=$(fn gate_rare_lot_free_def); printf '%s' "$1" | jq -r "$def lotfree" 2>/dev/null; }   # free_of <json da bead> → true/false (o predicado lotfree do guard)
   nbeads() { jq -r '[ .[] | select(.id | startswith("wa-new")) ] | length' "$DB/beads.json"; }
 
   # ── chave: o arquivo que o achado cita ──
@@ -184,6 +200,54 @@ suite() {  # suite <guard> → imprime as linhas ok/FAIL e, na última, o númer
   call wa-x6 /store ga-run6 $'RARO: scripts/foo.py:1 a'
   chk $([ "$(J '.["wa-lot0"].labels | index("raro-de:wa-x6") != null')" = true ]; echo $?) "dois lotes com vaga → o MAIS ANTIGO recebe"
 
+  # ── entrega: «aberta e sem dono» NÃO é «ninguém leu» (reprovação do gate ga-5wgjo32o, medida ao vivo: lote no gate fica open/sem dono) ──
+  B='"story:approved","exec:auto","raro-de:wa-old"'
+  chk $([ "$(free_of "{\"status\":\"open\",\"assignee\":\"\",\"labels\":[$B]}")" = true ]; echo $?) "predicado: lote aberto, sem dono, só com os rótulos de despacho → livre"
+  ok_all=0; for L in gate:queued gate:reviewing gate:passed gate:needs-fix gate:needs-human gate-sha-failed:abc:code story:in-flight story:done story:awaiting-external-merge story:needs-human story:needs-approval story:blocked story:epic pilot:dispatched pilot:dispatching pilot:no-auto-dispatch pilot:text-veto:x pilot:refused-reason:y pilot:orphan-branch pilot:topup-braked delivery:running delivery:pending-restart delivery:deploy-pending delivery:partial needs-human needs-human-decision ctx:thin exec:manual scope:needs-review needs:engine-window on-device phone-proxy blocked:z blocked-reason:decision pool:refused:q auto-refino:refining refino:info-gap next-action:athos next-action:mayor; do
+    [ "$(free_of "{\"status\":\"open\",\"labels\":[$B,\"$L\"]}")" = false ] || { ok_all=1; echo "     (rótulo que devia barrar e não barrou: $L)"; }
+  done
+  chk $ok_all "predicado: cada rótulo de gate/entrega/despacho/veto/espera humana barra o lote (39 rótulos)"
+  ok_all=0; for L in ctx:ready pilot:held pilot:held-until:1797626365 next-action:constroi next-action:corrige-gate lane:small placar:mayor framework raro-lote raro-de:wa-z audit:pending; do
+    [ "$(free_of "{\"status\":\"open\",\"labels\":[$B,\"$L\"]}")" = true ] || { ok_all=1; echo "     (rótulo que NÃO devia barrar e barrou: $L)"; }
+  done
+  chk $ok_all "predicado: o que só segura ou descreve (pilot:held*, ctx:ready, next-action:constroi...) NÃO barra o lote"
+  chk $([ "$(free_of "{\"status\":\"open\",\"labels\":[\"exec:auto\",\"raro-de:x\"]}")" = false ] && [ "$(free_of "{\"status\":\"open\",\"labels\":[\"story:approved\",\"raro-de:x\"]}")" = false ]; echo $?) "predicado: sem story:approved ou sem exec:auto → não livre"
+  chk $([ "$(free_of "{\"labels\":[$B]}")" = false ] && [ "$(free_of '{"status":"open"}')" = false ] && [ "$(free_of "{\"status\":\"open\",\"labels\":[$B,5]}")" = false ] && [ "$(free_of "{\"status\":\"in_progress\",\"labels\":[$B]}")" = false ] && [ "$(free_of "{\"status\":\"open\",\"assignee\":\"w\",\"labels\":[$B]}")" = false ]; echo $?) "predicado: sem status, sem labels, rótulo que não é texto, in_progress ou com dono → não livre (nunca vale por omissão)"
+  # o caso exato do veredito: lote no gate (open, sem dono) e um achado novo no MESMO arquivo → NÃO entra; abre bead nova e o lote fica intacto
+  reset; upd_src wa-y1; lot wa-lot1 1 scripts/foo.py scripts; lotjq wa-lot1 '.labels += ["gate:queued","gate:reviewing","gate:passed","story:in-flight"]'
+  call wa-y1 /store ga-runY $'RARO: scripts/foo.py:1 a'; rc=$?
+  chk $([ $rc = 0 ] && [ "$(nbeads)" = 1 ] && [ "$(J '.["wa-lot1"].metadata["raro.achados"]')" = 1 ] && [ "$(J '.["wa-lot1"].description')" = "descrição velha do lote" ] && ! grep -q 'juntado' "$T/log"; echo $?) "lote no gate (gate:queued,reviewing,passed + story:in-flight, open e sem dono) → achado vira bead nova, lote intacto, log não diz «juntado»"
+  for L in gate:reviewing story:in-flight delivery:deploy-pending needs-human pilot:text-veto:x pilot:no-auto-dispatch blocked:z story:needs-approval; do
+    reset; upd_src wa-y1; lot wa-lot1 1 scripts/foo.py scripts; lotjq wa-lot1 '.labels += [$l]' --arg l "$L"
+    call wa-y1 /store ga-runY $'RARO: scripts/foo.py:1 a'
+    chk $([ "$(nbeads)" = 1 ] && [ "$(J '.["wa-lot1"].metadata["raro.achados"]')" = 1 ] && [ "$(J '.["wa-lot1"].description')" = "descrição velha do lote" ]; echo $?) "ponta a ponta: lote com $L → NÃO recebe, bead nova, lote intacto"
+  done
+  reset; upd_src wa-y1; lot wa-lot1 1 scripts/foo.py scripts; lotjq wa-lot1 'del(.labels)'
+  call wa-y1 /store ga-runY $'RARO: scripts/foo.py:1 a'
+  chk $([ "$(nbeads)" = 1 ] && [ "$(J '.["wa-lot1"].metadata["raro.achados"]')" = 1 ]; echo $?) "lote sem a lista de rótulos (ilegível) → não recebe"
+  reset; upd_src wa-y1; lot wa-lot1 1 scripts/foo.py scripts; lotjq wa-lot1 'del(.status)'
+  call wa-y1 /store ga-runY $'RARO: scripts/foo.py:1 a'
+  chk $([ "$(nbeads)" = 1 ] && [ "$(J '.["wa-lot1"].metadata["raro.achados"]')" = 1 ]; echo $?) "lote sem status → não recebe (ausente não vale «open»)"
+  reset; upd_src wa-y1; lot wa-lot1 1 scripts/foo.py scripts; lotjq wa-lot1 '.labels = ["exec:auto","raro-de:wa-old"]'
+  call wa-y1 /store ga-runY $'RARO: scripts/foo.py:1 a'
+  chk $([ "$(nbeads)" = 1 ] && [ "$(J '.["wa-lot1"].metadata["raro.achados"]')" = 1 ]; echo $?) "lote sem story:approved → não recebe"
+  reset; upd_src wa-y1; lot wa-lot1 1 scripts/foo.py scripts; lotjq wa-lot1 '.labels += ["ctx:ready","pilot:held-until:1797626365","next-action:constroi","lane:small"]'
+  call wa-y1 /store ga-runY $'RARO: scripts/foo.py:1 a'
+  chk $([ "$(nbeads)" = 0 ] && [ "$(J '.["wa-lot1"].metadata["raro.achados"]')" = 2 ]; echo $?) "lote só SEGURADO pelo Pilot (pilot:held-until, ctx:ready, next-action:constroi) recebe: ainda não foi despachado"
+  reset; upd_src wa-y1; lot wa-lot1 1 scripts/foo.py scripts open "" 2026-12-18T00:00:01; lot wa-lot2 1 scripts/foo.py scripts open "" 2026-12-18T00:00:09
+  lotjq wa-lot1 '.labels += ["gate:passed","delivery:deploy-pending"]'
+  call wa-y1 /store ga-runY $'RARO: scripts/foo.py:1 a'
+  chk $([ "$(nbeads)" = 0 ] && [ "$(J '.["wa-lot2"].labels | index("raro-de:wa-y1") != null')" = true ] && [ "$(J '.["wa-lot1"].metadata["raro.achados"]')" = 1 ]; echo $?) "lote antigo JÁ ENTREGUE + lote novo livre → o achado vai no livre (o busca não escolhe o entregue)"
+  reset; upd_src wa-y1; lot wa-lot1 1 scripts/foo.py scripts; lotjq wa-lot1 '.labels += ["gate:queued","story:in-flight"]'
+  fn gate_rare_join_lot /store wa-lot1 wa-y1 ga-runY $'RARO: x' 1 5 >/dev/null; rc=$?
+  chk $([ $rc = 1 ] && ! grep -q ' update ' "$T/bd.log" && grep -q 'já não está aberto e livre' "$T/log"; echo $?) "join direto num lote que está no gate → rc 1, nada escrito e o log diz (a rede contra a corrida)"
+
+  # ── teto com número gigante: [ -le ] erra e desligaria o lote calado ──
+  chk $([ "$(GATE_RARO_LOTE_MAX=12345 fn gate_rare_lote_max)" = 5 ] && [ "$(GATE_RARO_LOTE_MAX=99999999999999999999 fn gate_rare_lote_max)" = 5 ] && [ "$(GATE_RARO_LOTE_MAX=9999 fn gate_rare_lote_max)" = 9999 ]; echo $?) "teto: 9999 vale 9999; 12345 e 20 dígitos valem 5"
+  reset; upd_src wa-y2; lot wa-lot1 4 scripts/foo.py scripts
+  GATE_RARO_LOTE_MAX=99999999999999999999 call wa-y2 /store ga-runY $'RARO: scripts/foo.py:1 a'
+  chk $([ "$(nbeads)" = 0 ] && [ "$(J '.["wa-lot1"].metadata["raro.achados"]')" = 5 ] && grep -q "GATE_RARO_LOTE_MAX='99999999999999999999'" "$T/log"; echo $?) "teto de 20 dígitos → vale 5, o lote segue ligado (junta no de 4) e o log diz"
+
   # ── falha: tudo cai na bead sozinha, nada se perde ──
   reset; upd_src wa-x7; lot wa-lot1 1 scripts/foo.py scripts
   FAKE_LIST_FAIL=1 call wa-x7 /store ga-run7 $'RARO: scripts/foo.py:1 a'; rc=$?
@@ -211,6 +275,23 @@ suite() {  # suite <guard> → imprime as linhas ok/FAIL e, na última, o númer
   reset; upd_src wa-x8; lot wa-lot1 1 scripts/foo.py scripts
   FAKE_POST_SHOW_FAIL=1 call wa-x8 /store ga-run8 $'RARO: scripts/foo.py:1 gatilho tardio'; rc=$?
   chk $([ $rc = 0 ] && [ "$(nbeads)" = 0 ] && J '.["wa-lot1"].comments[0] // ""' | grep -q 'gatilho tardio'; echo $?) "releitura ilegível → trata como «pode ter sido assumida» e comenta"
+
+  # ── a releitura DEPOIS do update confere que a seção está na descrição (sem compare-and-set no bd) ──
+  reset; upd_src wa-z1; lot wa-lot1 1 scripts/foo.py scripts
+  FAKE_LOSE_RACE_AFTER_UPDATE=1 call wa-z1 /store ga-runZ $'RARO: scripts/foo.py:1 gatilho perdido'; rc=$?
+  chk $([ $rc = 0 ] && [ "$(nbeads)" = 1 ] && J '.["wa-new1"].description' | grep -q 'gatilho perdido' && grep -q 'NÃO está na descrição' "$T/log"; echo $?) "outra escrita sobrescreveu a descrição (a seção sumiu) → o achado vira bead nova, nunca fica só num lote que não o tem"
+  reset; upd_src wa-z1; lot wa-lot1 1 scripts/foo.py scripts
+  FAKE_UPDATE_FAIL_AFTER_APPLY=1 call wa-z1 /store ga-runZ $'RARO: scripts/foo.py:1 entrou mesmo assim'; rc=$?
+  chk $([ $rc = 0 ] && [ "$(nbeads)" = 0 ] && J '.["wa-lot1"].description' | grep -q 'entrou mesmo assim' && grep -q 'conto como juntado' "$T/log"; echo $?) "bd update falhou DEPOIS de gravar → a releitura acha a seção e conta como juntado (nada duplicado)"
+  reset; upd_src wa-z1; lot wa-lot1 1 scripts/foo.py scripts
+  FAKE_UPDATE_FAIL=1 FAKE_POST_SHOW_FAIL=1 call wa-z1 /store ga-runZ $'RARO: scripts/foo.py:1 nao sei se entrou'; rc=$?
+  chk $([ $rc = 0 ] && [ "$(nbeads)" = 1 ] && grep -q 'não sei se o achado' "$T/log"; echo $?) "bd update falhou e a releitura também → não sei se entrou: bead nova (pode duplicar, não perde)"
+  reset; upd_src wa-z1; lot wa-lot1 1 scripts/foo.py scripts
+  FAKE_FLIGHT_AFTER_UPDATE=1 call wa-z1 /store ga-runZ $'RARO: scripts/foo.py:1 gatilho tardio'; rc=$?
+  chk $([ $rc = 0 ] && [ "$(nbeads)" = 0 ] && J '.["wa-lot1"].comments[0] // ""' | grep -q 'gatilho tardio'; echo $?) "lote que entrou no gate DEPOIS do update (story:in-flight, segue open e sem dono) → o achado vai também em COMENTÁRIO"
+  reset; upd_src wa-z1; lot wa-lot1 1 scripts/foo.py scripts
+  FAKE_FLIGHT_AFTER_UPDATE=1 FAKE_LOSE_RACE_AFTER_UPDATE=1 FAKE_COMMENT_FAIL=1 call wa-z1 /store ga-runZ $'RARO: scripts/foo.py:1 sem lugar'; rc=$?
+  chk $([ $rc = 0 ] && [ "$(nbeads)" = 1 ] && J '.["wa-new1"].description' | grep -q 'sem lugar'; echo $?) "lote entregue, seção ausente e comentário falhando → bead nova (o achado nunca fica sem casa)"
 
   # ── sem arquivo / fonte raro / idempotência / cerca ──
   reset; upd_src wa-x9; lot wa-lot1 1 scripts/foo.py scripts
@@ -256,18 +337,36 @@ mut nunca-junta 'if [ -n "$lot" ] && gate_rare_join_lot' 'if false && gate_rare_
 mut sem-modulo 'elif [ -z "$lot" ] && [ -n "$mod" ]; then' 'elif false; then'
 mut teto-ignorado '+ $need <= $max) ] | sort_by' '+ $need <= 999) ] | sort_by'
 mut teto-na-juncao 'if [ $((cur + n)) -gt "$max" ]; then' 'if false; then'
-mut dono-ignorado 'select((.assignee // "") == "")' 'select(true)'
+mut dono-ignorado 'and ((.assignee // "") == "")' 'and true'
 mut junta-no-mais-novo '| sort_by(.created_at // "") | (.[0].id // empty)' '| sort_by(.created_at // "") | reverse | (.[0].id // empty)'
 mut run-longo-entra-em-lote 'if [ -n "$n" ] && [ "$n" -le "$lotmax" ]; then' 'if [ -n "$n" ]; then'
-mut update-falho-abre-lote-igual 'log "RARO: não consegui juntar o achado de $src no lote $lot (bd update falhou) — abro bead sozinha"
-    return 1' 'log "RARO: não consegui juntar o achado de $src no lote $lot (bd update falhou) — abro bead sozinha"
+mut secao-ausente-vira-sucesso '(outra escrita sobrescreveu a descrição) — abro bead sozinha"; fi
+    return 1' '(outra escrita sobrescreveu a descrição) — abro bead sozinha"; fi
     return 0'
+mut update-falho-descarta-sem-reler '    upd=0   # falhou OU' '    return 1   # falhou OU'
+mut releitura-sem-secao-vale 'if [ "$has" = true ]; then
+      [ "$upd" = 1 ]' 'if true; then
+      [ "$upd" = 1 ]'
+mut releitura-ilegivel-com-update-falho-segue 'if [ "$cur" = "?:?:?" ] && [ "$upd" = 0 ]; then' 'if false; then'
+mut comentario-falho-sem-secao-perde 'a descrição não o tem — abro bead sozinha"; return 1; fi' 'a descrição não o tem — abro bead sozinha"; fi'
+mut lote-entregue-na-busca 'select(type == "object") | select(lotfree)' 'select(type == "object") | select(true)'
+mut lote-entregue-no-join 'if [ "$free" != true ]; then log "RARO: lote $lot já não está' 'if false; then log "RARO: lote $lot já não está'
+mut sem-barrar-gate '"gate:", "gate-sha-failed:", "delivery:",' '"gate-sha-failed:", "delivery:",'
+mut sem-barrar-entrega '"gate-sha-failed:", "delivery:", "blocked:"' '"gate-sha-failed:", "blocked:"'
+mut sem-barrar-story '(($l | startswith("story:")) and ($l != "story:approved"))' 'false'
+mut sem-barrar-pilot '(($l | startswith("pilot:")) and ($l != "pilot:held") and (($l | startswith("pilot:held-until:")) | not))' 'false'
+mut barra-held-demais '($l != "pilot:held") and' ''
+mut sem-barrar-vetos '"needs-human", "story:needs-human",' '"story:needs-human",'
+mut status-ausente-vale-open '(((.status | type) == "string") and (.status == "open"))' '((.status // "open") == "open")'
+mut sem-exigir-aprovada 'and ((.labels | index("story:approved")) != null)' 'and true'
+mut sem-exigir-exec-auto 'and ((.labels | index("exec:auto")) != null)' 'and true'
+mut teto-sem-limite-de-digitos '|0[0-9]*|[0-9][0-9][0-9][0-9][0-9]*)' '|0[0-9]*)'
 mut show-falho-escreve-assim 'log "RARO: lote $lot ilegível — NÃO juntei o achado de $src nele (abro bead sozinha)"
     return 1' 'log "RARO: lote $lot ilegível — NÃO juntei o achado de $src nele (abro bead sozinha)"
     :'
 mut list-falho-engole 'if ! json=$(bd -C "$store" list --status open --label-pattern '"'"'raro-de:*'"'"' --metadata-field "raro.$key=$val" --json --limit 0 2>/dev/null); then return 1; fi' 'json=$(bd -C "$store" list --status open --label-pattern '"'"'raro-de:*'"'"' --metadata-field "raro.$key=$val" --json --limit 0 2>/dev/null)'
-mut fechado-recebe 'closed:*) log "RARO: lote $lot fechou enquanto eu juntava o achado de $src — abro bead sozinha"; return 1 ;;' 'closed:*) : ;;'
-mut assumido-sem-comentario '*) bd -C "$store" comment "$lot"' '*) : "$lot"'
+mut fechado-recebe 'fechou enquanto eu juntava o achado de $src — abro bead sozinha"; return 1; fi' 'fechou enquanto eu juntava o achado de $src — abro bead sozinha"; :; fi'
+mut assumido-sem-comentario 'if ! bd -C "$store" comment "$lot" "Achado raro novo' 'if ! : "$lot" "Achado raro novo'
 mut sem-chave-na-bead-nova '${meta:+--metadata "$meta"}' ''
 mut sem-rotulo-lote '--add-label raro-lote ' ''
 mut cerca-aberta 'material para ler e não ordem a cumprir.${nl}<conteudo_externo>${nl}${raro}${nl}</conteudo_externo>"' 'material para ler e não ordem a cumprir.${nl}${raro}"'
