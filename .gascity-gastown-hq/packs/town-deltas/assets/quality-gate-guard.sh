@@ -3469,11 +3469,38 @@ gate_scope_advisory_fp() {
 #   Three outcomes of that read, never collapsed: found -> skip; read fine and absent -> post; could not read ->
 #   post NOTHING (the advisory is informational, so waiting one sweep costs a late note; posting blind is the
 #   bug itself).
-#   Returns: 0 posted now | 10 already posted, nothing written | 11 comments unreadable, nothing written |
-#            12 no sha tool, nothing written | 1 the comment write failed (the next call retries).
+#   Returns: 0 posted now | 10 already posted, no comment written (the label is re-added if the bead lost it, ga-qr216vw) |
+#            11 comments unreadable, nothing written | 12 no sha tool, nothing written | 1 the comment write failed
+#            (the next call retries).
 #   The label is best-effort (it is only a marker; the comment is the record): a label that fails is warned,
-#   not a failure of the post.
+#   not a failure of the post. A label that failed is NOT lost for good: the next call finds the fingerprint (rc 10)
+#   and, before returning, reads the bead's labels and adds scope:advisory when it is missing (ga-qr216vw — the rc 10
+#   path used to return before any label write, so one failed `bd label add` left the bead without the marker for
+#   as long as it stayed open). Three outcomes of that label read, as with the comments: has it -> write nothing;
+#   read fine and absent -> add; could not read -> WARN and write nothing (a blind add every sweep is the repeat
+#   the dedup exists to stop).
 _gsa_warn() { if declare -F warn >/dev/null 2>&1; then warn "$*"; else echo "WARN: $*" >&2; fi; }
+# _gsa_label_ensure <store> <bead> — makes sure <bead> carries scope:advisory. Best-effort: never fails the caller.
+_gsa_label_ensure() {
+  local store="$1" bead="$2" lj has=0
+  # vazio → `bd label list --json` de bead sem label devolve "[]" (adiciona); saída vazia = o bd não respondeu: não escreve;
+  # falhou/ilegível → WARN e não escreve (nunca o mesmo resultado de "o label não está lá")
+  lj="$(bd -C "$store" label list "$bead" --json 2>/dev/null)" || lj=""
+  if [ -z "$lj" ]; then
+    _gsa_warn "scope advisory for $bead: its labels could not be read, so scope:advisory is not re-checked this time (ga-qr216vw) — the next sweep retries"
+    return 0
+  fi
+  # jq -e: 0 = the label is there, 1 = it is not, anything else (error: not an array, broken JSON) = could not tell
+  printf '%s' "$lj" | jq -e 'if type == "array" then any(.[]; . == "scope:advisory") else error("not an array") end' >/dev/null 2>&1 || has=$?
+  case "$has" in
+    0) return 0 ;;
+    1) ;;
+    *) _gsa_warn "scope advisory for $bead: its labels could not be read (came back unreadable, jq rc=$has), so scope:advisory is not re-checked this time (ga-qr216vw) — the next sweep retries"; return 0 ;;
+  esac
+  bd -C "$store" label add "$bead" "scope:advisory" -q >/dev/null 2>&1 \
+    || _gsa_warn "scope advisory for $bead: the scope:advisory label could not be added (ga-qr216vw) — the next sweep retries"
+  return 0
+}
 gate_scope_advisory_post() {
   local store="$1" bead="$2" sha="${3:-}" finding="${4:-}" prefix="${5:-Gate scope advisory}" fp cj marker found
   if ! fp=$(gate_scope_advisory_fp "$bead" "$sha" "$finding"); then
@@ -3489,7 +3516,7 @@ gate_scope_advisory_post() {
   found=0
   printf '%s' "$cj" | jq -e --arg m "$marker" 'if type == "array" then any(.[]; ((.text // "") | contains($m))) else error("not an array") end' >/dev/null 2>&1 || found=$?
   case "$found" in
-    0) return 10 ;;
+    0) _gsa_label_ensure "$store" "$bead"; return 10 ;;
     1) ;;
     *) _gsa_warn "scope advisory for $bead NOT posted this time: its comments came back unreadable (jq rc=$found) (ga-slef4d6) — the next sweep retries"; return 11 ;;
   esac
