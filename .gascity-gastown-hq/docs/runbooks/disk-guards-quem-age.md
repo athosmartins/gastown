@@ -6,6 +6,7 @@
 - O que a medição mudou na proposta do bead
 - Guarda por passo: o único que PARA um escritor vivo
 - Feito e pendente
+- O mini 16 (ga-l2v26z2)
 
 ## Estado em 2026-10-16
 
@@ -117,3 +118,7 @@ ainda não existe** — rode-o com a máquina menos carregada antes de gravar `p
 avança e o resto fica para o seguinte.
 
 Pendente: `ga-xpswpd` (script do root), `wa-pjq3ff` (symlink pendurado `com.urblink.inbound-review-3d.plist`).
+
+## O mini 16 (ga-l2v26z2)
+
+Tudo acima é do mini 64. O 16 não roda nenhum desses jobs: `com.gascity.worktree-reaper` e `com.gascity.city-disk-autoprune` estão `disabled` lá (medido em 17/12 na ga-l2v26z2), e não serviriam: o reaper decide por estado de bead (`bd list`) e o autoprune parte do `gc rig list` e dos logs de `~/gt`, enquanto as sessões do 16 moram em `~/gt-remote/git` e o 16 não tem Dolt. Quem avisa do disco do 16 é o `host-disk-floor-watch` (só detecta). Quem vai limpar é o `scripts/mini16-janitor.py` (worktrees de sessão em `~/gt-remote/git`); hoje, na fatia 1/4, ele só RELATA o que removeria e não roda sozinho (a remoção, os caches e o job do launchd são as fatias seguintes). Como julga e o que não foi provado: `mini16-janitor.md`.
