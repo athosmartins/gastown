@@ -15,8 +15,10 @@ NUVEM      marcador de comentário numa linha própria: `# md-inventario: nuvem-
            `--`). Em arquivo vivo com sinal conexao, tira o arquivo da conta de conexão viva e do ESCRITOR: ele fica de propósito
            no MotherDuck (ex.: confere o ESTADO ATUAL da nuvem, onde a réplica daria «ok» sobre dado velho), aparece numa linha
            à parte e no tsv com o sinal `nuvem`. Marcador SEM razão (ou com menos de 20 caracteres) NÃO tira nada da conta e é
-           avisado com o nome do arquivo: a razão é o que um revisor lê para aceitar a exceção. Marcador em teste, doc ou
-           changelog não muda nada (esses já não são vivos).
+           avisado com o nome do arquivo: a razão é o que um revisor lê para aceitar a exceção. Os 20 caracteres são de TEXTO:
+           espaço repetido, espaço no fim, o CR do CRLF e razão só de travessões não contam (ga-tof6gc8). Marcador em arquivo que
+           TAMBÉM tem comando de escrita SQL (a regex DML do ESCRITOR) não tira nada da conta nem do escritor e é avisado: quem
+           ESCREVE no MotherDuck não usa o marcador. Marcador em teste, doc ou changelog não muda nada (esses já não são vivos).
 ESCRITOR   em código com conexao/token: o arquivo tem comando de escrita SQL na forma completa da regex DML (insert-into, create-
            table/view/schema, drop, delete-from, update-set, merge-into, alter-table). É TETO: pode mirar um SQLite local.
 SAÍDA      resumo por raiz e total. --tsv grava uma linha por arquivo com sinal (ordenada, estável entre rodadas).
@@ -28,6 +30,8 @@ CÓDIGOS    0 completo · 1 --teto-conexao estourado (catraca da saída por cama
 USO        python3 motherduck-inventario.py --raiz wa=<checkout> --raiz ps=<checkout> [--tsv saida.tsv] [--teto-conexao N]
 LIMITES    heurística de texto: a string montada em pedaços (`"m" + "d:"`), `md:` sem aspas (shell, plist, .env) e um `md:` dentro
            de docstring ou comentário (que conta) mudam o número; a conta é boa para dimensionar e para a catraca, não é prova.
+           O marcador vale pelo ARQUIVO, não pela linha da conexão, e uma linha com cara de comentário DENTRO de docstring também
+           conta: o controle é o humano que lê a razão (runbook 13-motherduck.md), o scanner só garante que ela exista e tenha texto.
 """
 from __future__ import annotations
 
@@ -43,8 +47,10 @@ TOKEN = re.compile(r"motherduck[_-]token", re.I)
 MENCIONA = re.compile(r"motherduck", re.I)
 DML = re.compile(r"\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:TABLE|VIEW|SCHEMA)"
                  r"|DROP\s+(?:TABLE|VIEW|SCHEMA)|DELETE\s+FROM|UPDATE\s+[\w.\"]+\s+SET|MERGE\s+INTO|ALTER\s+TABLE)\b", re.I)
-# marcador de «fica no MotherDuck de propósito»: comentário numa linha própria, com a razão (20+ caracteres) depois do travessão
-MARCADOR = re.compile(r"^[ \t]*(?:#|//|--)[ \t]*md-inventario:[ \t]*nuvem-por-desenho[ \t]*[—-]+[ \t]*(\S.{19,})$", re.M)
+# marcador de «fica no MotherDuck de propósito»: comentário numa linha própria, com a razão depois do travessão. A regex só ACHA a linha e
+# captura o resto dela (razão que não começa por travessão); quem decide se a razão paga é razao_vale() (ga-tof6gc8)
+MARCADOR = re.compile(r"^[ \t]*(?:#|//|--)[ \t]*md-inventario:[ \t]*nuvem-por-desenho[ \t]*[—-]+[ \t]*(?![—-])(\S[^\n]*)$", re.M)
+RAZAO_MIN = 20
 MARCADOR_QUALQUER = re.compile(r"md-inventario:[ \t]*nuvem-por-desenho")
 TAILWIND = {"flex", "grid", "block", "hidden", "inline", "table", "contents", "static", "fixed", "absolute", "relative", "sticky",
             "container"}
@@ -72,6 +78,16 @@ def categoria(rel):
     return "codigo"
 
 
+def razao_vale(razao):
+    """A razão tem RAZAO_MIN caracteres de TEXTO: espaços repetidos, espaço no fim e o \\r do CRLF não contam (nada de encher a razão)."""
+    return len(" ".join(razao.split())) >= RAZAO_MIN
+
+
+def marcador_com_razao(txt):
+    """True se alguma linha de marcador do texto tem razão que paga (a 1ª linha curta não esconde uma 2ª boa)."""
+    return any(razao_vale(m.group(1)) for m in MARCADOR.finditer(txt))
+
+
 def sinal_do_texto(txt):
     """(sinal, bancos): o sinal mais forte do texto (None = nenhum) e os nomes de banco das strings de conexão."""
     bancos, conexao = set(), False
@@ -91,7 +107,7 @@ def sinal_do_texto(txt):
 
 
 def varrer(raiz, max_bytes):
-    r = {"linhas": [], "varridos": 0, "binarios": 0, "grandes": 0, "links": 0, "aninhados": 0, "nao_lidos": [], "marcador_sem_razao": []}
+    r = {"linhas": [], "varridos": 0, "binarios": 0, "grandes": 0, "links": 0, "aninhados": 0, "nao_lidos": [], "marcador_sem_razao": [], "marcador_com_escrita": []}
     # vazio → pasta sem arquivo dá varridos=0 e o cabeçalho mostra o 0 (nunca «limpo»); falhou → o os.walk engole o erro de listagem, o onerror o anota em nao_lidos (NÃO APURADO)
     for dp, dns, fns in os.walk(raiz, onerror=lambda e: r["nao_lidos"].append(os.path.relpath(str(e.filename), raiz).replace(os.sep, "/"))):
         keep = []
@@ -131,14 +147,19 @@ def varrer(raiz, max_bytes):
             if s is None:
                 continue
             cat = categoria(rel)
+            escritor = cat == "codigo" and s in ("conexao", "token") and bool(DML.search(txt))
             if cat in VIVAS and s == "conexao" and MARCADOR_QUALQUER.search(txt):
-                # vazio → sem marcador: o arquivo conta como sempre; marcador sem razão de 20+ caracteres → conta como sempre E é avisado
-                # (nunca «com marcador = fora»: a razão é a exceção); marcador com razão → sinal «nuvem», fora da catraca e do escritor
-                if MARCADOR.search(txt):
+                # vazio → sem marcador: o arquivo conta como sempre; marcador sem razão de 20+ caracteres de texto → conta como sempre E é
+                # avisado (nunca «com marcador = fora»: a razão é a exceção); marcador com razão e SEM escrita → sinal «nuvem», fora da
+                # catraca e do escritor; marcador com razão e COM escrita SQL → conta como sempre (conexão e escritor) E é avisado: sob
+                # dúvida o arquivo fica na conta, nunca fora dela (runbook: quem escreve no MotherDuck não usa o marcador)
+                if not marcador_com_razao(txt):
+                    r["marcador_sem_razao"].append(rel)
+                elif escritor:
+                    r["marcador_com_escrita"].append(rel)
+                else:
                     r["linhas"].append((cat, "nuvem", False, sorted(bancos), rel))
                     continue
-                r["marcador_sem_razao"].append(rel)
-            escritor = cat == "codigo" and s in ("conexao", "token") and bool(DML.search(txt))
             r["linhas"].append((cat, s, escritor, sorted(bancos), rel))
     return r
 
@@ -159,6 +180,9 @@ def resumo(nome, caminho, r):
     if r["marcador_sem_razao"]:
         out.append("AVISO: marcador nuvem-por-desenho SEM razão de 20+ caracteres (o arquivo continua na catraca): %s"
                    % ", ".join(sorted(r["marcador_sem_razao"])))
+    if r["marcador_com_escrita"]:
+        out.append("AVISO: marcador nuvem-por-desenho em arquivo com escrita SQL (quem ESCREVE no MotherDuck não usa o marcador; "
+                   "o arquivo continua na catraca e no escritor provável): %s" % ", ".join(sorted(r["marcador_com_escrita"])))
     esc = sum(1 for x in r["linhas"] if x[2])
     amostra = sum(1 for x in r["linhas"] if x[0] == "codigo" and x[1] in ("conexao", "token"))
     bancos = collections.Counter(b for x in r["linhas"] for b in x[3])
