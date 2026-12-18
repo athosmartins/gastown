@@ -66,7 +66,7 @@ class Mediana(unittest.TestCase):
         linhas = self.serie(2.98, 2.48) + self.serie(0.5, 0.0)  # ~150 + ~150 amostras de 864 esperadas
         rc, out, err = self.roda(linhas)
         self.assertEqual(rc, 0, err)
-        self.assertIn("NÃO sobe", out, "buraco de dias no meio da janela: a cobertura por contagem é ~35% e tem de barrar o degrau. Saída: %r" % out)
+        self.assertIn("NÃO sobe", out, "buraco de dias no meio da janela: a cobertura por contagem é ~35 por cento e tem de barrar o degrau. Saída: %r" % out)
 
     def test_buraco_mostra_a_contagem_contra_a_esperada(self):
         linhas = self.serie(2.98, 2.48) + self.serie(0.5, 0.0)

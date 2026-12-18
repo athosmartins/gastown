@@ -129,30 +129,47 @@ O piso que fecha as vagas do 16 é UM número só, e mora na config: `hosts.mini
 Regras, na ordem:
 
 1. **Nunca à frente do ganho.** O piso só sobe depois que o livre medido já está acima do degrau seguinte com folga (a coluna «Só sobe quando»). Piso acima do livre real fecha as 3 vagas do 16 e, 15 min depois (3 amostras abaixo), o vigia abre a bead P0 `disk-floor:mini16`: com ~15 GB livres, um piso de 57 (a meta de 25% da ga-1av98jm) faz exatamente isso. A meta de 57 só vale quando o livre estiver bem acima dela, passando pelos degraus.
-2. **Mediana ilegível ou com menos de 3 dias = NÃO sobe.** Três estados, nunca dois: mediana lida e ≥ limite (sobe um degrau), lida e abaixo (fica), não consegui ler ou cobertura menor que 3 dias (fica, e diz o motivo). Sobe UM degrau por vez, e relê a mediana antes do degrau seguinte.
+2. **Mediana ilegível ou com menos de 3 dias = NÃO sobe.** Três estados, nunca dois: mediana lida e ≥ limite (sobe um degrau), lida e abaixo (fica), não consegui ler, cobertura menor que 3 dias no tempo, ou amostras de menos dentro dos 3 dias (menos de ~90% das 864 esperadas: um buraco no meio, com o amostrador parado ou o ssh do 16 falhando) — fica, e diz o motivo. Sobe UM degrau por vez, e relê a mediana antes do degrau seguinte.
 3. **O número muda editando `disk_min_gb` na config** (esta história NÃO mexeu nela). Mudou? Confira que o vigia lê o valor novo (`host-disk-floor-watch.py --dry-run`) e que a histerese (piso + 2 GB) cabe no livre. Disco que volta a apertar abre o P0 do vigia, que só detecta: o que fazer com o piso fica para a bead dele.
 
-**Onde está a mediana, e o furo que ela tem hoje.** A fonte do `disco` do mini16 é `.gc/host-resources.jsonl` (uma amostra a cada 5 min, campo `hosts.mini16.disco`, GB livres). O amostrador (`girar()` em `host-resources-sampler.py`) mantém «ontem + hoje» (dia local), mas só relê e corta o arquivo quando ele passa de 256 KB (`CHECA_BYTES`): a cobertura varia de ~1 dia, logo depois de uma rotação, a ~4 dias, antes da próxima. Em 18/12 o arquivo tinha 737 linhas (~161 KB), da amostra de 16/12 00:05 (-03) à de agora: 2,6 dias, sem ter rotacionado ainda. **Logo o arquivo não garante 3 dias**, e a regra 2 vale por leitura: o trecho abaixo mede a cobertura e diz «MENOS DE 3 DIAS» quando ela não chega. Não existe um registro próprio de 3 dias (por exemplo, a mediana diária do `disco` do mini16 gravada uma vez por dia); isso não foi feito nesta fatia. Sem ele, subir de degrau só acontece quando uma leitura cobrir 3 dias de fato (ou o Mayor decidir, com a medida citada na bead).
+**Onde está a mediana, e o furo que ela tem hoje.** A fonte do `disco` do mini16 é `.gc/host-resources.jsonl` (uma amostra a cada 5 min, campo `hosts.mini16.disco`, GB livres). O amostrador (`girar()` em `host-resources-sampler.py`) mantém «ontem + hoje» (dia local), mas só relê e corta o arquivo quando ele passa de 256 KB (`CHECA_BYTES`): a cobertura varia de ~1 dia, logo depois de uma rotação, a ~4 dias, antes da próxima. Em 18/12 o arquivo tinha 737 linhas (~161 KB), da amostra de 16/12 00:05 (-03) à de agora: 2,6 dias, sem ter rotacionado ainda. **Logo o arquivo não garante 3 dias**, e a regra 2 vale por leitura: o trecho abaixo mede a cobertura de DOIS jeitos e diz «NÃO sobe» quando qualquer um não chega: pelo tempo (do 1º ponto da janela a agora, «MENOS DE 3 DIAS») e pela contagem (amostras lidas contra as ~864 esperadas, «AMOSTRAS DE MENOS»). O tempo sozinho não vê um buraco de dias no meio da janela; a contagem vê. Ele também conta as linhas sem leitura do mini16 (tortas, sem o campo ou sem `ts`). Não existe um registro próprio de 3 dias (por exemplo, a mediana diária do `disco` do mini16 gravada uma vez por dia); isso não foi feito nesta fatia. Sem ele, subir de degrau só acontece quando uma leitura cobrir 3 dias de fato (ou o Mayor decidir, com a medida citada na bead).
 
 Medida da mediana (só leitura; no que o arquivo tem, nunca como prova de 3 dias):
 
 ```bash
 python3 -I - "$GC_CITY_PATH/.gc/host-resources.jsonl" <<'PY'
-import json, statistics, sys, time
-vals, first = [], None
+import json, math, statistics, sys, time
+ESPERADAS = 3 * 288                    # 3 dias, uma amostra a cada 5 min
+agora = time.time()
+vals, tss, sem_leitura = [], [], 0
+# arquivo vazio → nenhuma amostra e o NAO-SEI abaixo (rc 1); não abre → o python para com o erro (rc 1), sem número
 with open(sys.argv[1], encoding="utf-8") as f:
     for ln in f:
+        if not ln.strip():
+            continue                   # linha em branco não é leitura que faltou
+        # linha torta, sem o campo ou sem `ts` → conta em sem_leitura, aparece na saída e a passada segue (nunca vira 0 nem amostra)
         try:
             d = json.loads(ln)
             v = d["hosts"]["mini16"]["disco"]
-        except (ValueError, KeyError, TypeError):
-            continue          # linha torta ou sem o campo: não conta como amostra (e não vira 0)
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and time.time() - d["ts"] <= 3 * 86400:
-            vals.append(v); first = d["ts"] if first is None else first
+            ts = d["ts"]
+        except (ValueError, KeyError, TypeError, RecursionError):
+            sem_leitura += 1
+            continue
+        num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+        if not (num(v) and num(ts)) or ts > agora:    # valor ou carimbo que não é número (ou é do futuro): não é amostra
+            sem_leitura += 1
+            continue
+        if agora - ts <= 3 * 86400:                   # fora da janela de 3 dias não conta e não é «sem leitura»
+            vals.append(v); tss.append(ts)
 if not vals:
-    print("NAO-SEI: nenhuma amostra do mini16 nos últimos 3 dias"); sys.exit(1)
-dias = (time.time() - first) / 86400
-print("mediana %.1f GB em %d amostras, cobrindo %.1f dia(s)%s" % (statistics.median(vals), len(vals), dias, "" if dias >= 2.9 else " — MENOS DE 3 DIAS: NÃO sobe"))
+    print("NAO-SEI: nenhuma amostra do mini16 nos últimos 3 dias (%d linha(s) sem leitura)" % sem_leitura); sys.exit(1)
+dias = (agora - min(tss)) / 86400      # do 1º ponto da janela até agora: um buraco no meio NÃO aparece aqui, por isso a contagem abaixo
+poucas = len(vals) < 0.9 * ESPERADAS   # menos de ~90% das amostras esperadas: o buraco aparece aqui
+aviso = ""
+if dias < 2.9: aviso += " — MENOS DE 3 DIAS"
+if poucas: aviso += " — AMOSTRAS DE MENOS"
+print("mediana %.1f GB em %d de ~%d amostras esperadas em 3 dias (%.0f%%), do 1º ponto a agora %.1f dia(s); %d linha(s) sem leitura%s" % (
+    statistics.median(vals), len(vals), ESPERADAS, 100.0 * len(vals) / ESPERADAS, dias, sem_leitura, aviso + ": NÃO sobe" if aviso else ""))
 PY
 ```
 
