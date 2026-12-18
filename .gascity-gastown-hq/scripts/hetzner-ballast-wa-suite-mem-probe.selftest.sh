@@ -15,7 +15,7 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT="${HMP_UNDER_TEST:-$HERE/hetzner-ballast-wa-suite-mem-probe.py}"
 PY="${HMP_PY:-/usr/bin/python3}"
-T=$(cd "$(mktemp -d /tmp/hmp.XXXXXX)" && pwd -P)
+T=$(mktemp -d /tmp/hmp.XXXXXX) && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 cleanup() { find "$T" -mindepth 1 -delete 2> /dev/null; rmdir "$T" 2> /dev/null; }
 trap cleanup EXIT
 fails=0; n=0

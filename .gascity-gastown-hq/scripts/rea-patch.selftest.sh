@@ -19,7 +19,7 @@ REAL_ROOT="$HERE/rea-patches"
 UNDER_TEST="${REA_SELFTEST_BASH:-$(sed -n '1s|^#!||p' "$SCRIPT")}"
 [ -x "$UNDER_TEST" ] || { echo "cannot find an interpreter to test with (got «$UNDER_TEST»)"; exit 2; }
 
-T="$(mktemp -d /tmp/rea-patch-selftest.XXXXXX)" || exit 2
+T="$(mktemp -d /tmp/rea-patch-selftest.XXXXXX)" && [ -n "$T" ] && [ -d "$T" ] || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 trap 'rm -rf "$T"' EXIT
 
 PASS=0; FAIL=0

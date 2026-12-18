@@ -61,7 +61,7 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 P="${HC_UNDER_TEST:-$HERE/hetzner-capacity.py}"
 PY="${HC_PY:-/usr/bin/python3}"
-T=$(cd "$(mktemp -d /tmp/hc.XXXXXX)" && pwd -P)
+T=$(mktemp -d /tmp/hc.XXXXXX) && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 cleanup() { chmod -R u+rwX "$T" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null; }
 trap cleanup EXIT
 fails=0; n=0

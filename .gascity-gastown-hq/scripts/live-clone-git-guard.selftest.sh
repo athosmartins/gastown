@@ -32,7 +32,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 P="${LCG_UNDER_TEST:-$HERE/live-clone-git-guard.py}"
 export LCG_RCG="${LCG_RCG:-$HERE/remote-clone-guard.py}"   # explícito: a cópia de um mutante mora em outra pasta e não acha o vizinho
 RCG="$LCG_RCG"
-T=$(cd "$(mktemp -d /tmp/lcg.XXXXXX)" && pwd -P)
+T=$(mktemp -d /tmp/lcg.XXXXXX) && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 trap 'chmod -R u+rwX "$T" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null' EXIT
 export HOME="$T/home"; unset LCG_ROOTS LCG_LOG GC_CITY_PATH GC_SESSION_NAME GC_ALIAS GC_AGENT GIT_DIR GIT_WORK_TREE
 mkdir -p "$HOME/gt"

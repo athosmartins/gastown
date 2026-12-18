@@ -20,7 +20,7 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 P="${SB_UNDER_TEST:-$HERE/session-host-scoreboard.py}"
 export TZ=America/Sao_Paulo
-T=$(cd "$(mktemp -d /tmp/sb.XXXXXX)" && pwd -P)
+T=$(mktemp -d /tmp/sb.XXXXXX) && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 cleanup() { chmod -R u+rwX "$T" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null; }
 trap cleanup EXIT
 fails=0; n=0

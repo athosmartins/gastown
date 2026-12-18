@@ -88,7 +88,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 P="${GCSSH_UNDER_TEST:-$HERE/gc-session-ssh}"
 for v in $(env | sed -n 's/^\(GC_[A-Za-z0-9_]*\)=.*/\1/p') TMUX TMUX_PANE GC_SSH_HOST GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL; do unset "$v"; done  # + a identidade git do ambiente: o runner do nó exporta GIT_AUTHOR_*=gt, que vence o config do worktree e fazia o teste 'autor certo' do grupo prep reprovar no Linux (medido 18/10)  # o "servidor" é esta máquina: nada do ambiente de quem roda (ex.: GC_INSTANCE_TOKEN) pode vazar para as sessões de teste
 for v in ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_BASE_URL ANTHROPIC_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL ANTHROPIC_SMALL_FAST_MODEL CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_SUBAGENT_MODEL; do unset "$v"; done  # o claude falso roda neste processo: não herda o fornecedor real da sessão que executa a suíte
-T=$(cd "$(mktemp -d /tmp/gcs.XXXXXX)" && pwd -P)  # curto: o caminho do socket do tmux tem limite de ~100 caracteres
+T=$(mktemp -d /tmp/gcs.XXXXXX) && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }  # curto: o caminho do socket do tmux tem limite de ~100 caracteres
 SOCK="gct$$"
 export TMUX_TMPDIR="$T/tmux"; mkdir -p "$TMUX_TMPDIR" "$T/bin" "$T/home" "$T/remote/home" "$T/state"
 # TERMSAFE:BEGIN (ga-azo0gm3) — o mundo desta rodada (pasta, servidores tmux, agentes do launchd falso e seus vigias) tem que sair TAMBÉM quando o `timeout` do lastro a mata. Medido no nó (bash 5.2, timeout 9.4): a rodada
@@ -1917,7 +1917,7 @@ g_term() {  # ga-azo0gm3: a rodada que morre por TERM do `timeout` não deixa o 
 # instância sintética: o bloco TERMSAFE de verdade + um mundo de verdade (servidor tmux no socket dela, agente que sai do grupo com setsid, pasta), e o corpo do MODO
 set -u
 BLK=$1; RDY=$2; MODE=$3
-T=$(cd "$(mktemp -d /tmp/gcs.XXXXXX)" && pwd -P); SOCK="gct$$"
+T=$(mktemp -d /tmp/gcs.XXXXXX) && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }; SOCK="gct$$"
 export TMUX_TMPDIR="$T/tmux"; mkdir -p "$TMUX_TMPDIR" "$T/lc/loaded"
 . "$BLK"
 tmux -L "$SOCK" new-session -d -s w "sleep 600"

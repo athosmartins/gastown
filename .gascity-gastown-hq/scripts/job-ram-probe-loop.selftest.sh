@@ -15,7 +15,7 @@
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 L="${JRL_UNDER_TEST:-$HERE/job-ram-probe-loop.sh}"
-T=$(cd "$(mktemp -d /tmp/jrl.XXXXXX)" && pwd -P)
+T=$(mktemp -d /tmp/jrl.XXXXXX) && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 trap 'find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null' EXIT
 command -v timeout >/dev/null || { echo "precisa de 'timeout' no PATH"; exit 2; }
 fails=0; n=0

@@ -22,7 +22,7 @@ skip() { SKIP=$((SKIP+1)); echo "  SKIP $*"; }
 # O ambiente da sessão que roda o selftest pode apontar para o runtime REAL da cidade.
 unset GC_PACK_STATE_DIR GC_CITY_RUNTIME_DIR GC_DOLT_HOLD_FILE GC_CITY GC_CITY_PATH CITY PACK_STATE_DIR
 
-T="$(mktemp -d /tmp/dolt-hold-selftest.XXXXXX)"
+T="$(mktemp -d /tmp/dolt-hold-selftest.XXXXXX)" && [ -n "$T" ] && [ -d "$T" ] || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 trap 'chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT
 # shellcheck source=dolt-hold-lib.sh
 . "$LIB"

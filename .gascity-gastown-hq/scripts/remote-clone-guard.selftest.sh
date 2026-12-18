@@ -38,7 +38,7 @@ set -u
 [ "${1:-}" = "--mutants-only" ] && { RCG_MUTANTS_ONLY="${2:?--mutants-only GRUPOS (ex.: strict)}"; shift 2; }  # só o controle negativo dos grupos nomeados (vírgula)
 HERE="$(cd "$(dirname "$0")" && pwd)"
 P="${RCG_UNDER_TEST:-$HERE/remote-clone-guard.py}"
-T=$(cd "$(mktemp -d /tmp/rcg.XXXXXX)" && pwd -P)
+T=$(mktemp -d /tmp/rcg.XXXXXX) && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 trap 'chmod -R u+rwX "$T" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null' EXIT
 export HOME="$T/home"; unset RCG_ROOT CLAUDE_PROJECT_DIR
 TERR="$HOME/gt-remote/git"; OWN="$TERR/r/wt/own"; OTH="$TERR/r/wt/other"; OUT="$T/fora/repo"

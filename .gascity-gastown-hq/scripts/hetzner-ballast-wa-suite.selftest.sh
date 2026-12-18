@@ -34,9 +34,11 @@ ITEMS="${HBW_ITEMS_DIR:-$HERE/hetzner-ballast-items}"
 REGF="$HERE/hetzner-ballast.items.txt"; [ ! -f "$ITEMS/hetzner-ballast.items.txt" ] || REGF="$ITEMS/hetzner-ballast.items.txt"
 GOV="$HERE/hetzner-ballast.py"
 PY="${HBW_PY:-/usr/bin/python3}"
-T=$(cd "$(mktemp -d /tmp/hbw.XXXXXX)" && pwd -P)
+# mktemp: vazio/falhou (o Seatbelt da rodada noturna nega o mktemp com caminho explícito) → sai 2 aqui, ANTES do trap: com T vazio o cleanup rodaria `pkill -f "/"` e mataria o usuário inteiro (ga-429mmeb); ok → T é a pasta real
+T=$(mktemp -d "${TMPDIR:-/tmp}/hbw.XXXXXX") && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 # killtree CAMINHO — mata, pelo GRUPO de processos, tudo que leva CAMINHO na linha de comando (o poupado é o grupo do próprio teste)
 killtree() {
+  case "${1:-}" in ''|/|//) return 0 ;; esac   # padrão vazio ou "/" casaria quase todo processo do usuário (ga-429mmeb): recusa, nunca mata
   local g self; self=$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')
   for g in $(ps -axo pgid=,command= 2>/dev/null | awk -v p="$1" 'index($0, p) { print $1 }' | sort -u); do
     case "$g" in ''|*[!0-9]*) continue ;; esac
@@ -44,7 +46,7 @@ killtree() {
   done
   return 0
 }
-cleanup() { killtree "$T/"; pkill -f "$T/" 2>/dev/null; sleep 0.2; chmod -R u+rwX "$T" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null; }
+cleanup() { case "${T:-}" in ''|/) return 0 ;; esac; killtree "$T/"; pkill -f "$T/" 2>/dev/null; sleep 0.2; chmod -R u+rwX "$T" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null; }
 trap cleanup EXIT
 trap 'exit 143' TERM INT HUP
 fails=0; n=0

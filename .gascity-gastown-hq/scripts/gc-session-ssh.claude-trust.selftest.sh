@@ -17,7 +17,7 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 P="${GCSSH_UNDER_TEST:-$HERE/gc-session-ssh}"
 for v in $(env | sed -n 's/^\(GC_[A-Za-z0-9_]*\)=.*/\1/p') TMUX TMUX_PANE GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL ANTHROPIC_API_KEY ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN; do unset "$v"; done
-T=$(cd "$(mktemp -d /tmp/gcs.XXXXXX)" && pwd -P)  # curto: o caminho do socket do tmux tem limite de ~100 caracteres
+T=$(mktemp -d /tmp/gcs.XXXXXX) && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }  # curto: o caminho do socket do tmux tem limite de ~100 caracteres
 SOCK="gct$$"; export TMUX_TMPDIR="$T/tmux"; mkdir -p "$TMUX_TMPDIR" "$T/bin" "$T/home" "$T/state"
 RR="$T/remote/bundle"; RH="$T/remote/home"; CITY=/Users/test/gt/.city; GR="$RH/gt-remote/git"; REPO="$GR/gascity/repo.git"; CJ="$RH/.claude.json"; mkdir -p "$RR" "$RH"
 cleanup() { trap '' TERM INT HUP; tmux -L "$SOCK" kill-server 2>/dev/null; chmod -R u+rwX "$T" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null; }

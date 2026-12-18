@@ -18,7 +18,7 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT="${HSP_UNDER_TEST:-$HERE/hetzner-ballast-signal-proof.py}"
 PY="${HSP_PY:-/usr/bin/python3}"
-T=$(cd "$(mktemp -d /tmp/hsp.XXXXXX)" && pwd -P)
+T=$(mktemp -d /tmp/hsp.XXXXXX) && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 PIDS="$T/outside.pids"; : > "$PIDS"
 # reap — mata SÓ os pids que o próprio teste deixou de propósito fora da sessão (arquivo de pids); nunca por nome de comando
 reap() { local p; for p in $(cat "$PIDS" 2> /dev/null); do kill -KILL "$p" 2> /dev/null; done; : > "$PIDS"; }

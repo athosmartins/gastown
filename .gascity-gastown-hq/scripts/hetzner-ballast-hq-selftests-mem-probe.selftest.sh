@@ -22,7 +22,7 @@ if [ ! -r /proc/self/statm ] || [ ! -r /proc/meminfo ]; then
   echo "AMBIENTE: sem /proc (não é Linux): a sonda lê /proc; os casos de execução NÃO rodaram"; echo "── $((n - fails))/$n ok (parcial)"; [ "$fails" -eq 0 ] && exit 97 || exit 1
 fi
 
-T=$(cd "$(mktemp -d /tmp/hmq.XXXXXX)" && pwd -P)
+T=$(mktemp -d /tmp/hmq.XXXXXX) && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 cleanup() { find "$T" -mindepth 1 -delete 2> /dev/null; rmdir "$T" 2> /dev/null; }
 trap cleanup EXIT
 

@@ -15,7 +15,7 @@
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 P="${NG_UNDER_TEST:-$HERE/nightly-grid.py}"
-T=$(cd "$(mktemp -d /tmp/ng.XXXXXX)" && pwd -P)
+T=$(mktemp -d /tmp/ng.XXXXXX) && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 trap 'chmod -R u+rwX "$T" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null' EXIT
 D="$T/la"; L="$T/loaded.txt"; E="$T/edge"; LE="$T/loaded-edge.txt"; X="$T/wkday"; LX="$T/loaded-wkday.txt"; mkdir -p "$D" "$E" "$X" "$T/vazia"
 fails=0; n=0

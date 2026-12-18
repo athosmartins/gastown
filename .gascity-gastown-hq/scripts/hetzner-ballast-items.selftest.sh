@@ -44,10 +44,12 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ITEMS="${HBI_ITEMS_DIR:-$HERE/hetzner-ballast-items}"
 PY="${HBI_PY:-/usr/bin/python3}"
-T=$(cd "$(mktemp -d /tmp/hbi.XXXXXX)" && pwd -P)
+# mktemp: vazio/falhou (o Seatbelt da rodada noturna nega o mktemp com caminho explícito) → sai 2 aqui, ANTES do trap: com T vazio o cleanup rodaria `pkill -f "/"` e mataria o usuário inteiro (ga-429mmeb); ok → T é a pasta real
+T=$(mktemp -d "${TMPDIR:-/tmp}/hbi.XXXXXX") && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 # killtree CAMINHO — mata, pelo GRUPO de processos, tudo que leva CAMINHO na linha de comando. O item de brinquedo roda em sessão própria e tem filhos (`sleep 300`) que NÃO levam o caminho:
 # `pkill -f` só os pega se o caminho aparecer, e o resto fica órfão (ppid 1) no mini/nó depois do teste (incidente de 20/10: 22 órfãos por rodada). O grupo do próprio teste é poupado.
 killtree() {
+  case "${1:-}" in ''|/|//) return 0 ;; esac   # padrão vazio ou "/" casaria quase todo processo do usuário (ga-429mmeb): recusa, nunca mata
   local g self; self=$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')
   for g in $(ps -axo pgid=,command= 2>/dev/null | awk -v p="$1" 'index($0, p) { print $1 }' | sort -u); do
     case "$g" in ''|*[!0-9]*) continue ;; esac
@@ -61,7 +63,7 @@ LEAKSEC=$((20000 + $$ % 20000)); TOYSEC=$((40000 + $$ % 20000))   # durações d
 sleeps_of() { local o; o=$(ps -axo command= 2>/dev/null) || { echo "ilegivel:ps"; return 0; }; [ -n "$o" ] || { echo "ilegivel:ps"; return 0; }; printf '%s\n' "$o" | grep -c "^sleep $1\$"; }
 # kill_sleeps DUR — termina, por PID, cada `sleep DUR` vivo (por PID e não por `pkill -f`: o pkill é bloqueado nas sessões de agente e um padrão mal escrito derruba o que não devia). vazio → nada a matar; ps que falha → nada
 kill_sleeps() { local p; for p in $(ps -axo pid=,command= 2>/dev/null | awk -v d="$1" '$2 == "sleep" && $3 == d && NF == 3 {print $1}'); do kill "$p" 2>/dev/null; done; return 0; }
-cleanup() { killtree "$T/"; pkill -f "$T/" 2>/dev/null; kill_sleeps "$LEAKSEC"; kill_sleeps "$TOYSEC"; kill_sleeps "$ESCSEC"; kill_sleeps "$ESC2SEC"; kill_sleeps "$SENSEC"; kill_sleeps "$DECSEC"; sleep 0.2; chmod -R u+rwX "$T" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null; }
+cleanup() { case "${T:-}" in ''|/) return 0 ;; esac; killtree "$T/"; pkill -f "$T/" 2>/dev/null; kill_sleeps "$LEAKSEC"; kill_sleeps "$TOYSEC"; kill_sleeps "$ESCSEC"; kill_sleeps "$ESC2SEC"; kill_sleeps "$SENSEC"; kill_sleeps "$DECSEC"; sleep 0.2; chmod -R u+rwX "$T" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null; }
 trap cleanup EXIT
 trap 'exit 143' TERM INT HUP   # sem isto um TERM/INT (TaskStop, ctrl-c) pula o EXIT e deixa processos órfãos
 fails=0; n=0
