@@ -1495,6 +1495,23 @@ assert len(prev) == 1 and "timeout_s" not in prev[0], prev   # a config de ANTES
 PYEOF
 fresh
 
+# 14m. a faixa Kimi no 16 (ga-hymusz3): os nomes `kimi-worker-remote-mini16-N` e `kimi-worker-wa-remote-mini16-N` têm de dar o papel Kimi, o rig do papel (ga no HQ, wa na loja do WA), SÓ a rota kimi-lane e o espaço privado do nó (a entrega vai ao GitHub, não ao espelho do Hetzner)
+python3 -I - "$HERE" <<'PYEOF'; ok $? "kimi no 16: kimi-worker-remote-mini16-N → papel kimi-worker-remote, rig ga, rota só kimi-lane, refs de nó; kimi-worker-wa-remote-mini16-N → papel WA, rig wa; dog-remote-mini16 NUNCA recebe kimi-lane; kimi do 16 com sessão do dog = identidade mista"
+import importlib.util, sys
+sp = importlib.util.spec_from_file_location("gdr", sys.argv[1] + "/gate-done-remote.py"); m = importlib.util.module_from_spec(sp); sys.modules["gdr"] = m; sp.loader.exec_module(m)
+ga, wa, dg = "kimi-worker-remote-mini16-1", "kimi-worker-wa-remote-mini16-1", "dog-remote-mini16-1"
+assert m.role_of(ga) == m.KIMI_ROLE and m.role_of(wa) == m.KIMI_WA_ROLE and m.role_of(dg) == "dog-remote", (m.role_of(ga), m.role_of(wa), m.role_of(dg))
+assert m.rig_of_session(ga) == "ga" and m.rig_of_session(wa) == "wa" and m.rig_of_session(dg) == "ga", (m.rig_of_session(ga), m.rig_of_session(wa))
+assert m.prefixes_of_session(ga) == ("ga",) and m.prefixes_of_session(wa) == ("wa",)
+assert m.routes_of(m.RIGS["ga"], ga) == (m.KIMI_ROUTE,) and m.routes_of(m.RIGS["wa"], wa) == (m.KIMI_ROUTE,)
+assert m.KIMI_ROUTE not in m.routes_of(m.RIGS["ga"], dg), "o dog do 16 não submete bead da faixa Kimi"
+for n in (ga, wa):
+    r = m.mirror_refs(n)
+    assert r.heads.startswith(m.NODE_NS + "/" + n) and r.main.startswith(m.NODE_NS + "/" + n), r   # sessão do 16: espaço privado de nó, nunca o refs/heads do espelho do Hetzner
+assert m.role_of("kimi-worker-remote-mini16-1") != m.role_of(dg)   # mesmo rig (gascity), papéis diferentes: a identidade mista continua barrando
+PYEOF
+fresh
+
 # mutantes da seção 14: cada guarda do prazo e da lease apagada reprova o caso que a prova
 mutant prazo-nao-le-o-do-wrapper 'raw = os.environ.get(BUDGET_ENV, "")' 'raw = ""' case_budget_early
 mutant prazo-sem-parada-antes-do-fetch 'need_time("submeter (worktree, push, blocos do gate-done.md, soltar a bead)", POST_WORKTREE_MIN_S)' 'pass' case_budget_early

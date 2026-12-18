@@ -438,9 +438,22 @@ PILOT_NODE_BREAKER_FILE="${PILOT_NODE_BREAKER_FILE:-$GC_CITY/.gc/pilot-node-brea
 # engine, lê gc.routed_to: a bead que ainda tem rota de pool fica visível a ela até o carimbo da passada — ver o runbook gc-session-ssh).
 # A espera carimba gc.routed_to=kimi-lane, que de propósito NÃO é nome de pool: nem a sondagem dos pools nem a demanda do engine a pegam, e o pilot-missing-route-watchdog não a vê "sem rota".
 PILOT_KIMI_LANE_FLAG="${PILOT_KIMI_LANE_FLAG:-$GC_CITY/.gc/kimi-lane.on}"
-PILOT_KIMI_NODE_FLAG="${PILOT_KIMI_NODE_FLAG:-$GC_CITY/.gc/hetzner-node.on}"
-PILOT_KIMI_TEMPLATE="kimi-worker-remote"
-PILOT_KIMI_WA_TEMPLATE="kimi-worker-wa-remote"
+# ga-hymusz3: o Hetzner está desligado e a assinatura Kimi Plus (paga até 01/01) ficou parada; o mesmo teste roda no mini 16 (sessão ssh, perfil kimi-worker do gc-session-ssh, chave kimi-code-plan). Quem escolhe o nó é UMA bandeira,
+# $GC_CITY/.gc/kimi-host-mini16.on (PILOT_KIMI_HOST_FLAG troca o caminho; nasce AUSENTE, e ausente = o Hetzner de sempre, byte a byte): ligada, os templates são kimi-worker-remote-mini16 e kimi-worker-wa-remote-mini16 (o nome
+# `-remote-mini16-<n>` faz o gc-session-ssh escolher o host mini16 e o gate-done-remote.py empurrar direto ao GitHub) e a bandeira do nó passa a ser a do 16 (.gc/pilot-remote-mini16.on), a mesma que liga o dog-remote-mini16.
+# PILOT_KIMI_NODE_FLAG, se vier no ambiente, vence nos dois casos. A vaga continua UMA (o teto 1 da faixa), e o teto do host (3, dividido com o revisor do gate e os construtores) quem aplica é o próprio provider ao abrir a sessão:
+# host cheio = a sessão não abre = o desfazer de sempre e a bead espera.
+# vazio (a bandeira não existe) → o Hetzner de sempre; falhou/ilegível (um link quebrado ou um nome que não se lê conta como presente: -e OU -L, como a bandeira do nó) → o 16 liga, e quem a pôs queria o 16
+PILOT_KIMI_HOST_FLAG="${PILOT_KIMI_HOST_FLAG:-$GC_CITY/.gc/kimi-host-mini16.on}"
+if [ -e "$PILOT_KIMI_HOST_FLAG" ] || [ -L "$PILOT_KIMI_HOST_FLAG" ]; then
+  PILOT_KIMI_NODE_FLAG="${PILOT_KIMI_NODE_FLAG:-$GC_CITY/.gc/pilot-remote-mini16.on}"
+  PILOT_KIMI_TEMPLATE="kimi-worker-remote-mini16"
+  PILOT_KIMI_WA_TEMPLATE="kimi-worker-wa-remote-mini16"
+else
+  PILOT_KIMI_NODE_FLAG="${PILOT_KIMI_NODE_FLAG:-$GC_CITY/.gc/hetzner-node.on}"
+  PILOT_KIMI_TEMPLATE="kimi-worker-remote"
+  PILOT_KIMI_WA_TEMPLATE="kimi-worker-wa-remote"
+fi
 PILOT_KIMI_ROUTE="kimi-lane"
 # ga-9o328cr.1: teto de reprovações da faixa — o gate (quality-gate-dispatcher.sh, GATE_KIMI_FIX_CAP) tira a bead lane:kimi da faixa no 2º FAIL; o Pilot repete o MESMO número como rede de segurança: lane:kimi com tantas
 # reprovações contadas (gate:fix-attempt:N) nunca vai ao Kimi, é rebaixada ao pool Claude do rig (a escrita do gate que falhou, ou um lane:kimi posto de novo por fora). Literal nos dois daemons, sem lib comum:

@@ -671,6 +671,29 @@ l_fre=$(grep -n 'SELFTEST-EXTRACT gate-fail-final-reread: END' "$GATE" | cut -d:
 GF_CAP=$(grep -c '^    GATE_KIMI_FIX_CAP=2$' "$GATE" || true); PL_CAP=$(grep -c '^PILOT_KIMI_FIX_CAP=2$' "$DISPATCHER" || true)
 { [ "$GF_CAP" = 1 ] && [ "$PL_CAP" = 1 ]; } && ok "os dois daemons trazem o MESMO teto (2), literal nos dois: GATE_KIMI_FIX_CAP no gate e PILOT_KIMI_FIX_CAP no Pilot (não há lib comum: o selftest é o que os mantém iguais)" || bad "teto duplicado: gate=$GF_CAP pilot=$PL_CAP"
 
+echo "── ga-hymusz3: o seletor do host da faixa Kimi (Hetzner de sempre × mini 16)"
+# O bloco de constantes roda VERBATIM (do PILOT_KIMI_HOST_FLAG ao PILOT_KIMI_ROUTE) num shell filho, com GC_CITY numa cidade falsa: o que se afirma é o nome dos dois templates e a bandeira do nó em cada modo.
+KH_BLK="$(awk '/^PILOT_KIMI_HOST_FLAG=/{f=1} f{print} f&&/^PILOT_KIMI_ROUTE=/{exit}' "$DISPATCHER")"
+[ -n "$KH_BLK" ] && ok "o bloco do seletor de host existe no Pilot (PILOT_KIMI_HOST_FLAG até PILOT_KIMI_ROUTE)" || bad "bloco do seletor de host não achado"
+kh() { ( set -euo pipefail; GC_CITY="$WORK/khcity"; unset PILOT_KIMI_NODE_FLAG PILOT_KIMI_HOST_FLAG; eval "$*"; eval "$KH_BLK"; printf '%s|%s|%s' "$PILOT_KIMI_TEMPLATE" "$PILOT_KIMI_WA_TEMPLATE" "$PILOT_KIMI_NODE_FLAG" ) 2>&1 | tail -1; }
+rm -rf "$WORK/khcity"; mkdir -p "$WORK/khcity/.gc"
+r=$(kh ':'); [ "$r" = "kimi-worker-remote|kimi-worker-wa-remote|$WORK/khcity/.gc/hetzner-node.on" ] && ok "sem a bandeira do host: o Hetzner de sempre (os dois templates antigos e .gc/hetzner-node.on)" || bad "sem a bandeira do host: '$r'"
+: > "$WORK/khcity/.gc/kimi-host-mini16.on"
+r=$(kh ':'); [ "$r" = "kimi-worker-remote-mini16|kimi-worker-wa-remote-mini16|$WORK/khcity/.gc/pilot-remote-mini16.on" ] && ok "com .gc/kimi-host-mini16.on: os templates -mini16 e a bandeira do nó é .gc/pilot-remote-mini16.on" || bad "com a bandeira do host: '$r'"
+r=$(kh 'PILOT_KIMI_NODE_FLAG=/x/outra.on'); [ "$r" = "kimi-worker-remote-mini16|kimi-worker-wa-remote-mini16|/x/outra.on" ] && ok "PILOT_KIMI_NODE_FLAG do ambiente vence no modo mini 16" || bad "node flag por env (16): '$r'"
+rm -f "$WORK/khcity/.gc/kimi-host-mini16.on"; ln -s "$WORK/khcity/.gc/nao-existe" "$WORK/khcity/.gc/kimi-host-mini16.on"
+r=$(kh ':'); [ "$r" = "kimi-worker-remote-mini16|kimi-worker-wa-remote-mini16|$WORK/khcity/.gc/pilot-remote-mini16.on" ] && ok "link quebrado na bandeira do host conta como presente (-L): quem a pôs queria o 16" || bad "link quebrado: '$r'"
+rm -f "$WORK/khcity/.gc/kimi-host-mini16.on"
+r=$(kh 'PILOT_KIMI_HOST_FLAG="$WORK/khcity/.gc/outro-host.on"; : > "$PILOT_KIMI_HOST_FLAG"'); [ "$r" = "kimi-worker-remote-mini16|kimi-worker-wa-remote-mini16|$WORK/khcity/.gc/pilot-remote-mini16.on" ] && ok "PILOT_KIMI_HOST_FLAG troca o caminho da bandeira" || bad "host flag por env: '$r'"
+# os agentes que o Pilot abre no modo 16 existem com o prompt (o gc session new <template> precisa deles)
+for t in kimi-worker-remote-mini16 kimi-worker-wa-remote-mini16; do
+  [ -f "$SELF_DIR/../../../agents/$t/agent.toml" ] && [ -f "$SELF_DIR/../../../agents/$t/prompt.template.md" ] && ok "o template $t que o Pilot abre no modo 16 existe (agent.toml + prompt.template.md)" || bad "falta agents/$t"
+done
+# o selftest do gate: o alias cru do modo 16 (kimi-worker-remote-mini16-1) é do slot Kimi (não é cutucado no FAIL), como o do Hetzner
+[ "$(grep -c "kimi-worker-remote|kimi-worker-remote-\*|kimi-worker-wa-remote|kimi-worker-wa-remote-\*" "$GATE" || true)" -ge 2 ] && ok "o gate reconhece kimi-worker-remote-* e kimi-worker-wa-remote-* (o globo cobre kimi-worker-remote-mini16-1 e kimi-worker-wa-remote-mini16-1)" || bad "o gate perdeu os globos do slot Kimi"
+case "kimi-worker-remote-mini16-1" in kimi-worker-remote-*) ok "kimi-worker-remote-mini16-1 casa kimi-worker-remote-*" ;; *) bad "globo GA" ;; esac
+case "kimi-worker-wa-remote-mini16-1" in kimi-worker-wa-remote-*) ok "kimi-worker-wa-remote-mini16-1 casa kimi-worker-wa-remote-*" ;; *) bad "globo WA" ;; esac
+
 echo "── triagem (unidade): veto, sem texto, ilegível; nenhum termo barra (decisão 09/11)"
 run_screen() { ( set -euo pipefail; PATH="$SANDBOX_PATH"; PILOT_NODE_FIRST_VETO_LABELS="node:never needs:engine-window exec:manual"; eval "$FUNCS"; _pilot_kimi_screen "$1" ) 2>&1 | tail -1; }
 sj() { jq -cn --arg l "$1" --arg t "$2" --arg d "$3" '{id:"ga-s", title:$t, description:$d, labels:($l | split(",") | map(select(length > 0)))}'; }
@@ -1009,6 +1032,10 @@ PY
   }
   mutant "a pista normal fica com as do Kimi" pilot 'small) SMALL_CANDIDATES="$_kl_rest"; SMALL_COUNT' 'small) SMALL_CANDIDATES="$_kl_pool"; SMALL_COUNT'
   mutant "bandeira da faixa ignorada" pilot "  [ -e \"\$PILOT_KIMI_LANE_FLAG\" ] || { printf 'off'; return 0; }" ':'
+  mutant "host: a bandeira do mini 16 é ignorada (volta ao Hetzner)" pilot 'if [ -e "$PILOT_KIMI_HOST_FLAG" ] || [ -L "$PILOT_KIMI_HOST_FLAG" ]; then' 'if false; then'
+  mutant "host: o link quebrado não conta como bandeira" pilot 'if [ -e "$PILOT_KIMI_HOST_FLAG" ] || [ -L "$PILOT_KIMI_HOST_FLAG" ]; then' 'if [ -e "$PILOT_KIMI_HOST_FLAG" ]; then'
+  mutant "host: o modo 16 fica na bandeira do Hetzner" pilot '  PILOT_KIMI_NODE_FLAG="${PILOT_KIMI_NODE_FLAG:-$GC_CITY/.gc/pilot-remote-mini16.on}"' '  PILOT_KIMI_NODE_FLAG="${PILOT_KIMI_NODE_FLAG:-$GC_CITY/.gc/hetzner-node.on}"'
+  mutant "host: o modo 16 abre o template WA do Hetzner" pilot '  PILOT_KIMI_WA_TEMPLATE="kimi-worker-wa-remote-mini16"' '  PILOT_KIMI_WA_TEMPLATE="kimi-worker-wa-remote"'
   mutant "nó desligado ignorado" pilot "  [ -e \"\$PILOT_KIMI_NODE_FLAG\" ] || { printf 'node-off'; return 0; }" ':'
   mutant "prefixo fora de ga/wa aceito" pilot '*) _kl_other=$((_kl_other + 1)); log "  faixa Kimi: $_kl_id espera — lane:kimi vale somente para ga-/wa- neste papel"; continue ;;' '*) ;;'
   mutant "WA sem o classificador" pilot '            _pilot_wa_node_pass_check "$_kl_id" "$_kl_city"' '            :'

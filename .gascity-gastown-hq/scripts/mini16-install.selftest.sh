@@ -53,14 +53,19 @@ def fake(ssh=None, tmux=None):   # FAKE_SSH (down | down-tmux) e FAKE_TMUX; None
         if v is None: os.environ.pop(k, None)
         else: os.environ[k] = v
 rx = re.compile(m.IDENTITY_PATTERN)
-for n in ("remote-test-remote-mini16-1", "gate-reviewer-remote-mini16", "gate-reviewer-remote-mini16-3", "wa-worker-remote-mini16-gapxi4ls", "dog-remote-mini16-adhoc-AbCdEfGhIj", "dog-remote-mini16-1"):
+for n in ("remote-test-remote-mini16-1", "gate-reviewer-remote-mini16", "gate-reviewer-remote-mini16-3", "wa-worker-remote-mini16-gapxi4ls", "dog-remote-mini16-adhoc-AbCdEfGhIj", "dog-remote-mini16-1", "kimi-worker-remote-mini16-1", "kimi-worker-wa-remote-mini16-1", "kimi-worker-remote-mini16-gapxi4ls"):
     ok(rx.fullmatch(n), f"identity aceita {n}")
-for n in ("ps-worker-remote-mini16-1", "gate-reviewer-remote-mbp-1", "gate-reviewer-remote-mini16-x", "wa-worker-remote-mini16-gapxi4ls-extra", "gate-reviewer-remote-mini16-1\n", "remote-test-remote-mini16-1234", "dog-remote-mini16-adhoc-short", "xdog-remote-mini16-1", "gate-reviewer-remote-mini16-../a"):
+for n in ("ps-worker-remote-mini16-1", "kimi-worker-remote-mbp-1", "kimi-worker-remote-mini16-1\n", "kimi-worker-remote-mini16-x", "kimi-worker-wa-remote-mini16-adhoc-short", "kimi-worker-remote-mini16-../a", "kimi-wa-remote-mini16-1", "gate-reviewer-remote-mbp-1", "gate-reviewer-remote-mini16-x", "wa-worker-remote-mini16-gapxi4ls-extra", "gate-reviewer-remote-mini16-1\n", "remote-test-remote-mini16-1234", "dog-remote-mini16-adhoc-short", "xdog-remote-mini16-1", "gate-reviewer-remote-mini16-../a"):
     ok(not rx.fullmatch(n), f"identity recusa {n!r}")
 b = m.host_block()
 ok(b["presence_gate"] is False and b["sleeps"] is False and b["cap"] == 3 and b["guard_layer"] == "session", "bloco: sem presença, sem sono, cap 3, guarda na sessão")
 ok(b["session_env"]["path"][0] == m.SHIMBIN and "/Users/athos/.local/bin" not in b["session_env"]["path"] and not any("go/bin" in x for x in b["session_env"]["path"]), "PATH da sessão: atalho primeiro, sem ~/.local/bin nem go/bin")
-ok(set(b["worktree_rigs"]) == {"gate-reviewer", "wa-worker", "dog"} and b["worktree_rigs"]["wa-worker"] == "whatsapp_automation", "worktree_rigs dos três papéis")
+ok(set(b["worktree_rigs"]) == {"gate-reviewer", "wa-worker", "dog", "kimi-worker", "kimi-worker-wa"} and b["worktree_rigs"]["wa-worker"] == "whatsapp_automation", "worktree_rigs dos três papéis do 16 e dos dois da faixa Kimi")
+ok(b["worktree_rigs"]["kimi-worker"] == "gascity" and b["worktree_rigs"]["kimi-worker-wa"] == "whatsapp_automation", "faixa Kimi: kimi-worker no rig gascity, kimi-worker-wa no whatsapp_automation (o rig sai do papel; sem isso o start da wa- cai sem worktree)")
+kp = b["model_profiles"]["kimi-worker"]
+ok(list(b["model_profiles"]) == ["kimi-worker"] and kp["secret"] == "kimi-code-plan" and kp["key_prefix"] == "sk-kimi-" and kp["base_url"].startswith("https://") and set(kp) == {"base_url", "secret", "key_prefix", "model", "small_model"}, "bloco: perfil kimi-worker (plano Kimi) só com NOMES, no formato que o provider valida; kimi-worker-wa herda este", kp)
+ok(not re.search(r"sk-kimi-[A-Za-z0-9]", json.dumps(b)), "bloco: nenhuma chave no JSON do host (só o prefixo e o nome do item do cofre)")
+ok(re.search(r"ga-hymusz3", b["real_sessions_released_by"]) and re.search(r"kimi-worker", b["real_sessions_released_by"]), "carimbo da liberação cita também a bead dos papéis Kimi (ga-hymusz3, conferível com bd show)", b["real_sessions_released_by"])
 ok(re.search(r"ga-svly3kb\.2\.2\.1", b["real_sessions_released_by"]) and re.search(r"20\d\d-\d\d-\d\d \d\d:\d\d", b["real_sessions_released_by"]), "carimbo da liberação cita a bead e a data/hora do comentário (conferível com bd show), não só prosa", b["real_sessions_released_by"])
 ad = b["admission"]
 ok(ad["brake_mem_free_pct"] == 20 and ad["disk_min_gb"] == 15 and ad["browser_procs"] == m.BROWSER_PROCS and "pbh_protocolos_feed.js" in ad["browser_procs"] and all(re.fullmatch(r"[A-Za-z0-9_./-]{3,80}", n) for n in ad["browser_procs"]), "bloco: o freio (20 % de memória, piso de 15 GB, os nomes dos jobs de navegador no formato que o provider aceita)")

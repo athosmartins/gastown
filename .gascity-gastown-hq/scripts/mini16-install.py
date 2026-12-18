@@ -37,7 +37,11 @@ PATHX = ["/opt/homebrew/bin", MHOME + "/.local/bin"]  # o que o PROVIDER precisa
 # PATH da SESSÃO: o atalho PRIMEIRO (esconde o bd/gc/dolt de verdade do 16, que falam com o banco aposentado), depois as pastas fixas do sistema; nada de ~/.local/bin nem ~/go/bin.
 SESSION_PATH = [SHIMBIN, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
 CLAUDE_BIN = MHOME + "/.local/bin/claude"
-WORKTREE_RIGS = {"gate-reviewer": "gascity", "wa-worker": "whatsapp_automation", "dog": "gascity"}
+# kimi-worker / kimi-worker-wa (ga-hymusz3): a faixa Kimi no 16; o papel é o que vem antes de `-remote-` no nome da sessão, e o `kimi-worker-wa` herda o perfil de modelo do `kimi-worker` (model_profile() do provider).
+WORKTREE_RIGS = {"gate-reviewer": "gascity", "wa-worker": "whatsapp_automation", "dog": "gascity", "kimi-worker": "gascity", "kimi-worker-wa": "whatsapp_automation"}
+# Perfil de modelo do papel kimi-worker (ga-do1ixn.2, trocado do OpenRouter para o plano Kimi Plus em ga-9o328cr; a MESMA forma do bloco do hetzner em .gc/session-ssh.json). Só NOMES aqui: o `secret` é o item do cofre,
+# lido NO MINI 64 a cada start e injetado no ambiente da sessão; a chave nunca entra neste arquivo, na config nem no disco do 16.
+KIMI_PROFILE = {"base_url": "https://api.kimi.ai/coding", "secret": "kimi-code-plan", "key_prefix": "sk-kimi-", "model": "k3.1-pro", "small_model": "k3.1-pro"}
 RIGS = {"gascity": "https://github.com/athosmartins/gastown.git", "whatsapp_automation": "https://github.com/athosmartins/whatsapp-automation.git"}
 # Prazos em CADEIA (ga-phpp1n9): wrapper (no mini) < cliente do atalho (neste nó) < limite do puxador (timeout_s do wrapper + 120, lido por remote-shim-pump.py a cada pedido). O wrapper corta o gate-done com SIGKILL em WRAPPER_TIMEOUT_S; o gate-done do WA leva
 # 128-298 s (mediana ~240 no log do MBP; 3 das 20 últimas execuções passaram dos 300 s e morreram). Subir só um elo não adianta: o cliente com 330 s desiste (rc 125, "pode ter rodado") antes de o wrapper de 900 s cortar. O gate-done-remote.py lê o prazo do wrapper (REMOTE_SHIM_TIMEOUT_S).
@@ -45,10 +49,11 @@ WRAPPER_TIMEOUT_S = 900
 CLIENT_TIMEOUT_S = 960
 CAP = 3  # 16 GB de RAM, 10 núcleos: ~370 MB por sessão claude + testes (medido pelo Mayor em 04/12); sobe só com medida (docs/runbooks/gc-session-ssh.md)
 # Regra Nº 4: o carimbo que deixa o provider abrir sessão REAL no host cita a fonte que um terceiro confere (`bd show ga-svly3kb.2.2.1`): o comentário do Mayor, com carimbo de hora. O pedido do Athos (03-04/12, P0) é o que a descrição da bead registra, não uma citação direta dele.
-RELEASED_BY = "gastown.mayor, comentário de 2026-12-05 11:54Z em ga-svly3kb.2.2.1 (bd show ga-svly3kb.2.2.1): bead liberada ao pool; objetivo da descrição da bead (Athos 03-04/12, P0): mini 16 no lugar do Hetzner para gate-reviewer-remote, wa-worker-remote e dog-remote"
+RELEASED_BY = ("gastown.mayor, comentário de 2026-12-05 11:54Z em ga-svly3kb.2.2.1 (bd show ga-svly3kb.2.2.1): bead liberada ao pool; objetivo da descrição da bead (Athos 03-04/12, P0): mini 16 no lugar do Hetzner para gate-reviewer-remote, wa-worker-remote e dog-remote"
+               "; papéis kimi-worker e kimi-worker-wa: bead ga-hymusz3 (bd show ga-hymusz3; story:approved, dono gastown.mayor; a descrição da bead registra o pedido do Athos de 18/12, «qual o próximo passo pra continuar a avaliação», e a assinatura Kimi Plus paga até 01/01, ga-9o328cr)")
 # A identidade que o wrapper do mini 64 aceita para o 16: a sessão de TESTE e as sessões REAIS dos três papéis. As caudas são as que o engine gera (<n>, <cauda da bead> 3-12 alnum, adhoc-<10>);
-# o wrapper confere com fullmatch, então nada de sufixo a mais. Nada de ps-worker/kimi-worker aqui (o 16 não os recebe; outro papel é decisão e bead próprias).
-IDENTITY_PATTERN = r"^(remote-test-remote-mini16-[0-9]{1,3}|(gate-reviewer|wa-worker|dog)-remote-mini16(-([0-9]{1,3}|adhoc-[A-Za-z0-9]{10}|[A-Za-z0-9]{3,12}))?)$"
+# o wrapper confere com fullmatch, então nada de sufixo a mais. Nada de ps-worker aqui (o 16 não o recebe; outro papel é decisão e bead próprias). kimi-worker e kimi-worker-wa entraram por ga-hymusz3 (a faixa Kimi no 16, no lugar do Hetzner desligado).
+IDENTITY_PATTERN = r"^(remote-test-remote-mini16-[0-9]{1,3}|(gate-reviewer|wa-worker|dog|kimi-worker-wa|kimi-worker)-remote-mini16(-([0-9]{1,3}|adhoc-[A-Za-z0-9]{10}|[A-Za-z0-9]{3,12}))?)$"
 MIN_FREE_KB = 15 * 1024 * 1024
 # O freio do host (ga-o3jae1a): o provider só abre sessão NOVA no 16 se medir disco e memória, e com a memória livre abaixo de brake_mem_free_pct só se NÃO houver job de navegador rodando. Os jobs são o inventário da coluna MOVE
 # (docs/runbooks/mini64/17-mini16-browser.md), como pedaço FIXO da linha de comando; acrescente o nome quando um job novo passar a rodar no 16, senão o freio não o vê.
@@ -61,7 +66,7 @@ def host_block() -> dict:
     return {"ssh": SSH_TARGET, "cap": CAP, "remote_root": BUNDLE, "remote_home": MHOME, "mini_home": MINI_HOME, "path_extra": PATHX,
             "presence_gate": False, "sleeps": False, "guard_layer": "session",
             "session_env": {"path": SESSION_PATH, "claude": CLAUDE_BIN}, "claude_account": {"current_file": POOL_FILE},
-            "worktree_rigs": dict(WORKTREE_RIGS), "worktree_bin": MBIN + "/node-remote-git.sh", "worktree_git": GITROOT,
+            "worktree_rigs": dict(WORKTREE_RIGS), "model_profiles": {"kimi-worker": dict(KIMI_PROFILE)}, "worktree_bin": MBIN + "/node-remote-git.sh", "worktree_git": GITROOT,
             "real_sessions_released_by": RELEASED_BY, "admission": {"brake_mem_free_pct": 20, "disk_min_gb": MIN_FREE_KB // (1024 * 1024), "browser_procs": list(BROWSER_PROCS)},
             "shim": {"spool_dir": SPOOL, "wrapper_config": WRAPPER_CFG, "idle_exit_s": 90, "poll_s": 2}}
 
@@ -119,7 +124,7 @@ def cmd_plan(_a) -> int:
     with open(cfg, "w") as f:
         json.dump({"hosts": {HOST: host_block()}}, f)
     bad = 0
-    for name, role in ((SESSION, None), ("gate-reviewer-remote-mini16-1", "gate-reviewer"), ("wa-worker-remote-mini16-gapxi4ls", "wa-worker"), ("dog-remote-mini16-1", "dog")):
+    for name, role in ((SESSION, None), ("gate-reviewer-remote-mini16-1", "gate-reviewer"), ("wa-worker-remote-mini16-gapxi4ls", "wa-worker"), ("dog-remote-mini16-1", "dog"), ("kimi-worker-remote-mini16-1", "kimi-worker"), ("kimi-worker-wa-remote-mini16-1", "kimi-worker-wa")):
         # sessão real: o guarda de clone só vale se o ÚLTIMO --settings do comando é o do bundle (guard_layer session); a de teste não passa pelo guarda
         req = {"command": f"claude --model sonnet --settings {BUNDLE}/city/settings.json" if role else "claude --model sonnet", "work_dir": f"{GITROOT}/x/wt/{name}", "env": {k: name for k in ("GC_ALIAS", "GC_AGENT", "GC_SESSION_NAME", "GC_TEMPLATE")}, "prompt_flag": "", "prompt_suffix": ""}
         p = subprocess.run([os.path.join(HERE, "gc-session-ssh"), "--dry-run", "start", name], input=json.dumps(req).encode(), capture_output=True, env=provider_env(cfg), timeout=60)

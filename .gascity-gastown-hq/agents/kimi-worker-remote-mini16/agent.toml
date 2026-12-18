@@ -1,0 +1,29 @@
+# kimi-worker-remote-mini16: o worker Kimi que roda no mini 16, em casa (ga-hymusz3, fatia 1: retomar a avaliação do Kimi sem o Hetzner, que está desligado). Irmão do kimi-worker-remote (Hetzner, ga-do1ixn.2): mesma tarefa, mesmo protocolo; muda o host e a assinatura.
+#
+# Contents
+#   O que é · De onde vem o modelo · INERTE até ligar · Por que 1 · O que o provider faz com este arquivo · Como a bead chega · O que NÃO tem aqui
+#
+# O QUE É: um worker de pool (headless, sonnet) cujo nome de sessão contém `-remote-mini16-`; o `remote_match` do provider híbrido manda essa sessão ao host `mini16` (scripts/gc-session-ssh; o host sai do NOME da sessão,
+#   por isso há um template por host, como no dog-remote-mini16). O papel `kimi-worker` está em `model_profiles` do bloco mini16 de .gc/session-ssh.json: a sessão nasce com o ANTHROPIC_BASE_URL do plano Kimi,
+#   a chave `kimi-code-plan` (lida no mini 64; nada fica em disco no 16) e os slots de modelo do Kimi. A conta Claude do pool NÃO entra; sem a chave a sessão não abre.
+# DE ONDE VEM O MODELO: de `model_profiles.kimi-worker` (model / small_model), NÃO do `model` abaixo: o `--model sonnet` do provider cai no slot ANTHROPIC_DEFAULT_SONNET_MODEL, que o perfil aponta para o Kimi.
+# INERTE ATÉ LIGAR: min_active_sessions = 0 e a faixa Kimi do Pilot só despacha `lane:kimi` com a bandeira $GC_CITY/.gc/kimi-lane.on E o 16 ligado ($GC_CITY/.gc/pilot-remote-mini16.on); sem elas a bead espera (gc.routed_to=kimi-lane).
+# POR QUE 1: a avaliação (ga-hymusz3, depois de ga-do1ixn e ga-9o328cr) mede 10 beads pequenas contra beads parecidas feitas por Claude; a faixa tem UMA vaga compartilhada com o kimi-worker-wa-remote-mini16 (_pilot_kimi_dispatch).
+#   O `cap` do host mini16 (3) vale para o host INTEIRO (revisor do gate, wa-worker, dog e Kimi dividem as 3 vagas) e o freio do provider (`admission`) segura sessão nova antes. Suba o teto só com medida.
+# O QUE O PROVIDER FAZ COM ESTE ARQUIVO: ignora `work_dir` (a pasta não existe no 16) e abre a sessão num worktree git novo do rig `gascity` (clone parcial direto do GitHub, criado pelo wt-add no start e recolhido no stop quando está
+#   limpo e publicado; config do host: "worktree_rigs": {"kimi-worker": "gascity"}). `pre_start` não existe aqui: o provider não o executa no host.
+# COMO A BEAD CHEGA: JÁ ATRIBUÍDA ao alias da sessão (kimi-worker-remote-mini16-1); o atalho do 16 recusa `bd ready`, `bd query`, `bd update --claim` e `gc runtime drain-ack`. Ver prompt.template.md.
+# O QUE NÃO TEM AQUI: Dolt, a árvore da cidade, credencial de produção, dado de lead/cliente. O `git push` sai DIRETO ao GitHub com o `gh` do dono da máquina (Risco 2 do runbook): é regra de prompt e do guarda de clone da sessão, não de rede.
+# RISCO QUE ESTE TEMPLATE ACRESCENTA (revisão de segurança automática do commit, 18/12; docs/runbooks/gc-session-ssh.md, «A faixa Kimi no 16»): o 16 NÃO é sandbox (Risco 1 do runbook: roda como `athos`, e ainda guarda segredos e dados do servidor
+#   aposentado) e aqui o modelo é de TERCEIROS (Kimi, api.kimi.ai): o que a sessão ler no 16 vai para a Moonshot, e um modelo que o guarda de clone e as permissões do bundle não segurem teria o token do `gh` do dono. O hook de clone e o `settings.json` do bundle
+#   são as MESMAS camadas dos workers Claude do 16, nada além; leitura de arquivo fora do worktree não é barrada por elas. Por isso este template NASCE inerte e a virada ao vivo (instalar o bloco kimi-worker no 16, ligar .gc/kimi-host-mini16.on e .gc/kimi-lane.on)
+#   é decisão do Mayor, com a fonte citada, DEPOIS de limpar o que sobrou do servidor aposentado no 16 (ou de dar a esta faixa outro usuário/ambiente sem o `gh` do dono) — não é efeito colateral de mesclar esta bead.
+# literal, sem {{.AgentBase}}: o provider ignora a pasta (troca pelo worktree do host), então as sessões não precisam de pasta própria; só o engine a exige
+work_dir = ".gc/agents/kimi-worker-remote-mini16"
+min_active_sessions = 0
+max_active_sessions = 1
+# Sem `gc runtime drain-ack` no atalho, quem encerra a sessão ociosa é este prazo (o stop do provider recolhe o worktree se nada se perde). Curto de propósito: sessão parada segura uma das 3 vagas do 16.
+idle_timeout = "15m"
+wake_mode = "fresh"
+model = "sonnet"
+provider = "claude-headless"
