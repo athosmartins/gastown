@@ -17,7 +17,7 @@ INCIDENTE  ABAIXO sem incidente aberto → UMA bead P0 (`disk-floor:<host>`, `ne
   GRAVAÇÃO  o estado é gravado antes do comentário «reassumiu» e antes do notify de host cego. O resto (mail_ok / notify_ok / lembretes) é gravado DEPOIS do envio: se o disco não grava, o aviso se REPETE a cada rodada (barulho, nunca silêncio).
   ESTADO QUE NÃO GRAVA  depois do `bd create` (ou de adotar a bead), o notify sai MESMO ASSIM, dizendo que o estado não grava, a cada rodada; o mail NÃO sai (seria uma bead nova por rodada) e o comentário «reassumiu» só é postado depois de gravar. Host cego: o notify de 30 min também sai sem gravar.
   BD FORA  ABAIXO e `bd list` ou `bd create` sem resposta útil: sem bead não há mail (o mail é uma bead), mas o notify não depende do bd. UM notify «sem bead» por episódio (estado `sem_bead_aviso`), lembrete a cada 6 h enquanto o bd não voltar, e a saída diz «sem bead»; não cria nada às cegas (duplicata é pior que esperar).
-  CONFIG  `session-ssh.json` ausente, ilegível, sem hosts ou com piso torto: a rodada segue com o piso padrão e leva UM notify (1 a cada 6 h; estado `_nota_aviso`, zerado quando a config volta a ler). Sem ele o piso de 15 GB do mini16 cairia calado para 10.
+  CONFIG  `session-ssh.json` ausente, ilegível, sem hosts ou com piso torto: a rodada segue com o piso padrão e leva UM notify (1 a cada 6 h; estado `_nota_aviso`, zerado quando a config volta a ler). Sem ele o piso declarado do mini16 (`admission.disk_min_gb`; o valor vigente se lê em `.gc/session-ssh.json`, não aqui) cairia calado para o padrão (DEFAULT_PISO_GB).
 HOSTS  a lista de cada rodada = hosts das 3 últimas amostras ∪ hosts do config ∪ hosts com incidente aberto ou cegueira em curso no estado: host que SUMIU das amostras vira NÃO SEI (host que não dorme leva o notify de 30 min), nunca «nada a dizer».
 NÃO FAZ  não apaga arquivo, não mexe em snapshot, não liga nem desliga job de nenhuma máquina. É detecção pura (ga-3wq6wom, escopo (2) do Mayor): quem libera disco é o guard da máquina ou gente, depois de ler a bead.
 Env: GC_CITY_PATH · HDW_STATE_DIR (estado; sem ele, `<cidade>/.gc/host-disk-watch`) · HDW_BD · HDW_GC · HDW_NOTIFY (binários; de teste) · HDW_MAYOR (endereço do mail, padrão `mayor`)
@@ -42,7 +42,7 @@ CITY = os.environ.get("GC_CITY_PATH") or os.path.dirname(HERE)
 BD, GC, NOTIFY = os.environ.get("HDW_BD", "bd"), os.environ.get("HDW_GC", "gc"), os.environ.get("HDW_NOTIFY", "notify")
 MAYOR = os.environ.get("HDW_MAYOR", "mayor")
 
-DEFAULT_PISO_GB = 10  # host sem piso declarado na config (só o mini16 declara 15): abaixo disso o Dolt/git/build já esbarram em ENOSPC
+DEFAULT_PISO_GB = 10  # host sem piso declarado na config (hoje só o mini16 declara um, em `admission.disk_min_gb`; o valor vigente está em `.gc/session-ssh.json`): abaixo disso o Dolt/git/build já esbarram em ENOSPC
 HISTERESE_GB = 2  # voltar de ABAIXO exige piso + isto
 K = 3  # amostras seguidas (15 min a 5 min cada) para dizer ABAIXO ou OK
 VELHA_S = 900  # amostra mais nova que isto = o amostrador parou
@@ -111,7 +111,7 @@ def ler_amostras(path: str):
 
 def ler_config(path: str):
     """({host: (piso_gb, dorme)}, nota). Config que não se lê = {} + nota: cada host cai no piso padrão (mais cedo ou mais tarde acusa, nunca cala)."""
-    # vazio → config sem a chave `hosts` (ou com `hosts` vazio) = {} + nota (o piso de 15 GB do Mini 16 se perderia calado); falhou/ilegível (não abre, não é JSON, `hosts` não é objeto) → {} + nota com o motivo
+    # vazio → config sem a chave `hosts` (ou com `hosts` vazio) = {} + nota (o piso declarado do Mini 16 se perderia calado); falhou/ilegível (não abre, não é JSON, `hosts` não é objeto) → {} + nota com o motivo
     try:
         with open(path, encoding="utf-8") as fh:
             hosts = json.load(fh).get("hosts")

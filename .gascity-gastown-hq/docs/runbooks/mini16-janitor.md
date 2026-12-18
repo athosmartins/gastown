@@ -2,7 +2,7 @@
 
 ## Contents
 
-• Por que existe · O que ele decide, worktree por worktree · Caches regeneráveis · Os três estados: o que acontece quando uma leitura falha · Ligar no nó (Mayor) · Conferir e ler o log · Interruptores e prazos · O que não foi provado
+• Por que existe · O que ele decide, worktree por worktree · Caches regeneráveis · Os três estados: o que acontece quando uma leitura falha · Ligar no nó (Mayor) · Conferir e ler o log · Interruptores e prazos · Degraus do piso de admissão do 16 · O que não foi provado
 
 ## Por que existe
 
@@ -115,6 +115,46 @@ Uma linha JSON por worktree (`event: worktree`: `decision` `removed`, `would_rem
 - **Root:** recusa (rc 64) antes de olhar qualquer coisa.
 - **Caches:** a lista de raízes e os prazos são constantes do script (`CACHES`, `PYTEST_HOURS`): mudar é mudar o código, pelo gate. Não há flag para pular uma das passadas.
 - **O job** (`install --apply`): `com.gascity.mini16-janitor`, `StartInterval` 7200, `ThrottleInterval` 300, `RunAtLoad` falso, prioridade baixa, `run` SEM `--apply` (só remove se `~/gt-remote/janitor/mode` disser `apply`). Desligar de vez: `launchctl bootout gui/<uid>/com.gascity.mini16-janitor` (ou `user/<uid>`, o domínio em que foi instalado) e apagar o plist.
+
+## Degraus do piso de admissão do 16
+
+O piso que fecha as vagas do 16 é UM número só, e mora na config: `hosts.mini16.admission.disk_min_gb` em `.gc/session-ssh.json` (lido pelo freio do `gc-session-ssh` e pelo `host-disk-floor-watch`). Os comentários do vigia não repetem o número de propósito (ga-1av98jm.3): ele já ficou velho uma vez, e comentário com número velho faz o leitor achar que o piso é aquele. **Valor vigente: leia na config, não aqui.** Em 18/12 estava em 12 GB (lido com `python3 -I`, só leitura); a história do incidente de 12/12 (piso 15) fica como foi escrita.
+
+| Degrau | Piso (`disk_min_gb`) | Só sobe quando |
+|---|---|---|
+| 1 (hoje) | 12 GB | — |
+| 2 | 20 GB | a mediana do `disco` do mini16 nos últimos 3 dias é **≥ 30 GB** |
+| 3 | 30 GB | a mediana de 3 dias é **≥ 45 GB** |
+
+Regras, na ordem:
+
+1. **Nunca à frente do ganho.** O piso só sobe depois que o livre medido já está acima do degrau seguinte com folga (a coluna «Só sobe quando»). Piso acima do livre real fecha as 3 vagas do 16 e, 15 min depois (3 amostras abaixo), o vigia abre a bead P0 `disk-floor:mini16`: com ~15 GB livres, um piso de 57 (a meta de 25% da ga-1av98jm) faz exatamente isso. A meta de 57 só vale quando o livre estiver bem acima dela, passando pelos degraus.
+2. **Mediana ilegível ou com menos de 3 dias = NÃO sobe.** Três estados, nunca dois: mediana lida e ≥ limite (sobe um degrau), lida e abaixo (fica), não consegui ler ou cobertura menor que 3 dias (fica, e diz o motivo). Sobe UM degrau por vez, e relê a mediana antes do degrau seguinte.
+3. **O número muda editando `disk_min_gb` na config** (esta história NÃO mexeu nela). Mudou? Confira que o vigia lê o valor novo (`host-disk-floor-watch.py --dry-run`) e que a histerese (piso + 2 GB) cabe no livre. Disco que volta a apertar abre o P0 do vigia, que só detecta: o que fazer com o piso fica para a bead dele.
+
+**Onde está a mediana, e o furo que ela tem hoje.** A fonte do `disco` do mini16 é `.gc/host-resources.jsonl` (uma amostra a cada 5 min, campo `hosts.mini16.disco`, GB livres). O amostrador (`girar()` em `host-resources-sampler.py`) mantém «ontem + hoje» (dia local), mas só relê e corta o arquivo quando ele passa de 256 KB (`CHECA_BYTES`): a cobertura varia de ~1 dia, logo depois de uma rotação, a ~4 dias, antes da próxima. Em 18/12 o arquivo tinha 737 linhas (~161 KB), da amostra de 16/12 00:05 (-03) à de agora: 2,6 dias, sem ter rotacionado ainda. **Logo o arquivo não garante 3 dias**, e a regra 2 vale por leitura: o trecho abaixo mede a cobertura e diz «MENOS DE 3 DIAS» quando ela não chega. Não existe um registro próprio de 3 dias (por exemplo, a mediana diária do `disco` do mini16 gravada uma vez por dia); isso não foi feito nesta fatia. Sem ele, subir de degrau só acontece quando uma leitura cobrir 3 dias de fato (ou o Mayor decidir, com a medida citada na bead).
+
+Medida da mediana (só leitura; no que o arquivo tem, nunca como prova de 3 dias):
+
+```bash
+python3 -I - "$GC_CITY_PATH/.gc/host-resources.jsonl" <<'PY'
+import json, statistics, sys, time
+vals, first = [], None
+with open(sys.argv[1], encoding="utf-8") as f:
+    for ln in f:
+        try:
+            d = json.loads(ln)
+            v = d["hosts"]["mini16"]["disco"]
+        except (ValueError, KeyError, TypeError):
+            continue          # linha torta ou sem o campo: não conta como amostra (e não vira 0)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and time.time() - d["ts"] <= 3 * 86400:
+            vals.append(v); first = d["ts"] if first is None else first
+if not vals:
+    print("NAO-SEI: nenhuma amostra do mini16 nos últimos 3 dias"); sys.exit(1)
+dias = (time.time() - first) / 86400
+print("mediana %.1f GB em %d amostras, cobrindo %.1f dia(s)%s" % (statistics.median(vals), len(vals), dias, "" if dias >= 2.9 else " — MENOS DE 3 DIAS: NÃO sobe"))
+PY
+```
 
 ## O que não foi provado
 
