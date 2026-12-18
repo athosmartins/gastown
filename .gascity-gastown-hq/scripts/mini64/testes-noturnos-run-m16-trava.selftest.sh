@@ -16,7 +16,8 @@ M16="${T64_UNDER_M16:-$HERE/testes-noturnos-run-m16.py}"
 [ -f "$M16" ] || { echo "FATAL: falta $M16"; exit 1; }
 P3=$(command -v python3) || { echo "SELFTEST NÃO RODOU: sem python3"; exit 3; }
 RSYNC=$(command -v rsync) || { echo "SELFTEST NÃO RODOU: sem rsync"; exit 3; }
-T=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/m16-trava.XXXXXX")" && pwd -P)
+# mktemp: vazio/não-pasta → sai 2; falhou/ilegível (mktemp, cd ou pwd -P) → sai 2 antes de armar o trap, nunca T vazio (bash 5.3) nem $PWD (bash 3.2) (ga-t37co63)
+T=$(mktemp -d "${TMPDIR:-/tmp}/m16-trava.XXXXXX") && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 trap 'kill $(cat "$T"/sleepers 2>/dev/null) 2>/dev/null; chmod -R u+rwx "$T" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null' EXIT
 H16="$T/home16"; WA="$T/wa16"; B="$T/bin"; STAGE="$H16/.cache/m64n-m16"; mkdir -p "$H16" "$WA/venv/bin" "$B"
 TREE="$T/tree"; TREEB="$T/treeB"; mkdir -p "$TREE/tests" "$TREEB/tests"; echo "def test_a(): pass" > "$TREE/tests/test_a.py"; echo "def test_b(): pass" > "$TREEB/tests/test_b.py"

@@ -19,7 +19,8 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 NF="${HNF_UNDER_TEST:-$HERE/hetzner-ballast-newfail.py}"
 PY="${HNF_PY:-/usr/bin/python3}"
-T=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/hnf.XXXXXX")" && pwd -P)
+# mktemp: vazio/não-pasta → sai 2; falhou/ilegível (mktemp, cd ou pwd -P) → sai 2 antes de armar o trap, nunca T vazio (bash 5.3) nem $PWD (bash 3.2) (ga-t37co63)
+T=$(mktemp -d "${TMPDIR:-/tmp}/hnf.XXXXXX") && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 cleanup() { find "$T" -mindepth 1 -delete 2> /dev/null; rmdir "$T" 2> /dev/null; }
 trap cleanup EXIT
 trap 'exit 143' TERM INT HUP

@@ -14,7 +14,8 @@
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 WRAP=${HETZNER_AUDIT_DAILY_UNDER_TEST:-$HERE/hetzner-audit-daily.sh}
-T=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/hzaudit-daily-selftest.XXXXXX")" && pwd -P)
+# mktemp: vazio/não-pasta → sai 2; falhou/ilegível (mktemp, cd ou pwd -P) → sai 2 antes de armar o trap, nunca T vazio (bash 5.3) nem $PWD (bash 3.2) (ga-t37co63)
+T=$(mktemp -d "${TMPDIR:-/tmp}/hzaudit-daily-selftest.XXXXXX") && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 trap 'chmod -R u+rwX "$T" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null' EXIT
 FAKE=$T/fake; CITY=$T/city; OUT=$CITY/.gc/hetzner-audit; mkdir -p "$FAKE" "$CITY/.gc"; export T
 fails=0; n=0

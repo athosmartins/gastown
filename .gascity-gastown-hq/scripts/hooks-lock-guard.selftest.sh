@@ -17,7 +17,8 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 WATCHER="$SCRIPT_DIR/config-drift-watcher.sh"
 
-TMP="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/hlg-selftest.XXXXXX")" && pwd -P)"
+# mktemp: vazio/não-pasta → sai 2; falhou/ilegível (mktemp, cd ou pwd -P) → sai 2 antes de armar o trap, nunca TMP vazio (bash 5.3) nem $PWD (bash 3.2) (ga-t37co63)
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/hlg-selftest.XXXXXX") && [ -n "$TMP" ] && [ -d "$TMP" ] && TMP=$(cd "$TMP" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 trap 'chflags -R nouchg "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
 # Source as a library, retargeting CITY at the throwaway tree so HOOKS_DIR

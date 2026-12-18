@@ -4,7 +4,8 @@ W="${WRAPPER_UNDER_TEST:-$HERE/remote-shim-wrapper.py}"
 S="${SHIM_UNDER_TEST:-$HERE/remote-shim.py}"
 BUILD="$HERE/remote-bundle-build.py"
 RUNBOOK="$HERE/../docs/runbooks/remote-shim.md"
-T=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/rshim-selftest.XXXXXX")" && pwd -P)
+# mktemp: vazio/não-pasta → sai 2; falhou/ilegível (mktemp, cd ou pwd -P) → sai 2 antes de armar o trap, nunca T vazio (bash 5.3) nem $PWD (bash 3.2) (ga-t37co63)
+T=$(mktemp -d "${TMPDIR:-/tmp}/rshim-selftest.XXXXXX") && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 CM=$(mktemp -d /tmp/rshcm.XXXXXX)  # caminho curto: o ControlPath de socket unix tem teto de ~104 caracteres
 SSHD_PID=""
 cleanup() {

@@ -19,7 +19,8 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 EXE_SRC="${EXE_UNDER_TEST:-$HERE/wa-remote-guards.py}"
 FIX="$HERE/wa-remote-guards.fixture"
-T=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/wrg-selftest.XXXXXX")" && pwd -P)
+# mktemp: vazio/não-pasta → sai 2; falhou/ilegível (mktemp, cd ou pwd -P) → sai 2 antes de armar o trap, nunca T vazio (bash 5.3) nem $PWD (bash 3.2) (ga-t37co63)
+T=$(mktemp -d "${TMPDIR:-/tmp}/wrg-selftest.XXXXXX") && [ -n "$T" ] && [ -d "$T" ] && T=$(cd "$T" && pwd -P) || { echo "mktemp falhou: sem diretório de trabalho" >&2; exit 2; }
 trap 'chmod -R u+rwX "$T" 2>/dev/null; find "$T" -mindepth 1 -delete 2>/dev/null; rmdir "$T" 2>/dev/null' EXIT
 n=0; fails=0
 ok() { n=$((n+1)); if [ "$1" = 0 ]; then echo "ok   $2"; return; fi; echo "FAIL $2"; fails=$((fails+1)); [ -s "$T/err" ] && echo "     (stderr: $(head -c 300 "$T/err" | tr '\n' ' '))"; [ -s "$T/out" ] && echo "     (stdout: $(head -c 500 "$T/out" | tr '\n' '|'))"
