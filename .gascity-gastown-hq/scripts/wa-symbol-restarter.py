@@ -3,13 +3,15 @@
 
 PROBLEMA (medido 17/12): 27 serviços do WA rodavam código de 13-15/12 porque nada os reinicia fora do restart_policy.yaml; «no ar em 2 h» caiu a 71%.
 A CADA RODADA (launchd) lê o ranqueamento por SÍMBOLO do WA (daemon_refresh_advisory.py --json) e reinicia, UM por vez e do menos ao mais sensível, só os SYMBOL-CONFIRMED;
-CLOSURE-ONLY nunca é reiniciado: só importa o arquivo (cosmético) OU o ranqueamento não provou (race, closure não resolvível, SyntaxError, entrypoint ausente). Reinício = kickstart -k, pid novo vivo e estável, porta de saúde se houver; um falhou -> PARA TUDO e avisa.
+CLOSURE-ONLY nunca é reiniciado: é o que só importa o arquivo mudado (cosmético) E o que o ranqueamento não conseguiu PROVAR (processo não reconfirmado na 2ª leitura, closure não resolvível,
+SyntaxError no diff, entrypoint ausente em origin/main; o log conta estes à parte, «sem prova»): na dúvida não reinicia, e quem ficou sem prova só entra numa rodada seguinte em que a prova exista. Reinício = kickstart -k, pid novo vivo e estável, porta de saúde se houver; um falhou -> PARA TUDO e avisa.
 CLASSES (primeira que casa; o que nenhuma lista cita cai em window): own = demand_dashboard, pelo guardado do WA (rc 3/4/5 = adiado) · guarded = tem guarda em restart_guard_scripts (rc 0 reinicia) · skip = sensível
 SEM guarda, ou clone que não é o checkout de runtime · window = notify_only_locked e quem ENVIA a cliente (SENDERS): só 00-06 h · plain = revisado como sem estado nem envio (allowlist). window e plain só sem cliente HTTP em voo.
 TRÊS ESTADOS em toda leitura (tem / não tem / não consegui ler): ranqueamento ou política ilegíveis -> nada é reiniciado (rc 1; 3 rodadas cegas seguidas avisam o Mayor); estado
-ilegível ou que não grava -> idem (rc 1); checkout do WA atrás de origin/main ou ilegível -> adia tudo (reiniciar não carregaria o merge: tempestade); ps ilegível -> adia o serviço (e reprova a
+ilegível ou que não grava -> idem (rc 1) e CONTA como rodada cega; checkout do WA atrás de origin/main ou ilegível -> adia tudo (reiniciar não carregaria o merge: tempestade); ps ilegível -> adia o serviço (e reprova a
 prova do pid novo, dizendo «ps ilegível»); estado que não grava DEPOIS de um reinício -> WARN no log (o reinício não se desfaz; o gravo de antes do próximo kickstart barra o seguinte). Mesmo serviço: 1 restart por
-COOLDOWN_SEC; 2 falhas sem sucesso entre elas = quarentena. A janela, o cooldown, last_try/last_ok e a quarentena leem clock() ao decidir/agir (last_ok = hora em que o reinício terminou). Depois de reiniciar apaga os carimbos de re-check do reconciler (ele solta o pending-restart com prova).
+COOLDOWN_SEC (contado da HORA EM QUE O REINÍCIO TERMINOU, não do começo da rodada); 2 falhas sem sucesso entre elas = quarentena. RELÓGIO: a janela 00-06, o cooldown, last_try/last_ok e a quarentena leem clock() na
+hora de decidir e de agir (o ranqueamento leva ~16 min de relógio: a hora do início da rodada já não vale). Depois de reiniciar apaga os carimbos de re-check do reconciler (ele solta o pending-restart com prova).
 WSR_ENABLED=0 -> no-op. WSR_DRY_RUN != 0 -> só loga (leituras e guardas rodam; nenhum kickstart, estado, notify nem carimbo). Instância única (flock).
 """
 import fcntl
@@ -47,12 +49,12 @@ PLAIN_OK = ("contacts-auth", "campaign-api", "chip-ban-watchdog", "inbound-docum
 OWN_GUARD = {"demand_dashboard.py": "scripts/restart_demand_dashboard_guarded.sh"}
 RANK = {"plain": 0, "guarded": 1, "own": 2, "window": 3}      # do menos ao mais sensível
 STATE_FILE = os.path.join(STATE_DIR, "wa-symbol-restarter.json")
-# WSR_NOW (só selftest/repro). vazio → relógio real; ilegível (não numérico) → ValueError na importação: o job morre antes de ler ou agir, nada é reiniciado
+# WSR_NOW (só selftest/repro) para o relógio. vazio → relógio real; ilegível (não numérico) → ValueError AQUI, na importação: o job morre antes de ler ou agir, nada é reiniciado
 NOW_FIXED = int(E("WSR_NOW")) if E("WSR_NOW") else None
 
 
 def clock():
-    """Hora de AGORA, lida na hora de decidir e de agir, nunca a do início da rodada: o ranqueamento leva ~16 min de relógio (ga-ultd2lp.2, gate 1)."""
+    """A hora de AGORA, lida na hora de decidir e de agir. Nunca a do início da rodada: o ranqueamento leva ~16 min de relógio e cada reinício soma settle+estável+saúde (ga-ultd2lp.2, gate 1)."""
     return NOW_FIXED if NOW_FIXED is not None else int(time.time())
 
 
@@ -82,6 +84,8 @@ def read_advisory():
     if not isinstance(sym, list) or not isinstance(clo, list):
         return "blind", "ranqueamento ilegível (listas)"
     good, bad = [], 0
+    # closure-only sem `reach.note` (ou item torto) → não conta como «sem prova»: vale cosmético, que também não reinicia; só `note` preenchida conta, e contar errado só muda o texto do log, nunca um reinício
+    unproven = sum(1 for c in clo if isinstance(c, dict) and isinstance(c.get("reach"), dict) and c["reach"].get("note"))
     for it in sym:
         ok = (isinstance(it, dict) and isinstance(it.get("daemon"), str) and isinstance(it.get("label"), str) and re.fullmatch(r"[A-Za-z0-9._-]+", it["label"])
               and isinstance(it.get("pid"), int) and isinstance(it.get("reach"), dict) and it["reach"].get("reaches") is True)
@@ -89,7 +93,7 @@ def read_advisory():
             good.append(it)
         else:
             bad += 1
-    return "ok", (good, len(clo), bad)
+    return "ok", (good, len(clo), bad, unproven)
 
 
 def load_policy():
@@ -260,6 +264,16 @@ def kick_and_verify(it, pol):
     return True, "pid %d->%d" % (old, new)
 
 
+def state_ok(d):
+    # forma do estado de que decide()/run_cycle() dependem: labels = {label: {campos numéricos}}, blind = inteiro. Outra forma = ilegível (o chamador trata como STATE-ERROR), nunca AttributeError/TypeError no meio da rodada
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)  # noqa: E731
+    if not isinstance(d, dict) or not isinstance(d.get("labels", {}), dict):
+        return False
+    if "blind" in d and not (isinstance(d["blind"], int) and not isinstance(d["blind"], bool)):
+        return False
+    return all(isinstance(ls, dict) and all(num(ls[k]) for k in ("last_ok", "last_try", "fails", "quarantine_until") if k in ls) for ls in d.get("labels", {}).values())
+
+
 def load_state():
     # vazio/ausente → {}; ilegível → posta de lado (.corrupt) e None: sem cooldown conhecido a rodada fica inerte
     try:
@@ -270,7 +284,7 @@ def load_state():
         return None
     try:
         d = json.loads(raw)
-        if isinstance(d, dict) and isinstance(d.get("labels", {}), dict):
+        if state_ok(d):
             return d
     except (ValueError, RecursionError):
         pass
@@ -301,18 +315,31 @@ def save_warn(st, perde):
 
 
 def notify(title, msg, prio):
-    if not DRY_RUN:
-        sh([NOTIFY, "-t", title, "-p", str(prio), msg], CALL_TIMEOUT)
+    """True só se o aviso saiu (rc 0). notify ausente/ntfy fora → WARN no log e False: quem guarda «já avisei» só guarda com True. Dry-run não avisa: False."""
+    if DRY_RUN:
+        return False
+    r = sh([NOTIFY, "-t", title, "-p", str(prio), msg], CALL_TIMEOUT)
+    if r is None or r[0] != 0:
+        log("WARN: aviso não entregue (%s): %s" % ("notify sem execução" if r is None else "notify rc %d" % r[0], title))
+        return False
+    return True
 
 
 def blind(st, why):
     st["blind"] = st.get("blind", 0) + 1
     log("BLIND %s (%d/%d)" % (why, st["blind"], BLIND_AFTER))
     alert = st["blind"] >= BLIND_AFTER and not st.get("blind_alerted")
-    st["blind_alerted"] = st.get("blind_alerted") or alert
-    # o estado é gravado ANTES do aviso (nudge/notify não se desfazem): sem gravar, o aviso fica para a próxima rodada
-    if not DRY_RUN and save_state(st) and alert:
-        notify("wa-symbol-restarter CEGO", "%d rodadas sem ler: %s. Nenhum serviço do WA está sendo reiniciado." % (st["blind"], why), 4)
+    # o estado (contagem) é gravado ANTES do aviso (notify não se desfaz): sem gravar, o aviso fica para a próxima rodada.
+    # «já avisei» só trava DEPOIS do aviso sair: perdido (notify ausente, ntfy fora), a próxima rodada cega tenta de novo.
+    if DRY_RUN:
+        return 1
+    if not save_state(st):
+        # sem onde gravar a contagem nem o «já avisei»: avisa a CADA rodada (o job está cego E mudo se calar; repete até o estado gravar)
+        log("WARN: estado não grava: contagem de rodadas cegas não se acumula; aviso a cada rodada")
+        notify("wa-symbol-restarter CEGO", "Nenhum serviço do WA está sendo reiniciado: %s (estado não grava; este aviso se repete a cada rodada)." % why, 4)
+    elif alert and notify("wa-symbol-restarter CEGO", "%d rodadas sem ler: %s. Nenhum serviço do WA está sendo reiniciado." % (st["blind"], why), 4):
+        st["blind_alerted"] = True
+        save_state(st)
     return 1
 
 
@@ -376,7 +403,7 @@ def run_cycle():
     st = load_state()
     if st is None or (not DRY_RUN and not save_state(st)):
         log("STATE-ERROR estado ilegível ou sem gravar: nada é reiniciado nesta rodada")
-        return 1
+        return blind(st if st is not None else {}, "estado ilegível ou sem gravar")      # conta como rodada cega: 3 seguidas avisam o Mayor
     status, adv = read_advisory()
     pol = load_policy() if status == "ok" else None
     if status != "ok" or pol is None:
@@ -385,8 +412,8 @@ def run_cycle():
         st["blind"], st["blind_alerted"] = 0, False      # leitura boa zera a contagem de rodadas cegas SEGUIDAS: gravada já, não só se houver restart
         if not DRY_RUN:
             save_warn(st, "a contagem de rodadas cegas não foi zerada no arquivo: a próxima rodada cega soma à anterior")
-    cands, n_closure, n_bad = adv
-    log("ranking: %d symbol-confirmed, %d closure-only (cosmético, não reinicia), %d item(ns) ilegível(is)" % (len(cands), n_closure, n_bad))
+    cands, n_closure, n_bad, n_unproven = adv
+    log("ranking: %d symbol-confirmed, %d closure-only (não reinicia; %d deles SEM PROVA: race/closure/SyntaxError/entrypoint, o resto é cosmético), %d item(ns) ilegível(is)" % (len(cands), n_closure, n_unproven, n_bad))
     plan = []
     for it in cands:
         k, w = classify(it, pol)
@@ -399,9 +426,10 @@ def run_cycle():
         if verdict != "go":
             log("%s %s [%s]: %s" % (verdict.upper(), label, klass, m))
             continue
-        t_act = clock()          # as sondas de «ocioso» e as guardas levaram tempo: se o relógio saiu da janela até aqui, não age
+        # a hora em que se AGE (as sondas de «ocioso» e as guardas levaram segundos): é ela, não a do início da rodada, que vale para a janela, o cooldown e o last_ok
+        t_act = clock()
         if klass == "window" and not in_window(t_act):
-            log("DEFER %s [%s]: saiu da janela %02d-%02d h durante as sondas" % (label, klass, WINDOW[0], WINDOW[1]))
+            log("DEFER %s [%s]: saiu da janela %02d-%02d h durante as sondas (%s)" % (label, klass, WINDOW[0], WINDOW[1], why))
             continue
         if DRY_RUN:
             log("WOULD restart %s [%s]: %s" % (label, klass, m))
