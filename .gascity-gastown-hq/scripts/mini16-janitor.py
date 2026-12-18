@@ -1,27 +1,32 @@
 #!/usr/bin/env python3
-"""mini16-janitor.py — zelador de disco do mini 16 (ga-l2v26z2). Fatia 1/4: RELATA, worktree por worktree, o que uma limpeza tiraria do disco. Não remove NADA: este arquivo não tem caminho de remoção.
-Uso: mini16-janitor.py run     Doc: docs/runbooks/mini16-janitor.md
+"""mini16-janitor.py — zelador de disco do mini 16 (ga-l2v26z2). Fatia 2/4: julga, worktree por worktree, o que uma limpeza tiraria do disco e, só com --apply (ou a palavra `apply` em <state>/mode), TIRA o checkout do que julgou removível. Nasce em dry-run.
+Uso: mini16-janitor.py run [--apply | --dry-run]     Doc: docs/runbooks/mini16-janitor.md
 
 Contents
-  O que faz · O que NÃO faz · Como julga um worktree · Os três estados · Saída
+  O que faz · O que NÃO faz · Como julga um worktree · Os três estados · Modo, remoção e trava · Saída
 
-O QUE FAZ  Lê os worktrees de sessão, <GT_REMOTE_GIT>/<rig>/wt/<nome> (os que o node-remote-git.sh cria para cada sessão do provider), e diz de cada um se o CHECKOUT seria removível (`would_remove`) ou fica (`kept` + motivo).
+O QUE FAZ  Lê os worktrees de sessão, <GT_REMOTE_GIT>/<rig>/wt/<nome> (os que o node-remote-git.sh cria para cada sessão do provider), e diz de cada um se o CHECKOUT é removível (`would_remove` em dry-run, `removed` em apply) ou fica (`kept` + motivo).
   O stop do provider (wtclean, em gc-session-ssh) só recolhe o worktree se o commit está no origin/main ou é o da ref da própria sessão (`worker/<nome>`) no origin; o dog entrega empurrando `fix/<bead>-…`, que o wtclean
   não reconhece, então o worktree de quem commitou fica no disco até alguém limpar (lido no código, não medido no nó). Removível = o CHECKOUT (~80 MB por worktree segundo o runbook do gc-session-ssh, mais o que o git
-  ignora: build, cache). Os COMMITS ficam no repo.git: só entra no relatório o worktree cujo HEAD uma ref do repo guarda (o branch worker/<nome>, outro branch ou o origin).
-O QUE NÃO FAZ  Não remove nada; não toca em ~/gt (o servidor aposentado), ~/.wa-bridge, ~/.dolt nem em dado da WA; não consulta bead (o nó não tem Dolt, e o atalho `bd` só existe no PATH de uma sessão: a prova de que
+  ignora: build, cache). Os COMMITS ficam no repo.git: só é removível o worktree cujo HEAD uma ref do repo guarda (o branch worker/<nome>, outro branch ou o origin).
+O QUE NÃO FAZ  Não remove com --force nem nada além do checkout e do branch worker/<nome> publicado; não toca em ~/gt (o servidor aposentado), ~/.wa-bridge, ~/.dolt nem em dado da WA; não consulta bead (o nó não tem Dolt, e o atalho `bd` só existe no PATH de uma sessão: a prova de que
   não se perde trabalho (commit ou alteração) é do git, do tmux e do lsof); não busca nada na rede (GIT_NO_LAZY_FETCH=1, que só vale no git ≥ 2.44: em git mais velho a variável é ignorada e a ausência de busca não está provada; a versão do git do nó não foi conferida); não abre sessão; não grava o índice de ninguém (GIT_OPTIONAL_LOCKS=0).
 COMO JULGA UM WORKTREE  Na ordem, o primeiro que vale mantém: link · não é pasta · dono · nome fora do formato · sessão VIVA no tmux · processo com o cwd dentro (lsof) · sem `.git` (órfã) ·
   `.git` que é pasta (foreign) · git que não lê · worktree de OUTRO clone (foreign) · trava do git · rebase/merge/cherry-pick a meio · parado há menos de --min-idle-hours (6) · `git status` com alteração, arquivo novo,
-  aviso ou falha · HEAD ilegível · HEAD solto que nenhuma ref guarda (a pasta seria o único lugar dele) · NÃO publicado e parado há menos de --min-idle-unpublished-hours (48). Passou: `would_remove`.
+  aviso ou falha · HEAD ilegível · HEAD solto que nenhuma ref guarda (a pasta seria o único lugar dele) · NÃO publicado e parado há menos de --min-idle-unpublished-hours (48). Passou: removível.
   Publicado = o commit está em refs/remotes/origin/* (ou refs/gt/published/*); o zelador NÃO faz fetch, vale o que o clone já tem.
-OS TRÊS ESTADOS  tem / não tem / não sei, e o último nunca vira o segundo. Duas famílias. (a) Leitura que vale para a passada INTEIRA (tmux, lsof, a pasta dos clones): sem resposta, nenhum worktree é julgado, o resultado é
+OS TRÊS ESTADOS  tem / não tem / não sei, e o último nunca vira o segundo. Duas famílias. (a) Leitura que vale para a passada INTEIRA (tmux, lsof, a pasta dos clones): sem resposta, nenhum worktree é julgado nem removido, o resultado é
   NAO-CONSEGUI (rc 2) e o motivo vai a `inert` no resumo; o `wt/` de UM clone que não abre também vai a `inert` (a passada não sai LIMPO), e os outros clones seguem. (b) Leitura de UM item (o git de um worktree, os carimbos
-  dele): só aquele item fica (kept/<motivo>; `worktrees.unknown` conta os que o git não deixou ler) e a passada segue: um worktree quebrado não pode calar o zelador para sempre. Vazio de verdade (tmux «no server running»,
-  pasta dos clones ou `wt/` ausente, entrada que não é clone) é «nada a relatar» e não é erro.
-SAÍDA  Log JSONL em <state>/janitor.jsonl (um evento por worktree, mais o `sweep` com o resumo, que também sai na stdout; teto de 4 MB, vira .1). result: LIMPO | PARCIAL (acabou --max-seconds) | ERROS (o log não gravou)
-  | NAO-CONSEGUI. rc: 0 | 0 | 1 | 2 (64 = uso errado, 70 = crash). Sementes de teste: --now (relógio do zelador), --tmux-bin, --lsof-bin."""
+  dele, a releitura de tmux e lsof logo antes de remover): só aquele item fica (kept/<motivo>; `worktrees.unknown` conta os que o git ou a releitura não deixaram ler) e a passada segue: um worktree quebrado não pode calar o zelador
+  para sempre. Vazio de verdade (tmux «no server running», pasta dos clones ou `wt/` ausente, entrada que não é clone) é «nada a relatar» e não é erro.
+MODO, REMOÇÃO E TRAVA  Remove só com `--apply` ou com a palavra exata `apply` em <state>/mode; `--dry-run` vence os dois; qualquer outra palavra, ou o arquivo ilegível, é dry-run (nota em `mode_note`). A remoção é `git worktree remove`
+  SEM --force (o próprio git recusa o que ficou sujo ou travado depois do julgamento; o que ele ignora, build e cache, sai junto) e vem depois de RELER tmux e lsof: a sessão ou o processo que apareceu depois do retrato do início da
+  passada segura o item. O branch worker/<nome> só sai, por `update-ref -d` com o sha julgado, quando o commit dele está publicado; o não publicado fica com o commit. Teto de --max-remove (25) por passada: o resto fica `cap`. Remoção
+  que o git recusa (ou que deixa a pasta) = ERROS e o item fica; branch publicado que não sai (a pasta já saiu) também. Em apply, trava de instância única (flock em <state>/lock; ocupado = PULADO); sem conseguir abrir o lock a limpeza segue sem ele. Recusa root (rc 64).
+SAÍDA  Log JSONL em <state>/janitor.jsonl (um evento por worktree, mais o `sweep` com o resumo, que também sai na stdout; teto de 4 MB, vira .1). result: LIMPO | PARCIAL (acabou --max-seconds) | ERROS (uma remoção falhou, ou o log
+  não gravou: a limpeza segue, mas a passada não sai LIMPO) | NAO-CONSEGUI | PULADO (outra instância tem o lock). rc: 0 | 0 | 1 | 2 | 0 (64 = uso errado ou root, 70 = crash). Sementes de teste: --now (relógio do zelador), --tmux-bin, --lsof-bin."""
 import argparse
+import fcntl
 import json
 import math
 import os
@@ -35,14 +40,14 @@ import time
 RE_RIG = re.compile(r"[a-z][a-z0-9_-]{0,40}")      # o RE_RIG do node-remote-git.sh
 RE_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,60}")  # o RE_BEAD do helper: o nome da sessão vira o nome do worktree e o do branch worker/<nome>
 OP_MARKERS = ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "sequencer")
-UNREADABLE = ("git_unreadable", "status_unreadable", "head_unreadable", "published_unreadable")  # motivos de «kept» que são «não consegui saber», não «vi e deve ficar»: contam em worktrees.unknown
+UNREADABLE = ("recheck_unreadable", "git_unreadable", "status_unreadable", "head_unreadable", "published_unreadable")  # motivos de «kept» que são «não consegui saber», não «vi e deve ficar»: contam em worktrees.unknown
 LOG_MAX = 4 << 20
 SEVERITY = {"LIMPO": 0, "PARCIAL": 1, "ERROS": 2, "NAO-CONSEGUI": 3}
 ENV = dict(os.environ, LC_ALL="C", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")  # o status do zelador não grava o índice de ninguém, e nada aqui busca na rede
 
 
 class Inert(Exception):
-    """A leitura que decide não respondeu: o que depende dela não é julgado (args: fonte, detalhe)."""
+    """A leitura que decide não respondeu: o que depende dela não é julgado nem removido (args: fonte, detalhe)."""
 
 
 def run(argv, timeout):
@@ -67,7 +72,7 @@ def iso(t):
 
 
 class Log:
-    """JSONL em <state>/janitor.jsonl; melhor esforço: uma falha de escrita não derruba o relatório (ele sai pela stdout) e vira `log_errors` no resumo, que faz a passada sair ERROS, nunca LIMPO."""
+    """JSONL em <state>/janitor.jsonl; melhor esforço: uma falha de escrita não derruba o relatório (ele sai pela stdout) nem para a limpeza (o disco cheio é quando ela mais importa) e vira `log_errors` no resumo, que faz a passada sair ERROS, nunca LIMPO."""
 
     def __init__(self, state):
         self.errors, self.fh = 0, None
@@ -189,6 +194,22 @@ def in_use(path, cwds):
     return any(c == p or c.startswith(p + "/") for c in cwds for p in prefixes)
 
 
+def read_busy(a, ctx):
+    # vazio (o tmux diz que ninguém vive lá, o lsof não lista processo em worktree) → retratos sem ninguém: é o que as leituras responderam; falhou/ilegível (tmux ou lsof sem resposta) → Inert sobe: no início da passada nada é julgado, e antes de uma remoção o item fica
+    live = read_live(a.tmux_bin or "tmux", a.tmux_socket)
+    ctx["live"] = live | {n.replace(".", "_").replace(":", "_") for n in live}
+    ctx["cwds"] = read_cwds(a.lsof_bin or "lsof")
+
+
+def busy(ctx, name, path):
+    """«live» (sessão no tmux com esse nome) | «in_use» (processo com o cwd dentro) | None, pelos retratos que estão em ctx."""
+    if name in ctx["live"] or name.replace(".", "_").replace(":", "_") in ctx["live"]:  # o tmux troca . e : por _ no nome da sessão
+        return "live"
+    if in_use(path, ctx["cwds"]):
+        return "in_use"
+    return None
+
+
 # ---- worktrees -----------------------------------------------------------------------------------------------------------------------------------------------------------------
 def published(repo, sha):
     # True (publicado) | False (nenhuma ref do origin guarda o commit) | None (não consegui ler). rc 0 do merge-base → True; qualquer outro rc (1 = não é ancestral; ref ausente ou repo ilegível) → quem decide é a busca em qualquer ref do origin
@@ -226,10 +247,9 @@ def judge(ctx, rig, name, path):
         return "kept", "not_mine", None, {}
     if not RE_NAME.fullmatch(name):
         return "kept", "bad_name", None, {}
-    if name in ctx["live"] or name.replace(".", "_").replace(":", "_") in ctx["live"]:  # o tmux troca . e : por _ no nome da sessão
-        return "kept", "live", None, {}
-    if in_use(path, ctx["cwds"]):
-        return "kept", "in_use", None, {}
+    why = busy(ctx, name, path)
+    if why:
+        return "kept", why, None, {}
     # vazio (sem .git) → kept/orphan; falhou/ilegível (lstat que não é «ausente») → kept/git_unreadable
     try:
         gst = os.lstat(os.path.join(path, ".git"))
@@ -294,17 +314,53 @@ def judge(ctx, rig, name, path):
         return "kept", "published_unreadable", "não consegui ver se o origin guarda o commit", {}
     if not pub and age_h < ctx["idle_unpub_h"]:
         return "kept", "young_unpublished", "%.1f h" % age_h, {}
-    return "candidate", "published" if pub else "unpublished", None, {"sha": sha, "published": pub}
+    # o branch da sessão, que a remoção apaga se publicado. vazio (rc 1: não existe) → sem branch, nada a apagar; falhou/ilegível (outro rc, prazo, sha ilegível) → também nada a apagar: só o checkout sai
+    bref = "refs/heads/worker/" + name
+    rc, out, _ = git("-C", repo, "rev-parse", "-q", "--verify", bref)
+    bsha = out.strip() if rc == 0 and re.fullmatch(r"[0-9a-f]{40,64}", out.strip()) else None
+    bpub = (pub if bsha == sha else published(repo, bsha)) if bsha else None  # True só com o branch lido E o commit dele no origin; False (não está no origin) e None (sem branch, ou não sei se o origin o guarda) deixam o branch
+    return "candidate", "published" if pub else "unpublished", None, {"sha": sha, "published": pub, "bref": bref, "bsha": bsha, "bpub": bpub}
+
+
+def remove_wt(a, ctx, res, repo, name, path, facts, why, ev):
+    """Tira do disco o CHECKOUT de um worktree que o judge liberou → (decisão, motivo, detalhe). SEM --force: o próprio git recusa o que ficou sujo ou travado depois do julgamento."""
+    # vazio → retratos novos sem ninguém dentro, a remoção segue; falhou/ilegível (tmux ou lsof sem resposta agora) → kept/recheck_unreadable: não sei se ainda está parado, e o item fica
+    try:
+        read_busy(a, ctx)
+    except Inert as e:
+        return "kept", "recheck_unreadable", "%s: %s" % e.args
+    now_busy = busy(ctx, name, path)
+    if now_busy:
+        return "kept", now_busy, "apareceu depois do julgamento"
+    rc, _, err = git("-C", repo, "worktree", "remove", path, timeout=300)
+    # vazio (FileNotFoundError: a pasta não existe mais) → saiu; falhou/ilegível (rc ≠ 0, prazo estourado, a pasta ainda lá, ou um lstat que não é «ausente») → remove_failed: o item fica e a passada sai ERROS
+    try:
+        os.lstat(path)
+        left = True
+    except FileNotFoundError:
+        left = False
+    except OSError:
+        left = True
+    if rc != 0 or left:
+        res["errors"] += 1
+        return "kept", "remove_failed", ((err or "rc %s" % rc) if rc != 0 else "o git saiu com rc 0 e a pasta continua").strip()[:200]
+    ev["branch"], ev["branch_deleted"] = facts["bref"] if facts["bsha"] else None, False
+    if facts["bpub"] is True:  # só o branch PUBLICADO sai, e só se ainda aponta para o sha julgado (update-ref -d <ref> <sha>): o que não está no origin fica guardando o commit
+        # vazio → n/a (a saída não é lida); falhou/ilegível (rc ≠ 0: o branch andou depois do julgamento, ou o git não deixou) → o branch fica e a passada sai ERROS
+        rc, _, _ = git("-C", repo, "update-ref", "-d", facts["bref"], facts["bsha"])
+        ev["branch_deleted"] = rc == 0
+        res["worktrees"]["branches_deleted"] += rc == 0
+        res["errors"] += rc != 0
+    return "removed", why, None
 
 
 def pass_worktrees(a, ctx, res, log):
-    w = res["worktrees"]
-    live = read_live(a.tmux_bin or "tmux", a.tmux_socket)  # Inert sobe: sem saber quem vive, nenhum worktree é julgado
-    ctx["live"] = live | {n.replace(".", "_").replace(":", "_") for n in live}
-    ctx["cwds"] = read_cwds(a.lsof_bin or "lsof")
+    w, taken = res["worktrees"], 0
+    read_busy(a, ctx)  # Inert sobe: sem saber quem vive e quem usa a pasta, nenhum worktree é julgado nem removido
     rigs = list_rigs(ctx["gr"])
     res["rigs"] = len(rigs)  # com GT_REMOTE_GIT errado a lista vem vazia e a passada seria LIMPO com seen=0, igual a «nenhum worktree»: o resumo diz onde olhou e quantos clones achou
     for rig in rigs:
+        repo = os.path.join(ctx["gr"], rig, "repo.git")
         try:
             names = list_wt(os.path.join(ctx["gr"], rig, "wt"))
         except Inert as e:
@@ -321,10 +377,14 @@ def pass_worktrees(a, ctx, res, log):
                 dec, why, detail, facts = judge(ctx, rig, name, path)
             kb = None
             if dec == "candidate":
-                dec, kb = "would_remove", tree_kb(path)
+                if taken >= a.max_remove:  # o teto vale também em dry-run: o relatório mostra o que a passada em apply faria
+                    dec, why, detail = "kept", "cap", "teto de %d por passada" % a.max_remove
+                else:
+                    taken, kb = taken + 1, tree_kb(path)
+                    dec, why, detail = ("would_remove", why, None) if res["mode"] != "apply" else remove_wt(a, ctx, res, repo, name, path, facts, why, ev)
             ev.update(decision=dec, reason=why, detail=detail, kb=kb, published=facts.get("published"), sha=facts["sha"][:12] if facts else None)
-            if dec == "would_remove":
-                w["would_remove"] += 1
+            if dec in ("removed", "would_remove"):
+                w[dec] += 1
                 w["kb"] += kb or 0  # kb é um MÍNIMO: o que tree_kb não mediu (None) entra em kb_unmeasured, não vira 0 calado
                 w["kb_unmeasured"] += kb is None
             else:
@@ -334,13 +394,33 @@ def pass_worktrees(a, ctx, res, log):
 
 
 # ---- passada e resumo ----------------------------------------------------------------------------------------------------------------------------------------------------------
+def resolve_mode(a):
+    """(modo, nota). --dry-run vence tudo; --apply liga; sem flag vale o arquivo <state>/mode com a palavra EXATA `apply`. Qualquer outra coisa = dry-run."""
+    if a.dry_run:
+        return "dry-run", None
+    if a.apply:
+        return "apply", None
+    # vazio (sem arquivo) → dry-run; falhou/ilegível (pasta no lugar, sem permissão, bytes inválidos) → dry-run COM nota, nunca apply; palavra que não é `apply` → dry-run
+    try:
+        with open(os.path.join(a.state, "mode"), encoding="utf-8") as f:
+            word = f.read().strip()
+    except FileNotFoundError:
+        return "dry-run", None
+    except (OSError, UnicodeDecodeError) as e:
+        return "dry-run", "mode ilegível (%s): dry-run" % type(e).__name__
+    return ("apply", None) if word == "apply" else ("dry-run", None if word in ("", "dry-run") else "mode com palavra que não é «apply»: dry-run")
+
+
 def positive(x):
     return isinstance(x, float) and 0 < x < math.inf
 
 
 def cmd_run(a):
-    if not (positive(a.min_idle_hours) and positive(a.min_idle_unpublished_hours) and positive(a.max_seconds)):
-        print("mini16-janitor: --min-idle-hours, --min-idle-unpublished-hours e --max-seconds têm de ser números finitos > 0", file=sys.stderr)
+    if os.geteuid() == 0:  # o zelador é do dono da casa; como root o teste `not_mine` (dono da pasta == quem roda) passaria a tratar como dele o que é do root: recusa antes de olhar qualquer coisa
+        print("mini16-janitor: não rodo como root (só apago o que é do dono da casa)", file=sys.stderr)
+        return 64
+    if not (positive(a.min_idle_hours) and positive(a.min_idle_unpublished_hours) and positive(a.max_seconds) and a.max_remove >= 1):
+        print("mini16-janitor: --min-idle-hours, --min-idle-unpublished-hours e --max-seconds têm de ser números finitos > 0 e --max-remove um inteiro >= 1", file=sys.stderr)
         return 64
     if a.now is not None and not math.isfinite(a.now):  # com nan toda comparação de idade dá falso e o carimbo vira «velho demais»: o relatório mandaria remover o que está novo
         print("mini16-janitor: --now tem de ser um número finito", file=sys.stderr)
@@ -352,17 +432,31 @@ def cmd_run(a):
     t0 = time.monotonic()
     now = a.now if a.now is not None else time.time()
     gr = os.environ.get("GT_REMOTE_GIT") or os.path.join(os.path.expanduser("~"), "gt-remote", "git")
-    res = {"v": 1, "ts": iso(now), "event": "sweep", "host": socket.gethostname(), "mode": "dry-run", "result": "LIMPO", "secs": 0, "partial": False,
-           "gr": gr, "rigs": 0, "worktrees": {"seen": 0, "would_remove": 0, "kept": {}, "unknown": 0, "kb": 0, "kb_unmeasured": 0},
+    mode, note = resolve_mode(a)
+    res = {"v": 1, "ts": iso(now), "event": "sweep", "host": socket.gethostname(), "mode": mode, "mode_note": note, "result": "LIMPO", "secs": 0, "errors": 0, "partial": False,
+           "gr": gr, "rigs": 0, "worktrees": {"seen": 0, "removed": 0, "would_remove": 0, "kept": {}, "unknown": 0, "kb": 0, "kb_unmeasured": 0, "branches_deleted": 0},
            "free_kb_before": free_kb(), "free_kb_after": None, "inert": {}, "log_errors": 0}
     log = Log(a.state)
+    lock = None
+    if mode == "apply":
+        # vazio (lock livre) → tomado, a passada segue; ocupado (BlockingIOError) → PULADO: outra instância está removendo; falhou/ilegível (a pasta de estado não abre, disco sem inode) → segue SEM lock, porque a limpeza é o que libera o disco e o pior de duas instâncias é um remove_failed (o git recusa o segundo remove)
+        try:
+            lock = open(os.path.join(a.state, "lock"), "a")
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            res.update(result="PULADO", note="outra instância tem o lock")
+            log.emit(res)
+            print(json.dumps(res, sort_keys=True))
+            return 0
+        except OSError:
+            lock = None
     ctx = {"gr": gr, "now": now, "me": os.geteuid(), "idle_h": a.min_idle_hours, "idle_unpub_h": a.min_idle_unpublished_hours, "deadline": time.monotonic() + a.max_seconds, "live": set(), "cwds": []}
     try:
         pass_worktrees(a, ctx, res, log)
     except Inert as e:
         res["inert"]["worktrees"] = "%s: %s" % e.args
-    # o pior estado vence; log que não grava (nem abriu, ou o disco encheu no meio) conta como ERROS: um relatório que ninguém vai ler não pode sair como LIMPO
-    states = ["LIMPO"] + (["PARCIAL"] if res["partial"] else []) + (["ERROS"] if log.errors else []) + (["NAO-CONSEGUI"] if res["inert"] else [])
+    # o pior estado vence; remoção que falhou, ou log que não grava (nem abriu, ou o disco encheu no meio), conta como ERROS: o que não saiu, ou saiu sem rastro, não pode sair como LIMPO
+    states = ["LIMPO"] + (["PARCIAL"] if res["partial"] else []) + (["ERROS"] if res["errors"] or log.errors else []) + (["NAO-CONSEGUI"] if res["inert"] else [])
     sev = max(states, key=SEVERITY.get)
     res.update(result=sev, free_kb_after=free_kb(), secs=round(time.monotonic() - t0, 1), log_errors=log.errors)
     log.emit(res)
@@ -383,11 +477,14 @@ class Parser(argparse.ArgumentParser):
 def main(argv):
     ap = Parser(prog="mini16-janitor", description="zelador de disco do mini 16 (ga-l2v26z2)")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    r = sub.add_parser("run", help="uma passada: relata o que uma limpeza tiraria do disco (esta fatia não remove nada)")
+    r = sub.add_parser("run", help="uma passada: relata o que uma limpeza tiraria do disco e, com --apply, tira")
+    r.add_argument("--apply", action="store_true", help="remove de verdade (sem isto, ou a palavra `apply` em <state>/mode, só relata)")
+    r.add_argument("--dry-run", action="store_true", help="só relata; vence --apply e o arquivo de modo")
     r.add_argument("--state", default=os.path.join(os.path.expanduser("~"), "gt-remote", "janitor"))
     r.add_argument("--now", type=float, help="relógio do zelador (semente de teste)")
     r.add_argument("--min-idle-hours", type=float, default=6.0)
     r.add_argument("--min-idle-unpublished-hours", type=float, default=48.0)
+    r.add_argument("--max-remove", type=int, default=25, help="teto de remoções por passada (o resto fica «cap»)")
     r.add_argument("--max-seconds", type=float, default=540.0)
     r.add_argument("--tmux-socket", default="gc-remote")
     r.add_argument("--tmux-bin")
