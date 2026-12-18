@@ -14,8 +14,9 @@ Entre a saída e a entrada o nível fica como estava (histerese). P3 sempre liga
 Decisão: ritmo medido / não medido (store ausente, ilegível, sem conta, poucas contas): não medido NÃO muda o nível e NÃO refresca `at`; passadas STALE_S (2 h) o leitor devolve
 `unknown`. Leitura (`level`): 0 / 1 / 2 / unknown; estado ausente, ilegível, nível fora de 0..2, `at` velho ou do futuro = unknown, nunca 0. Quem lê `unknown` despacha como
 sempre (fail-open) mas LOGA, para "solto" e "ninguém soube dizer" não parecerem a mesma coisa.
-Estado ANTERIOR que o tick não consegue herdar DIZ isso numa linha WARN com o caminho e o motivo: arquivo que existe e é ilegível, ou sem `level` 0..2, recomeça solto (nível 0); nível 1/2 sem `p3_since` válido mantém o
-nível, mas a espera do P2 recomeça (o `since` ocupa o lugar do p3_since). Arquivo ausente (a 1ª varredura) recomeça solto sem aviso. Aviso (notify) que pendura ou falha nunca derruba o tick: o estado já está gravado e o Pilot precisa do nível.
+Quando o estado ANTERIOR não dá para herdar, o tick DIZ isso numa linha WARN com o caminho e o motivo: arquivo que existe e é ilegível, ou sem `level` 0..2, recomeça solto (nível 0); nível 1/2 sem `p3_since` válido mantém o
+nível, mas a espera do P2 recomeça (o `since` ocupa o lugar do p3_since). Arquivo ausente (a 1ª varredura) recomeça solto sem aviso. Aviso (notify) que pendura ou falha (inclusive texto que não vira argumento de processo) não
+derruba o tick: o estado já está gravado e o Pilot precisa do nível.
 
 ## Subcomandos e ambiente
   tick [--dry-run]  mede, decide, grava .gc/token-pace.state, avisa (notify) na MUDANÇA de nível e imprime o nível em vigor (0|1|2|unknown), o contrato do Pilot. --dry-run não grava nem avisa.
@@ -256,7 +257,7 @@ def notify(title, prio, msg, dry, timeout_s=NOTIFY_TIMEOUT_S):
     if dry:
         log(f"[dry-run] avisaria: {title} — {msg}")
         return
-    # vazio (o aviso não saiu) -> a decisão já está no estado e no log; falhou (comando ausente, saída != 0, demora além de `timeout_s`) -> uma linha no log, nunca derruba o tick nem o segura além do prazo:
+    # vazio (o aviso não saiu) -> a decisão já está no estado e no log; falhou (comando ausente, saída != 0, demora além de `timeout_s`, texto que não vira argumento de processo) -> uma linha no log, nunca derruba o tick nem o segura além do prazo:
     # o estado já está gravado e o Pilot precisa do nível. A saída do notify nunca é lida, então `errors="replace"`: bytes inválidos nela não viram exceção (e, com rc 0, também não são falha nem entram no log)
     try:
         r = subprocess.run([os.environ.get("TOKEN_PACE_NOTIFY_CMD") or "notify", "-t", title, "-p", str(prio), msg], capture_output=True, text=True, errors="replace", timeout=timeout_s)
@@ -264,7 +265,7 @@ def notify(title, prio, msg, dry, timeout_s=NOTIFY_TIMEOUT_S):
             log(f"WARN: notify falhou (rc={r.returncode}, título={title!r}) — a mudança está no estado e neste log")
     except subprocess.TimeoutExpired:
         log(f"WARN: notify não respondeu em {timeout_s:g}s (título={title!r}) — o aviso se perdeu; a mudança está no estado e neste log")
-    except (OSError, subprocess.SubprocessError) as e:
+    except (OSError, ValueError, subprocess.SubprocessError) as e:      # ValueError: o texto do aviso (rótulo de conta incluso) tem NUL ou não codifica, então não vira argumento de processo
         log(f"WARN: notify falhou ({type(e).__name__}) — a mudança está no estado e neste log")
 
 

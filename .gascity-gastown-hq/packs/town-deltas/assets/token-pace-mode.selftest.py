@@ -419,6 +419,17 @@ def test_notify_budget(tpm, tmp):
     out, r = e.tick()
     check("notify que imprime bytes que não decodificam não derruba o tick: rc 0 e o nível devolvido", r.returncode == 0 and out == "1", f"rc={r.returncode} out={out!r} err={r.stderr[-100:]!r}")
     check("…e a mudança de nível segue gravada", e.level() == "1", e.level())
+    u8_lines = e.log.read_text().splitlines() if e.log.exists() else []        # vazio (sem log) -> []: a checagem de rc/nível acima já falha se o tick nem rodou
+    check("…e um aviso ENTREGUE (rc 0) não deixa WARN de falha no log: a saída do notify nunca é lida", not any("WARN" in ln and "notify" in ln for ln in u8_lines), repr(u8_lines[-2:]))
+
+    e = Env(tmp, "nul")
+    accts = e.fleet(130)
+    accts[0]["label"] = "c1\u0000x"                  # o rótulo da conta vai no texto do aviso; com NUL ele não vira argumento de processo (o subprocess levanta ValueError)
+    e.put(accts)
+    out, r = e.tick()
+    check("texto do aviso que não vira argumento de processo (NUL no rótulo da conta) não derruba o tick: rc 0 e o nível devolvido", r.returncode == 0 and out == "1", f"rc={r.returncode} out={out!r} err={r.stderr[-100:]!r}")
+    check("…a mudança de nível segue gravada e o aviso que não saiu deixa uma linha WARN sobre o notify no log",
+          e.level() == "1" and e.log.exists() and any("WARN" in ln and "notify" in ln for ln in e.log.read_text().splitlines()), f"level={e.level()!r}")
 
 
 def test_config_warns(tmp):
@@ -547,6 +558,7 @@ MUTANTS = [
     ("o knob do prazo aceita valor acima do padrão", "if not 0 < nt <= NOTIFY_TIMEOUT_S:", "if not 0 < nt:"),
     ("o knob do prazo aceita zero", "if not 0 < nt <= NOTIFY_TIMEOUT_S:", "if not 0 <= nt <= NOTIFY_TIMEOUT_S:"),
     ("saída do notify que não decodifica derruba o tick", "text=True, errors=\"replace\", timeout=timeout_s)", "text=True, timeout=timeout_s)"),
+    ("texto do aviso que não vira argumento de processo derruba o tick", "except (OSError, ValueError, subprocess.SubprocessError) as e:", "except (OSError, subprocess.SubprocessError) as e:"),
     ("aviso que não responde não deixa linha no log", "    except subprocess.TimeoutExpired:\n        log(f\"WARN: notify não respondeu", "    except subprocess.TimeoutExpired:\n        pass\n        _ = (f\"WARN: notify não respondeu"),
     ("a lista de avisos do Cfg se perde quando está vazia", "warns if warns is not None else []", "warns or []"),
     # ga-656unw5 — estado anterior inutilizável
