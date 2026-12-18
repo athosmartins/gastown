@@ -93,6 +93,7 @@ case " $* " in
   *" worktree remove "*)
     [ -z "${STUB_LOG:-}" ] || echo "$*" >> "$STUB_LOG"
     [ -z "${STUB_MOVE_REF:-}" ] || "$REAL_GIT" -C "${STUB_MOVE_REPO:?}" update-ref "${STUB_MOVE_REF%%:*}" "${STUB_MOVE_REF#*:}"   # o branch anda DEPOIS do julgamento e antes da remoção (<ref>:<sha>)
+    [ -z "${STUB_DIRTY_ON_REMOVE:-}" ] || echo trabalho > "$STUB_DIRTY_ON_REMOVE/novo.txt"   # um arquivo nasce ENTRE o status repetido e o remove: a janela que só o git, no próprio remove, cobre (ga-aw625jb)
     [ -n "${STUB_FAIL_REMOVE:-}" ] && { echo "fatal: remoção simulada falhou" >&2; exit 128; }
     [ -n "${STUB_NOOP_REMOVE:-}" ] && exit 0 ;;   # diz que removeu (rc 0) e não remove nada
   *" update-ref -d "*) [ -n "${STUB_FAIL_UPDATEREF:-}" ] && { echo "fatal: update-ref simulado falhou" >&2; exit 128; } ;;
@@ -404,7 +405,7 @@ sc_cap() {   # o teto por passada (--max-remove) vale em apply, e o git não rec
   chk "sem --force: o git recebeu o worktree remove" grep -q "worktree remove" "$B/git-remove.log"
   chkno "sem --force: nenhum worktree remove levou --force" grep -q -e "--force" "$B/git-remove.log"
 }
-sc_removefail() {   # remoção que falha — o git recusa (rc ≠ 0), diz rc 0 e a pasta continua lá, ou a pasta ficou suja depois do julgamento — e branch que não sai: ERROS (rc 1); o item não é dado como removido
+sc_removefail() {   # remoção que falha — o git recusa (rc ≠ 0) ou diz rc 0 e a pasta continua lá — e branch que não sai: ERROS (rc 1); o item não é dado como removido. Pasta que ficou suja depois do julgamento não é erro: o status repetido a segura (kept/dirty)
   world "$T/rmfail"
   mkwt r1; mkwt r2
   newstate
@@ -414,9 +415,9 @@ sc_removefail() {   # remoção que falha — o git recusa (rc ≠ 0), diz rc 0 
   STUB_NOOP_REMOVE=1 PATH="$B/gitstub:$PATH" runj run --apply --state "$S" --now "$(now_plus 360000)"
   eq "remoção que diz rc 0 e não remove (a pasta continua lá): também «remove_failed», rc 1, e o detalhe diz que a pasta continua" "$(wtdec r1)/$(outf worktrees.removed)/$RC/$(wtev r1 detail | grep -c continua)" "kept/remove_failed/0/1/1"
   eq "remoção que falha: as pastas e os branches continuam" "$(has_wt r1 && has_wt r2 && has_branch r1 && has_branch r2 && echo intactos)" intactos
-  newstate   # o git de verdade, sem stub: o lsof de mentira suja o r1 na releitura que vem logo antes do remove, e o git recusa o que ficou sujo (é por isso que a remoção é sem --force)
+  newstate   # o git de verdade, sem stub: o lsof de mentira suja o r1 na releitura que vem logo antes do remove; o status repetido logo antes do remove o pega (kept/dirty, ga-aw625jb) e a remoção é sem --force
   FAKE_CNT="$B/cnt1" FAKE_LSOF_DIRTY="$(wtdir r1)" runj run --apply --state "$S" --now "$(now_plus 360000)"
-  eq "ficou sujo entre o julgamento e a remoção: o git recusa (r1 «remove_failed», com o arquivo novo), o vizinho sai, e a passada é ERROS (rc 1)" "$(wtdec r1)/$(cat "$(wtdir r1)/novo.txt")/$(wtdec r2)/$RC" "kept/remove_failed/trabalho/removed/published/1"
+  eq "ficou sujo entre o julgamento e a remoção: o status repetido segura o r1 («kept/dirty», o arquivo novo sobrevive), o vizinho sai, e a passada é LIMPO (rc 0: trabalho novo não é erro)" "$(wtdec r1)/$(cat "$(wtdir r1)/novo.txt")/$(wtdec r2)/$RC/$(outf result)" "kept/dirty/trabalho/removed/published/0/LIMPO"
   mkwt r3; newstate
   STUB_FAIL_UPDATEREF=1 PATH="$B/gitstub:$PATH" runj run --apply --state "$S" --now "$(now_plus 360000)"
   eq "branch que não sai: a pasta saiu (removed), o branch ficou, branch_deleted false, e a passada é ERROS (rc 1)" "$(wtdec r3)/$(has_wt r3 || echo saiu)/$(has_branch r3 && echo branch-ficou)/$(wtev r3 branch_deleted)/$RC/$(outf result)" "removed/published/saiu/branch-ficou/false/1/ERROS"
@@ -424,6 +425,10 @@ sc_removefail() {   # remoção que falha — o git recusa (rc ≠ 0), diz rc 0 
   local g c1; g=$(repo); c1=$(git -C "$g" commit-tree "$(git -C "$g" rev-parse 'refs/heads/worker/r4^{tree}')" -p "$(git -C "$g" rev-parse refs/heads/worker/r4)" -m novo)
   STUB_MOVE_REPO="$g" STUB_MOVE_REF="refs/heads/worker/r4:$c1" PATH="$B/gitstub:$PATH" runj run --apply --state "$S" --now "$(now_plus 360000)"
   eq "o branch andou depois do julgamento: a pasta saiu, o branch FICA no commit novo (o sha julgado não confere), branch_deleted false, e a passada é ERROS (rc 1)" "$(wtdec r4)/$(has_wt r4 || echo saiu)/$(git -C "$g" rev-parse refs/heads/worker/r4)/$(wtev r4 branch_deleted)/$RC" "removed/published/saiu/$c1/false/1"
+  world "$T/rmfail-window"   # mundo novo: só o r5 chega ao remove, então o stub só suja o dele
+  mkwt r5; newstate; printf '[status]\n\tshowUntrackedFiles = no\n' > "$B/gitconfig-no"
+  GIT_CONFIG_GLOBAL="$B/gitconfig-no" STUB_DIRTY_ON_REMOVE="$(wtdir r5)" PATH="$B/gitstub:$PATH" runj run --apply --state "$S" --now "$(now_plus 360000)"
+  eq "arquivo novo entre o status repetido e o remove, com showUntrackedFiles=no no gitconfig do nó: o git recusa (r5 «remove_failed»), o arquivo sobrevive e a passada é ERROS (rc 1)" "$(wtdec r5)/$(cat "$(wtdir r5)/novo.txt")/$RC" "kept/remove_failed/trabalho/1"
 }
 sc_branchsha() {   # HEAD solto num commit PUBLICADO e o branch worker/<nome> adiante, com um commit só dele: a pasta sai (o HEAD está guardado), mas o branch FICA — o publicado do HEAD não vale para o branch
   world "$T/branchsha"
@@ -746,7 +751,7 @@ if [ -f "$JSRC" ] && [ "${MINI16_JANITOR_NO_MUTANTS:-}" != 1 ]; then
   mutant teto-de-remocao-sem-piso sc_usage ' and a.max_remove >= 1)' ')'
   mutant log-que-falha-sai-limpo sc_logfail '(["ERROS"] if res["errors"] or res["caches"]["errors"] or log.errors else [])' '(["ERROS"] if res["errors"] or res["caches"]["errors"] else [])'
   mutant lock-que-falha-derruba-a-limpeza sc_logfail '            lock = None' '            raise'
-  mutant log-sem-rotacao sc_logrotate 'if os.path.exists(path) and os.path.getsize(path) > LOG_MAX:' 'if False:'
+  mutant log-sem-rotacao sc_logrotate '            if os.path.getsize(self.path) <= LOG_MAX:' '            if True:'
   mutant prazo-ignorado sc_deadline '            if time.monotonic() >= ctx["deadline"]:' '            if False:'
   # --- modo e trava: só `apply` (ou --apply) remove, e uma instância por vez
   mutant dry-run-remove sc_mode 'if res["mode"] != "apply" else remove_wt(' 'if False else remove_wt('
@@ -760,6 +765,16 @@ if [ -f "$JSRC" ] && [ "${MINI16_JANITOR_NO_MUTANTS:-}" != 1 ]; then
   mutant teto-por-passada-off sc_cap 'if taken >= a.max_remove:' 'if False:'
   mutant remove-com-force sc_cap '"worktree", "remove", path, timeout=300' '"worktree", "remove", "--force", path, timeout=300'
   mutant remove-com-force-leva-o-sujo sc_removefail '"worktree", "remove", path, timeout=300' '"worktree", "remove", "--force", path, timeout=300'
+  mutant remove-sem-o-c-do-status sc_removefail '"-c", "status.showUntrackedFiles=all", ' ''
+  mutant remove-sem-status-repetido sc_removefail '    rc, out, err = status_all(path)
+    if rc != 0:
+        return "kept", "status_unreadable", (err or "rc %s" % rc).strip()[:160]
+    if out.strip():
+        return "kept", "dirty", "%d caminho(s), apareceram' '    rc, out, err = 0, "", ""
+    if rc != 0:
+        return "kept", "status_unreadable", (err or "rc %s" % rc).strip()[:160]
+    if out.strip():
+        return "kept", "dirty", "%d caminho(s), apareceram'
   mutant remove-que-falha-vira-removido sc_removefail 'if rc != 0 or left:' 'if False:'
   mutant remove-que-diz-ok-e-nao-remove sc_removefail 'if rc != 0 or left:' 'if rc != 0:'
   mutant remocao-que-falha-sai-limpo sc_removefail '(["ERROS"] if res["errors"] or res["caches"]["errors"] or log.errors else [])' '(["ERROS"] if res["caches"]["errors"] or log.errors else [])'

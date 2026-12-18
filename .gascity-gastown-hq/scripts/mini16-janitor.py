@@ -24,10 +24,10 @@ OS TRÊS ESTADOS  tem / não tem / não sei, e o último nunca vira o segundo. D
   dele, a releitura de tmux e lsof logo antes de remover): só aquele item fica (kept/<motivo>; `worktrees.unknown` conta os que o git ou a releitura não deixaram ler) e a passada segue: um worktree quebrado não pode calar o zelador
   para sempre. Em cache o «não sei» de um item (pasta que não abre, carimbo ilegível, raiz que o lstat não alcança, entrada do pytest que não se alcança, uid sem nome) fica como está e conta em `caches.errors`: a passada sai ERROS. Vazio de verdade (tmux «no server running», pasta dos clones que existe sem clone, `wt/` ausente, entrada que não é clone) é «nada a relatar» e não é erro; a pasta dos clones que NÃO existe é «não sei» (HOME ou GT_REMOTE_GIT errado: a passada seria LIMPO olhando para lugar nenhum).
 MODO, REMOÇÃO E TRAVA  Remove só com `--apply` ou com a palavra exata `apply` em <state>/mode; `--dry-run` vence os dois; qualquer outra palavra, ou o arquivo ilegível, é dry-run (nota em `mode_note`). A remoção é `git worktree remove`
-  SEM --force (o próprio git recusa o que ficou sujo ou travado depois do julgamento; o que ele ignora, build e cache, sai junto) e vem depois de RELER tmux e lsof: a sessão ou o processo que apareceu depois do retrato do início da
-  passada segura o item. O branch worker/<nome> só sai, por `update-ref -d` com o sha julgado, quando o commit dele está publicado; o não publicado fica com o commit. Teto de --max-remove (25) worktrees por passada (os caches não têm teto, só o prazo): o resto fica `cap`. Remoção
-  que o git recusa (ou que deixa a pasta) = ERROS e o item fica; branch publicado que não sai (a pasta já saiu) também. Em apply, trava de instância única (flock em <state>/lock; ocupado = PULADO); sem conseguir abrir o lock a limpeza segue sem ele. Recusa root (rc 64).
-SAÍDA  Log JSONL em <state>/janitor.jsonl (um evento por worktree e por raiz de cache, mais o `sweep` com o resumo, que também sai na stdout; teto de 4 MB, vira .1). result: LIMPO | PARCIAL (acabou --max-seconds) | ERROS (uma remoção
+  SEM --force (o próprio git recusa o que ficou sujo ou travado depois do julgamento; o que ele ignora, build e cache, sai junto) e vem depois de RELER tmux e lsof e de REPETIR o `git status --untracked-files=all`: a sessão, o processo ou o arquivo
+  novo que apareceu depois do retrato do início da passada segura o item (kept/live, in_use, dirty); o remove ainda leva `-c status.showUntrackedFiles=all`, para o gitconfig do nó não esconder arquivo novo do próprio git. O branch worker/<nome> só sai, por `update-ref -d` com o sha julgado, quando o commit dele está publicado; o não publicado fica com o commit. O evento diz o destino do branch em `branch_state`: deleted | delete_failed | kept_unpublished | kept_unknown (não sei se o origin guarda o commit) | unreadable (a leitura do branch falhou) | none (não há branch). Teto de --max-remove (25) worktrees por passada (os caches não têm teto, só o prazo): o resto fica `cap`. Remoção
+  que o git recusa (ou que deixa a pasta) = ERROS e o item fica; branch publicado que não sai (a pasta já saiu) também. Em apply, trava de instância única (flock em <state>/lock; ocupado = PULADO); sem conseguir abrir o lock a limpeza segue sem ele e o resumo diz `lock_note` (sem trava o log também não gira). Recusa root (rc 64).
+SAÍDA  Log JSONL em <state>/janitor.jsonl (um evento por worktree e por raiz de cache, mais o `sweep` com o resumo, que também sai na stdout; teto de 4 MB, vira .1; só quem tem a trava gira o log: o apply que a tomou, ou o dry-run que a achou livre). result: LIMPO | PARCIAL (acabou --max-seconds) | ERROS (uma remoção
   falhou, um cache não abriu ou não saiu, ou o log não gravou: a limpeza segue, mas a passada não sai LIMPO) | NAO-CONSEGUI | PULADO (outra instância tem o lock). rc: 0 | 0 | 1 | 2 | 0 (64 = uso errado ou root, 70 = crash).
   Sementes de teste: --now (relógio do zelador), --tmux-bin, --lsof-bin.
 INSTALAR  `install` imprime o plist do job; `install --apply` o grava em ~/Library/LaunchAgents e o carrega (launchctl bootout + bootstrap em gui/<uid>; MINI16_JANITOR_DOMAIN=user/<uid> troca o domínio, não testado no 16). O job roda `run` SEM
@@ -81,6 +81,11 @@ def git(*args, timeout=60):
     return run(["git"] + list(args), timeout)
 
 
+def status_all(path):
+    # (rc, out, err) do `git status --porcelain --untracked-files=all` do worktree: o judge e a releitura antes do remove usam o MESMO status, que enxerga arquivo novo mesmo com status.showUntrackedFiles=no no gitconfig do nó. Quem chama trata o rc ≠ 0 como «não sei»
+    return git("-C", path, "status", "--porcelain", "--untracked-files=all")
+
+
 def stamp(st):
     return max(st.st_mtime, st.st_ctime)
 
@@ -94,14 +99,49 @@ class Log:
 
     def __init__(self, state):
         self.errors, self.fh = 0, None
-        path = os.path.join(state, "janitor.jsonl")
-        try:  # vazio → arquivo novo; falhou (pasta sem permissão, disco cheio) → sem log, contado em log_errors
+        self.path = os.path.join(state, "janitor.jsonl")
+        try:  # vazio → arquivo novo; falhou (pasta sem permissão, disco cheio) → sem log, contado em log_errors. NÃO gira aqui: girar é decisão de quem tem a trava (rotate)
             os.makedirs(state, mode=0o700, exist_ok=True)
-            if os.path.exists(path) and os.path.getsize(path) > LOG_MAX:
-                os.replace(path, path + ".1")
-            self.fh = open(path, "a", encoding="utf-8")
+            self.fh = open(self.path, "a", encoding="utf-8")
         except OSError:
             self.errors += 1
+
+    def rotate(self, state, held):
+        """Gira o log acima de LOG_MAX para .1. Só quem tem a trava de instância gira: a instância PULADO (ou um dry-run com a trava ocupada) trocaria o arquivo debaixo de quem está gravando nele (ga-aw625jb).
+        `held`: a passada já tem a trava (apply); sem ela (dry-run) toma-se a trava só para girar e solta-se logo. Devolve None, ou o motivo de não ter girado quando a trava não pôde ser lida."""
+        if self.fh is None:
+            return None
+        # vazio (log pequeno) → nada a girar; falhou/ilegível (o tamanho não lê) → não gira, conta em errors: a passada não sai LIMPO
+        try:
+            if os.path.getsize(self.path) <= LOG_MAX:
+                return None
+        except OSError:
+            self.errors += 1
+            return None
+        tmp = None
+        if not held:
+            # trava livre → toma, gira e solta; ocupada (BlockingIOError: outra instância está gravando) → não gira, é o normal e quem a tem gira na passada dela; falhou/ilegível (a trava não abre) → não gira e DIZ, porque sem a trava o log cresce sem teto
+            try:
+                tmp = open(os.path.join(state, "lock"), "a")
+                fcntl.flock(tmp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                tmp.close()
+                return None
+            except OSError as e:
+                if tmp is not None:
+                    tmp.close()
+                return "log acima de %d MB não girado: a trava não abre (%s: %s)" % (LOG_MAX >> 20, type(e).__name__, e)
+        try:  # falhou (replace ou a reabertura) → o log segue no arquivo que já tem (nenhuma linha se perde) e conta em errors
+            os.replace(self.path, self.path + ".1")
+            new = open(self.path, "a", encoding="utf-8")
+            self.fh.close()
+            self.fh = new
+        except OSError:
+            self.errors += 1
+        finally:
+            if tmp is not None:
+                tmp.close()
+        return None
 
     def emit(self, ev):
         if self.fh is None:
@@ -304,7 +344,7 @@ def judge(ctx, rig, name, path):
     if age_h < ctx["idle_h"]:
         return "kept", "young", "%.1f h" % age_h, {}
     # vazio (nada a commitar) → limpo; falhou/ilegível (rc ≠ 0) ou aviso do git em stderr → kept/status_unreadable: «não consegui saber» nunca vira «limpo». --untracked-files=all: o status.showUntrackedFiles do ~/.gitconfig do nó não pode esconder arquivo novo
-    rc, out, err = git("-C", path, "status", "--porcelain", "--untracked-files=all")
+    rc, out, err = status_all(path)
     if rc != 0:
         return "kept", "status_unreadable", (err or "rc %s" % rc).strip()[:160], {}
     if out.strip():
@@ -331,12 +371,13 @@ def judge(ctx, rig, name, path):
         return "kept", "published_unreadable", "não consegui ver se o origin guarda o commit", {}
     if not pub and age_h < ctx["idle_unpub_h"]:
         return "kept", "young_unpublished", "%.1f h" % age_h, {}
-    # o branch da sessão, que a remoção apaga se publicado. vazio (rc 1: não existe) → sem branch, nada a apagar; falhou/ilegível (outro rc, prazo, sha ilegível) → também nada a apagar: só o checkout sai
+    # o branch da sessão, que a remoção apaga se publicado. vazio (rc 1: não existe) → bread «none», nada a apagar; falhou/ilegível (outro rc, prazo, sha ilegível) → bread «unreadable», também nada a apagar (só o checkout sai) mas o evento DIZ que não sei, não que não há
     bref = "refs/heads/worker/" + name
     rc, out, _ = git("-C", repo, "rev-parse", "-q", "--verify", bref)
     bsha = out.strip() if rc == 0 and re.fullmatch(r"[0-9a-f]{40,64}", out.strip()) else None
-    bpub = (pub if bsha == sha else published(repo, bsha)) if bsha else None  # True só com o branch lido E o commit dele no origin; False (não está no origin) e None (sem branch, ou não sei se o origin o guarda) deixam o branch
-    return "candidate", "published" if pub else "unpublished", None, {"sha": sha, "published": pub, "bref": bref, "bsha": bsha, "bpub": bpub}
+    bread = "ok" if bsha else ("none" if rc == 1 else "unreadable")
+    bpub = (pub if bsha == sha else published(repo, bsha)) if bsha else None  # True só com o branch lido E o commit dele no origin; False (não está no origin) e None (não sei se o origin o guarda; com bsha None, `bread` diz «none» ou «unreadable») deixam o branch; o `branch_state` do evento sai de bread + bpub (remove_wt)
+    return "candidate", "published" if pub else "unpublished", None, {"sha": sha, "published": pub, "bref": bref, "bsha": bsha, "bread": bread, "bpub": bpub}
 
 
 def remove_wt(a, ctx, res, repo, name, path, facts, why, ev):
@@ -349,7 +390,16 @@ def remove_wt(a, ctx, res, repo, name, path, facts, why, ev):
     now_busy = busy(ctx, name, path)
     if now_busy:
         return "kept", now_busy, "apareceu depois do julgamento"
-    rc, _, err = git("-C", repo, "worktree", "remove", path, timeout=300)
+    # vazio (nada a commitar) → a remoção segue; falhou/ilegível (rc ≠ 0, ou aviso do git em stderr) → kept/status_unreadable: não sei se está limpo, e o item fica; com alteração → kept/dirty (alguém trabalhou nele depois do julgamento: o normal, não é erro). --untracked-files=all pela mesma razão do judge: o status.showUntrackedFiles=no do gitconfig do nó faria o `git worktree remove` levar junto um arquivo novo
+    rc, out, err = status_all(path)
+    if rc != 0:
+        return "kept", "status_unreadable", (err or "rc %s" % rc).strip()[:160]
+    if out.strip():
+        return "kept", "dirty", "%d caminho(s), apareceram depois do julgamento" % len([ln for ln in out.split("\n") if ln])
+    if err.strip():
+        return "kept", "status_unreadable", "o git avisou: %s" % err.strip()[:120]
+    # o `-c status.showUntrackedFiles=all` é a rede de baixo: o arquivo que nascer entre o status acima e o remove também faz o git recusar, mesmo com showUntrackedFiles=no no gitconfig do nó (a recusa sai como remove_failed, abaixo)
+    rc, _, err = git("-C", repo, "-c", "status.showUntrackedFiles=all", "worktree", "remove", path, timeout=300)
     # vazio (FileNotFoundError: a pasta não existe mais) → saiu; falhou/ilegível (rc ≠ 0, prazo estourado, a pasta ainda lá, ou um lstat que não é «ausente») → remove_failed: o item fica e a passada sai ERROS
     try:
         os.lstat(path)
@@ -362,10 +412,13 @@ def remove_wt(a, ctx, res, repo, name, path, facts, why, ev):
         res["errors"] += 1
         return "kept", "remove_failed", ((err or "rc %s" % rc) if rc != 0 else "o git saiu com rc 0 e a pasta continua").strip()[:200]
     ev["branch"], ev["branch_deleted"] = facts["bref"] if facts["bsha"] else None, False
+    # branch_state diz POR QUE o branch ficou (ou saiu): `branch: null` + `branch_deleted: false` valia para «sem branch», «não consegui ler o branch» e «não sei se o origin guarda o commit dele» (ga-aw625jb). none | unreadable | kept_unpublished | kept_unknown | deleted | delete_failed
+    ev["branch_state"] = {"none": "none", "unreadable": "unreadable"}.get(facts["bread"], "kept_unpublished" if facts["bpub"] is False else "kept_unknown")
     if facts["bpub"] is True:  # só o branch PUBLICADO sai, e só se ainda aponta para o sha julgado (update-ref -d <ref> <sha>): o que não está no origin fica guardando o commit
-        # vazio → n/a (a saída não é lida); falhou/ilegível (rc ≠ 0: o branch andou depois do julgamento, ou o git não deixou) → o branch fica e a passada sai ERROS
+        # vazio → n/a (a saída não é lida); falhou/ilegível (rc ≠ 0: o branch andou depois do julgamento, ou o git não deixou) → o branch fica, branch_state delete_failed e a passada sai ERROS
         rc, _, _ = git("-C", repo, "update-ref", "-d", facts["bref"], facts["bsha"])
         ev["branch_deleted"] = rc == 0
+        ev["branch_state"] = "deleted" if rc == 0 else "delete_failed"
         res["worktrees"]["branches_deleted"] += rc == 0
         res["errors"] += rc != 0
     return "removed", why, None
@@ -680,14 +733,14 @@ def cmd_run(a):
     now = a.now if a.now is not None else time.time()
     gr = os.environ.get("GT_REMOTE_GIT") or os.path.join(os.path.expanduser("~"), "gt-remote", "git")
     mode, note = resolve_mode(a)
-    res = {"v": 1, "ts": iso(now), "event": "sweep", "host": socket.gethostname(), "mode": mode, "mode_note": note, "result": "LIMPO", "secs": 0, "errors": 0, "partial": False,
+    res = {"v": 1, "ts": iso(now), "event": "sweep", "host": socket.gethostname(), "mode": mode, "mode_note": note, "lock_note": None, "result": "LIMPO", "secs": 0, "errors": 0, "partial": False,
            "gr": gr, "rigs": 0, "worktrees": {"seen": 0, "removed": 0, "would_remove": 0, "kept": {}, "unknown": 0, "kb": 0, "kb_unmeasured": 0, "branches_deleted": 0},
            "caches": {"files": 0, "dirs": 0, "kb": 0, "kept_new": 0, "errors": 0, "skipped": {}},
            "free_kb_before": free_kb(), "free_kb_after": None, "inert": {}, "log_errors": 0}
     log = Log(a.state)
     lock = None
     if mode == "apply":
-        # vazio (lock livre) → tomado, a passada segue; ocupado (BlockingIOError) → PULADO: outra instância está removendo; falhou/ilegível (a pasta de estado não abre, disco sem inode) → segue SEM lock, porque a limpeza é o que libera o disco e o pior de duas instâncias é um remove_failed (o git recusa o segundo remove)
+        # vazio (lock livre) → tomado, a passada segue; ocupado (BlockingIOError) → PULADO: outra instância está removendo; falhou/ilegível (a pasta de estado não abre, disco sem inode) → segue SEM lock, porque a limpeza é o que libera o disco e o pior de duas instâncias é um remove_failed (o git recusa o segundo remove); a passada NÃO sai calada: `lock_note` no resumo diz que rodou sem trava (ga-aw625jb)
         try:
             lock = open(os.path.join(a.state, "lock"), "a")
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -696,8 +749,17 @@ def cmd_run(a):
             log.emit(res)
             print(json.dumps(res, sort_keys=True))
             return 0
-        except OSError:
+        except OSError as e:
+            if lock is not None:
+                lock.close()
             lock = None
+            res["lock_note"] = "apply rodou SEM a trava de instância (%s: %s): duas instâncias podem remover ao mesmo tempo e o log não gira" % (type(e).__name__, e)
+    # o log só gira com a trava na mão: em apply, a que se acabou de tomar (sem ela, não gira); em dry-run, uma trava tomada só para girar (ocupada = não gira)
+    if mode == "apply":
+        if lock is not None:
+            log.rotate(a.state, True)
+    else:
+        res["lock_note"] = log.rotate(a.state, False)
     ctx = {"gr": gr, "now": now, "me": os.geteuid(), "idle_h": a.min_idle_hours, "idle_unpub_h": a.min_idle_unpublished_hours, "deadline": time.monotonic() + a.max_seconds, "live": set(), "cwds": []}
     try:
         pass_worktrees(a, ctx, res, log)
