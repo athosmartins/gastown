@@ -760,17 +760,27 @@ def test_grava_a_prioridade():
     pri = subprocess.check_output(["ps", "-o", "pri=", "-p", str(os.getpid())]).decode().strip()
     open(os.environ["PRIO_OUT"], "w").write(pri)
 EOF
-  touch "$T/city/.gc/gate-pytest.off"; export PRIO_OUT="$T/prio.out"
+  # GC_PYTEST_SHIM=off (wa-6b0on06): o `python3` do PATH de um worker é o atalho do pytest-shim, que desvia `python3 -m pytest` para o gate-pytest.sh da ÁRVORE PRINCIPAL — sem isto a medição
+  # abaixo é do script de lá e não deste $GP (um mutante do fallback de `on` media 20 igual ao original). Desligado, o atalho entrega o python de verdade.
+  touch "$T/city/.gc/gate-pytest.off"; export PRIO_OUT="$T/prio.out" GC_PYTEST_SHIM=off
   GATE_PYTEST_PY=python3 GATE_PYTEST_TASKPOLICY=off "$GP" --repo wa --dir "$T/prio" -- tests/test_prio.py -q -p no:cacheprovider >/dev/null 2>&1; sem=$(cat "$PRIO_OUT" 2>/dev/null)
   rm -f "$PRIO_OUT"; GATE_PYTEST_PY=python3 GATE_PYTEST_TASKPOLICY=/usr/sbin/taskpolicy "$GP" --repo wa --dir "$T/prio" -- tests/test_prio.py -q -p no:cacheprovider >/dev/null 2>&1; com=$(cat "$PRIO_OUT" 2>/dev/null)
   rm -f "$PRIO_OUT"; GATE_PYTEST_PY=python3 GATE_PYTEST_TASKPOLICY=on "$GP" --repo wa --dir "$T/prio" -- tests/test_prio.py -q -p no:cacheprovider >/dev/null 2>&1; com_on=$(cat "$PRIO_OUT" 2>/dev/null)
   rm -f "$PRIO_OUT"; env -u GATE_PYTEST_TASKPOLICY GATE_PYTEST_PY=python3 "$GP" --repo wa --dir "$T/prio" -- tests/test_prio.py -q -p no:cacheprovider >/dev/null 2>&1; padrao=$(cat "$PRIO_OUT" 2>/dev/null)
   n=$((n+1)); if [ -n "$sem" ] && [ "$com_on" = "$com" ] && [ "$padrao" = "$sem" ]; then echo "ok   tp DE VERDADE: \`on\` = o caminho (pri $com_on) e o padrão = off (pri $padrao)"; else echo "FAIL tp DE VERDADE: on='$com_on' caminho='$com' padrão='$padrao' off='$sem'"; fails=$((fails+1)); fi
+  # `on` com o PATH SEM /usr/sbin (wa-6b0on06): o taskpolicy não está no PATH e o fallback /usr/sbin/taskpolicy é quem baixa a prioridade — o stub dos casos acima não prova o ENDEREÇO do fallback
+  PATH_SEM_SBIN=$(printf '%s' "$PATH" | tr ':' '\n' | grep -vx '/usr/sbin' | paste -sd: -)
+  if PATH="$PATH_SEM_SBIN" command -v taskpolicy >/dev/null 2>&1; then
+    echo "SKIP tp DE VERDADE: o taskpolicy também está fora de /usr/sbin neste PATH — o fallback de \`on\` não é alcançável aqui"
+  else
+    rm -f "$PRIO_OUT"; PATH="$PATH_SEM_SBIN" GATE_PYTEST_PY=python3 GATE_PYTEST_TASKPOLICY=on "$GP" --repo wa --dir "$T/prio" -- tests/test_prio.py -q -p no:cacheprovider >/dev/null 2>&1; com_fb=$(cat "$PRIO_OUT" 2>/dev/null)
+    n=$((n+1)); if [ -n "$com" ] && [ "$com_fb" = "$com" ]; then echo "ok   tp DE VERDADE: \`on\` sem taskpolicy no PATH cai em /usr/sbin/taskpolicy (pri $com_fb)"; else echo "FAIL tp DE VERDADE: on sem taskpolicy no PATH='$com_fb' caminho='$com' (esperado igual: o fallback baixa a prioridade)"; fails=$((fails+1)); fi
+  fi
   n=$((n+1)); if [ -n "$sem" ] && [ -n "$com" ] && [ "$com" -lt "$sem" ] 2>/dev/null; then echo "ok   tp DE VERDADE: o pytest sob taskpolicy tem prioridade menor (pri $com < $sem)"; else echo "FAIL tp DE VERDADE: pri com taskpolicy='$com' sem='$sem' (esperado com < sem)"; fails=$((fails+1)); fi
 else
   echo "SKIP tp DE VERDADE: sem /usr/sbin/taskpolicy, pytest ou o clamp utility neste nó — a prioridade real não foi medida (os casos com stub acima seguem valendo)"
 fi
-unset GATE_PYTEST_TASKPOLICY TP_LOG
+unset GATE_PYTEST_TASKPOLICY TP_LOG GC_PYTEST_SHIM
 # ---- END wa-nqckvvp ----
 
 echo "---"; echo "$((n-fails))/$n ok"
