@@ -94,11 +94,11 @@ check_fail_modes() {
     run_case "$line" "$var" "$mode" "$bin" "$mode"
     if [ "$REACHED" = 1 ]; then
       local what="$VARVAL"; [ -z "$what" ] && what="(vazio)"; [ "$VARVAL" = "$W/cwd" ] && what="o cwd do selftest"
-      FAILMSG="mktemp «$mode»: a linha NÃO saiu, o script seguiu com $var=$what (rc=$RC${CALLS:+; chamadas: $CALLS})"; return 1
+      FAILMSG="mktemp «${mode}»: a linha NÃO saiu, o script seguiu com $var=$what (rc=$RC${CALLS:+; chamadas: $CALLS})"; return 1
     fi
-    if [ "$RC" != 2 ]; then FAILMSG="mktemp «$mode»: a linha saiu com rc=$RC em vez de 2 (stderr: $(printf '%s' "$ERRTXT" | head -c 120))"; return 1; fi
-    case "$ERRTXT" in *"mktemp falhou"*) ;; *) FAILMSG="mktemp «$mode»: saiu 2 mas sem dizer «mktemp falhou» (erro de sintaxe da linha?): $(printf '%s' "$ERRTXT" | head -c 120)"; return 1 ;; esac
-    if [ -n "$CALLS" ]; then FAILMSG="mktemp «$mode»: saiu 2 mas antes chamou $CALLS"; return 1; fi
+    if [ "$RC" != 2 ]; then FAILMSG="mktemp «${mode}»: a linha saiu com rc=$RC em vez de 2 (stderr: $(printf '%s' "$ERRTXT" | head -c 120))"; return 1; fi
+    case "$ERRTXT" in *"mktemp falhou"*) ;; *) FAILMSG="mktemp «${mode}»: saiu 2 mas sem dizer «mktemp falhou» (erro de sintaxe da linha?): $(printf '%s' "$ERRTXT" | head -c 120)"; return 1 ;; esac
+    if [ -n "$CALLS" ]; then FAILMSG="mktemp «${mode}»: saiu 2 mas antes chamou $CALLS"; return 1; fi
   done
   return 0
 }
