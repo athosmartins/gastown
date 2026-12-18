@@ -1416,47 +1416,50 @@ def cell(x, w, nd=3):
     return f"{'n/p' if x is None else format(x, f'.{nd}f'):>{w}s}"
 
 
-def report_beads(a, rows, sess, flat, gate_runs, bridge, gate_bad, since, result):
-    per = defaultdict(lambda: dict(build_usd=0.0, build_tok=0, review_usd=0.0, review_tok=0, pregate_usd=0.0, pregate_tok=0,
-                                   unpriced=0, unp_build=0, unp_review=0, unp_pregate=0, builders=[], first_builder=None))
-    unmapped_review = set()          # SESSÕES de revisor sem ramo conhecido (um set: uma sessão com 2 modelos/efforts é UMA, não duas)
-    all_sess = list(rows.values())         # o custo do bead conta mesmo que a sessão tenha começado ANTES da janela
+def bead_attributions(all_sess, bridge, unmapped_review):
+    """Quem pagou o quê, por bead: gera (bead, parte, sessão, modelo, effort, contadores, fração) — parte = build | review | pregate; fração
+    é o rateio do bucket entre os beads dele (`_pre` e `_grp:` rateiam igual). A mesma regra alimenta o relatório por bead (US$ e tokens)
+    e o medidor por bead MERGEADA (merged-token-meter.py): uma só atribuição, nenhum dos dois reimplementa a ponte sessão→bead.
+    Sessão de revisor sem ramo conhecido do gate NÃO gera nada: o id dela entra em `unmapped_review` (o chamador conta); spawn ocioso
+    (`_pre` de construtor sem claim) também não gera: é a seção 2."""
     for s in all_sess:
         role = s["role"]
         beads = sorted({c["bead"] for c in s.get("claims") or []})
         for bucket, keys in (s.get("buckets") or {}).items():
             for key, c in keys.items():
                 model, _, effort = key.partition("|")
-                usd, tt = usd_of(model, c), total_tokens(c)
                 if role in BUILDERS:
                     targets = beads if bucket == "_pre" else bucket[len(GROUP):].split(",") if bucket.startswith(GROUP) else [bucket]
                     if bucket == "_pre" and not beads:
                         continue                                  # spawn ocioso: seção 2
                     for b in targets:
-                        share = 1.0 / len(targets)
-                        p = per[b]
-                        if usd is None:
-                            p["unpriced"] += tt * share
-                            p["unp_build"] += tt * share
-                        else:
-                            p["build_usd"] += usd * share
-                        p["build_tok"] += tt * share
+                        yield b, "build", s, model, effort, c, 1.0 / len(targets)
                 elif role in REVIEWERS:
                     b = next((bridge[x] for x in s.get("branches") or [] if x in bridge), None)
                     if not b:
                         unmapped_review.add(s["sid"])
                         continue
-                    p = per[b]
-                    fld = "pregate" if role == "pregate-review" else "review"
-                    if usd is None:
-                        p["unpriced"] += tt
-                        p["unp_" + fld] += tt
-                    else:
-                        p[fld + "_usd"] += usd
-                    p[fld + "_tok"] += tt
-        if role in BUILDERS:
-            for b in beads:
-                per[b]["builders"].append((s["first_ts"] or "", role, s["alias"]))
+                    yield b, ("pregate" if role == "pregate-review" else "review"), s, model, effort, c, 1.0
+
+
+def report_beads(a, rows, sess, flat, gate_runs, bridge, gate_bad, since, result):
+    per = defaultdict(lambda: dict(build_usd=0.0, build_tok=0, review_usd=0.0, review_tok=0, pregate_usd=0.0, pregate_tok=0,
+                                   unpriced=0, unp_build=0, unp_review=0, unp_pregate=0, builders=[], first_builder=None))
+    unmapped_review = set()          # SESSÕES de revisor sem ramo conhecido (um set: uma sessão com 2 modelos/efforts é UMA, não duas)
+    all_sess = list(rows.values())         # o custo do bead conta mesmo que a sessão tenha começado ANTES da janela
+    for b, fld, _s, model, _effort, c, share in bead_attributions(all_sess, bridge, unmapped_review):
+        usd, tt = usd_of(model, c), total_tokens(c)
+        p = per[b]
+        if usd is None:
+            p["unpriced"] += tt * share
+            p["unp_" + fld] += tt * share
+        else:
+            p[fld + "_usd"] += usd * share
+        p[fld + "_tok"] += tt * share
+    for s in all_sess:
+        if s["role"] in BUILDERS:
+            for b in sorted({c["bead"] for c in s.get("claims") or []}):
+                per[b]["builders"].append((s["first_ts"] or "", s["role"], s["alias"]))
     # arm do construtor = 1ª sessão de construtor do bead (intenção de tratar): papel + effort dominante dessa sessão
     first_session = {}
     first_sid = {}                     # bead -> sid da 1ª sessão de construtor (o A/B de effort sorteia o braço por SESSÃO, não por bead)

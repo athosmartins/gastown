@@ -1829,8 +1829,9 @@ MUTANTS = {   # nome -> (trecho do script, mutação, caso que TEM que reprovar)
                                                '        costed = list(beads)\n        unp = n - len(costed)', t_unpriced_report),
     "US$ por aprovada da coorte ignora bead n/p": ("        tot = None if unp else sum(bu) + sum(ru)", "        tot = sum(bu) + sum(ru)", t_unpriced_report),
     "US$ por aprovada do sistema é o piso sem aviso": ("usd_per_approved=(None if unp_tok else per_sys)", "usd_per_approved=per_sys", t_unpriced_report),
-    "JSON por bead: parte do construtor sem preço vira 0": ('                            p["unp_build"] += tt * share', "                            pass", t_unpriced_report),
-    "JSON por bead: parte do revisor sem preço vira 0": ('                        p["unp_" + fld] += tt', "                        pass", t_unpriced_report),
+    # a atribuição sessão->bead é UMA só (bead_attributions) e o relatório soma por parte: o mutante tira o `unp_<parte>` de UMA parte de cada vez
+    "JSON por bead: parte do construtor sem preço vira 0": ('p["unp_" + fld] += tt * share', 'p["unp_" + fld] += tt * share if fld != "build" else 0', t_unpriced_report),
+    "JSON por bead: parte do revisor sem preço vira 0": ('p["unp_" + fld] += tt * share', 'p["unp_" + fld] += tt * share if fld == "build" else 0', t_unpriced_report),
     "1b esquece os tokens sem preço que deixou de fora": ("            comp_unpriced += total_tokens(c)", "            comp_unpriced += 0", t_unpriced_report),
     "CV conta bead sem preço como US$ 0": ("        tot = [bead_usd(per[b]) for b in priced]",
                                            '        tot = [per[b]["build_usd"] + per[b]["review_usd"] + per[b]["pregate_usd"] for b in beads]', t_power_unpriced),

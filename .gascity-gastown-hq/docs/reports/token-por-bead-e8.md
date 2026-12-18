@@ -157,5 +157,6 @@ python3 packs/town-deltas/assets/bead-token-meter.py report --from 2026-09-24 --
 python3 packs/town-deltas/assets/bead-token-meter.py backfill-s3 --since 2026-09-24   # histórico que o reaper já apagou (lotes de 400 MB, guarda de disco); também refaz no schema atual as linhas v<4 sem transcrito local — sem nunca trocar uma linha por uma cópia mais pobre (a linha com subagentes fica; o texto conta quantas) e guardando em `sessions.jsonl.replaced-<ts>` a de schema antigo que sai
 python3 packs/town-deltas/assets/bead-token-meter.selftest.py ; bash packs/town-deltas/assets/claude-effort-ab.selftest.sh ; bash packs/town-deltas/assets/token-ledger-harvest.selftest.sh
 python3 docs/reports/token-por-bead-e8/e2-readout.py                          # seção 5: mistura de effort e amostra de branches do E2 (saída arquivada ao lado)
+python3 packs/town-deltas/assets/merged-token-meter.py report --since-days 3          # ga-nx5cqvk.1: tokens por bead MERGEADA (por dia e papel, todas as rodadas) + ritmo semanal das contas; ver token-por-bead-mergeada-p0.md
 ```
 Cobertura de teste que a 1ª versão do medidor não tinha e o teste achou: o pré-filtro de linhas dependia do espaçamento do JSON (formato novo = zero mensagens lidas, silenciosamente) — hoje lê igual e há um alarme quando ≥ 25% das sessões grandes de uma colheita voltam com 0 respostas.
