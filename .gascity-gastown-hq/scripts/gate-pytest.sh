@@ -75,8 +75,9 @@
 #   de decisão da wa-nqckvvp): virar o padrão é UM token (`${GATE_PYTEST_TASKPOLICY:-off}` em tp_resolve). Só o PREFIXO muda: por dentro segue EXATAMENTE `python3 -m pytest <args>`
 #   e o rc passa intacto (taskpolicy faz exec). Ligado, sem taskpolicy executável (nó Linux) roda como hoje, sem ruído; com ele mas recusando `-c utility` (uma sonda `true`
 #   antes da primeira execução) roda como hoje E diz AVISO — um clamp inválido sai com rc 64 sem rodar o pytest, e isso não pode virar «o teste reprovou».
-#   O VALOR (wa-6b0on06): só `off`, `on` ou um caminho ABSOLUTO. Nome nu (`1`, `true`, `taskpolicy`, `OFF`) e caminho relativo não valem: o exec roda depois do `cd` e não os acha (rc 127),
-#   e um nome nu resolvido pelo PATH poderia ser um `true`, que faz o pytest nem rodar. Com um valor desses o pytest roda como hoje (o rc é o dele) e um AVISO no stderr nomeia o valor;
+#   O VALOR (wa-6b0on06): só `off`, `on` ou um caminho ABSOLUTO. Caminho relativo não vale: o `[ -x ]` o acha no cwd de quem chamou, mas o exec roda depois do `cd` e não o acha (rc 127).
+#   Nome nu (`1`, `true`, `taskpolicy`, `OFF`) também não: o `[ -x ]` o procura no cwd e o exec pelo PATH, e um `true` achado pelo PATH faz o pytest nem rodar (rc 0). Com um valor desses o
+#   pytest roda como hoje (o rc é o dele) e um AVISO no stderr nomeia o valor;
 #   um caminho absoluto que não é executável (typo) também leva AVISO. Só `on` sem taskpolicy (nó Linux) fica sem AVISO. A linha do log leva "tp": off | on | missing | refused | invalid
 #   (on = prefixo aplicado; missing/refused/invalid = pedido e NÃO aplicado); campo ausente = nenhum pytest rodou aqui (só o MBP).
 #   Ajustes por ambiente: GATE_PYTEST_MBP_TIMEOUT_S (420), GATE_PYTEST_PY (python3), GATE_PYTEST_FORCE_LOCAL_LIST,
@@ -284,14 +285,14 @@ tp_resolve() {   # decide UMA vez se o pytest daqui leva `taskpolicy -c utility`
     b=$(command -v taskpolicy 2>/dev/null)
     case "$b" in /*) ;; *) b=/usr/sbin/taskpolicy ;; esac   # sem ele no PATH, ou o PATH com entrada relativa: o endereço de sempre
   else b=$want; fi
-  # Só `off`, `on` ou caminho ABSOLUTO (wa-6b0on06). Nome nu ou caminho relativo: o `[ -x ]` e a sonda olham o cwd de QUEM CHAMOU, mas o exec roda depois do `cd "$dir"` e não o acha
-  # (rc 127, lido como teste que reprovou); e resolver nome nu pelo PATH deixaria um `true` passar na sonda e o pytest nem rodaria (rc 0, verde falso). Roda como hoje, e diz.
+  # Só `off`, `on` ou caminho ABSOLUTO (wa-6b0on06). Caminho relativo: o `[ -x ]` e a sonda olham o cwd de QUEM CHAMOU, mas o exec roda depois do `cd "$dir"` e não o acha (rc 127, lido como
+  # teste que reprovou). Nome nu: o `[ -x ]` o procura no cwd e o exec no PATH, e resolvê-lo pelo PATH deixaria um `true` passar na sonda e o pytest nem rodaria (rc 0, verde falso). Roda como hoje, e diz.
   case "$b" in
     /*) ;;
     *) TP_STATE=invalid; say "AVISO: GATE_PYTEST_TASKPOLICY='$want' não é off, on nem um caminho absoluto — o pytest daqui roda SEM baixar a prioridade (wa-6b0on06)" >&2; return 0 ;;
   esac
   if [ ! -x "$b" ]; then
-    # `on` sem taskpolicy = nó Linux: não há o que baixar, roda como hoje sem ruído na tela (o log diz tp=missing). Um caminho que a pessoa escreveu e não existe é typo: diz.
+    # `on` sem taskpolicy = nó Linux: não há o que baixar, roda como hoje sem ruído na tela (o log diz tp=missing). Um caminho que a pessoa escreveu e não existe (ou não executa) é typo: diz.
     TP_STATE=missing
     [ "$want" = on ] || say "AVISO: GATE_PYTEST_TASKPOLICY='$want' não é executável — o pytest daqui roda SEM baixar a prioridade (wa-6b0on06)" >&2
     return 0
