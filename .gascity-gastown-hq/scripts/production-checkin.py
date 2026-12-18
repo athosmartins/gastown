@@ -20,6 +20,7 @@ CÓDIGOS  0 rodou (ou ainda não era a hora) · 1 rodada cega · 2 uso.
 from __future__ import annotations
 
 import argparse
+import calendar
 import fcntl
 import json
 import math
@@ -283,7 +284,7 @@ def fila_so_p2(agora):
     t = None
     if isinstance(g, str):
         try:
-            t = time.mktime(time.strptime(g[:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone  # UTC
+            t = float(calendar.timegm(time.strptime(g[:19], "%Y-%m-%dT%H:%M:%S")))  # UTC puro: mktime-timezone erra 1 h no horário de verão
         except ValueError:
             t = None
     elif num(g) is not None:

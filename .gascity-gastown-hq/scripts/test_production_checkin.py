@@ -291,6 +291,28 @@ class Cadencia(unittest.TestCase):
     def test_fila_vazia_nao_e_so_p2(self):
         self.assertFalse(self.com_fila(self.fila([])))
 
+    def test_horario_de_verao_nao_envelhece_a_fila(self):
+        # julho de 2027 em Nova York (EDT): o `generated_at` UTC de 60 s atrás é fresco, não de 1 h atrás
+        antes = os.environ.get("TZ")
+        os.environ["TZ"] = "America/New_York"
+        time.tzset()
+        try:
+            verao = 1_815_000_000.0
+            self.assertEqual(time.localtime(verao).tm_isdst, 1)
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            p = os.path.join(tmp.name, "q.json")
+            with open(p, "w") as f:
+                json.dump(self.fila(["3"], gerado=verao - 60), f)
+            PC.QUEUE_FILE = p
+            self.assertTrue(PC.fila_so_p2(verao))
+        finally:
+            if antes is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = antes
+            time.tzset()
+
     def test_nao_sei(self):
         self.assertIsNone(self.com_fila("{torto"))
         self.assertIsNone(self.com_fila(self.fila(["3"], gerado=AGORA - 3600)))      # arquivo velho (ttl vencido)
