@@ -14,12 +14,15 @@ Entre a saída e a entrada o nível fica como estava (histerese). P3 sempre liga
 Decisão: ritmo medido / não medido (store ausente, ilegível, sem conta, poucas contas): não medido NÃO muda o nível e NÃO refresca `at`; passadas STALE_S (2 h) o leitor devolve
 `unknown`. Leitura (`level`): 0 / 1 / 2 / unknown; estado ausente, ilegível, nível fora de 0..2, `at` velho ou do futuro = unknown, nunca 0. Quem lê `unknown` despacha como
 sempre (fail-open) mas LOGA, para "solto" e "ninguém soube dizer" não parecerem a mesma coisa.
+Estado ANTERIOR que o tick não consegue herdar DIZ isso numa linha WARN com o caminho e o motivo: arquivo que existe e é ilegível, ou sem `level` 0..2, recomeça solto (nível 0); nível 1/2 sem `p3_since` válido mantém o
+nível, mas a espera do P2 recomeça (o `since` ocupa o lugar do p3_since). Arquivo ausente (a 1ª varredura) recomeça solto sem aviso. Aviso (notify) que pendura ou falha nunca derruba o tick: o estado já está gravado e o Pilot precisa do nível.
 
 ## Subcomandos e ambiente
   tick [--dry-run]  mede, decide, grava .gc/token-pace.state, avisa (notify) na MUDANÇA de nível e imprime o nível em vigor (0|1|2|unknown), o contrato do Pilot. --dry-run não grava nem avisa.
   level             só lê o estado e imprime 0|1|2|unknown.
   Estado: level= since= p3_since= pace= measured= accounts= at=. Kill switch: touch .gc/token-pace.off (nível 0, avisado uma vez). Log: .gc/logs/token-pace-mode.log.
-  TOKEN_PACE_{STATE_FILE,OFF_FILE,LOG,NOTIFY_CMD,STALE_S,P3_ENTER,P3_EXIT,P2_ENTER,P2_EXIT,P2_AFTER_S}; limiar torto volta ao padrão com WARN no log. MTM_USAGE_STORE/MTM_NOW: os do medidor.
+  TOKEN_PACE_{STATE_FILE,OFF_FILE,LOG,NOTIFY_CMD,NOTIFY_TIMEOUT_S,STALE_S,P3_ENTER,P3_EXIT,P2_ENTER,P2_EXIT,P2_AFTER_S}; limiar torto volta ao padrão com WARN no log. MTM_USAGE_STORE/MTM_NOW: os do medidor.
+  NOTIFY_TIMEOUT_S (padrão 10, só encurta) é o prazo do aviso: o tick inteiro tem de caber no `timeout 30` que o Pilot põe em volta dele.
 """
 import argparse
 import datetime as dt
@@ -34,6 +37,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CITY = Path(os.environ.get("GC_CITY_PATH") or os.environ.get("GC_CITY") or "/Users/athos/gt/.gascity-gastown-hq")
 LEVEL_WORDS = {0: "nada pausado", 1: "P3 pausado", 2: "P2 e P3 pausados"}
+# Prazo do aviso (notify), em segundos. O Pilot põe `timeout 30` em volta do tick (pilot-dispatcher.sh) e o estado já está gravado quando o aviso sai: um aviso que pendura até o fim desse prazo faz o Pilot matar o tick,
+# a varredura solta com "could not run" e o aviso se perde (o tick seguinte não vê mudança). Por isso o aviso cabe FOLGADO no prazo do Pilot (o selftest lê o `timeout N` de lá e exige no máximo metade);
+# TOKEN_PACE_NOTIFY_TIMEOUT_S só encurta.
+NOTIFY_TIMEOUT_S = 10
 
 
 def _load_mtm():
@@ -66,9 +73,11 @@ def log_path():
 class Cfg:
     """Limiares do freio. Padrões = a decisão; o ambiente os troca."""
 
-    def __init__(self, enter1=100.0, exit1=90.0, enter2=150.0, exit2=120.0, p2_after_s=7200, stale_s=7200, warns=None):
+    def __init__(self, enter1=100.0, exit1=90.0, enter2=150.0, exit2=120.0, p2_after_s=7200, stale_s=7200, warns=None, notify_timeout_s=NOTIFY_TIMEOUT_S):
         self.enter1, self.exit1, self.enter2, self.exit2 = enter1, exit1, enter2, exit2
-        self.p2_after_s, self.stale_s, self.warns = p2_after_s, stale_s, warns or []
+        # a MESMA lista que o chamador recebeu: `warns or []` trocava uma lista ainda vazia por outra, e o aviso que o load_cfg acrescenta depois (limiares incoerentes) não chegava ao log
+        self.p2_after_s, self.stale_s, self.warns = p2_after_s, stale_s, warns if warns is not None else []
+        self.notify_timeout_s = notify_timeout_s
 
 
 def load_cfg():
@@ -89,8 +98,13 @@ def load_cfg():
             return default
 
     d = Cfg()
+    nt = num("TOKEN_PACE_NOTIFY_TIMEOUT_S", NOTIFY_TIMEOUT_S)
+    # fora de (0, padrão] -> o padrão COM aviso: zero mataria o aviso na largada e acima do padrão ele deixaria de caber folgado no prazo do Pilot (o knob só encurta)
+    if not 0 < nt <= NOTIFY_TIMEOUT_S:
+        warns.append(f"WARN: TOKEN_PACE_NOTIFY_TIMEOUT_S={nt:g} fora de (0, {NOTIFY_TIMEOUT_S:g}]: o aviso tem de caber folgado no `timeout` do Pilot; usando {NOTIFY_TIMEOUT_S:g}")
+        nt = NOTIFY_TIMEOUT_S
     c = Cfg(num("TOKEN_PACE_P3_ENTER", d.enter1), num("TOKEN_PACE_P3_EXIT", d.exit1), num("TOKEN_PACE_P2_ENTER", d.enter2), num("TOKEN_PACE_P2_EXIT", d.exit2),
-            num("TOKEN_PACE_P2_AFTER_S", d.p2_after_s, True), max(1, num("TOKEN_PACE_STALE_S", d.stale_s, True)), warns)
+            num("TOKEN_PACE_P2_AFTER_S", d.p2_after_s, True), max(1, num("TOKEN_PACE_STALE_S", d.stale_s, True)), warns, notify_timeout_s=nt)
     # histerese invertida (saída >= entrada) ou P2 que liga antes do P3: os quatro limiares voltam juntos ao padrão — meia correção deixaria o freio piscando
     if not (c.exit1 < c.enter1 < c.enter2 and c.exit2 < c.enter2):
         warns.append(f"WARN: limiares incoerentes (P3 {c.exit1:g}/{c.enter1:g}, P2 {c.exit2:g}/{c.enter2:g}: precisa saída < entrada e P3 < P2); usando os padrões")
@@ -143,19 +157,51 @@ def fleet_pace(accounts, now):
 
 
 # ------------------------------------------------------------------------------------------------ estado
-def read_state(path):
-    """-> dict de campos, ou None. Arquivo ausente/ilegível = None (o leitor diz unknown); linha sem `=` é ignorada."""
-    # vazio (arquivo sem nenhuma linha `chave=valor`) -> {} e falhou/ilegível (ausente, sem permissão, não decodifica) -> None; os dois chegam ao leitor como "não sei" (unknown, solto COM log), nunca "nível 0 medido"
+def read_state_why(path):
+    """-> (campos, motivo). `campos` = dict chave->valor do arquivo ({} se não tem nenhuma linha `chave=valor`), ou None se não deu para ler. `motivo` só vem quando o arquivo EXISTE e não deu para ler (sem permissão,
+    não decodifica, é uma pasta): arquivo AUSENTE é (None, None), a 1ª varredura, não um erro. Linha sem `=` é ignorada."""
+    # vazio (arquivo sem nenhuma linha `chave=valor`) -> ({}, None); ausente -> (None, None); falhou/ilegível (sem permissão, não decodifica, pasta no lugar) -> (None, "<Erro>: <texto>"). Para o leitor os três são "não sei" (unknown, solto COM log),
+    # nunca "nível 0 medido"; para o tick (restore_state) só o ausente recomeça calado: o vazio e o ilegível recomeçam DIZENDO que perderam o nível
     try:
         text = Path(path).read_text()
-    except (OSError, ValueError):            # ValueError cobre UnicodeDecodeError
-        return None
+    except FileNotFoundError:
+        return None, None
+    except (OSError, ValueError) as e:       # ValueError cobre UnicodeDecodeError
+        return None, f"{type(e).__name__}: {e}"[:200]
     out = {}
     for ln in text.splitlines():
         if "=" in ln:
             k, v = ln.split("=", 1)
             out.setdefault(k.strip(), v.strip())
-    return out
+    return out, None
+
+
+def read_state(path):
+    """-> dict de campos, ou None. Arquivo ausente/ilegível = None (o leitor diz unknown); linha sem `=` é ignorada. O motivo de uma falha está em read_state_why."""
+    return read_state_why(path)[0]
+
+
+def restore_state(st, why, now_s, where):
+    """-> (prev, since, p3_since, avisos): o que o tick herda do estado gravado (`st`, `why` = o que read_state_why devolveu). O que não dá para herdar recomeça SOLTO (nível 0, o lado inerte: solto, como o leitor ao dizer unknown) e vira uma
+    linha WARN em `avisos`, porque o nível e o p3_since de antes se perdem (um P2 na faixa 120..150 é solto antes da hora e a espera do P2 recomeça). Nível 1/2 sem p3_since válido mantém o nível e põe o `since` no lugar do p3_since, também com aviso.
+    Arquivo AUSENTE (a 1ª varredura) recomeça solto, sem aviso."""
+    # vazio (ausente: st e why são None) -> nível 0 SEM aviso, o começo normal; falhou/ilegível (existe e não deu para ler, não traz `level` 0..2, ou nível 1/2 sem p3_since aproveitável) -> nível 0 (ou o since no lugar do p3_since) COM aviso, nunca calado
+    avisos = []
+    prev = _int((st or {}).get("level"))
+    if why:
+        avisos.append(f"WARN: estado anterior {where} ilegível ({why}) — recomeçando do nível 0: o nível e o p3_since de antes se perderam")
+    elif st is not None and prev not in (0, 1, 2):
+        got = repr(st["level"][:40]) if "level" in st else "chave ausente"
+        avisos.append(f"WARN: estado anterior {where} sem `level` 0..2 aproveitável (level: {got}) — recomeçando do nível 0: o nível e o p3_since de antes se perderam")
+    if prev not in (0, 1, 2):
+        prev = 0
+    raw_since, raw_p3 = _int((st or {}).get("since")), _int((st or {}).get("p3_since"))
+    since = raw_since if raw_since is not None and raw_since > 0 else now_s                  # zero, negativo ou lixo não é instante: um p3_since "desde sempre" ligaria o P2 na hora
+    p3_since = raw_p3 if raw_p3 is not None and raw_p3 > 0 else since
+    if prev in (1, 2) and p3_since != raw_p3:
+        got = repr(st["p3_since"][:40]) if "p3_since" in st else "chave ausente"
+        avisos.append(f"WARN: estado anterior {where}: nível {prev} sem `p3_since` válido (p3_since: {got}) — usando {p3_since}; a espera do P2 recomeça daí")
+    return prev, since, p3_since, avisos
 
 
 def _int(v):
@@ -206,15 +252,18 @@ def log(msg):
         sys.stderr.write(line)
 
 
-def notify(title, prio, msg, dry):
+def notify(title, prio, msg, dry, timeout_s=NOTIFY_TIMEOUT_S):
     if dry:
         log(f"[dry-run] avisaria: {title} — {msg}")
         return
-    # vazio (o aviso não saiu) -> a decisão já está no estado e no log; falhou (comando ausente, saída != 0, demora) -> uma linha no log, nunca derruba o tick
+    # vazio (o aviso não saiu) -> a decisão já está no estado e no log; falhou (comando ausente, saída != 0, demora além de `timeout_s`) -> uma linha no log, nunca derruba o tick nem o segura além do prazo:
+    # o estado já está gravado e o Pilot precisa do nível. A saída do notify nunca é lida, então `errors="replace"`: bytes inválidos nela não viram exceção (e, com rc 0, também não são falha nem entram no log)
     try:
-        r = subprocess.run([os.environ.get("TOKEN_PACE_NOTIFY_CMD") or "notify", "-t", title, "-p", str(prio), msg], capture_output=True, text=True, timeout=30)
+        r = subprocess.run([os.environ.get("TOKEN_PACE_NOTIFY_CMD") or "notify", "-t", title, "-p", str(prio), msg], capture_output=True, text=True, errors="replace", timeout=timeout_s)
         if r.returncode != 0:
             log(f"WARN: notify falhou (rc={r.returncode}, título={title!r}) — a mudança está no estado e neste log")
+    except subprocess.TimeoutExpired:
+        log(f"WARN: notify não respondeu em {timeout_s:g}s (título={title!r}) — o aviso se perdeu; a mudança está no estado e neste log")
     except (OSError, subprocess.SubprocessError) as e:
         log(f"WARN: notify falhou ({type(e).__name__}) — a mudança está no estado e neste log")
 
@@ -252,12 +301,12 @@ def cmd_tick(a):
     now_s = int(now.timestamp())
     for w in cfg.warns:
         log(w)
-    st = read_state(state_path())
-    prev = _int((st or {}).get("level"))
-    if prev not in (0, 1, 2):
-        prev = 0                                   # estado ausente/ilegível: recomeça do solto (o leitor segue dizendo unknown até o próximo estado gravado)
-    since = _int((st or {}).get("since")) or now_s
-    p3_since = _int((st or {}).get("p3_since")) or since
+    sp = state_path()
+    st, st_why = read_state_why(sp)
+    # estado ausente ou sem nível aproveitável: recomeça do solto (o leitor segue dizendo unknown até o próximo estado gravado); só o ausente (1ª varredura) recomeça calado, o resto (inclusive nível 1/2 sem p3_since) diz no log o que perdeu
+    prev, since, p3_since, avisos = restore_state(st, st_why, now_s, sp)
+    for w in avisos:
+        log(w)
     dry = a.dry_run
 
     # vazio/falhou na leitura do store -> NÃO MEDIDO: nível e `at` ficam como estavam (o leitor envelhece até unknown), com o motivo no log
@@ -272,7 +321,7 @@ def cmd_tick(a):
             log(f"kill switch {off_path()} presente — freio forçado a 0 (era {prev})")
             if saved:
                 title, prio, body = _message(cfg, prev, 0, fp, forced=True)
-                notify(title, prio, body, dry)
+                notify(title, prio, body, dry, cfg.notify_timeout_s)
         print(0)
         return 0
 
@@ -292,7 +341,7 @@ def cmd_tick(a):
         log(f"MUDOU {prev} -> {nxt}: ritmo {fp['pace']:.1f}% ({fp['measured']}/{fp['total']} contas: {_who(fp)})")
         if saved:
             title, prio, body = _message(cfg, prev, nxt, fp, forced=False)
-            notify(title, prio, body, dry)
+            notify(title, prio, body, dry, cfg.notify_timeout_s)
         else:
             log("aviso de mudança NÃO enviado: o estado não pôde ser gravado e o aviso se repetiria a cada varredura")
     else:
