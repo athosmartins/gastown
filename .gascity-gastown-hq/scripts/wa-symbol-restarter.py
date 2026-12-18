@@ -76,7 +76,7 @@ def read_advisory():
         return "blind", "ranqueamento ilegível (listas)"
     good, bad = [], 0
     for it in sym:
-        ok = (isinstance(it, dict) and isinstance(it.get("daemon"), str) and isinstance(it.get("label"), str) and re.match(r"^[A-Za-z0-9._-]+$", it["label"])
+        ok = (isinstance(it, dict) and isinstance(it.get("daemon"), str) and isinstance(it.get("label"), str) and re.fullmatch(r"[A-Za-z0-9._-]+", it["label"])
               and isinstance(it.get("pid"), int) and isinstance(it.get("reach"), dict) and it["reach"].get("reaches") is True)
         if ok:
             good.append(it)
@@ -116,7 +116,8 @@ def load_policy():
 
 
 def classify(it, pol):
-    """(classe, motivo). Primeira regra que casa; qualquer dúvida cai em skip/window, nunca em plain."""
+    """(classe, motivo). Primeira regra que casa. plain é o default de quem nenhuma lista cita (reinicia só sem cliente HTTP em voo); clone estranho, sensível,
+    efeito físico e quem envia a cliente nunca chegam a plain."""
     d, name = it["daemon"], (it["label"] + " " + it["daemon"]).replace("_", "-").lower()
     if it.get("clone") != "root":
         return "skip", "clone %s não é o checkout de runtime" % it.get("clone")
@@ -350,7 +351,10 @@ def run_cycle(now):
     pol = load_policy() if status == "ok" else None
     if status != "ok" or pol is None:
         return blind(st, adv if status != "ok" else "restart_policy.yaml ilegível ou sem as chaves de segurança")
-    st["blind"], st["blind_alerted"] = 0, False
+    if st.get("blind") or st.get("blind_alerted"):
+        st["blind"], st["blind_alerted"] = 0, False      # leitura boa zera a contagem de rodadas cegas SEGUIDAS: gravada já, não só se houver restart
+        if not DRY_RUN:
+            save_state(st)
     cands, n_closure, n_bad = adv
     log("ranking: %d symbol-confirmed, %d closure-only (cosmético, não reinicia), %d item(ns) ilegível(is)" % (len(cands), n_closure, n_bad))
     plan = []
@@ -359,7 +363,7 @@ def run_cycle(now):
         plan.append((RANK.get(k, 9), it["label"], it, k, w))
     plan.sort(key=lambda x: (x[0], x[1]))
     synced = checkout_synced() if any(p[3] != "skip" for p in plan) else True
-    done, failed = [], None
+    done, failed, stopped = [], None, False
     for _, label, it, klass, why in plan:
         verdict, m = decide(it, klass, why, pol, st, now, synced)
         if verdict != "go":
@@ -370,7 +374,10 @@ def run_cycle(now):
             continue
         ls = st["labels"].setdefault(label, {})
         ls["last_try"] = now
-        save_state(st)
+        if not save_state(st):                          # sem gravar não há cooldown nem quarentena: não age
+            log("STATE-ERROR sem gravar o estado antes de reiniciar %s: paro (nada foi reiniciado por esta rodada depois daqui)" % label)
+            stopped = True
+            break
         if klass == "own":
             res, m2 = restart_own(it, why)
         else:
@@ -398,7 +405,7 @@ def run_cycle(now):
         notify("wa-symbol-restarter PAROU", "%s: %s (falha %d%s). Parei todos os reinícios desta rodada; reiniciados antes: %s." % (
             failed[0], failed[1], failed[2], ", quarentena de %dh" % (QUARANTINE_SEC // 3600) if failed[2] >= 2 else "", ", ".join(done) or "nenhum"), 4)
     log("end done=%d failed=%s" % (len(done), failed[0] if failed else "-"))
-    return 1 if failed else 0
+    return 1 if failed or stopped else 0
 
 
 def main():

@@ -340,6 +340,33 @@ w = World([A])
 run(w, state=st())
 check("leitura boa zera o contador cego", st()["blind"] == 0 and not st()["blind_alerted"])
 
+# a contagem de rodadas cegas é de rodadas SEGUIDAS: a leitura boa sem restart também zera, e zera no arquivo
+w = World([])
+w.adv = ("blind", "x")
+for i in range(2):
+    run(w, state=st() if i else None)
+check("2 rodadas cegas contadas", st()["blind"] == 2)
+w2 = World([])
+rc, _ = run(w2, state=st())
+check("leitura boa SEM restart zera a contagem no arquivo", st()["blind"] == 0 and rc == 0)
+run(w, state=st())
+check("cega depois da boa recomeça em 1: sem alerta de «3 seguidas» falso", st()["blind"] == 1 and not w.notes, str(w.notes))
+
+# estado que para de gravar no meio da rodada: nada é reiniciado (sem gravar não há cooldown)
+w = World([it("alfa_api.py", 1), it("zeta_api.py", 2)])
+real_save, calls = W.save_state, [0]
+
+
+def flaky_save(state):
+    calls[0] += 1
+    return calls[0] <= 1                                 # a checagem do começo grava; a de antes do kickstart falha
+
+
+W.save_state = flaky_save
+rc, out = run(w)
+W.save_state = real_save
+check("estado que não grava antes do kickstart: não reinicia, rc 1", w.kicks == [] and rc == 1 and "STATE-ERROR sem gravar o estado antes" in out, out)
+
 # estado ilegível ou que não grava: inerte
 os.makedirs(W.STATE_DIR, exist_ok=True)
 open(W.STATE_FILE, "w").write("{torto")
