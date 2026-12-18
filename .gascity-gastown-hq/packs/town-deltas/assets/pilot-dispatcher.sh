@@ -12272,6 +12272,7 @@ _PRARO_T0="$(date +%s 2>/dev/null || echo 0)"
 _PRARO_N=""      # saída de _pilot_raro_in_flight_count (valida só após rc 0)
 _PRARO_POOL=""   # saídas de _pilot_raro_cap_full_for (valem após rc 0): pool, sessões ativas, teto, contagem e o motivo em uma frase
 _PRARO_ACTIVE=""  # as sessões ATIVAS dos três pools nesta varredura: a base do teto (ga-dnap4dj.3)
+_PRARO_IDLE_UNREAD=""   # saída de _pilot_raro_idle_free (vale após rc 2): por que o afrouxamento NÃO FOI AVALIADO (ga-2a92d5b)
 _PRARO_FREE=""    # saída de _pilot_raro_idle_free (vale após rc 0): as vagas livres das pistas somadas à base do teto quando não há feature esperando (ga-ilj4rlj)
 _PRARO_TETO=""
 _PRARO_WHY=""
@@ -12498,7 +12499,9 @@ _pilot_raro_admit() {
   return 0
 }
 
-# _pilot_raro_idle_free [<lista-json>] — ga-ilj4rlj: «não há feature esperando e há vaga livre»? rc 0 = sim, e _PRARO_FREE = SMALL_SLOTS + BIG_SLOTS (as vagas livres das pistas no começo da varredura); rc 1 = não, ou não sei.
+# _pilot_raro_idle_free [<lista-json>] — ga-ilj4rlj: «não há feature esperando e há vaga livre»? rc 0 = sim, e _PRARO_FREE = SMALL_SLOTS + BIG_SLOTS (as vagas livres das pistas no começo da varredura); rc 1 = não (há feature esperando, ou o botão PILOT_RARO_IDLE_RELAX está off: escolha, não falha);
+# rc 2 (ga-2a92d5b) = NÃO AVALIADO, e _PRARO_IDLE_UNREAD diz por quê (vagas/candidatas/lista ilegíveis, ou vagas que não são vagas livres medidas: IN_FLIGHT_QUERY_OK != 1, ou passada só-nó, em que SMALL_/BIG_SLOTS são orçamento de sonda). rc 1 e rc 2 seguram igual (ativas/4);
+# a diferença é só o motivo do hold: o do rc 2 diz «relax nao avaliado», para um afrouxamento que parou de funcionar não parecer um teto segurado por feature.
 # <lista-json> = o que está esperando vaga na visão de quem pergunta: o top-up passa a lista de candidatas da PRÓPRIA pool (a que está no filtro); sem argumento (dispatch_one / dispatch_lane) vale SMALL_CANDIDATES + BIG_CANDIDATES.
 # «Feature esperando» = qualquer bead da lista sem rótulo raro-de:* — inclusive a que não tem rótulo legível ou nem é objeto (na dúvida conta como feature: segura, nunca afrouxa por palpite).
 # vazio (lista [] ou só de raro: nenhuma feature esperando) → afrouxa (rc 0); falhou/ilegível (SMALL_SLOTS/BIG_SLOTS ausentes ou que não são inteiro, candidatas ausentes ou que o jq não lê — o top-up roda ANTES de as pistas existirem —, botão
@@ -12507,16 +12510,19 @@ _pilot_raro_admit() {
 # já despachou continua em SMALL_/BIG_CANDIDATES até a varredura acabar, e até lá o teto não afrouxa. Lê só variáveis do processo e não grava arquivo; a única saída é _PRARO_FREE.
 _pilot_raro_idle_free() {
   local _w="${1-}" _s="${SMALL_SLOTS-}" _bg="${BIG_SLOTS-}" _n
-  _PRARO_FREE=""
+  _PRARO_FREE=""; _PRARO_IDLE_UNREAD=""
   case "${PILOT_RARO_IDLE_RELAX:-on}" in off|0) return 1 ;; esac
-  case "$_s" in ''|*[!0-9]*) return 1 ;; esac
-  case "$_bg" in ''|*[!0-9]*) return 1 ;; esac
-  [ "${#_s}" -le 4 ] && [ "${#_bg}" -le 4 ] || return 1
+  # vazio/medido → segue; falhou/não medido (contagem de story:in-flight que falhou: as pistas leem 0 vagas e o 0 não é medida; passada só-nó: SMALL_/BIG_SLOTS são orçamento de sonda, no máximo 1 cada) → rc 2, as vagas NÃO somam
+  [ "${IN_FLIGHT_QUERY_OK:-1}" = 1 ] || { _PRARO_IDLE_UNREAD="contagem de story:in-flight nao se leu (IN_FLIGHT_QUERY_OK=${IN_FLIGHT_QUERY_OK:-}): as vagas das pistas nao foram medidas"; return 2; }
+  [ "${_PILOT_NODE_ONLY:-0}" != 1 ] || { _PRARO_IDLE_UNREAD="passada so-no: SMALL_SLOTS/BIG_SLOTS sao orcamento de sonda, nao vagas livres medidas"; return 2; }
+  case "$_s" in ''|*[!0-9]*) _PRARO_IDLE_UNREAD="SMALL_SLOTS ausente ou nao e inteiro ('$_s')"; return 2 ;; esac
+  case "$_bg" in ''|*[!0-9]*) _PRARO_IDLE_UNREAD="BIG_SLOTS ausente ou nao e inteiro ('$_bg')"; return 2 ;; esac
+  [ "${#_s}" -le 4 ] && [ "${#_bg}" -le 4 ] || { _PRARO_IDLE_UNREAD="SMALL_SLOTS/BIG_SLOTS com mais de 4 digitos"; return 2; }
   if [ -z "$_w" ]; then
-    _w=$(jq -cn --argjson a "${SMALL_CANDIDATES-}" --argjson b "${BIG_CANDIDATES-}" '$a + $b' 2>/dev/null) || return 1
+    _w=$(jq -cn --argjson a "${SMALL_CANDIDATES-}" --argjson b "${BIG_CANDIDATES-}" '$a + $b' 2>/dev/null) || { _PRARO_IDLE_UNREAD="SMALL_CANDIDATES/BIG_CANDIDATES ausentes ou que o jq nao le"; return 2; }
   fi
-  _n=$(printf '%s' "$_w" | jq -r 'if type == "array" then ([.[] | select((type == "object" and ((.labels // []) | if type == "array" then any(.[]; type == "string" and startswith("raro-de:")) else false end)) | not)] | length) else "x" end' 2>/dev/null) || return 1
-  case "$_n" in ''|*[!0-9]*) return 1 ;; esac
+  _n=$(printf '%s' "$_w" | jq -r 'if type == "array" then ([.[] | select((type == "object" and ((.labels // []) | if type == "array" then any(.[]; type == "string" and startswith("raro-de:")) else false end)) | not)] | length) else "x" end' 2>/dev/null) || { _PRARO_IDLE_UNREAD="lista de candidatas que o jq nao le"; return 2; }
+  case "$_n" in ''|*[!0-9]*) _PRARO_IDLE_UNREAD="lista de candidatas que nao e um array"; return 2 ;; esac
   [ "$_n" = 0 ] || return 1
   _PRARO_FREE=$((10#$_s + 10#$_bg))
   return 0
@@ -12526,8 +12532,8 @@ _pilot_raro_idle_free() {
 # <pool> vazio → o pool a que a bead já está presa (_pilot_raro_pool_of_bead); sem pool conhecido → rc 1 (dispatch_one decide depois, com o alvo de verdade).
 # <lista-json> (ga-ilj4rlj) = a fila que quem pergunta enxerga, para saber se há feature esperando (_pilot_raro_idle_free); ausente → SMALL_/BIG_CANDIDATES.
 _pilot_raro_cap_full_for() {
-  local _b="${1:-}" _pool="${2:-}" _w="${3-}" _st _active _teto _bid _how
-  _PRARO_POOL=""; _PRARO_ACTIVE=""; _PRARO_TETO=""; _PRARO_N=""; _PRARO_WHY=""; _PRARO_KIND=""; _PRARO_UNREAD=""; _PRARO_FREE=""
+  local _b="${1:-}" _pool="${2:-}" _w="${3-}" _st _active _teto _bid _how _irc
+  _PRARO_POOL=""; _PRARO_ACTIVE=""; _PRARO_TETO=""; _PRARO_N=""; _PRARO_WHY=""; _PRARO_KIND=""; _PRARO_UNREAD=""; _PRARO_FREE=""; _PRARO_IDLE_UNREAD=""
   case "${PILOT_RARO_CAP:-on}" in off|0) return 1 ;; esac
   _st=$(_pilot_raro_label_state "$_b")
   # rótulo ilegível → a bead segue SEM teto, como no work-order.sh (sem rótulo legível não promove nem segura), mas não em silêncio: uma linha no log com o id
@@ -12550,9 +12556,12 @@ _pilot_raro_cap_full_for() {
   # ga-ilj4rlj: sem feature esperando e com vagas livres, o denominador é ativas + vagas livres (a capacidade, não só quem trabalha); com feature na fila, ou sem as vagas lidas, segue ativas (ga-dnap4dj.3)
   # vazio (sem feature esperando e vagas lidas) → afrouxa; falhou/ilegível (vagas ou candidatas que não se leem, botão off) → _pilot_raro_idle_free devolve 1 e o denominador fica em ativas: o lado inerte
   _how="$_active sessoes ativas"
-  if _pilot_raro_idle_free "$_w"; then
-    case "$_active" in ''|*[!0-9]*) ;; *) _active=$((10#$_active + _PRARO_FREE)); _how="$_PRARO_ACTIVE sessoes ativas + $_PRARO_FREE vagas livres, nenhuma feature esperando" ;; esac
-  fi
+  # rc 1 = há feature esperando (ou botão off): o motivo segue «N sessoes ativas», como desenhado; rc 2 = o afrouxamento NÃO FOI AVALIADO: mesmo teto (ativas/4), mas o motivo diz «relax nao avaliado» + a razão (ga-2a92d5b)
+  _irc=0; _pilot_raro_idle_free "$_w" || _irc=$?
+  case "$_irc" in
+    0) case "$_active" in ''|*[!0-9]*) ;; *) _active=$((10#$_active + _PRARO_FREE)); _how="$_PRARO_ACTIVE sessoes ativas + $_PRARO_FREE vagas livres, nenhuma feature esperando" ;; esac ;;
+    2) _how="$_active sessoes ativas, relax nao avaliado: ${_PRARO_IDLE_UNREAD:-motivo nao registrado}" ;;
+  esac
   # 0 ativa é leitura válida e dá o piso 1; _pilot_raro_teto recusa 0 (para vagas configuradas, 0 era «não sei»), então o 0 é tratado aqui
   # (_active, daqui em diante, é a BASE do teto: as sessões ativas, mais as vagas livres quando _pilot_raro_idle_free afrouxou; _PRARO_ACTIVE guarda só as sessões lidas)
   if [ "$_active" = 0 ]; then
