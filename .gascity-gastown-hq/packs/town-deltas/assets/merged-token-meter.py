@@ -22,13 +22,16 @@ Definições (cada uma é uma decisão; o selftest trava todas):
   * conta: ritmo = % usado ÷ fração decorrida da janela semanal; "chega" só se a projeção < 100%.
 
 Uso:  merged-token-meter.py report [--from AAAA-MM-DD | --since-days N] [--json]
-Saída 0 = lido; 3 = SEM DADO em alguma fonte (ledger, log do gate ou store de uso) — nunca "0 mergeadas" por falta de arquivo.
+  --from aceita o que o Python entende como data ISO (AAAAMMDD, semana ISO) e o normaliza para AAAA-MM-DD; --since-days N tem de ser um número finito > 0.
+Saída 0 = lido; 2 = uso errado (--from que não é data, --since-days que não é > 0 e finito); 3 = SEM DADO em alguma fonte (ledger, log do gate ou store de uso,
+inclusive um store legível que não lista nenhuma conta) — nunca "0 mergeadas" por falta de arquivo, nem um sumário de contas todo zerado por falta de conta.
 Ambiente: BTM_LEDGER, BTM_GATE_LOG (os do medidor por bead), MTM_USAGE_STORE (ou CLAUDE_USAGE_STORE), MTM_NOW (relógio do selftest).
 """
 import argparse
 import datetime as dt
 import importlib.util
 import json
+import math
 import os
 import sys
 from collections import defaultdict
@@ -102,9 +105,9 @@ def merged_report(rows, runs, bridge, cutoff, from_day):
     per, unmapped = cost_per_bead(rows, bridge)
     beads = {}
     for b, m in merged.items():
-        if from_day and m["day"] < from_day:
+        if from_day is not None and m["day"] < from_day:
             continue
-        if cutoff and m["ts"] < cutoff:
+        if cutoff is not None and m["ts"] < cutoff:
             continue
         p = per.get(b)
         measured = bool(p and p["builder_ids"])
@@ -140,9 +143,10 @@ def project_account(a, now, idx):
     def nm(why):
         return dict(out, verdict="nao-medido", why=why)
 
-    # vazio (sem `weekly_all`, ou sem percent/resets_at dentro) -> NÃO MEDIDO "ausente"; falhou/ilegível (`weekly_all` que não é objeto, percentual que
-    # não é número >= 0, fim da janela que não é data) -> NÃO MEDIDO "ilegível"; leitura que não diz `ok: true`, ou `stale`, -> NÃO MEDIDO (pode ser da semana passada)
-    w = a.get("weekly_all") or {}
+    # vazio (sem `weekly_all`, `null`, ou sem percent/resets_at dentro) -> NÃO MEDIDO "ausente"; falhou/ilegível (`weekly_all` que não é objeto, inclusive os falsos 0, [],
+    # "" e false; percentual que não é número finito >= 0 ou que nem cabe num float; fim da janela que não é data) -> NÃO MEDIDO "ilegível"; leitura que não diz
+    # `ok: true`, ou `stale`, -> NÃO MEDIDO (pode ser da semana passada)
+    w = {} if a.get("weekly_all") is None else a["weekly_all"]
     if not isinstance(w, dict):
         return nm(f"weekly_all ilegível ({w!r})")
     pct, ends = w.get("percent"), w.get("resets_at")
@@ -151,8 +155,12 @@ def project_account(a, now, idx):
         return nm("leitura velha, coleta falhou ou sem `ok` (stale / ok diferente de true)")
     if pct is None:
         return nm("percentual semanal ausente (null)")
-    if isinstance(pct, bool) or not isinstance(pct, (int, float)) or not (0 <= pct):    # `not (0 <= pct)` também pega NaN
-        return nm(f"percentual semanal ilegível ({pct!r})")
+    try:    # NaN, ±Infinity, bool, texto e negativo são o mesmo estado: ilegível; `isfinite` estoura (OverflowError) num inteiro que não cabe em float: também ilegível
+        pct_ok = not isinstance(pct, bool) and isinstance(pct, (int, float)) and math.isfinite(pct) and pct >= 0
+    except OverflowError:
+        pct_ok = False
+    if not pct_ok:
+        return nm(f"percentual semanal ilegível ({pct!r:.60})")
     if ends is None:
         return nm("fim da janela semanal ausente (null)")
     try:
@@ -176,12 +184,12 @@ def project_account(a, now, idx):
 
 
 def load_store(path):
-    """-> (accounts|None, motivo). Arquivo ausente/ilegível = None (SEM DADO); lista vazia legível = [] (o store existe e não lista conta)."""
+    """-> (accounts|None, motivo). Arquivo ausente, ilegível ou sem nenhuma conta = None (SEM DADO); só uma lista com pelo menos uma conta sai como lista."""
     p = Path(path)
     if not p.exists():
         return None, f"store de uso ausente ({p})"
-    # vazio (`accounts: []`) -> [] = o store existe e não lista conta (contagem zerada, não medida); falhou/ilegível (não abre, não é JSON, `accounts`
-    # não é lista de objetos) -> None = SEM DADO com o motivo
+    # vazio (`accounts: []`) -> None = SEM DADO "sem nenhuma conta": o épico espera as 4 contas, e um sumário todo zerado (0 chega, 0 não chega) se lê como "ninguém está
+    # acima do ritmo" quando nada foi medido; falhou/ilegível (não abre, não é JSON, `accounts` não é lista de objetos) -> None = SEM DADO com o motivo
     try:
         d = json.loads(p.read_text())
         accts = d["accounts"]
@@ -189,13 +197,15 @@ def load_store(path):
             raise ValueError("accounts não é lista de objetos")
     except Exception as e:
         return None, f"store de uso ilegível ({type(e).__name__}: {e})"
+    if not accts:
+        return None, f"store de uso sem nenhuma conta (accounts: []), nada foi medido ({p})"
     return accts, None
 
 
 # ------------------------------------------------------------------------------------------------ relatório
 def cmd_report(a):
     now = now_utc()
-    cutoff = now - dt.timedelta(days=a.since_days) if a.since_days else None
+    cutoff = now - dt.timedelta(days=a.since_days) if a.since_days is not None else None
     out = dict(now=now.strftime("%Y-%m-%dT%H:%M:%SZ"), window=dict(from_day=a.from_day, since_days=a.since_days), sem_dado=[])
     # vazio (ledger sem arquivo ou sem linha legível) -> SEM DADO, exit 3 (nunca "0 mergeadas"); falhou/ilegível (não abre) -> SEM DADO com o erro;
     # linha ilegível solta -> só contada em `unreadable`
@@ -274,11 +284,17 @@ def main(argv=None):
     g.add_argument("--since-days", type=float, help="beads cujo 1º PASS real é dos últimos N dias (a partir de agora)")
     r.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
-    if a.from_day:
+    # vazio (só `None` é "janela não dada"; "" e " " são valor dado) -> sem corte; falhou/ilegível (fromisoformat recusa) -> erro de uso, nunca relatório; o valor LIDO
+    # (normalizado para AAAA-MM-DD) é o que segue: o Python 3.11+ aceita AAAAMMDD e data de semana ISO, e o texto cru comparado com os dias AAAA-MM-DD excluía todas as beads
+    if a.from_day is not None:
         try:
-            dt.date.fromisoformat(a.from_day)
+            a.from_day = dt.date.fromisoformat(a.from_day).isoformat()
         except ValueError:
             p.error(f"--from {a.from_day!r}: esperado AAAA-MM-DD")
+    # vazio (só `None` é "sem janela"; 0 NÃO é) -> sem corte; falhou/ilegível (0, negativo, nan, ±inf: o corte não existe ou cai no futuro) -> erro de uso, nunca
+    # "histórico inteiro" nem "0 mergeadas"
+    if a.since_days is not None and not (math.isfinite(a.since_days) and a.since_days > 0):
+        p.error(f"--since-days {a.since_days!r}: esperado um número de dias maior que 0")
     return cmd_report(a)
 
 
