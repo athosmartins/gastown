@@ -353,6 +353,8 @@ first, delete last, and only when restarting the pool is acceptable.
 | `packs/town-deltas/assets/scripts/claude-lowprio.sh` | wrapper: points a pool launch at the item (fail-open) |
 | `packs/town-deltas/assets/claude-pool-account.plist` | launchd job, not loaded by the merge |
 | `packs/town-deltas/assets/scripts/claude-pool-account.selftest.sh` | hermetic tests (fake security / vault / API / tmux / ps, real accounts lib; no real pane or process is ever looked at or pressed; runs under macOS bash 3.2); it also repoints every path it inherits (`GC_CITY_PATH`, `HOME`, the state / cred-dir / accounts-lib seams) at scratch, and D1 fails if a fixture line reached the log of the city it was launched from, D2 if the live pool credentials file changed during the run (metadata only: the file is never opened); it refuses to start (exit 2) without a scratch directory, or when `security` on its PATH is not the fake - otherwise B49b writes a fixture token into the REAL Keychain (found there 06/10: `Claude Code-credentials-0123abcd` holding `sk-ant-oat01-ALLOWED`). B73–B78 (ga-8hcnvb.2.2): no switch on a header's warning or utilization, no `claude` on the switch path, the request count of a steady run / failover / failback, a refused key on the active account, "cannot tell" is inert; B79–B79h (ga-1yzovub): the move to the account that resets first (the incident's world, the store ranking the active account last, the candidate's own probe, a failed reading, no key, the registry, the active account missing from the order, one move per run) - and B78a–b and B78d–q (B78c is retired: its mutant became the feature) run the same scenarios on a copy of the daemon with ONE property broken each, which must fail for the stated reason |
+| `scripts/test_pool_unstick_modal_ga_v37zvqw.py` | pytest, fakes only (ga-v37zvqw): the real claude 2.1.352 modal as fixture for `modal_stuck` and the crew daemon's `screen_verdict`, the witness allow-list and its wrapper-log parse, switch + unstick end to end on a fake tmux/ps (every pane on the modal gets one Escape inside 2 minutes; a pane that stays gets 3 tries), the blind-spot line. Run: `python3 -m pytest -q scripts/test_pool_unstick_modal_ga_v37zvqw.py` |
+| `scripts/test_inflight_reclaim_orphan_ga_v37zvqw.py` | pytest (ga-v37zvqw): the reclaim guard's side of the same incident - the adhoc dead-claimant floor and one fetch per repo per window |
 | `packs/town-deltas/assets/scripts/claude-pool-account.live-accept.sh` | acceptance on the real API + a live TUI session (+ the guard's real-claude self-test and the leakscan control); counts the daemon's requests and `claude` starts (P1f, P1g, P3.0b–P3.7). Needs an EXH account that is exhausted *now*: the default's weekly limit ran until 2026-10-07 ~22:00Z, so it is no longer known to be one |
 | `packs/town-deltas/assets/scripts/claude-pool-guard.py` | the guard (`run-once` / `status [--json]` / `selftest`) |
 | `packs/town-deltas/assets/claude-pool-guard.plist` | the guard's launchd job, not loaded by the merge |
@@ -455,14 +457,17 @@ presses nothing and forgets nothing.
                          (the wrapper exec's claude, so the pid is claude's) -> ps (pid, ppid, start time) -> the ppid chain
                          (<= 8 hops) up to a tmux pane of `tmux -L gascity`
    2 ALLOW-LIST          the agent name must be a pool role, matched whole (POOL_AGENT_RE): gastown.dog | wa-worker | ps-worker |
-                         gate-reviewer | refino-gate-reviewer | context-check-reviewer | auto-refiner, optionally "-<slot or adhoc id>".
+                         gate-reviewer | refino-gate-reviewer | context-check-reviewer | auto-refiner, optionally "-<slot or adhoc id>",
+                         or a rig witness, `<rig>/gastown.witness` (ga-v37zvqw: one plain segment for the rig - no dots, no `..`, no
+                         second slash, and never the bare `gastown.witness` - headless, on the pool item by the wrapper's own SET line, and frozen on the modal on 18/12/2026).
                          The three shapes `gc session list` prints:  gastown.dog-1   wa-worker-1   wa-worker-adhoc-4f91013dd9
-                         Never Mayor, never a crew (oracle-wa, mila-wa, thies-wa ...), never a session with no name ("?" / empty:
-                         the wrapper had no GC_AGENT, so it cannot be told from Mayor).
+                         Never Mayor, never a crew (oracle-wa, mila-wa, thies-wa ...), never boot or deacon, never a session with no name
+                         ("?" / empty: the wrapper had no GC_AGENT, so it cannot be told from Mayor).
    3 the process         is the one that wrote the SET line: it started at most 2 s after it (START_SLACK_S) and at most 120 s before
                          it (START_MAX_AGE_S) - a recycled pid is not it - and its pane is alive
    4 the screen          `tmux capture-pane`: the limit modal is the LAST thing on it - question, option 1, footer "Enter to confirm ·
-                         Esc to cancel", in that order, with nothing after. An agent QUOTING the modal has its prompt box under the quote;
+                         Esc to cancel" (matched WITHOUT regard to case: claude 2.1.352 prints `enter to confirm · esc to cancel`), in
+                         that order, with nothing after. An agent QUOTING the modal has its prompt box under the quote;
                          a permission dialog has the same footer and another question; another dialog may ask the same question without
                          the "Stop and wait for limit to reset" option. None of them is pressed.
    5 THIS cycle         the modal is of the credential that was REPLACED (stale_modal): the session was launched before the rewrite
@@ -518,11 +523,26 @@ That is deliberate (a feature that silently cannot run is a fault worth a push);
   about the replaced credential (started after the rewrite, or first seen more than 90 s after it) - no Escape` (a late modal and a daemon that was blind in
   the window after the switch look the same from here — this line only makes the first visible), and `N pool pane(s) still on the limit modal with all 3 tries spent -
   no more keys for them this cycle` ("tries", not "Escapes": a `tries` that is junk in the state reads as spent with none sent);
+- the blind-spot line (ga-v37zvqw), on every run that looks: `N pool pane(s) show the limit modal's wording but not a screen this daemon recognises
+  as the open modal (an agent quoting it, or claude changed the layout: modal_stuck needs the footer as the LAST line) - no Escape for them: <names>`.
+  Nothing is pressed on that evidence. If it shows up with no agent quoting the modal, the layout changed again: `modal_stuck` / `modal_lookalike`
+  in `claude-pool-account.py` and `screen_verdict` in `claude-crew-account.py` are the two places that read it (same words, same structure);
 - can't tell: `N pool pane(s) could not be read this run`, `tmux could not be run - no pane looked at this run`, `tmux list-panes failed (exit=N) - no pane
   looked at this run` (tmux ran and failed: no server on the socket, a wrong `CLAUDE_POOL_TMUX_SOCKET`, a restarted server), `ps unreadable - ...`,
   `the wrapper's log could not be read - ...`;
 - `pane scan: N live process(es) on the pool item with an agent name that is no pool role` — said once every 10 minutes (clock minute
   divisible by 10): a pool role missing from `POOL_AGENT_RE` shows up here instead of being a session that is never unstuck, silently.
+
+**What 18/12/2026 taught (ga-v37zvqw).** At 13:14Z the pool failed over and 10 panes that had hit the limit seconds before stayed on the modal for an
+hour; the log had no `waiting` / `UNSTICK` / `not about the replaced credential` line. A live frozen pane showed why: claude 2.1.352's footer is lowercase
+(`enter to confirm · esc to cancel`), and the footer match was capitalised-only, so `modal_stuck` read a real modal as "no modal" - nothing tracked, so
+nothing said. The silence was the second defect: a screen that carries the question and option 1 but not the recognised footer now says so (the
+blind-spot line above). The rig witnesses were the third gap (they sit on the pool item and were off the allow-list). The crew daemon had the same
+capitalised-only match in `screen_verdict`, so its VERIFY would have said "ok" over a frozen Mayor or crew. Tests: `scripts/test_pool_unstick_modal_ga_v37zvqw.py`
+(the real 2.1.352 capture as fixture, the end-to-end switch + unstick on fakes, the allow-list, the blind-spot line). The same incident's second half,
+beads left `in_progress` after their session died, is in `scripts/inflight-reclaim-guard.py` (`ADHOC_DEAD_FLOOR_SECS`, `_fetch_origin`) and
+`scripts/test_inflight_reclaim_orphan_ga_v37zvqw.py`: a provably-dead adhoc claimant goes back to the queue after 5 min of evidence instead of 25, and one
+`git fetch` per repo per 2 min serves the whole cycle instead of one per bead.
 
 **A new pool role** (a new `exec:auto` routed template) must be added to `POOL_AGENT_RE` in `claude-pool-account.py`, in the selftest's
 `B60l`, and here; until then its sessions are *not pressed* (the safe side) and the line above names them.

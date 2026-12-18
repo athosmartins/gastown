@@ -1227,6 +1227,9 @@ def bridges() -> Optional[Dict[int, dict]]:
 #       3. Upgrade your plan
 #     Enter to confirm · Esc to cancel
 #
+# (claude 2.1.352 prints the footer in lowercase - `enter to confirm · esc to cancel` - and option 3 as "Switch to usage credits": the words
+# are matched without regard to case, ga-v37zvqw.)
+#
 # Every read has three outcomes - limit / clear / cannot tell - and "cannot tell" is never "clear": it is said, and it is never
 # a reason to press a key.
 def _label(name, pid: int) -> str:
@@ -1292,10 +1295,12 @@ def screen_verdict(text: str) -> str:
     in its transcript has its prompt box under the quote and is not matched. S_BANNER = the limit message is on the screen but not
     the modal: it may be an old line still in the scrollback, so it is "cannot tell", never "stuck". Otherwise S_CLEAR."""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if lines and "Enter to confirm" in lines[-1] and "Esc to cancel" in lines[-1]:
+    # Without regard to case (ga-v37zvqw): claude 2.1.352 prints `enter to confirm · esc to cancel`; the capitalised-only match read a real
+    # modal as "clear" and the VERIFY said ok over a session that was frozen on it. The structure below is what the match stands on.
+    if lines and "enter to confirm" in lines[-1].lower() and "esc to cancel" in lines[-1].lower():
         tail = lines[-10:-1]
-        ask = [i for i, ln in enumerate(tail) if "What do you want to do?" in ln]
-        opt = [i for i, ln in enumerate(tail) if re.search(r"\b1\.\s*Stop and wait for limit to reset", ln)]
+        ask = [i for i, ln in enumerate(tail) if re.search(r"what do you want to do\?", ln, re.I)]
+        opt = [i for i, ln in enumerate(tail) if re.search(r"\b1\.\s*stop and wait for limit to reset", ln, re.I)]
         if ask and opt and ask[-1] < opt[-1]:
             return S_LIMIT
     return S_BANNER if any(BANNER_RE.search(ln) for ln in lines[-25:]) else S_CLEAR

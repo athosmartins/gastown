@@ -79,7 +79,8 @@ def test_a_rig_witness_is_a_role_the_daemon_may_unstick(agent):
 
 @pytest.mark.parametrize("agent", [
     "gastown.mayor", "gastown.deacon", "gastown.boot", "oracle-wa", "thies-wa", "mila-wa", "?", "", "x/gastown.mayor",
-    "../gastown.witness", "a/b/gastown.witness", "gastown.witness-extra/x",
+    "../gastown.witness", "a/b/gastown.witness", "gastown.witness-extra/x", "gastown.witness", "/gastown.witness", "-x/gastown.witness",
+    "property_scrapers/gastown.witness-2", "property_scrapers/gastown.witness;rm",
 ])
 def test_mayor_crews_boot_deacon_and_odd_names_stay_out(agent):
     assert pool.pool_agent(agent) is False
@@ -155,8 +156,33 @@ def test_every_pool_pane_on_the_modal_gets_one_escape_within_two_minutes_of_the_
     w.run(w.t0 + 62)       # the next run, a minute later
     assert sorted(w.sent) == [("%1", "Escape"), ("%2", "Escape"), ("%3", "Escape")], \
         "ga-v37zvqw: panes on the real modal got no Escape; log=" + repr(w.logs[-4:])
-    w.run(w.t0 + 122)      # the pane that took the key is back on its prompt (the screen changes) and nothing more is sent
-    for pid in ("%1", "%2", "%3"):
+    for pid in ("%1", "%2", "%3"):      # the key took: the panes are back on their prompt, and nothing more is sent
         w.screens[pid] = PROMPT_BOX
+    w.run(w.t0 + 122)
     w.run(w.t0 + 182)
     assert len(w.sent) == 3
+    assert any("UNSTICK: Escape sent to pane %3 (property_scrapers/gastown.witness)" in m for _, m in w.logs)
+
+
+def test_a_pane_that_stays_on_the_modal_is_retried_three_times_and_then_left_alone(monkeypatch):
+    w = _World(monkeypatch, [{"id": "%1", "pid": 101, "agent": "wa-worker-adhoc-aaaaaaaaaa", "screen": MODAL_2_1_352}])
+    for k in range(1, 8):
+        w.run(w.t0 + 60 * k + 2)
+    assert w.sent == [("%1", "Escape")] * 3            # MAX_ESC_TRIES, one a run
+    assert any("all 3 tries spent" in m for _, m in w.logs)
+
+
+def test_a_modal_with_the_right_words_but_not_the_screen_is_said_and_never_pressed(monkeypatch):
+    # claude changes the layout again (footer moved off the last line): the blind spot must be a log line, not silence.
+    drifted = MODAL_2_1_352.replace("  enter to confirm \u00b7 esc to cancel\n", "  enter to confirm \u00b7 esc to cancel\n  (3 tasks running)\n")
+    assert pool.modal_stuck(drifted) is False and pool.modal_lookalike(drifted) is True
+    assert pool.modal_lookalike(MODAL_2_1_352) is False          # the real modal is stuck, not a lookalike
+    assert pool.modal_lookalike(PROMPT_BOX) is False and pool.modal_lookalike("") is False
+    w = _World(monkeypatch, [{"id": "%1", "pid": 101, "agent": "wa-worker-adhoc-aaaaaaaaaa", "screen": drifted},
+                             {"id": "%2", "pid": 102, "agent": "gastown.mayor", "screen": drifted}])
+    scan = pool.scan_panes()
+    assert scan.ok and [p.agent for p in scan.panes] == ["wa-worker-adhoc-aaaaaaaaaa"]      # Mayor never enters the scan
+    assert scan.panes[0].stuck is False and scan.panes[0].lookalike is True
+    assert any(lvl == "WARN" and "not a screen this daemon recognises" in m for lvl, m in w.logs)
+    w.run(w.t0 + 62)
+    assert w.sent == []

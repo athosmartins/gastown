@@ -305,6 +305,17 @@ from bead_state import (
 # ---------------------------------------------------------------------------
 
 RECLAIM_TTL = 1500       # 25min: branch "recent" threshold AND hysteresis window
+# ga-v37zvqw (2): a concrete adhoc pool claimant that is PROVABLY gone (absent from `gc session list`) waits this long, not RECLAIM_TTL. The wait
+# only closes the born-stale race (wa-og36j: a fresh claim whose session is not listed yet), which resolves in seconds to low minutes. On 18/12/2026
+# the guard's clocks for the WA beads of the killed sessions started at 14:33-14:39Z, the 25-min floor would have fired ~15:00Z, and the Mayor
+# returned them by hand at 14:45Z. 5 min is the floor, counted from the guard's own stranded clock OR from the bead's own last write
+# (bead_update_age: a claim is a write, so a bead idle this long was not claimed just now) - whichever is older.
+ADHOC_DEAD_FLOOR_SECS = int(os.environ.get("IRG_ADHOC_DEAD_FLOOR_SEC", "300"))
+# ga-v37zvqw (2): ONE `git fetch origin --prune` per repo per window serves every bead of the cycle (it used to be one per bead per repo, 30 s timeout
+# each; the log of 18/12 shows those timeouts repeating inside cycles that ended 40 and 55 min apart, at load 45-60). A failed fetch is remembered
+# for a shorter window and is still "a branch might exist" (fail-safe).
+FETCH_MEMO_OK_SECS = int(os.environ.get("IRG_FETCH_MEMO_OK_SEC", "120"))
+FETCH_MEMO_FAIL_SECS = int(os.environ.get("IRG_FETCH_MEMO_FAIL_SEC", "60"))
 # STALE_ACTIVITY_TTL (ga-64usm: alive != working) is now canonical in
 # bead_state.py — imported above, same value (1800 = 30min), same meaning.
 MAX_RECLAIMS = 3         # escalate instead of looping after this many reclaims
@@ -1127,7 +1138,8 @@ def should_fetch_branch_for_reclaim(has_live_session, has_needs_human,
 
 def should_apply_provably_dead_fast_path(is_bare_pool_zombie, is_adhoc_pool_zombie,
                                           has_suspended_owner, claimant_dead,
-                                          seconds_stranded, adhoc_min_secs=None):
+                                          seconds_stranded, adhoc_min_secs=None,
+                                          bead_update_age=None):
     """Whether run_cycle() should pass provably_dead=True into reclaim_decision()
     this cycle. Extracted from run_cycle() (previously inline, ga-cz8p4) for the
     same reason should_fetch_branch_for_reclaim() above was: run_cycle() itself
@@ -1162,6 +1174,16 @@ def should_apply_provably_dead_fast_path(is_bare_pool_zombie, is_adhoc_pool_zomb
     the remaining ~1h35m wait adds no protection. The fast path now applies
     to the adhoc case too, floored at RECLAIM_TTL instead of 0.
 
+    ga-v37zvqw (18/12/2026) lowered that floor from RECLAIM_TTL to
+    ADHOC_DEAD_FLOOR_SECS (5 min) and let the bead's own last write
+    (bead_update_age) count as stranding evidence: six WA beads whose
+    sessions were gone waited a guard cycle to START the clock and then 25
+    min on it, and the Mayor returned them by hand. The race it still closes
+    is the one above (a fresh claim whose session is not listed yet); a
+    claim is a write on the bead, so a bead idle for 5 min was not claimed
+    just now. Nothing else changes: every guard in reclaim_decision still
+    outranks the fast path, and a live or suspended owner never gets it.
+
     Args:
         is_bare_pool_zombie:   assignee IS an EPHEMERAL_POOL_ASSIGNEES template
                                (e.g. 'wa-worker', 'gastown.dog').
@@ -1182,8 +1204,22 @@ def should_apply_provably_dead_fast_path(is_bare_pool_zombie, is_adhoc_pool_zomb
         seconds_stranded:      this bead's current strand-clock reading
                                (update_strand_clock's return value).
         adhoc_min_secs:        floor for the adhoc case; defaults to
-                               RECLAIM_TTL. Exposed for tests only — no
+                               ADHOC_DEAD_FLOOR_SECS (ga-v37zvqw: 5 min; it was
+                               RECLAIM_TTL, 25 min, from ga-cz8p4 until
+                               18/12/2026). Exposed for tests only — no
                                production caller overrides it.
+        bead_update_age:       seconds since the bead's own last write, or None
+                               when it could not be read (ga-v37zvqw). A claim
+                               is a write on the bead, so a bead idle for the
+                               floor was not claimed just now: the born-stale
+                               race cannot be what makes its session look
+                               absent. It counts like the strand clock, the
+                               older of the two wins, so the first cycle that
+                               sees an orphan can reclaim it instead of waiting
+                               for a second cycle to age a clock the guard has
+                               just started. None / not a number / negative =
+                               no evidence from the bead (the clock alone
+                               decides, as before).
 
     Returns:
         bool — pass straight through as reclaim_decision(provably_dead=...).
@@ -1193,8 +1229,11 @@ def should_apply_provably_dead_fast_path(is_bare_pool_zombie, is_adhoc_pool_zomb
     if is_bare_pool_zombie:
         return True
     if is_adhoc_pool_zombie:
-        floor = RECLAIM_TTL if adhoc_min_secs is None else adhoc_min_secs
-        return seconds_stranded >= floor
+        floor = ADHOC_DEAD_FLOOR_SECS if adhoc_min_secs is None else adhoc_min_secs
+        evidence = seconds_stranded
+        if isinstance(bead_update_age, (int, float)) and not isinstance(bead_update_age, bool) and bead_update_age == bead_update_age:
+            evidence = max(evidence, bead_update_age)
+        return evidence >= floor
     return False
 
 
@@ -2761,12 +2800,9 @@ def preserve_unpushed_branch(bead_id):
         # isn't working off a stale fetch. Fail-safe: a fetch error here just
         # means the later --contains check may under-detect "already safe" and
         # attempt a redundant (harmless) push — never a reason to skip the repo.
-        try:
-            subprocess.run(
-                ["git", "-C", repo, "fetch", "origin", "--prune", "--quiet"],
-                capture_output=True, timeout=30)
-        except Exception as exc:
-            print(f"[INFLIGHT-RECLAIM] preserve-branch: fetch failed for {repo}: {exc}",
+        _pe = _fetch_origin(repo)
+        if _pe is not None:
+            print(f"[INFLIGHT-RECLAIM] preserve-branch: fetch failed for {repo}: {_pe}",
                   flush=True)
 
         try:
@@ -2857,6 +2893,33 @@ def preserve_unpushed_branch(bead_id):
     return preserved
 
 
+_FETCH_MEMO = {}   # repo -> (time.monotonic() of the fetch, error text of the failed fetch or None)
+
+
+def _fetch_origin(repo):
+    """Refresh the remote-tracking refs of `repo` at most once per window; None = fresh (by this call or an earlier one), else the error text.
+
+    ga-v37zvqw (2): the branch rail fetched BOTH repos for EVERY stranded bead and preserve_branch() again for every reclaim, 30 s timeout each,
+    on a machine at load 45-60 with 416+ crew branches: the log of 18/12/2026 shows those timeouts repeating inside cycles whose `cycle:` lines
+    are 40 and 55 min apart (13:13Z, 13:53Z, 14:48Z), so an orphan bead was looked at again an hour later. One fetch serves the whole cycle: FETCH_MEMO_OK_SECS (2 min, a cycle is 10 min apart) for a
+    fetch that worked, FETCH_MEMO_FAIL_SECS for one that did not - a failure is remembered so the next bead does not pay another 30 s, and it
+    stays what it was, "a branch might exist, do NOT reclaim" (the callers decide; this function only reports). "Worked" is what it always
+    meant here: git ran without raising (a non-zero exit was never looked at). Never raises."""
+    stamp = time.monotonic()
+    hit = _FETCH_MEMO.get(repo)
+    if hit is not None:
+        at, err = hit
+        if 0 <= stamp - at < (FETCH_MEMO_FAIL_SECS if err is not None else FETCH_MEMO_OK_SECS):
+            return err
+    err = None
+    try:
+        subprocess.run(["git", "-C", repo, "fetch", "origin", "--prune", "--quiet"], capture_output=True, timeout=30)
+    except Exception as exc:
+        err = str(exc) or type(exc).__name__
+    _FETCH_MEMO[repo] = (time.monotonic(), err)
+    return err
+
+
 def get_branch_recent(bead_id, fetch=True, window_seconds=None):
     """Return True if any remote branch whose final path segment equals <bead-id>
     (or starts with <bead-id> followed by '-'/'_'/'.') has a commit within
@@ -2898,11 +2961,8 @@ def get_branch_recent(bead_id, fetch=True, window_seconds=None):
         # Fetch to update remote-tracking refs.
         # Fail-safe: fetch error → branch might exist → do NOT reclaim.
         if fetch:
-            try:
-                subprocess.run(
-                    ["git", "-C", repo, "fetch", "origin", "--prune", "--quiet"],
-                    capture_output=True, timeout=30)
-            except Exception as _fe:
+            _fe = _fetch_origin(repo)
+            if _fe is not None:
                 print(
                     f"[INFLIGHT-RECLAIM] branch-rail: fetch failed for {repo}: {_fe}"
                     " — treating as branch-might-exist (fail-safe)",
@@ -5512,7 +5572,8 @@ def run_cycle(state, escalated_alerted):
 
         # gt-fppb0 / ga-cz8p4: grant the provably-dead fast-path to a BARE
         # pool-template zombie at seconds_stranded~0, and to a concrete ADHOC
-        # pool zombie once it has been stranded at least RECLAIM_TTL — see
+        # pool zombie once it has been stranded (or its bead idle) at least
+        # ADHOC_DEAD_FLOOR_SECS (RECLAIM_TTL until ga-v37zvqw) — see
         # should_apply_provably_dead_fast_path()'s docstring for the full
         # incident/rationale (wa-tqiis, wa-gasx1 sat provably-dead ~2h before
         # a human manually reclaimed them, minutes ahead of the guard's own
@@ -5527,6 +5588,7 @@ def run_cycle(state, escalated_alerted):
             has_suspended_owner=has_suspended_owner,
             claimant_dead=claimant_provably_dead(assignee, sessions),
             seconds_stranded=seconds_stranded,
+            bead_update_age=bead_update_age,
         )
 
         # --- Pure decision ---
@@ -6118,6 +6180,7 @@ def _selftest():
 
     def _make_git_stub(refs_lines, fetch_ok=True):
         """Return a subprocess.run stub serving fake git ref output."""
+        _FETCH_MEMO.clear()   # ga-v37zvqw: a new stub is a new git world; a fetch remembered from the last case must not stand in for this one
         def _stub(cmd, **kw):
             class _R:
                 returncode = 0
@@ -7574,12 +7637,41 @@ def _selftest():
               is_bare_pool_zombie=True, is_adhoc_pool_zombie=False,
               has_suspended_owner=False, claimant_dead=False,
               seconds_stranded=POOL_ZOMBIE_TTL * 10) is False)
-    check("PDFP-3: adhoc zombie + claimant_dead + stranded just BELOW RECLAIM_TTL → False "
-          "(wa-og36j born-stale race still protected)",
+    check("PDFP-3: adhoc zombie + claimant_dead + stranded just BELOW ADHOC_DEAD_FLOOR_SECS → False "
+          "(wa-og36j born-stale race still protected; the floor was RECLAIM_TTL until ga-v37zvqw)",
           should_apply_provably_dead_fast_path(
               is_bare_pool_zombie=False, is_adhoc_pool_zombie=True,
               has_suspended_owner=False, claimant_dead=True,
-              seconds_stranded=RECLAIM_TTL - 1) is False)
+              seconds_stranded=ADHOC_DEAD_FLOOR_SECS - 1) is False)
+    check("PDFP-3b (ga-v37zvqw): the adhoc floor is a few minutes, far under RECLAIM_TTL (a dead adhoc claimant is back in the queue "
+          "inside 15 min: floor + one POLL_SEC)",
+          0 < ADHOC_DEAD_FLOOR_SECS < RECLAIM_TTL and ADHOC_DEAD_FLOOR_SECS + POLL_SEC <= 15 * 60,
+          f"floor={ADHOC_DEAD_FLOOR_SECS} poll={POLL_SEC}")
+    check("PDFP-3c (ga-v37zvqw): adhoc zombie + dead + stranded RECLAIM_TTL-1 → True (was False: 25 min of waiting)",
+          should_apply_provably_dead_fast_path(
+              is_bare_pool_zombie=False, is_adhoc_pool_zombie=True,
+              has_suspended_owner=False, claimant_dead=True,
+              seconds_stranded=RECLAIM_TTL - 1) is True)
+    check("PDFP-3d (ga-v37zvqw): the guard sees the orphan for the FIRST time (stranded=0) but the bead was last written 6 min ago → True",
+          should_apply_provably_dead_fast_path(
+              is_bare_pool_zombie=False, is_adhoc_pool_zombie=True,
+              has_suspended_owner=False, claimant_dead=True,
+              seconds_stranded=0.0, bead_update_age=6 * 60.0) is True)
+    check("PDFP-3e (ga-v37zvqw): first sight + a bead written 20 s ago (a fresh claim) → False, whatever else",
+          should_apply_provably_dead_fast_path(
+              is_bare_pool_zombie=False, is_adhoc_pool_zombie=True,
+              has_suspended_owner=False, claimant_dead=True,
+              seconds_stranded=0.0, bead_update_age=20.0) is False)
+    check("PDFP-3f (ga-v37zvqw): bead age unknown / junk / negative → no evidence from the bead, the clock alone decides (inert, not 'old')",
+          all(should_apply_provably_dead_fast_path(
+              is_bare_pool_zombie=False, is_adhoc_pool_zombie=True,
+              has_suspended_owner=False, claimant_dead=True,
+              seconds_stranded=0.0, bead_update_age=v) is False
+              for v in (None, "999999", float("nan"), -5000.0, True)))
+    check("PDFP-3g (ga-v37zvqw): an old bead does NOT make a LIVE claimant dead, nor a suspended owner reclaimable, nor a bare/other shape wider",
+          should_apply_provably_dead_fast_path(False, True, False, False, 0.0, bead_update_age=99999.0) is False
+          and should_apply_provably_dead_fast_path(False, True, True, True, 0.0, bead_update_age=99999.0) is False
+          and should_apply_provably_dead_fast_path(False, False, False, True, 0.0, bead_update_age=99999.0) is False)
     check("PDFP-4 (ga-cz8p4 regression — FAILS pre-fix): adhoc zombie + claimant_dead + "
           "stranded >= RECLAIM_TTL → True (was stuck waiting the full POOL_ZOMBIE_TTL 2h)",
           should_apply_provably_dead_fast_path(
@@ -11304,6 +11396,53 @@ def _selftest():
           _ls8_re.search(r"has_live_session\s*=\s*_has_live_session_for\(\s*bead_id,\s*assignee,\s*sessions,\s*now,\s*bead_update_age\s*,", _ls_rc_src) is not None)
     check("LS-8b (drift guard): _has_live_session_for still hands that age on to session_is_live (the named-owner branch)",
           _ls8_re.search(r"live\s*=\s*session_is_live\(\s*assignee,\s*sessions,\s*now,\s*bead_update_age\s*,", _ls_inspect.getsource(_has_live_session_for)) is not None)
+    check("PDFP-12 (drift guard, ga-v37zvqw): run_cycle still hands the bead's own update age to should_apply_provably_dead_fast_path — dropped, "
+          "an orphan waits for a second cycle to age the clock again, and nothing fails",
+          _ls8_re.search(r"should_apply_provably_dead_fast_path\((?:[^()]|\([^()]*\))*?bead_update_age\s*=\s*bead_update_age", _ls_rc_src) is not None)
+    # FM-*: the fetch memo (ga-v37zvqw) — one `git fetch origin --prune` per repo per window, a failure remembered, fail-safe untouched.
+    import subprocess as _fm_sp
+    _fm_calls, _fm_orig, _fm_orig_repos = [], _fm_sp.run, REPOS[:]
+    def _fm_stub(fail):
+        def _s(cmd, **kw):
+            class _R:
+                returncode, stdout, stderr = 0, "", b""
+            if isinstance(cmd, (list, tuple)) and "fetch" in cmd:
+                _fm_calls.append(cmd[2])
+                if fail:
+                    raise OSError("simulated fetch failure")
+            return _R()
+        return _s
+    try:
+        _FETCH_MEMO.clear()
+        _fm_sp.run = _fm_stub(False)
+        _fm_r1 = [_fetch_origin("/r/hq"), _fetch_origin("/r/hq"), _fetch_origin("/r/wa"), _fetch_origin("/r/hq")]
+        check("FM-1: four asks on two repos cost two fetches, all answer None (fresh)", _fm_r1 == [None] * 4 and _fm_calls == ["/r/hq", "/r/wa"], f"{_fm_r1} {_fm_calls}")
+        _FETCH_MEMO["/r/hq"] = (time.monotonic() - FETCH_MEMO_OK_SECS - 1, None)
+        _fetch_origin("/r/hq")
+        check("FM-2: a fetch older than the window is done again", _fm_calls == ["/r/hq", "/r/wa", "/r/hq"], str(_fm_calls))
+        _FETCH_MEMO.clear(); _fm_calls.clear()
+        _fm_sp.run = _fm_stub(True)
+        _fm_e = [_fetch_origin("/r/hq"), _fetch_origin("/r/hq")]
+        check("FM-3: a failed fetch is remembered (one 30 s timeout, not one per bead) and keeps answering with the error",
+              len(_fm_calls) == 1 and all(isinstance(e, str) and e for e in _fm_e), f"{_fm_e} {_fm_calls}")
+        _FETCH_MEMO["/r/hq"] = (time.monotonic() - FETCH_MEMO_FAIL_SECS - 1, "old failure")
+        _fm_sp.run = _fm_stub(False)
+        check("FM-4: after the (shorter) failure window the fetch is tried again, and a success clears the failure",
+              _fetch_origin("/r/hq") is None and _fetch_origin("/r/hq") is None, str(_fm_calls))
+        _FETCH_MEMO["/r/hq"] = (time.monotonic() + 3600, None)   # a stamp from the future (monotonic cannot go back: junk) is not 'fresh'
+        _fm_calls.clear()
+        _fetch_origin("/r/hq")
+        check("FM-5: a memo stamped in the future is no evidence of a fetch", _fm_calls == ["/r/hq"], str(_fm_calls))
+        _FETCH_MEMO.clear(); _fm_calls.clear()
+        REPOS[:] = ["/r/hq", "/r/wa"]
+        _fm_sp.run = _fm_stub(True)
+        _fm_ans = [get_branch_recent(b) for b in ("wa-a", "wa-b", "wa-c")]
+        check("FM-6: get_branch_recent with the fetch failing → True for every bead (fail-safe unchanged) after ONE attempt",
+              _fm_ans == [True, True, True] and len(_fm_calls) == 1, f"{_fm_ans} {_fm_calls}")
+    finally:
+        _fm_sp.run = _fm_orig
+        REPOS[:] = _fm_orig_repos
+        _FETCH_MEMO.clear()
     import re as _ls_re
     check("LS-9 (drift guard): list_live_sling_source_beads (sling-wrapper liveness) still hands the sling's own update age to session_is_live — dropped, the rule is off for wrappers with no sound",
           _ls_re.search(r"session_is_live\(\s*assignee,\s*sessions,\s*now,\s*bead_update_age\s*,", _ls_inspect.getsource(list_live_sling_source_beads)) is not None)

@@ -130,17 +130,21 @@ SET_RE = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) pid=(\d+) agent=(\S*) wr
 PS_RE = re.compile(r"\s*(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+\d\d:\d\d:\d\d\s+\d{4})\s*$")
 PANE_ID_RE = re.compile(r"%\d+")
 SOCKET_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
-AGENT_RE = re.compile(r"[A-Za-z0-9._@:-]{1,80}")
+AGENT_RE = re.compile(r"[A-Za-z0-9._@:/-]{1,80}")   # "/" is in a witness's GC_AGENT (<rig>/gastown.witness); pool_agent() is what lets a name through
 # WHICH SESSIONS MAY BE LOOKED AT AND PRESSED (Athos 05/10: Mayor's and the crews' Remote Control is never disturbed). This is an ALLOW-list,
 # not a deny-list on "mayor|crew": the crews (oracle-wa, mila-wa, thies-wa ...) share no stem with the word "crew", which is why a deny-list
 # never held. A name is a pool role only if it IS one of the roles below, optionally followed by "-<slot or adhoc id>". It is matched against
 # the name as `gc session list` prints it (the TARGET column) - which is also what the wrapper logs as agent= (GC_AGENT) - in its three real
 # shapes:  gastown.dog-1  |  wa-worker-1  |  wa-worker-adhoc-4f91013dd9  (the same for ps-worker, gate-reviewer, refino-gate-reviewer,
-# context-check-reviewer, auto-refiner). Everything else is dropped: gastown.mayor, the crews, the witnesses, a role nobody listed yet, a name
-# that is no name - and the wrapper's own "?", which it logs when GC_AGENT is unset: a nameless session cannot be told from Mayor or a crew.
+# context-check-reviewer, auto-refiner). The rig witnesses are the one other shape (ga-v37zvqw): `<rig>/gastown.witness` - headless, started by
+# the controller, on the pool item by the wrapper's own SET line, and frozen on the limit modal like the rest on 18/12/2026 (the rig is ONE
+# plain segment: no dots, no `..`, no second slash; a bare `gastown.witness` is not what the wrapper logs and stays off). Everything else is dropped: gastown.mayor, gastown.deacon, gastown.boot, the crews, a role
+# nobody listed yet, a name that is no name - and the wrapper's own "?", which it logs when GC_AGENT is unset: a nameless session cannot be
+# told from Mayor or a crew.
 # The drop is counted and logged for live processes (note_off_list), so a new pool role is a visible gap in this list, not a silent one.
-POOL_AGENT_RE = re.compile(r"(gastown\.dog|wa-worker|ps-worker|gate-reviewer|refino-gate-reviewer|context-check-reviewer|auto-refiner)"
-                           r"(-[A-Za-z0-9._@:-]{1,64})?")
+POOL_AGENT_RE = re.compile(r"(?:(?:gastown\.dog|wa-worker|ps-worker|gate-reviewer|refino-gate-reviewer|context-check-reviewer|auto-refiner)"
+                           r"(?:-[A-Za-z0-9._@:-]{1,64})?"
+                           r"|[A-Za-z0-9_][A-Za-z0-9_-]{0,39}/gastown\.witness)")
 
 
 # ── config ─────────────────────────────────────────────────────────────────────────────────────────
@@ -656,6 +660,9 @@ def _cap_line(parts: List[str]) -> str:
 #       3. Upgrade your plan
 #     Enter to confirm · Esc to cancel
 #
+# Measured again on claude 2.1.352 (18/12/2026, a live frozen pane): the same question and option 1, option 3 reads "Switch to usage
+# credits", and the footer is lowercase - `enter to confirm · esc to cancel` - which is why the words are matched without regard to case.
+#
 # Everything here is a reason NOT to press, and every read has three outcomes - yes, no, can't tell - where can't-tell is inert: it
 # presses nothing and it forgets nothing. The one key is sent by send_escape; the checklist is in unstick(); the doctrine is in
 # docs/claude-pool-account.md ("The Escape exception").
@@ -665,8 +672,9 @@ def pool_agent(name: str) -> bool:
 
 
 class PanePeek:
-    def __init__(self, pane_id: str, pane_pid: int, proof_pid: int, agent: str, stuck: bool, launched: float):
+    def __init__(self, pane_id: str, pane_pid: int, proof_pid: int, agent: str, stuck: bool, launched: float, lookalike: bool = False):
         self.pane_id, self.pane_pid, self.proof_pid, self.agent, self.stuck = pane_id, pane_pid, proof_pid, agent, stuck
+        self.lookalike = lookalike   # the limit modal's wording without its structure (modal_lookalike): said, never pressed
         self.launched = launched   # when the wrapper started the claude in it (the POOL-ACCT SET line): a session started after a rewrite never had the old credential
         self.key = f"{pane_id}:{proof_pid}"   # a recycled pane id with another process is another key
 
@@ -685,14 +693,41 @@ def modal_stuck(text: str) -> bool:
     """True iff the screen's LAST lines are claude's limit modal. The footer must be the last line on screen and the question and the
     option must precede it, in that order: while the modal is open it replaces the prompt box, so nothing follows it. An agent that
     merely QUOTES these words in its transcript (this very bead does) has the prompt box under the quote, and is not matched -
-    sending Escape to a working session interrupts it."""
+    sending Escape to a working session interrupts it.
+
+    The words are matched WITHOUT regard to case (ga-v37zvqw): claude 2.1.352 prints the footer as `enter to confirm · esc to cancel`
+    where 2.1.29x printed `Enter to confirm · Esc to cancel`, and the capitalised-only match read the real modal of 10 frozen panes as
+    "no modal" on 18/12/2026 - nothing tracked, nothing logged, nothing pressed, for an hour. The STRUCTURE (footer last, question before
+    option, nothing after) is what tells the modal from a quote or another dialog, and it is unchanged; modal_lookalike() says when a
+    screen has the wording but not the structure."""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if not lines or not ("Enter to confirm" in lines[-1] and "Esc to cancel" in lines[-1]):
+    if not lines or not _footer(lines[-1]):
         return False
     tail = lines[-10:-1]
-    ask = [i for i, ln in enumerate(tail) if "What do you want to do?" in ln]
-    opt = [i for i, ln in enumerate(tail) if re.search(r"\b1\.\s*Stop and wait for limit to reset", ln)]
+    ask = [i for i, ln in enumerate(tail) if _ASK_RE.search(ln)]
+    opt = [i for i, ln in enumerate(tail) if _OPT_RE.search(ln)]
     return bool(ask and opt and ask[-1] < opt[-1])
+
+
+_ASK_RE = re.compile(r"what do you want to do\?", re.I)
+_OPT_RE = re.compile(r"\b1\.\s*stop and wait for limit to reset", re.I)
+
+
+def _footer(line: str) -> bool:
+    low = line.lower()
+    return "enter to confirm" in low and "esc to cancel" in low
+
+
+def modal_lookalike(text: str) -> bool:
+    """The blind-spot detector (ga-v37zvqw): True when the screen's last lines carry the limit modal's question and option 1, in order, but
+    modal_stuck() does not accept the screen - the footer is not the last line or reads differently. That is either an agent quoting the
+    modal (its prompt box is under the quote) or claude having changed the layout again; from here the two cannot be told apart, so it is
+    only SAID (scan_panes), never pressed. Without this line a format change is silence: the 18/12 daemon logged nothing for an hour."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    tail = lines[-12:]
+    ask = [i for i, ln in enumerate(tail) if _ASK_RE.search(ln)]
+    opt = [i for i, ln in enumerate(tail) if _OPT_RE.search(ln)]
+    return bool(ask and opt and ask[-1] < opt[-1]) and not modal_stuck(text)
 
 
 def tmux_bin() -> Optional[str]:
@@ -826,6 +861,18 @@ def note_scan_drops(nopane: int, ps_dropped: int, looked: int) -> None:
                     f"(a pid missing from that table reads as not running); {looked} pane(s) looked at")
 
 
+def note_lookalikes(panes: List["PanePeek"]) -> None:
+    """ga-v37zvqw: pool panes that show the limit modal's question and option 1 but not the screen modal_stuck() accepts. Said on EVERY run
+    that looks (a scan only happens inside the 10 minutes after a switch, so this is at most ~10 lines a switch): a layout change of claude
+    must not be silence again. The names are the panes' agent names, tidied; no Escape is ever sent on this evidence."""
+    if not panes:
+        return
+    names = sorted({re.sub(r"[^A-Za-z0-9._@:/-]", "?", p.agent)[:40] for p in panes})
+    log("WARN", f"{len(panes)} pool pane(s) show the limit modal's wording but not a screen this daemon recognises as the open modal "
+                f"(an agent quoting it, or claude changed the layout: modal_stuck needs the footer as the LAST line) - no Escape for them: "
+                f"{', '.join(names[:5])}{', ...' if len(names) > 5 else ''}")
+
+
 def scan_panes() -> Scan:
     """The pool panes, and which of them show the limit modal right now. A pane counts only if a process that the wrapper launched onto the
     pool item is alive in it (the pane's own process or a descendant): the pid in the SET line is the claude pid (the wrapper exec's),
@@ -884,7 +931,9 @@ def scan_panes() -> Scan:
         if rc != 0:   # a pane that is there and whose screen cannot be read is not "a pane that is not on the modal"
             unlooked.append(f"{pane_id}:{pid}")
             continue
-        panes.append(PanePeek(pane_id, pane_pid, pid, agent, modal_stuck(text), launched))
+        stuck = modal_stuck(text)
+        panes.append(PanePeek(pane_id, pane_pid, pid, agent, stuck, launched, lookalike=(not stuck and modal_lookalike(text))))
+    note_lookalikes([p for p in panes if p.lookalike])
     if unlooked:
         log("WARN", f"{len(unlooked)} pool pane(s) could not be read this run - nothing concluded about them, what is known about them is kept")
     note_scan_drops(nopane, ps_dropped, len(panes))

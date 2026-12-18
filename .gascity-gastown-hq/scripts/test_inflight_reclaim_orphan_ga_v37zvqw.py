@@ -1,12 +1,12 @@
 """ga-v37zvqw (2) — an in_progress bead whose pool session no longer exists goes back to the queue in <= 15 min.
 
 18/12/2026: six WA beads (wa-v8itpj.2, .2.1, wa-tbn894.5.3, wa-a0puse, wa-96h0if, wa-dwtdqs.3) sat in_progress with their session gone
-until the Mayor returned them by hand. The guard's own log shows why it was slow, with two measured causes:
+until the Mayor returned them by hand. What the guard's own log shows:
 
   * the fast path for a provably-dead concrete adhoc claimant (`wa-worker-adhoc-<hex>`) waits for RECLAIM_TTL = 25 min of stranding that
-    the GUARD itself observed, so it needs a first cycle to start the clock and a second one 25+ min later;
-  * every stranded bead ran `git fetch origin --prune` on BOTH repos by itself (30 s timeout each, 416+ crew branches, load 45-60):
-    the cycle that reclaimed wa-dwtdqs.3 took 40-55 min (`cycle:` lines 13:13Z -> 13:53Z -> 14:48Z), so the next look came an hour later.
+    the GUARD itself observed, so it needs a first cycle to start the clock and a second one 25+ min later (the clocks started 14:33-14:39Z);
+  * every stranded bead ran `git fetch origin --prune` on BOTH repos by itself (30 s timeout each, 416+ crew branches, load 45-60), and those
+    timeouts repeat all through cycles whose `cycle:` lines are 40 and 55 min apart (13:13Z -> 13:53Z -> 14:48Z): the next look came an hour later.
 
 The race the 25 min protects is a FRESH claim whose session is not in `gc session list` yet (wa-og36j); it closes in seconds to low
 minutes, and a claim that has not been touched on the bead for minutes is not fresh. Everything below is pure or stubbed.
