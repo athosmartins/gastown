@@ -682,6 +682,59 @@ class Rodada(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("ilegível", res["nota_estado"])
 
+    # ---- ga-1dd5hvr: o estado anterior ilegível aparece no que o launchd registra, não só no --json. O teste que REPRODUZ o bug (a rodada sem --json) está em test_production_checkin_estado_ilegivel.py (travado); aqui ficam os outros casos.
+    def rodar_sem_json(self, *args, **env):
+        """como o launchd roda (sem --json): -> (rc, stdout, stderr)."""
+        p = subprocess.run([sys.executable, "-I", SCRIPT] + list(args), capture_output=True, text=True, env=dict(self.env, **env), timeout=120)
+        return p.returncode, p.stdout, p.stderr
+
+    def escrever_estado_bruto(self, texto):
+        os.makedirs(os.path.join(self.d, "st"), exist_ok=True)
+        with open(os.path.join(self.d, "st", "state.json"), "w") as f:
+            f.write(texto)
+
+    def test_estado_ilegivel_diz_a_causa_nos_dois_canais(self):
+        # o arquivo é reescrito no fim da rodada: a causa da leitura é a única pista do que havia de errado, e vai igual no stderr e no JSON
+        for nome, texto, causa in (("torto", "{torto", "JSONDecodeError"), ("vazio", "", "JSONDecodeError"), ("lista", "[]", "list")):
+            with self.subTest(estado=nome):
+                self.limpar()
+                self.escrever_estado_bruto(texto)
+                rc, res, err = self.rodar("--force")
+                self.assertEqual(rc, 0, err)
+                self.assertIn(causa, res["nota_estado"])
+                self.assertIn("recomeçou do zero", res["nota_estado"])
+                self.assertIn("production-checkin: " + res["nota_estado"], err)
+
+    def test_estado_que_e_uma_pasta_e_dito_alem_do_exit_3_de_nao_gravar(self):
+        os.makedirs(os.path.join(self.d, "st", "state.json"))  # um diretório no lugar do arquivo: ler = ilegível, gravar = erro
+        rc, out, err = self.rodar_sem_json("--force")
+        self.assertEqual(rc, 3)
+        self.assertIn("estado anterior ilegível", err)
+        self.assertIn("não gravei o estado", err)
+
+    def test_dry_run_com_estado_ilegivel_diz_e_nao_mexe_no_arquivo(self):
+        self.escrever_estado_bruto("{torto")
+        rc, out, err = self.rodar_sem_json("--force", "--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("estado anterior ilegível", err)
+        with open(os.path.join(self.d, "st", "state.json")) as f:
+            self.assertEqual(f.read(), "{torto")  # --dry-run não escreve: a pista continua no arquivo
+
+    def test_rodada_cega_com_estado_ilegivel_diz_o_estado_e_avisa_o_funil(self):
+        self.escrever_estado_bruto("{torto")
+        rc, out, err = self.rodar_sem_json("--force", PCI_TEST_FUNNEL_RC="5")
+        self.assertEqual(rc, 1)
+        self.assertIn("estado anterior ilegível", err)  # dito antes de o funil rodar: vale em toda saída da rodada, não só na normal
+        self.assertIn("CEGO", self.log("notify.log")[0])
+
+    def test_estado_ilegivel_e_dito_uma_vez_so_e_o_tick_seguinte_le_o_estado_regravado(self):
+        self.escrever_estado_bruto("{torto")
+        rc, out, err = self.rodar_sem_json()
+        self.assertEqual(err.count("estado anterior ilegível"), 1)
+        rc, out, err = self.rodar_sem_json()  # o tick de 5 min seguinte: o estado já foi regravado, lê e vê que ainda não é a hora
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn("ainda não é a hora", out)
+
     def test_limitador_fora_do_ritmo_acorda(self):
         with open(os.path.join(self.d, "pace.json"), "w") as f:
             json.dump({"gerado_em": time.time(), "contas": {"a": {"usado_pct": 80, "decorrido_pct": 30}}}, f)
