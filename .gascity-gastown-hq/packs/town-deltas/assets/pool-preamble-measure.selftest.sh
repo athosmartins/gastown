@@ -540,7 +540,7 @@ def clean(P):
         A("2026-12-07T10:01:02Z", [TU("t2", "Bash")], "m3"),
         A("2026-12-07T10:02:00Z", [TU("t3", "Skill", {"skill": "alpha"})], "m4"),
         A("2026-12-07T10:02:01Z", [TU("t4", "Skill", {"skill": "gc-work", "args": "x"})], "m5"),   # 'gc-work' credita 'core.gc-work' (sufixo)
-        A("2026-12-07T10:03:00Z", [TU("t-sc", "Grep")], "m6", isSidechain=True),       # subagente: NÃO é do Mayor
+        A("2026-12-07T10:03:00Z", [TU("t-sc", "Grep")], "m6", isSidechain=True),       # turno de subagente INLINE: NÃO é uso do Mayor, é de SUBAGENTE (Grep sai da lista de corte: ga-n63u2k2)
         SL("beta"), SL("beta"),                                                        # o MESMO registro duas vezes: conta 1
         SHAPE("2026-12-10T00:00:00Z", T("Workflow", "w" * 600)),                       # EXATAMENTE em --until: fora (exclusivo), o schema da Workflow segue 129
         A("2026-12-10T00:00:00Z", [TU("t-until", "Other")], "m7"),                     # EXATAMENTE em --until: fora (exclusivo)
@@ -591,14 +591,16 @@ chk("V1 Bash: 5 usos (t1 uma vez só, t1b na mesma message.id, t2, t6, t13) em 3
 chk("V1 Skill: 3 usos (alpha×2, gc-work) em 2 sessões — a tool Skill não está na wire list, então sem custo medido", row("Skill", "calls", "sessions", "kind", "tokens"), (3, 2, "não medida", None))
 chk("V1 Lazy: UM uso exatamente em --since (>=) = NÃO é zero; adiada, 5 chars, 2 tokens", row("Lazy", "calls", "sessions", "kind", "chars", "tokens"), (1, 1, "adiada", 5, 2))
 chk("V1 Workflow: uso 1 s antes da janela, de OUTRO papel e shape EXATAMENTE em --until não contam = ZERO uso, 129 chars, 33 tokens", row("Workflow", "calls", "sessions", "kind", "chars", "tokens"), (0, 0, "carregada", 129, 33))
-chk("V1 Grep: só em sidechain = ZERO; 85 chars, 22 tokens", row("Grep", "calls", "chars", "tokens"), (0, 85, 22))
+chk("V1 Grep: só em sidechain INLINE = ZERO uso do Mayor (calls, sessions) e 1 de SUBAGENTE (ga-n63u2k2: antes lia 'zero uso nos dois'); 85 chars, 22 tokens", row("Grep", "calls", "sub_calls", "sessions", "chars", "tokens"), (0, 1, 0, 85, 22))
 chk("V1 Other: uso EXATAMENTE em --until fica fora (exclusivo) = ZERO; adiada, 6 chars, 2 tokens", row("Other", "calls", "kind", "chars", "tokens"), (0, "adiada", 6, 2))
 chk("V1 Early: schema só de ANTES da janela ainda conta (estado de contexto não é cortado por --since); 76 chars, 19 tokens", row("Early", "calls", "kind", "chars", "tokens"), (0, "carregada", 76, 19))
 chk("V1 Odd (delta sem addedLines) e Lazy2 (adiada sem linha): custo NÃO medido (None) — o tamanho do NOME nunca vira o custo da linha que não se leu", (row("Odd", "kind", "chars", "tokens"), row("Lazy2", "kind", "chars", "tokens")), (("adiada", None, None), ("adiada", None, None)))
 chk("V1 mcp__srv__a/b: 11+1 = 12 chars, 3 tokens cada; Gone foi retirada; Ghost (sessão sem evento na janela) não entra", (row("mcp__srv__a", "kind", "chars", "tokens"), row("mcp__srv__b", "chars", "tokens"), "Gone" in by, "Ghost" in by), (("adiada", 12, 3), (12, 3), False, False))
 chk("V1 Undated e Noid: usadas, fora dos schemas = não medida; o bloco sem id repetido conta 1", (row("Undated", "calls", "kind"), row("Noid", "calls", "kind")), ((1, "não medida"), (1, "não medida")))
 chk("V1 advisor é tool de servidor (o uso não vira tool_use): kind servidor, nunca candidata; o placeholder do harness nem aparece", (row("advisor", "kind", "calls"), "DeferredToolPlaceholder" in by), (("servidor", 0), False))
-chk("V1 candidatas a tool = só zero uso com leitura completa, maiores primeiro", [x["name"] for x in d["cand_tools"]], ["Workflow", "Grep", "Early", "mcp__srv__a", "mcp__srv__b", "Other", "Lazy2", "Odd"])
+chk("V1 candidatas a tool = só zero uso (no Mayor E no subagente, inline ou em arquivo) com leitura completa, maiores primeiro; Grep (só em sidechain inline) fica em held_tools, à parte",
+    ([x["name"] for x in d["cand_tools"]], [x["name"] for x in d["held_tools"]]), (["Workflow", "Early", "mcp__srv__a", "mcp__srv__b", "Other", "Lazy2", "Odd"], ["Grep"]))
+chk("V1 entradas de schema que NÃO se leram são CONTADAS, não somem: no s2, 'lixo', o objeto sem nome e o 5 (3) + o shape que é o texto 'lixo' (1) = 4; o schema antigo VÁLIDO que perdeu para o mais recente não conta", d["shape_entries_skipped"], 4)
 lev = {x["name"]: x["lever"] for x in d["cand_tools"]}
 chk("V1 alavanca: tool carregada tira o schema; adiada só a linha; MCP avisa que não há precedente", [lev["Workflow"], lev["Other"], lev["mcp__srv__a"]],
     ['permissions.deny += ["Workflow"] — tira o schema do contexto',
@@ -623,10 +625,12 @@ chk("V1 texto: cabeçalho, contabilidade e a frase 'nada foi cortado'", (rc,
     "sessões LIDAS no escopo: 3 (papel por beacon: 1, por diretório: 2)" in out, "ILEGÍVEIS no escopo: 0" in out,
     "outros papéis 2, sem papel decidível 1" in out, "sem evento na janela 1" in out, "eventos sem timestamp contados como dentro da janela 1" in out, "(2 tool_use sem id de bloco: contadas por posição" in out,
     "NADA FOI CORTADO e nenhuma config foi tocada. O corte é do Mayor." in out), (0,) + (True,) * 8)
-chk("V1 texto: o total das carregadas diz LIMITE INFERIOR e quais tools não têm custo lido", "total das carregadas ≥ 103 tokens (LIMITE INFERIOR: 4 tool(s) sem custo lido — advisor, Noid, Skill, Undated)" in out, True)
+chk("V1 texto: o total das carregadas diz LIMITE INFERIOR, quais tools não têm custo lido e quantas entradas de schema ilegíveis ficaram de fora",
+    "total das carregadas ≥ 103 tokens (LIMITE INFERIOR: 4 tool(s) sem custo lido — advisor, Noid, Skill, Undated) (+ 4 entrada(s) de schema ilegível(is), puladas sem custo lido)" in out, True)
 chk("V1 texto: candidatas agrupadas (MCP por servidor, avulsas, skills)", (
-    "tools carregadas/avulsas (6, ≥ 76 tokens (2 sem custo medido))" in out, "tools MCP adiadas, por servidor (2 tools em 1 servidores" in out, "- mcp__srv: 2 tools, ≈ 6 tokens" in out,
-    "skills (2, ≈ 9 tokens de listagem)" in out, "- Lazy2 [adiada, custo não medi]" in out, "- Early [carregada, ~19 tokens]" in out), (True,) * 6)
+    "tools carregadas/avulsas (5, ≥ 54 tokens (2 sem custo medido))" in out, "tools MCP adiadas, por servidor (2 tools em 1 servidores" in out, "- mcp__srv: 2 tools, ≈ 6 tokens" in out,
+    "skills (2, ≈ 9 tokens de listagem)" in out, "- Lazy2 [adiada, custo não medi]" in out, "- Early [carregada, ~19 tokens]" in out,
+    "NÃO candidatas — zero uso no Mayor mas USADAS por subagente dele" in out and "(1): Grep×1" in out, "- Grep [" not in out), (True,) * 8)
 # layout das duas tabelas (ga-adj4k4a): o mutante 0b80a72149 (`8 -> 9` na largura de «sessões» da tabela SKILLS) sobrevivia, e mais 14 trocas de largura das duas tabelas com ele, porque nenhum caso lia as LINHAS das tabelas em texto (só o --json e as frases de cada seção).
 # Cabeçalho + 1ª linha de cada tabela, em LITERAL (montar o esperado com a largura do código repetiria o cálculo): prendem a largura de cada coluna e o alinhamento (rótulo à esquerda, números à direita).
 chk("V1 texto: tabela TOOLS no layout exato (cabeçalho e 1ª linha: largura e alinhamento de cada coluna)",
@@ -919,11 +923,220 @@ chk("V17 3 registros de contexto sem data ficam fora (Workflow e mcp__srv__a nã
 rc, out, err = cli(P17)
 chk("V17 texto: o cabeçalho avisa 'registros de schema/listagem sem timestamp IGNORADOS 3'", "registros de schema/listagem sem timestamp IGNORADOS 3" in out, True)
 
+# ── V18..V23 (ga-n63u2k2): os 4 RAROS que o gate deixou na ga-nx5cqvk.7.1. A REPRODUÇÃO travada é pool-preamble-measure-ga-n63u2k2.repro.selftest.py (o contrato de cada um, na classe toda);
+# aqui os casos que ela não cobre (dedup, o que segue ignorado, contagens e textos exatos, o irmão da classe em collect_usage) e, no V23, o essencial dela de novo. Pasta sem permissão: o teste PULA (e diz) onde o root a lista.
+import atexit
+LOCKED, SKIPS = [], []
+atexit.register(lambda: [os.chmod(p, 0o700) for p in LOCKED if os.path.exists(p)])        # devolve a permissão antes de o `rm -rf "$W"` do trap
+def lock_dir(p):
+    os.chmod(p, 0); LOCKED.append(p)
+    try: os.listdir(p)
+    except PermissionError: return True
+    return False                                                                           # lista mesmo assim (root, ou FS que ignora o modo): o chamador pula o caso
+
+# V18 (F1): turno de SUBAGENTE gravado INLINE no arquivo do Mayor é uso de SUBAGENTE. Erro real (RARO do gate): era descartado sem contar em lugar nenhum e a tool/skill usada só por ele
+# lia 'zero uso no Mayor E nos subagentes' = candidata a corte. Aqui: a dedup contra o arquivo do subagente (mesmo id de bloco = 1) e o que continua IGNORADO no sidechain.
+P18 = W + "/v18"
+put(P18, M, "i1.jsonl", [
+    U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105, T_GREP, T_NOUSE), LST("2026-12-08T10:00:02Z", True, [("s-a", "- s-a: a"), ("s-b", "- s-b: b")]),
+    A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1"),
+    A("2026-12-08T10:02:00Z", [TU("i1", "Grep")], "i1", isSidechain=True), A("2026-12-08T10:02:00Z", [TU("i1", "Grep")], "i1", isSidechain=True),     # o MESMO bloco duas vezes: conta 1
+    A("2026-12-08T10:02:01Z", [TU("i2", "Skill", {"skill": "s-a"})], "i2", isSidechain=True),
+    U("2026-12-08T10:03:00Z", "<command-name>/s-b</command-name>", isSidechain=True, uuid="sc-slash"),                                          # /comando de sidechain: NÃO credita s-b
+    dict(ATT("2026-12-08T10:03:01Z", type="skill_mention", skillName="s-b"), isSidechain=True, uuid="sc-mention"),                              # @menção de sidechain: idem
+    dict(SHAPE("2026-12-08T10:03:02Z", T("SideOnly", "s" * 10)), isSidechain=True)])                                                            # schema de sidechain: NÃO é do contexto do Mayor
+put(P18, M + "/i1/subagents", "agent-x.jsonl", [
+    U("2026-12-08T10:04:00Z", "tarefa", isSidechain=True),
+    A("2026-12-08T10:02:00Z", [TU("i1", "Grep")], "i1", isSidechain=True),            # o mesmo bloco i1 que já está inline: NÃO conta de novo
+    A("2026-12-08T10:04:01Z", [TU("f2", "Grep")], "f2", isSidechain=True)])           # outro bloco: conta
+rc, out, err = cli(P18, "--json"); d = JL(out)
+by = collections.defaultdict(Dd, {x["name"]: x for x in d["tools"]}); sk = collections.defaultdict(Dd, {x["name"]: x for x in d["skills"]})
+chk("V18 Grep: o bloco inline repetido e o MESMO bloco no arquivo do subagente contam 1, o bloco f2 só do arquivo +1 = 2 de subagente e 0 do Mayor; a Skill inline (s-a) também é de subagente",
+    (rc, d["complete"], by["Grep"]["calls"], by["Grep"]["sub_calls"], by["Grep"]["sessions"], by["Skill"]["calls"], by["Skill"]["sub_calls"], d["subagent_files_read"]), (0, True, 0, 2, 0, 0, 1, 1))
+chk("V18 candidatas: só NoUse (tool) e s-b (skill); Grep e s-a ficam em held (uso de subagente); /s-b e @s-b de SIDECHAIN não creditam s-b, e o schema de sidechain (SideOnly) não entra na tabela",
+    ([x["name"] for x in d["cand_tools"]], [x["name"] for x in d["held_tools"]], [x["name"] for x in d["cand_skills"]], [x["name"] for x in d["held_skills"]],
+     sk["s-a"]["sub_calls"], sk["s-a"]["calls"], (sk["s-b"]["calls"], sk["s-b"]["sub_calls"]), "SideOnly" in [x["name"] for x in d["tools"]]),
+    (["NoUse"], ["Grep"], ["s-b"], ["s-a"], 1, 0, (0, 0), False))
+P18b = W + "/v18b"      # o ÚNICO evento do transcrito na janela é um uso inline SEM data: a sessão entra (nunca esconde um uso), como o uso sem data do Mayor
+put(P18b, M, "o1.jsonl", [U("2026-12-01T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-01T10:00:01Z", BASH105, T_GREP),
+                          {"type": "assistant", "isSidechain": True, "message": {"id": "u", "content": [TU("u1", "Grep")]}}])
+rc, out, err = cli(P18b, "--json"); d = JL(out)
+chk("V18b sessão cujo único evento na janela é um uso inline SEM data: lida (1), não 'fora da janela' (0), 1 evento sem data; Grep = de subagente (held), Bash sem uso em lugar nenhum = candidata",
+    (rc, d["sessions_read"], d["out_of_window"], d["undated_events"], [x["name"] for x in d["held_tools"]], [x["name"] for x in d["cand_tools"]]), (0, 1, 0, 1, ["Grep"], ["Bash"]))
+
+# V19 (F2): entrada/registro de schema que NÃO se leu é CONTADO e deixa o total das carregadas como LIMITE INFERIOR. Erro real (RARO do gate): era pulado calado e o total saía dito exato.
+P19 = W + "/v19"
+put(P19, M, "h1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"),
+                         SHAPE("2026-12-08T10:00:01Z", BASH105, "lixo", {"name": ""}),                                          # 2 entradas ilegíveis num registro bom
+                         {"type": "api-request-shape", "timestamp": "2026-12-08T10:00:02Z", "shape": "lixo"},                   # registro inteiro que não é objeto (1)
+                         {"type": "api-request-shape", "timestamp": "2026-12-08T10:00:03Z", "shape": {"tools": 5}},             # `tools` que não é lista (1)
+                         {"type": "api-request-shape", "timestamp": "2026-12-08T10:00:04Z", "shape": {"tools": []}},            # lista vazia: um registro sem tools (nada ilegível nele), NÃO conta
+                         {"type": "api-request-shape", "timestamp": "2026-12-10T00:00:00Z", "shape": "lixo"},                   # EXATAMENTE em --until: fora do escopo, NÃO conta
+                         dict(SHAPE("x", "lixo"), timestamp=None),                                                              # sem data: vai para o contador de contexto sem data, NÃO para este
+                         A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+rc, out, err = cli(P19, "--json"); d = JL(out)
+chk("V19 4 puladas (2 entradas + shape texto + tools número); `tools: []`, o registro em --until e o sem data não contam; total = só a Bash legível (27) e é LIMITE INFERIOR sem nenhuma tool 'não medida'",
+    (rc, d["shape_entries_skipped"], d["undated_context_records"], d["tokens_tools_loaded"], d["tokens_tools_loaded_is_lower_bound"], d["tokens_tools_loaded_unmeasured"]), (0, 4, 1, 27, True, []))
+rc, out, err = cli(P19)
+chk("V19 texto: só entradas puladas (nenhuma tool sem custo) diz '(LIMITE INFERIOR: 4 entrada(s) de schema ilegível(is), puladas sem custo lido)'",
+    "total das carregadas ≥ 27 tokens (LIMITE INFERIOR: 4 entrada(s) de schema ilegível(is), puladas sem custo lido)" in out, True)
+
+# V20 (F3): deferred_tools_delta torto = transcrito ILEGÍVEL. Erro real (RARO do gate): item não-hasheável estourava TypeError (a execução inteira morria), número/null estouravam na ordenação e ''/texto no lugar da lista viravam 'tools' de nome lixo.
+P20 = W + "/v20"
+put(P20, M, "g1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105), DELTA("2026-12-08T10:00:02Z", addedNames=[["x"]]),
+                         DELTA("2026-12-08T10:00:03Z", removedNames="Gone"), DELTA("2026-12-08T10:00:04Z", addedNames=["ok"], addedLines=["ok"]), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+put(P20, M, "g2.jsonl", [U("2026-12-08T11:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T11:00:01Z", BASH105), A("2026-12-08T11:01:00Z", [TU("b2", "Bash")], "b2")])      # outra sessão, boa
+rc, out, err = cli(P20, "--json"); d = JL(out)
+chk("V20 dois deltas tortos na MESMA sessão = UM transcrito ILEGÍVEL (a contagem e a causa no motivo); a outra sessão segue lida; rc 2 e nenhuma candidata",
+    (rc, d["complete"], d["sessions_read"], d["unreadable_in_scope"], d["cand_tools"], d["cand_skills"]),
+    (2, False, 1, [["town-hq--gc-agents-mayor/g1.jsonl", "2 registro(s) deferred_tools_delta com nome de tool ilegível (a listagem diferida não é atribuível)"]], [], []))
+P20b = W + "/v20b"
+put(P20b, M, "g3.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105), dict(DELTA("x", addedNames=[["x"]]), timestamp=None), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+rc, out, err = cli(P20b, "--json"); d = JL(out)
+chk("V20b delta torto SEM data não dá para ordenar: fica de fora e é CONTADO como registro de contexto sem data (não torna o transcrito ILEGÍVEL)", (rc, d["complete"], d["undated_context_records"], d["unreadable_in_scope"]), (0, True, 1, []))
+P20c = W + "/v20c"      # o contrato de addedLines que JÁ valia segue: linha que não é texto ou lista de outro tamanho = custo NÃO medido (None), nunca o tamanho do nome; campos null = vazio legítimo
+put(P20c, M, "g4.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105),
+                          DELTA("2026-12-08T10:00:02Z", addedNames=["mcp__srv__a", "mcp__srv__b"], addedLines=[5, "mcp__srv__b"]),
+                          DELTA("2026-12-08T10:00:03Z", addedNames=["mcp__srv__c", "mcp__srv__d"], addedLines=["mcp__srv__c"]),
+                          DELTA("2026-12-08T10:00:04Z", addedNames=None, addedLines=None, removedNames=["mcp__srv__x"]), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+rc, out, err = cli(P20c, "--json"); d = JL(out)
+by = collections.defaultdict(Dd, {x["name"]: x for x in d["tools"]})
+chk("V20c a: linha não-texto = None; b: 'mcp__srv__b'+1 = 12; c e d: lista mais curta que os nomes = None nos dois; removedNames de tool que nunca entrou não aparece; leitura completa (rc 0)",
+    (rc, d["complete"], [(n, by[n]["kind"], by[n]["chars"]) for n in ("mcp__srv__a", "mcp__srv__b", "mcp__srv__c", "mcp__srv__d")], "mcp__srv__x" in by),
+    (0, True, [("mcp__srv__a", "adiada", None), ("mcp__srv__b", "adiada", 12), ("mcp__srv__c", "adiada", None), ("mcp__srv__d", "adiada", None)], False))
+
+# V21 (F4): a pasta de subagentes lista com os MESMOS nomes do glob '*.jsonl' de antes (só .jsonl, sem ponto na frente); a que existe e não lista é ILEGÍVEL, com a causa no motivo.
+# Erro real (RARO do gate): glob.glob engole o OSError e lia a pasta que não lista como '0 arquivos de subagente' = zero uso.
+def v21_session(P, name):
+    put(P, M, name + ".jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105, T_GREP), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+P21 = W + "/v21"; v21_session(P21, "z1")
+put(P21, M + "/z1/subagents", "agent-ok.jsonl", [A("2026-12-08T10:02:00Z", [TU("z1", "Grep")], "z1", isSidechain=True)])
+put(P21, M + "/z1/subagents", ".oculto.jsonl", ["{isto não é json"])      # ponto na frente: o glob nunca o listou
+put(P21, M + "/z1/subagents", "notas.txt", ["{isto não é json"])          # não é .jsonl
+rc, out, err = cli(P21, "--json"); d = JL(out)
+chk("V21 só agent-ok.jsonl é lido (o oculto e o .txt ficam fora, como no glob): 1 arquivo, Grep de subagente, leitura completa", (rc, d["complete"], d["subagent_files_read"], [x["name"] for x in d["held_tools"]], d["unreadable_in_scope"]), (0, True, 1, ["Grep"], []))
+P21b = W + "/v21b"; v21_session(P21b, "z2"); os.makedirs(P21b + "/" + M + "/z2/subagents/agent-d.jsonl")
+rc, out, err = cli(P21b, "--json"); d = JL(out)
+chk("V21b um DIRETÓRIO com nome de arquivo de subagente: o open falha = ILEGÍVEL (como antes), com a causa", (rc, d["complete"], d["unreadable_in_scope"]), (2, False, [["town-hq--gc-agents-mayor/z2.jsonl", "subagente agent-d.jsonl: não leu (IsADirectoryError)"]]))
+P21c = W + "/v21c"; v21_session(P21c, "z3"); os.makedirs(P21c + "/" + M + "/z3"); open(P21c + "/" + M + "/z3/subagents", "w").write("isto não é uma pasta\n")
+rc, out, err = cli(P21c, "--json"); d = JL(out)
+chk("V21c `subagents` é um ARQUIVO: ILEGÍVEL com a causa exata (antes: 0 arquivos = zero uso); sem candidatas", (rc, d["complete"], d["unreadable_in_scope"], d["cand_tools"]),
+    (2, False, [["town-hq--gc-agents-mayor/z3.jsonl", "subagentes: pasta existe e não lista (NotADirectoryError)"]], []))
+P21d = W + "/v21d"; v21_session(P21d, "z4"); os.makedirs(P21d + "/" + M + "/z4/subagents")
+if lock_dir(P21d + "/" + M + "/z4/subagents"):
+    rc, out, err = cli(P21d, "--json"); d = JL(out)
+    chk("V21d `subagents` com modo 000: ILEGÍVEL com a causa exata (PermissionError)", (rc, d["complete"], d["unreadable_in_scope"]), (2, False, [["town-hq--gc-agents-mayor/z4.jsonl", "subagentes: pasta existe e não lista (PermissionError)"]]))
+else: SKIPS.append("V21d")
+P21e = W + "/v21e"; v21_session(P21e, "z5"); os.makedirs(P21e + "/" + M + "/z5"); put(W, "v21e-real", "agent-l.jsonl", [A("2026-12-08T10:02:00Z", [TU("z5", "Grep")], "z5", isSidechain=True)])
+os.symlink(W + "/v21e-real", P21e + "/" + M + "/z5/subagents")
+rc, out, err = cli(P21e, "--json"); d = JL(out)
+chk("V21e `subagents` que é link para uma pasta lista como pasta (o glob também seguia o link): 1 arquivo, Grep de subagente", (rc, d["complete"], d["subagent_files_read"], [x["name"] for x in d["held_tools"]]), (0, True, 1, ["Grep"]))
+
+# V22 (irmão de F4, mesma falha em collect_usage): a PASTA DE PROJETO que existe e não lista lia como 'sem transcritos' (o glob engolia o OSError). Agora é ILEGÍVEL, triada pelo
+# papel do diretório como um transcrito ilegível: do Mayor = no escopo; sem papel conhecido = papel NÃO verificável (podia ser do Mayor); de outro papel = só contado à parte.
+def v22(P, with_dog=False):
+    put(P, M, "p1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+    if with_dog: put(P, "-dogs--gc-agents-dogs-gastown-dog-3", "s3.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.dog-3 • x"), SHAPE("2026-12-08T10:00:30Z", T_WF), A("2026-12-08T10:01:00Z", [TU("t9", "Workflow")], "o1")])
+P22a = W + "/v22a"; v22(P22a); put(P22a, "-Users-athos-x--gc-agents-mayor", "q1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), A("2026-12-08T10:01:00Z", [TU("b9", "Bash")], "q1")])
+if lock_dir(P22a + "/-Users-athos-x--gc-agents-mayor"):
+    rc, out, err = cli(P22a, "--json"); d = JL(out)
+    chk("V22a pasta de projeto do Mayor que não lista: ILEGÍVEL no escopo (causa exata), leitura INCOMPLETA, rc 2, sem candidatas; a outra pasta do Mayor segue lida",
+        (rc, d["complete"], d["sessions_read"], d["unreadable_in_scope"], d["cand_tools"]), (2, False, 1, [["-Users-athos-x--gc-agents-mayor"[-24:] + "/*", "pasta de projeto não lista (PermissionError)"]], []))   # o rótulo é os 24 últimos caracteres do nome da pasta + '/*' (a pasta inteira)
+else: SKIPS.append("V22a")
+P22b = W + "/v22b"; v22(P22b); put(P22b, "-other", "r1.jsonl", [U("2026-12-08T10:00:00Z", "oi sem beacon")])
+if lock_dir(P22b + "/-other"):
+    rc, out, err = cli(P22b, "--json"); d = JL(out)
+    chk("V22b pasta SEM papel conhecido que não lista: papel NÃO verificável (podia ser do Mayor) = leitura INCOMPLETA, visível à parte, não 'no escopo'",
+        (rc, d["complete"], d["unreadable_role_unverifiable"], d["unreadable_in_scope"]), (2, False, [["-other/*", "pasta de projeto não lista (PermissionError)"]], []))
+else: SKIPS.append("V22b")
+P22c = W + "/v22c"; v22(P22c, with_dog=True)
+if lock_dir(P22c + "/" + M):
+    rc, out, err = cli(P22c, "--roles", "dog", "--json"); d = JL(out)
+    chk("V22c --roles dog: a pasta do Mayor que não lista é de OUTRO papel: contada à parte (unreadable_other_dirs), a leitura dos dogs segue completa", (rc, d["complete"], d["sessions_read"], d["unreadable_other_dirs"], d["unreadable_in_scope"]), (0, True, 1, 1, []))
+else: SKIPS.append("V22c")
+P22d = W + "/v22d"; v22(P22d)
+if lock_dir(P22d):
+    rc, out, err = cli(P22d)
+    chk("V22d a raiz dos transcritos que existe e não lista: falha ALTA (rc != 0, mensagem com a causa), nunca 'SEM AMOSTRA'", (rc != 0, "diretório de transcritos não lista" in err, "PermissionError" in err, "SEM AMOSTRA" in out), (True, True, True, False))
+else: SKIPS.append("V22d")
+P22e = W + "/v22e"; v22(P22e); open(P22e + "/arquivo-solto", "w").write("x\n"); put(P22e, ".oculta", "h1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), A("2026-12-08T10:01:00Z", [TU("h1", "Workflow")], "h1")])
+rc, out, err = cli(P22e, "--json"); d = JL(out)
+chk("V22e controle: um arquivo solto na raiz e uma pasta oculta (ponto na frente) seguem FORA, como no glob: não são ILEGÍVEIS, e o uso da pasta oculta não conta", (rc, d["complete"], d["sessions_read"], d["unreadable_in_scope"], d["unreadable_role_unverifiable"], "Workflow" in [x["name"] for x in d["tools"]]), (0, True, 1, [], [], False))
+# V23: o essencial do repro travado TAMBÉM aqui — o repro é um arquivo à parte e este selftest é o do script, então ele cobre sozinho: uso inline fora da janela, nome de tool que não é texto,
+# nome de delta que não é texto, addedLines que não é lista, delta torto depois de --until.
+P23 = W + "/v23"
+put(P23, M, "k1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105, T_GREP, {"name": ["x"]}, {"name": 5}, {"name": ""}), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1"),
+                         A("2026-12-06T23:59:59Z", [TU("w1", "Grep")], "w1", isSidechain=True),                       # 1 s ANTES da janela: não conta
+                         A("2026-12-10T00:00:00Z", [TU("w2", "Grep")], "w2", isSidechain=True)])                     # EXATAMENTE em --until: fora (exclusivo)
+rc, out, err = cli(P23, "--json"); d = JL(out)
+chk("V23 uso inline antes da janela e em --until não contam (Grep segue candidata, sem subagente); nome de tool lista/número/'' = 3 entradas puladas e nada estoura",
+    (rc, d["complete"], [x["name"] for x in d["cand_tools"]], [x["name"] for x in d["held_tools"]], d["shape_entries_skipped"], d["tokens_tools_loaded_is_lower_bound"]), (0, True, ["Grep"], [], 3, True))
+for i, (label, fields) in enumerate([("addedNames: item '' (vazio)", dict(addedNames=[""])), ("removedNames: item número", dict(removedNames=[5])), ("addedNames: texto no lugar da lista", dict(addedNames="Lazy")),
+                                      ("addedNames: item lista (não hasheável)", dict(addedNames=[["x"]]))]):
+    Pd = W + "/v23d%d" % i
+    put(Pd, M, "k2.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105), DELTA("2026-12-08T10:00:02Z", **fields), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+    rc, out, err = cli(Pd, "--json"); d = JL(out)
+    chk("V23 delta com %s: transcrito ILEGÍVEL (rc 2, motivo cita deferred_tools_delta), nenhuma candidata, sem traceback" % label,
+        (rc, d["complete"], [("deferred_tools_delta" in w) for _, w in d["unreadable_in_scope"]], d["cand_tools"], "Traceback" in err), (2, False, [True], [], False))
+P23e = W + "/v23e"
+put(P23e, M, "k3.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105),
+                          DELTA("2026-12-08T10:00:02Z", addedNames=["mcp__srv__a", "mcp__srv__b"], addedLines="xy"),     # addedLines que não é lista: custo NÃO medido nas duas, nunca 2 de um caractere
+                          DELTA("2026-12-10T00:00:00Z", addedNames=[["x"]]),                                                # torto EXATAMENTE em --until: fora do escopo, não derruba
+                          A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+rc, out, err = cli(P23e, "--json"); d = JL(out)
+by = collections.defaultdict(Dd, {x["name"]: x for x in d["tools"]})
+chk("V23e addedLines texto = custo não medido (None) nas duas; delta torto em --until fica fora (leitura completa, rc 0)",
+    (rc, d["complete"], [(by[n]["kind"], by[n]["chars"]) for n in ("mcp__srv__a", "mcp__srv__b")]), (0, True, [("adiada", None)] * 2))
+# V24: a rota nova do sidechain. `tool_uses` assumia `message` objeto e `content` lista: registro assistant torto estourava com traceback (no Mayor já era assim) e o turno de subagente inline,
+# que antes era ignorado sem ser lido, passou a chegar nele. Agora o registro assistant que não se lê = transcrito ILEGÍVEL (não se sabe que tool_use ele traz): nunca traceback, nunca 'sem tool_use'.
+def v24(P, name, rec, sub=None):
+    rows = [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")] + list(rec)
+    put(P, M, name + ".jsonl", rows)
+    if sub is not None: put(P, M + "/" + name + "/subagents", "agent-m.jsonl", sub)
+def AR(ts, msg, **kw): return dict({"type": "assistant", "timestamp": ts, "message": msg}, **kw)          # registro assistant com `message` do jeito que vier
+V24_WHY = "1 registro(s) assistant com message/content ilegível (os tool_use dele não se leem)"
+V24_CASES = [("assistant do Mayor com message texto", AR("2026-12-08T10:02:00Z", "texto solto")),
+             ("assistant SIDECHAIN com message lista", AR("2026-12-08T10:02:00Z", ["x"], isSidechain=True)),
+             ("assistant do Mayor com content número", AR("2026-12-08T10:02:00Z", {"id": "m", "content": 5})),
+             ("assistant SIDECHAIN com content objeto (um bloco solto, fora de lista)", AR("2026-12-08T10:02:00Z", {"id": "m", "content": {"type": "tool_use", "name": "Grep"}}, isSidechain=True)),
+             ("assistant SIDECHAIN SEM data com message texto (conta: nunca esconde um uso)", dict(AR("x", "texto solto", isSidechain=True), timestamp=None))]
+for i, (label, rec) in enumerate(V24_CASES):
+    Pm = W + "/v24-%d" % i; v24(Pm, "a1", [rec])
+    rc, out, err = cli(Pm, "--json"); d = JL(out)
+    chk("V24 %s: transcrito ILEGÍVEL (rc 2, motivo exato), sem traceback" % label, (rc, d["complete"], d["unreadable_in_scope"], "Traceback" in err), (2, False, [["town-hq--gc-agents-mayor/a1.jsonl", V24_WHY]], False))
+Pm = W + "/v24-dois"; v24(Pm, "a5", [AR("2026-12-08T10:02:00Z", "texto solto"), AR("2026-12-08T10:02:01Z", ["x"], isSidechain=True)])
+rc, out, err = cli(Pm, "--json"); d = JL(out)
+chk("V24 um registro torto do Mayor e outro do sidechain na MESMA sessão somam no mesmo motivo: 2 registro(s)", (rc, d["unreadable_in_scope"]),
+    (2, [["town-hq--gc-agents-mayor/a5.jsonl", V24_WHY.replace("1 registro(s)", "2 registro(s)")]]))
+Pm = W + "/v24-sub"; v24(Pm, "a2", [], sub=[AR("2026-12-08T10:02:00Z", "texto solto", isSidechain=True)])
+rc, out, err = cli(Pm, "--json"); d = JL(out)
+chk("V24 assistant com message texto no arquivo do SUBAGENTE: transcrito ILEGÍVEL com o nome do arquivo e a causa, sem traceback", (rc, d["complete"], d["unreadable_in_scope"], "Traceback" in err),
+    (2, False, [["town-hq--gc-agents-mayor/a2.jsonl", "subagente agent-m.jsonl: registro assistant com message/content ilegível"]], False))
+Pm = W + "/v24-ok"      # controles: o que NÃO é ilegível — content texto (não tem bloco tool_use), message ausente, content null; e o torto ANTES da janela, no Mayor e no sidechain (só vale o que está no escopo)
+v24(Pm, "a3", [AR("2026-12-08T10:02:00Z", {"id": "m", "content": "só texto"}), {"type": "assistant", "timestamp": "2026-12-08T10:02:01Z"},
+               AR("2026-12-08T10:02:02Z", {"id": "m2", "content": None}, isSidechain=True), AR("2026-12-06T23:00:00Z", "texto solto"), AR("2026-12-06T23:00:01Z", ["x"], isSidechain=True)])
+rc, out, err = cli(Pm, "--json"); d = JL(out)
+by = collections.defaultdict(Dd, {x["name"]: x for x in d["tools"]})
+chk("V24 controles: content texto / message ausente / content null não são ilegíveis, e o torto fora da janela fica fora: leitura completa (rc 0), Bash com 1 uso", (rc, d["complete"], d["unreadable_in_scope"], by["Bash"]["calls"]), (0, True, [], 1))
+Pm = W + "/v24-id"      # id de bloco / message.id que não são texto (lista = não hasheável: `key in seen` estourava TypeError): o id segue valendo como chave (dedup incluída), nada some nem derruba;
+                        # só o bloco SEM id cai na contagem por posição e no residual 'sem id de bloco'
+A4 = AR("2026-12-08T10:02:00Z", {"id": ["m"], "content": [{"type": "tool_use", "id": ["x"], "name": "Grep", "input": {}}]})                       # id de bloco lista
+v24(Pm, "a4", [A4, A4,                                                                                                                         # o MESMO bloco duas vezes: conta 1
+               AR("2026-12-08T10:02:01Z", {"id": 7, "content": [{"type": "tool_use", "id": 9, "name": "Grep", "input": {}}]}),                  # id de bloco número
+               AR("2026-12-08T10:02:02Z", {"id": ["n"], "content": [{"type": "tool_use", "name": "Grep", "input": {}}]})])                      # sem id de bloco, message.id lista: por posição
+rc, out, err = cli(Pm, "--json"); d = JL(out)
+by = collections.defaultdict(Dd, {x["name"]: x for x in d["tools"]})
+chk("V24 id de bloco / message.id que não é texto: 3 usos distintos da Grep (o repetido conta 1), sem traceback, leitura completa", (rc, d["complete"], by["Grep"]["calls"], "Traceback" in err), (0, True, 3, False))
+rc, out, err = cli(Pm)
+chk("V24 texto: o residual 'tool_use sem id de bloco' mostra só o 1 que de fato não tem id", "(1 tool_use sem id de bloco: contadas por posição" in out, True)
+for s in SKIPS: print("SKIP " + s + ": a pasta com modo 000 ainda lista neste ambiente (root?)")
+
 print("\n".join(fails))
 print("DONE", len(fails))
 EOF
 TOUT="$(python3 "$W/tuse.py" "$TOOL" "$W" 2>&1)"
-case "$TOUT" in *"DONE 0") ok "tool-usage: 3 estados (usada / zero / ILEGÍVEL), bordas since/until, sidechain, papel por beacon e diretório, tokens e alavancas nos valores exatos" ;; *) bad "tool-usage: $TOUT" ;; esac
+case "$TOUT" in *"DONE 0") ok "tool-usage: 3 estados (usada / zero / ILEGÍVEL), bordas since/until, sidechain (inline e em arquivo), papel por beacon e diretório, schema/delta/pasta ilegíveis, tokens e alavancas nos valores exatos" ;; *) bad "tool-usage: $TOUT" ;; esac
+echo "$TOUT" | grep '^SKIP ' | sed 's/^/      /'
 cat > "$W/tuse_main.py" <<'EOF'
 import importlib.util, sys
 from unittest import mock

@@ -480,19 +480,37 @@ def resolve_listing(recs):
     return ((ts_last, state, alias), None) if ok else (None, why)
 
 
+class UnreadableRecord(ValueError):
+    """Registro assistant cujo message/content não se lê: não se sabe que tool_use ele traz. Quem chama marca o transcrito ILEGÍVEL (nunca 'sem tool_use', nunca traceback)."""
+
+
 def tool_uses(r, seen):
     """Blocos tool_use NOVOS de um registro assistant -> [(nome da tool, nome da skill se for a tool Skill)]. Conta por id de BLOCO (como scan_session);
-    `seen` = chaves já contadas. Bloco sem id cai em (message.id, posição, nome); nome ausente vira rótulo explícito (nunca None: não quebra a ordenação)."""
-    msg = r.get("message") or {}
+    `seen` = chaves já contadas. Bloco sem id cai em (message.id, posição, nome) e entra no residual NOID; nome ausente vira rótulo explícito (nunca None: não quebra a ordenação).
+    Levanta UnreadableRecord se `message` não é objeto, ou `content` não é lista nem texto."""
+    # vazio (sem message, sem content, content null/texto/lista vazia) → nenhum bloco (texto puro não carrega tool_use); falhou/ilegível (message que não é objeto, content que não é
+    # lista nem texto) → UnreadableRecord: quem chama marca o transcrito ILEGÍVEL (antes: AttributeError/TypeError, ou o content-objeto lido como 'sem blocos')
+    msg = r.get("message")
+    if msg is not None and not isinstance(msg, dict):
+        raise UnreadableRecord("message não é objeto")
+    msg = msg or {}
+    content = msg.get("content")
+    if content is None or isinstance(content, str):
+        content = []
+    elif not isinstance(content, list):
+        raise UnreadableRecord("content não é lista nem texto")
+    mid = msg.get("id") if isinstance(msg.get("id"), str) else repr(msg.get("id"))   # message.id que não é texto (lista = não hasheável) vale pelo repr: distinto de outro id, nunca estoura
     out = []
-    for i, b in enumerate(msg.get("content") or []):
+    for i, b in enumerate(content):
         if not (isinstance(b, dict) and b.get("type") == "tool_use"):
             continue
         name = b.get("name") if isinstance(b.get("name"), str) and b.get("name") else "(tool sem nome)"
         key = b.get("id")
         if not key:
             NOID[0] += 1
-            key = (msg.get("id"), i, name)
+            key = (mid, i, name)
+        elif not isinstance(key, str):
+            key = ("id", repr(key))                                                  # id de bloco que não é texto continua sendo a chave (por repr: lista não hasheável não estoura)
         if key in seen:
             continue
         seen.add(key)
@@ -505,14 +523,33 @@ def tool_uses(r, seen):
     return out
 
 
-def scan_subagents(path, since, until):
+def jsonl_in(d):
+    """Nomes dos *.jsonl de uma pasta, ordenados: os MESMOS que o glob '*.jsonl' listava (nome com ponto na frente fica de fora), mas sem engolir o erro — glob.glob lê como vazia
+    a pasta que existe e não lista. vazio (pasta AUSENTE, ou sem *.jsonl) → []; falhou (a pasta existe e não lista: PermissionError, não é pasta, erro de leitura) → o OSError SOBE:
+    quem chama diz ILEGÍVEL, nunca 'sem arquivos'."""
+    # vazio (a pasta não existe) → []; falhou (qualquer outro OSError: existe e não lista) → sobe para quem chama
+    try:
+        with os.scandir(d) as it:
+            return sorted(e.name for e in it if e.name.endswith(".jsonl") and not e.name.startswith("."))
+    except FileNotFoundError:
+        return []
+
+
+def scan_subagents(path, since, until, seen=None):
     """Arquivos <sessão>/subagents/*.jsonl: tools e skills usadas pelos SUBAGENTES do Mayor (o deny que se propõe na config do Mayor chega a eles?
     não verificado — por isso uso de subagente tira a tool/skill da lista de candidatas). -> dict(tools, skill, files, undated) ou dict(bad=motivo).
-    Arquivo de subagente ilegível/vazio = a sessão inteira vira ILEGÍVEL (sem ele não se sabe se o subagente usou a tool); pasta ausente = 0 arquivos."""
-    # vazio (pasta ou glob sem arquivo) → 0 arquivos, ninguém usou nada pelos subagentes; falhou/ilegível/arquivo sem registro → bad: a sessão vira ILEGÍVEL (nunca zero uso)
+    Arquivo de subagente ilegível/vazio = a sessão inteira vira ILEGÍVEL (sem ele não se sabe se o subagente usou a tool); pasta AUSENTE = 0 arquivos, pasta que existe e
+    não lista (PermissionError, ou que nem é pasta) = ILEGÍVEL. `seen` = chaves de bloco já contadas (scan_usage passa as do uso inline: o mesmo bloco não conta duas vezes)."""
+    # vazio (pasta ausente, ou pasta sem *.jsonl) → 0 arquivos, ninguém usou nada pelos subagentes; falhou (a pasta existe e não lista) / ilegível / arquivo sem registro → bad: a sessão
+    # vira ILEGÍVEL (nunca zero uso — glob.glob engole o OSError e lia a pasta que não lista como vazia)
     d = os.path.splitext(str(path))[0] + os.sep + "subagents"
-    tools, skill, files, undated, seen = Counter(), Counter(), 0, 0, set()
-    for f in sorted(glob.glob(d + os.sep + "*.jsonl")):
+    tools, skill, files, undated = Counter(), Counter(), 0, 0
+    seen = set() if seen is None else seen
+    try:
+        found = jsonl_in(d)
+    except OSError as e:
+        return dict(bad=f"subagentes: pasta existe e não lista ({type(e).__name__})")
+    for f in (d + os.sep + n for n in found):
         files += 1
         n_rec = 0
         try:
@@ -530,7 +567,12 @@ def scan_subagents(path, since, until):
                     ts = _ts(r)
                     if r.get("type") != "assistant" or not (ts is None or in_win(ts, since, until)):
                         continue
-                    for name, sk in tool_uses(r, seen):
+                    # vazio (o registro não traz tool_use) → nada a contar; falhou/ilegível (message/content torto) → bad: a sessão vira ILEGÍVEL (não se sabe o que o subagente usou)
+                    try:
+                        uses = tool_uses(r, seen)
+                    except UnreadableRecord:
+                        return dict(bad=f"subagente {os.path.basename(f)[:24]}: registro assistant com message/content ilegível")
+                    for name, sk in uses:
                         tools[name] += 1
                         undated += ts is None
                         if sk is not None:
@@ -547,18 +589,22 @@ def scan_usage(path, since, until):
          tools/skill_tool/skill_slash/skill_mention (Counter, só dentro da janela [since, until)), skill_invoked (nomes em invoked_skills: PRESENÇA, não
          contagem), sub_tools/sub_skill (uso dos subagentes da sessão), schemas/listing/deferred (estado de contexto mais recente até `until`: NÃO é
          cortado por `since` — a listagem inicial nasce no começo de uma sessão longa, antes da janela), listing_why (por que a listagem não foi medida),
-         ctx_undated (registros de schema/listagem sem data: ignorados, mas contados), alias, in_window.
-    Conta tool_use por id de BLOCO (como scan_session) e ignora sidechain DENTRO do arquivo (a tool do subagente não ocupa o contexto do Mayor);
-    o uso dos subagentes vem dos arquivos deles (scan_subagents)."""
+         ctx_undated (registros de schema/listagem sem data: ignorados, mas contados), shape_skipped (entradas de tool, ou registros de shape inteiros, que não se
+         leram: puladas mas CONTADAS), alias, in_window.
+    Conta tool_use por id de BLOCO (como scan_session). Um registro isSidechain DENTRO do arquivo é turno de SUBAGENTE: o uso dele conta em sub_tools/sub_skill (nunca como uso do Mayor: a tool
+    do subagente não ocupa o contexto do Mayor) e o resto dele (usuário, @menção, schema, listagem) segue ignorado; o uso gravado nos arquivos subagents/ vem de scan_subagents, que não conta
+    de novo o bloco que já veio inline. O que não se lê nunca some calado: entrada de schema = shape_skipped (o total vira LIMITE INFERIOR); delta com nome ilegível e registro assistant
+    de message/content torto (UnreadableRecord, de tool_uses) = transcrito ILEGÍVEL."""
     droll = dir_role(path)
     # falhou/ilegível → 'unreadable' (NUNCA zero uso); vazio (nenhum registro) → também 'unreadable': arquivo sem registro não prova que nada foi usado
     try:
         fh = open(path, errors="replace")
     except OSError as e:
         return dict(state="unreadable", why=f"não abriu ({type(e).__name__})", dir_role=droll)
-    alias, n_rec, bad, bad_chan, undated, in_window, ctx_undated = None, 0, 0, 0, 0, False, 0
+    alias, n_rec, bad, bad_chan, bad_delta, bad_msg, undated, in_window, ctx_undated, shape_skipped = None, 0, 0, 0, 0, 0, 0, False, 0, 0
     tools, skill_tool, skill_slash, skill_mention = Counter(), Counter(), Counter(), Counter()
-    seen_tools, seen_slash, seen_mention, skill_invoked, lrecs = set(), set(), set(), set(), []
+    sub_tools, sub_skill = Counter(), Counter()                  # uso de SUBAGENTE INLINE (registro isSidechain no próprio arquivo do Mayor); soma com o dos arquivos subagents/
+    seen_tools, seen_slash, seen_mention, seen_sub, skill_invoked, lrecs = set(), set(), set(), set(), set(), []
     schemas, deferred, first, last = {}, {}, None, None
     try:
         with fh:
@@ -575,10 +621,27 @@ def scan_usage(path, since, until):
                     bad += 1
                     continue
                 n_rec += 1
-                if r.get("isSidechain"):
-                    continue
                 t, ts = r.get("type"), _ts(r)
                 dentro = ts is None or in_win(ts, since, until)
+                if r.get("isSidechain"):
+                    # turno de SUBAGENTE gravado dentro do arquivo do Mayor: o uso é do subagente (nunca do Mayor: a tool dele não ocupa o contexto do Mayor), mas existe e vale
+                    # como o dos arquivos subagents/ — sem contá-lo, a tool/skill usada só por ele sairia como «zero uso no Mayor E nos subagentes» (candidata a corte errada).
+                    # vazio (sidechain que não é 'assistant', ou fora da janela) → nada a contar; sem data → conta como dentro da janela e a sessão também (nunca esconde um uso);
+                    # falhou/ilegível (assistant com message/content torto) → bad_msg: o transcrito vira ILEGÍVEL (não se sabe o que o subagente usou), nunca 'sem uso' nem traceback
+                    if t == "assistant" and dentro:
+                        try:
+                            uses = tool_uses(r, seen_sub)
+                        except UnreadableRecord:
+                            uses = []
+                            bad_msg += 1
+                        for name, sk in uses:
+                            sub_tools[name] += 1
+                            if ts is None:
+                                undated += 1
+                                in_window = True
+                            if sk is not None:
+                                sub_skill[sk] += 1
+                    continue
                 if ts is not None and dentro:
                     in_window = True
                     first = ts if first is None or ts < first else first
@@ -600,7 +663,13 @@ def scan_usage(path, since, until):
                 elif t == "assistant":
                     if not dentro:
                         continue
-                    for name, sk in tool_uses(r, seen_tools):
+                    # vazio (o registro não traz tool_use) → nada a contar; falhou/ilegível (message/content torto) → bad_msg: o transcrito vira ILEGÍVEL (nunca 'sem uso' nem traceback)
+                    try:
+                        uses = tool_uses(r, seen_tools)
+                    except UnreadableRecord:
+                        uses = []
+                        bad_msg += 1
+                    for name, sk in uses:
                         tools[name] += 1
                         if ts is None:
                             undated += 1
@@ -610,9 +679,16 @@ def scan_usage(path, since, until):
                 elif ts is None and (t == "api-request-shape" or (t == "attachment" and isinstance(r.get("attachment"), dict) and r["attachment"].get("type") in ("skill_listing", "deferred_tools_delta"))):
                     ctx_undated += 1                    # registro de CONTEXTO (schema/listagem) sem data: não dá para ordenar → fica de fora, mas é CONTADO (não some calado)
                 elif t == "api-request-shape" and ts is not None and (until is None or ts < until):
+                    # vazio (shape sem `tools`, null ou lista vazia) → nenhuma tool neste registro (o registro não diz nada ilegível: não conta); ilegível (shape que não é objeto, `tools` que não é
+                    # lista, entrada que não é objeto ou sem nome em texto) → CONTADA em shape_skipped e o total das carregadas vira LIMITE INFERIOR: nunca uma tool que some calada
                     sh = r.get("shape")
-                    for tl in (sh.get("tools") if isinstance(sh, dict) else None) or []:
-                        if isinstance(tl, dict) and tl.get("name") and (tl["name"] not in schemas or ts >= schemas[tl["name"]][0]):
+                    tls = sh.get("tools") if isinstance(sh, dict) else None
+                    if not isinstance(sh, dict) or not (tls is None or isinstance(tls, list)):
+                        shape_skipped += 1
+                    for tl in tls if isinstance(tls, list) else []:
+                        if not (isinstance(tl, dict) and isinstance(tl.get("name"), str) and tl["name"]):
+                            shape_skipped += 1
+                        elif tl["name"] not in schemas or ts >= schemas[tl["name"]][0]:
                             schemas[tl["name"]] = (ts, len(json.dumps(tl, ensure_ascii=False, separators=(",", ":"))), bool(tl.get("defer_loading")),
                                                    "type" in tl and "input_schema" not in tl)
                 elif t == "attachment" and (until is None or ts is None or ts < until):
@@ -649,12 +725,19 @@ def scan_usage(path, since, until):
                     elif at == "deferred_tools_delta" and ts is not None:
                         # vazio (sem addedLines) / ilegível (addedLines que não bate com addedNames, ou linha que não é texto) → custo None = 'não medi' (NUNCA o tamanho do nome como se fosse a linha);
                         # a retirada vira marca (ts, False) e vale pela DATA, também entre sessões (uma retirada numa sessão mais nova tira a tool; uma adição mais nova a devolve)
-                        names, lines = a.get("addedNames") or [], a.get("addedLines") or []
+                        # NOMES: vazio (campo ausente/null/lista vazia) → nada a registrar; ilegível (campo que não é lista, ou item que não é texto não vazio — não-hasheável estourava TypeError,
+                        # número/null estouravam na ordenação e ''/texto no lugar da lista virava «tool» de nome lixo) → bad_delta: o transcrito vira ILEGÍVEL, nunca uma exceção que derruba a medição inteira nem um nome lido pela metade
+                        names, gone, lines = a.get("addedNames"), a.get("removedNames"), a.get("addedLines")
+                        names, gone = [] if names is None else names, [] if gone is None else gone
+                        if not (isinstance(names, list) and isinstance(gone, list) and all(isinstance(n, str) and n for n in names + gone)):
+                            bad_delta += 1
+                            continue
+                        lines = lines if isinstance(lines, list) else []            # addedLines que não é lista = nenhuma linha lida: custo None para todas (nunca um caractere do texto como a linha)
                         for i, n in enumerate(names):
                             cost = len(lines[i]) + 1 if len(lines) == len(names) and isinstance(lines[i], str) else None
                             if n not in deferred or ts >= deferred[n][0]:
                                 deferred[n] = (ts, cost)
-                        for n in a.get("removedNames") or []:
+                        for n in gone:
                             if n not in deferred or ts >= deferred[n][0]:
                                 deferred[n] = (ts, False)
     except OSError as e:
@@ -663,16 +746,20 @@ def scan_usage(path, since, until):
         return dict(state="unreadable", why=f"{bad} linha(s) JSON ilegível(is)", dir_role=droll)
     if bad_chan:
         return dict(state="unreadable", why=f"{bad_chan} registro(s) skill_mention/invoked_skills sem nome legível (uso não atribuível)", dir_role=droll)
+    if bad_delta:
+        return dict(state="unreadable", why=f"{bad_delta} registro(s) deferred_tools_delta com nome de tool ilegível (a listagem diferida não é atribuível)", dir_role=droll)
+    if bad_msg:
+        return dict(state="unreadable", why=f"{bad_msg} registro(s) assistant com message/content ilegível (os tool_use dele não se leem)", dir_role=droll)
     if n_rec == 0:
         return dict(state="unreadable", why="nenhum registro (arquivo vazio)", dir_role=droll)
-    sub = scan_subagents(path, since, until)
+    sub = scan_subagents(path, since, until, seen_sub)
     if "bad" in sub:
         return dict(state="unreadable", why=sub["bad"], dir_role=droll)
     listing, listing_why = resolve_listing(lrecs)
     return dict(state="ok", dir_role=droll, alias=alias or "", in_window=in_window, first=first, last=last, undated=undated + sub["undated"],
                 tools=tools, skill_tool=skill_tool, skill_slash=skill_slash, skill_mention=skill_mention, skill_invoked=skill_invoked,
-                sub_tools=sub["tools"], sub_skill=sub["skill"], sub_files=sub["files"], schemas=schemas, listing=listing, listing_why=listing_why, deferred=deferred,
-                ctx_undated=ctx_undated)
+                sub_tools=sub_tools + sub["tools"], sub_skill=sub_skill + sub["skill"], sub_files=sub["files"], schemas=schemas, listing=listing, listing_why=listing_why, deferred=deferred,
+                ctx_undated=ctx_undated, shape_skipped=shape_skipped)
 
 
 def probe_alias(path):
@@ -692,6 +779,17 @@ def probe_alias(path):
     return ""
 
 
+def note_unreadable(g, roles, droll, label, why):
+    """Um transcrito (ou uma pasta de projeto) que não se leu -> o contador certo, pelo papel do DIRETÓRIO (o único que se tem de um transcrito que não se leu inteiro): sem papel conhecido =
+    papel NÃO verificável (podia ser do Mayor: a leitura fica incompleta); de outro papel que não está no escopo = contado à parte; do escopo = ILEGÍVEL no escopo."""
+    if not droll:
+        g["unreadable_unverifiable"].append((label, why))     # sem beacon (não abriu) nem diretório conhecido: papel não verificável
+    elif roles and droll not in roles:
+        g["unreadable_other"] += 1
+    else:
+        g["unreadable"].append((label, why))
+
+
 def collect_usage(since, until, roles):
     """Varre os transcritos com mtime >= since e soma. `roles` vazio = todos. Devolve o agregado + a contabilidade dos três estados."""
     if not PROJECTS.is_dir():
@@ -699,9 +797,21 @@ def collect_usage(since, until, roles):
     g = dict(files=0, sessions=0, role_src=Counter(), unreadable=[], unreadable_unverifiable=[], unreadable_other=0, other_roles=0, undecidable=0,
              out_of_window=0, undated=0, first=None, last=None, tool_calls=Counter(), tool_users=defaultdict(set), skill_tool=Counter(),
              skill_slash=Counter(), skill_mention=Counter(), skill_invoked=defaultdict(set), skill_users=defaultdict(set), sub_tools=Counter(), sub_skill=Counter(),
-             sub_files=0, schemas={}, listing=None, listing_why=Counter(), deferred={}, ctx_undated=0)
-    # vazio (glob sem arquivo) → files=0 → 'SEM AMOSTRA' (nunca tabela de zeros); falhou/sumiu no stat → transcrito ILEGÍVEL (abaixo), não 'sem sessão'
-    for p in sorted(glob.glob(str(PROJECTS / "*" / "*.jsonl"))):
+             sub_files=0, schemas={}, listing=None, listing_why=Counter(), deferred={}, ctx_undated=0, shape_skipped=0)
+    # vazio (a raiz sem pasta de projeto, ou pasta sem *.jsonl) → files=0 → 'SEM AMOSTRA' (nunca tabela de zeros); falhou (a raiz, ou uma pasta de projeto, existe e não lista — o glob.glob
+    # engolia o OSError e lia 'sem transcritos') → a raiz: erro ALTO com a causa; a pasta de projeto: ILEGÍVEL pela triagem de papel do diretório, nunca 'sem sessão'; sumiu no stat → ILEGÍVEL (abaixo)
+    try:
+        with os.scandir(PROJECTS) as it:
+            projs = sorted(e.name for e in it if e.is_dir() and not e.name.startswith("."))     # pasta de projeto = só diretório sem ponto na frente, como o '*' do glob
+    except OSError as e:
+        raise SystemExit(f"diretório de transcritos não lista: {PROJECTS} ({type(e).__name__}) — sem ele não há como medir, e uma tabela vazia pareceria 'nenhuma sessão'")
+    paths = []
+    for n in projs:
+        try:
+            paths += [str(PROJECTS / n / f) for f in jsonl_in(PROJECTS / n)]
+        except OSError as e:
+            note_unreadable(g, roles, dir_role(str(PROJECTS / n / "x")), f"{n[-24:]}/*", f"pasta de projeto não lista ({type(e).__name__})")
+    for p in sorted(paths):
         droll = dir_role(p)
         try:
             old = os.path.getmtime(p) < since.timestamp()
@@ -724,12 +834,7 @@ def collect_usage(since, until, roles):
             res = scan_usage(p, since, until)
         label = f"{os.path.basename(os.path.dirname(p))[-24:]}/{os.path.basename(p)[:8]}"
         if res["state"] == "unreadable":
-            if not res["dir_role"]:
-                g["unreadable_unverifiable"].append((label, res["why"]))     # sem beacon (não abriu) nem diretório conhecido: papel não verificável
-            elif roles and res["dir_role"] not in roles:
-                g["unreadable_other"] += 1
-            else:
-                g["unreadable"].append((label, res["why"]))
+            note_unreadable(g, roles, res["dir_role"], label, res["why"])
             continue
         if not res["in_window"]:
             g["out_of_window"] += 1
@@ -766,6 +871,7 @@ def collect_usage(since, until, roles):
             if n not in g["deferred"] or v[0] >= g["deferred"][n][0]:
                 g["deferred"][n] = v
         g["ctx_undated"] += res["ctx_undated"]
+        g["shape_skipped"] += res["shape_skipped"]
     return g
 
 
@@ -836,13 +942,14 @@ def usage_tables(g, cpt):
     held_t = [x for x in rows if complete and x["calls"] == 0 and x["sub_calls"] > 0 and x["kind"] in cut_kind]
     cand_s = [x for x in srows if complete and skills_trusted and x["calls"] == 0 and x["sub_calls"] == 0 and not x["invoked_sessions"]]
     held_s = [x for x in srows if complete and x["calls"] == 0 and (x["sub_calls"] > 0 or x["invoked_sessions"])]
-    # o total das carregadas só é o total quando TODA tool que ocupa o contexto tem custo lido; tool usada sem schema na lista (não medida) ou de servidor (sem custo lido) = LIMITE INFERIOR
+    # o total das carregadas só é o total quando TODA tool que ocupa o contexto tem custo lido; tool usada sem schema na lista (não medida) ou de servidor (sem custo lido) = LIMITE INFERIOR;
+    # entrada de schema que não se leu (shape_skipped: podia ser uma tool carregada de verdade) também: o custo dela não entra na soma
     unmeasured_loaded = [x["name"] for x in rows if x["kind"] in ("não medida", "servidor")]
     return dict(complete=complete, tools=rows, skills=srows, skills_outside_listing=outside, skills_used_unlisted=used_unlisted, skills_measurable=skills_ok,
                 skills_trusted=skills_trusted, skills_unattributed=unattr, tools_measurable=tools_ok,
                 cand_tools=cand_t, cand_skills=cand_s, held_tools=held_t, held_skills=held_s,
-                tokens_loaded=sum(x["tokens"] or 0 for x in rows if x["kind"] == "carregada"), tokens_loaded_lower_bound=bool(unmeasured_loaded),
-                tokens_loaded_unmeasured=unmeasured_loaded, tokens_listing=sum(x["tokens"] or 0 for x in srows) if skills_ok else None)
+                tokens_loaded=sum(x["tokens"] or 0 for x in rows if x["kind"] == "carregada"), tokens_loaded_lower_bound=bool(unmeasured_loaded) or g["shape_skipped"] > 0,
+                tokens_loaded_unmeasured=unmeasured_loaded, shape_skipped=g["shape_skipped"], tokens_listing=sum(x["tokens"] or 0 for x in srows) if skills_ok else None)
 
 
 def lever_tool(x):
@@ -876,6 +983,7 @@ def cmd_tool_usage(a):
                    "first": g["first"].isoformat() if g["first"] else None, "last": g["last"].isoformat() if g["last"] else None,
                    "undated_context_records": g["ctx_undated"], "tools_measurable": T["tools_measurable"],
                    "tokens_tools_loaded": T["tokens_loaded"], "tokens_tools_loaded_is_lower_bound": T["tokens_loaded_lower_bound"], "tokens_tools_loaded_unmeasured": T["tokens_loaded_unmeasured"],
+                   "shape_entries_skipped": T["shape_skipped"],
                    "tokens_skill_listing": T["tokens_listing"], "tools": T["tools"], "skills": T["skills"],
                    "skills_measurable": T["skills_measurable"], "skills_trusted": T["skills_trusted"], "skills_unattributed": T["skills_unattributed"], "skill_listing_unmeasured_sessions": dict(g["listing_why"]),
                    "skills_outside_listing": T["skills_outside_listing"], "skills_used_unlisted": T["skills_used_unlisted"],
@@ -897,7 +1005,7 @@ def cmd_tool_usage(a):
     if not g["sessions"]:
         print("SEM AMOSTRA: nenhuma sessão lida do papel na janela. Isto NÃO é medição de zero uso — é ausência de dado." + (" Há transcritos ILEGÍVEIS acima." if un else ""))
         return 2
-    print("usos = tool_use por id de bloco dentro da janela: 'usos' = do Mayor (sidechain dentro do arquivo dele não conta), 'subag.' = dos arquivos de subagente dele; "
+    print("usos = tool_use por id de bloco dentro da janela: 'usos' = do Mayor (turno isSidechain dentro do arquivo dele NÃO é do Mayor), 'subag.' = de subagente dele (esses turnos inline + os arquivos subagents/); "
           "skill = tool Skill + /comando digitado + @menção; invoked_skills (presença, sem contagem) só TIRA a skill da lista de candidatas\n")
     def tbl(title, rows, cols):
         print(title)
@@ -909,8 +1017,10 @@ def cmd_tool_usage(a):
     if not T["tools_measurable"]:
         tot = "custo NÃO medido (nenhum schema nem linha da listagem diferida foi lido: só os usos valem; sem total e sem candidata de tool)"
     elif T["tokens_loaded_lower_bound"]:
-        unm = T["tokens_loaded_unmeasured"]
-        tot = f"≥ {T['tokens_loaded']:,d} tokens (LIMITE INFERIOR: {len(unm)} tool(s) sem custo lido — {', '.join(unm[:6])}{', …' if len(unm) > 6 else ''})"
+        unm, nsk = T["tokens_loaded_unmeasured"], T["shape_skipped"]
+        skp = f"{nsk} entrada(s) de schema ilegível(is), puladas sem custo lido"
+        tot = (f"≥ {T['tokens_loaded']:,d} tokens (LIMITE INFERIOR: {len(unm)} tool(s) sem custo lido — {', '.join(unm[:6])}{', …' if len(unm) > 6 else ''})" + (f" (+ {skp})" if nsk else "")
+               if unm else f"≥ {T['tokens_loaded']:,d} tokens (LIMITE INFERIOR: {skp})")
     else:
         tot = f"≈ {T['tokens_loaded']:,d} tokens"
     tbl(f"== TOOLS ({len(T['tools'])}) — zero uso primeiro; ~tokens = schema (carregada) ou linha da listagem (adiada); total das carregadas {tot}", T["tools"],
