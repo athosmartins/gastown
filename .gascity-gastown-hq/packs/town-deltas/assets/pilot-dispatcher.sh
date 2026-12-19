@@ -15291,7 +15291,8 @@ fi
 #
 # Uma bead é solta quando TODAS valem: aberta, story:approved, dono = crew (PILOT_CREW_RELEASE_CREW_RE; worker de pool, dog e Mayor nunca), P0-P3, e nenhum
 # destes: blocked*, waiting-on*, exec:manual, on-device, next-action:athos, gate:*, delivery:*, pilot:refused-reason*, story:in-flight/epic-split,
-# pilot:dispatched/dispatching, épico. E NADA mostra que começou: nenhuma branch, nenhum commit (últimos PILOT_CREW_RELEASE_COMMIT_DAYS dias) e nenhum
+# pilot:dispatched/dispatching, pilot:park-reason:* (decisão registrada de NÃO ir ao pool: hardware, decisão de produto, janela do motor, externo), pool:refused:* (um
+# worker já recusou a bead; ga-1u1h3rz), épico. E NADA mostra que começou: nenhuma branch, nenhum commit (últimos PILOT_CREW_RELEASE_COMMIT_DAYS dias) e nenhum
 # worktree que nomeie a bead — nos rigs e no traco-bim (+ traco-bim-wt). Soltar = +exec:auto +ctx:ready, -pilot:no-auto-dispatch, tira o dono (escrita
 # guardada, lida de volta), comenta o motivo e avisa a crew. Ordem P0→P3 (a do work-order); no máximo as vagas livres por varredura, e no máximo
 # PILOT_CREW_RELEASE_MAX_SECS (120) de relógio na fase de julgar — estourou, a bead que faltava julgar fica com a crew até a próxima varredura (lado inerte).
@@ -15367,9 +15368,15 @@ _pilot_crew_release_verdict() {
         ($b.labels // []) as $l
         # "soltada" tem de querer dizer "o Pilot despacha": os vetos do Pilot (_filter_candidates / _filter_label_vetoes) entram aqui também, senão a bead
         # perde o dono, ganha comentário e aviso, e nenhum worker a pega (e ainda gasta uma vaga do teto da rodada). Um veto a mais só deixa a bead com a crew.
+        # ATENÇÃO (ga-1u1h3rz): `pilot:no-auto-dispatch` NÃO está nesta lista de propósito — é o veto que o próprio passo levanta (a bead segurada pela crew o traz).
+        # Mas ele pode ser decisão de gente, e então vem junto de um rótulo que a registra: `pilot:park-reason:<x>` (o mesmo prefixo que o no_auto_dispatch_expiry.py
+        # trata como «nunca expira») ou `pool:refused:<x>` (um worker já recusou). Esses dois seguram a bead com a crew, dono e veto intactos. 19/12 05:31Z o passo
+        # tirou dono e veto da wa-y1t4ia.6.18 (ligação ao vivo, só o peter-wa liga) por não olhar nenhum dos dois. Qualquer valor depois do prefixo segura: errar para
+        # este lado só deixa a bead com a crew.
         | ([ "blocked", "waiting-on", "depends-on", "exec:manual", "on-device", "needs-human", "story:needs-human", "story:needs-approval", "story:needs-device",
              "needs:engine-window", "ctx:thin", "no-auto-dispatch", "gate", "delivery", "pilot:refused-reason",
-             "story:in-flight", "story:epic-split", "pilot:dispatched", "pilot:dispatching" ]
+             "story:in-flight", "story:epic-split", "pilot:dispatched", "pilot:dispatching",
+             "pilot:park-reason", "pool:refused" ]
            | map(select(. as $p | $l | hit($p))) | .[0] // "") as $why
         # next-action:<qualquer um> veta, menos os sufixos de construção/conserto que o próprio Pilot deixa passar; pilot:held só exato / pilot:held-until:<n>
         # (pilot:held-count:<slug>:<n> é outro prefixo, igual ao Pilot)
