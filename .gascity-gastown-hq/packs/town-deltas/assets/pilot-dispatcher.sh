@@ -7714,6 +7714,23 @@ elif [ -n "$_tp_off" ]; then
 else
   log "Token pace brake could not run ($_tp_py unreadable, failed or timed out) — dispatching normally this sweep (ga-nx5cqvk.5)"
 fi
+# ── PISO FIXO DO FREIO (Athos 19/12, na sessão do Mayor: «desde agora, eu já quero que a gente não puxe sozinha beads P2 ou inferior») ──
+# Enquanto o arquivo .gc/token-pace.floor existir, o nível desta varredura nunca fica ABAIXO do que ele diz (1 = P3/P4 param; 2 = P2/P3/P4 param),
+# seja qual for a medida do ritmo, e TAMBÉM com o botão PILOT_TOKEN_PACE=off (o botão desliga a medida automática, não a decisão do Athos).
+# Ao contrário do freio automático, aqui a dúvida SEGURA: arquivo presente com conteúdo ilegível ou fora de 1/2 = piso 2, logado. Arquivo ausente = sem piso.
+# Tirar o piso: apagar o arquivo. P0/P1 nunca param (o _filter_candidates só segura P2+ no nível 2).
+_tp_floor_file="${TOKEN_PACE_FLOOR_FILE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." 2>/dev/null && pwd)/.gc/token-pace.floor}"
+if [ -e "$_tp_floor_file" ]; then
+  _tp_floor=$(head -c 16 "$_tp_floor_file" 2>/dev/null | tr -dc '0-9')
+  case "$_tp_floor" in
+    1|2) : ;;
+    *) log "WARN: token pace floor file $_tp_floor_file present but its content is not 1 or 2 — holding at floor 2 (P2/P3/P4 get no new session)"; _tp_floor=2 ;;
+  esac
+  if [ "$PILOT_TOKEN_PACE_LEVEL" -lt "$_tp_floor" ] 2>/dev/null; then
+    log "Token pace FLOOR $_tp_floor ($_tp_floor_file) raises the level from $PILOT_TOKEN_PACE_LEVEL to $_tp_floor — $( [ "$_tp_floor" = 2 ] && echo 'P2/P3/P4' || echo 'P3/P4') get no new session (Athos 19/12)"
+    PILOT_TOKEN_PACE_LEVEL="$_tp_floor"
+  fi
+fi
 export PILOT_TOKEN_PACE_LEVEL
 
 # _session_is_live <identifier> — exit 0 iff <identifier> is a non-closed session.
