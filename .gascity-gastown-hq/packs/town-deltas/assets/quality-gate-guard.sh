@@ -2971,11 +2971,11 @@ gate_rare_find_lot() {
   local store="$1" key="$2" val="$3" need="$4" max="$5" json
   [ -n "$val" ] || return 0
   if ! json=$(bd -C "$store" list --status open --label-pattern 'raro-de:*' --metadata-field "raro.$key=$val" --json --limit 0 2>/dev/null); then return 1; fi
-  # achados que não é número → conta como lote CHEIO (nunca junta no que não sei medir)
+  # achados AUSENTE, nulo ou que não é número → conta como lote CHEIO (99999; nunca junta no que não sei medir). Um 0 escrito é número e recebe: o `//` do jq só troca null/false, não o 0 (ga-jkdo7cz)
   printf '%s' "$json" | jq -r --argjson need "$need" --argjson max "$max" "$(gate_rare_lot_free_def)"'
     if type != "array" then error("não é lista") else
     [ .[] | select(type == "object") | select(lotfree)
-      | select((((.metadata // {})["raro.achados"] // 0) | tonumber? // 99999) + $need <= $max) ] | sort_by(.created_at // "") | (.[0].id // empty) end' 2>/dev/null || return 1
+      | select((((.metadata // {})["raro.achados"] // 99999) | tonumber? // 99999) + $need <= $max) ] | sort_by(.created_at // "") | (.[0].id // empty) end' 2>/dev/null || return 1
 }
 # gate_rare_join_lot <loja> <lote> <fonte> <run> <achados (texto já saneado)> <n novos> <teto> → junta os achados na bead de lote com UM `bd update` (rótulo raro-de:<fonte>, rótulo
 # raro-lote, descrição com a seção nova, contagem e título) — uma escrita só, então não há meia-junção. rc 0 = juntou (ou o achado ficou em comentário do lote); rc 1 = o achado NÃO está no lote
@@ -2987,7 +2987,7 @@ gate_rare_join_lot() {
   local store="$1" lot="$2" src="$3" run="$4" raro="$5" n="$6" max="$7" nl=$'\n' show old desc cur arq mod key title st asg free sec mark1 head1 upd=1 has now
   # vazio (descrição sem texto) → junta mesmo assim, só com a seção nova; falhou (bd show / jq não leem a bead) → NÃO junta (rc 1): sem ler a descrição, escrever por cima a apagaria
   if ! show=$(bd -C "$store" show "$lot" --json 2>/dev/null) \
-     || ! old=$(printf '%s' "$show" | jq -er "$(gate_rare_lot_free_def)"' if type=="array" then .[0] else . end | select((.id // "") != "") | [ (lotfree | tostring), (.status // ""), (.assignee // ""), (((.metadata // {})["raro.achados"] // 0) | tonumber? // 99999), ((.metadata // {})["raro.arquivo"] // ""), ((.metadata // {})["raro.modulo"] // "") ] | map(tostring) | join("\u001f")' 2>/dev/null); then
+     || ! old=$(printf '%s' "$show" | jq -er "$(gate_rare_lot_free_def)"' if type=="array" then .[0] else . end | select((.id // "") != "") | [ (lotfree | tostring), (.status // ""), (.assignee // ""), (((.metadata // {})["raro.achados"] // 99999) | tonumber? // 99999), ((.metadata // {})["raro.arquivo"] // ""), ((.metadata // {})["raro.modulo"] // "") ] | map(tostring) | join("\u001f")' 2>/dev/null); then
     log "RARO: lote $lot ilegível — NÃO juntei o achado de $src nele (abro bead sozinha)"
     return 1
   fi
@@ -2998,7 +2998,7 @@ gate_rare_join_lot() {
   arq="${old%%$'\x1f'*}"; mod="${old#*$'\x1f'}"
   if [ "$free" != true ]; then log "RARO: lote $lot já não está aberto e livre (status=${st:-?} dono=${asg:-nenhum}; ou já tem rótulo de gate/entrega/despacho/veto, ou a lista de rótulos não está legível) — NÃO juntei o achado de $src"; return 1; fi
   case "$cur" in ''|*[!0-9]*) log "RARO: lote $lot sem contagem de achados legível — NÃO juntei o achado de $src"; return 1 ;; esac
-  if [ $((cur + n)) -gt "$max" ]; then log "RARO: lote $lot cheio ($cur + $n > $max) — NÃO juntei o achado de $src"; return 1; fi
+  if [ $((cur + n)) -gt "$max" ]; then log "RARO: lote $lot cheio ($cur + $n > $max; 99999 = raro.achados ausente ou ilegível, conta como cheio) — NÃO juntei o achado de $src"; return 1; fi
   # vazio (bead sem descrição) → parte de texto vazio; falhou (jq) → NÃO junta (mesma razão do show acima)
   if ! desc=$(printf '%s' "$show" | jq -er 'if type=="array" then .[0] else . end | (.description // "")' 2>/dev/null); then
     log "RARO: descrição do lote $lot ilegível — NÃO juntei o achado de $src"; return 1

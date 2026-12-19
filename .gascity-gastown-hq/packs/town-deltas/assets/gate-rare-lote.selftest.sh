@@ -18,6 +18,7 @@
 #   leitura DEPOIS do update: seção sumiu da descrição (outra escrita passou por cima) → bead nova; bd update que falha MAS entrou → conta como juntado, sem duplicar; lote que entrou no gate
 #           (rótulos) depois do update → comentário; comentário que falha com a seção ausente → bead nova
 #   teto    (continuação) GATE_RARO_LOTE_MAX com mais de 4 dígitos vale 5 e o log diz
+#   contagem lote sem raro.achados, com valor nulo ou que não é número conta como CHEIO (busca e junção; ga-jkdo7cz): não recebe, o achado vira bead nova; o 0 escrito é número e recebe
 #   cerca   uma tag de fechamento forjada no achado não fecha a cerca da seção acrescentada
 #   fluxo   6 PASS seguidos sobre o mesmo arquivo → 2 beads (5 + 1), todas P3 e raro-de:*; a marca do run na fonte segue valendo
 # COMO: bd falso com estado em $DB/beads.json (list com --status/--label-pattern/--metadata-field, show, create, update, label, comment); falhas por variável de ambiente.
@@ -263,6 +264,15 @@ suite() {  # suite <guard> → imprime as linhas ok/FAIL e, na última, o númer
   reset; upd_src wa-z2; lot wa-lot1 1 scripts/foo.py scripts; lotjq wa-lot1 'del(.metadata["raro.achados"])'
   fn gate_rare_join_lot /store wa-lot1 wa-z2 ga-runZ $'RARO: x' 1 5 >/dev/null; rc=$?
   chk $([ $rc = 1 ] && ! grep -q ' update ' "$T/bd.log" && grep -q 'cheio' "$T/log"; echo $?) "join direto num lote sem raro.achados → rc 1, nada escrito e o log diz (cheio)"
+  # a BUSCA sozinha: a rede da junção esconde o defeito da busca no estado final (a junção recusa e a bead nova sai igual), então a busca é lida direto — vazio → nenhum lote escolhido (o achado vai para bead nova); falhou/ilegível (contagem ausente, nula ou que não é número) → também vazio: conta como lote cheio, nunca como 0 achados
+  reset; lot wa-lot1 1 scripts/foo.py scripts; lotjq wa-lot1 'del(.metadata["raro.achados"])'
+  chk $([ -z "$(fn gate_rare_find_lot /store arquivo scripts/foo.py 1 5)" ]; echo $?) "busca: lote SEM raro.achados não é escolhido (conta como cheio, não como 0)"
+  reset; lot wa-lot1 1 scripts/foo.py scripts; lotjq wa-lot1 '.metadata["raro.achados"] = null'
+  chk $([ -z "$(fn gate_rare_find_lot /store arquivo scripts/foo.py 1 5)" ]; echo $?) "busca: lote com raro.achados nulo não é escolhido"
+  reset; lot wa-lot1 1 scripts/foo.py scripts; lotjq wa-lot1 '.metadata["raro.achados"] = "abc"'
+  chk $([ -z "$(fn gate_rare_find_lot /store arquivo scripts/foo.py 1 5)" ]; echo $?) "busca: lote com raro.achados que não é número não é escolhido"
+  reset; lot wa-lot1 0 scripts/foo.py scripts
+  chk $([ "$(fn gate_rare_find_lot /store arquivo scripts/foo.py 1 5)" = wa-lot1 ]; echo $?) "busca: controle — lote com raro.achados=0 escrito é escolhido (zero não é ausente)"
   # controle: o ZERO escrito (lote que nasceu vazio) é número e recebe — o conserto não pode tratar 0 como ausente
   reset; upd_src wa-z3; lot wa-lot1 0 scripts/foo.py scripts
   call wa-z3 /store ga-runZ $'RARO: scripts/foo.py:1 a'
