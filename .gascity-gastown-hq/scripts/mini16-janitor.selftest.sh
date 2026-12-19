@@ -7,14 +7,14 @@
 # O QUE PROVA: o zelador de disco do mini 16 (scripts/mini16-janitor.py) só tira do disco o CHECKOUT de worktree de sessão morta, limpa, parada há horas e sem processo dentro (e o branch worker/<nome> só se o commit dele está
 #   publicado), e só com `--apply` ou a palavra `apply` em <state>/mode: sem isso é dry-run e NADA muda no disco nem nas refs. Toda leitura que decide e não respondeu (tmux, lsof, git, a pasta dos clones, a releitura de tmux e
 #   lsof logo antes de remover) deixa o item como está (a da passada inteira = NAO-CONSEGUI, rc 2; a de um item = só ele fica). A remoção é sem --force, respeita o teto por passada, o prazo e a trava de instância, e a que falha vira
-#   ERROS (rc 1) com o item no lugar. Os caches regeneráveis (lista fechada) saem só quando velhos, no mesmo dispositivo e sem seguir link; leitura ou remoção que falha deixa o item e a passada sai ERROS. O instalador só grava o
+#   ERROS (rc 1) com o item no lugar. Os caches regeneráveis (lista fechada) saem só quando velhos, no mesmo dispositivo e sem seguir link (as lojas de ferramenta, ga-1av98jm, saem por UNIDADE inteira pelo último USO — o atime conta — e os logs mortos só com nome de log e sem processo com o arquivo aberto, lido pelo `lsof +D`: sem resposta dele a raiz não é tocada); leitura ou remoção que falha deixa o item e a passada sai ERROS. O instalador só grava o
 #   plist com `--apply`, recusa o script que mora num worktree de sessão e chama o launchctl no domínio certo. O selftest também procura no código qualquer remoção direta de arquivo fora das varreduras de cache.
 # COMO MONTA O MUNDO: o clone `rigx` nasce do `node-remote-git.sh` REAL (bootstrap + wt-add), então o zelador lê o layout que o nó produz (<GT_REMOTE_GIT>/<rig>/repo.git, wt/<nome>, branch worker/<nome>).
 #   A idade vem de `--now` (o worktree recém-criado fica "velho" quando o relógio do zelador anda).
 # MUTANTES: no fim, cada regra de segurança que o hermético alcança é estragada numa CÓPIA do zelador e o cenário que a guarda tem de reprovar; mutante vivo = teste que não pega o bug. A cópia tem de COMPILAR (senão o mutante
 #   «morreria» por erro de sintaxe) e a morte registra a 1ª verificação que reprovou, para conferir que foi a esperada. MINI16_JANITOR_NO_MUTANTS=1 pula esta parte (~145 s dos ~170 s, medido no 16).
 # AMBIENTES: bash 3.2 (/bin/bash do macOS) e 5.3, python3 3.14 (o do Homebrew); não usei sintaxe nem biblioteca mais nova que o 3.7, mas não testei numa versão antiga. Não provado aqui: `not_mine` e o dono alheio de uma
-#   pasta de cache (precisam de outro uid), o disco cheio no meio da passada, um `git worktree remove` cortado no meio (pasta pela metade), uma montagem de verdade dentro de um cache (o dispositivo é forjado, em sc_sweeptree) e o
+#   pasta de cache (precisam de outro uid), o disco cheio no meio da passada, um `git worktree remove` cortado no meio (pasta pela metade), uma montagem de verdade dentro de um cache (o dispositivo é forjado, em sc_sweeptree), o `lsof +D` de verdade (o rc 1 com achados é o medido no nó, e o fake o imita) e um atime que o sistema de arquivos não atualiza (noatime) e o
 #   `launchctl` de verdade (o instalador só é provado contra a mentira). O tmux, o launchctl e o git que falha são de mentira; o `lsof` de verdade só entra no sc_realproc (se o host o tem, senão o cenário diz que ficou de
 #   fora); a recusa de root é provada trocando o os.geteuid (runroot), e o uid sem nome trocando o pwd.getpwuid (runnoname), porque o selftest não roda como root nem cria um uid sem nome.
 set -u
@@ -62,6 +62,15 @@ EOF
   cat > "$B/fakebin/lsof" <<'EOF'
 #!/bin/sh
 # o canário é o PID de quem chamou (o zelador) com o cwd dele: lista que não o traz não prova nada. Formato conferido no nó: p<pid> / fcwd / n<caminho>
+case " $* " in   # lsof +D <raiz>: quem tem arquivo aberto ali. No nó o rc é 1 MESMO com achados, e 1 sem saída nem erro quando ninguém tem. FAKE_LSOF_D: fail = rc 7; warn = rc 1 com aviso no stderr; FAKE_LSOF_OPEN = caminhos abertos, separados por vírgula
+  *" +D "*)
+    case "${FAKE_LSOF_D:-ok}" in
+      fail) echo "lsof: boom" >&2; exit 7 ;;
+      warn) echo "lsof: WARNING: can't stat() hfs file system /x" >&2; exit 1 ;;
+    esac
+    [ -z "${FAKE_LSOF_OPEN:-}" ] || echo "$FAKE_LSOF_OPEN" | tr ',' '\n' | sed 's/^/n/'
+    exit 1 ;;
+esac
 case "${FAKE_LSOF:-ok}" in
   fail)     echo "lsof: boom" >&2; exit 7 ;;
   nocanary) printf 'p1\nfcwd\nn/\n'; exit 0 ;;
@@ -115,6 +124,7 @@ admin() { git -C "$(wtdir "$1")" rev-parse --absolute-git-dir; }
 commit_in() { echo "$2" > "$(wtdir "$1")/$2.txt"; git -C "$(wtdir "$1")" add "$2.txt" && git -C "$(wtdir "$1")" commit -qm "$2"; }
 snap() { find "$GT_REMOTE_GIT" "$HOME" 2>/dev/null | LC_ALL=C sort; git -C "$(repo)" for-each-ref; }   # o que há no disco e nas refs: o relatório não pode mudar nenhum dos dois
 utime() { python3 -I -c 'import os,sys; os.utime(sys.argv[1], (float(sys.argv[2]), float(sys.argv[2])), follow_symlinks=False)' "$1" "$2"; }
+utime2() { python3 -I -c 'import os,sys; os.utime(sys.argv[1], (float(sys.argv[2]), float(sys.argv[3])), follow_symlinks=False)' "$1" "$2" "$3"; }   # utime2 <arquivo> <atime> <mtime>
 nolog() { [ -e "$S/janitor.jsonl" ] && echo log || echo sem-log; }
 runj() {   # runj <args do zelador...>: PATH com as mentiras na frente; deixa RC e OUT (a stdout do zelador)
   N=$((N + 1)); OUT="$B/out.$N"
@@ -531,10 +541,10 @@ sc_caches() {
   newstate; runj run --apply --state "$S" --now "$NOW60"
   eq "cache: raiz que é link é pulada (o alvo fica) com o motivo root_is_symlink; raiz que é arquivo, not_a_dir" "$(test -f "$B/outside/npm-real/x/velho" && echo ficou)/$(cachev npm decision)/$(cachev npm reason)/$(cachev brew reason)" "ficou/skipped/root_is_symlink/not_a_dir"
 }
-sc_cacheage() {   # o prazo de cada raiz: npm 7 d, Homebrew e pip 14 (Library e .cache), restic 30, e o pytest-N inteiro só passado de 24 h do arquivo mais novo dele
+sc_cacheage() {   # o prazo de cada raiz: npm 7 d, Homebrew e pip 14 (Library e .cache), restic 30, pbh 30, e o pytest-N inteiro só passado de 24 h do arquivo mais novo dele
   world "$T/cacheage"
   local u P row f h w rows; u=$(id -un); P="$TMPDIR/pytest-of-$u"; NOW60=$(( $(date +%s) + 60 * 86400 ))
-  rows="$HOME/.npm/_cacache/t/a5:120:fica $HOME/.npm/_cacache/t/a10:240:sai $HOME/Library/Caches/Homebrew/t/a10:240:fica $HOME/Library/Caches/Homebrew/t/a20:480:sai $HOME/Library/Caches/pip/t/a10:240:fica $HOME/Library/Caches/pip/t/a20:480:sai $HOME/.cache/pip/t/a10:240:fica $HOME/.cache/pip/t/a20:480:sai $HOME/Library/Caches/restic/t/a20:480:fica $HOME/Library/Caches/restic/t/a40:960:sai $P/pytest-3/x/f:20:fica $P/pytest-4/x/f:30:sai"
+  rows="$HOME/.npm/_cacache/t/a5:120:fica $HOME/.npm/_cacache/t/a10:240:sai $HOME/Library/Caches/Homebrew/t/a10:240:fica $HOME/Library/Caches/Homebrew/t/a20:480:sai $HOME/Library/Caches/pip/t/a10:240:fica $HOME/Library/Caches/pip/t/a20:480:sai $HOME/.cache/pip/t/a10:240:fica $HOME/.cache/pip/t/a20:480:sai $HOME/Library/Caches/restic/t/a20:480:fica $HOME/Library/Caches/restic/t/a40:960:sai $HOME/.whatsapp-automation/pbh_auto_cache/t/a25:600:fica $HOME/.whatsapp-automation/pbh_auto_cache/t/a35:840:sai $P/pytest-3/x/f:20:fica $P/pytest-4/x/f:30:sai"
   for row in $rows; do f=${row%%:*}; h=${row#*:}; mkage "$f" "${h%%:*}"; done
   newstate; runj run --apply --state "$S" --now "$NOW60"
   eq "prazos: rc 0, LIMPO, sem erro" "$RC/$(jf sweep result)/$(jf sweep caches.errors)" "0/LIMPO/0"
@@ -545,6 +555,20 @@ sc_cacheage() {   # o prazo de cada raiz: npm 7 d, Homebrew e pip 14 (Library e 
   mkage "$HOME/.npm/_cacache/t/inerte" 240; newstate
   FAKE_TMUX=broken runj run --apply --state "$S" --now "$NOW60"
   eq "caches independem dos worktrees: com o tmux sem resposta (NAO-CONSEGUI, rc 2) a passada de worktrees não anda, mas o cache velho sai do mesmo jeito" "$RC/$(jf sweep result)/$(test -e "$HOME/.npm/_cacache/t/inerte" || echo saiu)" "2/NAO-CONSEGUI/saiu"
+}
+runlate() {   # runlate <função> <n> <args do zelador...>: como o runj, mas a n-ésima leitura do relógio feita DENTRO da função dada responde «o prazo já acabou» (as outras leituras são as de verdade): o prazo estoura no MEIO da passada, onde as guardas de dentro das varreduras valem
+  local fn="$1" nth="$2"; shift 2
+  N=$((N + 1)); OUT="$B/out.$N"
+  PATH="$B/fakebin:$PATH" python3 -I -c 'import runpy, sys, time
+fn, nth, real, seen = sys.argv[1], int(sys.argv[2]), time.monotonic, [0]
+def late():
+    if sys._getframe(1).f_code.co_name == fn:
+        seen[0] += 1
+        if seen[0] == nth:
+            return real() + 1e9
+    return real()
+time.monotonic = late
+sys.argv = sys.argv[3:]; runpy.run_path(sys.argv[0], run_name="__main__")' "$fn" "$nth" "$JBIN" "$@" > "$OUT" 2> "$OUT.err"; RC=$?
 }
 runnoname() {   # como o runj, mas com o pwd.getpwuid trocado por um que não acha o uid (o selftest não cria um uid sem nome no sistema)
   N=$((N + 1)); OUT="$B/out.$N"
@@ -573,7 +597,98 @@ sc_cachefail() {   # leitura ou remoção de cache que falha: o item fica, o err
   mkdir -p "$HOME/Library/Caches/Homebrew" "$HOME/Library/Caches/pip" "$HOME/Library/Caches/restic"; chmod 000 "$HOME/Library/Caches"   # raízes que o lstat não alcança
   newstate; runj run --state "$S" --now "$NOW60"
   chmod 755 "$HOME/Library/Caches"
-  eq "cache que falha: 3 raízes sob uma pasta que não abre ficam puladas «unreadable» (não «absent»), com 3 erros, e a raiz que não existe (.cache/pip) é só «absent»: ERROS (rc 1)" "$RC/$(jf sweep result)/$(jf sweep caches.skipped.unreadable)/$(jf sweep caches.skipped.absent)/$(jf sweep caches.errors)" "1/ERROS/3/1/3"
+  eq "cache que falha: 4 raízes sob uma pasta que não abre (Homebrew, pip, restic e a loja do playwright) ficam puladas «unreadable» (não «absent»), com 4 erros, e as que não existem (.cache/pip, pbh, as lojas do go e do huggingface, os 2 logs) são só «absent»: ERROS (rc 1)" "$RC/$(jf sweep result)/$(jf sweep caches.skipped.unreadable)/$(jf sweep caches.skipped.absent)/$(jf sweep caches.errors)" "1/ERROS/4/6/4"
+}
+sc_roots() {   # raízes novas: lojas de ferramenta por UNIDADE (30 d de uso, atime conta) e logs mortos (14 d, só nome de log, sem processo com o arquivo aberto); o pbh é um cache comum e está no sc_cacheage
+  world "$T/roots"
+  local LS="$HOME/shared/logs" GL="$HOME/gt/.gascity-gastown-hq/.gc/logs" PW="$HOME/Library/Caches/ms-playwright" GO="$HOME/go/pkg/mod/golang.org" HF="$HOME/.cache/huggingface" NEW OLD
+  NOW60=$(( $(date +%s) + 60 * 86400 )); NEW=$((NOW60 - 2 * 3600)); OLD=$((NOW60 - 900 * 3600))
+  mkdir -p "$PW/chromium-1/bin" "$PW/chromium_headless_shell-2/bin" "$PW/ffmpeg-3/lib" "$PW/chromium_headless_shell-5/bin" "$PW/sem-versao" "$B/outside/pw-alvo" "$GO/toolchain@v0.0.1-go1.26.5.darwin-arm64/bin" "$GO/toolchain@v0.0.1-go1.26.5.darwin-arm64/lib" "$GO/x/mod@v1" "$HF/hub/models--a/blobs" "$HF/xet"
+  echo b > "$PW/chromium-1/bin/chrome"; utime2 "$PW/chromium-1/bin/chrome" $OLD $OLD   # parada há 37 d: sai a unidade inteira
+  echo b > "$PW/chromium_headless_shell-2/bin/chrome"; utime2 "$PW/chromium_headless_shell-2/bin/chrome" $NEW $OLD   # instalada há 37 d mas ABERTA há 2 h: o atime a segura
+  echo b > "$PW/ffmpeg-3/lib/velho"; utime2 "$PW/ffmpeg-3/lib/velho" $OLD $OLD; echo b > "$PW/ffmpeg-3/lib/novo"; utime2 "$PW/ffmpeg-3/lib/novo" $NEW $NEW   # um arquivo tocado lá no fundo segura a unidade, e o velho do lado dele fica
+  echo b > "$PW/chromium_headless_shell-5/bin/chrome"; utime2 "$PW/chromium_headless_shell-5/bin/chrome" $((NOW60 - 480 * 3600)) $((NOW60 - 480 * 3600))   # parada há 20 d: dentro do prazo
+  echo b > "$PW/sem-versao/f"; utime2 "$PW/sem-versao/f" $OLD $OLD; echo solto > "$PW/solto.txt"; utime2 "$PW/solto.txt" $OLD $OLD   # nome fora do padrão e arquivo solto: não são unidade
+  echo b > "$B/outside/pw-alvo/f"; utime2 "$B/outside/pw-alvo/f" $OLD $OLD; ln -s "$B/outside/pw-alvo" "$PW/chromium-9"   # link com nome de unidade: não se desce por ele
+  echo b > "$GO/toolchain@v0.0.1-go1.26.5.darwin-arm64/bin/go"; echo b > "$GO/toolchain@v0.0.1-go1.26.5.darwin-arm64/lib/x"; echo b > "$GO/x/mod@v1/f"
+  utime2 "$GO/toolchain@v0.0.1-go1.26.5.darwin-arm64/bin/go" $OLD $OLD; utime2 "$GO/toolchain@v0.0.1-go1.26.5.darwin-arm64/lib/x" $OLD $OLD; utime2 "$GO/x/mod@v1/f" $OLD $OLD
+  chmod 444 "$GO/toolchain@v0.0.1-go1.26.5.darwin-arm64/bin/go"; chmod 555 "$GO/toolchain@v0.0.1-go1.26.5.darwin-arm64/bin" "$GO/toolchain@v0.0.1-go1.26.5.darwin-arm64/lib" "$GO/toolchain@v0.0.1-go1.26.5.darwin-arm64"   # o cache de módulos do go é só-leitura
+  echo b > "$HF/hub/models--a/blobs/b1"; utime2 "$HF/hub/models--a/blobs/b1" $OLD $OLD; echo b > "$HF/xet/c"; utime2 "$HF/xet/c" $NEW $OLD; echo tok > "$HF/token"; utime2 "$HF/token" $OLD $OLD
+  mkdir -p "$LS/sub" "$GL"
+  local f
+  for f in a.log a.log.3 x.out x.err held.log ledger.jsonl plano.json .x.lock lista.csv "sub/d.log"; do echo x > "$LS/$f"; utime2 "$LS/$f" $((NOW60 - 400 * 3600)) $((NOW60 - 400 * 3600)); done   # 16,7 d
+  echo x > "$LS/y.log"; utime2 "$LS/y.log" $((NOW60 - 12 * 3600)) $((NOW60 - 12 * 3600)); echo x > "$LS/m.log"; utime2 "$LS/m.log" $((NOW60 - 240 * 3600)) $((NOW60 - 240 * 3600))   # 12 h e 10 d: dentro do prazo
+  echo x > "$B/outside/alvo-log.txt"; ln -s "$B/outside/alvo-log.txt" "$LS/l.log"; echo x > "$GL/z.log"; utime2 "$GL/z.log" $((NOW60 - 400 * 3600)) $((NOW60 - 400 * 3600))
+  newstate; FAKE_LSOF_OPEN="$LS/held.log" runj run --state "$S" --now "$NOW60"
+  eq "lojas (dry-run): playwright conta 1 arquivo e 2 pastas (a unidade parada) e segura 2 (a aberta há 2 h e a com arquivo tocado no fundo); a de 20 d, parada mas dentro do prazo, também fica — 3" "$(cachev playwright decision)/$(cachev playwright files)/$(cachev playwright dirs)/$(cachev playwright kept_new)" "would_remove/1/2/3"
+  eq "lojas (dry-run): a toolchain do go conta 2 arquivos e 3 pastas; o huggingface, 1 arquivo e 3 pastas (o hub parado) e segura o xet usado há 2 h" "$(cachev go-toolchain files)/$(cachev go-toolchain dirs)/$(cachev hf files)/$(cachev hf dirs)/$(cachev hf kept_new)" "2/3/1/3/1"
+  eq "logs (dry-run): 4 arquivos de log velhos (a.log, a.log.3, x.out, x.err), o de 12 h e o de 10 d ficam por idade (2) e o aberto por um processo fica (1); o .gc/logs conta 1" "$(cachev logs-shared decision)/$(cachev logs-shared files)/$(cachev logs-shared kept_new)/$(cachev logs-shared kept_open)/$(cachev logs-gc files)" "would_remove/4/2/1/1"
+  eq "dry-run: nada saiu do disco (loja, go, huggingface e logs)" "$(test -e "$PW/chromium-1/bin/chrome" && test -e "$GO/toolchain@v0.0.1-go1.26.5.darwin-arm64/bin/go" && test -e "$HF/hub/models--a/blobs/b1" && test -e "$LS/a.log" && test -e "$GL/z.log" && echo ficou)/$RC/$(jf sweep result)" "ficou/0/LIMPO"
+  newstate; FAKE_LSOF_OPEN="$LS/held.log" runj run --apply --state "$S" --now "$NOW60"
+  eq "apply: rc 0, LIMPO, sem erro" "$RC/$(jf sweep result)/$(jf sweep caches.errors)" "0/LIMPO/0"
+  chkno "loja: a unidade do playwright parada há 37 d sai inteira, com a pasta dela" test -e "$PW/chromium-1"
+  chk "loja: a unidade instalada há 37 d mas aberta há 2 h (atime) fica" test -f "$PW/chromium_headless_shell-2/bin/chrome"
+  chk "loja: a unidade com um arquivo tocado no fundo fica inteira, o velho dela também" test -f "$PW/ffmpeg-3/lib/velho" -a -f "$PW/ffmpeg-3/lib/novo"
+  chk "loja: a unidade parada há 20 d (dentro do prazo de 30) fica" test -f "$PW/chromium_headless_shell-5/bin/chrome"
+  chk "loja: nome fora do padrão e arquivo solto na raiz não são tocados" test -f "$PW/sem-versao/f" -a -f "$PW/solto.txt"
+  chk "loja: o link com nome de unidade não é seguido (o link e o alvo ficam)" test -L "$PW/chromium-9" -a -f "$B/outside/pw-alvo/f"
+  chk "loja: a RAIZ da loja nunca sai" test -d "$PW"
+  chkno "loja: a toolchain do go (pastas só-leitura) sai inteira" test -e "$GO/toolchain@v0.0.1-go1.26.5.darwin-arm64"
+  chk "loja: o que não é toolchain na mesma raiz do go não é tocado" test -f "$GO/x/mod@v1/f"
+  chkno "loja: o hub do huggingface parado sai inteiro" test -e "$HF/hub"
+  chk "loja: o xet usado há 2 h fica, e o token solto na raiz também" test -f "$HF/xet/c" -a -f "$HF/token"
+  chkno "logs: os de nome de log e velhos saem (.log, .log.N, .out, .err)" test -e "$LS/a.log" -o -e "$LS/a.log.3" -o -e "$LS/x.out" -o -e "$LS/x.err"
+  chk "logs: o de 12 h e o de 10 d ficam" test -f "$LS/y.log" -a -f "$LS/m.log"
+  chk "logs: o log velho que um processo tem aberto fica" test -f "$LS/held.log"
+  chk "logs: o que não tem nome de log (jsonl, json, lock, csv) fica, velho que seja" test -f "$LS/ledger.jsonl" -a -f "$LS/plano.json" -a -f "$LS/.x.lock" -a -f "$LS/lista.csv"
+  chk "logs: arquivo dentro de pasta não é tocado" test -f "$LS/sub/d.log"
+  chk "logs: o link «l.log» não é seguido nem removido (o link e o alvo ficam)" test -L "$LS/l.log" -a -f "$B/outside/alvo-log.txt"
+  chkno "logs: o log velho do .gc/logs sai" test -e "$GL/z.log"
+  chk "logs: a RAIZ dos logs nunca sai" test -d "$LS" -a -d "$GL"
+  chmod -R u+w "$GO" 2>/dev/null; return 0   # o que um mutante deixou só-leitura não pode travar a limpeza do mundo
+}
+sc_rootsdeadline() {   # o prazo da passada também vale DENTRO das lojas e dos logs: estourou, nada mais sai. As guardas de dentro só são alcançadas se o prazo estoura depois da guarda do pass_caches, então o relógio é falsificado por função e por ordem da leitura
+  world "$T/rootsdeadline"
+  local LS="$HOME/shared/logs" GL="$HOME/gt/.gascity-gastown-hq/.gc/logs" PW="$HOME/Library/Caches/ms-playwright" GO="$HOME/go/pkg/mod/golang.org" HF="$HOME/.cache/huggingface" OLD
+  NOW60=$(( $(date +%s) + 60 * 86400 )); OLD=$((NOW60 - 900 * 3600))
+  seed() {   # uma unidade parada em cada loja e um log velho em cada raiz de log
+    mkdir -p "$LS" "$GL" "$PW/chromium-1" "$GO/toolchain@v1" "$HF/hub"
+    local f
+    for f in "$LS/a.log" "$GL/z.log" "$PW/chromium-1/f" "$GO/toolchain@v1/f" "$HF/hub/f"; do echo x > "$f"; utime2 "$f" $OLD $OLD; done
+  }
+  local ST_ALL="" LG_ALL=""   # o que ficou: p = playwright, g = go, h = hf; s = logs-shared, c = logs-gc
+  seed; newstate; runj run --apply --state "$S" --now "$NOW60" --max-seconds 0.000001
+  eq "prazo: estourou antes de tudo — as lojas e os logs não saem (PARCIAL, rc 0)" "$(outf result)/$RC/$(test -f "$LS/a.log" -a -f "$GL/z.log" -a -f "$PW/chromium-1/f" -a -f "$GO/toolchain@v1/f" -a -f "$HF/hub/f" && echo ficaram)" "PARCIAL/0/ficaram"
+  seed; newstate; runlate sweep_stores 1 run --apply --state "$S" --now "$NOW60"
+  eq "prazo que estoura ao começar as lojas: nenhuma loja é varrida (as 3 unidades ficam), os logs seguem (saem) e a passada é PARCIAL (rc 0)" "$(outf result)/$RC/$(test -e "$PW/chromium-1" && echo p)$(test -e "$GO/toolchain@v1" && echo g)$(test -e "$HF/hub" && echo h)/$(test -e "$LS/a.log" || test -e "$GL/z.log" || echo logs-fora)" "PARCIAL/0/pgh/logs-fora"
+  seed; newstate; runlate sweep_stores 2 run --apply --state "$S" --now "$NOW60"
+  eq "prazo que estoura na primeira unidade da primeira loja: o playwright fica, a passada é PARCIAL, e as outras lojas (que leem o relógio de verdade) seguem e saem" "$(outf result)/$RC/$(test -e "$PW/chromium-1" && echo p)$(test -e "$GO/toolchain@v1" && echo g)$(test -e "$HF/hub" && echo h)" "PARCIAL/0/p"
+  seed; newstate; runlate sweep_logs 1 run --apply --state "$S" --now "$NOW60"
+  eq "prazo que estoura ao começar os logs: nenhum log sai (os 2 ficam), as lojas já tinham saído, e a passada é PARCIAL (rc 0)" "$(outf result)/$RC/$(test -e "$LS/a.log" && echo s)$(test -e "$GL/z.log" && echo c)/$(test -e "$PW/chromium-1" || echo lojas-fora)" "PARCIAL/0/sc/lojas-fora"
+  seed; newstate; runlate sweep_logs 2 run --apply --state "$S" --now "$NOW60"
+  eq "prazo que estoura no primeiro arquivo do primeiro log: o logs-shared fica, a passada é PARCIAL, e o logs-gc (relógio de verdade) segue e sai" "$(outf result)/$RC/$(test -e "$LS/a.log" && echo s)$(test -e "$GL/z.log" && echo c)" "PARCIAL/0/s"
+}
+sc_rootsfail() {   # o que não se lê não sai: lsof sem resposta, raiz de log que é link, unidade com pasta que não abre
+  world "$T/rootsfail"
+  local LS="$HOME/shared/logs" GL="$HOME/gt/.gascity-gastown-hq/.gc/logs" PW="$HOME/Library/Caches/ms-playwright" OLD
+  NOW60=$(( $(date +%s) + 60 * 86400 )); OLD=$((NOW60 - 900 * 3600))
+  mkdir -p "$LS" "$GL"; echo x > "$LS/a.log"; echo x > "$GL/z.log"; utime2 "$LS/a.log" $OLD $OLD; utime2 "$GL/z.log" $OLD $OLD
+  newstate; FAKE_LSOF_D=fail runj run --apply --state "$S" --now "$NOW60"
+  eq "logs com o lsof sem resposta (rc 7): as 2 raízes são puladas «unreadable» com 2 erros, ERROS (rc 1), e nenhum log sai" "$RC/$(jf sweep result)/$(jf sweep caches.skipped.unreadable)/$(jf sweep caches.errors)/$(test -f "$LS/a.log" -a -f "$GL/z.log" && echo ficaram)" "1/ERROS/2/2/ficaram"
+  newstate; FAKE_LSOF_D=warn runj run --apply --state "$S" --now "$NOW60"
+  eq "logs com o lsof que avisa no stderr (rc 1 com erro): também é «não sei» — puladas, 2 erros, ERROS, nada sai" "$RC/$(jf sweep result)/$(jf sweep caches.errors)/$(test -f "$LS/a.log" -a -f "$GL/z.log" && echo ficaram)" "1/ERROS/2/ficaram"
+  newstate; FAKE_LSOF=fail runj run --apply --state "$S" --now "$NOW60"
+  eq "logs: o lsof que falha só no cwd (a passada de worktrees fica sem resposta) não impede o log velho de sair: a leitura dos abertos é outra" "$(test -e "$LS/a.log" || echo saiu)" "saiu"
+  world "$T/rootsfail2"
+  mkdir -p "$B/outside/logs-reais" "$HOME/shared" "$HOME/Library/Caches/ms-playwright/chromium-1/dentro"; echo x > "$B/outside/logs-reais/a.log"; utime2 "$B/outside/logs-reais/a.log" $OLD $OLD; ln -s "$B/outside/logs-reais" "$HOME/shared/logs"
+  echo b > "$HOME/Library/Caches/ms-playwright/chromium-1/f"; utime2 "$HOME/Library/Caches/ms-playwright/chromium-1/f" $OLD $OLD; echo b > "$HOME/Library/Caches/ms-playwright/chromium-1/dentro/g"; utime2 "$HOME/Library/Caches/ms-playwright/chromium-1/dentro/g" $OLD $OLD
+  if [ "$(id -u)" != 0 ]; then chmod 000 "$HOME/Library/Caches/ms-playwright/chromium-1/dentro"; fi   # uma pasta dentro da unidade que não abre: não provei que ela está parada
+  newstate; runj run --apply --state "$S" --now "$NOW60"
+  chmod 755 "$HOME/Library/Caches/ms-playwright/chromium-1/dentro" 2>/dev/null
+  eq "logs: raiz que é link é pulada «root_is_symlink» e o alvo fica" "$(cachev logs-shared decision)/$(cachev logs-shared reason)/$(test -f "$B/outside/logs-reais/a.log" && echo ficou)" "skipped/root_is_symlink/ficou"
+  if [ "$(id -u)" = 0 ]; then ok "loja com pasta que não abre: root ignora chmod — cenário fora"; else
+    eq "loja: a unidade com uma pasta dentro que não abre fica inteira, e conta 1 erro (ERROS, rc 1)" "$RC/$(jf sweep result)/$(cachev playwright errors)/$(test -f "$HOME/Library/Caches/ms-playwright/chromium-1/f" && echo ficou)" "1/ERROS/1/ficou"
+  fi
 }
 sc_sweeptree() {   # duas regras da varredura que o CLI não alcança de forma determinística, chamando sweep_tree/sweep_root direto: o limite de dispositivo (o selftest não monta volume: o dev da raiz é forjado) e o prazo que acaba no meio da árvore
   world "$T/sweeptree"
@@ -665,7 +780,7 @@ sc_install() {
 scenarios() {
   sc_core; sc_age; sc_inert; sc_gitfail; sc_index; sc_usage; sc_logfail; sc_logrotate; sc_deadline
   sc_mode; sc_cap; sc_removefail; sc_branchsha; sc_realproc; sc_lock; sc_recheck; sc_root
-  sc_caches; sc_cacheage; sc_cachefail; sc_sweeptree; sc_install
+  sc_caches; sc_cacheage; sc_cachefail; sc_roots; sc_rootsfail; sc_rootsdeadline; sc_sweeptree; sc_install
 }
 
 # ---- 0) o zelador existe, compila e só remove pelo git ----------------------------------------------------------------------------------------------------------------------
@@ -673,14 +788,14 @@ if [ ! -f "$JSRC" ]; then
   no "o zelador existe (scripts/mini16-janitor.py)" "arquivo ausente: $JSRC"
 else
   chk "o zelador compila (python3 -I)" python3 -I -c 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' "$JSRC"
-  eq "o código só apaga direto (os.unlink, os.rmdir…) nas duas varreduras de cache; worktree e branch saem só pelo git" "$(python3 -I - "$JSRC" <<'PY'
+  eq "o código só apaga direto (os.unlink, os.rmdir…) nas varreduras de cache, de lojas e de logs; worktree e branch saem só pelo git" "$(python3 -I - "$JSRC" <<'PY'
 import ast, sys
 tree = ast.parse(open(sys.argv[1]).read())
 direct = ("remove", "unlink", "rmdir", "removedirs")
 print(",".join(sorted({f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) for n in ast.walk(f)
                        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and (n.value.id == "shutil" or (n.value.id == "os" and n.attr in direct))})))
 PY
-)" "sweep_pytest,sweep_tree"
+)" "sweep_logs,sweep_pytest,sweep_stores,sweep_tree"
   chkno "o código não usa rmtree, nem \"--force\"/\"-f\" em lugar nenhum" grep -qE 'rmtree|"--force"|"-f"' "$JSRC"
 fi
 scenarios
@@ -747,7 +862,7 @@ if [ -f "$JSRC" ] && [ "${MINI16_JANITOR_NO_MUTANTS:-}" != 1 ]; then
   mutant log-que-falha-sai-limpo sc_logfail '(["ERROS"] if res["errors"] or res["caches"]["errors"] or log.errors else [])' '(["ERROS"] if res["errors"] or res["caches"]["errors"] else [])'
   mutant lock-que-falha-derruba-a-limpeza sc_logfail '            lock = None' '            raise'
   mutant log-sem-rotacao sc_logrotate 'if os.path.exists(path) and os.path.getsize(path) > LOG_MAX:' 'if False:'
-  mutant prazo-ignorado sc_deadline '            if time.monotonic() >= ctx["deadline"]:' '            if False:'
+  mutant prazo-ignorado sc_deadline $'w["seen"] += 1\n            if time.monotonic() >= ctx["deadline"]:' $'w["seen"] += 1\n            if False:'
   # --- modo e trava: só `apply` (ou --apply) remove, e uma instância por vez
   mutant dry-run-remove sc_mode 'if res["mode"] != "apply" else remove_wt(' 'if False else remove_wt('
   mutant modo-palavra-inexata sc_mode '("apply", None) if word == "apply" else' '("apply", None) if word.lower() == "apply" else'
@@ -780,9 +895,9 @@ if [ -f "$JSRC" ] && [ "${MINI16_JANITOR_NO_MUTANTS:-}" != 1 ]; then
   mutant cache-dry-run-apaga sc_caches '    apply = res["mode"] == "apply"' '    apply = True'
   mutant cache-raiz-link-seguida sc_caches 'return None, "root_is_symlink"' 'return st, None'
   mutant cache-segue-link sc_caches 'follow_symlinks=False)  # um link, mesmo para pasta, é «arquivo»: nunca se desce por ele' 'follow_symlinks=True)'
-  mutant pytest-arvore-nova-apagada sc_caches 'if newest > cut:' 'if False:'
+  mutant pytest-arvore-nova-apagada sc_caches 'if newest > cut:  # algo novo lá no fundo' 'if False:  # algo novo lá no fundo'
   mutant pytest-nome-qualquer sc_caches 'if not re.fullmatch(r"pytest-[0-9]+", n) or not stat.S_ISDIR(st.st_mode) or' 'if not stat.S_ISDIR(st.st_mode) or'
-  mutant pytest-link-seguido sc_caches 'or not stat.S_ISDIR(st.st_mode) or st.st_uid != ctx["me"]:' 'or st.st_uid != ctx["me"]:'
+  mutant pytest-link-seguido sc_caches 'pytest-[0-9]+", n) or not stat.S_ISDIR(st.st_mode) or st.st_uid != ctx["me"]:' 'pytest-[0-9]+", n) or st.st_uid != ctx["me"]:'
   mutant cache-nao-roda-com-worktrees-inertes sc_cacheage '    pass_caches(ctx, res, log)  # independente dos worktrees: não lê tmux nem lsof, então roda também quando aquela passada ficou sem resposta (NAO-CONSEGUI)' $'    if not res["inert"]:\n        pass_caches(ctx, res, log)'
   mutant cache-prazo-npm sc_cacheage '".npm/_cacache", 7)' '".npm/_cacache", 14)'
   mutant cache-prazo-brew sc_cacheage '("brew", "Library/Caches/Homebrew", 14)' '("brew", "Library/Caches/Homebrew", 7)'
@@ -791,6 +906,29 @@ if [ -f "$JSRC" ] && [ "${MINI16_JANITOR_NO_MUTANTS:-}" != 1 ]; then
   mutant cache-prazo-restic sc_cacheage '("restic", "Library/Caches/restic", 30)' '("restic", "Library/Caches/restic", 7)'
   mutant pytest-horas-a-mais sc_cacheage 'PYTEST_HOURS = 24' 'PYTEST_HOURS = 48'
   mutant pytest-horas-a-menos sc_cacheage 'PYTEST_HOURS = 24' 'PYTEST_HOURS = 12'
+  mutant cache-prazo-pbh sc_cacheage '("pbh", ".whatsapp-automation/pbh_auto_cache", 30)' '("pbh", ".whatsapp-automation/pbh_auto_cache", 14)'
+  # --- lojas de ferramenta (a unidade inteira, pelo ÚLTIMO USO) e logs mortos (só nome de log, sem processo com o arquivo aberto)
+  mutant loja-sem-atime sc_roots '            if used and stat.S_ISREG(st.st_mode):' '            if False:'
+  mutant loja-prazo-a-menos sc_roots 'STORE_DAYS = 30' 'STORE_DAYS = 14'
+  mutant loja-prazo-a-mais sc_roots 'STORE_DAYS = 30' 'STORE_DAYS = 60'
+  mutant loja-decide-pela-pasta-so sc_roots '            newest, bad = tree_newest(path, st.st_dev, used=True)' '            newest, bad = stamp(st), 0'
+  mutant loja-nome-qualquer sc_roots 'if not re.fullmatch(unit, n) or not stat.S_ISDIR(st.st_mode) or st.st_uid != ctx["me"]:' 'if not stat.S_ISDIR(st.st_mode) or st.st_uid != ctx["me"]:'
+  mutant loja-segue-link sc_roots $'or not stat.S_ISDIR(st.st_mode) or st.st_uid != ctx["me"]:\n                continue  # link, arquivo solto (um token' $'or st.st_uid != ctx["me"]:\n                continue  # link, arquivo solto (um token'
+  mutant loja-sem-w-nas-pastas-so-leitura sc_roots $'            if apply:\n                sub["errors"] += make_writable(path, st.st_dev)' $'            if False:\n                sub["errors"] += make_writable(path, st.st_dev)'
+  mutant loja-pasta-que-nao-abre-vira-parada sc_rootsfail $'            if newest is None or bad:\n                ev["errors"] += 1\n                continue' $'            if newest is None:\n                ev["errors"] += 1\n                continue'
+  mutant log-prazo-a-mais sc_roots 'LOG_DAYS = 14' 'LOG_DAYS = 30'
+  mutant log-prazo-a-menos sc_roots 'LOG_DAYS = 14' 'LOG_DAYS = 7'
+  mutant log-nome-qualquer sc_roots ' or not re.fullmatch(LOG_NAME, e.name):' ':'
+  mutant log-aberto-apagado sc_roots '            if os.path.realpath(e.path) in opened:' '            if False:'
+  mutant log-link-seguido sc_roots 'if not stat.S_ISREG(st.st_mode) or st.st_uid != ctx["me"] or not re.fullmatch(LOG_NAME, e.name):' 'if st.st_uid != ctx["me"] or not re.fullmatch(LOG_NAME, e.name):'
+  mutant log-lsof-que-falha-vira-ninguem-aberto sc_rootsfail $'    if rc not in (0, 1) or err.strip():\n        return None' $'    if rc not in (0, 1) or err.strip():\n        return set()'
+  mutant log-lsof-que-avisa-vira-ninguem-aberto sc_rootsfail '    if rc not in (0, 1) or err.strip():' '    if rc not in (0, 1):'
+  mutant log-lsof-sem-resposta-sem-erro sc_rootsfail $'    c = res["caches"]\n    ev = {"v": 1, "ts": iso(ctx["now"]), "event": "cache", "key": key, "root": root, "mode": res["mode"], "files": 0, "dirs": 0, "kb": 0, "kept_new": 0, "errors": 0, "decision": "skipped", "reason": why}\n    c["skipped"][why] = c["skipped"].get(why, 0) + 1\n    if why == "unreadable":\n        ev["errors"] += 1\n        c["errors"] += 1' $'    c = res["caches"]\n    ev = {"v": 1, "ts": iso(ctx["now"]), "event": "cache", "key": key, "root": root, "mode": res["mode"], "files": 0, "dirs": 0, "kb": 0, "kept_new": 0, "errors": 0, "decision": "skipped", "reason": why}\n    c["skipped"][why] = c["skipped"].get(why, 0) + 1'
+  mutant loja-prazo-da-passada-ignorado sc_rootsdeadline $'for key, rel, unit in STORES:\n        if time.monotonic() >= ctx["deadline"]:' $'for key, rel, unit in STORES:\n        if False:'
+  mutant loja-prazo-por-unidade-ignorado sc_rootsdeadline $'for n in names:\n            if time.monotonic() >= ctx["deadline"]:' $'for n in names:\n            if False:'
+  mutant log-prazo-da-passada-ignorado sc_rootsdeadline $'for key, rel in LOGS:\n        if time.monotonic() >= ctx["deadline"]:' $'for key, rel in LOGS:\n        if False:'
+  mutant log-prazo-por-arquivo-ignorado sc_rootsdeadline $'for e in entries:\n            if time.monotonic() >= ctx["deadline"]:' $'for e in entries:\n            if False:'
+  mutant log-dry-run-apaga sc_roots $'            if apply:\n                # vazio (sumiu no meio) → já saiu; falhou/ilegível (sem permissão, flag imutável)' $'            if True:\n                # vazio (sumiu no meio) → já saiu; falhou/ilegível (sem permissão, flag imutável)'
   mutant cache-outro-dispositivo-entra sc_sweeptree $'                if st.st_dev == dev:\n                    dirs.append((e.path, st, d))' $'                if True:\n                    dirs.append((e.path, st, d))'
   mutant cache-prazo-ignorado-na-arvore sc_sweeptree '            if time.monotonic() >= deadline:' '            if False:'
   mutant cache-prazo-sem-parcial sc_sweeptree $'    except Budget:\n        res["partial"] = True' $'    except Budget:\n        pass'
