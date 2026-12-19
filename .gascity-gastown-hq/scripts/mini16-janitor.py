@@ -20,7 +20,7 @@ CACHES  npm (~/.npm/_cacache, 7 dias), Homebrew (~/Library/Caches/Homebrew, 14),
   pytest-N: só a árvore inteira, quando o arquivo mais novo dela passa de 24 h (um teste pode estar rodando); `pytest-current`, link e arquivo solto não são tocados. Sem apply só conta (`would_remove`). Não depende de tmux nem de lsof: roda
   também quando a passada de worktrees não teve resposta. Mais um cache de arquivo solto, o `pbh` (~/.whatsapp-automation/pbh_auto_cache, 30 dias), no mesmo molde.
   LOJAS DE FERRAMENTA (30 dias): ~/Library/Caches/ms-playwright/<nome>-<n>, ~/go/pkg/mod/golang.org/toolchain@*, ~/.cache/huggingface/{hub,xet}. A UNIDADE sai inteira, e só se NADA na árvore dela foi tocado nem USADO há 30 dias (max de mtime, ctime e atime
-  dos arquivos): arquivo velho solto dentro de uma instalação em uso a quebraria. O atime de pasta não conta (listar a pasta o move). As pastas só-leitura do cache de módulos do go ganham o «w» (só dentro da unidade já provada parada) para o unlink caber.
+  dos arquivos): arquivo velho solto dentro de uma instalação em uso a quebraria. O atime de pasta não conta (listar a pasta o move). As pastas só-leitura do cache de módulos do go ganham o «w» (só dentro da unidade já provada parada) para o unlink caber; se alguma não ganha, a unidade fica INTEIRA (nada é varrido) e o erro conta.
   Um token ou qualquer arquivo solto na raiz não é unidade e não é tocado. Premissa conferida no 16: o volume de dados grava atime (o chrome-headless-shell em uso tem o atime de hoje).
   LOGS MORTOS (14 dias): arquivo SOLTO em ~/shared/logs e em ~/gt/.gascity-gastown-hq/.gc/logs com nome de log (.log, .log.N, .out, .err), do dono, parado há 14 dias (max de mtime e ctime) e SEM processo com ele aberto (lsof +D da raiz, lido antes
   de apagar: lsof sem resposta = a raiz inteira é pulada, com o erro contado). Não desce em pasta, não segue link, e não toca o que não tem nome de log (.jsonl, .json, .csv, .lock, .sh, ledger e undo).
@@ -777,7 +777,11 @@ def sweep_stores(ctx, res, log, apply):
             sub = {"files": 0, "dirs": 0, "kb": 0, "kept_new": 0, "errors": 0}
             out_of_time = False
             if apply:
-                sub["errors"] += make_writable(path, st.st_dev)
+                # vazio (0: toda pasta da unidade ganhou o «w» ou já o tinha) → segue para a varredura; falhou (chmod ou listagem negados em alguma pasta) → a unidade fica INTEIRA, sem varrer, e o erro conta por pasta: varrer assim a deixaria pela metade
+                bad_w = make_writable(path, st.st_dev)
+                if bad_w:
+                    ev["errors"] += bad_w
+                    continue
             try:
                 sweep_tree(path, st.st_dev, float("inf"), apply, ctx["deadline"], sub)  # a unidade inteira já provou estar parada: tudo nela é «velho»
             except Budget:
