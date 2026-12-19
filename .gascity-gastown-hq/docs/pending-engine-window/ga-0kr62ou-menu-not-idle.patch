@@ -1,0 +1,443 @@
+diff --git a/cmd/gc/cmd_nudge.go b/cmd/gc/cmd_nudge.go
+index f08f37a1a6..3818882741 100644
+--- a/cmd/gc/cmd_nudge.go
++++ b/cmd/gc/cmd_nudge.go
+@@ -1288,6 +1288,15 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store beads.Store, sp ru
+ 		Wake:     worker.NudgeWakeLiveOnly,
+ 	})
+ 	if err != nil {
++		if errors.Is(err, runtime.ErrNudgeDeferred) {
++			// The session shows an open selection menu (ga-0kr62ou): not a
++			// failure and not an attempt, just not now. Keep the reminders
++			// queued; the poller retries on its next round.
++			if recErr := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(items)); recErr != nil {
++				return false, recErr
++			}
++			return false, nil
++		}
+ 		telemetry.RecordNudge(context.Background(), target.agentKey(), err)
+ 		if errors.Is(err, runtime.ErrSessionNotFound) {
+ 			if recErr := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(items)); recErr != nil {
+diff --git a/cmd/gc/cmd_nudge_test.go b/cmd/gc/cmd_nudge_test.go
+index 6c3dbc5dc7..45d4c840c2 100644
+--- a/cmd/gc/cmd_nudge_test.go
++++ b/cmd/gc/cmd_nudge_test.go
+@@ -51,6 +51,15 @@ func (p *providerMissNudgeProvider) NudgeNow(name string, content []runtime.Cont
+ 	return fmt.Errorf("%w: provider does not own %q", runtime.ErrSessionNotFound, name)
+ }
+ 
++type menuOpenNudgeProvider struct {
++	*runtime.Fake
++}
++
++func (p *menuOpenNudgeProvider) Nudge(name string, content []runtime.ContentBlock) error {
++	_ = p.Fake.Nudge(name, content)
++	return fmt.Errorf("%w: %s", runtime.ErrNudgeDeferred, name)
++}
++
+ type missingNudgeBeadStore struct {
+ 	*beads.MemStore
+ 	missingID string
+@@ -2761,6 +2770,55 @@ func TestTryDeliverQueuedNudgesByPollerKeepsACPProviderMissRecoverable(t *testin
+ 	}
+ }
+ 
++// ga-0kr62ou: a session whose terminal shows an open selection menu is not a
++// failed delivery: the reminder stays queued, with no attempt burned and no
++// dead letter, however many rounds the menu stays open.
++func TestTryDeliverQueuedNudgesByPollerKeepsReminderQueuedWhileMenuOpen(t *testing.T) {
++	t.Setenv("GC_BEADS", "file")
++	dir := t.TempDir()
++	now := time.Now().Add(-1 * time.Minute)
++	if err := enqueueQueuedNudge(dir, newQueuedNudge("worker", "[mail] You have mail from human", now)); err != nil {
++		t.Fatalf("enqueueQueuedNudge: %v", err)
++	}
++
++	fake := &menuOpenNudgeProvider{Fake: runtime.NewFake()}
++	if err := fake.Start(context.Background(), "sess-worker", runtime.Config{}); err != nil {
++		t.Fatalf("Start: %v", err)
++	}
++	idleSince := time.Now().Add(-10 * time.Second)
++	fake.Activity = map[string]time.Time{"sess-worker": idleSince}
++
++	target := nudgeTarget{
++		cityPath:    dir,
++		transport:   "acp",
++		agent:       config.Agent{Name: "worker", Session: "acp"},
++		resolved:    &config.ResolvedProvider{Name: "codex"},
++		sessionName: "sess-worker",
++	}
++	obs := worker.LiveObservation{Running: true, LastActivity: &idleSince}
++
++	for i := 0; i < defaultQueuedNudgeMaxAttempts+2; i++ {
++		delivered, err := tryDeliverQueuedNudgesByPoller(target, openNudgeBeadStore(dir), fake, 3*time.Second, obs)
++		if err != nil {
++			t.Fatalf("tryDeliverQueuedNudgesByPoller round %d: %v", i+1, err)
++		}
++		if delivered {
++			t.Fatalf("delivered = true on round %d, want the reminder held while the menu is open", i+1)
++		}
++	}
++
++	pending, inFlight, dead, err := listQueuedNudgesForTarget(dir, target, time.Now())
++	if err != nil {
++		t.Fatalf("listQueuedNudgesForTarget: %v", err)
++	}
++	if len(pending) != 1 || len(inFlight) != 0 || len(dead) != 0 {
++		t.Fatalf("pending/inFlight/dead = %d/%d/%d, want 1/0/0", len(pending), len(inFlight), len(dead))
++	}
++	if pending[0].Attempts != 0 {
++		t.Fatalf("attempts = %d, want 0: an open menu is not a failed delivery", pending[0].Attempts)
++	}
++}
++
+ func TestCmdNudgeDrainStampsLastNudgeDeliveredAt(t *testing.T) {
+ 	for _, tc := range []struct {
+ 		name   string
+diff --git a/internal/runtime/runtime.go b/internal/runtime/runtime.go
+index da475a8738..800fd49017 100644
+--- a/internal/runtime/runtime.go
++++ b/internal/runtime/runtime.go
+@@ -50,6 +50,12 @@ var ErrSessionDiedDuringStartup = errors.New("session died during startup")
+ // dispatch with errors.Is.
+ var ErrSessionNotFound = errors.New("session not found")
+ 
++// ErrNudgeDeferred reports that a nudge was NOT typed into the session because
++// its terminal shows an open selection menu (an AskUserQuestion, a tool
++// permission dialog). Text typed there is taken as the human's answer, so the
++// caller must keep the message queued and retry later (ga-0kr62ou).
++var ErrNudgeDeferred = errors.New("nudge deferred: session shows an open selection menu")
++
+ // IsSessionGone reports whether err represents a "the session is not
+ // there" condition — either ErrSessionNotFound or the legacy provider
+ // phrasings that predate the sentinel (tmux/subprocess providers may
+diff --git a/internal/runtime/tmux/adapter.go b/internal/runtime/tmux/adapter.go
+index 43f33e47c2..95e359d5a3 100644
+--- a/internal/runtime/tmux/adapter.go
++++ b/internal/runtime/tmux/adapter.go
+@@ -499,6 +499,14 @@ func (p *Provider) Nudge(name string, content []runtime.ContentBlock) error {
+ 		// but Claude's cooperative queue will handle it at the next turn.
+ 		_ = p.tm.WaitForIdle(context.Background(), name, idleTimeout)
+ 	}
++	// The wait above is best-effort and falls through on timeout, which is
++	// right for a busy agent (Claude queues the text) but wrong for an open
++	// selection menu: the text would be taken as the human's answer
++	// (ga-0kr62ou). A failed capture (session gone) falls through to the
++	// pre-existing behaviour. NudgeNow stays the explicit override.
++	if open, err := p.tm.HasOpenMenu(name); err == nil && open {
++		return fmt.Errorf("%w: %s", runtime.ErrNudgeDeferred, name)
++	}
+ 	return p.NudgeNow(name, content)
+ }
+ 
+diff --git a/internal/runtime/tmux/menu_guard_test.go b/internal/runtime/tmux/menu_guard_test.go
+new file mode 100644
+index 0000000000..0288de9aab
+--- /dev/null
++++ b/internal/runtime/tmux/menu_guard_test.go
+@@ -0,0 +1,68 @@
++package tmux
++
++import (
++	"errors"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/gastownhall/gascity/internal/runtime"
++)
++
++// ga-0kr62ou: cases beyond the locked reproduction in menu_idle_repro_test.go.
++
++func TestPaneShowsOpenMenu(t *testing.T) {
++	later := strings.Repeat("⏺ later output line\n", openMenuObservationLines+5)
++	tests := []struct {
++		name string
++		pane string
++		want bool
++	}{
++		{"AskUserQuestion menu", askUserQuestionPane, true},
++		{"permission dialog", permissionDialogPane, true},
++		{"footer only", "x\nEnter to select · Esc to cancel\n", true},
++		{"footer with NBSP indent", "x\n\u00a0\u00a0Enter to select · ↑/↓ to navigate\n", true},
++		{"chat option only", "  4. Chat about this\n", true},
++		{"chat option under the cursor", "❯ 4. Chat about this\n", true},
++		{"idle prompt", idleClaudePane, false},
++		{"empty", "", false},
++		{"agent prose quoting the footer", "⏺ the footer reads Enter to select · Esc to cancel, so it is a menu\n❯ \n", false},
++		{"agent prose quoting the option", "⏺ the last option is 4. Chat about this\n❯ \n", false},
++		{"menu long gone into scrollback", askUserQuestionPane + later + "❯ \n", false},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			if got := paneShowsOpenMenu(strings.Split(tt.pane, "\n")); got != tt.want {
++				t.Errorf("paneShowsOpenMenu = %v, want %v", got, tt.want)
++			}
++		})
++	}
++}
++
++func TestProviderNudgeDefersWithSentinelOnOpenMenu(t *testing.T) {
++	fe := &menuPaneExecutor{pane: askUserQuestionPane}
++	cfg := DefaultConfig()
++	cfg.NudgeIdleTimeout = 600 * time.Millisecond
++	p := &Provider{tm: &Tmux{cfg: cfg, exec: fe}}
++
++	err := p.Nudge("mayor", runtime.TextContent("reminder"))
++
++	if !errors.Is(err, runtime.ErrNudgeDeferred) {
++		t.Fatalf("Nudge = %v, want runtime.ErrNudgeDeferred so the poller keeps the reminder queued", err)
++	}
++	if typed := fe.typedKeys(); len(typed) != 0 {
++		t.Fatalf("typed into the menu: %v", typed)
++	}
++}
++
++func TestProviderNudgeNowStaysTheExplicitOverride(t *testing.T) {
++	fe := &menuPaneExecutor{pane: askUserQuestionPane}
++	p := &Provider{tm: &Tmux{cfg: DefaultConfig(), exec: fe}}
++
++	if err := p.NudgeNow("mayor", runtime.TextContent("operator typed this on purpose")); err != nil {
++		t.Fatalf("NudgeNow = %v, want nil: the explicit immediate path is not guarded", err)
++	}
++	if len(fe.typedKeys()) == 0 {
++		t.Fatal("NudgeNow typed nothing")
++	}
++}
+diff --git a/internal/runtime/tmux/menu_idle_repro_test.go b/internal/runtime/tmux/menu_idle_repro_test.go
+new file mode 100644
+index 0000000000..196e4565d0
+--- /dev/null
++++ b/internal/runtime/tmux/menu_idle_repro_test.go
+@@ -0,0 +1,159 @@
++package tmux
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/gastownhall/gascity/internal/runtime"
++)
++
++// ga-0kr62ou: a deferred reminder was typed into the Mayor's open
++// AskUserQuestion menu and recorded as the human's answer. The menu paints
++// its highlighted option as "❯ 1. <label>", which starts with the ready-prompt
++// prefix "❯ ", and a menu waiting for a human shows no "esc to interrupt"
++// footer, so WaitForIdle read it as an idle prompt and Provider.Nudge typed
++// the reminder (plus Enter) into the free-text option.
++//
++// These tests use only symbols that exist on the unpatched base, so they fail
++// on behaviour, not on compilation.
++
++// menuPaneExecutor serves one fixed pane for every capture-pane call and
++// records every tmux command, so a test can assert that nothing was typed.
++type menuPaneExecutor struct {
++	mu    sync.Mutex
++	pane  string
++	calls [][]string
++}
++
++func (m *menuPaneExecutor) execute(args []string) (string, error) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	cp := make([]string, len(args))
++	copy(cp, args)
++	m.calls = append(m.calls, cp)
++	for _, a := range args {
++		if a == "capture-pane" {
++			return m.pane, nil
++		}
++	}
++	return "", nil
++}
++
++func (m *menuPaneExecutor) executeCtx(_ context.Context, args []string) (string, error) {
++	return m.execute(args)
++}
++
++// typedKeys reports the recorded tmux commands that would put text or keys
++// into the pane.
++func (m *menuPaneExecutor) typedKeys() [][]string {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	var typed [][]string
++	for _, c := range m.calls {
++		for _, a := range c {
++			if a == "send-keys" || a == "load-buffer" || a == "paste-buffer" {
++				typed = append(typed, c)
++				break
++			}
++		}
++	}
++	return typed
++}
++
++const (
++	menuRule = "────────────────────────────────────────────────────────"
++
++	// A real Claude Code AskUserQuestion menu (claude 2.1.302 layout): the
++	// last option is always "Chat about this" and the footer is "Enter to
++	// select · ↑/↓ to navigate · Esc to cancel".
++	askUserQuestionPane = "❯ faca o mockup\n" + menuRule + "\n" +
++		" ☐ Direcao\n\nQual direcao seguir para o mockup?\n\n" +
++		"❯ 1. A: densa\n     Ganha: tudo a vista. Perde: ruido.\n" +
++		"  2. B: limpa\n     Ganha: foco. Perde: mais cliques.\n" +
++		"  3. Type something.\n" + menuRule + "\n" +
++		"  4. Chat about this\n\n" +
++		"Enter to select · ↑/↓ to navigate · Esc to cancel\n"
++
++	// A tool-permission dialog: same cursor glyph, same footer.
++	permissionDialogPane = "● Bash(rm -rf build)\n\n" +
++		"Do you want to proceed?\n" +
++		"❯ 1. Yes\n  2. No, and tell Claude what to do differently\n\n" +
++		"Enter to select · ↑/↓ to navigate · Esc to cancel\n"
++
++	// The normal idle prompt, which must keep reading as idle.
++	idleClaudePane = "⏺ pronto\n\n" + menuRule + "\n❯ \n" + menuRule + "\n" +
++		"  ⏵⏵ bypass permissions on\n"
++)
++
++func TestWaitForIdleOpenMenuIsNotIdle(t *testing.T) {
++	tests := []struct {
++		name     string
++		pane     string
++		wantIdle bool
++	}{
++		{"AskUserQuestion menu is not idle", askUserQuestionPane, false},
++		{"permission dialog is not idle", permissionDialogPane, false},
++		{"plain idle prompt stays idle", idleClaudePane, true},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			tm := &Tmux{cfg: DefaultConfig(), exec: &menuPaneExecutor{pane: tt.pane}}
++			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++			defer cancel()
++
++			err := tm.WaitForIdle(ctx, "mayor", 900*time.Millisecond)
++
++			if tt.wantIdle && err != nil {
++				t.Fatalf("WaitForIdle = %v, want nil (idle prompt must still read as idle)", err)
++			}
++			if !tt.wantIdle && err == nil {
++				t.Fatalf("WaitForIdle = nil: an open menu waiting for a human was read as an idle prompt")
++			}
++			if !tt.wantIdle && !errors.Is(err, ErrIdleTimeout) {
++				t.Fatalf("WaitForIdle = %v, want ErrIdleTimeout", err)
++			}
++		})
++	}
++}
++
++func TestProviderNudgeDoesNotTypeIntoOpenMenu(t *testing.T) {
++	reminder := "<system-reminder>\nYou have a deferred reminder that was queued until a safe boundary:\n\n" +
++		"- [mail] You have mail from human\n\nHandle them after this turn.\n</system-reminder>\n"
++
++	tests := []struct {
++		name      string
++		pane      string
++		wantTyped bool
++	}{
++		{"AskUserQuestion menu", askUserQuestionPane, false},
++		{"permission dialog", permissionDialogPane, false},
++		{"plain idle prompt is still nudged", idleClaudePane, true},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			fe := &menuPaneExecutor{pane: tt.pane}
++			cfg := DefaultConfig()
++			cfg.NudgeIdleTimeout = 600 * time.Millisecond // the wait-idle step must not hang the test
++			p := &Provider{tm: &Tmux{cfg: cfg, exec: fe}}
++
++			_ = p.Nudge("mayor", runtime.TextContent(reminder))
++
++			typed := fe.typedKeys()
++			if tt.wantTyped && len(typed) == 0 {
++				t.Fatalf("an idle prompt was not nudged; tmux calls: %v", fe.calls)
++			}
++			if !tt.wantTyped && len(typed) > 0 {
++				var sb strings.Builder
++				for _, c := range typed {
++					sb.WriteString(strings.Join(c, " "))
++					sb.WriteString("\n")
++				}
++				t.Fatalf("the reminder was typed into an open menu (it becomes the human's answer):\n%s", sb.String())
++			}
++		})
++	}
++}
+diff --git a/internal/runtime/tmux/tmux.go b/internal/runtime/tmux/tmux.go
+index 2cd290c8ae..ea4a5fb6f9 100644
+--- a/internal/runtime/tmux/tmux.go
++++ b/internal/runtime/tmux/tmux.go
+@@ -2695,6 +2695,16 @@ func (t *Tmux) WaitForIdle(ctx context.Context, session string, timeout time.Dur
+ 			continue
+ 		}
+ 
++		// An open selection menu is waiting for a human, not idle: its
++		// "❯ 1. <label>" cursor line would otherwise pass for the prompt.
++		if paneShowsOpenMenu(lines) {
++			consecutiveIdle = 0
++			if err := waitForIdlePoll(ctx); err != nil {
++				return err
++			}
++			continue
++		}
++
+ 		// Scan captured lines for the prompt prefix.
+ 		// Claude Code renders a status bar below the prompt line,
+ 		// so the prompt may not be the last non-empty line.
+@@ -2869,6 +2879,50 @@ func codexTranscriptTailContainsTurnAborted(tail string) bool {
+ // "(main)", "⏱️ Jun 4 02:57:04", or the "✻ Worked for 3m 38s" done marker.
+ var claudeBusySpinnerRe = regexp.MustCompile(`\([0-9]+[ms][^)]*[·•]`)
+ 
++// openMenuObservationLines bounds how far up the pane an open selection menu is
++// looked for: the menu is the bottom of the screen while it waits for a human,
++// so a menu left in scrollback by an earlier turn must not count.
++const openMenuObservationLines = 20
++
++// menuChatOptionRe matches the last option every Claude Code AskUserQuestion
++// menu ends with ("4. Chat about this"), with or without the selection cursor.
++var menuChatOptionRe = regexp.MustCompile(`^(?:❯\s*)?[0-9]+\.\s+Chat about this$`)
++
++// paneShowsOpenMenu reports whether the bottom of the captured pane is an open
++// Claude Code selection menu (AskUserQuestion or a tool-permission dialog)
++// that is waiting for a human. Such a menu paints its highlighted option as
++// "❯ 1. <label>", which starts with the ready-prompt prefix, and shows no
++// "esc to interrupt" footer, so neither the prompt scan nor
++// paneContainsBusyIndicator can tell it from an idle prompt; and text typed
++// into it is recorded as the human's answer (ga-0kr62ou).
++//
++// Both markers are anchored at the start of a line, so agent prose that merely
++// quotes them ("⏺ the footer says Enter to select ...") does not match.
++func paneShowsOpenMenu(lines []string) bool {
++	seen := 0
++	for i := len(lines) - 1; i >= 0 && seen < openMenuObservationLines; i-- {
++		trimmed := strings.TrimSpace(strings.ReplaceAll(lines[i], "\u00a0", " "))
++		if trimmed == "" {
++			continue
++		}
++		seen++
++		if strings.HasPrefix(trimmed, "Enter to select") || menuChatOptionRe.MatchString(trimmed) {
++			return true
++		}
++	}
++	return false
++}
++
++// HasOpenMenu reports whether the session's pane currently shows an open
++// selection menu (see paneShowsOpenMenu).
++func (t *Tmux) HasOpenMenu(session string) (bool, error) {
++	lines, err := t.CapturePaneLines(session, promptObservationLines)
++	if err != nil {
++		return false, err
++	}
++	return paneShowsOpenMenu(lines), nil
++}
++
+ // paneContainsBusyIndicator checks captured pane lines for signs that the agent
+ // is actively processing. Agent TUIs surface this differently: older Claude Code
+ // and Codex show "esc to interrupt"; current Claude Code shows a live spinner
