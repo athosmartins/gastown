@@ -338,9 +338,12 @@ o="$(PPM_GATE_LOG="$W/gate_nohist.jsonl" python3 "$TOOL" gate-rate --cutover 202
 # EQUIVALENT 7c813362ab: `len(v) - 1` -> `len(v) - 0`: ceil(0.9*n) - 1 e sempre menor que n, o min() nunca escolhe o outro lado
 # EQUIVALENT 67bdc90f2d: `r["rig"] == rig` -> `!=`: mech_fails so e chamada sem rig, o `rig is None` ja decide
 # EQUIVALENT 7396ce259a: `ts < hi_a` -> `<=` em rig_names: com o corte no passado ou em now (hi_a >= corte) nenhuma janela de bucket() contem hi_a, o rig fica com n=0 e a linha so sai com n>0; so com o corte NO FUTURO (hi_a = now cai dentro da janela ANTES) e um rig cujo unico bead esta EXATAMENTE em now os dois divergem (o mutante lista o rig que o ANTES ja conta, o original nao): o relogio real tem microssegundos e o log segundos, entao so um relogio fixo chega la, e um caso que o mate fixaria a omissao do original (medido em 3.9, 3.12 e 3.14, ga-u7idiy2)
-# ga-adj4k4a: empate de first/last. scan_usage L584 `ts < first` -> `<=` (9616ec7e9d) e L585 `ts > last` -> `>=` (6ddacf12a6), e collect_usage L742 `res[k] < g[k]` -> `<=` (9e74c7206a) e `res[k] > g[k]` -> `>=` (0e1bd79b79):
+# ga-adj4k4a: empate de first/last. scan_usage L647 `ts < first` -> `<=` (968145fb7b) e L648 `ts > last` -> `>=` (3a0fffd645), e collect_usage L847 `res[k] < g[k]` -> `<=` (8edaeaebe3) e `res[k] > g[k]` -> `>=` (95e54ddb0d)
 #   num empate o mutante regrava um evento do MESMO instante; so a grafia dele pode mudar, e so com offset diferente (parse_ts guarda o offset que recebe), que transcrito e fixture nao trazem.
-# EQUIVALENT 0e1bd79b79 9e74c7206a 6ddacf12a6 9616ec7e9d: empate de first/last (`>` -> `>=` e `<` -> `<=`, por sessao em scan_usage e entre sessoes em collect_usage): o mutante regrava um evento do MESMO instante, entao so a grafia dele muda, e so se o offset diferir (parse_ts mantem o offset que recebe, `-03:00` x `Z`); o transcrito do Claude Code grava `Z` (medido nos timestamps de uma sessao real) e as fixtures tambem, entao nenhuma entrada chega la, e um caso que o mate fixaria um desempate que ninguem escolheu (medido em 3.14 com o mesmo instante em `Z` e `-03:00`, duas sessoes e um transcrito so: tudo em `Z` os quatro dao a saida do original; misturando offsets so a grafia de first/last diverge, o instante impresso e o mesmo)
+#   (ga-1kt5k6m: os ids dos 4 envelheceram quando a edd33a8ca acrescentou linhas acima deles — eram 9616ec7e9d, 6ddacf12a6, 9e74c7206a e 0e1bd79b79; a razao foi relida contra o codigo de hoje e segue valendo):
+# EQUIVALENT 968145fb7b 3a0fffd645 8edaeaebe3 95e54ddb0d: empate de first/last (`>` -> `>=` e `<` -> `<=`, por sessao em scan_usage e entre sessoes em collect_usage): o mutante regrava um evento do MESMO instante, entao so a grafia dele muda, e so se o offset diferir (parse_ts mantem o offset que recebe, `-03:00` x `Z`); o transcrito do Claude Code grava `Z` (medido nos timestamps de uma sessao real) e as fixtures tambem, entao nenhuma entrada chega la, e um caso que o mate fixaria um desempate que ninguem escolheu (medido em 3.14 com o mesmo instante em `Z` e `-03:00`, duas sessoes e um transcrito so: tudo em `Z` os quatro dao a saida do original; misturando offsets so a grafia de first/last diverge, o instante impresso e o mesmo)
+# ga-1kt5k6m: resolve_listing L464 zera `orphan` (503244a383, False -> True) e `unk` (1e26cada0f, False -> True) quando chega uma listagem inicial; os dois so sao lidos no `if state is None` do fim da funcao, e depois de uma inicial `state` nunca mais volta a ser None.
+# EQUIVALENT 503244a383 1e26cada0f: `orphan` e `unk` zerados na listagem inicial (False -> True): sao gravacao morta, so se leem em `if state is None` no fim de resolve_listing, e depois de uma inicial `state` ja e um dict e nao volta a None
 echo "== lastro: bordas, defaults e saidas (em processo)"
 cat > "$W/lastro.py" <<'EOF'
 import argparse, contextlib, datetime, importlib.util, io, json, os, sys, time
@@ -474,6 +477,23 @@ with mock.patch.object(m, "cmd_first_turn", side_effect=lambda a: seen.update(ft
 chk("main: the defaults are 24 h, 48 h, a 48 h window and 6 history windows", (seen["ft"].since_hours, seen["dn"].since_hours, seen["gr"].window_hours, seen["gr"].history_windows), (24, 48, 48, 6))
 chk("main: no command, and gate-rate with no --cutover, are usage errors (exit 2)", (run(m.main, [])[0], run(m.main, ["gate-rate"])[0]), ("exit 2", "exit 2"))
 chk("main --help: the description is the first line of the docstring", "MEDE" in run(m.main, ["--help"])[1], True)
+
+# ga-1kt5k6m (lastro hq-mutants): o que o motor mostrou que nenhum caso fixava
+# resolve_listing: um registro SEM isInitial depois da listagem inicial deixa a listagem NÃO medida, com o motivo; sem ele a mesma listagem é medida
+# vazio → sem nenhum registro: (None, 'nenhum registro skill_listing'); falhou/ilegível → o registro sem isInitial derruba a listagem e o motivo sobe
+t1, t2 = m.parse_ts("2026-12-08T10:00:00Z"), m.parse_ts("2026-12-08T10:00:01Z")
+chk("resolve_listing: registro sem isInitial DEPOIS da listagem inicial = listagem NÃO medida, com o motivo", m.resolve_listing([(t1, 0, "I", {"a": 5}, True, {}), (t2, 1, "?", {}, True, {})]),
+    (None, "registro sem isInitial (inteira ou parcial?)"))
+chk("resolve_listing: a mesma listagem inicial sem o registro torto é medida (data, tamanhos, apelidos)", m.resolve_listing([(t1, 0, "I", {"a": 5}, True, {"a": ["b"]})]), ((t1, {"a": 5}, {"a": ["b"]}), None))
+# scan_usage devolve o alias do beacon (o 1º token depois de '[gascity]'), '' quando a 1ª mensagem de usuário não tem beacon
+# vazio → 1ª mensagem sem beacon: alias ''; falhou/ilegível → o transcrito que não abre devolve state unreadable e nem chega ao alias
+bk = lambda txt: [{"type": "user", "timestamp": "2026-12-08T10:00:00Z", "message": {"content": txt}}, {"type": "assistant", "timestamp": "2026-12-08T10:01:00Z", "message": {"id": "m", "content": [{"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]}}]
+su = lambda n, rows: m.scan_usage(wr(n, rows), m.parse_ts("2026-12-07T00:00:00Z"), None)
+r_b, r_n = su("al1.jsonl", bk("[gascity] gastown.mayor • 2026-12-08T10:00:00Z\n\nctx")), su("al2.jsonl", bk("sem beacon nenhum"))
+chk("scan_usage: o alias é o 1º token do beacon, não o beacon inteiro; sem beacon é ''", (r_b["state"], r_b["alias"], r_n["state"], r_n["alias"]), ("ok", "gastown.mayor", "ok", ""))
+# resolve_listing: no empate de data vale a ORDEM do arquivo (2º campo do registro), não a ordem em que a lista chega
+# vazio → sem registro: (None, 'nenhum registro skill_listing'); falhou/ilegível → o desempate não lê nada, só ordena
+chk("resolve_listing: empate de data: a listagem inicial de ordem MAIOR vence mesmo vindo ANTES na lista", m.resolve_listing([(t1, 1, "I", {"a": 2}, True, {}), (t1, 0, "I", {"a": 1}, True, {})]), ((t1, {"a": 2}, {}), None))
 
 print("\n".join(fails))
 print("DONE", len(fails))
@@ -1129,6 +1149,165 @@ by = collections.defaultdict(Dd, {x["name"]: x for x in d["tools"]})
 chk("V24 id de bloco / message.id que não é texto: 3 usos distintos da Grep (o repetido conta 1), sem traceback, leitura completa", (rc, d["complete"], by["Grep"]["calls"], "Traceback" in err), (0, True, 3, False))
 rc, out, err = cli(Pm)
 chk("V24 texto: o residual 'tool_use sem id de bloco' mostra só o 1 que de fato não tem id", "(1 tool_use sem id de bloco: contadas por posição" in out, True)
+# ── V25 (ga-1kt5k6m, lastro hq-mutants): desempates de schema, cabeçalho de eventos, corte de 6 nomes e rótulo de subagente ilegível ──
+# O schema MAIS RECENTE de cada tool vale; dentro de uma sessão (shapes em ordem crescente ou decrescente no arquivo) e entre sessões, inclusive num EMPATE de data (a sessão lida por último, em ordem de nome, vence).
+# vazio → o comando não imprimiu nada: JL devolve CAIU e o chk acusa; falhou/ilegível → idem (rc != 0 entra na tupla comparada)
+P25a = W + "/v25a"
+put(P25a, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105), SHAPE("2026-12-08T10:00:02Z", BASH113), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+rc, out, err = cli(P25a, "--json"); d = JL(out)
+chk("V25a dois shapes da Bash na mesma sessão, o mais novo é o último do arquivo: vale o mais novo (113 caracteres = 29 tokens, não os 27 do antigo)", (rc, d["tokens_tools_loaded"]), (0, 29))
+P25b = W + "/v25b"
+put(P25b, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:02Z", BASH113), SHAPE("2026-12-08T10:00:01Z", BASH105), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+rc, out, err = cli(P25b, "--json"); d = JL(out)
+chk("V25b os mesmos dois shapes com o mais novo PRIMEIRO no arquivo: o antigo, lido depois, não o substitui (113 caracteres = 29 tokens)", (rc, d["tokens_tools_loaded"]), (0, 29))
+P25c = W + "/v25c"
+put(P25c, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+put(P25c, M, "w2.jsonl", [U("2026-12-08T11:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH113), A("2026-12-08T11:01:00Z", [TU("b2", "Bash")], "b2")])
+rc, out, err = cli(P25c, "--json"); d = JL(out)
+chk("V25c duas sessões com o shape da Bash no MESMO instante e tamanhos diferentes: a lida por último (w2, 113 caracteres = 29 tokens) vence o empate, não a primeira (27)", (rc, d["tokens_tools_loaded"]), (0, 29))
+P25d = W + "/v25d"
+put(P25d, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+put(P25d, M, "w2.jsonl", [U("2026-12-08T11:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T09:00:00Z", BASH113), A("2026-12-08T11:01:00Z", [TU("b2", "Bash")], "b2")])
+rc, out, err = cli(P25d, "--json"); d = JL(out)
+chk("V25d o shape MAIS NOVO está na sessão lida primeiro (w1, 27 tokens) e a lida depois (w2) tem um mais antigo: o mais novo vale", (rc, d["tokens_tools_loaded"]), (0, 27))
+# cabeçalho: o 1º e o último evento da janela (com eventos) e '-' sem nenhum
+rc, out, err = cli(P25a)
+chk("V25e cabeçalho com eventos: 'eventos entre <1º> e <último>' com as duas datas reais (não o '-' do padrão)", "| eventos entre 2026-12-08 10:00:00+00:00 e 2026-12-08 10:01:00+00:00" in out, True)
+# vazio → sem nenhuma sessão na janela: o '-' dos dois lados; falhou/ilegível → o comando não imprimiu nada e o chk acusa
+P25e = W + "/v25e"; os.makedirs(P25e + "/" + M, exist_ok=True)
+rc, out, err = cli(P25e)
+chk("V25f cabeçalho sem nenhum evento: 'eventos entre - e -'", "| eventos entre - e -" in out, True)
+# o corte de 6 nomes das tools sem custo lido: 6 cabem inteiras, a 7ª vira ', …' e some do texto
+def unm_names(n): return ["U%d" % i for i in range(1, n + 1)]
+P25g = W + "/v25g"
+put(P25g, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105)] + [A("2026-12-08T10:%02d:00Z" % (i + 1), [TU("x%d" % i, n)], "x%d" % i) for i, n in enumerate(unm_names(6))])
+rc, out, err = cli(P25g)
+chk("V25g exatamente 6 tools usadas sem custo lido: as 6 por nome e SEM reticências", "(LIMITE INFERIOR: 6 tool(s) sem custo lido — U1, U2, U3, U4, U5, U6)" in out, True)
+P25h = W + "/v25h"
+put(P25h, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105)] + [A("2026-12-08T10:%02d:00Z" % (i + 1), [TU("x%d" % i, n)], "x%d" % i) for i, n in enumerate(unm_names(7))])
+rc, out, err = cli(P25h)
+chk("V25h 7 tools usadas sem custo lido: só as 6 primeiras por nome, a 7ª fica de fora e o texto fecha com ', …'", "(LIMITE INFERIOR: 7 tool(s) sem custo lido — U1, U2, U3, U4, U5, U6, …)" in out, True)
+# arquivo de subagente ilegível: o rótulo no motivo é o nome do arquivo cortado em 24 caracteres, qualquer que seja a causa (não abre / linha corrompida / vazio / registro que não é objeto)
+# vazio → arquivo de subagente sem nenhum registro: ILEGÍVEL (nunca zero uso); falhou/ilegível → cada causa sobe com o mesmo rótulo curto
+P25i = W + "/v25i"
+LONG = "agent-" + "a" * 30 + ".jsonl"                                             # 36 caracteres: o rótulo fica com 'agent-' + 18 a
+for n in ("w1", "w2", "w3", "w4"): put(P25i, M, n + ".jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), A("2026-12-08T10:01:00Z", [TU(n, "Bash")], n)])
+os.makedirs(P25i + "/" + M + "/w1/subagents/" + LONG)                                # diretório com nome de arquivo de subagente: open() falha
+put(P25i, M + "/w2/subagents", LONG, [A("2026-12-08T10:02:00Z", [TU("s2", "Workflow")], "s2", isSidechain=True), "{isto não é json"])
+os.makedirs(P25i + "/" + M + "/w3/subagents", exist_ok=True); open(P25i + "/" + M + "/w3/subagents/" + LONG, "w").close()
+put(P25i, M + "/w4/subagents", LONG, [{"type": "user", "timestamp": "2026-12-08T10:02:00Z", "isSidechain": True, "message": {"content": "x"}}, "[1, 2]"])
+rc, out, err = cli(P25i, "--json"); d = JL(out)
+LB = "subagente agent-" + "a" * 18 + ": "
+chk("V25i subagente com nome longo que não abre / tem linha corrompida / está vazio / traz registro que não é objeto: cada motivo leva os 24 primeiros caracteres do nome ('agent-' + 18 a) e a causa",
+    (rc, sorted(d["unreadable_in_scope"])), (2, [["town-hq--gc-agents-mayor/w1.jsonl", LB + "não leu (IsADirectoryError)"], ["town-hq--gc-agents-mayor/w2.jsonl", LB + "linha JSON ilegível"],
+                                                 ["town-hq--gc-agents-mayor/w3.jsonl", LB + "nenhum registro (arquivo vazio)"], ["town-hq--gc-agents-mayor/w4.jsonl", LB + "registro que não é objeto"]]))
+# empate entre sessões na listagem de skills: a lida por último vence (a sessão w2, listagem maior), como no schema
+# vazio → o comando não imprimiu nada: JL devolve CAIU e o chk acusa; falhou/ilegível → idem
+P25j = W + "/v25j"
+put(P25j, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105), LISTING("2026-12-08T10:00:02Z", ""), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+put(P25j, M, "w2.jsonl", [U("2026-12-08T11:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T11:00:01Z", BASH105), LISTING("2026-12-08T10:00:02Z", ": " + "x" * 40), A("2026-12-08T11:01:00Z", [TU("b2", "Bash")], "b2")])
+rc, out, err = cli(P25j, "--json"); d_tie = JL(out)
+P25k = W + "/v25k"
+put(P25k, M, "w1.jsonl", [U("2026-12-08T11:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T11:00:01Z", BASH105), LISTING("2026-12-08T10:00:02Z", ": " + "x" * 40), A("2026-12-08T11:01:00Z", [TU("b2", "Bash")], "b2")])
+rc, out, err = cli(P25k, "--json"); d_big = JL(out)
+P25l = W + "/v25l"
+put(P25l, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105), LISTING("2026-12-08T10:00:02Z", ""), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+rc, out, err = cli(P25l, "--json"); d_small = JL(out)
+chk("V25j duas sessões com a listagem de skills no MESMO instante e tamanhos diferentes: vale a da sessão lida por último (a maior), não a da primeira",
+    (d_tie["tokens_skill_listing"] == d_big["tokens_skill_listing"], d_tie["tokens_skill_listing"] != d_small["tokens_skill_listing"], d_big["tokens_skill_listing"] > d_small["tokens_skill_listing"]), (True, True, True))
+# a linha da listagem diferida: a marca MAIS RECENTE de cada tool vale, na ordem crescente do arquivo e na decrescente
+# vazio → o comando não imprimiu nada: JL devolve CAIU e o chk acusa; falhou/ilegível → idem
+def dln(n): return "mcp__srv__a" + "x" * (n - 11)                                       # nome de n caracteres: a linha lida tem n + 1
+P25m = W + "/v25m"
+put(P25m, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105),
+                          DELTA("2026-12-08T10:00:02Z", addedNames=["mcp__srv__a"], addedLines=[dln(20)]), DELTA("2026-12-08T10:00:03Z", addedNames=["mcp__srv__a"], addedLines=[dln(40)]),
+                          A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+rc, out, err = cli(P25m, "--json"); d = JL(out)
+by = collections.defaultdict(Dd, {x["name"]: x for x in d["tools"]})
+chk("V25m a mesma tool adiada duas vezes, a mais nova por último no arquivo: vale a linha mais nova (40 + 1 = 41 caracteres)", (rc, by["mcp__srv__a"]["chars"]), (0, 41))
+P25n = W + "/v25n"
+put(P25n, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105),
+                          DELTA("2026-12-08T10:00:03Z", addedNames=["mcp__srv__a"], addedLines=[dln(40)]), DELTA("2026-12-08T10:00:02Z", addedNames=["mcp__srv__a"], addedLines=[dln(20)]),
+                          A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+rc, out, err = cli(P25n, "--json"); d = JL(out)
+by = collections.defaultdict(Dd, {x["name"]: x for x in d["tools"]})
+chk("V25n os mesmos dois registros com o mais novo PRIMEIRO no arquivo: o antigo, lido depois, não o substitui (41 caracteres)", (rc, by["mcp__srv__a"]["chars"]), (0, 41))
+# a retirada também obedece à data: uma retirada ANTIGA lida depois de uma adição nova não a desfaz
+P25o = W + "/v25o"
+put(P25o, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105),
+                          DELTA("2026-12-08T10:00:03Z", addedNames=["mcp__srv__a"], addedLines=[dln(40)]), DELTA("2026-12-08T10:00:02Z", removedNames=["mcp__srv__a"]),
+                          A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+rc, out, err = cli(P25o, "--json"); d = JL(out)
+by = collections.defaultdict(Dd, {x["name"]: x for x in d["tools"]})
+chk("V25o a retirada mais ANTIGA lida depois da adição nova não a desfaz: a tool segue adiada, com a linha de 41 caracteres", (rc, by["mcp__srv__a"]["kind"], by["mcp__srv__a"]["chars"]), (0, "adiada", 41))
+# servidores MCP das candidatas: o de MAIOR custo somado vem primeiro, mesmo que a maior tool avulsa seja de outro
+# vazio → nenhuma candidata MCP: a seção não sai; falhou/ilegível → o comando não imprimiu nada e o chk acusa
+P25p = W + "/v25p"
+put(P25p, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105),
+                          DELTA("2026-12-08T10:00:02Z", addedNames=["mcp__s1__" + "p" * 30, "mcp__s2__" + "a" * 22, "mcp__s2__" + "b" * 22, "mcp__s2__" + "c" * 22],
+                                addedLines=["mcp__s1__" + "p" * 30, "mcp__s2__" + "a" * 22, "mcp__s2__" + "b" * 22, "mcp__s2__" + "c" * 22]),
+                          A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+rc, out, err = cli(P25p)
+chk("V25p servidores MCP das candidatas: s2 (3 tools de 8 tokens = 24) vem antes de s1 (1 tool de 10 tokens), que tem a maior tool",
+    (rc, "- mcp__s1: 1 tools" in out, "- mcp__s2: 3 tools" in out and out.index("- mcp__s2: 3 tools") < out.index("- mcp__s1: 1 tools")), (0, True, True))
+# servidor MCP com tools de custo NÃO medido: elas valem 0 na soma que ordena os servidores (s1 = 10 tokens à frente de s2 = 9 + duas sem custo)
+# vazio → nenhuma candidata MCP: a seção não sai; falhou/ilegível → o comando não imprimiu nada e o chk acusa
+P25r = W + "/v25r"
+put(P25r, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105),
+                          DELTA("2026-12-08T10:00:02Z", addedNames=["mcp__s1__" + "p" * 30, "mcp__s2__" + "a" * 26], addedLines=["mcp__s1__" + "p" * 30, "mcp__s2__" + "a" * 26]),
+                          DELTA("2026-12-08T10:00:03Z", addedNames=["mcp__s2__n1", "mcp__s2__n2"]),                      # sem addedLines: custo NÃO medido (None)
+                          A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+rc, out, err = cli(P25r)
+chk("V25r servidores MCP: s1 (1 tool de 10 tokens) vem antes de s2 (9 tokens + 2 tools sem custo medido, que somam 0 e não 1 cada)",
+    (rc, "- mcp__s1: 1 tools" in out, "- mcp__s2: 3 tools" in out and out.index("- mcp__s1: 1 tools") < out.index("- mcp__s2: 3 tools")), (0, True, True))
+# transcrito com mtime EXATAMENTE em --since entra na janela (>=); um segundo antes não
+# vazio → nenhum transcrito na janela: 0; falhou/ilegível → o comando não imprimiu nada e o chk acusa
+P25q = W + "/v25q"
+put(P25q, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+put(P25q, M, "w2.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105), A("2026-12-08T10:01:00Z", [TU("b2", "Bash")], "b2")])
+SINCE = __import__("calendar").timegm((2026, 12, 7, 0, 0, 0))
+os.utime(P25q + "/" + M + "/w1.jsonl", (SINCE, SINCE)); os.utime(P25q + "/" + M + "/w2.jsonl", (SINCE - 1, SINCE - 1))
+rc, out, err = cli(P25q)
+chk("V25q dois transcritos, um com mtime EXATAMENTE em --since e outro 1 s antes: só o do instante exato entra ('mtime na janela: 1', 1 sessão lida)", (rc, "transcritos com mtime na janela: 1 | sessões LIDAS no escopo: 1 " in out), (0, True))
+# EMPATE de data na listagem diferida de UMA sessão: o registro que vem DEPOIS no arquivo vale (adição sobre adição; retirada sobre adição)
+# vazio → o comando não imprimiu nada: JL devolve CAIU e o chk acusa; falhou/ilegível → idem
+P25s = W + "/v25s"
+put(P25s, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105),
+                          DELTA("2026-12-08T10:00:02Z", addedNames=["mcp__srv__a"], addedLines=[dln(20)]), DELTA("2026-12-08T10:00:02Z", addedNames=["mcp__srv__a"], addedLines=[dln(40)]),
+                          DELTA("2026-12-08T10:00:02Z", addedNames=["mcp__srv__g"], addedLines=[dln(20)]), DELTA("2026-12-08T10:00:02Z", removedNames=["mcp__srv__g"]),
+                          A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+rc, out, err = cli(P25s, "--json"); d = JL(out)
+by = collections.defaultdict(Dd, {x["name"]: x for x in d["tools"]})
+chk("V25s no MESMO instante: a adição que vem depois no arquivo vale (41 caracteres) e a retirada que vem depois de uma adição a desfaz (a tool sai da tabela)", (rc, by["mcp__srv__a"]["chars"], "mcp__srv__g" in by), (0, 41, False))
+# papel decidido só pelo DIRETÓRIO (1ª mensagem sem beacon): o cabeçalho conta 0 por beacon, não 1
+# vazio → nenhuma sessão lida por beacon: o contador não existe e vale 0; falhou/ilegível → o comando não imprimiu nada e o chk acusa
+P25t = W + "/v25t"
+put(P25t, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "mensagem sem beacon"), SHAPE("2026-12-08T10:00:01Z", BASH105), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+rc, out, err = cli(P25t)
+chk("V25t sessão sem beacon, papel pelo diretório: o cabeçalho diz 'papel por beacon: 0, por diretório: 1'", (rc, "(papel por beacon: 0, por diretório: 1)" in out), (0, True))
+# tool_use com nome que não é texto (5) ou é texto vazio: os dois caem no rótulo '(tool sem nome)', nunca viram uma linha de nome 5 / '' (que estourava a ordenação)
+# vazio → nome '' = sem nome; falhou/ilegível → nome que não é texto = sem nome (o registro segue legível: o bloco é contado)
+P25u = W + "/v25u"
+put(P25u, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105),
+                          A("2026-12-08T10:01:00Z", [TU("e1", ""), {"type": "tool_use", "id": "e2", "name": 5, "input": {}}, TU("b1", "Bash")], "e")])
+rc, out, err = cli(P25u, "--json"); d = JL(out)
+by = collections.defaultdict(Dd, {x["name"]: x for x in d["tools"]})
+chk("V25u tool_use com nome '' e com nome número: as duas chamadas contam em '(tool sem nome)' (2 usos), sem traceback", (rc, sorted(by), by["(tool sem nome)"]["calls"], "Traceback" in err), (0, ["(tool sem nome)", "Bash"], 2, False))
+# schema com acento: o tamanho é em CARACTERES do JSON compacto (40 'ã' = 40), não em escapes \uXXXX (40 'ã' viraria 240 caracteres)
+# vazio → o shape é fixo, não há leitura vazia aqui; falhou/ilegível → o comando não imprimiu nada e o chk acusa (rc entra na tupla comparada)
+P25v = W + "/v25v"
+put(P25v, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", T("Bash", "ã" * 40)), A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+rc, out, err = cli(P25v, "--json"); d = JL(out)
+by = collections.defaultdict(Dd, {x["name"]: x for x in d["tools"]})
+chk("V25v schema da Bash com 40 'ã' na descrição: 105 caracteres (não os 305 do JSON escapado) e 27 tokens", (rc, by["Bash"]["chars"], by["Bash"]["tokens"]), (0, 105, 27))
+# o MESMO registro (mesmo uuid) repetido com o /comando escrito de outro jeito (com e sem a barra, com espaço): é UM uso, a chave é (uuid, nome) e não o trecho inteiro
+# vazio → registro sem uuid não se deduplica (cada um conta); falhou/ilegível → idem
+P25w = W + "/v25w"
+put(P25w, M, "w1.jsonl", [U("2026-12-08T10:00:00Z", "[gascity] gastown.mayor • x"), SHAPE("2026-12-08T10:00:01Z", BASH105),
+                          U("2026-12-08T10:00:02Z", "<command-name>/s-w</command-name>", uuid="uw"), U("2026-12-08T10:00:02Z", "<command-name> s-w </command-name>", uuid="uw"),
+                          A("2026-12-08T10:01:00Z", [TU("b1", "Bash")], "b1")])
+rc, out, err = cli(P25w, "--json"); d = JL(out)
+chk("V25w o mesmo uuid com o /comando escrito de dois jeitos (/s-w e ' s-w '): 1 uso de s-w, não 2", (rc, [(x["name"], x["calls"]) for x in d["skills_used_unlisted"]]), (0, [("s-w", 1)]))
 for s in SKIPS: print("SKIP " + s + ": a pasta com modo 000 ainda lista neste ambiente (root?)")
 
 print("\n".join(fails))
