@@ -4447,6 +4447,15 @@ else
         printf '%s\n' "$POST_DEPLOY_SHA" > "$DAEMON_REFRESH_BASELINE_FILE" 2>/dev/null \
           || warn "could not persist daemon-refresh baseline for rig $RIG at $DAEMON_REFRESH_BASELINE_FILE (non-fatal; next sweep falls back to its own pre-pull HEAD)"
       fi
+      # ga-e883p2c: the rig is clean again — forget the last "persists" nudge so the
+      # same actionable set recurring later is announced, not matched against a
+      # stale record. No record → rm -f is a no-op (nothing to forget); the removal
+      # failing → warn, and the record stays, so that set can stay suppressed until
+      # the reminder interval (visible, never silent).
+      if [ "$DRY_RUN" != "1" ]; then
+        rm -f "$GC_CITY/.gc/runtime/daemon-refresh-baseline/nudge-fingerprint/$RIG.txt" 2>/dev/null \
+          || warn "could not clear nudge-fingerprint for rig $RIG (non-fatal; an identical actionable set may stay suppressed until the reminder interval)"
+      fi
       ;;
     *)
       # ga-49fwiw: for NEEDS_GUARDED_RESTART specifically, THIS_PULL_STRUCTURALLY_
@@ -4884,6 +4893,102 @@ else
           log "Daemon refresh verdict=$REFRESH_VERDICT — $STORY_ID's own merge reaches [$MERGE_OWN_AFFECTED], but the freshness re-probe did not confirm it fresh (no consistent VERDICT/GUARDED pair in its output — got [${MERGE_OWN_FRESH_VERDICT_LINE:-no VERDICT line}] / [${MERGE_OWN_FRESH_GUARDED_LINE:-no GUARDED= line}]; only VERDICT=OK over an empty GUARDED= counts as fresh) — holding this delivery for it (ga-g63ejg: absence from the wide sweep's list does not prove fresh; wide-window overlap: [${MERGE_OWN_WIDE_OVERLAP:-none}])."
         fi
       fi
+      # ga-e883p2c: the three "persists for rig" Mayor nudges below fire once per
+      # RELEASED STORY while a rig-wide NEEDS_GUARDED_RESTART stays open, each
+      # carrying the same list (19/12 00:30-09:30: 9 alerts, ~30 CLOSURE-ONLY /
+      # SEM EVIDÊNCIA daemons + 2 TRAVA HUMANA SEM EVIDÊNCIA, no new OWN-FILE-
+      # CHANGED in between, a manual read by the Mayor each time). The verdict is
+      # a property of the RIG, not of whichever story closed the window, so the
+      # dedup key is per rig. persist_nudge_gate answers "does the Mayor have
+      # anything NEW to act on?": 0 = send the nudge, 1 = suppress it.
+      #   - actionable set = the wide GUARDED labels minus the cosmetic ones.
+      #     Cosmetic = CLOSURE-ONLY or locked-cosmetic AND SEM EVIDÊNCIA DE SÍMBOLO
+      #     AND in none of OWN-FILE-CHANGED / SYMBOL-CONFIRMED / NÃO CALCULADO —
+      #     the same rule ga-65o94h applies per bead, which deploy doctrine
+      #     already classes as cosmetic. Positive membership only: a label no
+      #     list NAMES stays actionable.
+      #   - an actionable set that is empty → no nudge, and the record is dropped
+      #     so the same set coming back later is announced again.
+      #   - otherwise nudge when the set changed since the last announcement, or
+      #     as a spaced reminder (NUDGE_FP_REMINDER_INTERVAL_S, default 24h) —
+      #     never a permanent mute, same shape as the HALT fingerprint (wa-xokje).
+      #   - anything it cannot judge sends the nudge, as before this gate existed:
+      #     a verdict other than NEEDS_GUARDED_RESTART, an empty GUARDED, or a
+      #     classification line missing from the helper's output (absent !=
+      #     empty: an older or truncated helper) → all guarded labels count as
+      #     actionable; a state file that cannot be created/written → announce.
+      # Sets PERSIST_NUDGE_SUFFIX (appended to the nudge text: what is actionable).
+      persist_nudge_gate() {
+        local _pn_l _pn_own_l _pn_clos_l _pn_conf_l _pn_noev_l _pn_notc_l _pn_lock_l
+        local _pn_own _pn_clos _pn_conf _pn_noev _pn_notc _pn_lock
+        local _pn_act="" _pn_complete=1 _pn_dir _pn_file _pn_key _pn_old _pn_old_ts _pn_now _pn_interval
+        PERSIST_NUDGE_SUFFIX=""
+        _pn_dir="$GC_CITY/.gc/runtime/daemon-refresh-baseline/nudge-fingerprint"
+        _pn_file="$_pn_dir/$RIG.txt"
+        # Only a still-open guarded restart is deduped; any other verdict, or a
+        # verdict with no list to compare, keeps announcing exactly as before.
+        if [ "$REFRESH_VERDICT" != "NEEDS_GUARDED_RESTART" ] || [ -z "${REFRESH_GUARDED// /}" ]; then
+          return 0
+        fi
+        # vazio → a linha existe e está vazia: o helper não pôs nenhum rótulo nessa classe (nada é excusado por ela); falhou/ilegível → linha ausente (helper antigo ou saída cortada): fica vazio aqui e _pn_complete=0 abaixo, e o conjunto vira "todo rótulo guardado é acionável" — nunca "nada acionável".
+        _pn_own_l=$(echo "$REFRESH_OUT" | grep '^GUARDED_OWN=' | head -1 || true)
+        _pn_clos_l=$(echo "$REFRESH_OUT" | grep '^GUARDED_CLOSURE_ONLY=' | head -1 || true)
+        _pn_conf_l=$(echo "$REFRESH_OUT" | grep '^GUARDED_SYMBOL_CONFIRMED=' | head -1 || true)
+        _pn_noev_l=$(echo "$REFRESH_OUT" | grep '^GUARDED_SYMBOL_NO_EVIDENCE=' | head -1 || true)
+        _pn_notc_l=$(echo "$REFRESH_OUT" | grep '^GUARDED_SYMBOL_NOT_COMPUTED=' | head -1 || true)
+        # The last line the helper prints after the five above: seeing it proves
+        # the earlier ones were printed whole (same reasoning as ga-65o94h).
+        _pn_lock_l=$(echo "$REFRESH_OUT" | grep '^GUARDED_LOCKED_COSMETIC=' | head -1 || true)
+        if [ -z "$_pn_own_l" ] || [ -z "$_pn_clos_l" ] || [ -z "$_pn_conf_l" ] \
+           || [ -z "$_pn_noev_l" ] || [ -z "$_pn_notc_l" ] || [ -z "$_pn_lock_l" ]; then
+          _pn_complete=0
+        fi
+        _pn_own="${_pn_own_l#GUARDED_OWN=}";                 _pn_clos="${_pn_clos_l#GUARDED_CLOSURE_ONLY=}"
+        _pn_conf="${_pn_conf_l#GUARDED_SYMBOL_CONFIRMED=}";  _pn_noev="${_pn_noev_l#GUARDED_SYMBOL_NO_EVIDENCE=}"
+        _pn_notc="${_pn_notc_l#GUARDED_SYMBOL_NOT_COMPUTED=}"; _pn_lock="${_pn_lock_l#GUARDED_LOCKED_COSMETIC=}"
+        for _pn_l in $REFRESH_GUARDED; do
+          if [ "$_pn_complete" = "0" ]; then
+            _pn_act="$_pn_act $_pn_l"; continue
+          fi
+          case " $_pn_own "  in *" $_pn_l "*) _pn_act="$_pn_act $_pn_l"; continue ;; esac
+          case " $_pn_conf " in *" $_pn_l "*) _pn_act="$_pn_act $_pn_l"; continue ;; esac
+          case " $_pn_notc " in *" $_pn_l "*) _pn_act="$_pn_act $_pn_l"; continue ;; esac
+          case " $_pn_noev " in *" $_pn_l "*) ;; *) _pn_act="$_pn_act $_pn_l"; continue ;; esac
+          case " $_pn_clos $_pn_lock " in *" $_pn_l "*) ;; *) _pn_act="$_pn_act $_pn_l" ;; esac
+        done
+        # vazio → nenhum rótulo acionável (tudo cosmético): sem aviso; falhou/ilegível → se o pipeline de ordenação falhar e devolver vazio com rótulos acionáveis na mão, usa a lista bruta (vazio SILENCIA, então "falhou" nunca pode virar vazio).
+        _pn_key="$(echo "$_pn_act" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ' | sed 's/ $//' || true)"
+        if [ -z "$_pn_key" ] && [ -n "${_pn_act// /}" ]; then
+          _pn_key="$(echo "$_pn_act" | sed 's/^ *//; s/ *$//')"
+        fi
+        if [ -z "$_pn_key" ]; then
+          rm -f "$_pn_file" 2>/dev/null \
+            || warn "could not clear nudge-fingerprint for rig $RIG at $_pn_file (non-fatal; the previous actionable set may stay suppressed until the reminder interval)"
+          log "Daemon refresh $REFRESH_VERDICT persists for rig $RIG — every guarded daemon is cosmetic (CLOSURE-ONLY/locked, SEM EVIDÊNCIA DE SÍMBOLO, none OWN-FILE-CHANGED/SYMBOL-CONFIRMED/NÃO CALCULADO): Mayor NOT nudged for $STORY_ID (ga-e883p2c)."
+          return 1
+        fi
+        if [ "$_pn_complete" = "1" ]; then
+          PERSIST_NUDGE_SUFFIX=" Actionable now (OWN-FILE-CHANGED / SYMBOL-CONFIRMED / NÃO CALCULADO / unclassified): [$_pn_key] — the rest of the guarded list is cosmetic and is not re-announced."
+        fi
+        _pn_key="$REFRESH_VERDICT|$_pn_key"
+        mkdir -p "$_pn_dir" 2>/dev/null \
+          || { warn "could not create nudge-fingerprint dir $_pn_dir for $STORY_ID (non-fatal; dedup fails open — will announce this cycle)"; return 0; }
+        # vazio → arquivo ausente ou sem linha 1: nunca anunciado, anuncia; falhou/ilegível → idem (o `|| echo ""` entrega vazio): anuncia, nunca silencia.
+        _pn_old="$(sed -n '1p' "$_pn_file" 2>/dev/null || echo "")"
+        _pn_old_ts="$(sed -n '2p' "$_pn_file" 2>/dev/null || echo "")"
+        case "$_pn_old_ts" in ''|*[!0-9]*) _pn_old_ts=0 ;; esac
+        _pn_interval="${NUDGE_FP_REMINDER_INTERVAL_S:-86400}"
+        case "$_pn_interval" in ''|*[!0-9]*) _pn_interval=86400 ;; esac
+        _pn_now="$(date +%s)"
+        if [ -n "$_pn_old" ] && [ "$_pn_key" = "$_pn_old" ] \
+           && [ "$_pn_old_ts" -gt 0 ] && [ $(( _pn_now - _pn_old_ts )) -lt "$_pn_interval" ]; then
+          log "Daemon refresh $REFRESH_VERDICT persists for rig $RIG — actionable set unchanged since the last Mayor nudge: Mayor NOT nudged for $STORY_ID (ga-e883p2c; spaced reminder every ${_pn_interval}s)."
+          return 1
+        fi
+        printf '%s\n%s\n' "$_pn_key" "$_pn_now" > "$_pn_file" 2>/dev/null \
+          || warn "could not persist nudge-fingerprint for rig $RIG at $_pn_file (non-fatal; may re-announce next cycle)"
+        return 0
+      }
       if [ "$THIS_PULL_STRUCTURALLY_INERT" = "1" ]; then
         # ga-3bdttu: verdict is real (some daemon IS stale) but this story's
         # own merge did not cause it (its own delta is tests/docs/md-only) —
@@ -4894,9 +4999,9 @@ else
         # earlier commit actually caused it, and advancing the marker here
         # would hide it from every future sweep too, not just this story.
         log "Daemon refresh verdict=$REFRESH_VERDICT ($REFRESH_REASON) predates $STORY_ID's own merge (its own delta is ${THIS_PULL_INERT_PREDICATE:-tests/docs/md-only}) — not holding this delivery for it."
-        if [ "$DRY_RUN" != "1" ]; then
+        if [ "$DRY_RUN" != "1" ] && persist_nudge_gate; then
           gc --city "$GC_CITY" session nudge mayor \
-            "Daemon refresh $REFRESH_VERDICT persists for rig $RIG ($REFRESH_REASON) — NOT caused by $STORY_ID, whose own merge is ${THIS_PULL_INERT_PREDICATE:-tests/docs/md-only}; an earlier commit still needs a guarded restart." \
+            "Daemon refresh $REFRESH_VERDICT persists for rig $RIG ($REFRESH_REASON) — NOT caused by $STORY_ID, whose own merge is ${THIS_PULL_INERT_PREDICATE:-tests/docs/md-only}; an earlier commit still needs a guarded restart.$PERSIST_NUDGE_SUFFIX" \
             2>/dev/null || true
         fi
       elif [ "$NEEDS_GUARDED_RESTART_UNATTRIBUTED" = "1" ]; then
@@ -4935,13 +5040,17 @@ else
           log "Daemon refresh verdict=$REFRESH_VERDICT — none of the currently-guarded daemon(s) ($REFRESH_GUARDED) are attributed to $STORY_ID's own merge (which reaches: $MERGE_OWN_AFFECTED) — not holding this delivery for it."
         fi
         if [ "$DRY_RUN" != "1" ]; then
-          if [ -n "$MERGE_OWN_WIDE_OVERLAP" ]; then
+          # ga-e883p2c: only the nudge is gated — the marker advance and the
+          # per-daemon record further down run whether or not the Mayor is told.
+          if ! persist_nudge_gate; then
+            :
+          elif [ -n "$MERGE_OWN_WIDE_OVERLAP" ]; then
             gc --city "$GC_CITY" session nudge mayor \
-              "Daemon refresh $REFRESH_VERDICT persists for rig $RIG — $STORY_ID released on its own evidence: the wide window flags [$MERGE_OWN_WIDE_OVERLAP] (which its merge reaches), but none of the daemons its merge reaches [$MERGE_OWN_AFFECTED] still runs code older than the merge commit ($MERGE_SHA). The wide flag is judged against the window tip, not this merge; another commit may still need a guarded restart." \
+              "Daemon refresh $REFRESH_VERDICT persists for rig $RIG — $STORY_ID released on its own evidence: the wide window flags [$MERGE_OWN_WIDE_OVERLAP] (which its merge reaches), but none of the daemons its merge reaches [$MERGE_OWN_AFFECTED] still runs code older than the merge commit ($MERGE_SHA). The wide flag is judged against the window tip, not this merge; another commit may still need a guarded restart.$PERSIST_NUDGE_SUFFIX" \
               2>/dev/null || true
           else
             gc --city "$GC_CITY" session nudge mayor \
-              "Daemon refresh $REFRESH_VERDICT persists for rig $RIG — NOT attributed to $STORY_ID (its own merge reaches [$MERGE_OWN_AFFECTED], none currently in the guarded list [$REFRESH_GUARDED]); an earlier commit still needs a guarded restart." \
+              "Daemon refresh $REFRESH_VERDICT persists for rig $RIG — NOT attributed to $STORY_ID (its own merge reaches [$MERGE_OWN_AFFECTED], none currently in the guarded list [$REFRESH_GUARDED]); an earlier commit still needs a guarded restart.$PERSIST_NUDGE_SUFFIX" \
               2>/dev/null || true
           fi
           # ga-49fwiw invariant (c): unlike the pre-existing inert branch above
