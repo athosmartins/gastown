@@ -321,6 +321,30 @@ if survived && [ -z "$EXCL_BAD" ] && [ -z "$(asg wa-clean)" ]; then ok "B4: bloc
 # Pilot's pass-through suffixes (next-action:*-constroi / corrige-gate / corrige) and the pilot:held-count counter do not
 if survived && [ -z "$(asg wa-ctl-fix)" ] && [ -z "$(asg wa-ctl-build)" ] && [ -z "$(asg wa-ctl-hc)" ]; then ok "B4b: next-action:corrige-gate / next-action:<x>-constroi / pilot:held-count:* do NOT veto (the Pilot dispatches them), the other next-action:*, depends-on:, needs-human*, story:needs-*, needs:engine-window, ctx:thin, no-auto-dispatch, pilot:held[-until:], an EPIC title all do"; else bad "B4b: fix='$(asg wa-ctl-fix)' build='$(asg wa-ctl-build)' hc='$(asg wa-ctl-hc)'"; fi
 
+# ── B4c (ga-1u1h3rz): a veto a PERSON put on a bead is not the stale "crew is sitting on it" veto this pass exists to lift. 19/12 05:31Z the pass took the owner
+# (peter-wa) AND pilot:no-auto-dispatch off wa-y1t4ia.6.18 — live phone calls through the bridge, only peter-wa may place them — and a wa-worker got it (it refused,
+# without calling anyone). The bead carried pilot:park-reason:hardware + pool:refused:<why> + priority:pinned + pilot:reclaim-count:escalated-at-3; the verdict
+# looked at none of them (its "no-auto-dispatch" entry never matched the real label, which is "pilot:no-auto-dispatch"). A park reason and a pool refusal are
+# both "someone decided this does not go to the pool": the bead stays with its crew, owner and veto both, nothing written.
+reset_state
+add_bead wa-inc1 1 peter-wa "story:approved,pilot:no-auto-dispatch,pilot:park-reason:hardware,pool:refused:hardware-live-calls-owner-peter-wa,priority:pinned,pilot:reclaim-count:escalated-at-3"
+for R in decisao-produto janela-motor hardware externo outro-valor; do
+  add_bead "wa-park-$R" 1 batista-wa "story:approved,pilot:no-auto-dispatch,pilot:park-reason:$R"
+done
+add_bead wa-pref1 1 batista-wa "story:approved,pilot:no-auto-dispatch,pool:refused:engine-rebuild-required"
+add_bead wa-pref2 1 batista-wa "story:approved,pool:refused:hardware-live-calls-owner-peter-wa"
+add_bead wa-pkonly 1 batista-wa "story:approved,pilot:park-reason:externo"
+# controls: the labels that are NOT a decision (pinned priority, spent reclaim counter) do not hold a plain vetoed bead back — the pass still works
+add_bead wa-ctl-pin 2 batista-wa "story:approved,pilot:no-auto-dispatch,priority:pinned,pilot:reclaim-count:escalated-at-3"
+run_pass 40
+HOLD_BAD=""
+for id in wa-inc1 wa-park-decisao-produto wa-park-janela-motor wa-park-hardware wa-park-externo wa-park-outro-valor wa-pref1 wa-pref2 wa-pkonly; do
+  [ -n "$(asg "$id")" ] && ! wrote_to "$id" || HOLD_BAD="$HOLD_BAD $id"
+done
+if survived && [ -z "$HOLD_BAD" ]; then ok "B4c: pilot:park-reason:<any> and pool:refused:<any> keep the bead with its crew — owner kept, pilot:no-auto-dispatch kept, no label, no comment, no nudge (the wa-y1t4ia.6.18 shape included)"; else bad "B4c: released or touched:$HOLD_BAD (inc1 owner='$(asg wa-inc1)' labels=$(lbls wa-inc1))"; fi
+if survived && [ -z "$(asg wa-ctl-pin)" ]; then ok "B4d: priority:pinned + a spent reclaim counter alone are NOT a hold — the control is still released"; else bad "B4d: ctl-pin owner='$(asg wa-ctl-pin)'"; fi
+if survived && [ "$(lbls wa-inc1)" = "pilot:no-auto-dispatch,pilot:park-reason:hardware,pilot:reclaim-count:escalated-at-3,pool:refused:hardware-live-calls-owner-peter-wa,priority:pinned,story:approved" ]; then ok "B4e: the incident bead's labels are byte-for-byte what they were (veto intact)"; else bad "B4e: labels=$(lbls wa-inc1)"; fi
+
 # ── B5: order P0→P3 and the cap = free slots
 reset_state
 add_bead wa-p3 3 batista-wa "story:approved"
