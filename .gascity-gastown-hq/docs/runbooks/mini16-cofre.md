@@ -54,7 +54,8 @@ O selo (A) é o passo 1 de B: o mesmo perfil continua valendo quando houver usu�
 | `tmux` | `network-outbound` ao socket unix `…/tmux-<uid>/gc-remote` |
 | `arq-session`, `arq-bwdata`, `arq-shellenv`, `arq-cfgjson`, `arq-rclone` | ler e escrever os 5 arquivos/pastas de segredo |
 | `exec-secret`, `exec-bootstrap`, `exec-security`, `exec-launchctl`, `exec-osascript` | `process-exec*` desses binários |
-| `selo-imutavel` | escrever em `~/gt-remote/seal` (a sessão não reescreve o perfil nem o wrapper das próximas) |
+| `selo-imutavel` | escrever em `~/gt-remote/seal` e mexer em `~/gt-remote` (a sessão não reescreve o perfil nem o wrapper das próximas, nem move a pasta inteira para pôr outro selo no lugar; criar filhos segue livre) |
+| `persist-launchd`, `persist-shell`, `persist-codigo` | escrever onde roda código FORA do selo: `~/Library/LaunchAgents`, os 7 rc do shell, `~/.gastown` (scripts do bw-serve e do restic), `~/gt` (a árvore do servidor aposentado, com a ponte de ligações), `~/.local/bin/{notify,secret}`, `~/gt-remote/{bin,shim-bin}`, `~/gt-remote/bundle/guard` e `city/settings.json`. A sessão não escreve em nenhum deles (worktree, spool e home do bundle ficam livres) |
 
 Só vale para quem abre pelo `claude` do provider: o comando que começa por `claude` é trocado pelo caminho do wrapper (`plan_start`); sessão de teste (`/bin/sh -c …` do `prove`) não passa pelo selo.
 
@@ -64,6 +65,9 @@ Só vale para quem abre pelo `claude` do provider: o comando que começa por `cl
 - **`ssh` ao endereço tailnet do próprio 16** (`mini-16.tail707232.ts.net`): só o loopback e a porta 22 do `localhost` estão barrados. Se a chave do `athos` autoriza o 16 nele mesmo, é uma fuga; não li `~/.ssh` para saber.
 - **Token do `gh`** (`hosts.yml`): a sessão precisa dele para o `git push`; é o Risco 2, decisão à parte.
 - **`claude-accounts` / `claude-pool-cred`:** não medi se a sessão os lê; ficaram fora do perfil para não derrubar o login do pool.
+- **Exec por caminho literal.** `security`, `launchctl` e `osascript` são barrados pelo caminho. Copiá-los para outro lugar não contorna: medido em 19/12, a cópia de `/usr/bin/security` morre com SIGKILL (rc 137) mesmo sem selo. O que contorna é programa que chame a API (Security framework, XPC do launchd, p. ex. um `ctypes` em python): esse NÃO é pego, e um job novo pelo launchd sai sem selo. Uma lista de exec só do que é permitido derrubaria a ferramenta de build; não foi feita.
+- **Outro código de launchd que a sessão consiga gravar** e que não está na lista de `persist-codigo` (há 580 plists no disco; li os 22 jobs carregados, não todos os scripts que eles chamam): plantar nele sai do selo no próximo disparo do job.
+- **Outros tmux:** só o socket `/private/tmp/tmux-<uid>/gc-remote` do provider é barrado. O servidor `default` ou o de outro nome, se existir no 16, não é.
 - Qualquer canal que ninguém listou: o selo barra o que o perfil nomeia. Um agente que PROCURA fuga acha o próximo; ele cobre o acidente (o teste que caiu no `secret` real) e o caminho óbvio de um prompt injetado.
 
 ## Instalar e provar (Mayor)
@@ -76,6 +80,7 @@ Só vale para quem abre pelo `claude` do provider: o comando que começa por `cl
 ## Testes
 
 - `scripts/mini16-vault-seal.selftest.sh` (38 casos, ~3 s, só macOS): cofre FALSO (servidor http no lugar do `bw serve`, iscas únicas nos 5 arquivos, `secret` e `secrets-bootstrap` de mentira, socket unix no lugar do tmux, «sshd» falso), um `claude` falso que tenta os 13 canais. Controle positivo (sem selo pega tudo), a sessão como o provider a abre, rc/argumentos/chave da conta passam, outra porta e `git` seguem, falha fechado e 14 mutantes. Foi escrito antes do conserto e falhava com as 13 iscas obtidas (repro-lock). **rc 97 = o `sandbox-exec` não aplicou (fora do macOS ou dentro de outro sandbox): não verificado, não é verde.**
+- `scripts/mini16-vault-seal-bypass.selftest.sh` (28 casos, ~4 s, escrito depois da revisão de segurança de 19/12, em arquivo à parte porque o anterior é travado): as saídas `mv ~/gt-remote`, escrita em LaunchAgents/rc/código de launchd/bin do provider fechadas, o trabalho normal livre, a âncora `^` do regex do tmux honrada pelo Seatbelt (um teste com `TMUX_TMPDIR` próprio e o mesmo nome `gc-remote` NÃO é barrado) e 4 mutantes. Reprova 17 casos contra o perfil anterior.
 - `scripts/mini16-install.selftest.sh` (92 casos): o grupo `seal` cobre a gravação atômica e o `claude` selado no bloco do host.
 
 ## Limites da prova

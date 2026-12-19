@@ -45,7 +45,7 @@ SEAL_PROFILE = SEAL_DIR + "/vault-seal.sb"
 CLAUDE_BIN = SEAL_DIR + "/claude"   # o que o provider entrega à sessão: o wrapper que abre o claude de verdade DENTRO do selo
 VAULT_PORT = 18587
 SHELL_ENV = "/private/tmp/.gastown-shell-env"   # write-shell-env.sh grava aqui (GASTOWN_SHELL_ENV troca); /tmp é link para /private/tmp e o Seatbelt confere o caminho real
-TMUX_SOCK_RE = r"/tmux-[0-9]+/" + SOCKET + "$"   # o socket do provider no 16 (`tmux -L gc-remote`): /private/tmp/tmux-<uid>/gc-remote
+TMUX_SOCK_RE = r"^/private/tmp/tmux-[0-9]+/" + SOCKET + "$"   # SÓ o socket do provider no 16 (`tmux -L gc-remote`, /private/tmp/tmux-<uid>/gc-remote); ancorado para não barrar o tmux de um teste que use TMUX_TMPDIR próprio
 # kimi-worker / kimi-worker-wa (ga-hymusz3): a faixa Kimi no 16; o papel é o que vem antes de `-remote-` no nome da sessão, e o `kimi-worker-wa` herda o perfil de modelo do `kimi-worker` (model_profile() do provider).
 WORKTREE_RIGS = {"gate-reviewer": "gascity", "wa-worker": "whatsapp_automation", "dog": "gascity", "kimi-worker": "gascity", "kimi-worker-wa": "whatsapp_automation"}
 # Perfil de modelo do papel kimi-worker (ga-do1ixn.2, trocado do OpenRouter para o plano Kimi Plus em ga-9o328cr; a MESMA forma do bloco do hetzner em .gc/session-ssh.json). Só NOMES aqui: o `secret` é o item do cofre,
@@ -98,8 +98,8 @@ def sbq(x: str) -> str:
 def seal_profile(home: str = MHOME, port: int = VAULT_PORT, ssh_port: int = 22, tmux_re: str = TMUX_SOCK_RE, shell_env: str = SHELL_ENV) -> str:
     """O perfil Seatbelt da sessão. Cada regra mora sob um rótulo `;; canal: <nome>` e é a ÚNICA do canal: o selftest tira uma de cada vez e exige que o canal dela abra (mutante).
     Canais: a porta do bw serve · ssh para o próprio 16 (um shell sem selo) · o socket do tmux do host (`tmux new-window` abriria processo sem selo) · os arquivos de segredo em repouso · o exec do `secret`,
-    do secrets-bootstrap, do `security` (Keychain), do launchctl (job sem selo) e do osascript · o próprio selo (a sessão não reescreve o perfil nem o wrapper das sessões seguintes).
-    NÃO cobre (ver docs/runbooks/mini16-cofre.md, «O que o selo NÃO fecha»): Keychain por API (sem o CLI), `ssh` para o endereço tailnet do próprio 16, o token do `gh` (Risco 2), claude-accounts/claude-pool-cred."""
+    do secrets-bootstrap, do `security` (Keychain), do launchctl (job sem selo) e do osascript · o próprio selo (a sessão não reescreve o perfil nem o wrapper das sessões seguintes, nem move ~/gt-remote) · e os pontos onde código roda FORA do selo (LaunchAgents, rc do shell, ~/.gastown, ~/gt, notify/secret, gt-remote/bin e shim-bin, o guarda do bundle).
+    NÃO cobre (ver docs/runbooks/mini16-cofre.md, «O que o selo NÃO fecha»): Keychain por API (sem o CLI), `ssh` para o endereço tailnet do próprio 16, o token do `gh` (Risco 2), claude-accounts/claude-pool-cred, outro código de launchd que não está na lista de escrita barrada, job novo pelo launchd sem passar pelo `launchctl`."""
     seal = home + "/gt-remote/seal"
     out = ["(version 1)", "(allow default)", ";; selo do cofre (ga-e0au8zj), gerado por mini16-install.py: NÃO edite no 16, o instalador regrava."]
     out += [";; canal: porta", f"(deny network-outbound (remote tcp {sbq('localhost:%d' % port)}))",
@@ -111,7 +111,14 @@ def seal_profile(home: str = MHOME, port: int = VAULT_PORT, ssh_port: int = 22, 
     for name, path in (("exec-secret", home + "/.local/bin/secret"), ("exec-bootstrap", home + "/.gastown/scripts/secrets-bootstrap.sh"), ("exec-security", "/usr/bin/security"),
                        ("exec-launchctl", "/bin/launchctl"), ("exec-osascript", "/usr/bin/osascript")):
         out += [f";; canal: {name}", f"(deny process-exec* (literal {sbq(path)}))"]
-    out += [";; canal: selo-imutavel", f"(deny file-write* (subpath {sbq(seal)}))"]
+    mgt = home + "/gt-remote"
+    out += [";; canal: selo-imutavel", f"(deny file-write* (subpath {sbq(seal)}))", f"(deny file-write* (literal {sbq(mgt)}))"]   # o literal impede mover ~/gt-remote inteiro e pôr outro selo no lugar; criar filhos segue livre
+    # Código que roda FORA do selo (launchd, provider, a próxima sessão) e que a sessão não tem motivo para gravar: plantar nele seria o jeito de sair do selo.
+    out += [";; canal: persist-launchd", f"(deny file-write* (subpath {sbq(home + '/Library/LaunchAgents')}))"]
+    out += [";; canal: persist-shell", "(deny file-write* " + " ".join(f"(literal {sbq(home + '/' + n)})" for n in (".zshenv", ".zprofile", ".zshrc", ".zlogin", ".profile", ".bash_profile", ".bashrc")) + ")"]
+    out += [";; canal: persist-codigo", "(deny file-write* " + " ".join(f"({k} {sbq(pth)})" for k, pth in (
+        ("subpath", home + "/.gastown"), ("subpath", home + "/gt"), ("literal", home + "/.local/bin/notify"), ("literal", home + "/.local/bin/secret"),
+        ("subpath", mgt + "/bin"), ("subpath", mgt + "/shim-bin"), ("subpath", mgt + "/bundle/guard"), ("literal", mgt + "/bundle/city/settings.json"))) + ")"]
     return "\n".join(out) + "\n"
 
 
