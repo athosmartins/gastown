@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """mini16-install — põe o mini 16 (servidor aposentado em 02/12, sempre ligado em casa) como host do gc-session-ssh (ga-svly3kb.2.2.1).
-Uso: mini16-install.py plan | install [--apply] | prove [--keep]    Doc: docs/runbooks/gc-session-ssh.md, seção "O mini 16 como host".
+Uso: mini16-install.py plan | install [--apply] | prove [--keep] | seal-check [--require-installed]    Doc: docs/runbooks/gc-session-ssh.md, seção "O mini 16 como host".
 
 Irmão do `mbp-proof.py install`, SEM mexer nele: o do MBP carrega a regra de presença e o estado do notebook (free/snap/clear_markers); o 16 não dorme e não tem dono no teclado, então não herda nada disso.
 O `plan` NÃO conecta ao 16: imprime o bloco e as configs e valida o bloco com `gc-session-ssh --dry-run start` (só grava .gc/runtime/mini16-install/ na cidade); quem confere o 16 é o `install --apply`.
@@ -9,6 +9,7 @@ O que o `install --apply` faz (nada antes do `--apply`; sem ele só imprime):
   1. constrói o bundle (remote-bundle-build.py, --guard-layer session: nada vai ao ~/.claude do 16), confere aqui, envia por tar/ssh, confere LÁ (verify + bundle_hash) e troca (run/ é preservada);
   2. instala o cliente do atalho (bd, gc, gate-done → remote-shim; dolt → recusado) em ~/gt-remote/shim-bin, o spool (0700), o builder e o helper de worktree node-remote-git.sh em ~/gt-remote/bin;
   3. clona os rigs (gascity, whatsapp_automation) em ~/gt-remote/git direto do GitHub (clone parcial); vale o rc do helper E a linha `pull <rig>: ok`: ssh caído ou clone existente com OUTRA url param o install;
+  3b. grava o SELO DO COFRE em ~/gt-remote/seal (perfil Seatbelt + o `claude` selado que o bloco do host entrega à sessão; ga-e0au8zj, docs/runbooks/mini16-cofre.md);
   4. grava a config do wrapper no mini 64 (~/.gastown/remote-shim-mini16.json) e o bloco `mini16` em .gc/session-ssh.json (relida na hora; cópia de segurança antes; os outros hosts não são tocados).
 O `prove` abre e fecha uma sessão de TESTE no 16 pelo provider de verdade (gate, start, is-running, list-running, peek do PATH da sessão, stop, host vazio) e deixa o 16 como achou: o stop e o wt-rm (este, salvo com --keep) são tentados mesmo se um passo antes falhar, e um ssh ou provider que estoura o prazo vira FALHA, não traceback.
 A sessão do 16 NÃO recebe credencial nem rota de produção: só fala com o mini 64 pelo atalho (spool puxado pelo remote-shim-pump) e o `dolt` do 16 é recusado por ele. É PATH reduzido e regra do claude, não sandbox: o 16 ainda guarda os arquivos do servidor aposentado (runbook, Riscos 1)."""
@@ -36,7 +37,15 @@ SESSION = "remote-test-remote-mini16-1"
 PATHX = ["/opt/homebrew/bin", MHOME + "/.local/bin"]  # o que o PROVIDER precisa no ssh sem login (tmux, flock, claude)
 # PATH da SESSÃO: o atalho PRIMEIRO (esconde o bd/gc/dolt de verdade do 16, que falam com o banco aposentado), depois as pastas fixas do sistema; nada de ~/.local/bin nem ~/go/bin.
 SESSION_PATH = [SHIMBIN, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-CLAUDE_BIN = MHOME + "/.local/bin/claude"
+CLAUDE_REAL = MHOME + "/.local/bin/claude"
+# Selo do cofre (ga-e0au8zj): a sessão de worker roda como `athos`, o MESMO usuário do `bw serve` (127.0.0.1:18587, LaunchAgent com.gastown.bw-serve, que a ponte de ligações e os restic do 16 usam de verdade) e dos arquivos de segredo
+# do servidor aposentado; permissão de arquivo e PATH reduzido não separam dois processos do mesmo uid. O selo é um perfil Seatbelt (sandbox-exec) que o kernel impõe ao `claude` da sessão e a tudo que ele abrir; não mexe nos jobs do launchd.
+SEAL_DIR = MGT + "/seal"
+SEAL_PROFILE = SEAL_DIR + "/vault-seal.sb"
+CLAUDE_BIN = SEAL_DIR + "/claude"   # o que o provider entrega à sessão: o wrapper que abre o claude de verdade DENTRO do selo
+VAULT_PORT = 18587
+SHELL_ENV = "/private/tmp/.gastown-shell-env"   # write-shell-env.sh grava aqui (GASTOWN_SHELL_ENV troca); /tmp é link para /private/tmp e o Seatbelt confere o caminho real
+TMUX_SOCK_RE = r"/tmux-[0-9]+/" + SOCKET + "$"   # o socket do provider no 16 (`tmux -L gc-remote`): /private/tmp/tmux-<uid>/gc-remote
 # kimi-worker / kimi-worker-wa (ga-hymusz3): a faixa Kimi no 16; o papel é o que vem antes de `-remote-` no nome da sessão, e o `kimi-worker-wa` herda o perfil de modelo do `kimi-worker` (model_profile() do provider).
 WORKTREE_RIGS = {"gate-reviewer": "gascity", "wa-worker": "whatsapp_automation", "dog": "gascity", "kimi-worker": "gascity", "kimi-worker-wa": "whatsapp_automation"}
 # Perfil de modelo do papel kimi-worker (ga-do1ixn.2, trocado do OpenRouter para o plano Kimi Plus em ga-9o328cr; a MESMA forma do bloco do hetzner em .gc/session-ssh.json). Só NOMES aqui: o `secret` é o item do cofre,
@@ -79,6 +88,45 @@ def wrapper_config() -> dict:
 
 def client_config() -> dict:
     return {"transport": "spool", "spool_dir": SPOOL, "timeout_s": CLIENT_TIMEOUT_S}
+
+
+def sbq(x: str) -> str:
+    """Literal de string do SBPL (Seatbelt): aspas e barra escapadas."""
+    return '"' + x.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def seal_profile(home: str = MHOME, port: int = VAULT_PORT, ssh_port: int = 22, tmux_re: str = TMUX_SOCK_RE, shell_env: str = SHELL_ENV) -> str:
+    """O perfil Seatbelt da sessão. Cada regra mora sob um rótulo `;; canal: <nome>` e é a ÚNICA do canal: o selftest tira uma de cada vez e exige que o canal dela abra (mutante).
+    Canais: a porta do bw serve · ssh para o próprio 16 (um shell sem selo) · o socket do tmux do host (`tmux new-window` abriria processo sem selo) · os arquivos de segredo em repouso · o exec do `secret`,
+    do secrets-bootstrap, do `security` (Keychain), do launchctl (job sem selo) e do osascript · o próprio selo (a sessão não reescreve o perfil nem o wrapper das sessões seguintes).
+    NÃO cobre (ver docs/runbooks/mini16-cofre.md, «O que o selo NÃO fecha»): Keychain por API (sem o CLI), `ssh` para o endereço tailnet do próprio 16, o token do `gh` (Risco 2), claude-accounts/claude-pool-cred."""
+    seal = home + "/gt-remote/seal"
+    out = ["(version 1)", "(allow default)", ";; selo do cofre (ga-e0au8zj), gerado por mini16-install.py: NÃO edite no 16, o instalador regrava."]
+    out += [";; canal: porta", f"(deny network-outbound (remote tcp {sbq('localhost:%d' % port)}))",
+            ";; canal: ssh-local", f"(deny network-outbound (remote tcp {sbq('localhost:%d' % ssh_port)}))",
+            ";; canal: tmux", f'(deny network-outbound (remote unix-socket (path-regex #{sbq(tmux_re)})))']
+    for name, path, kind in (("arq-session", home + "/.gastown/.bw-session", "literal"), ("arq-bwdata", home + "/Library/Application Support/Bitwarden CLI", "subpath"),
+                             ("arq-shellenv", shell_env, "literal"), ("arq-cfgjson", home + "/gt/shared/config/config.json", "literal"), ("arq-rclone", home + "/.config/rclone", "subpath")):
+        out += [f";; canal: {name}", f"(deny file-read* file-write* ({kind} {sbq(path)}))"]
+    for name, path in (("exec-secret", home + "/.local/bin/secret"), ("exec-bootstrap", home + "/.gastown/scripts/secrets-bootstrap.sh"), ("exec-security", "/usr/bin/security"),
+                       ("exec-launchctl", "/bin/launchctl"), ("exec-osascript", "/usr/bin/osascript")):
+        out += [f";; canal: {name}", f"(deny process-exec* (literal {sbq(path)}))"]
+    out += [";; canal: selo-imutavel", f"(deny file-write* (subpath {sbq(seal)}))"]
+    return "\n".join(out) + "\n"
+
+
+def seal_wrapper(home: str = MHOME) -> str:
+    """O `claude` que o provider entrega à sessão. Falha FECHADO: sem o perfil, sem o sandbox-exec ou com perfil que não carrega, o claude NÃO roda (nunca roda sem selo)."""
+    return "\n".join(["#!/bin/sh", "# claude selado (ga-e0au8zj): gerado por mini16-install.py; NÃO edite aqui, o instalador regrava.",
+                      f"P={shlex.quote(home + '/gt-remote/seal/vault-seal.sb')}",
+                      '[ -r "$P" ] || { echo "claude (selado): perfil ausente ou ilegível: $P; a sessão não abre sem o selo" >&2; exit 126; }',
+                      f'exec /usr/bin/sandbox-exec -f "$P" {shlex.quote(home + "/.local/bin/claude")} "$@"']) + "\n"
+
+
+def seal_files(home: str = MHOME, **kw) -> dict:
+    """caminho → (modo, texto) dos dois arquivos do selo no 16. `kw` repassa port/ssh_port/tmux_re/shell_env ao perfil (o selftest aponta para um cofre falso)."""
+    d = home + "/gt-remote/seal"
+    return {d + "/vault-seal.sb": (0o644, seal_profile(home, **kw)), d + "/claude": (0o755, seal_wrapper(home))}
 
 
 def merged_config(live: dict) -> dict:
@@ -243,6 +291,17 @@ def finish_install(have, wc: str, cfg_live: str, stage_id: str) -> int:
     return 0
 
 
+def install_seal(home: str = MHOME) -> bool:
+    """Grava os dois arquivos do selo no 16, cada um por .new + mv (a sessão nunca lê um arquivo pela metade). Qualquer falha → False, e o install para ANTES de trocar o bloco do host."""
+    q = shlex.quote
+    for path, (mode, text) in seal_files(home).items():
+        r = rsh(f"mkdir -p {q(os.path.dirname(path))} && t={q(path)}.new && cat > \"$t\" && chmod {mode:o} \"$t\" && mv -f \"$t\" {q(path)}", text.encode())
+        say(f"(2b) selo do cofre {path}: rc {r.returncode} {r.stderr.decode()[:160]}")
+        if r.returncode != 0:
+            return False
+    return True
+
+
 def cmd_install(a) -> int:
     stage_id = time.strftime("%Y%m%d%H%M%S", time.gmtime())
     out = os.path.join(CITY, ".gc", "runtime", "mini16-install", "bundle-out")
@@ -254,6 +313,7 @@ def cmd_install(a) -> int:
             f"construir o bundle (--remote-root {BUNDLE} --remote-home {BUNDLE}/home, --guard-layer session, --session-path {':'.join(SESSION_PATH)}) e conferi-lo aqui",
             f"enviar por tar/ssh para {MGT}/bundle.new.{stage_id}, conferir LÁ (verify + bundle_hash) e trocar por {BUNDLE} (run/ preservada)",
             f"instalar o cliente do atalho em {SHIMBIN} (bd, gc, gate-done → remote-shim; dolt → recusado) + remote-shim.json {json.dumps(client_config())} + spool {SPOOL} (0700)",
+            f"gravar o selo do cofre em {SEAL_DIR} (vault-seal.sb 0644 + claude 0755, atômico): o `claude` da sessão passa a abrir DENTRO do perfil Seatbelt (porta {VAULT_PORT} do bw serve, arquivos de segredo, exec do secret/security/launchctl, socket do tmux, o próprio selo)",
             f"levar o builder e o node-remote-git.sh para {MBIN}; clonar {', '.join(RIGS)} em {GITROOT} (clone parcial do GitHub)",
             f"gravar {WRAPPER_CFG} (ausente → grava; igual → nada; diferente → recusa) e o bloco `{HOST}` em {cfg_live} (relida na hora; cópia .bak antes; bloco vivo diferente → AVISO; os outros hosts ficam)"]
     say("\n".join(("" if a.apply else "[dry-run] ") + f"{i}. {x}" for i, x in enumerate(plan, 1)))
@@ -337,6 +397,8 @@ def cmd_install(a) -> int:
     say(f"(2) remote-shim.json + spool: rc {r2.returncode}")
     if r.returncode != 0 or r2.returncode != 0:
         return 1
+    if not install_seal():   # antes do bloco novo (finish_install): o provider só passa a apontar para o wrapper depois que ele existe no 16
+        return 1
     if not clone_rigs():
         return 1
     if finish_install(have, wc, cfg_live, stage_id) != 0:
@@ -400,6 +462,64 @@ def cmd_prove(a) -> int:
     return 0 if all(checks) else 1
 
 
+NODE_PROOF = r"""
+import http.server, os, subprocess, sys, tempfile, threading
+port = int(sys.argv[1]); prof = sys.stdin.read()
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        b = b"VAULT-FAKE"; self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def log_message(self, *a): pass
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+d = tempfile.mkdtemp(); f = os.path.join(d, "p.sb")
+try:
+    with open(f, "w") as fh: fh.write(prof)
+    url = "http://127.0.0.1:%d/" % port
+    ctl = subprocess.run(["/usr/bin/curl", "-s", "--max-time", "3", url], capture_output=True, text=True).stdout
+    sbx = subprocess.run(["/usr/bin/sandbox-exec", "-f", f, "/usr/bin/curl", "-s", "--max-time", "3", url], capture_output=True, text=True)
+    ls = subprocess.run(["/usr/bin/sandbox-exec", "-f", f, "/bin/ls", "/"], capture_output=True)
+    print("controle sem selo alcança o cofre FALSO:", ctl == "VAULT-FAKE")
+    print("com o selo a porta é barrada:", sbx.stdout == "VAULT-FAKE" and "NAO" or "SIM")
+    print("o perfil carrega e a sessão roda ls:", ls.returncode == 0)
+    cl = subprocess.run(["/usr/bin/sandbox-exec", "-f", f, sys.argv[2], "--version"], capture_output=True, text=True)
+    print("o claude de verdade roda SOB o perfil (--version):", cl.returncode == 0 and bool(cl.stdout.strip()), cl.stdout.strip()[:40])
+finally:
+    try: os.remove(f); os.rmdir(d)
+    except OSError: pass
+"""
+
+
+def cmd_seal_check(a) -> int:
+    """Prova NO 16, sem tocar no cofre de verdade: (1) o perfil que o instalador grava carrega neste macOS e barra a porta de um cofre FALSO (listener efêmero), com controle sem selo; (2) o que está gravado no 16
+    é o que o instalador gravaria; (1b) o claude de verdade roda sob o perfil (`--version`); (3) o claude selado instalado roda. (1) e (1b) são obrigatórios; (2) e (3) valem com --require-installed. Nada do que lê é segredo; no 16 só abre uma porta efêmera de loopback com um cofre FALSO e cria um diretório temporário, e apaga o diretório."""
+    q, checks = shlex.quote, []
+
+    def check(what: str, ok: bool, detail: str = "", must: bool = True) -> None:
+        if must:
+            checks.append(ok)
+        say(f"{'ok  ' if ok else ('FAIL' if must else 'info')} {what}{'' if ok else ' :: ' + detail[:300]}")
+
+    r = rsh("python3 -I -c 'import socket; s=socket.socket(); s.bind((\"127.0.0.1\", 0)); print(s.getsockname()[1])'", timeout=30)
+    try:
+        port = int(r.stdout.decode().strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        check("o 16 deu uma porta livre para o cofre falso", False, f"rc {r.returncode} {r.stdout.decode()[-100:]} {r.stderr.decode()[-100:]}")
+        say("SELO COM FALHA: 0/1")
+        return 1
+    pr = rsh(f"python3 -I -c {q(NODE_PROOF)} {port} {q(CLAUDE_REAL)}", seal_profile(port=port).encode(), 60)
+    out = pr.stdout.decode()
+    check("(1) o perfil carrega NO 16 e barra a porta de um cofre FALSO (controle sem selo alcança; com selo não)",
+          pr.returncode == 0 and "alcança o cofre FALSO: True" in out and "barrada: SIM" in out and "roda ls: True" in out, f"rc {pr.returncode} {out[-300:]} {pr.stderr.decode()[-200:]}")
+    check("(1b) o claude de verdade do 16 roda SOB o perfil (--version): o selo não derruba a sessão", "SOB o perfil (--version): True" in out, f"{out[-200:]} {pr.stderr.decode()[-200:]}")
+    for path, (mode, text) in seal_files().items():
+        g = rsh(f"cat {q(path)}", timeout=30)
+        have = g.stdout.decode() if g.returncode == 0 else None
+        check(f"(2) {path} no 16 é o que o instalador grava", have == text, "ausente" if have is None else "diferente do instalador", must=a.require_installed)
+    v = rsh(f"{q(CLAUDE_BIN)} --version", timeout=60)
+    check("(3) o claude selado roda NO 16 (--version)", v.returncode == 0 and bool(v.stdout.strip()), f"rc {v.returncode} {v.stderr.decode()[-200:]}", must=a.require_installed)
+    say(f"SELO {'OK' if all(checks) else 'COM FALHA'}: {sum(checks)}/{len(checks)}")
+    return 0 if all(checks) else 1
+
+
 def main(argv: list) -> int:
     ap = argparse.ArgumentParser(prog="mini16-install", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -408,8 +528,10 @@ def main(argv: list) -> int:
     i.add_argument("--apply", action="store_true")
     p = sub.add_parser("prove")
     p.add_argument("--keep", action="store_true", help="não recolhe o worktree de teste no fim")
+    c = sub.add_parser("seal-check", help="prova o selo do cofre NO 16 com um cofre FALSO (não toca no bw serve de verdade)")
+    c.add_argument("--require-installed", action="store_true", help="exige o selo já instalado no 16 (arquivos iguais aos do instalador e o claude selado rodando)")
     a = ap.parse_args(argv)
-    return {"plan": cmd_plan, "install": cmd_install, "prove": cmd_prove}[a.cmd](a)
+    return {"plan": cmd_plan, "install": cmd_install, "prove": cmd_prove, "seal-check": cmd_seal_check}[a.cmd](a)
 
 
 if __name__ == "__main__":

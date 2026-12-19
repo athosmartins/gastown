@@ -219,5 +219,28 @@ def _():
     ok(rc == 1 and seen == [] and "diferente" in out, "install: wrapper existente DIFERENTE → recusa antes de qualquer ssh (não sobrescreve)", f"rc {rc} seen {seen}")
     rc, out = go(eq, ws)
     ok(rc == 3 and seen == ["preflight"], "install: wrapper existente IGUAL → segue para a conferência do 16", f"rc {rc} seen {seen}")
+@group("seal")
+def _():   # ga-e0au8zj: o instalador grava o selo do cofre (perfil + claude selado) no 16, atômico, e o bloco do host entrega à sessão o claude SELADO
+    spec2 = importlib.util.spec_from_file_location("m16seal", os.path.join(here, "mini16-install.py")); m2 = importlib.util.module_from_spec(spec2); spec2.loader.exec_module(m2)   # cópia nova: o grupo `install` trocou o rsh e o preflight do `m` por falsos
+    h2 = os.path.join(t, "no16"); sbin = os.path.join(t, "fakebin2"); os.makedirs(sbin)
+    open(os.path.join(sbin, "ssh"), "w").write('#!/bin/sh\nfor a; do l=$a; done\nexec sh -c "$l"\n'); os.chmod(os.path.join(sbin, "ssh"), 0o755)
+    old_ssh = os.environ.get("GC_SSH_BIN"); os.environ["GC_SSH_BIN"] = os.path.join(sbin, "ssh")
+    try:
+        okw, outw = quiet(m2.install_seal, h2)
+        sd = os.path.join(h2, "gt-remote", "seal"); want = m2.seal_files(h2)
+        ok(okw is True and sorted(os.listdir(sd)) == ["claude", "vault-seal.sb"], "seal: install_seal grava só os dois arquivos (nenhum .new sobra)", f"{okw} {outw[-200:]} {os.listdir(sd) if os.path.isdir(sd) else 'sem pasta'}")
+        ok(all(open(pth).read() == txt and (os.stat(pth).st_mode & 0o777) == md for pth, (md, txt) in want.items()), "seal: conteúdo e modo (perfil 0644, claude 0755) são os do instalador", str({k: oct(os.stat(k).st_mode & 0o777) for k in want}))
+        ok(m2.host_block()["session_env"]["claude"] == m2.SEAL_DIR + "/claude" == m2.CLAUDE_BIN and m2.CLAUDE_REAL.endswith("/.local/bin/claude"), "seal: o bloco do host entrega à sessão o claude SELADO (o de verdade só entra no wrapper)", str(m2.host_block()["session_env"]))
+        w = m2.seal_wrapper(m2.MHOME)
+        ok(m2.CLAUDE_REAL in w and m2.SEAL_PROFILE in w and "exec /usr/bin/sandbox-exec -f" in w, "seal: o wrapper abre o claude de verdade pelo sandbox-exec com o perfil do selo", w)
+        # falha na gravação (pasta que não aceita escrita) → False, e o install para ANTES de trocar o bloco do host; root ignora permissão, então só sem root
+        if os.geteuid() != 0:
+            ro = os.path.join(t, "so-leitura"); os.makedirs(ro); os.chmod(ro, 0o500)
+            okf, outf = quiet(m2.install_seal, os.path.join(ro, "casa"))
+            ok(okf is False and "rc 0" not in outf, "seal: gravação que falha → install_seal devolve False com o rc na saída", f"{okf} {outf[-200:]}")
+            os.chmod(ro, 0o700)
+    finally:
+        if old_ssh is None: os.environ.pop("GC_SSH_BIN", None)
+        else: os.environ["GC_SSH_BIN"] = old_ssh
 print(f"mini16-install.selftest: {p} ok, {f} falha(s)"); sys.exit(1 if f else 0)
 PY
