@@ -579,6 +579,16 @@ runnoname() {   # como o runj, mas com o pwd.getpwuid trocado por um que não ac
   N=$((N + 1)); OUT="$B/out.$N"
   PATH="$B/fakebin:$PATH" python3 -I -c 'import pwd, runpy, sys; pwd.getpwuid = lambda uid: (_ for _ in ()).throw(KeyError(uid)); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' "$JBIN" "$@" > "$OUT" 2> "$OUT.err"; RC=$?
 }
+runnochmod() {   # como o runj, mas com o os.chmod negando (EPERM) nas pastas de nome «bin»: o dono nunca tem um chmod que falha numa pasta que ele mesmo lista, então a falha é injetada
+  N=$((N + 1)); OUT="$B/out.$N"
+  PATH="$B/fakebin:$PATH" python3 -I -c 'import os, runpy, sys
+real = os.chmod
+def chmod(path, mode, *a, **k):
+    if str(path).endswith("/bin"):
+        raise PermissionError(1, "Operation not permitted", str(path))
+    return real(path, mode, *a, **k)
+os.chmod = chmod; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' "$JBIN" "$@" > "$OUT" 2> "$OUT.err"; RC=$?
+}
 sc_cachefail() {   # leitura ou remoção de cache que falha: o item fica, o erro é contado e a passada sai ERROS (rc 1), nunca LIMPO; raiz que não se lê é pulada com o motivo, não dada como ausente
   if [ "$(id -u)" = 0 ]; then ok "cache que falha: root ignora chmod — cenário fora"; return 0; fi
   world "$T/cachefail"
@@ -693,6 +703,16 @@ sc_rootsfail() {   # o que não se lê não sai: lsof sem resposta, raiz de log 
   eq "logs: raiz que é link é pulada «root_is_symlink» e o alvo fica" "$(cachev logs-shared decision)/$(cachev logs-shared reason)/$(test -f "$B/outside/logs-reais/a.log" && echo ficou)" "skipped/root_is_symlink/ficou"
   if [ "$(id -u)" = 0 ]; then ok "loja com pasta que não abre: root ignora chmod — cenário fora"; else
     eq "loja: a unidade com uma pasta dentro que não abre fica inteira, e conta 1 erro (ERROS, rc 1)" "$RC/$(jf sweep result)/$(cachev playwright errors)/$(test -f "$HOME/Library/Caches/ms-playwright/chromium-1/f" && echo ficou)" "1/ERROS/1/ficou"
+  fi
+  # o «w» que não se consegue dar: a unidade não é varrida (a bin é só-leitura e o chmod dela é negado; a lib é gravável, então SEM a guarda o arquivo da lib sairia e o da bin ficaria — a unidade pela metade)
+  if [ "$(id -u)" = 0 ]; then ok "loja com chmod negado: root ignora permissão — cenário fora"; else
+    world "$T/rootsfail3"
+    local TC="$HOME/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.5.darwin-arm64"
+    mkdir -p "$TC/bin" "$TC/lib"; echo b > "$TC/bin/go"; echo b > "$TC/lib/x"; utime2 "$TC/bin/go" $OLD $OLD; utime2 "$TC/lib/x" $OLD $OLD
+    chmod 444 "$TC/bin/go"; chmod 555 "$TC/bin"
+    newstate; runnochmod run --apply --state "$S" --now "$NOW60"
+    chmod -R u+w "$HOME/go" 2>/dev/null   # o que um mutante deixou só-leitura não pode travar a limpeza do mundo
+    eq "loja: o chmod negado numa pasta da unidade (a bin não ganha o «w») deixa a unidade INTEIRA — o arquivo da lib, gravável, também fica —, conta 1 erro e a passada é ERROS (rc 1)" "$RC/$(jf sweep result)/$(cachev go-toolchain errors)/$(test -f "$TC/lib/x" -a -f "$TC/bin/go" && echo inteira)" "1/ERROS/1/inteira"
   fi
 }
 sc_sweeptree() {   # duas regras da varredura que o CLI não alcança de forma determinística, chamando sweep_tree/sweep_root direto: o limite de dispositivo (o selftest não monta volume: o dev da raiz é forjado) e o prazo que acaba no meio da árvore
@@ -929,7 +949,8 @@ if [ -f "$JSRC" ] && [ "${MINI16_JANITOR_NO_MUTANTS:-}" != 1 ]; then
   mutant loja-decide-pela-pasta-so sc_roots '            newest, bad = tree_newest(path, st.st_dev, used=True)' '            newest, bad = stamp(st), 0'
   mutant loja-nome-qualquer sc_roots 'if not re.fullmatch(unit, n) or not stat.S_ISDIR(st.st_mode) or st.st_uid != ctx["me"]:' 'if not stat.S_ISDIR(st.st_mode) or st.st_uid != ctx["me"]:'
   mutant loja-segue-link sc_roots $'or not stat.S_ISDIR(st.st_mode) or st.st_uid != ctx["me"]:\n                continue  # link, arquivo solto (um token' $'or st.st_uid != ctx["me"]:\n                continue  # link, arquivo solto (um token'
-  mutant loja-sem-w-nas-pastas-so-leitura sc_roots $'            if apply:\n                sub["errors"] += make_writable(path, st.st_dev)' $'            if False:\n                sub["errors"] += make_writable(path, st.st_dev)'
+  mutant loja-sem-w-nas-pastas-so-leitura sc_roots '                bad_w = make_writable(path, st.st_dev)' '                bad_w = 0'
+  mutant loja-sem-w-que-falha-varre-mesmo-assim sc_rootsfail '                if bad_w:' '                if False:'
   mutant loja-pasta-que-nao-abre-vira-parada sc_rootsfail $'            if newest is None or bad:\n                ev["errors"] += 1\n                continue' $'            if newest is None:\n                ev["errors"] += 1\n                continue'
   mutant log-prazo-a-mais sc_roots 'LOG_DAYS = 14' 'LOG_DAYS = 30'
   mutant log-prazo-a-menos sc_roots 'LOG_DAYS = 14' 'LOG_DAYS = 7'
