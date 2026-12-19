@@ -56,6 +56,7 @@ It is NOT the `UserPromptSubmit` hook (`gc nudge drain --inject` / `gc mail chec
 ## What it does NOT fix
 
 - Detection is by screen text (Claude Code's footer / last option); a Claude Code release that rewords them re-opens the hole. Only `claude`-style menus are recognised; the `ask-athos-relay.py` pane scan uses the same two markers.
+- When the pane capture itself fails (`HasOpenMenu` returns an error), `Provider.Nudge` fails OPEN and types as before: it cannot know whether a menu is open. Deferring there would also hold back nudges to dead sessions, which the poller already handles through `ErrSessionNotFound`. The same tmux server answers `send-keys`, so a capture failure usually fails the send too.
 - `NudgeNow` / `--delivery immediate` still types blindly, by design.
 - A reminder that waits behind a menu for longer than its `expires_at` is dropped by the normal hygiene (it was going to be, for any busy session).
 - The `UserPromptSubmit` hook (`gc nudge drain --inject`) is unchanged; it is not involved.
