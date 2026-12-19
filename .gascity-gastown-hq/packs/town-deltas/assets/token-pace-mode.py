@@ -19,7 +19,9 @@ nível, mas a espera do P2 recomeça (o `since` ocupa o lugar do p3_since). Arqu
 derruba o tick: o estado já está gravado e o Pilot precisa do nível.
 
 ## Subcomandos e ambiente
-  tick [--dry-run]  mede, decide, grava .gc/token-pace.state, avisa (notify) na MUDANÇA de nível e imprime o nível em vigor (0|1|2|unknown), o contrato do Pilot. --dry-run não grava nem avisa.
+  tick [--dry-run] [--off]  mede, decide, grava .gc/token-pace.state, avisa (notify) na MUDANÇA de nível e imprime o nível em vigor (0|1|2|unknown), o contrato do Pilot. --dry-run não grava nem avisa.
+                    --off = o botão PILOT_TOKEN_PACE=off do operador (ga-8zcw617): mesmo efeito do arquivo token-pace.off (grava level=0 com `at` fresco, avisa uma vez, imprime 0), para quem só LÊ o
+                    estado (o reconciler) deixar de ver o nível 1/2 antigo e voltar a alarmar P2/P3; o Pilot o passa em toda varredura em que o botão está off.
   level             só lê o estado e imprime 0|1|2|unknown.
   Estado: level= since= p3_since= pace= measured= accounts= at=. Kill switch: touch .gc/token-pace.off (nível 0, avisado uma vez). Log: .gc/logs/token-pace-mode.log.
   TOKEN_PACE_{STATE_FILE,OFF_FILE,LOG,NOTIFY_CMD,NOTIFY_TIMEOUT_S,STALE_S,P3_ENTER,P3_EXIT,P2_ENTER,P2_EXIT,P2_AFTER_S}; limiar torto volta ao padrão com WARN no log. MTM_USAGE_STORE/MTM_NOW: os do medidor.
@@ -278,9 +280,12 @@ def _who(fp):
 
 
 def _message(cfg, prev, nxt, fp, forced):
-    """(título, prioridade, corpo) da mudança prev -> nxt. O corpo diz o que parou, por quê e quando volta; o rótulo da conta, nunca o e-mail."""
+    """`forced`: False | True (arquivo token-pace.off) | "env" (o botão PILOT_TOKEN_PACE=off do Pilot, `tick --off`)."""
+    # (título, prioridade, corpo) da mudança prev -> nxt. O corpo diz o que parou, por quê e quando volta; o rótulo da conta, nunca o e-mail.
     ritmo = f"ritmo da frota {_fmt(fp['pace'])}% da semana ({fp['measured']}/{fp['total']} contas medidas: {_who(fp)})"
     off_hint = "Desligar à mão: touch .gc/token-pace.off"
+    if forced == "env":
+        return ("🔋 Freio de tokens DESLIGADO à mão", 3, f"Botão PILOT_TOKEN_PACE=off ligado no Pilot: P3 e P2 voltam a despachar. {ritmo}.")
     if forced:
         return ("🔋 Freio de tokens DESLIGADO à mão", 3, f"Arquivo token-pace.off presente: P3 e P2 voltam a despachar. {ritmo}.")
     if nxt == 0:
@@ -314,14 +319,16 @@ def cmd_tick(a):
     accts, why = mtm.load_store(mtm.USAGE_STORE)
     fp = fleet_pace(accts, now) if accts is not None else dict(pace=None, measured=0, total=0, need=1, per=[], why=why)
 
-    if off_path().exists():
+    # vazio (sem --off e sem arquivo token-pace.off) -> segue pela medição normal; falhou/ilegível (stat do arquivo off com erro) -> o que `exists()` já decidia antes do --off (nunca um 0 inventado por este código)
+    forced_by = "env" if a.off else (True if off_path().exists() else False)
+    if forced_by:
         # o aviso só sai depois de o estado ficar gravado: sem estado o `prev` seguinte seria o antigo e o mesmo aviso se repetiria a cada varredura
         saved = dry or write_state(state_path(), dict(level=0, since=now_s if prev != 0 else since, p3_since=0, pace=_fmt(fp["pace"]), measured=fp["measured"],
                                                       accounts=fp["total"], at=now_s))
         if prev != 0:
-            log(f"kill switch {off_path()} presente — freio forçado a 0 (era {prev})")
+            log((f"botão PILOT_TOKEN_PACE=off do Pilot (tick --off)" if forced_by == "env" else f"kill switch {off_path()} presente") + f" — freio forçado a 0 (era {prev})")
             if saved:
-                title, prio, body = _message(cfg, prev, 0, fp, forced=True)
+                title, prio, body = _message(cfg, prev, 0, fp, forced=forced_by)
                 notify(title, prio, body, dry, cfg.notify_timeout_s)
         print(0)
         return 0
@@ -359,7 +366,9 @@ def cmd_level(a):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("tick").add_argument("--dry-run", action="store_true")
+    tk = sub.add_parser("tick")
+    tk.add_argument("--dry-run", action="store_true")
+    tk.add_argument("--off", action="store_true", help="o botão PILOT_TOKEN_PACE=off do Pilot: força o nível 0 no estado (como o arquivo token-pace.off)")
     sub.add_parser("level")
     a = p.parse_args(argv)
     return cmd_level(a) if a.cmd == "level" else cmd_tick(a)

@@ -7683,26 +7683,37 @@ export PILOT_GATE_FOCUS
 # nível que ele imprime: 0 | 1 | 2 | unknown. 1 = P3/P4 não ganham sessão; 2 = P2/P3/P4 também não; P0/P1 nunca param (_filter_candidates aplica).
 # Colocado DEPOIS da emissão do painel (como o modo foco): a coluna Aprovadas segue mostrando a fila real. unknown / falha do script / saída torta = SOLTO,
 # logado — mesmo fail-open de toda pausa acima. Botão do operador: PILOT_TOKEN_PACE=off (ou 0); à mão no estado: touch .gc/token-pace.off.
+# Botão off (ga-8zcw617): o Pilot ainda chama o tick, agora com --off, que grava level=0 (`at` fresco) no estado como o token-pace.off faz. Antes ele pulava o tick, o estado ficava em
+# nível 1/2 com `at` fresco por até STALE_S (2 h) e o reconciler, que só LÊ o estado (não o ambiente do Pilot), seguia suprimindo o alarme de P2/P3 que o Pilot despacha normalmente.
+# Com o botão off o nível desta varredura é 0 qualquer que seja a saída do tick; tick que falha deixa o nível 0 e diz, no log, que o leitor pode seguir vendo o estado antigo.
 # DRY_RUN=1 decide sem gravar nem avisar (--dry-run do script).
 PILOT_TOKEN_PACE_LEVEL=0
+_tp_off=""
 case "${PILOT_TOKEN_PACE:-1}" in
-  off|OFF|Off|0) log "Token pace brake OFF (PILOT_TOKEN_PACE=${PILOT_TOKEN_PACE}) — nothing is held by the weekly pace (ga-nx5cqvk.5)" ;;
-  *)
-    _tp_py="${TOKEN_PACE_PY:-$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/token-pace-mode.py}"
-    _tp_dry=""; [ "${DRY_RUN:-0}" = "1" ] && _tp_dry="--dry-run"
-    if [ -r "$_tp_py" ] && _tp_out=$(timeout 30 python3 -I "$_tp_py" tick $_tp_dry 2>/dev/null); then
-      case "$_tp_out" in
-        0) : ;;
-        1) PILOT_TOKEN_PACE_LEVEL=1; log "Token pace brake level 1 — P3/P4 beads get no new session this sweep; P0/P1/P2 unaffected (.gc/logs/token-pace-mode.log; ga-nx5cqvk.5)" ;;
-        2) PILOT_TOKEN_PACE_LEVEL=2; log "Token pace brake level 2 — P2/P3/P4 beads get no new session this sweep; P0/P1 never stop (.gc/logs/token-pace-mode.log; ga-nx5cqvk.5)" ;;
-        unknown) log "Token pace state UNKNOWN (no measurement, or the usage store could not be read) — dispatching normally this sweep (ga-nx5cqvk.5)" ;;
-        *) log "Token pace brake printed '$_tp_out' (not 0/1/2/unknown) — dispatching normally this sweep (ga-nx5cqvk.5)" ;;
-      esac
-    else
-      log "Token pace brake could not run ($_tp_py unreadable, failed or timed out) — dispatching normally this sweep (ga-nx5cqvk.5)"
-    fi
-    ;;
+  off|OFF|Off|0) _tp_off="--off"; log "Token pace brake OFF (PILOT_TOKEN_PACE=${PILOT_TOKEN_PACE}) — nothing is held by the weekly pace; the tick writes level=0 to the state so the reconciler stops reading the old level (ga-nx5cqvk.5, ga-8zcw617)" ;;
 esac
+_tp_py="${TOKEN_PACE_PY:-$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/token-pace-mode.py}"
+_tp_dry=""; [ "${DRY_RUN:-0}" = "1" ] && _tp_dry="--dry-run"
+if [ -r "$_tp_py" ] && _tp_out=$(timeout 30 python3 -I "$_tp_py" tick $_tp_dry $_tp_off 2>/dev/null); then
+  if [ -n "$_tp_off" ]; then
+    case "$_tp_out" in
+      0) : ;;
+      *) log "WARN: token pace OFF: the tick printed '$_tp_out' (expected 0) — the level stays 0 this sweep (ga-8zcw617)" ;;
+    esac
+  else
+    case "$_tp_out" in
+      0) : ;;
+      1) PILOT_TOKEN_PACE_LEVEL=1; log "Token pace brake level 1 — P3/P4 beads get no new session this sweep; P0/P1/P2 unaffected (.gc/logs/token-pace-mode.log; ga-nx5cqvk.5)" ;;
+      2) PILOT_TOKEN_PACE_LEVEL=2; log "Token pace brake level 2 — P2/P3/P4 beads get no new session this sweep; P0/P1 never stop (.gc/logs/token-pace-mode.log; ga-nx5cqvk.5)" ;;
+      unknown) log "Token pace state UNKNOWN (no measurement, or the usage store could not be read) — dispatching normally this sweep (ga-nx5cqvk.5)" ;;
+      *) log "Token pace brake printed '$_tp_out' (not 0/1/2/unknown) — dispatching normally this sweep (ga-nx5cqvk.5)" ;;
+    esac
+  fi
+elif [ -n "$_tp_off" ]; then
+  log "WARN: token pace OFF: the tick ($_tp_py) could not write level=0 (unreadable, failed or timed out) — dispatching normally, but the reconciler may keep reading the old level until the state goes stale (ga-8zcw617)"
+else
+  log "Token pace brake could not run ($_tp_py unreadable, failed or timed out) — dispatching normally this sweep (ga-nx5cqvk.5)"
+fi
 export PILOT_TOKEN_PACE_LEVEL
 
 # _session_is_live <identifier> — exit 0 iff <identifier> is a non-closed session.

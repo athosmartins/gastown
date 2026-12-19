@@ -33,7 +33,7 @@ Três estados, nunca dois: **medido** (nível 0/1/2), **não medido** (store aus
 
 ## Os botões
 
-- `PILOT_TOKEN_PACE=off` (ou `0`) no plist do Pilot: desliga a regra inteira.
+- `PILOT_TOKEN_PACE=off` (ou `0`) no plist do Pilot: desliga a regra inteira. O Pilot passa a chamar `tick --off` em toda varredura, que grava `level=0` com `at` fresco no estado (como o arquivo abaixo) e avisa uma vez; assim o reconciler, que só LÊ o estado e não vê o ambiente do Pilot, volta a alarmar P2/P3 que falham ao despachar, em vez de seguir suprimindo-as por até 2 h com o nível 1/2 antigo (ga-8zcw617). Se esse `tick --off` falhar, o Pilot segue em nível 0 e loga `WARN: token pace OFF: the tick … could not write level=0`: nesse caso o reconciler pode ler o nível antigo até o estado envelhecer.
 - `touch $GC_CITY_PATH/.gc/token-pace.off`: força o nível 0 no próximo `tick` (avisado uma vez); apague o arquivo para devolver ao automático.
 - Ambiente do `token-pace-mode.py`: `TOKEN_PACE_P3_ENTER`/`TOKEN_PACE_P3_EXIT` (100/90), `TOKEN_PACE_P2_ENTER`/`TOKEN_PACE_P2_EXIT` (150/120), `TOKEN_PACE_P2_AFTER_S` (7200; 0 = P2 sem espera), `TOKEN_PACE_STALE_S` (7200), `TOKEN_PACE_NOTIFY_CMD` (`notify`), `TOKEN_PACE_NOTIFY_TIMEOUT_S` (10; só encurta: 0 ou mais de 10 volta ao padrão). Valor que não é número, ou saída ≥ entrada, volta ao padrão com uma linha `WARN` no log.
 - Estado `.gc/token-pace.state`: `level= since= p3_since= pace= measured= accounts= at=`. O Pilot é o único escritor (via `tick`); qualquer outro só lê.

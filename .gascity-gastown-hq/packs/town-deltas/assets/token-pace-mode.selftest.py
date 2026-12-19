@@ -288,6 +288,26 @@ def test_switches(tmp):
     e.advance(60); e.tick()
     check("…e não repete o aviso a cada tick", len(e.notifications()) == 2, repr(e.notifications()))
 
+    # botão PILOT_TOKEN_PACE=off do Pilot (ga-8zcw617): `tick --off` grava level=0 fresco, como o arquivo, para o leitor do reconciler
+    eo = Env(tmp, "offbtn")
+    eo.put(eo.fleet(200)); eo.tick()
+    check("--off: preparo, P3 ligado e estado em nível 1", eo.level() == "1" and eo.state_fields().get("level") == "1")
+    eo.advance(60)
+    out, _ = eo.tick("--dry-run", "--off")
+    check("--off --dry-run: imprime 0 mas deixa o estado em 1 e não avisa", out == "0" and eo.level() == "1" and len(eo.notifications()) == 1, f"{out} {eo.level()} {eo.notifications()}")
+    out, _ = eo.tick("--off")
+    check("--off: imprime 0 e o leitor passa a ver 0 (mesmo com ritmo 200% e sem o arquivo off)", out == "0" and eo.level() == "0" and not eo.off.exists(), f"{out} {eo.level()}")
+    check("--off: `at` do estado é o da varredura (fresco), nível 0", eo.state_fields().get("level") == "0" and eo.state_fields().get("at") == str(int(eo.clock().timestamp())), repr(eo.state_fields()))
+    check("--off: avisado UMA vez, dizendo que foi o botão do Pilot", len(eo.notifications()) == 2 and "PILOT_TOKEN_PACE=off" in eo.note(1), repr(eo.notifications()))
+    eo.advance(60); eo.tick("--off")
+    check("--off: não repete o aviso a cada varredura", len(eo.notifications()) == 2, repr(eo.notifications()))
+    eo.advance(60)
+    out, _ = eo.tick()
+    check("depois de soltar o botão, o freio volta a decidir pela medição (200% liga o P3 de novo)", out == "1" and eo.level() == "1", f"{out} {eo.level()}")
+    eo2 = Env(tmp, "offbtn-nostore")
+    out, _ = eo2.tick("--off")
+    check("--off sem store de uso e sem estado: ainda grava level=0 (o botão não depende da medição)", out == "0" and eo2.level() == "0", f"{out} {eo2.level()}")
+
     e2 = Env(tmp, "dry")
     e2.put(e2.fleet(200))
     out, _ = e2.tick("--dry-run")
@@ -546,7 +566,9 @@ MUTANTS = [
      "    if fp[\"pace\"] is None:\n        write_state(state_path(), dict(level=prev, since=since, p3_since=p3_since, pace=\"\", measured=0, accounts=0, at=now_s))\n        log(f\"NAO-MEDIDO"),
     ("leitor trata estado velho como fresco", "if now_s - at > stale_s or at > now_s + 60:", "if at > now_s + 60:"),
     ("dwell conta da última mudança, não do início do P3", "nxt, p3_since = next_level(prev, fp[\"pace\"], now_s, p3_since, cfg)", "nxt, p3_since = next_level(prev, fp[\"pace\"], now_s, since, cfg)"),
-    ("kill switch não força o nível 0", "    if off_path().exists():\n", "    if False:\n"),
+    ("kill switch não força o nível 0", "    if forced_by:\n", "    if False:\n"),
+    ("--off (botão do Pilot) é ignorado", "forced_by = \"env\" if a.off else", "forced_by = False if a.off else"),
+    ("--off avisa com o texto do arquivo, não do botão", "    if forced == \"env\":\n", "    if False:\n"),
     ("estado que não decodifica derruba o leitor", "except (OSError, ValueError) as e:", "except OSError as e:"),
     ("avisa mesmo sem conseguir gravar o estado", "        if saved:\n            title, prio, body = _message(cfg, prev, nxt, fp, forced=False)", "        if True:\n            title, prio, body = _message(cfg, prev, nxt, fp, forced=False)"),
     ("dry-run grava o estado", "    saved = dry or write_state(state_path(), dict(level=nxt", "    saved = write_state(state_path(), dict(level=nxt"),
