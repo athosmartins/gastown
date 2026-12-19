@@ -753,7 +753,10 @@ expect "tp: ids passam isolados e o comando inteiro também" 0 "$rc"; count "tp:
 count "tp: uma sonda + duas execuções (a sonda não se repete a cada run_local)" "$TP_LOG" 'TP_CALL' 3; count "tp: as duas execuções saem sob o clamp" "$TP_LOG" "TP_CALL \\[-c\\] \\[utility\\] \\[$T/bin/py\\]" 2
 
 # pytest e taskpolicy DE VERDADE (macOS): o processo do pytest sai com prioridade MENOR (pri maior = mais favorecido; 31 comum → 20 utility, medido em 17/12)
-if [ -x /usr/sbin/taskpolicy ] && python3 -c 'import pytest' 2>/dev/null && /usr/sbin/taskpolicy -c utility /usr/bin/true 2>/dev/null; then
+# Sessão JÁ rebaixada (gate-fix 1 da wa-nqckvvp.1): se este próprio processo já mede pri <= 24 (ex.: o selftest rodado sob `taskpolicy -c utility`, tudo a 20), o `com < sem` abaixo vira 20 < 20 e reprova
+# um gate correto — o clamp não se distingue de graça. Leitura vazia/ilegível (ps falhou) → 0 → NÃO é «rebaixada»: o bloco roda e reprova com os valores à mostra, nunca pula calado.
+AMB_PRI=$(ps -o pri= -p $$ 2>/dev/null | tr -d ' \n'); case $AMB_PRI in ''|*[!0-9]*) AMB_PRI=0 ;; esac; AMB_BAIXO=0; [ "$AMB_PRI" -gt 0 ] && [ "$AMB_PRI" -le 24 ] && AMB_BAIXO=1
+if [ -x /usr/sbin/taskpolicy ] && python3 -c 'import pytest' 2>/dev/null && /usr/sbin/taskpolicy -c utility /usr/bin/true 2>/dev/null && [ "$AMB_BAIXO" -eq 0 ]; then
   mkdir -p "$T/prio/tests"; cat > "$T/prio/tests/test_prio.py" <<'EOF'
 import os, subprocess
 def test_grava_a_prioridade():
@@ -777,6 +780,8 @@ EOF
     n=$((n+1)); if [ -n "$com" ] && [ "$com_fb" = "$com" ]; then echo "ok   tp DE VERDADE: \`on\` sem taskpolicy no PATH cai em /usr/sbin/taskpolicy (pri $com_fb)"; else echo "FAIL tp DE VERDADE: on sem taskpolicy no PATH='$com_fb' caminho='$com' (esperado igual: o fallback baixa a prioridade)"; fails=$((fails+1)); fi
   fi
   n=$((n+1)); if [ -n "$sem" ] && [ -n "$com" ] && [ "$com" -lt "$sem" ] 2>/dev/null; then echo "ok   tp DE VERDADE: o pytest sob taskpolicy tem prioridade menor (pri $com < $sem)"; else echo "FAIL tp DE VERDADE: pri com taskpolicy='$com' sem='$sem' (esperado com < sem)"; fails=$((fails+1)); fi
+elif [ "$AMB_BAIXO" -eq 1 ] && [ -x /usr/sbin/taskpolicy ]; then
+  echo "SKIP tp DE VERDADE: sessão já rebaixada (este processo mede pri $AMB_PRI <= 24): o 20 do clamp não se distingue do pri comum aqui — rode fora de uma sessão com prioridade baixa (a prioridade real NÃO foi medida; os casos com stub acima seguem valendo)"
 else
   echo "SKIP tp DE VERDADE: sem /usr/sbin/taskpolicy, pytest ou o clamp utility neste nó — a prioridade real não foi medida (os casos com stub acima seguem valendo)"
 fi

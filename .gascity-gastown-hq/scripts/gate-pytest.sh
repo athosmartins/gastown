@@ -541,6 +541,9 @@ fi
 # O prefixo do taskpolicy foi aplicado? (wa-6b0on06) "tp" diz o que tp_resolve decidiu, para quem lê o log não ter de adivinhar pelo valor da variável: on = aplicado; off = desligado;
 # missing/refused/invalid = pedido e NÃO aplicado (o AVISO da tela, quando houve, explica). Só entra se algum pytest rodou AQUI: campo ausente = nada rodou aqui (só o MBP), nunca «off».
 [ -n "$TP_STATE" ] && LOG_EXTRA="$LOG_EXTRA,\"tp\":\"$TP_STATE\""
+# "tp_why" (wa-nqckvvp.1): o atalho dos workers diz aqui que NÃO soube ler a memória da máquina (sysctl falhou, veio vazio, não numérico ou longo demais) e por isso não ligou o prefixo; só esse
+# literal passa (nada do ambiente entra no JSON), e só junto do "tp" (sem pytest rodando aqui não há o que explicar). Sem ele, um 64 que não lê a memória seria igual ao 16 no log.
+[ -n "$TP_STATE" ] && [ "${GATE_PYTEST_TP_WHY:-}" = mem-desconhecida ] && LOG_EXTRA="$LOG_EXTRA,\"tp_why\":\"mem-desconhecida\""
 # O log é o insumo do antes×depois: uma linha que não foi gravada some da contagem. O rc do revisor não depende dele (nunca falha por
 # causa do log), mas a falta é DITA na saída, não engolida — quem lê "execuções: N" sabe que pode faltar uma.
 LOG_LINE=$(printf '{"ts":"%s","session":"%s","repo":"%s","ran":"%s","rc":%s,"secs":%s,"mbp_secs":%s,"local_secs":%s,"detail":"%s"%s,"ntargets":%s}' \

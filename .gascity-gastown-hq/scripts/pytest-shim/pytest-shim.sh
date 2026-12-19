@@ -42,7 +42,8 @@
 #   17179869184); leitura que falha, vem vazia ou não é número = não sei que máquina é = como hoje, sem prefixo. Vale só onde o gate manda rodar AQUI (local puro, `mbp+local`); o que o
 #   atalho DEIXA PASSAR (GC_PYTEST_SHIM=off, offload desligado, sem alvo, aninhado) roda o comando de hoje, sem prefixo. Desligar sem redeploy: `touch $CITY/.gc/pytest-shim-prioridade.off`;
 #   por comando: `GATE_PYTEST_TASKPOLICY=off python3 -m pytest <arquivo>` (valor já posto vale; o gate o valida: off, on ou caminho absoluto). A linha do log leva "tp": on | off | missing |
-#   refused | invalid (campo do gate-pytest.sh: on = o prefixo foi aplicado). Prova: scripts/pytest-shim-prioridade.selftest.sh (faixas de pri, não igualdade: o pri decai sob carga).
+#   refused | invalid (campo do gate-pytest.sh: on = o prefixo foi aplicado); quando o atalho não soube ler a memória, a linha leva também "tp_why":"mem-desconhecida" (um 64 que não lê não pode
+#   parecer o 16 deliberado: conte as linhas com ele). Prova: scripts/pytest-shim-prioridade.selftest.sh (faixas de pri, não igualdade: o pri decai sob carga; rc 97 = o pri NÃO foi medido aqui).
 #
 # CHAVES E LOG: `touch $CITY/.gc/pytest-shim.off` desliga SÓ este atalho (apague para religar; o gate e o mbp-run seguem como estão) e
 #   `mbp-offload.sh off` desliga tudo. $CITY/.gc/logs/pytest-shim.jsonl recebe uma linha por execução desviada (as do gate-pytest.sh:
@@ -205,8 +206,11 @@ export GATE_PYTEST_LOCAL_HINT='GC_PYTEST_SHIM=off python3 -m pytest <arquivo> (o
 #   passou direto lá em cima), então um `[ -f ]` falso aqui é «ausente» de verdade, não pasta ilegível.
 #   memória da máquina: vazio, saiu com erro, não é número ou longo demais para o `[` -> não sei que máquina é -> NÃO liga (como hoje); número < 48 GiB (o 16) -> não liga; >= 48 GiB (o 64) -> liga.
 M64_MIN_MEM=51539607552   # 48 GiB: o 64 mede 68719476736, o 16 mede 17179869184
+unset GATE_PYTEST_TP_WHY  # só o bloco abaixo o escreve; o gate só aceita o literal mem-desconhecida e o põe no log ao lado do "tp"
 if [ -z "${GATE_PYTEST_TASKPOLICY:-}" ] && [ ! -f "$CITY/.gc/pytest-shim-prioridade.off" ]; then
   _mem=$("${PYTEST_SHIM_SYSCTL:-/usr/sbin/sysctl}" -n hw.memsize 2>/dev/null) || _mem=""
   case $_mem in ''|*[!0-9]*) ;; *) [ ${#_mem} -le 15 ] && [ "$_mem" -ge "$M64_MIN_MEM" ] && export GATE_PYTEST_TASKPOLICY=on ;; esac
+  # «não sei que máquina é» fica SEM prefixo (acima) mas não pode ficar igual ao 16 no log: um 64 que não lê a memória apareceria como "tp":"off" deliberado e ninguém o contaria
+  case $_mem in ''|*[!0-9]*) export GATE_PYTEST_TP_WHY=mem-desconhecida ;; *) [ ${#_mem} -le 15 ] || export GATE_PYTEST_TP_WHY=mem-desconhecida ;; esac
 fi
 exec /usr/bin/env bash "$GATE" -- "$@"
