@@ -173,11 +173,11 @@ if os.path.exists(real):
 # ── classes: a primeira regra que casa; dúvida nunca cai em plain ─────────────────────────────────────────────────
 for name, item, want in (
         ("clone de crew não é runtime", it("getzip_api.py", clone="crew/x"), "skip"),
-        ("demand_dashboard pelo guardado", it("demand_dashboard.py"), "own"),
+        ("demand_dashboard: notify_only_locked, nunca sozinho (ga-bcldlqu)", it("demand_dashboard.py"), "skip"),
         ("central_sender: guarda emparelhada", it("central_sender.py"), "guarded"),
         ("inbound_sweep: guarda, mesmo sem ser sensível", it("inbound_sweep.py"), "guarded"),
         ("sensível SEM guarda não reinicia", it("webhook_receiver.py"), "skip"),
-        ("frota_dashboard: janela", it("frota_dashboard.py"), "window"),
+        ("frota_dashboard: notify_only_locked, nunca sozinho (ga-bcldlqu)", it("frota_dashboard.py"), "skip"),
         ("auto-response: envia a cliente", it("auto_response_v2_listener.py"), "window"),
         ("call-autoreply-outreach", it("call_autoreply_outreach.py"), "window"),
         ("followup-handler", it("followup_handler.py"), "window"),
@@ -188,7 +188,40 @@ for name, item, want in (
         ("campanha de voz (KeepAlive, nenhuma lista cita): só madrugada", it("voicebot_campaign.py", label="com.urblink.voicebot-campaign-run"), "window"),
         ("daemon desconhecido: nunca plain", it("novo_daemon.py"), "window")):
     check("classe: " + name, W.classify(item, POL)[0] == want, str(W.classify(item, POL)))
-check("classe: frota é janela mesmo se sumir do yaml", W.classify(it("frota_dashboard.py"), dict(POL, notify_only_locked=[]))[0] == "window")
+# o piso do código (LOCKED_FLOOR) segura os dois mesmo se a política vier sem a chave/sem o nome (ga-bcldlqu): «vazio» não destrava
+for dname in ("frota_dashboard.py", "demand_dashboard.py"):
+    check("classe: %s segue trancado mesmo se sumir do yaml" % dname, W.classify(it(dname), dict(POL, notify_only_locked=[]))[0] == "skip")
+    check("classe: %s trancado ganha da guarda de envio emparelhada" % dname, W.classify(it(dname), dict(POL, restart_guard_scripts={dname: "scripts/x.py"}))[0] == "skip")
+# destravado (piso vazio E fora do yaml — a decisão do Athos, Regra 4): a mecânica de antes volta (demand pelo guardado próprio, frota na janela)
+_floor = W.LOCKED_FLOOR
+W.LOCKED_FLOOR = ()
+try:
+    check("classe: demand destravado volta ao guardado próprio", W.classify(it("demand_dashboard.py"), dict(POL, notify_only_locked=[]))[0] == "own")
+    check("classe: frota destravada volta a janela", W.classify(it("frota_dashboard.py"), dict(POL, notify_only_locked=[]))[0] == "window")
+    check("classe: só o piso destravado não basta, o yaml ainda tranca", W.classify(it("frota_dashboard.py"), POL)[0] == "skip")
+finally:
+    W.LOCKED_FLOOR = _floor
+# fan-out: o símbolo terminal da prova (último elo de reach.path)
+def itp(daemon, path, label=None):
+    d = it(daemon, label=label)
+    d["reach"] = {"reaches": True, "via": "graph", "path": path}
+    return d
+check("terminal: último elo do path", W.terminal_symbol(itp("a.py", ["x", "y", "z"])) == "z")
+for name, bad in (("sem path", None), ("path vazio", []), ("path não é lista", "z"), ("elo não-texto", ["x", 7]), ("elo vazio", ["x", ""])):
+    d = it("a.py"); d["reach"] = {"reaches": True, "path": bad} if bad is not None else {"reaches": True}
+    check("terminal: %s = None (sem chave de fan-out)" % name, W.terminal_symbol(d) is None)
+fan = [itp("d%d.py" % i, ["m", "hub"]) for i in range(W.HUB_MIN)]
+check("fan-out: HUB_MIN serviços com o mesmo terminal = hub", W.fanout_hubs(fan) == {"hub": W.HUB_MIN})
+check("fan-out: um a menos que HUB_MIN não é hub", W.fanout_hubs(fan[:-1]) == {})
+check("fan-out: o mesmo serviço repetido conta uma vez", W.fanout_hubs([fan[0]] * (W.HUB_MIN + 2)) == {})
+check("fan-out: itens sem path não contam (nem viram hub)", W.fanout_hubs([it("n%d.py" % i) for i in range(W.HUB_MIN + 3)]) == {})
+check("fan-out: terminais diferentes não somam", W.fanout_hubs([itp("e%d.py" % i, ["s%d" % i]) for i in range(W.HUB_MIN + 3)]) == {})
+check("fan-out: HUB_MIN tem piso 2", W.HUB_MIN >= 2)
+# WSR_HUB_MIN=0/1/negativo não pode virar «tudo é hub» nem «todo símbolo é hub de si mesmo»: o piso vale no import
+for raw in ("0", "1", "-5"):
+    r = subprocess.run([sys.executable, "-I", "-c", "import importlib.util as u,sys;s=u.spec_from_file_location('w',sys.argv[1]);m=u.module_from_spec(s);s.loader.exec_module(m);print(m.HUB_MIN)", SCRIPT],
+                       env=dict(os.environ, WSR_HUB_MIN=raw), capture_output=True, text=True, timeout=60)
+    check("fan-out: WSR_HUB_MIN=%s → piso 2 (saiu %r)" % (raw, r.stdout.strip() or r.stderr.strip()[-80:]), r.stdout.strip() == "2")
 for t, want in ((MID - 1, False), (MID, True), (MID + 3 * 3600, True), (MID + 6 * 3600 - 1, True), (MID + 6 * 3600, False)):
     check("janela 00-06 em %s" % t, W.in_window(t) is want)
 check("local_port LISTEN", W.local_port("n*:8095") == "8095")
@@ -391,8 +424,33 @@ w, rc, out = go([A], established={100: 0}, est_rc=2)
 check("lsof ESTABLISHED rc 2: ilegível, adia", w.kicks == [] and rc == 0 and "ilegível (ESTABLISHED)" in out, out)
 
 # ordem: do menos ao mais sensível; um por vez
-w, rc, out = go([it("frota_dashboard.py", 10), it("inbound_sweep.py", 20), it("zeta_api.py", 30), it("alfa_api.py", 40)], now=NIGHT, guard={"is_safe.py": 0})
-check("ordem plain(alfa,zeta) < guardado < janela", w.kicks == ["com.x.alfa-api", "com.x.zeta-api", "com.x.inbound-sweep", "com.x.frota-dashboard"], str(w.kicks))
+w, rc, out = go([it("novo_daemon.py", 10), it("inbound_sweep.py", 20), it("zeta_api.py", 30), it("alfa_api.py", 40)], now=NIGHT, guard={"is_safe.py": 0})
+check("ordem plain(alfa,zeta) < guardado < janela", w.kicks == ["com.x.alfa-api", "com.x.zeta-api", "com.x.inbound-sweep", "com.x.novo-daemon"], str(w.kicks))
+# trancado nunca age, nem de madrugada, nem com o guardado próprio à mão (ga-bcldlqu)
+w, rc, out = go([it("frota_dashboard.py", 10), it("demand_dashboard.py", 700), it("alfa_api.py", 40)], now=NIGHT, own_rc=0)
+check("trancados (frota, demand) não reiniciam de madrugada; o resto segue", w.kicks == ["com.x.alfa-api"] and not [r for r in w.runs if r and r[0] == "bash"] and rc == 0, "%s runs=%s\n%s" % (w.kicks, w.runs, out))
+check("trancado diz o porquê no log", "SKIP com.x.frota-dashboard [skip]: notify_only_locked" in out and "SKIP com.x.demand-dashboard [skip]: notify_only_locked" in out, out)
+# trancado que TAMBÉM é terminal de fan-out: o motivo que fica no log é o da trava (mais forte), não o do fan-out
+lk = [itp("frota_dashboard.py", ["m", "shared"], label="com.x.frota-dashboard")] + [itp("%s.py" % n, ["m", "shared"], label="com.x.%s" % n) for n in ("aa", "bb", "cc")]
+for i, d in enumerate(lk):
+    d["pid"] = 900 + i
+w, rc, out = go(lk, now=NIGHT)
+check("trancado + fan-out: nada reinicia e o log do trancado diz notify_only_locked, não fan-out", w.kicks == [] and "SKIP com.x.frota-dashboard [skip]: notify_only_locked" in out and "SKIP com.x.aa [skip]: a prova que o ranqueamento deu" in out, out)
+# fan-out de ponta a ponta: HUB_MIN serviços plain com o mesmo terminal NÃO reiniciam; o de símbolo próprio reinicia
+hub_items = [itp("alfa_api.py", ["m", "shared"], label="com.x.alfa-api"), itp("zeta_api.py", ["n", "shared"], label="com.x.zeta-api"),
+             itp("fronteira.py", ["o", "shared"], label="com.x.fronteira"), itp("wrapper_api.py", ["p", "shared"], label="com.x.wrapper-api"), itp("chip_kpi_dashboard.py", ["proprio"], label="com.x.chip-kpi")]
+for i, d in enumerate(hub_items):
+    d["pid"] = 800 + i
+w, rc, out = go(hub_items)
+check("fan-out: os 4 que só têm o terminal compartilhado não reiniciam; o de símbolo próprio sim", w.kicks == ["com.x.chip-kpi"] and rc == 0, "%s\n%s" % (w.kicks, out))
+check("fan-out: o log diz o símbolo, a contagem e que a decisão é do Mayor", "fan-out: «shared» é o terminal da prova de 4 serviços" in out and "reinício em massa é do Mayor" in out, out)
+# a contagem do hub é de TODAS as classes: HUB_MIN serviços na fronteira, um deles de classe guardada, ainda é hub (nenhuma classe sai da conta)
+edge = [itp("alfa_api.py", ["m", "shared"], label="com.x.alfa-api"), itp("zeta_api.py", ["n", "shared"], label="com.x.zeta-api"),
+        itp("fronteira.py", ["o", "shared"], label="com.x.fronteira"), itp("central_sender.py", ["p", "shared"], label="com.x.central-sender")]
+for i, d in enumerate(edge):
+    d["pid"] = 600 + i
+w, rc, out = go(edge, guard={"is_safe.py": 0})
+check("fan-out: hub na fronteira com um guardado entre os HUB_MIN: ninguém reinicia", w.kicks == [] and rc == 0 and "fan-out: «shared» é o terminal da prova de 4 serviços" in out, "%s\n%s" % (w.kicks, out))
 
 # falha PARA TUDO
 AZ = [it("alfa_api.py", 1), it("zeta_api.py", 2)]
@@ -406,13 +464,17 @@ check("2ª falha seguida: quarentena", st()["labels"]["com.x.alfa-api"]["quarant
 w, rc, out = go(AZ, state=st())
 check("em quarentena o próximo serviço segue", w.kicks == ["com.x.zeta-api"] and rc == 0)
 
-# guardado próprio do demand_dashboard
+# guardado próprio do demand_dashboard: a mecânica segue testada, mas só com o serviço DESTRAVADO (piso vazio e fora do yaml). Hoje ele está trancado (ga-bcldlqu): nunca roda sozinho
 D = it("demand_dashboard.py", 700)
+_floor = W.LOCKED_FLOOR
+W.LOCKED_FLOOR = ()
+POL_DESTRAVADO = dict(POL, notify_only_locked=[])
 for rcd, want_rc in ((0, 0), (3, 0), (4, 0), (5, 0), (1, 1), (None, 1)):
-    w, rc, out = go([D], own_rc=rcd)
+    w, rc, out = go([D], own_rc=rcd, pol=POL_DESTRAVADO)
     f = st()["labels"].get(D["label"], {}).get("fails", 0)
     check("demand guardado rc %s: rc do job %d, sem kickstart direto, falhas=%d, aviso de fila pausada só na falha" % (rcd, want_rc, want_rc),
           rc == want_rc and w.kicks == [] and f == want_rc and bool(want_rc) == any("PAUSADA" in n[-1] for n in w.notes), out)
+W.LOCKED_FLOOR = _floor
 
 # cego: 3 rodadas seguidas avisam UMA vez; leitura boa zera
 w = World([A])

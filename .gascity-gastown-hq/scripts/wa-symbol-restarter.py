@@ -5,8 +5,12 @@ PROBLEMA (medido 17/12): 27 serviços do WA rodavam código de 13-15/12 porque n
 A CADA RODADA (launchd) lê o ranqueamento por SÍMBOLO do WA (daemon_refresh_advisory.py --json) e reinicia, UM por vez e do menos ao mais sensível, só os SYMBOL-CONFIRMED;
 CLOSURE-ONLY nunca é reiniciado: é o que só importa o arquivo mudado (cosmético) E o que o ranqueamento não conseguiu PROVAR (processo não reconfirmado na 2ª leitura, closure não resolvível,
 SyntaxError no diff, entrypoint ausente em origin/main; o log conta estes à parte, «sem prova»): na dúvida não reinicia, e quem ficou sem prova só entra numa rodada seguinte em que a prova exista. Reinício = kickstart -k, pid novo vivo e estável, porta de saúde se houver; um falhou -> PARA TUDO e avisa.
-CLASSES (primeira que casa; o que nenhuma lista cita cai em window): own = demand_dashboard, pelo guardado do WA (rc 3/4/5 = adiado) · guarded = tem guarda em restart_guard_scripts (rc 0 reinicia) · skip = sensível
-SEM guarda, ou clone que não é o checkout de runtime · window = notify_only_locked e quem ENVIA a cliente (SENDERS): só 00-06 h · plain = revisado como sem estado nem envio (allowlist). window e plain só sem cliente HTTP em voo.
+CLASSES (primeira que casa; o que nenhuma lista cita cai em window): skip = clone que não é o checkout de runtime, **notify_only_locked (frota_dashboard, demand_dashboard: NUNCA sozinho, a nenhuma hora; ga-bcldlqu)** ou sensível
+SEM guarda · own = guardado próprio do WA (rc 3/4/5 = adiado; hoje sem membro: o único, demand_dashboard, está trancado) · guarded = tem guarda em restart_guard_scripts (rc 0 reinicia) · window = quem ENVIA a cliente (SENDERS) e o que nenhuma lista cita: só 00-06 h ·
+plain = revisado como sem estado nem envio (allowlist). window e plain só sem cliente HTTP em voo.
+FAN-OUT (ga-bcldlqu): SYMBOL-CONFIRMED vale «chama um símbolo que mudou», não «cosmético ou não». Se o símbolo TERMINAL da prova (último elo de reach.path) é o mesmo de HUB_MIN (4) ou mais serviços do MESMO ranqueamento, é
+mudança de infraestrutura compartilhada (19/12: `shared_data_dir`, 20 de 23): nenhum desses reinicia sozinho (SKIP no log, com o símbolo e a contagem); reinício em massa é do Mayor. O ranqueamento dá UM caminho por serviço: quem tem o hub como
+caminho fica de fora mesmo que outro símbolo alterado também o alcançasse (lado inerte). Item sem path legível não tem terminal e vale como antes.
 TRÊS ESTADOS em toda leitura (tem / não tem / não consegui ler): ranqueamento ou política ilegíveis -> nada é reiniciado (rc 1; 3 rodadas cegas seguidas avisam o Mayor); estado
 ilegível ou que não grava -> idem (rc 1) e CONTA como rodada cega; checkout do WA atrás de origin/main ou ilegível -> adia tudo (reiniciar não carregaria o merge: tempestade); ps ilegível -> adia o serviço (e reprova a
 prova do pid novo, dizendo «ps ilegível»); estado que não grava DEPOIS de um reinício -> WARN no log (o reinício não se desfaz; o gravo de antes do próximo kickstart barra o seguinte). Mesmo serviço: 1 restart por
@@ -46,7 +50,15 @@ SENDERS = ("auto-response", "call-autoreply", "followup-handler", "central-sende
 # nomes (substring de label+daemon) que o Mayor (17/12) e os dogs (12/12) reiniciaram ociosos, sem estado nem envio: o ÚNICO jeito de entrar em plain além do `auto` do policy
 PLAIN_OK = ("contacts-auth", "campaign-api", "chip-ban-watchdog", "inbound-document-bubble-tap", "call-vcard-notifier", "procob-api", "ban-risk-dashboard", "clientes-dashboard",
             "getzip-api", "fleet-alert-confirm-webhook", "campaign-state-watcher")
-OWN_GUARD = {"demand_dashboard.py": "scripts/restart_demand_dashboard_guarded.sh"}
+OWN_GUARD = {"demand_dashboard.py": "scripts/restart_demand_dashboard_guarded.sh"}      # só alcançável se o serviço sair de LOCKED_FLOOR E do notify_only_locked (hoje o demand está nos dois: a classe `own` não ocorre)
+# TRAVA HUMANA (ga-bcldlqu): nunca reinicia sozinho, a nenhuma hora. frota-dashboard força-para o WhatsApp dos celulares no boot (~1 min/aparelho); a autorização do Athos de 21/09 para o demand-dashboard
+# vale só para o restart MANUAL do Mayor. É um PISO no código, somado ao notify_only_locked do policy: política sem a chave (load_policy a lê como []) não destrava os dois. Soltar um deles = decisão do Athos (Regra 4).
+LOCKED_FLOOR = ("frota_dashboard.py", "demand_dashboard.py")
+# FAN-OUT: um símbolo alterado que é o TERMINAL da prova de HUB_MIN ou mais serviços do MESMO ranqueamento (ex.: `shared_data_dir`, que 20 de 23 chamam) é mudança de infraestrutura compartilhada. «Chama o símbolo» é
+# verdade para todos de uma vez e não separa quem USA o comportamento novo (o `shared_data_dir` de 19/12 não muda nada em produção com WA_SHARED_DATA em branco): reinício em massa por isso é decisão do Mayor, não do relógio.
+# O ranqueamento informa UM caminho por serviço (até o símbolo alterado mais próximo): um serviço cujo caminho termina no hub fica de fora mesmo que OUTRO símbolo alterado também o alcançasse (lado inerte; o Mayor decide).
+# Piso 2: com 1 ou menos todo símbolo seria hub e nada reiniciaria nunca.
+HUB_MIN = max(2, int(E("WSR_HUB_MIN", "4")))
 RANK = {"plain": 0, "guarded": 1, "own": 2, "window": 3}      # do menos ao mais sensível
 STATE_FILE = os.path.join(STATE_DIR, "wa-symbol-restarter.json")
 # WSR_NOW (só selftest/repro) para o relógio. vazio → relógio real; ilegível (não numérico) → ValueError AQUI, na importação: o job morre antes de ler ou agir, nada é reiniciado
@@ -131,19 +143,38 @@ def classify(it, pol):
     d, name = it["daemon"], (it["label"] + " " + it["daemon"]).replace("_", "-").lower()
     if it.get("clone") != "root":
         return "skip", "clone %s não é o checkout de runtime" % it.get("clone")
+    # tem (piso do código OU notify_only_locked do policy) → skip; não tem → segue; policy ilegível nem chega aqui (load_policy devolve None e a rodada é cega). Vem ANTES de OWN_GUARD e das guardas: trava humana não se contorna por guarda
+    if d in LOCKED_FLOOR or d in pol["notify_only_locked"]:
+        return "skip", "notify_only_locked: trava humana (efeito físico no aparelho / autorização do Athos vale só para o restart manual do Mayor)"
     if d in OWN_GUARD:
         return "own", OWN_GUARD[d]
     if d in pol["restart_guard_scripts"]:
         return "guarded", pol["restart_guard_scripts"][d]
     if d in pol["sensitive_daemons"]:
         return "skip", "sensível sem guarda de envio em voo: só humano"
-    if d in pol["notify_only_locked"]:
-        return "window", "notify_only_locked (efeito físico)"
     if any(s in name for s in SENDERS):
         return "window", "envia a cliente, sem guarda"
     if d in (pol.get("auto") or []) or d in (pol.get("symbol_restart_plain") or []) or any(n in name for n in PLAIN_OK):
         return "plain", "revisado: sem estado nem envio"
     return "window", "serviço que nenhuma lista cita (não revisado, ex.: campanha de voz): só na madrugada"
+
+
+def terminal_symbol(it):
+    """O símbolo alterado que prova o item: o ÚLTIMO elo de reach.path (a cadeia entrypoint → … → símbolo). None = não sei dizer qual é."""
+    # tem (lista não vazia só de str) → o último elo; vazio/ausente/torto → None: o item fica SEM chave de fan-out e vale o `reaches` do ranqueamento, como antes (o ranqueamento real sempre preenche o path)
+    p = it["reach"].get("path")
+    return p[-1] if isinstance(p, list) and p and all(isinstance(x, str) and x for x in p) else None
+
+
+def fanout_hubs(cands):
+    """{símbolo terminal: nº de serviços} para os símbolos que provam HUB_MIN ou mais serviços DESTE ranqueamento (conta serviços distintos, de qualquer classe)."""
+    # vazio (nenhum item com terminal legível) → {}: nada é hub e o ranqueamento vale como veio; falhou/ilegível → o item sem terminal não conta para ninguém (não vira hub nem tira outro de hub)
+    por_simbolo = {}
+    for it in cands:
+        sym = terminal_symbol(it)
+        if sym:
+            por_simbolo.setdefault(sym, set()).add(it["label"])
+    return {sym: len(labels) for sym, labels in por_simbolo.items() if len(labels) >= HUB_MIN}
 
 
 def in_window(now):
@@ -436,9 +467,16 @@ def run_cycle():
             save_warn(st, "a contagem de rodadas cegas não foi zerada no arquivo: a próxima rodada cega soma à anterior")
     cands, n_closure, n_bad, n_unproven = adv
     log("ranking: %d symbol-confirmed, %d closure-only (não reinicia; %d deles SEM PROVA: race/closure/SyntaxError/entrypoint, o resto é cosmético), %d item(ns) ilegível(is)" % (len(cands), n_closure, n_unproven, n_bad))
+    hubs = fanout_hubs(cands)
+    for sym, n in sorted(hubs.items()):
+        log("fan-out: «%s» é o terminal da prova de %d serviços (≥ %d): quem o tem como prova NÃO reinicia sozinho (decisão do Mayor)" % (sym, n, HUB_MIN))
     plan = []
     for it in cands:
         k, w = classify(it, pol)
+        sym = terminal_symbol(it)
+        # trancado/sensível/clone já são skip pelo motivo MAIS FORTE (fica o dele); o resto, se a prova que o ranqueamento deu termina no símbolo de fan-out, também não reinicia sozinho
+        if k != "skip" and sym in hubs:
+            k, w = "skip", "a prova que o ranqueamento deu (um caminho por serviço) termina em «%s», terminal da prova de %d serviços deste ranqueamento (fan-out ≥ %d): mudança de infraestrutura compartilhada não diz quem USA o novo; reinício em massa é do Mayor" % (sym, hubs[sym], HUB_MIN)
         plan.append((RANK.get(k, 9), it["label"], it, k, w))
     plan.sort(key=lambda x: (x[0], x[1]))
     synced = checkout_synced() if any(p[3] != "skip" for p in plan) else True
