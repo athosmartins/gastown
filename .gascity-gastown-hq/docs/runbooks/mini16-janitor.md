@@ -2,7 +2,7 @@
 
 ## Contents
 
-• Por que existe · O que ele decide, worktree por worktree · Caches regeneráveis · Os três estados: o que acontece quando uma leitura falha · Ligar no nó (Mayor) · Conferir e ler o log · Interruptores e prazos · Degraus do piso de admissão do 16 · O que não foi provado
+• Por que existe · O que ele decide, worktree por worktree · Caches regeneráveis · Lojas de ferramenta e logs mortos (ga-1av98jm) · Os três estados: o que acontece quando uma leitura falha · Ligar no nó (Mayor) · Conferir e ler o log · Interruptores e prazos · Degraus do piso de admissão do 16 · O que não foi provado
 
 ## Por que existe
 
@@ -49,7 +49,7 @@ Premissas conferidas no nó em 18/12, numa sessão do 16: o nome da sessão no t
 
 ## Caches regeneráveis
 
-Só estas raízes (lista fechada no script: raiz nova só com medida), e só o que está velho, por `max(mtime, ctime)` do arquivo ou do link mais velho que o prazo da raiz (carimbo no futuro conta como novo):
+Só estas raízes (lista fechada no script: raiz nova só com medida; as lojas de ferramenta e os logs têm a seção própria logo abaixo), e só o que está velho, por `max(mtime, ctime)` do arquivo ou do link mais velho que o prazo da raiz (carimbo no futuro conta como novo):
 
 | `key` no log | Onde | Prazo |
 |---|---|---|
@@ -57,11 +57,37 @@ Só estas raízes (lista fechada no script: raiz nova só com medida), e só o q
 | `brew` | `~/Library/Caches/Homebrew` | 14 dias |
 | `pip`, `pip-xdg` | `~/Library/Caches/pip`, `~/.cache/pip` | 14 dias |
 | `restic` | `~/Library/Caches/restic` | 30 dias |
+| `pbh` | `~/.whatsapp-automation/pbh_auto_cache` | 30 dias |
 | `pytest` | `<TMPDIR>/pytest-of-<usuário>/pytest-N` | 24 h, pela ÁRVORE inteira |
 
 Apaga arquivo e link (o link, nunca o alvo: não se desce por link, nem por link de pasta); depois as pastas que ficaram vazias e velhas; nunca a raiz. A raiz que é link, que não é pasta ou que não é do usuário é pulada; uma pasta de OUTRO dispositivo não entra e conta 1 erro. `pytest-N` sai inteiro ou fica inteiro: se o arquivo mais novo da árvore tem menos de 24 h (um teste pode estar rodando) ela fica; `pytest-current`, link com nome de `pytest-N`, pasta com outro nome e arquivo solto não são tocados. Sem `--apply` só conta (`would_remove`). Não há teto de itens, só o prazo da passada. Roda também quando a passada de worktrees ficou sem resposta (não depende de tmux nem de `lsof`).
 
 Leitura ou remoção que falha deixa o item como está, conta 1 erro e a passada sai `ERROS` (rc 1), nunca `LIMPO`: pasta que não abre, carimbo que não se lê, arquivo que não sai, raiz cujo `lstat` falha (pulada como `unreadable`, que não é `absent`), entrada do `pytest-of-<usuário>` que não se alcança, uid sem nome no sistema ou sem pasta temporária.
+
+## Lojas de ferramenta e logs mortos (ga-1av98jm)
+
+Medido no nó em 18/12 (só leitura, `ssh`, caminho explícito), para subir a folga de disco do 16: três lojas de ferramenta e dois diretórios de log. Mesma lista fechada, mesmos três estados, mesmo `--apply`.
+
+**Lojas de ferramenta: a UNIDADE sai inteira ou fica inteira, pelo ÚLTIMO USO.** O cache do ms-playwright, o de toolchains do go e o do huggingface não envelhecem pelo `mtime`: a ferramenta instalada há 40 dias e aberta ontem tem `mtime` velho e `atime` de ontem (o volume de dados do macOS atualiza o `atime`; medido no nó, `lstat`, `scandir` e `ls` NÃO o movem). Por isso aqui vale o MAIS NOVO entre `mtime`, `ctime` e, nos arquivos comuns, `atime` da árvore da unidade, e o prazo é `STORE_DAYS` (30). Um arquivo tocado lá no fundo segura a unidade toda.
+
+| `key` no log | Raiz | Unidade (nome inteiro, pasta nossa) |
+|---|---|---|
+| `playwright` | `~/Library/Caches/ms-playwright` | `<navegador>-<número>`, p.ex. `chromium-1223`, `chromium_headless_shell-1228`, `ffmpeg-1011` |
+| `go-toolchain` | `~/go/pkg/mod/golang.org` | `toolchain@...` (as pastas e arquivos do cache de módulos são só-leitura: o zelador dá `u+rwx` SÓ nas pastas de uma unidade que já provou estar parada, sem sair do dispositivo e sem link, e remove) |
+| `hf` | `~/.cache/huggingface` | `hub` e `xet` (o `token` solto na raiz nunca é tocado) |
+
+Não toca: a raiz, arquivo solto, nome fora do padrão, link com nome de unidade, pasta que não é nossa, `~/go/bin` (são binários instalados, não cache) e `~/go/pkg/mod/cache`. Unidade com uma pasta que não abre ou um carimbo que não se lê fica inteira e conta 1 erro (`ERROS`). Evento por loja com `reason: idle` e `kept_new` (unidades seguradas por uso recente). **Medido: em 18/12 as três lojas rendem 0 hoje**, porque tudo foi usado nos últimos 17 dias (o Playwright, há horas). A 14 dias renderiam ~1,4 GB; o prazo é a constante `STORE_DAYS`.
+
+**Logs mortos: só arquivo de log, só no topo da pasta, velho e sem ninguém com ele aberto.**
+
+| `key` no log | Raiz |
+|---|---|
+| `logs-shared` | `~/shared/logs` |
+| `logs-gc` | `~/gt/.gascity-gastown-hq/.gc/logs` |
+
+Entra só o arquivo regular nosso, no topo da raiz (não desce em pasta, não segue link), com nome `*.log`, `*.log.N`, `*.out` ou `*.err` (`LOG_NAME`), cujo `mtime`/`ctime` é mais velho que `LOG_DAYS` (14). `.jsonl`, `.json`, `.csv`, `.lock`, `.sh`, os ledgers de undo e tudo que não tem nome de log ficam, por velhos que sejam (~400 MB medidos: vão para decisão, não para a lista). **O arquivo aberto por algum processo fica** (`kept_open` no evento): a raiz é lida UMA vez por `lsof -nP -Fn +D <raiz>`, e o rc só vale se for 0 ou 1 **com o stderr vazio** (no nó o `+D` sai rc 1 mesmo com achados, e rc 1 sem saída é «ninguém tem aberto»). Qualquer outra coisa (rc fora de 0/1, aviso no stderr, tempo esgotado, `lsof` ausente) é «não sei»: a raiz inteira é pulada como `unreadable`, conta 1 erro e a passada sai `ERROS`. Os dois diretórios têm escritores vivos (o watchdog do Chrome, o `disk-snapshot-guard`, os controladores node): a idade sozinha não prova que o log está morto, o `lsof` prova. Evento por raiz com `reason: old`. Medido em 18/12: ~2,6 GB removíveis.
+
+O que NÃO entrou, de propósito: `~/.dolt/eventsData` (território do Dolt), o `pytest-of-<usuário>` da pasta temporária (já coberto pelo `pytest`, 24 h: 1,46 GB medidos, nenhum com mais de 24 h hoje) e o espelho velho de `~/gt` no 16 (decisão do Mayor).
 
 ## Os três estados: o que acontece quando uma leitura falha
 
@@ -113,7 +139,7 @@ Uma linha JSON por worktree (`event: worktree`: `decision` `removed`, `would_rem
 - **Prazo:** `--max-seconds` é checado antes de julgar cada worktree e antes de cada arquivo de cache. Estourou = `PARCIAL` (rc 0): nada mais é julgado nem removido nessa passada (a varredura de cache para onde está; o que já saiu fica contado), e o worktree que sobrou fica `kept/deadline` para a próxima. O prazo é um só para as duas passadas: worktrees primeiro, caches depois.
 - **Trava:** em apply, `flock` em `<state>/lock`, para as duas passadas. Outra instância com o lock = `PULADO` (rc 0, nada é julgado); o dry-run só a toma, por um instante, para girar o log. Se a trava não abre por um erro que não é «ocupada», a passada segue sem trava e o resumo traz `lock_note` (e o log não gira); se a pasta de estado nem abre, segue sem trava e sem log, e sai `ERROS`.
 - **Root:** recusa (rc 64) antes de olhar qualquer coisa.
-- **Caches:** a lista de raízes e os prazos são constantes do script (`CACHES`, `PYTEST_HOURS`): mudar é mudar o código, pelo gate. Não há flag para pular uma das passadas.
+- **Caches:** a lista de raízes e os prazos são constantes do script (`CACHES`, `PYTEST_HOURS`, `STORES`, `STORE_DAYS`, `LOGS`, `LOG_DAYS`, `LOG_NAME`): mudar é mudar o código, pelo gate. Não há flag para pular uma das passadas.
 - **O job** (`install --apply`): `com.gascity.mini16-janitor`, `StartInterval` 7200, `ThrottleInterval` 300, `RunAtLoad` falso, prioridade baixa, `run` SEM `--apply` (só remove se `~/gt-remote/janitor/mode` disser `apply`). Desligar de vez: `launchctl bootout gui/<uid>/com.gascity.mini16-janitor` (ou `user/<uid>`, o domínio em que foi instalado) e apagar o plist.
 
 ## Degraus do piso de admissão do 16

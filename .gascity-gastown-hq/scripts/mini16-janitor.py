@@ -9,7 +9,7 @@ O QUE FAZ  (1) WORKTREES: lê os worktrees de sessão, <GT_REMOTE_GIT>/<rig>/wt/
   O stop do provider (wtclean, em gc-session-ssh) só recolhe o worktree se o commit está no origin/main ou é o da ref da própria sessão (`worker/<nome>`) no origin; o dog entrega empurrando `fix/<bead>-…`, que o wtclean
   não reconhece, então o worktree de quem commitou fica no disco até alguém limpar (lido no código, não medido no nó). Removível = o CHECKOUT (~80 MB por worktree segundo o runbook do gc-session-ssh, mais o que o git
   ignora: build, cache). Os COMMITS ficam no repo.git: só é removível o worktree cujo HEAD uma ref do repo guarda (o branch worker/<nome>, outro branch ou o origin).
-O QUE NÃO FAZ  Não remove com --force nem nada além do checkout, do branch worker/<nome> publicado e dos caches da lista fechada; não toca em ~/gt (o servidor aposentado), ~/.wa-bridge, ~/.dolt nem em dado da WA; não consulta bead (o nó não tem Dolt, e o atalho `bd` só existe no PATH de uma sessão: a prova de que
+O QUE NÃO FAZ  Não remove com --force nem nada além do checkout, do branch worker/<nome> publicado e dos caches, lojas e logs da lista fechada; não toca em ~/gt (o servidor aposentado) além da pasta de logs da lista, nem em ~/.wa-bridge, ~/.dolt ou dado da WA; não consulta bead (o nó não tem Dolt, e o atalho `bd` só existe no PATH de uma sessão: a prova de que
   não se perde trabalho (commit ou alteração) é do git, do tmux e do lsof); não busca nada na rede (GIT_NO_LAZY_FETCH=1, que só vale no git ≥ 2.44: em git mais velho a variável é ignorada e a ausência de busca não está provada; a versão do git do nó não foi conferida); não abre sessão; não grava o índice de ninguém (GIT_OPTIONAL_LOCKS=0).
 COMO JULGA UM WORKTREE  Na ordem, o primeiro que vale mantém: link · não é pasta · dono · nome fora do formato · sessão VIVA no tmux · processo com o cwd dentro (lsof) · sem `.git` (órfã) ·
   `.git` que é pasta (foreign) · git que não lê · worktree de OUTRO clone (foreign) · trava do git · rebase/merge/cherry-pick a meio · parado há menos de --min-idle-hours (6) · `git status` com alteração, arquivo novo,
@@ -18,7 +18,12 @@ COMO JULGA UM WORKTREE  Na ordem, o primeiro que vale mantém: link · não é p
 CACHES  npm (~/.npm/_cacache, 7 dias), Homebrew (~/Library/Caches/Homebrew, 14), pip (~/Library/Caches/pip e ~/.cache/pip, 14), restic (~/Library/Caches/restic, 30) e os pytest-N de <temp>/pytest-of-<usuário> (24 h). Arquivo ou link (nunca seguido)
   cujo max(mtime, ctime) é mais velho que o prazo da raiz; depois as pastas velhas que ficaram vazias. Nunca a raiz; raiz que é link, não é pasta ou não é do usuário é pulada; o mtime no FUTURO conta como novo; pasta de outro dispositivo não entra.
   pytest-N: só a árvore inteira, quando o arquivo mais novo dela passa de 24 h (um teste pode estar rodando); `pytest-current`, link e arquivo solto não são tocados. Sem apply só conta (`would_remove`). Não depende de tmux nem de lsof: roda
-  também quando a passada de worktrees não teve resposta.
+  também quando a passada de worktrees não teve resposta. Mais um cache de arquivo solto, o `pbh` (~/.whatsapp-automation/pbh_auto_cache, 30 dias), no mesmo molde.
+  LOJAS DE FERRAMENTA (30 dias): ~/Library/Caches/ms-playwright/<nome>-<n>, ~/go/pkg/mod/golang.org/toolchain@*, ~/.cache/huggingface/{hub,xet}. A UNIDADE sai inteira, e só se NADA na árvore dela foi tocado nem USADO há 30 dias (max de mtime, ctime e atime
+  dos arquivos): arquivo velho solto dentro de uma instalação em uso a quebraria. O atime de pasta não conta (listar a pasta o move). As pastas só-leitura do cache de módulos do go ganham o «w» (só dentro da unidade já provada parada) para o unlink caber.
+  Um token ou qualquer arquivo solto na raiz não é unidade e não é tocado. Premissa conferida no 16: o volume de dados grava atime (o chrome-headless-shell em uso tem o atime de hoje).
+  LOGS MORTOS (14 dias): arquivo SOLTO em ~/shared/logs e em ~/gt/.gascity-gastown-hq/.gc/logs com nome de log (.log, .log.N, .out, .err), do dono, parado há 14 dias (max de mtime e ctime) e SEM processo com ele aberto (lsof +D da raiz, lido antes
+  de apagar: lsof sem resposta = a raiz inteira é pulada, com o erro contado). Não desce em pasta, não segue link, e não toca o que não tem nome de log (.jsonl, .json, .csv, .lock, .sh, ledger e undo).
 OS TRÊS ESTADOS  tem / não tem / não sei, e o último nunca vira o segundo. Duas famílias. (a) Leitura que vale para a passada INTEIRA (tmux, lsof, a pasta dos clones): sem resposta, nenhum worktree é julgado nem removido, o resultado é
   NAO-CONSEGUI (rc 2) e o motivo vai a `inert` no resumo; o `wt/` de UM clone que não abre também vai a `inert` (a passada não sai LIMPO), e os outros clones seguem. (b) Leitura de UM item (o git de um worktree, os carimbos
   dele, a releitura de tmux e lsof logo antes de remover): só aquele item fica (kept/<motivo>; `worktrees.unknown` conta os que o git ou a releitura não deixaram ler) e a passada segue: um worktree quebrado não pode calar o zelador
@@ -53,8 +58,14 @@ RE_RIG = re.compile(r"[a-z][a-z0-9_-]{0,40}")      # o RE_RIG do node-remote-git
 RE_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,60}")  # o RE_BEAD do helper: o nome da sessão vira o nome do worktree e o do branch worker/<nome>
 OP_MARKERS = ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "sequencer")
 UNREADABLE = ("recheck_unreadable", "git_unreadable", "status_unreadable", "head_unreadable", "published_unreadable")  # motivos de «kept» que são «não consegui saber», não «vi e deve ficar»: contam em worktrees.unknown
-CACHES = (("npm", ".npm/_cacache", 7), ("brew", "Library/Caches/Homebrew", 14), ("pip", "Library/Caches/pip", 14), ("pip-xdg", ".cache/pip", 14), ("restic", "Library/Caches/restic", 30))  # (chave, raiz sob o home, prazo em dias): lista FECHADA, raiz nova só com medida
+CACHES = (("npm", ".npm/_cacache", 7), ("brew", "Library/Caches/Homebrew", 14), ("pip", "Library/Caches/pip", 14), ("pip-xdg", ".cache/pip", 14), ("restic", "Library/Caches/restic", 30),
+          ("pbh", ".whatsapp-automation/pbh_auto_cache", 30))  # (chave, raiz sob o home, prazo em dias): lista FECHADA, raiz nova só com medida
 PYTEST_HOURS = 24
+STORE_DAYS = 30
+STORES = (("playwright", "Library/Caches/ms-playwright", r"[a-z_]+-[0-9]+"), ("go-toolchain", "go/pkg/mod/golang.org", r"toolchain@.+"), ("hf", ".cache/huggingface", r"hub|xet"))  # (chave, raiz sob o home, nome da UNIDADE que mora direto na raiz): a unidade sai inteira ou não sai
+LOGS = (("logs-shared", "shared/logs"), ("logs-gc", "gt/.gascity-gastown-hq/.gc/logs"))  # (chave, raiz sob o home): os logs do servidor aposentado; só arquivo solto na raiz, não desce em pasta
+LOG_DAYS = 14
+LOG_NAME = r"[^/]+\.(log|out|err)(\.[0-9]+)?"
 LOG_MAX = 4 << 20
 SEVERITY = {"LIMPO": 0, "PARCIAL": 1, "ERROS": 2, "NAO-CONSEGUI": 3}
 ENV = dict(os.environ, LC_ALL="C", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")  # o status do zelador não grava o índice de ninguém, e nada aqui busca na rede
@@ -548,8 +559,9 @@ def sweep_tree(root, dev, cut, apply, deadline, ev):
         gone[parent] = gone.get(parent, 0) + 1
 
 
-def tree_newest(root, dev):
-    """(o max(mtime, ctime) mais novo de TUDO na árvore, ilegíveis). Para o pytest decidir pela árvore inteira: um arquivo novo lá no fundo segura a árvore."""
+def tree_newest(root, dev, used=False):
+    """(o max(mtime, ctime) mais novo de TUDO na árvore, ilegíveis). Para o pytest decidir pela árvore inteira: um arquivo novo lá no fundo segura a árvore. Com `used`, o atime de cada arquivo regular também conta (o último USO:
+    um navegador, uma toolchain ou um modelo instalado há 40 dias e aberto ontem não está parado); o atime de pasta não conta, porque listar a pasta (o próprio zelador) o move."""
     # vazio → só o carimbo da raiz; falhou/ilegível (lstat da raiz) → (None, 1): quem chama mantém a árvore; subpasta que não abre ou montagem → conta em `bad`
     try:
         newest = stamp(os.lstat(root))
@@ -574,6 +586,8 @@ def tree_newest(root, dev):
                 bad += 1
                 continue
             newest = max(newest, stamp(st))
+            if used and stat.S_ISREG(st.st_mode):
+                newest = max(newest, st.st_atime)  # vazio (volume que não grava atime: ele fica no dia da instalação) → a unidade parece sem uso; só entra na lista a raiz cujo atime foi conferido no nó
             if stat.S_ISDIR(st.st_mode):
                 if st.st_dev == dev:
                     stack.append(e.path)
@@ -682,6 +696,179 @@ def sweep_pytest(ctx, res, log, apply):
     log.emit(ev)
 
 
+def make_writable(root, dev):
+    """Devolve o «w» das pastas de uma árvore JÁ provada velha (o cache de módulos do go é 0555, e sem «w» na pasta o unlink falha). Só pasta de verdade e do mesmo dispositivo, nunca por link. Devolve quantas não deu."""
+    bad, stack = 0, [root]
+    while stack:
+        d = stack.pop()
+        # vazio (sumiu no meio) → nada a fazer; falhou/ilegível (lstat, chmod ou listagem negados) → conta em `bad`: quem chama conta o erro e a unidade não sai pela metade
+        try:
+            st = os.lstat(d)
+            if not stat.S_ISDIR(st.st_mode) or st.st_dev != dev:
+                continue
+            if not st.st_mode & 0o200:
+                os.chmod(d, st.st_mode | 0o700)
+            entries = list(os.scandir(d))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            bad += 1
+            continue
+        for e in entries:
+            if e.is_dir(follow_symlinks=False):
+                stack.append(e.path)
+    return bad
+
+
+def skip_root(key, root, why, ctx, res, log):
+    """Registra a raiz pulada (ausente, ilegível, link…): o mesmo evento e a mesma conta de sweep_root."""
+    c = res["caches"]
+    ev = {"v": 1, "ts": iso(ctx["now"]), "event": "cache", "key": key, "root": root, "mode": res["mode"], "files": 0, "dirs": 0, "kb": 0, "kept_new": 0, "errors": 0, "decision": "skipped", "reason": why}
+    c["skipped"][why] = c["skipped"].get(why, 0) + 1
+    if why == "unreadable":
+        ev["errors"] += 1
+        c["errors"] += 1
+    log.emit(ev)
+
+
+def sweep_stores(ctx, res, log, apply):
+    """As lojas de ferramenta (navegador do playwright, toolchain do go, modelo do huggingface): a UNIDADE (pasta que mora direto na raiz) sai inteira, e só se NADA nela foi tocado nem usado há STORE_DAYS dias
+    (max de mtime, ctime e atime dos arquivos da árvore toda). Arquivo velho solto dentro de uma unidade em uso quebraria a instalação, então não há decisão por arquivo."""
+    home, cut = os.path.expanduser("~"), ctx["now"] - STORE_DAYS * 86400
+    for key, rel, unit in STORES:
+        if time.monotonic() >= ctx["deadline"]:
+            res["partial"] = True
+            return
+        root = os.path.join(home, rel)
+        rst, why = check_root(root, ctx["me"])
+        if rst is None:
+            skip_root(key, root, why, ctx, res, log)
+            continue
+        ev = {"v": 1, "ts": iso(ctx["now"]), "event": "cache", "key": key, "root": root, "mode": res["mode"], "files": 0, "dirs": 0, "kb": 0, "kept_new": 0, "errors": 0}
+        # vazio → nenhuma unidade; falhou/ilegível → pula a raiz inteira, com o erro contado
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            skip_root(key, root, "unreadable", ctx, res, log)
+            continue
+        for n in names:
+            if time.monotonic() >= ctx["deadline"]:
+                res["partial"] = True
+                break
+            path = os.path.join(root, n)
+            # vazio (sumiu no meio) → pula; falhou/ilegível (lista, mas não deixa chegar na entrada) → a unidade fica e o erro conta: não provei que ela está parada
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                ev["errors"] += 1
+                continue
+            if not re.fullmatch(unit, n) or not stat.S_ISDIR(st.st_mode) or st.st_uid != ctx["me"]:
+                continue  # link, arquivo solto (um token do huggingface, por exemplo), dono alheio, nome fora do padrão: não é unidade nossa
+            # vazio → só o carimbo da pasta da unidade (nada dentro); falhou/ilegível (algo dentro que não abre, montagem, lstat da raiz da unidade) → a unidade inteira fica e o erro conta
+            newest, bad = tree_newest(path, st.st_dev, used=True)
+            if newest is None or bad:
+                ev["errors"] += 1
+                continue
+            if newest > cut:  # algo tocado ou usado dentro do prazo (ou com mtime no futuro) segura a unidade inteira
+                ev["kept_new"] += 1
+                continue
+            sub = {"files": 0, "dirs": 0, "kb": 0, "kept_new": 0, "errors": 0}
+            out_of_time = False
+            if apply:
+                sub["errors"] += make_writable(path, st.st_dev)
+            try:
+                sweep_tree(path, st.st_dev, float("inf"), apply, ctx["deadline"], sub)  # a unidade inteira já provou estar parada: tudo nela é «velho»
+            except Budget:
+                out_of_time = res["partial"] = True
+            gone_root = False  # a pasta da unidade em si: só sai (ou sairia, em dry-run) se a varredura terminou sem erro e a tempo
+            if not sub["errors"] and not out_of_time:
+                gone_root = True
+                if apply:
+                    try:  # falhou (não está vazia: algo novo entrou, ou sem permissão) → a pasta da unidade fica e o erro conta
+                        os.rmdir(path)
+                    except OSError:
+                        gone_root = False
+                        sub["errors"] += 1
+            ev["errors"] += sub["errors"]  # o que a varredura já apagou conta SEMPRE: o log diz o que saiu de verdade
+            ev["files"] += sub["files"]
+            ev["dirs"] += sub["dirs"] + (1 if gone_root else 0)
+            ev["kb"] += sub["kb"]
+        ev.update(decision="removed" if apply else "would_remove", reason="idle")
+        fold(res["caches"], ev)
+        log.emit(ev)
+
+
+def read_open(lsof_bin, root):
+    """O conjunto dos caminhos (realpath) abertos por algum processo debaixo de `root`, ou None se o lsof não respondeu."""
+    # vazio (rc 0 ou 1 sem saída e sem erro: nenhum processo tem arquivo ali aberto; o lsof +D sai com rc 1 mesmo achando — conferido no nó) → conjunto vazio; falhou/ilegível (binário ausente, prazo, rc fora de 0/1, qualquer linha de erro) → None: a raiz é pulada com o erro contado
+    rc, out, err = run([lsof_bin, "-nP", "-Fn", "+D", root], 90)
+    if rc not in (0, 1) or err.strip():
+        return None
+    return {os.path.realpath(ln[1:]) for ln in out.splitlines() if ln.startswith("n/")}
+
+
+def sweep_logs(ctx, res, log, apply):
+    """Os logs mortos do servidor aposentado: arquivo SOLTO na raiz, de nome de log (.log, .log.N, .out, .err), parado há LOG_DAYS dias (max de mtime e ctime) e sem processo com ele aberto. Não desce em pasta, não segue link e não
+    toca o que não tem nome de log (ledger, undo, json, csv, .lock)."""
+    home, cut = os.path.expanduser("~"), ctx["now"] - LOG_DAYS * 86400
+    for key, rel in LOGS:
+        if time.monotonic() >= ctx["deadline"]:
+            res["partial"] = True
+            return
+        root = os.path.join(home, rel)
+        rst, why = check_root(root, ctx["me"])
+        if rst is None:
+            skip_root(key, root, why, ctx, res, log)
+            continue
+        ev = {"v": 1, "ts": iso(ctx["now"]), "event": "cache", "key": key, "root": root, "mode": res["mode"], "files": 0, "dirs": 0, "kb": 0, "kept_new": 0, "kept_open": 0, "errors": 0}
+        # vazio → nenhum arquivo; falhou/ilegível → pula a raiz inteira, com o erro contado
+        try:
+            entries = list(os.scandir(root))
+        except OSError:
+            skip_root(key, root, "unreadable", ctx, res, log)
+            continue
+        opened = read_open(ctx["lsof_bin"], root)
+        if opened is None:  # sem saber quem escreve ali, nenhum log sai: apagar o arquivo de um processo vivo o faz gravar no vazio
+            skip_root(key, root, "unreadable", ctx, res, log)
+            continue
+        for e in entries:
+            if time.monotonic() >= ctx["deadline"]:
+                res["partial"] = True
+                break
+            # vazio (sumiu no meio) → pula; falhou/ilegível (sem o carimbo) → o arquivo fica e o erro conta
+            try:
+                st = e.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                ev["errors"] += 1
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != ctx["me"] or not re.fullmatch(LOG_NAME, e.name):
+                continue  # pasta, link, dono alheio, nome que não é de log: não é nosso
+            if stamp(st) > cut:  # mtime no futuro também cai aqui
+                ev["kept_new"] += 1
+                continue
+            if os.path.realpath(e.path) in opened:
+                ev["kept_open"] += 1
+                continue
+            if apply:
+                # vazio (sumiu no meio) → já saiu; falhou/ilegível (sem permissão, flag imutável) → o arquivo fica, o erro conta e ele não entra em «saiu»
+                try:
+                    os.unlink(e.path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    ev["errors"] += 1
+                    continue
+            ev["files"] += 1
+            ev["kb"] += st.st_blocks * 512 // 1024
+        ev.update(decision="removed" if apply else "would_remove", reason="old")
+        fold(res["caches"], ev)
+        log.emit(ev)
+
+
 def pass_caches(ctx, res, log):
     apply = res["mode"] == "apply"
     home = os.path.expanduser("~")
@@ -691,6 +878,8 @@ def pass_caches(ctx, res, log):
             return
         sweep_root(key, os.path.join(home, rel), ctx["now"] - days * 86400, ctx, res, log, apply)
     sweep_pytest(ctx, res, log, apply)
+    sweep_stores(ctx, res, log, apply)
+    sweep_logs(ctx, res, log, apply)
 
 
 # ---- passada e resumo ----------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -760,7 +949,7 @@ def cmd_run(a):
             log.rotate(a.state, True)
     else:
         res["lock_note"] = log.rotate(a.state, False)
-    ctx = {"gr": gr, "now": now, "me": os.geteuid(), "idle_h": a.min_idle_hours, "idle_unpub_h": a.min_idle_unpublished_hours, "deadline": time.monotonic() + a.max_seconds, "live": set(), "cwds": []}
+    ctx = {"gr": gr, "now": now, "me": os.geteuid(), "idle_h": a.min_idle_hours, "idle_unpub_h": a.min_idle_unpublished_hours, "deadline": time.monotonic() + a.max_seconds, "live": set(), "cwds": [], "lsof_bin": a.lsof_bin or "lsof"}
     try:
         pass_worktrees(a, ctx, res, log)
     except Inert as e:
