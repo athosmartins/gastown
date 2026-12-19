@@ -11,7 +11,7 @@ CÓDIGOS DE SAÍDA: run 0 completa (selftest vermelho é dado) ou sem-novidade �
   semear 0 cópia persistente pronta · 3 não consegui · 4 trava ocupada.
   compara 0 IGUAL-AO-NO · 1 DIVERGE · 3 INCONCLUSIVO (algum selftest que um lado não soube julgar) ou NAO-SEI (não dá para comparar). referencia 0 · 3 não consegui · 98 ssh fora · 99 nó desligado.
   perfil 0 · 1 recusa (nada impresso).
-ESTADO EM DISCO (<cidade>/.gc/hq-selftests-mini64/): last (a ponta da última rodada completa na linha de base), failed (quem reprovou nela), durations (segundos de cada um), results.jsonl
+ESTADO EM DISCO (<cidade>/.gc/hq-selftests-mini64/): last (a ponta da última rodada completa na linha de base), failed (quem reprovou nela), durations (segundos de cada um), durations-parcial (o que as rodadas INCOMPLETAS mediram, só para ordenar a próxima noite; some quando uma rodada completa), results.jsonl
   (uma linha por desfecho), rounds/<id>/ (results.tsv, summary.json, logs), referencia/<sha>/, lock (flock), scratch/<id>/ (o único lugar onde o sandbox deixa gravar),
   repo-cache.git (a cópia persistente do repositório, bare, FORA do scratch: a árvore de cada rodada lê os objetos dela por alternates; o fetch de cada noite leva só o delta; ga-svly3kb.2.5.1).
 AS LEITURAS: toda leitura do mundo (arquivo de estado, git, ps, df) tem TRÊS respostas — tem · não tem · não consegui saber — e a terceira nunca vira "vazio" nem "zero": a rodada recusa,
@@ -297,15 +297,69 @@ def ler_arquivo(caminho):
         return "nao-sei", ""
 
 
-def ordem_por_duracao(lista, texto):
+PARCIAL = "durations-parcial"   # ga-aftv2ps: o que as rodadas que NÃO completaram mediram (selftest TAB segundos TAB rodada TAB veredito). Só ordena a próxima noite; NÃO é a linha de base
+
+
+def ler_parcial(texto):
+    """O texto do durations-parcial como {selftest: (segundos, rodada, veredito)}. vazio → {}; linha torta (sem os 4 campos, segundos que não é número, rodada ou veredito em branco) é
+    ignorada: nunca vira duração 0 nem entra pela metade."""
+    tab = {}
+    for linha in texto.splitlines():
+        c = linha.split("\t")
+        if len(c) == 4 and c[0].strip() and c[1].strip().isascii() and c[1].strip().isdigit() and c[2].strip() and c[3].strip():
+            tab[c[0]] = (int(c[1]), c[2].strip(), c[3].strip())
+    return tab
+
+
+def ordem_por_duracao(lista, texto, parcial=None):
     """Os mais lentos da rodada anterior primeiro (empacota melhor os núcleos); quem não tem duração conhecida vai antes de todos (pode ser o mais lento). vazio ou ilegível →
-    a ordem da lista. Linha torta da tabela é ignorada, nunca vira duração 0."""
+    a ordem da lista. Linha torta da tabela é ignorada, nunca vira duração 0.
+
+    `parcial` (o que ler_parcial devolveu; vazio ou None = não há) é o que as rodadas que fecharam pela janela mediram. Sem ele uma rodada que nunca completa repetia, toda noite, a ordem
+    alfabética e deixava sem rodar o mesmo fim da lista (ga-aftv2ps). Ele vale mais que o durations (é mais novo: a rodada completa o apaga) e divide a lista em três faixas: (0) quem nunca
+    rodou · (1) quem tem medida mas não rodou na ÚLTIMA rodada que o parcial conhece (o maior id de rodada; o que a noite passada não alcançou) · (2) o resto. Cada faixa, do mais lento
+    ao mais rápido; empate fica na ordem da lista. Sem parcial só há as faixas 0 e 1, e a ordem é a de sempre."""
     dur = {}
     for linha in texto.splitlines():
         k, _, v = linha.partition("\t")
         if v.strip().isdigit():
             dur[k] = int(v)
-    return sorted(lista, key=lambda r: -dur.get(r, 10 ** 9))
+    rod = {}
+    for k, (segundos, rodada, _veredito) in (parcial or {}).items():
+        dur[k] = segundos
+        rod[k] = rodada
+    ultima = max(rod.values()) if rod else None
+
+    def chave(r):
+        if r not in dur:
+            return (0, 0)
+        return (2 if ultima is not None and rod.get(r) == ultima else 1, -dur[r])
+    return sorted(lista, key=chave)
+
+
+def gravar_parcial(cfg, lista, res, antigo):
+    """Grava o durations-parcial: o que ESTA rodada mediu (res) por cima do que as anteriores mediram (antigo, o que ler_parcial devolveu), só para os selftests que a lista de hoje tem
+    (o que saiu da lista é descartado; o que não rodou nesta noite mantém a linha velha). Devolve "" ou o erro. Falhar aqui não derruba a rodada (é só a ordem das próximas noites) e não
+    deixa .tmp: o arquivo velho fica como estava."""
+    linhas = []
+    for r in lista:
+        if r in res:
+            linhas.append("%s\t%d\t%s\t%s\n" % (r, res[r]["secs"], cfg.run_id, res[r]["kind"]))
+        elif r in antigo:
+            segundos, rodada, veredito = antigo[r]
+            linhas.append("%s\t%d\t%s\t%s\n" % (r, segundos, rodada, veredito))
+    destino = os.path.join(cfg.state, PARCIAL)
+    tmp = destino + ".tmp"
+    try:
+        if os.path.isdir(destino):
+            raise IsADirectoryError("%s é uma pasta" % destino)
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(linhas)
+        os.replace(tmp, destino)
+    except OSError as e:
+        tentar(os.remove, tmp)
+        return "%s: %s" % (type(e).__name__, e)
+    return ""
 
 
 def cauda_do_log(origem, destino):
@@ -1274,13 +1328,25 @@ def cmd_run(args):
             return emitir(cfg, "mktemp-nao-funciona" if motivo.startswith("mktemp") else "prefixo-nao-roda", 3, pull=pull, main=sha[:9], motivo=motivo)
         # vazio ou ilegível (sem durations ainda, ou que não abre) → a ordem alfabética; o que importa é só empacotar melhor os núcleos
         _, durs = ler_arquivo(os.path.join(cfg.state, "durations"))
-        ordem = ordem_por_duracao(lista, durs)
+        # o parcial (ga-aftv2ps): vazio (nunca houve rodada incompleta desde a última completa) → n/a; falhou/ilegível (existe e não abre) → a ordem segue sem ele, o stderr diz, e ele NÃO é
+        # reescrito (o que não consegui ler não é sobrescrito); nunca barra a rodada: o parcial é só a ordem
+        est_parcial, txt_parcial = ler_arquivo(os.path.join(cfg.state, PARCIAL))
+        if est_parcial == "nao-sei":
+            sys.stderr.write("hq-selftests-64: não abri %s: a ordem segue sem ele e ele não é reescrito nesta rodada\n" % PARCIAL)
+        parcial = ler_parcial(txt_parcial)
+        ordem = ordem_por_duracao(lista, durs, parcial)
         carga0 = carga()
         t_exec = time.monotonic()
         res1, nao_iniciados, falhas = executar(cfg, rod, ordem, cfg.jobs, t_exec + cfg.budget_s)
         rc = parada(cfg, rod, pull, sha)
         if rc is not None:
             return rc
+        # a rodada acabou sozinha (janela fechada ou todos rodaram; a que levou TERM ou parou pelo disco saiu acima, com selftest morto no meio): guarda o que mediu para a ordem da próxima noite. Rodada com
+        # --sha não mexe em estado (ela não é a linha do tempo da noite). Falhou → só o stderr diz: a rodada e o desfecho seguem como estão
+        if not fixado and est_parcial != "nao-sei":
+            erro = gravar_parcial(cfg, lista, res1, parcial)
+            if erro:
+                sys.stderr.write("hq-selftests-64: não gravei %s (%s): a próxima noite não herda a ordem desta\n" % (PARCIAL, erro))
         if nao_iniciados or falhas or len(res1) != len(lista):
             sys.stderr.write("hq-selftests-64: incompleto: %d de %d resultados\n" % (len(res1), len(lista)))
             # vazio → «sem-resultado» (faltou resultado sem pendente nem falha de disparo: não devia acontecer, e o resumo o diz); nunca um «janela» inventado
@@ -1345,6 +1411,8 @@ def cmd_run(args):
             return emitir(cfg, "troca-falhou", 3, erro=erro[:160], **campos)
         if compare == "indisponivel":
             sys.stderr.write("hq-selftests-64: compare=indisponivel: o failed da rodada anterior não abre, new_fail é desconhecido e só o failed NÃO foi reescrito (durations e last andaram)\n")
+        if not fixado:
+            tentar(os.remove, os.path.join(cfg.state, PARCIAL))   # a rodada completa gravou o durations (a linha de base), que vale mais que o parcial; sem o arquivo, nada a apagar
         podar_rodadas(cfg.state)
         return 0
     finally:
