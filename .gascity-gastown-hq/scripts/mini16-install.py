@@ -511,9 +511,10 @@ def cmd_seal_check(a) -> int:
           pr.returncode == 0 and "alcança o cofre FALSO: True" in out and "barrada: SIM" in out and "roda ls: True" in out, f"rc {pr.returncode} {out[-300:]} {pr.stderr.decode()[-200:]}")
     check("(1b) o claude de verdade do 16 roda SOB o perfil (--version): o selo não derruba a sessão", "SOB o perfil (--version): True" in out, f"{out[-200:]} {pr.stderr.decode()[-200:]}")
     for path, (mode, text) in seal_files().items():
-        g = rsh(f"cat {q(path)}", timeout=30)
+        g = rsh(f"test -e {q(path)} && cat {q(path)}", timeout=30)   # rc 1 = ausente (o test falhou); qualquer outro rc ≠ 0 = não consegui saber (ssh fora, tempo), que NÃO é «ausente»
         have = g.stdout.decode() if g.returncode == 0 else None
-        check(f"(2) {path} no 16 é o que o instalador grava", have == text, "ausente" if have is None else "diferente do instalador", must=a.require_installed)
+        why = "diferente do instalador" if have is not None else ("ausente" if g.returncode == 1 else f"não consegui ler (rc {g.returncode}) {g.stderr.decode()[-100:]}")
+        check(f"(2) {path} no 16 é o que o instalador grava", have == text, why, must=a.require_installed)
     v = rsh(f"{q(CLAUDE_BIN)} --version", timeout=60)
     check("(3) o claude selado roda NO 16 (--version)", v.returncode == 0 and bool(v.stdout.strip()), f"rc {v.returncode} {v.stderr.decode()[-200:]}", must=a.require_installed)
     say(f"SELO {'OK' if all(checks) else 'COM FALHA'}: {sum(checks)}/{len(checks)}")
