@@ -5262,7 +5262,9 @@ _filter_candidates() {
   # modo foco (o valor torto é logado). Prioridade ilegível (ausente, null, texto sem número, objeto, fora de 0..9 como "inf" e 99) NUNCA é segurada: uma bead que pode ser P0 não some por
   # falta de dado. Falha do próprio filtro deixa a lista passar inteira, com aviso — ao contrário do modo foco, que existe para PARAR trabalho novo: parar P0 por erro de leitura é pior.
   local _tp_level="${PILOT_TOKEN_PACE_LEVEL:-0}" _tp_min=""
-  case "${PILOT_TOKEN_PACE:-1}" in off|OFF|Off|0) _tp_level=0 ;; esac
+  # O botão off/0 desliga a MEDIDA automática, não o piso fixo do Athos (.gc/token-pace.floor, 19/12): com o botão o nível é o do piso (0 quando não há arquivo). Zerar o nível aqui desfazia o que o bloco
+  # do piso acabara de subir, e o log dizia que P2/P3/P4 estavam seguradas enquanto P0..P4 passavam (ga-rapwwud). PILOT_TOKEN_PACE_FLOOR_LEVEL ausente = sem piso.
+  case "${PILOT_TOKEN_PACE:-1}" in off|OFF|Off|0) _tp_level="${PILOT_TOKEN_PACE_FLOOR_LEVEL:-0}" ;; esac
   case "$_tp_level" in
     0|unknown|"") : ;;
     1) _tp_min=3 ;;
@@ -7690,7 +7692,7 @@ export PILOT_GATE_FOCUS
 PILOT_TOKEN_PACE_LEVEL=0
 _tp_off=""
 case "${PILOT_TOKEN_PACE:-1}" in
-  off|OFF|Off|0) _tp_off="--off"; log "Token pace brake OFF (PILOT_TOKEN_PACE=${PILOT_TOKEN_PACE}) — nothing is held by the weekly pace; the tick writes level=0 to the state so the reconciler stops reading the old level (ga-nx5cqvk.5, ga-8zcw617)" ;;
+  off|OFF|Off|0) _tp_off="--off"; log "Token pace brake OFF (PILOT_TOKEN_PACE=${PILOT_TOKEN_PACE}) — nothing is held by the weekly pace; the tick writes level=0 to the state so the reconciler stops reading the old level (ga-nx5cqvk.5, ga-8zcw617); the fixed floor file ${GC_CITY}/.gc/token-pace.floor, if present, still holds at its own level (ga-rapwwud)" ;;
 esac
 _tp_py="${TOKEN_PACE_PY:-$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/token-pace-mode.py}"
 _tp_dry=""; [ "${DRY_RUN:-0}" = "1" ] && _tp_dry="--dry-run"
@@ -7715,22 +7717,33 @@ else
   log "Token pace brake could not run ($_tp_py unreadable, failed or timed out) — dispatching normally this sweep (ga-nx5cqvk.5)"
 fi
 # ── PISO FIXO DO FREIO (Athos 19/12, na sessão do Mayor: «desde agora, eu já quero que a gente não puxe sozinha beads P2 ou inferior») ──
-# Enquanto o arquivo .gc/token-pace.floor existir, o nível desta varredura nunca fica ABAIXO do que ele diz (1 = P3/P4 param; 2 = P2/P3/P4 param),
-# seja qual for a medida do ritmo, e TAMBÉM com o botão PILOT_TOKEN_PACE=off (o botão desliga a medida automática, não a decisão do Athos).
-# Ao contrário do freio automático, aqui a dúvida SEGURA: arquivo presente com conteúdo ilegível ou fora de 1/2 = piso 2, logado. Arquivo ausente = sem piso.
+# Enquanto o arquivo $GC_CITY/.gc/token-pace.floor existir, o nível desta varredura nunca fica ABAIXO do que ele diz (1 = P3/P4 param; 2 = P2/P3/P4 param),
+# seja qual for a medida do ritmo, e TAMBÉM com o botão PILOT_TOKEN_PACE=off (o botão desliga a medida automática, não a decisão do Athos). Quem faz o piso valer com o botão off é o
+# _filter_candidates, que lê PILOT_TOKEN_PACE_FLOOR_LEVEL (o piso sozinho, exportado abaixo) em vez de zerar o nível: antes ele zerava, e com o botão o piso era letra morta (ga-rapwwud).
+# O arquivo mora em $GC_CITY/.gc, a âncora de todo .gc do Pilot, da semente de teste PILOT_CITY_OVERRIDE e do token-pace-mode.py, e não ao lado do script.
+# Três estados, nunca dois: AUSENTE (nem arquivo nem link, pendurado inclusive) = sem piso (PILOT_TOKEN_PACE_FLOOR_LEVEL=0, o nível da varredura segue só a medida) e calado; PRESENTE e LEGÍVEL = a 1ª palavra da 1ª linha, só 1 ou 2; PRESENTE mas ilegível
+# (sem permissão, pasta, link pendurado) ou com outra coisa = piso 2, a dúvida segura, logado. A leitura NUNCA derruba a varredura: sob set -e um head|tr que falha mataria o Pilot inteiro, P0/P1 junto.
 # Tirar o piso: apagar o arquivo. P0/P1 nunca param (o _filter_candidates só segura P2+ no nível 2).
-_tp_floor_file="${TOKEN_PACE_FLOOR_FILE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." 2>/dev/null && pwd)/.gc/token-pace.floor}"
-if [ -e "$_tp_floor_file" ]; then
-  _tp_floor=$(head -c 16 "$_tp_floor_file" 2>/dev/null | tr -dc '0-9')
+_tp_floor_file="${TOKEN_PACE_FLOOR_FILE:-$GC_CITY/.gc/token-pace.floor}"
+PILOT_TOKEN_PACE_FLOOR_LEVEL=0
+if [ -e "$_tp_floor_file" ] || [ -L "$_tp_floor_file" ]; then
+  _tp_floor=""
+  # vazio (arquivo sem nada) → "" → piso 2 com aviso; falhou/ilegível (pasta, sem permissão, link pendurado, não é arquivo comum) → "" também: o piso NUNCA solta por não conseguir ler; o -f/-r e o `|| true` impedem que o set -e mate a varredura aqui
+  if [ -f "$_tp_floor_file" ] && [ -r "$_tp_floor_file" ]; then
+    read -r -n 64 _tp_floor _tp_floor_rest 2>/dev/null < "$_tp_floor_file" || true
+    _tp_floor="${_tp_floor%$'\r'}"
+  fi
   case "$_tp_floor" in
     1|2) : ;;
-    *) log "WARN: token pace floor file $_tp_floor_file present but its content is not 1 or 2 — holding at floor 2 (P2/P3/P4 get no new session)"; _tp_floor=2 ;;
+    *) log "WARN: token pace floor file $_tp_floor_file present but unreadable or its first word is not 1 or 2 ('$(printf '%.20s' "$_tp_floor" | tr -dc '[:print:]')') — holding at floor 2 (P2/P3/P4 get no new session)"; _tp_floor=2 ;;
   esac
+  PILOT_TOKEN_PACE_FLOOR_LEVEL="$_tp_floor"
   if [ "$PILOT_TOKEN_PACE_LEVEL" -lt "$_tp_floor" ] 2>/dev/null; then
     log "Token pace FLOOR $_tp_floor ($_tp_floor_file) raises the level from $PILOT_TOKEN_PACE_LEVEL to $_tp_floor — $( [ "$_tp_floor" = 2 ] && echo 'P2/P3/P4' || echo 'P3/P4') get no new session (Athos 19/12)"
     PILOT_TOKEN_PACE_LEVEL="$_tp_floor"
   fi
 fi
+export PILOT_TOKEN_PACE_FLOOR_LEVEL
 export PILOT_TOKEN_PACE_LEVEL
 
 # _session_is_live <identifier> — exit 0 iff <identifier> is a non-closed session.

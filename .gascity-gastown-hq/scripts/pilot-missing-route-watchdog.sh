@@ -454,6 +454,10 @@ LOG="${PMRW_LOG:-$HQ/.gc/logs/pilot-missing-route-watchdog.log}"
 NOTIFY_BIN="${PMRW_NOTIFY_BIN:-/Users/athos/.local/bin/notify}"
 GC_BIN="${PMRW_GC_BIN:-gc}"
 BD_BIN="${PMRW_BD_BIN:-bd}"
+# ga-rapwwud: PISO FIXO do freio de tokens (Athos 19/12: «não puxe sozinha beads P2 ou inferior») — o MESMO arquivo que o Pilot lê (pilot-dispatcher.sh, bloco «PISO FIXO»). Com ele, o REPAIR não devolve
+# ao pool a bead armada de prioridade segurada: sem isto o watchdog restaurava gc.routed_to numa P2 que o Pilot deixara sem rota de propósito (medido 19/12 13:38: ga-esorlre.5, 16 min depois de o
+# Mayor desrotear) e a sonda do pool a puxava sem passar pelo Pilot. Ausente = sem piso. Mesma âncora do HQ (a cidade) que o Pilot usa.
+PMRW_TOKEN_FLOOR_FILE="${PMRW_TOKEN_FLOOR_FILE:-$HQ/.gc/token-pace.floor}"
 
 PMRW_STATE_DIR="${PMRW_STATE_DIR:-$HOME/.gastown/state}"
 STATE_FILE="${PMRW_STATE_FILE:-$PMRW_STATE_DIR/pilot-missing-route-watchdog.state.json}"
@@ -465,6 +469,26 @@ APPROVED_STATE_FILE="${PMRW_APPROVED_STATE_FILE:-$PMRW_STATE_DIR/pilot-missing-r
 ts()  { date -u +%Y-%m-%dT%H:%M:%SZ; }
 log() { mkdir -p "$(dirname "$LOG")" 2>/dev/null || true; echo "[$(ts)] [pmrw] $*" >> "$LOG" 2>/dev/null || true; }
 _store_name() { basename "$1"; }
+
+# _pmrw_floor_min — de que prioridade em diante o REPAIR NÃO pode rotear bead armada (piso fixo do freio de tokens, ga-rapwwud; Athos 19/12: «não puxe sozinha beads P2 ou inferior»).
+# Imprime 0 (sem piso: nada é segurado), 3 (piso 1: P3+ fica sem rota) ou 2 (piso 2: P2+ fica sem rota). A MESMA regra do Pilot (pilot-dispatcher.sh, bloco «PISO FIXO»; a paridade é conferida em
+# pilot-dispatcher.token-pace-floor.selftest.sh): arquivo AUSENTE (nem arquivo nem link, pendurado inclusive) = 0; PRESENTE e legível = a 1ª palavra da 1ª linha, só 1 ou 2; PRESENTE mas ilegível
+# (sem permissão, pasta, link pendurado) ou com outra coisa = 2, a dúvida segura (P2+ fica sem rota, P0/P1 seguem curadas), com aviso no log.
+_pmrw_floor_min() {
+  local _f="${PMRW_TOKEN_FLOOR_FILE:-}" _w="" _rest=""
+  # vazio (sem caminho configurado, ou arquivo ausente) → 0, sem piso; falhou/ilegível (pasta, sem permissão, link pendurado, não é arquivo comum) → 2 com aviso: o piso NUNCA solta por não conseguir ler
+  [ -n "$_f" ] || { printf '0'; return 0; }
+  [ -e "$_f" ] || [ -L "$_f" ] || { printf '0'; return 0; }
+  if [ -f "$_f" ] && [ -r "$_f" ]; then
+    read -r -n 64 _w _rest 2>/dev/null < "$_f" || true
+    _w="${_w%$'\r'}"
+  fi
+  case "$_w" in
+    1) printf '3' ;;
+    2) printf '2' ;;
+    *) log "WARN: token pace floor file $_f present but unreadable or its first word is not 1 or 2 — treating it as floor 2 (armed P2+ beads stay unrouted)"; printf '2' ;;
+  esac
+}
 
 # _gate_artifact_probe <bead_id>
 # Prints "1" if an OPEN type:quality-gate-marker/-run bead currently names
@@ -1150,6 +1174,12 @@ run_sweep() {
   # ga-2hd02v.3.22 (B): second pass accumulators. approved_unread counts the stores whose story:approved
   # selection could not be computed (a different thing from "computed, found none") — see _pmrw_approved_select.
   local approved_tsv="" approved_unread=0 appr_json appr_rows fix_out fix_blind fix_alarm_rows fix_ids_json appr_json_f
+  # ga-rapwwud: piso fixo do freio de tokens, lido UMA vez por varredura. vazio (sem arquivo) → 0, nada é segurado; falhou/ilegível → _pmrw_floor_min já devolve 2 (a dúvida segura), nunca 0;
+  # saída fora de 0|2|3 (não deveria acontecer) → 2 também. Só a 1ª passada (REPAIR) usa o piso; a 2ª (story:approved, P0/P1) não o consulta, e nenhum piso (1 ou 2) segura P0/P1.
+  local floor_min
+  floor_min="$(_pmrw_floor_min)"
+  case "$floor_min" in 0|2|3) : ;; *) floor_min=2 ;; esac
+  [ "$floor_min" = 0 ] || log "token-pace floor active (${PMRW_TOKEN_FLOOR_FILE}): armed beads of priority P${floor_min}+ stay unrouted on purpose — the REPAIR will not route them (ga-rapwwud)"
   for store in $PMRW_STORES; do
     stores_total=$((stores_total + 1))
     # Re-stamp the lock heartbeat once per store (mirrors quality-gate-
@@ -1168,7 +1198,9 @@ run_sweep() {
       continue
     fi
 
-    sel_json=$(printf '%s' "$cand_json" | jq -c --argjson cut "$cutoff" --argjson now_ts "$now" '
+    sel_json=$(printf '%s' "$cand_json" | jq -c --argjson cut "$cutoff" --argjson now_ts "$now" --argjson floor_min "$floor_min" '
+        # ga-rapwwud: prioridade como número 0..9 (número, ou texto "P2"/"2"); ausente/ilegível/fora de 0..9 = null, e null NUNCA é segurada (a mesma leitura do filtro do Pilot)
+        def pri: .priority | (if type == "number" then . elif type == "string" then (sub("^[Pp]"; "") | (try tonumber catch null)) else null end) | if type == "number" and . >= 0 and . <= 9 then . else null end;
         [ .[] | select((.status // "") == "open")
               | select((.issue_type // .type // "") != "epic")
               # ga-rahls6k: same decision exclusion as _pmrw_approved_select (this pass feeds _pmrw_repair_route, which stamps a route)
@@ -1193,6 +1225,8 @@ run_sweep() {
               | select(((.labels // []) | any(startswith("pilot:refusal-count:"))) | not)
               | select(((.labels // []) | (index("needs:engine-window") or index("framework:engine"))) | not)
               | select(((.labels // []) | (index("no-auto-dispatch") or index("pilot:no-auto-dispatch"))) | not)
+              # ga-rapwwud: piso fixo do freio de tokens — a bead de prioridade segurada FICA sem rota de propósito (decisão do Athos, 19/12); o REPAIR não a devolve ao pool e ela não é alarme.
+              | select($floor_min == 0 or ((pri) as $p | ($p == null) or ($p < $floor_min)))
               | select(((.labels // []) | any(startswith("blocked-on:") or startswith("blocked-by:") or startswith("blocked:"))) | not)
               | select(((.labels // []) | index("gate:passed")) | not)
               | select(((.labels // []) | (index("discovery:source") or any(startswith("next-action:")))) | not)
@@ -1777,6 +1811,8 @@ BDSTUB
   export PMRW_TEST_RECHECK_DIR="$TMP/recheck"
   export PMRW_TEST_GATEPROBE_DIR="$TMP/gateprobe"
   export PMRW_TEST_REPAIR_FAILCOUNT_DIR="$TMP/repair-failcount"
+  # ga-rapwwud: o piso fixo do freio de tokens é lido de PMRW_TOKEN_FLOOR_FILE; o selftest o aponta para um arquivo temporário AUSENTE (nunca o .gc vivo, onde o piso pode estar ligado) e os cenários 79+ o criam
+  export PMRW_TOKEN_FLOOR_FILE="$TMP/token-pace.floor"
   mkdir -p "$PMRW_TEST_FIXTURES_DIR" "$PMRW_TEST_RECHECK_DIR" "$PMRW_TEST_GATEPROBE_DIR" "$PMRW_TEST_REPAIR_FAILCOUNT_DIR"
 
   OLD_TS="$(date -u -v-1H +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)"
@@ -3023,6 +3059,76 @@ CRASHPY
   run_fx 78
   grep -q '  fx-78  .*fix=raced' "$TMP/m78" && ok "scenario 78: a corrida vira alarme fix=raced" || bad "scenario 78: corrida com o Pilot passou em silêncio"
   ! grep -q 'FIXED fx-78' "$LOG" && grep -q 'RACE fx-78' "$LOG" && ok "scenario 78: logada como RACE, não como FIXED" || bad "scenario 78: o log não distingue a corrida"
+
+  # ── Scenarios 79-84 (ga-rapwwud): PISO FIXO do freio de tokens (.gc/token-pace.floor, Athos 19/12: «não puxe sozinha beads P2 ou inferior»). Medido ao vivo em 19/12 13:38: o REPAIR
+  # restaurou gc.routed_to=gastown.dog numa P2 armada (ga-esorlre.5) 16 min depois de o Mayor a desrotear por causa do piso, e a sonda do pool a puxava sem passar pelo Pilot. Com o piso, a
+  # bead de prioridade segurada FICA sem rota de propósito: o REPAIR não a roteia e ela não vira alarme; P0/P1 (e sem piso, tudo) seguem sendo curadas como antes. ──────────────────────────
+  # fl_case <tag> <piso: ABSENT | DIR | LINK | formato do printf> <id:prio|id:none|id:strP2>...   → roda UM sweep com essas beads armadas e sem rota; toda escrita de rota persiste na hora (falhas=0), então
+  # a bead que termina SEM rota é efeito do piso, nunca de falha de escrita
+  fl_case() {
+    local tag="$1" content="$2" spec id pri; shift 2
+    reset_stores; rm -rf "$PMRW_TOKEN_FLOOR_FILE"
+    case "$content" in
+      ABSENT) : ;;
+      DIR)    mkdir "$PMRW_TOKEN_FLOOR_FILE" ;;
+      LINK)   ln -s "$TMP/alvo-que-sumiu-$tag" "$PMRW_TOKEN_FLOOR_FILE" ;;
+      *)      printf "$content" > "$PMRW_TOKEN_FLOOR_FILE" ;;
+    esac
+    for spec in "$@"; do
+      id="${spec%%:*}"; pri="${spec##*:}"
+      case "$pri" in
+        none)  mk "$id" open 'ctx:ready,exec:auto' "$OLD_TS" ;;
+        strP2) mka "$id" 'ctx:ready,exec:auto' "$OLD_TS" null '.priority = "P2"' ;;
+        *)     mka "$id" 'ctx:ready,exec:auto' "$OLD_TS" "$pri" ;;
+      esac
+      echo 0 > "$PMRW_TEST_REPAIR_FAILCOUNT_DIR/store-a-$id"
+    done | to_store "$TMP/fixtures/store-a.json"
+    FLN="$TMP/notif-$tag"; FLM="$TMP/mail-$tag"; FLC="$TMP/comm-$tag"; FLU="$TMP/upd-$tag"; : > "$FLN"; : > "$FLM"; : > "$FLC"; : > "$FLU"; : > "$LOG"
+    PMRW_TEST_NOTIFIED="$FLN" PMRW_TEST_MAILED="$FLM" PMRW_TEST_COMMENTS_LOG="$FLC" PMRW_TEST_UPDATE_CALLS_LOG="$FLU" run_sweep
+  }
+  fl_routed() { grep -qx "update:$1" "$FLU"; }      # o REPAIR tentou gravar a rota desta bead
+  fl_quiet()  { [ ! -s "$FLN" ] && [ ! -s "$FLM" ] && ! grep -q '^comment:' "$FLC"; }   # nenhum alarme (notify/mail/comentário de ARMED-BUT-UNREACHABLE)
+
+  echo "Scenario 79 (ga-rapwwud): piso 2 → P2/P3 armadas e sem rota FICAM sem rota (nem REPAIR, nem alarme); P0/P1 seguem curadas"
+  fl_case s79 '2\n' f79p0:0 f79p1:1 f79p2:2 f79p3:3
+  fl_routed f79p0 && fl_routed f79p1 && ok "scenario 79: P0 e P1 foram curadas (o piso nunca segura P0/P1)" || bad "scenario 79: P0/P1 deixaram de ser curadas com o piso 2"
+  fl_routed f79p2 || fl_routed f79p3 && bad "scenario 79 (FURO): o REPAIR roteou P2/P3 com o piso 2 — a sonda do pool as puxaria sem passar pelo Pilot" || ok "scenario 79: P2 e P3 ficaram sem rota (de propósito)"
+  fl_quiet && ok "scenario 79: a bead segurada pelo piso não vira alarme" || bad "scenario 79: a bead segurada pelo piso virou alarme"
+  grep -q 'token-pace floor active' "$LOG" && ok "scenario 79: o sweep diz no log que o piso está valendo" || bad "scenario 79: o log não diz que o piso está valendo"
+
+  echo "Scenario 80 (ga-rapwwud): piso 1 → só P3+ fica sem rota; P2 segue curada"
+  fl_case s80 '1\n' f80p2:2 f80p3:3 f80p4:4
+  fl_routed f80p2 && ok "scenario 80: P2 curada com o piso 1" || bad "scenario 80: P2 deixou de ser curada com o piso 1"
+  fl_routed f80p3 || fl_routed f80p4 && bad "scenario 80 (FURO): P3/P4 roteadas com o piso 1" || ok "scenario 80: P3 e P4 ficaram sem rota"
+
+  echo "Scenario 81 (ga-rapwwud): SEM arquivo do piso o comportamento de antes fica intacto — P2/P3 armadas voltam a ser curadas"
+  fl_case s81 ABSENT f81p2:2 f81p3:3 f81p1:1
+  fl_routed f81p2 && fl_routed f81p3 && fl_routed f81p1 && ok "scenario 81: sem piso, tudo é curado como antes" || bad "scenario 81: o REPAIR mudou sem arquivo de piso"
+  grep -q 'token-pace floor active' "$LOG" && bad "scenario 81: disse que o piso valia sem arquivo" || ok "scenario 81: nenhuma linha de piso sem arquivo"
+
+  echo "Scenario 82 (ga-rapwwud): piso presente mas ilegível/torto → vale 2 (a dúvida segura), com aviso; P1 segue curada"
+  fl_case s82 'abc\n' f82p1:1 f82p2:2
+  fl_routed f82p1 && ok "scenario 82: P1 curada" || bad "scenario 82: P1 não foi curada"
+  fl_routed f82p2 && bad "scenario 82 (FURO): conteúdo torto soltou o piso — P2 roteada" || ok "scenario 82: conteúdo torto = piso 2, P2 ficou sem rota"
+  grep -q 'WARN: token pace floor file' "$LOG" && ok "scenario 82: aviso no log" || bad "scenario 82: sem aviso no log"
+  fl_case s82b DIR f82bp2:2 f82bp1:1
+  fl_routed f82bp2 && bad "scenario 82b (FURO): arquivo do piso é uma PASTA e o REPAIR roteou P2" || ok "scenario 82b: pasta no lugar do piso = piso 2 (P2 sem rota)"
+  fl_routed f82bp1 && ok "scenario 82b: P1 curada" || bad "scenario 82b: P1 não foi curada"
+  fl_case s82c LINK f82cp2:2
+  fl_routed f82cp2 && bad "scenario 82c (FURO): link pendurado soltou o piso e o REPAIR roteou P2" || ok "scenario 82c: link pendurado = piso presente e ilegível = 2 (P2 sem rota)"
+
+  echo "Scenario 83 (ga-rapwwud): prioridade ilegível NUNCA é segurada (uma bead que pode ser P0 não fica sem cura por falta de dado); \"P2\" em texto é lida como P2"
+  fl_case s83 '2\n' f83none:none f83str:strP2
+  fl_routed f83none && ok "scenario 83: sem campo priority → curada" || bad "scenario 83: bead sem prioridade legível foi segurada"
+  fl_routed f83str && bad "scenario 83: \"P2\" em texto escapou do piso" || ok "scenario 83: \"P2\" em texto é segurada"
+
+  echo "Scenario 84 (ga-rapwwud): o piso não muda o alarme das beads que NÃO segura — P1 armada que falha o REPAIR continua alarmando"
+  reset_stores; rm -rf "$PMRW_TOKEN_FLOOR_FILE"; printf '2\n' > "$PMRW_TOKEN_FLOOR_FILE"
+  mka f84p1 'ctx:ready,exec:auto' "$OLD_TS" 1 | to_store "$TMP/fixtures/store-a.json"; echo 9 > "$PMRW_TEST_REPAIR_FAILCOUNT_DIR/store-a-f84p1"
+  N84="$TMP/notif84"; M84="$TMP/mail84"; C84="$TMP/comm84"; : > "$N84"; : > "$M84"; : > "$C84"
+  PMRW_TEST_NOTIFIED="$N84" PMRW_TEST_MAILED="$M84" PMRW_TEST_COMMENTS_LOG="$C84" run_sweep
+  grep -q '^comment:f84p1$' "$C84" && ok "scenario 84: P1 com REPAIR falho continua alarmando com o piso ligado" || bad "scenario 84: o piso calou o alarme de uma P1"
+  rm -f "$PMRW_TOKEN_FLOOR_FILE"
 
   echo ""
   echo "pilot-missing-route-watchdog selftest: PASS=$PASS FAIL=$FAIL"
