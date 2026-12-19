@@ -3334,17 +3334,75 @@ else
   log "Deploying rig $RIG ..."
   DEPLOY_OUTPUT=$(eval "$DEPLOY_CMD" 2>&1) && DEPLOY_RC=$? || DEPLOY_RC=$?
   log "Deploy output: $DEPLOY_OUTPUT"
+  # ga-tzqm79m: git-deploy-pull.sh exits 75 (EX_TEMPFAIL) when another deploy
+  # holds the per-repo mutex (or a transient git lock outlasted its retry
+  # budget) — a routine contention, not a failed deploy. Treating it like any
+  # other nonzero rc parked the story as delivery:failed + "HALT" until a human
+  # cleared the label by hand (2x on 19/12: ps-q66h.4.2, wa-4suozwb.2). Defer
+  # instead: release delivery:running and let the next sweep try again, counting
+  # consecutive deferrals in delivery:deploy-busy-retry:N so a lock that is
+  # really stuck still ends in the loud failure below (cap, default 6 sweeps).
+  # Only for deploy_cmds that call git-deploy-pull.sh: 75 means nothing for an
+  # arbitrary command. vazio (sem label de contagem) → 0 deferrals so far;
+  # label ilegível (valor não numérico) → conta como TETO atingido (cai no
+  # caminho de falha ruidosa, nunca no mesmo estado de "vazio" — senão um label
+  # corrompido adiaria para sempre); mais de um label → vale o maior; falha ao
+  # gravar o contador → NÃO adia (cai no caminho de falha, o estado ruidoso).
+  _DEPLOY_BUSY_N=0; _DEPLOY_BUSY_BAD=0
+  _DEPLOY_BUSY_MAX="${DELIVERY_DEPLOY_BUSY_MAX_RETRIES:-6}"
+  case "$_DEPLOY_BUSY_MAX" in ''|*[!0-9]*|0) _DEPLOY_BUSY_MAX=6 ;; esac
+  for _dbl in $(printf '%s' "${STORY_LABELS:-}" | tr ',' ' '); do
+    case "$_dbl" in
+      delivery:deploy-busy-retry:*)
+        _dbv="${_dbl#delivery:deploy-busy-retry:}"
+        case "$_dbv" in
+          ''|*[!0-9]*) _DEPLOY_BUSY_BAD=1 ;;
+          *) [ "$_dbv" -gt "$_DEPLOY_BUSY_N" ] && _DEPLOY_BUSY_N="$_dbv" ;;
+        esac
+        ;;
+    esac
+  done
+  [ "$_DEPLOY_BUSY_BAD" -eq 1 ] && [ "$_DEPLOY_BUSY_N" -lt "$_DEPLOY_BUSY_MAX" ] && _DEPLOY_BUSY_N="$_DEPLOY_BUSY_MAX"
+  _DEPLOY_BUSY_NOTE=""
+  if [ "$DEPLOY_RC" -eq 75 ]; then
+    case "$DEPLOY_CMD" in
+      *git-deploy-pull.sh*)
+        if [ "$_DEPLOY_BUSY_N" -lt "$_DEPLOY_BUSY_MAX" ]; then
+          _DEPLOY_BUSY_NEXT=$((_DEPLOY_BUSY_N + 1))
+          # Record the new counter BEFORE releasing delivery:running: if the add
+          # fails we do not defer at all (an unrecorded deferral could loop forever).
+          if bd -C "$STORY_STORE" label add "$STORY_ID" "delivery:deploy-busy-retry:$_DEPLOY_BUSY_NEXT" -q 2>/dev/null; then
+            [ "$_DEPLOY_BUSY_N" -gt 0 ] && { bd -C "$STORY_STORE" label remove "$STORY_ID" "delivery:deploy-busy-retry:$_DEPLOY_BUSY_N" -q 2>/dev/null || true; }
+            bd -C "$STORY_STORE" label remove "$STORY_ID" "delivery:running" -q 2>/dev/null || true
+            warn "Deploy deferred (rc=75, deploy lock busy) for story $STORY_ID — attempt $_DEPLOY_BUSY_NEXT/$_DEPLOY_BUSY_MAX, retrying next sweep (ga-tzqm79m): $DEPLOY_OUTPUT"
+            # One comment on the first deferral only: later ones would repeat it every sweep.
+            [ "$_DEPLOY_BUSY_NEXT" -eq 1 ] && bd -C "$STORY_STORE" comment "$STORY_ID" "Deploy deferred (ga-tzqm79m): the deploy lock for rig $RIG is held by another deploy in flight (git-deploy-pull.sh rc=75). Not a failure — delivery retries on the next sweep, up to $_DEPLOY_BUSY_MAX times in a row before it is reported as failed." 2>/dev/null || true
+            continue
+          fi
+          warn "Could not record delivery:deploy-busy-retry:$_DEPLOY_BUSY_NEXT on $STORY_ID — not deferring; reporting the deploy as failed instead (ga-tzqm79m)."
+        else
+          _DEPLOY_BUSY_NOTE=" The deploy lock stayed busy for $_DEPLOY_BUSY_N consecutive sweeps (cap $_DEPLOY_BUSY_MAX, ga-tzqm79m) — it looks stuck, not just contended: check the per-repo mutex holder (scripts/git-lock-hygiene.sh) before retrying."
+        fi
+        ;;
+    esac
+  fi
   if [ "$DEPLOY_RC" -ne 0 ]; then
     err "Deploy failed (rc=$DEPLOY_RC): $DEPLOY_OUTPUT"
+    # A real failure ends the busy streak: clear the counter so a human retry starts at 0.
+    [ "$_DEPLOY_BUSY_N" -gt 0 ] && { bd -C "$STORY_STORE" label remove "$STORY_ID" "delivery:deploy-busy-retry:$_DEPLOY_BUSY_N" -q 2>/dev/null || true; }
     bd -C "$STORY_STORE" label remove "$STORY_ID" "delivery:running" -q 2>/dev/null || true
     bd -C "$STORY_STORE" label add    "$STORY_ID" "delivery:failed" -q 2>/dev/null || true
-    bd -C "$STORY_STORE" comment "$STORY_ID" "Delivery FAILED at deploy step. Command: $DEPLOY_CMD. Output: $DEPLOY_OUTPUT. HALT — investigate before retrying." 2>/dev/null || true
+    bd -C "$STORY_STORE" comment "$STORY_ID" "Delivery FAILED at deploy step. Command: $DEPLOY_CMD. Output: $DEPLOY_OUTPUT. HALT — investigate before retrying.$_DEPLOY_BUSY_NOTE" 2>/dev/null || true
     # wa-uthi: non-terminal (delivery:failed is re-picked next cycle — retries, no
     # retry-exhaustion counter) — no push. Logged + bead comment only.
     warn "SUPPRESSED PUSH (wa-uthi non-terminal/retries): story $STORY_ID deploy failed (rc=$DEPLOY_RC)."
     continue
   fi
   log "Deploy OK"
+  # ga-tzqm79m: the deploy went through — drop the busy-lock streak counter, if any.
+  if [ "$_DEPLOY_BUSY_N" -gt 0 ]; then
+    bd -C "$STORY_STORE" label remove "$STORY_ID" "delivery:deploy-busy-retry:$_DEPLOY_BUSY_N" -q 2>/dev/null || true
+  fi
 fi
 
 # Post-deploy HEAD (the SHA the runtime is now serving). With PRE_DEPLOY_SHA this
