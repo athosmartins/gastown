@@ -6,8 +6,8 @@
 #      história): queda >= 20 no total, e as seções intro, REGRA Nº 1, 2, 4 e AUTONOMIA zeradas (cada uma tinha marcas na base) e a REGRA Nº 3 em <= 1;
 #   2. nenhuma regra operacional se perdeu: as frases fixadas (títulos das REGRAS Nº 1–4 etc.) seguem literais no fragmento;
 #   3. `pool-preamble-build.py check` segue verde (manifesto == fragmento);
-#   4. o medidor `boot-token-meter.py` passa na própria bateria (inclui mutantes) e roda no ledger vivo: exit 0 (mediu) ou 3 (SEM DADO,
-#      dito em voz alta — nunca um zero fingido);
+#   4. o medidor `boot-token-meter.py` passa na própria bateria (inclui mutantes: exit 0 E a linha de resultado `N ok, 0 falha(s)` — exit 0 sem
+#      a linha é um selftest que não rodou) e roda no ledger vivo: exit 0 (mediu) ou 3 (SEM DADO, dito em voz alta — nunca um zero fingido);
 #   5. o relatório da base ("antes") existe, começa com `## Contents` e traz os comandos do "depois".
 # Falha no commit anterior: com BASE_SHA == o fragmento atual a queda é 0 e o relatório não existe.
 # CITY / REPO / BASE_SHA podem ser sobrescritos para rodar contra um worktree antes do merge. Chamado pelo run.sh (STORY_ID=ga-h92i9z3.3).
@@ -110,8 +110,15 @@ else
 fi
 
 # --- 4: o medidor passa na própria bateria e roda no ledger vivo ----------------------------------------------------------------------
+# vazio (exit 0 sem a linha de resultado) → falha: o selftest não rodou as checagens; falhou (exit != 0) → falha, com a cauda da saída. Nunca verde sem prova.
+# A linha é casada INTEIRA: um grep solto por '0 falha' aprovaria '10 falha(s)'.
+RESULT_LINE_RE='^[0-9]+ ok, 0 falha\(s\)$'
 if out="$(python3 -I "$ASSETS/boot-token-meter.selftest.py" 2>&1)"; then
-  log "selftest do medidor: $(printf '%s\n' "$out" | tail -n 1) ✓"
+  if ! printf '%s\n' "$out" | grep -Eq "$RESULT_LINE_RE"; then
+    printf '%s\n' "$out" | tail -n 15 >&2
+    fail "selftest do medidor saiu 0 mas não imprimiu a linha de resultado 'N ok, 0 falha(s)' — não rodou as checagens, ou rodou com falhas"
+  fi
+  log "selftest do medidor: $(printf '%s\n' "$out" | grep -E "$RESULT_LINE_RE" | tail -n 1) ✓"
 else
   printf '%s\n' "$out" | tail -n 15 >&2
   fail "selftest do medidor falhou"
