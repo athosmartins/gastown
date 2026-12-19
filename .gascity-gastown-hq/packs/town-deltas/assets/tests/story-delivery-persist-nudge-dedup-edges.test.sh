@@ -19,6 +19,13 @@
 #   X7  the key is per rig: another rig with the same list is announced.
 #   X8  the announced nudge says what is actionable; a non-numeric interval falls
 #       back to the default instead of breaking the comparison.
+#   X9  `gc session nudge` exits non-zero → the Mayor was NOT told, so nothing is
+#       recorded and the next release announces again (gate FAIL 14:07: the record
+#       used to be written before the send, so a lost nudge silenced the set).
+#   X10 a failed announcement of a NEW set also drops the record of the previous
+#       set: that set coming back is announced, not matched against stale state.
+#   X11 the default unchanged-set window is 2h (enqueue is not delivery, so the
+#       reminder doubles as the retry): 1h old → deduped, 3h old → announced.
 
 set -u
 
@@ -107,7 +114,7 @@ run_block() {
   LOG_FILE="$T/log.$tag.log"; BD_LOG="$T/bd.$tag.log"; GC_LOG="$T/gc.$tag.log"
   : > "$LOG_FILE"; : > "$BD_LOG"; : > "$GC_LOG"
   bd()   { echo "bd $*" >> "$BD_LOG"; }
-  gc()   { echo "gc $*" >> "$GC_LOG"; }
+  gc()   { echo "gc $*" >> "$GC_LOG"; return "${GC_STUB_RC:-0}"; }
   log()  { echo "$*" >> "$LOG_FILE"; }
   warn() { echo "WARN: $*" >> "$LOG_FILE"; }
   err()  { echo "ERR: $*" >> "$LOG_FILE"; }
@@ -228,6 +235,48 @@ echo "$GC_CALLS" | grep -q 'Actionable now (OWN-FILE-CHANGED / SYMBOL-CONFIRMED 
   && ok "X8a the announced nudge names the actionable set" || nok "X8a no actionable suffix" "$GC_CALLS"
 NUDGE_FP_REMINDER_INTERVAL_S=abc
 run_block ga-x8b unattrib; expect "X8b non-numeric interval falls back to the default: still deduped" 0
+export NUDGE_FP_REMINDER_INTERVAL_S=3600
+
+FP_FILE="$BASE_DIR/nudge-fingerprint/whatsapp_automation.txt"
+# age_fp <seconds> — rewrite the record's timestamp (line 2) to <seconds> ago.
+age_fp() {
+  [ -f "$FP_FILE" ] || { nok "age_fp: no record at $FP_FILE"; return 1; }
+  printf '%s\n%s\n' "$(sed -n '1p' "$FP_FILE")" "$(( $(date +%s) - $1 ))" > "$FP_FILE"
+}
+
+# ── X9: a nudge that fails (non-zero) is not recorded as announced ───────────
+reset_state
+set_list "com.test.own-a" "$CLOS" "" "" "$LOCK"
+GC_STUB_RC=1
+run_block ga-x9a unattrib; expect "X9a nudge attempted (and it fails)" 1
+[ ! -e "$FP_FILE" ] && ok "X9a failed nudge left no record" || nok "X9a record written for a nudge that failed" "$(cat "$FP_FILE")"
+echo "$LOG_OUT" | grep -q "WARN: gc session nudge mayor failed" \
+  && ok "X9a the failure is warned about" || nok "X9a missing warn" "$LOG_OUT"
+[ "$RUN_RC" -eq 0 ] && ok "X9a a failed nudge does not fail the release" || nok "X9a block rc=$RUN_RC"
+GC_STUB_RC=0
+run_block ga-x9b unattrib; expect "X9b same set, previous nudge failed: announced again" 1
+run_block ga-x9c unattrib; expect "X9c that one was accepted: now deduped" 0
+
+# ── X10: a failed announcement of a new set drops the old set's record ───────
+reset_state
+set_list "com.test.own-a" "$CLOS" "" "" "$LOCK"
+run_block ga-x10a unattrib; expect "X10a set A announced" 1
+set_list "com.test.own-a com.test.own-b" "$CLOS" "" "" "$LOCK"
+GC_STUB_RC=1
+run_block ga-x10b unattrib; expect "X10b set A+B: nudge attempted, fails" 1
+GC_STUB_RC=0
+set_list "com.test.own-a" "$CLOS" "" "" "$LOCK"
+run_block ga-x10c unattrib; expect "X10c set A again: announced (the failed A+B nudge must not leave A looking announced)" 1
+
+# ── X11: default window is 2h ────────────────────────────────────────────────
+reset_state
+unset NUDGE_FP_REMINDER_INTERVAL_S
+set_list "com.test.own-a" "$CLOS" "" "" "$LOCK"
+run_block ga-x11a unattrib; expect "X11a first announcement" 1
+age_fp 3600
+run_block ga-x11b unattrib; expect "X11b record 1h old, default window: deduped" 0
+age_fp 10800
+run_block ga-x11c unattrib; expect "X11c record 3h old, default window: reminder sent" 1
 export NUDGE_FP_REMINDER_INTERVAL_S=3600
 
 echo ""

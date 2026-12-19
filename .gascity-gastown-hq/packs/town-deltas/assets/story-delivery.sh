@@ -4447,7 +4447,9 @@ else
         printf '%s\n' "$POST_DEPLOY_SHA" > "$DAEMON_REFRESH_BASELINE_FILE" 2>/dev/null \
           || warn "could not persist daemon-refresh baseline for rig $RIG at $DAEMON_REFRESH_BASELINE_FILE (non-fatal; next sweep falls back to its own pre-pull HEAD)"
       fi
-      # ga-e883p2c: the rig is clean again — forget the last "persists" nudge so the
+      # ga-e883p2c: the helper says OK (probe clean) or SKIPPED (not applicable —
+      # no verdict about staleness either way) — in both cases there is no open
+      # guarded restart to remind about, so forget the last "persists" nudge: the
       # same actionable set recurring later is announced, not matched against a
       # stale record. No record → rm -f is a no-op (nothing to forget); the removal
       # failing → warn, and the record stays, so that set can stay suppressed until
@@ -4910,19 +4912,32 @@ else
       #   - an actionable set that is empty → no nudge, and the record is dropped
       #     so the same set coming back later is announced again.
       #   - otherwise nudge when the set changed since the last announcement, or
-      #     as a spaced reminder (NUDGE_FP_REMINDER_INTERVAL_S, default 24h) —
-      #     never a permanent mute, same shape as the HALT fingerprint (wa-xokje).
+      #     as a spaced reminder (NUDGE_FP_REMINDER_INTERVAL_S, default 2h) —
+      #     never a permanent mute. NOT the same shape as the HALT fingerprint
+      #     (wa-xokje): that one announces with a durable bead comment; this one
+      #     uses `gc session nudge`, whose exit 0 only means "Queued". Measured on
+      #     783 closed gc:nudge beads (docs/pending-engine-window/ga-5aovajz.1-
+      #     nudge-fence-readdress.README.md): 17.4% failed (session fence
+      #     mismatch) and 113 more expired, the sender getting exit 0 each time.
+      #     So (1) the record is written by persist_nudge_send ONLY after the
+      #     nudge command returned 0 — a non-zero return drops it, so the next
+      #     release announces again — and (2) the unchanged-set window is short
+      #     (2h), because a record can still describe a nudge that was queued but
+      #     never delivered: the reminder is also the retry for that case.
       #   - anything it cannot judge sends the nudge, as before this gate existed:
       #     a verdict other than NEEDS_GUARDED_RESTART, an empty GUARDED, or a
       #     classification line missing from the helper's output (absent !=
       #     empty: an older or truncated helper) → all guarded labels count as
       #     actionable; a state file that cannot be created/written → announce.
-      # Sets PERSIST_NUDGE_SUFFIX (appended to the nudge text: what is actionable).
+      # The gate only DECIDES and never writes the record. It sets
+      # PERSIST_NUDGE_SUFFIX (appended to the nudge text: what is actionable) and
+      # PERSIST_NUDGE_KEY/PERSIST_NUDGE_FILE (what persist_nudge_send records once
+      # the nudge was accepted; empty key = nothing to record).
       persist_nudge_gate() {
         local _pn_l _pn_own_l _pn_clos_l _pn_conf_l _pn_noev_l _pn_notc_l _pn_lock_l
         local _pn_own _pn_clos _pn_conf _pn_noev _pn_notc _pn_lock
         local _pn_act="" _pn_complete=1 _pn_dir _pn_file _pn_key _pn_old _pn_old_ts _pn_now _pn_interval
-        PERSIST_NUDGE_SUFFIX=""
+        PERSIST_NUDGE_SUFFIX=""; PERSIST_NUDGE_KEY=""; PERSIST_NUDGE_FILE=""
         _pn_dir="$GC_CITY/.gc/runtime/daemon-refresh-baseline/nudge-fingerprint"
         _pn_file="$_pn_dir/$RIG.txt"
         # Only a still-open guarded restart is deduped; any other verdict, or a
@@ -4977,16 +4992,40 @@ else
         _pn_old="$(sed -n '1p' "$_pn_file" 2>/dev/null || echo "")"
         _pn_old_ts="$(sed -n '2p' "$_pn_file" 2>/dev/null || echo "")"
         case "$_pn_old_ts" in ''|*[!0-9]*) _pn_old_ts=0 ;; esac
-        _pn_interval="${NUDGE_FP_REMINDER_INTERVAL_S:-86400}"
-        case "$_pn_interval" in ''|*[!0-9]*) _pn_interval=86400 ;; esac
+        _pn_interval="${NUDGE_FP_REMINDER_INTERVAL_S:-7200}"
+        case "$_pn_interval" in ''|*[!0-9]*) _pn_interval=7200 ;; esac
         _pn_now="$(date +%s)"
         if [ -n "$_pn_old" ] && [ "$_pn_key" = "$_pn_old" ] \
            && [ "$_pn_old_ts" -gt 0 ] && [ $(( _pn_now - _pn_old_ts )) -lt "$_pn_interval" ]; then
           log "Daemon refresh $REFRESH_VERDICT persists for rig $RIG — actionable set unchanged since the last Mayor nudge: Mayor NOT nudged for $STORY_ID (ga-e883p2c; spaced reminder every ${_pn_interval}s)."
           return 1
         fi
-        printf '%s\n%s\n' "$_pn_key" "$_pn_now" > "$_pn_file" 2>/dev/null \
-          || warn "could not persist nudge-fingerprint for rig $RIG at $_pn_file (non-fatal; may re-announce next cycle)"
+        # Not written here: "decided to send" is not "the Mayor was told". The
+        # record goes down in persist_nudge_send, after the nudge was accepted.
+        PERSIST_NUDGE_KEY="$_pn_key"; PERSIST_NUDGE_FILE="$_pn_file"
+        return 0
+      }
+      # persist_nudge_send <text>: send the Mayor nudge, then record it. Three
+      # outcomes of `gc session nudge`, none collapsed into another:
+      #   exit 0     → accepted: write the record (key, epoch) — delivery is still
+      #                unconfirmed, which the 2h window above covers;
+      #   non-zero   → NOT told: drop the record so the next release announces
+      #                again (also the old record: a failed announcement of a NEW
+      #                set must not leave the previous set looking announced);
+      #   no key     → the gate could not judge or could not keep state: nothing
+      #                to record or drop, the nudge goes out as before.
+      # Always returns 0: a nudge problem must never fail the release.
+      persist_nudge_send() {
+        if gc --city "$GC_CITY" session nudge mayor "$1" 2>/dev/null; then
+          [ -n "${PERSIST_NUDGE_KEY:-}" ] || return 0
+          printf '%s\n%s\n' "$PERSIST_NUDGE_KEY" "$(date +%s)" > "$PERSIST_NUDGE_FILE" 2>/dev/null \
+            || warn "could not persist nudge-fingerprint for rig $RIG at $PERSIST_NUDGE_FILE (non-fatal; may re-announce next cycle)"
+        else
+          warn "gc session nudge mayor failed for $STORY_ID (rig $RIG) — the Mayor was NOT told; dropping the nudge-fingerprint so the next release announces again (ga-e883p2c)"
+          [ -n "${PERSIST_NUDGE_KEY:-}" ] || return 0
+          rm -f "$PERSIST_NUDGE_FILE" 2>/dev/null \
+            || warn "could not drop nudge-fingerprint for rig $RIG at $PERSIST_NUDGE_FILE after a failed nudge (non-fatal; an identical set may stay suppressed until the reminder interval)"
+        fi
         return 0
       }
       if [ "$THIS_PULL_STRUCTURALLY_INERT" = "1" ]; then
@@ -5000,9 +5039,8 @@ else
         # would hide it from every future sweep too, not just this story.
         log "Daemon refresh verdict=$REFRESH_VERDICT ($REFRESH_REASON) predates $STORY_ID's own merge (its own delta is ${THIS_PULL_INERT_PREDICATE:-tests/docs/md-only}) — not holding this delivery for it."
         if [ "$DRY_RUN" != "1" ] && persist_nudge_gate; then
-          gc --city "$GC_CITY" session nudge mayor \
-            "Daemon refresh $REFRESH_VERDICT persists for rig $RIG ($REFRESH_REASON) — NOT caused by $STORY_ID, whose own merge is ${THIS_PULL_INERT_PREDICATE:-tests/docs/md-only}; an earlier commit still needs a guarded restart.$PERSIST_NUDGE_SUFFIX" \
-            2>/dev/null || true
+          persist_nudge_send \
+            "Daemon refresh $REFRESH_VERDICT persists for rig $RIG ($REFRESH_REASON) — NOT caused by $STORY_ID, whose own merge is ${THIS_PULL_INERT_PREDICATE:-tests/docs/md-only}; an earlier commit still needs a guarded restart.$PERSIST_NUDGE_SUFFIX"
         fi
       elif [ "$NEEDS_GUARDED_RESTART_UNATTRIBUTED" = "1" ]; then
         # ga-49fwiw: this bead's own merge DOES reach a live daemon (not
@@ -5045,13 +5083,11 @@ else
           if ! persist_nudge_gate; then
             :
           elif [ -n "$MERGE_OWN_WIDE_OVERLAP" ]; then
-            gc --city "$GC_CITY" session nudge mayor \
-              "Daemon refresh $REFRESH_VERDICT persists for rig $RIG — $STORY_ID released on its own evidence: the wide window flags [$MERGE_OWN_WIDE_OVERLAP] (which its merge reaches), but none of the daemons its merge reaches [$MERGE_OWN_AFFECTED] still runs code older than the merge commit ($MERGE_SHA). The wide flag is judged against the window tip, not this merge; another commit may still need a guarded restart.$PERSIST_NUDGE_SUFFIX" \
-              2>/dev/null || true
+            persist_nudge_send \
+              "Daemon refresh $REFRESH_VERDICT persists for rig $RIG — $STORY_ID released on its own evidence: the wide window flags [$MERGE_OWN_WIDE_OVERLAP] (which its merge reaches), but none of the daemons its merge reaches [$MERGE_OWN_AFFECTED] still runs code older than the merge commit ($MERGE_SHA). The wide flag is judged against the window tip, not this merge; another commit may still need a guarded restart.$PERSIST_NUDGE_SUFFIX"
           else
-            gc --city "$GC_CITY" session nudge mayor \
-              "Daemon refresh $REFRESH_VERDICT persists for rig $RIG — NOT attributed to $STORY_ID (its own merge reaches [$MERGE_OWN_AFFECTED], none currently in the guarded list [$REFRESH_GUARDED]); an earlier commit still needs a guarded restart.$PERSIST_NUDGE_SUFFIX" \
-              2>/dev/null || true
+            persist_nudge_send \
+              "Daemon refresh $REFRESH_VERDICT persists for rig $RIG — NOT attributed to $STORY_ID (its own merge reaches [$MERGE_OWN_AFFECTED], none currently in the guarded list [$REFRESH_GUARDED]); an earlier commit still needs a guarded restart.$PERSIST_NUDGE_SUFFIX"
           fi
           # ga-49fwiw invariant (c): unlike the pre-existing inert branch above
           # (deliberately left un-advanced — see its own comment), THIS branch
