@@ -16,7 +16,10 @@ Cada caso existe por um erro que esta medição teria:
     Uso errado (--cutover sem fuso ou ilegível, --window-days 0, --min-n 0) = exit 2, antes de tentar ler o ledger.
   * tone: marca só em CAIXA ALTA ("nunca" minúsculo é tom calmo); o que está em `{{/* … */}}` não é renderizado e não conta; por seção `td:`;
     revisão inexistente / arquivo ausente / texto vazio = SEM DADO (exit 3), nunca "0 ameaças"; delta entre revisões.
-  * controles de mutação: cada mutante da tabela MUTANTS tem que ser reprovado por pelo menos um caso.
+  * entrada ilegível ou absurda (ga-6xerh7n): campo que o ledger sempre escreve e veio ausente ou de outro tipo (claims, buckets, msgs_untimed), flag de texto em
+    branco (--cutover "", --role "", tone --path/--rev/--repo ""), --window-days e datas fora do calendário moram no boot-token-meter.raro.selftest.py (travado
+    pelo repro-lock). Este selftest o roda contra a ferramenta e contra cada mutante.
+  * controles de mutação: cada mutante da tabela MUTANTS tem que ser reprovado por pelo menos um caso (deste arquivo ou do selftest travado).
 """
 import json
 import os
@@ -29,6 +32,20 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TOOL = Path(os.environ.get("BOOT_METER_TOOL") or HERE / "boot-token-meter.py")
+RARO = HERE / "boot-token-meter.raro.selftest.py"       # a trava de teste da ga-6xerh7n; BOOT_METER_TOOL também o aponta para um mutante
+
+
+def run_raro(tool):
+    """O selftest travado contra `tool` -> (verde, detalhe). vazio → n/a (o selftest sempre imprime a linha de resumo); falhou/ilegível → arquivo ausente, estouro de
+    prazo, rc != 0 ou sem a linha ' 0 falhas' = NÃO verde, com a 1ª falha (ou a cauda da saída): nunca 'passou por não ter o que rodar'."""
+    try:
+        r = subprocess.run([sys.executable, "-B", "-I", str(RARO)], capture_output=True, text=True, env=dict(os.environ, BOOT_METER_TOOL=str(tool)), timeout=300)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, repr(e)
+    if r.returncode == 0 and " 0 falhas" in r.stdout:
+        return True, ""
+    first = next((ln.strip() for ln in r.stdout.splitlines() if "FAIL" in ln), "")
+    return False, (first or (r.stdout[-200:] + r.stderr[-200:]).strip())[:200]
 
 
 class Suite:
@@ -265,7 +282,7 @@ def cases(S, w):
 
 
 MUTANTS = (
-    ("sessão sem claim vira custo 0", 'return "sem_ancora", None', 'return "medida", dict(fresh=0, cr=0, msgs=0, t0=parse_ts(row.get("first_ts")), via=None)'),
+    ("sessão sem claim vira custo 0", 'return ("claims_ilegivel" if unreadable else "sem_ancora"), None', 'return "medida", dict(fresh=0, cr=0, msgs=0, t0=parse_ts(row.get("first_ts")), via=None)'),
     ("borda da janela invertida (T vira ANTES)", "a <= t0 < b", "a < t0 <= b"),
     ("veredito troca o sinal", 'if hi < 0:\n        return f"menos {unit}"', 'if lo < 0:\n        return f"menos {unit}"'),
     ("marca de ameaça sem CAIXA ALTA", 're.compile(r"\\bNUNCA\\b")', 're.compile(r"\\bNUNCA\\b", re.I)'),
@@ -275,10 +292,21 @@ MUTANTS = (
     ("mediana par pega só o de cima", "(s[n // 2 - 1] + s[n // 2]) / 2", "s[n // 2]"),
     ("--strict deixa via=ref entrar", '(c.get("via") == "ref" and not strict)', '(c.get("via") == "ref")'),
     ("mensagem sem timestamp medida mesmo assim", 'return "msgs_sem_ts", None', 'pass'),
-    ("_pre ausente vira 0", 'return "ausente", None', 'return "ok", dict(fresh=0, cr=0, msgs=0)'),
+    ("_pre ausente vira 0", 'return "pre_ausente", None', 'return "ok", dict(fresh=0, cr=0, msgs=0)'),
     ("lado vazio vira 'dados insuficientes'", 'if not before or not after:', 'if False:'),
     ("turnos usam o veredito das fichas", 'res["veredito_turnos"], tlo, thi = verdict(rec["antes"]["turnos"], rec["depois"]["turnos"], args.min_n, "turnos")', 'res["veredito_turnos"], tlo, thi = verdict(rec["antes"]["vals"], rec["depois"]["vals"], args.min_n, "turnos")'),
     ("ledger vazio não é SEM DADO", "    if not rows:\n        raise NoData", "    if False:\n        raise NoData"),
+    # os que o selftest travado (boot-token-meter.raro.selftest.py, ga-6xerh7n) tem que reprovar: cada um devolve um dos defeitos de lá
+    ("msgs_untimed ilegível é lido como 0", 'if not good_int(untimed):\n        return "msgs_untimed_ilegivel", None', "if not good_int(untimed):\n        untimed = 0"),
+    ("claims que não é lista vira 'spawn ocioso'", 'if not isinstance(claims, list):\n        return "claims_ilegivel", None', 'if not isinstance(claims, list):\n        return "sem_ancora", None'),
+    ("claims com elemento ilegível e sem âncora vira 'spawn ocioso'", 'return ("claims_ilegivel" if unreadable else "sem_ancora"), None', 'return "sem_ancora", None'),
+    ("buckets que não é objeto vira '1ª mensagem era o claim'", 'if not isinstance(buckets, dict):\n        return "buckets_ilegivel", None', 'if not isinstance(buckets, dict):\n        return "pre_ausente", None'),
+    ("--cutover vazio roda o modo base calado", "if args.cutover is not None:", "if args.cutover:"),
+    ("flag de texto em branco aceita (first-action)", 'blank = blank_flags(args, "role")\n    if blank:', 'blank = blank_flags(args, "role")\n    if False:'),
+    ("flag de texto em branco aceita (tone)", 'blank = blank_flags(args, "path", "rev", "repo")\n    if blank:', 'blank = blank_flags(args, "path", "rev", "repo")\n    if False:'),
+    ("janela que sai do calendário vira traceback", "except OverflowError:\n        return None", "except KeyError:\n        return None"),
+    ("data fora do calendário numa linha derruba a execução", "except (ValueError, OverflowError):", "except ValueError:"),
+    ("teto da janela removido", "if args.window_days > MAX_WINDOW_DAYS:", "if False:"),
 )
 
 
@@ -288,6 +316,8 @@ def main():
         S = Suite(TOOL)
         print(f"boot-token-meter.selftest: ferramenta = {TOOL}")
         cases(S, w)
+        green, detail = run_raro(TOOL)
+        S.check("selftest travado (boot-token-meter.raro.selftest.py) verde contra a ferramenta", green, detail)
         n_ok, fails = S.n_ok, S.fails
         mutant_fails = []
         if os.environ.get("BOOT_METER_SKIP_MUTANTS") != "1" and not fails:
@@ -312,6 +342,9 @@ def main():
                     cases(MS, mw)
                 except Exception as e:                       # um mutante que derruba a suíte inteira também foi pego
                     MS.fails.append(f"suíte caiu: {type(e).__name__}")
+                green, detail = run_raro(mp)                 # o selftest travado também julga o mutante
+                if not green:
+                    MS.fails.append(f"selftest travado: {detail}")
                 return name, MS.fails
 
             with ThreadPoolExecutor(max_workers=4) as pool:      # cada suíte é só subprocesso: threads bastam
