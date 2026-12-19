@@ -19,6 +19,10 @@ Definições (cada uma é uma decisão; o selftest trava todas):
   * sessão sem `_pre` (a 1ª mensagem já era o claim), com `_pre` ilegível (não-objeto, valor não-inteiro ou negativo), sem dia legível ou com
     mensagem sem timestamp (não dá para posicionar antes/depois do claim) fica FORA e CONTADA em colunas próprias (`pre_ausente`,
     `pre_ilegivel`, `sem_data`, `msgs_sem_ts`): nenhuma vira 0.
+  * "não sei" nunca ganha o rótulo de um fato. Campo que o ledger SEMPRE escreve (`claims` lista, `buckets` objeto, `msgs_untimed` inteiro >= 0) e que veio
+    ausente ou de outro tipo (linha corrompida ou editada à mão) fica FORA e CONTADO em coluna própria: `claims_ilegivel` (não `sem_ancora`, que é a lista
+    vazia de verdade: spawn ocioso; vale também para lista sem âncora legível e com elemento que não lê), `buckets_ilegivel` (não `pre_ausente`, que é o
+    objeto sem `_pre`) e `msgs_untimed_ilegivel` (não 0: "não sei se há mensagem sem timestamp" não é "nenhuma").
   * o dia é o UTC da 1ª mensagem da sessão. Sem --cutover: janela base = os --window-days (7) dias até a sessão mais nova do ledger. Com
     --cutover T: ANTES = [T-W, T), DEPOIS = [T, T+W); sessão que começa exatamente em T é DEPOIS.
   * veredito (mediana DEPOIS − mediana ANTES, IC 95% por bootstrap): lado sem nenhuma sessão ancorada = "NÃO MEDIDO"; n < --min-n (30) em
@@ -30,8 +34,10 @@ Definições (cada uma é uma decisão; o selftest trava todas):
 
 Uso:  boot-token-meter.py first-action [--cutover AAAA-MM-DDTHH:MM:SSZ] [--window-days N] [--role R ...] [--strict] [--min-n N] [--por-dia] [--json]
       boot-token-meter.py tone [--rev REV|WORKTREE ...] [--path CAMINHO] [--repo DIR] [--by-section] [--json]
-Saída 0 = lido; 2 = uso errado (--cutover ilegível ou sem fuso, --window-days/--min-n que não é inteiro > 0); 3 = SEM DADO (ledger ausente, vazio ou sem linha legível;
-revisão/arquivo ilegível; texto vazio) — nunca "0 sessões" nem "0 ameaças" por falta de leitura.
+Saída 0 = lido; 2 = uso errado (--cutover ilegível, vazio ou sem fuso; --window-days/--min-n que não é inteiro > 0; --window-days cuja janela sai do calendário, ano 1..9999;
+--role/--path/--rev/--repo em branco, que é o que `--role "$VAR"` vira com a VAR indefinida) — sempre ANTES de ler o ledger, exceto a janela base que sai do calendário
+só a partir da sessão mais nova do ledger; 3 = SEM DADO (ledger ausente, vazio ou sem linha legível; revisão/arquivo ilegível; texto vazio) — nunca "0 sessões" nem
+"0 ameaças" por falta de leitura. Data ou janela fora do calendário (ano 1..9999), numa flag ou numa linha do ledger, nunca sai como traceback (exit 1).
 Ambiente: BTM_LEDGER (ledger; padrão $GC_CITY_PATH/.gc/token-ledger/sessions.jsonl), BOOT_METER_SEED (semente do bootstrap; padrão fixa).
 """
 import argparse
@@ -52,6 +58,7 @@ SCHEMA_MIN = 4                                    # o `_pre` e `claims[].via` na
 DEFAULT_ROLES = ("dog", "wa-worker", "ps-worker", "crew")
 CHARS_PER_TOKEN = 2.2                              # a medida de docs/pool-preamble-per-role.md (português + código): ESTIMATIVA, rotulada assim na saída
 BOOT_B = 1000                                      # reamostragens do bootstrap
+MAX_WINDOW_DAYS = (dt.datetime.max - dt.datetime.min).days   # 3652058: janela maior que o calendário inteiro (ano 1..9999) não cabe em data nenhuma
 SEED = int(os.environ.get("BOOT_METER_SEED") or 20261218)
 
 # as marcas de ameaça: (nome na saída, regex). Só CAIXA ALTA / emoji de alarme: a mesma palavra em minúscula é tom calmo e não conta.
@@ -133,14 +140,41 @@ def read_ledger(path):
 
 
 def parse_ts(s):
-    """ISO 8601 com fuso -> datetime UTC; None se não for (sem fuso também é None: "sem fuso" não é UTC por suposição)."""
+    """ISO 8601 com fuso -> datetime UTC; None se não for (sem fuso também é None: "sem fuso" não é UTC por suposição).
+    vazio → texto vazio é texto que não é data: None, como qualquer outro; falhou/ilegível → não é texto, não é ISO, não tem fuso, ou a conversão para UTC sai do
+    calendário (0001-01-01T00:00:00+05:00 vira o ano 0): None, nunca OverflowError — uma linha ruim do ledger não derruba a execução inteira."""
     if not isinstance(s, str):
         return None
     try:
         d = dt.datetime.fromisoformat(s.strip().replace("Z", "+00:00"))
-    except ValueError:
+        return d.astimezone(dt.timezone.utc) if d.tzinfo else None
+    except (ValueError, OverflowError):
         return None
-    return d.astimezone(dt.timezone.utc) if d.tzinfo else None
+
+
+def place_windows(cut, end, win):
+    """Janelas {lado: (início, fim)}, cada uma o intervalo [início, fim): com cutover, ANTES [cut-win, cut) e DEPOIS [cut, cut+win); sem ele, a base vale de end-win até
+    end INCLUSIVE — o fim guardado é end + 1 µs, para a sessão mais nova entrar. vazio → n/a; falhou/ilegível → a conta de data sai do calendário (ano < 1 ou > 9999):
+    None, e o chamador responde uso errado (exit 2), nunca o OverflowError."""
+    try:
+        if cut is not None:
+            return {"antes": (cut - win, cut), "depois": (cut, cut + win)}
+        return {"base": (end - win, end + dt.timedelta(microseconds=1))}
+    except OverflowError:
+        return None
+
+
+def blank_flags(args, *names):
+    """Flags de texto dadas SEM texto — `--role "$VAR"` com a VAR indefinida chega como "" — entre as `names`: lista dos nomes (`--role`...), vazia se nenhuma.
+    vazio → nenhuma em branco: lista vazia e a execução segue; falhou/ilegível → n/a (só inspeciona o que o argparse já entregou: None = flag não dada, texto, ou lista de
+    textos). --cutover fica de fora: o parse_ts dele já recusa texto em branco."""
+    blank = []
+    for name in names:
+        val = getattr(args, name)
+        for item in (val if isinstance(val, list) else [val]):
+            if item is not None and not item.strip():
+                blank.append("--" + name)
+    return sorted(set(blank))
 
 
 def good_int(v):
@@ -148,22 +182,25 @@ def good_int(v):
 
 
 def pre_cost(row):
-    """`_pre` da sessão -> (estado, custo). estado: "ok" | "ausente" | "ilegivel".
-    vazio → sem `_pre` = "ausente" (a 1ª mensagem já era o claim; fora, contada, nunca 0); falhou/ilegível → `_pre` que não é objeto, com
-    bucket que não é objeto ou contador que não é inteiro >= 0 = "ilegivel" (fora, contada)."""
+    """`_pre` da sessão -> (estado, custo). estado: "ok" | o motivo de exclusão que o classify devolve: "pre_ausente" | "pre_ilegivel" | "buckets_ilegivel".
+    vazio → `buckets` sem `_pre` = "pre_ausente" (a 1ª mensagem já era o claim: um fato; fora, contada, nunca 0); falhou/ilegível → `buckets` que não é objeto =
+    "buckets_ilegivel" (o ledger sempre o escreve: não sei se havia `_pre`, então não é "pre_ausente"); `_pre` que não é objeto, com bucket que não é objeto ou
+    contador que não é inteiro >= 0 = "pre_ilegivel" (fora, contada)."""
     buckets = row.get("buckets")
-    if not isinstance(buckets, dict) or "_pre" not in buckets:
-        return "ausente", None
+    if not isinstance(buckets, dict):
+        return "buckets_ilegivel", None
+    if "_pre" not in buckets:
+        return "pre_ausente", None
     pre = buckets["_pre"]
     if not isinstance(pre, dict) or not pre:
-        return "ilegivel", None
+        return "pre_ilegivel", None
     fresh = cr = msgs = 0
     for model_effort, c in pre.items():
         if not isinstance(c, dict):
-            return "ilegivel", None
+            return "pre_ilegivel", None
         for k in ("inp", "out", "cw5", "cw1", "cr", "msgs"):
             if not good_int(c.get(k)):
-                return "ilegivel", None
+                return "pre_ilegivel", None
         fresh += c["inp"] + c["out"] + c["cw5"] + c["cw1"]
         cr += c["cr"]
         msgs += c["msgs"]
@@ -175,23 +212,34 @@ def classify(row, strict):
     v = row.get("v")
     if not isinstance(v, int) or v < SCHEMA_MIN:
         return "schema_antigo", None
+    # vazio → lista [] = nenhum claim = "sem_ancora" (spawn ocioso: um fato); falhou/ilegível → não é lista (o ledger sempre a escreve), ou lista sem âncora legível e com
+    # elemento que não lê (não é objeto, ou `via` fora de claim|ref) = "claims_ilegivel": não sei se havia âncora, então não é "sem_ancora"
     claims = row.get("claims")
+    if not isinstance(claims, list):
+        return "claims_ilegivel", None
     first = None
-    if isinstance(claims, list):
-        for c in claims:
-            if isinstance(c, dict) and (c.get("via") == "claim" or (c.get("via") == "ref" and not strict)):
-                first = c
-                break
+    unreadable = False
+    for c in claims:
+        if not isinstance(c, dict) or c.get("via") not in ("claim", "ref"):
+            unreadable = True
+        elif c.get("via") == "claim" or (c.get("via") == "ref" and not strict):
+            first = c
+            break
     if first is None:
-        return "sem_ancora", None
-    if good_int(row.get("msgs_untimed")) and row["msgs_untimed"] > 0:
+        return ("claims_ilegivel" if unreadable else "sem_ancora"), None
+    # vazio → n/a (o ledger sempre escreve um inteiro: 0 = nenhuma mensagem sem timestamp, e a sessão vale); falhou/ilegível → ausente, null, string, bool, negativo, float,
+    # lista: não sei se há mensagem sem timestamp = "msgs_untimed_ilegivel", fora e contada, nunca lida como 0
+    untimed = row.get("msgs_untimed")
+    if not good_int(untimed):
+        return "msgs_untimed_ilegivel", None
+    if untimed > 0:
         return "msgs_sem_ts", None
     t0 = parse_ts(row.get("first_ts"))
     if t0 is None:
         return "sem_data", None
     state, cost = pre_cost(row)
     if state != "ok":
-        return "pre_" + state, None
+        return state, None
     return "medida", dict(cost, t0=t0, via=first.get("via"))
 
 
@@ -203,21 +251,32 @@ def first_action(args):
     for flag, val in (("--window-days", args.window_days), ("--min-n", args.min_n)):
         if not isinstance(val, int) or val <= 0:
             return usage(f"{flag} tem de ser inteiro > 0")
+    if args.window_days > MAX_WINDOW_DAYS:
+        return usage(f"--window-days {args.window_days} não cabe no calendário (no máximo {MAX_WINDOW_DAYS} dias, o ano 1 ao 9999)")
+    blank = blank_flags(args, "role")
+    if blank:
+        return usage(f"{', '.join(blank)} sem valor (variável de shell indefinida?)")
     cut = None
-    if args.cutover:
+    # vazio → flag não dada (None): modo base; "" não é "não dada": vai ao parse_ts, que o recusa (exit 2) em vez de rodar o modo base calado; falhou/ilegível → uso errado
+    if args.cutover is not None:
         cut = parse_ts(args.cutover)
         if cut is None:
-            return usage("--cutover tem de ser ISO 8601 COM fuso (ex.: 2026-12-18T21:00:00Z)")
-    rows, bad = read_ledger(LEDGER)
+            return usage("--cutover tem de ser ISO 8601 COM fuso, dentro do calendário em UTC (ex.: 2026-12-18T21:00:00Z)")
     win = dt.timedelta(days=args.window_days)
+    sides = None
+    if cut is not None:
+        sides = place_windows(cut, None, win)                 # com cutover só os argumentos decidem as janelas: o uso errado vence a leitura do ledger
+        if sides is None:
+            return usage(f"--window-days {args.window_days} em volta de --cutover {args.cutover} sai do calendário (ano 1..9999)")
+    rows, bad = read_ledger(LEDGER)
     stamps = [t for t in (parse_ts(r.get("first_ts")) for r in rows) if t]
     if not stamps:
         raise NoData("ledger sem nenhuma sessão com first_ts legível")
     end = max(stamps)
-    if cut:
-        sides = {"antes": (cut - win, cut), "depois": (cut, cut + win)}
-    else:
-        sides = {"base": (end - win, end + dt.timedelta(microseconds=1))}
+    if cut is None:
+        sides = place_windows(None, end, win)                 # a base ancora na sessão mais nova: só depois de ler o ledger se sabe se a janela cabe
+        if sides is None:
+            return usage(f"--window-days {args.window_days} a partir da sessão mais nova do ledger ({end.strftime('%Y-%m-%d')}) sai do calendário (ano 1..9999)")
     roles = args.role or list(DEFAULT_ROLES)
     out = dict(ledger=str(LEDGER), linhas=len(rows), ilegiveis=bad, cutover=args.cutover, janela_dias=args.window_days, strict=bool(args.strict),
                min_n=args.min_n, ledger_ate=end.strftime("%Y-%m-%dT%H:%M:%SZ"), papeis={})
@@ -350,6 +409,9 @@ def split_sections(text):
 
 
 def tone(args):
+    blank = blank_flags(args, "path", "rev", "repo")
+    if blank:
+        return usage(f"{', '.join(blank)} sem valor (variável de shell indefinida?)")
     if args.repo is not None and not args.path:
         return usage("--repo exige --path (o caminho do arquivo dentro dele)")
     repo = Path(args.repo) if args.repo is not None else None
