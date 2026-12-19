@@ -338,6 +338,9 @@ o="$(PPM_GATE_LOG="$W/gate_nohist.jsonl" python3 "$TOOL" gate-rate --cutover 202
 # EQUIVALENT 7c813362ab: `len(v) - 1` -> `len(v) - 0`: ceil(0.9*n) - 1 e sempre menor que n, o min() nunca escolhe o outro lado
 # EQUIVALENT 67bdc90f2d: `r["rig"] == rig` -> `!=`: mech_fails so e chamada sem rig, o `rig is None` ja decide
 # EQUIVALENT 7396ce259a: `ts < hi_a` -> `<=` em rig_names: com o corte no passado ou em now (hi_a >= corte) nenhuma janela de bucket() contem hi_a, o rig fica com n=0 e a linha so sai com n>0; so com o corte NO FUTURO (hi_a = now cai dentro da janela ANTES) e um rig cujo unico bead esta EXATAMENTE em now os dois divergem (o mutante lista o rig que o ANTES ja conta, o original nao): o relogio real tem microssegundos e o log segundos, entao so um relogio fixo chega la, e um caso que o mate fixaria a omissao do original (medido em 3.9, 3.12 e 3.14, ga-u7idiy2)
+# ga-adj4k4a: empate de first/last. scan_usage L584 `ts < first` -> `<=` (9616ec7e9d) e L585 `ts > last` -> `>=` (6ddacf12a6), e collect_usage L742 `res[k] < g[k]` -> `<=` (9e74c7206a) e `res[k] > g[k]` -> `>=` (0e1bd79b79):
+#   num empate o mutante regrava um evento do MESMO instante; so a grafia dele pode mudar, e so com offset diferente (parse_ts guarda o offset que recebe), que transcrito e fixture nao trazem.
+# EQUIVALENT 0e1bd79b79 9e74c7206a 6ddacf12a6 9616ec7e9d: empate de first/last (`>` -> `>=` e `<` -> `<=`, por sessao em scan_usage e entre sessoes em collect_usage): o mutante regrava um evento do MESMO instante, entao so a grafia dele muda, e so se o offset diferir (parse_ts mantem o offset que recebe, `-03:00` x `Z`); o transcrito do Claude Code grava `Z` (medido nos timestamps de uma sessao real) e as fixtures tambem, entao nenhuma entrada chega la, e um caso que o mate fixaria um desempate que ninguem escolheu (medido em 3.14 com o mesmo instante em `Z` e `-03:00`, duas sessoes e um transcrito so: tudo em `Z` os quatro dao a saida do original; misturando offsets so a grafia de first/last diverge, o instante impresso e o mesmo)
 echo "== lastro: bordas, defaults e saidas (em processo)"
 cat > "$W/lastro.py" <<'EOF'
 import argparse, contextlib, datetime, importlib.util, io, json, os, sys, time
@@ -624,6 +627,14 @@ chk("V1 texto: o total das carregadas diz LIMITE INFERIOR e quais tools não tê
 chk("V1 texto: candidatas agrupadas (MCP por servidor, avulsas, skills)", (
     "tools carregadas/avulsas (6, ≥ 76 tokens (2 sem custo medido))" in out, "tools MCP adiadas, por servidor (2 tools em 1 servidores" in out, "- mcp__srv: 2 tools, ≈ 6 tokens" in out,
     "skills (2, ≈ 9 tokens de listagem)" in out, "- Lazy2 [adiada, custo não medi]" in out, "- Early [carregada, ~19 tokens]" in out), (True,) * 6)
+# layout das duas tabelas (ga-adj4k4a): o mutante 0b80a72149 (`8 -> 9` na largura de «sessões» da tabela SKILLS) sobrevivia, e mais 14 trocas de largura das duas tabelas com ele, porque nenhum caso lia as LINHAS das tabelas em texto (só o --json e as frases de cada seção).
+# Cabeçalho + 1ª linha de cada tabela, em LITERAL (montar o esperado com a largura do código repetiria o cálculo): prendem a largura de cada coluna e o alinhamento (rótulo à esquerda, números à direita).
+chk("V1 texto: tabela TOOLS no layout exato (cabeçalho e 1ª linha: largura e alinhamento de cada coluna)",
+    "  tool                                              usos   subag.   sessões        custo    ~tokens\n"
+    "  Workflow                                             0        0         0    carregada         33\n" in out, True)
+chk("V1 texto: tabela SKILLS no layout exato (cabeçalho e 1ª linha: largura e alinhamento de cada coluna)",
+    "  skill                                             usos   via Skill   via /cmd   via @   subag.   invoked   sessões    ~tokens\n"
+    "  gamma                                                0           0          0       0        0         0         0          5\n" in out, True)
 
 # ── V2: ilegível de OUTRO diretório (papel não verificável) é VISÍVEL mas não trava ──
 P2 = W + "/v2"; clean(P2); os.makedirs(P2 + "/-other/s9.jsonl")
